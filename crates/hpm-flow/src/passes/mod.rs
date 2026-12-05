@@ -84,9 +84,9 @@ impl RewriteWitness {
     #[must_use]
     pub fn compute_digest(&self) -> B256 {
         let mut w = CanonicalWriter::new("hpm.dev/v1/flow-rewrite-witness");
-        w.write_u64(self.chain.chain_id().0)
-            .write_str(&self.asset.to_string())
-            .write_u32(self.supplier_node.0)
+        w.write_u64(self.chain.chain_id().0);
+        write_asset_id(&mut w, self.asset);
+        w.write_u32(self.supplier_node.0)
             .write_u32(self.consumer_node.0)
             .write_str(self.supplier_position.as_str())
             .write_str(self.consumer_position.as_str())
@@ -116,8 +116,8 @@ impl RewriteWitness {
     #[must_use]
     pub fn entitlement_commitment(&self) -> [u8; 32] {
         let mut w = CanonicalWriter::new("hpm.dev/v1/fc06-entitlement-commitment");
-        w.write_u64(self.chain.chain_id().0)
-            .write_str(&self.asset.to_string());
+        w.write_u64(self.chain.chain_id().0);
+        write_asset_id(&mut w, self.asset);
         write_entitlement(&mut w, self.entitlement);
         w.finalize().0
     }
@@ -482,25 +482,56 @@ impl OptimizationAccumulator {
             estimated_slippage_saved_base_raw: self.estimated_slippage_saved_base.to_string(),
         }
     }
+
+    /// Moves `netted_flows` into the canonical `hpm_domain::OptimizationSummary` DTO without
+    /// cloning.
+    #[must_use]
+    pub(crate) fn take_summary(&mut self) -> OptimizationSummary {
+        OptimizationSummary {
+            pooled_reads_count: self.pooled_reads_count,
+            coalesced_approvals_count: self.coalesced_approvals_count,
+            netted_flows: core::mem::take(&mut self.netted_flows),
+            merged_swap_groups: self.merged_swap_groups,
+            eliminated_bridges_count: self.eliminated_bridges_count,
+            estimated_gas_saved_units: self.estimated_gas_saved_units,
+            estimated_slippage_saved_base_raw: self.estimated_slippage_saved_base.to_string(),
+        }
+    }
 }
 
-/// Ordered custody-domain key used across Passes 1, 2, 3, and 5 (`BTreeMap` friendly).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct CustodyKey {
+/// Whether an optimization pass mutated the DAG topology (added vertices, added edges, or
+/// redirected edges), invalidating a previously verified topological ordering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TopologyChange {
+    /// Graph topology was untouched; cached topological order remains valid.
+    Unchanged,
+    /// Vertices or edges were added or redirected; cached topological order must be recomputed.
+    Mutated,
+}
+
+/// Formats `asset` into `w` via [`CanonicalWriter::write_asset_id`] (cached zero-alloc EIP-55
+/// encoding with byte-for-byte parity with `AssetId::fmt`).
+pub(crate) fn write_asset_id(w: &mut CanonicalWriter, asset: AssetId) {
+    w.write_asset_id(asset);
+}
+
+/// Zero-copy borrowed custody-domain key used across Passes 1, 2, 3, and 5 (`BTreeMap` friendly).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct CustodyKeyRef<'a> {
     pub owner: Address,
-    pub scope_tag: String,
+    pub scope_tag: &'a str,
 }
 
-impl CustodyKey {
-    pub(crate) fn from_vertex(v: &crate::dag::FlowVertex) -> Self {
-        v.custody.as_ref().map_or_else(
-            || Self {
+impl<'a> CustodyKeyRef<'a> {
+    pub(crate) fn from_vertex(v: &'a crate::dag::FlowVertex) -> Self {
+        v.custody.as_ref().map_or(
+            Self {
                 owner: v.sender,
-                scope_tag: String::new(),
+                scope_tag: "",
             },
             |c| Self {
                 owner: c.owner,
-                scope_tag: c.scope_tag.clone(),
+                scope_tag: c.scope_tag.as_str(),
             },
         )
     }
@@ -522,6 +553,42 @@ impl From<Availability> for AvailabilityKey {
             Availability::Snapshot(id) => Self::Snapshot(id.0),
             Availability::InTx(batch) => Self::InTx(batch.0),
             Availability::AfterReceipt(boundary) => Self::AfterReceipt(boundary.0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_asset_id_matches_display_digest_verbatim() {
+        let samples = [
+            AssetId::native(Chain::EthereumMainnet),
+            AssetId::native(Chain::Base),
+            AssetId::native(Chain::ArbitrumOne),
+            AssetId::erc20(Chain::EthereumMainnet, MAINNET_USDT_ADDRESS),
+            AssetId::erc20(Chain::EthereumMainnet, Address::ZERO),
+            AssetId::erc20(Chain::Base, Address::repeat_byte(0xff)),
+            AssetId::erc20(
+                Chain::Base,
+                address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+            ),
+            AssetId::erc20(
+                Chain::ArbitrumOne,
+                address!("d8dA6BF26964aF9D7eEd9e03E53415D37aA96045"),
+            ),
+        ];
+        for asset in samples {
+            let mut w_stack = CanonicalWriter::new("test.asset");
+            write_asset_id(&mut w_stack, asset);
+            let mut w_fmt = CanonicalWriter::new("test.asset");
+            w_fmt.write_str(&asset.to_string());
+            assert_eq!(
+                w_stack.finalize(),
+                w_fmt.finalize(),
+                "stack-formatted AssetId digest must match Display verbatim for {asset}"
+            );
         }
     }
 }

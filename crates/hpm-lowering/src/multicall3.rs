@@ -14,8 +14,9 @@ use hpm_domain::{Chain, DiagCode, ExecutionTarget};
 use hpm_execution_ir::{BackendCapFlags, LoweredPayload, Multicall3Call, backend_capabilities};
 
 use crate::error::{LoweringError, LoweringWarning};
+use crate::makina::{abi_padded_len, write_abi_address, write_abi_bytes_padded, write_abi_usize};
 use crate::spec::{
-    CallArg, CallFailureMode, CallKind, LoweringCall, LoweringPolicy, LoweringRequest,
+    CallArg, CallFailureMode, CallKind, CallList, LoweringCall, LoweringPolicy, LoweringRequest,
     MAINNET_USDT_ADDRESS, OptionalClaimPolicy, SafeErc20ReturnPolicy, require_caller_context,
 };
 use crate::weiroll::enforce_call_arg_fc03;
@@ -72,33 +73,18 @@ pub const fn is_erc20_bool_return_selector(selector: [u8; 4]) -> bool {
     )
 }
 
-/// Verifies ERC-20 `transfer`/`transferFrom`/`approve` return bytes inside `Multicall3` (`SPEC-02 §3.2`).
-///
-/// Catches silent `false` returns and rejects empty return bytes for any token outside the
-/// explicit known-void-returning allowlist.
-///
-/// Accepts:
-/// - Exact 32-byte ABI-encoded `bool(true)` (`0x0000...0001`);
-/// - Empty return bytes `[]` ONLY when `(chain, target)` is present in `void_return_erc20s`
-///   (e.g., Mainnet USDT).
-///
-/// # Errors
-///
-/// Returns [`LoweringError::Erc20FalseReturn`] if the ERC-20 call returned `false`, empty bytes
-/// for an unallowlisted token, or malformed boolean bytes.
-pub fn verify_multicall3_erc20_return_data_with_allowlist(
-    chain: Chain,
+fn verify_erc20_return_bytes_inner(
     target: Address,
     call_index: usize,
     selector: [u8; 4],
     return_data: &[u8],
-    void_return_erc20s: &BTreeSet<(Chain, Address)>,
+    allow_empty: impl FnOnce() -> bool,
 ) -> Result<(), LoweringError> {
     if !is_erc20_bool_return_selector(selector) {
         return Ok(());
     }
     if return_data.is_empty() {
-        if void_return_erc20s.contains(&(chain, target)) {
+        if allow_empty() {
             return Ok(());
         }
         return Err(LoweringError::Erc20FalseReturn {
@@ -123,6 +109,33 @@ pub fn verify_multicall3_erc20_return_data_with_allowlist(
     })
 }
 
+/// Verifies ERC-20 `transfer`/`transferFrom`/`approve` return bytes inside `Multicall3` (`SPEC-02 §3.2`).
+///
+/// Catches silent `false` returns and rejects empty return bytes for any token outside the
+/// explicit known-void-returning allowlist.
+///
+/// Accepts:
+/// - Exact 32-byte ABI-encoded `bool(true)` (`0x0000...0001`);
+/// - Empty return bytes `[]` ONLY when `(chain, target)` is present in `void_return_erc20s`
+///   (e.g., Mainnet USDT).
+///
+/// # Errors
+///
+/// Returns [`LoweringError::Erc20FalseReturn`] if the ERC-20 call returned `false`, empty bytes
+/// for an unallowlisted token, or malformed boolean bytes.
+pub fn verify_multicall3_erc20_return_data_with_allowlist(
+    chain: Chain,
+    target: Address,
+    call_index: usize,
+    selector: [u8; 4],
+    return_data: &[u8],
+    void_return_erc20s: &BTreeSet<(Chain, Address)>,
+) -> Result<(), LoweringError> {
+    verify_erc20_return_bytes_inner(target, call_index, selector, return_data, || {
+        void_return_erc20s.contains(&(chain, target))
+    })
+}
+
 /// Verifies ERC-20 return bytes using the built-in void-return allowlist (Ethereum Mainnet USDT).
 ///
 /// # Errors
@@ -135,16 +148,9 @@ pub fn verify_multicall3_erc20_return_data(
     selector: [u8; 4],
     return_data: &[u8],
 ) -> Result<(), LoweringError> {
-    let mut default_void = BTreeSet::new();
-    default_void.insert((Chain::EthereumMainnet, MAINNET_USDT_ADDRESS));
-    verify_multicall3_erc20_return_data_with_allowlist(
-        Chain::EthereumMainnet,
-        target,
-        call_index,
-        selector,
-        return_data,
-        &default_void,
-    )
+    verify_erc20_return_bytes_inner(target, call_index, selector, return_data, || {
+        target == MAINNET_USDT_ADDRESS
+    })
 }
 
 /// Per-subcall manifest entry retaining `allow_failure` and ERC-20 return flags.
@@ -175,14 +181,7 @@ pub fn extract_multicall3_call_manifest(
         .iter()
         .enumerate()
         .map(|(call_index, call)| {
-            let selector = call.call_data.get(0..4).map(|s| {
-                [
-                    s.first().copied().unwrap_or(0),
-                    s.get(1).copied().unwrap_or(0),
-                    s.get(2).copied().unwrap_or(0),
-                    s.get(3).copied().unwrap_or(0),
-                ]
-            });
+            let selector = call.call_data.first_chunk::<4>().copied();
             let requires_erc20_bool_check = selector.is_some_and(is_erc20_bool_return_selector);
             Multicall3CallManifestEntry {
                 call_index,
@@ -223,26 +222,25 @@ pub fn verify_multicall3_batch_results_with_allowlist(
             calls.len()
         )));
     }
-    let manifest = extract_multicall3_call_manifest(calls);
     let mut optional_failed = Vec::new();
-    for (entry, res) in manifest.iter().zip(decoded.iter()) {
+    for ((call_index, call), res) in calls.iter().enumerate().zip(decoded.iter()) {
         if !res.success {
-            if entry.allow_failure {
-                optional_failed.push(entry.call_index);
+            if call.allow_failure {
+                optional_failed.push(call_index);
                 continue;
             }
             return Err(LoweringError::InvalidCallSpec(format!(
-                "mandatory Multicall3 call #{} to {} returned success=false",
-                entry.call_index, entry.target
+                "mandatory Multicall3 call #{call_index} to {} returned success=false",
+                call.target
             )));
         }
-        if entry.requires_erc20_bool_check
-            && let Some(sel) = entry.selector
+        if let Some(&sel) = call.call_data.first_chunk::<4>()
+            && is_erc20_bool_return_selector(sel)
         {
             verify_multicall3_erc20_return_data_with_allowlist(
                 chain,
-                entry.target,
-                entry.call_index,
+                call.target,
+                call_index,
                 sel,
                 res.returnData.as_ref(),
                 void_return_erc20s,
@@ -253,42 +251,50 @@ pub fn verify_multicall3_batch_results_with_allowlist(
 }
 
 /// Encodes concrete `Multicall3Call` entries into exact `aggregate3` (when all `value == 0`) or
-/// `aggregate3Value` (when any `value > 0`) ABI calldata.
+/// `aggregate3Value` (when any `value > 0`) ABI calldata in a single allocation.
 #[must_use]
 pub fn encode_multicall3_envelope(calls: &[Multicall3Call]) -> Bytes {
     let any_value = calls.iter().any(|c| !c.value.is_zero());
-    if any_value {
-        let encoded_calls: Vec<Call3Value> = calls
-            .iter()
-            .map(|c| Call3Value {
-                target: c.target,
-                allowFailure: c.allow_failure,
-                value: c.value,
-                callData: alloy_primitives::Bytes::from(c.call_data.slice(..)),
-            })
-            .collect();
-        Bytes::from(
-            aggregate3ValueCall {
-                calls: encoded_calls,
-            }
-            .abi_encode(),
-        )
-    } else {
-        let encoded_calls: Vec<Call3> = calls
-            .iter()
-            .map(|c| Call3 {
-                target: c.target,
-                allowFailure: c.allow_failure,
-                callData: alloy_primitives::Bytes::from(c.call_data.slice(..)),
-            })
-            .collect();
-        Bytes::from(
-            aggregate3Call {
-                calls: encoded_calls,
-            }
-            .abi_encode(),
-        )
+    let per_call_fixed = if any_value { 160usize } else { 128usize };
+    let head_bytes = calls.len().saturating_mul(32);
+    let mut tails_bytes = 0usize;
+    for call in calls {
+        tails_bytes = tails_bytes
+            .saturating_add(per_call_fixed)
+            .saturating_add(abi_padded_len(call.call_data.len()));
     }
+    // 4B selector + 32B array offset + 32B array len + head offsets + element tails.
+    let mut out = Vec::with_capacity(
+        68usize
+            .saturating_add(head_bytes)
+            .saturating_add(tails_bytes),
+    );
+    if any_value {
+        out.extend_from_slice(&aggregate3ValueCall::SELECTOR);
+    } else {
+        out.extend_from_slice(&aggregate3Call::SELECTOR);
+    }
+    write_abi_usize(&mut out, 32);
+    write_abi_usize(&mut out, calls.len());
+    let mut cursor = head_bytes;
+    for call in calls {
+        write_abi_usize(&mut out, cursor);
+        cursor = cursor
+            .saturating_add(per_call_fixed)
+            .saturating_add(abi_padded_len(call.call_data.len()));
+    }
+    let data_offset = if any_value { 128usize } else { 96usize };
+    for call in calls {
+        write_abi_address(&mut out, call.target);
+        out.extend_from_slice(&[0u8; 31]);
+        out.push(u8::from(call.allow_failure));
+        if any_value {
+            out.extend_from_slice(&call.value.to_be_bytes::<32>());
+        }
+        write_abi_usize(&mut out, data_offset);
+        write_abi_bytes_padded(&mut out, &call.call_data);
+    }
+    Bytes::from(out)
 }
 
 /// Encodes a single static-argument call into exact Solidity ABI calldata
@@ -341,31 +347,20 @@ pub(crate) fn encode_static_calldata(
     }
 
     let head_bytes = call.args.len().saturating_mul(32);
-    let mut head: Vec<u8> = Vec::with_capacity(head_bytes);
-    let mut tail: Vec<u8> = Vec::new();
+    let mut tail_bytes: usize = 0;
 
     for (arg_idx, arg) in call.args.iter().enumerate() {
         let _effective_role =
             enforce_call_arg_fc03(call_idx, arg_idx, call.target, selector, arg, policy)?;
         match arg {
-            CallArg::StaticWord { word, .. } => {
-                head.extend_from_slice(word.as_slice());
-            }
+            CallArg::StaticWord { .. } => {}
             CallArg::DynamicBytes { data, .. } => {
-                let offset = head_bytes.saturating_add(tail.len());
-                head.extend_from_slice(&U256::from(offset).to_be_bytes::<32>());
-                tail.extend_from_slice(&U256::from(data.len()).to_be_bytes::<32>());
-                tail.extend_from_slice(data);
-                let rem = data.len() % 32;
-                if rem != 0 {
-                    let pad = 32usize.saturating_sub(rem);
-                    tail.resize(tail.len().saturating_add(pad), 0u8);
-                }
+                tail_bytes = tail_bytes
+                    .saturating_add(32)
+                    .saturating_add(abi_padded_len(data.len()));
             }
             CallArg::AbiEncodedDynamicTail { data, .. } => {
-                let offset = head_bytes.saturating_add(tail.len());
-                head.extend_from_slice(&U256::from(offset).to_be_bytes::<32>());
-                tail.extend_from_slice(data);
+                tail_bytes = tail_bytes.saturating_add(data.len());
             }
             CallArg::RuntimeReturn { .. } => {
                 return Err(LoweringError::UnsupportedCapability {
@@ -388,21 +383,66 @@ pub(crate) fn encode_static_calldata(
         }
     }
 
-    let mut out = Vec::with_capacity(4usize.saturating_add(head.len()).saturating_add(tail.len()));
-    out.extend_from_slice(&selector);
-    out.extend_from_slice(&head);
-    out.extend_from_slice(&tail);
+    let out = serialize_static_call_args(selector, head_bytes, tail_bytes, &call.args);
     if crate::approval::unsafe_approval_calldata(call.target, Address::ZERO, &out) {
         return Err(crate::approval::public_multicall3_refusal(call_idx));
     }
     Ok((Bytes::from(out), Some(selector)))
 }
 
+fn serialize_static_call_args(
+    selector: [u8; 4],
+    head_bytes: usize,
+    tail_bytes: usize,
+    args: &[CallArg],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4usize.saturating_add(head_bytes).saturating_add(tail_bytes));
+    out.extend_from_slice(&selector);
+    let mut tail_cursor: usize = 0;
+    for arg in args {
+        match arg {
+            CallArg::StaticWord { word, .. } => {
+                out.extend_from_slice(word.as_slice());
+            }
+            CallArg::DynamicBytes { data, .. } => {
+                let offset = head_bytes.saturating_add(tail_cursor);
+                write_abi_usize(&mut out, offset);
+                tail_cursor = tail_cursor
+                    .saturating_add(32)
+                    .saturating_add(abi_padded_len(data.len()));
+            }
+            CallArg::AbiEncodedDynamicTail { data, .. } => {
+                let offset = head_bytes.saturating_add(tail_cursor);
+                write_abi_usize(&mut out, offset);
+                tail_cursor = tail_cursor.saturating_add(data.len());
+            }
+            CallArg::RuntimeReturn { .. } | CallArg::AfterReceiptRef { .. } => {}
+        }
+    }
+    if tail_bytes > 0 {
+        for arg in args {
+            match arg {
+                CallArg::DynamicBytes { data, .. } => {
+                    write_abi_bytes_padded(&mut out, data);
+                }
+                CallArg::AbiEncodedDynamicTail { data, .. } => {
+                    out.extend_from_slice(data);
+                }
+                CallArg::StaticWord { .. }
+                | CallArg::RuntimeReturn { .. }
+                | CallArg::AfterReceiptRef { .. } => {}
+            }
+        }
+    }
+    out
+}
+
 /// Lowers a [`LoweringRequest`] targeting `ExecutionTarget::Multicall3`.
 pub(crate) fn lower_multicall3(
     request: &LoweringRequest,
-    calls: &[LoweringCall],
+    calls: CallList<'_>,
     policy: &LoweringPolicy,
+    preencoded_terminal_guard: Option<&Bytes>,
 ) -> Result<(LoweredPayload, Bytes, Vec<LoweringWarning>), LoweringError> {
     if calls.is_empty() {
         return Err(LoweringError::InvalidCallSpec(
@@ -420,16 +460,23 @@ pub(crate) fn lower_multicall3(
         });
     }
 
-    let mut mc_calls = Vec::with_capacity(calls.len());
+    let call_count = calls.len();
+    let mut mc_calls = Vec::with_capacity(call_count);
     let mut sum_value = U256::ZERO;
 
     for (idx, call) in calls.iter().enumerate() {
+        let preencoded = if idx.saturating_add(1) == call_count {
+            preencoded_terminal_guard
+        } else {
+            None
+        };
         let entry = lower_single_multicall3_entry(
             idx,
             call,
             request.chain,
             policy,
             caps.flags,
+            preencoded,
             &mut warnings,
         )?;
         sum_value = sum_value.checked_add(entry.value).ok_or_else(|| {
@@ -456,6 +503,7 @@ fn lower_single_multicall3_entry(
     chain: Chain,
     policy: &LoweringPolicy,
     caps: BackendCapFlags,
+    preencoded_calldata: Option<&Bytes>,
     warnings: &mut Vec<LoweringWarning>,
 ) -> Result<Multicall3Call, LoweringError> {
     if call.target.is_zero() {
@@ -513,8 +561,14 @@ fn lower_single_multicall3_entry(
         }
     };
 
-    let (call_data, sel_opt) =
-        encode_static_calldata(idx, call, ExecutionTarget::Multicall3, policy)?;
+    let (call_data, sel_opt) = if let Some(preencoded) = preencoded_calldata
+        && let Some(selector) = call.selector
+    {
+        validate_preencoded_call_policy(idx, call, selector, policy)?;
+        (preencoded.slice(..), Some(selector))
+    } else {
+        encode_static_calldata(idx, call, ExecutionTarget::Multicall3, policy)?
+    };
 
     if let Some(sel) = sel_opt
         && is_erc20_bool_return_selector(sel)
@@ -556,4 +610,130 @@ fn lower_single_multicall3_entry(
         value: call.native_value,
         call_data,
     })
+}
+
+fn validate_preencoded_call_policy(
+    idx: usize,
+    call: &LoweringCall,
+    selector: [u8; 4],
+    policy: &LoweringPolicy,
+) -> Result<(), LoweringError> {
+    if let Some(allowed) = &policy.allowed_selectors
+        && !allowed.contains(&selector)
+    {
+        return Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            detail: format!(
+                "call #{idx} selector 0x{} is not in allowed_selectors",
+                hex::encode(selector)
+            ),
+        });
+    }
+    for (arg_idx, arg) in call.args.iter().enumerate() {
+        let _effective_role =
+            enforce_call_arg_fc03(idx, arg_idx, call.target, selector, arg, policy)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod zero_alloc_parity_tests {
+    use alloy_primitives::{Address, U256};
+    use alloy_sol_types::SolCall;
+    use bytes::Bytes;
+    use hpm_execution_ir::Multicall3Call;
+
+    use super::{
+        Call3, Call3Value, ERC20_TRANSFER_SELECTOR, aggregate3Call, aggregate3ValueCall,
+        encode_multicall3_envelope, verify_multicall3_erc20_return_data,
+    };
+    use crate::spec::MAINNET_USDT_ADDRESS;
+
+    #[test]
+    fn single_alloc_multicall3_envelope_matches_alloy_sol_call() {
+        let zero_value_calls = vec![
+            Multicall3Call {
+                target: Address::repeat_byte(0x11),
+                allow_failure: false,
+                value: U256::ZERO,
+                call_data: Bytes::new(),
+            },
+            Multicall3Call {
+                target: Address::repeat_byte(0x22),
+                allow_failure: true,
+                value: U256::ZERO,
+                call_data: Bytes::from_static(&[0xaa; 33]),
+            },
+            Multicall3Call {
+                target: Address::repeat_byte(0x33),
+                allow_failure: false,
+                value: U256::ZERO,
+                call_data: Bytes::from_static(&[0xbb; 64]),
+            },
+        ];
+        let fast_agg3 = encode_multicall3_envelope(&zero_value_calls);
+        let sol_agg3 = aggregate3Call {
+            calls: zero_value_calls
+                .iter()
+                .map(|c| Call3 {
+                    target: c.target,
+                    allowFailure: c.allow_failure,
+                    callData: alloy_primitives::Bytes::from(c.call_data.slice(..)),
+                })
+                .collect(),
+        }
+        .abi_encode();
+        assert_eq!(
+            fast_agg3.as_ref(),
+            sol_agg3.as_slice(),
+            "aggregate3 ABI mismatch"
+        );
+
+        let mut valued_calls = zero_value_calls;
+        if let Some(second) = valued_calls.get_mut(1) {
+            second.value = U256::from(12345u64);
+        }
+        let fast_agg3v = encode_multicall3_envelope(&valued_calls);
+        let sol_agg3v = aggregate3ValueCall {
+            calls: valued_calls
+                .iter()
+                .map(|c| Call3Value {
+                    target: c.target,
+                    allowFailure: c.allow_failure,
+                    value: c.value,
+                    callData: alloy_primitives::Bytes::from(c.call_data.slice(..)),
+                })
+                .collect(),
+        }
+        .abi_encode();
+        assert_eq!(
+            fast_agg3v.as_ref(),
+            sol_agg3v.as_slice(),
+            "aggregate3Value ABI mismatch"
+        );
+    }
+
+    #[test]
+    fn zero_alloc_erc20_return_check_handles_mainnet_usdt() {
+        assert!(
+            verify_multicall3_erc20_return_data(
+                MAINNET_USDT_ADDRESS,
+                0,
+                ERC20_TRANSFER_SELECTOR,
+                &[],
+            )
+            .is_ok(),
+            "Mainnet USDT empty return must be accepted"
+        );
+        assert!(
+            verify_multicall3_erc20_return_data(
+                Address::repeat_byte(0x55),
+                0,
+                ERC20_TRANSFER_SELECTOR,
+                &[],
+            )
+            .is_err(),
+            "non-USDT empty return must be rejected"
+        );
+    }
 }

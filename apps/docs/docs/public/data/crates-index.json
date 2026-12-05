@@ -1,5 +1,5 @@
 {
-  "crate_count": 21,
+  "crate_count": 25,
   "crates": [
     {
       "key_enums": [
@@ -43,7 +43,7 @@
       "public_api_counts": {
         "consts": 2,
         "enums": 7,
-        "functions": 20,
+        "functions": 22,
         "structs": 30,
         "traits": 0,
         "type_aliases": 0
@@ -62,6 +62,7 @@
       "key_enums": [
         "ApiError",
         "ApiInitError",
+        "CustodyScanOutcome",
         "ProtocolModuleKindDto",
         "ReplayResult",
         "RpcOverridePolicy",
@@ -101,9 +102,9 @@
       "name": "hpm-api",
       "public_api_counts": {
         "consts": 15,
-        "enums": 9,
-        "functions": 68,
-        "structs": 83,
+        "enums": 10,
+        "functions": 69,
+        "structs": 84,
         "traits": 0,
         "type_aliases": 0
       },
@@ -162,19 +163,19 @@
         "ArrivalScanWindow",
         "ArrivalVerificationRequest",
         "ArrivalVerifier",
+        "BatchClaimVerificationError",
         "BoundaryProofEnvelope",
         "BoundarySubmissionClaim",
         "BridgeBuildParams",
         "BridgeCallSpec",
-        "BridgeMask",
-        "BridgeQuote"
+        "BridgeMask"
       ],
       "name": "hpm-bridge",
       "public_api_counts": {
         "consts": 23,
         "enums": 17,
         "functions": 90,
-        "structs": 44,
+        "structs": 46,
         "traits": 0,
         "type_aliases": 0
       },
@@ -315,31 +316,32 @@
     {
       "key_enums": [
         "ApprovalMismatchReason",
+        "ArbitrumTipMode",
         "AttemptKind",
         "BroadcastClock",
         "CeilingBreach",
+        "CustodyExitArtifact",
         "EnvelopeField",
         "ExecError",
         "ExecutionMode",
-        "ExecutionSigner",
-        "ExpiryWitness",
-        "ExternalWalletMode"
+        "ExecutionSigner"
       ],
       "key_functions": [
         "assemble_externally_signed_eip1559_tx",
         "build_eip1559_from_sealed",
         "build_unsigned_eip1559_envelope",
         "cancel_tx",
+        "compute_bounded_eip1559_fees",
         "compute_gate_certificate_digest",
+        "compute_guardian_caliber_v2_leaf",
+        "compute_guardian_medici_v1_leaf",
+        "compute_safe_eip712_tx_hash",
         "decode_and_recover_eip1559_raw_rlp",
-        "executable_row",
-        "min_replacement_fee_bump",
-        "sign_cancel",
-        "sign_eoa_executable",
-        "sign_eoa_tx_to_raw_rlp",
-        "sign_sealed_tx_to_raw_rlp"
+        "diag_code_to_u16",
+        "executable_row"
       ],
       "key_structs": [
+        "ActiveBundleRecord",
         "AuthorisedAttempt",
         "BackfillLegacyBroadcastRequest",
         "BackfillPendingTxRequest",
@@ -350,15 +352,14 @@
         "Eip1559FeeParams",
         "ExecutableAuthorization",
         "ExecutableRecord",
-        "ExecutionJournal",
-        "JournalEntry"
+        "ExecutionJournal"
       ],
       "name": "hpm-exec",
       "public_api_counts": {
-        "consts": 4,
-        "enums": 18,
-        "functions": 21,
-        "structs": 29,
+        "consts": 7,
+        "enums": 24,
+        "functions": 32,
+        "structs": 46,
         "traits": 0,
         "type_aliases": 0
       },
@@ -369,8 +370,12 @@
         "hpm-bridge",
         "hpm-domain",
         "hpm-execution-ir",
+        "hpm-exex-core",
         "hpm-kernel",
-        "hpm-rpc"
+        "hpm-pool-state",
+        "hpm-registry",
+        "hpm-rpc",
+        "hpm-sim"
       ]
     },
     {
@@ -414,7 +419,7 @@
       ],
       "name": "hpm-execution-ir",
       "public_api_counts": {
-        "consts": 10,
+        "consts": 17,
         "enums": 99,
         "functions": 10,
         "structs": 127,
@@ -426,6 +431,198 @@
       "version": "0.1.0",
       "workspace_deps": [
         "hpm-domain"
+      ]
+    },
+    {
+      "key_enums": [
+        "AccountTransitionKind",
+        "BridgeContractRole",
+        "BulkSendOutcome",
+        "BundleConditioningMode",
+        "CanonicalStateReader",
+        "ChainFeedEvent",
+        "DiscoveredEntityKind",
+        "DiscoveryTrustTier",
+        "DualLaneItem",
+        "DualLaneTrySendError"
+      ],
+      "key_functions": [
+        "access_rkyv_payload",
+        "access_tier_a_request",
+        "access_tier_b_request",
+        "compute_intent_cancel_hmac",
+        "compute_trigger_intent_hmac",
+        "crc32c",
+        "current_effective_uid",
+        "decode_onnx_verdict",
+        "decode_sidecar_error_response",
+        "decode_sidecar_health_response",
+        "deserialize_rkyv_payload",
+        "encode_head_tail_into"
+      ],
+      "key_structs": [
+        "AccountDiff",
+        "BlockStateDeltaHeader",
+        "BundleDiffView",
+        "CanonicalBlockFrame",
+        "CommittedReceiptLog",
+        "DeployedCodeDiff",
+        "DiscoveredEntityEvent",
+        "DualLaneChannel",
+        "DualLaneReceiver",
+        "DualLaneSender",
+        "ExExCheckpoint",
+        "GuardianIntentVerifier"
+      ],
+      "name": "hpm-exex-core",
+      "public_api_counts": {
+        "consts": 57,
+        "enums": 22,
+        "functions": 25,
+        "structs": 38,
+        "traits": 0,
+        "type_aliases": 1
+      },
+      "rustdoc_path": "/rustdoc/hpm_exex_core/index.html",
+      "summary": "Shared Reth `ExEx` feed frames, three-layer Copy-on-Write (`CoW`) state overlays, `HPMX` Unix-domain-socket framing, and zero-custody guardian and ONNX wire schemas (`SPEC-14`, `SPEC-15`, `ADR-030`).",
+      "version": "0.1.0",
+      "workspace_deps": [
+        "hpm-domain",
+        "hpm-kernel",
+        "hpm-pool-state",
+        "hpm-rpc",
+        "hpm-sim"
+      ]
+    },
+    {
+      "key_enums": [
+        "BridgeProtocolTag",
+        "BridgeReceiptCasOutcome",
+        "Channel1LogKind",
+        "Channel3TriggerReason",
+        "ExExIndexerError",
+        "ExExIndexerWarning",
+        "InitialLiquidity",
+        "PoolValidationState",
+        "ProxySlotMutationKind",
+        "SlotLayoutKind"
+      ],
+      "key_functions": [
+        "across_correlation_key",
+        "block_header_to_snapshot_header",
+        "build_pool_addr_index",
+        "bytecode_keccak256",
+        "chainlink_answer_updated_topic",
+        "classify_static_proxy_kind",
+        "compute_deviation_bps_u256",
+        "compute_entity_key",
+        "compute_share_price_wad",
+        "decode_balancer_v3_packed_balance",
+        "decode_cctp_used_nonce",
+        "decode_clmm_tick_words"
+      ],
+      "key_structs": [
+        "BlockExtractionResult",
+        "BridgeBlockOutcome",
+        "BridgeBlockUndo",
+        "BridgeCorridorState",
+        "BridgeStateIndexer",
+        "BridgeStateSnapshot",
+        "Channel1Signal",
+        "Channel2Signal",
+        "Channel3Candidate",
+        "Channel3TraceResult",
+        "CreatedContractSignal",
+        "DecodedBalancerV3Balance"
+      ],
+      "name": "hpm-exex-indexer",
+      "public_api_counts": {
+        "consts": 59,
+        "enums": 12,
+        "functions": 49,
+        "structs": 59,
+        "traits": 0,
+        "type_aliases": 1
+      },
+      "rustdoc_path": "/rustdoc/hpm_exex_indexer/index.html",
+      "summary": "Reth `ExEx` #2 universal direct + deep-call on-chain state discovery, codehash-pinned hybrid state materialization, reversible `redb` undo WAL, and dual-lane `HPMX` snapshot publisher (`SPEC-15`, `ADR-030`).",
+      "version": "0.1.0",
+      "workspace_deps": [
+        "hpm-bridge",
+        "hpm-domain",
+        "hpm-exex-core",
+        "hpm-indexer",
+        "hpm-kernel",
+        "hpm-pool-state",
+        "hpm-protocols",
+        "hpm-registry",
+        "hpm-rpc",
+        "hpm-sim"
+      ]
+    },
+    {
+      "key_enums": [
+        "AdminMutationKind",
+        "AtomicL1Requirement",
+        "CandidateEvalOutcome",
+        "ChainEventOutcome",
+        "ChainFeeEnvironment",
+        "CoinbaseBaitProbeStatus",
+        "CounterfactualTxInput",
+        "DirectHitReason",
+        "ExitOptimizationOutcome",
+        "ExitRecipientTarget"
+      ],
+      "key_functions": [
+        "apply_onnx_verdict_policy",
+        "assemble_precondition_bundle",
+        "build_trigger_precondition_call",
+        "calldata_entropy_and_nonzero_bps",
+        "derive_replacement_uuid",
+        "encode_tier_a_request",
+        "encode_tier_a_request_cached",
+        "encode_tier_b_request",
+        "estimate_chain_fees_wei",
+        "evaluate_risk_signal",
+        "evaluate_triggers",
+        "extract_selector"
+      ],
+      "key_structs": [
+        "ActionLadderConfig",
+        "AdminMutationFlags",
+        "AdminMutationObservation",
+        "AntiGriefingConfig",
+        "AntiGriefingFlags",
+        "AntiGriefingLedger",
+        "AtomicExitCommitParams",
+        "AtomicExitCommitResult",
+        "BidTierSpec",
+        "BlockedBloomFilter",
+        "BuiltPreconditionGuard",
+        "CandidateEvalContext"
+      ],
+      "name": "hpm-exex-sentinel",
+      "public_api_counts": {
+        "consts": 25,
+        "enums": 29,
+        "functions": 31,
+        "structs": 67,
+        "traits": 0,
+        "type_aliases": 0
+      },
+      "rustdoc_path": "/rustdoc/hpm_exex_sentinel/index.html",
+      "summary": "In-process Reth `ExEx` #1 live transaction sentinel, counterfactual `evm2` position protection engine, zero-float cost optimizer, 4-layer anti-bait defense, `HotExitCache`, two-tier raw-bytes ONNX sidecar client, and zero-custody guardian intent dispatcher (`SPEC-14`, `ADR-030`).",
+      "version": "0.1.0",
+      "workspace_deps": [
+        "hpm-domain",
+        "hpm-execution-ir",
+        "hpm-exex-core",
+        "hpm-kernel",
+        "hpm-lowering",
+        "hpm-pool-state",
+        "hpm-routing",
+        "hpm-rpc",
+        "hpm-sim"
       ]
     },
     {
@@ -567,18 +764,18 @@
         "BoundBySpec"
       ],
       "key_functions": [
+        "blake3_hash_bytes",
+        "blake3_hash_str_map",
         "build_diagnostics",
         "check_block_tree",
         "check_call_provenance",
         "compile_any",
+        "compile_any_parsed",
         "compile_any_str",
         "compile_bytes",
         "compile_provider",
         "compile_provider_declarations",
-        "compile_provider_namespaces",
-        "compile_source",
-        "compile_str",
-        "complete_at_cursor"
+        "compile_provider_namespaces"
       ],
       "key_structs": [
         "AbiFunction",
@@ -598,8 +795,8 @@
       "public_api_counts": {
         "consts": 13,
         "enums": 71,
-        "functions": 48,
-        "structs": 103,
+        "functions": 59,
+        "structs": 105,
         "traits": 0,
         "type_aliases": 0
       },
@@ -657,7 +854,7 @@
       "name": "hpm-indexer",
       "public_api_counts": {
         "consts": 11,
-        "enums": 19,
+        "enums": 21,
         "functions": 29,
         "structs": 54,
         "traits": 0,
@@ -679,40 +876,47 @@
     {
       "key_enums": [
         "ApprovalCheckResult",
+        "CatastrophicOverride",
         "CheckpointAttestation",
+        "ConfirmationTier",
         "CustodyNodeMode",
         "ExactAllocationCheck",
         "GateFreshness",
         "KernelMathError",
-        "ReceiptGate",
-        "Rounding",
-        "TimeGate"
+        "ProtectionDecision",
+        "ProtectionDecisionU128"
       ],
       "key_functions": [
         "aggregate_tree_nav",
         "apply_bps_u128",
         "apply_bps_u256",
         "apply_bps_u64",
+        "base_units_to_wei_floor",
+        "base_units_to_wei_floor_u128",
         "check_exact_allocation",
         "checked_mul_div_u128",
         "checked_mul_div_u256",
         "checked_mul_div_u64",
         "compound_threshold_met",
-        "deviation_exceeds",
-        "evaluate_approval_gate",
-        "evaluate_gate_freshness"
+        "default_safety_mult_bps"
       ],
       "key_structs": [
+        "BidTierCandidate",
+        "BidTierCandidateU128",
         "FlatTreeNode",
         "NettingResult",
-        "RewriteProofInput"
+        "ProtectionCostInputs",
+        "ProtectionCostInputsU128",
+        "RewriteProofInput",
+        "SelectedBidTier",
+        "SelectedBidTierU128"
       ],
       "name": "hpm-kernel",
       "public_api_counts": {
-        "consts": 2,
-        "enums": 9,
-        "functions": 41,
-        "structs": 3,
+        "consts": 6,
+        "enums": 14,
+        "functions": 63,
+        "structs": 9,
         "traits": 0,
         "type_aliases": 1
       },
@@ -743,10 +947,10 @@
         "build_assert_deadline_guard_spec",
         "build_assert_lending_invariants_call",
         "build_assert_post_conditions_call",
+        "build_assert_preconditions_call",
         "build_cancel",
         "build_post_condition_guard_spec",
-        "compile_weiroll_program",
-        "compile_weiroll_program_for_dialect"
+        "compile_weiroll_program"
       ],
       "key_structs": [
         "DecodedGuardChecks",
@@ -764,9 +968,9 @@
       ],
       "name": "hpm-lowering",
       "public_api_counts": {
-        "consts": 59,
+        "consts": 60,
         "enums": 39,
-        "functions": 67,
+        "functions": 70,
         "structs": 28,
         "traits": 0,
         "type_aliases": 0
@@ -779,6 +983,65 @@
         "hpm-execution-ir",
         "hpm-pool-state",
         "hpm-registry"
+      ]
+    },
+    {
+      "key_enums": [
+        "ArbitrumOrderingMode",
+        "DecodedNitroTx",
+        "L1MessageKind",
+        "L2MessageKind",
+        "NitroAdapterError",
+        "NitroEndpointPolicy",
+        "NitroFeedSourceKind",
+        "SenderRecoveryMode",
+        "SignatureHashMode"
+      ],
+      "key_functions": [
+        "address_from_verifying_key",
+        "build_canonical_block_frame",
+        "classify_arbitrum_fee_mode",
+        "compress_brotli_nitro",
+        "compute_feed_message_hash",
+        "compute_preconf_payload_id",
+        "convert_prestate_traces_to_bundle_diff",
+        "decode_arbos_version_return",
+        "decode_base64_payload",
+        "decode_brotli_level_return",
+        "decode_collect_tips_return",
+        "decode_l1_base_fee_estimate_return"
+      ],
+      "key_structs": [
+        "ArbGasPricesInWei",
+        "ArbitrumFeeModeSnapshot",
+        "BroadcastFeedMessage",
+        "BroadcastMessage",
+        "ConfirmedSequenceNumberMessage",
+        "DecodedFeedMessage",
+        "L1IncomingMessage",
+        "L1IncomingMessageHeader",
+        "MessageWithMetadata",
+        "NitroCanonicalReconciler",
+        "NitroDecoderConfig",
+        "NitroFeedClient"
+      ],
+      "name": "hpm-nitro-adapter",
+      "public_api_counts": {
+        "consts": 31,
+        "enums": 9,
+        "functions": 31,
+        "structs": 34,
+        "traits": 0,
+        "type_aliases": 0
+      },
+      "rustdoc_path": "/rustdoc/hpm_nitro_adapter/index.html",
+      "summary": "Self-hosted Arbitrum One Nitro sequencer `WebSocket` feed decoder, ECDSA sequencer signature verifier, `ArbGasInfo` / `ArbOwnerPublic` PGA fee-mode probe, and canonical Stylus state reconciler emitting normalized [`hpm_exex_core::ChainFeedEvent`] streams (`SPEC-14`, `SPEC-15`, `ADR-030`).",
+      "version": "0.1.0",
+      "workspace_deps": [
+        "hpm-domain",
+        "hpm-exex-core",
+        "hpm-rpc",
+        "hpm-sim"
       ]
     },
     {
@@ -876,7 +1139,7 @@
       "public_api_counts": {
         "consts": 93,
         "enums": 17,
-        "functions": 176,
+        "functions": 184,
         "structs": 65,
         "traits": 0,
         "type_aliases": 1
@@ -911,11 +1174,14 @@
         "extract_eip7702_delegate",
         "is_empty_or_zero_codehash",
         "scan_evm_bytecode_for_selfdestruct",
+        "scan_evm_bytecode_for_selfdestruct_with_hash",
         "verify_beacon_runtime_bytecode",
         "verify_eip7702_designator_bytes",
-        "verify_live_contract"
+        "verify_live_contract",
+        "verify_live_contract_with_hash"
       ],
       "key_structs": [
+        "AbiSelectorIndex",
         "ContractEntry",
         "ContractRegistry",
         "Create2Deployment",
@@ -931,8 +1197,8 @@
       "public_api_counts": {
         "consts": 9,
         "enums": 9,
-        "functions": 9,
-        "structs": 10,
+        "functions": 11,
+        "structs": 11,
         "traits": 0,
         "type_aliases": 0
       },
@@ -1123,21 +1389,19 @@
     },
     {
       "key_enums": [
+        "AccessListMode",
+        "BaseActivationCondition",
+        "BaseB20Detection",
         "BaseL1FeeConfig",
         "BaseScheduleSource",
+        "BaseUpgradeId",
         "CallFrameKind",
         "ChainSimulator",
-        "HealthCheckStage",
-        "PostConditionEnforcement",
-        "ProtocolHealthProbe",
-        "RegistryEnforcement",
-        "SimBackendDb",
-        "SimError"
+        "DecodeEventsMode",
+        "EvmSpecId"
       ],
       "key_functions": [
         "base_certification_horizon",
-        "base_evm_factory",
-        "build_base_transaction",
         "certify_base_window",
         "compare_local_vs_external_quote",
         "compute_base_operator_fee",
@@ -1146,33 +1410,35 @@
         "decode_log_event",
         "decode_revert_data",
         "default_void_return_erc20_allowlist",
-        "encode_placeholder_eip1559_envelope"
+        "derive_subblock_overlay",
+        "encode_placeholder_eip1559_envelope",
+        "erc20_approval_topic"
       ],
       "key_structs": [
+        "AccountStorageOverlay",
         "ArbitrumSimContext",
         "AssetBasePrice",
         "BalanceReconciliationEntry",
+        "BaseL1BlockInfo",
         "BaseScheduleEvidence",
         "BaseSimContext",
+        "BaseUpgradeSchedule",
         "CallFrame",
         "CertifiedWaveSpendAttestation",
-        "ContractVerificationSpec",
-        "DecodedErc20Approval",
-        "DecodedErc20Transfer",
-        "EnvelopeFeeInput",
-        "ErpcForkDb"
+        "CoWStateDelta",
+        "ContractVerificationSpec"
       ],
       "name": "hpm-sim",
       "public_api_counts": {
-        "consts": 22,
-        "enums": 13,
-        "functions": 29,
-        "structs": 31,
-        "traits": 0,
+        "consts": 40,
+        "enums": 25,
+        "functions": 30,
+        "structs": 47,
+        "traits": 1,
         "type_aliases": 0
       },
       "rustdoc_path": "/rustdoc/hpm_sim/index.html",
-      "summary": "100% local REVM (`=43.0.3`) + Alloy EVM (`=0.39.0`) + Base EVM (`base/base` `990694f`) simulation engine with static-dispatch `HpmInspector`, explicit chain-rule hardfork selection, ABI revert decoding, and all 7 scam/drain anomaly guards.",
+      "summary": "100% local `evm2` (`=1.0.0`) simulation engine for Ethereum Mainnet, Base, Optimism, and Arbitrum One with native `OpBaseEvmTypes` + `TxHandlerHooks`, quarantined single-file Base B20 fallback (`base/base` `990694f`), static-dispatch `HpmInspector` (`InspectorConfig::without_steps()`), native `SparseTable` `HpmAccessListInspector`, zero-clone `LayeredOverlayDb` / `CoWStateDelta`, warm `Evm2ReplaySession`, ABI revert decoding, and all 7 scam/drain anomaly guards.",
       "version": "0.1.0",
       "workspace_deps": [
         "hpm-domain",
@@ -1228,6 +1494,6 @@
       ]
     }
   ],
-  "first_party_pub_traits": 4,
+  "first_party_pub_traits": 5,
   "schema_version": "1.0.0"
 }

@@ -14,13 +14,14 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use super::{
     Address, BTreeMap, BalancerVaultBinding, Cow, DEFAULT_ACTIVE_BIN_WINDOW, DiscreteBinSoA,
     ErpcClient, HYDRATION_MULTICALL_CONCURRENCY, HashMap, HydratedPoolData, HydrationStrictness,
-    I256Bytes, IndexerError, IndexerStore, PmmFlavor, PoolAdmission, PoolId, PoolKindTag, PoolSeed,
-    PoolSnapshot, RangeU32, SnapshotHeader, SolCall, TokenId, TokenTables, U256Bytes,
-    WooFiSecondBase, WrapperMode, append_pass1_calls, balancer_ext, decode_pass1_pool,
-    hydrate_clmm_tick_pages, hydrate_discrete_bin_pages_checked, is_native_clmm, mc_allow,
+    I256Bytes, IndexerError, PmmFlavor, PoolAdmission, PoolId, PoolKindTag, PoolSeed, PoolSnapshot,
+    RangeU32, SnapshotHeader, SolCall, TokenId, TokenTables, U256Bytes, WooFiSecondBase,
+    WrapperMode, append_pass1_calls, balancer_ext, decode_pass1_pool, hydrate_clmm_tick_pages,
+    hydrate_discrete_bin_pages_checked, is_native_clmm, mc_allow,
 };
 use super::{native, solidly_v2_ext, univ3_ext};
 use crate::abi_ext::{pmm_ext, shifted_cp_ext};
+use crate::store::PoolRefreshMeta;
 use alloy_sol_types::SolValue;
 use hpm_domain::ProtocolId;
 
@@ -1568,7 +1569,7 @@ async fn refresh_dependencies(
     client: &ErpcClient,
     header: &SnapshotHeader,
     snapshot: &PoolSnapshot,
-    store: &IndexerStore,
+    refresh_meta: &HashMap<Address, PoolRefreshMeta>,
 ) -> Result<BTreeMap<PoolId, Address>, IndexerError> {
     let mut dependencies = BTreeMap::new();
     let mut calls = Vec::new();
@@ -1596,7 +1597,11 @@ async fn refresh_dependencies(
     }
     for (&id, &address) in snapshot.gyro.pool_ids.iter().zip(&snapshot.gyro.addresses) {
         let address = address.to_address();
-        if let Some(binding) = store.get_balancer_vault_binding(header.chain, address)? {
+        if let Some(binding) = refresh_meta
+            .get(&address)
+            .copied()
+            .and_then(PoolRefreshMeta::balancer_vault_binding)
+        {
             dependencies.insert(id, binding.vault_address());
         } else {
             pending.push(id);
@@ -1692,7 +1697,7 @@ pub(crate) async fn refresh_extended_pools(
     client: &ErpcClient,
     header: &SnapshotHeader,
     snapshot: &PoolSnapshot,
-    store: &IndexerStore,
+    refresh_meta: &HashMap<Address, PoolRefreshMeta>,
 ) -> Result<Vec<ExtendedPoolDelta>, IndexerError> {
     let mut pool_ids = snapshot
         .curve_crypto
@@ -1750,7 +1755,7 @@ pub(crate) async fn refresh_extended_pools(
     if pool_ids.peek().is_none() {
         return Ok(Vec::new());
     }
-    let dependencies = refresh_dependencies(client, header, snapshot, store).await?;
+    let dependencies = refresh_dependencies(client, header, snapshot, refresh_meta).await?;
     let map = snapshot
         .tokens
         .iter()
@@ -2061,7 +2066,7 @@ pub(crate) async fn refresh_v4_fees(
     client: &ErpcClient,
     header: &SnapshotHeader,
     snapshot: &PoolSnapshot,
-    store: &IndexerStore,
+    refresh_meta: &HashMap<Address, PoolRefreshMeta>,
     configured_view: Option<Address>,
 ) -> Result<Vec<ExtendedPoolDelta>, IndexerError> {
     let table = &snapshot.uni_v4;
@@ -2074,8 +2079,10 @@ pub(crate) async fn refresh_v4_fees(
             .get(row)
             .ok_or_else(invalid_row)?
             .to_address();
-        let view = store
-            .get_univ4_state_view(header.chain, manager)?
+        let view = refresh_meta
+            .get(&manager)
+            .copied()
+            .and_then(PoolRefreshMeta::univ4_state_view)
             .or(configured_view)
             .or_else(|| {
                 hpm_protocols::amm_registry::venue_by_factory(header.chain, manager)

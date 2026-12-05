@@ -25,26 +25,19 @@ const MAX_SOLIDLY_ITERS: u16 = 255;
 ///
 /// Returns [`ProtocolError::Math`] on 256-bit overflow.
 pub fn stable_k_wad(x_wad: U256, y_wad: U256) -> Result<U256, ProtocolError> {
-    let a = mul_wad_down(x_wad, y_wad)?;
     let x2 = mul_wad_down(x_wad, x_wad)?;
-    let y2 = mul_wad_down(y_wad, y_wad)?;
+    stable_k_wad_with_x2(x_wad, x2, y_wad)
+}
+
+/// Computes `k(x0, y)` reusing precomputed `x2 = mul_wad_down(x0, x0)`.
+#[inline]
+fn stable_k_wad_with_x2(x0: U256, x2: U256, y: U256) -> Result<U256, ProtocolError> {
+    let a = mul_wad_down(x0, y)?;
+    let y2 = mul_wad_down(y, y)?;
     let b = x2
         .checked_add(y2)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
     mul_wad_down(a, b)
-}
-
-/// Evaluates `df/dy = (3 * x0 * y^2 + x0^3) / 1e36` in WAD units matching `Pool.sol::_d`.
-fn stable_d_wad(x0: U256, y: U256) -> Result<U256, ProtocolError> {
-    let y2 = mul_wad_down(y, y)?;
-    let term1 = mul_wad_down(x0, y2)?
-        .checked_mul(U256::from(3u64))
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let x2 = mul_wad_down(x0, x0)?;
-    let term2 = mul_wad_down(x0, x2)?;
-    term1
-        .checked_add(term2)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))
 }
 
 /// Solves for the smallest `y >= 1` (in 18-decimal WAD units) satisfying `k(x0, y) >= xy` using
@@ -65,14 +58,29 @@ pub fn solve_stable_y(x0: U256, xy: U256, y_init: U256) -> Result<U256, Protocol
         });
     }
 
+    // Hoist loop-invariant `x0^2` and `x0^3` in WAD once before the Newton loop (bit-identical to
+    // evaluating `stable_k_wad` and `stable_d_wad` separately on each iteration).
+    let x2 = mul_wad_down(x0, x0)?;
+    let x3 = mul_wad_down(x0, x2)?;
+
     let mut y = y_init;
     let one = U256::from(1u64);
+    let three = U256::from(3u64);
     let mut converged = false;
 
     for _ in 0..MAX_SOLIDLY_ITERS {
-        let k = stable_k_wad(x0, y)?;
-        let d = stable_d_wad(x0, y)?;
-        if d.is_zero() {
+        let xy_wad = mul_wad_down(x0, y)?;
+        let y2 = mul_wad_down(y, y)?;
+        let sq_sum = x2
+            .checked_add(y2)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let k = mul_wad_down(xy_wad, sq_sum)?;
+        let deriv = mul_wad_down(x0, y2)?
+            .checked_mul(three)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+            .checked_add(x3)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        if deriv.is_zero() {
             return Err(ProtocolError::InsufficientLiquidity {
                 pool_id: None,
                 detail: "zero derivative in Solidly stable solver",
@@ -84,7 +92,7 @@ pub fn solve_stable_y(x0: U256, xy: U256, y_init: U256) -> Result<U256, Protocol
             let diff = xy
                 .checked_sub(k)
                 .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
-            let step = mul_div_up(diff, WAD, d)?.max(one);
+            let step = mul_div_up(diff, WAD, deriv)?.max(one);
             y = y
                 .checked_add(step)
                 .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
@@ -92,7 +100,7 @@ pub fn solve_stable_y(x0: U256, xy: U256, y_init: U256) -> Result<U256, Protocol
             let diff = k
                 .checked_sub(xy)
                 .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
-            let step = mul_div_down(diff, WAD, d)?;
+            let step = mul_div_down(diff, WAD, deriv)?;
             y = y.saturating_sub(step).max(one);
         }
 
@@ -117,15 +125,17 @@ pub fn solve_stable_y(x0: U256, xy: U256, y_init: U256) -> Result<U256, Protocol
     }
 
     // Strict post-convergence upward repair: guarantee k(x0, y) >= xy so rounding NEVER favors trader.
+    let mut k_final = stable_k_wad_with_x2(x0, x2, y)?;
     for _ in 0..8u8 {
-        if stable_k_wad(x0, y)? >= xy {
-            break;
+        if k_final >= xy {
+            return Ok(y);
         }
         y = y
             .checked_add(one)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        k_final = stable_k_wad_with_x2(x0, x2, y)?;
     }
-    if stable_k_wad(x0, y)? < xy {
+    if k_final < xy {
         return Err(ProtocolError::CurveNoConvergence {
             iterations: MAX_SOLIDLY_ITERS,
         });
@@ -325,10 +335,52 @@ pub fn quote_stable_exact_in(
 mod tests {
     use alloy_primitives::U256;
     use hpm_pool_state::{AeroV2SoA, SolidlyCurveKind};
-    use proptest::prelude::{Just, ProptestConfig, prop_assert, prop_oneof, proptest};
+    use proptest::prelude::{
+        Just, ProptestConfig, prop_assert, prop_assert_eq, prop_oneof, proptest,
+    };
 
-    use super::quote_solidly_exact_in;
-    use crate::math::fixed::WAD;
+    use super::{MAX_SOLIDLY_ITERS, quote_solidly_exact_in, solve_stable_y, stable_k_wad};
+    use crate::error::ProtocolError;
+    use crate::math::fixed::{WAD, mul_div_down, mul_div_up, mul_wad_down};
+
+    /// Unoptimized reference Newton solver matching the original pre-hoist implementation.
+    fn ref_solve_stable_y(x0: U256, xy: U256, y_init: U256) -> Result<U256, ProtocolError> {
+        let mut y = y_init;
+        let one = U256::from(1u64);
+        let mut converged = false;
+        for _ in 0..MAX_SOLIDLY_ITERS {
+            let k = stable_k_wad(x0, y)?;
+            let y2 = mul_wad_down(y, y)?;
+            let term1 = mul_wad_down(x0, y2)?.checked_mul(U256::from(3u64)).unwrap();
+            let x2 = mul_wad_down(x0, x0)?;
+            let term2 = mul_wad_down(x0, x2)?;
+            let d = term1.checked_add(term2).unwrap();
+            let y_prev = y;
+            if k < xy {
+                let step = mul_div_up(xy - k, WAD, d)?.max(one);
+                y += step;
+            } else {
+                let step = mul_div_down(k - xy, WAD, d)?;
+                y = y.saturating_sub(step).max(one);
+            }
+            if y.abs_diff(y_prev) <= one {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return Err(ProtocolError::CurveNoConvergence {
+                iterations: MAX_SOLIDLY_ITERS,
+            });
+        }
+        for _ in 0..8u8 {
+            if stable_k_wad(x0, y)? >= xy {
+                break;
+            }
+            y += one;
+        }
+        Ok(y)
+    }
 
     fn quote(kind: SolidlyCurveKind, amount_in: U256, fee_ppm: u32) -> U256 {
         let reserve = U256::from(1_000_000u64) * WAD;
@@ -370,6 +422,22 @@ mod tests {
             let lo = quote(kind, amount_in, fee_lo);
             let hi = quote(kind, amount_in, fee_hi);
             prop_assert!(hi <= lo, "fee {fee_hi} out {hi} > fee {fee_lo} out {lo}");
+        }
+
+        /// Hoisted Solidly stable Newton solver matches the unoptimized reference bit-for-bit.
+        #[test]
+        fn solidly_hoisted_newton_matches_reference_bit_for_bit(
+            rx in 1_000u128..10_000_000u128,
+            ry in 1_000u128..10_000_000u128,
+            dx in 1u128..500_000u128,
+        ) {
+            let x_old = U256::from(rx) * WAD;
+            let y_old = U256::from(ry) * WAD;
+            let x_new = x_old + U256::from(dx) * WAD;
+            let xy = stable_k_wad(x_old, y_old).unwrap();
+            let fast = solve_stable_y(x_new, xy, y_old).unwrap();
+            let reference = ref_solve_stable_y(x_new, xy, y_old).unwrap();
+            prop_assert_eq!(fast, reference);
         }
     }
 }

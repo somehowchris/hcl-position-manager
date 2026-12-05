@@ -587,5 +587,97 @@ fn assert_plausible_route_v2(snap: &PoolSnapshot, spend: &RouteRequest, cover: &
     }
 }
 
-criterion_group!(benches, bench_routing, bench_route_v2);
+/// Deeply nuanced multi-size and multi-trade coupled portfolio `black_box` benchmarks preventing
+/// any single-input caching or overfitting across varied trade sizes and coupled pool state.
+fn bench_route_nuanced(c: &mut Criterion) {
+    let Some((snap, block_ref)) = build_10k_pool_benchmark_snapshot() else {
+        return;
+    };
+    let weth_asset = AssetId::erc20(Chain::Base, synth_address(1));
+    let usdc_asset = AssetId::erc20(Chain::Base, synth_address(2));
+    let usdt_asset = AssetId::erc20(Chain::Base, synth_address(3));
+    let eth_1e18 = 1_000_000_000_000_000_000u128;
+    let usdc_1e6 = 1_000_000u128;
+
+    let make_single = |demand: TokenDemand| {
+        let mut req = RouteRequest::single_swap(block_ref, demand, usdc_asset, 50_000_000);
+        req.netting = NettingMode::FlowOnly;
+        req.budget = SolveBudget::DETERMINISTIC;
+        req
+    };
+
+    let varied_spends: [RouteRequest; 4] = [5u128, 40, 150, 400].map(|weth| {
+        make_single(TokenDemand::simple(
+            weth_asset,
+            usdc_asset,
+            U256::from(weth.saturating_mul(eth_1e18)),
+            U256::ZERO,
+        ))
+    });
+    let varied_covers: [RouteRequest; 3] = [15_000u128, 120_000, 300_000].map(|usdc| {
+        make_single(TokenDemand::cover_deficit(
+            weth_asset,
+            usdc_asset,
+            U256::from(250u128.saturating_mul(eth_1e18)),
+            U256::from(usdc.saturating_mul(usdc_1e6)),
+            U256::ZERO,
+        ))
+    });
+    let mut portfolio_3_trades = make_single(TokenDemand::simple(
+        weth_asset,
+        usdc_asset,
+        U256::from(80u128.saturating_mul(eth_1e18)),
+        U256::ZERO,
+    ));
+    portfolio_3_trades.demands.push(TokenDemand::simple(
+        weth_asset,
+        usdt_asset,
+        U256::from(60u128.saturating_mul(eth_1e18)),
+        U256::ZERO,
+    ));
+    portfolio_3_trades.demands.push(TokenDemand::cover_deficit(
+        usdt_asset,
+        usdc_asset,
+        U256::from(200_000u128.saturating_mul(usdc_1e6)),
+        U256::from(50_000u128.saturating_mul(usdc_1e6)),
+        U256::ZERO,
+    ));
+
+    let mut group = c.benchmark_group("hpm_routing_nuanced");
+    group.bench_function("varied_spend_4_sizes_cycle", |b| {
+        let mut router = ConvexRouter::new();
+        let mut idx = 0usize;
+        b.iter(|| {
+            let slot = idx % varied_spends.len();
+            idx = idx.wrapping_add(1);
+            varied_spends
+                .get(slot)
+                .and_then(|req| black_box(router.route_v2(black_box(&snap), black_box(req)).ok()))
+        });
+    });
+    group.bench_function("varied_cover_deficit_3_sizes_cycle", |b| {
+        let mut router = ConvexRouter::new();
+        let mut idx = 0usize;
+        b.iter(|| {
+            let slot = idx % varied_covers.len();
+            idx = idx.wrapping_add(1);
+            varied_covers
+                .get(slot)
+                .and_then(|req| black_box(router.route_v2(black_box(&snap), black_box(req)).ok()))
+        });
+    });
+    group.bench_function("portfolio_3_coupled_trades_beam_search", |b| {
+        let mut router = ConvexRouter::new();
+        b.iter(|| {
+            black_box(
+                router
+                    .route_v2(black_box(&snap), black_box(&portfolio_3_trades))
+                    .ok(),
+            )
+        });
+    });
+    group.finish();
+}
+
+criterion_group!(benches, bench_routing, bench_route_v2, bench_route_nuanced);
 criterion_main!(benches);

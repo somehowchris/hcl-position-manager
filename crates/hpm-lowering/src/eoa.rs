@@ -26,8 +26,8 @@ use std::iter;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use hpm_domain::{AssetId, ExecutableId};
 use hpm_execution_ir::model::{
-    ApprovalSpec, BoundCall, BoundKind, Envelope, EoaTx, SealedExecutable, StepBound, YieldClass,
-    YieldClassMap,
+    ApprovalSpec, BoundCall, BoundKind, Envelope, EoaTx, IntentIndex, SealedExecutable, StepBound,
+    YieldClass, YieldClassMap,
 };
 
 use crate::enforcement::{
@@ -311,6 +311,18 @@ pub(crate) fn seal_step(
     call: &BoundCall,
     bounds: Vec<StepBound>,
 ) -> Result<SealedExecutable, RoundLoweringError> {
+    seal_step_with_intents(req, holder, call, bounds, vec![call.intent])
+}
+
+/// Seals call `call` as step `call.index` of the holder with caller-supplied `intents`,
+/// computing [`compute_executable_id`] exactly once.
+pub(crate) fn seal_step_with_intents(
+    req: &RoundLoweringRequest<'_>,
+    holder: Address,
+    call: &BoundCall,
+    bounds: Vec<StepBound>,
+    intents: Vec<IntentIndex>,
+) -> Result<SealedExecutable, RoundLoweringError> {
     let nonce = req.first_nonce.checked_add(u64::from(call.index)).ok_or(
         RoundLoweringError::NonceOverflow {
             first_nonce: req.first_nonce,
@@ -333,7 +345,7 @@ pub(crate) fn seal_step(
         gas_ceiling: 0,
         deadline: req.deadline,
         verify: call.verify.clone(),
-        intents: vec![call.intent],
+        intents,
     };
     executable.id = compute_executable_id(&executable, req.plan_block);
     Ok(executable)

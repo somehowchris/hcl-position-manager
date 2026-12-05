@@ -16,10 +16,10 @@
 //! - [`compute_inventory`] sums the claims per key and builds one entry per key that has a
 //!   balance or a claim; a claimed key whose balance was not read is unavailable, never zero.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alloy_primitives::{Address, U256};
-use hpm_domain::{AssetId, Chain, ExecutableId, UnavailableReason};
+use hpm_domain::{AssetId, Chain, ExecutableId, RunId, UnavailableReason};
 use hpm_execution_ir::model::{
     AccountDecl, ApplyRun, BoundKind, EarmarkRecord, Inventory, InventoryEntry, InventoryHold,
     InventoryKey, Observed, ObservedState, PendingRecord, PendingState, ReservePolicy,
@@ -101,16 +101,25 @@ fn account_reserves(account: &AccountDecl) -> impl Iterator<Item = (InventoryKey
 /// `OutstandingSafeTx` holds come with the Safe runtime (task 34.1).
 #[must_use]
 pub fn derive_holds(records: &StateSnapshot, observed: &ObservedState) -> Vec<InventoryHold> {
-    let written: BTreeSet<ExecutableId> = records
+    let written: HashSet<ExecutableId> = records
         .pending
         .iter()
         .filter(|record| record.state != PendingState::Abandoned)
         .map(|record| record.executable)
         .collect();
+    let runs_by_id: HashMap<RunId, &ApplyRun> = if records.pending.is_empty() {
+        HashMap::new()
+    } else {
+        let mut index = HashMap::with_capacity(records.runs.len());
+        for run in &records.runs {
+            let _ = index.entry(run.run).or_insert(run);
+        }
+        index
+    };
     let in_flight = records
         .pending
         .iter()
-        .flat_map(|record| in_flight(record, records, observed));
+        .flat_map(|record| in_flight(record, &runs_by_id, observed));
     let active = records
         .runs
         .iter()
@@ -122,10 +131,10 @@ pub fn derive_holds(records: &StateSnapshot, observed: &ObservedState) -> Vec<In
 /// The `InFlight` holds of one pending record.
 fn in_flight<'a>(
     record: &'a PendingRecord,
-    records: &StateSnapshot,
+    runs_by_id: &HashMap<RunId, &ApplyRun>,
     observed: &ObservedState,
 ) -> impl Iterator<Item = InventoryHold> + 'a {
-    hold_block(record, records, observed)
+    hold_block(record, runs_by_id, observed)
         .into_iter()
         .flat_map(move |broadcast_block| {
             record
@@ -145,14 +154,12 @@ fn in_flight<'a>(
 /// earliest block it can have been sent at; `0` if the run is not in the snapshot).
 fn hold_block(
     record: &PendingRecord,
-    records: &StateSnapshot,
+    runs_by_id: &HashMap<RunId, &ApplyRun>,
     observed: &ObservedState,
 ) -> Option<u64> {
     let plan_block = || {
-        records
-            .runs
-            .iter()
-            .find(|run| run.run == record.run)
+        runs_by_id
+            .get(&record.run)
             .and_then(|run| run.artifact.blocks.get(&record.chain))
             .map_or(0, |block| block.number)
     };
@@ -180,7 +187,7 @@ fn hold_block(
 /// pending record.
 fn run_holds<'a>(
     run: &'a ApplyRun,
-    written: &'a BTreeSet<ExecutableId>,
+    written: &'a HashSet<ExecutableId>,
 ) -> impl Iterator<Item = InventoryHold> + 'a {
     let holder = run.artifact.account.holder();
     run.artifact

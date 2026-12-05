@@ -24,7 +24,7 @@ pub mod store;
 
 pub use delta_sync::hydrate_discovered_route_pools;
 pub use delta_sync::{
-    DEFAULT_MAX_REORG_DEPTH, DeltaSyncConfig, DeltaSyncEngine, DeltaSyncReport,
+    DEFAULT_MAX_REORG_DEPTH, DeltaSyncConfig, DeltaSyncEngine, DeltaSyncReport, NonLogRefreshMode,
     ReorgRecoveryReport, WatchedFactory, delta_sync_topic0s, factory_creation_topic0s,
 };
 pub use discovery::{
@@ -59,7 +59,7 @@ pub use store::{
     AeroV2AuxDelta, ArchivedPoolSeedPayload, BalancerAuxDelta, CachedHeaderRecord,
     CachedTimestampBracket, ClmmTickNetAuxDelta, CurveNgAuxDelta, Erc4626AuxDelta, IndexerStore,
     PendleAuxDelta, PersistedCodehashRecord, PersistedDiscoveredPool, PersistedDiscoveredToken,
-    PersistedFactoryCreation, ReversibleAuxiliaryDelta, StructuralSnapshotSwap,
+    PersistedFactoryCreation, PoolRefreshMeta, ReversibleAuxiliaryDelta, StructuralSnapshotSwap,
 };
 
 /// Canonical schema version for indexer checkpoints and snapshots.

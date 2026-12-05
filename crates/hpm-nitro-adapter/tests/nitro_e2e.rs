@@ -1,0 +1,1562 @@
+//! Live loopback `WebSocket` + JSON-RPC mock end-to-end integration tests for `hpm-nitro-adapter`.
+//!
+//! Proves:
+//! 1. Live loopback Nitro `WebSocket` relay + local JSON-RPC -> `PreconfDelta` -> `evm2 1.0.0`
+//!    `StateOverlayStack::apply_preconf_subblock` -> canonical Stylus `0xEFF000` reconciliation ->
+//!    `CanonicalCommitted` -> `StateOverlayStack::commit_canonical_block` backed by
+//!    `CanonicalStateReader::NitroLocalIpc` (`NitroRpcStateBridge`).
+//! 2. Live loopback `ArbGasInfo` (`0x6c`) / `ArbOwnerPublic` (`0x6b`) `getCollectTips()` PGA vs
+//!    FCFS detection and graceful fallback.
+//! 3. Canonical reorg ancestry resolution emitting `ChainFeedEvent::CanonicalReorged`.
+//! 4. Automatic exponential-backoff reconnect recovery from `E9004` sequence gaps over live WS.
+//! 5. Fail-closed `E9006` abort on tampered sequencer ECDSA signatures over live WS.
+//! 6. Local Fast Feed auth-header redaction, Nitro Feed v2 handshake headers, and bounded
+//!    backpressure delivery.
+
+#![forbid(unsafe_code)]
+#![expect(
+    clippy::expect_used,
+    reason = "integration tests assert fixture construction and expected outcomes with expect"
+)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use alloy_consensus::{
+    EthereumTxEnvelope, SignableTransaction as _, TxEip1559, TxEip4844, TxLegacy,
+};
+use alloy_eips::eip2718::Encodable2718 as _;
+use alloy_eips::eip2930::AccessList;
+use alloy_primitives::{
+    Address, B256, Bytes, KECCAK256_EMPTY, Signature as AlloySignature, TxKind, U256, keccak256,
+};
+use alloy_sol_types::{SolCall, sol};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use futures_util::SinkExt as _;
+use hpm_domain::{BlockRef, Chain, DiagCode};
+use hpm_exex_core::{
+    CanonicalStateReader, ChainFeedEvent, OverlayPin, PreconfApplyOutcome, PreconfSubblock,
+    StateOverlayStack,
+};
+use hpm_nitro_adapter::{
+    ARB_GAS_INFO_PRECOMPILE, ARB_OWNER_PUBLIC_PRECOMPILE, ARB_SYS_PRECOMPILE,
+    ARBITRUM_PGA_ROUND_INTERVAL_MS, ARBOS_V60_VERSION_NUMBER, ArbitrumOrderingMode,
+    BroadcastFeedMessage, BroadcastMessage, ConfirmedSequenceNumberMessage, L1IncomingMessage,
+    L1IncomingMessageHeader, L1MessageKind, L2MessageKind, MessageWithMetadata,
+    NITRO_BROADCAST_FEED_VERSION, NITRO_HEADER_CHAIN_ID, NITRO_HEADER_FEED_CLIENT_VERSION,
+    NitroCanonicalReconciler, NitroFeedClient, NitroFeedConfig, NitroRpcClient, NitroRpcConfig,
+    NitroRpcStateBridge, PrestateAccountState, PrestateDiffFrame, PrestateTxTraceEntry,
+    SignatureHashMode, address_from_verifying_key, compress_brotli_nitro,
+    compute_feed_message_hash, is_stylus_wasm_bytecode,
+};
+use hpm_rpc::RollupDaModel;
+use hpm_sim::{
+    BaseL1FeeConfig, ChainSimulator, DEFAULT_SIM_MEMORY_LIMIT_BYTES, SimStateRead,
+    SimulationBlockMode,
+};
+use k256::ecdsa::SigningKey;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use url::Url;
+
+sol! {
+    function getCollectTips() external view returns (bool);
+    function getL1BaseFeeEstimate() external view returns (uint256);
+    function arbOSVersion() external view returns (uint256);
+    function getBrotliCompressionLevel() external view returns (uint64);
+    function getPricesInWei() external view returns (
+        uint256 perL2Tx,
+        uint256 perL1CalldataByte,
+        uint256 perStorageAllocation,
+        uint256 perArbGasBase,
+        uint256 perArbGasCongestion,
+        uint256 perArbGasTotal
+    );
+}
+
+// =================================================================================================
+// Cryptographic & Nitro Frame Test Helpers
+// =================================================================================================
+
+fn test_key(seed: u8) -> (SigningKey, Address) {
+    let mut raw = [seed; 32];
+    if let Some(first) = raw.first_mut() {
+        *first = seed.max(1);
+    }
+    let sk = SigningKey::from_slice(&raw).expect("valid secp256k1 test key");
+    let addr = address_from_verifying_key(sk.verifying_key()).expect("derive address");
+    (sk, addr)
+}
+
+fn sign_legacy_transfer_any_chain(
+    sk: &SigningKey,
+    nonce: u64,
+    to: Address,
+    value_wei: U256,
+) -> (Bytes, B256) {
+    let tx = TxLegacy {
+        chain_id: None,
+        nonce,
+        gas_price: 20_000_000,
+        gas_limit: 21_000,
+        to: TxKind::Call(to),
+        value: value_wei,
+        input: Bytes::new(),
+    };
+    let sighash = tx.signature_hash();
+    let (sig, rec_id) = sk
+        .sign_prehash_recoverable(sighash.as_slice())
+        .expect("sign legacy tx");
+    let bytes64 = sig.to_bytes();
+    let r = U256::from_be_slice(bytes64.get(0..32).expect("r"));
+    let s = U256::from_be_slice(bytes64.get(32..64).expect("s"));
+    let alloy_sig = AlloySignature::new(r, s, rec_id.is_y_odd());
+    let env = EthereumTxEnvelope::<TxEip4844>::Legacy(tx.into_signed(alloy_sig));
+    let raw = Bytes::from(env.encoded_2718());
+    let hash = keccak256(&raw);
+    (raw, hash)
+}
+
+fn sign_eip1559_transfer(
+    sk: &SigningKey,
+    nonce: u64,
+    to: Address,
+    value_wei: U256,
+) -> (Bytes, B256) {
+    let tx = TxEip1559 {
+        chain_id: Chain::ArbitrumOne.chain_id().0,
+        nonce,
+        gas_limit: 21_000,
+        max_fee_per_gas: 20_000_000,
+        max_priority_fee_per_gas: 1_000_000,
+        to: TxKind::Call(to),
+        value: value_wei,
+        input: Bytes::new(),
+        access_list: AccessList::default(),
+    };
+    let sighash = tx.signature_hash();
+    let (sig, rec_id) = sk
+        .sign_prehash_recoverable(sighash.as_slice())
+        .expect("sign eip1559");
+    let bytes64 = sig.to_bytes();
+    let r = U256::from_be_slice(bytes64.get(0..32).expect("r"));
+    let s = U256::from_be_slice(bytes64.get(32..64).expect("s"));
+    let alloy_sig = AlloySignature::new(r, s, rec_id.is_y_odd());
+    let env = EthereumTxEnvelope::<TxEip4844>::Eip1559(tx.into_signed(alloy_sig));
+    let raw = Bytes::from(env.encoded_2718());
+    let hash = keccak256(&raw);
+    (raw, hash)
+}
+
+fn build_signed_broadcast_item(
+    seq: u64,
+    delayed_read: u64,
+    kind: L1MessageKind,
+    l2_raw: &[u8],
+    seq_sk: &SigningKey,
+) -> BroadcastFeedMessage {
+    let mut msg = BroadcastFeedMessage {
+        sequence_number: seq,
+        message: MessageWithMetadata {
+            message: L1IncomingMessage {
+                header: L1IncomingMessageHeader {
+                    kind: kind.as_u8(),
+                    sender: Address::ZERO,
+                    block_number: 22_000_000,
+                    timestamp: 1_796_350_000u64.saturating_add(seq),
+                    request_id: (kind != L1MessageKind::L2Message)
+                        .then_some(B256::repeat_byte(0x91)),
+                    base_fee_l1: Some(U256::from(20_000_000_000u64)),
+                },
+                l2_msg: BASE64_STANDARD.encode(l2_raw),
+            },
+            delayed_messages_read: delayed_read,
+        },
+        signature: None,
+    };
+    let digest = compute_feed_message_hash(
+        Chain::ArbitrumOne.chain_id().0,
+        &msg,
+        l2_raw,
+        SignatureHashMode::NitroFeedV2,
+    );
+    let (sig, rec_id) = seq_sk
+        .sign_prehash_recoverable(digest.as_slice())
+        .expect("sign feed item");
+    let mut sig65 = Vec::with_capacity(65);
+    sig65.extend_from_slice(&sig.to_bytes());
+    sig65.push(rec_id.to_byte());
+    msg.signature = Some(BASE64_STANDARD.encode(sig65));
+    msg
+}
+
+fn wrap_brotli_signed_tx(raw_tx: &[u8]) -> Vec<u8> {
+    let mut out = vec![L2MessageKind::SignedCompressedTx.as_u8()];
+    out.extend_from_slice(&compress_brotli_nitro(raw_tx, 4).expect("brotli compress"));
+    out
+}
+
+fn wrap_brotli_batch(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut batch = vec![L2MessageKind::Batch.as_u8()];
+    for item in items {
+        let len = u64::try_from(item.len()).expect("len u64");
+        batch.extend_from_slice(&len.to_be_bytes());
+        batch.extend_from_slice(item);
+    }
+    let mut out = vec![L2MessageKind::BrotliCompressed.as_u8()];
+    out.extend_from_slice(&compress_brotli_nitro(&batch, 4).expect("brotli batch"));
+    out
+}
+
+// =================================================================================================
+// Loopback Mock Local Nitro HTTP JSON-RPC Server
+// =================================================================================================
+
+#[derive(Clone, Copy, Debug)]
+enum MockTipMode {
+    ArbGasInfoTrue,
+    ArbGasInfoFalse,
+    ArbGasInfoRevertArbOwnerTrue,
+    BothRevertPreV60,
+}
+
+#[derive(Clone, Debug)]
+struct MockAccountState {
+    balance: U256,
+    nonce: u64,
+    code: Bytes,
+    storage: BTreeMap<U256, U256>,
+}
+
+#[derive(Clone, Debug)]
+struct MockBlockData {
+    block_json: Value,
+    receipts_json: Value,
+    traces_json: Value,
+    accounts: HashMap<Address, MockAccountState>,
+}
+
+#[derive(Clone, Debug)]
+struct MockNitroRpcState {
+    tip_mode: MockTipMode,
+    arbos_version: u64,
+    blocks_by_hash: HashMap<B256, MockBlockData>,
+    blocks_by_number: HashMap<u64, B256>,
+}
+
+async fn spawn_mock_nitro_rpc(state: Arc<MockNitroRpcState>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback mock nitro rpc");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        while let Ok((stream, _peer)) = listener.accept().await {
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                serve_http_connection(stream, st).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn serve_http_connection(mut stream: TcpStream, state: Arc<MockNitroRpcState>) {
+    loop {
+        let Some(body) = read_http_request_body(&mut stream).await else {
+            return;
+        };
+        let Ok(req_json) = serde_json::from_slice::<Value>(&body) else {
+            return;
+        };
+        let id = req_json.get("id").cloned().unwrap_or_else(|| json!(1));
+        let method = req_json
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let params = req_json
+            .get("params")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let resp_json = handle_mock_rpc_method(&id, method, &params, &state);
+        let Ok(payload) = serde_json::to_vec(&resp_json) else {
+            return;
+        };
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            payload.len()
+        );
+        if stream.write_all(header.as_bytes()).await.is_err()
+            || stream.write_all(&payload).await.is_err()
+        {
+            return;
+        }
+    }
+}
+
+async fn read_http_request_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(chunk.get(0..n)?);
+        if let Some(pos) = find_crlf_crlf(&buf) {
+            break pos;
+        }
+    };
+    let header_text = std::str::from_utf8(buf.get(0..header_end)?).ok()?;
+    let content_len = header_text
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                val.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let body_start = header_end.saturating_add(4);
+    let total_needed = body_start.saturating_add(content_len);
+    while buf.len() < total_needed {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(chunk.get(0..n)?);
+    }
+    Some(buf.get(body_start..total_needed)?.to_vec())
+}
+
+fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn handle_mock_rpc_method(
+    id: &Value,
+    method: &str,
+    params: &[Value],
+    state: &MockNitroRpcState,
+) -> Value {
+    match method {
+        "eth_call" => handle_mock_eth_call(id, params, state),
+        "eth_getBlockByHash" => {
+            let hash = parse_param_b256(params.first());
+            let result = hash
+                .and_then(|h| state.blocks_by_hash.get(&h))
+                .map_or(Value::Null, |b| b.block_json.clone());
+            json!({ "jsonrpc": "2.0", "id": id, "result": result })
+        }
+        "eth_getBlockByNumber" => {
+            let num = params
+                .first()
+                .and_then(Value::as_str)
+                .and_then(|s| s.strip_prefix("0x"))
+                .and_then(|h| u64::from_str_radix(h, 16).ok());
+            let result = num
+                .and_then(|n| state.blocks_by_number.get(&n))
+                .and_then(|h| state.blocks_by_hash.get(h))
+                .map_or(Value::Null, |b| b.block_json.clone());
+            json!({ "jsonrpc": "2.0", "id": id, "result": result })
+        }
+        "eth_getBlockReceipts" => {
+            let hash = parse_param_b256(params.first());
+            let result = hash
+                .and_then(|h| state.blocks_by_hash.get(&h))
+                .map_or(Value::Null, |b| b.receipts_json.clone());
+            json!({ "jsonrpc": "2.0", "id": id, "result": result })
+        }
+        "debug_traceBlockByHash" => {
+            let hash = parse_param_b256(params.first());
+            let result = hash
+                .and_then(|h| state.blocks_by_hash.get(&h))
+                .map_or(Value::Null, |b| b.traces_json.clone());
+            json!({ "jsonrpc": "2.0", "id": id, "result": result })
+        }
+        "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageAt" => {
+            handle_mock_pinned_state_read(id, method, params, state)
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("unsupported mock method {method}") }
+        }),
+    }
+}
+
+fn handle_mock_eth_call(id: &Value, params: &[Value], state: &MockNitroRpcState) -> Value {
+    let call_obj = params.first();
+    let to_opt = call_obj
+        .and_then(|v| v.get("to"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Address>().ok());
+    let data_bytes = call_obj
+        .and_then(|v| v.get("data"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.strip_prefix("0x"))
+        .and_then(|h| hex::decode(h).ok())
+        .unwrap_or_default();
+    let selector = data_bytes.get(0..4).unwrap_or_default();
+
+    let encoded: Option<Vec<u8>> = match (to_opt, selector) {
+        (Some(addr), sel)
+            if addr == ARB_GAS_INFO_PRECOMPILE && sel == getPricesInWeiCall::SELECTOR =>
+        {
+            Some(getPricesInWeiCall::abi_encode_returns(
+                &getPricesInWeiReturn {
+                    perL2Tx: U256::ZERO,
+                    perL1CalldataByte: U256::from(1_200_000_000u64),
+                    perStorageAllocation: U256::from(2_000_000_000u64),
+                    perArbGasBase: U256::from(10_000_000u64),
+                    perArbGasCongestion: U256::ZERO,
+                    perArbGasTotal: U256::from(10_000_000u64),
+                },
+            ))
+        }
+        (Some(addr), sel)
+            if addr == ARB_GAS_INFO_PRECOMPILE && sel == getL1BaseFeeEstimateCall::SELECTOR =>
+        {
+            Some(getL1BaseFeeEstimateCall::abi_encode_returns(&U256::from(
+                20_000_000_000u64,
+            )))
+        }
+        (Some(addr), sel) if addr == ARB_SYS_PRECOMPILE && sel == arbOSVersionCall::SELECTOR => {
+            Some(arbOSVersionCall::abi_encode_returns(&U256::from(
+                state.arbos_version,
+            )))
+        }
+        (Some(addr), sel)
+            if addr == ARB_OWNER_PUBLIC_PRECOMPILE
+                && sel == getBrotliCompressionLevelCall::SELECTOR =>
+        {
+            Some(getBrotliCompressionLevelCall::abi_encode_returns(&1u64))
+        }
+        (Some(addr), sel)
+            if addr == ARB_GAS_INFO_PRECOMPILE && sel == getCollectTipsCall::SELECTOR =>
+        {
+            match state.tip_mode {
+                MockTipMode::ArbGasInfoTrue => Some(getCollectTipsCall::abi_encode_returns(&true)),
+                MockTipMode::ArbGasInfoFalse => {
+                    Some(getCollectTipsCall::abi_encode_returns(&false))
+                }
+                MockTipMode::ArbGasInfoRevertArbOwnerTrue | MockTipMode::BothRevertPreV60 => None,
+            }
+        }
+        (Some(addr), sel)
+            if addr == ARB_OWNER_PUBLIC_PRECOMPILE && sel == getCollectTipsCall::SELECTOR =>
+        {
+            match state.tip_mode {
+                MockTipMode::ArbGasInfoTrue | MockTipMode::ArbGasInfoRevertArbOwnerTrue => {
+                    Some(getCollectTipsCall::abi_encode_returns(&true))
+                }
+                MockTipMode::ArbGasInfoFalse => {
+                    Some(getCollectTipsCall::abi_encode_returns(&false))
+                }
+                MockTipMode::BothRevertPreV60 => None,
+            }
+        }
+        _ => None,
+    };
+
+    encoded.map_or_else(
+        || {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": 3, "message": "execution reverted" }
+            })
+        },
+        |bytes| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": format!("0x{}", hex::encode(bytes))
+            })
+        },
+    )
+}
+
+fn handle_mock_pinned_state_read(
+    id: &Value,
+    method: &str,
+    params: &[Value],
+    state: &MockNitroRpcState,
+) -> Value {
+    let addr = params
+        .first()
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Address>().ok());
+    let pin_param = if method == "eth_getStorageAt" {
+        params.get(2)
+    } else {
+        params.get(1)
+    };
+    let block_hash = pin_param
+        .and_then(|v| v.get("blockHash"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<B256>().ok());
+    let require_canonical = pin_param
+        .and_then(|v| v.get("requireCanonical"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if !require_canonical {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32602, "message": "missing EIP-1898 requireCanonical=true pin" }
+        });
+    }
+
+    let (Some(addr), Some(block_hash)) = (addr, block_hash) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32602, "message": "invalid address or blockHash" }
+        });
+    };
+    let Some(block_data) = state.blocks_by_hash.get(&block_hash) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32000, "message": "unknown pinned blockHash" }
+        });
+    };
+    let acct = block_data.accounts.get(&addr);
+
+    let result_str = match method {
+        "eth_getBalance" => {
+            let bal = acct.map_or(U256::ZERO, |a| a.balance);
+            format!("0x{bal:x}")
+        }
+        "eth_getTransactionCount" => {
+            let nonce = acct.map_or(0u64, |a| a.nonce);
+            format!("0x{nonce:x}")
+        }
+        "eth_getCode" => {
+            let code = acct.map_or(&[][..], |a| a.code.as_ref());
+            format!("0x{}", hex::encode(code))
+        }
+        "eth_getStorageAt" => {
+            let slot = params
+                .get(1)
+                .and_then(Value::as_str)
+                .and_then(|s| s.strip_prefix("0x"))
+                .and_then(|h| U256::from_str_radix(h, 16).ok())
+                .unwrap_or(U256::ZERO);
+            let val = acct
+                .and_then(|a| a.storage.get(&slot).copied())
+                .unwrap_or(U256::ZERO);
+            format!("0x{val:064x}")
+        }
+        _ => "0x0".to_owned(),
+    };
+
+    json!({ "jsonrpc": "2.0", "id": id, "result": result_str })
+}
+
+fn parse_param_b256(param: Option<&Value>) -> Option<B256> {
+    param.and_then(Value::as_str)?.parse::<B256>().ok()
+}
+
+fn make_mock_block_json(
+    number: u64,
+    hash: B256,
+    parent_hash: B256,
+    timestamp: u64,
+    txs: &Value,
+) -> Value {
+    json!({
+        "number": format!("0x{number:x}"),
+        "hash": format!("{hash:#x}"),
+        "parentHash": format!("{parent_hash:#x}"),
+        "stateRoot": format!("{:#x}", B256::repeat_byte(0x55)),
+        "timestamp": format!("0x{timestamp:x}"),
+        "baseFeePerGas": "0x989680",
+        "mixHash": format!("{:#x}", B256::repeat_byte(0x77)),
+        "transactions": txs
+    })
+}
+
+// =================================================================================================
+// Loopback Mock Nitro WebSocket Relay Server
+// =================================================================================================
+
+struct NitroHeaderCheck {
+    expected_auth: Option<String>,
+}
+
+impl tokio_tungstenite::tungstenite::handshake::server::Callback for NitroHeaderCheck {
+    fn on_request(self, req: &Request, resp: Response) -> Result<Response, ErrorResponse> {
+        let chain_ok = req
+            .headers()
+            .get(NITRO_HEADER_CHAIN_ID)
+            .and_then(|v| v.to_str().ok())
+            == Some("42161");
+        let ver_ok = req
+            .headers()
+            .get(NITRO_HEADER_FEED_CLIENT_VERSION)
+            .and_then(|v| v.to_str().ok())
+            == Some("2");
+        let auth_ok = self.expected_auth.as_deref().is_none_or(|expected| {
+            req.headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                == Some(expected)
+        });
+        if chain_ok && ver_ok && auth_ok {
+            Ok(resp)
+        } else {
+            Err(ErrorResponse::new(Some("missing nitro headers".to_owned())))
+        }
+    }
+}
+
+async fn spawn_mock_ws_relay(
+    sessions: Vec<Vec<String>>,
+    expected_auth: Option<String>,
+) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback ws relay");
+    let addr = listener.local_addr().expect("ws local addr");
+    let sessions = Arc::new(sessions);
+    let session_idx = Arc::new(AtomicUsize::new(0));
+    let seen_connections = Arc::new(AtomicUsize::new(0));
+    let seen_clone = Arc::clone(&seen_connections);
+
+    tokio::spawn(async move {
+        while let Ok((stream, _peer)) = listener.accept().await {
+            let idx = session_idx.fetch_add(1, Ordering::SeqCst);
+            seen_clone.fetch_add(1, Ordering::SeqCst);
+            let frames = sessions.get(idx).cloned().unwrap_or_default();
+            let auth_check = expected_auth.clone();
+            tokio::spawn(async move {
+                let ws_res = accept_hdr_async(
+                    stream,
+                    NitroHeaderCheck {
+                        expected_auth: auth_check,
+                    },
+                )
+                .await;
+                let Ok(mut ws) = ws_res else {
+                    return;
+                };
+                for frame_text in frames {
+                    if ws.send(Message::Text(frame_text.into())).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = ws.close(None).await;
+            });
+        }
+    });
+    (addr, seen_connections)
+}
+
+// =================================================================================================
+// E2E Tests
+// =================================================================================================
+
+struct E2eFixture {
+    rpc_state: Arc<MockNitroRpcState>,
+    ws_frame_json: String,
+    seq_addr: Address,
+    sender_addr: Address,
+    recipient_addr: Address,
+    stylus_addr: Address,
+    stylus_code: Bytes,
+    block_100_hash: B256,
+    block_101_hash: B256,
+}
+
+struct Block101MockParams<'a> {
+    block_100_hash: B256,
+    block_101_hash: B256,
+    sender_addr: Address,
+    recipient_addr: Address,
+    stylus_addr: Address,
+    stylus_code: &'a Bytes,
+    raw_tx0: &'a Bytes,
+    tx0_hash: B256,
+}
+
+fn build_block_101_mock(
+    p: &Block101MockParams<'_>,
+    accounts_101: HashMap<Address, MockAccountState>,
+) -> MockBlockData {
+    let trace_101 = vec![PrestateTxTraceEntry {
+        tx_hash: Some(p.tx0_hash),
+        result: Some(PrestateDiffFrame {
+            pre: BTreeMap::from([(
+                ARB_GAS_INFO_PRECOMPILE,
+                PrestateAccountState {
+                    storage: BTreeMap::from([(U256::from(1u64), U256::from(10u64))]),
+                    ..PrestateAccountState::default()
+                },
+            )]),
+            post: BTreeMap::from([
+                (
+                    p.stylus_addr,
+                    PrestateAccountState {
+                        balance: Some(U256::ZERO),
+                        nonce: Some(1),
+                        code: Some(Bytes::clone(p.stylus_code)),
+                        storage: BTreeMap::from([(U256::from(0u64), U256::from(88u64))]),
+                    },
+                ),
+                (
+                    ARB_GAS_INFO_PRECOMPILE,
+                    PrestateAccountState {
+                        storage: BTreeMap::from([(U256::from(1u64), U256::from(11u64))]),
+                        ..PrestateAccountState::default()
+                    },
+                ),
+            ]),
+        }),
+        error: None,
+    }];
+
+    MockBlockData {
+        block_json: make_mock_block_json(
+            101,
+            p.block_101_hash,
+            p.block_100_hash,
+            1_796_350_002,
+            &json!([
+                {
+                    "hash": format!("{:#x}", p.tx0_hash),
+                    "from": format!("{:#x}", p.sender_addr),
+                    "to": format!("{:#x}", p.recipient_addr),
+                    "type": "0x2",
+                    "transactionIndex": "0x0",
+                    "raw": format!("0x{}", hex::encode(p.raw_tx0)),
+                    "input": "0x"
+                },
+                {
+                    "hash": format!("{:#x}", B256::repeat_byte(0xde)),
+                    "from": format!("{:#x}", p.sender_addr),
+                    "to": format!("{:#x}", p.stylus_addr),
+                    "type": "0x69",
+                    "transactionIndex": "0x1",
+                    "input": "0x"
+                }
+            ]),
+        ),
+        receipts_json: json!([
+            {
+                "transactionHash": format!("{:#x}", p.tx0_hash),
+                "transactionIndex": "0x0",
+                "blockNumber": "0x65",
+                "blockHash": format!("{:#x}", p.block_101_hash),
+                "status": "0x1",
+                "gasUsed": "0x5208",
+                "logs": [
+                    {
+                        "address": format!("{:#x}", p.stylus_addr),
+                        "topics": [format!("{:#x}", B256::repeat_byte(0xee))],
+                        "data": "0xdead",
+                        "blockNumber": "0x65",
+                        "transactionHash": format!("{:#x}", p.tx0_hash),
+                        "transactionIndex": "0x0",
+                        "logIndex": "0x0",
+                        "removed": false
+                    }
+                ]
+            },
+            {
+                "transactionHash": format!("{:#x}", B256::repeat_byte(0xde)),
+                "transactionIndex": "0x1",
+                "blockNumber": "0x65",
+                "blockHash": format!("{:#x}", p.block_101_hash),
+                "status": "0x1",
+                "gasUsed": "0x10000",
+                "logs": []
+            }
+        ]),
+        traces_json: serde_json::to_value(trace_101).expect("serialize traces"),
+        accounts: accounts_101,
+    }
+}
+
+fn empty_mock_block(
+    number: u64,
+    hash: B256,
+    parent_hash: B256,
+    timestamp: u64,
+    accounts: HashMap<Address, MockAccountState>,
+) -> MockBlockData {
+    MockBlockData {
+        block_json: make_mock_block_json(number, hash, parent_hash, timestamp, &json!([])),
+        receipts_json: json!([]),
+        traces_json: json!([]),
+        accounts,
+    }
+}
+
+fn build_e2e_ws_frame(seq_sk: &SigningKey, raw_tx0: &Bytes, raw_tx1: &Bytes) -> String {
+    let mut signed_item = vec![L2MessageKind::SignedTx.as_u8()];
+    signed_item.extend_from_slice(raw_tx1);
+    let ws_frame = BroadcastMessage {
+        version: NITRO_BROADCAST_FEED_VERSION,
+        messages: vec![
+            build_signed_broadcast_item(
+                1000,
+                5,
+                L1MessageKind::L2Message,
+                &wrap_brotli_signed_tx(raw_tx0),
+                seq_sk,
+            ),
+            build_signed_broadcast_item(
+                1001,
+                5,
+                L1MessageKind::L2Message,
+                &wrap_brotli_batch(&[signed_item, vec![L2MessageKind::Heartbeat.as_u8()]]),
+                seq_sk,
+            ),
+        ],
+        confirmed_sequence_number_message: Some(ConfirmedSequenceNumberMessage {
+            sequence_number: 999,
+        }),
+    };
+    serde_json::to_string(&ws_frame).expect("serialize ws frame")
+}
+
+fn build_e2e_ws_and_rpc_fixture() -> E2eFixture {
+    let (seq_sk, seq_addr) = test_key(0x11);
+    let (sender_sk, sender_addr) = test_key(0x22);
+    let recipient_addr = Address::repeat_byte(0x33);
+    let stylus_addr = Address::repeat_byte(0x57);
+    let stylus_code = Bytes::from_static(&[0xEF, 0xF0, 0x00, 0x01, 0x00, 0x61, 0x73, 0x6d]);
+    assert!(
+        is_stylus_wasm_bytecode(&stylus_code),
+        "fixture must carry Stylus 0xEFF000 prefix"
+    );
+
+    let block_99_hash = B256::repeat_byte(0x99);
+    let block_100_hash = B256::repeat_byte(0xa0);
+    let block_101_hash = B256::repeat_byte(0xa1);
+    let (raw_tx0, tx0_hash) =
+        sign_legacy_transfer_any_chain(&sender_sk, 0, recipient_addr, U256::from(1_000_000u64));
+    let (raw_tx1, _tx1_hash) =
+        sign_legacy_transfer_any_chain(&sender_sk, 1, recipient_addr, U256::from(2_000_000u64));
+    let ws_frame_json = build_e2e_ws_frame(&seq_sk, &raw_tx0, &raw_tx1);
+
+    let accounts_100 = HashMap::from([
+        (
+            sender_addr,
+            MockAccountState {
+                balance: U256::from(10_000_000_000_000_000u64),
+                nonce: 0,
+                code: Bytes::new(),
+                storage: BTreeMap::new(),
+            },
+        ),
+        (
+            recipient_addr,
+            MockAccountState {
+                balance: U256::from(500_000u64),
+                nonce: 0,
+                code: Bytes::new(),
+                storage: BTreeMap::from([(U256::from(7u64), U256::from(1234u64))]),
+            },
+        ),
+    ]);
+    let mut accounts_101 = accounts_100.clone();
+    accounts_101.insert(
+        stylus_addr,
+        MockAccountState {
+            balance: U256::ZERO,
+            nonce: 1,
+            code: Bytes::clone(&stylus_code),
+            storage: BTreeMap::from([(U256::from(0u64), U256::from(88u64))]),
+        },
+    );
+
+    let block_101 = build_block_101_mock(
+        &Block101MockParams {
+            block_100_hash,
+            block_101_hash,
+            sender_addr,
+            recipient_addr,
+            stylus_addr,
+            stylus_code: &stylus_code,
+            raw_tx0: &raw_tx0,
+            tx0_hash,
+        },
+        accounts_101,
+    );
+    let blocks_by_hash = HashMap::from([
+        (
+            block_99_hash,
+            empty_mock_block(99, block_99_hash, B256::ZERO, 1_796_350_000, HashMap::new()),
+        ),
+        (
+            block_100_hash,
+            empty_mock_block(
+                100,
+                block_100_hash,
+                block_99_hash,
+                1_796_350_001,
+                accounts_100,
+            ),
+        ),
+        (block_101_hash, block_101),
+    ]);
+
+    E2eFixture {
+        rpc_state: Arc::new(MockNitroRpcState {
+            tip_mode: MockTipMode::ArbGasInfoTrue,
+            arbos_version: ARBOS_V60_VERSION_NUMBER,
+            blocks_by_hash,
+            blocks_by_number: HashMap::from([
+                (99, block_99_hash),
+                (100, block_100_hash),
+                (101, block_101_hash),
+            ]),
+        }),
+        ws_frame_json,
+        seq_addr,
+        sender_addr,
+        recipient_addr,
+        stylus_addr,
+        stylus_code,
+        block_100_hash,
+        block_101_hash,
+    }
+}
+
+async fn verify_layer0_bridge_reads(
+    reader_100: hpm_exex_core::NitroStateHandle,
+    recipient: Address,
+) {
+    let (pre_recipient, absent, prev_hash, pre_slot) = tokio::task::spawn_blocking(move || {
+        (
+            reader_100.basic_account(recipient).expect("recipient"),
+            reader_100
+                .basic_account(Address::repeat_byte(0xf1))
+                .expect("absent"),
+            reader_100.block_hash(99).expect("block 99 hash"),
+            reader_100
+                .storage_at(recipient, U256::from(7u64))
+                .expect("slot 7"),
+        )
+    })
+    .await
+    .expect("join blocking");
+    assert_eq!(
+        pre_recipient.expect("recipient exists").balance,
+        U256::from(500_000u64),
+        "pinned Layer-0 recipient balance mismatch"
+    );
+    assert_eq!(absent, None, "TMPO19-13 absent account must return None");
+    assert_eq!(
+        prev_hash,
+        B256::repeat_byte(0x99),
+        "historical block 99 hash mismatch"
+    );
+    assert_eq!(
+        pre_slot,
+        U256::from(1234u64),
+        "pinned Layer-0 storage slot mismatch"
+    );
+}
+
+async fn apply_preconf_events_to_stack(
+    mut stack: StateOverlayStack,
+    pin: OverlayPin,
+    events: [ChainFeedEvent; 2],
+) -> (StateOverlayStack, Vec<PreconfApplyOutcome>) {
+    // Note: `hpm_sim::ChainSimulator::for_header` initializes `ArbitrumSimContext.da_model` to
+    // `None` (currently `pub(crate)` in `hpm-sim`), so we execute pure EVM speculative state
+    // derivation on `evm2 1.0.0` via `EthereumMainnet` header rules with the exact Layer-0
+    // `CanonicalStateReader::NitroLocalIpc` backing database.
+    let mut evm_hdr = pin.to_snapshot_header(None);
+    evm_hdr.chain = Chain::EthereumMainnet;
+    let evm_sim = ChainSimulator::for_header(
+        evm_hdr,
+        SimulationBlockMode::HypotheticalChildBlock {
+            next_block_number: 101,
+            next_timestamp: 1_796_350_002,
+            next_base_fee: Some(10_000_000),
+        },
+        Address::ZERO,
+        BaseL1FeeConfig::zero(100),
+    )
+    .expect("evm2 simulator");
+    tokio::task::spawn_blocking(move || {
+        let mut applied = Vec::new();
+        for ev in events {
+            if let ChainFeedEvent::PreconfDelta {
+                parent_block_hash,
+                payload_id,
+                preconf_index,
+                timestamp_ms,
+                txs_raw_rlp,
+                ..
+            } = ev
+            {
+                let outcome = stack
+                    .apply_preconf_subblock(
+                        &evm_sim,
+                        PreconfSubblock {
+                            parent_block_hash,
+                            payload_id,
+                            preconf_index,
+                            timestamp_ms,
+                            txs_raw_rlp: &txs_raw_rlp,
+                        },
+                        DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+                    )
+                    .expect("apply preconf subblock");
+                applied.push(outcome);
+            }
+        }
+        (stack, applied)
+    })
+    .await
+    .expect("join preconf")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_loopback_ws_and_rpc_into_state_overlay_stack() {
+    let fx = build_e2e_ws_and_rpc_fixture();
+    let rpc_addr = spawn_mock_nitro_rpc(Arc::clone(&fx.rpc_state)).await;
+    let (ws_addr, _conns) = spawn_mock_ws_relay(vec![vec![fx.ws_frame_json.clone()]], None).await;
+    let rpc_client =
+        NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{rpc_addr}")).expect("cfg"))
+            .expect("rpc client");
+
+    let (nitro_handle_100, _bridge_guard_100) =
+        NitroRpcStateBridge::spawn(&rpc_client, 100, fx.block_100_hash, 32, Vec::new())
+            .expect("spawn bridge 100");
+    let pin_100 = OverlayPin::from_block_ref(
+        BlockRef {
+            chain: Chain::ArbitrumOne,
+            number: 100,
+            hash: fx.block_100_hash,
+            parent_hash: B256::repeat_byte(0x99),
+            state_root: B256::repeat_byte(0x55),
+            timestamp: 1_796_350_001,
+        },
+        10_000_000,
+        B256::repeat_byte(0x77),
+        0,
+    );
+    verify_layer0_bridge_reads(nitro_handle_100.share(), fx.recipient_addr).await;
+    let stack = StateOverlayStack::new(
+        pin_100,
+        CanonicalStateReader::NitroLocalIpc(nitro_handle_100),
+    );
+
+    let mut client = build_e2e_feed_client(ws_addr, fx.seq_addr, &rpc_client, pin_100);
+    let (tx, mut rx) = client.bounded_event_channel();
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let run_res = client.run_once(&tx, &mut shutdown_rx).await;
+    assert!(matches!(run_res, Err(ref e) if e.diag_code() == DiagCode::E9004));
+
+    let ev0 = rx.recv().await.expect("preconf 0");
+    let ev1 = rx.recv().await.expect("preconf 1");
+    let (mut stack, outcomes) = apply_preconf_events_to_stack(stack, pin_100, [ev0, ev1]).await;
+    assert!(matches!(
+        outcomes.as_slice(),
+        [
+            PreconfApplyOutcome::Applied {
+                preconf_index: 0,
+                tx_count: 1,
+                ..
+            },
+            PreconfApplyOutcome::Applied {
+                preconf_index: 1,
+                tx_count: 1,
+                ..
+            }
+        ]
+    ));
+    assert_eq!(
+        stack
+            .basic_account(fx.recipient_addr)
+            .expect("recipient post-preconf")
+            .expect("recipient present")
+            .balance,
+        U256::from(3_500_000u64)
+    );
+    assert_eq!(
+        stack
+            .basic_account(fx.sender_addr)
+            .expect("sender post-preconf")
+            .expect("sender present")
+            .nonce,
+        2
+    );
+
+    let summary = client
+        .reconcile_canonical_block(fx.block_101_hash, &tx)
+        .await
+        .expect("reconcile block 101");
+    assert_eq!(summary.delayed_or_system_tx_count, 1);
+    assert_eq!(
+        summary.arbos_precompiles_touched,
+        vec![ARB_GAS_INFO_PRECOMPILE]
+    );
+    assert_eq!(
+        summary.stylus_mutations.first().map(|m| m.address),
+        Some(fx.stylus_addr)
+    );
+
+    let canonical_ev = rx.recv().await.expect("canonical committed event");
+    verify_canonical_commit_and_stylus_code(
+        &mut stack,
+        &rpc_client,
+        fx.block_101_hash,
+        &fx.stylus_code,
+        canonical_ev,
+    );
+}
+
+fn verify_canonical_commit_and_stylus_code(
+    stack: &mut StateOverlayStack,
+    rpc_client: &NitroRpcClient,
+    block_101_hash: B256,
+    stylus_code: &Bytes,
+    canonical_ev: ChainFeedEvent,
+) {
+    let ChainFeedEvent::CanonicalCommitted { blocks, diff, .. } = canonical_ev else {
+        assert!(
+            matches!(canonical_ev, ChainFeedEvent::CanonicalCommitted { .. }),
+            "expected CanonicalCommitted, got {canonical_ev:?}"
+        );
+        return;
+    };
+    let frame_101 = blocks.first().expect("frame 101");
+    let (nitro_handle_101, _bridge_guard_101) = NitroRpcStateBridge::spawn(
+        rpc_client,
+        101,
+        block_101_hash,
+        32,
+        diff.deployed_codes.clone(),
+    )
+    .expect("spawn bridge 101");
+    stack
+        .commit_canonical_block(
+            frame_101,
+            CanonicalStateReader::NitroLocalIpc(nitro_handle_101),
+        )
+        .expect("commit canonical block 101");
+    assert_eq!(
+        stack.pin().canonical_block_number,
+        101,
+        "stack canonical pin must advance to block 101"
+    );
+    assert_eq!(
+        stack.pin().preconf_index,
+        None,
+        "canonical commit must clear Layer-1 preconf_index"
+    );
+
+    let stylus_bytes = stack
+        .code_by_hash(keccak256(stylus_code))
+        .expect("load Stylus 0xEFF000 bytecode via code_by_hash");
+    assert_eq!(
+        stylus_bytes.original_byte_slice(),
+        stylus_code.as_ref(),
+        "Stylus bytecode loaded via code_by_hash must match deployed bytes"
+    );
+    assert!(
+        is_stylus_wasm_bytecode(stylus_bytes.original_byte_slice()),
+        "reconciled code_by_hash bytes must retain Stylus 0xEFF000 prefix"
+    );
+}
+
+fn build_e2e_feed_client(
+    ws_addr: SocketAddr,
+    seq_addr: Address,
+    rpc_client: &NitroRpcClient,
+    pin_100: OverlayPin,
+) -> NitroFeedClient {
+    let mut feed_cfg = NitroFeedConfig::local(&format!("ws://{ws_addr}")).expect("ws cfg");
+    feed_cfg.expected_sequencer_signer = Some(seq_addr);
+    feed_cfg.initial_sequence_number = Some(1000);
+    let mut reconciler = NitroCanonicalReconciler::new(rpc_client.share(), 16);
+    reconciler.seed_canonical_tip(pin_100.to_block_ref());
+    NitroFeedClient::new(feed_cfg)
+        .expect("feed client")
+        .with_reconciler(reconciler)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_arbgasinfo_get_collect_tips_pga_vs_fcfs_and_fallback() {
+    let cases = [
+        (
+            MockTipMode::ArbGasInfoTrue,
+            ARBOS_V60_VERSION_NUMBER,
+            true,
+            ArbitrumOrderingMode::PriorityGasAuction {
+                round_interval_ms: ARBITRUM_PGA_ROUND_INTERVAL_MS,
+            },
+        ),
+        (
+            MockTipMode::ArbGasInfoFalse,
+            ARBOS_V60_VERSION_NUMBER,
+            false,
+            ArbitrumOrderingMode::FirstComeFirstServed,
+        ),
+        (
+            MockTipMode::ArbGasInfoRevertArbOwnerTrue,
+            ARBOS_V60_VERSION_NUMBER,
+            true,
+            ArbitrumOrderingMode::PriorityGasAuction {
+                round_interval_ms: ARBITRUM_PGA_ROUND_INTERVAL_MS,
+            },
+        ),
+        (
+            MockTipMode::BothRevertPreV60,
+            110,
+            false,
+            ArbitrumOrderingMode::FirstComeFirstServed,
+        ),
+    ];
+
+    for (tip_mode, arbos_version, expected_tips, expected_mode) in cases {
+        let state = Arc::new(MockNitroRpcState {
+            tip_mode,
+            arbos_version,
+            blocks_by_hash: HashMap::new(),
+            blocks_by_number: HashMap::new(),
+        });
+        let addr = spawn_mock_nitro_rpc(state).await;
+        let rpc =
+            NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{addr}")).expect("cfg"))
+                .expect("client");
+        let snapshot = rpc.probe_fee_mode("latest").await.expect("probe fee mode");
+        assert_eq!(snapshot.collects_tips, expected_tips);
+        assert_eq!(snapshot.ordering_mode, expected_mode);
+        assert_eq!(
+            snapshot.da_model,
+            RollupDaModel::ArbitrumNitro {
+                l1_base_fee_estimate_wei: 20_000_000_000,
+                per_l1_calldata_byte_wei: 1_200_000_000,
+                l2_base_fee_wei: 10_000_000,
+                brotli_level: 1,
+                collects_tips: expected_tips,
+            }
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_canonical_reorg_emits_canonical_reorged_with_exact_ancestry() {
+    let ancestor_100 = B256::repeat_byte(0x10);
+    let orphaned_101 = B256::repeat_byte(0x11);
+    let replacement_101 = B256::repeat_byte(0x21);
+    let replacement_102 = B256::repeat_byte(0x22);
+
+    let blocks_by_hash = HashMap::from([
+        (
+            ancestor_100,
+            empty_mock_block(
+                100,
+                ancestor_100,
+                B256::repeat_byte(0x09),
+                1_796_351_000,
+                HashMap::new(),
+            ),
+        ),
+        (
+            orphaned_101,
+            empty_mock_block(
+                101,
+                orphaned_101,
+                ancestor_100,
+                1_796_351_001,
+                HashMap::new(),
+            ),
+        ),
+        (
+            replacement_101,
+            empty_mock_block(
+                101,
+                replacement_101,
+                ancestor_100,
+                1_796_351_002,
+                HashMap::new(),
+            ),
+        ),
+        (
+            replacement_102,
+            empty_mock_block(
+                102,
+                replacement_102,
+                replacement_101,
+                1_796_351_003,
+                HashMap::new(),
+            ),
+        ),
+    ]);
+
+    let rpc_addr = spawn_mock_nitro_rpc(Arc::new(MockNitroRpcState {
+        tip_mode: MockTipMode::ArbGasInfoTrue,
+        arbos_version: ARBOS_V60_VERSION_NUMBER,
+        blocks_by_hash,
+        blocks_by_number: HashMap::new(),
+    }))
+    .await;
+    let rpc =
+        NitroRpcClient::new(NitroRpcConfig::local(&format!("http://{rpc_addr}")).expect("cfg"))
+            .expect("client");
+    let mut reconciler = NitroCanonicalReconciler::new(rpc, 16);
+
+    let (ev_100, _) = reconciler
+        .reconcile_and_build_event(ancestor_100)
+        .await
+        .expect("commit 100");
+    assert!(matches!(ev_100, ChainFeedEvent::CanonicalCommitted { .. }));
+    let (ev_orphaned, _) = reconciler
+        .reconcile_and_build_event(orphaned_101)
+        .await
+        .expect("commit orphaned 101");
+    assert!(matches!(
+        ev_orphaned,
+        ChainFeedEvent::CanonicalCommitted { .. }
+    ));
+
+    let (reorg_ev, _) = reconciler
+        .reconcile_and_build_event(replacement_102)
+        .await
+        .expect("reorg to replacement 102");
+    assert!(matches!(
+        reorg_ev,
+        ChainFeedEvent::CanonicalReorged {
+            ref reverted_blocks,
+            ref committed_blocks,
+            ..
+        } if reverted_blocks.len() == 1
+            && reverted_blocks.first().is_some_and(|b| b.hash == orphaned_101)
+            && committed_blocks.len() == 2
+            && committed_blocks.first().is_some_and(|b| b.header.hash == replacement_101)
+            && committed_blocks.get(1).is_some_and(|b| b.header.hash == replacement_102)
+    ));
+    assert_eq!(reconciler.tip().map(|t| t.hash), Some(replacement_102));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_ws_reconnect_recovers_from_e9004_sequence_gap() {
+    let (seq_sk, seq_addr) = test_key(0x61);
+    let (sender_sk, _) = test_key(0x62);
+    let to = Address::repeat_byte(0x63);
+
+    let (tx0, _) = sign_eip1559_transfer(&sender_sk, 0, to, U256::from(1u64));
+    let (tx1, _) = sign_eip1559_transfer(&sender_sk, 1, to, U256::from(2u64));
+    let (tx2, _) = sign_eip1559_transfer(&sender_sk, 2, to, U256::from(3u64));
+
+    // Session 1: sends seq 10, then jumps to seq 12 -> triggers E9004 sequence gap!
+    let s1_msg10 = serde_json::to_string(&BroadcastMessage {
+        version: NITRO_BROADCAST_FEED_VERSION,
+        messages: vec![build_signed_broadcast_item(
+            10,
+            0,
+            L1MessageKind::L2Message,
+            &wrap_brotli_signed_tx(&tx0),
+            &seq_sk,
+        )],
+        confirmed_sequence_number_message: None,
+    })
+    .expect("s1 msg10");
+    let s1_gap12 = serde_json::to_string(&BroadcastMessage {
+        version: NITRO_BROADCAST_FEED_VERSION,
+        messages: vec![build_signed_broadcast_item(
+            12,
+            0,
+            L1MessageKind::L2Message,
+            &wrap_brotli_signed_tx(&tx1),
+            &seq_sk,
+        )],
+        confirmed_sequence_number_message: None,
+    })
+    .expect("s1 gap12");
+
+    // Session 2: resumes cleanly at seq 12 and 13 after backoff reconnect!
+    let s2_resumed = serde_json::to_string(&BroadcastMessage {
+        version: NITRO_BROADCAST_FEED_VERSION,
+        messages: vec![
+            build_signed_broadcast_item(
+                12,
+                0,
+                L1MessageKind::L2Message,
+                &wrap_brotli_signed_tx(&tx1),
+                &seq_sk,
+            ),
+            build_signed_broadcast_item(
+                13,
+                0,
+                L1MessageKind::L2Message,
+                &wrap_brotli_signed_tx(&tx2),
+                &seq_sk,
+            ),
+        ],
+        confirmed_sequence_number_message: None,
+    })
+    .expect("s2 resumed");
+
+    let (ws_addr, conns) =
+        spawn_mock_ws_relay(vec![vec![s1_msg10, s1_gap12], vec![s2_resumed]], None).await;
+
+    let mut cfg = NitroFeedConfig::local(&format!("ws://{ws_addr}")).expect("ws cfg");
+    cfg.expected_sequencer_signer = Some(seq_addr);
+    cfg.initial_sequence_number = Some(10);
+    cfg.reconnect_backoff_initial = Duration::from_millis(15);
+    cfg.reconnect_backoff_max = Duration::from_millis(30);
+    cfg.max_reconnect_attempts = Some(3);
+
+    let mut client = NitroFeedClient::new(cfg).expect("client");
+    let telemetry = client.telemetry_handle();
+    let (tx, mut rx) = client.bounded_event_channel();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let runner =
+        tokio::spawn(async move { client.run_with_reconnect(&tx, &mut shutdown_rx).await });
+
+    let mut received = Vec::new();
+    for _ in 0..3 {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for recovered event")
+            .expect("event channel open");
+        received.push(ev);
+    }
+    let _ = shutdown_tx.send(true);
+    let _ = runner.await.expect("join runner");
+
+    assert_eq!(received.len(), 3);
+    let snap = telemetry.snapshot();
+    assert_eq!(snap.sequence_gaps_e9004, 1);
+    assert!(snap.reconnect_count >= 1);
+    assert!(conns.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_ws_tampered_ecdsa_signature_fails_closed_with_e9006() {
+    let (seq_sk, seq_addr) = test_key(0x71);
+    let (sender_sk, _) = test_key(0x72);
+    let (raw_tx, _) =
+        sign_eip1559_transfer(&sender_sk, 0, Address::repeat_byte(0x73), U256::from(1u64));
+
+    let mut item = build_signed_broadcast_item(
+        1,
+        0,
+        L1MessageKind::L2Message,
+        &wrap_brotli_signed_tx(&raw_tx),
+        &seq_sk,
+    );
+    let mut sig_bytes = BASE64_STANDARD
+        .decode(item.signature.as_ref().expect("sig"))
+        .expect("decode");
+    if let Some(b) = sig_bytes.get_mut(5) {
+        *b ^= 0x80;
+    }
+    item.signature = Some(BASE64_STANDARD.encode(sig_bytes));
+
+    let tampered_json = serde_json::to_string(&BroadcastMessage {
+        version: NITRO_BROADCAST_FEED_VERSION,
+        messages: vec![item],
+        confirmed_sequence_number_message: None,
+    })
+    .expect("json");
+    let (ws_addr, conns) = spawn_mock_ws_relay(vec![vec![tampered_json]], None).await;
+
+    let mut cfg = NitroFeedConfig::local(&format!("ws://{ws_addr}")).expect("cfg");
+    cfg.expected_sequencer_signer = Some(seq_addr);
+    cfg.max_reconnect_attempts = Some(5);
+
+    let mut client = NitroFeedClient::new(cfg).expect("client");
+    let telemetry = client.telemetry_handle();
+    let (tx, mut rx) = client.bounded_event_channel();
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let err = client
+        .run_with_reconnect(&tx, &mut shutdown_rx)
+        .await
+        .expect_err("tampered signature must fail closed immediately");
+    assert_eq!(err.diag_code(), DiagCode::E9006);
+    assert!(err.is_signature_failure());
+    let snap = telemetry.snapshot();
+    assert_eq!(snap.signature_rejections_e9006, 1);
+    assert_eq!(snap.reconnect_count, 0);
+    assert_eq!(snap.preconf_events_emitted, 0);
+    assert_eq!(conns.load(Ordering::SeqCst), 1);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_ws_fast_feed_auth_redaction_and_bounded_backpressure() {
+    let (seq_sk, seq_addr) = test_key(0x81);
+    let (sender_sk, _) = test_key(0x82);
+    let to = Address::repeat_byte(0x83);
+    let secret_token = "Bearer super-secret-local-fast-feed-token";
+
+    let mut frames = Vec::new();
+    for i in 0u64..4 {
+        let (raw_tx, _) = sign_eip1559_transfer(&sender_sk, i, to, U256::from(10u64));
+        let frame = BroadcastMessage {
+            version: NITRO_BROADCAST_FEED_VERSION,
+            messages: vec![build_signed_broadcast_item(
+                i,
+                0,
+                L1MessageKind::L2Message,
+                &wrap_brotli_signed_tx(&raw_tx),
+                &seq_sk,
+            )],
+            confirmed_sequence_number_message: None,
+        };
+        frames.push(serde_json::to_string(&frame).expect("frame json"));
+    }
+
+    let (fast_addr, _conns) =
+        spawn_mock_ws_relay(vec![frames], Some(secret_token.to_owned())).await;
+
+    let mut cfg = NitroFeedConfig::local("ws://127.0.0.1:9642").expect("relay cfg");
+    cfg.fast_feed_url = Some(Url::parse(&format!("ws://{fast_addr}")).expect("fast url"));
+    cfg.fast_feed_auth_header = Some(secret_token.to_owned());
+    cfg.expected_sequencer_signer = Some(seq_addr);
+    cfg.event_channel_capacity = 1; // Strict backpressure!
+
+    // Secret Fast Feed token MUST NEVER leak in Debug logs!
+    let debug_str = format!("{cfg:?}");
+    assert!(!debug_str.contains("super-secret-local-fast-feed-token"));
+    assert!(debug_str.contains("<redacted>"));
+
+    let mut client = NitroFeedClient::new(cfg).expect("client");
+    let (tx, mut rx) = client.bounded_event_channel();
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let producer = tokio::spawn(async move {
+        let _ = client.run_once(&tx, &mut shutdown_rx).await;
+    });
+
+    let mut indices = Vec::new();
+    for _ in 0..4 {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("recv bounded event")
+            .expect("channel open");
+        if let ChainFeedEvent::PreconfDelta { preconf_index, .. } = ev {
+            indices.push(preconf_index);
+        }
+    }
+    let _ = producer.await;
+    assert_eq!(indices, vec![0, 1, 2, 3]);
+    assert_ne!(KECCAK256_EMPTY, B256::ZERO);
+}

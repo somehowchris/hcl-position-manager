@@ -30,7 +30,6 @@ pub mod eoa;
 pub mod swap_batch;
 pub mod v2;
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, U256};
@@ -44,24 +43,31 @@ use hpm_execution_ir::{
 };
 use hpm_registry::ProxyKind;
 
-use crate::makina::lower_makina;
+use crate::makina::{abi_padded_len, lower_makina, write_abi_bytes_padded, write_abi_usize};
 use crate::multicall3::{encode_static_calldata, lower_multicall3};
 use crate::raw::lower_raw_calldata;
+use crate::spec::{CallList, default_policy};
 
 /// Canonical schema version for lowered execution envelopes (`"1.0.0"`).
 pub const LOWERING_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;
 
 pub use error::{LoweringError, LoweringWarning};
 pub use guard::{
-    ALLOWLISTED_GUARD_SELECTORS, AaveHealthCheck, BalanceDeltaCheck, BalanceFloorCheck,
-    BeaconCodehashCheck, CodehashCheck, CompoundLiquidityCheck, DebtTokenCapCheck,
-    DecodedGuardChecks, DecodedGuardDetails, DiamondFacetCheck, MaxSpendCheck, PostConditionBundle,
-    ZeroAllowanceCheck, assertBalanceDeltasCall, assertBalanceFloorsCall, assertCodehashesCall,
-    assertDeadlineCall, assertLendingInvariantsCall, assertMaxSpendsCall, assertPostConditionsCall,
+    ALLOWLISTED_GUARD_SELECTORS, ALLOWLISTED_GUARD_V2_PRECONDITION_SELECTORS, AaveHealthCheck,
+    BalanceDeltaCheck, BalanceFloorCheck, BeaconCodehashCheck, CodehashChangedCheck, CodehashCheck,
+    CompoundLiquidityCheck, DebtTokenCapCheck, DecodedGuardChecks, DecodedGuardDetails,
+    DiamondFacetCheck, Erc20BalanceAtMostCheck, Erc4626ShareRateAtMostCheck, MaxSpendCheck,
+    PostConditionBundle, PreconditionBundle, StaticCallIntAbsDiffGeCheck, StaticCallUintGeCheck,
+    StaticCallUintLeCheck, ZeroAllowanceCheck, assertBalanceDeltasCall, assertBalanceFloorsCall,
+    assertCodehashChangedCall, assertCodehashesCall, assertDeadlineCall,
+    assertErc20BalanceAtMostCall, assertErc4626ShareRateAtMostCall, assertLendingInvariantsCall,
+    assertMaxSpendsCall, assertPostConditionsCall, assertPreconditionsCall,
+    assertStaticCallIntAbsDiffGeCall, assertStaticCallUintGeCall, assertStaticCallUintLeCall,
     assertZeroAllowancesCall, build_assert_deadline_guard_spec,
     build_assert_lending_invariants_call, build_assert_post_conditions_call,
-    build_post_condition_guard_spec, decode_and_verify_guard_calldata,
-    decode_and_verify_guard_details, is_allowlisted_guard_selector,
+    build_assert_preconditions_call, build_post_condition_guard_spec,
+    decode_and_verify_guard_calldata, decode_and_verify_guard_details,
+    is_allowlisted_guard_selector, is_allowlisted_guard_v2_precondition_selector,
 };
 pub use makina::{
     CaliberInstruction, CaliberSwapOrder, DebtPositionKind, MEDICI_V1_ODD_SENTINEL,
@@ -84,8 +90,8 @@ pub use multicall3::{
 };
 pub use seal::{
     BroadcastReceiptStatus, SealedBundle, attach_sealed_to_atomic_bundle, compute_approval_digest,
-    compute_policy_proof_hash, seal_lowered_bundle, verify_execution_id_byte_identity,
-    verify_sealed_bundle_for_broadcast,
+    compute_policy_proof_hash, compute_seal_digests, seal_lowered_bundle,
+    verify_execution_id_byte_identity, verify_sealed_bundle_for_broadcast,
 };
 pub use spec::{
     ArgMutability, AtomicityRequirement, CallArg, CallArgRole, CallFailureMode, CallKind,
@@ -203,11 +209,16 @@ fn lower_bundle_inner(
     }
 
     let (payload, encoded_envelope, warnings) = match request.target {
-        ExecutionTarget::Weiroll => lower_weiroll_target(request, &effective_calls, policy)?,
+        ExecutionTarget::Weiroll => lower_weiroll_target(request, effective_calls, policy)?,
         ExecutionTarget::Makina { dialect } => {
-            lower_makina(request, &effective_calls, dialect, policy)?
+            lower_makina(request, effective_calls, dialect, policy)?
         }
-        ExecutionTarget::Multicall3 => lower_multicall3(request, &effective_calls, policy)?,
+        ExecutionTarget::Multicall3 => lower_multicall3(
+            request,
+            effective_calls,
+            policy,
+            active_guard.as_ref().map(|g| &g.encoded_calldata),
+        )?,
         ExecutionTarget::RawCalldata => lower_raw_calldata(request, policy)?,
     };
 
@@ -279,7 +290,7 @@ fn build_sealed_tx_envelopes(
                     to: tx.to,
                     value: tx.value,
                     nonce,
-                    data: tx.call_data.clone(),
+                    data: tx.call_data.slice(..),
                 });
             }
             Ok(out)
@@ -296,7 +307,7 @@ fn build_sealed_tx_envelopes(
                 to: request.target_address,
                 value: request.native_value,
                 nonce: request.nonce,
-                data: encoded_envelope.clone(),
+                data: encoded_envelope.slice(..),
             }])
         }
     }
@@ -369,7 +380,7 @@ fn prepare_calls_with_mandatory_guard<'a>(
     request: &'a LoweringRequest,
     policy: &LoweringPolicy,
     internally_wired_route: bool,
-) -> Result<(Cow<'a, [LoweringCall]>, Option<VerifiedGuardContext<'a>>), LoweringError> {
+) -> Result<(CallList<'a>, Option<VerifiedGuardContext<'a>>), LoweringError> {
     let has_state_change = request
         .calls
         .iter()
@@ -378,14 +389,14 @@ fn prepare_calls_with_mandatory_guard<'a>(
         weiroll::bundle_uses_unpinned_or_runtime_numeric_slots(&request.calls);
 
     if !has_state_change && !uses_unpinned_or_runtime {
-        return Ok((Cow::Borrowed(&request.calls), None));
+        return Ok((CallList::from_slice(&request.calls), None));
     }
 
     if policy.post_condition_guard_policy == PostConditionGuardPolicy::AllowUnguardedSequential
         && request.post_condition_guard.is_none()
         && !uses_unpinned_or_runtime
     {
-        return Ok((Cow::Borrowed(&request.calls), None));
+        return Ok((CallList::from_slice(&request.calls), None));
     }
 
     // State-changing bundle under MandatoryForStateChanges (default): require atomic guard!
@@ -437,15 +448,11 @@ fn prepare_calls_with_mandatory_guard<'a>(
         }
     }
 
-    // Avoid cloning when the caller already appended the exact identical terminal guard call
-    // (common for pre-signed Makina Merkle leaves whose leaf commits the terminal guard!).
+    // Borrow `&request.calls` plus optional trailing `&guard.guard_call` with zero call cloning.
     let effective = if request.calls.last() == Some(&guard.guard_call) {
-        Cow::Borrowed(request.calls.as_slice())
+        CallList::from_slice(&request.calls)
     } else {
-        let mut owned = Vec::with_capacity(request.calls.len().saturating_add(1));
-        owned.extend_from_slice(&request.calls);
-        owned.push(guard.guard_call.clone());
-        Cow::Owned(owned)
+        CallList::with_tail(&request.calls, &guard.guard_call)
     };
     Ok((
         effective,
@@ -1204,7 +1211,7 @@ fn validate_post_condition_guard_spec(
         0,
         &guard.guard_call,
         ExecutionTarget::Multicall3,
-        &LoweringPolicy::default(),
+        default_policy(),
     )?;
     let decoded_details = decode_and_verify_guard_details(&encoded_calldata)?;
     let decoded = decoded_details.summary;
@@ -1232,7 +1239,7 @@ fn validate_post_condition_guard_spec(
 
 fn lower_weiroll_target(
     request: &LoweringRequest,
-    calls: &[LoweringCall],
+    calls: CallList<'_>,
     policy: &LoweringPolicy,
 ) -> Result<(LoweredPayload, Bytes, Vec<LoweringWarning>), LoweringError> {
     let caps = backend_capabilities(ExecutionTarget::Weiroll);
@@ -1257,7 +1264,11 @@ fn lower_weiroll_target(
         });
     }
 
-    let encoded = compile_weiroll_program_for_dialect(calls, WeirollDialect::EnsoPinnedVm, policy)?;
+    let encoded = weiroll::compile_weiroll_program_for_dialect_list(
+        calls,
+        WeirollDialect::EnsoPinnedVm,
+        policy,
+    )?;
     let envelope = encode_weiroll_envelope(&encoded.commands, &encoded.state);
     let payload = LoweredPayload::Weiroll {
         commands: encoded.commands,
@@ -1267,16 +1278,41 @@ fn lower_weiroll_target(
 }
 
 fn encode_weiroll_envelope(commands: &[B256], state: &[Bytes]) -> Bytes {
-    Bytes::from(
-        executeCall {
-            commands: commands.to_vec(),
-            state: state
-                .iter()
-                .map(|slot| alloy_primitives::Bytes::from(slot.slice(..)))
-                .collect(),
-        }
-        .abi_encode(),
-    )
+    let commands_size = 32usize.saturating_add(commands.len().saturating_mul(32));
+    let mut state_tail_bytes = 0usize;
+    for slot in state {
+        state_tail_bytes = state_tail_bytes
+            .saturating_add(32)
+            .saturating_add(abi_padded_len(slot.len()));
+    }
+    let state_size = 32usize
+        .saturating_add(state.len().saturating_mul(32))
+        .saturating_add(state_tail_bytes);
+    let mut out = Vec::with_capacity(
+        68usize
+            .saturating_add(commands_size)
+            .saturating_add(state_size),
+    );
+    out.extend_from_slice(&executeCall::SELECTOR);
+    write_abi_usize(&mut out, 64);
+    write_abi_usize(&mut out, 64usize.saturating_add(commands_size));
+
+    write_abi_usize(&mut out, commands.len());
+    for cmd in commands {
+        out.extend_from_slice(cmd.as_slice());
+    }
+    write_abi_usize(&mut out, state.len());
+    let mut cursor = state.len().saturating_mul(32);
+    for slot in state {
+        write_abi_usize(&mut out, cursor);
+        cursor = cursor
+            .saturating_add(32)
+            .saturating_add(abi_padded_len(slot.len()));
+    }
+    for slot in state {
+        write_abi_bytes_padded(&mut out, slot);
+    }
+    Bytes::from(out)
 }
 
 /// Populates pinned contract, proxy implementation, and complete [`SealedCodePin`] expectations
@@ -1411,11 +1447,16 @@ fn pin_registry_codehashes_inner(
     for (key, hash) in staged_impl_hashes {
         let _ = request.verified_impl_codehashes.insert(key, hash);
     }
-    for code_pin in staged_pins {
-        request
-            .sealed_code_pins
-            .retain(|p| p.address != code_pin.address);
-        request.sealed_code_pins.push(code_pin);
+    if !staged_pins.is_empty() {
+        if !request.sealed_code_pins.is_empty() {
+            // `staged_pins` is strictly ascending by `address` because `addrs` was sorted and deduped.
+            request.sealed_code_pins.retain(|p| {
+                staged_pins
+                    .binary_search_by_key(&p.address, |pin| pin.address)
+                    .is_err()
+            });
+        }
+        request.sealed_code_pins.extend(staged_pins);
     }
     Ok(bound)
 }
@@ -1519,5 +1560,40 @@ fn build_sealed_proxy_expectation(
             })
         }
         ProxyKind::NativePrecompile => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod weiroll_envelope_parity_tests {
+    use alloy_primitives::B256;
+    use alloy_sol_types::SolCall;
+    use bytes::Bytes;
+
+    use super::{encode_weiroll_envelope, executeCall};
+
+    #[test]
+    fn single_alloc_weiroll_envelope_matches_sol_call() {
+        let commands = vec![B256::repeat_byte(0x11), B256::repeat_byte(0x22)];
+        let state = vec![
+            Bytes::new(),
+            Bytes::from_static(&[0xaa; 1]),
+            Bytes::from_static(&[0xbb; 32]),
+            Bytes::from_static(&[0xcc; 33]),
+            Bytes::from_static(&[0xdd; 96]),
+        ];
+        let fast = encode_weiroll_envelope(&commands, &state);
+        let sol = executeCall {
+            commands,
+            state: state
+                .iter()
+                .map(|slot| alloy_primitives::Bytes::from(slot.slice(..)))
+                .collect(),
+        }
+        .abi_encode();
+        assert_eq!(
+            fast.as_ref(),
+            sol.as_slice(),
+            "single-alloc encode_weiroll_envelope must match executeCall::abi_encode"
+        );
     }
 }

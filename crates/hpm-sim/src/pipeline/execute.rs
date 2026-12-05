@@ -1,26 +1,18 @@
-//! Step 3: the sealed transactions executed verbatim on the candidate overlay, and the
-//! `Multicall3` sub-call return checks.
+//! Step 3: the sealed transactions executed verbatim on the candidate overlay via
+//! [`Evm2ReplaySession`], and the `Multicall3` sub-call return checks.
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use alloy_eips::eip2930::AccessList;
-use alloy_evm::{EthEvmFactory, Evm, EvmFactory};
-use alloy_primitives::{Address, B256, Bytes as AlloyBytes, Log, TxKind, U256};
+use alloy_primitives::{Address, B256, Bytes as AlloyBytes, Log, U256};
 use alloy_sol_types::{SolCall, sol};
-use base_common_evm::{BaseEvmFactory, BaseHaltReason};
 use hpm_domain::ExecutionTarget;
 use hpm_execution_ir::{
     LoweredBundle, LoweredDispatch, LoweredPayload, MakinaCaliberDispatch, MakinaCaliberEntrypoint,
     Multicall3Call,
 };
-use revm::DatabaseCommit;
-use revm::context::TxEnv;
-use revm::context::result::{ExecutionResult, Output};
-use revm::database::CacheDB;
-use revm::state::EvmState;
-use revm_inspectors::access_list::AccessListInspector;
 
 use super::observe::observe_erc20_balances;
 use super::request::TrackedBalanceQuery;
@@ -28,14 +20,14 @@ use super::{
     Call3, Call3Value, aggregate3Call, aggregate3ValueCall, executeAndReturnData11818653Call,
     executeCall,
 };
-use crate::chain_rules::{
-    BaseL1FeeConfig, ChainSimulator, EnvelopeFeeInput, build_base_transaction,
-    encode_placeholder_eip1559_envelope,
-};
 use crate::db::SimBackendDb;
 use crate::error::SimError;
 use crate::guards::Multicall3SubcallFailure;
-use crate::inspector::{CallFrame, HpmInspector, SelfDestructRecord};
+use crate::inspector::{
+    CallFrame, ERC20_APPROVE_SELECTOR, ERC20_TRANSFER_FROM_SELECTOR, ERC20_TRANSFER_SELECTOR,
+    Erc20SilentFalseReturn, SelfDestructRecord,
+};
+use crate::replay::{Evm2ReplaySession, ReplayOptions, ReplayTxRequest};
 
 /// Concrete transaction call derived verbatim from `LoweredBundle::transactions` (`FC-01`).
 pub(super) struct ConcreteCall {
@@ -57,6 +49,7 @@ pub(super) struct ExecutedBundle {
     pub(super) committed_logs: Vec<Log>,
     pub(super) call_frames: Vec<CallFrame>,
     pub(super) selfdestructs: Vec<SelfDestructRecord>,
+    pub(super) erc20_false_returns: Vec<Erc20SilentFalseReturn>,
     pub(super) touched_accounts: BTreeSet<Address>,
     pub(super) storage_writes: u32,
     pub(super) access_list: AccessList,
@@ -160,7 +153,7 @@ pub(super) fn materialize_exact_lowered_calls(
             to: tx.to,
             value: tx.value,
             nonce: tx.nonce,
-            data: AlloyBytes::copy_from_slice(&tx.data),
+            data: AlloyBytes::from(bytes::Bytes::clone(&tx.data)),
         })
         .collect())
 }
@@ -278,7 +271,7 @@ fn encode_makina_medici_v1(
 ) -> Vec<u8> {
     let state_alloy: Vec<AlloyBytes> = state
         .iter()
-        .map(|b| AlloyBytes::copy_from_slice(b))
+        .map(|b| AlloyBytes::from(bytes::Bytes::clone(b)))
         .collect();
     executeAndReturnData11818653Call {
         commands: commands.to_vec(),
@@ -296,7 +289,7 @@ fn encode_multicall3_calldata(calls: &[Multicall3Call]) -> AlloyBytes {
             .map(|c| Call3 {
                 target: c.target,
                 allowFailure: c.allow_failure,
-                callData: AlloyBytes::copy_from_slice(&c.call_data),
+                callData: AlloyBytes::from(bytes::Bytes::clone(&c.call_data)),
             })
             .collect();
         AlloyBytes::from(
@@ -312,7 +305,7 @@ fn encode_multicall3_calldata(calls: &[Multicall3Call]) -> AlloyBytes {
                 target: c.target,
                 allowFailure: c.allow_failure,
                 value: c.value,
-                callData: AlloyBytes::copy_from_slice(&c.call_data),
+                callData: AlloyBytes::from(bytes::Bytes::clone(&c.call_data)),
             })
             .collect();
         AlloyBytes::from(
@@ -324,150 +317,83 @@ fn encode_multicall3_calldata(calls: &[Multicall3Call]) -> AlloyBytes {
     }
 }
 
-struct SingleTxExec {
-    outcome: TxOutcome,
-    state: EvmState,
-    hpm_insp: HpmInspector,
-    al_insp: AccessListInspector,
-    l1_fee: U256,
-    op_fee: U256,
+struct ExecutedAccumulator {
+    total_gas_used: u64,
+    total_l1_data_fee: U256,
+    total_operator_fee: U256,
+    tx_return_bytes: Vec<AlloyBytes>,
+    committed_logs: Vec<Log>,
+    call_frames: Vec<CallFrame>,
+    selfdestructs: Vec<SelfDestructRecord>,
+    erc20_false_returns: Vec<Erc20SilentFalseReturn>,
+    touched_accounts: BTreeSet<Address>,
+    storage_writes: u32,
+    merged_access_items: Vec<alloy_eips::eip2930::AccessListItem>,
 }
 
-fn prepare_nitro_posting(
-    nitro: &crate::chain_rules::ArbitrumSimContext,
-    candidate: &mut CacheDB<SimBackendDb>,
-    bundle: &LoweredBundle,
-    tx_env: &mut TxEnv,
-    call: &ConcreteCall,
-) -> Result<U256, SimError> {
-    let envelope = encode_placeholder_eip1559_envelope(EnvelopeFeeInput {
-        chain_id: bundle.chain.chain_id().0,
-        nonce: tx_env.nonce,
-        gas_limit: bundle.gas_limit,
-        max_fee_per_gas: bundle.max_fee_per_gas,
-        max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
-        to: call.to,
-        value: call.value,
-        input: call.data.clone(),
-    });
-    let gas_price =
-        nitro.effective_gas_price(bundle.max_fee_per_gas, bundle.max_priority_fee_per_gas);
-    let (posting_gas, posting_fee) = nitro.posting_charge(&envelope, gas_price)?;
-    tx_env.gas_limit = tx_env.gas_limit.checked_sub(posting_gas).ok_or_else(|| {
-        SimError::InvalidTxEnv("Nitro posting gas exceeds the transaction limit".to_owned())
-    })?;
-    let account = candidate.load_account(bundle.sender)?;
-    account.info.balance = account
-        .info
-        .balance
-        .checked_sub(posting_fee)
-        .ok_or_else(|| {
-            SimError::InvalidTxEnv("sender cannot pay the Nitro posting fee".to_owned())
-        })?;
-    if !nitro.collects_tips() {
-        tx_env.gas_priority_fee = Some(0);
-    }
-    Ok(posting_fee)
-}
-
-fn execute_single_tx(
-    chain_sim: &ChainSimulator,
-    overlay: &CacheDB<SimBackendDb>,
-    bundle: &LoweredBundle,
-    call: &ConcreteCall,
-    tx_nonce: u64,
-    max_call_frames: usize,
-) -> Result<SingleTxExec, SimError> {
-    let mut tx_env = TxEnv::builder()
-        .caller(bundle.sender)
-        .kind(TxKind::Call(call.to))
-        .value(call.value)
-        .data(call.data.clone())
-        .gas_limit(bundle.gas_limit)
-        .max_fee_per_gas(bundle.max_fee_per_gas)
-        .gas_priority_fee(Some(bundle.max_priority_fee_per_gas))
-        .nonce(tx_nonce)
-        .chain_id(Some(chain_sim.chain().chain_id().0))
-        .build()
-        .map_err(|e| SimError::InvalidTxEnv(format!("failed building TxEnv: {e:?}")))?;
-
-    let inspector = (
-        HpmInspector::new(max_call_frames),
-        AccessListInspector::default(),
-    );
-
-    match chain_sim {
-        ChainSimulator::EthereumMainnet(ctx)
-        | ChainSimulator::ArbitrumOne(crate::chain_rules::ArbitrumSimContext { l2: ctx, .. }) => {
-            let env = ctx.build_evm_env();
-            let mut candidate = overlay.clone();
-            let l1_fee = if let ChainSimulator::ArbitrumOne(nitro) = chain_sim {
-                prepare_nitro_posting(nitro, &mut candidate, bundle, &mut tx_env, call)?
-            } else {
-                U256::ZERO
-            };
-            let mut evm =
-                EthEvmFactory::default().create_evm_with_inspector(candidate, env, inspector);
-            let result_and_state = evm
-                .transact(tx_env)
-                .map_err(|e| SimError::EvmExecutionError(format!("Mainnet REVM error: {e}")))?;
-            let (hpm_insp, al_insp) = evm.inspector().clone_parts();
-            Ok(SingleTxExec {
-                outcome: classify_eth_result(result_and_state.result),
-                state: result_and_state.state,
-                hpm_insp,
-                al_insp,
-                l1_fee,
-                op_fee: U256::ZERO,
-            })
+impl ExecutedAccumulator {
+    fn with_capacity(tx_count: usize) -> Self {
+        Self {
+            total_gas_used: 0,
+            total_l1_data_fee: U256::ZERO,
+            total_operator_fee: U256::ZERO,
+            tx_return_bytes: Vec::with_capacity(tx_count),
+            committed_logs: Vec::new(),
+            call_frames: Vec::new(),
+            selfdestructs: Vec::new(),
+            erc20_false_returns: Vec::new(),
+            touched_accounts: BTreeSet::new(),
+            storage_writes: 0,
+            merged_access_items: Vec::new(),
         }
-        ChainSimulator::BaseMainnet(ctx) | ChainSimulator::Optimism(ctx) => {
-            let env = ctx.build_evm_env();
-            let mut evm = BaseEvmFactory::default().create_evm_with_inspector(
-                overlay.clone(),
-                env,
-                inspector,
-            );
-            if let BaseL1FeeConfig::Explicit(ref l1_info) = ctx.l1_fee_config {
-                evm.ctx_mut().chain = l1_info.as_ref().clone();
-            }
-            let envelope = encode_placeholder_eip1559_envelope(EnvelopeFeeInput {
-                chain_id: chain_sim.chain().chain_id().0,
-                nonce: tx_nonce,
-                gas_limit: bundle.gas_limit,
-                max_fee_per_gas: bundle.max_fee_per_gas,
-                max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
-                to: call.to,
-                value: call.value,
-                input: call.data.clone(),
-            });
-            let base_tx = build_base_transaction(tx_env, envelope.clone())?;
-            let result_and_state = evm
-                .transact(base_tx)
-                .map_err(|e| SimError::EvmExecutionError(format!("Base REVM error: {e}")))?;
-            let active_l1_info = evm.ctx().chain.clone();
-            let (hpm_insp, al_insp) = evm.inspector().clone_parts();
-            let outcome = classify_base_result(result_and_state.result);
-            let (l1_fee, op_fee) =
-                ctx.compute_l1_and_operator_fees(&active_l1_info, &envelope, outcome.gas_used);
-            Ok(SingleTxExec {
-                outcome,
-                state: result_and_state.state,
-                hpm_insp,
-                al_insp,
-                l1_fee,
-                op_fee,
-            })
+    }
+
+    fn finish_failed(self, reverted_target: Address, revert_bytes: AlloyBytes) -> ExecutedBundle {
+        ExecutedBundle {
+            top_level_success: false,
+            reverted_target,
+            revert_bytes,
+            tx_return_bytes: self.tx_return_bytes,
+            total_gas_used: self.total_gas_used,
+            total_l1_data_fee: self.total_l1_data_fee,
+            total_operator_fee: self.total_operator_fee,
+            committed_logs: self.committed_logs,
+            call_frames: self.call_frames,
+            selfdestructs: self.selfdestructs,
+            erc20_false_returns: self.erc20_false_returns,
+            touched_accounts: self.touched_accounts,
+            storage_writes: self.storage_writes,
+            access_list: AccessList(self.merged_access_items),
+            tx_range_balances: None,
+        }
+    }
+
+    fn finish_succeeded(self, tx_range_balances: Option<TxRangeBalances>) -> ExecutedBundle {
+        ExecutedBundle {
+            top_level_success: true,
+            reverted_target: Address::ZERO,
+            revert_bytes: AlloyBytes::new(),
+            tx_return_bytes: self.tx_return_bytes,
+            total_gas_used: self.total_gas_used,
+            total_l1_data_fee: self.total_l1_data_fee,
+            total_operator_fee: self.total_operator_fee,
+            committed_logs: self.committed_logs,
+            call_frames: self.call_frames,
+            selfdestructs: self.selfdestructs,
+            erc20_false_returns: self.erc20_false_returns,
+            touched_accounts: self.touched_accounts,
+            storage_writes: self.storage_writes,
+            access_list: AccessList(self.merged_access_items),
+            tx_range_balances,
         }
     }
 }
 
 pub(super) fn execute_calls_on_overlay(
-    chain_sim: &ChainSimulator,
-    overlay: &mut CacheDB<SimBackendDb>,
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     bundle: &LoweredBundle,
     calls: &[ConcreteCall],
-    max_call_frames: usize,
+    replay_opts: ReplayOptions,
     balance_range: Option<(&Range<usize>, &[TrackedBalanceQuery])>,
 ) -> Result<ExecutedBundle, SimError> {
     if balance_range.is_some_and(|(range, _)| range.is_empty() || range.end > calls.len()) {
@@ -477,182 +403,76 @@ pub(super) fn execute_calls_on_overlay(
     }
     let mut pre_range = None;
     let mut tx_range_balances = None;
-    let mut total_gas_used: u64 = 0;
-    let mut total_l1_data_fee = U256::ZERO;
-    let mut total_operator_fee = U256::ZERO;
-    let mut tx_return_bytes = Vec::with_capacity(calls.len());
-    let mut committed_logs = Vec::new();
-    let mut all_frames = Vec::new();
-    let mut all_selfdestructs = Vec::new();
-    let mut touched_accounts = BTreeSet::new();
-    let mut storage_writes: u32 = 0;
-    let mut merged_access_items = Vec::new();
+    let mut acc = ExecutedAccumulator::with_capacity(calls.len());
 
     for (index, call) in calls.iter().enumerate() {
         if let Some((range, queries)) = balance_range
             && index == range.start
         {
-            pre_range = Some(observe_erc20_balances(chain_sim, overlay, queries)?);
+            pre_range = Some(observe_erc20_balances(session, queries)?);
         }
-        let exec = execute_single_tx(
-            chain_sim,
-            overlay,
-            bundle,
-            call,
+        let tx_req = ReplayTxRequest::eip1559_call(
+            bundle.sender,
+            call.to,
+            call.value,
+            AlloyBytes::clone(&call.data),
             call.nonce,
-            max_call_frames,
-        )?;
-        if exec.hpm_insp.budget_exceeded() {
-            return Err(SimError::ResourceBudgetExceeded);
-        }
+            bundle.gas_limit,
+            bundle.max_fee_per_gas,
+            bundle.max_priority_fee_per_gas,
+        );
+        let outcome = session.execute_tx(&tx_req, replay_opts)?;
 
-        total_gas_used = total_gas_used.saturating_add(exec.outcome.gas_used);
-        total_l1_data_fee = total_l1_data_fee.saturating_add(exec.l1_fee);
-        total_operator_fee = total_operator_fee.saturating_add(exec.op_fee);
-        accumulate_state_diff(&exec.state, &mut touched_accounts, &mut storage_writes);
-        overlay.commit(exec.state);
+        acc.total_gas_used = acc.total_gas_used.saturating_add(outcome.gas_used);
+        acc.total_l1_data_fee = acc.total_l1_data_fee.saturating_add(outcome.l1_fee_wei);
+        acc.total_operator_fee = acc
+            .total_operator_fee
+            .saturating_add(outcome.operator_fee_wei);
+        acc.touched_accounts
+            .extend(outcome.state_delta.touched_addresses().copied());
+        let tx_writes = u32::try_from(outcome.diff_summary.storage_writes).unwrap_or(u32::MAX);
+        acc.storage_writes = acc.storage_writes.saturating_add(tx_writes);
 
-        let mut al = exec.al_insp.into_access_list();
-        merged_access_items.append(&mut al.0);
-        all_frames.extend_from_slice(exec.hpm_insp.frames());
-        all_selfdestructs.extend_from_slice(exec.hpm_insp.selfdestructs());
-        committed_logs.extend(exec.outcome.logs);
-        tx_return_bytes.push(exec.outcome.return_bytes);
+        let succeeded = outcome.is_success();
+        let is_revert = outcome.is_revert();
+        let reverted_target = if succeeded {
+            Address::ZERO
+        } else {
+            outcome.deepest_failed_frame().map_or(call.to, |f| f.target)
+        };
+        let frame_base_offset = acc.call_frames.len();
+        acc.merged_access_items.extend(outcome.access_list.0);
+        acc.call_frames.extend(outcome.call_frames);
+        acc.selfdestructs.extend(outcome.selfdestructs);
+        acc.erc20_false_returns
+            .extend(outcome.erc20_false_returns.into_iter().map(|mut r| {
+                r.frame_index = frame_base_offset.saturating_add(r.frame_index);
+                r
+            }));
+        acc.committed_logs.extend(outcome.logs);
 
-        if !exec.outcome.succeeded {
-            let reverted_target = exec
-                .hpm_insp
-                .deepest_failed_frame()
-                .map_or(call.to, |f| f.target);
-            return Ok(ExecutedBundle {
-                top_level_success: false,
-                reverted_target,
-                revert_bytes: exec.outcome.revert_bytes,
-                tx_return_bytes,
-                total_gas_used,
-                total_l1_data_fee,
-                total_operator_fee,
-                committed_logs,
-                call_frames: all_frames,
-                selfdestructs: all_selfdestructs,
-                touched_accounts,
-                storage_writes,
-                access_list: AccessList(merged_access_items),
-                tx_range_balances: None,
-            });
+        if succeeded {
+            acc.tx_return_bytes.push(outcome.output);
+        } else {
+            acc.tx_return_bytes.push(AlloyBytes::new());
+            let revert_bytes = if is_revert {
+                outcome.output
+            } else {
+                AlloyBytes::from(outcome.stop_reason.as_halt_label().into_bytes())
+            };
+            return Ok(acc.finish_failed(reverted_target, revert_bytes));
         }
         if let Some((range, queries)) = balance_range
             && index.saturating_add(1) == range.end
             && let Some(before) = pre_range.take()
         {
-            let after = observe_erc20_balances(chain_sim, overlay, queries)?;
+            let after = observe_erc20_balances(session, queries)?;
             tx_range_balances = Some((before, after));
         }
     }
 
-    Ok(ExecutedBundle {
-        top_level_success: true,
-        reverted_target: Address::ZERO,
-        revert_bytes: AlloyBytes::new(),
-        tx_return_bytes,
-        total_gas_used,
-        total_l1_data_fee,
-        total_operator_fee,
-        committed_logs,
-        call_frames: all_frames,
-        selfdestructs: all_selfdestructs,
-        touched_accounts,
-        storage_writes,
-        access_list: AccessList(merged_access_items),
-        tx_range_balances,
-    })
+    Ok(acc.finish_succeeded(tx_range_balances))
 }
-
-/// Helper trait extracting our static `(HpmInspector, AccessListInspector)` tuple cleanly.
-trait InspectorPairExtract {
-    fn clone_parts(&self) -> (HpmInspector, AccessListInspector);
-}
-
-impl InspectorPairExtract for (HpmInspector, AccessListInspector) {
-    fn clone_parts(&self) -> (HpmInspector, AccessListInspector) {
-        (
-            self.0.clone(),
-            AccessListInspector::new(self.1.access_list()),
-        )
-    }
-}
-
-struct TxOutcome {
-    succeeded: bool,
-    gas_used: u64,
-    logs: Vec<Log>,
-    return_bytes: AlloyBytes,
-    revert_bytes: AlloyBytes,
-}
-
-fn classify_eth_result(res: ExecutionResult<revm::context::result::HaltReason>) -> TxOutcome {
-    let gas_used = res.tx_gas_used();
-    match res {
-        ExecutionResult::Success { logs, output, .. } => TxOutcome {
-            succeeded: true,
-            gas_used,
-            logs,
-            return_bytes: match output {
-                Output::Call(b) | Output::Create(b, _) => b,
-            },
-            revert_bytes: AlloyBytes::new(),
-        },
-        ExecutionResult::Revert { output, .. } => TxOutcome {
-            succeeded: false,
-            gas_used,
-            logs: Vec::new(),
-            return_bytes: AlloyBytes::new(),
-            revert_bytes: output,
-        },
-        ExecutionResult::Halt { reason, .. } => TxOutcome {
-            succeeded: false,
-            gas_used,
-            logs: Vec::new(),
-            return_bytes: AlloyBytes::new(),
-            revert_bytes: AlloyBytes::from(format!("HALT:{reason:?}").into_bytes()),
-        },
-    }
-}
-
-fn classify_base_result(res: ExecutionResult<BaseHaltReason>) -> TxOutcome {
-    let gas_used = res.tx_gas_used();
-    match res {
-        ExecutionResult::Success { logs, output, .. } => TxOutcome {
-            succeeded: true,
-            gas_used,
-            logs,
-            return_bytes: match output {
-                Output::Call(b) | Output::Create(b, _) => b,
-            },
-            revert_bytes: AlloyBytes::new(),
-        },
-        ExecutionResult::Revert { output, .. } => TxOutcome {
-            succeeded: false,
-            gas_used,
-            logs: Vec::new(),
-            return_bytes: AlloyBytes::new(),
-            revert_bytes: output,
-        },
-        ExecutionResult::Halt { reason, .. } => TxOutcome {
-            succeeded: false,
-            gas_used,
-            logs: Vec::new(),
-            return_bytes: AlloyBytes::new(),
-            revert_bytes: AlloyBytes::from(format!("HALT:{reason:?}").into_bytes()),
-        },
-    }
-}
-
-/// 4-byte ERC-20 `transfer`, `transferFrom`, and `approve` selectors that may return `bool(false)`
-/// without reverting inside a `Multicall3` batch.
-const ERC20_TRANSFER_SEL: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
-const ERC20_TRANSFER_FROM_SEL: [u8; 4] = [0x23, 0xb8, 0x72, 0xdd];
-const ERC20_APPROVE_SEL: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
 
 struct ExpectedMc3Subcall {
     target: Address,
@@ -664,6 +484,22 @@ fn decode_mc3_subcalls(
     bundle: &LoweredBundle,
     call: &ConcreteCall,
 ) -> Option<Vec<ExpectedMc3Subcall>> {
+    // Fast path: `materialize_exact_lowered_calls` already verified byte-for-byte that
+    // `bundle.transactions[0].data` equals the ABI encoding of `LoweredPayload::Multicall3 { calls }`,
+    // so skip full ABI decoding of `aggregate3Call`/`aggregate3ValueCall`!
+    if let LoweredPayload::Multicall3 { calls } = &bundle.payload {
+        return Some(
+            calls
+                .iter()
+                .map(|c| ExpectedMc3Subcall {
+                    target: c.target,
+                    allow_failure: c.allow_failure,
+                    selector: extract_selector(&c.call_data),
+                })
+                .collect(),
+        );
+    }
+
     let sel = extract_selector(call.data.as_ref())?;
     if sel == aggregate3Call::SELECTOR {
         if let Ok(decoded) = aggregate3Call::abi_decode(&call.data) {
@@ -690,19 +526,6 @@ fn decode_mc3_subcalls(
                     target: c.target,
                     allow_failure: c.allowFailure,
                     selector: extract_selector(c.callData.as_ref()),
-                })
-                .collect(),
-        );
-    }
-
-    if let LoweredPayload::Multicall3 { calls } = &bundle.payload {
-        return Some(
-            calls
-                .iter()
-                .map(|c| ExpectedMc3Subcall {
-                    target: c.target,
-                    allow_failure: c.allow_failure,
-                    selector: extract_selector(&c.call_data),
                 })
                 .collect(),
         );
@@ -804,7 +627,7 @@ pub(super) fn inspect_multicall3_returns(
             if let Some(sel) = sub.selector
                 && matches!(
                     sel,
-                    ERC20_TRANSFER_SEL | ERC20_TRANSFER_FROM_SEL | ERC20_APPROVE_SEL
+                    ERC20_TRANSFER_SELECTOR | ERC20_TRANSFER_FROM_SELECTOR | ERC20_APPROVE_SELECTOR
                 )
                 && !is_valid_erc20_bool_return(
                     sub.target,
@@ -828,41 +651,17 @@ pub(super) fn inspect_multicall3_returns(
     failures
 }
 
-/// Observes token calls even when a VM discards the return slot.
-pub(super) fn inspect_silent_token_failures(
-    frames: &[CallFrame],
+/// Converts pre-collected committed ERC-20 silent `false` returns from [`HpmInspector`] into
+/// [`Multicall3SubcallFailure`] entries without re-scanning all `call_frames`.
+pub(super) fn erc20_false_returns_to_subcall_failures(
+    erc20_false_returns: &[Erc20SilentFalseReturn],
 ) -> impl Iterator<Item = Multicall3SubcallFailure> + '_ {
-    frames.iter().enumerate().filter_map(|(call_index, frame)| {
-        let selector = extract_selector(frame.input.as_ref())?;
-        // NFT approvals and transfers share these selectors but return no bytes.
-        (frame.committed
-            && matches!(
-                selector,
-                ERC20_TRANSFER_SEL | ERC20_TRANSFER_FROM_SEL | ERC20_APPROVE_SEL
-            )
-            && frame.output.as_ref() == [0; 32])
-            .then(|| Multicall3SubcallFailure {
-                call_index,
-                target: frame.target,
-                selector: Some(selector),
-                reason: format!("ERC-20 call to {} silently returned false", frame.target),
-            })
-    })
-}
-
-fn accumulate_state_diff(
-    state: &EvmState,
-    touched_accounts: &mut BTreeSet<Address>,
-    storage_writes: &mut u32,
-) {
-    for (&addr, account) in state {
-        if account.is_touched() {
-            touched_accounts.insert(addr);
-        }
-        for slot in account.storage.values() {
-            if slot.is_changed() {
-                *storage_writes = storage_writes.saturating_add(1);
-            }
-        }
-    }
+    erc20_false_returns
+        .iter()
+        .map(|r| Multicall3SubcallFailure {
+            call_index: r.frame_index,
+            target: r.token,
+            selector: Some(r.selector),
+            reason: format!("ERC-20 call to {} silently returned false", r.token),
+        })
 }

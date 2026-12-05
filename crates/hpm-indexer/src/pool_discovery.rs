@@ -1413,25 +1413,27 @@ pub async fn discover_pools_for_pair(
     if let Some(st) = store {
         let cached_metas = st.load_discovered_venue_meta(chain)?;
         for mut rec in st.load_discovered_pools(chain)? {
-            ensure_clmm_tick_window(&mut rec.seed, tick_window);
             if rec.discovered_block <= header.block_number
                 && cached_seed_admitted(&rec.seed, &request.allowlisted_v4_hooks)
                 && seed_touches_pair(&rec.seed, &target_tokens)
             {
-                let seed_val = reconstruct_seed_ref(&rec.seed);
                 let key = rec.seed.storage_key_hash();
-                let meta = seed_val
-                    .fee_cap_address()
-                    .and_then(|a| cached_metas.get(&a).copied())
-                    .or_else(|| {
-                        venues_for_pool_kind(chain, seed_val.kind_tag())
-                            .find(|venue| {
-                                venue.factory_or_vault == rec.factory_address.to_address()
-                            })
-                            .map(AmmVenueDescriptor::to_pool_venue_meta)
-                    })
-                    .or_else(|| crate::hydration::resolve_pool_venue_meta(chain, &seed_val, None));
                 if let std::collections::btree_map::Entry::Vacant(slot) = seed_records.entry(key) {
+                    ensure_clmm_tick_window(&mut rec.seed, tick_window);
+                    let seed_val = reconstruct_seed_ref(&rec.seed);
+                    let meta = seed_val
+                        .fee_cap_address()
+                        .and_then(|a| cached_metas.get(&a).copied())
+                        .or_else(|| {
+                            venues_for_pool_kind(chain, seed_val.kind_tag())
+                                .find(|venue| {
+                                    venue.factory_or_vault == rec.factory_address.to_address()
+                                })
+                                .map(AmmVenueDescriptor::to_pool_venue_meta)
+                        })
+                        .or_else(|| {
+                            crate::hydration::resolve_pool_venue_meta(chain, &seed_val, None)
+                        });
                     slot.insert((rec, meta));
                     cached_pools_loaded = cached_pools_loaded.saturating_add(1);
                 }
@@ -1505,9 +1507,72 @@ fn unordered_token_pairs(tokens: &BTreeSet<Address>) -> Vec<(Address, Address)> 
 }
 
 fn seed_touches_pair(payload: &ArchivedPoolSeedPayload, target_tokens: &BTreeSet<Address>) -> bool {
-    let mut tokens = BTreeSet::new();
-    collect_seed_tokens(&reconstruct_seed_ref(payload), &mut tokens);
-    tokens.intersection(target_tokens).take(2).count() == 2
+    let mut first_match: Option<Address> = None;
+    let mut check = |addr: Address| -> bool {
+        if !target_tokens.contains(&addr) {
+            return false;
+        }
+        first_match.map_or_else(
+            || {
+                first_match = Some(addr);
+                false
+            },
+            |first| first != addr,
+        )
+    };
+
+    match payload {
+        ArchivedPoolSeedPayload::ConvexBooster {
+            lp_token,
+            deposit_token,
+            ..
+        } => check(lp_token.to_address()) || check(deposit_token.to_address()),
+        ArchivedPoolSeedPayload::WooFi {
+            base,
+            quote,
+            second_base,
+            ..
+        } => {
+            check(base.to_address())
+                || check(quote.to_address())
+                || second_base.is_some_and(|extra| check(extra.to_address()))
+        }
+        ArchivedPoolSeedPayload::Ambient { base, quote, .. } => {
+            check(base.to_address()) || check(quote.to_address())
+        }
+        ArchivedPoolSeedPayload::Ekubo { token0, token1, .. }
+        | ArchivedPoolSeedPayload::UniV2 { token0, token1, .. }
+        | ArchivedPoolSeedPayload::AeroV2 { token0, token1, .. }
+        | ArchivedPoolSeedPayload::UniV3 { token0, token1, .. }
+        | ArchivedPoolSeedPayload::AeroCl { token0, token1, .. }
+        | ArchivedPoolSeedPayload::DiscreteBin { token0, token1, .. }
+        | ArchivedPoolSeedPayload::ProactivePmm { token0, token1, .. }
+        | ArchivedPoolSeedPayload::ShiftedCp { token0, token1, .. } => {
+            check(token0.to_address()) || check(token1.to_address())
+        }
+        ArchivedPoolSeedPayload::PancakeInfinityCl { key }
+        | ArchivedPoolSeedPayload::PancakeInfinityBin { key, .. } => {
+            check(key.currency0.to_address()) || check(key.currency1.to_address())
+        }
+        ArchivedPoolSeedPayload::UniV4 { pool_key, .. } => {
+            check(pool_key.currency0.to_address()) || check(pool_key.currency1.to_address())
+        }
+        ArchivedPoolSeedPayload::CurveNg { coins, .. }
+        | ArchivedPoolSeedPayload::CurveCrypto { coins, .. } => {
+            coins.iter().any(|coin| check(coin.to_address()))
+        }
+        ArchivedPoolSeedPayload::Balancer { tokens, .. }
+        | ArchivedPoolSeedPayload::CowBPool { tokens, .. }
+        | ArchivedPoolSeedPayload::GyroElliptic { tokens, .. } => {
+            tokens.iter().any(|token| check(token.to_address()))
+        }
+        ArchivedPoolSeedPayload::Pendle { sy, pt, .. } => {
+            check(sy.to_address()) || check(pt.to_address())
+        }
+        ArchivedPoolSeedPayload::Erc4626 { asset, share, .. } => {
+            check(asset.to_address()) || check(share.to_address())
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1811,11 +1876,11 @@ pub async fn discover_chain_pools(
                 })
                 .or_insert(watermark);
         }
-        for (factory, block) in event_watermarks {
-            if let Some(block) = block {
-                st.set_factory_watermark(chain, factory, block)?;
-            }
-        }
+        let watermark_batch: Vec<(Address, u64)> = event_watermarks
+            .into_iter()
+            .filter_map(|(factory, block)| block.map(|blk| (factory, blk)))
+            .collect();
+        st.advance_factory_watermarks_batch(chain, &watermark_batch)?;
     }
 
     // 6. Materialize deduplicated `PoolSeed`s + per-pool fail-closed `fee_caps` + `venue_meta`.
@@ -7002,6 +7067,133 @@ mod tests {
         ];
         for (tag, count) in families {
             assert_eq!(count, 1, "expected 1 hydrated pool for {tag:?}");
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "table-driven equivalence matrix across ArchivedPoolSeedPayload families"
+    )]
+    fn seed_touches_pair_zero_alloc_matches_distinct_tokens_across_families() {
+        use std::collections::BTreeSet;
+
+        use hpm_pool_state::{AddressBytes, VaultPauseState};
+
+        use super::{collect_seed_tokens, reconstruct_seed_ref, seed_touches_pair};
+        use crate::store::ArchivedPoolSeedPayload;
+
+        let a = Address::repeat_byte(0x01);
+        let b = Address::repeat_byte(0x02);
+        let c = Address::repeat_byte(0x03);
+        let x = Address::repeat_byte(0x09);
+        let targets = BTreeSet::from([a, b, c]);
+
+        let cases = vec![
+            (
+                ArchivedPoolSeedPayload::UniV2 {
+                    address: AddressBytes::from(Address::repeat_byte(0x10)),
+                    token0: AddressBytes::from(a),
+                    token1: AddressBytes::from(b),
+                    fee_bps: 30,
+                    gas_overhead: 90_000,
+                    expected_codehash: None,
+                },
+                true,
+            ),
+            (
+                ArchivedPoolSeedPayload::UniV2 {
+                    address: AddressBytes::from(Address::repeat_byte(0x11)),
+                    token0: AddressBytes::from(a),
+                    token1: AddressBytes::from(a),
+                    fee_bps: 30,
+                    gas_overhead: 90_000,
+                    expected_codehash: None,
+                },
+                false,
+            ),
+            (
+                ArchivedPoolSeedPayload::CurveNg {
+                    address: AddressBytes::from(Address::repeat_byte(0x12)),
+                    coins: vec![
+                        AddressBytes::from(a),
+                        AddressBytes::from(x),
+                        AddressBytes::from(a),
+                    ],
+                    expected_codehash: None,
+                },
+                false,
+            ),
+            (
+                ArchivedPoolSeedPayload::Balancer {
+                    address: AddressBytes::from(Address::repeat_byte(0x13)),
+                    vault: AddressBytes::from(Address::repeat_byte(0x20)),
+                    v2_pool_id: None,
+                    tokens: vec![
+                        AddressBytes::from(x),
+                        AddressBytes::from(a),
+                        AddressBytes::from(x),
+                        AddressBytes::from(c),
+                    ],
+                    expected_codehash: None,
+                },
+                true,
+            ),
+            (
+                ArchivedPoolSeedPayload::WooFi {
+                    address: AddressBytes::from(Address::repeat_byte(0x14)),
+                    base: AddressBytes::from(a),
+                    quote: AddressBytes::from(x),
+                    second_base: Some(AddressBytes::from(b)),
+                    oracle: AddressBytes::from(Address::repeat_byte(0x21)),
+                },
+                true,
+            ),
+            (
+                ArchivedPoolSeedPayload::WooFi {
+                    address: AddressBytes::from(Address::repeat_byte(0x15)),
+                    base: AddressBytes::from(a),
+                    quote: AddressBytes::from(x),
+                    second_base: None,
+                    oracle: AddressBytes::from(Address::repeat_byte(0x21)),
+                },
+                false,
+            ),
+            (
+                ArchivedPoolSeedPayload::Pendle {
+                    market: AddressBytes::from(Address::repeat_byte(0x16)),
+                    sy: AddressBytes::from(b),
+                    pt: AddressBytes::from(c),
+                    router: AddressBytes::from(Address::repeat_byte(0x22)),
+                    initial_anchor: 1_000_000_000_000_000_000,
+                    expected_codehash: None,
+                },
+                true,
+            ),
+            (
+                ArchivedPoolSeedPayload::Erc4626 {
+                    vault: AddressBytes::from(Address::repeat_byte(0x17)),
+                    asset: AddressBytes::from(x),
+                    share: AddressBytes::from(b),
+                    entry_fee_bps: 0,
+                    exit_fee_bps: 0,
+                    pause_state: VaultPauseState::Active,
+                    expected_codehash: None,
+                },
+                false,
+            ),
+        ];
+
+        for (payload, expected) in cases {
+            let observed = seed_touches_pair(&payload, &targets);
+            let mut reference_tokens = BTreeSet::new();
+            collect_seed_tokens(&reconstruct_seed_ref(&payload), &mut reference_tokens);
+            let reference = reference_tokens.intersection(&targets).take(2).count() == 2;
+            assert_eq!(observed, expected, "unexpected match for {payload:?}");
+            assert_eq!(
+                observed, reference,
+                "zero-alloc seed_touches_pair diverged from reference for {payload:?}"
+            );
         }
     }
 }

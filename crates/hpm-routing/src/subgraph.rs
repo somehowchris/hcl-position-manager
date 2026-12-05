@@ -17,8 +17,8 @@ use roaring::RoaringBitmap;
 use smallvec::SmallVec;
 
 use crate::error::RoutingError;
-use crate::gas::{GasContext, convert_wei_fee_to_token_units_ceil, estimate_screen_fee};
-use crate::num::pow10_u256;
+use crate::gas::{GasContext, ResolvedGasPricer, estimate_screen_fee};
+use crate::num::{pow10_u128, pow10_u256};
 use crate::types::{PathFamilies, ProtocolMask, default_protocol_id};
 
 /// Maximum candidate pools retained for Stage-2 convex optimization (`SPEC-06 §5.1`).
@@ -59,6 +59,11 @@ pub struct DirectScreenContext {
 #[derive(Debug)]
 pub struct RoutingScratchpad {
     arena: Bump,
+    /// Per-token generation stamps for O(1)-reset sparse backward reachability tables.
+    dst_gen: Vec<u32>,
+    dst_gen_cur: u32,
+    best_to_dst: Vec<[(PoolId, u64); TOP_DST_POOLS_PER_MID]>,
+    dst_pair_counts: Vec<u16>,
 }
 
 impl Default for RoutingScratchpad {
@@ -73,6 +78,10 @@ impl RoutingScratchpad {
     pub fn new() -> Self {
         Self {
             arena: Bump::with_capacity(128 * 1024),
+            dst_gen: Vec::new(),
+            dst_gen_cur: 0,
+            best_to_dst: Vec::new(),
+            dst_pair_counts: Vec::new(),
         }
     }
 
@@ -81,6 +90,10 @@ impl RoutingScratchpad {
     pub fn with_capacity(bytes: usize) -> Self {
         Self {
             arena: Bump::with_capacity(bytes),
+            dst_gen: Vec::new(),
+            dst_gen_cur: 0,
+            best_to_dst: Vec::new(),
+            dst_pair_counts: Vec::new(),
         }
     }
 
@@ -93,6 +106,25 @@ impl RoutingScratchpad {
     #[must_use]
     pub const fn bump(&self) -> &Bump {
         &self.arena
+    }
+
+    /// Advances the sparse backward-table generation in O(1), growing backing storage only when
+    /// encountering a larger snapshot token universe.
+    fn next_dst_gen(&mut self, num_tokens: usize) -> u32 {
+        let next = self.dst_gen_cur.wrapping_add(1);
+        if next == 0 {
+            self.dst_gen.fill(0);
+            self.dst_gen_cur = 1;
+        } else {
+            self.dst_gen_cur = next;
+        }
+        if self.dst_gen.len() < num_tokens {
+            let empty_top3 = [(PoolId(u32::MAX), 0u64); TOP_DST_POOLS_PER_MID];
+            self.dst_gen.resize(num_tokens, 0);
+            self.best_to_dst.resize(num_tokens, empty_top3);
+            self.dst_pair_counts.resize(num_tokens, 0);
+        }
+        self.dst_gen_cur
     }
 }
 
@@ -196,7 +228,8 @@ pub fn filter_eligible_pools_for_request(
 /// Keeps only pools with verified code and executable catalog provenance.
 pub fn retain_executable_venues(snapshot: &PoolSnapshot, eligible: &mut RoaringBitmap) {
     use hpm_protocols::amm_registry::{
-        AMM_VENUES, factory_registry_for_protocol_wire, is_executable_descriptor,
+        AMM_VENUES, factory_registry_for_protocol_wire_indexed, is_executable_descriptor,
+        venue_by_factory_indexed,
     };
     let Ok(chain) = Chain::from_chain_id(snapshot.header.chain_id) else {
         eligible.clear();
@@ -216,23 +249,31 @@ pub fn retain_executable_venues(snapshot: &PoolSnapshot, eligible: &mut RoaringB
             if anchor.is_zero() || !loc.flags.contains(PoolFlags::VERIFIED_CODEHASH) {
                 return true;
             }
-            let exact = AMM_VENUES.iter().any(|venue| {
-                venue.chain == chain
-                    && venue.protocol_id == meta.protocol_id
+            let pool_tag = loc.protocol_tag;
+            let matches_meta = |venue: &hpm_protocols::amm_registry::AmmVenueDescriptor| {
+                venue.protocol_id == meta.protocol_id
                     && venue.version == meta.version
                     && venue.wire_abi == meta.wire_abi
-                    && venue.pool_kind == loc.protocol_tag
-                    && venue.factory_or_vault == anchor
+                    && venue.pool_kind == pool_tag
                     && is_executable_descriptor(venue)
-            });
+            };
+            let exact = match venue_by_factory_indexed(chain, anchor) {
+                None => false,
+                Some(venue) if matches_meta(venue) => true,
+                Some(_) => AMM_VENUES.iter().any(|venue| {
+                    venue.chain == chain && venue.factory_or_vault == anchor && matches_meta(venue)
+                }),
+            };
             !exact
-                && factory_registry_for_protocol_wire(chain, meta.protocol_id, meta.wire_abi)
-                    .is_none()
+                && factory_registry_for_protocol_wire_indexed(
+                    chain,
+                    meta.protocol_id,
+                    meta.wire_abi,
+                )
+                .is_none()
         })
         .collect();
-    for pool in rejected {
-        eligible.remove(pool);
-    }
+    core::ops::SubAssign::sub_assign(eligible, &rejected);
 }
 
 /// Extracts a bounded candidate subgraph (`|P_cand| <= 64`, `|E_paths| <= 48`) for `(src -> dst)`.
@@ -326,6 +367,57 @@ fn extract_candidate_subgraph_inner(
     query: PathQuery,
     scratch: &mut RoutingScratchpad,
 ) -> Result<CandidateSubgraph, RoutingError> {
+    let mut owned_pricer = query.screen.map(|_| ResolvedGasPricer::new(snapshot));
+    extract_candidate_subgraph_with_pricer(
+        snapshot,
+        eligible,
+        families,
+        query,
+        scratch,
+        owned_pricer.as_mut(),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TradeSubgraphRequest {
+    pub(crate) src: TokenId,
+    pub(crate) dst: TokenId,
+    pub(crate) max_hops: u8,
+    pub(crate) families: PathFamilies,
+    pub(crate) screen: Option<DirectScreenContext>,
+}
+
+pub(crate) fn extract_candidate_subgraph_for_trade_with_pricer(
+    snapshot: &PoolSnapshot,
+    eligible: &RoaringBitmap,
+    req: TradeSubgraphRequest,
+    scratch: &mut RoutingScratchpad,
+    pricer: Option<&mut ResolvedGasPricer<'_>>,
+) -> Result<CandidateSubgraph, RoutingError> {
+    extract_candidate_subgraph_with_pricer(
+        snapshot,
+        eligible,
+        req.families,
+        PathQuery {
+            src: req.src,
+            dst: req.dst,
+            max_hops: req.max_hops,
+            screen: req.screen,
+            depth: DepthMode::Hydrated,
+        },
+        scratch,
+        pricer,
+    )
+}
+
+fn extract_candidate_subgraph_with_pricer(
+    snapshot: &PoolSnapshot,
+    eligible: &RoaringBitmap,
+    families: PathFamilies,
+    query: PathQuery,
+    scratch: &mut RoutingScratchpad,
+    mut pricer: Option<&mut ResolvedGasPricer<'_>>,
+) -> Result<CandidateSubgraph, RoutingError> {
     let PathQuery {
         src, dst, max_hops, ..
     } = query;
@@ -341,7 +433,6 @@ fn extract_candidate_subgraph_inner(
     }
 
     scratch.reset();
-    let arena = scratch.bump();
     let num_tokens = usize::try_from(snapshot.csr.num_tokens).unwrap_or(0);
     if usize::try_from(src.0).unwrap_or(usize::MAX) >= num_tokens
         || usize::try_from(dst.0).unwrap_or(usize::MAX) >= num_tokens
@@ -357,7 +448,8 @@ fn extract_candidate_subgraph_inner(
                 snapshot,
                 eligible,
                 query,
-                arena,
+                scratch,
+                pricer.as_deref_mut(),
                 &mut paths,
                 &mut pools_scanned,
             );
@@ -375,7 +467,8 @@ fn extract_candidate_subgraph_inner(
                         snapshot,
                         &kind_eligible,
                         query,
-                        arena,
+                        scratch,
+                        pricer.as_deref_mut(),
                         &mut paths,
                         &mut pools_scanned,
                     );
@@ -472,7 +565,8 @@ fn enumerate_paths(
     snapshot: &PoolSnapshot,
     eligible: &RoaringBitmap,
     query: PathQuery,
-    arena: &Bump,
+    scratch: &mut RoutingScratchpad,
+    mut pricer: Option<&mut ResolvedGasPricer<'_>>,
     paths: &mut SmallVec<[CandidatePath; MAX_CANDIDATE_PATHS]>,
     pools_scanned: &mut u32,
 ) {
@@ -484,6 +578,18 @@ fn enumerate_paths(
         depth,
     } = query;
     let num_tokens = usize::try_from(snapshot.csr.num_tokens).unwrap_or(0);
+    let dst_gen_cur = if max_hops >= 2 {
+        scratch.next_dst_gen(num_tokens)
+    } else {
+        0
+    };
+    let RoutingScratchpad {
+        arena,
+        dst_gen,
+        best_to_dst,
+        dst_pair_counts,
+        ..
+    } = scratch;
 
     // 1. Direct 1-hop pools between src and dst:
     //    Union Top-16 by normalized depth + Top-12 by gas-adjusted net rate (cap MAX_DIRECT_POOLS = 24).
@@ -492,14 +598,19 @@ fn enumerate_paths(
     let mut direct_by_rate: BumpVec<'_, (PoolId, u64, u64)> =
         BumpVec::with_capacity_in(MAX_DIRECT_RATE_POOLS, arena);
 
-    if let Some(src_pools) = snapshot.pools_for_token(src) {
-        for &pid in src_pools {
+    let (scan_pools, other_tok) =
+        match (snapshot.pools_for_token(src), snapshot.pools_for_token(dst)) {
+            (Some(sp), Some(dp)) if dp.len() < sp.len() => (Some(dp), src),
+            (sp, _) => (sp, dst),
+        };
+    if let Some(incident_direct) = scan_pools {
+        for &pid in incident_direct {
             if !eligible.contains(pid.0) {
                 continue;
             }
             *pools_scanned = pools_scanned.saturating_add(1);
             if let Some(tokens) = snapshot.csr.tokens_for_pool(pid)
-                && tokens.contains(&dst)
+                && tokens.contains(&other_tok)
             {
                 let depth_score = depth.score(snapshot, pid);
                 if depth_score > 0 {
@@ -509,7 +620,14 @@ fn enumerate_paths(
                         MAX_DIRECT_DEPTH_POOLS,
                     );
                 }
-                let net_rate_score = direct_pool_net_rate_score(snapshot, pid, src, dst, screen);
+                let net_rate_score = direct_pool_net_rate_score(
+                    snapshot,
+                    pid,
+                    src,
+                    dst,
+                    screen,
+                    pricer.as_deref_mut(),
+                );
                 if net_rate_score > 0 {
                     insert_top_k_rate_bump(
                         &mut direct_by_rate,
@@ -561,17 +679,15 @@ fn enumerate_paths(
         );
     }
 
-    // 2. Bounded multi-hop reachability (2..=max_hops) with bidirectional hub-pruned BFS in arena
+    // 2. Bounded multi-hop reachability (2..=max_hops) with sparse generation-stamped backward table
     //    and Top-3 parallel pools per `(mid -> dst)` edge.
     if max_hops >= 2 {
         let empty_top3 = [(PoolId(u32::MAX), 0u64); TOP_DST_POOLS_PER_MID];
-        let mut best_to_dst: BumpVec<'_, [(PoolId, u64); TOP_DST_POOLS_PER_MID]> =
-            BumpVec::from_iter_in(core::iter::repeat_n(empty_top3, num_tokens), arena);
-
-        let mut rate_to_dst =
-            BumpVec::from_iter_in(core::iter::repeat_n(empty_top3, num_tokens), arena);
+        let mut overflow_mids: BumpVec<'_, (usize, TokenId)> = BumpVec::new_in(arena);
+        let mut overflow_pools: BumpVec<'_, (usize, PoolId, u64)> = BumpVec::new_in(arena);
 
         // Backward 1-hop scan from dst: record Top-3 direct pools (mid -> dst) for every neighbor mid.
+        // Only tokens with > 3 pools to dst can ever have a rate-screened pool outside Top-3 depth!
         if let Some(dst_pools) = snapshot.pools_for_token(dst) {
             for &pid in dst_pools {
                 if !eligible.contains(pid.0) {
@@ -592,26 +708,80 @@ fn enumerate_paths(
                     let Ok(t_idx) = usize::try_from(tok.0) else {
                         continue;
                     };
-                    if let Some(top3) = best_to_dst.get_mut(t_idx) {
-                        insert_top3(top3, pid, score);
-                    }
-                    if let Some(top_rate) = rate_to_dst.get_mut(t_idx) {
-                        let rate = neighbor_net_rate(snapshot, pid, tok, dst, screen);
-                        if rate > 0 {
-                            insert_top3(top_rate, pid, rate);
+                    let Some(gen_slot) = dst_gen.get_mut(t_idx) else {
+                        continue;
+                    };
+                    if *gen_slot != dst_gen_cur {
+                        *gen_slot = dst_gen_cur;
+                        if let Some(top3) = best_to_dst.get_mut(t_idx) {
+                            *top3 = empty_top3;
                         }
+                        if let Some(cnt) = dst_pair_counts.get_mut(t_idx) {
+                            *cnt = 0;
+                        }
+                    }
+                    let new_count = dst_pair_counts.get_mut(t_idx).map_or(0, |cnt| {
+                        *cnt = cnt.saturating_add(1);
+                        *cnt
+                    });
+                    if let Some(top3) = best_to_dst.get_mut(t_idx)
+                        && let Some((evicted_pid, evicted_score)) = insert_top3(top3, pid, score)
+                        && screen.is_some()
+                    {
+                        if new_count == 4 {
+                            overflow_mids.push((t_idx, tok));
+                        }
+                        overflow_pools.push((t_idx, evicted_pid, evicted_score));
                     }
                 }
             }
         }
 
-        for (depth_slots, rate_slots) in best_to_dst.iter_mut().zip(&rate_to_dst) {
-            // Reserve one edge for the fee-adjusted shortlist when it differs from the depth leaders.
-            if let Some(&(pid, rate)) = rate_slots.iter().find(|&&(pid, score)| {
-                score > 0 && !depth_slots.iter().any(|&(existing, _)| existing == pid)
-            }) && let Some(last) = depth_slots.last_mut()
-            {
-                *last = (pid, depth.score(snapshot, pid).max(u64::from(rate > 0)));
+        // For any mid with > 3 parallel pools to dst, reserve one slot for a fee-adjusted leader
+        // when it differs from the Top-3 depth leaders.
+        if screen.is_some() && !overflow_mids.is_empty() {
+            let mut extras: BumpVec<'_, (PoolId, u64)> = BumpVec::with_capacity_in(16, arena);
+            for &(t_idx, tok) in &overflow_mids {
+                let Some(depth_slots) = best_to_dst.get_mut(t_idx) else {
+                    continue;
+                };
+                extras.clear();
+                for &(ot, opid, oscore) in &overflow_pools {
+                    if ot == t_idx && !depth_slots.iter().any(|&(existing, _)| existing == opid) {
+                        insert_top_k_bump(&mut extras, (opid, oscore), 16);
+                    }
+                }
+                if extras.is_empty() {
+                    continue;
+                }
+                let mut rate_slots = empty_top3;
+                for &(dpid, dscore) in depth_slots.iter() {
+                    if dscore == 0 {
+                        continue;
+                    }
+                    let rate =
+                        neighbor_net_rate(snapshot, dpid, tok, dst, screen, pricer.as_deref_mut());
+                    if rate > 0 {
+                        let _ = insert_top3(&mut rate_slots, dpid, rate);
+                    }
+                }
+                for &(ep_id, _) in &extras {
+                    let rate =
+                        neighbor_net_rate(snapshot, ep_id, tok, dst, screen, pricer.as_deref_mut());
+                    if rate > 0 {
+                        let _ = insert_top3(&mut rate_slots, ep_id, rate);
+                    }
+                }
+                if let Some(&(pid, rate)) = rate_slots.iter().find(|&&(pid, score)| {
+                    score > 0 && !depth_slots.iter().any(|&(existing, _)| existing == pid)
+                }) && let Some(last) = depth_slots.last_mut()
+                {
+                    let extra_depth = extras
+                        .iter()
+                        .find(|&&(ep, _)| ep == pid)
+                        .map_or_else(|| depth.score(snapshot, pid), |&(_, ds)| ds);
+                    *last = (pid, extra_depth.max(u64::from(rate > 0)));
+                }
             }
         }
 
@@ -631,6 +801,8 @@ fn enumerate_paths(
             arena,
             depth,
             screen,
+            pricer.as_deref_mut(),
+            None,
         );
 
         // 2-hop paths: src -> mid1 -> dst (across Top-3 parallel pools on mid1 -> dst!).
@@ -638,6 +810,9 @@ fn enumerate_paths(
             let Ok(m1_idx) = usize::try_from(mid1.0) else {
                 continue;
             };
+            if dst_gen.get(m1_idx).copied() != Some(dst_gen_cur) {
+                continue;
+            }
             if let Some(top3) = best_to_dst.get(m1_idx) {
                 for &(pid2, score2) in top3 {
                     if score2 == 0 || pid1 == pid2 {
@@ -666,36 +841,62 @@ fn enumerate_paths(
         }
 
         // 3-hop (and optional 4-hop) paths through high-liquidity hub intermediates.
+        // Deduplicate mid1 and memoize hop2/hop3 scans so parallel src -> mid1 edges never
+        // rescan a 2,000-pool hub multiple times!
         if max_hops >= 3 {
-            let mut hop2_edges: BumpVec<'_, (TokenId, PoolId, u64)> =
-                BumpVec::with_capacity_in(MAX_HUB_OUT_EDGES, arena);
+            let hop_screen = screen.map(|ctx| DirectScreenContext {
+                amount_in: U256::ZERO,
+                ..ctx
+            });
+            let mut hop2_cache_keys: BumpVec<'_, (TokenId, usize, usize)> =
+                BumpVec::with_capacity_in(src_out.len(), arena);
+            let mut hop2_pool: BumpVec<'_, (TokenId, PoolId, u64)> =
+                BumpVec::with_capacity_in(src_out.len().saturating_mul(8), arena);
+            let mut hop3_cache_keys: BumpVec<'_, (TokenId, usize, usize)> = BumpVec::new_in(arena);
+            let mut hop3_pool: BumpVec<'_, (TokenId, PoolId, u64)> = BumpVec::new_in(arena);
 
+            let hop2_dst_filter = (max_hops == 3).then_some((dst_gen.as_slice(), dst_gen_cur));
             for &(mid1, pid1, score1) in &src_out {
-                hop2_edges.clear();
-                collect_best_outgoing_neighbors(
-                    snapshot,
-                    eligible,
-                    mid1,
-                    src,
-                    1,
-                    pools_scanned,
-                    &mut hop2_edges,
-                    arena,
-                    depth,
-                    screen.map(|ctx| DirectScreenContext {
-                        amount_in: U256::ZERO,
-                        ..ctx
-                    }),
-                );
+                let (h2_start, h2_end) = if let Some(&(_, s, e)) =
+                    hop2_cache_keys.iter().find(|&&(tok, _, _)| tok == mid1)
+                {
+                    (s, e)
+                } else {
+                    let s = hop2_pool.len();
+                    collect_best_outgoing_neighbors(
+                        snapshot,
+                        eligible,
+                        mid1,
+                        src,
+                        1,
+                        pools_scanned,
+                        &mut hop2_pool,
+                        arena,
+                        depth,
+                        hop_screen,
+                        pricer.as_deref_mut(),
+                        hop2_dst_filter,
+                    );
+                    let e = hop2_pool.len();
+                    hop2_cache_keys.push((mid1, s, e));
+                    (s, e)
+                };
 
-                for &(mid2, pid2, score2) in &hop2_edges {
+                let mut h2_idx = h2_start;
+                while h2_idx < h2_end {
+                    let Some(&(mid2, pid2, score2)) = hop2_pool.get(h2_idx) else {
+                        break;
+                    };
+                    h2_idx = h2_idx.saturating_add(1);
                     if mid2 == src || mid2 == dst || mid2 == mid1 || pid2 == pid1 {
                         continue;
                     }
                     let Ok(m2_idx) = usize::try_from(mid2.0) else {
                         continue;
                     };
-                    if let Some(top3) = best_to_dst.get(m2_idx) {
+                    if dst_gen.get(m2_idx).copied() == Some(dst_gen_cur)
+                        && let Some(top3) = best_to_dst.get(m2_idx)
+                    {
                         for &(pid3, score3) in top3 {
                             if score3 == 0 || pid3 == pid1 || pid3 == pid2 {
                                 continue;
@@ -728,27 +929,43 @@ fn enumerate_paths(
 
                     // 4-hop expansion ONLY when max_hops == 4 and we still have sparse connectivity.
                     if max_hops >= 4 && paths.len() < MAX_CANDIDATE_PATHS {
-                        let mut hop3_edges: BumpVec<'_, (TokenId, PoolId, u64)> =
-                            BumpVec::with_capacity_in(8, arena);
-                        collect_best_outgoing_neighbors(
-                            snapshot,
-                            eligible,
-                            mid2,
-                            mid1,
-                            1,
-                            pools_scanned,
-                            &mut hop3_edges,
-                            arena,
-                            depth,
-                            screen.map(|ctx| DirectScreenContext {
-                                amount_in: U256::ZERO,
-                                ..ctx
-                            }),
-                        );
-                        for &(mid3, pid3, score3) in hop3_edges.iter().take(6) {
+                        let (h3_start, h3_end) = if let Some(&(_, s, e)) =
+                            hop3_cache_keys.iter().find(|&&(tok, _, _)| tok == mid2)
+                        {
+                            (s, e)
+                        } else {
+                            let s = hop3_pool.len();
+                            collect_best_outgoing_neighbors(
+                                snapshot,
+                                eligible,
+                                mid2,
+                                src,
+                                1,
+                                pools_scanned,
+                                &mut hop3_pool,
+                                arena,
+                                depth,
+                                hop_screen,
+                                pricer.as_deref_mut(),
+                                Some((dst_gen.as_slice(), dst_gen_cur)),
+                            );
+                            let e = hop3_pool.len();
+                            hop3_cache_keys.push((mid2, s, e));
+                            (s, e)
+                        };
+                        let mut emitted = 0usize;
+                        for &(mid3, pid3, score3) in
+                            hop3_pool.get(h3_start..h3_end).unwrap_or_default()
+                        {
+                            if mid3 == mid1 {
+                                continue;
+                            }
+                            if emitted >= 6 {
+                                break;
+                            }
+                            emitted = emitted.saturating_add(1);
                             if mid3 == src
                                 || mid3 == dst
-                                || mid3 == mid1
                                 || mid3 == mid2
                                 || pid3 == pid1
                                 || pid3 == pid2
@@ -758,7 +975,9 @@ fn enumerate_paths(
                             let Ok(m3_idx) = usize::try_from(mid3.0) else {
                                 continue;
                             };
-                            if let Some(top3) = best_to_dst.get(m3_idx) {
+                            if dst_gen.get(m3_idx).copied() == Some(dst_gen_cur)
+                                && let Some(top3) = best_to_dst.get(m3_idx)
+                            {
                                 for &(pid4, score4) in top3 {
                                     if score4 == 0 || pid4 == pid1 || pid4 == pid2 || pid4 == pid3 {
                                         continue;
@@ -805,9 +1024,15 @@ fn enumerate_paths(
 }
 
 /// Inserts `(pid, score)` into a fixed-size descending `Top-3` stack buffer (`score` desc, `pid` asc).
-fn insert_top3(slots: &mut [(PoolId, u64); TOP_DST_POOLS_PER_MID], pid: PoolId, score: u64) {
+/// Returns the displaced `(PoolId, score)` (or `(pid, score)` itself) whenever a positive-score
+/// pool is left outside the Top-3 slots.
+fn insert_top3(
+    slots: &mut [(PoolId, u64); TOP_DST_POOLS_PER_MID],
+    pid: PoolId,
+    score: u64,
+) -> Option<(PoolId, u64)> {
     if score == 0 {
-        return;
+        return None;
     }
     // Update in place if this pool is already tracked.
     for slot in slots.iter_mut() {
@@ -816,15 +1041,17 @@ fn insert_top3(slots: &mut [(PoolId, u64); TOP_DST_POOLS_PER_MID], pid: PoolId, 
                 slot.1 = score;
             }
             sort_top3(slots);
-            return;
+            return None;
         }
     }
-    let Some(last) = slots.last_mut() else {
-        return;
-    };
+    let last = slots.last_mut()?;
     if score > last.1 || (score == last.1 && pid.0 < last.0.0) {
+        let displaced = (last.1 > 0).then_some(*last);
         *last = (pid, score);
         sort_top3(slots);
+        displaced
+    } else {
+        Some((pid, score))
     }
 }
 
@@ -846,7 +1073,8 @@ fn sort_top3(slots: &mut [(PoolId, u64); TOP_DST_POOLS_PER_MID]) {
 /// pools per distinct neighbor token `(next_token, pool_id, score)` inside `arena`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "arena-scoped CSR frontier scan taking borrowed snapshot, bitmap, limits, and BumpVec"
+    clippy::too_many_lines,
+    reason = "arena-scoped CSR frontier scan taking borrowed snapshot, bitmap, limits, pricer, and BumpVec"
 )]
 fn collect_best_outgoing_neighbors<'a>(
     snapshot: &PoolSnapshot,
@@ -859,7 +1087,11 @@ fn collect_best_outgoing_neighbors<'a>(
     arena: &'a Bump,
     depth: DepthMode,
     screen: Option<DirectScreenContext>,
+    mut pricer: Option<&mut ResolvedGasPricer<'_>>,
+    required_dst_gen: Option<(&[u32], u32)>,
 ) {
+    const HUB_RATE_SHORTLIST_CAP: usize = 48;
+
     let Some(incident) = snapshot.pools_for_token(from) else {
         return;
     };
@@ -867,19 +1099,46 @@ fn collect_best_outgoing_neighbors<'a>(
     let per_tok_cap = max_per_neighbor.max(1);
     let total_cap = MAX_HUB_OUT_EDGES.saturating_mul(per_tok_cap).min(32);
 
-    // High-degree hub fast path: when touching > 64 pools, prioritize hub-incident pools first.
+    // High-degree hub fast path: when touching > 64 pools, prioritize hub-incident pools and
+    // pre-filter rate screening to the top-48 deepest edges instead of quoting 2,000+ tail pools.
     let prefer_hubs = incident.len() > 64;
     let mut candidates: BumpVec<'a, (TokenId, PoolId, u64)> =
         BumpVec::with_capacity_in(total_cap.saturating_mul(2), arena);
+    let mut min_cand_score = 0u64;
 
-    let mut rated = BumpVec::with_capacity_in(total_cap, arena);
+    let mut rated: BumpVec<'a, (TokenId, PoolId, u64, u64)> =
+        BumpVec::with_capacity_in(if screen.is_some() { total_cap } else { 0 }, arena);
+    let mut rate_shortlist: BumpVec<'a, (TokenId, PoolId, u64, u64)> = BumpVec::with_capacity_in(
+        if prefer_hubs && screen.is_some() {
+            HUB_RATE_SHORTLIST_CAP
+        } else {
+            0
+        },
+        arena,
+    );
+    let mut min_shortlist_score = 0u64;
+    let shortlist_per_tok = per_tok_cap.saturating_mul(2);
+
     for &pid in incident {
         if !eligible.contains(pid.0) {
             continue;
         }
-        if prefer_hubs
-            && !snapshot.bitmaps.touching_hubs.contains(pid.0)
-            && candidates.len() >= total_cap
+        let is_hub = snapshot.bitmaps.touching_hubs.contains(pid.0);
+        if prefer_hubs && !is_hub && candidates.len() >= total_cap {
+            continue;
+        }
+        let Some(tokens) = snapshot.csr.tokens_for_pool(pid) else {
+            continue;
+        };
+        if let Some((dgen, cur_gen)) = required_dst_gen
+            && !tokens.iter().any(|&tok| {
+                tok != from
+                    && tok != avoid_token
+                    && usize::try_from(tok.0)
+                        .ok()
+                        .and_then(|idx| dgen.get(idx).copied())
+                        == Some(cur_gen)
+            })
         {
             continue;
         }
@@ -888,24 +1147,75 @@ fn collect_best_outgoing_neighbors<'a>(
         if base_score == 0 {
             continue;
         }
-        let hub_bonus = if snapshot.bitmaps.touching_hubs.contains(pid.0) {
-            base_score / 4
-        } else {
-            0
-        };
+        let hub_bonus = if is_hub { base_score / 4 } else { 0 };
         let score = base_score.saturating_add(hub_bonus);
 
-        let Some(tokens) = snapshot.csr.tokens_for_pool(pid) else {
+        let cand_can_enter = candidates.len() < total_cap || score > min_cand_score;
+        let shortlist_can_enter = prefer_hubs
+            && screen.is_some()
+            && (rate_shortlist.len() < HUB_RATE_SHORTLIST_CAP || score > min_shortlist_score);
+        if !cand_can_enter && (screen.is_none() || (prefer_hubs && !shortlist_can_enter)) {
             continue;
-        };
+        }
+
         for &tok in tokens {
             if tok == from || tok == avoid_token {
                 continue;
             }
-            insert_neighbor(&mut candidates, (tok, pid, score), per_tok_cap, total_cap);
-            let rate = neighbor_net_rate(snapshot, pid, from, tok, screen);
+            if let Some((dgen, cur_gen)) = required_dst_gen
+                && usize::try_from(tok.0)
+                    .ok()
+                    .and_then(|idx| dgen.get(idx).copied())
+                    != Some(cur_gen)
+            {
+                continue;
+            }
+            if cand_can_enter {
+                insert_neighbor(&mut candidates, (tok, pid, score), per_tok_cap, total_cap);
+                if candidates.len() >= total_cap {
+                    min_cand_score = candidates.iter().map(|e| e.2).min().unwrap_or(0);
+                }
+            }
+            if screen.is_some() {
+                if prefer_hubs {
+                    if shortlist_can_enter {
+                        insert_neighbor_with_depth(
+                            &mut rate_shortlist,
+                            (tok, pid, score, base_score),
+                            shortlist_per_tok,
+                            HUB_RATE_SHORTLIST_CAP,
+                        );
+                        if rate_shortlist.len() >= HUB_RATE_SHORTLIST_CAP {
+                            min_shortlist_score =
+                                rate_shortlist.iter().map(|e| e.2).min().unwrap_or(0);
+                        }
+                    }
+                } else {
+                    let rate =
+                        neighbor_net_rate(snapshot, pid, from, tok, screen, pricer.as_deref_mut());
+                    if rate != 0 {
+                        insert_neighbor_with_depth(
+                            &mut rated,
+                            (tok, pid, rate, base_score),
+                            per_tok_cap,
+                            total_cap,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if prefer_hubs && screen.is_some() {
+        for &(tok, pid, _, base_score) in &rate_shortlist {
+            let rate = neighbor_net_rate(snapshot, pid, from, tok, screen, pricer.as_deref_mut());
             if rate != 0 {
-                insert_neighbor(&mut rated, (tok, pid, rate), per_tok_cap, total_cap);
+                insert_neighbor_with_depth(
+                    &mut rated,
+                    (tok, pid, rate, base_score),
+                    per_tok_cap,
+                    total_cap,
+                );
             }
         }
     }
@@ -915,16 +1225,70 @@ fn collect_best_outgoing_neighbors<'a>(
             .then_with(|| a.0.cmp(&b.0))
             .then_with(|| a.1.cmp(&b.1))
     });
+    let out_start = out.len();
     out.extend_from_slice(&candidates);
     rated.sort_by(|a, b| {
         b.2.cmp(&a.2)
             .then_with(|| a.0.cmp(&b.0))
             .then_with(|| a.1.cmp(&b.1))
     });
-    for &(token, pool, _) in &rated {
-        if !out.iter().any(|&(t, p, _)| t == token && p == pool) {
-            out.push((token, pool, depth.score(snapshot, pool).max(1)));
+    for &(token, pool, _, base_score) in &rated {
+        if !out
+            .get(out_start..)
+            .unwrap_or_default()
+            .iter()
+            .any(|&(t, p, _)| t == token && p == pool)
+        {
+            out.push((token, pool, base_score.max(1)));
         }
+    }
+}
+
+fn insert_neighbor_with_depth(
+    candidates: &mut BumpVec<'_, (TokenId, PoolId, u64, u64)>,
+    (tok, pid, score, base_depth): (TokenId, PoolId, u64, u64),
+    per_tok_cap: usize,
+    total_cap: usize,
+) {
+    if let Some(existing) = candidates
+        .iter_mut()
+        .find(|entry| entry.0 == tok && entry.1 == pid)
+    {
+        if score > existing.2 {
+            existing.2 = score;
+            existing.3 = base_depth;
+        }
+        return;
+    }
+
+    let mut same_tok_count = 0usize;
+    let mut weakest_same: Option<(usize, u64)> = None;
+    for (idx, entry) in candidates.iter().enumerate() {
+        if entry.0 == tok {
+            same_tok_count = same_tok_count.saturating_add(1);
+            if weakest_same.is_none_or(|(_, s)| entry.2 < s) {
+                weakest_same = Some((idx, entry.2));
+            }
+        }
+    }
+
+    if same_tok_count >= per_tok_cap {
+        if let Some((min_idx, min_score)) = weakest_same
+            && score > min_score
+            && let Some(slot) = candidates.get_mut(min_idx)
+        {
+            *slot = (tok, pid, score, base_depth);
+        }
+    } else if candidates.len() < total_cap {
+        candidates.push((tok, pid, score, base_depth));
+    } else if let Some((min_idx, min_entry)) = candidates
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, entry)| entry.2)
+        && score > min_entry.2
+        && let Some(slot) = candidates.get_mut(min_idx)
+    {
+        *slot = (tok, pid, score, base_depth);
     }
 }
 
@@ -981,6 +1345,7 @@ fn neighbor_net_rate(
     from: TokenId,
     to: TokenId,
     screen: Option<DirectScreenContext>,
+    pricer: Option<&mut ResolvedGasPricer<'_>>,
 ) -> u64 {
     let Some(mut screen) = screen else {
         return 0;
@@ -991,7 +1356,7 @@ fn neighbor_net_rate(
             .map_or(18, |meta| meta.decimals.min(36));
         screen.amount_in = pow10_u256(decimals).unwrap_or_else(|| U256::from(1_000_000_u64));
     }
-    direct_pool_net_rate_score(snapshot, pool, from, to, Some(screen))
+    direct_pool_net_rate_score(snapshot, pool, from, to, Some(screen), pricer)
 }
 
 fn insert_top_k_bump(buf: &mut BumpVec<'_, (PoolId, u64)>, item: (PoolId, u64), k: usize) {
@@ -1069,6 +1434,7 @@ fn direct_pool_net_rate_score(
     src: TokenId,
     dst: TokenId,
     screen: Option<DirectScreenContext>,
+    pricer: Option<&mut ResolvedGasPricer<'_>>,
 ) -> u64 {
     let probes: [U256; 3] = match screen {
         Some(ctx) if !ctx.amount_in.is_zero() => [
@@ -1122,9 +1488,14 @@ fn direct_pool_net_rate_score(
                         .l1_calldata_bytes,
                 )
             });
-        let Ok(fee) = estimate_screen_fee(snapshot, ctx.gas, quote.estimated_gas, bytes)
-            .and_then(|fee| convert_wei_fee_to_token_units_ceil(snapshot, fee, dst))
-        else {
+        let Ok(fee_wei) = estimate_screen_fee(snapshot, ctx.gas, quote.estimated_gas, bytes) else {
+            return 0;
+        };
+        let fee_res = pricer.map_or_else(
+            || crate::gas::convert_wei_fee_to_token_units_ceil(snapshot, fee_wei, dst),
+            |p| p.convert_wei_to_token_units_ceil(fee_wei, dst),
+        );
+        let Ok(fee) = fee_res else {
             return 0;
         };
         fee
@@ -1175,13 +1546,7 @@ pub fn normalized_pool_score(snapshot: &PoolSnapshot, pid: PoolId) -> u64 {
             if r0 == 0 || r1 == 0 {
                 return 0;
             }
-            normalized_pair_score(
-                snapshot,
-                pool_tokens,
-                U256::from(r0),
-                U256::from(r1),
-                PairLiquidityMode::RequireBothSides,
-            )
+            normalized_u128_pair_score(snapshot, pool_tokens, r0, r1)
         }
         PoolKindTag::AeroV2 => {
             let r0 = snapshot
@@ -1375,45 +1740,62 @@ pub fn fast_pool_depth_score(snapshot: &PoolSnapshot, pid: PoolId) -> u64 {
     normalized_pool_score(snapshot, pid)
 }
 
-/// Computes `(priced_value_e36_opt, unit_value_e36)` for a positive token balance in `U512`
-/// precision without ever truncating tiny positive synthetic balances to zero.
+#[derive(Clone, Copy)]
+enum TokenNormValue {
+    Zero,
+    Priced(U512),
+    Unpriced(U512),
+}
+
+/// Computes normalized token balance value in `U512` precision (using a single `U256::widening_mul`
+/// fast path whenever `decimals <= 36` and `hint > 0`, 100% bit-identical to `amount * 10^(36-d) * hint`).
+#[inline]
 fn token_normalized_value_u512(
     snapshot: &PoolSnapshot,
     tid: TokenId,
     amount: U256,
-) -> (Option<U512>, U512) {
+) -> TokenNormValue {
     if amount.is_zero() {
-        return (None, U512::ZERO);
+        return TokenNormValue::Zero;
     }
     let meta = snapshot.token_meta(tid);
     let decimals = meta.map_or(18u8, |m| m.decimals);
     let hint = meta.map_or(0u128, |m| m.base_price_hint_e18);
 
-    // Scale to 10^(36 - decimals) in U512 so 0..=36 decimals never truncate to 0!
-    let base = U512::from(amount);
-    let unit_e36 = if decimals <= 36 {
+    // Fast path: `10^(36 - d) <= 10^36 < 2^120` and `hint < 2^128`, so `pow * hint < 2^248 < 2^256`
+    // and `amount * (pow * hint) < 2^504 < 2^512`: exact in a single 4x4 widening multiply!
+    if decimals <= 36 {
         let pow = pow10_u256(36u8.saturating_sub(decimals)).unwrap_or_else(|| U256::from(1u64));
-        base.saturating_mul(U512::from(pow))
-    } else {
-        let pow = pow10_u256(decimals.saturating_sub(36)).unwrap_or_else(|| U256::from(1u64));
-        base.checked_div(U512::from(pow))
-            .unwrap_or(U512::ZERO)
-            .max(U512::from(1u64))
-    };
+        if hint > 0 {
+            let factor = pow.saturating_mul(U256::from(hint));
+            let priced: U512 = amount.widening_mul(factor);
+            return TokenNormValue::Priced(priced.max(U512::from(1u64)));
+        }
+        let unit_e36: U512 = amount.widening_mul(pow);
+        return TokenNormValue::Unpriced(unit_e36.max(U512::from(1u64)));
+    }
 
+    let base = U512::from(amount);
+    let pow = pow10_u256(decimals.saturating_sub(36)).unwrap_or_else(|| U256::from(1u64));
+    let unit_e36 = base
+        .checked_div(U512::from(pow))
+        .unwrap_or(U512::ZERO)
+        .max(U512::from(1u64));
     if hint > 0 {
         let priced = unit_e36
             .saturating_mul(U512::from(hint))
             .max(U512::from(1u64));
-        (Some(priced), unit_e36.max(U512::from(1u64)))
+        TokenNormValue::Priced(priced)
     } else {
-        (None, unit_e36.max(U512::from(1u64)))
+        TokenNormValue::Unpriced(unit_e36)
     }
 }
 
 fn normalized_single_token_score(snapshot: &PoolSnapshot, tid: TokenId, amount: U256) -> u64 {
-    let (priced, unit) = token_normalized_value_u512(snapshot, tid, amount);
-    compress_u512_depth(priced.unwrap_or(unit))
+    match token_normalized_value_u512(snapshot, tid, amount) {
+        TokenNormValue::Zero => 0,
+        TokenNormValue::Priced(v) | TokenNormValue::Unpriced(v) => compress_u512_depth(v),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1436,19 +1818,16 @@ fn normalized_pair_score(
     let (Some(&t0), Some(&t1)) = (pool_tokens.first(), pool_tokens.get(1)) else {
         return compress_u256_depth(if require_both { r0.min(r1) } else { r0.max(r1) });
     };
-    let (p0, u0) = token_normalized_value_u512(snapshot, t0, r0);
-    let (p1, u1) = token_normalized_value_u512(snapshot, t1, r1);
-    let chosen = match (p0, p1) {
-        (Some(a), Some(b)) => a.min(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => {
-            if !u0.is_zero() && !u1.is_zero() {
-                u0.min(u1)
-            } else {
-                u0.max(u1)
-            }
-        }
+    let v0 = token_normalized_value_u512(snapshot, t0, r0);
+    let v1 = token_normalized_value_u512(snapshot, t1, r1);
+    let chosen = match (v0, v1) {
+        (TokenNormValue::Priced(a), TokenNormValue::Priced(b))
+        | (TokenNormValue::Unpriced(a), TokenNormValue::Unpriced(b)) => a.min(b),
+        (TokenNormValue::Priced(a), _)
+        | (_, TokenNormValue::Priced(a))
+        | (TokenNormValue::Unpriced(a), TokenNormValue::Zero)
+        | (TokenNormValue::Zero, TokenNormValue::Unpriced(a)) => a,
+        (TokenNormValue::Zero, TokenNormValue::Zero) => U512::ZERO,
     };
     compress_u512_depth(chosen)
 }
@@ -1485,11 +1864,15 @@ fn normalized_slice_score(
         let Some(&tid) = pool_tokens.get(idx) else {
             return 0;
         };
-        let (p, u) = token_normalized_value_u512(snapshot, tid, bal);
-        if let Some(pv) = p {
-            min_priced = Some(min_priced.map_or(pv, |cur| cur.min(pv)));
+        match token_normalized_value_u512(snapshot, tid, bal) {
+            TokenNormValue::Zero => return 0,
+            TokenNormValue::Priced(pv) => {
+                min_priced = Some(min_priced.map_or(pv, |cur| cur.min(pv)));
+            }
+            TokenNormValue::Unpriced(uv) => {
+                min_unit = Some(min_unit.map_or(uv, |cur| cur.min(uv)));
+            }
         }
-        min_unit = Some(min_unit.map_or(u, |cur| cur.min(u)));
     }
     compress_u512_depth(min_priced.or(min_unit).unwrap_or(U512::ZERO))
 }
@@ -1603,34 +1986,314 @@ fn compress_u128_depth(v: u128) -> u64 {
 }
 
 #[inline]
-fn compress_u256_depth(v: U256) -> u64 {
-    if v.is_zero() {
-        return 0;
+fn mul_u128_wide(a: u128, b: u128) -> [u64; 4] {
+    const MASK64: u128 = 0xFFFF_FFFF_FFFF_FFFF;
+    let a0 = a & MASK64;
+    let a1 = a >> 64;
+    let b0 = b & MASK64;
+    let b1 = b >> 64;
+
+    let p00 = a0.wrapping_mul(b0);
+    let p01 = a0.wrapping_mul(b1);
+    let p10 = a1.wrapping_mul(b0);
+    let p11 = a1.wrapping_mul(b1);
+
+    let mid = (p00 >> 64)
+        .wrapping_add(p01 & MASK64)
+        .wrapping_add(p10 & MASK64);
+    let hi = (mid >> 64)
+        .wrapping_add(p01 >> 64)
+        .wrapping_add(p10 >> 64)
+        .wrapping_add(p11);
+
+    [
+        u64::try_from(p00 & MASK64).unwrap_or(0),
+        u64::try_from(mid & MASK64).unwrap_or(0),
+        u64::try_from(hi & MASK64).unwrap_or(0),
+        u64::try_from(hi >> 64).unwrap_or(0),
+    ]
+}
+
+#[inline]
+fn mul_u128_by_u256_limbs(a: u128, b: [u64; 4]) -> [u64; 6] {
+    const MASK64: u128 = 0xFFFF_FFFF_FFFF_FFFF;
+    let a0 = a & MASK64;
+    let a1 = a >> 64;
+
+    let mut out = [0u64; 6];
+    let mut carry = 0u128;
+    for (i, &bi) in b.iter().enumerate() {
+        let prod = a0.wrapping_mul(u128::from(bi)).wrapping_add(carry);
+        if let Some(slot) = out.get_mut(i) {
+            *slot = u64::try_from(prod & MASK64).unwrap_or(0);
+        }
+        carry = prod >> 64;
     }
-    let bit_len = u64::try_from(v.bit_len()).unwrap_or(256);
-    let top_word = if bit_len > 52 {
-        let shift = usize::try_from(bit_len.saturating_sub(52)).unwrap_or(0);
-        v.wrapping_shr(shift).as_limbs()[0] & 0x000F_FFFF_FFFF_FFFF
-    } else {
-        let shift = u32::try_from(52u64.saturating_sub(bit_len)).unwrap_or(0);
-        v.as_limbs()[0].wrapping_shl(shift) & 0x000F_FFFF_FFFF_FFFF
+    out[4] = u64::try_from(carry & MASK64).unwrap_or(0);
+
+    if a1 != 0 {
+        let mut carry1 = 0u128;
+        for (i, &bi) in b.iter().enumerate() {
+            let idx = i.saturating_add(1);
+            let existing = out.get(idx).copied().unwrap_or(0);
+            let prod = a1
+                .wrapping_mul(u128::from(bi))
+                .wrapping_add(u128::from(existing))
+                .wrapping_add(carry1);
+            if let Some(slot) = out.get_mut(idx) {
+                *slot = u64::try_from(prod & MASK64).unwrap_or(0);
+            }
+            carry1 = prod >> 64;
+        }
+        out[5] = u64::try_from(carry1 & MASK64).unwrap_or(0);
+    }
+    out
+}
+
+#[inline]
+fn cmp_limbs6(a: &[u64; 6], b: &[u64; 6]) -> core::cmp::Ordering {
+    for idx in (0..6).rev() {
+        let la = a.get(idx).copied().unwrap_or(0);
+        let lb = b.get(idx).copied().unwrap_or(0);
+        if la != lb {
+            return la.cmp(&lb);
+        }
+    }
+    core::cmp::Ordering::Equal
+}
+
+#[inline]
+fn normalized_u128_pair_score(
+    snapshot: &PoolSnapshot,
+    pool_tokens: &[TokenId],
+    r0: u128,
+    r1: u128,
+) -> u64 {
+    let (Some(&t0), Some(&t1)) = (pool_tokens.first(), pool_tokens.get(1)) else {
+        return compress_u128_depth(r0.min(r1));
     };
-    (bit_len << 52) | top_word
+    let m0 = snapshot.token_meta(t0);
+    let m1 = snapshot.token_meta(t1);
+    let d0 = m0.map_or(18u8, |m| m.decimals);
+    let d1 = m1.map_or(18u8, |m| m.decimals);
+    if d0 > 36 || d1 > 36 {
+        return normalized_pair_score(
+            snapshot,
+            pool_tokens,
+            U256::from(r0),
+            U256::from(r1),
+            PairLiquidityMode::RequireBothSides,
+        );
+    }
+    let h0 = m0.map_or(0u128, |m| m.base_price_hint_e18);
+    let h1 = m1.map_or(0u128, |m| m.base_price_hint_e18);
+    let p0 = pow10_u128(36u8.saturating_sub(d0)).unwrap_or(1);
+    let p1 = pow10_u128(36u8.saturating_sub(d1)).unwrap_or(1);
+
+    let chosen = match (h0 > 0, h1 > 0) {
+        (true, true) => {
+            let v0 = mul_u128_by_u256_limbs(r0, mul_u128_wide(p0, h0));
+            let v1 = mul_u128_by_u256_limbs(r1, mul_u128_wide(p1, h1));
+            if cmp_limbs6(&v0, &v1) == core::cmp::Ordering::Less {
+                v0
+            } else {
+                v1
+            }
+        }
+        (true, false) => mul_u128_by_u256_limbs(r0, mul_u128_wide(p0, h0)),
+        (false, true) => mul_u128_by_u256_limbs(r1, mul_u128_wide(p1, h1)),
+        (false, false) => {
+            let v0 = mul_u128_wide(r0, p0);
+            let v1 = mul_u128_wide(r1, p1);
+            let a = [v0[0], v0[1], v0[2], v0[3], 0, 0];
+            let b = [v1[0], v1[1], v1[2], v1[3], 0, 0];
+            if cmp_limbs6(&a, &b) == core::cmp::Ordering::Less {
+                a
+            } else {
+                b
+            }
+        }
+    };
+    compress_limbs_depth(&chosen)
+}
+
+#[inline]
+fn compress_limbs_depth(limbs: &[u64]) -> u64 {
+    let mut top_idx = limbs.len();
+    while top_idx > 0 {
+        top_idx = top_idx.saturating_sub(1);
+        let hi = limbs.get(top_idx).copied().unwrap_or(0);
+        if hi != 0 {
+            let hi_bits = 64u32.saturating_sub(hi.leading_zeros());
+            let bit_len = u64::try_from(top_idx)
+                .unwrap_or(0)
+                .saturating_mul(64)
+                .saturating_add(u64::from(hi_bits));
+            let top_word = if bit_len <= 52 {
+                hi.wrapping_shl(52u32.saturating_sub(hi_bits)) & 0x000F_FFFF_FFFF_FFFF
+            } else if hi_bits >= 52 {
+                hi.wrapping_shr(hi_bits.saturating_sub(52)) & 0x000F_FFFF_FFFF_FFFF
+            } else {
+                let need_lo = 52u32.saturating_sub(hi_bits);
+                let lo = limbs.get(top_idx.saturating_sub(1)).copied().unwrap_or(0);
+                (hi.wrapping_shl(need_lo) | lo.wrapping_shr(64u32.saturating_sub(need_lo)))
+                    & 0x000F_FFFF_FFFF_FFFF
+            };
+            return (bit_len << 52) | top_word;
+        }
+    }
+    0
+}
+
+#[inline]
+fn compress_u256_depth(v: U256) -> u64 {
+    compress_limbs_depth(v.as_limbs())
 }
 
 /// Monotone log-mantissa compression (`U512 -> u64`) preserving strict ordering across 0..=512 bits.
 #[inline]
 fn compress_u512_depth(v: U512) -> u64 {
-    if v.is_zero() {
-        return 0;
-    }
-    let bit_len = u64::try_from(v.bit_len()).unwrap_or(512);
-    let top_word = if bit_len > 52 {
-        let shift = usize::try_from(bit_len.saturating_sub(52)).unwrap_or(0);
-        v.wrapping_shr(shift).as_limbs()[0] & 0x000F_FFFF_FFFF_FFFF
-    } else {
-        let shift = u32::try_from(52u64.saturating_sub(bit_len)).unwrap_or(0);
-        v.as_limbs()[0].wrapping_shl(shift) & 0x000F_FFFF_FFFF_FFFF
+    compress_limbs_depth(v.as_limbs())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{Address, B256};
+    use hpm_domain::{BlockRef, Chain};
+    use hpm_pool_state::{
+        AddressBytes, CustodyKind, PoolBitmaps, PoolGraphCsr, PoolLocator, PoolSnapshotHeader,
+        TokenFlags, TokenMeta,
     };
-    (bit_len << 52) | top_word
+
+    use super::*;
+
+    fn naive_compress_u512(v: U512) -> u64 {
+        if v.is_zero() {
+            return 0;
+        }
+        let bit_len = u64::try_from(v.bit_len()).unwrap_or(512);
+        let top_word = if bit_len > 52 {
+            let shift = usize::try_from(bit_len.saturating_sub(52)).unwrap_or(0);
+            v.wrapping_shr(shift).as_limbs()[0] & 0x000F_FFFF_FFFF_FFFF
+        } else {
+            let shift = u32::try_from(52u64.saturating_sub(bit_len)).unwrap_or(0);
+            v.as_limbs()[0].wrapping_shl(shift) & 0x000F_FFFF_FFFF_FFFF
+        };
+        (bit_len << 52) | top_word
+    }
+
+    #[test]
+    fn compress_limbs_depth_matches_naive_u512_shift_bit_for_bit() {
+        let samples = [
+            U512::ZERO,
+            U512::from(1u64),
+            U512::from((1u64 << 51) - 1),
+            U512::from(1u64 << 51),
+            U512::from(1u64 << 52),
+            U512::from(1u64 << 53),
+            U512::from(u64::MAX),
+            U512::from(1u128 << 64),
+            U512::from((1u128 << 65) + 0x1234_5678_9ABC_DEF0),
+            U512::from((1u128 << 115) + 0xDEAD_BEEF_CAFE_BABE),
+            U512::from((1u128 << 116) + 0xDEAD_BEEF_CAFE_BABE),
+            U512::from(u128::MAX),
+            U512::from(U256::MAX),
+            U512::from_limbs([
+                0x1111_2222_3333_4444,
+                0x5555_6666_7777_8888,
+                0x9999_AAAA_BBBB_CCCC,
+                0xDDDD_EEEE_FFFF_0001,
+                0x0000_0000_0000_0007,
+                0,
+                0,
+                0,
+            ]),
+            U512::MAX,
+        ];
+        for v in samples {
+            assert_eq!(compress_u512_depth(v), naive_compress_u512(v), "v={v}");
+        }
+    }
+
+    #[test]
+    fn normalized_u128_pair_score_matches_u512_reference_bit_for_bit() {
+        let block = BlockRef {
+            chain: Chain::Base,
+            number: 1,
+            hash: B256::repeat_byte(1),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1,
+        };
+        let cases: [(u8, u128, u8, u128); 6] = [
+            (
+                18,
+                3_000_000_000_000_000_000_000,
+                6,
+                1_000_000_000_000_000_000,
+            ),
+            (
+                8,
+                65_000_000_000_000_000_000_000,
+                18,
+                1_000_000_000_000_000_000,
+            ),
+            (0, 1_000_000_000_000_000_000, 36, 2_000_000_000_000_000_000),
+            (18, 0, 6, 1_000_000_000_000_000_000),
+            (18, 0, 6, 0),
+            (38, 1_000_000_000_000_000_000, 18, 1_000_000_000_000_000_000),
+        ];
+        for (d0, h0, d1, h1) in cases {
+            let tokens = vec![
+                TokenMeta {
+                    address: AddressBytes::from(Address::repeat_byte(1)),
+                    decimals: d0,
+                    flags: TokenFlags::NONE,
+                    custody_kind: CustodyKind::FungibleErc20,
+                    base_price_hint_e18: h0,
+                },
+                TokenMeta {
+                    address: AddressBytes::from(Address::repeat_byte(2)),
+                    decimals: d1,
+                    flags: TokenFlags::NONE,
+                    custody_kind: CustodyKind::FungibleErc20,
+                    base_price_hint_e18: h1,
+                },
+            ];
+            let pair = [TokenId(0), TokenId(1)];
+            let csr = PoolGraphCsr::build(
+                2,
+                &[&pair],
+                vec![PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags: PoolFlags::default(),
+                    row_index: 0,
+                }],
+            )
+            .expect("csr");
+            let bitmaps = PoolBitmaps::from_csr(&csr);
+            let snap = PoolSnapshot::new(
+                PoolSnapshotHeader::from_block_ref(block),
+                tokens,
+                csr,
+                bitmaps,
+            );
+            for (r0, r1) in [
+                (1u128, 1u128),
+                (500_000_000_000_000_000_000u128, 1_500_000_000_000u128),
+                (u128::MAX, u128::MAX / 3),
+                (1_234_567_890_123_456_789_012_345_678u128, 9_876_543_210u128),
+            ] {
+                let fast = normalized_u128_pair_score(&snap, &pair, r0, r1);
+                let ref_score = normalized_pair_score(
+                    &snap,
+                    &pair,
+                    U256::from(r0),
+                    U256::from(r1),
+                    PairLiquidityMode::RequireBothSides,
+                );
+                assert_eq!(fast, ref_score, "d=({d0},{d1}) h=({h0},{h1}) r=({r0},{r1})");
+            }
+        }
+    }
 }

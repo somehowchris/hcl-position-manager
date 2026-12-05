@@ -17,7 +17,9 @@ use crate::contracts::{
 };
 use crate::eval::{EvalEnv, EvalScope};
 use crate::recipe::{Env, Site};
-use crate::schema::{check_allowed_attributes, parse_b256_literal, require_single_label};
+use crate::schema::{
+    BlockLabel, check_allowed_attributes, parse_b256_literal, require_single_label,
+};
 
 /// All manifest-backed names declared by one provider. A name has only one meaning.
 #[derive(Clone, Debug, Default)]
@@ -273,7 +275,13 @@ pub(super) fn compile(
             }
             BlockKind::Deployment => pending_deployments.push((name, block)),
             BlockKind::Interface => {
-                check_allowed_attributes(arena, block, kind, &["abi", "abi_sha256"], diagnostics);
+                check_allowed_attributes(
+                    arena,
+                    block,
+                    BlockLabel::Plain(kind),
+                    &["abi", "abi_sha256"],
+                    diagnostics,
+                );
                 match compile_interface(arena, block, registry, diagnostics) {
                     Ok(Some(interface)) => {
                         results.interfaces.insert(String::from(name), interface);

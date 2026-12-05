@@ -103,19 +103,23 @@ impl SplitShape {
     }
 }
 
+#[derive(Debug)]
+enum ProbeBackend<'s> {
+    ReadOnly(&'s PoolSnapshot),
+    Stateful(Box<PoolStateOverlay<'s>>),
+}
+
 /// Total-only exact-input replay of one [`SplitShape`], the probe of the exact-output search
 /// (design §5.5).
 ///
 /// It allocates the input exactly as [`replay_weighted_split`] does and applies the same pool
 /// swaps in the same leg and hop order, but retains only the total output and terminal floor.
-/// It reuses its overlay and allocation buffer from probe to probe. A leg with positive weight that
-/// delivers nothing (no input allocated yet, or a hop that rounds to zero) is *dead*, and a
-/// probe with a dead leg reports `Ok(0)`: the input is too small for this shape, which keeps the
-/// inputs that cover a target upward-closed. An error means the input is more than the shape
-/// absorbs (trade-local) or a fault that is not about size.
+/// When every active hop in the shape uses a distinct pool with no Curve metapool overlap, probes
+/// run directly against `quote_pool_swap_for_execution` without allocating or resetting a
+/// `PoolStateOverlay`; otherwise it reuses a single overlay from probe to probe.
 #[derive(Debug)]
 pub(crate) struct ShapeProbe<'s, 'p> {
-    overlay: PoolStateOverlay<'s>,
+    backend: ProbeBackend<'s>,
     shape: &'p SplitShape,
     tie_first: usize,
     amounts: SmallVec<[U256; 8]>,
@@ -131,8 +135,13 @@ pub(crate) struct ProbeOutput {
 impl<'s, 'p> ShapeProbe<'s, 'p> {
     /// A probe of `shape` on `snapshot`.
     pub(crate) fn new(snapshot: &'s PoolSnapshot, shape: &'p SplitShape) -> Self {
+        let backend = if shape_supports_readonly_probe(snapshot, shape) {
+            ProbeBackend::ReadOnly(snapshot)
+        } else {
+            ProbeBackend::Stateful(Box::new(PoolStateOverlay::new(snapshot)))
+        };
         Self {
-            overlay: PoolStateOverlay::new(snapshot),
+            backend,
             shape,
             tie_first: tie_first_index(&shape.paths),
             amounts: SmallVec::new(),
@@ -161,7 +170,9 @@ impl<'s, 'p> ShapeProbe<'s, 'p> {
         amount_in: U256,
         slippage_bps: u16,
     ) -> Result<ProbeOutput, RoutingError> {
-        self.overlay.reset();
+        if let ProbeBackend::Stateful(overlay) = &mut self.backend {
+            overlay.reset();
+        }
         allocate_monotone_into(
             amount_in,
             &self.shape.weights,
@@ -187,7 +198,20 @@ impl<'s, 'p> ShapeProbe<'s, 'p> {
                 if amount.is_zero() {
                     return Ok(ProbeOutput::default());
                 }
-                let out = self.overlay.execute_hop(hop, amount)?.amount_out;
+                let out = match &mut self.backend {
+                    ProbeBackend::ReadOnly(snapshot) => {
+                        quote_pool_swap_for_execution(
+                            snapshot,
+                            hop.pool_id,
+                            hop.token_in,
+                            hop.token_out,
+                            amount,
+                        )
+                        .map_err(|err| RoutingError::from_protocol_error(hop.pool_id, err))?
+                        .amount_out
+                    }
+                    ProbeBackend::Stateful(overlay) => overlay.execute_hop(hop, amount)?.amount_out,
+                };
                 amount = if idx.saturating_add(1) < path.hops.len() {
                     apply_slippage_floor(out, self.hop_slippage_bps)?
                 } else {
@@ -213,6 +237,39 @@ impl<'s, 'p> ShapeProbe<'s, 'p> {
         }
         Ok(total)
     }
+}
+
+fn shape_supports_readonly_probe(snapshot: &PoolSnapshot, shape: &SplitShape) -> bool {
+    let mut seen: SmallVec<[PoolId; 16]> = SmallVec::new();
+    let mut total_hops = 0usize;
+    let mut has_curve_metapool = false;
+    for (path, &weight) in shape.paths.iter().zip(&shape.weights) {
+        if weight == 0 {
+            continue;
+        }
+        for &hop in &path.hops {
+            if pool_address_in_snapshot(snapshot, hop.pool_id).is_err() {
+                return false;
+            }
+            total_hops = total_hops.saturating_add(1);
+            if seen.contains(&hop.pool_id) {
+                return false;
+            }
+            seen.push(hop.pool_id);
+            if !has_curve_metapool
+                && snapshot.csr.locator(hop.pool_id).is_some_and(|loc| {
+                    loc.protocol_tag == PoolKindTag::CurveNg
+                        && usize::try_from(loc.row_index)
+                            .ok()
+                            .and_then(|row| snapshot.curve_ng.base_pool_id_at(row))
+                            .is_some()
+                })
+            {
+                has_curve_metapool = true;
+            }
+        }
+    }
+    total_hops <= 1 || !has_curve_metapool
 }
 
 /// Complete Stage-4 exact `U256` replay outcome for a split set of candidate paths.
@@ -310,59 +367,157 @@ impl<'a> PoolStateOverlay<'a> {
         out_legs: &mut Vec<SwapLeg>,
         hop_input: HopInput,
     ) -> Result<ReplayedPath, RoutingError> {
-        if path.hops.is_empty() || amount_in.is_zero() {
-            return Err(RoutingError::InvalidRequest("empty path or zero amount_in"));
-        }
-        let mut current_amt = amount_in;
-        let mut terminal_min_out = U256::ZERO;
-        let mut gas_sum: u64 = 0;
-        let mut ticks_sum: u32 = 0;
-
-        for (index, &hop) in path.hops.iter().enumerate() {
-            if current_amt.is_zero() {
-                return Err(RoutingError::InsufficientLiquidity {
-                    pool_id: hop.pool_id,
-                });
-            }
-            let replayed = self.execute_hop(hop, current_amt)?;
-            let min_out = apply_slippage_floor(replayed.amount_out, max_slippage_bps)?;
-            let snapshot = self.inner.snapshot();
-            let tok_in_asset = token_id_to_asset(snapshot, chain, hop.token_in)?;
-            let tok_out_asset = token_id_to_asset(snapshot, chain, hop.token_out)?;
-
-            out_legs.push(SwapLeg {
-                pool_id: hop.pool_id,
-                pool_address: replayed.pool_address,
-                protocol_tag: replayed.protocol_tag,
-                protocol_id: resolved_protocol_id(snapshot, hop.pool_id, replayed.protocol_tag),
-                token_in: tok_in_asset,
-                token_out: tok_out_asset,
-                amount_in: current_amt,
-                expected_amount_out: replayed.amount_out,
-                min_amount_out: min_out,
-                estimated_gas: replayed.hop_gas,
-                crossed_ticks: replayed.crossed_ticks,
-                split_index,
-            });
-            current_amt = if matches!(hop_input, HopInput::Guaranteed)
-                && index.saturating_add(1) < path.hops.len()
-            {
-                min_out
-            } else {
-                replayed.amount_out
-            };
-            terminal_min_out = min_out;
-            gas_sum = gas_sum.saturating_add(replayed.hop_gas);
-            ticks_sum = ticks_sum.saturating_add(u32::from(replayed.crossed_ticks));
-        }
-
-        Ok(ReplayedPath {
-            amount_out: current_amt,
-            min_amount_out: terminal_min_out,
-            gas_units: gas_sum,
-            crossed_ticks: ticks_sum,
-        })
+        let mut backend = ReplayHopExecutor::Overlay(self);
+        execute_path_sized_with(
+            &mut backend,
+            chain,
+            path,
+            amount_in,
+            max_slippage_bps,
+            split_index,
+            out_legs,
+            hop_input,
+        )
     }
+}
+
+enum ReplayHopExecutor<'a, 's> {
+    ReadOnly(&'s PoolSnapshot),
+    Overlay(&'a mut PoolStateOverlay<'s>),
+}
+
+impl<'s> ReplayHopExecutor<'_, 's> {
+    #[inline]
+    const fn snapshot(&self) -> &'s PoolSnapshot {
+        match self {
+            Self::ReadOnly(s) => s,
+            Self::Overlay(o) => o.inner.snapshot(),
+        }
+    }
+
+    #[inline]
+    fn execute_hop(&mut self, hop: PathHop, amount_in: U256) -> Result<ReplayedHop, RoutingError> {
+        match self {
+            Self::ReadOnly(snapshot) => {
+                let quote = quote_pool_swap_for_execution(
+                    snapshot,
+                    hop.pool_id,
+                    hop.token_in,
+                    hop.token_out,
+                    amount_in,
+                )
+                .map_err(|err| RoutingError::from_protocol_error(hop.pool_id, err))?;
+                let pool_address = pool_address_in_snapshot(snapshot, hop.pool_id)?;
+                Ok(ReplayedHop {
+                    pool_address,
+                    protocol_tag: quote.pool_kind,
+                    amount_out: quote.amount_out,
+                    crossed_ticks: quote.crossed_ticks,
+                    hop_gas: quote.estimated_gas,
+                })
+            }
+            Self::Overlay(overlay) => overlay.execute_hop(hop, amount_in),
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "concrete path replay inputs")]
+fn execute_path_sized_with(
+    executor: &mut ReplayHopExecutor<'_, '_>,
+    chain: Chain,
+    path: &CandidatePath,
+    amount_in: U256,
+    max_slippage_bps: u16,
+    split_index: u8,
+    out_legs: &mut Vec<SwapLeg>,
+    hop_input: HopInput,
+) -> Result<ReplayedPath, RoutingError> {
+    if path.hops.is_empty() || amount_in.is_zero() {
+        return Err(RoutingError::InvalidRequest("empty path or zero amount_in"));
+    }
+    let mut current_amt = amount_in;
+    let mut terminal_min_out = U256::ZERO;
+    let mut gas_sum: u64 = 0;
+    let mut ticks_sum: u32 = 0;
+
+    for (index, &hop) in path.hops.iter().enumerate() {
+        if current_amt.is_zero() {
+            return Err(RoutingError::InsufficientLiquidity {
+                pool_id: hop.pool_id,
+            });
+        }
+        let replayed = executor.execute_hop(hop, current_amt)?;
+        let min_out = apply_slippage_floor(replayed.amount_out, max_slippage_bps)?;
+        let snapshot = executor.snapshot();
+        let tok_in_asset = token_id_to_asset(snapshot, chain, hop.token_in)?;
+        let tok_out_asset = token_id_to_asset(snapshot, chain, hop.token_out)?;
+
+        out_legs.push(SwapLeg {
+            pool_id: hop.pool_id,
+            pool_address: replayed.pool_address,
+            protocol_tag: replayed.protocol_tag,
+            protocol_id: resolved_protocol_id(snapshot, hop.pool_id, replayed.protocol_tag),
+            token_in: tok_in_asset,
+            token_out: tok_out_asset,
+            amount_in: current_amt,
+            expected_amount_out: replayed.amount_out,
+            min_amount_out: min_out,
+            estimated_gas: replayed.hop_gas,
+            crossed_ticks: replayed.crossed_ticks,
+            split_index,
+        });
+        current_amt = if matches!(hop_input, HopInput::Guaranteed)
+            && index.saturating_add(1) < path.hops.len()
+        {
+            min_out
+        } else {
+            replayed.amount_out
+        };
+        terminal_min_out = min_out;
+        gas_sum = gas_sum.saturating_add(replayed.hop_gas);
+        ticks_sum = ticks_sum.saturating_add(u32::from(replayed.crossed_ticks));
+    }
+
+    Ok(ReplayedPath {
+        amount_out: current_amt,
+        min_amount_out: terminal_min_out,
+        gas_units: gas_sum,
+        crossed_ticks: ticks_sum,
+    })
+}
+
+fn split_supports_readonly_replay(
+    snapshot: &PoolSnapshot,
+    paths: &[&CandidatePath],
+    split_amounts: &[U256],
+) -> bool {
+    let mut seen: SmallVec<[PoolId; 16]> = SmallVec::new();
+    let mut total_hops = 0usize;
+    let mut has_curve_metapool = false;
+    for (&path, &amt) in paths.iter().zip(split_amounts.iter()) {
+        if amt.is_zero() {
+            continue;
+        }
+        for &hop in &path.hops {
+            total_hops = total_hops.saturating_add(1);
+            if seen.contains(&hop.pool_id) {
+                return false;
+            }
+            seen.push(hop.pool_id);
+            if !has_curve_metapool
+                && snapshot.csr.locator(hop.pool_id).is_some_and(|loc| {
+                    loc.protocol_tag == PoolKindTag::CurveNg
+                        && usize::try_from(loc.row_index)
+                            .ok()
+                            .and_then(|row| snapshot.curve_ng.base_pool_id_at(row))
+                            .is_some()
+                })
+            {
+                has_curve_metapool = true;
+            }
+        }
+    }
+    total_hops <= 1 || !has_curve_metapool
 }
 
 /// Quantizes non-negative integer split weights (`u64` or `u128`) into exact `U256` per-split
@@ -556,7 +711,12 @@ fn replay_split_sized(
         ));
     }
 
-    let mut overlay = PoolStateOverlay::new(snapshot);
+    let mut stateful_overlay = (!split_supports_readonly_replay(snapshot, paths, split_amounts))
+        .then(|| PoolStateOverlay::new(snapshot));
+    let mut executor = stateful_overlay.as_mut().map_or(
+        ReplayHopExecutor::ReadOnly(snapshot),
+        ReplayHopExecutor::Overlay,
+    );
     let mut legs: Vec<SwapLeg> = Vec::with_capacity(paths.len().saturating_mul(2));
     let mut total_in = U256::ZERO;
     let mut total_out = U256::ZERO;
@@ -569,7 +729,8 @@ fn replay_split_sized(
         if amt_in.is_zero() {
             continue;
         }
-        let replayed = overlay.execute_path_sized(
+        let replayed = execute_path_sized_with(
+            &mut executor,
             chain,
             path,
             amt_in,
@@ -731,7 +892,7 @@ pub fn apply_slippage_floor(amount: U256, max_slippage_bps: u16) -> Result<U256,
     u256_mul_div_floor(amount, U256::from(keep_bps), U256::from(10_000u32))
 }
 
-fn pool_address_in_snapshot(
+pub(crate) fn pool_address_in_snapshot(
     snapshot: &PoolSnapshot,
     pool_id: PoolId,
 ) -> Result<Address, RoutingError> {

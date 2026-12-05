@@ -10,7 +10,7 @@
 use core::fmt::Write as _;
 use std::collections::BTreeMap;
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{
     AssetId, BlockRef, CostBasisMethod, HistoricalAnalyticsExport, HistoricalCheckpointRow,
     HistoricalPerformanceSummary, PositionId, SCHEMA_VERSION, ValuationCompleteness,
@@ -19,7 +19,7 @@ use hpm_kernel::{BPS_DENOMINATOR, KernelMathError, Rounding};
 
 use crate::dual_valuation::compute_gap_bps_u256;
 use crate::error::AccountingError;
-use crate::signed_math::{SignedU256, checked_mul_div_u256_val};
+use crate::signed_math::{SignedU256, checked_mul_div_u256_val, format_u256_raw};
 
 /// Fixed-point scaling factor for Time-Weighted Return compounding (`10^18`).
 const TWR_SCALE: u128 = 1_000_000_000_000_000_000;
@@ -34,15 +34,24 @@ const FP_SCALE_I128: i128 = 1_000_000_000_000_000_000_000_000_000;
 const LN2_SCALED: i128 = 693_147_180_559_945_309_417_232_121;
 
 /// `sqrt(2) * 10^27` for symmetric natural-log range reduction `m in [sqrt(1/2), sqrt(2)]`.
+#[cfg(test)]
 const SQRT2_SCALED: u128 = 1_414_213_562_373_095_048_801_688_724;
 
 /// `sqrt(1/2) * 10^27` for symmetric natural-log range reduction `m in [sqrt(1/2), sqrt(2)]`.
+#[cfg(test)]
 const INV_SQRT2_SCALED: u128 = 707_106_781_186_547_524_400_844_362;
 
 /// Lower MWR bisection bound: `-99.99%` = `-9_999` bps.
 const MWR_MIN_BPS: i64 = -9_999;
 /// Upper MWR bisection bound: `+10,000%` = `+1_000_000` bps.
 const MWR_MAX_BPS: i64 = 1_000_000;
+
+/// Precomputed exact fixed-point `ln(1 + MWR_MIN_BPS / 10_000) * 10^27` (`ln(0.0001) * 10^27`),
+/// verified against `fp_ln` by unit test `precomputed_mwr_u_bounds_match_fp_ln`.
+const MWR_U_MIN: i128 = -9_210_340_371_976_182_736_071_965_801;
+/// Precomputed exact fixed-point `ln(1 + MWR_MAX_BPS / 10_000) * 10^27` (`ln(101) * 10^27`),
+/// verified against `fp_ln` by unit test `precomputed_mwr_u_bounds_match_fp_ln`.
+const MWR_U_MAX: i128 = 4_615_120_516_841_259_450_884_198_277;
 
 /// Canonical RFC 4180 CSV header matching `SPEC-04 §4.4` 1:1.
 pub const HISTORICAL_CSV_HEADER: &str = "timestamp_utc,chain_id,block_number,block_hash,position_id,protocol,layer_depth,base_currency,onchain_mark_base,swap_realizable_base,spread_bps,external_cashflow_base,principal_base,native_yield_base,swap_fees_base,incentives_base,protocol_fees_base,gas_fees_base,realized_pnl_base,unrealized_pnl_base,twr_bps,mwr_bps,completeness";
@@ -323,8 +332,8 @@ fn build_portfolio_row(
         position_id: None,
         protocol: None,
         layer_depth: None,
-        onchain_mark_base_raw: cp.onchain_mark_base.map(|v| v.to_string()),
-        swap_realizable_base_raw: cp.swap_realizable_base.map(|v| v.to_string()),
+        onchain_mark_base_raw: cp.onchain_mark_base.map(format_u256_raw),
+        swap_realizable_base_raw: cp.swap_realizable_base.map(format_u256_raw),
         inefficiency_gap_bps: spread_bps,
         external_cashflow_base_raw: cp.external_cashflow_base.to_raw_signed_string(),
         principal_base_raw: cp.principal_base.to_raw_signed_string(),
@@ -357,8 +366,8 @@ fn build_layer_row(
         position_id: Some(layer.position_id.clone()),
         protocol: Some(layer.protocol.clone()),
         layer_depth: Some(layer.layer_depth),
-        onchain_mark_base_raw: layer.onchain_mark_base.map(|v| v.to_string()),
-        swap_realizable_base_raw: layer.swap_realizable_base.map(|v| v.to_string()),
+        onchain_mark_base_raw: layer.onchain_mark_base.map(format_u256_raw),
+        swap_realizable_base_raw: layer.swap_realizable_base.map(format_u256_raw),
         inefficiency_gap_bps: layer_spread,
         external_cashflow_base_raw: layer.external_cashflow_base.to_raw_signed_string(),
         principal_base_raw: layer.principal_base.to_raw_signed_string(),
@@ -471,8 +480,8 @@ pub fn build_historical_analytics_export(
     }
 
     let summary = HistoricalPerformanceSummary {
-        start_nav_base_raw: first_nav_opt.map(|v| v.to_string()),
-        end_nav_base_raw: last_nav_opt.map(|v| v.to_string()),
+        start_nav_base_raw: first_nav_opt.map(format_u256_raw),
+        end_nav_base_raw: last_nav_opt.map(format_u256_raw),
         net_external_cashflow_base_raw: acc.net_external_cf.to_raw_signed_string(),
         total_pnl_base_raw: total_pnl_opt.map(SignedU256::to_raw_signed_string),
         cumulative_twr_bps: window_twr_bps,
@@ -607,9 +616,7 @@ pub fn compute_mwr_outcome_wide(flows: &[WideTimedCashFlow], horizon: MwrHorizon
         MwrHorizon::Annualized365Days => 31_536_000, // 365 * 86_400
     };
 
-    let Some((u_min, u_max)) = compute_mwr_u_bounds() else {
-        return MwrOutcome::NumericOverflow;
-    };
+    let (u_min, u_max) = compute_mwr_u_bounds();
 
     let roots_u = match isolate_dirichlet_roots(&terms, t_span, period_secs, u_min, u_max, 0) {
         Ok(r) => r,
@@ -803,7 +810,12 @@ fn differentiate_dirichlet(terms: &[DirichletTerm]) -> Result<Vec<DirichletTerm>
     Ok(deriv)
 }
 
-fn compute_mwr_u_bounds() -> Option<(i128, i128)> {
+const fn compute_mwr_u_bounds() -> (i128, i128) {
+    (MWR_U_MIN, MWR_U_MAX)
+}
+
+#[cfg(test)]
+fn compute_mwr_u_bounds_via_fp_ln() -> Option<(i128, i128)> {
     let unit_bps_scale = FP_SCALE.checked_div(u128::from(BPS_DENOMINATOR))?; // 10^23
     let min_bps_sum = i128::from(BPS_DENOMINATOR).checked_add(i128::from(MWR_MIN_BPS))?;
     let max_bps_sum = i128::from(BPS_DENOMINATOR).checked_add(i128::from(MWR_MAX_BPS))?;
@@ -916,8 +928,9 @@ fn isolate_dirichlet_roots(
                 && !prev_val.is_zero()
                 && prev_val.is_negative() != val.is_negative()
             {
-                let root_u = bisect_dirichlet_u(&norm, t_span, period_secs, prev_u, pt, prev_val)
-                    .ok_or(MwrOutcome::NumericOverflow)?;
+                let root_u =
+                    bisect_dirichlet_u(&norm, t_span, period_secs, (prev_u, prev_val), (pt, val))
+                        .ok_or(MwrOutcome::NumericOverflow)?;
                 push_distinct_u_root(&mut roots, root_u);
             }
             prev_pt = Some((pt, val));
@@ -931,13 +944,14 @@ fn bisect_dirichlet_u(
     norm: &[(i128, SignedU256)],
     t_span: i128,
     period_secs: i128,
-    mut lo: i128,
-    mut hi: i128,
-    lo_val: SignedU256,
+    lo_endpoint: (i128, SignedU256),
+    hi_endpoint: (i128, SignedU256),
 ) -> Option<i128> {
     // Stop once bracket width <= 10^12 (`10^-15` in `u`, i.e., `10^-9 bps` even at `r = 100`).
     const U_BISECT_TOL: i128 = 1_000_000_000_000;
-    let lo_neg = lo_val.is_negative();
+    let (mut lo, mut f_lo) = lo_endpoint;
+    let (mut hi, mut f_hi) = hi_endpoint;
+    let lo_neg = f_lo.is_negative();
     let mut iter: u32 = 0;
     while hi.saturating_sub(lo) > U_BISECT_TOL && iter < 80 {
         let diff = hi.checked_sub(lo)?;
@@ -949,15 +963,15 @@ fn bisect_dirichlet_u(
         }
         if val_mid.is_negative() == lo_neg {
             lo = mid;
+            f_lo = val_mid;
         } else {
             hi = mid;
+            f_hi = val_mid;
         }
         iter = iter.saturating_add(1);
     }
 
-    let (final_lo, _) = evaluate_dirichlet_u(norm, t_span, period_secs, lo)?;
-    let (final_hi, _) = evaluate_dirichlet_u(norm, t_span, period_secs, hi)?;
-    if final_lo.magnitude() <= final_hi.magnitude() {
+    if f_lo.magnitude() <= f_hi.magnitude() {
         Some(lo)
     } else {
         Some(hi)
@@ -1017,6 +1031,7 @@ fn evaluate_dirichlet_u(
 
 /// Deterministic checked 27-digit fixed-point natural logarithm `ln(x / FP_SCALE) * FP_SCALE` for
 /// `x > 0` (zero floats, single-step power-of-two reduction, symmetric `[sqrt(1/2), sqrt(2)]` range).
+#[cfg(test)]
 fn fp_ln(x: u128) -> Option<i128> {
     if x == 0 {
         return None;
@@ -1182,57 +1197,98 @@ fn wealth_index_to_return_bps(wealth: U256) -> Result<i64, AccountingError> {
 }
 
 /// Renders a [`HistoricalAnalyticsExport`] into deterministic RFC 4180 CSV (`CRLF` line endings,
-/// exact column schema from `SPEC-04 §4.4`, RFC 4180 quoting).
+/// exact column schema from `SPEC-04 §4.4`, RFC 4180 quoting) with zero per-row heap allocations.
 #[must_use]
 pub fn export_historical_csv(export: &HistoricalAnalyticsExport) -> String {
     let mut out = String::with_capacity(
         HISTORICAL_CSV_HEADER
             .len()
-            .saturating_add(export.series.len().saturating_mul(256)),
+            .saturating_add(2)
+            .saturating_add(export.series.len().saturating_mul(300)),
     );
     out.push_str(HISTORICAL_CSV_HEADER);
     out.push_str("\r\n");
 
-    let base_currency_str = export.base_currency.to_string();
+    let mut base_currency_str = String::with_capacity(64);
+    let _ = write!(&mut base_currency_str, "{}", export.base_currency);
 
     for row in &export.series {
-        let fields = [
-            format_unix_secs_utc(row.timestamp_unix_secs),
-            row.chain.chain_id().0.to_string(),
-            row.block_number.to_string(),
-            row.block_hash.to_string(),
-            row.position_id
-                .as_ref()
-                .map_or_else(String::new, ToString::to_string),
-            row.protocol.clone().unwrap_or_default(),
-            row.layer_depth.map_or_else(String::new, |d| d.to_string()),
-            base_currency_str.clone(),
-            row.onchain_mark_base_raw.clone().unwrap_or_default(),
-            row.swap_realizable_base_raw.clone().unwrap_or_default(),
-            row.inefficiency_gap_bps
-                .map_or_else(String::new, |b| b.to_string()),
-            row.external_cashflow_base_raw.clone(),
-            row.principal_base_raw.clone(),
-            row.native_yield_base_raw.clone(),
-            row.swap_fees_base_raw.clone(),
-            row.incentives_base_raw.clone(),
-            row.protocol_fees_base_raw.clone(),
-            row.gas_fees_base_raw.clone(),
-            row.realized_pnl_base_raw.clone(),
-            row.unrealized_pnl_base_raw.clone(),
-            row.cumulative_twr_bps
-                .map_or_else(String::new, |t| t.to_string()),
-            row.cumulative_mwr_bps
-                .map_or_else(String::new, |m| m.to_string()),
-            completeness_slug(row.completeness).to_owned(),
-        ];
-
-        for (i, field) in fields.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            write_rfc4180_field(&mut out, field);
+        // 1. timestamp_utc (ISO-8601 UTC — guaranteed RFC 4180 safe)
+        write_unix_secs_utc(&mut out, row.timestamp_unix_secs);
+        // 2. chain_id
+        out.push(',');
+        write_u64_into(&mut out, row.chain.chain_id().0);
+        // 3. block_number
+        out.push(',');
+        write_u64_into(&mut out, row.block_number);
+        // 4. block_hash (`0x` + 64 lowercase hex digits — guaranteed RFC 4180 safe)
+        out.push(',');
+        write_b256_lower_hex(&mut out, row.block_hash);
+        // 5. position_id
+        out.push(',');
+        if let Some(ref pid) = row.position_id {
+            write_rfc4180_field(&mut out, pid.as_str());
         }
+        // 6. protocol
+        out.push(',');
+        if let Some(ref proto) = row.protocol {
+            write_rfc4180_field(&mut out, proto.as_str());
+        }
+        // 7. layer_depth
+        out.push(',');
+        if let Some(depth) = row.layer_depth {
+            write_u64_into(&mut out, u64::from(depth));
+        }
+        // 8. base_currency (`<chain_id>:native` or `<chain_id>:<EIP-55>` — guaranteed RFC 4180 safe)
+        out.push(',');
+        out.push_str(&base_currency_str);
+        // 9. onchain_mark_base
+        out.push(',');
+        if let Some(ref mark) = row.onchain_mark_base_raw {
+            write_rfc4180_field(&mut out, mark.as_str());
+        }
+        // 10. swap_realizable_base
+        out.push(',');
+        if let Some(ref real) = row.swap_realizable_base_raw {
+            write_rfc4180_field(&mut out, real.as_str());
+        }
+        // 11. spread_bps
+        out.push(',');
+        if let Some(bps) = row.inefficiency_gap_bps {
+            write_u64_into(&mut out, u64::from(bps));
+        }
+        // 12–20. raw signed numeric attribution / PnL columns
+        out.push(',');
+        write_rfc4180_field(&mut out, row.external_cashflow_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.principal_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.native_yield_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.swap_fees_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.incentives_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.protocol_fees_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.gas_fees_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.realized_pnl_base_raw.as_str());
+        out.push(',');
+        write_rfc4180_field(&mut out, row.unrealized_pnl_base_raw.as_str());
+        // 21. twr_bps
+        out.push(',');
+        if let Some(twr) = row.cumulative_twr_bps {
+            write_i64_into(&mut out, twr);
+        }
+        // 22. mwr_bps
+        out.push(',');
+        if let Some(mwr) = row.cumulative_mwr_bps {
+            write_i64_into(&mut out, mwr);
+        }
+        // 23. completeness (closed ASCII slug — guaranteed RFC 4180 safe)
+        out.push(',');
+        out.push_str(completeness_slug(row.completeness));
         out.push_str("\r\n");
     }
 
@@ -1250,9 +1306,65 @@ pub fn export_historical_json(
     serde_json::to_string_pretty(export).map_err(|e| AccountingError::Serialization(e.to_string()))
 }
 
+#[inline]
+fn write_u64_into(out: &mut String, mut val: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos: usize = 20;
+    loop {
+        let d = u8::try_from(val.checked_rem(10).unwrap_or(0)).unwrap_or(0);
+        val = val.checked_div(10).unwrap_or(0);
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0'.saturating_add(d);
+        }
+        if val == 0 {
+            break;
+        }
+    }
+    if let Some(bytes) = buf.get(pos..)
+        && let Ok(s) = core::str::from_utf8(bytes)
+    {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn write_i64_into(out: &mut String, val: i64) {
+    if val < 0 {
+        out.push('-');
+    }
+    write_u64_into(out, val.unsigned_abs());
+}
+
+#[inline]
+fn write_b256_lower_hex(out: &mut String, hash: B256) {
+    const HEX: [u8; 16] = *b"0123456789abcdef";
+    let mut buf = [0u8; 66];
+    if let Some(prefix) = buf.get_mut(0..2) {
+        prefix.copy_from_slice(b"0x");
+    }
+    for (i, &byte) in hash.as_slice().iter().enumerate() {
+        let hi = usize::from(byte.wrapping_shr(4));
+        let lo = usize::from(byte & 0x0f);
+        let offset = 2usize.saturating_add(i.saturating_mul(2));
+        if let (Some(dst_hi), Some(&ch_hi)) = (buf.get_mut(offset), HEX.get(hi)) {
+            *dst_hi = ch_hi;
+        }
+        if let (Some(dst_lo), Some(&ch_lo)) = (buf.get_mut(offset.saturating_add(1)), HEX.get(lo)) {
+            *dst_lo = ch_lo;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
 fn write_rfc4180_field(out: &mut String, field: &str) {
-    let needs_quotes =
-        field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r');
+    let needs_quotes = field
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b',' | b'"' | b'\n' | b'\r'));
     if !needs_quotes {
         out.push_str(field);
         return;
@@ -1276,10 +1388,9 @@ const fn completeness_slug(c: ValuationCompleteness) -> &'static str {
     }
 }
 
-/// Converts Unix seconds since `1970-01-01T00:00:00Z` into ISO-8601 UTC `YYYY-MM-DDTHH:MM:SSZ`
-/// using Howard Hinnant's exact checked civil-from-days integer algorithm.
-#[must_use]
-pub fn format_unix_secs_utc(unix_secs: u64) -> String {
+/// Appends ISO-8601 UTC `YYYY-MM-DDTHH:MM:SSZ` for `unix_secs` directly into `out` without
+/// intermediate allocations using Howard Hinnant's exact checked civil-from-days integer algorithm.
+fn write_unix_secs_utc(out: &mut String, unix_secs: u64) {
     const SECS_PER_DAY: u64 = 86_400;
     let days = i64::try_from(unix_secs.checked_div(SECS_PER_DAY).unwrap_or(0)).unwrap_or(0);
     let secs_of_day = unix_secs.checked_rem(SECS_PER_DAY).unwrap_or(0);
@@ -1326,10 +1437,110 @@ pub fn format_unix_secs_utc(unix_secs: u64) -> String {
         y = y.saturating_add(1);
     }
 
-    let mut buf = String::with_capacity(20);
+    if let (Ok(y_u16), Ok(m_u8), Ok(d_u8), Ok(h_u8), Ok(min_u8), Ok(sec_u8)) = (
+        u16::try_from(y),
+        u8::try_from(m),
+        u8::try_from(d),
+        u8::try_from(hour),
+        u8::try_from(minute),
+        u8::try_from(second),
+    ) && y_u16 <= 9_999
+    {
+        let tens = |v: u8| b'0'.saturating_add(v.checked_div(10).unwrap_or(0));
+        let ones = |v: u8| b'0'.saturating_add(v.checked_rem(10).unwrap_or(0));
+        let y_hi = u8::try_from(y_u16.checked_div(100).unwrap_or(0)).unwrap_or(0);
+        let y_lo = u8::try_from(y_u16.checked_rem(100).unwrap_or(0)).unwrap_or(0);
+        let buf: [u8; 20] = [
+            tens(y_hi),
+            ones(y_hi),
+            tens(y_lo),
+            ones(y_lo),
+            b'-',
+            tens(m_u8),
+            ones(m_u8),
+            b'-',
+            tens(d_u8),
+            ones(d_u8),
+            b'T',
+            tens(h_u8),
+            ones(h_u8),
+            b':',
+            tens(min_u8),
+            ones(min_u8),
+            b':',
+            tens(sec_u8),
+            ones(sec_u8),
+            b'Z',
+        ];
+        if let Ok(s) = core::str::from_utf8(&buf) {
+            out.push_str(s);
+            return;
+        }
+    }
+
     let _ = write!(
-        buf,
+        out,
         "{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z"
     );
+}
+
+/// Converts Unix seconds since `1970-01-01T00:00:00Z` into ISO-8601 UTC `YYYY-MM-DDTHH:MM:SSZ`
+/// using Howard Hinnant's exact checked civil-from-days integer algorithm.
+#[must_use]
+pub fn format_unix_secs_utc(unix_secs: u64) -> String {
+    let mut buf = String::with_capacity(20);
+    write_unix_secs_utc(&mut buf, unix_secs);
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn precomputed_mwr_u_bounds_match_fp_ln() {
+        let computed = compute_mwr_u_bounds_via_fp_ln().expect("fp_ln bounds");
+        assert_eq!(
+            compute_mwr_u_bounds(),
+            computed,
+            "precomputed MWR_U_MIN / MWR_U_MAX must match fp_ln bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn streaming_b256_hex_matches_display() {
+        let samples = [
+            B256::ZERO,
+            B256::repeat_byte(0xAA),
+            B256::repeat_byte(0x0f),
+            B256::from_slice(&[
+                0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76,
+                0x54, 0x32, 0x10, 0xff, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa,
+                0xbb, 0xcc, 0xdd, 0xee,
+            ]),
+        ];
+        for sample in samples {
+            let mut streamed = String::new();
+            write_b256_lower_hex(&mut streamed, sample);
+            assert_eq!(
+                streamed,
+                sample.to_string(),
+                "streaming B256 hex must match Display"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_integers_match_display() {
+        for v in [0u64, 1, 9, 10, 99, 100, 8453, 42_161, u64::MAX] {
+            let mut s = String::new();
+            write_u64_into(&mut s, v);
+            assert_eq!(s, v.to_string(), "write_u64_into parity");
+        }
+        for v in [i64::MIN, -10_000, -1, 0, 1, 10_000, i64::MAX] {
+            let mut s = String::new();
+            write_i64_into(&mut s, v);
+            assert_eq!(s, v.to_string(), "write_i64_into parity");
+        }
+    }
 }

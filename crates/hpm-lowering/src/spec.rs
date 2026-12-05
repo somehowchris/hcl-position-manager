@@ -3,6 +3,7 @@
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use alloy_primitives::{Address, B256, U256, address};
 use bytes::Bytes;
@@ -865,6 +866,57 @@ pub struct LoweringPolicy {
     /// Known non-standard void-returning ERC-20 tokens (e.g. Mainnet USDT) for which empty
     /// return bytes `[]` indicate success in Multicall3 post-verification.
     pub void_return_erc20s: BTreeSet<(Chain, Address)>,
+}
+
+/// Zero-copy borrowed call sequence with an optional trailing terminal guard call.
+///
+/// Avoids cloning the entire `Vec<LoweringCall>` when appending the mandatory terminal
+/// `HpmPostConditionGuard` call in [`crate::lower_bundle`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CallList<'a> {
+    head: &'a [LoweringCall],
+    tail: Option<&'a LoweringCall>,
+}
+
+impl<'a> CallList<'a> {
+    #[inline]
+    pub(crate) const fn from_slice(head: &'a [LoweringCall]) -> Self {
+        Self { head, tail: None }
+    }
+
+    #[inline]
+    pub(crate) const fn with_tail(head: &'a [LoweringCall], tail: &'a LoweringCall) -> Self {
+        Self {
+            head,
+            tail: Some(tail),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn len(self) -> usize {
+        self.head
+            .len()
+            .saturating_add(if self.tail.is_some() { 1 } else { 0 })
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.head.is_empty() && self.tail.is_none()
+    }
+
+    #[inline]
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a LoweringCall> + Clone {
+        self.head.iter().chain(self.tail)
+    }
+}
+
+static DEFAULT_POLICY: LazyLock<LoweringPolicy> = LazyLock::new(LoweringPolicy::default);
+
+/// Returns a shared immutable reference to the default fail-closed [`LoweringPolicy`] without
+/// allocating fresh `BTreeSet`s on every lowering or estimation call.
+#[must_use]
+pub(crate) fn default_policy() -> &'static LoweringPolicy {
+    &DEFAULT_POLICY
 }
 
 impl Default for LoweringPolicy {

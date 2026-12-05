@@ -27,8 +27,8 @@ use smallvec::SmallVec;
 use crate::ast::{AstArena, BlockKind, BlockNode};
 use crate::eval::{ConstValue, EvalPayload, EvalScope, TypedValue, eval_expr_in_scope};
 use crate::schema::{
-    allowed_attrs_for_block, check_allowed_attributes, parse_b256_literal, parse_chain_slug,
-    parse_checked_address, parse_selector_literal, require_single_label,
+    BlockLabel, allowed_attrs_for_block, check_allowed_attributes, parse_b256_literal,
+    parse_chain_slug, parse_checked_address, parse_selector_literal, require_single_label,
 };
 
 /// Closed enum for contract interface & verification source (`SPEC-01 §3.4`, zero `dyn`).
@@ -160,7 +160,10 @@ pub(crate) fn compile_contract_block(
     check_allowed_attributes(
         arena,
         block,
-        &format!("contract \"{alias}\""),
+        BlockLabel::Named {
+            kind: "contract",
+            name: alias,
+        },
         allowed_attrs_for_block(BlockKind::Contract),
         diagnostics,
     );
@@ -1272,7 +1275,7 @@ fn collect_diamond_facets(
         check_allowed_attributes(
             arena,
             child,
-            "facet block",
+            BlockLabel::Plain("facet block"),
             allowed_attrs_for_block(BlockKind::Facet),
             diagnostics,
         );
@@ -1313,8 +1316,10 @@ fn collect_diamond_facets(
     Some(facets)
 }
 
+type MatchedOverload<'a> = (&'a Function, SmallVec<[DynSolType; 4]>);
+
 struct OverloadMatch<'a> {
-    matching: SmallVec<[&'a Function; 2]>,
+    matching: SmallVec<[MatchedOverload<'a>; 2]>,
     first_mismatch: Option<(usize, String, Cow<'static, str>)>,
 }
 
@@ -1322,19 +1327,23 @@ fn match_abi_overloads<'a>(
     overloads: &'a [Function],
     arg_vals: &[TypedValue],
 ) -> OverloadMatch<'a> {
-    let mut matching: SmallVec<[&Function; 2]> = SmallVec::new();
+    let mut matching: SmallVec<[MatchedOverload<'a>; 2]> = SmallVec::new();
     let mut first_mismatch: Option<(usize, String, Cow<'static, str>)> = None;
 
     for func in overloads {
         if func.inputs.len() != arg_vals.len() {
             continue;
         }
+        let mut parsed_params: SmallVec<[DynSolType; 4]> = SmallVec::with_capacity(arg_vals.len());
         let mut all_ok = true;
         for (idx, (param, arg_val)) in func.inputs.iter().zip(arg_vals.iter()).enumerate() {
             let sol_type_str = param.selector_type();
-            let parsed_ok = DynSolType::parse(sol_type_str.as_ref())
-                .is_ok_and(|sol| typed_value_matches_sol_type(arg_val, &sol));
-            if !parsed_ok {
+            let matched_sol = DynSolType::parse(sol_type_str.as_ref())
+                .ok()
+                .filter(|sol| typed_value_matches_sol_type(arg_val, sol));
+            if let Some(sol) = matched_sol {
+                parsed_params.push(sol);
+            } else {
                 if first_mismatch.is_none() {
                     first_mismatch = Some((
                         idx,
@@ -1347,7 +1356,7 @@ fn match_abi_overloads<'a>(
             }
         }
         if all_ok {
-            matching.push(func);
+            matching.push((func, parsed_params));
         }
     }
     OverloadMatch {
@@ -1475,7 +1484,7 @@ pub(crate) fn resolve_abi_call(
         return None;
     }
 
-    let selected = *matched.matching.first()?;
+    let (selected, param_sol_types) = matched.matching.into_iter().next()?;
     if context == CallContext::ReadOnly
         && !matches!(
             selected.state_mutability,
@@ -1506,6 +1515,7 @@ pub(crate) fn resolve_abi_call(
         &contract.alias,
         method_name,
         selected,
+        param_sol_types,
         call_span,
         diagnostics,
     )
@@ -1515,27 +1525,10 @@ fn build_resolved_abi_call(
     contract_alias: &str,
     method_name: &str,
     selected: &Function,
+    param_sol_types: SmallVec<[DynSolType; 4]>,
     call_span: SourceSpan,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<ResolvedAbiCall> {
-    let mut param_sol_types = SmallVec::new();
-    for param in &selected.inputs {
-        let sol_str = param.selector_type();
-        let Ok(parsed) = DynSolType::parse(sol_str.as_ref()) else {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E3001,
-                    format!(
-                        "unsupported Solidity ABI input type `{sol_str}` on `{contract_alias}::{method_name}`"
-                    ),
-                )
-                .with_span(call_span),
-            );
-            return None;
-        };
-        param_sol_types.push(parsed);
-    }
-
     let mut output_sol_types = SmallVec::new();
     let mut outputs = SmallVec::new();
     let mut output_names = SmallVec::new();
@@ -1593,16 +1586,10 @@ fn fits_signed_bits(i: I256, bits: usize) -> bool {
 /// integer bit widths, fixed byte lengths, and recursive array/tuple shapes.
 #[must_use]
 pub fn const_value_to_dyn_sol_value(val: &ConstValue, sol: &DynSolType) -> Option<DynSolValue> {
-    match sol {
-        DynSolType::Address => match val {
-            ConstValue::Address(addr) => Some(DynSolValue::Address(*addr)),
-            _ => None,
-        },
-        DynSolType::Bool => match val {
-            ConstValue::Bool(b) => Some(DynSolValue::Bool(*b)),
-            _ => None,
-        },
-        DynSolType::Uint(bits) => {
+    match (sol, val) {
+        (DynSolType::Address, ConstValue::Address(addr)) => Some(DynSolValue::Address(*addr)),
+        (DynSolType::Bool, ConstValue::Bool(b)) => Some(DynSolValue::Bool(*b)),
+        (DynSolType::Uint(bits), val) => {
             let u = match val {
                 ConstValue::Uint256(u) => *u,
                 ConstValue::Quantity(q) => q.raw(),
@@ -1611,7 +1598,7 @@ pub fn const_value_to_dyn_sol_value(val: &ConstValue, sol: &DynSolType) -> Optio
             };
             fits_unsigned_bits(u, *bits).then_some(DynSolValue::Uint(u, *bits))
         }
-        DynSolType::Int(bits) => {
+        (DynSolType::Int(bits), val) => {
             let i = match val {
                 ConstValue::Int256(i) => *i,
                 ConstValue::Tick(t) => I256::try_from(*t).ok()?,
@@ -1620,55 +1607,98 @@ pub fn const_value_to_dyn_sol_value(val: &ConstValue, sol: &DynSolType) -> Optio
             };
             fits_signed_bits(i, *bits).then_some(DynSolValue::Int(i, *bits))
         }
-        DynSolType::FixedBytes(n) => match val {
-            ConstValue::Bytes32(word) if *n == 32 => Some(DynSolValue::FixedBytes(*word, 32)),
-            ConstValue::Bytes(raw) if raw.len() == *n && *n <= 32 => {
-                let mut padded = [0u8; 32];
-                padded.get_mut(..*n)?.copy_from_slice(raw);
-                Some(DynSolValue::FixedBytes(B256::from(padded), *n))
+        (DynSolType::FixedBytes(32), ConstValue::Bytes32(word)) => {
+            Some(DynSolValue::FixedBytes(*word, 32))
+        }
+        (DynSolType::FixedBytes(n), ConstValue::Bytes(raw)) if raw.len() == *n && *n <= 32 => {
+            let mut padded = [0u8; 32];
+            padded.get_mut(..*n)?.copy_from_slice(raw);
+            Some(DynSolValue::FixedBytes(B256::from(padded), *n))
+        }
+        (DynSolType::Bytes, ConstValue::Bytes(raw)) => Some(DynSolValue::Bytes(raw.to_vec())),
+        (DynSolType::Bytes, ConstValue::Bytes32(word)) => {
+            Some(DynSolValue::Bytes(word.as_slice().to_vec()))
+        }
+        (DynSolType::String, ConstValue::String(s)) => Some(DynSolValue::String(s.clone())),
+        (DynSolType::Array(inner), ConstValue::List(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(const_value_to_dyn_sol_value(item, inner)?);
             }
-            _ => None,
-        },
-        DynSolType::Bytes => match val {
-            ConstValue::Bytes(raw) => Some(DynSolValue::Bytes(raw.to_vec())),
-            ConstValue::Bytes32(word) => Some(DynSolValue::Bytes(word.as_slice().to_vec())),
-            _ => None,
-        },
-        DynSolType::String => match val {
-            ConstValue::String(s) => Some(DynSolValue::String(s.clone())),
-            _ => None,
-        },
-        DynSolType::Array(inner) => match val {
-            ConstValue::List(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(const_value_to_dyn_sol_value(item, inner)?);
-                }
-                Some(DynSolValue::Array(out))
+            Some(DynSolValue::Array(out))
+        }
+        (DynSolType::FixedArray(inner, len), ConstValue::List(items)) if items.len() == *len => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(const_value_to_dyn_sol_value(item, inner)?);
             }
-            _ => None,
-        },
-        DynSolType::FixedArray(inner, len) => match val {
-            ConstValue::List(items) if items.len() == *len => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(const_value_to_dyn_sol_value(item, inner)?);
-                }
-                Some(DynSolValue::FixedArray(out))
+            Some(DynSolValue::FixedArray(out))
+        }
+        (DynSolType::Tuple(elems), ConstValue::List(items)) if items.len() == elems.len() => {
+            let mut out = Vec::with_capacity(items.len());
+            for (item, ty) in items.iter().zip(elems.iter()) {
+                out.push(const_value_to_dyn_sol_value(item, ty)?);
             }
-            _ => None,
-        },
-        DynSolType::Tuple(elems) => match val {
-            ConstValue::List(items) if items.len() == elems.len() => {
-                let mut out = Vec::with_capacity(items.len());
-                for (item, ty) in items.iter().zip(elems.iter()) {
-                    out.push(const_value_to_dyn_sol_value(item, ty)?);
-                }
-                Some(DynSolValue::Tuple(out))
-            }
-            _ => None,
-        },
-        DynSolType::Function => None,
+            Some(DynSolValue::Tuple(out))
+        }
+        _ => None,
+    }
+}
+
+/// Zero-allocation check verifying whether a Stage-0 [`ConstValue`] is assignable to `sol`.
+///
+/// Validates exact integer bit widths, fixed byte lengths, and recursive array/tuple shapes
+/// without constructing temporary [`DynSolValue`] trees.
+#[must_use]
+pub fn const_value_matches_sol_type(val: &ConstValue, sol: &DynSolType) -> bool {
+    match (sol, val) {
+        (DynSolType::Address, ConstValue::Address(_))
+        | (DynSolType::Bool, ConstValue::Bool(_))
+        | (DynSolType::FixedBytes(32), ConstValue::Bytes32(_))
+        | (DynSolType::Bytes, ConstValue::Bytes(_) | ConstValue::Bytes32(_))
+        | (DynSolType::String, ConstValue::String(_)) => true,
+        (DynSolType::Uint(bits), val) => {
+            let u = match val {
+                ConstValue::Uint256(u) => *u,
+                ConstValue::Quantity(q) => q.raw(),
+                ConstValue::Bps(b) => U256::from(b.raw()),
+                _ => return false,
+            };
+            fits_unsigned_bits(u, *bits)
+        }
+        (DynSolType::Int(bits), val) => {
+            let i = match val {
+                ConstValue::Int256(i) => *i,
+                ConstValue::Tick(t) => match I256::try_from(*t) {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                },
+                ConstValue::Uint256(u) => match I256::try_from(*u) {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                },
+                _ => return false,
+            };
+            fits_signed_bits(i, *bits)
+        }
+        (DynSolType::FixedBytes(n), ConstValue::Bytes(raw)) => raw.len() == *n && *n <= 32,
+        (DynSolType::Array(inner), ConstValue::List(items)) => items
+            .iter()
+            .all(|item| const_value_matches_sol_type(item, inner)),
+        (DynSolType::FixedArray(inner, len), ConstValue::List(items)) => {
+            items.len() == *len
+                && items
+                    .iter()
+                    .all(|item| const_value_matches_sol_type(item, inner))
+        }
+        (DynSolType::Tuple(elems), ConstValue::List(items)) => {
+            items.len() == elems.len()
+                && items
+                    .iter()
+                    .zip(elems.iter())
+                    .all(|(item, ty)| const_value_matches_sol_type(item, ty))
+        }
+        _ => false,
     }
 }
 
@@ -1679,7 +1709,7 @@ pub fn const_value_to_dyn_sol_value(val: &ConstValue, sol: &DynSolType) -> Optio
 #[must_use]
 pub fn typed_value_matches_sol_type(val: &TypedValue, sol: &DynSolType) -> bool {
     if let Some(cv) = val.as_const() {
-        return const_value_to_dyn_sol_value(cv, sol).is_some();
+        return const_value_matches_sol_type(cv, sol);
     }
     if let Some(actual_sig) = val.abi_type.as_deref() {
         return DynSolType::parse(actual_sig)
@@ -1728,11 +1758,7 @@ const fn ir_type_matches_parsed_sol_type(ir_ty: IrType, parsed: &DynSolType) -> 
         DynSolType::FixedBytes(32) => matches!(ir_ty, IrType::Bytes32),
         DynSolType::Bytes => matches!(ir_ty, IrType::Bytes | IrType::Bytes32),
         DynSolType::String => matches!(ir_ty, IrType::Bytes),
-        DynSolType::FixedBytes(_)
-        | DynSolType::Array(_)
-        | DynSolType::FixedArray(_, _)
-        | DynSolType::Tuple(_)
-        | DynSolType::Function => false,
+        _ => false,
     }
 }
 

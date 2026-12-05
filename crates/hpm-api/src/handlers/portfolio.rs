@@ -21,6 +21,8 @@ use std::time::Instant;
 use alloy_eips::BlockNumberOrTag;
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse as _, Response};
 use hpm_accounting::{
     build_historical_analytics_export, export_historical_csv, export_historical_json,
 };
@@ -37,15 +39,15 @@ use hpm_indexer::{
 use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, SnapshotHeader};
 use hpm_runtime::runtime::populate_wallet_lot_ledger;
 use hpm_runtime::{AnalyzeWalletHistoryRequest, WalletAnalyticsBundle};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 use utoipa::IntoParams;
 
 use crate::config::RpcOverridePolicy;
 use crate::dto::{
-    AnalyzeRequest, AnalyzeResponse, HistoricalAnalyticsExportDto, PortfolioSnapshotDto,
-    PositionNodeDto, ProtocolCatalogResponse, SagaListResponse, SagaRecordDto, TaxLotDto,
-    parse_chain_param,
+    AnalyzeRequest, AnalyzeResponse, BlockRefDto, ClaimGraphSummaryDto, DualValuationDto,
+    HistoricalAnalyticsExportDto, PortfolioSnapshotDto, PositionNodeDto, ProtocolCatalogResponse,
+    SagaListResponse, SagaRecordDto, SignedBaseAmountWire, TaxLotDto, parse_chain_param,
 };
 use crate::error::{ApiError, ProblemDetailsDto, map_runtime_error};
 use crate::handlers::{
@@ -64,11 +66,35 @@ pub struct PositionsQuery {
     pub protocol: Option<String>,
 }
 
+/// Zero-copy borrowed serialization view of a filtered [`PortfolioSnapshotDto`] (exact wire parity
+/// with [`PortfolioSnapshotDto`] without deep-copying nested [`PositionNodeDto`] / [`BlockRefDto`]
+/// strings).
+#[derive(Serialize)]
+struct PortfolioSnapshotView<'a> {
+    schema_version: &'a str,
+    owner: &'a str,
+    base_currency: &'a str,
+    block_refs: &'a [&'a BlockRefDto],
+    observed_unix_ms: u64,
+    total_dual_valuation: &'a DualValuationDto,
+    total_principal_base: &'a SignedBaseAmountWire,
+    total_accrued_yield_base: &'a SignedBaseAmountWire,
+    total_incentives_base: &'a SignedBaseAmountWire,
+    total_fees_base: &'a SignedBaseAmountWire,
+    total_realized_pnl_base: &'a SignedBaseAmountWire,
+    total_unrealized_pnl_base: &'a SignedBaseAmountWire,
+    positions: &'a [&'a PositionNodeDto],
+    completeness: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_graph: Option<&'a ClaimGraphSummaryDto>,
+}
+
 /// Live & recursive nested claim-graph positions (`GET /v1/positions`).
 ///
 /// # Errors
 ///
-/// Returns [`ApiError::BadRequest`] if the optional `chain` query parameter is unrecognized.
+/// Returns [`ApiError::BadRequest`] if the optional `chain` query parameter is unrecognized, or
+/// [`ApiError::Internal`] if JSON serialization fails.
 #[utoipa::path(
     get,
     path = "/v1/positions",
@@ -83,8 +109,7 @@ pub async fn get_positions(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
     Query(query): Query<PositionsQuery>,
-) -> Result<Json<PortfolioSnapshotDto>, ApiError> {
-    let trace_id = extract_trace_id(ext.as_ref());
+) -> Result<Response, ApiError> {
     let chain_filter = if let Some(raw_chain) = query.chain.as_deref() {
         let Some(parsed) = parse_chain_param(raw_chain) else {
             return Err(ApiError::BadRequest {
@@ -92,7 +117,7 @@ pub async fn get_positions(
                 title: "Unsupported Chain Filter",
                 detail: format!("unrecognized chain filter `{raw_chain}`"),
                 instance: String::from("/v1/positions"),
-                trace_id,
+                trace_id: extract_trace_id(ext.as_ref()),
             });
         };
         Some(parsed)
@@ -100,40 +125,18 @@ pub async fn get_positions(
         None
     };
 
-    let (current, claim_graph) = state.portfolio_with_claim_graph();
-    Ok(Json(copy_portfolio_snapshot(
-        current.as_ref(),
-        claim_graph.as_deref(),
-        chain_filter,
-        query.protocol.as_deref(),
-    )))
-}
-
-fn copy_claim_graph_summary(
-    cg: &crate::dto::ClaimGraphSummaryDto,
-) -> crate::dto::ClaimGraphSummaryDto {
-    crate::dto::ClaimGraphSummaryDto {
-        base_currency: String::from(cg.base_currency.as_str()),
-        held_root_count: cg.held_root_count,
-        excluded_look_through_count: cg.excluded_look_through_count,
-        gross_mark_base: String::from(cg.gross_mark_base.as_str()),
-        gross_realizable_base: String::from(cg.gross_realizable_base.as_str()),
-        total_liabilities_base: String::from(cg.total_liabilities_base.as_str()),
-        net_mark_base: String::from(cg.net_mark_base.as_str()),
-        net_realizable_base: String::from(cg.net_realizable_base.as_str()),
-        capacity_haircut_base: String::from(cg.capacity_haircut_base.as_str()),
+    // Zero-copy fast path for unfiltered snapshots: serialize `Arc<PortfolioSnapshotDto>` directly
+    // without copying a single nested `PositionNodeDto` or `String`!
+    if chain_filter.is_none() && query.protocol.is_none() {
+        return Ok(Json(state.portfolio()).into_response());
     }
-}
 
-fn copy_portfolio_snapshot(
-    src: &PortfolioSnapshotDto,
-    accounting_graph: Option<&hpm_accounting::ClaimGraph>,
-    chain_filter: Option<hpm_domain::Chain>,
-    protocol_filter: Option<&str>,
-) -> PortfolioSnapshotDto {
-    let filtered = chain_filter.is_some() || protocol_filter.is_some();
+    let (current, claim_graph) = state.portfolio_with_claim_graph();
+    let src = current.as_ref();
+    let protocol_filter = query.protocol.as_deref();
     let chain_slug = chain_filter.map(hpm_domain::Chain::slug);
-    let positions: Vec<PositionNodeDto> = src
+
+    let positions: Vec<&PositionNodeDto> = src
         .positions
         .iter()
         .filter(|pos| {
@@ -141,22 +144,12 @@ fn copy_portfolio_snapshot(
             let proto_ok = protocol_filter.is_none_or(|p| pos.protocol.eq_ignore_ascii_case(p));
             chain_ok && proto_ok
         })
-        .map(copy_position_node)
         .collect();
 
-    let block_refs: Vec<crate::dto::BlockRefDto> = src
+    let block_refs: Vec<&BlockRefDto> = src
         .block_refs
         .iter()
         .filter(|b| chain_slug.is_none_or(|c| b.chain.eq_ignore_ascii_case(c)))
-        .map(|b| crate::dto::BlockRefDto {
-            chain: String::from(b.chain.as_str()),
-            chain_id: b.chain_id,
-            number: b.number,
-            hash: String::from(b.hash.as_str()),
-            parent_hash: String::from(b.parent_hash.as_str()),
-            state_root: String::from(b.state_root.as_str()),
-            timestamp: b.timestamp,
-        })
         .collect();
 
     let source_has_liabilities_or_haircut = has_source_liabilities_or_haircut(src);
@@ -164,24 +157,8 @@ fn copy_portfolio_snapshot(
         && block_refs.len() == src.block_refs.len()
         && (!src.positions.is_empty() || !source_has_liabilities_or_haircut);
 
-    if !filtered || (accounting_graph.is_none() && retained_entire_snapshot) {
-        return PortfolioSnapshotDto {
-            schema_version: String::from(src.schema_version.as_str()),
-            owner: String::from(src.owner.as_str()),
-            base_currency: String::from(src.base_currency.as_str()),
-            block_refs,
-            observed_unix_ms: src.observed_unix_ms,
-            total_dual_valuation: copy_dual_valuation(&src.total_dual_valuation),
-            total_principal_base: copy_signed_amt(&src.total_principal_base),
-            total_accrued_yield_base: copy_signed_amt(&src.total_accrued_yield_base),
-            total_incentives_base: copy_signed_amt(&src.total_incentives_base),
-            total_fees_base: copy_signed_amt(&src.total_fees_base),
-            total_realized_pnl_base: copy_signed_amt(&src.total_realized_pnl_base),
-            total_unrealized_pnl_base: copy_signed_amt(&src.total_unrealized_pnl_base),
-            positions,
-            completeness: String::from(src.completeness.as_str()),
-            claim_graph: src.claim_graph.as_ref().map(copy_claim_graph_summary),
-        };
+    if claim_graph.is_none() && retained_entire_snapshot {
+        return Ok(Json(current).into_response());
     }
 
     let denom = src.total_principal_base.denom.as_str();
@@ -193,41 +170,57 @@ fn copy_portfolio_snapshot(
     let total_realized_pnl_base = sum_filtered_signed(&positions, denom, |p| &p.realized_pnl_base);
     let total_unrealized_pnl_base =
         sum_filtered_signed(&positions, denom, |p| &p.unrealized_pnl_base);
-    let (total_dual_valuation, claim_graph) = rebuild_filtered_valuation_and_claim_graph(
-        src,
-        accounting_graph,
-        chain_filter,
-        protocol_filter,
-        &positions,
-        block_refs.len(),
-    );
+    let (computed_dual_valuation, filtered_claim_graph) =
+        rebuild_filtered_valuation_and_claim_graph(
+            src,
+            claim_graph.as_deref(),
+            chain_filter,
+            protocol_filter,
+            &positions,
+            block_refs.len(),
+        );
 
-    PortfolioSnapshotDto {
-        schema_version: String::from(src.schema_version.as_str()),
-        owner: String::from(src.owner.as_str()),
-        base_currency: String::from(src.base_currency.as_str()),
-        block_refs,
+    let view = PortfolioSnapshotView {
+        schema_version: src.schema_version.as_str(),
+        owner: src.owner.as_str(),
+        base_currency: src.base_currency.as_str(),
+        block_refs: block_refs.as_slice(),
         observed_unix_ms: src.observed_unix_ms,
-        total_dual_valuation,
-        total_principal_base,
-        total_accrued_yield_base,
-        total_incentives_base,
-        total_fees_base,
-        total_realized_pnl_base,
-        total_unrealized_pnl_base,
-        positions,
-        completeness: String::from(src.completeness.as_str()),
-        claim_graph,
-    }
+        total_dual_valuation: computed_dual_valuation
+            .as_ref()
+            .unwrap_or(&src.total_dual_valuation),
+        total_principal_base: &total_principal_base,
+        total_accrued_yield_base: &total_accrued_yield_base,
+        total_incentives_base: &total_incentives_base,
+        total_fees_base: &total_fees_base,
+        total_realized_pnl_base: &total_realized_pnl_base,
+        total_unrealized_pnl_base: &total_unrealized_pnl_base,
+        positions: positions.as_slice(),
+        completeness: src.completeness.as_str(),
+        claim_graph: filtered_claim_graph.as_ref(),
+    };
+
+    let body = serde_json::to_vec(&view).map_err(|err| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: format!("failed serializing filtered portfolio snapshot: {err}"),
+        instance: String::from("/v1/positions"),
+        trace_id: extract_trace_id(ext.as_ref()),
+    })?;
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(resp)
 }
 
 fn sum_filtered_signed(
-    positions: &[PositionNodeDto],
+    positions: &[&PositionNodeDto],
     denom: &str,
-    field: impl Fn(&PositionNodeDto) -> &crate::dto::SignedBaseAmountWire,
-) -> crate::dto::SignedBaseAmountWire {
+    field: impl Fn(&PositionNodeDto) -> &SignedBaseAmountWire,
+) -> SignedBaseAmountWire {
     let mut sum = 0i128;
-    for pos in positions {
+    for &pos in positions {
         if pos.is_look_through_only {
             continue;
         }
@@ -236,7 +229,7 @@ fn sum_filtered_signed(
         }
     }
     let raw = format!("{sum}");
-    crate::dto::SignedBaseAmountWire {
+    SignedBaseAmountWire {
         denom: String::from(denom),
         display: String::from(raw.as_str()),
         raw_signed: raw,
@@ -267,7 +260,7 @@ struct FilteredTotals {
     leak: alloy_primitives::U256,
 }
 
-fn accumulate_filtered_totals(positions: &[PositionNodeDto]) -> FilteredTotals {
+fn accumulate_filtered_totals(positions: &[&PositionNodeDto]) -> FilteredTotals {
     let mut acc = FilteredTotals {
         held_root_count: 0,
         excluded_look_through_count: 0,
@@ -280,7 +273,7 @@ fn accumulate_filtered_totals(positions: &[PositionNodeDto]) -> FilteredTotals {
         gas_cost: alloy_primitives::U256::ZERO,
         leak: alloy_primitives::U256::ZERO,
     };
-    for pos in positions {
+    for &pos in positions {
         if pos.is_look_through_only {
             acc.excluded_look_through_count = acc.excluded_look_through_count.saturating_add(1);
             continue;
@@ -431,18 +424,14 @@ fn rebuild_filtered_valuation_and_claim_graph(
     accounting_graph: Option<&hpm_accounting::ClaimGraph>,
     chain_filter: Option<hpm_domain::Chain>,
     protocol_filter: Option<&str>,
-    positions: &[PositionNodeDto],
+    positions: &[&PositionNodeDto],
     filtered_block_refs_len: usize,
-) -> (
-    crate::dto::DualValuationDto,
-    Option<crate::dto::ClaimGraphSummaryDto>,
-) {
+) -> (Option<DualValuationDto>, Option<ClaimGraphSummaryDto>) {
     let acc = accumulate_filtered_totals(positions);
     if let Some(graph) = accounting_graph {
         return match graph.compute_scoped_nav(chain_filter, protocol_filter) {
             Ok(nav) => {
-                let scoped_cg =
-                    crate::dto::ClaimGraphSummaryDto::from_accounting(graph.base_currency(), &nav);
+                let scoped_cg = ClaimGraphSummaryDto::from_accounting(graph.base_currency(), &nav);
                 let full_unchanged = positions.len() == src.positions.len()
                     && filtered_block_refs_len == src.block_refs.len()
                     && src
@@ -450,18 +439,22 @@ fn rebuild_filtered_valuation_and_claim_graph(
                         .as_ref()
                         .is_some_and(|orig| orig == &scoped_cg);
                 let dv = if full_unchanged {
-                    copy_dual_valuation(&src.total_dual_valuation)
+                    None
                 } else {
-                    build_filtered_dual_valuation(
+                    Some(build_filtered_dual_valuation(
                         src.base_currency.as_str(),
                         &acc,
                         Some(nav.deducted_liabilities_base),
-                    )
+                    ))
                 };
                 (dv, Some(scoped_cg))
             }
             Err(_) => (
-                build_filtered_dual_valuation(src.base_currency.as_str(), &acc, None),
+                Some(build_filtered_dual_valuation(
+                    src.base_currency.as_str(),
+                    &acc,
+                    None,
+                )),
                 None,
             ),
         };
@@ -469,7 +462,11 @@ fn rebuild_filtered_valuation_and_claim_graph(
 
     if has_source_liabilities_or_haircut(src) {
         return (
-            build_filtered_dual_valuation(src.base_currency.as_str(), &acc, None),
+            Some(build_filtered_dual_valuation(
+                src.base_currency.as_str(),
+                &acc,
+                None,
+            )),
             None,
         );
     }
@@ -479,92 +476,18 @@ fn rebuild_filtered_valuation_and_claim_graph(
         &acc,
         Some(alloy_primitives::U256::ZERO),
     );
-    let cg = src
-        .claim_graph
-        .as_ref()
-        .map(|_| crate::dto::ClaimGraphSummaryDto {
-            base_currency: String::from(src.base_currency.as_str()),
-            held_root_count: acc.held_root_count,
-            excluded_look_through_count: acc.excluded_look_through_count,
-            gross_mark_base: format!("{}", acc.gross_mark),
-            gross_realizable_base: format!("{}", acc.gross_realizable),
-            total_liabilities_base: String::from("0"),
-            net_mark_base: format!("{}", acc.gross_mark),
-            net_realizable_base: format!("{}", acc.gross_realizable),
-            capacity_haircut_base: String::from("0"),
-        });
-    (dv, cg)
-}
-
-fn copy_signed_amt(a: &crate::dto::SignedBaseAmountWire) -> crate::dto::SignedBaseAmountWire {
-    crate::dto::SignedBaseAmountWire {
-        denom: String::from(a.denom.as_str()),
-        raw_signed: String::from(a.raw_signed.as_str()),
-        display: String::from(a.display.as_str()),
-    }
-}
-
-fn copy_dual_valuation(d: &crate::dto::DualValuationDto) -> crate::dto::DualValuationDto {
-    crate::dto::DualValuationDto {
-        base_currency: String::from(d.base_currency.as_str()),
-        mark_outcome: String::from(d.mark_outcome.as_str()),
-        unwind_outcome: String::from(d.unwind_outcome.as_str()),
-        onchain_mark_base: d.onchain_mark_base.as_deref().map(String::from),
-        swap_realizable_base: d.swap_realizable_base.as_deref().map(String::from),
-        joint_realizable_base: d.joint_realizable_base.as_deref().map(String::from),
-        inefficiency_gap_base: d.inefficiency_gap_base.as_deref().map(String::from),
-        inefficiency_gap_bps: d.inefficiency_gap_bps,
-        friction_breakdown: crate::dto::FrictionBreakdownDto {
-            slippage_base: String::from(d.friction_breakdown.slippage_base.as_str()),
-            protocol_exit_fees_base: String::from(
-                d.friction_breakdown.protocol_exit_fees_base.as_str(),
-            ),
-            gas_cost_base: String::from(d.friction_breakdown.gas_cost_base.as_str()),
-            unexplained_leak_base: String::from(
-                d.friction_breakdown.unexplained_leak_base.as_str(),
-            ),
-        },
-        status: String::from(d.status.as_str()),
-        completeness: String::from(d.completeness.as_str()),
-    }
-}
-
-fn copy_position_node(n: &PositionNodeDto) -> PositionNodeDto {
-    PositionNodeDto {
-        position_id: String::from(n.position_id.as_str()),
-        label: String::from(n.label.as_str()),
-        chain: String::from(n.chain.as_str()),
-        protocol: String::from(n.protocol.as_str()),
-        layer_depth: n.layer_depth,
-        layer_kind: String::from(n.layer_kind.as_str()),
-        is_look_through_only: n.is_look_through_only,
-        receipt_asset: String::from(n.receipt_asset.as_str()),
-        receipt_quantity_raw: String::from(n.receipt_quantity_raw.as_str()),
-        base_currency: String::from(n.base_currency.as_str()),
-        principal_base: copy_signed_amt(&n.principal_base),
-        accrued_yield_base: copy_signed_amt(&n.accrued_yield_base),
-        incentives_base: copy_signed_amt(&n.incentives_base),
-        fees_base: copy_signed_amt(&n.fees_base),
-        realized_pnl_base: copy_signed_amt(&n.realized_pnl_base),
-        unrealized_pnl_base: copy_signed_amt(&n.unrealized_pnl_base),
-        yield_breakdown: n
-            .yield_breakdown
-            .iter()
-            .map(|y| crate::dto::YieldBreakdownItemDto {
-                kind: String::from(y.kind.as_str()),
-                source_asset: y.source_asset.as_deref().map(String::from),
-                amount_base: copy_signed_amt(&y.amount_base),
-            })
-            .collect(),
-        dual_valuation: copy_dual_valuation(&n.dual_valuation),
-        health_factor_bps: n.health_factor_bps,
-        risk_flags: n
-            .risk_flags
-            .iter()
-            .map(|f| String::from(f.as_str()))
-            .collect(),
-        children: n.children.iter().map(copy_position_node).collect(),
-    }
+    let cg = src.claim_graph.as_ref().map(|_| ClaimGraphSummaryDto {
+        base_currency: String::from(src.base_currency.as_str()),
+        held_root_count: acc.held_root_count,
+        excluded_look_through_count: acc.excluded_look_through_count,
+        gross_mark_base: format!("{}", acc.gross_mark),
+        gross_realizable_base: format!("{}", acc.gross_realizable),
+        total_liabilities_base: String::from("0"),
+        net_mark_base: format!("{}", acc.gross_mark),
+        net_realizable_base: format!("{}", acc.gross_realizable),
+        capacity_haircut_base: String::from("0"),
+    });
+    (Some(dv), cg)
 }
 
 /// Live `ADR-025` declarative `.hcl` protocol & provider module registry (`GET /v1/protocols`).
@@ -1533,5 +1456,42 @@ fn parse_cost_basis(
             instance: String::from(instance),
             trace_id: String::from(trace_id),
         }),
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use alloy_primitives::Address;
+
+    use super::PortfolioSnapshotView;
+    use crate::state::{default_base_usdc, empty_portfolio_snapshot};
+
+    #[test]
+    fn portfolio_snapshot_view_serializes_identically_to_dto() {
+        let dto = empty_portfolio_snapshot(Address::ZERO, default_base_usdc(), 1_795_876_200_000);
+        let block_refs: Vec<_> = dto.block_refs.iter().collect();
+        let positions: Vec<_> = dto.positions.iter().collect();
+        let view = PortfolioSnapshotView {
+            schema_version: dto.schema_version.as_str(),
+            owner: dto.owner.as_str(),
+            base_currency: dto.base_currency.as_str(),
+            block_refs: block_refs.as_slice(),
+            observed_unix_ms: dto.observed_unix_ms,
+            total_dual_valuation: &dto.total_dual_valuation,
+            total_principal_base: &dto.total_principal_base,
+            total_accrued_yield_base: &dto.total_accrued_yield_base,
+            total_incentives_base: &dto.total_incentives_base,
+            total_fees_base: &dto.total_fees_base,
+            total_realized_pnl_base: &dto.total_realized_pnl_base,
+            total_unrealized_pnl_base: &dto.total_unrealized_pnl_base,
+            positions: positions.as_slice(),
+            completeness: dto.completeness.as_str(),
+            claim_graph: dto.claim_graph.as_ref(),
+        };
+        assert_eq!(
+            serde_json::to_vec(&view).ok(),
+            serde_json::to_vec(&dto).ok(),
+            "PortfolioSnapshotView must serialize byte-for-byte identically to PortfolioSnapshotDto"
+        );
     }
 }

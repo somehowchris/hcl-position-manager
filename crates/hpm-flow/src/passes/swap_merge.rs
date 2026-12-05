@@ -23,8 +23,8 @@ use smallvec::{SmallVec, smallvec};
 use crate::dag::{FlowDagArena, FlowNodePayload, FlowVertex, MakinaLockStatus};
 use crate::error::FlowGraphError;
 use crate::passes::{
-    AvailabilityKey, CustodyKey, FlowPlannerConfig, OptimizationAccumulator, SwapConsolidation,
-    SwapGroupFeeDelta, SwapGroupQuote, SwapMergePolicy, SwapQuoteProvenance,
+    AvailabilityKey, CustodyKeyRef, FlowPlannerConfig, OptimizationAccumulator, SwapConsolidation,
+    SwapGroupFeeDelta, SwapGroupQuote, SwapMergePolicy, SwapQuoteProvenance, TopologyChange,
 };
 
 /// Conservative per-extra-leg gas overhead saved by consolidating same-pair swaps in one route.
@@ -40,64 +40,128 @@ pub fn run_pass3_swap_merge(
     config: &FlowPlannerConfig,
     acc: &mut OptimizationAccumulator,
 ) -> Result<(), FlowGraphError> {
-    type SwapKey = (
-        Chain,
-        CustodyKey,
-        u16,
-        AvailabilityKey,
-        AssetId,
-        AssetId,
-        u32,
-    );
+    let mut cached_topo = None;
+    run_pass3_swap_merge_with_topo(arena, config, acc, &mut cached_topo)
+}
 
-    let mut groups: BTreeMap<SwapKey, Vec<GraphIdx>> = BTreeMap::new();
+struct SwapGroupBucket {
+    chain: Chain,
+    asset_in: AssetId,
+    asset_out: AssetId,
+    max_slippage_bps: u32,
+    members: Vec<GraphIdx>,
+}
 
-    for vertex in arena.vertices() {
-        if !vertex.is_active() || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf {
-            continue;
-        }
-        if let FlowNodePayload::SwapLeg {
-            asset_in,
-            asset_out,
-            amount_in,
-            exact_min_amount_out,
-            max_slippage_bps,
-            ..
-        } = vertex.payload
-        {
-            if amount_in == 0 || exact_min_amount_out.is_some_and(|v| u128::try_from(v).is_err()) {
+/// Runs Pass 3 while reusing and maintaining `cached_topo`, recomputing topological order and
+/// forward adjacency only when a swap group actually consolidates.
+pub(crate) fn run_pass3_swap_merge_with_topo(
+    arena: &mut FlowDagArena,
+    config: &FlowPlannerConfig,
+    acc: &mut OptimizationAccumulator,
+    cached_topo: &mut Option<Vec<GraphIdx>>,
+) -> Result<(), FlowGraphError> {
+    let grouped: Vec<SwapGroupBucket> = {
+        type SwapKey<'a> = (
+            Chain,
+            CustodyKeyRef<'a>,
+            u16,
+            AvailabilityKey,
+            AssetId,
+            AssetId,
+            u32,
+        );
+
+        let mut groups: BTreeMap<SwapKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
+
+        for vertex in arena.vertices() {
+            if !vertex.is_active() || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf {
                 continue;
             }
-            let key = (
-                vertex.chain,
-                CustodyKey::from_vertex(vertex),
-                vertex.wave,
-                AvailabilityKey::from(vertex.availability),
+            if let FlowNodePayload::SwapLeg {
                 asset_in,
                 asset_out,
+                amount_in,
+                exact_min_amount_out,
                 max_slippage_bps,
-            );
-            groups.entry(key).or_default().push(vertex.idx);
+                ..
+            } = vertex.payload
+            {
+                if amount_in == 0
+                    || exact_min_amount_out.is_some_and(|v| u128::try_from(v).is_err())
+                {
+                    continue;
+                }
+                let key = (
+                    vertex.chain,
+                    CustodyKeyRef::from_vertex(vertex),
+                    vertex.wave,
+                    AvailabilityKey::from(vertex.availability),
+                    asset_in,
+                    asset_out,
+                    max_slippage_bps,
+                );
+                groups.entry(key).or_default().push(vertex.idx);
+            }
         }
+        groups
+            .into_iter()
+            .filter(|(_, members)| members.len() >= 2)
+            .map(
+                |(
+                    (chain, _custody, _wave, _avail, asset_in, asset_out, max_slippage_bps),
+                    members,
+                )| {
+                    SwapGroupBucket {
+                        chain,
+                        asset_in,
+                        asset_out,
+                        max_slippage_bps,
+                        members,
+                    }
+                },
+            )
+            .collect()
+    };
+
+    if grouped.is_empty() {
+        return Ok(());
     }
 
-    for ((chain, _custody, _wave, _avail, asset_in, asset_out, max_slippage_bps), mut members) in
-        groups
-    {
-        if members.len() < 2 {
+    let mut cached_out_adj: Option<Vec<SmallVec<[usize; 4]>>> = None;
+
+    for mut group in grouped {
+        group.members.sort_unstable();
+
+        // Populate verified topological order & out-adjacency once, refreshing only after a merge.
+        if cached_topo.is_none() {
+            match arena.topo_order_verified() {
+                Ok(topo) => *cached_topo = Some(topo),
+                Err(_) => continue,
+            }
+        }
+        let Some(topo) = cached_topo.as_deref() else {
+            continue;
+        };
+        let out_adj = cached_out_adj.get_or_insert_with(|| arena.build_out_adjacency());
+
+        if !is_group_merge_cycle_safe(arena.node_count(), topo, out_adj, &group.members) {
             continue;
         }
-        members.sort_unstable();
-        try_consolidate_group(
+
+        if try_consolidate_group(
             arena,
             config,
             acc,
-            chain,
-            asset_in,
-            asset_out,
-            max_slippage_bps,
-            &members,
-        )?;
+            group.chain,
+            group.asset_in,
+            group.asset_out,
+            group.max_slippage_bps,
+            &group.members,
+        )? == TopologyChange::Mutated
+        {
+            *cached_topo = None;
+            cached_out_adj = None;
+        }
     }
 
     Ok(())
@@ -226,11 +290,7 @@ fn try_consolidate_group(
     asset_out: AssetId,
     max_slippage_bps: u32,
     members: &[GraphIdx],
-) -> Result<(), FlowGraphError> {
-    if !is_group_merge_cycle_safe(arena, members) {
-        return Ok(());
-    }
-
+) -> Result<TopologyChange, FlowGraphError> {
     let mut weights: Vec<u128> = Vec::with_capacity(members.len());
     let mut child_mins: Vec<u128> = Vec::with_capacity(members.len());
     let mut total_in: u128 = 0;
@@ -256,7 +316,7 @@ fn try_consolidate_group(
         let effective_min_out = match exact_min_amount_out {
             Some(exact) => {
                 let Ok(exact_u128) = u128::try_from(exact) else {
-                    return Ok(());
+                    return Ok(TopologyChange::Unchanged);
                 };
                 min_amount_out.max(exact_u128)
             }
@@ -275,7 +335,7 @@ fn try_consolidate_group(
     }
 
     if weights.len() < 2 || total_in == 0 {
-        return Ok(());
+        return Ok(TopologyChange::Unchanged);
     }
 
     // 1. Require pinned joint quote (never silently execute isolated-sum estimates!).
@@ -290,7 +350,7 @@ fn try_consolidate_group(
         max_single_gas,
         weights.len(),
     ) else {
-        return Ok(());
+        return Ok(TopologyChange::Unchanged);
     };
 
     let Some((sealed_aggregate_floor, allocations, remainder)) =
@@ -304,7 +364,7 @@ fn try_consolidate_group(
             total_in,
         )?
     else {
-        return Ok(());
+        return Ok(TopologyChange::Unchanged);
     };
 
     let gas_saved = isolated_gas_sum
@@ -351,7 +411,7 @@ struct ConsolidatedSwapSpec<'a> {
 
 fn build_consolidated_swap_vertex(
     arena: &FlowDagArena,
-    rep_template: FlowVertex,
+    rep: &FlowVertex,
     group_num: u32,
     spec: &ConsolidatedSwapSpec<'_>,
 ) -> FlowVertex {
@@ -362,18 +422,18 @@ fn build_consolidated_swap_vertex(
         chain: spec.chain,
         position_id: None,
         pool_id: None,
-        target: rep_template.target,
-        sender: rep_template.sender,
-        executor: rep_template.executor,
-        wave: rep_template.wave,
-        batch_id: rep_template.batch_id,
+        target: rep.target,
+        sender: rep.sender,
+        executor: rep.executor,
+        wave: rep.wave,
+        batch_id: rep.batch_id,
         bundle_id: None,
         produced_boundary: None,
-        required_boundaries: rep_template.required_boundaries,
-        stage: rep_template.stage,
-        availability: rep_template.availability,
+        required_boundaries: SmallVec::new(),
+        stage: rep.stage,
+        availability: rep.availability,
         state: NodeStateDto::Ready,
-        custody: rep_template.custody,
+        custody: rep.custody.clone(),
         resources: SmallVec::new(),
         entitlements: SmallVec::new(),
         token_in: smallvec![TokenAmountDto {
@@ -392,7 +452,7 @@ fn build_consolidated_swap_vertex(
             display: format!("min_out {}", spec.sealed_aggregate_floor),
         }),
         makina_lock: MakinaLockStatus::Unlocked,
-        pre_async_safety: rep_template.pre_async_safety,
+        pre_async_safety: rep.pre_async_safety,
         payload: FlowNodePayload::SwapLeg {
             asset_in: spec.asset_in,
             asset_out: spec.asset_out,
@@ -404,7 +464,7 @@ fn build_consolidated_swap_vertex(
             max_slippage_bps: spec.max_slippage_bps,
             isolated_gas_units: spec.quote.merged_gas_units,
         },
-        source_span: rep_template.source_span,
+        source_span: rep.source_span,
     };
 
     for &m_idx in spec.members {
@@ -432,15 +492,17 @@ fn materialize_consolidated_swap(
     arena: &mut FlowDagArena,
     acc: &mut OptimizationAccumulator,
     spec: ConsolidatedSwapSpec<'_>,
-) -> Result<(), FlowGraphError> {
+) -> Result<TopologyChange, FlowGraphError> {
     let Some(&rep_idx) = spec.members.first() else {
-        return Ok(());
-    };
-    let Some(rep_template) = arena.get(rep_idx).cloned() else {
-        return Ok(());
+        return Ok(TopologyChange::Unchanged);
     };
     let group_num = acc.merged_swap_groups;
-    let consolidated_vertex = build_consolidated_swap_vertex(arena, rep_template, group_num, &spec);
+    let consolidated_vertex = {
+        let Some(rep) = arena.get(rep_idx) else {
+            return Ok(TopologyChange::Unchanged);
+        };
+        build_consolidated_swap_vertex(arena, rep, group_num, &spec)
+    };
     let consolidated_idx = arena.push_vertex(consolidated_vertex)?;
 
     let mut replacements: BTreeMap<GraphIdx, GraphIdx> = BTreeMap::new();
@@ -479,14 +541,18 @@ fn materialize_consolidated_swap(
         quote_provenance: spec.quote_provenance,
     });
 
-    Ok(())
+    Ok(TopologyChange::Mutated)
 }
 
 /// Linear `O(V + E)` cycle-freedom guard verifying no directed path connects any two distinct
 /// members in `members`.
-fn is_group_merge_cycle_safe(arena: &FlowDagArena, members: &[GraphIdx]) -> bool {
-    let n = arena.node_count();
-    let mut is_member = vec![false; n];
+fn is_group_merge_cycle_safe(
+    node_count: usize,
+    topo: &[GraphIdx],
+    out_adj: &[SmallVec<[usize; 4]>],
+    members: &[GraphIdx],
+) -> bool {
+    let mut is_member = vec![false; node_count];
     for &m in members {
         if let Ok(i) = usize::try_from(m.0)
             && let Some(slot) = is_member.get_mut(i)
@@ -495,13 +561,9 @@ fn is_group_merge_cycle_safe(arena: &FlowDagArena, members: &[GraphIdx]) -> bool
         }
     }
 
-    let Ok(topo) = arena.topo_order_verified() else {
-        return false;
-    };
-    let out_adj = arena.build_out_adjacency();
-    let mut reached_from_member = vec![false; n];
+    let mut reached_from_member = vec![false; node_count];
 
-    for u in topo {
+    for &u in topo {
         let Ok(u_i) = usize::try_from(u.0) else {
             continue;
         };

@@ -44,8 +44,9 @@ pub use compiler::{
     compile_source,
 };
 pub use contracts::{
-    CallContext, CompiledContract, ContractSource, ResolvedAbiCall, const_value_to_dyn_sol_value,
-    ir_type_matches_sol_type, sol_type_to_ir_type, typed_value_matches_sol_type,
+    CallContext, CompiledContract, ContractSource, ResolvedAbiCall, const_value_matches_sol_type,
+    const_value_to_dyn_sol_value, ir_type_matches_sol_type, sol_type_to_ir_type,
+    typed_value_matches_sol_type,
 };
 pub use eval::{
     ActionOutputSlot, AssetDef, BUILTIN_SPECS, BuiltinSpec, CompoundMathError, CompoundSweepError,
@@ -64,7 +65,31 @@ pub use resolve::{ResolveError, TransitionResolver};
 pub use schema::{BLOCK_SCHEMAS, BlockSchemaSpec};
 pub use schema::{FileKind, check_block_tree};
 pub use template::extract_module_import_sources;
-pub use v2::{CompileOutcomeAny, CompiledFile, CompiledStrategy, compile_any};
+pub use v2::{CompileOutcomeAny, CompiledFile, CompiledStrategy, compile_any, compile_any_parsed};
+
+/// Computes the 32-byte BLAKE3 digest of `bytes` (e.g., for document/binding cache keys).
+#[must_use]
+pub fn blake3_hash_bytes(bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(bytes).as_bytes()
+}
+
+/// Computes a canonical length-delimited 32-byte BLAKE3 digest of a string key/value map
+/// with zero intermediate heap allocations.
+#[must_use]
+pub fn blake3_hash_str_map(map: &std::collections::BTreeMap<String, String>) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    let count = u64::try_from(map.len()).unwrap_or(u64::MAX);
+    hasher.update(&count.to_le_bytes());
+    for (k, v) in map {
+        let k_len = u64::try_from(k.len()).unwrap_or(u64::MAX);
+        let v_len = u64::try_from(v.len()).unwrap_or(u64::MAX);
+        hasher.update(&k_len.to_le_bytes());
+        hasher.update(k.as_bytes());
+        hasher.update(&v_len.to_le_bytes());
+        hasher.update(v.as_bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
 
 /// Canonical schema version supported by the HCL compiler frontend.
 pub const COMPILER_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;

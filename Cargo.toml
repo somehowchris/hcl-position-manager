@@ -23,11 +23,17 @@ members = [
     "crates/hpm-api",
     "crates/hpm-wasm",
     "crates/hpm-fork-proofs",
+    # Phase 7 Reth ExEx live simulation, indexing & sentinel stack (Wave P7-0)
+    "crates/hpm-exex-core",
+    "crates/hpm-nitro-adapter",
+    "crates/hpm-exex-indexer",
+    "crates/hpm-exex-sentinel",
     # CLI, SDK examples & automation
     "bins/hpm-cli",
     "examples/rust",
     "xtask",
 ]
+exclude = ["integrations/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -54,16 +60,26 @@ hpm-sim = { path = "crates/hpm-sim" }
 hpm-accounting = { path = "crates/hpm-accounting" }
 hpm-bridge = { path = "crates/hpm-bridge" }
 hpm-exec = { path = "crates/hpm-exec" }
+hpm-exex-core = { path = "crates/hpm-exex-core" }
+hpm-nitro-adapter = { path = "crates/hpm-nitro-adapter" }
+hpm-exex-indexer = { path = "crates/hpm-exex-indexer" }
+hpm-exex-sentinel = { path = "crates/hpm-exex-sentinel" }
 hpm-runtime = { path = "crates/hpm-runtime", default-features = false }
 hpm-api = { path = "crates/hpm-api" }
 
-# === Qualified EVM / REVM / Alloy / Base Stack (Single Family, Zero secp256k1) ===
+# === Qualified EVM / evm2 / REVM / Alloy / Base Stack (Single Family, Zero secp256k1/GMP) ===
+evm2 = { version = "=1.0.0", default-features = false, features = ["std", "map-foldhash", "parse", "asm-keccak", "c-kzg", "blst", "portable"] }
 revm = { version = "=43.0.3", default-features = false, features = ["std", "c-kzg", "blst", "portable", "memory_limit"] }
-revm-inspectors = { version = "=0.43.0", default-features = false, features = ["std"] }
 alloy-evm = { version = "=0.39.0", default-features = false, features = ["std"] }
-# Base precompiles (B20, policy and activation registries) arrive through base-common-evm. The rev is the
-# commit base-anvil v1.5.1 is built from (`BASE_NODE_COMMIT` in scripts/base-anvil/install.sh); re-pin both
-# together on every Base upgrade. `default-features = false` keeps C secp256k1 out of the build.
+# Engine-neutral Base crates (genesis, l1-fees, flz, consensus) power native evm2 OP/Base execution.
+# Base precompiles (B20, policy and activation registries) arrive through quarantined base-common-evm
+# until base/base PR #6268 + base-anvil move to evm2 1.0.0. The rev is the commit base-anvil v1.5.1
+# is built from (`BASE_NODE_COMMIT` in scripts/base-anvil/install.sh); re-pin both together on every
+# Base upgrade. `default-features = false` keeps C secp256k1 out of the build.
+base-common-genesis = { git = "https://github.com/base/base", rev = "990694fce8f1358b71cf0854e871f74e2a3e2cb9", default-features = false }
+base-common-l1-fees = { git = "https://github.com/base/base", rev = "990694fce8f1358b71cf0854e871f74e2a3e2cb9", default-features = false }
+base-common-flz = { git = "https://github.com/base/base", rev = "990694fce8f1358b71cf0854e871f74e2a3e2cb9", default-features = false }
+base-common-consensus = { git = "https://github.com/base/base", rev = "990694fce8f1358b71cf0854e871f74e2a3e2cb9", default-features = false }
 base-common-evm = { git = "https://github.com/base/base", rev = "990694fce8f1358b71cf0854e871f74e2a3e2cb9", default-features = false }
 base-common-chains = { git = "https://github.com/base/base", rev = "990694fce8f1358b71cf0854e871f74e2a3e2cb9", default-features = false }
 
@@ -73,7 +89,7 @@ alloy-dyn-abi = { version = "1.7.3", default-features = false, features = ["std"
 alloy-sol-types = { version = "1.7.3", default-features = false, features = ["std"] }
 
 alloy-consensus = { version = "=2.5.0", default-features = false, features = ["std"] }
-alloy-eip7928 = { version = "=0.4.11", default-features = false }
+alloy-eip7928 = { version = "=0.4.13", default-features = false }
 alloy-eips = { version = "=2.5.0", default-features = false, features = ["std"] }
 alloy-rpc-client = { version = "=2.5.0", default-features = false, features = ["reqwest"] }
 alloy-transport-http = { version = "=2.5.0", default-features = false }
@@ -91,6 +107,11 @@ alloy-signer-local = { version = "=2.5.0", default-features = false, features = 
 hcl-edit = "0.9.7"
 blake3 = "1.8"
 sha2 = "0.10.9"
+hmac = "0.12.1"
+subtle = "2.6.1"
+base64 = "0.22.1"
+k256 = { version = "0.13.4", default-features = false, features = ["ecdsa", "sha256"] }
+brotli = { version = "8.0.2", default-features = false, features = ["std"] }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -112,6 +133,7 @@ redb = "5.0.0"
 scc = "3.9.3"
 clarabel = { version = "0.11.1", default-features = false }
 tokio = { version = "1.48", default-features = false, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "net", "io-util", "signal"] }
+tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect", "handshake", "stream"] }
 
 # === CLI, API & Tooling ===
 clap = { version = "4.5", features = ["derive", "env"] }
@@ -227,6 +249,12 @@ debug = false
 
 [profile.bench]
 debug = true
+
+[profile.maxperf]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+incremental = false
 
 [profile.wasm-release]
 inherits = "release"

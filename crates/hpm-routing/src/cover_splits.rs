@@ -193,9 +193,21 @@ impl<'a, 'p> GridSearch<'a, 'p> {
                         .zip(legs.iter())
                         .all(|((a, _), (b, _))| a.path.hops == b.path.hops)
             });
-            let would_improve = existing
-                .and_then(|index| self.best.get(index))
-                .is_none_or(|(_, cost, _, _)| input <= *cost);
+            let would_improve = match existing.and_then(|index| self.best.get(index)) {
+                Some(&(_, cost, floor, _)) => {
+                    input < cost || (input == cost && output.floor > floor)
+                }
+                None => {
+                    self.best.len() < self.finalist_limit
+                        || self
+                            .best
+                            .last()
+                            .is_none_or(|&(_, worst_cost, worst_floor, _)| {
+                                input < worst_cost
+                                    || (input == worst_cost && output.floor > worst_floor)
+                            })
+                }
+            };
             if would_improve {
                 let paths: SmallVec<[&CandidatePath; 6]> =
                     legs.iter().map(|(row, _)| row.path).collect();

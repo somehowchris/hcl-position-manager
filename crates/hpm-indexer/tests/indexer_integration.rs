@@ -46,11 +46,12 @@ use hpm_indexer::merkl::{
 use hpm_indexer::{
     AssetBasePrice, BalancerVaultBinding, BytecodeCheckPolicy, CacheOrigin, CashflowDirection,
     CheckpointCadence, DeltaSyncConfig, DeltaSyncEngine, DiscoveredPositionKind,
-    HistoricalPricingTable, HubTokenClass, HydrationConfig, IndexerError, IndexerStore, PoolSeed,
-    PositionActivityStatus, ReversibleAuxiliaryDelta, TickHydrationMode, TokenSeed,
-    WalletDiscoveryRequest, WalletHistoryRequest, compute_univ4_pool_id, discover_wallet_positions,
-    hydrate_latest_pool_snapshot, hydrate_pool_snapshot, reconstruct_wallet_history,
-    resolve_block_by_timestamp_cached, resolve_checkpoint_schedule,
+    HistoricalPricingTable, HubTokenClass, HydrationConfig, IndexerError, IndexerStore,
+    NonLogRefreshMode, PoolSeed, PositionActivityStatus, ReversibleAuxiliaryDelta,
+    TickHydrationMode, TokenSeed, WalletDiscoveryRequest, WalletHistoryRequest,
+    compute_univ4_pool_id, discover_wallet_positions, hydrate_latest_pool_snapshot,
+    hydrate_pool_snapshot, reconstruct_wallet_history, resolve_block_by_timestamp_cached,
+    resolve_checkpoint_schedule,
 };
 use hpm_pool_state::{
     AddressBytes, B256Bytes, BlockHeaderRecord, CustodyKind, HookPolicy, PoolKindTag, PoolSnapshot,
@@ -11493,5 +11494,157 @@ fn w7c_open_purges_orphaned_journal_and_discovery_state_after_interrupted_reset(
             .get_factory_watermark(Chain::ArbitrumOne, factory)
             .unwrap(),
         Some(2_000)
+    );
+}
+
+#[tokio::test]
+async fn concurrent_header_batch_sync_over_twelve_blocks_and_touched_only_non_log_refresh() {
+    let usdc = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let vault = address!("000000000000000000000000000000000000E901");
+    let good_code = vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
+
+    let mut mock = MockRpcState::default();
+    mock.code_by_addr.insert(vault, good_code);
+
+    // Build 13 contiguous blocks (3000..=3012 -> 12 forward blocks across 2 concurrent header batches).
+    let mut blocks = Vec::with_capacity(13);
+    let mut parent = B256::repeat_byte(0x2F);
+    for offset in 0u64..=12u64 {
+        let num = 3_000u64.saturating_add(offset);
+        let tag = u8::try_from(0x30u64.saturating_add(offset)).unwrap_or(0xFF);
+        let blk = synthetic_block(
+            num,
+            tag,
+            parent,
+            1_795_000_000u64.saturating_add(offset * 12),
+        );
+        parent = blk.hash;
+        mock.put_block(blk.clone());
+        blocks.push(blk);
+    }
+
+    let seed_vault_state = |m: &mut MockRpcState, bh: B256, assets: u128| {
+        for (calldata, output) in support::vault_previews(6, 6, [0, 0]) {
+            m.set_call_ok(bh, vault, calldata, output);
+        }
+        m.set_call_ok(
+            bh,
+            vault,
+            erc4626_abi::totalAssetsCall {}.abi_encode(),
+            erc4626_abi::totalAssetsCall::abi_encode_returns(&U256::from(assets)),
+        );
+        m.set_call_ok(
+            bh,
+            vault,
+            erc20_abi::totalSupplyCall {}.abi_encode(),
+            erc20_abi::totalSupplyCall::abi_encode_returns(&U256::from(1_000_000_000u128)),
+        );
+        m.set_call_ok(
+            bh,
+            usdc,
+            erc20_abi::balanceOfCall { account: vault }.abi_encode(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(assets)),
+        );
+    };
+
+    // Baseline block 3000 has assets = 1_000_000_000; block 3012 has a Deposit log + assets = 2_500_000_000.
+    // Intermediate blocks 3001..=3011 intentionally have NO vault call mocks registered to prove
+    // `NonLogRefreshMode::TouchedByLogsOnly` skips untouched blocks with zero non-log RPCs!
+    let b3000 = blocks.first().unwrap().clone();
+    let b3012 = blocks.last().unwrap().clone();
+    seed_vault_state(&mut mock, b3000.hash, 1_000_000_000);
+    seed_vault_state(&mut mock, b3012.hash, 2_500_000_000);
+    mock.logs.push(MockLogEntry {
+        block_number: b3012.number,
+        block_hash: b3012.hash,
+        tx_hash: B256::repeat_byte(0xD1),
+        tx_index: 0,
+        log_index: 0,
+        address: vault,
+        topics: vec![
+            erc4626_abi::Deposit::SIGNATURE_HASH,
+            B256::left_padding_from(
+                address!("00000000000000000000000000000000000000AA").as_slice(),
+            ),
+            B256::left_padding_from(
+                address!("00000000000000000000000000000000000000AA").as_slice(),
+            ),
+        ],
+        data: (U256::from(1_500_000_000u128), U256::from(1_500_000_000u128)).abi_encode(),
+    });
+
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+
+    let hdr3000 = SnapshotHeader {
+        chain: Chain::Base,
+        block_number: b3000.number,
+        block_hash: b3000.hash,
+        parent_hash: b3000.parent_hash,
+        state_root: b3000.state_root,
+        timestamp: b3000.timestamp,
+        base_fee_per_gas: b3000.base_fee,
+        excess_blob_gas: None,
+        prevrandao: None,
+    };
+    let tokens = vec![
+        TokenSeed {
+            address: usdc,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Hub,
+        },
+        TokenSeed {
+            address: vault,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Standard,
+        },
+    ];
+    let seeds = vec![PoolSeed::Erc4626 {
+        vault,
+        asset: usdc,
+        share: vault,
+        entry_fee_bps: 0,
+        exit_fee_bps: 0,
+        pause_state: VaultPauseState::Active,
+        expected_codehash: None,
+    }];
+    let hyd = hydrate_pool_snapshot(
+        &client,
+        &hdr3000,
+        &HydrationConfig::new(Chain::Base),
+        &tokens,
+        &seeds,
+        None,
+    )
+    .await
+    .unwrap();
+    let _ = store
+        .publish_snapshot(Chain::Base, PoolSnapshot::clone(hyd.snapshot.as_ref()))
+        .unwrap();
+
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+        .with_non_log_refresh_mode(NonLogRefreshMode::TouchedByLogsOnly);
+    let rep = engine.sync_to_block(Chain::Base, 3_012).await.unwrap();
+    assert_eq!(rep.blocks_applied, 12);
+    assert_eq!(rep.synced_to_block, 3_012);
+    assert_eq!(rep.snapshot.header.block_hash.to_b256(), b3012.hash);
+    assert_eq!(
+        rep.snapshot
+            .erc4626
+            .total_assets
+            .first()
+            .copied()
+            .map(hpm_pool_state::U256Bytes::to_u256),
+        Some(U256::from(2_500_000_000u128))
     );
 }

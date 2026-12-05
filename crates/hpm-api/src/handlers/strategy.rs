@@ -15,6 +15,9 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256, address, b256, keccak256};
 use axum::Json;
 use axum::extract::{Extension, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse as _, Response};
+use bytes::Bytes;
 use hpm_domain::{
     AssetId, AssetKind, AsyncExecutionStrategy, AtomicBundle, BlockRef, BorrowAuthority, Bps,
     Chain, DiagCode, DomainError, DualValuation, ExecutionTarget, FileId, FrictionBreakdown,
@@ -49,22 +52,26 @@ use hpm_sim::{
     OfflineWitnessDb, OfflineWitnessSnapshot, PostConditionEnforcement, RegistryEnforcement,
     SimBackendDb, SimulationBlockMode, TrackedBalanceQuery, WitnessMissPolicy,
 };
+use serde::Serialize;
 use url::Url;
 
 use crate::config::RpcOverridePolicy;
 use crate::dto::{
-    ApprovalVerificationMetadataDto, ClaimGraphSummaryDto, CompileRequest, CompileResponse,
-    DiagnosticEnvelopeDto, DiffRequest, DiffResponse, DualValuationDto, ExecuteRequest,
-    ExecuteUnsignedResponse, GuardPinReceiptDto, LatestReviewResponse, PlanApiResponse,
-    PlanRequest, PositionDiffEntryDto, SimulateRequest, SimulateResponse, SimulationCertificateDto,
-    SimulationReportDto, UnsignedEip1559TxDto, parse_chain_param, parse_execution_target_label,
+    ClaimGraphSummaryDto, CompileRequest, CompileResponse, DiagnosticEnvelopeDto, DiffRequest,
+    DiffResponse, DualValuationDto, ExecuteRequest, ExecuteUnsignedResponse, GuardPinReceiptDto,
+    LatestReviewResponse, PlanApiResponse, PlanRequest, PositionDiffEntryDto, SimulateRequest,
+    SimulateResponse, SimulationCertificateDto, SimulationReportDto, UnsignedEip1559TxDto,
+    parse_chain_param, parse_execution_target_label,
 };
-use crate::error::{ApiError, ProblemDetailsDto, find_forbidden_custody_field, map_runtime_error};
+use crate::error::{
+    ApiError, CustodyScanOutcome, ProblemDetailsDto, map_runtime_error,
+    scan_json_bytes_for_forbidden_custody_field,
+};
 use crate::handlers::portfolio::is_strictly_loopback_url;
 use crate::handlers::{extract_trace_id, parse_b256_hex, parse_evm_address};
 use crate::metrics::SimGuardOutcome;
 use crate::state::{ApiState, CachedExecution, CachedPlan, LatestReviewRecord};
-use crate::telemetry::{AuthenticatedSession, TraceContext, now_unix_ms};
+use crate::telemetry::{AuthenticatedSession, TraceContext, ZeroCustodyVerified, now_unix_ms};
 
 /// Canonical Multicall3 deployment address across Ethereum Mainnet and Base.
 const CANONICAL_MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
@@ -133,19 +140,22 @@ pub async fn post_compile(
 
     let mode = parse_compile_mode(req.mode.as_deref(), &instance, &trace_id)?;
     let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let mut opts = state.protocol_modules().build_compile_options(mode);
-    for (k, v) in &req.input_bindings {
-        let _ = opts
-            .input_bindings
-            .insert(String::from(k.as_str()), String::from(v.as_str()));
-    }
-
-    let outcome = compile_str(
-        path,
-        req.source.as_str(),
-        Some(state.runtime().registry()),
-        &opts,
-    );
+    let outcome = if req.input_bindings.is_empty() {
+        compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            state.base_compile_options(mode),
+        )
+    } else {
+        let opts = state.compile_options_with_bindings(mode, req.input_bindings);
+        compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            &opts,
+        )
+    };
     let rendered = if req.render_miette && !outcome.diagnostics.diagnostics.is_empty() {
         SourceFile::new(FileId(0), path, req.source.as_str())
             .ok()
@@ -212,21 +222,24 @@ pub async fn post_plan(
     }
 
     let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let mut opts = state
-        .protocol_modules()
-        .build_compile_options(CompileMode::Check);
-    for (k, v) in &req.input_bindings {
-        let _ = opts
-            .input_bindings
-            .insert(String::from(k.as_str()), String::from(v.as_str()));
-    }
-
-    let outcome = compile_str(
-        path,
-        req.source.as_str(),
-        Some(state.runtime().registry()),
-        &opts,
-    );
+    let (outcome, input_bindings) = if req.input_bindings.is_empty() {
+        let outcome = compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            state.base_compile_options(CompileMode::Check),
+        );
+        (outcome, req.input_bindings)
+    } else {
+        let opts = state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+        let outcome = compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            &opts,
+        );
+        (outcome, opts.input_bindings)
+    };
     if outcome.diagnostics.has_errors() {
         return Err(ApiError::Unprocessable {
             diag_code: outcome
@@ -390,7 +403,7 @@ pub async fn post_plan(
         CachedPlan {
             path: String::from(path),
             source: req.source,
-            input_bindings: req.input_bindings,
+            input_bindings,
             sender,
             executor,
             backend: target.unwrap_or(program.workspace.default_backend),
@@ -458,9 +471,8 @@ pub async fn post_simulate(
 
     // 1. Resolve source/plan inputs first so cached plan parameters (backend, sender, executor,
     //    async_strategy, base_currency) are preserved verbatim when simulating by `plan_id`.
-    let (path_owned, source_owned, effective_bindings, cached_plan) = if let Some(src) =
-        req.source.as_deref()
-    {
+    //    Borrow `path`, `source`, and `input_bindings` directly without copying cached strings.
+    let cached_plan = if let Some(src) = req.source.as_deref() {
         if src.trim().is_empty() {
             return Err(ApiError::BadRequest {
                 diag_code: DiagCode::E0001,
@@ -470,12 +482,7 @@ pub async fn post_simulate(
                 trace_id,
             });
         }
-        (
-            String::from(req.path.as_deref().unwrap_or("strategy.hcl")),
-            String::from(src),
-            req.input_bindings,
-            None,
-        )
+        None
     } else if let Some(plan_id) = req.plan_id.as_deref() {
         let Some(cached) = state.get_plan(session_key.as_str(), plan_id) else {
             return Err(ApiError::NotFound {
@@ -495,15 +502,24 @@ pub async fn post_simulate(
                 trace_id,
             });
         }
-        let mut restored_bindings = BTreeMap::new();
-        for (k, v) in &cached.input_bindings {
-            let _ = restored_bindings.insert(String::from(k.as_str()), String::from(v.as_str()));
-        }
+        Some(cached)
+    } else {
+        return Err(ApiError::BadRequest {
+            diag_code: DiagCode::E1003,
+            title: "Missing Simulation Input",
+            detail: String::from("provide either `source` (HCL) or `plan_id` from POST /v1/plan"),
+            instance,
+            trace_id,
+        });
+    };
+
+    let (path_ref, source_ref, cached_bindings) = if let Some(src) = req.source.as_deref() {
+        (req.path.as_deref().unwrap_or("strategy.hcl"), src, None)
+    } else if let Some(cached) = cached_plan.as_deref() {
         (
-            String::from(cached.path.as_str()),
-            String::from(cached.source.as_str()),
-            restored_bindings,
-            Some(cached),
+            cached.path.as_str(),
+            cached.source.as_str(),
+            Some(&cached.input_bindings),
         )
     } else {
         return Err(ApiError::BadRequest {
@@ -515,18 +531,34 @@ pub async fn post_simulate(
         });
     };
 
-    let mut opts = state
-        .protocol_modules()
-        .build_compile_options(CompileMode::Check);
-    for (k, v) in effective_bindings {
-        let _ = opts.input_bindings.insert(k, v);
-    }
-    let outcome = compile_str(
-        path_owned.as_str(),
-        source_owned.as_str(),
-        Some(state.runtime().registry()),
-        &opts,
-    );
+    let outcome = if !req.input_bindings.is_empty() {
+        let opts = state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+        compile_str(
+            path_ref,
+            source_ref,
+            Some(state.runtime().registry()),
+            &opts,
+        )
+    } else if let Some(bindings_ref) = cached_bindings.filter(|b| !b.is_empty()) {
+        let mut restored = BTreeMap::new();
+        for (k, v) in bindings_ref {
+            let _ = restored.insert(String::from(k.as_str()), String::from(v.as_str()));
+        }
+        let opts = state.compile_options_with_bindings(CompileMode::Check, restored);
+        compile_str(
+            path_ref,
+            source_ref,
+            Some(state.runtime().registry()),
+            &opts,
+        )
+    } else {
+        compile_str(
+            path_ref,
+            source_ref,
+            Some(state.runtime().registry()),
+            state.base_compile_options(CompileMode::Check),
+        )
+    };
     if outcome.diagnostics.has_errors() {
         return Err(ApiError::Unprocessable {
             diag_code: outcome
@@ -1343,7 +1375,7 @@ pub async fn post_simulate(
         &planned.plan.response,
         program.program_id,
         plan_preview_dv,
-        Some(source_owned.as_str()),
+        Some(source_ref),
     ));
 
     let sim_response = Arc::new(SimulateResponse {
@@ -1492,20 +1524,22 @@ pub async fn post_diff(
     }
 
     let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let mut opts = state
-        .protocol_modules()
-        .build_compile_options(CompileMode::Check);
-    for (k, v) in &req.input_bindings {
-        let _ = opts
-            .input_bindings
-            .insert(String::from(k.as_str()), String::from(v.as_str()));
-    }
-    let outcome = compile_str(
-        path,
-        req.source.as_str(),
-        Some(state.runtime().registry()),
-        &opts,
-    );
+    let outcome = if req.input_bindings.is_empty() {
+        compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            state.base_compile_options(CompileMode::Check),
+        )
+    } else {
+        let opts = state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+        compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            &opts,
+        )
+    };
     if outcome.diagnostics.has_errors() {
         return Err(ApiError::Unprocessable {
             diag_code: outcome
@@ -1710,11 +1744,40 @@ pub async fn post_diff(
     }))
 }
 
+/// Canonical client-side unsigned-only signing guidance echoed by `POST /v1/execute`.
+const UNSIGNED_SIGNING_INSTRUCTIONS: &str = "Sign each unsigned EIP-1559 transaction offline, with a hardware wallet (WalletConnect / EIP-1193 / EIP-712 QR), or via isolated CLI `hpm execute --approve-digest <approval_digest>`. Never transmit private keys over HTTP.";
+
+/// Zero-copy borrowed serialization mirror of [`crate::dto::ApprovalVerificationMetadataDto`].
+#[derive(Serialize)]
+struct ApprovalVerificationMetadataView<'a> {
+    verified_binding: bool,
+    custody_mode: &'static str,
+    execution_id: &'a str,
+    approval_digest: &'a str,
+    certificate_expires_at_unix_secs: u64,
+    remaining_validity_secs: u64,
+    pinned_block_number: u64,
+    pinned_block_hash: &'a str,
+}
+
+/// Zero-copy borrowed serialization mirror of [`ExecuteUnsignedResponse`] borrowing cached
+/// `UnsignedEip1559TxDto` payloads directly without deep-copying `data_hex` strings.
+#[derive(Serialize)]
+struct ExecuteUnsignedResponseView<'a> {
+    schema_version: &'static str,
+    verification: ApprovalVerificationMetadataView<'a>,
+    unsigned_transactions: &'a [UnsignedEip1559TxDto],
+    signing_instructions: &'static str,
+}
+
 /// Strictly zero-custody unsigned EIP-1559 transaction assembly endpoint (`POST /v1/execute`).
 ///
 /// **INV-CLI-06 HARD ENFORCEMENT:**
-/// - Inspects the raw JSON payload BEFORE deserialization and rejects ANY private key, mnemonic,
-///   seed phrase, keystore, or passphrase field with HTTP `400` (`HPM-E5005`).
+/// - Inspects the raw JSON payload BEFORE deserialization via the zero-allocation streaming
+///   [`scan_json_bytes_for_forbidden_custody_field`] scanner (reusing the middleware's
+///   [`ZeroCustodyVerified`] marker when routed through `build_router`, or scanning directly when
+///   invoked standalone) and rejects ANY private key, mnemonic, seed phrase, keystore, or
+///   passphrase field with HTTP `400` (`HPM-CUSTODY-REJECTED`).
 /// - Cryptographically verifies `SimulationCertificate::verify_authenticated_binding(execution_id,
 ///   approval_digest)` (`FC-01`) and ensures the certificate is NOT expired (`HPM-E7003`).
 /// - Verifies byte-identity against the server-cached lowered bundle and returns strictly
@@ -1723,10 +1786,11 @@ pub async fn post_diff(
 ///
 /// # Errors
 ///
-/// Returns [`ApiError::ZeroCustodyViolation`] (`400`, `HPM-E5005`) if any secret-material key is
-/// present, [`ApiError::BadRequest`] on malformed JSON, [`ApiError::NotFound`] if `execution_id`
-/// is unknown, or [`ApiError::ApprovalRejected`] (`422`, `HPM-E7003`/`HPM-E8010`) on expired or
-/// tampered certificates.
+/// Returns [`ApiError::ZeroCustodyViolation`] (`400`, `HPM-CUSTODY-REJECTED`) if any
+/// secret-material key is present, [`ApiError::BadRequest`] on malformed JSON,
+/// [`ApiError::NotFound`] if `execution_id` is unknown, [`ApiError::ApprovalRejected`] (`422`,
+/// `HPM-E7003`/`HPM-E8010`) on expired or tampered certificates, or [`ApiError::Internal`] on
+/// serialization failure.
 #[utoipa::path(
     post,
     path = "/v1/execute",
@@ -1747,8 +1811,9 @@ pub async fn post_execute(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
     session_ext: Option<Extension<AuthenticatedSession>>,
-    Json(raw_body): Json<serde_json::Value>,
-) -> Result<Json<ExecuteUnsignedResponse>, ApiError> {
+    custody_verified: Option<Extension<ZeroCustodyVerified>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
     let trace_id = extract_trace_id(ext.as_ref());
     let session_key = session_ext
         .as_ref()
@@ -1756,8 +1821,16 @@ pub async fn post_execute(
     let instance = String::from("/v1/execute");
 
     // 1. HARD ZERO-CUSTODY GATE (`INV-CLI-06`): defense-in-depth alongside global POST middleware!
+    //    When routed through `build_router`, `zero_custody_post_guard_middleware` has already run
+    //    the streaming `ZeroCustodyScanner` and inserted `ZeroCustodyVerified`; when invoked
+    //    directly without middleware (e.g. unit tests), scan raw bytes directly before parsing.
     //    Strictly log ONLY fixed code `HPM-CUSTODY-REJECTED` — NEVER raw rejected key names!
-    if find_forbidden_custody_field(&raw_body).is_some() {
+    if custody_verified.is_none()
+        && matches!(
+            scan_json_bytes_for_forbidden_custody_field(&body),
+            Ok(CustodyScanOutcome::ForbiddenFieldDetected)
+        )
+    {
         state.metrics().record_zero_custody_rejection();
         tracing::warn!(
             error_code = "HPM-CUSTODY-REJECTED",
@@ -1769,7 +1842,7 @@ pub async fn post_execute(
     }
 
     let req: ExecuteRequest =
-        serde_json::from_value(raw_body).map_err(|err| ApiError::BadRequest {
+        serde_json::from_slice(&body).map_err(|err| ApiError::BadRequest {
             diag_code: DiagCode::E1003,
             title: "Malformed ExecuteRequest Payload",
             detail: format!("failed parsing ExecuteRequest: {err}"),
@@ -1904,7 +1977,8 @@ pub async fn post_execute(
         }
     }
 
-    if cached.certificate != cert || cached.approval_digest != format!("{approval_digest:#x}") {
+    let approval_digest_hex = format!("{approval_digest:#x}");
+    if cached.certificate != cert || cached.approval_digest != approval_digest_hex {
         state.metrics().record_risk_guard_block();
         return Err(ApiError::ApprovalRejected {
             diag_code: DiagCode::E8010,
@@ -1918,24 +1992,7 @@ pub async fn post_execute(
     }
 
     let remaining_validity_secs = cert.expires_at_unix_secs.saturating_sub(now_secs);
-    let unsigned_transactions: Vec<UnsignedEip1559TxDto> = cached
-        .unsigned_txs
-        .iter()
-        .map(|tx| UnsignedEip1559TxDto {
-            tx_index: tx.tx_index,
-            chain_id: tx.chain_id,
-            chain: String::from(tx.chain.as_str()),
-            from: String::from(tx.from.as_str()),
-            to: String::from(tx.to.as_str()),
-            nonce: tx.nonce,
-            value_wei: String::from(tx.value_wei.as_str()),
-            max_fee_per_gas_wei: String::from(tx.max_fee_per_gas_wei.as_str()),
-            max_priority_fee_per_gas_wei: String::from(tx.max_priority_fee_per_gas_wei.as_str()),
-            gas_limit: tx.gas_limit,
-            data_hex: String::from(tx.data_hex.as_str()),
-            calldata_blake3: String::from(tx.calldata_blake3.as_str()),
-        })
-        .collect();
+    let unsigned_tx_count = cached.unsigned_txs.len();
 
     let _ = state.publish_session_event(
         session_key,
@@ -1943,30 +2000,41 @@ pub async fn post_execute(
         None,
         Some(String::from(exec_key.as_str())),
         serde_json::json!({
-            "execution_id": exec_key,
-            "approval_digest": format!("{approval_digest:#x}"),
-            "unsigned_tx_count": unsigned_transactions.len(),
+            "execution_id": exec_key.as_str(),
+            "approval_digest": approval_digest_hex.as_str(),
+            "unsigned_tx_count": unsigned_tx_count,
             "custody_mode": "unsigned_client_side_only"
         }),
     );
 
-    Ok(Json(ExecuteUnsignedResponse {
-        schema_version: String::from(SCHEMA_VERSION),
-        verification: ApprovalVerificationMetadataDto {
+    let pinned_block_hash = format!("{:#x}", cert.block_ref.hash);
+    let view = ExecuteUnsignedResponseView {
+        schema_version: SCHEMA_VERSION,
+        verification: ApprovalVerificationMetadataView {
             verified_binding: true,
-            custody_mode: String::from("unsigned_client_side_only"),
-            execution_id: exec_key,
-            approval_digest: format!("{approval_digest:#x}"),
+            custody_mode: "unsigned_client_side_only",
+            execution_id: exec_key.as_str(),
+            approval_digest: approval_digest_hex.as_str(),
             certificate_expires_at_unix_secs: cert.expires_at_unix_secs,
             remaining_validity_secs,
             pinned_block_number: cert.block_ref.number,
-            pinned_block_hash: format!("{:#x}", cert.block_ref.hash),
+            pinned_block_hash: pinned_block_hash.as_str(),
         },
-        unsigned_transactions,
-        signing_instructions: String::from(
-            "Sign each unsigned EIP-1559 transaction offline, with a hardware wallet (WalletConnect / EIP-1193 / EIP-712 QR), or via isolated CLI `hpm execute --approve-digest <approval_digest>`. Never transmit private keys over HTTP.",
-        ),
-    }))
+        unsigned_transactions: cached.unsigned_txs.as_slice(),
+        signing_instructions: UNSIGNED_SIGNING_INSTRUCTIONS,
+    };
+    let encoded = serde_json::to_vec(&view).map_err(|err| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: format!("failed serializing unsigned execution response: {err}"),
+        instance,
+        trace_id,
+    })?;
+    let mut resp = (StatusCode::OK, encoded).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(resp)
 }
 
 fn reconstruct_domain_certificate(
@@ -2176,7 +2244,7 @@ fn map_compiled_call_arg(
             mutability: ArgMutability::Pinned,
         }),
         CompiledCallArgValue::Bytes(raw) => Ok(CallArg::DynamicBytes {
-            data: bytes::Bytes::copy_from_slice(raw),
+            data: Bytes::copy_from_slice(raw),
             role: CallArgRole::RawBytesPayload,
             mutability: ArgMutability::Pinned,
         }),
@@ -3450,6 +3518,69 @@ mod tests {
         assert_ne!(
             canonical_weth_for_chain(Chain::ArbitrumOne),
             canonical_weth_for_chain(Chain::Base)
+        );
+    }
+
+    #[test]
+    fn execute_unsigned_response_view_matches_owned_dto_byte_for_byte() {
+        let tx = UnsignedEip1559TxDto {
+            tx_index: 0,
+            chain_id: 8453,
+            chain: String::from("base"),
+            from: String::from("0x7a93c4e28b1f6d045e39a7c12d84f06b91e52a38"),
+            to: String::from("0xcA11bde05977b3631167028862bE2a173976CA11"),
+            nonce: 7,
+            value_wei: String::from("1000000000000000000"),
+            max_fee_per_gas_wei: String::from("2000000"),
+            max_priority_fee_per_gas_wei: String::from("100000"),
+            gas_limit: 250_000,
+            data_hex: String::from("0xd0e30db0"),
+            calldata_blake3: String::from(
+                "0x1111111111111111111111111111111111111111111111111111111111111111",
+            ),
+        };
+        let owned = ExecuteUnsignedResponse {
+            schema_version: String::from(SCHEMA_VERSION),
+            verification: crate::dto::ApprovalVerificationMetadataDto {
+                verified_binding: true,
+                custody_mode: String::from("unsigned_client_side_only"),
+                execution_id: String::from(
+                    "0x2222222222222222222222222222222222222222222222222222222222222222",
+                ),
+                approval_digest: String::from(
+                    "0x3333333333333333333333333333333333333333333333333333333333333333",
+                ),
+                certificate_expires_at_unix_secs: 1_795_876_500,
+                remaining_validity_secs: 290,
+                pinned_block_number: 54_218_400,
+                pinned_block_hash: String::from(
+                    "0x4444444444444444444444444444444444444444444444444444444444444444",
+                ),
+            },
+            unsigned_transactions: vec![tx],
+            signing_instructions: String::from(UNSIGNED_SIGNING_INSTRUCTIONS),
+        };
+        let view = ExecuteUnsignedResponseView {
+            schema_version: SCHEMA_VERSION,
+            verification: ApprovalVerificationMetadataView {
+                verified_binding: true,
+                custody_mode: "unsigned_client_side_only",
+                execution_id: owned.verification.execution_id.as_str(),
+                approval_digest: owned.verification.approval_digest.as_str(),
+                certificate_expires_at_unix_secs: owned
+                    .verification
+                    .certificate_expires_at_unix_secs,
+                remaining_validity_secs: owned.verification.remaining_validity_secs,
+                pinned_block_number: owned.verification.pinned_block_number,
+                pinned_block_hash: owned.verification.pinned_block_hash.as_str(),
+            },
+            unsigned_transactions: owned.unsigned_transactions.as_slice(),
+            signing_instructions: UNSIGNED_SIGNING_INSTRUCTIONS,
+        };
+        assert_eq!(
+            serde_json::to_vec(&view).ok(),
+            serde_json::to_vec(&owned).ok(),
+            "ExecuteUnsignedResponseView must serialize byte-for-byte identically to ExecuteUnsignedResponse"
         );
     }
 }

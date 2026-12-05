@@ -1,0 +1,76 @@
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "hpm-onnx-sidecar"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "OS-isolated out-of-process ONNX inference sidecar for HPM Reth ExEx Sentinel (SPEC-14 / ADR-030)"
+
+[features]
+default = []
+# Enable ONNX Runtime C++ INT8 execution backend with prebuilt binary download.
+# Dual-engine startup parity against pure-Rust `tract-onnx` runs automatically when enabled.
+ort-backend = ["dep:ort", "dep:parking_lot", "ort/download-binaries", "ort/tls-rustls", "ort/copy-dylibs"]
+# Enable ONNX Runtime via dynamically loaded system `libonnxruntime.so` (`ORT_DYLIB_PATH`),
+# suitable for air-gapped deployments with zero build-time network access.
+ort-dynamic = ["dep:ort", "dep:parking_lot", "ort/load-dynamic"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive", "env"] }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = ["std"] }
+parking_lot = { version = "0.13", optional = true }
+rkyv = { version = "=0.8.18", features = ["bytecheck"] }
+rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10.9"
+thiserror = "2.0"
+tokio = { version = "1.48", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "1.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+tract-onnx = { version = "0.23.11", default-features = false }
+
+[dev-dependencies]
+tempfile = "3.20"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+await_holding_lock = "deny"
+dbg_macro = "deny"
+wildcard_imports = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.maxperf]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+incremental = false

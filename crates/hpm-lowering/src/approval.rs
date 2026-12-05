@@ -9,7 +9,7 @@ use crate::multicall3::{
     ERC20_APPROVE_SELECTOR, ERC20_TRANSFER_FROM_SELECTOR, ERC20_TRANSFER_SELECTOR,
     MULTICALL3_ADDRESS,
 };
-use crate::spec::{ArgMutability, CallArg};
+use crate::spec::{ArgMutability, CallArg, LoweringCall};
 use crate::swap_batch::PERMIT2_APPROVE_SELECTOR;
 
 sol! {
@@ -190,6 +190,133 @@ fn signature_transfer_recipient_is_public(selector: [u8; 4], data: &[u8]) -> boo
 pub(crate) const fn has_packed_token_recipients(selector: [u8; 4]) -> bool {
     is_signature_transfer(selector)
         || matches!(selector, IPermit2Move::transferFrom_1Call::SELECTOR)
+}
+
+fn is_canonical_160_bit_word(word: &[u8; 32]) -> bool {
+    word.first_chunk::<12>()
+        .is_some_and(|prefix| *prefix == [0u8; 12])
+}
+
+/// Checks whether a Permit2 packed-recipient call (`transferFrom(Permit2AllowanceTransfer[])` or
+/// `permit[Witness]TransferFrom`) transfers to public `Multicall3` or is malformed, inspecting
+/// `call.args` directly without round-trip encode -> ABI-decode allocations on canonical shapes.
+pub(crate) fn has_unsafe_packed_token_recipients(call: &LoweringCall, selector: [u8; 4]) -> bool {
+    if call.target == MULTICALL3_ADDRESS {
+        return true;
+    }
+    if call.args.iter().any(|arg| {
+        matches!(
+            arg,
+            CallArg::RuntimeReturn { .. } | CallArg::AfterReceiptRef { .. }
+        )
+    }) {
+        return true;
+    }
+
+    match selector {
+        IPermit2Move::transferFrom_1Call::SELECTOR => {
+            if let [CallArg::AbiEncodedDynamicTail { data, .. }] = call.args.as_slice() {
+                let (words, rem) = data.as_chunks::<32>();
+                if rem.is_empty()
+                    && let Some((count_word, body)) = words.split_first()
+                    && let Ok(count) = usize::try_from(U256::from_be_bytes(*count_word))
+                    && count.checked_mul(4) == Some(body.len())
+                {
+                    let (entries, _) = body.as_chunks::<4>();
+                    for entry in entries {
+                        let [from, to, amount, token] = entry;
+                        if !is_canonical_160_bit_word(from)
+                            || !is_canonical_160_bit_word(to)
+                            || !is_canonical_160_bit_word(amount)
+                            || !is_canonical_160_bit_word(token)
+                            || has_public_spender(to)
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+        permitTransferFrom_0Call::SELECTOR => {
+            if let [
+                CallArg::StaticWord { word: token, .. },
+                CallArg::StaticWord { .. },
+                CallArg::StaticWord { .. },
+                CallArg::StaticWord { .. },
+                CallArg::StaticWord { word: to, .. },
+                CallArg::StaticWord { .. },
+                CallArg::StaticWord { word: owner, .. },
+                CallArg::DynamicBytes { .. },
+            ] = call.args.as_slice()
+            {
+                return !is_canonical_160_bit_word(&token.0)
+                    || !is_canonical_160_bit_word(&to.0)
+                    || !is_canonical_160_bit_word(&owner.0)
+                    || has_public_spender(to.as_slice());
+            }
+        }
+        permitWitnessTransferFrom_0Call::SELECTOR => {
+            if let [
+                CallArg::StaticWord { word: token, .. },
+                CallArg::StaticWord { .. },
+                CallArg::StaticWord { .. },
+                CallArg::StaticWord { .. },
+                CallArg::StaticWord { word: to, .. },
+                CallArg::StaticWord { .. },
+                CallArg::StaticWord { word: owner, .. },
+                CallArg::StaticWord { .. },
+                CallArg::DynamicBytes {
+                    data: witness_type, ..
+                },
+                CallArg::DynamicBytes { .. },
+            ] = call.args.as_slice()
+            {
+                return !is_canonical_160_bit_word(&token.0)
+                    || !is_canonical_160_bit_word(&to.0)
+                    || !is_canonical_160_bit_word(&owner.0)
+                    || core::str::from_utf8(witness_type).is_err()
+                    || has_public_spender(to.as_slice());
+            }
+        }
+        _ => {}
+    }
+
+    crate::swap_batch::encode_lowering_call_calldata(call).is_err()
+}
+
+/// Zero-allocation check mirroring `unsafe_approval_calldata(call.target, Address::ZERO, &encoded)`
+/// for static-argument [`LoweringCall`]s (used by closed-form envelope size estimation).
+pub(crate) fn has_unsafe_static_approval_call(call: &LoweringCall, selector: [u8; 4]) -> bool {
+    if let Some(index) = transfer_recipient_word(selector)
+        && let Some(CallArg::StaticWord { word, .. }) = call.args.get(index)
+        && has_public_spender(word.as_slice())
+    {
+        return true;
+    }
+    if has_packed_token_recipients(selector) {
+        return has_unsafe_packed_token_recipients(call, selector);
+    }
+    let Some(field) = approval_spender(selector) else {
+        return false;
+    };
+    if call.target == MULTICALL3_ADDRESS {
+        return true;
+    }
+    match field {
+        SpenderField::Word(index) => match call.args.get(index) {
+            Some(CallArg::StaticWord { word, .. }) => has_public_spender(word.as_slice()),
+            None => true,
+            Some(_) => crate::swap_batch::encode_lowering_call_calldata(call).is_err(),
+        },
+        SpenderField::PermitBatch => match call.args.get(1) {
+            Some(CallArg::AbiEncodedDynamicTail { data, .. }) => {
+                data.get(32..64).is_none_or(has_public_spender)
+            }
+            None => true,
+            Some(_) => crate::swap_batch::encode_lowering_call_calldata(call).is_err(),
+        },
+    }
 }
 
 /// Typed approval calldata must pin the spender even when a policy supplies its own role schema.
@@ -373,5 +500,157 @@ mod tests {
         approved_word[31] = 1;
         set_approval.extend_from_slice(&approved_word);
         assert!(unsafe_approval_calldata(TOKEN, OWNER, &set_approval));
+    }
+
+    fn make_test_call(target: Address, selector: [u8; 4], args: Vec<CallArg>) -> LoweringCall {
+        use crate::spec::{CallFailureMode, CallKind, CallerContextRequirement, ReturnCaptureMode};
+
+        LoweringCall {
+            target,
+            selector: Some(selector),
+            raw_calldata_override: None,
+            call_kind: CallKind::Call,
+            native_value: U256::ZERO,
+            args,
+            return_mode: ReturnCaptureMode::Discard,
+            caller_context: CallerContextRequirement::ContextAgnostic,
+            failure_mode: CallFailureMode::MustSucceed,
+        }
+    }
+
+    #[test]
+    fn direct_packed_token_recipient_check_matches_encode_decode_round_trip() {
+        for recipient in [PRIVATE_SPENDER, MULTICALL3_ADDRESS] {
+            let encoded_full = IPermit2Move::transferFrom_1Call {
+                transfers: vec![Permit2AllowanceTransfer {
+                    from: OWNER,
+                    to: recipient,
+                    amount: Uint::<160, 3>::from(100u64),
+                    token: TOKEN,
+                }],
+            }
+            .abi_encode();
+            let tail = bytes::Bytes::copy_from_slice(encoded_full.get(36..).unwrap_or(&[]));
+            let call = make_test_call(
+                PERMIT2,
+                IPermit2Move::transferFrom_1Call::SELECTOR,
+                vec![CallArg::AbiEncodedDynamicTail {
+                    data: tail,
+                    role: CallArgRole::GenericStaticWord,
+                    mutability: ArgMutability::Pinned,
+                }],
+            );
+            let expected = crate::swap_batch::encode_lowering_call_calldata(&call).is_err();
+            assert_eq!(
+                has_unsafe_packed_token_recipients(
+                    &call,
+                    IPermit2Move::transferFrom_1Call::SELECTOR
+                ),
+                expected,
+                "transferFrom(Permit2AllowanceTransfer[]) mismatch for {recipient}"
+            );
+        }
+
+        for recipient in [PRIVATE_SPENDER, MULTICALL3_ADDRESS] {
+            let call = make_test_call(
+                PERMIT2,
+                permitTransferFrom_0Call::SELECTOR,
+                vec![
+                    CallArg::pinned_address(TOKEN, CallArgRole::TokenAddress),
+                    CallArg::u256(
+                        U256::from(10u64),
+                        CallArgRole::BoundedAmount,
+                        ArgMutability::Pinned,
+                    ),
+                    CallArg::u256(
+                        U256::ZERO,
+                        CallArgRole::GenericStaticWord,
+                        ArgMutability::Pinned,
+                    ),
+                    CallArg::u256(
+                        U256::from(999u64),
+                        CallArgRole::Deadline,
+                        ArgMutability::Pinned,
+                    ),
+                    CallArg::pinned_address(recipient, CallArgRole::Recipient),
+                    CallArg::u256(
+                        U256::from(10u64),
+                        CallArgRole::BoundedAmount,
+                        ArgMutability::Pinned,
+                    ),
+                    CallArg::pinned_address(OWNER, CallArgRole::TargetAddress),
+                    CallArg::DynamicBytes {
+                        data: bytes::Bytes::from_static(&[0xaa; 65]),
+                        role: CallArgRole::RawBytesPayload,
+                        mutability: ArgMutability::Pinned,
+                    },
+                ],
+            );
+            let expected = crate::swap_batch::encode_lowering_call_calldata(&call).is_err();
+            assert_eq!(
+                has_unsafe_packed_token_recipients(&call, permitTransferFrom_0Call::SELECTOR),
+                expected,
+                "permitTransferFrom single mismatch for {recipient}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_permit_witness_recipient_check_validates_utf8_and_recipient() {
+        for witness_bytes in [b"Witness(uint256 x)".as_slice(), &[0xffu8, 0xfeu8]] {
+            let call = make_test_call(
+                PERMIT2,
+                permitWitnessTransferFrom_0Call::SELECTOR,
+                vec![
+                    CallArg::pinned_address(TOKEN, CallArgRole::TokenAddress),
+                    CallArg::u256(
+                        U256::from(10u64),
+                        CallArgRole::BoundedAmount,
+                        ArgMutability::Pinned,
+                    ),
+                    CallArg::u256(
+                        U256::ZERO,
+                        CallArgRole::GenericStaticWord,
+                        ArgMutability::Pinned,
+                    ),
+                    CallArg::u256(
+                        U256::from(999u64),
+                        CallArgRole::Deadline,
+                        ArgMutability::Pinned,
+                    ),
+                    CallArg::pinned_address(PRIVATE_SPENDER, CallArgRole::Recipient),
+                    CallArg::u256(
+                        U256::from(10u64),
+                        CallArgRole::BoundedAmount,
+                        ArgMutability::Pinned,
+                    ),
+                    CallArg::pinned_address(OWNER, CallArgRole::TargetAddress),
+                    CallArg::u256(
+                        U256::from(7u64),
+                        CallArgRole::GenericStaticWord,
+                        ArgMutability::Pinned,
+                    ),
+                    CallArg::DynamicBytes {
+                        data: bytes::Bytes::copy_from_slice(witness_bytes),
+                        role: CallArgRole::RawBytesPayload,
+                        mutability: ArgMutability::Pinned,
+                    },
+                    CallArg::DynamicBytes {
+                        data: bytes::Bytes::from_static(&[0xbb; 65]),
+                        role: CallArgRole::RawBytesPayload,
+                        mutability: ArgMutability::Pinned,
+                    },
+                ],
+            );
+            let expected = crate::swap_batch::encode_lowering_call_calldata(&call).is_err();
+            assert_eq!(
+                has_unsafe_packed_token_recipients(
+                    &call,
+                    permitWitnessTransferFrom_0Call::SELECTOR
+                ),
+                expected,
+                "permitWitnessTransferFrom single mismatch"
+            );
+        }
     }
 }

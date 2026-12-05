@@ -13,15 +13,18 @@ use hpm_hcl::intel::{
     AsyncStrategyDto, GraphModeDto, HclCompletionsResponse, HclDefinitionResponse,
     HclHoverResponse, LiveGraphDto, LiveGraphSummaryDto,
 };
+use hpm_hcl::{blake3_hash_bytes, blake3_hash_str_map};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::analyzer::{
-    HclAnalyzeRequest, HclAnalyzeResponse, HclCursorRequest, InitCatalogResponse, LoadedCatalog,
-    SchemaGenerationDto, analyze_hcl, complete_hcl, definition_hcl, hover_hcl,
+    CachedDoc, HclAnalyzeRequest, HclAnalyzeResponse, HclCursorRequest, InitCatalogResponse,
+    LoadedCatalog, RetainCache, SchemaGenerationDto, analyze_hcl_internal, complete_hcl_with_cache,
+    definition_hcl_with_cache, hover_hcl_with_cache,
 };
 
 thread_local! {
     static CATALOG: RefCell<Option<Arc<LoadedCatalog>>> = const { RefCell::new(None) };
+    static DOC_CACHE: RefCell<Option<CachedDoc>> = const { RefCell::new(None) };
 }
 
 fn current_catalog() -> Option<Arc<LoadedCatalog>> {
@@ -39,6 +42,9 @@ pub fn init_catalog(catalog_json: &str) -> String {
             CATALOG.with(|cell| {
                 *cell.borrow_mut() = Some(shared);
             });
+            DOC_CACHE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
             summary
         }
         Err(err) => InitCatalogResponse {
@@ -54,6 +60,8 @@ pub fn init_catalog(catalog_json: &str) -> String {
         r#"{"ok":false,"modules_loaded":0,"contracts_loaded":0,"templates_indexed":0,"error":"serialization failed"}"#,
     )
 }
+
+const ANALYZE_FALLBACK_JSON: &str = r#"{"schema_version":"1.0.0","version":0,"ok":false,"program_id":null,"schema_generation":"v1","diagnostics":[],"graph":{"mode":"empty","plan_id":null,"async_strategy":"parallel_pre_async","chains":[],"nodes":[],"edges":[],"bundles":[],"boundaries":[],"summary":{"node_count":0,"edge_count":0,"position_count":0,"action_count":0,"wave_count":0,"bundle_count":0,"async_boundary_count":0,"chains":[],"pooled_reads":0,"coalesced_approvals":0,"netted_flows":0,"merged_swaps":0,"eliminated_bridges":0}},"active_node_id":null}"#;
 
 /// Compiles HCL source, emits `FileId(0)`-remapped UTF-16 diagnostics with quick-fixes, solves the
 /// 5-pass execution DAG (or falls back to AST structure), and computes `active_node_id`.
@@ -80,17 +88,39 @@ pub fn analyze(req_json: &str) -> String {
             },
             active_node_id: None,
         };
-        return encode_json_or_fallback(
-            &empty,
-            r#"{"schema_version":"1.0.0","version":0,"ok":false,"program_id":null,"schema_generation":"v1","diagnostics":[],"graph":{"mode":"empty","plan_id":null,"async_strategy":"parallel_pre_async","chains":[],"nodes":[],"edges":[],"bundles":[],"boundaries":[],"summary":{"node_count":0,"edge_count":0,"position_count":0,"action_count":0,"wave_count":0,"bundle_count":0,"async_boundary_count":0,"chains":[],"pooled_reads":0,"coalesced_approvals":0,"netted_flows":0,"merged_swaps":0,"eliminated_bridges":0}},"active_node_id":null}"#,
-        );
+        return encode_json_or_fallback(&empty, ANALYZE_FALLBACK_JSON);
     };
+
+    let source_hash = blake3_hash_bytes(req.source.as_bytes());
+    let bindings_hash = blake3_hash_str_map(&req.input_bindings);
+    let cached_hit = DOC_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let doc = slot.as_mut()?;
+        if !doc.matches_analyze_key(
+            source_hash,
+            req.source.len(),
+            bindings_hash,
+            req.path.as_deref(),
+        ) {
+            return None;
+        }
+        let resp = doc.refresh_response_for_cursor(req.version, req.cursor_utf16)?;
+        Some(encode_json_or_fallback(resp, ANALYZE_FALLBACK_JSON))
+    });
+    if let Some(json) = cached_hit {
+        return json;
+    }
+
     let catalog = current_catalog();
-    let resp = analyze_hcl(catalog.as_deref(), &req);
-    encode_json_or_fallback(
-        &resp,
-        r#"{"schema_version":"1.0.0","version":0,"ok":false,"program_id":null,"schema_generation":"v1","diagnostics":[],"graph":{"mode":"empty","plan_id":null,"async_strategy":"parallel_pre_async","chains":[],"nodes":[],"edges":[],"bundles":[],"boundaries":[],"summary":{"node_count":0,"edge_count":0,"position_count":0,"action_count":0,"wave_count":0,"bundle_count":0,"async_boundary_count":0,"chains":[],"pooled_reads":0,"coalesced_approvals":0,"netted_flows":0,"merged_swaps":0,"eliminated_bridges":0}},"active_node_id":null}"#,
-    )
+    let (resp, cached) = analyze_hcl_internal(catalog.as_deref(), &req, RetainCache::Populate);
+    let encoded = encode_json_or_fallback(&resp, ANALYZE_FALLBACK_JSON);
+    if let Some(mut doc) = cached {
+        doc.store_response(resp);
+        DOC_CACHE.with(|cell| {
+            *cell.borrow_mut() = Some(doc);
+        });
+    }
+    encoded
 }
 
 /// Computes instant context-aware HCL completions for a JSON-encoded [`analyzer::HclCursorRequest`].
@@ -100,7 +130,10 @@ pub fn complete(req_json: &str) -> String {
         return String::from(r#"{"items":[],"replace_from_utf16":0}"#);
     };
     let catalog = current_catalog();
-    let resp: HclCompletionsResponse = complete_hcl(catalog.as_deref(), &req);
+    let resp: HclCompletionsResponse = DOC_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        complete_hcl_with_cache(catalog.as_deref(), &req, slot.as_mut())
+    });
     encode_json_or_fallback(&resp, r#"{"items":[],"replace_from_utf16":0}"#)
 }
 
@@ -111,7 +144,10 @@ pub fn hover(req_json: &str) -> String {
         return String::from(r#"{"hover":null}"#);
     };
     let catalog = current_catalog();
-    let resp: HclHoverResponse = hover_hcl(catalog.as_deref(), &req);
+    let resp: HclHoverResponse = DOC_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        hover_hcl_with_cache(catalog.as_deref(), &req, slot.as_mut())
+    });
     encode_json_or_fallback(&resp, r#"{"hover":null}"#)
 }
 
@@ -122,7 +158,10 @@ pub fn definition(req_json: &str) -> String {
         return String::from(r#"{"definition":null}"#);
     };
     let catalog = current_catalog();
-    let resp: HclDefinitionResponse = definition_hcl(catalog.as_deref(), &req);
+    let resp: HclDefinitionResponse = DOC_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        definition_hcl_with_cache(catalog.as_deref(), &req, slot.as_mut())
+    });
     encode_json_or_fallback(&resp, r#"{"definition":null}"#)
 }
 

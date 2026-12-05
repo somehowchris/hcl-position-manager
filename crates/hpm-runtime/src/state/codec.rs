@@ -44,11 +44,32 @@ pub const BINDING_PREFIX_LEN: usize = CHAIN_PREFIX_LEN + Address::len_bytes();
 pub const EARMARK_KEY_LEN: usize =
     CHAIN_PREFIX_LEN + B256::len_bytes() + size_of::<u32>() + size_of::<u16>() + size_of::<u16>();
 
+/// Length of an active-run index key: `holder[20] ‖ run_id[32]`.
+pub(super) const ACTIVE_RUN_KEY_LEN: usize = Address::len_bytes() + ID_KEY_LEN;
+
+/// Length of a holder-scoped id index key: `chain_id[8] ‖ holder[20] ‖ id[32]`.
+pub(super) const HOLDER_ID_KEY_LEN: usize = BINDING_PREFIX_LEN + ID_KEY_LEN;
+
+/// Length of a landed-pending index key: `chain_id[8] ‖ block_hash[32] ‖ executable_id[32]`.
+pub(super) const LANDED_PENDING_KEY_LEN: usize = CHAIN_PREFIX_LEN + B256::len_bytes() + ID_KEY_LEN;
+
+/// Length of a holder-scoped earmark index key: `chain_id[8] ‖ holder[20] ‖ earmark_key[48]`.
+pub(super) const HOLDER_EARMARK_KEY_LEN: usize = BINDING_PREFIX_LEN + EARMARK_KEY_LEN;
+
+/// Length of a reserved-earmark index key: `run_id[32] ‖ earmark_key[48]`.
+pub(super) const RESERVED_EARMARK_KEY_LEN: usize = ID_KEY_LEN + EARMARK_KEY_LEN;
+
 /// The `meta` key of the store's schema version.
 pub const SCHEMA_VERSION_KEY: &str = "schema_version";
 
+/// The `meta` key recording the schema version of the derived secondary indexes.
+pub(super) const INDEX_VERSION_KEY: &str = "index_version";
+
 /// The schema version of the store file; equal to the records' version.
 pub const STORE_SCHEMA_VERSION: u16 = RECORD_SCHEMA_VERSION;
+
+/// Current schema version of the store's derived secondary index tables.
+pub(super) const INDEX_SCHEMA_VERSION: u16 = 1;
 
 /// Copies `bytes` into a fixed-width key; `bytes` yields exactly `N` bytes at every call site,
 /// which the key-layout tests pin.
@@ -114,6 +135,143 @@ pub const fn pending_key(executable: &ExecutableId) -> [u8; ID_KEY_LEN] {
 #[must_use]
 pub const fn run_key(run: &RunId) -> [u8; ID_KEY_LEN] {
     run.0.0
+}
+
+/// `holder[20] ‖ run_id[32]`.
+pub(super) fn active_run_key(holder: Address, run: RunId) -> [u8; ACTIVE_RUN_KEY_LEN] {
+    fixed(holder.0.0.into_iter().chain(run.0.0))
+}
+
+/// Inclusive range bounds of all open runs of `holder`.
+pub(super) fn active_run_holder_bounds(
+    holder: Address,
+) -> ([u8; ACTIVE_RUN_KEY_LEN], [u8; ACTIVE_RUN_KEY_LEN]) {
+    let bound = |byte: u8| fixed(holder.0.0.into_iter().chain(core::iter::repeat(byte)));
+    (bound(0x00), bound(0xff))
+}
+
+/// Extracts `RunId` from an active-run index key.
+pub(super) fn active_run_id_from_key(key: &[u8; ACTIVE_RUN_KEY_LEN]) -> Option<RunId> {
+    let raw: [u8; ID_KEY_LEN] = key.get(Address::len_bytes()..)?.try_into().ok()?;
+    Some(RunId(B256::from(raw)))
+}
+
+/// `chain_id[8] ‖ holder[20] ‖ id[32]`.
+pub(super) fn holder_id_key(
+    chain: Chain,
+    holder: Address,
+    id: [u8; ID_KEY_LEN],
+) -> [u8; HOLDER_ID_KEY_LEN] {
+    fixed(binding_prefix(chain, holder).into_iter().chain(id))
+}
+
+/// Inclusive range bounds of all records of `(chain, holder)` in a holder-id index.
+pub(super) fn holder_id_bounds(
+    chain: Chain,
+    holder: Address,
+) -> ([u8; HOLDER_ID_KEY_LEN], [u8; HOLDER_ID_KEY_LEN]) {
+    let prefix = binding_prefix(chain, holder);
+    let bound = |byte: u8| fixed(prefix.into_iter().chain(core::iter::repeat(byte)));
+    (bound(0x00), bound(0xff))
+}
+
+/// Extracts the 32-byte primary key from a holder-id index key.
+pub(super) fn id_from_holder_id_key(key: &[u8; HOLDER_ID_KEY_LEN]) -> Option<[u8; ID_KEY_LEN]> {
+    key.get(BINDING_PREFIX_LEN..)?.try_into().ok()
+}
+
+/// `chain_id[8] ‖ block_hash[32] ‖ executable_id[32]`.
+pub(super) fn landed_pending_key(
+    chain: Chain,
+    block_hash: B256,
+    executable: ExecutableId,
+) -> [u8; LANDED_PENDING_KEY_LEN] {
+    fixed(
+        chain_prefix(chain)
+            .into_iter()
+            .chain(block_hash.0)
+            .chain(executable.0.0),
+    )
+}
+
+/// Inclusive range bounds of all pending records landed in `(chain, block_hash)`.
+pub(super) fn landed_pending_block_bounds(
+    chain: Chain,
+    block_hash: B256,
+) -> ([u8; LANDED_PENDING_KEY_LEN], [u8; LANDED_PENDING_KEY_LEN]) {
+    let bound = |byte: u8| {
+        fixed(
+            chain_prefix(chain)
+                .into_iter()
+                .chain(block_hash.0)
+                .chain(core::iter::repeat(byte)),
+        )
+    };
+    (bound(0x00), bound(0xff))
+}
+
+/// Parses `(chain, block_hash, executable_key)` from a landed-pending index key.
+pub(super) fn parse_landed_pending_key(
+    key: &[u8; LANDED_PENDING_KEY_LEN],
+) -> Option<(Chain, B256, [u8; ID_KEY_LEN])> {
+    let chain_raw: [u8; CHAIN_PREFIX_LEN] = key.get(..CHAIN_PREFIX_LEN)?.try_into().ok()?;
+    let chain = Chain::from_chain_id(u64::from_be_bytes(chain_raw)).ok()?;
+    let hash_end = CHAIN_PREFIX_LEN.saturating_add(B256::len_bytes());
+    let hash_raw: [u8; B256::len_bytes()] = key.get(CHAIN_PREFIX_LEN..hash_end)?.try_into().ok()?;
+    let exec_raw: [u8; ID_KEY_LEN] = key.get(hash_end..)?.try_into().ok()?;
+    Some((chain, B256::from(hash_raw), exec_raw))
+}
+
+/// `chain_id[8] ‖ holder[20] ‖ earmark_key[48]`.
+pub(super) fn holder_earmark_key(
+    holder: Address,
+    key: &EarmarkKey,
+) -> [u8; HOLDER_EARMARK_KEY_LEN] {
+    fixed(
+        binding_prefix(key.chain, holder)
+            .into_iter()
+            .chain(earmark_key(key)),
+    )
+}
+
+/// Inclusive range bounds of all earmarks of `(chain, holder)`.
+pub(super) fn holder_earmark_bounds(
+    chain: Chain,
+    holder: Address,
+) -> ([u8; HOLDER_EARMARK_KEY_LEN], [u8; HOLDER_EARMARK_KEY_LEN]) {
+    let prefix = binding_prefix(chain, holder);
+    let bound = |byte: u8| fixed(prefix.into_iter().chain(core::iter::repeat(byte)));
+    (bound(0x00), bound(0xff))
+}
+
+/// Extracts the 48-byte primary earmark key from a holder-earmark index key.
+pub(super) fn earmark_key_from_holder_index(
+    key: &[u8; HOLDER_EARMARK_KEY_LEN],
+) -> Option<[u8; EARMARK_KEY_LEN]> {
+    key.get(BINDING_PREFIX_LEN..)?.try_into().ok()
+}
+
+/// `run_id[32] ‖ earmark_key[48]`.
+pub(super) fn reserved_earmark_key(run: RunId, key: &EarmarkKey) -> [u8; RESERVED_EARMARK_KEY_LEN] {
+    fixed(run.0.0.into_iter().chain(earmark_key(key)))
+}
+
+/// Inclusive range bounds of all earmarks reserved by `run`.
+pub(super) fn reserved_earmark_bounds(
+    run: RunId,
+) -> (
+    [u8; RESERVED_EARMARK_KEY_LEN],
+    [u8; RESERVED_EARMARK_KEY_LEN],
+) {
+    let bound = |byte: u8| fixed(run.0.0.into_iter().chain(core::iter::repeat(byte)));
+    (bound(0x00), bound(0xff))
+}
+
+/// Extracts the 48-byte primary earmark key from a reserved-earmark index key.
+pub(super) fn earmark_key_from_reserved_index(
+    key: &[u8; RESERVED_EARMARK_KEY_LEN],
+) -> Option<[u8; EARMARK_KEY_LEN]> {
+    key.get(ID_KEY_LEN..)?.try_into().ok()
 }
 
 /// `workspace:<name>`.

@@ -895,7 +895,12 @@ async fn witness_rpc(
         "eth_getBlockByNumber" | "eth_getBlockByHash" => Value::clone(&state.block),
         "eth_getCode" => {
             let code = info
-                .and_then(|account| account.code.as_ref())
+                .and_then(|account| {
+                    account
+                        .code
+                        .as_ref()
+                        .or_else(|| state.witness.code_by_hash.get(&account.code_hash))
+                })
                 .map_or(&[][..], |code| code.original_byte_slice());
             json!(format!("0x{}", hex::encode(code)))
         }

@@ -1608,8 +1608,7 @@ pub fn resolve_manifest_router(
     abi_path: &str,
 ) -> Option<Address> {
     contracts
-        .iter_contracts()
-        .find(|c| c.chain_id == chain.chain_id() && c.abi_path == abi_path)
+        .get_by_abi_path(chain.chain_id(), abi_path)
         .map(|c| c.address)
 }
 
@@ -2671,8 +2670,50 @@ fn encode_balancer_leg(
     ))
 }
 
+/// Computes the exact ABI calldata byte length of a static/dynamic [`LoweringCall`] without
+/// allocating a calldata buffer.
+pub(crate) fn estimate_lowering_call_calldata_len(
+    call: &LoweringCall,
+) -> Result<usize, SwapBatchError> {
+    let selector = call
+        .selector
+        .ok_or_else(|| SwapBatchError::CalldataEncoding {
+            detail: "call missing 4-byte selector".to_owned(),
+        })?;
+    let head_bytes = call.args.len().saturating_mul(32);
+    let mut tail_bytes: usize = 0;
+
+    for arg in &call.args {
+        match arg {
+            CallArg::StaticWord { .. } => {}
+            CallArg::DynamicBytes { data, .. } => {
+                tail_bytes = tail_bytes
+                    .saturating_add(32)
+                    .saturating_add(crate::makina::abi_padded_len(data.len()));
+            }
+            CallArg::AbiEncodedDynamicTail { data, .. } => {
+                tail_bytes = tail_bytes.saturating_add(data.len());
+            }
+            CallArg::RuntimeReturn { .. } | CallArg::AfterReceiptRef { .. } => {
+                return Err(SwapBatchError::CalldataEncoding {
+                    detail: "direct calldata serialization cannot encode runtime/receipt args"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+
+    if crate::approval::has_unsafe_static_approval_call(call, selector) {
+        return Err(SwapBatchError::UnsafePublicMulticall3Approval {
+            address: MULTICALL3_ADDRESS,
+        });
+    }
+
+    Ok(4usize.saturating_add(head_bytes).saturating_add(tail_bytes))
+}
+
 /// Serializes any static/dynamic [`LoweringCall`] built by this module into exact EVM ABI calldata
-/// (`selector (4B) || head || tail`).
+/// (`selector (4B) || head || tail`) in a single allocation.
 ///
 /// # Errors
 ///
@@ -2685,27 +2726,18 @@ pub fn encode_lowering_call_calldata(call: &LoweringCall) -> Result<Vec<u8>, Swa
             detail: "call missing 4-byte selector".to_owned(),
         })?;
     let head_bytes = call.args.len().saturating_mul(32);
-    let mut head: Vec<u8> = Vec::with_capacity(head_bytes);
-    let mut tail: Vec<u8> = Vec::new();
+    let mut tail_bytes: usize = 0;
 
     for arg in &call.args {
         match arg {
-            CallArg::StaticWord { word, .. } => head.extend_from_slice(word.as_slice()),
+            CallArg::StaticWord { .. } => {}
             CallArg::DynamicBytes { data, .. } => {
-                let offset = head_bytes.saturating_add(tail.len());
-                head.extend_from_slice(&U256::from(offset).to_be_bytes::<32>());
-                tail.extend_from_slice(&U256::from(data.len()).to_be_bytes::<32>());
-                tail.extend_from_slice(data);
-                let rem = data.len() % 32;
-                if rem != 0 {
-                    let pad = 32usize.saturating_sub(rem);
-                    tail.resize(tail.len().saturating_add(pad), 0u8);
-                }
+                tail_bytes = tail_bytes
+                    .saturating_add(32)
+                    .saturating_add(crate::makina::abi_padded_len(data.len()));
             }
             CallArg::AbiEncodedDynamicTail { data, .. } => {
-                let offset = head_bytes.saturating_add(tail.len());
-                head.extend_from_slice(&U256::from(offset).to_be_bytes::<32>());
-                tail.extend_from_slice(data);
+                tail_bytes = tail_bytes.saturating_add(data.len());
             }
             CallArg::RuntimeReturn { .. } | CallArg::AfterReceiptRef { .. } => {
                 return Err(SwapBatchError::CalldataEncoding {
@@ -2716,10 +2748,43 @@ pub fn encode_lowering_call_calldata(call: &LoweringCall) -> Result<Vec<u8>, Swa
         }
     }
 
-    let mut out = Vec::with_capacity(4usize.saturating_add(head.len()).saturating_add(tail.len()));
+    let mut out = Vec::with_capacity(4usize.saturating_add(head_bytes).saturating_add(tail_bytes));
     out.extend_from_slice(&selector);
-    out.extend_from_slice(&head);
-    out.extend_from_slice(&tail);
+    let mut tail_cursor: usize = 0;
+    for arg in &call.args {
+        match arg {
+            CallArg::StaticWord { word, .. } => out.extend_from_slice(word.as_slice()),
+            CallArg::DynamicBytes { data, .. } => {
+                let offset = head_bytes.saturating_add(tail_cursor);
+                crate::makina::write_abi_usize(&mut out, offset);
+                tail_cursor = tail_cursor
+                    .saturating_add(32)
+                    .saturating_add(crate::makina::abi_padded_len(data.len()));
+            }
+            CallArg::AbiEncodedDynamicTail { data, .. } => {
+                let offset = head_bytes.saturating_add(tail_cursor);
+                crate::makina::write_abi_usize(&mut out, offset);
+                tail_cursor = tail_cursor.saturating_add(data.len());
+            }
+            CallArg::RuntimeReturn { .. } | CallArg::AfterReceiptRef { .. } => {}
+        }
+    }
+    if tail_bytes > 0 {
+        for arg in &call.args {
+            match arg {
+                CallArg::DynamicBytes { data, .. } => {
+                    crate::makina::write_abi_bytes_padded(&mut out, data);
+                }
+                CallArg::AbiEncodedDynamicTail { data, .. } => {
+                    out.extend_from_slice(data);
+                }
+                CallArg::StaticWord { .. }
+                | CallArg::RuntimeReturn { .. }
+                | CallArg::AfterReceiptRef { .. } => {}
+            }
+        }
+    }
+
     if crate::approval::unsafe_approval_calldata(call.target, Address::ZERO, &out) {
         return Err(SwapBatchError::UnsafePublicMulticall3Approval {
             address: MULTICALL3_ADDRESS,

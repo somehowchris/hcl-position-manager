@@ -1,0 +1,56 @@
+[package]
+name = "hpm-exex-sentinel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+# Internal workspace crates — strictly ZERO hpm-exec / alloy-signer-local reachability (INV-CLI-06)
+hpm-domain.workspace = true
+hpm-execution-ir.workspace = true
+hpm-exex-core.workspace = true
+hpm-kernel.workspace = true
+hpm-lowering.workspace = true
+hpm-pool-state.workspace = true
+hpm-routing.workspace = true
+hpm-rpc.workspace = true
+hpm-sim.workspace = true
+
+# Qualified Alloy / EVM / HCL / IPC / persistence primitives (all pre-locked in root Cargo.toml)
+alloy-primitives.workspace = true
+bytes.workspace = true
+hashbrown.workspace = true
+hcl-edit.workspace = true
+hex.workspace = true
+redb.workspace = true
+roaring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# Strictly ZERO hpm-exec / alloy-signer-local even in dev-dependencies (INV-CLI-06)!
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+alloy-sol-types.workspace = true
+criterion.workspace = true
+hpm-nitro-adapter.workspace = true
+k256.workspace = true
+tempfile.workspace = true
+url.workspace = true
+
+[[bench]]
+name = "sentinel_bench"
+harness = false
+
+[lints]
+workspace = true

@@ -89,6 +89,30 @@ pub struct GyroEParams {
     pub d_sq: I256,
 }
 
+impl GyroEParams {
+    /// Returns an all-zero parameter struct (used to skip unpacking GyroE-only columns for
+    /// `Gyro2` and `Gyro3`).
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            c: I256::ZERO,
+            s: I256::ZERO,
+            alpha: I256::ZERO,
+            beta: I256::ZERO,
+            lambda: I256::ZERO,
+            tau_alpha_x: I256::ZERO,
+            tau_alpha_y: I256::ZERO,
+            tau_beta_x: I256::ZERO,
+            tau_beta_y: I256::ZERO,
+            u: I256::ZERO,
+            v: I256::ZERO,
+            w: I256::ZERO,
+            z: I256::ZERO,
+            d_sq: I256::ZERO,
+        }
+    }
+}
+
 /// Borrowed Gyroscope pool state matching `hpm_pool_state::GyroSoA`.
 #[derive(Clone, Copy, Debug)]
 pub struct GyroPoolView<'a> {
@@ -517,36 +541,12 @@ fn quote_gyro3_scaled(
     }
 
     // Exact bracket: L* in [b_min / (1 - a), b_max / (1 - a)] where
-    // F(L) = L^3 - (b0 + aL)(b1 + aL)(b2 + aL) is strictly increasing with F(L_lo) <= 0 <= F(L_hi).
-    let mut lo = mul_div_u512(b_min, WAD_U512, one_minus_a, Rounding::Down)?.max(U512::from(1u64));
-    let mut hi = mul_div_u512(b_max, WAD_U512, one_minus_a, Rounding::Up)?.max(lo);
-    let one = U512::from(1u64);
-
-    // Binary search on [lo, hi] (at most 128 iterations, strictly exact, zero cubic overflow).
-    for _ in 0..160u16 {
-        if hi.saturating_sub(lo) <= one {
-            break;
-        }
-        let mid = lo
-            .checked_add(hi)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
-            >> 1;
-        let v = mul_div_u512(mid, a, WAD_U512, Rounding::Down)?;
-        // Compare (b0+v)/mid * (b1+v)/mid * (b2+v)/mid <= 1 using exact WAD products or U512.
-        // Note each factor (b_k + v) <= mid when mid >= hi, and near root all factors ~ mid.
-        // Scale each ratio by WAD: r_k = (b_k + v) * WAD / mid.
-        let r0 = mul_div_u512(b0.saturating_add(v), WAD_U512, mid, Rounding::Down)?;
-        let r1 = mul_div_u512(b1.saturating_add(v), WAD_U512, mid, Rounding::Down)?;
-        let r2 = mul_div_u512(b2.saturating_add(v), WAD_U512, mid, Rounding::Down)?;
-        let r01 = mul_div_u512(r0, r1, WAD_U512, Rounding::Down)?;
-        let prod_wad = mul_div_u512(r01, r2, WAD_U512, Rounding::Down)?;
-        if prod_wad > WAD_U512 {
-            // (b0+v)(b1+v)(b2+v) > mid^3 => mid < L*.
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
+    // F(L) = (WAD * L)^3 - (WAD * b0 + a * L)(WAD * b1 + a * L)(WAD * b2 + a * L)
+    // is strictly increasing and strictly convex for all L >= L*, with F(lo) <= 0 <= F(hi).
+    let lo_bound =
+        mul_div_u512(b_min, WAD_U512, one_minus_a, Rounding::Down)?.max(U512::from(1u64));
+    let hi_bound = mul_div_u512(b_max, WAD_U512, one_minus_a, Rounding::Up)?.max(lo_bound);
+    let (lo, hi) = solve_gyro3_invariant(a, [b0, b1, b2], lo_bound, hi_bound)?;
 
     let bal_in = scaled_balance(view, idx_in)?;
     let bal_out = scaled_balance(view, idx_out)?;
@@ -573,6 +573,149 @@ fn quote_gyro3_scaled(
         });
     }
     u512_to_u256(out_512)
+}
+
+/// Evaluates whether exact scaled Gyro3 polynomial
+/// `F(L) = (WAD * L)^3 - (WAD * b0 + a * L)(WAD * b1 + a * L)(WAD * b2 + a * L) >= 0`.
+#[inline]
+fn gyro3_exact_nonneg(l: U512, a: U512, [wb0, wb1, wb2]: [U512; 3]) -> Option<bool> {
+    let al = a.checked_mul(l)?;
+    let p0 = wb0.checked_add(al)?;
+    let p1 = wb1.checked_add(al)?;
+    let p2 = wb2.checked_add(al)?;
+    let rhs = p0.checked_mul(p1)?.checked_mul(p2)?;
+    let wl = WAD_U512.checked_mul(l)?;
+    let lhs = wl.checked_mul(wl)?.checked_mul(wl)?;
+    Some(lhs >= rhs)
+}
+
+/// Checked integer Newton-Raphson solver for the exact Gyro3 cubic `F(L) = 0`, returning the exact
+/// 1-wei bracket `(lo, hi)` where `hi` is the smallest integer in `[lo_bound, hi_bound]` with
+/// `F(hi) >= 0`, or `None` on intermediate 512-bit overflow (caller falls back to binary search).
+fn solve_gyro3_newton(
+    a: U512,
+    [b0, b1, b2]: [U512; 3],
+    lo_bound: U512,
+    hi_bound: U512,
+) -> Option<(U512, U512)> {
+    let one = U512::from(1u64);
+    let three_wad = WAD_U512.checked_mul(U512::from(3u64))?;
+    let wb0 = WAD_U512.checked_mul(b0)?;
+    let wb1 = WAD_U512.checked_mul(b1)?;
+    let wb2 = WAD_U512.checked_mul(b2)?;
+    let wb = [wb0, wb1, wb2];
+    // Quick overflow pre-check: ensure `(WAD * hi_bound)^3` fits in `U512`.
+    let wl_hi = WAD_U512.checked_mul(hi_bound)?;
+    let _ = wl_hi.checked_mul(wl_hi)?.checked_mul(wl_hi)?;
+
+    let mut l = hi_bound;
+    for _ in 0..32u8 {
+        let al = a.checked_mul(l)?;
+        let p0 = wb0.checked_add(al)?;
+        let p1 = wb1.checked_add(al)?;
+        let p2 = wb2.checked_add(al)?;
+        let p01 = p0.checked_mul(p1)?;
+        let rhs = p01.checked_mul(p2)?;
+        let wl = WAD_U512.checked_mul(l)?;
+        let wl_sq = wl.checked_mul(wl)?;
+        let lhs = wl_sq.checked_mul(wl)?;
+
+        if lhs < rhs {
+            break;
+        }
+        let f_val = lhs.checked_sub(rhs)?;
+        if f_val.is_zero() {
+            break;
+        }
+        // F'(L) = 3 * WAD * (WAD * L)^2 - a * (p0*p1 + p0*p2 + p1*p2) > 0 for all L >= L*.
+        let p02 = p0.checked_mul(p2)?;
+        let p12 = p1.checked_mul(p2)?;
+        let sum_pairs = p01.checked_add(p02)?.checked_add(p12)?;
+        let deriv = three_wad
+            .checked_mul(wl_sq)?
+            .checked_sub(a.checked_mul(sum_pairs)?)?;
+        if deriv.is_zero() {
+            return None;
+        }
+        let step = f_val.checked_div(deriv)?;
+        if step.is_zero() {
+            break;
+        }
+        let next = l.saturating_sub(step).max(lo_bound);
+        if next >= l {
+            break;
+        }
+        l = next;
+    }
+
+    // Exact integer bracket verification guaranteeing smallest `l >= lo_bound` with `F(l) >= 0`.
+    for _ in 0..8u8 {
+        if l >= hi_bound || gyro3_exact_nonneg(l, a, wb)? {
+            break;
+        }
+        l = l.checked_add(one)?;
+    }
+    for _ in 0..8u8 {
+        if l <= lo_bound {
+            break;
+        }
+        let prev = l.checked_sub(one)?;
+        if !gyro3_exact_nonneg(prev, a, wb)? {
+            break;
+        }
+        l = prev;
+    }
+
+    if !gyro3_exact_nonneg(l, a, wb)? {
+        return None;
+    }
+    if l > lo_bound && gyro3_exact_nonneg(l.checked_sub(one)?, a, wb)? {
+        return None;
+    }
+    let lo_out = l.saturating_sub(one).max(lo_bound);
+    Some((lo_out, l))
+}
+
+fn solve_gyro3_invariant(
+    a: U512,
+    b: [U512; 3],
+    lo_bound: U512,
+    hi_bound: U512,
+) -> Result<(U512, U512), ProtocolError> {
+    let one = U512::from(1u64);
+    if hi_bound.saturating_sub(lo_bound) <= one {
+        return Ok((lo_bound, hi_bound));
+    }
+    if let Some(bracket) = solve_gyro3_newton(a, b, lo_bound, hi_bound) {
+        return Ok(bracket);
+    }
+
+    // Fallback: WAD-scaled 160-iteration binary search for ultra-large balances where (WAD*L)^3
+    // exceeds 512 bits.
+    let [b0, b1, b2] = b;
+    let mut lo = lo_bound;
+    let mut hi = hi_bound;
+    for _ in 0..160u16 {
+        if hi.saturating_sub(lo) <= one {
+            break;
+        }
+        let mid = lo
+            .checked_add(hi)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+            >> 1;
+        let v = mul_div_u512(mid, a, WAD_U512, Rounding::Down)?;
+        let r0 = mul_div_u512(b0.saturating_add(v), WAD_U512, mid, Rounding::Down)?;
+        let r1 = mul_div_u512(b1.saturating_add(v), WAD_U512, mid, Rounding::Down)?;
+        let r2 = mul_div_u512(b2.saturating_add(v), WAD_U512, mid, Rounding::Down)?;
+        let r01 = mul_div_u512(r0, r1, WAD_U512, Rounding::Down)?;
+        let prod_wad = mul_div_u512(r01, r2, WAD_U512, Rounding::Down)?;
+        if prod_wad > WAD_U512 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok((lo, hi))
 }
 
 /// Exact `GyroE` (E-CLP) rotated/stretched ellipse swap math in `I512`/`U512`.
@@ -662,16 +805,12 @@ fn quote_gyroe_scaled(
         )
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
 
-    let at_x = signed_mul_div_i512(
-        signed_mul_div_i512(cx_minus_sy, xp_scale_i, d_sq_i)?,
-        I512::from_raw(U512::from(1u64)),
-        l_i,
-    )?;
-    let at_y = signed_mul_div_i512(
-        signed_mul_div_i512(sx_plus_cy, xp_scale_i, d_sq_i)?,
-        I512::from_raw(U512::from(1u64)),
-        wad_i512,
-    )?;
+    let at_x = signed_mul_div_i512(cx_minus_sy, xp_scale_i, d_sq_i)?
+        .checked_div(l_i)
+        .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))?;
+    let at_y = signed_mul_div_i512(sx_plus_cy, xp_scale_i, d_sq_i)?
+        .checked_div(wad_i512)
+        .ok_or(ProtocolError::Math(KernelMathError::DivisionByZero))?;
 
     // 3. Solve invariant quadratic: (chi.chi - 1) * r^2 - 2 * (at.chi) * r + (at.at) = 0
     //    a_quad = (chi_x^2 + chi_y^2) / ONE_XP - ONE_XP  (1e38, > 0)
@@ -976,5 +1115,81 @@ fn i512_to_i256(val: I512) -> Result<I256, ProtocolError> {
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))
     } else {
         Ok(pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::U512;
+    use hpm_kernel::Rounding;
+    use proptest::prelude::{ProptestConfig, prop_assert_eq, proptest};
+
+    use super::{
+        WAD_U512, gyro3_exact_nonneg, mul_div_u512, solve_gyro3_invariant, solve_gyro3_newton,
+    };
+
+    /// Exact 160-iteration binary search reference over the exact Gyro3 cubic `F(L) >= 0`.
+    fn ref_gyro3_exact_bsearch(
+        a: U512,
+        b: [U512; 3],
+        lo_bound: U512,
+        hi_bound: U512,
+    ) -> (U512, U512) {
+        let one = U512::from(1u64);
+        let [b0, b1, b2] = b;
+        let wb = [WAD_U512 * b0, WAD_U512 * b1, WAD_U512 * b2];
+        let mut lo = lo_bound;
+        let mut hi = hi_bound;
+        for _ in 0..160u16 {
+            if hi.saturating_sub(lo) <= one {
+                break;
+            }
+            let mid = (lo + hi) >> 1;
+            if gyro3_exact_nonneg(mid, a, wb).unwrap() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        if gyro3_exact_nonneg(lo, a, wb).unwrap() {
+            (lo, lo)
+        } else {
+            (lo, hi)
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Checked integer Newton-Raphson for Gyro3 matches exact 160-iter binary search to 0 wei.
+        #[test]
+        fn gyro3_newton_matches_exact_binary_search_zero_wei(
+            b0_u in 1_000u128..10_000_000_000u128,
+            b1_u in 1_000u128..10_000_000_000u128,
+            b2_u in 1_000u128..10_000_000_000u128,
+            alpha_bps in 1_000u64..9_990u64,
+        ) {
+            let scale = U512::from(1_000_000_000_000u64);
+            let b0 = U512::from(b0_u) * scale;
+            let b1 = U512::from(b1_u) * scale;
+            let b2 = U512::from(b2_u) * scale;
+            let a = U512::from(alpha_bps) * (WAD_U512 / U512::from(10_000u64));
+            let one_minus_a = WAD_U512 - a;
+            let b_min = b0.min(b1).min(b2);
+            let b_max = b0.max(b1).max(b2);
+            let lo_bound =
+                mul_div_u512(b_min, WAD_U512, one_minus_a, Rounding::Down).unwrap().max(U512::ONE);
+            let hi_bound = mul_div_u512(b_max, WAD_U512, one_minus_a, Rounding::Up)
+                .unwrap()
+                .max(lo_bound);
+
+            let newton = solve_gyro3_newton(a, [b0, b1, b2], lo_bound, hi_bound).unwrap();
+            let reference = ref_gyro3_exact_bsearch(a, [b0, b1, b2], lo_bound, hi_bound);
+            prop_assert_eq!(newton, reference);
+            prop_assert_eq!(
+                solve_gyro3_invariant(a, [b0, b1, b2], lo_bound, hi_bound).unwrap(),
+                reference
+            );
+        }
     }
 }

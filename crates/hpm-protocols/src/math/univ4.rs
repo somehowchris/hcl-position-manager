@@ -12,8 +12,8 @@ use hpm_pool_state::{HookPolicy, SingletonVariant, UniV4PoolKey};
 use crate::abi::uniswap_v4 as v4_abi;
 use crate::error::ProtocolError;
 use crate::math::clmm::{
-    ClmmFeeSplit, ClmmPoolView, ClmmSwapQuote, SwapDirection, composite_swap_fee_ppm,
-    quote_clmm_with_fee_split,
+    ClmmFeeSplit, ClmmPoolView, ClmmSwapQuote, ComputePostTick, SwapDirection,
+    composite_swap_fee_ppm, quote_clmm_with_fee_split,
 };
 
 /// Base execution gas for a `PancakeSwap` Infinity CL singleton swap.
@@ -277,6 +277,24 @@ pub fn quote_univ4_with_fees(
     direction: SwapDirection,
     amount_in: U256,
 ) -> Result<ClmmSwapQuote, ProtocolError> {
+    quote_univ4_with_fees_and_post_tick(
+        key,
+        policy,
+        variant,
+        (lp_ppm, protocol_ppm),
+        clmm,
+        (direction, amount_in, ComputePostTick::Compute),
+    )
+}
+
+pub(super) fn quote_univ4_with_fees_and_post_tick(
+    key: &UniV4PoolKey,
+    policy: HookPolicy,
+    variant: SingletonVariant,
+    (lp_ppm, protocol_ppm): (u32, u32),
+    clmm: &ClmmPoolView<'_>,
+    (direction, amount_in, post_tick): (SwapDirection, U256, ComputePostTick),
+) -> Result<ClmmSwapQuote, ProtocolError> {
     let hooks = key.hooks.to_address();
     let flags = HookPermissionFlags::from_address(hooks).bits();
     match policy {
@@ -294,6 +312,7 @@ pub fn quote_univ4_with_fees(
                     protocol_ppm,
                     swap_ppm,
                 },
+                post_tick,
             )?;
             if variant == SingletonVariant::PancakeInfinityCl {
                 quote.estimated_gas = PANCAKE_INFINITY_CL_BASE_GAS.saturating_add(

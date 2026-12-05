@@ -515,42 +515,104 @@ pub struct LiveGraphDto {
 // UTF-8 <-> UTF-16 Offset & Line/Column Mapper (Zero Panics, Zero Clones)
 // ============================================================================
 
+/// Owned precomputed UTF-8 <-> UTF-16 line-boundary index table suitable for caching across
+/// repeated cursor queries (`hover` / `complete` / `definition`) without re-scanning the source.
+#[derive(Debug)]
+pub struct Utf16LineIndex {
+    /// Byte offset of the start of each 0-based line.
+    line_byte_starts: Vec<usize>,
+    /// Cumulative UTF-16 code unit offset of the start of each 0-based line.
+    line_utf16_starts: Vec<usize>,
+    /// Total UTF-16 code units in the indexed document.
+    total_utf16: usize,
+}
+
+impl Utf16LineIndex {
+    /// Indexes newline boundaries and cumulative UTF-16 offsets in a single linear pass, using a
+    /// direct byte scan when `text` is pure ASCII.
+    #[must_use]
+    pub fn new(text: &str) -> Self {
+        let est_lines = (text.len() / 32).clamp(16, 4_096);
+        let mut line_byte_starts = Vec::with_capacity(est_lines);
+        let mut line_utf16_starts = Vec::with_capacity(est_lines);
+        line_byte_starts.push(0);
+        line_utf16_starts.push(0);
+
+        let total_utf16 = if text.is_ascii() {
+            for (idx, &b) in text.as_bytes().iter().enumerate() {
+                if b == b'\n' {
+                    let next = idx.saturating_add(1);
+                    line_byte_starts.push(next);
+                    line_utf16_starts.push(next);
+                }
+            }
+            text.len()
+        } else {
+            let mut utf16_acc = 0usize;
+            for (byte_idx, ch) in text.char_indices() {
+                utf16_acc = utf16_acc.saturating_add(ch.len_utf16());
+                if ch == '\n' {
+                    line_byte_starts.push(byte_idx.saturating_add(1));
+                    line_utf16_starts.push(utf16_acc);
+                }
+            }
+            utf16_acc
+        };
+
+        Self {
+            line_byte_starts,
+            line_utf16_starts,
+            total_utf16,
+        }
+    }
+
+    /// Total UTF-16 code unit length of the indexed document.
+    #[must_use]
+    pub const fn total_utf16(&self) -> usize {
+        self.total_utf16
+    }
+}
+
+#[derive(Debug)]
+enum Utf16LineTable<'a> {
+    Owned(Utf16LineIndex),
+    Borrowed(&'a Utf16LineIndex),
+}
+
+impl Utf16LineTable<'_> {
+    const fn as_index(&self) -> &Utf16LineIndex {
+        match self {
+            Self::Owned(idx) => idx,
+            Self::Borrowed(idx) => idx,
+        }
+    }
+}
+
 /// Precomputed UTF-8 <-> UTF-16 line-index table guaranteeing exact `CodeMirror` 6 offsets across
 /// multi-byte UTF-8 characters (such as `…` U+2026) and surrogate pairs.
 #[derive(Debug)]
 pub struct Utf16Mapper<'a> {
     text: &'a str,
-    /// Byte offset of the start of each 0-based line.
-    line_byte_starts: Vec<usize>,
-    /// Cumulative UTF-16 code unit offset of the start of each 0-based line.
-    line_utf16_starts: Vec<usize>,
-    /// Total UTF-16 code units in `text`.
-    total_utf16: usize,
+    table: Utf16LineTable<'a>,
 }
 
 impl<'a> Utf16Mapper<'a> {
     /// Indexes newline boundaries and cumulative UTF-16 offsets in a single linear pass.
     #[must_use]
     pub fn new(text: &'a str) -> Self {
-        let mut line_byte_starts = Vec::with_capacity(64);
-        let mut line_utf16_starts = Vec::with_capacity(64);
-        line_byte_starts.push(0);
-        line_utf16_starts.push(0);
-
-        let mut utf16_acc = 0usize;
-        for (byte_idx, ch) in text.char_indices() {
-            utf16_acc = utf16_acc.saturating_add(ch.len_utf16());
-            if ch == '\n' {
-                line_byte_starts.push(byte_idx.saturating_add(1));
-                line_utf16_starts.push(utf16_acc);
-            }
-        }
-
         Self {
             text,
-            line_byte_starts,
-            line_utf16_starts,
-            total_utf16: utf16_acc,
+            table: Utf16LineTable::Owned(Utf16LineIndex::new(text)),
+        }
+    }
+
+    /// Creates a zero-allocation mapper borrowing a previously computed [`Utf16LineIndex`] for
+    /// `text`.
+    #[must_use]
+    pub const fn from_index(text: &'a str, index: &'a Utf16LineIndex) -> Self {
+        Self {
+            text,
+            table: Utf16LineTable::Borrowed(index),
         }
     }
 
@@ -563,41 +625,91 @@ impl<'a> Utf16Mapper<'a> {
     /// Total UTF-16 code unit length of the document.
     #[must_use]
     pub const fn total_utf16(&self) -> usize {
-        self.total_utf16
+        self.table.as_index().total_utf16
+    }
+
+    /// Computes `(utf16_offset, line_1_based, col_1_based)` in a single binary search with an
+    /// `O(1)` pure-ASCII line fast path (`line_byte_len == line_utf16_len`).
+    #[must_use]
+    pub fn byte_to_pos(&self, byte_offset: usize) -> (usize, u32, u32) {
+        let index = self.table.as_index();
+        let safe = self.snap_byte(byte_offset);
+        let line_idx = self.line_index_for_byte(safe);
+        let line_byte_start = index.line_byte_starts.get(line_idx).copied().unwrap_or(0);
+        let line_utf16_start = index.line_utf16_starts.get(line_idx).copied().unwrap_or(0);
+        let next_idx = line_idx.saturating_add(1);
+        let line_byte_end = index
+            .line_byte_starts
+            .get(next_idx)
+            .copied()
+            .unwrap_or(self.text.len());
+        let line_utf16_end = index
+            .line_utf16_starts
+            .get(next_idx)
+            .copied()
+            .unwrap_or(index.total_utf16);
+
+        // A valid UTF-8 line is pure ASCII iff its UTF-8 byte length equals its UTF-16 unit length.
+        let col_utf16 = if line_byte_end.saturating_sub(line_byte_start)
+            == line_utf16_end.saturating_sub(line_utf16_start)
+        {
+            safe.saturating_sub(line_byte_start)
+        } else {
+            let prefix = self.text.get(line_byte_start..safe).unwrap_or("");
+            prefix.chars().map(char::len_utf16).sum()
+        };
+
+        let utf16_offset = line_utf16_start.saturating_add(col_utf16);
+        let line_1 = u32::try_from(line_idx)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        let col_1 = u32::try_from(col_utf16)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        (utf16_offset, line_1, col_1)
     }
 
     /// Converts a UTF-8 byte offset to its exact UTF-16 code unit offset (clamping safely).
     #[must_use]
     pub fn byte_to_utf16(&self, byte_offset: usize) -> usize {
-        let safe = self.snap_byte(byte_offset);
-        let line_idx = self.line_index_for_byte(safe);
-        let line_byte_start = self.line_byte_starts.get(line_idx).copied().unwrap_or(0);
-        let line_utf16_start = self.line_utf16_starts.get(line_idx).copied().unwrap_or(0);
-        let prefix = self.text.get(line_byte_start..safe).unwrap_or("");
-        let col_utf16: usize = prefix.chars().map(char::len_utf16).sum();
-        line_utf16_start.saturating_add(col_utf16)
+        self.byte_to_pos(byte_offset).0
     }
 
     /// Converts a UTF-16 code unit offset to its exact UTF-8 byte offset (clamping safely).
     #[must_use]
     pub fn utf16_to_byte(&self, utf16_offset: usize) -> usize {
-        if utf16_offset >= self.total_utf16 {
+        let index = self.table.as_index();
+        if utf16_offset >= index.total_utf16 {
             return self.text.len();
         }
-        let line_idx = match self.line_utf16_starts.binary_search(&utf16_offset) {
+        let line_idx = match index.line_utf16_starts.binary_search(&utf16_offset) {
             Ok(i) => i,
             Err(insert_pos) => insert_pos.saturating_sub(1),
         };
-        let line_byte_start = self.line_byte_starts.get(line_idx).copied().unwrap_or(0);
-        let line_utf16_start = self.line_utf16_starts.get(line_idx).copied().unwrap_or(0);
-        let line_byte_end = self
+        let line_byte_start = index.line_byte_starts.get(line_idx).copied().unwrap_or(0);
+        let line_utf16_start = index.line_utf16_starts.get(line_idx).copied().unwrap_or(0);
+        let next_idx = line_idx.saturating_add(1);
+        let line_byte_end = index
             .line_byte_starts
-            .get(line_idx.saturating_add(1))
+            .get(next_idx)
             .copied()
             .unwrap_or(self.text.len());
-        let line_slice = self.text.get(line_byte_start..line_byte_end).unwrap_or("");
+        let line_utf16_end = index
+            .line_utf16_starts
+            .get(next_idx)
+            .copied()
+            .unwrap_or(index.total_utf16);
         let target_col = utf16_offset.saturating_sub(line_utf16_start);
 
+        if line_byte_end.saturating_sub(line_byte_start)
+            == line_utf16_end.saturating_sub(line_utf16_start)
+        {
+            return line_byte_start
+                .saturating_add(target_col)
+                .min(line_byte_end);
+        }
+
+        let line_slice = self.text.get(line_byte_start..line_byte_end).unwrap_or("");
         let mut acc = 0usize;
         for (rel_byte, ch) in line_slice.char_indices() {
             if acc >= target_col {
@@ -611,17 +723,7 @@ impl<'a> Utf16Mapper<'a> {
     /// Returns 1-based `(line, utf16_col)` for a UTF-8 byte offset.
     #[must_use]
     pub fn line_col_utf16(&self, byte_offset: usize) -> (u32, u32) {
-        let safe = self.snap_byte(byte_offset);
-        let line_idx = self.line_index_for_byte(safe);
-        let line_byte_start = self.line_byte_starts.get(line_idx).copied().unwrap_or(0);
-        let prefix = self.text.get(line_byte_start..safe).unwrap_or("");
-        let col_utf16: usize = prefix.chars().map(char::len_utf16).sum();
-        let line_1 = u32::try_from(line_idx)
-            .unwrap_or(u32::MAX)
-            .saturating_add(1);
-        let col_1 = u32::try_from(col_utf16)
-            .unwrap_or(u32::MAX)
-            .saturating_add(1);
+        let (_, line_1, col_1) = self.byte_to_pos(byte_offset);
         (line_1, col_1)
     }
 
@@ -630,10 +732,12 @@ impl<'a> Utf16Mapper<'a> {
     pub fn byte_range_to_dto(&self, start_byte: usize, end_byte: usize) -> SpanDto {
         let s = self.snap_byte(start_byte);
         let e = self.snap_byte(end_byte.max(s));
-        let start_utf16 = self.byte_to_utf16(s);
-        let end_utf16 = self.byte_to_utf16(e);
-        let (line, col) = self.line_col_utf16(s);
-        let (end_line, end_col) = self.line_col_utf16(e);
+        let (start_utf16, line, col) = self.byte_to_pos(s);
+        let (end_utf16, end_line, end_col) = if e == s {
+            (start_utf16, line, col)
+        } else {
+            self.byte_to_pos(e)
+        };
         SpanDto {
             start_utf16,
             end_utf16,
@@ -660,7 +764,12 @@ impl<'a> Utf16Mapper<'a> {
     }
 
     fn line_index_for_byte(&self, safe_byte: usize) -> usize {
-        match self.line_byte_starts.binary_search(&safe_byte) {
+        match self
+            .table
+            .as_index()
+            .line_byte_starts
+            .binary_search(&safe_byte)
+        {
             Ok(i) => i,
             Err(insert_pos) => insert_pos.saturating_sub(1),
         }
@@ -1187,7 +1296,7 @@ struct LocalActionInfo {
 
 /// Lightweight symbol table extracted from a best-effort AST parse of the root editor buffer.
 #[derive(Debug, Default)]
-struct DocumentSymbols {
+pub struct DocumentSymbols {
     assets: BTreeMap<String, LocalAssetInfo>,
     positions: BTreeMap<String, LocalPositionInfo>,
     modules: BTreeMap<String, LocalModuleInfo>,
@@ -1201,11 +1310,13 @@ struct DocumentSymbols {
 }
 
 impl DocumentSymbols {
+    /// Extracts top-level document declarations from `arena` in a single pass.
+    #[must_use]
     #[expect(
         clippy::too_many_lines,
         reason = "single-pass AST walk indexing all top-level HCL declaration kinds"
     )]
-    fn from_arena(arena: &AstArena) -> Self {
+    pub fn from_arena(arena: &AstArena) -> Self {
         let mut syms = Self::default();
         for block in arena.blocks(&arena.top_blocks) {
             match block.kind {
@@ -1513,7 +1624,10 @@ pub fn build_diagnostics(
     catalog: Option<&ProtocolCatalogIndex>,
     registry: Option<&ContractRegistry>,
 ) -> Vec<IntelDiagnosticDto> {
-    let syms = DocumentSymbols::from_arena(arena);
+    if envelope.diagnostics.is_empty() {
+        return Vec::new();
+    }
+    let mut syms: Option<DocumentSymbols> = None;
     let mut out = Vec::with_capacity(envelope.diagnostics.len());
 
     for (idx, diag) in envelope.diagnostics.iter().enumerate() {
@@ -1522,7 +1636,12 @@ pub fn build_diagnostics(
             .or_else(|| diag.labels.first().map(|l| l.span))
             .unwrap_or(SourceSpan::new(FileId(0), 0, 0));
 
-        let remapped_span = remap_diagnostic_span(raw_span, &diag.message, &syms);
+        let remapped_span = if raw_span.file_id == FileId(0) {
+            raw_span
+        } else {
+            let s = syms.get_or_insert_with(|| DocumentSymbols::from_arena(arena));
+            remap_diagnostic_span(raw_span, &diag.message, s)
+        };
         let span_dto = mapper.span_to_dto(remapped_span);
 
         let severity = match diag.severity {
@@ -1563,7 +1682,7 @@ pub fn build_diagnostics(
                 source,
                 mapper,
                 arena,
-                &syms,
+                &mut syms,
                 diag,
                 remapped_span,
                 catalog,
@@ -1582,6 +1701,10 @@ pub fn build_diagnostics(
             help: diag.help.as_deref().map(String::from),
             quick_fixes,
         });
+    }
+
+    if out.len() > 1 && !out.is_sorted_by_key(|d| d.span.start_byte) {
+        out.sort_by_key(|d| d.span.start_byte);
     }
 
     out
@@ -1624,7 +1747,7 @@ fn append_smart_quick_fixes(
     source: &str,
     mapper: &Utf16Mapper<'_>,
     arena: &AstArena,
-    syms: &DocumentSymbols,
+    syms_slot: &mut Option<DocumentSymbols>,
     diag: &Diagnostic,
     span: SourceSpan,
     catalog: Option<&ProtocolCatalogIndex>,
@@ -1703,6 +1826,7 @@ fn append_smart_quick_fixes(
         DiagCode::E2011 => {
             // Module SHA-256 mismatch -> exact catalog SHA-256 pin replacement!
             if let Some(cat) = catalog {
+                let syms = syms_slot.get_or_insert_with(|| DocumentSymbols::from_arena(arena));
                 for m in syms.modules.values() {
                     let Some(src_path) = m.source.as_deref() else {
                         continue;
@@ -1776,6 +1900,7 @@ fn append_smart_quick_fixes(
             if diag.message.contains("template")
                 && let Some(cat) = catalog
             {
+                let syms = syms_slot.get_or_insert_with(|| DocumentSymbols::from_arena(arena));
                 let mut candidates: Vec<String> = syms
                     .templates
                     .keys()
@@ -1805,6 +1930,7 @@ fn append_smart_quick_fixes(
                     });
                 }
             } else if diag.message.contains("asset") {
+                let syms = syms_slot.get_or_insert_with(|| DocumentSymbols::from_arena(arena));
                 let refs: Vec<&str> = syms.assets.keys().map(String::as_str).collect();
                 let leaf = bad_unquoted.strip_prefix("asset.").unwrap_or(bad_unquoted);
                 if let Some((best, _)) = closest_match(leaf, &refs, 3) {
@@ -1823,6 +1949,7 @@ fn append_smart_quick_fixes(
                     });
                 }
             } else if diag.message.contains("position") {
+                let syms = syms_slot.get_or_insert_with(|| DocumentSymbols::from_arena(arena));
                 let refs: Vec<&str> = syms.positions.keys().map(String::as_str).collect();
                 let leaf = bad_unquoted
                     .strip_prefix("position.")
@@ -1911,10 +2038,72 @@ pub fn complete_at_cursor(
     registry: Option<&ContractRegistry>,
 ) -> HclCompletionsResponse {
     let mapper = Utf16Mapper::new(source);
+    complete_at_cursor_with_mapper(source, cursor_utf16, &mapper, catalog, registry)
+}
+
+/// Computes context-aware HCL completions reusing a precomputed [`Utf16Mapper`] and running
+/// `O(1)` comment and top-level fast paths before parsing.
+#[must_use]
+pub fn complete_at_cursor_with_mapper(
+    source: &str,
+    cursor_utf16: usize,
+    mapper: &Utf16Mapper<'_>,
+    catalog: Option<&ProtocolCatalogIndex>,
+    registry: Option<&ContractRegistry>,
+) -> HclCompletionsResponse {
     let cursor_byte = mapper.utf16_to_byte(cursor_utf16);
+    let prefix_text = source.get(..cursor_byte).unwrap_or("");
+    let line_start = prefix_text.rfind('\n').map_or(0, |i| i.saturating_add(1));
+    let line_before = source.get(line_start..cursor_byte).unwrap_or("");
+
+    // O(1) fast path: skip parsing & symbol indexing inside `#` comments.
+    if is_inside_comment(line_before) {
+        return HclCompletionsResponse {
+            items: Vec::new(),
+            replace_from_utf16: cursor_utf16,
+        };
+    }
+
+    // O(1) fast path: top-level HCL block keywords require no AST or symbol table.
+    if detect_namespace_call_prefix(line_start, line_before).is_none()
+        && detect_string_attr_context(line_start, line_before).is_none()
+        && detect_member_access_prefix(line_start, line_before).is_none()
+        && line_before.rfind('=').is_none()
+        && compute_brace_depth(prefix_text) == 0
+    {
+        let (word_prefix, word_start_byte) = trailing_ident_prefix(line_start, line_before);
+        return HclCompletionsResponse {
+            items: complete_top_level_blocks(word_prefix),
+            replace_from_utf16: mapper.byte_to_utf16(word_start_byte),
+        };
+    }
+
     let arena = parse_best_effort(source, Some(cursor_byte));
     let syms = DocumentSymbols::from_arena(&arena);
+    complete_at_cursor_with_arena(
+        source,
+        cursor_utf16,
+        mapper,
+        &arena,
+        &syms,
+        catalog,
+        registry,
+    )
+}
 
+/// Computes context-aware HCL completions reusing a cached [`Utf16Mapper`], [`AstArena`], and
+/// [`DocumentSymbols`] with zero re-parsing.
+#[must_use]
+pub fn complete_at_cursor_with_arena(
+    source: &str,
+    cursor_utf16: usize,
+    mapper: &Utf16Mapper<'_>,
+    arena: &AstArena,
+    syms: &DocumentSymbols,
+    catalog: Option<&ProtocolCatalogIndex>,
+    registry: Option<&ContractRegistry>,
+) -> HclCompletionsResponse {
+    let cursor_byte = mapper.utf16_to_byte(cursor_utf16);
     let prefix_text = source.get(..cursor_byte).unwrap_or("");
     let line_start = prefix_text.rfind('\n').map_or(0, |i| i.saturating_add(1));
     let line_before = source.get(line_start..cursor_byte).unwrap_or("");
@@ -1932,7 +2121,7 @@ pub fn complete_at_cursor(
         detect_namespace_call_prefix(line_start, line_before)
     {
         let items =
-            complete_contract_methods(contract_alias, method_prefix, &syms, catalog, registry);
+            complete_contract_methods(contract_alias, method_prefix, syms, catalog, registry);
         return HclCompletionsResponse {
             items,
             replace_from_utf16: mapper.byte_to_utf16(replace_from_byte),
@@ -1943,14 +2132,14 @@ pub fn complete_at_cursor(
     if let Some((quote_content, content_start_byte, attr_name)) =
         detect_string_attr_context(line_start, line_before)
     {
-        let enclosing_block = find_enclosing_block(&arena, cursor_byte)
+        let enclosing_block = find_enclosing_block(arena, cursor_byte)
             .or_else(|| find_enclosing_block_lexical(prefix_text));
         let items = complete_string_attr_value(
             attr_name,
             quote_content,
             enclosing_block,
-            &arena,
-            &syms,
+            arena,
+            syms,
             catalog,
             registry,
         );
@@ -1964,7 +2153,7 @@ pub fn complete_at_cursor(
     if let Some((root_ident, member_prefix, replace_from_byte)) =
         detect_member_access_prefix(line_start, line_before)
     {
-        let items = complete_member_access(root_ident, member_prefix, &syms, catalog);
+        let items = complete_member_access(root_ident, member_prefix, syms, catalog);
         return HclCompletionsResponse {
             items,
             replace_from_utf16: mapper.byte_to_utf16(replace_from_byte),
@@ -1976,9 +2165,9 @@ pub fn complete_at_cursor(
     let replace_from_utf16 = mapper.byte_to_utf16(word_start_byte);
 
     // 4. Inside `params = { ... }` or `params { ... }` of a `use` block!
-    if let Some(use_block) = find_enclosing_use_params(source, cursor_byte, &arena) {
+    if let Some(use_block) = find_enclosing_use_params(source, cursor_byte, arena) {
         let items =
-            complete_use_param_keys(use_block, word_prefix, line_before, &arena, &syms, catalog);
+            complete_use_param_keys(use_block, word_prefix, line_before, arena, syms, catalog);
         if !items.is_empty() {
             return HclCompletionsResponse {
                 items,
@@ -1996,7 +2185,7 @@ pub fn complete_at_cursor(
             };
         }
         let attr_key = extract_lhs_attr_key(line_before);
-        let items = complete_expr_values(attr_key, word_prefix, &syms, catalog);
+        let items = complete_expr_values(attr_key, word_prefix, syms, catalog);
         return HclCompletionsResponse {
             items,
             replace_from_utf16,
@@ -2006,10 +2195,10 @@ pub fn complete_at_cursor(
     // 6. Inside a block body -> remaining allowed attributes + nested block keywords.
     let brace_depth = compute_brace_depth(prefix_text);
     if brace_depth > 0
-        && let Some(enclosing_kind) = find_enclosing_block_kind(&arena, prefix_text, cursor_byte)
+        && let Some(enclosing_kind) = find_enclosing_block_kind(arena, prefix_text, cursor_byte)
     {
-        let existing_attrs = find_enclosing_block(&arena, cursor_byte)
-            .map_or_default(|b| existing_attr_keys(&arena, b));
+        let existing_attrs = find_enclosing_block(arena, cursor_byte)
+            .map_or_default(|b| existing_attr_keys(arena, b));
         let items = complete_block_body(enclosing_kind, word_prefix, &existing_attrs);
         return HclCompletionsResponse {
             items,
@@ -2982,13 +3171,76 @@ pub fn hover_at_cursor(
     registry: Option<&ContractRegistry>,
 ) -> HclHoverResponse {
     let mapper = Utf16Mapper::new(source);
+    hover_at_cursor_with_mapper(source, cursor_utf16, &mapper, catalog, registry)
+}
+
+/// Returns structured hover metadata reusing a precomputed [`Utf16Mapper`] and handling comments,
+/// whitespace, static keywords/builtins, and catalog module paths before ever parsing.
+#[must_use]
+pub fn hover_at_cursor_with_mapper(
+    source: &str,
+    cursor_utf16: usize,
+    mapper: &Utf16Mapper<'_>,
+    catalog: Option<&ProtocolCatalogIndex>,
+    registry: Option<&ContractRegistry>,
+) -> HclHoverResponse {
     let cursor_byte = mapper.utf16_to_byte(cursor_utf16);
     if is_offset_in_comment(source, cursor_byte) {
         return HclHoverResponse { hover: None };
     }
+    let Some((token, start_byte, end_byte)) = token_under_cursor(source, cursor_byte) else {
+        return HclHoverResponse { hover: None };
+    };
+    let quoted = quoted_string_under_cursor(source, cursor_byte);
+
+    // O(1) fast path: quoted catalog module path needs neither AST nor DocumentSymbols.
+    if let Some((q, q_start, q_end)) = quoted
+        && let Some(info) =
+            hover_catalog_module(q, mapper.byte_range_to_dto(q_start, q_end), catalog)
+    {
+        return HclHoverResponse { hover: Some(info) };
+    }
+
+    // O(1) fast path: bare builtin or block keyword outside quotes needs neither AST nor symbols.
+    if quoted.is_none()
+        && !token.contains('.')
+        && !token.contains("::")
+        && !is_large_wei_literal(token)
+        && let Some(info) =
+            hover_static_keyword(token, mapper.byte_range_to_dto(start_byte, end_byte))
+    {
+        return HclHoverResponse { hover: Some(info) };
+    }
+
     let arena = parse_best_effort(source, Some(cursor_byte));
     let syms = DocumentSymbols::from_arena(&arena);
+    hover_at_cursor_with_arena(
+        source,
+        cursor_utf16,
+        mapper,
+        &arena,
+        &syms,
+        catalog,
+        registry,
+    )
+}
 
+/// Returns structured hover metadata reusing a cached [`Utf16Mapper`], [`AstArena`], and
+/// [`DocumentSymbols`] with zero re-parsing.
+#[must_use]
+pub fn hover_at_cursor_with_arena(
+    source: &str,
+    cursor_utf16: usize,
+    mapper: &Utf16Mapper<'_>,
+    arena: &AstArena,
+    syms: &DocumentSymbols,
+    catalog: Option<&ProtocolCatalogIndex>,
+    registry: Option<&ContractRegistry>,
+) -> HclHoverResponse {
+    let cursor_byte = mapper.utf16_to_byte(cursor_utf16);
+    if is_offset_in_comment(source, cursor_byte) {
+        return HclHoverResponse { hover: None };
+    }
     let Some((token, start_byte, end_byte)) = token_under_cursor(source, cursor_byte) else {
         return HclHoverResponse { hover: None };
     };
@@ -2997,21 +3249,21 @@ pub fn hover_at_cursor(
     // 1. Check quoted string literal under cursor (e.g. `template = "weth.wrap_base"`, `registry_ref`, `source`).
     if let Some((quoted, q_start, q_end)) = quoted_string_under_cursor(source, cursor_byte) {
         let q_span = mapper.byte_range_to_dto(q_start, q_end);
-        if let Some(info) = hover_quoted_literal(quoted, q_span, &syms, catalog, registry) {
+        if let Some(info) = hover_quoted_literal(quoted, q_span, syms, catalog, registry) {
             return HclHoverResponse { hover: Some(info) };
         }
     }
 
     // 2. Qualified member reference: `asset.X`, `position.X`, `module.X`, `var.X`, `locals.X`, `read.X`.
     if let Some((ns, leaf)) = token.split_once('.')
-        && let Some(info) = hover_member_ref(ns, leaf, span, &syms, catalog)
+        && let Some(info) = hover_member_ref(ns, leaf, span, syms, catalog)
     {
         return HclHoverResponse { hover: Some(info) };
     }
 
     // 3. Namespaced contract call: `contract::method`.
     if let Some((alias, method)) = token.split_once("::")
-        && let Some(info) = hover_contract_call(alias, method, span, &syms, catalog, registry)
+        && let Some(info) = hover_contract_call(alias, method, span, syms, catalog, registry)
     {
         return HclHoverResponse { hover: Some(info) };
     }
@@ -3028,36 +3280,52 @@ pub fn hover_at_cursor(
                 val,
                 span,
                 cursor_byte,
-                &arena,
-                &syms,
+                arena,
+                syms,
             )),
         };
     }
 
-    // 5. Builtin function specs (all 19 pure Stage-0 builtins).
-    if let Some(spec) = BUILTIN_SPECS.iter().find(|s| s.name == token) {
-        return HclHoverResponse {
-            hover: Some(HoverInfoDto {
-                title: String::from(spec.name),
-                kind: String::from("function"),
-                signature: Some(String::from(spec.signature)),
-                summary: String::from(spec.summary),
-                facts: vec![
-                    HoverFactDto {
-                        key: String::from("Return"),
-                        value: String::from(spec.return_type),
-                    },
-                    HoverFactDto {
-                        key: String::from("Stage"),
-                        value: String::from(spec.stage),
-                    },
-                ],
-                span,
-            }),
-        };
+    // 5-6. Static builtin function specs & block keywords in BLOCK_SCHEMAS.
+    if let Some(info) = hover_static_keyword(token, span) {
+        return HclHoverResponse { hover: Some(info) };
     }
 
-    // 6. Block keywords in BLOCK_SCHEMAS.
+    // 7. Declared asset/position/module/contract name (e.g. hovering the block label itself).
+    if let Some(info) = hover_local_decl(token, span, syms, catalog) {
+        return HclHoverResponse { hover: Some(info) };
+    }
+
+    HclHoverResponse { hover: None }
+}
+
+fn is_large_wei_literal(token: &str) -> bool {
+    !token.is_empty()
+        && token.bytes().all(|b| b.is_ascii_digit())
+        && U256::from_str_radix(token, 10).is_ok_and(|val| val >= U256::from(1_000_000u64))
+}
+
+fn hover_static_keyword(token: &str, span: SpanDto) -> Option<HoverInfoDto> {
+    if let Some(spec) = BUILTIN_SPECS.iter().find(|s| s.name == token) {
+        return Some(HoverInfoDto {
+            title: String::from(spec.name),
+            kind: String::from("function"),
+            signature: Some(String::from(spec.signature)),
+            summary: String::from(spec.summary),
+            facts: vec![
+                HoverFactDto {
+                    key: String::from("Return"),
+                    value: String::from(spec.return_type),
+                },
+                HoverFactDto {
+                    key: String::from("Stage"),
+                    value: String::from(spec.stage),
+                },
+            ],
+            span,
+        });
+    }
+
     if let Some(spec) = BLOCK_SCHEMAS.iter().find(|s| s.kind == token) {
         let mut facts = vec![HoverFactDto {
             key: String::from("Category"),
@@ -3075,30 +3343,60 @@ pub fn hover_at_cursor(
                 value: format!("{}{suffix}", preview.join(", ")),
             });
         }
-        return HclHoverResponse {
-            hover: Some(HoverInfoDto {
-                title: String::from(spec.kind),
-                kind: String::from("block"),
-                signature: None,
-                summary: String::from(spec.summary),
-                facts,
-                span,
-            }),
-        };
+        return Some(HoverInfoDto {
+            title: String::from(spec.kind),
+            kind: String::from("block"),
+            signature: None,
+            summary: String::from(spec.summary),
+            facts,
+            span,
+        });
     }
 
-    // 7. Declared asset/position/module/contract name (e.g. hovering the block label itself).
-    if let Some(info) = hover_local_decl(token, span, &syms, catalog) {
-        return HclHoverResponse { hover: Some(info) };
-    }
-
-    HclHoverResponse { hover: None }
+    None
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "resolves quoted module paths, exported templates, registry contracts, and local labels"
-)]
+fn hover_catalog_module(
+    text: &str,
+    span: SpanDto,
+    catalog: Option<&ProtocolCatalogIndex>,
+) -> Option<HoverInfoDto> {
+    let info = catalog?.get_module(text)?;
+    let templates: Vec<&str> = info.templates.keys().map(String::as_str).collect();
+    Some(HoverInfoDto {
+        title: String::from(info.path.as_str()),
+        kind: String::from("module"),
+        signature: None,
+        summary: format!(
+            "Verified content-addressed protocol module (v{}).",
+            info.version
+        ),
+        facts: vec![
+            HoverFactDto {
+                key: String::from("SHA-256"),
+                value: format!("sha256:{}", info.sha256_hex),
+            },
+            HoverFactDto {
+                key: String::from("Protocols"),
+                value: if info.protocols.is_empty() {
+                    String::from("archetype")
+                } else {
+                    info.protocols.join(", ")
+                },
+            },
+            HoverFactDto {
+                key: String::from("Templates"),
+                value: if templates.is_empty() {
+                    String::from("none")
+                } else {
+                    templates.join(", ")
+                },
+            },
+        ],
+        span,
+    })
+}
+
 fn hover_quoted_literal(
     text: &str,
     span: SpanDto,
@@ -3107,42 +3405,8 @@ fn hover_quoted_literal(
     registry: Option<&ContractRegistry>,
 ) -> Option<HoverInfoDto> {
     // Module source path
-    if let Some(cat) = catalog
-        && let Some(info) = cat.get_module(text)
-    {
-        let templates: Vec<&str> = info.templates.keys().map(String::as_str).collect();
-        return Some(HoverInfoDto {
-            title: String::from(info.path.as_str()),
-            kind: String::from("module"),
-            signature: None,
-            summary: format!(
-                "Verified content-addressed protocol module (v{}).",
-                info.version
-            ),
-            facts: vec![
-                HoverFactDto {
-                    key: String::from("SHA-256"),
-                    value: format!("sha256:{}", info.sha256_hex),
-                },
-                HoverFactDto {
-                    key: String::from("Protocols"),
-                    value: if info.protocols.is_empty() {
-                        String::from("archetype")
-                    } else {
-                        info.protocols.join(", ")
-                    },
-                },
-                HoverFactDto {
-                    key: String::from("Templates"),
-                    value: if templates.is_empty() {
-                        String::from("none")
-                    } else {
-                        templates.join(", ")
-                    },
-                },
-            ],
-            span,
-        });
+    if let Some(info) = hover_catalog_module(text, span, catalog) {
+        return Some(info);
     }
 
     // Template reference `"alias.template"` or local `"template"`
@@ -3604,22 +3868,74 @@ pub fn format_scaled_u256(value: U256, decimals: u8) -> String {
 
 /// Resolves the declaration target of the symbol under `cursor_utf16`.
 #[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "resolves quoted module/template definitions alongside qualified local and contract references"
-)]
 pub fn definition_at_cursor(
     source: &str,
     cursor_utf16: usize,
     catalog: Option<&ProtocolCatalogIndex>,
 ) -> HclDefinitionResponse {
     let mapper = Utf16Mapper::new(source);
+    definition_at_cursor_with_mapper(source, cursor_utf16, &mapper, catalog)
+}
+
+/// Resolves the declaration target reusing a precomputed [`Utf16Mapper`] and running `O(1)`
+/// comment, whitespace, non-reference token, and direct catalog module fast paths before parsing.
+#[must_use]
+pub fn definition_at_cursor_with_mapper(
+    source: &str,
+    cursor_utf16: usize,
+    mapper: &Utf16Mapper<'_>,
+    catalog: Option<&ProtocolCatalogIndex>,
+) -> HclDefinitionResponse {
     let cursor_byte = mapper.utf16_to_byte(cursor_utf16);
     if is_offset_in_comment(source, cursor_byte) {
         return HclDefinitionResponse { definition: None };
     }
+    let quoted = quoted_string_under_cursor(source, cursor_byte);
+    if let Some((q, _, _)) = quoted
+        && catalog.is_some_and(|cat| cat.get_module(q).is_some())
+    {
+        return HclDefinitionResponse {
+            definition: Some(DefinitionLocationDto {
+                target_span: None,
+                external_module_path: Some(String::from(q)),
+                external_line: Some(1),
+                symbol_name: String::from(q),
+                symbol_kind: String::from("module"),
+            }),
+        };
+    }
+    if quoted.is_none() {
+        let Some((token, _, _)) = token_under_cursor(source, cursor_byte) else {
+            return HclDefinitionResponse { definition: None };
+        };
+        if !token.contains('.') && !token.contains("::") {
+            return HclDefinitionResponse { definition: None };
+        }
+    }
+
     let arena = parse_best_effort(source, Some(cursor_byte));
     let syms = DocumentSymbols::from_arena(&arena);
+    definition_at_cursor_with_symbols(source, cursor_utf16, mapper, &syms, catalog)
+}
+
+/// Resolves the declaration target reusing a cached [`Utf16Mapper`] and [`DocumentSymbols`] with
+/// zero re-parsing.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "resolves quoted module/template definitions alongside qualified local and contract references"
+)]
+pub fn definition_at_cursor_with_symbols(
+    source: &str,
+    cursor_utf16: usize,
+    mapper: &Utf16Mapper<'_>,
+    syms: &DocumentSymbols,
+    catalog: Option<&ProtocolCatalogIndex>,
+) -> HclDefinitionResponse {
+    let cursor_byte = mapper.utf16_to_byte(cursor_utf16);
+    if is_offset_in_comment(source, cursor_byte) {
+        return HclDefinitionResponse { definition: None };
+    }
 
     // 1. Quoted string references: `template = "weth.wrap_base"`, `source = "protocols/..."`
     if let Some((quoted, q_start, _q_end)) = quoted_string_under_cursor(source, cursor_byte) {
@@ -3754,16 +4070,26 @@ pub fn definition_at_cursor(
 /// Extracts a structural [`LiveGraphDto`] directly from a best-effort parsed AST whenever full
 /// compilation cannot produce a solved execution DAG.
 #[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "extracts positions, uses, reads, actions, edges, and diagnostic badges in one pass"
-)]
 pub fn extract_ast_fallback_graph(
     source: &str,
     mapper: &Utf16Mapper<'_>,
     diagnostics: &[IntelDiagnosticDto],
 ) -> LiveGraphDto {
     let arena = parse_best_effort(source, None);
+    extract_ast_fallback_graph_from_arena(&arena, mapper, diagnostics)
+}
+
+/// Extracts a structural [`LiveGraphDto`] from an already-parsed [`AstArena`] without re-parsing.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "extracts positions, uses, reads, actions, edges, and diagnostic badges in one pass"
+)]
+pub fn extract_ast_fallback_graph_from_arena(
+    arena: &AstArena,
+    mapper: &Utf16Mapper<'_>,
+    diagnostics: &[IntelDiagnosticDto],
+) -> LiveGraphDto {
     let mut nodes: Vec<LiveGraphNodeDto> = Vec::new();
     let mut edges: Vec<LiveGraphEdgeDto> = Vec::new();
     let mut chains_set: BTreeSet<String> = BTreeSet::new();
@@ -3773,12 +4099,12 @@ pub fn extract_ast_fallback_graph(
     // First pass: detect workspace async_strategy and declared position IDs.
     for block in arena.blocks(&arena.top_blocks) {
         if matches!(block.kind, BlockKind::Workspace | BlockKind::Portfolio)
-            && find_string_attr(&arena, block, "async_strategy") == Some("sequential_source_first")
+            && find_string_attr(arena, block, "async_strategy") == Some("sequential_source_first")
         {
             async_strategy = AsyncStrategyDto::SequentialSourceFirst;
         }
         if block.kind == BlockKind::Position
-            && let Some(name) = first_block_label(&arena, block)
+            && let Some(name) = first_block_label(arena, block)
         {
             position_ids.insert(String::from(name));
         }
@@ -3789,7 +4115,7 @@ pub fn extract_ast_fallback_graph(
     let mut action_count = 0usize;
 
     for block in arena.blocks(&arena.top_blocks) {
-        let Some(label_raw) = first_block_label(&arena, block) else {
+        let Some(label_raw) = first_block_label(arena, block) else {
             continue;
         };
         let span_dto = mapper.span_to_dto(block.span);
@@ -3804,13 +4130,13 @@ pub fn extract_ast_fallback_graph(
             BlockKind::Position => {
                 position_count = position_count.saturating_add(1);
                 let chain =
-                    String::from(find_string_attr(&arena, block, "chain").unwrap_or("unknown"));
+                    String::from(find_string_attr(arena, block, "chain").unwrap_or("unknown"));
                 chains_set.insert(String::from(chain.as_str()));
-                let protocol = find_string_attr(&arena, block, "protocol").map(String::from);
-                let receipt_asset = find_traversal_full_attr(&arena, block, "receipt_asset");
+                let protocol = find_string_attr(arena, block, "protocol").map(String::from);
+                let receipt_asset = find_traversal_full_attr(arena, block, "receipt_asset");
                 let node_id = format!("pos:{label_raw}");
 
-                if let Some(parent_name) = find_traversal_leaf_attr(&arena, block, "parent")
+                if let Some(parent_name) = find_traversal_leaf_attr(arena, block, "parent")
                     && position_ids.contains(parent_name.as_str())
                 {
                     edges.push(LiveGraphEdgeDto {
@@ -3846,8 +4172,8 @@ pub fn extract_ast_fallback_graph(
             }
             BlockKind::Use => {
                 action_count = action_count.saturating_add(1);
-                let tpl = find_string_attr(&arena, block, "template");
-                let (chain_opt, parent_opt) = extract_use_params_hints(&arena, block);
+                let tpl = find_string_attr(arena, block, "template");
+                let (chain_opt, parent_opt) = extract_use_params_hints(arena, block);
                 let chain = chain_opt.unwrap_or_else(|| String::from("unknown"));
                 chains_set.insert(String::from(chain.as_str()));
                 let node_id = format!("ast:{label_raw}");
@@ -3903,7 +4229,7 @@ pub fn extract_ast_fallback_graph(
             BlockKind::Read => {
                 action_count = action_count.saturating_add(1);
                 let chain =
-                    String::from(find_string_attr(&arena, block, "chain").unwrap_or("unknown"));
+                    String::from(find_string_attr(arena, block, "chain").unwrap_or("unknown"));
                 chains_set.insert(String::from(chain.as_str()));
                 nodes.push(LiveGraphNodeDto {
                     id: format!("ast:read:{label_raw}"),
@@ -3927,16 +4253,16 @@ pub fn extract_ast_fallback_graph(
             BlockKind::Action(action) => {
                 action_count = action_count.saturating_add(1);
                 let chain = String::from(
-                    find_string_attr(&arena, block, "chain")
-                        .or_else(|| find_string_attr(&arena, block, "source_chain"))
+                    find_string_attr(arena, block, "chain")
+                        .or_else(|| find_string_attr(arena, block, "source_chain"))
                         .unwrap_or("unknown"),
                 );
                 chains_set.insert(String::from(chain.as_str()));
-                if let Some(dest) = find_string_attr(&arena, block, "dest_chain") {
+                if let Some(dest) = find_string_attr(arena, block, "dest_chain") {
                     chains_set.insert(String::from(dest));
                 }
                 let node_id = format!("ast:{label_raw}");
-                let pos_target = find_traversal_leaf_attr(&arena, block, "position");
+                let pos_target = find_traversal_leaf_attr(arena, block, "position");
                 if let Some(ref p) = pos_target
                     && position_ids.contains(p.as_str())
                 {
@@ -3966,7 +4292,7 @@ pub fn extract_ast_fallback_graph(
                     kind: String::from(action.keyword()),
                     category,
                     chain,
-                    protocol: find_string_attr(&arena, block, "protocol").map(String::from),
+                    protocol: find_string_attr(arena, block, "protocol").map(String::from),
                     wave: 0,
                     bundle_id: None,
                     stage: exec_stage,
@@ -4018,15 +4344,24 @@ pub fn extract_ast_fallback_graph(
 }
 
 /// Counts diagnostics overlapping `span` and returns the most severe level (`Error > Warning > Info`).
+///
+/// Uses `partition_point` on canonically start-sorted diagnostics so diagnostics starting at or
+/// after `span.end_byte` are skipped in `O(log D)` while preserving exact overlap semantics for
+/// wide enclosing diagnostics.
 #[must_use]
 pub fn diagnostics_for_span(
     span: SpanDto,
     diagnostics: &[IntelDiagnosticDto],
 ) -> (Option<DiagnosticSeverityDto>, usize) {
+    if diagnostics.is_empty() {
+        return (None, 0);
+    }
+    let span_end_eff = span.end_byte.max(span.start_byte.saturating_add(1));
+    let upper = diagnostics.partition_point(|d| d.span.start_byte < span_end_eff);
     let mut best: Option<DiagnosticSeverityDto> = None;
     let mut count = 0usize;
-    for d in diagnostics {
-        let overlaps = d.span.start_byte < span.end_byte.max(span.start_byte.saturating_add(1))
+    for d in diagnostics.get(..upper).unwrap_or(&[]) {
+        let overlaps = d.span.start_byte < span_end_eff
             && d.span.end_byte.max(d.span.start_byte.saturating_add(1)) > span.start_byte;
         if overlaps {
             count = count.saturating_add(1);
@@ -4241,10 +4576,7 @@ fn find_enclosing_block_kind(
         }
         if depth < 0 {
             let first_word = trimmed.split_whitespace().next()?;
-            let mut tmp = hpm_domain::StringPool::new();
-            let sym = tmp.intern(first_word).ok()?;
-            let kind = BlockKind::resolve(first_word, sym, None);
-            if !matches!(kind, BlockKind::Unknown(_)) {
+            if let Some(kind) = BlockKind::resolve_known(first_word, None) {
                 return Some(kind);
             }
         }
@@ -4728,53 +5060,122 @@ fn closest_match<'a>(
     if needle.is_empty() || needle.len() > 64 {
         return None;
     }
+    let mut a_buf = ['\0'; 64];
+    let mut m = 0usize;
+    for ch in needle.chars() {
+        let slot = a_buf.get_mut(m)?;
+        *slot = ch;
+        m = m.saturating_add(1);
+    }
+    let a_chars = a_buf.get(..m)?;
+
+    let mut b_buf = ['\0'; 64];
+    let mut prev = [0usize; 65];
+    let mut curr = [0usize; 65];
     let mut best: Option<(&'a str, usize)> = None;
+    let mut current_limit = max_dist;
+
     for &cand in candidates {
         if cand == needle || cand.len() > 64 {
             continue;
         }
-        let d = levenshtein(needle, cand);
-        if d <= max_dist && best.is_none_or(|(_, bd)| d < bd) {
+        let mut n = 0usize;
+        let mut fits = true;
+        for ch in cand.chars() {
+            if let Some(slot) = b_buf.get_mut(n) {
+                *slot = ch;
+                n = n.saturating_add(1);
+            } else {
+                fits = false;
+                break;
+            }
+        }
+        if !fits || m.abs_diff(n) > current_limit {
+            continue;
+        }
+        let Some(b_chars) = b_buf.get(..n) else {
+            continue;
+        };
+        if let Some(d) = levenshtein_bounded(a_chars, b_chars, current_limit, &mut prev, &mut curr)
+        {
             best = Some((cand, d));
+            if d <= 1 {
+                // `cand != needle` implies `d >= 1`, so distance 1 is optimal and preserves
+                // first-candidate tie-breaking.
+                break;
+            }
+            current_limit = d.saturating_sub(1);
         }
     }
     best
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
+/// Stack-allocated banded Levenshtein edit distance returning `Some(d)` iff `d <= limit`.
+fn levenshtein_bounded(
+    a_chars: &[char],
+    b_chars: &[char],
+    limit: usize,
+    prev: &mut [usize; 65],
+    curr: &mut [usize; 65],
+) -> Option<usize> {
     let m = a_chars.len();
     let n = b_chars.len();
+    if m.abs_diff(n) > limit {
+        return None;
+    }
     if m == 0 {
-        return n;
+        return (n <= limit).then_some(n);
     }
     if n == 0 {
-        return m;
+        return (m <= limit).then_some(m);
     }
-    let mut prev: Vec<usize> = (0..=n).collect();
-    let mut curr: Vec<usize> = vec![0; n.saturating_add(1)];
+    let inf = limit.saturating_add(1);
+    for (j, slot) in prev.iter_mut().take(n.saturating_add(1)).enumerate() {
+        *slot = j;
+    }
 
     for (i, &ac) in a_chars.iter().enumerate() {
-        if let Some(c0) = curr.first_mut() {
-            *c0 = i.saturating_add(1);
+        let row = i.saturating_add(1);
+        let j_lo = i.saturating_sub(limit);
+        let j_hi = i.saturating_add(limit).saturating_add(1).min(n);
+
+        if j_lo == 0 {
+            if let Some(c0) = curr.first_mut() {
+                *c0 = row;
+            }
+        } else if let Some(slot) = curr.get_mut(j_lo) {
+            *slot = inf;
         }
-        for (j, &bc) in b_chars.iter().enumerate() {
+        if j_hi < n
+            && let Some(slot) = curr.get_mut(j_hi.saturating_add(1))
+        {
+            *slot = inf;
+        }
+
+        let mut row_min = if j_lo == 0 { row } else { inf };
+        for (offset, &bc) in b_chars.get(j_lo..j_hi).unwrap_or(&[]).iter().enumerate() {
+            let j = j_lo.saturating_add(offset);
+            let j_next = j.saturating_add(1);
             let cost = usize::from(ac != bc);
-            let del = prev.get(j.saturating_add(1)).copied().unwrap_or(usize::MAX);
-            let ins = curr.get(j).copied().unwrap_or(usize::MAX);
-            let sub = prev.get(j).copied().unwrap_or(usize::MAX);
-            let best = del
-                .saturating_add(1)
-                .min(ins.saturating_add(1))
-                .min(sub.saturating_add(cost));
-            if let Some(slot) = curr.get_mut(j.saturating_add(1)) {
-                *slot = best;
+            let del = prev.get(j_next).copied().unwrap_or(inf).saturating_add(1);
+            let ins = curr.get(j).copied().unwrap_or(inf).saturating_add(1);
+            let sub = prev.get(j).copied().unwrap_or(inf).saturating_add(cost);
+            let cell = del.min(ins).min(sub);
+            if let Some(slot) = curr.get_mut(j_next) {
+                *slot = cell;
+            }
+            if cell < row_min {
+                row_min = cell;
             }
         }
-        core::mem::swap(&mut prev, &mut curr);
+        if row_min > limit {
+            return None;
+        }
+        core::mem::swap(prev, curr);
     }
-    prev.get(n).copied().unwrap_or(usize::MAX)
+
+    let dist = prev.get(n).copied().unwrap_or(inf);
+    (dist <= limit).then_some(dist)
 }
 
 // ============================================================================
@@ -5178,6 +5579,151 @@ call "wrap" {
                 .iter()
                 .any(|i| i.label == "asset.usdc_base"),
             "expected asset completion right after `, `"
+        );
+    }
+
+    #[test]
+    fn levenshtein_bounded_and_closest_match_match_naive_reference() {
+        fn naive_levenshtein(a: &str, b: &str) -> usize {
+            let ac: Vec<char> = a.chars().collect();
+            let bc: Vec<char> = b.chars().collect();
+            let mut prev: Vec<usize> = (0..=bc.len()).collect();
+            let mut curr = vec![0usize; bc.len().saturating_add(1)];
+            for (i, &ca) in ac.iter().enumerate() {
+                if let Some(c0) = curr.first_mut() {
+                    *c0 = i.saturating_add(1);
+                }
+                for (j, &cb) in bc.iter().enumerate() {
+                    let cost = usize::from(ca != cb);
+                    let del = prev.get(j.saturating_add(1)).copied().unwrap_or(usize::MAX);
+                    let ins = curr.get(j).copied().unwrap_or(usize::MAX);
+                    let sub = prev.get(j).copied().unwrap_or(usize::MAX);
+                    if let Some(slot) = curr.get_mut(j.saturating_add(1)) {
+                        *slot = del
+                            .saturating_add(1)
+                            .min(ins.saturating_add(1))
+                            .min(sub.saturating_add(cost));
+                    }
+                }
+                core::mem::swap(&mut prev, &mut curr);
+            }
+            prev.get(bc.len()).copied().unwrap_or(usize::MAX)
+        }
+
+        let pairs = [
+            ("position", "positon"),
+            ("default_backend", "default_backned"),
+            ("receipt_standard", "reciept_standrad"),
+            ("a", "b"),
+            ("abc", "defgh"),
+            ("café…", "cafe…"),
+            ("😀a", "😀b"),
+            ("aaaa", "aaaa"),
+        ];
+        let mut prev = [0usize; 65];
+        let mut curr = [0usize; 65];
+        for (a, b) in pairs {
+            let ac: Vec<char> = a.chars().collect();
+            let bc: Vec<char> = b.chars().collect();
+            let exact = naive_levenshtein(a, b);
+            for limit in 0..=6 {
+                let got = levenshtein_bounded(&ac, &bc, limit, &mut prev, &mut curr);
+                let expected = (exact <= limit).then_some(exact);
+                assert_eq!(
+                    got, expected,
+                    "bounded levenshtein mismatch for ({a:?}, {b:?}, limit={limit})"
+                );
+            }
+        }
+
+        let candidates = ["deposit", "withdraw", "position", "protocol", "positiom"];
+        let got = closest_match("positon", &candidates, 2);
+        assert_eq!(
+            got,
+            Some(("position", 1)),
+            "closest_match must preserve optimal distance and first-match tie-breaking"
+        );
+    }
+
+    #[test]
+    fn utf16_line_index_and_diagnostics_for_span_preserve_exact_semantics() {
+        let src = "line0\n# 0x…\n# 😀ok\nplain_ascii_line\n";
+        let index = Utf16LineIndex::new(src);
+        let owned = Utf16Mapper::new(src);
+        let borrowed = Utf16Mapper::from_index(src, &index);
+        assert_eq!(
+            owned.total_utf16(),
+            borrowed.total_utf16(),
+            "owned and borrowed mappers must agree on total_utf16"
+        );
+        for (byte_idx, _) in src.char_indices() {
+            assert_eq!(
+                owned.byte_to_pos(byte_idx),
+                borrowed.byte_to_pos(byte_idx),
+                "byte_to_pos mismatch at byte {byte_idx}"
+            );
+            let u16_off = borrowed.byte_to_utf16(byte_idx);
+            assert_eq!(
+                borrowed.utf16_to_byte(u16_off),
+                byte_idx,
+                "utf16_to_byte round-trip failed at byte {byte_idx}"
+            );
+        }
+
+        let mk_diag = |s: usize, e: usize, sev: DiagnosticSeverityDto| IntelDiagnosticDto {
+            id: format!("d:{s}:{e}"),
+            code: String::from("E1001"),
+            hpm_code: String::from("HPM-E1001"),
+            severity: sev,
+            span: owned.byte_range_to_dto(s, e),
+            message: String::from("m"),
+            help: None,
+            quick_fixes: Vec::new(),
+        };
+        let diags = vec![
+            mk_diag(0, 20, DiagnosticSeverityDto::Warning),
+            mk_diag(10, 12, DiagnosticSeverityDto::Error),
+            mk_diag(25, 30, DiagnosticSeverityDto::Error),
+        ];
+        let query = owned.byte_range_to_dto(8, 15);
+        assert_eq!(
+            diagnostics_for_span(query, &diags),
+            (Some(DiagnosticSeverityDto::Error), 2),
+            "partition_point must include enclosing earlier diagnostic and exclude trailing ones"
+        );
+    }
+
+    #[test]
+    fn cursor_fast_paths_work_on_comments_whitespace_and_static_keywords() {
+        let src = "# comment line\n\nposition \"p\" {\n  chain = \"base\"\n}\n";
+        let mapper = Utf16Mapper::new(src);
+        assert_eq!(
+            complete_at_cursor(src, 4, None, None).items.len(),
+            0,
+            "comment completion must return empty"
+        );
+        assert!(
+            hover_at_cursor(src, 4, None, None).hover.is_none(),
+            "comment hover must return None"
+        );
+        assert!(
+            hover_at_cursor(src, mapper.byte_to_utf16(15), None, None)
+                .hover
+                .is_none(),
+            "whitespace hover must return None"
+        );
+        let kw_pos = src.find("position").expect("position keyword");
+        let kw_hover = hover_at_cursor(src, mapper.byte_to_utf16(kw_pos + 2), None, None);
+        assert_eq!(
+            kw_hover.hover.as_ref().map(|h| h.title.as_str()),
+            Some("position"),
+            "static block keyword hover must succeed via fast path"
+        );
+        assert!(
+            definition_at_cursor(src, mapper.byte_to_utf16(kw_pos + 2), None)
+                .definition
+                .is_none(),
+            "bare keyword definition must return None via fast path"
         );
     }
 }

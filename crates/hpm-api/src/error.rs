@@ -2,10 +2,14 @@
 //! zero-custody (`INV-CLI-06`) secret-field rejection, and telemetry secret redaction
 //! (`SPEC-09 §4.2`).
 
+use std::borrow::Cow;
+use std::fmt;
+
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use hpm_domain::{DiagCode, Diagnostic, SCHEMA_VERSION};
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
@@ -513,6 +517,238 @@ pub fn sanitize_diagnostic_dto(mut dto: crate::dto::DiagnosticDto) -> crate::dto
     dto
 }
 
+/// Returns `true` iff `haystack` contains `needle_lower_ascii` using zero-allocation ASCII
+/// case-insensitive byte matching.
+///
+/// `needle_lower_ascii` MUST consist strictly of lowercase ASCII bytes.
+#[must_use]
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower_ascii: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let needle = needle_lower_ascii.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if hay.len() < needle.len() {
+        return false;
+    }
+    hay.windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Returns `true` iff JSON object key `key` matches any forbidden `INV-CLI-06` custody field name
+/// (zero heap allocations).
+#[must_use]
+fn is_forbidden_custody_key(key: &str) -> bool {
+    FORBIDDEN_CUSTODY_FIELDS
+        .iter()
+        .any(|forbidden| contains_ascii_case_insensitive(key, forbidden))
+}
+
+/// Result of streaming zero-allocation `INV-CLI-06` custody-field scanning over raw JSON bytes.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 2-variant INV-CLI-06 streaming JSON custody scan outcome"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustodyScanOutcome {
+    /// Valid JSON payload contained zero forbidden secret-bearing field names.
+    Clean,
+    /// Valid JSON payload contained at least one forbidden secret-bearing field name (`INV-CLI-06`).
+    ForbiddenFieldDetected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CustodyKeyVerdict {
+    Safe,
+    Forbidden,
+}
+
+/// Zero-allocation JSON object key visitor borrowing `&'de str` directly on standard unescaped keys
+/// (via `Cow::Borrowed`) and inspecting escaped keys without allocating per-key `String`s.
+struct CustodyKeyChecker;
+
+impl<'de> DeserializeSeed<'de> for CustodyKeyChecker {
+    type Value = CustodyKeyVerdict;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CustodyKeyChecker {
+    type Value = CustodyKeyVerdict;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object key string")
+    }
+
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        let key: Cow<'de, str> = Cow::Borrowed(v);
+        if is_forbidden_custody_key(key.as_ref()) {
+            Ok(CustodyKeyVerdict::Forbidden)
+        } else {
+            Ok(CustodyKeyVerdict::Safe)
+        }
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        if is_forbidden_custody_key(v) {
+            Ok(CustodyKeyVerdict::Forbidden)
+        } else {
+            Ok(CustodyKeyVerdict::Safe)
+        }
+    }
+}
+
+/// Streaming zero-allocation `serde::de::Visitor` that scans arbitrarily nested JSON objects and
+/// arrays for `FORBIDDEN_CUSTODY_FIELDS` without allocating a `serde_json::Value` DOM, `Map`, or
+/// per-key lowercase `String` (`INV-CLI-06`).
+struct ZeroCustodyScanner<'a> {
+    found: &'a mut bool,
+}
+
+impl ZeroCustodyScanner<'_> {
+    const fn reborrow(&mut self) -> ZeroCustodyScanner<'_> {
+        ZeroCustodyScanner { found: self.found }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for ZeroCustodyScanner<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ZeroCustodyScanner<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i128<E>(self, _v: i128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u128<E>(self, _v: u128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(mut self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        loop {
+            if *self.found {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                return Ok(());
+            }
+            if seq.next_element_seed(self.reborrow())?.is_none() {
+                return Ok(());
+            }
+        }
+    }
+
+    fn visit_map<A>(mut self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while let Some(verdict) = map.next_key_seed(CustodyKeyChecker)? {
+            if verdict == CustodyKeyVerdict::Forbidden {
+                *self.found = true;
+            }
+            if *self.found {
+                let _ = map.next_value::<IgnoredAny>()?;
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                return Ok(());
+            }
+            map.next_value_seed(self.reborrow())?;
+            if *self.found {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Streams raw JSON `bytes` to detect forbidden secret-material keys without allocating a DOM
+/// (`INV-CLI-06`).
+///
+/// Recursively inspects nested objects and arrays via the internal zero-allocation visitor.
+///
+/// # Errors
+///
+/// Returns [`serde_json::Error`] if `bytes` is not valid JSON (including trailing garbage or
+/// recursion depth limit exhaustion), preserving identical malformed-JSON handling to
+/// `serde_json::from_slice`.
+pub fn scan_json_bytes_for_forbidden_custody_field(
+    bytes: &[u8],
+) -> Result<CustodyScanOutcome, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let mut found = false;
+    ZeroCustodyScanner { found: &mut found }.deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    if found {
+        Ok(CustodyScanOutcome::ForbiddenFieldDetected)
+    } else {
+        Ok(CustodyScanOutcome::Clean)
+    }
+}
+
 /// Recursively inspects a raw JSON value and returns the first forbidden secret-material key name
 /// found anywhere in the payload (`INV-CLI-06`).
 #[must_use]
@@ -520,11 +756,7 @@ pub fn find_forbidden_custody_field(value: &Value) -> Option<String> {
     match value {
         Value::Object(map) => {
             for (k, v) in map {
-                let normalized = k.to_ascii_lowercase();
-                if FORBIDDEN_CUSTODY_FIELDS
-                    .iter()
-                    .any(|forbidden| normalized == *forbidden || normalized.contains(forbidden))
-                {
+                if is_forbidden_custody_key(k.as_str()) {
                     return Some(String::from(k.as_str()));
                 }
                 if let Some(nested) = find_forbidden_custody_field(v) {
@@ -1654,5 +1886,126 @@ mod redaction_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod zero_custody_scanner_tests {
+    use super::{
+        CustodyScanOutcome, FORBIDDEN_CUSTODY_FIELDS, find_forbidden_custody_field,
+        scan_json_bytes_for_forbidden_custody_field,
+    };
+
+    #[test]
+    fn streaming_scanner_accepts_clean_payloads_including_large_escaped_hcl_bodies() {
+        let large_hcl = format!(
+            "workspace \"bench\" {{\n  schema_version = \"1.0.0\"\n}}\n{}",
+            "position \"p\" {\n  chain = \"base\"\n  comment = \"private_key mentioned in string value is allowed\"\n}\n"
+                .repeat(200)
+        );
+        let payload = serde_json::json!({
+            "path": "strategies/large.hcl",
+            "source": large_hcl,
+            "mode": "check",
+            "input_bindings": {
+                "amount": "1000000",
+                "recipient": "0x7a93c4e28b1f6d045e39a7c12d84f06b91e52a38"
+            },
+            "nested": [
+                null,
+                true,
+                false,
+                42,
+                -7,
+                1.25,
+                {"ok": ["a", "b", {"deep": "safe"}]}
+            ]
+        });
+        let raw = payload.to_string();
+        assert_eq!(
+            scan_json_bytes_for_forbidden_custody_field(raw.as_bytes()).ok(),
+            Some(CustodyScanOutcome::Clean),
+            "clean payload with large escaped HCL body must pass"
+        );
+        assert!(
+            find_forbidden_custody_field(&payload).is_none(),
+            "Value scanner parity must agree on clean payload"
+        );
+    }
+
+    #[test]
+    fn streaming_scanner_rejects_all_forbidden_fields_case_insensitively_and_as_substrings() {
+        for forbidden in FORBIDDEN_CUSTODY_FIELDS {
+            let upper = forbidden.to_ascii_uppercase();
+            let wrapped = format!("user_{upper}_backup");
+            for key in [forbidden, upper.as_str(), wrapped.as_str()] {
+                let raw = format!(r#"{{"source":"ok","{key}":"0xabc"}}"#);
+                assert_eq!(
+                    scan_json_bytes_for_forbidden_custody_field(raw.as_bytes()).ok(),
+                    Some(CustodyScanOutcome::ForbiddenFieldDetected),
+                    "scanner must reject forbidden key `{key}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_scanner_rejects_escaped_keys_deeply_nested_objects_and_arrays() {
+        let cases = [
+            // Unicode-escaped underscore in `private_key`
+            r#"{"source":"ok","private\u005fkey":"0xdead"}"#,
+            // Unicode-escaped uppercase letter in `MNEMONIC`
+            r#"{"\u004dNEMONIC":"abandon abandon"}"#,
+            // Escaped quote inside key containing `seed`
+            r#"{"my\"seed\"field":"abc"}"#,
+            // Deeply nested inside arrays of objects
+            r#"{"outer":[{"a":1},[null,{"level2":[{"level3":{"Wallet_Secret":"s"}}]}]]}"#,
+            // Forbidden key followed by huge trailing payload (skipped via IgnoredAny)
+            r#"{"keystore_json":"{}","trailing":{"big":[1,2,3,"escaped\n\"text\""]}}"#,
+            // Duplicate outer key shadowing earlier object containing forbidden key
+            r#"{"shadow":{"private_key":"0x1234"},"shadow":1}"#,
+        ];
+
+        for raw in cases {
+            assert_eq!(
+                scan_json_bytes_for_forbidden_custody_field(raw.as_bytes()).ok(),
+                Some(CustodyScanOutcome::ForbiddenFieldDetected),
+                "scanner must detect forbidden field in `{raw}`"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_scanner_preserves_malformed_json_errors() {
+        let malformed_cases = [
+            "",
+            "{",
+            r#"{"source": "unterminated"#,
+            r#"{"source": "ok"} trailing"#,
+            r#"{"private_key": "0x123""#,
+            r#"{"private_key": "0x123"} garbage"#,
+            r#"{123: "bad_key"}"#,
+        ];
+
+        for raw in malformed_cases {
+            assert!(
+                scan_json_bytes_for_forbidden_custody_field(raw.as_bytes()).is_err(),
+                "malformed JSON `{raw}` must return serde_json::Error"
+            );
+        }
+
+        // Deeply nested JSON exceeding serde_json recursion limit returns Err instead of overflowing.
+        let mut deeply_nested = String::with_capacity(600);
+        for _ in 0..200 {
+            deeply_nested.push_str(r#"{"a":"#);
+        }
+        deeply_nested.push('1');
+        for _ in 0..200 {
+            deeply_nested.push('}');
+        }
+        assert!(
+            scan_json_bytes_for_forbidden_custody_field(deeply_nested.as_bytes()).is_err(),
+            "excessive nesting depth must fail closed with serde_json::Error"
+        );
     }
 }

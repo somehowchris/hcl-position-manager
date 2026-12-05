@@ -48,6 +48,7 @@ pub use portfolio::{
 };
 pub use signed_math::{
     SignedU256, checked_mul_div_u256_val, format_signed_decimal, format_unsigned_decimal,
+    write_signed_decimal_into, write_unsigned_decimal_into,
 };
 pub use timeseries::{
     HISTORICAL_CSV_HEADER, HistoricalCheckpointInput, HistoricalPositionCheckpoint, MwrHorizon,

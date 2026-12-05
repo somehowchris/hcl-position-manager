@@ -1,11 +1,12 @@
 //! Canonical identifiers, string interning, strict EIP-55 `AssetId`, and Top-50 `ProtocolId`.
 
 use alloc_or_std::BTreeMap;
+use core::cell::RefCell;
 use core::fmt;
 use std::collections as alloc_or_std;
 
 use alloy_primitives::{Address, B256};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 use smallvec::SmallVec;
 
 use crate::chain::Chain;
@@ -375,27 +376,155 @@ impl AssetId {
     }
 }
 
-impl fmt::Display for AssetId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.kind {
-            AssetKind::Native => write!(f, "{}:native", self.chain.chain_id().0),
-            AssetKind::Erc20(addr) => {
-                write!(f, "{}:{}", self.chain.chain_id().0, addr.to_checksum(None))
+type Eip55CacheSlot = Option<(Address, [u8; 42])>;
+type Eip55CacheTable = [Eip55CacheSlot; 64];
+
+thread_local! {
+    static EIP55_CACHE: RefCell<Eip55CacheTable> = const { RefCell::new([None; 64]) };
+}
+
+/// Formats `addr` as EIP-55 checksummed ASCII (`0x` + 40 hex chars) using a 64-slot
+/// thread-local direct-mapped cache with zero heap allocation.
+#[inline]
+fn format_address_eip55_cached(addr: Address) -> [u8; 42] {
+    let [
+        b0,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        b10,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        b19,
+    ] = addr.0.0;
+    let slot_idx = usize::from(b0 ^ b10 ^ b19) & 63;
+
+    EIP55_CACHE.with(|cache| {
+        if let Ok(mut entries) = cache.try_borrow_mut() {
+            if let Some(Some((cached_addr, formatted))) = entries.get(slot_idx)
+                && *cached_addr == addr
+            {
+                return *formatted;
+            }
+            let mut buf = [0u8; 42];
+            let _ = addr.to_checksum_raw(&mut buf, None);
+            if let Some(slot) = entries.get_mut(slot_idx) {
+                *slot = Some((addr, buf));
+            }
+            return buf;
+        }
+        let mut buf = [0u8; 42];
+        let _ = addr.to_checksum_raw(&mut buf, None);
+        buf
+    })
+}
+
+/// Writes decimal ASCII digits of `n` into the start of `buf`, returning bytes written (`1..=20`).
+#[inline]
+fn write_u64_decimal(buf: &mut [u8; 64], mut n: u64) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut start = tmp.len();
+    loop {
+        start = start.wrapping_sub(1);
+        let digit = u8::try_from(n.checked_rem(10).unwrap_or(0)).unwrap_or(0);
+        if let Some(slot) = tmp.get_mut(start) {
+            *slot = b'0'.wrapping_add(digit);
+        }
+        n = n.checked_div(10).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+    }
+    let len = tmp.len().wrapping_sub(start);
+    if let (Some(src), Some(dst)) = (tmp.get(start..), buf.get_mut(..len)) {
+        dst.copy_from_slice(src);
+    }
+    len
+}
+
+/// Formats `asset` into a stack `[u8; 64]` buffer (`<decimal_chain_id>:native` or
+/// `<decimal_chain_id>:<EIP-55 0xAddress>`), returning `(buf, len)` with `len <= 63`.
+#[inline]
+pub(crate) fn format_asset_id_bytes(asset: AssetId) -> ([u8; 64], usize) {
+    let mut buf = [0u8; 64];
+    let mut pos = write_u64_decimal(&mut buf, asset.chain.chain_id().0);
+    if let Some(slot) = buf.get_mut(pos) {
+        *slot = b':';
+        pos = pos.wrapping_add(1);
+    }
+    match asset.kind {
+        AssetKind::Native => {
+            let native = b"native";
+            let end = pos.wrapping_add(native.len());
+            if let Some(dst) = buf.get_mut(pos..end) {
+                dst.copy_from_slice(native);
+                pos = end;
             }
         }
+        AssetKind::Erc20(addr) => {
+            let formatted = format_address_eip55_cached(addr);
+            let end = pos.wrapping_add(formatted.len());
+            if let Some(dst) = buf.get_mut(pos..end) {
+                dst.copy_from_slice(&formatted);
+                pos = end;
+            }
+        }
+    }
+    (buf, pos)
+}
+
+impl fmt::Display for AssetId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (buf, len) = format_asset_id_bytes(*self);
+        let slice = buf.get(..len).ok_or(fmt::Error)?;
+        let text = core::str::from_utf8(slice).map_err(|_| fmt::Error)?;
+        f.write_str(text)
     }
 }
 
 impl Serialize for AssetId {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
+        let (buf, len) = format_asset_id_bytes(*self);
+        let slice = buf
+            .get(..len)
+            .ok_or_else(|| ser::Error::custom("AssetId formatted length exceeded buffer"))?;
+        let text = core::str::from_utf8(slice)
+            .map_err(|_| ser::Error::custom("AssetId formatted bytes were not valid UTF-8"))?;
+        serializer.serialize_str(text)
     }
 }
 
 impl<'de> Deserialize<'de> for AssetId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(de::Error::custom)
+        struct AssetIdVisitor;
+
+        impl de::Visitor<'_> for AssetIdVisitor {
+            type Value = AssetId;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(
+                    "a canonical AssetId string (`<chain_id>:native` or `<chain_id>:<EIP-55 address>`)",
+                )
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                AssetId::parse(v).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(AssetIdVisitor)
     }
 }
 
@@ -1724,6 +1853,9 @@ pub enum ProtocolArchetype {
     NativeRollupBridge,
     /// `HpmPostConditionGuard`, the first-party inclusion-time post-condition guard (design §11.5).
     PostConditionGuard,
+    /// `HpmPostConditionGuardV2`, the additive CREATE2 successor adding stateless inclusion-time
+    /// preconditions alongside all v1 post-condition and snapshot checks (`SPEC-14 §3.5`, `ADR-030`).
+    PostConditionGuardV2,
     /// Deterministic `CREATE2` deployment proxy (`0x4e59…956C`), the guard's factory.
     DeterministicDeployer,
     /// Vote-escrow staking: the ERC-721 collection whose tokens lock a governance token for
@@ -1760,6 +1892,10 @@ mod tests {
     fn pin_archetypes_round_trip_by_their_manifest_names() {
         let named = [
             (ProtocolArchetype::PostConditionGuard, "PostConditionGuard"),
+            (
+                ProtocolArchetype::PostConditionGuardV2,
+                "PostConditionGuardV2",
+            ),
             (
                 ProtocolArchetype::DeterministicDeployer,
                 "DeterministicDeployer",
@@ -1880,6 +2016,68 @@ mod tests {
         assert_eq!(
             SwapWireAbi::from_u8(u8::try_from(SwapWireAbi::COUNT).unwrap()),
             None
+        );
+    }
+
+    #[test]
+    fn asset_id_cached_eip55_display_serialize_and_zero_copy_deserialize() {
+        use alloy_primitives::Address;
+
+        use super::AssetId;
+        use crate::Chain;
+
+        let addr_a =
+            Address::parse_checksummed("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", None).unwrap();
+        let addr_b =
+            Address::parse_checksummed("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045", None).unwrap();
+        // Construct an address colliding in the 64-slot direct-mapped cache with addr_a
+        // (same b0 ^ b10 ^ b19 mod 64, different byte 1).
+        let mut raw_collide = addr_a.0.0;
+        raw_collide[1] ^= 0x55;
+        let addr_collide = Address::from(raw_collide);
+
+        let samples = [
+            AssetId::native(Chain::EthereumMainnet),
+            AssetId::native(Chain::Base),
+            AssetId::erc20(Chain::Base, addr_a),
+            AssetId::erc20(Chain::Base, addr_a), // cache hit
+            AssetId::erc20(Chain::EthereumMainnet, addr_b),
+            AssetId::erc20(Chain::Optimism, addr_collide), // evicts addr_a slot
+            AssetId::erc20(Chain::Base, addr_a),           // re-populates addr_a slot cleanly
+        ];
+
+        for asset in samples {
+            let expected = match asset.kind {
+                super::AssetKind::Native => format!("{}:native", asset.chain.chain_id().0),
+                super::AssetKind::Erc20(a) => {
+                    format!("{}:{}", asset.chain.chain_id().0, a.to_checksum(None))
+                }
+            };
+            assert_eq!(
+                asset.to_string(),
+                expected,
+                "Display for AssetId must match EIP-55 reference"
+            );
+            let json = serde_json::to_string(&asset).unwrap();
+            assert_eq!(
+                json,
+                format!("\"{expected}\""),
+                "Serialize for AssetId must match EIP-55 JSON string"
+            );
+            // Borrowed &str deserialization path
+            let parsed_str: AssetId = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed_str, asset, "from_str round-trip must match");
+            // Owned String deserialization path via serde_json::Value
+            let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let parsed_val: AssetId = serde_json::from_value(val).unwrap();
+            assert_eq!(parsed_val, asset, "from_value round-trip must match");
+        }
+
+        // Invalid checksum casing must still fail closed on deserialization.
+        let bad_lower = "\"8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\"";
+        assert!(
+            serde_json::from_str::<AssetId>(bad_lower).is_err(),
+            "non-checksummed lowercase address must be rejected"
         );
     }
 }

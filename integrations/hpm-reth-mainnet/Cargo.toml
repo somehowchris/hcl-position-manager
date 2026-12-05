@@ -1,0 +1,90 @@
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "hpm-reth-mainnet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Isolated Ethereum Mainnet L1 Reth Execution Extension host installing hpm-indexer and hpm-sentinel (SPEC-14, SPEC-15, ADR-030)"
+
+[dependencies]
+# === HPM First-Party Core & ExEx Engines (Zero Custody / Zero hpm-exec) ===
+hpm-domain = { path = "../../crates/hpm-domain" }
+hpm-exex-core = { path = "../../crates/hpm-exex-core" }
+hpm-exex-indexer = { path = "../../crates/hpm-exex-indexer" }
+hpm-exex-sentinel = { path = "../../crates/hpm-exex-sentinel" }
+hpm-pool-state = { path = "../../crates/hpm-pool-state" }
+hpm-sim = { path = "../../crates/hpm-sim" }
+
+# === Pinned Upstream paradigmxyz/reth v2.8.1 (Matches alloy-* =2.5.0 & revm =43.0.3) ===
+reth-chainspec = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
+reth-cli-util = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
+reth-db = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1", default-features = false, features = ["mdbx"] }
+reth-ethereum-cli = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
+reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
+reth-execution-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
+reth-exex = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
+reth-exex-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
+reth-node-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
+reth-node-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
+reth-node-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
+reth-primitives-traits = { version = "0.8.2", default-features = false }
+reth-provider = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
+reth-storage-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
+reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
+
+# === Shared Alloy / REVM / Async Runtime ===
+alloy-consensus = { version = "=2.5.0", default-features = false, features = ["std"] }
+alloy-eips = { version = "=2.5.0", default-features = false, features = ["std"] }
+alloy-primitives = { version = "1.7.3", default-features = false, features = ["std", "serde"] }
+revm = { version = "=43.0.3", default-features = false, features = ["std"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+eyre = "0.6"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+smallvec = "1.15"
+thiserror = "2.0"
+tokio = { version = "1.48", default-features = false, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+reth-exex-test-utils = { git = "https://github.com/paradigmxyz/reth", tag = "v2.8.1" }
+tempfile = "3.20"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+await_holding_lock = "deny"
+dbg_macro = "deny"
+wildcard_imports = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.maxperf]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+incremental = false

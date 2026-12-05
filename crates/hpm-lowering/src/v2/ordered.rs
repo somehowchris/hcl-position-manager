@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, Keccak256, U256, b256, keccak256};
 use alloy_sol_types::{SolCall, SolValue, sol};
 use hpm_domain::{AccountStack, AssetId, AssetKind, EoaCode, ExecutableId};
 use hpm_execution_ir::model::{
@@ -15,8 +15,9 @@ use super::{
     Layering, LoweredRound, RoundLoweringError, RoundLoweringRequest, assign_balance_check,
     compute_executable_id,
 };
-use crate::eoa::{AssignedRound, assign_ordered_round, seal_step};
+use crate::eoa::{AssignedRound, assign_ordered_round, seal_step_with_intents};
 use crate::guard::{assertSnapshotPostConditionsCall, snapshotBalancesCall};
+use crate::makina::{abi_padded_len, write_abi_usize};
 use crate::{
     AERO_METAROUTER_CMD_CL_SWAP_EXACT_IN, AERO_METAROUTER_CMD_V2_SWAP_EXACT_IN,
     AERO_METAROUTER_EXECUTE_SELECTOR, MULTICALL3_ADDRESS, assertDeadlineCall,
@@ -123,12 +124,11 @@ pub(super) fn lower_ordered(
         .iter()
         .zip(assigned.bounds)
         .map(|(call, bounds)| {
-            let mut step = seal_step(&ordered, holder, call, bounds)?;
-            if let Some(intents) = staged.routed_intents.remove(&call.index) {
-                step.intents = intents;
-                step.id = compute_executable_id(&step, req.plan_block);
-            }
-            Ok(step)
+            let intents = staged
+                .routed_intents
+                .remove(&call.index)
+                .unwrap_or_else(|| vec![call.intent]);
+            seal_step_with_intents(&ordered, holder, call, bounds, intents)
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(LoweredRound::Eoa(steps))
@@ -154,7 +154,10 @@ fn prepare_round(req: &RoundLoweringRequest<'_>) -> Result<PreparedRound, RoundL
         }
     }
 
-    let mut prepared = PreparedRound::default();
+    let mut prepared = PreparedRound {
+        calls: Vec::with_capacity(order.len()),
+        ..PreparedRound::default()
+    };
     for (position, unit) in order.iter().enumerate() {
         let step = index(position)?;
         let call = match *unit {
@@ -167,11 +170,6 @@ fn prepare_round(req: &RoundLoweringRequest<'_>) -> Result<PreparedRound, RoundL
                 crate::eoa::check_call_shape(req, iter_index, call)?;
                 if let Some(shape) = req.call_shapes.get(&original) {
                     prepared.shapes.insert(step, shape.clone());
-                }
-                for (&(call, asset), &class) in &req.classes.by_call {
-                    if call == original {
-                        prepared.classes.by_call.insert((step, asset), class);
-                    }
                 }
                 let mut call = call.clone();
                 call.index = step;
@@ -197,6 +195,11 @@ fn prepare_round(req: &RoundLoweringRequest<'_>) -> Result<PreparedRound, RoundL
             }
         };
         prepared.calls.push(call);
+    }
+    for (&(original, asset), &class) in &req.classes.by_call {
+        if let Some(&step) = positions.get(&RoundUnit::Call(original)) {
+            prepared.classes.by_call.insert((step, asset), class);
+        }
     }
     Ok(prepared)
 }
@@ -730,8 +733,11 @@ fn atomic_envelope(
             else {
                 return Err(unauthorized());
             };
-            let mut designator = vec![0xef, 0x01, 0x00];
-            designator.extend_from_slice(delegate.as_slice());
+            let mut designator = [0u8; 23];
+            if let Some((prefix, body)) = designator.split_at_mut_checked(3) {
+                prefix.copy_from_slice(&[0xef, 0x01, 0x00]);
+                body.copy_from_slice(delegate.as_slice());
+            }
             if executor.address != eoa.address
                 || delegate.is_zero()
                 || delegate == MULTICALL3_ADDRESS
@@ -772,56 +778,207 @@ fn atomic_envelope(
     }
 }
 
+/// `keccak256("EIP712Domain(uint256 chainId,address verifyingContract)")` for Safe v1.3+/v1.4.
+const SAFE_DOMAIN_TYPEHASH: B256 =
+    b256!("47e79534a245952e8b16893a336b85a3d9ea9fa8c573f3d803afb92a79469218");
+
+/// `keccak256("SafeTx(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,uint256 baseGas,uint256 gasPrice,address gasToken,address refundReceiver,uint256 nonce)")`.
+const SAFE_TX_TYPEHASH: B256 =
+    b256!("bb8310d486368db6bd6f849402fdd73ad53d316b5a4b2644ad6efe0f941286d8");
+
 fn multisend_calldata(calls: &[MultiSendCall]) -> Bytes {
-    let mut transactions = Vec::new();
+    let packed_len = calls.iter().fold(0usize, |acc, call| {
+        acc.saturating_add(85).saturating_add(call.data.len())
+    });
+    let padded_len = abi_padded_len(packed_len);
+    // 4B multiSend selector + 32B bytes offset (0x20) + 32B bytes len + packed payload + zero pad.
+    let mut out = Vec::with_capacity(68usize.saturating_add(padded_len));
+    out.extend_from_slice(&multiSendCall::SELECTOR);
+    write_abi_usize(&mut out, 32);
+    write_abi_usize(&mut out, packed_len);
     for call in calls {
-        transactions.push(0); // CALL
-        transactions.extend_from_slice(call.to.as_slice());
-        transactions.extend_from_slice(&call.value.to_be_bytes::<32>());
-        transactions.extend_from_slice(&U256::from(call.data.len()).to_be_bytes::<32>());
-        transactions.extend_from_slice(&call.data);
+        out.push(0); // CALL
+        out.extend_from_slice(call.to.as_slice());
+        out.extend_from_slice(&call.value.to_be_bytes::<32>());
+        write_abi_usize(&mut out, call.data.len());
+        out.extend_from_slice(&call.data);
     }
-    Bytes::from(
-        multiSendCall {
-            transactions: Bytes::from(transactions),
-        }
-        .abi_encode(),
-    )
+    let pad = padded_len.saturating_sub(packed_len);
+    if let Some(zeros) = [0u8; 32].get(..pad) {
+        out.extend_from_slice(zeros);
+    }
+    Bytes::from(out)
 }
 
 fn safe_tx_hash(req: &RoundLoweringRequest<'_>, to: Address, data: &[u8], nonce: U256) -> B256 {
-    let domain_type = keccak256(b"EIP712Domain(uint256 chainId,address verifyingContract)");
-    let domain = keccak256(
-        (
-            domain_type,
-            U256::from(req.chain.chain_id().0),
-            req.stack.holder(),
-        )
-            .abi_encode_params(),
-    );
-    let tx_type = keccak256(b"SafeTx(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,uint256 baseGas,uint256 gasPrice,address gasToken,address refundReceiver,uint256 nonce)");
-    let call = keccak256(
-        (
-            tx_type,
-            to,
-            U256::ZERO,
-            keccak256(data),
-            U256::from(1u8),
-            U256::ZERO,
-            U256::ZERO,
-            U256::ZERO,
-            Address::ZERO,
-            Address::ZERO,
-            nonce,
-        )
-            .abi_encode_params(),
-    );
-    let mut preimage = [0u8; 66];
-    for (dest, value) in preimage
-        .iter_mut()
-        .zip([0x19, 0x01].into_iter().chain(domain.0).chain(call.0))
-    {
-        *dest = value;
+    let mut domain_hasher = Keccak256::new();
+    domain_hasher.update(SAFE_DOMAIN_TYPEHASH.as_slice());
+    domain_hasher.update([0u8; 24]);
+    domain_hasher.update(req.chain.chain_id().0.to_be_bytes());
+    domain_hasher.update([0u8; 12]);
+    domain_hasher.update(req.stack.holder().as_slice());
+    let domain = domain_hasher.finalize();
+
+    let data_hash = keccak256(data);
+    let mut tx_hasher = Keccak256::new();
+    tx_hasher.update(SAFE_TX_TYPEHASH.as_slice());
+    tx_hasher.update([0u8; 12]);
+    tx_hasher.update(to.as_slice());
+    tx_hasher.update([0u8; 32]); // value = 0
+    tx_hasher.update(data_hash.as_slice());
+    tx_hasher.update([0u8; 31]);
+    tx_hasher.update([1u8]); // operation = DelegateCall (1)
+    tx_hasher.update([0u8; 32]); // safeTxGas = 0
+    tx_hasher.update([0u8; 32]); // baseGas = 0
+    tx_hasher.update([0u8; 32]); // gasPrice = 0
+    tx_hasher.update([0u8; 32]); // gasToken = Address::ZERO
+    tx_hasher.update([0u8; 32]); // refundReceiver = Address::ZERO
+    tx_hasher.update(nonce.to_be_bytes::<32>());
+    let call = tx_hasher.finalize();
+
+    let mut eip712 = Keccak256::new();
+    eip712.update([0x19, 0x01]);
+    eip712.update(domain.as_slice());
+    eip712.update(call.as_slice());
+    eip712.finalize()
+}
+
+#[cfg(test)]
+mod zero_alloc_parity_tests {
+    use alloy_primitives::{Address, Bytes, U256, keccak256};
+    use alloy_sol_types::{SolCall, SolValue};
+    use hpm_execution_ir::model::MultiSendCall;
+
+    use super::{SAFE_DOMAIN_TYPEHASH, SAFE_TX_TYPEHASH, multiSendCall, multisend_calldata};
+
+    #[test]
+    fn hoisted_safe_eip712_typehashes_match_runtime_keccak() {
+        assert_eq!(
+            SAFE_DOMAIN_TYPEHASH,
+            keccak256(b"EIP712Domain(uint256 chainId,address verifyingContract)"),
+            "SAFE_DOMAIN_TYPEHASH must match EIP712Domain"
+        );
+        assert_eq!(
+            SAFE_TX_TYPEHASH,
+            keccak256(
+                b"SafeTx(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,uint256 baseGas,uint256 gasPrice,address gasToken,address refundReceiver,uint256 nonce)"
+            ),
+            "SAFE_TX_TYPEHASH must match SafeTx"
+        );
+
+        // Verify streaming domain + SafeTx struct hashes match tuple `abi_encode_params`.
+        let chain_id: u64 = 8453;
+        let holder = Address::repeat_byte(0x42);
+        let to = Address::repeat_byte(0x77);
+        let data = [0xde, 0xad, 0xbe, 0xef];
+        let nonce = U256::from(19u64);
+        let expected_domain =
+            keccak256((SAFE_DOMAIN_TYPEHASH, U256::from(chain_id), holder).abi_encode_params());
+        let expected_tx = keccak256(
+            (
+                SAFE_TX_TYPEHASH,
+                to,
+                U256::ZERO,
+                keccak256(data),
+                U256::from(1u8),
+                U256::ZERO,
+                U256::ZERO,
+                U256::ZERO,
+                Address::ZERO,
+                Address::ZERO,
+                nonce,
+            )
+                .abi_encode_params(),
+        );
+        let mut expected_pre = [0u8; 66];
+        if let Some((prefix, rest)) = expected_pre.split_at_mut_checked(2)
+            && let Some((dom, tx)) = rest.split_at_mut_checked(32)
+        {
+            prefix.copy_from_slice(&[0x19, 0x01]);
+            dom.copy_from_slice(expected_domain.as_slice());
+            tx.copy_from_slice(expected_tx.as_slice());
+        }
+        let expected_hash = keccak256(expected_pre);
+
+        let mut dh = alloy_primitives::Keccak256::new();
+        dh.update(SAFE_DOMAIN_TYPEHASH.as_slice());
+        dh.update([0u8; 24]);
+        dh.update(chain_id.to_be_bytes());
+        dh.update([0u8; 12]);
+        dh.update(holder.as_slice());
+        let got_domain = dh.finalize();
+        assert_eq!(
+            got_domain, expected_domain,
+            "streaming domain hash mismatch"
+        );
+
+        let mut th = alloy_primitives::Keccak256::new();
+        th.update(SAFE_TX_TYPEHASH.as_slice());
+        th.update([0u8; 12]);
+        th.update(to.as_slice());
+        th.update([0u8; 32]);
+        th.update(keccak256(data).as_slice());
+        th.update([0u8; 31]);
+        th.update([1u8]);
+        th.update([0u8; 32]);
+        th.update([0u8; 32]);
+        th.update([0u8; 32]);
+        th.update([0u8; 32]);
+        th.update([0u8; 32]);
+        th.update(nonce.to_be_bytes::<32>());
+        let got_tx = th.finalize();
+        assert_eq!(got_tx, expected_tx, "streaming SafeTx hash mismatch");
+
+        let mut eh = alloy_primitives::Keccak256::new();
+        eh.update([0x19, 0x01]);
+        eh.update(got_domain.as_slice());
+        eh.update(got_tx.as_slice());
+        assert_eq!(
+            eh.finalize(),
+            expected_hash,
+            "streaming EIP-712 hash mismatch"
+        );
     }
-    keccak256(preimage)
+
+    #[test]
+    fn single_alloc_multisend_calldata_matches_sol_call() {
+        let calls = [
+            MultiSendCall {
+                to: Address::repeat_byte(0x11),
+                value: U256::ZERO,
+                data: Bytes::new(),
+            },
+            MultiSendCall {
+                to: Address::repeat_byte(0x22),
+                value: U256::from(1000u64),
+                data: Bytes::from_static(&[0xaa, 0xbb, 0xcc]),
+            },
+            MultiSendCall {
+                to: Address::repeat_byte(0x33),
+                value: U256::from(7u64),
+                data: Bytes::from_static(&[0xdd; 37]),
+            },
+        ];
+        for count in 0..=calls.len() {
+            let slice = calls.get(..count).unwrap_or(&[]);
+            let got = multisend_calldata(slice);
+            let mut packed = Vec::new();
+            for call in slice {
+                packed.push(0u8);
+                packed.extend_from_slice(call.to.as_slice());
+                packed.extend_from_slice(&call.value.to_be_bytes::<32>());
+                packed.extend_from_slice(&U256::from(call.data.len()).to_be_bytes::<32>());
+                packed.extend_from_slice(&call.data);
+            }
+            let expected = multiSendCall {
+                transactions: Bytes::from(packed),
+            }
+            .abi_encode();
+            assert_eq!(
+                got.as_ref(),
+                expected.as_slice(),
+                "multisend_calldata mismatch for count={count}"
+            );
+        }
+    }
 }

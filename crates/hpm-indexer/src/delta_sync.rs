@@ -19,7 +19,7 @@ use alloy_primitives::{Address, B256, U256};
 use alloy_rpc_types_eth::Log;
 use alloy_sol_types::{SolCall, SolEvent};
 use bytes::Bytes;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use hpm_domain::Chain;
 use hpm_pool_state::{
     AddressBytes, AuxDeltaPresencePolicy, B256Bytes, BalancerFlavor, BlockHeaderRecord, ClmmDelta,
@@ -54,7 +54,7 @@ use crate::pool_discovery::{
 use crate::store::{
     AeroV2AuxDelta, BalancerAuxDelta, BalancerAuxParameters, ClmmTickNetAuxDelta, CurveNgAuxDelta,
     Erc4626AuxDelta, IndexerStore, PendleAuxDelta, PersistedDiscoveredPool,
-    PersistedFactoryCreation, ReversibleAuxiliaryDelta, StructuralSnapshotSwap,
+    PersistedFactoryCreation, PoolRefreshMeta, ReversibleAuxiliaryDelta, StructuralSnapshotSwap,
 };
 
 /// Hydrates pair-discovered pools absent from the caller's pinned snapshot.
@@ -108,6 +108,24 @@ pub async fn hydrate_discovered_route_pools(
 
 /// Default maximum reorg rollback search depth (`SPEC-06 §3.5`: 128 unfinalized blocks).
 pub const DEFAULT_MAX_REORG_DEPTH: u64 = 128;
+
+/// Maximum concurrent `eth_getBlockByNumber` RPC requests issued per batch when fetching a
+/// contiguous header range in [`DeltaSyncEngine`].
+const HEADER_FETCH_CONCURRENCY: usize = 8;
+
+/// Controls which non-log-reconstructible pools (`CurveNg`, `Balancer`, `Pendle`, `ERC-4626`)
+/// are re-queried via EIP-1898-pinned `Multicall3` during each synced block.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NonLogRefreshMode {
+    /// Re-queries every non-log pool on every synced block (`M10` strict yield/donation parity,
+    /// including blocks with zero emitted logs).
+    #[default]
+    EveryBlock,
+    /// Only re-queries non-log pools whose contract address (or backing Balancer Vault address,
+    /// for Balancer pools) emitted at least one canonical log in the current block.
+    TouchedByLogsOnly,
+}
 
 /// Configuration for [`DeltaSyncEngine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,6 +280,7 @@ pub struct DeltaSyncEngine<'a> {
     client: &'a ErpcClient,
     store: &'a IndexerStore,
     config: DeltaSyncConfig,
+    non_log_refresh_mode: NonLogRefreshMode,
     watched_factories: Vec<WatchedFactory>,
     state_view_addr: Option<Address>,
     pendle_router_addr: Option<Address>,
@@ -281,12 +300,21 @@ impl<'a> DeltaSyncEngine<'a> {
             client,
             store,
             config,
+            non_log_refresh_mode: NonLogRefreshMode::EveryBlock,
             watched_factories: Vec::new(),
             state_view_addr: None,
             pendle_router_addr: None,
             verified_venues: Vec::new(),
             allowlisted_v4_hooks: Vec::new(),
         }
+    }
+
+    /// Configures how non-log pools (`CurveNg`, `Balancer`, `Pendle`, `ERC-4626`) are refreshed
+    /// per synced block. Defaults to [`NonLogRefreshMode::EveryBlock`].
+    #[must_use]
+    pub const fn with_non_log_refresh_mode(mut self, mode: NonLogRefreshMode) -> Self {
+        self.non_log_refresh_mode = mode;
+        self
     }
 
     /// Configures verified factory/singleton addresses whose pool-creation logs are decoded,
@@ -395,12 +423,9 @@ impl<'a> DeltaSyncEngine<'a> {
         }
 
         let factory_watch = self.factory_watch(chain, &working).await?;
-        let mut lookup = PoolAddressLookup::from_snapshot(
-            &working,
-            self.store,
-            chain,
-            &factory_watch.factories,
-        )?;
+        let mut refresh_meta = self.store.load_all_refresh_meta(chain)?;
+        let mut lookup =
+            PoolAddressLookup::from_snapshot(&working, &refresh_meta, &factory_watch.factories)?;
 
         // Pin canonical contiguous headers FIRST, fetch logs AFTER, and verify canonicality
         // + exact log blockHash parity before applying a single block (`M9`).
@@ -436,6 +461,7 @@ impl<'a> DeltaSyncEngine<'a> {
                     hdr,
                     block_logs,
                     &factory_watch,
+                    &mut refresh_meta,
                 )
                 .await?;
             blocks_applied = blocks_applied.saturating_add(1);
@@ -451,8 +477,7 @@ impl<'a> DeltaSyncEngine<'a> {
                 // sync pass dispatch swaps/syncs on newly created & hydrated pools.
                 lookup = PoolAddressLookup::from_snapshot(
                     &working,
-                    self.store,
-                    chain,
+                    &refresh_meta,
                     &factory_watch.factories,
                 )?;
                 if let Some(remaining_headers) = headers.get(idx.saturating_add(1)..)
@@ -544,26 +569,16 @@ impl<'a> DeltaSyncEngine<'a> {
                 return Ok((Vec::new(), BTreeMap::new()));
             }
 
-            // 1. Pin contiguous canonical SnapshotHeaders FIRST (`M9`).
-            let span_len =
-                usize::try_from(target_block.saturating_sub(from_block).saturating_add(1))
-                    .unwrap_or(1);
-            let mut headers = Vec::with_capacity(span_len);
-            let mut expected_parent = working.header.block_hash.to_b256();
-            let mut parent_mismatch: Option<(u64, B256, B256)> = None;
-
-            for blk in from_block..=target_block {
-                let hdr = self
-                    .client
-                    .fetch_snapshot_header(chain, BlockNumberOrTag::Number(blk))
-                    .await?;
-                if hdr.parent_hash != expected_parent {
-                    parent_mismatch = Some((blk, expected_parent, hdr.parent_hash));
-                    break;
-                }
-                expected_parent = hdr.block_hash;
-                headers.push(hdr);
-            }
+            // 1. Pin contiguous canonical SnapshotHeaders FIRST (`M9`) in bounded concurrent
+            //    batches, preserving exact block order and verifying local parent-hash linkage.
+            let (headers, parent_mismatch) = fetch_contiguous_headers(
+                self.client,
+                chain,
+                from_block,
+                target_block,
+                working.header.block_hash.to_b256(),
+            )
+            .await?;
 
             if let Some((blk, exp_parent, obs_parent)) = parent_mismatch {
                 if attempt == 0 {
@@ -593,31 +608,24 @@ impl<'a> DeltaSyncEngine<'a> {
             };
             let logs_by_block = group_canonical_logs_by_block(raw_logs);
 
-            // 3. Re-verify EVERY pinned header is STILL canonical AFTER get_logs_adaptive AND
-            //    verify EVERY returned log carries exact `Some(hdr.block_hash)` (`M9`).
+            // 3. Re-verify the range tip is STILL canonical AFTER `get_logs_adaptive` (because
+            //    `headers[i].parent_hash == headers[i-1].block_hash` was verified cryptographically
+            //    in Step 1, canonicality of the tip guarantees every ancestor in the range is
+            //    still canonical), then verify EVERY returned log carries exact `Some(hdr.block_hash)` (`M9`).
             let mut post_scan_reorg: Option<(B256, B256)> = None;
-            for hdr in &headers {
-                match self.client.verify_header_canonical(hdr).await {
+            if let Some(tip) = headers.last() {
+                match self.client.verify_header_canonical(tip).await {
                     Ok(()) => {}
                     Err(hpm_rpc::RpcError::ReorgDetected {
                         expected, observed, ..
                     }) => {
                         post_scan_reorg = Some((expected, observed));
-                        break;
                     }
                     Err(err) => return Err(IndexerError::Rpc(err)),
                 }
-                if let Some(blk_logs) = logs_by_block.get(&hdr.block_number) {
-                    for log in blk_logs {
-                        if log.block_hash != Some(hdr.block_hash) {
-                            return Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
-                                chain,
-                                expected: hdr.block_hash,
-                                observed: log.block_hash.unwrap_or(B256::ZERO),
-                            }));
-                        }
-                    }
-                }
+            }
+            if post_scan_reorg.is_none() {
+                verify_logs_match_headers(chain, &headers, &logs_by_block)?;
             }
 
             if let Some((expected, observed)) = post_scan_reorg {
@@ -821,6 +829,10 @@ impl<'a> DeltaSyncEngine<'a> {
         clippy::too_many_lines,
         reason = "applies primary/aux block deltas, refreshes non-log pools, hydrates live factory creations, and commits atomically"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "threads borrowed lookup, header, logs, factory watch, and cached refresh metadata without extra redb transactions"
+    )]
     async fn apply_and_journal_single_block(
         &self,
         chain: Chain,
@@ -829,6 +841,7 @@ impl<'a> DeltaSyncEngine<'a> {
         header: &SnapshotHeader,
         logs: &[Log],
         factory_watch: &FactoryWatch,
+        refresh_meta: &mut HashMap<Address, PoolRefreshMeta>,
     ) -> Result<
         (
             BlockApplyCounts,
@@ -858,18 +871,18 @@ impl<'a> DeltaSyncEngine<'a> {
         };
         // Refresh CurveNg, Balancer, Pendle, and ERC-4626 state pinned to `header.block_hash`
         // so `snapshot.header` NEVER advances with stale non-log reserves or share prices (`M10`).
-        self.refresh_non_log_pools_pinned(chain, working, header, &mut aux_delta)
+        self.refresh_non_log_pools_pinned(working, header, logs, refresh_meta, &mut aux_delta)
             .await?;
 
         aux_delta
             .extended_pool_deltas
-            .extend(refresh_extended_pools(self.client, header, working, self.store).await?);
+            .extend(refresh_extended_pools(self.client, header, working, refresh_meta).await?);
         aux_delta.extended_pool_deltas.extend(
             crate::hydration::refresh::refresh_v4_fees(
                 self.client,
                 header,
                 working,
-                self.store,
+                refresh_meta,
                 self.state_view_addr,
             )
             .await?,
@@ -909,13 +922,14 @@ impl<'a> DeltaSyncEngine<'a> {
         let live_hyd = if factory_creations.is_empty() {
             LiveFactoryHydrationResult::default()
         } else {
-            self.hydrate_and_merge_factory_creations(
+            Box::pin(self.hydrate_and_merge_factory_creations(
                 chain,
                 working,
                 header,
                 &factory_creations,
                 &factory_watch.venues,
-            )
+                refresh_meta,
+            ))
             .await?
         };
 
@@ -975,6 +989,7 @@ impl<'a> DeltaSyncEngine<'a> {
                 .upsert_discovered_pools(chain, &live_hyd.hydrated_seeds)?;
             self.store
                 .register_refresh_metadata_from_seeds(chain, &live_hyd.hydrated_pool_seeds)?;
+            *refresh_meta = self.store.load_all_refresh_meta(chain)?;
         }
         self.advance_safe_factory_watermarks(
             chain,
@@ -1016,10 +1031,10 @@ impl<'a> DeltaSyncEngine<'a> {
         scan_req.topics[0] = Some(delta_sync_topic0s());
         let raw_logs = self.client.get_logs_adaptive(&scan_req).await?;
 
+        self.client.verify_header_canonical(last_hdr).await?;
         let mut expected_hash_by_block: HashMap<u64, B256> =
             HashMap::with_capacity(remaining_headers.len());
         for h in remaining_headers {
-            self.client.verify_header_canonical(h).await?;
             expected_hash_by_block.insert(h.block_number, h.block_hash);
         }
 
@@ -1070,11 +1085,12 @@ impl<'a> DeltaSyncEngine<'a> {
         header: &SnapshotHeader,
         factory_creations: &[PersistedFactoryCreation],
         venues: &[crate::pool_discovery::ComposedDiscoveryVenue],
+        refresh_meta: &HashMap<Address, PoolRefreshMeta>,
     ) -> Result<LiveFactoryHydrationResult, IndexerError> {
         let mut out = LiveFactoryHydrationResult::default();
         let pendle_router = self
             .pendle_router_addr
-            .or_else(|| first_known_pendle_router(working, self.store, chain))
+            .or_else(|| first_known_pendle_router(working, refresh_meta))
             .unwrap_or(Address::ZERO);
         let probed = probe_factory_creations_to_seeds(
             self.client,
@@ -1268,41 +1284,59 @@ impl<'a> DeltaSyncEngine<'a> {
         if watched_factories.is_empty() {
             return Ok(());
         }
-        let persisted_creations = self.store.load_factory_creations(chain)?;
-        for wf in watched_factories {
-            if unhydrated_in_block.contains(&wf.address) {
-                continue;
-            }
-            let existing_wm = self.store.get_factory_watermark(chain, wf.address)?;
-            let wm_floor = existing_wm.unwrap_or(0);
+        let eligible: Vec<Address> = watched_factories
+            .iter()
+            .filter_map(|wf| (!unhydrated_in_block.contains(&wf.address)).then_some(wf.address))
+            .collect();
+        if eligible.is_empty() {
+            return Ok(());
+        }
+        let (watermarks, persisted_creations) = self
+            .store
+            .load_watermarks_and_creations_after_min(chain, &eligible)?;
+        let mut creations_by_factory: HashMap<Address, Vec<&PersistedFactoryCreation>> =
+            HashMap::new();
+        for ev in &persisted_creations {
+            creations_by_factory
+                .entry(ev.factory.to_address())
+                .or_default()
+                .push(ev);
+        }
+
+        let mut updates: Vec<(Address, u64)> = Vec::with_capacity(eligible.len());
+        for factory in eligible {
+            let wm_floor = watermarks.get(&factory).copied().unwrap_or(0);
             let mut has_pending_unhydrated = false;
-            for ev in &persisted_creations {
-                if ev.factory.to_address() != wf.address || ev.block_number <= wm_floor {
-                    continue;
-                }
-                if ev.pool_kind == PoolKindTag::CurveNg {
-                    if ev.block_number < block_number {
+            if let Some(events) = creations_by_factory.get(&factory) {
+                for ev in events {
+                    if ev.block_number <= wm_floor {
+                        continue;
+                    }
+                    if ev.pool_kind == PoolKindTag::CurveNg {
+                        if ev.block_number < block_number {
+                            has_pending_unhydrated = true;
+                            break;
+                        }
+                    } else if !is_creation_already_indexed(working, ev)? {
                         has_pending_unhydrated = true;
                         break;
                     }
-                } else if !is_creation_already_indexed(working, ev)? {
-                    has_pending_unhydrated = true;
-                    break;
                 }
             }
             if !has_pending_unhydrated {
-                self.store
-                    .set_factory_watermark(chain, wf.address, block_number)?;
+                updates.push((factory, block_number));
             }
         }
+        self.store
+            .advance_factory_watermarks_batch(chain, &updates)?;
         Ok(())
     }
 
     async fn resolve_balancer_refresh_bindings(
         &self,
-        chain: Chain,
         working: &PoolSnapshot,
         header: &SnapshotHeader,
+        refresh_meta: &HashMap<Address, PoolRefreshMeta>,
     ) -> Result<Vec<Option<BalancerVaultBinding>>, IndexerError> {
         let count = working.balancer.pool_ids.len();
         if count == 0 {
@@ -1316,7 +1350,11 @@ impl<'a> DeltaSyncEngine<'a> {
             let pool_addr = addr_bytes.to_address();
             if working.balancer.flavor.get(row) == Some(&BalancerFlavor::CowBPool) {
                 bindings.push(None);
-            } else if let Some(binding) = self.store.get_balancer_vault_binding(chain, pool_addr)? {
+            } else if let Some(binding) = refresh_meta
+                .get(&pool_addr)
+                .copied()
+                .and_then(PoolRefreshMeta::balancer_vault_binding)
+            {
                 bindings.push(Some(binding));
             } else {
                 bindings.push(None);
@@ -1386,9 +1424,10 @@ impl<'a> DeltaSyncEngine<'a> {
     )]
     async fn refresh_non_log_pools_pinned(
         &self,
-        chain: Chain,
         working: &PoolSnapshot,
         header: &SnapshotHeader,
+        logs: &[Log],
+        refresh_meta: &HashMap<Address, PoolRefreshMeta>,
         aux_delta: &mut ReversibleAuxiliaryDelta,
     ) -> Result<(), IndexerError> {
         if working.curve_ng.pool_ids.is_empty()
@@ -1399,8 +1438,22 @@ impl<'a> DeltaSyncEngine<'a> {
             return Ok(());
         }
 
+        let touched_addresses: Option<HashSet<Address>> = match self.non_log_refresh_mode {
+            NonLogRefreshMode::EveryBlock => None,
+            NonLogRefreshMode::TouchedByLogsOnly => {
+                if logs.is_empty() {
+                    return Ok(());
+                }
+                let mut touched = HashSet::with_capacity(logs.len());
+                for log in logs {
+                    touched.insert(log.address());
+                }
+                Some(touched)
+            }
+        };
+
         let bal_bindings = self
-            .resolve_balancer_refresh_bindings(chain, working, header)
+            .resolve_balancer_refresh_bindings(working, header, refresh_meta)
             .await?;
 
         let mut reqs = Vec::new();
@@ -1418,6 +1471,12 @@ impl<'a> DeltaSyncEngine<'a> {
             .enumerate()
         {
             let addr = addr_bytes.to_address();
+            if touched_addresses
+                .as_ref()
+                .is_some_and(|touched| !touched.contains(&addr))
+            {
+                continue;
+            }
             let n = usize::try_from(range.len)
                 .map_err(|_| IndexerError::Overflow("curve coin_range len"))?;
             let start = reqs.len();
@@ -1465,6 +1524,11 @@ impl<'a> DeltaSyncEngine<'a> {
         {
             let Some(binding) = binding else { continue };
             let addr = addr_bytes.to_address();
+            if touched_addresses.as_ref().is_some_and(|touched| {
+                !touched.contains(&addr) && !touched.contains(&binding.vault_address())
+            }) {
+                continue;
+            }
             let start = reqs.len();
             match binding {
                 BalancerVaultBinding::V2 { vault, pool_id } => {
@@ -1518,10 +1582,6 @@ impl<'a> DeltaSyncEngine<'a> {
             .enumerate()
         {
             let market = addr_bytes.to_address();
-            let router = self
-                .store
-                .get_pendle_router(chain, market)?
-                .unwrap_or(Address::ZERO);
             let sy_tid = working
                 .csr
                 .tokens_for_pool(pool_id)
@@ -1539,6 +1599,17 @@ impl<'a> DeltaSyncEngine<'a> {
                 )))?
                 .address
                 .to_address();
+            if touched_addresses
+                .as_ref()
+                .is_some_and(|touched| !touched.contains(&market) && !touched.contains(&sy_addr))
+            {
+                continue;
+            }
+            let router = refresh_meta
+                .get(&market)
+                .copied()
+                .and_then(PoolRefreshMeta::pendle_router)
+                .unwrap_or(Address::ZERO);
             let start = reqs.len();
             reqs.push(mc_allow(
                 market,
@@ -1563,6 +1634,12 @@ impl<'a> DeltaSyncEngine<'a> {
                 continue;
             }
             let vault = vault_bytes.to_address();
+            if touched_addresses
+                .as_ref()
+                .is_some_and(|touched| !touched.contains(&vault))
+            {
+                continue;
+            }
             let asset_idx = usize::try_from(asset_tid.0)
                 .map_err(|_| IndexerError::Overflow("erc4626 asset tid"))?;
             let asset_addr = working
@@ -1608,6 +1685,10 @@ impl<'a> DeltaSyncEngine<'a> {
             erc4626_spans.push((row, start, reqs.len()));
         }
 
+        if reqs.is_empty() {
+            return Ok(());
+        }
+
         let results = self.client.multicall3_pinned(header, &reqs).await?;
         if results.len() != reqs.len() {
             return Err(IndexerError::InvalidInput(Cow::Borrowed(
@@ -1615,24 +1696,34 @@ impl<'a> DeltaSyncEngine<'a> {
             )));
         }
 
-        let curve_metadata = crate::hydration::curve::read_curve_metadata(
-            self.client,
-            header,
-            working
-                .curve_ng
-                .pool_ids
-                .iter()
-                .zip(&working.curve_ng.addresses)
-                .map(|(&pool, address)| {
-                    (
-                        address.to_address(),
-                        working
-                            .venue_meta(pool)
-                            .map(|meta| meta.venue_anchor.to_address()),
-                    )
-                }),
-        )
-        .await?;
+        let (curve_metadata, surge_configs) = tokio::try_join!(
+            async {
+                if curve_spans.is_empty() {
+                    return Ok(BTreeMap::new());
+                }
+                crate::hydration::curve::read_curve_metadata(
+                    self.client,
+                    header,
+                    curve_spans.iter().filter_map(|&(row, _, _, _)| {
+                        let pool = *working.curve_ng.pool_ids.get(row)?;
+                        let address = working.curve_ng.addresses.get(row)?.to_address();
+                        Some((
+                            address,
+                            working
+                                .venue_meta(pool)
+                                .map(|meta| meta.venue_anchor.to_address()),
+                        ))
+                    }),
+                )
+                .await
+            },
+            async {
+                if bal_spans.is_empty() {
+                    return Ok(BTreeMap::new());
+                }
+                refresh_balancer_surge(self.client, header, working, &bal_spans, &results).await
+            },
+        )?;
         for (row, n, start, end) in curve_spans {
             let slice =
                 results
@@ -1664,8 +1755,6 @@ impl<'a> DeltaSyncEngine<'a> {
                 aux_delta.extended_pool_deltas.push(delta);
             }
         }
-        let surge_configs =
-            refresh_balancer_surge(self.client, header, working, &bal_spans, &results).await?;
         for (row, binding, start, end) in bal_spans {
             let slice =
                 results
@@ -2674,11 +2763,112 @@ struct PoolAddressLookup {
     watched_factories: HashMap<Address, PoolKindTag>,
 }
 
+async fn fetch_contiguous_headers(
+    client: &ErpcClient,
+    chain: Chain,
+    from_block: u64,
+    target_block: u64,
+    initial_parent: B256,
+) -> Result<(Vec<SnapshotHeader>, Option<(u64, B256, B256)>), IndexerError> {
+    let span_len =
+        usize::try_from(target_block.saturating_sub(from_block).saturating_add(1)).unwrap_or(1);
+    let mut headers = Vec::with_capacity(span_len);
+    let mut expected_parent = initial_parent;
+    let mut parent_mismatch: Option<(u64, B256, B256)> = None;
+
+    let batch_width = u64::try_from(HEADER_FETCH_CONCURRENCY).unwrap_or(8);
+    let mut batch_start = from_block;
+    while batch_start <= target_block && parent_mismatch.is_none() {
+        let batch_end = batch_start
+            .saturating_add(batch_width.saturating_sub(1))
+            .min(target_block);
+        let batch = fetch_header_batch(client, chain, batch_start, batch_end).await;
+        for (blk, result) in batch {
+            let hdr = result?;
+            if hdr.parent_hash != expected_parent {
+                parent_mismatch = Some((blk, expected_parent, hdr.parent_hash));
+                break;
+            }
+            expected_parent = hdr.block_hash;
+            headers.push(hdr);
+        }
+        match batch_end.checked_add(1) {
+            Some(next) => batch_start = next,
+            None => break,
+        }
+    }
+    Ok((headers, parent_mismatch))
+}
+
+fn verify_logs_match_headers(
+    chain: Chain,
+    headers: &[SnapshotHeader],
+    logs_by_block: &BTreeMap<u64, Vec<Log>>,
+) -> Result<(), IndexerError> {
+    for hdr in headers {
+        if let Some(blk_logs) = logs_by_block.get(&hdr.block_number) {
+            for log in blk_logs {
+                if log.block_hash != Some(hdr.block_hash) {
+                    return Err(IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                        chain,
+                        expected: hdr.block_hash,
+                        observed: log.block_hash.unwrap_or(B256::ZERO),
+                    }));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_header_batch(
+    client: &ErpcClient,
+    chain: Chain,
+    start_block: u64,
+    end_block: u64,
+) -> Vec<(u64, Result<SnapshotHeader, hpm_rpc::RpcError>)> {
+    if start_block == end_block {
+        return vec![(
+            start_block,
+            client
+                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(start_block))
+                .await,
+        )];
+    }
+    let mut running: Vec<_> = (start_block..=end_block)
+        .map(|blk| {
+            Box::pin(async move {
+                (
+                    blk,
+                    client
+                        .fetch_snapshot_header(chain, BlockNumberOrTag::Number(blk))
+                        .await,
+                )
+            })
+        })
+        .collect();
+    let mut completed = Vec::with_capacity(running.len());
+    while !running.is_empty() {
+        let (pos, item) = std::future::poll_fn(|cx| {
+            for (pos, fut) in running.iter_mut().enumerate() {
+                if let std::task::Poll::Ready(item) = fut.as_mut().poll(cx) {
+                    return std::task::Poll::Ready((pos, item));
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        drop(running.swap_remove(pos));
+        completed.push(item);
+    }
+    completed.sort_unstable_by_key(|(blk, _)| *blk);
+    completed
+}
+
 impl PoolAddressLookup {
     fn from_snapshot(
         snap: &PoolSnapshot,
-        store: &IndexerStore,
-        chain: Chain,
+        refresh_meta: &HashMap<Address, PoolRefreshMeta>,
         factories: &[WatchedFactory],
     ) -> Result<Self, IndexerError> {
         let mut uni_v2 = HashMap::with_capacity(snap.uni_v2.addresses.len());
@@ -2740,12 +2930,12 @@ impl PoolAddressLookup {
             if let Ok(r) = u32::try_from(idx) {
                 balancer.insert(pool_addr, r);
             }
-            if let Some(binding) = store.get_balancer_vault_binding(chain, pool_addr)? {
-                let vault = match binding {
-                    BalancerVaultBinding::V2 { vault, .. } | BalancerVaultBinding::V3 { vault } => {
-                        vault
-                    }
-                };
+            if let Some(binding) = refresh_meta
+                .get(&pool_addr)
+                .copied()
+                .and_then(PoolRefreshMeta::balancer_vault_binding)
+            {
+                let vault = binding.vault_address();
                 if !balancer_vaults.contains(&vault) {
                     balancer_vaults.push(vault);
                 }
@@ -4822,11 +5012,13 @@ fn snapshot_tables_equal(lhs: &PoolSnapshot, rhs: &PoolSnapshot) -> bool {
 
 fn first_known_pendle_router(
     working: &PoolSnapshot,
-    store: &IndexerStore,
-    chain: Chain,
+    refresh_meta: &HashMap<Address, PoolRefreshMeta>,
 ) -> Option<Address> {
     for addr in &working.pendle.addresses {
-        if let Ok(Some(router)) = store.get_pendle_router(chain, addr.to_address())
+        if let Some(router) = refresh_meta
+            .get(&addr.to_address())
+            .copied()
+            .and_then(PoolRefreshMeta::pendle_router)
             && !router.is_zero()
         {
             return Some(router);
@@ -5271,23 +5463,19 @@ fn merge_hydrated_pools_into_snapshot(
             .map_err(|_| IndexerError::Overflow("shifted_cp base rows"))?,
     ];
 
-    // 3. Rebuild combined CSR hypergraph (existing pools keep PoolId 0..base_num_pools).
+    // 3. Rebuild combined CSR hypergraph (existing pools keep PoolId 0..base_num_pools) without
+    //    cloning existing pool token slices (`Vec<&[TokenId]>` borrows directly from `working.csr`).
     let total_pools_u32 = base_num_pools
         .checked_add(addition.csr.num_pools)
         .ok_or(IndexerError::Overflow("merged pool count u32"))?;
     let total_pools_us =
         usize::try_from(total_pools_u32).map_err(|_| IndexerError::Overflow("merged pools us"))?;
-    let mut pool_token_vecs: Vec<Vec<TokenId>> = Vec::with_capacity(total_pools_us);
-    for pid_raw in 0..base_num_pools {
-        let toks =
-            working
-                .csr
-                .tokens_for_pool(PoolId(pid_raw))
-                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                    "working CSR pool tokens missing during merge",
-                )))?;
-        pool_token_vecs.push(toks.to_vec());
-    }
+    let add_pools_us = usize::try_from(addition.csr.num_pools)
+        .map_err(|_| IndexerError::Overflow("addition pools us"))?;
+
+    let mut addition_remapped: Vec<TokenId> =
+        Vec::with_capacity(addition.csr.pool_token_indices.len());
+    let mut addition_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(add_pools_us);
     for add_raw in 0..addition.csr.num_pools {
         let toks =
             addition
@@ -5296,7 +5484,7 @@ fn merge_hydrated_pools_into_snapshot(
                 .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
                     "addition CSR pool tokens missing during merge",
                 )))?;
-        let mut remapped = Vec::with_capacity(toks.len());
+        let start = addition_remapped.len();
         for &tid in toks {
             let idx =
                 usize::try_from(tid.0).map_err(|_| IndexerError::Overflow("addition token idx"))?;
@@ -5305,9 +5493,9 @@ fn merge_hydrated_pools_into_snapshot(
                 .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
                     "addition token remap out of bounds",
                 )))?;
-            remapped.push(mapped);
+            addition_remapped.push(mapped);
         }
-        pool_token_vecs.push(remapped);
+        addition_ranges.push(start..addition_remapped.len());
     }
 
     let mut locators: Vec<PoolLocator> = std::mem::take(&mut working.csr.pool_locator);
@@ -5325,9 +5513,28 @@ fn merge_hydrated_pools_into_snapshot(
         locators.push(loc);
     }
 
+    let mut pool_token_slices: Vec<&[TokenId]> = Vec::with_capacity(total_pools_us);
+    for pid_raw in 0..base_num_pools {
+        let toks =
+            working
+                .csr
+                .tokens_for_pool(PoolId(pid_raw))
+                .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                    "working CSR pool tokens missing during merge",
+                )))?;
+        pool_token_slices.push(toks);
+    }
+    for range in addition_ranges {
+        let slice = addition_remapped
+            .get(range)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "remapped addition token range out of bounds",
+            )))?;
+        pool_token_slices.push(slice);
+    }
+
     let num_tokens_u32 = u32::try_from(merged_tokens.len())
         .map_err(|_| IndexerError::Overflow("merged num_tokens u32"))?;
-    let pool_token_slices: Vec<&[TokenId]> = pool_token_vecs.iter().map(Vec::as_slice).collect();
     let merged_csr = PoolGraphCsr::build(num_tokens_u32, &pool_token_slices, locators)?;
 
     // 4. Rebuild combined Roaring bitmaps preserving existing + newly hydrated liquid/hub flags.

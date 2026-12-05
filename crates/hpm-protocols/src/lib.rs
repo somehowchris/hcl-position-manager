@@ -37,10 +37,12 @@ pub use amm_registry::{
     SINGLETON_GROUP_BALANCER_V2, SINGLETON_GROUP_BALANCER_V3, SINGLETON_GROUP_EKUBO,
     SINGLETON_GROUP_NONE, SINGLETON_GROUP_PANCAKE_INFINITY, SINGLETON_GROUP_UNIV4, VenueGasProfile,
     distinct_protocol_count, distinct_protocol_family_count, factory_registry_for_protocol_wire,
-    gas_profile_for_wire_abi, is_executable_descriptor, router_for_protocol_wire, router_for_venue,
-    router_for_venue_wire, singleton_group_for_anchor, swap_calldata_bytes, venue_by_factory,
-    venues_by_factory, venues_for_chain, venues_for_pool_kind, venues_for_protocol,
-    venues_for_protocol_on_chain,
+    factory_registry_for_protocol_wire_indexed, gas_profile_for_wire_abi, is_executable_descriptor,
+    router_for_protocol_wire, router_for_protocol_wire_indexed, router_for_venue,
+    router_for_venue_indexed, router_for_venue_wire, router_for_venue_wire_indexed,
+    singleton_group_for_anchor, singleton_group_for_anchor_indexed, swap_calldata_bytes,
+    venue_by_factory, venue_by_factory_indexed, venues_by_factory, venues_for_chain,
+    venues_for_pool_kind, venues_for_protocol, venues_for_protocol_on_chain,
 };
 pub use catalog::{
     ALL_PROTOCOLS, ChainMask, CustodyProfile, ExitLiquidityKind, ProtocolAdapter,

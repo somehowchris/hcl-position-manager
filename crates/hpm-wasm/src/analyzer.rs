@@ -4,6 +4,7 @@
 //! through [`crate`]'s five `#[wasm_bindgen]` JSON entrypoints.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use alloy_primitives::Address;
 use hpm_domain::{
@@ -14,16 +15,20 @@ use hpm_domain::{
 use hpm_execution_ir::{IrOp, NodeId};
 use hpm_flow::{FlowDagArena, FlowPlanOutput, FlowPlanner, FlowPlannerConfig};
 use hpm_hcl::intel::{
-    AsyncStrategyDto, GraphEdgeKindDto, GraphModeDto, GraphNodeCategoryDto, GraphNodeStateDto,
-    GraphStageDto, HclCompletionsResponse, HclDefinitionResponse, HclHoverResponse,
-    IntelDiagnosticDto, LiveGraphBoundaryDto, LiveGraphBundleDto, LiveGraphDto, LiveGraphEdgeDto,
-    LiveGraphNodeDto, LiveGraphSummaryDto, ProtocolCatalogIndex, SpanDto, Utf16Mapper,
-    build_diagnostics, complete_at_cursor, definition_at_cursor, diagnostics_for_span,
-    extract_ast_fallback_graph, format_scaled_u256, hover_at_cursor, parse_best_effort,
+    AsyncStrategyDto, DocumentSymbols, GraphEdgeKindDto, GraphModeDto, GraphNodeCategoryDto,
+    GraphNodeStateDto, GraphStageDto, HclCompletionsResponse, HclDefinitionResponse,
+    HclHoverResponse, IntelDiagnosticDto, LiveGraphBoundaryDto, LiveGraphBundleDto, LiveGraphDto,
+    LiveGraphEdgeDto, LiveGraphNodeDto, LiveGraphSummaryDto, ProtocolCatalogIndex, SpanDto,
+    Utf16LineIndex, Utf16Mapper, build_diagnostics, complete_at_cursor,
+    complete_at_cursor_with_arena, complete_at_cursor_with_mapper, definition_at_cursor,
+    definition_at_cursor_with_mapper, definition_at_cursor_with_symbols, diagnostics_for_span,
+    extract_ast_fallback_graph_from_arena, format_scaled_u256, hover_at_cursor,
+    hover_at_cursor_with_arena, hover_at_cursor_with_mapper,
 };
 use hpm_hcl::{
     AstArena, BlockKind, CompileMode, CompileOptions, CompiledFile, CompiledProgram,
-    CompiledStrategy, ExprKind, ModuleResolutionPolicy, compile_any,
+    CompiledStrategy, ExprKind, ModuleResolutionPolicy, blake3_hash_bytes, blake3_hash_str_map,
+    compile_any_parsed, parse_source,
 };
 use hpm_registry::ContractRegistry;
 use serde::{Deserialize, Serialize};
@@ -120,13 +125,14 @@ pub struct HclAnalyzeResponse {
     pub active_node_id: Option<String>,
 }
 
-/// Verified in-memory contract registry, raw module map, and pre-parsed template index.
+/// Verified in-memory contract registry, shared raw module map, and pre-parsed template index.
 #[derive(Debug)]
 pub struct LoadedCatalog {
     /// SHA-256 verified contract & ABI registry.
     pub registry: ContractRegistry,
-    /// Raw HCL text per canonical relative module path (`protocols/.../*.hcl`).
-    pub modules: BTreeMap<String, String>,
+    /// Shared raw HCL text per canonical relative module path (`protocols/.../*.hcl`), passed to
+    /// `CompileOptions::shared_virtual_modules` via `O(1)` `Arc::clone`.
+    pub modules: Arc<BTreeMap<String, String>>,
     /// Pre-parsed protocol module & template index.
     pub index: ProtocolCatalogIndex,
 }
@@ -145,7 +151,7 @@ impl LoadedCatalog {
         let index = ProtocolCatalogIndex::build(&bundle.modules);
         Ok(Self {
             registry,
-            modules: bundle.modules,
+            modules: Arc::new(bundle.modules),
             index,
         })
     }
@@ -166,59 +172,124 @@ impl LoadedCatalog {
 /// Hard cap on HCL source byte length accepted by the browser WASM analyzer (2 MiB).
 const MAX_WASM_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Single-slot parsed document cache shared across `analyze`, `complete`, `hover`, and
+/// `definition` calls on the same editor buffer (zero clones on cursor queries).
+#[derive(Debug)]
+pub(crate) struct CachedDoc {
+    source_hash: [u8; 32],
+    source_len: usize,
+    input_bindings_hash: [u8; 32],
+    path: Option<String>,
+    has_syntax_errors: bool,
+    arena: AstArena,
+    line_index: Utf16LineIndex,
+    syms: Option<DocumentSymbols>,
+    last_response: Option<HclAnalyzeResponse>,
+}
+
+impl CachedDoc {
+    pub(crate) fn matches_source(&self, source_hash: [u8; 32], source_len: usize) -> bool {
+        self.source_hash == source_hash && self.source_len == source_len
+    }
+
+    pub(crate) fn matches_analyze_key(
+        &self,
+        source_hash: [u8; 32],
+        source_len: usize,
+        input_bindings_hash: [u8; 32],
+        path: Option<&str>,
+    ) -> bool {
+        self.matches_source(source_hash, source_len)
+            && self.input_bindings_hash == input_bindings_hash
+            && self.path.as_deref() == path
+    }
+
+    /// Updates cursor-only fields (`version`, `active_node_id`) on the cached response in place
+    /// and returns a shared reference for zero-clone JSON encoding.
+    pub(crate) fn refresh_response_for_cursor(
+        &mut self,
+        version: u64,
+        cursor_utf16: Option<usize>,
+    ) -> Option<&HclAnalyzeResponse> {
+        let resp = self.last_response.as_mut()?;
+        resp.version = version;
+        resp.active_node_id =
+            cursor_utf16.and_then(|c| compute_active_node_id(&resp.graph.nodes, c));
+        Some(resp)
+    }
+
+    /// Moves a newly computed [`HclAnalyzeResponse`] into the cache slot (zero clones).
+    pub(crate) fn store_response(&mut self, resp: HclAnalyzeResponse) {
+        self.last_response = Some(resp);
+    }
+}
+
+/// Controls whether `analyze_hcl_internal` retains parsed artifacts for the WASM document cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetainCache {
+    Skip,
+    Populate,
+}
+
+fn empty_analyze_response(version: u64) -> HclAnalyzeResponse {
+    HclAnalyzeResponse {
+        schema_version: String::from(SCHEMA_VERSION),
+        version,
+        ok: false,
+        program_id: None,
+        schema_generation: SchemaGenerationDto::V1,
+        diagnostics: Vec::new(),
+        graph: empty_graph(),
+        active_node_id: None,
+    }
+}
+
 /// Compiles `req.source`, generates diagnostics + quick-fixes, runs the 5-pass `FlowPlanner` when
 /// valid (or AST fallback otherwise), and computes `active_node_id`.
 #[must_use]
 pub fn analyze_hcl(catalog: Option<&LoadedCatalog>, req: &HclAnalyzeRequest) -> HclAnalyzeResponse {
+    analyze_hcl_internal(catalog, req, RetainCache::Skip).0
+}
+
+/// Single-parse analysis pipeline that optionally returns a [`CachedDoc`] so subsequent cursor
+/// requests (`analyze` cursor move, `complete`, `hover`, `definition`) reuse `AstArena`,
+/// `Utf16LineIndex`, and compiled graph without re-parsing or cloning.
+pub(crate) fn analyze_hcl_internal(
+    catalog: Option<&LoadedCatalog>,
+    req: &HclAnalyzeRequest,
+    retain: RetainCache,
+) -> (HclAnalyzeResponse, Option<CachedDoc>) {
     if req.source.len() > MAX_WASM_SOURCE_BYTES {
-        return HclAnalyzeResponse {
-            schema_version: String::from(SCHEMA_VERSION),
-            version: req.version,
-            ok: false,
-            program_id: None,
-            schema_generation: SchemaGenerationDto::V1,
-            diagnostics: Vec::new(),
-            graph: empty_graph(),
-            active_node_id: None,
-        };
+        return (empty_analyze_response(req.version), None);
     }
     let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let mapper = Utf16Mapper::new(req.source.as_str());
-    let root_arena = parse_best_effort(req.source.as_str(), None);
-    let schema_generation = detect_schema_generation(&root_arena);
-
     let Ok(source_file) = SourceFile::new(FileId(0), path, req.source.as_str()) else {
-        let empty = empty_graph();
-        return HclAnalyzeResponse {
-            schema_version: String::from(SCHEMA_VERSION),
-            version: req.version,
-            ok: false,
-            program_id: None,
-            schema_generation,
-            diagnostics: Vec::new(),
-            graph: empty,
-            active_node_id: None,
-        };
+        return (empty_analyze_response(req.version), None);
     };
 
-    let selected_modules = select_referenced_modules(&root_arena, catalog);
+    // Parse `req.source` strictly ONCE and reuse the resulting AST across schema detection,
+    // compilation, diagnostics, solved/fallback graph extraction, and cursor-intel caching.
+    let parsed = parse_source(&source_file);
+    let has_syntax_errors = parsed.diagnostics.has_errors();
+    let schema_generation = detect_schema_generation(&parsed.arena);
+    let line_index = Utf16LineIndex::new(req.source.as_str());
+    let mapper = Utf16Mapper::from_index(req.source.as_str(), &line_index);
+
     let mut input_bindings = BTreeMap::new();
     for (k, v) in &req.input_bindings {
         input_bindings.insert(String::from(k.as_str()), String::from(v.as_str()));
     }
-
     let options = CompileOptions {
         mode: CompileMode::Check,
         module_resolution: ModuleResolutionPolicy::RegistryOnly,
         input_bindings,
-        modules: selected_modules,
+        shared_virtual_modules: catalog.map(|c| Arc::clone(&c.modules)),
         ..CompileOptions::default()
     };
 
     let registry = catalog.map(|c| &c.registry);
     let cat_index = catalog.map(|c| &c.index);
-
-    let outcome = compile_any(&source_file, registry, &options);
+    let (outcome, root_arena) = compile_any_parsed(parsed, registry, &options);
     let diagnostics = build_diagnostics(
         req.source.as_str(),
         &mapper,
@@ -232,20 +303,17 @@ pub fn analyze_hcl(catalog: Option<&LoadedCatalog>, req: &HclAnalyzeRequest) -> 
         .any(|d| d.severity == hpm_hcl::intel::DiagnosticSeverityDto::Error);
 
     let (program_id, graph) = match outcome.file {
-        Some(CompiledFile::V1(program)) => {
-            let pid = format!("{}", program.program_id);
-            let solved =
-                build_solved_v1_graph(&program, &root_arena, &mapper, &diagnostics, registry);
-            (Some(pid), solved)
-        }
-        Some(CompiledFile::V2(strategy)) => {
-            let pid = format!("{}", strategy.program_digest);
-            let solved = build_solved_v2_graph(&strategy, &root_arena, &mapper, &diagnostics);
-            (Some(pid), solved)
-        }
+        Some(CompiledFile::V1(program)) => (
+            Some(format!("{}", program.program_id)),
+            build_solved_v1_graph(&program, &root_arena, &mapper, &diagnostics, registry),
+        ),
+        Some(CompiledFile::V2(strategy)) => (
+            Some(format!("{}", strategy.program_digest)),
+            build_solved_v2_graph(&strategy, &root_arena, &mapper, &diagnostics),
+        ),
         None => (
             None,
-            extract_ast_fallback_graph(req.source.as_str(), &mapper, &diagnostics),
+            extract_ast_fallback_graph_from_arena(&root_arena, &mapper, &diagnostics),
         ),
     };
 
@@ -253,16 +321,34 @@ pub fn analyze_hcl(catalog: Option<&LoadedCatalog>, req: &HclAnalyzeRequest) -> 
         .cursor_utf16
         .and_then(|caret| compute_active_node_id(&graph.nodes, caret));
 
-    HclAnalyzeResponse {
-        schema_version: String::from(SCHEMA_VERSION),
-        version: req.version,
-        ok,
-        program_id,
-        schema_generation,
-        diagnostics,
-        graph,
-        active_node_id,
-    }
+    let cached = match retain {
+        RetainCache::Skip => None,
+        RetainCache::Populate => Some(CachedDoc {
+            source_hash: blake3_hash_bytes(req.source.as_bytes()),
+            source_len: req.source.len(),
+            input_bindings_hash: blake3_hash_str_map(&req.input_bindings),
+            path: req.path.as_deref().map(String::from),
+            has_syntax_errors,
+            arena: root_arena,
+            line_index,
+            syms: None,
+            last_response: None,
+        }),
+    };
+
+    (
+        HclAnalyzeResponse {
+            schema_version: String::from(SCHEMA_VERSION),
+            version: req.version,
+            ok,
+            program_id,
+            schema_generation,
+            diagnostics,
+            graph,
+            active_node_id,
+        },
+        cached,
+    )
 }
 
 /// Computes instant context-aware completions at `req.cursor_utf16`.
@@ -285,6 +371,50 @@ pub fn complete_hcl(
     )
 }
 
+/// Computes completions borrowing a cached [`CachedDoc`] when it matches `req.source`.
+pub(crate) fn complete_hcl_with_cache(
+    catalog: Option<&LoadedCatalog>,
+    req: &HclCursorRequest,
+    cache: Option<&mut CachedDoc>,
+) -> HclCompletionsResponse {
+    if req.source.len() > MAX_WASM_SOURCE_BYTES {
+        return HclCompletionsResponse {
+            items: Vec::new(),
+            replace_from_utf16: 0,
+        };
+    }
+    let cat_index = catalog.map(|c| &c.index);
+    let registry = catalog.map(|c| &c.registry);
+    if let Some(doc) = cache {
+        let source_hash = blake3_hash_bytes(req.source.as_bytes());
+        if doc.matches_source(source_hash, req.source.len()) {
+            let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
+            if !doc.has_syntax_errors {
+                let syms = doc
+                    .syms
+                    .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
+                return complete_at_cursor_with_arena(
+                    req.source.as_str(),
+                    req.cursor_utf16,
+                    &mapper,
+                    &doc.arena,
+                    syms,
+                    cat_index,
+                    registry,
+                );
+            }
+            return complete_at_cursor_with_mapper(
+                req.source.as_str(),
+                req.cursor_utf16,
+                &mapper,
+                cat_index,
+                registry,
+            );
+        }
+    }
+    complete_at_cursor(req.source.as_str(), req.cursor_utf16, cat_index, registry)
+}
+
 /// Computes instant hover metadata at `req.cursor_utf16`.
 #[must_use]
 pub fn hover_hcl(catalog: Option<&LoadedCatalog>, req: &HclCursorRequest) -> HclHoverResponse {
@@ -297,6 +427,47 @@ pub fn hover_hcl(catalog: Option<&LoadedCatalog>, req: &HclCursorRequest) -> Hcl
         catalog.map(|c| &c.index),
         catalog.map(|c| &c.registry),
     )
+}
+
+/// Computes hover metadata borrowing a cached [`CachedDoc`] when it matches `req.source`.
+pub(crate) fn hover_hcl_with_cache(
+    catalog: Option<&LoadedCatalog>,
+    req: &HclCursorRequest,
+    cache: Option<&mut CachedDoc>,
+) -> HclHoverResponse {
+    if req.source.len() > MAX_WASM_SOURCE_BYTES {
+        return HclHoverResponse { hover: None };
+    }
+    let cat_index = catalog.map(|c| &c.index);
+    let registry = catalog.map(|c| &c.registry);
+    if let Some(doc) = cache {
+        let source_hash = blake3_hash_bytes(req.source.as_bytes());
+        if doc.matches_source(source_hash, req.source.len()) {
+            let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
+            if !doc.has_syntax_errors {
+                let syms = doc
+                    .syms
+                    .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
+                return hover_at_cursor_with_arena(
+                    req.source.as_str(),
+                    req.cursor_utf16,
+                    &mapper,
+                    &doc.arena,
+                    syms,
+                    cat_index,
+                    registry,
+                );
+            }
+            return hover_at_cursor_with_mapper(
+                req.source.as_str(),
+                req.cursor_utf16,
+                &mapper,
+                cat_index,
+                registry,
+            );
+        }
+    }
+    hover_at_cursor(req.source.as_str(), req.cursor_utf16, cat_index, registry)
 }
 
 /// Resolves go-to-definition at `req.cursor_utf16`.
@@ -313,6 +484,43 @@ pub fn definition_hcl(
         req.cursor_utf16,
         catalog.map(|c| &c.index),
     )
+}
+
+/// Resolves go-to-definition borrowing a cached [`CachedDoc`] when it matches `req.source`.
+pub(crate) fn definition_hcl_with_cache(
+    catalog: Option<&LoadedCatalog>,
+    req: &HclCursorRequest,
+    cache: Option<&mut CachedDoc>,
+) -> HclDefinitionResponse {
+    if req.source.len() > MAX_WASM_SOURCE_BYTES {
+        return HclDefinitionResponse { definition: None };
+    }
+    let cat_index = catalog.map(|c| &c.index);
+    if let Some(doc) = cache {
+        let source_hash = blake3_hash_bytes(req.source.as_bytes());
+        if doc.matches_source(source_hash, req.source.len()) {
+            let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
+            if !doc.has_syntax_errors {
+                let syms = doc
+                    .syms
+                    .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
+                return definition_at_cursor_with_symbols(
+                    req.source.as_str(),
+                    req.cursor_utf16,
+                    &mapper,
+                    syms,
+                    cat_index,
+                );
+            }
+            return definition_at_cursor_with_mapper(
+                req.source.as_str(),
+                req.cursor_utf16,
+                &mapper,
+                cat_index,
+            );
+        }
+    }
+    definition_at_cursor(req.source.as_str(), req.cursor_utf16, cat_index)
 }
 
 // ============================================================================
@@ -513,6 +721,7 @@ fn append_solved_dag_elements(
     boundaries_out: &mut Vec<LiveGraphBoundaryDto>,
 ) {
     let mut kept_dag_indices: BTreeSet<u32> = BTreeSet::new();
+    let position_call_index = PositionCallIndex::from_positions(&program.positions);
 
     for flow_node in &plan.response.dag.nodes {
         if flow_node.kind == FlowNodeKind::CompilePure {
@@ -608,7 +817,7 @@ fn append_solved_dag_elements(
             link_contract_call_to_positions(
                 cc,
                 dag_node_id.as_str(),
-                program,
+                &position_call_index,
                 asset_names,
                 edges,
                 edge_seq,
@@ -704,8 +913,77 @@ fn append_solved_dag_elements(
     ensure_async_boundary_edges(boundaries_out, bundles_out, nodes, edges, edge_seq);
 }
 
+struct AsyncBoundaryIndex<'a> {
+    bundle_by_id: BTreeMap<u32, usize>,
+    node_idx_by_id: BTreeMap<&'a str, usize>,
+    has_intra_bundle_in: Vec<bool>,
+    existing_async_pairs: BTreeSet<(usize, usize)>,
+}
+
+impl<'a> AsyncBoundaryIndex<'a> {
+    fn build(
+        bundles: &'a [LiveGraphBundleDto],
+        nodes: &'a [LiveGraphNodeDto],
+        edges: &[LiveGraphEdgeDto],
+    ) -> Self {
+        let bundle_by_id: BTreeMap<u32, usize> = bundles
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.bundle_id, i))
+            .collect();
+        let node_idx_by_id: BTreeMap<&'a str, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id.as_str(), i))
+            .collect();
+
+        let mut node_bundle: Vec<Option<usize>> = vec![None; nodes.len()];
+        for (b_idx, bundle) in bundles.iter().enumerate() {
+            for nid in &bundle.node_ids {
+                if let Some(&n_idx) = node_idx_by_id.get(nid.as_str())
+                    && let Some(slot) = node_bundle.get_mut(n_idx)
+                {
+                    *slot = Some(b_idx);
+                }
+            }
+        }
+
+        let mut has_intra_bundle_in: Vec<bool> = vec![false; nodes.len()];
+        let mut existing_async_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for e in edges {
+            let (Some(&from_idx), Some(&to_idx)) = (
+                node_idx_by_id.get(e.from.as_str()),
+                node_idx_by_id.get(e.to.as_str()),
+            ) else {
+                continue;
+            };
+            let (Some(fb), Some(tb)) = (
+                node_bundle.get(from_idx).copied().flatten(),
+                node_bundle.get(to_idx).copied().flatten(),
+            ) else {
+                continue;
+            };
+            if fb == tb
+                && let Some(flag) = has_intra_bundle_in.get_mut(to_idx)
+            {
+                *flag = true;
+            }
+            if e.kind == GraphEdgeKindDto::AsyncBridge {
+                existing_async_pairs.insert((fb, tb));
+            }
+        }
+
+        Self {
+            bundle_by_id,
+            node_idx_by_id,
+            has_intra_bundle_in,
+            existing_async_pairs,
+        }
+    }
+}
+
 /// Ensures every solved `AsyncBoundary` connects its Wave 0 bridge producer node to an entry node
-/// of each dependent post-async bundle with an explicit `async_bridge` edge.
+/// of each dependent post-async bundle with an explicit `async_bridge` edge in `O((V + E + B) log V)`.
 fn ensure_async_boundary_edges(
     boundaries: &[LiveGraphBoundaryDto],
     bundles: &[LiveGraphBundleDto],
@@ -713,50 +991,59 @@ fn ensure_async_boundary_edges(
     edges: &mut Vec<LiveGraphEdgeDto>,
     edge_seq: &mut usize,
 ) {
+    if boundaries.is_empty() || bundles.is_empty() {
+        return;
+    }
+    let mut index = AsyncBoundaryIndex::build(bundles, nodes, edges);
+
     for boundary in boundaries {
-        let Some(src_bundle) = bundles
-            .iter()
-            .find(|b| b.bundle_id == boundary.source_bundle_id)
-        else {
+        let Some(&src_b_idx) = index.bundle_by_id.get(&boundary.source_bundle_id) else {
+            continue;
+        };
+        let Some(src_bundle) = bundles.get(src_b_idx) else {
             continue;
         };
         let Some(src_node_id) = src_bundle
             .node_ids
             .iter()
             .find(|nid| {
-                nodes
-                    .iter()
-                    .any(|n| n.id == nid.as_str() && n.kind == "bridge")
+                index
+                    .node_idx_by_id
+                    .get(nid.as_str())
+                    .and_then(|&idx| nodes.get(idx))
+                    .is_some_and(|n| n.kind == "bridge")
             })
             .or_else(|| src_bundle.node_ids.last())
         else {
             continue;
         };
-        let src_node = nodes.iter().find(|n| n.id == src_node_id.as_str());
+        let src_node = index
+            .node_idx_by_id
+            .get(src_node_id.as_str())
+            .and_then(|&idx| nodes.get(idx));
         let bridge_asset = src_node
             .and_then(|n| n.outputs.first().or_else(|| n.inputs.first()))
             .map(|s| String::from(s.as_str()));
 
         for &dep_bundle_id in &boundary.dependent_bundle_ids {
-            let Some(dep_bundle) = bundles.iter().find(|b| b.bundle_id == dep_bundle_id) else {
+            let Some(&dep_b_idx) = index.bundle_by_id.get(&dep_bundle_id) else {
                 continue;
             };
-            let already_linked = edges.iter().any(|e| {
-                e.kind == GraphEdgeKindDto::AsyncBridge
-                    && src_bundle.node_ids.iter().any(|s| s == &e.from)
-                    && dep_bundle.node_ids.iter().any(|d| d == &e.to)
-            });
-            if already_linked {
+            let Some(dep_bundle) = bundles.get(dep_b_idx) else {
+                continue;
+            };
+            if index.existing_async_pairs.contains(&(src_b_idx, dep_b_idx)) {
                 continue;
             }
             let Some(dst_node_id) = dep_bundle
                 .node_ids
                 .iter()
                 .find(|cand| {
-                    !edges.iter().any(|e| {
-                        e.to == cand.as_str()
-                            && dep_bundle.node_ids.iter().any(|other| other == &e.from)
-                    })
+                    !index
+                        .node_idx_by_id
+                        .get(cand.as_str())
+                        .and_then(|&idx| index.has_intra_bundle_in.get(idx).copied())
+                        .unwrap_or(false)
                 })
                 .or_else(|| dep_bundle.node_ids.first())
             else {
@@ -772,6 +1059,41 @@ fn ensure_async_boundary_edges(
                 amount_display: None,
             });
             *edge_seq = edge_seq.saturating_add(1);
+            index.existing_async_pairs.insert((src_b_idx, dep_b_idx));
+        }
+    }
+}
+
+struct PositionCallIndex<'a> {
+    native_funding_root_by_chain: BTreeMap<Chain, &'a hpm_hcl::CompiledPosition>,
+    erc20_receipt_positions: BTreeMap<(Chain, Address), Vec<&'a hpm_hcl::CompiledPosition>>,
+}
+
+impl<'a> PositionCallIndex<'a> {
+    fn from_positions(positions: &'a [hpm_hcl::CompiledPosition]) -> Self {
+        let mut native_funding_root_by_chain: BTreeMap<Chain, &'a hpm_hcl::CompiledPosition> =
+            BTreeMap::new();
+        let mut erc20_receipt_positions: BTreeMap<
+            (Chain, Address),
+            Vec<&'a hpm_hcl::CompiledPosition>,
+        > = BTreeMap::new();
+        for pos in positions {
+            match pos.receipt_asset.kind {
+                AssetKind::Native if pos.parent.is_none() => {
+                    native_funding_root_by_chain.entry(pos.chain).or_insert(pos);
+                }
+                AssetKind::Erc20(addr) => {
+                    erc20_receipt_positions
+                        .entry((pos.chain, addr))
+                        .or_default()
+                        .push(pos);
+                }
+                AssetKind::Native => {}
+            }
+        }
+        Self {
+            native_funding_root_by_chain,
+            erc20_receipt_positions,
         }
     }
 }
@@ -779,7 +1101,7 @@ fn ensure_async_boundary_edges(
 fn link_contract_call_to_positions(
     cc: &hpm_hcl::CompiledContractCall,
     dag_node_id: &str,
-    program: &CompiledProgram,
+    pos_index: &PositionCallIndex<'_>,
     asset_names: &BTreeMap<AssetId, String>,
     edges: &mut Vec<LiveGraphEdgeDto>,
     edge_seq: &mut usize,
@@ -787,11 +1109,7 @@ fn link_contract_call_to_positions(
     // If a payable call spends native ETH on a chain that has a native funding root position,
     // connect `pos:<funding_root> -> dag:<call>`.
     if !cc.native_value.is_zero()
-        && let Some(funding_pos) = program.positions.iter().find(|p| {
-            p.chain == cc.chain
-                && matches!(p.receipt_asset.kind, AssetKind::Native)
-                && p.parent.is_none()
-        })
+        && let Some(&funding_pos) = pos_index.native_funding_root_by_chain.get(&cc.chain)
     {
         let amt = format!("{} ETH", format_scaled_u256(cc.native_value, 18));
         edges.push(LiveGraphEdgeDto {
@@ -808,10 +1126,11 @@ fn link_contract_call_to_positions(
 
     // If the called contract address is the ERC-20 receipt asset of a declared position on the
     // same chain (e.g. `weth_base::deposit()` -> `weth_pos_inner_wrapped`), connect `dag -> pos`.
-    for pos in &program.positions {
-        if pos.chain == cc.chain
-            && matches!(pos.receipt_asset.kind, AssetKind::Erc20(addr) if addr == cc.target)
-        {
+    if let Some(positions) = pos_index
+        .erc20_receipt_positions
+        .get(&(cc.chain, cc.target))
+    {
+        for &pos in positions {
             let asset_str = format_asset_id(pos.receipt_asset, asset_names);
             edges.push(LiveGraphEdgeDto {
                 id: format!("e:{}", *edge_seq),
@@ -937,42 +1256,6 @@ fn detect_schema_generation(arena: &AstArena) -> SchemaGenerationDto {
     SchemaGenerationDto::V1
 }
 
-/// Copies only the transitively imported protocol modules into `CompileOptions.modules`
-/// (avoiding full-catalog copying on every `analyze` call and keeping `.clone()` at 0).
-fn select_referenced_modules(
-    root_arena: &AstArena,
-    catalog: Option<&LoadedCatalog>,
-) -> BTreeMap<String, String> {
-    let Some(cat) = catalog else {
-        return BTreeMap::new();
-    };
-    let mut direct: Vec<String> = Vec::new();
-    for &bid in &root_arena.top_blocks {
-        let Some(block) = root_arena.get_block(bid) else {
-            continue;
-        };
-        if block.kind != BlockKind::Module {
-            continue;
-        }
-        if let Some(attr) = root_arena.find_attr(block, "source")
-            && let Some(expr) = root_arena.get_expr(attr.value)
-            && let ExprKind::String(sym) = expr.kind
-            && let Some(src) = root_arena.resolve(sym)
-        {
-            direct.push(String::from(src));
-        }
-    }
-
-    let needed = cat.index.transitive_closure(&direct);
-    let mut out = BTreeMap::new();
-    for path in needed {
-        if let Some(raw) = cat.modules.get(path.as_str()) {
-            out.insert(path, String::from(raw.as_str()));
-        }
-    }
-    out
-}
-
 fn collect_root_use_spans(root_arena: &AstArena) -> Vec<(&str, SourceSpan)> {
     let mut spans = Vec::new();
     for &bid in &root_arena.top_blocks {
@@ -993,6 +1276,19 @@ fn collect_root_use_spans(root_arena: &AstArena) -> Vec<(&str, SourceSpan)> {
     spans
 }
 
+fn contains_delimited_use_prefix(label_hint: &str, use_name: &str) -> bool {
+    for (idx, b) in label_hint.bytes().enumerate() {
+        if (b == b'.' || b == b':')
+            && let Some(after) = label_hint.get(idx.saturating_add(1)..)
+            && let Some(rest) = after.strip_prefix(use_name)
+            && rest.starts_with('_')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn remap_root_span(
     raw_span: Option<SourceSpan>,
     label_hint: &str,
@@ -1010,8 +1306,7 @@ fn remap_root_span(
             || label_hint
                 .strip_prefix(use_name)
                 .is_some_and(|rest| rest.starts_with('_') || rest.starts_with('.'))
-            || label_hint.contains(&format!(".{use_name}_"))
-            || label_hint.contains(&format!(":{use_name}_"));
+            || contains_delimited_use_prefix(label_hint, use_name);
         if matches {
             return Some(mapper.span_to_dto(use_span));
         }
@@ -1613,6 +1908,68 @@ swap "swap_on_base" {
         assert_eq!(
             def.definition.as_ref().map(|d| d.symbol_kind.as_str()),
             Some("position")
+        );
+    }
+
+    #[test]
+    fn cached_doc_matches_uncached_cursor_intel_and_zero_alloc_prefix_match() {
+        assert!(
+            contains_delimited_use_prefix("call.wrap_eth_deposit", "wrap_eth"),
+            "must match `.use_name_`"
+        );
+        assert!(
+            contains_delimited_use_prefix("pos:weth_pos_inner", "weth_pos"),
+            "must match `:use_name_`"
+        );
+        assert!(
+            contains_delimited_use_prefix(".a.a.a_", "a.a"),
+            "must handle overlapping delimiters"
+        );
+        assert!(
+            !contains_delimited_use_prefix("call.wrap_eth_other", "other"),
+            "must reject missing trailing underscore"
+        );
+
+        let cat = load_real_catalog();
+        let starter = build_starter_hcl_verbatim(&cat);
+        let mapper = Utf16Mapper::new(&starter);
+        let wei_pos = starter.find("amount = 1000000000000000000").unwrap() + "amount = ".len() + 2;
+        let wei_utf16 = mapper.byte_to_utf16(wei_pos);
+        let pos_ref = starter.find("position.eth_root").unwrap() + 10;
+        let pos_ref_utf16 = mapper.byte_to_utf16(pos_ref);
+
+        let req = HclAnalyzeRequest {
+            version: 1,
+            path: Some("strategy.hcl".to_owned()),
+            source: starter.clone(),
+            cursor_utf16: Some(wei_utf16),
+            input_bindings: BTreeMap::new(),
+        };
+        let (resp, mut cached) = analyze_hcl_internal(Some(&cat), &req, RetainCache::Populate);
+        assert!(resp.ok, "cached analyze must succeed");
+
+        let cursor_req_wei = HclCursorRequest {
+            source: starter.clone(),
+            cursor_utf16: wei_utf16,
+            path: None,
+        };
+        let cached_hover = hover_hcl_with_cache(Some(&cat), &cursor_req_wei, cached.as_mut());
+        let direct_hover = hover_hcl(Some(&cat), &cursor_req_wei);
+        assert_eq!(
+            cached_hover, direct_hover,
+            "cached hover must match direct hover identically"
+        );
+
+        let cursor_req_def = HclCursorRequest {
+            source: starter,
+            cursor_utf16: pos_ref_utf16,
+            path: None,
+        };
+        let cached_def = definition_hcl_with_cache(Some(&cat), &cursor_req_def, cached.as_mut());
+        let direct_def = definition_hcl(Some(&cat), &cursor_req_def);
+        assert_eq!(
+            cached_def, direct_def,
+            "cached definition must match direct definition identically"
         );
     }
 }

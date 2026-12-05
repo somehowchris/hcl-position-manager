@@ -1,0 +1,806 @@
+//! Byte-for-byte `rkyv 0.8.18` ONNX inference sidecar wire schemas and middle-padding-resistant
+//! head+tail byte tokenizers (`SPEC-14 §4.1 & §4.2`).
+//!
+//! Every constant, struct field order, and archived byte size (`6,272` B Tier A, `18,688` B
+//! Tier B, `60` B `OnnxVerdict`, `8` B `SidecarHealthRequest`, `96` B `SidecarHealthResponse`)
+//! matches `integrations/hpm-onnx-sidecar/src/wire.rs` byte-for-byte with zero floats and zero
+//! `unsafe`.
+
+#![expect(
+    clippy::exhaustive_enums,
+    reason = "closed 8-class SPEC-14 §4.2 ONNX classification ontology"
+)]
+
+use rkyv::rancor::Error as RkyvError;
+use rkyv::util::AlignedVec;
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+
+use crate::error::ExExCoreError;
+
+/// Maximum permitted `rkyv` payload size on `/run/hpm/onnx-sidecar.sock` (`256 KiB`).
+pub const MAX_ONNX_FRAME_BYTES: u32 = 256 * 1024;
+
+/// `HPMX` lane for Tier A pre-execution triage requests (`TierAInferenceRequest` -> `OnnxVerdict`).
+pub const ONNX_LANE_TIER_A: u8 = 0;
+
+/// `HPMX` lane for Tier B post-`evm2` deep call-frame requests (`TierBInferenceRequest` ->
+/// `OnnxVerdict`).
+pub const ONNX_LANE_TIER_B: u8 = 1;
+
+/// `HPMX` lane for sidecar liveness & manifest digest inspection (`SidecarHealthRequest` ->
+/// `SidecarHealthResponse`).
+pub const ONNX_LANE_HEALTH: u8 = 2;
+
+/// Discrete byte-vocabulary cardinality (`0..=255` raw bytes, `256` PAD, `257` `TRUNC_SEP`).
+pub const BYTE_VOCAB_SIZE: u16 = 258;
+
+/// Right-padding token for byte sequences shorter than the static tensor window.
+pub const BYTE_VOCAB_PAD: u16 = 256;
+
+/// Separator token inserted between head and tail windows when raw bytes exceed window length.
+pub const BYTE_VOCAB_TRUNC_SEP: u16 = 257;
+
+/// Static Tier A `calldata_tokens` length (`768` head + `1` `TRUNC_SEP` + `255` tail).
+pub const TIER_A_CALLDATA_LEN: usize = 1024;
+
+/// Static Tier A calldata head-window length before `TRUNC_SEP`.
+pub const TIER_A_CALLDATA_HEAD: usize = 768;
+
+/// Static Tier A calldata tail-window length after `TRUNC_SEP`.
+pub const TIER_A_CALLDATA_TAIL: usize = 255;
+
+/// Static Tier A `target_code_tokens` length (`1536` head + `1` `TRUNC_SEP` + `511` tail).
+pub const TIER_A_CODE_LEN: usize = 2048;
+
+/// Static Tier A target-code head-window length before `TRUNC_SEP`.
+pub const TIER_A_CODE_HEAD: usize = 1536;
+
+/// Static Tier A target-code tail-window length after `TRUNC_SEP`.
+pub const TIER_A_CODE_TAIL: usize = 511;
+
+/// Static Tier A integer/opcode feature vector length.
+pub const TIER_A_META_LEN: usize = 32;
+
+/// Static Tier B prioritized internal `CallFrame` slot count (`K = 32`).
+pub const TIER_B_MAX_FRAMES: usize = 32;
+
+/// Static Tier B per-frame calldata token length (`192` head + `1` `TRUNC_SEP` + `63` tail).
+pub const TIER_B_FRAME_CALLDATA_LEN: usize = 256;
+
+/// Static Tier B per-frame calldata head-window length before `TRUNC_SEP`.
+pub const TIER_B_FRAME_CALLDATA_HEAD: usize = 192;
+
+/// Static Tier B per-frame calldata tail-window length after `TRUNC_SEP`.
+pub const TIER_B_FRAME_CALLDATA_TAIL: usize = 63;
+
+/// Static Tier B per-frame integer descriptor count.
+pub const TIER_B_FRAME_META_LEN: usize = 16;
+
+/// Static Tier B aggregated `evm2` state-diff integer feature count.
+pub const TIER_B_STATE_DIFF_LEN: usize = 64;
+
+/// Number of fixed `SPEC-14 §4.2` exploit classification labels.
+pub const NUM_ONNX_CLASSES: usize = 8;
+
+/// Exact required sum of [`OnnxVerdict::class_probs_bps`] (`100.00%` in basis points).
+pub const ONNX_BPS_TOTAL: u16 = 10_000;
+
+/// Canonical `SPEC-14 §4.2` ordered class label names.
+pub const ONNX_CLASS_LABELS: [&str; NUM_ONNX_CLASSES] = [
+    "benign",
+    "flashloan_drain",
+    "oracle_manipulation",
+    "reentrancy_exploit",
+    "proxy_upgrade_rug",
+    "governance_hijack",
+    "approval_drain",
+    "toxic_sandwich",
+];
+
+/// Exact archived byte size of [`TierAInferenceRequest`] (`6,272` bytes).
+pub const TIER_A_ARCHIVED_LEN: usize =
+    TIER_A_CALLDATA_LEN * 2 + TIER_A_CODE_LEN * 2 + TIER_A_META_LEN * 4;
+
+/// Exact archived byte size of [`TierBInferenceRequest`] (`18,688` bytes).
+pub const TIER_B_ARCHIVED_LEN: usize = TIER_B_MAX_FRAMES * TIER_B_FRAME_CALLDATA_LEN * 2
+    + TIER_B_MAX_FRAMES * TIER_B_FRAME_META_LEN * 4
+    + TIER_B_STATE_DIFF_LEN * 4;
+
+/// Exact archived byte size of [`OnnxVerdict`] (`60` bytes).
+pub const ONNX_VERDICT_ARCHIVED_LEN: usize = 60;
+
+/// Exact archived byte size of [`SidecarHealthRequest`] (`8` bytes).
+pub const SIDECAR_HEALTH_REQ_ARCHIVED_LEN: usize = 8;
+
+/// Exact archived byte size of [`SidecarHealthResponse`] (`96` bytes).
+pub const SIDECAR_HEALTH_RESP_ARCHIVED_LEN: usize = 96;
+
+/// Canonical eight-class `SPEC-14 §4.2` exploit taxonomy indexed 1:1 with
+/// [`OnnxVerdict::class_probs_bps`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OnnxClass {
+    /// Class `0`: benign transaction.
+    Benign = 0,
+    /// Class `1`: flashloan liquidity/vault drain exploit.
+    FlashloanDrain = 1,
+    /// Class `2`: spot/TWAP/oracle price manipulation exploit.
+    OracleManipulation = 2,
+    /// Class `3`: reentrancy or read-only reentrancy exploit.
+    ReentrancyExploit = 3,
+    /// Class `4`: malicious proxy/beacon/diamond implementation upgrade rug.
+    ProxyUpgradeRug = 4,
+    /// Class `5`: governance/timelock hijack or unauthorized role takeover.
+    GovernanceHijack = 5,
+    /// Class `6`: ERC-20/721/1155 approval drain or Permit2 sweep.
+    ApprovalDrain = 6,
+    /// Class `7`: toxic MEV sandwich / front-run extraction.
+    ToxicSandwich = 7,
+}
+
+impl OnnxClass {
+    /// All eight canonical classes in exact `class_probs_bps` index order.
+    pub const ALL: [Self; NUM_ONNX_CLASSES] = [
+        Self::Benign,
+        Self::FlashloanDrain,
+        Self::OracleManipulation,
+        Self::ReentrancyExploit,
+        Self::ProxyUpgradeRug,
+        Self::GovernanceHijack,
+        Self::ApprovalDrain,
+        Self::ToxicSandwich,
+    ];
+
+    /// Zero-based index into [`OnnxVerdict::class_probs_bps`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Benign => 0,
+            Self::FlashloanDrain => 1,
+            Self::OracleManipulation => 2,
+            Self::ReentrancyExploit => 3,
+            Self::ProxyUpgradeRug => 4,
+            Self::GovernanceHijack => 5,
+            Self::ApprovalDrain => 6,
+            Self::ToxicSandwich => 7,
+        }
+    }
+
+    /// Canonical `models/manifest.toml` class label string.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Benign => "benign",
+            Self::FlashloanDrain => "flashloan_drain",
+            Self::OracleManipulation => "oracle_manipulation",
+            Self::ReentrancyExploit => "reentrancy_exploit",
+            Self::ProxyUpgradeRug => "proxy_upgrade_rug",
+            Self::GovernanceHijack => "governance_hijack",
+            Self::ApprovalDrain => "approval_drain",
+            Self::ToxicSandwich => "toxic_sandwich",
+        }
+    }
+
+    /// Resolves a zero-based index (`0..8`) into an [`OnnxClass`].
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::Benign),
+            1 => Some(Self::FlashloanDrain),
+            2 => Some(Self::OracleManipulation),
+            3 => Some(Self::ReentrancyExploit),
+            4 => Some(Self::ProxyUpgradeRug),
+            5 => Some(Self::GovernanceHijack),
+            6 => Some(Self::ApprovalDrain),
+            7 => Some(Self::ToxicSandwich),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for all seven non-benign malicious exploit classes.
+    #[must_use]
+    pub const fn is_malicious(self) -> bool {
+        !matches!(self, Self::Benign)
+    }
+}
+
+/// Encodes `bytes` into a caller-provided static dual-window token buffer
+/// `[head || TRUNC_SEP || tail]` right-padded with [`BYTE_VOCAB_PAD`] (`256`), neutralizing
+/// middle-padding evasion (`SPEC-14 §4.2`, `STM-03`).
+///
+/// - When `bytes.len() <= dst.len()`: writes all raw bytes (`0..=255`) verbatim and right-pads
+///   remaining slots with [`BYTE_VOCAB_PAD`] (`256`).
+/// - When `bytes.len() > dst.len()`: writes `clamped_head` leading bytes, a single
+///   [`BYTE_VOCAB_TRUNC_SEP`] (`257`), and `clamped_tail` trailing bytes (right-padding any
+///   leftover slots with `256`).
+pub fn encode_head_tail_into(bytes: &[u8], head_len: usize, tail_len: usize, dst: &mut [u16]) {
+    let total_len = dst.len();
+    if total_len == 0 {
+        return;
+    }
+    if bytes.len() <= total_len {
+        for (slot, &byte) in dst.iter_mut().zip(bytes.iter()) {
+            *slot = u16::from(byte);
+        }
+        if let Some(pad_tail) = dst.get_mut(bytes.len()..) {
+            pad_tail.fill(BYTE_VOCAB_PAD);
+        }
+        return;
+    }
+
+    let clamped_head = head_len.min(total_len.saturating_sub(1));
+    let remaining_after_sep = total_len.saturating_sub(clamped_head.saturating_add(1));
+    let clamped_tail = tail_len.min(remaining_after_sep);
+
+    for (slot, &byte) in dst.iter_mut().take(clamped_head).zip(bytes.iter()) {
+        *slot = u16::from(byte);
+    }
+    if let Some(sep_slot) = dst.get_mut(clamped_head) {
+        *sep_slot = BYTE_VOCAB_TRUNC_SEP;
+    }
+    if clamped_tail > 0 {
+        let tail_start = bytes.len().saturating_sub(clamped_tail);
+        if let Some(raw_tail) = bytes.get(tail_start..) {
+            for (slot, &byte) in dst
+                .iter_mut()
+                .skip(clamped_head.saturating_add(1))
+                .take(clamped_tail)
+                .zip(raw_tail.iter())
+            {
+                *slot = u16::from(byte);
+            }
+        }
+    }
+    let written = clamped_head.saturating_add(1).saturating_add(clamped_tail);
+    if let Some(pad_tail) = dst.get_mut(written..) {
+        pad_tail.fill(BYTE_VOCAB_PAD);
+    }
+}
+
+/// Encodes `bytes` into a fixed-length `[u16; N]` dual-window token array
+/// (`[head || TRUNC_SEP || tail]`, padded with `256`, every token strictly `< 258`).
+#[must_use]
+pub fn encode_head_tail_tokens<const N: usize>(
+    bytes: &[u8],
+    head_len: usize,
+    tail_len: usize,
+) -> [u16; N] {
+    let mut out = [BYTE_VOCAB_PAD; N];
+    encode_head_tail_into(bytes, head_len, tail_len, &mut out);
+    out
+}
+
+/// Fixed-layout `rkyv 0.8.18` Tier A pre-execution triage request (`6,272` bytes archived).
+///
+/// Sent on [`ONNX_LANE_TIER_A`] (`lane_id = 0`). Byte-for-byte identical to
+/// `integrations/hpm-onnx-sidecar::wire::TierAInferenceRequest`.
+#[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct TierAInferenceRequest {
+    /// Dual-window `tx.input` bytes (`768` head + `TRUNC_SEP` + `255` tail; padded with `256`).
+    pub calldata_tokens: [u16; TIER_A_CALLDATA_LEN],
+    /// Dual-window target runtime/impl/initcode bytes (`1536` head + `TRUNC_SEP` + `511` tail).
+    pub target_code_tokens: [u16; TIER_A_CODE_LEN],
+    /// 32 deterministic integer/opcode descriptors (`SPEC-14 §4.2`).
+    pub tier_a_meta: [i32; TIER_A_META_LEN],
+}
+
+impl TierAInferenceRequest {
+    /// Allocates a boxed blank request initialized with [`BYTE_VOCAB_PAD`] (`256`) tokens and
+    /// zero metadata.
+    #[must_use]
+    pub fn boxed_empty() -> Box<Self> {
+        Box::new(Self {
+            calldata_tokens: [BYTE_VOCAB_PAD; TIER_A_CALLDATA_LEN],
+            target_code_tokens: [BYTE_VOCAB_PAD; TIER_A_CODE_LEN],
+            tier_a_meta: [0i32; TIER_A_META_LEN],
+        })
+    }
+
+    /// Validates that every token in [`Self::calldata_tokens`] and [`Self::target_code_tokens`]
+    /// lies strictly within `0..BYTE_VOCAB_SIZE` (`0..258`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::OnnxProtocol`] (`E9120`) if any token is out of vocabulary.
+    pub fn validate_vocab(&self) -> Result<(), ExExCoreError> {
+        for &tok in &self.calldata_tokens {
+            if tok >= BYTE_VOCAB_SIZE {
+                return Err(ExExCoreError::OnnxProtocol(format!(
+                    "TierA calldata token {tok} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+                )));
+            }
+        }
+        for &tok in &self.target_code_tokens {
+            if tok >= BYTE_VOCAB_SIZE {
+                return Err(ExExCoreError::OnnxProtocol(format!(
+                    "TierA target_code token {tok} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Serializes this request with `rkyv 0.8.18`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
+        rkyv::to_bytes::<RkyvError>(self)
+            .map_err(|err| ExExCoreError::Bytecheck(format!("serialize TierA: {err}")))
+    }
+}
+
+/// Fixed-layout `rkyv 0.8.18` Tier B post-`evm2` deep call-frame request (`18,688` bytes archived).
+///
+/// Sent on [`ONNX_LANE_TIER_B`] (`lane_id = 1`). Byte-for-byte identical to
+/// `integrations/hpm-onnx-sidecar::wire::TierBInferenceRequest`.
+#[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct TierBInferenceRequest {
+    /// Top `32` prioritized internal `CallFrame` input byte windows (`192` head + `TRUNC_SEP` +
+    /// `63` tail).
+    pub frame_calldata_tokens: [[u16; TIER_B_FRAME_CALLDATA_LEN]; TIER_B_MAX_FRAMES],
+    /// Top `32` prioritized `CallFrame` 16-integer descriptors (`SPEC-14 §4.2`).
+    pub frame_meta: [[i32; TIER_B_FRAME_META_LEN]; TIER_B_MAX_FRAMES],
+    /// 64 aggregated `evm2` execution & economic state-diff integers (`SPEC-14 §4.2`).
+    pub state_diff_features: [i32; TIER_B_STATE_DIFF_LEN],
+}
+
+impl TierBInferenceRequest {
+    /// Allocates a boxed blank request initialized with [`BYTE_VOCAB_PAD`] (`256`) tokens and
+    /// zero metadata.
+    #[must_use]
+    pub fn boxed_empty() -> Box<Self> {
+        Box::new(Self {
+            frame_calldata_tokens: [[BYTE_VOCAB_PAD; TIER_B_FRAME_CALLDATA_LEN]; TIER_B_MAX_FRAMES],
+            frame_meta: [[0i32; TIER_B_FRAME_META_LEN]; TIER_B_MAX_FRAMES],
+            state_diff_features: [0i32; TIER_B_STATE_DIFF_LEN],
+        })
+    }
+
+    /// Validates that every token across all 32 frames lies strictly within `0..BYTE_VOCAB_SIZE`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::OnnxProtocol`] (`E9120`) if any token is out of vocabulary.
+    pub fn validate_vocab(&self) -> Result<(), ExExCoreError> {
+        for frame in &self.frame_calldata_tokens {
+            for &tok in frame {
+                if tok >= BYTE_VOCAB_SIZE {
+                    return Err(ExExCoreError::OnnxProtocol(format!(
+                        "TierB frame calldata token {tok} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Serializes this request with `rkyv 0.8.18`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
+        rkyv::to_bytes::<RkyvError>(self)
+            .map_err(|err| ExExCoreError::Bytecheck(format!("serialize TierB: {err}")))
+    }
+}
+
+/// Fixed-point integer verdict returned by `integrations/hpm-onnx-sidecar` (`60` bytes archived,
+/// zero floats). Byte-for-byte identical to `integrations/hpm-onnx-sidecar::wire::OnnxVerdict`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct OnnxVerdict {
+    /// Calibrated probabilities in basis points (`sum == 10_000`):
+    /// `[benign, flashloan_drain, oracle_manipulation, reentrancy_exploit,
+    ///   proxy_upgrade_rug, governance_hijack, approval_drain, toxic_sandwich]`.
+    pub class_probs_bps: [u16; NUM_ONNX_CLASSES],
+    /// Normalized predictive entropy in basis points (`0..=10_000`).
+    pub uncertainty_bps: u16,
+    /// Top-4 internal `CallFrame` indices (`[0, 0, 0, 0]` for Tier A).
+    pub top_frame_indices: [u8; 4],
+    /// SHA-256 digest of the executed pinned `.onnx` artifact.
+    pub model_sha256: [u8; 32],
+    /// Wall-clock inference latency in microseconds (`u32::MAX` saturated).
+    pub inference_us: u32,
+}
+
+impl OnnxVerdict {
+    /// Validates `SPEC-14 §4.2` verdict invariants (`sum(class_probs_bps) == 10_000` and
+    /// `uncertainty_bps <= 10_000`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::OnnxInvalidVerdict`] (`E9122`) if any invariant fails.
+    pub fn validate_sum_10000(&self) -> Result<(), ExExCoreError> {
+        let mut sum: u32 = 0;
+        for &p in &self.class_probs_bps {
+            sum = sum.saturating_add(u32::from(p));
+        }
+        if sum != u32::from(ONNX_BPS_TOTAL) {
+            return Err(ExExCoreError::OnnxInvalidVerdict(format!(
+                "class_probs_bps sum {sum} != {ONNX_BPS_TOTAL}"
+            )));
+        }
+        if self.uncertainty_bps > ONNX_BPS_TOTAL {
+            return Err(ExExCoreError::OnnxInvalidVerdict(format!(
+                "uncertainty_bps {} > {ONNX_BPS_TOTAL}",
+                self.uncertainty_bps
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns the basis-point probability assigned to `class`.
+    #[must_use]
+    pub const fn prob_bps(&self, class: OnnxClass) -> u16 {
+        match class {
+            OnnxClass::Benign => self.class_probs_bps[0],
+            OnnxClass::FlashloanDrain => self.class_probs_bps[1],
+            OnnxClass::OracleManipulation => self.class_probs_bps[2],
+            OnnxClass::ReentrancyExploit => self.class_probs_bps[3],
+            OnnxClass::ProxyUpgradeRug => self.class_probs_bps[4],
+            OnnxClass::GovernanceHijack => self.class_probs_bps[5],
+            OnnxClass::ApprovalDrain => self.class_probs_bps[6],
+            OnnxClass::ToxicSandwich => self.class_probs_bps[7],
+        }
+    }
+
+    /// Returns total non-benign (malicious) probability `10_000 - class_probs_bps[0]`.
+    #[must_use]
+    pub const fn malicious_prob_bps(&self) -> u16 {
+        ONNX_BPS_TOTAL.saturating_sub(self.class_probs_bps[0])
+    }
+
+    /// Returns the highest-probability `(OnnxClass, prob_bps)` pair (ties broken by lower index).
+    #[must_use]
+    pub fn top_class(&self) -> (OnnxClass, u16) {
+        let mut best_class = OnnxClass::Benign;
+        let mut best_prob = self.class_probs_bps[0];
+        for class in OnnxClass::ALL {
+            let p = self.prob_bps(class);
+            if p > best_prob {
+                best_class = class;
+                best_prob = p;
+            }
+        }
+        (best_class, best_prob)
+    }
+
+    /// Serializes this verdict with `rkyv 0.8.18`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
+        rkyv::to_bytes::<RkyvError>(self)
+            .map_err(|err| ExExCoreError::Bytecheck(format!("serialize OnnxVerdict: {err}")))
+    }
+}
+
+/// Sidecar health/liveness probe payload sent on [`ONNX_LANE_HEALTH`] (`lane_id = 2`, `8` bytes
+/// archived).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct SidecarHealthRequest {
+    /// Caller-chosen nonce echoed verbatim in [`SidecarHealthResponse`].
+    pub nonce: u64,
+}
+
+/// Sidecar health/liveness response returned on [`ONNX_LANE_HEALTH`] (`lane_id = 2`, `96` bytes
+/// archived).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct SidecarHealthResponse {
+    /// Echoed caller nonce.
+    pub nonce: u64,
+    /// Pinned SHA-256 digest of the loaded Tier A `.onnx` model.
+    pub tier_a_model_sha256: [u8; 32],
+    /// Pinned SHA-256 digest of the loaded Tier B `.onnx` model.
+    pub tier_b_model_sha256: [u8; 32],
+    /// Total Tier A inference requests served since startup.
+    pub tier_a_requests: u64,
+    /// Total Tier B inference requests served since startup.
+    pub tier_b_requests: u64,
+    /// Sidecar uptime in seconds.
+    pub uptime_secs: u64,
+}
+
+/// Structured error response payload sent with `HPMX_FLAG_RESPONSE | HPMX_FLAG_ERROR`.
+#[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct SidecarErrorResponse {
+    /// Numeric `SPEC-14` / `SPEC-15` diagnostic code (`9007`, `9120`, `9121`, `9122`).
+    pub code: u16,
+    /// Concise diagnostic message.
+    pub message: String,
+}
+
+impl SidecarErrorResponse {
+    /// Converts this wire error response into the corresponding typed [`ExExCoreError`].
+    #[must_use]
+    pub fn into_error(self) -> ExExCoreError {
+        match self.code {
+            9007 => ExExCoreError::IpcFraming(self.message),
+            9121 => ExExCoreError::OnnxManifestMismatch(self.message),
+            9122 => ExExCoreError::OnnxInvalidVerdict(self.message),
+            _ => ExExCoreError::OnnxProtocol(self.message),
+        }
+    }
+}
+
+/// Validates (`bytecheck`) and accesses an archived [`TierAInferenceRequest`] zero-copy,
+/// rejecting any token `>= BYTE_VOCAB_SIZE` with `E9120`.
+///
+/// # Errors
+///
+/// Returns [`ExExCoreError::Bytecheck`] (`E9007`) or [`ExExCoreError::OnnxProtocol`] (`E9120`).
+pub fn access_tier_a_request(
+    payload: &AlignedVec<16>,
+) -> Result<&ArchivedTierAInferenceRequest, ExExCoreError> {
+    let archived = rkyv::access::<ArchivedTierAInferenceRequest, RkyvError>(payload.as_slice())
+        .map_err(|err| ExExCoreError::Bytecheck(format!("TierA bytecheck failed: {err}")))?;
+    for &tok in &archived.calldata_tokens {
+        let v = tok.to_native();
+        if v >= BYTE_VOCAB_SIZE {
+            return Err(ExExCoreError::OnnxProtocol(format!(
+                "TierA calldata token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+            )));
+        }
+    }
+    for &tok in &archived.target_code_tokens {
+        let v = tok.to_native();
+        if v >= BYTE_VOCAB_SIZE {
+            return Err(ExExCoreError::OnnxProtocol(format!(
+                "TierA target_code token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+            )));
+        }
+    }
+    Ok(archived)
+}
+
+/// Validates (`bytecheck`) and accesses an archived [`TierBInferenceRequest`] zero-copy,
+/// rejecting any token `>= BYTE_VOCAB_SIZE` with `E9120`.
+///
+/// # Errors
+///
+/// Returns [`ExExCoreError::Bytecheck`] (`E9007`) or [`ExExCoreError::OnnxProtocol`] (`E9120`).
+pub fn access_tier_b_request(
+    payload: &AlignedVec<16>,
+) -> Result<&ArchivedTierBInferenceRequest, ExExCoreError> {
+    let archived = rkyv::access::<ArchivedTierBInferenceRequest, RkyvError>(payload.as_slice())
+        .map_err(|err| ExExCoreError::Bytecheck(format!("TierB bytecheck failed: {err}")))?;
+    for frame in &archived.frame_calldata_tokens {
+        for &tok in frame {
+            let v = tok.to_native();
+            if v >= BYTE_VOCAB_SIZE {
+                return Err(ExExCoreError::OnnxProtocol(format!(
+                    "TierB frame calldata token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+                )));
+            }
+        }
+    }
+    Ok(archived)
+}
+
+/// Validates (`bytecheck`), deserializes, and enforces [`OnnxVerdict::validate_sum_10000`]
+/// (`E9122`) on a response payload.
+///
+/// # Errors
+///
+/// Returns [`ExExCoreError::Bytecheck`] (`E9007`) on malformed `rkyv` bytes or
+/// [`ExExCoreError::OnnxInvalidVerdict`] (`E9122`) if `sum(class_probs_bps) != 10_000` or
+/// `uncertainty_bps > 10_000`.
+pub fn decode_onnx_verdict(payload: &AlignedVec<16>) -> Result<OnnxVerdict, ExExCoreError> {
+    let archived = rkyv::access::<ArchivedOnnxVerdict, RkyvError>(payload.as_slice())
+        .map_err(|err| ExExCoreError::Bytecheck(format!("OnnxVerdict bytecheck failed: {err}")))?;
+    let verdict: OnnxVerdict =
+        rkyv::deserialize::<OnnxVerdict, RkyvError>(archived).map_err(|err| {
+            ExExCoreError::Bytecheck(format!("OnnxVerdict deserialize failed: {err}"))
+        })?;
+    verdict.validate_sum_10000()?;
+    Ok(verdict)
+}
+
+/// Validates (`bytecheck`) and deserializes a [`SidecarHealthResponse`].
+///
+/// # Errors
+///
+/// Returns [`ExExCoreError::Bytecheck`] (`E9007`) on malformed bytes.
+pub fn decode_sidecar_health_response(
+    payload: &AlignedVec<16>,
+) -> Result<SidecarHealthResponse, ExExCoreError> {
+    let archived = rkyv::access::<ArchivedSidecarHealthResponse, RkyvError>(payload.as_slice())
+        .map_err(|err| {
+            ExExCoreError::Bytecheck(format!("SidecarHealthResponse bytecheck failed: {err}"))
+        })?;
+    rkyv::deserialize::<SidecarHealthResponse, RkyvError>(archived).map_err(|err| {
+        ExExCoreError::Bytecheck(format!("SidecarHealthResponse deserialize failed: {err}"))
+    })
+}
+
+/// Validates (`bytecheck`) and deserializes a [`SidecarErrorResponse`].
+///
+/// # Errors
+///
+/// Returns [`ExExCoreError::Bytecheck`] (`E9007`) on malformed bytes.
+pub fn decode_sidecar_error_response(
+    payload: &AlignedVec<16>,
+) -> Result<SidecarErrorResponse, ExExCoreError> {
+    let archived = rkyv::access::<ArchivedSidecarErrorResponse, RkyvError>(payload.as_slice())
+        .map_err(|err| {
+            ExExCoreError::Bytecheck(format!("SidecarErrorResponse bytecheck failed: {err}"))
+        })?;
+    rkyv::deserialize::<SidecarErrorResponse, RkyvError>(archived).map_err(|err| {
+        ExExCoreError::Bytecheck(format!("SidecarErrorResponse deserialize failed: {err}"))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::rkyv_to_aligned_bytes;
+    use hpm_domain::DiagCode;
+    use proptest::prelude::*;
+
+    #[test]
+    fn archived_wire_sizes_match_sidecar_byte_for_byte() {
+        let req_a = TierAInferenceRequest::boxed_empty();
+        let bytes_a = req_a.to_rkyv_bytes().expect("serialize TierA");
+        assert_eq!(bytes_a.len(), TIER_A_ARCHIVED_LEN);
+        assert_eq!(bytes_a.len(), 6_272);
+        let _ = access_tier_a_request(&bytes_a).expect("bytecheck TierA");
+
+        let req_b = TierBInferenceRequest::boxed_empty();
+        let bytes_b = req_b.to_rkyv_bytes().expect("serialize TierB");
+        assert_eq!(bytes_b.len(), TIER_B_ARCHIVED_LEN);
+        assert_eq!(bytes_b.len(), 18_688);
+        let _ = access_tier_b_request(&bytes_b).expect("bytecheck TierB");
+
+        let verdict = OnnxVerdict {
+            class_probs_bps: [2_500, 7_500, 0, 0, 0, 0, 0, 0],
+            uncertainty_bps: 420,
+            top_frame_indices: [2, 5, 0, 0],
+            model_sha256: [0xAB; 32],
+            inference_us: 63,
+        };
+        let verdict_bytes = verdict.to_rkyv_bytes().expect("serialize verdict");
+        assert_eq!(verdict_bytes.len(), ONNX_VERDICT_ARCHIVED_LEN);
+        assert_eq!(verdict_bytes.len(), 60);
+        let decoded_verdict = decode_onnx_verdict(&verdict_bytes).expect("decode verdict");
+        assert_eq!(decoded_verdict, verdict);
+        assert_eq!(
+            decoded_verdict.top_class(),
+            (OnnxClass::FlashloanDrain, 7_500)
+        );
+        assert_eq!(decoded_verdict.malicious_prob_bps(), 7_500);
+
+        let health_req = SidecarHealthRequest { nonce: 0xDEAD_BEEF };
+        let health_req_bytes = rkyv_to_aligned_bytes(&health_req).expect("serialize health req");
+        assert_eq!(health_req_bytes.len(), SIDECAR_HEALTH_REQ_ARCHIVED_LEN);
+        assert_eq!(health_req_bytes.len(), 8);
+
+        let health_resp = SidecarHealthResponse {
+            nonce: 0xDEAD_BEEF,
+            tier_a_model_sha256: [0x11; 32],
+            tier_b_model_sha256: [0x22; 32],
+            tier_a_requests: 10,
+            tier_b_requests: 5,
+            uptime_secs: 99,
+        };
+        let health_resp_bytes = rkyv_to_aligned_bytes(&health_resp).expect("serialize health resp");
+        assert_eq!(health_resp_bytes.len(), SIDECAR_HEALTH_RESP_ARCHIVED_LEN);
+        assert_eq!(health_resp_bytes.len(), 96);
+        assert_eq!(
+            decode_sidecar_health_response(&health_resp_bytes).expect("decode health resp"),
+            health_resp
+        );
+
+        let err_resp = SidecarErrorResponse {
+            code: 9121,
+            message: "digest mismatch".to_owned(),
+        };
+        let err_bytes = rkyv_to_aligned_bytes(&err_resp).expect("serialize err resp");
+        let decoded_err = decode_sidecar_error_response(&err_bytes).expect("decode err resp");
+        assert_eq!(decoded_err.into_error().diag_code(), DiagCode::E9121);
+    }
+
+    #[test]
+    fn onnx_verdict_validation_rejects_bad_sum_and_uncertainty_with_e9122() {
+        let bad_sum = OnnxVerdict {
+            class_probs_bps: [9_999, 0, 0, 0, 0, 0, 0, 0],
+            uncertainty_bps: 0,
+            top_frame_indices: [0; 4],
+            model_sha256: [0; 32],
+            inference_us: 10,
+        };
+        let err = bad_sum.validate_sum_10000().unwrap_err();
+        assert_eq!(err.diag_code(), DiagCode::E9122);
+
+        let bad_unc = OnnxVerdict {
+            class_probs_bps: [10_000, 0, 0, 0, 0, 0, 0, 0],
+            uncertainty_bps: 10_001,
+            top_frame_indices: [0; 4],
+            model_sha256: [0; 32],
+            inference_us: 10,
+        };
+        let unc_err = bad_unc.validate_sum_10000().unwrap_err();
+        assert_eq!(unc_err.diag_code(), DiagCode::E9122);
+    }
+
+    #[test]
+    fn access_tier_a_and_b_reject_out_of_vocab_tokens_with_e9120() {
+        let mut a = TierAInferenceRequest::boxed_empty();
+        a.calldata_tokens[0] = BYTE_VOCAB_SIZE;
+        assert_eq!(a.validate_vocab().unwrap_err().diag_code(), DiagCode::E9120);
+        let a_bytes = a.to_rkyv_bytes().expect("serialize TierA");
+        assert!(matches!(
+            access_tier_a_request(&a_bytes),
+            Err(ref err) if err.diag_code() == DiagCode::E9120
+        ));
+
+        let mut b = TierBInferenceRequest::boxed_empty();
+        b.frame_calldata_tokens[0][0] = 999;
+        assert_eq!(b.validate_vocab().unwrap_err().diag_code(), DiagCode::E9120);
+        let b_bytes = b.to_rkyv_bytes().expect("serialize TierB");
+        assert!(matches!(
+            access_tier_b_request(&b_bytes),
+            Err(ref err) if err.diag_code() == DiagCode::E9120
+        ));
+    }
+
+    #[test]
+    fn head_tail_tokenizer_neutralizes_middle_padding_evasion() {
+        let mut payload = vec![0xAAu8; 10];
+        payload.extend_from_slice(&[0x00u8; 500]); // Attacker NOP / zero middle-padding sled.
+        payload.extend_from_slice(&[0xBBu8; 5]);
+
+        let tokens = encode_head_tail_tokens::<16>(&payload, 10, 5);
+        assert_eq!(tokens.get(..10), Some([0xAAu16; 10].as_slice()));
+        assert_eq!(tokens.get(10).copied(), Some(BYTE_VOCAB_TRUNC_SEP));
+        assert_eq!(tokens.get(11..16), Some([0xBBu16; 5].as_slice()));
+
+        let short = encode_head_tail_tokens::<16>(&[1u8, 2, 3], 10, 5);
+        assert_eq!(short.get(..3), Some([1u16, 2, 3].as_slice()));
+        assert!(
+            short
+                .get(3..)
+                .is_some_and(|pad| pad.iter().all(|&t| t == BYTE_VOCAB_PAD))
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn head_tail_tokenizer_always_produces_valid_vocab_tokens(
+            raw in prop::collection::vec(any::<u8>(), 0..4096),
+        ) {
+            let tier_a_calldata = encode_head_tail_tokens::<TIER_A_CALLDATA_LEN>(
+                &raw,
+                TIER_A_CALLDATA_HEAD,
+                TIER_A_CALLDATA_TAIL,
+            );
+            prop_assert!(tier_a_calldata.iter().all(|&t| t < BYTE_VOCAB_SIZE));
+            if raw.len() <= TIER_A_CALLDATA_LEN {
+                prop_assert!(!tier_a_calldata.contains(&BYTE_VOCAB_TRUNC_SEP));
+                for (idx, &b) in raw.iter().enumerate() {
+                    prop_assert_eq!(tier_a_calldata.get(idx).copied(), Some(u16::from(b)));
+                }
+                if let Some(tail_pad) = tier_a_calldata.get(raw.len()..) {
+                    prop_assert!(tail_pad.iter().all(|&t| t == BYTE_VOCAB_PAD));
+                }
+            } else {
+                prop_assert_eq!(
+                    tier_a_calldata.get(TIER_A_CALLDATA_HEAD).copied(),
+                    Some(BYTE_VOCAB_TRUNC_SEP)
+                );
+                for (idx, &b) in raw.iter().take(TIER_A_CALLDATA_HEAD).enumerate() {
+                    prop_assert_eq!(tier_a_calldata.get(idx).copied(), Some(u16::from(b)));
+                }
+                let expected_tail_start = raw.len().saturating_sub(TIER_A_CALLDATA_TAIL);
+                if let Some(expected_tail) = raw.get(expected_tail_start..) {
+                    for (offset, &b) in expected_tail.iter().enumerate() {
+                        let dst_idx = TIER_A_CALLDATA_HEAD.saturating_add(1).saturating_add(offset);
+                        prop_assert_eq!(tier_a_calldata.get(dst_idx).copied(), Some(u16::from(b)));
+                    }
+                }
+            }
+        }
+    }
+}

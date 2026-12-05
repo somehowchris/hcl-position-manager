@@ -2133,6 +2133,9 @@ fn write_legacy_v1_pending_entry_to_redb(
     const JOURNAL_TBL: TableDefinition<'_, &[u8; 36], &[u8]> =
         TableDefinition::new("execution_journal");
     const LEASE_TBL: TableDefinition<'_, &[u8; 36], &[u8]> = TableDefinition::new("nonce_leases");
+    const META_TBL: TableDefinition<'_, &str, u64> = TableDefinition::new("journal_meta");
+    const PENDING_IDX_TBL: TableDefinition<'_, &[u8; 36], ()> =
+        TableDefinition::new("pending_journal_index");
     let tx0 = bundle
         .transactions
         .first()
@@ -2178,6 +2181,8 @@ fn write_legacy_v1_pending_entry_to_redb(
     }
     let db = RedbDatabase::open(db_path).map_err(|e| e.to_string())?;
     let write_txn = db.begin_write().map_err(|e| e.to_string())?;
+    let _ = write_txn.delete_table(META_TBL);
+    let _ = write_txn.delete_table(PENDING_IDX_TBL);
     {
         let mut jt = write_txn
             .open_table(JOURNAL_TBL)
@@ -2731,6 +2736,9 @@ fn write_legacy_v1_broadcast_or_confirmed_entry_to_redb(
     const JOURNAL_TBL: TableDefinition<'_, &[u8; 36], &[u8]> =
         TableDefinition::new("execution_journal");
     const LEASE_TBL: TableDefinition<'_, &[u8; 36], &[u8]> = TableDefinition::new("nonce_leases");
+    const META_TBL: TableDefinition<'_, &str, u64> = TableDefinition::new("journal_meta");
+    const PENDING_IDX_TBL: TableDefinition<'_, &[u8; 36], ()> =
+        TableDefinition::new("pending_journal_index");
     let tx_idx_usize = usize::try_from(tx_index).map_err(|e| e.to_string())?;
     let tx = bundle
         .transactions
@@ -2780,6 +2788,8 @@ fn write_legacy_v1_broadcast_or_confirmed_entry_to_redb(
     }
     let db = RedbDatabase::open(db_path).map_err(|e| e.to_string())?;
     let write_txn = db.begin_write().map_err(|e| e.to_string())?;
+    let _ = write_txn.delete_table(META_TBL);
+    let _ = write_txn.delete_table(PENDING_IDX_TBL);
     {
         let mut jt = write_txn
             .open_table(JOURNAL_TBL)
@@ -5232,8 +5242,13 @@ mod desired_state {
             head.copy_from_slice(exec_id.0.as_slice());
         }
         {
+            const META_TBL: TableDefinition<'_, &str, u64> = TableDefinition::new("journal_meta");
+            const PENDING_IDX_TBL: TableDefinition<'_, &[u8; 36], ()> =
+                TableDefinition::new("pending_journal_index");
             let db = RedbDatabase::open(&db_path).expect("open redb");
             let write = db.begin_write().expect("write");
+            let _ = write.delete_table(META_TBL);
+            let _ = write.delete_table(PENDING_IDX_TBL);
             {
                 let mut table = write.open_table(V2_JOURNAL_TABLE).expect("table");
                 let current: Value = {

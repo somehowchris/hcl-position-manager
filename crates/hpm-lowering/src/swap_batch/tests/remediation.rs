@@ -1184,6 +1184,55 @@ mod settlement {
             assert!(estimate_swap_batch_envelope(&public, backend).is_err());
         }
     }
+
+    #[test]
+    fn closed_form_estimate_matches_materialized_medici_and_direct_holder_bytes()
+    -> Result<(), LoweringError> {
+        let policy = policy();
+        let leg = fixture_leg(SwapVenueEncoding::UniV2 {
+            router: UNIV2_ROUTER,
+        });
+        let legs = [leg];
+        let zero = BTreeSet::new();
+        let plan = plan_for(&legs, &zero);
+
+        // DirectHolder exact byte sum across sequential transactions.
+        let mut req_holder = request(&plan, ExecutionTarget::RawCalldata);
+        req_holder.atomicity = AtomicityRequirement::SequentialAllowed;
+        let sealed_direct = lower_swap_batch_to_holder(&plan, req_holder, &policy)?;
+        let expected_direct_bytes: usize = sealed_direct
+            .bundle
+            .transactions
+            .iter()
+            .map(|tx| tx.data.len())
+            .sum();
+        let est_direct = estimate_swap_batch_envelope(&plan, SwapBatchBackend::DirectHolder)?;
+        assert_eq!(
+            est_direct.total_calldata_bytes, expected_direct_bytes,
+            "DirectHolder closed-form byte estimate must match sum of materialized tx calldatas"
+        );
+
+        // MediciV1 exact envelope byte count without Merkle hashing.
+        let req_medici = authorize(&plan, MakinaDialect::MediciV1, &policy)?;
+        let ctx = req_medici
+            .makina
+            .as_ref()
+            .ok_or_else(|| LoweringError::InvalidCallSpec("missing MediciV1 context".to_owned()))?;
+        let est_medici = estimate_swap_batch_envelope(
+            &plan,
+            SwapBatchBackend::Makina {
+                config: CONFIG,
+                context: ctx,
+            },
+        )?;
+        let sealed_medici = lower_swap_batch_to_makina(&plan, CONFIG, req_medici, &policy)?;
+        assert_eq!(
+            est_medici.total_calldata_bytes,
+            sealed_medici.encoded_envelope.len(),
+            "MediciV1 closed-form byte estimate must match materialized envelope length"
+        );
+        Ok(())
+    }
 }
 
 #[test]

@@ -1957,3 +1957,646 @@ fn redb_journal_rollback_preserves_all_14_tables_and_venue_meta_v4() {
     assert_eq!(reloaded.proactive_pmm, snap.proactive_pmm);
     assert_eq!(reloaded.shifted_cp, snap.shifted_cp);
 }
+
+fn naive_eligible_pools(
+    bitmaps: &PoolBitmaps,
+    allowed_protocol_mask: u16,
+    filter: SubgraphFilterFlags,
+) -> roaring::RoaringBitmap {
+    let mut acc = roaring::RoaringBitmap::new();
+    for tag in PoolKindTag::ALL {
+        if (allowed_protocol_mask & tag.mask_bit()) != 0
+            && let Some(bm) = bitmaps.by_protocol.get(tag.index())
+        {
+            acc |= bm;
+        }
+    }
+    if filter.contains(SubgraphFilterFlags::REQUIRE_ACTIVE) {
+        acc &= &bitmaps.active_pools;
+    }
+    if filter.contains(SubgraphFilterFlags::REQUIRE_HOOK_SAFE) {
+        acc &= &bitmaps.hook_safe_pools;
+    }
+    if filter.contains(SubgraphFilterFlags::REQUIRE_LIQUID_TIER) {
+        acc &= &bitmaps.liquid_tier_pools;
+    }
+    if filter.contains(SubgraphFilterFlags::REQUIRE_HUB_INCIDENT) {
+        acc &= &bitmaps.touching_hubs;
+    }
+    acc
+}
+
+fn build_multi_protocol_bitmaps(num_pools: u32) -> Result<PoolBitmaps, PoolStateError> {
+    let mut locators = Vec::with_capacity(usize::try_from(num_pools).unwrap_or(0));
+    let pair = [TokenId(0), TokenId(1)];
+    let mut pool_tokens = Vec::with_capacity(usize::try_from(num_pools).unwrap_or(0));
+    for pid in 0..num_pools {
+        // Leave 2 protocols (Pendle=7, GyroElliptic=10) intentionally empty to exercise sparse masks.
+        let mut tag_idx = usize::try_from(pid % 12).unwrap_or(0);
+        if tag_idx >= 7 {
+            tag_idx = tag_idx.saturating_add(1);
+        }
+        if tag_idx >= 10 {
+            tag_idx = tag_idx.saturating_add(1);
+        }
+        let protocol_tag = PoolKindTag::ALL
+            .get(tag_idx)
+            .copied()
+            .unwrap_or(PoolKindTag::UniV2);
+        let mut raw_flags = PoolFlags::VERIFIED_CODEHASH;
+        if pid % 5 != 0 {
+            raw_flags |= PoolFlags::ACTIVE;
+        }
+        if pid % 3 != 0 {
+            raw_flags |= PoolFlags::HOOK_SAFE;
+        }
+        if pid % 19 == 0 {
+            raw_flags |= PoolFlags::PAUSED;
+        }
+        locators.push(PoolLocator {
+            protocol_tag,
+            flags: PoolFlags::new(raw_flags),
+            row_index: pid,
+        });
+        pool_tokens.push(pair.as_slice());
+    }
+    let csr = PoolGraphCsr::build(2, &pool_tokens, locators)?;
+    let mut bitmaps = PoolBitmaps::from_csr(&csr);
+    for pid in 0..num_pools {
+        if pid % 2 == 0 {
+            bitmaps.liquid_tier_pools.insert(pid);
+        }
+        if pid % 7 == 0 || pid % 11 == 0 {
+            bitmaps.touching_hubs.insert(pid);
+        }
+    }
+    Ok(bitmaps)
+}
+
+#[test]
+fn eligible_pools_fast_paths_match_naive_across_all_masks_and_flags() {
+    let all_mask: u16 = (1u16 << PoolKindTag::COUNT) - 1;
+    let bitmaps = build_multi_protocol_bitmaps(600).unwrap();
+
+    let mut masks = vec![
+        0u16,
+        u16::MAX,
+        all_mask,
+        all_mask | 0xC000,
+        0b0000_0000_0000_0011,
+        0b0000_0000_0000_0111,
+        0b0000_0000_0111_1111, // exact 7-vs-7 boundary
+        0b0000_0000_1111_1111, // 8 included vs 6 excluded
+        0b0011_1111_1111_1000, // 11 included vs 3 excluded
+        0b0010_1010_1010_1010, // alternating 7
+        0b0001_0101_0101_0101, // alternating 7
+        PoolKindTag::Pendle.mask_bit() | PoolKindTag::GyroElliptic.mask_bit(), // only empty protocols
+    ];
+    for tag in PoolKindTag::ALL {
+        masks.push(tag.mask_bit());
+        masks.push(all_mask ^ tag.mask_bit());
+        masks.push((all_mask ^ tag.mask_bit()) | 0x8000);
+    }
+
+    for &mask in &masks {
+        for flag_bits in 0u8..16u8 {
+            let filter = SubgraphFilterFlags::new(flag_bits);
+            let actual = bitmaps.eligible_pools(mask, filter);
+            let expected = naive_eligible_pools(&bitmaps, mask, filter);
+            assert_eq!(
+                actual, expected,
+                "eligible_pools mismatch for mask={mask:#06x}, flags={flag_bits:#04x}"
+            );
+        }
+    }
+
+    // Also test empty filter bitmap early-exit and single-protocol universe (benchmark shape).
+    let mut empty_hubs = bitmaps;
+    empty_hubs.touching_hubs.clear();
+    for &mask in &[0u16, u16::MAX, all_mask ^ 1u16, 1u16] {
+        for flag_bits in 0u8..16u8 {
+            let filter = SubgraphFilterFlags::new(flag_bits);
+            assert_eq!(
+                empty_hubs.eligible_pools(mask, filter),
+                naive_eligible_pools(&empty_hubs, mask, filter),
+                "empty_hubs mismatch for mask={mask:#06x}, flags={flag_bits:#04x}"
+            );
+        }
+    }
+}
+
+fn build_large_uni_v2_snapshot(num_pools: u32) -> Result<PoolSnapshot, PoolStateError> {
+    let tokens: Vec<TokenMeta> = (0u32..4u32)
+        .map(|i| {
+            let mut raw = [0u8; 20];
+            let le = i.to_be_bytes();
+            if let Some(tail) = raw.get_mut(16..20) {
+                tail.copy_from_slice(&le);
+            }
+            TokenMeta {
+                address: AddressBytes::from(Address::new(raw)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            }
+        })
+        .collect();
+    let flags =
+        PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+    let pair = [TokenId(0), TokenId(1)];
+    let slices = vec![pair.as_slice(); usize::try_from(num_pools).unwrap_or(0)];
+    let locators: Vec<PoolLocator> = (0..num_pools)
+        .map(|p| PoolLocator {
+            protocol_tag: PoolKindTag::UniV2,
+            flags,
+            row_index: p,
+        })
+        .collect();
+    let csr = PoolGraphCsr::build(4, &slices, locators)?;
+    let mut bitmaps = PoolBitmaps::from_csr(&csr);
+    // Run container (contiguous 0..num_pools)
+    bitmaps.liquid_tier_pools.insert_range(0..num_pools);
+    // Bitmap container (>4096 non-contiguous elements: every even pool in 0..num_pools)
+    for p in (0..num_pools).step_by(2) {
+        bitmaps.touching_hubs.insert(p);
+    }
+    // Array container (sparse <= 4096 elements)
+    bitmaps.hook_safe_pools.clear();
+    for p in (0..num_pools).step_by(50) {
+        bitmaps.hook_safe_pools.insert(p);
+    }
+    let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+        chain: Chain::Base,
+        number: 50_000_000,
+        hash: B256::repeat_byte(0xAA),
+        parent_hash: B256::repeat_byte(0x99),
+        state_root: B256::repeat_byte(0x88),
+        timestamp: 1_795_000_000,
+    });
+    let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+    for p in 0..num_pools {
+        snap.uni_v2.pool_ids.push(PoolId(p));
+        snap.uni_v2.addresses.push(AddressBytes::default());
+        snap.uni_v2.reserve0.push(1_000_000);
+        snap.uni_v2.reserve1.push(2_000_000);
+        snap.uni_v2.fee_bps.push(30);
+        snap.uni_v2.gas_overhead.push(95_000);
+    }
+    Ok(snap)
+}
+
+#[test]
+fn roaring_in_place_validator_rejects_malformed_streams() {
+    let snap = build_large_uni_v2_snapshot(10_000).unwrap();
+    let valid_bytes = snap.to_rkyv_bytes().unwrap();
+    let base_archive: PoolSnapshotArchive =
+        rkyv::from_bytes::<PoolSnapshotArchive, rkyv::rancor::Error>(valid_bytes.as_slice())
+            .unwrap();
+
+    let assert_rejects_roaring = |bad_raw: Vec<u8>, label: &str| {
+        let mut mutated = base_archive.clone();
+        mutated.active_pools_bytes = bad_raw;
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&mutated).unwrap();
+        let err = PoolSnapshot::access_archived(bytes.as_slice())
+            .err()
+            .expect("malformed roaring stream must be rejected");
+        assert!(
+            matches!(err, PoolStateError::BitmapIo(_)),
+            "{label}: expected BitmapIo, got {err:?}"
+        );
+    };
+
+    // Empty, truncated, bad cookie, huge container count, trailing garbage.
+    assert_rejects_roaring(Vec::new(), "empty roaring stream");
+    assert_rejects_roaring(vec![0x3a, 0x30], "truncated cookie");
+    assert_rejects_roaring(0xDEAD_BEEFu32.to_le_bytes().to_vec(), "unknown cookie");
+    let mut huge_cnt = 12_346u32.to_le_bytes().to_vec();
+    huge_cnt.extend_from_slice(&65_537u32.to_le_bytes());
+    assert_rejects_roaring(huge_cnt, "container count > 65536");
+
+    let mut trailing = base_archive.active_pools_bytes.clone();
+    trailing.push(0xFF);
+    assert_rejects_roaring(trailing, "trailing garbage byte");
+
+    let mut trunc_arr = base_archive.hook_safe_pools_bytes.clone();
+    trunc_arr.pop();
+    assert_rejects_roaring(trunc_arr, "truncated array container");
+
+    // Duplicate element in Array container.
+    let mut dup_arr = Vec::new();
+    dup_arr.extend_from_slice(&12_346u32.to_le_bytes());
+    dup_arr.extend_from_slice(&1u32.to_le_bytes());
+    dup_arr.extend_from_slice(&0u16.to_le_bytes());
+    dup_arr.extend_from_slice(&1u16.to_le_bytes());
+    dup_arr.extend_from_slice(&16u32.to_le_bytes());
+    dup_arr.extend_from_slice(&5u16.to_le_bytes());
+    dup_arr.extend_from_slice(&5u16.to_le_bytes());
+    assert_rejects_roaring(dup_arr, "duplicate array element");
+
+    // Bad container offset in offset table.
+    let mut bad_off = Vec::new();
+    bad_off.extend_from_slice(&12_346u32.to_le_bytes());
+    bad_off.extend_from_slice(&1u32.to_le_bytes());
+    bad_off.extend_from_slice(&0u16.to_le_bytes());
+    bad_off.extend_from_slice(&0u16.to_le_bytes());
+    bad_off.extend_from_slice(&999u32.to_le_bytes());
+    bad_off.extend_from_slice(&0u16.to_le_bytes());
+    assert_rejects_roaring(bad_off, "bad container offset");
+
+    // Unsorted container keys.
+    let mut unsorted_keys = Vec::new();
+    unsorted_keys.extend_from_slice(&12_346u32.to_le_bytes());
+    unsorted_keys.extend_from_slice(&2u32.to_le_bytes());
+    unsorted_keys.extend_from_slice(&1u16.to_le_bytes());
+    unsorted_keys.extend_from_slice(&0u16.to_le_bytes());
+    unsorted_keys.extend_from_slice(&0u16.to_le_bytes());
+    unsorted_keys.extend_from_slice(&0u16.to_le_bytes());
+    unsorted_keys.extend_from_slice(&24u32.to_le_bytes());
+    unsorted_keys.extend_from_slice(&26u32.to_le_bytes());
+    unsorted_keys.extend_from_slice(&0u16.to_le_bytes());
+    unsorted_keys.extend_from_slice(&0u16.to_le_bytes());
+    assert_rejects_roaring(unsorted_keys, "unsorted container keys");
+
+    // Bitmap container popcount mismatch.
+    let mut bad_bm = base_archive.touching_hubs_bytes.clone();
+    if let Some(last_byte) = bad_bm.last_mut() {
+        *last_byte ^= 0x01;
+    }
+    assert_rejects_roaring(bad_bm, "bitmap container cardinality mismatch");
+
+    // Run container with zero runs, adjacent runs, and u16 overflow.
+    let mut zero_runs = Vec::new();
+    zero_runs.extend_from_slice(&12_347u32.to_le_bytes());
+    zero_runs.push(0x01);
+    zero_runs.extend_from_slice(&0u16.to_le_bytes());
+    zero_runs.extend_from_slice(&0u16.to_le_bytes());
+    zero_runs.extend_from_slice(&0u16.to_le_bytes());
+    assert_rejects_roaring(zero_runs, "run container with zero runs");
+
+    let mut adj_runs = Vec::new();
+    adj_runs.extend_from_slice(&12_347u32.to_le_bytes());
+    adj_runs.push(0x01);
+    adj_runs.extend_from_slice(&0u16.to_le_bytes());
+    adj_runs.extend_from_slice(&3u16.to_le_bytes());
+    adj_runs.extend_from_slice(&2u16.to_le_bytes());
+    adj_runs.extend_from_slice(&0u16.to_le_bytes());
+    adj_runs.extend_from_slice(&1u16.to_le_bytes());
+    adj_runs.extend_from_slice(&2u16.to_le_bytes());
+    adj_runs.extend_from_slice(&1u16.to_le_bytes());
+    assert_rejects_roaring(adj_runs, "adjacent run intervals");
+
+    let mut overflow_run = Vec::new();
+    overflow_run.extend_from_slice(&12_347u32.to_le_bytes());
+    overflow_run.push(0x01);
+    overflow_run.extend_from_slice(&0u16.to_le_bytes());
+    overflow_run.extend_from_slice(&10u16.to_le_bytes());
+    overflow_run.extend_from_slice(&1u16.to_le_bytes());
+    overflow_run.extend_from_slice(&65_530u16.to_le_bytes());
+    overflow_run.extend_from_slice(&10u16.to_le_bytes());
+    assert_rejects_roaring(overflow_run, "overflowing run interval");
+}
+
+#[test]
+fn roaring_in_place_validator_covers_array_bitmap_run_bounds_and_protocol_tags() {
+    // 10_000-pool snapshot exercises Array (hook_safe), Bitmap (touching_hubs), and Run (liquid_tier & active).
+    let snap = build_large_uni_v2_snapshot(10_000).unwrap();
+    let valid_bytes = snap.to_rkyv_bytes().unwrap();
+    let archived = PoolSnapshot::access_archived(valid_bytes.as_slice()).unwrap();
+    assert_eq!(archived.csr.num_pools.to_native(), 10_000);
+    let restored = PoolSnapshot::from_rkyv_bytes(valid_bytes.as_slice()).unwrap();
+    assert_eq!(restored.bitmaps, snap.bitmaps);
+
+    let base_archive: PoolSnapshotArchive =
+        rkyv::from_bytes::<PoolSnapshotArchive, rkyv::rancor::Error>(valid_bytes.as_slice())
+            .unwrap();
+
+    // Wrong protocol tag in by_protocol_bytes for Run, Bitmap, and Array containers!
+    for (label, raw) in [
+        (
+            "run container",
+            base_archive.liquid_tier_pools_bytes.clone(),
+        ),
+        ("bitmap container", base_archive.touching_hubs_bytes.clone()),
+        (
+            "array container",
+            base_archive.hook_safe_pools_bytes.clone(),
+        ),
+    ] {
+        let mut wrong_proto = base_archive.clone();
+        if let Some(slot) = wrong_proto
+            .by_protocol_bytes
+            .get_mut(PoolKindTag::AeroV2.index())
+        {
+            *slot = raw;
+        }
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&wrong_proto).unwrap();
+        let err = PoolSnapshot::access_archived(bytes.as_slice())
+            .err()
+            .expect("wrong protocol bitmap entry must fail");
+        assert!(
+            matches!(err, PoolStateError::Archive(_)),
+            "wrong protocol in {label}: expected Archive error, got {err:?}"
+        );
+    }
+
+    // Out-of-bounds pool ID in Run, Bitmap, and Array containers!
+    let mut oob_run = roaring::RoaringBitmap::new();
+    oob_run.insert_range(0..10_001);
+    let mut oob_bitmap = roaring::RoaringBitmap::new();
+    for p in (0..10_002).step_by(2) {
+        oob_bitmap.insert(p);
+    }
+    let mut oob_array = roaring::RoaringBitmap::new();
+    oob_array.insert(10_000);
+    for (label, bm) in [
+        ("oob run", oob_run),
+        ("oob bitmap", oob_bitmap),
+        ("oob array", oob_array),
+    ] {
+        let mut raw = Vec::new();
+        bm.serialize_into(&mut raw).unwrap();
+        let mut mutated = base_archive.clone();
+        mutated.active_pools_bytes = raw;
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&mutated).unwrap();
+        let err = PoolSnapshot::access_archived(bytes.as_slice())
+            .err()
+            .expect("out-of-bounds bitmap entry must fail");
+        assert!(
+            matches!(err, PoolStateError::Archive(_)),
+            "{label}: expected Archive error, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn access_archived_prevalidated_checks_alignment_header_and_o1_lengths() {
+    let snap = sample_all_14_tables_snapshot().unwrap();
+    let valid_bytes = snap.to_rkyv_bytes().unwrap();
+
+    // 1. Valid 16-byte aligned buffer succeeds and matches strict access_archived.
+    let pre = PoolSnapshot::access_archived_prevalidated(valid_bytes.as_slice()).unwrap();
+    let strict = PoolSnapshot::access_archived(valid_bytes.as_slice()).unwrap();
+    assert_eq!(
+        pre.header.block_number.to_native(),
+        strict.header.block_number.to_native()
+    );
+    assert_eq!(
+        pre.csr.num_pools.to_native(),
+        strict.csr.num_pools.to_native()
+    );
+
+    // 2. Misaligned slice rejected cleanly without unsafe or UB.
+    let mut unaligned = vec![0u8; valid_bytes.len().saturating_add(16)];
+    let offset = (16 - unaligned.as_ptr().align_offset(16)) % 16;
+    let mis_start = if offset == 0 {
+        1
+    } else {
+        offset.saturating_sub(1)
+    };
+    let mis_end = mis_start.saturating_add(valid_bytes.len());
+    if let Some(dst) = unaligned.get_mut(mis_start..mis_end) {
+        dst.copy_from_slice(valid_bytes.as_slice());
+    }
+    let mis_slice = unaligned.get(mis_start..mis_end).unwrap();
+    assert_ne!(mis_slice.as_ptr().align_offset(16), 0);
+    assert!(matches!(
+        PoolSnapshot::access_archived_prevalidated(mis_slice),
+        Err(PoolStateError::Archive(_))
+    ));
+
+    let base_arch: PoolSnapshotArchive =
+        rkyv::from_bytes::<PoolSnapshotArchive, rkyv::rancor::Error>(valid_bytes.as_slice())
+            .unwrap();
+
+    // 3. Unsupported format_version rejected.
+    let mut bad_ver = base_arch.clone();
+    bad_ver.format_version = 999;
+    let bad_ver_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_ver).unwrap();
+    assert!(matches!(
+        PoolSnapshot::access_archived_prevalidated(bad_ver_bytes.as_slice()),
+        Err(PoolStateError::Archive(_))
+    ));
+
+    // 4. Unsupported chain_id rejected.
+    let mut bad_chain = base_arch.clone();
+    bad_chain.header.chain_id = 999_999;
+    let bad_chain_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_chain).unwrap();
+    assert!(matches!(
+        PoolSnapshot::access_archived_prevalidated(bad_chain_bytes.as_slice()),
+        Err(PoolStateError::Domain(_))
+    ));
+
+    // 5. O(1) length mismatches (tokens, pool_locator, token_offsets, pool_offsets, venue_meta).
+    let mut bad_tokens = base_arch.clone();
+    bad_tokens.tokens.pop();
+    let b = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_tokens).unwrap();
+    assert!(PoolSnapshot::access_archived_prevalidated(b.as_slice()).is_err());
+
+    let mut bad_loc = base_arch.clone();
+    bad_loc.csr.pool_locator.pop();
+    let b = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_loc).unwrap();
+    assert!(PoolSnapshot::access_archived_prevalidated(b.as_slice()).is_err());
+
+    let mut bad_tok_off = base_arch.clone();
+    bad_tok_off.csr.token_offsets.pop();
+    let b = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_tok_off).unwrap();
+    assert!(PoolSnapshot::access_archived_prevalidated(b.as_slice()).is_err());
+
+    let mut bad_pool_off = base_arch.clone();
+    bad_pool_off.csr.pool_offsets.pop();
+    let b = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_pool_off).unwrap();
+    assert!(PoolSnapshot::access_archived_prevalidated(b.as_slice()).is_err());
+
+    let mut bad_vm = base_arch;
+    bad_vm.venue_meta.pop();
+    let b = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_vm).unwrap();
+    assert!(PoolSnapshot::access_archived_prevalidated(b.as_slice()).is_err());
+}
+
+#[test]
+fn write_preencoded_rkyv_file_and_direct_read_aligned_file_roundtrip() {
+    let snap = sample_all_14_tables_snapshot().unwrap();
+    let encoded = snap.to_rkyv_bytes().unwrap();
+
+    let dir = tempdir().unwrap();
+    let versioned = dir.path().join("snap-26543876.rkyv");
+    let latest = dir.path().join("latest.rkyv");
+    PoolSnapshot::write_preencoded_rkyv_file(encoded.as_slice(), &versioned).unwrap();
+    PoolSnapshot::write_preencoded_rkyv_file(encoded.as_slice(), &latest).unwrap();
+
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+    for path in [&versioned, &latest] {
+        let aligned = PoolSnapshot::read_aligned_file(path).unwrap();
+        assert_eq!(aligned.as_ptr().align_offset(16), 0);
+        assert_eq!(aligned.as_slice(), encoded.as_slice());
+        let pre = PoolSnapshot::access_archived_prevalidated(aligned.as_slice()).unwrap();
+        assert_eq!(pre.header.block_number.to_native(), 26_543_876);
+        let decoded = PoolSnapshot::from_rkyv_bytes(aligned.as_slice()).unwrap();
+        assert_eq!(decoded.header, snap.header);
+        assert_eq!(decoded.csr, snap.csr);
+    }
+
+    // Direct aligned read of an empty file returns an empty AlignedVec without panicking.
+    let empty_path = dir.path().join("empty.rkyv");
+    std::fs::write(&empty_path, []).unwrap();
+    let empty_buf = PoolSnapshot::read_aligned_file(&empty_path).unwrap();
+    assert!(empty_buf.is_empty());
+}
+
+#[test]
+fn validate_incremental_reserve_mutation_enforces_touched_invariants() {
+    let base = sample_snapshot().unwrap();
+    base.validate_incremental_reserve_mutation(&[]).unwrap();
+    base.validate_incremental_reserve_mutation(&[PoolId(0), PoolId(1), PoolId(3)])
+        .unwrap();
+
+    // 1. Invalid chain ID rejected.
+    let mut bad_chain = base.clone();
+    bad_chain.header.chain_id = 999_999;
+    assert!(matches!(
+        bad_chain.validate_incremental_reserve_mutation(&[PoolId(0)]),
+        Err(PoolStateError::Domain(_))
+    ));
+
+    // 2. Out-of-bounds touched PoolId rejected.
+    assert!(matches!(
+        base.validate_incremental_reserve_mutation(&[PoolId(99)]),
+        Err(PoolStateError::Archive(_))
+    ));
+
+    // 3. Corrupted locator row_index rejected.
+    let mut bad_row = base.clone();
+    if let Some(loc) = bad_row.csr.pool_locator.first_mut() {
+        loc.row_index = 42;
+    }
+    assert!(matches!(
+        bad_row.validate_incremental_reserve_mutation(&[PoolId(0)]),
+        Err(PoolStateError::Archive(_))
+    ));
+
+    // 4. Mismatched SoA pool_ids[row] rejected.
+    let mut bad_pid = base.clone();
+    if let Some(pid) = bad_pid.uni_v2.pool_ids.first_mut() {
+        *pid = PoolId(3);
+    }
+    assert!(matches!(
+        bad_pid.validate_incremental_reserve_mutation(&[PoolId(0)]),
+        Err(PoolStateError::Archive(_))
+    ));
+
+    // 5. Touched pool missing from its protocol bitmap rejected.
+    let mut missing_proto = base.clone();
+    if let Some(bm) = missing_proto
+        .bitmaps
+        .by_protocol
+        .get_mut(PoolKindTag::UniV2.index())
+    {
+        bm.remove(0);
+    }
+    assert!(matches!(
+        missing_proto.validate_incremental_reserve_mutation(&[PoolId(0)]),
+        Err(PoolStateError::Archive(_))
+    ));
+
+    // 6. Touched pool also present in wrong protocol bitmap rejected.
+    let mut wrong_proto = base.clone();
+    if let Some(bm) = wrong_proto
+        .bitmaps
+        .by_protocol
+        .get_mut(PoolKindTag::AeroV2.index())
+    {
+        bm.insert(0);
+    }
+    assert!(matches!(
+        wrong_proto.validate_incremental_reserve_mutation(&[PoolId(0)]),
+        Err(PoolStateError::Archive(_))
+    ));
+
+    // 7. Out-of-bounds bitmap entry rejected even with empty touched slice.
+    let mut oob_bm = base;
+    oob_bm.bitmaps.active_pools.insert(99);
+    assert!(matches!(
+        oob_bm.validate_incremental_reserve_mutation(&[]),
+        Err(PoolStateError::Archive(_))
+    ));
+}
+
+#[test]
+fn duplicate_token_address_rejected_in_sorted_and_unsorted_token_tables() {
+    let base = sample_snapshot().unwrap();
+    let addr0 = base.tokens.first().unwrap().address;
+    let addr2 = base.tokens.get(2).unwrap().address;
+
+    // 1. Adjacent duplicate in sorted order.
+    let mut adj_dup = base.clone();
+    if let Some(t1) = adj_dup.tokens.get_mut(1) {
+        t1.address = addr0;
+    }
+    assert!(adj_dup.validate_invariants().is_err());
+    let adj_bytes = adj_dup.to_rkyv_bytes().unwrap();
+    assert!(PoolSnapshot::access_archived(adj_bytes.as_slice()).is_err());
+    assert!(PoolSnapshot::from_rkyv_bytes(adj_bytes.as_slice()).is_err());
+
+    // 2. Non-adjacent duplicate in unsorted order (exercises inline open-addressing table <= 2048).
+    let mut non_adj = base;
+    if let Some(t0) = non_adj.tokens.first_mut() {
+        t0.address = addr2;
+    }
+    if let Some(t1) = non_adj.tokens.get_mut(1) {
+        t1.address = addr0;
+    }
+    assert!(non_adj.validate_invariants().is_err());
+    let non_adj_bytes = non_adj.to_rkyv_bytes().unwrap();
+    assert!(PoolSnapshot::access_archived(non_adj_bytes.as_slice()).is_err());
+    assert!(PoolSnapshot::from_rkyv_bytes(non_adj_bytes.as_slice()).is_err());
+
+    // 3. Large (> 2048) unsorted token table exercises heap degree Vec & HashSet fallback paths.
+    let num_tokens: u32 = 2_100;
+    let mut big_tokens: Vec<TokenMeta> = (0..num_tokens)
+        .rev()
+        .map(|i| {
+            let mut raw = [0u8; 20];
+            if let Some(tail) = raw.get_mut(16..20) {
+                tail.copy_from_slice(&i.to_be_bytes());
+            }
+            TokenMeta {
+                address: AddressBytes::from(Address::new(raw)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 0,
+            }
+        })
+        .collect();
+    let csr = PoolGraphCsr::build(num_tokens, &[], Vec::new()).unwrap();
+    let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+        chain: Chain::Base,
+        number: 1,
+        hash: B256::repeat_byte(0x01),
+        parent_hash: B256::ZERO,
+        state_root: B256::ZERO,
+        timestamp: 1_795_000_000,
+    });
+    let big_valid = PoolSnapshot::new(
+        header,
+        big_tokens.clone(),
+        csr.clone(),
+        PoolBitmaps::default(),
+    );
+    big_valid.validate_invariants().unwrap();
+    let valid_bytes = big_valid.to_rkyv_bytes().unwrap();
+    PoolSnapshot::access_archived(valid_bytes.as_slice()).unwrap();
+    PoolSnapshot::from_rkyv_bytes(valid_bytes.as_slice()).unwrap();
+
+    let first_addr = big_tokens.first().map(|t| t.address);
+    if let (Some(addr), Some(last)) = (first_addr, big_tokens.last_mut()) {
+        last.address = addr;
+    }
+    let big_dup = PoolSnapshot::new(header, big_tokens, csr, PoolBitmaps::default());
+    assert!(big_dup.validate_invariants().is_err());
+    let dup_bytes = big_dup.to_rkyv_bytes().unwrap();
+    assert!(PoolSnapshot::access_archived(dup_bytes.as_slice()).is_err());
+    assert!(PoolSnapshot::from_rkyv_bytes(dup_bytes.as_slice()).is_err());
+}

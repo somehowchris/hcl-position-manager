@@ -482,7 +482,7 @@ pub fn build_eip1559_from_sealed(
         to: TxKind::Call(sealed.to),
         value: sealed.value,
         access_list: AccessList::default(),
-        input: AlloyBytes::from(sealed.data.clone()),
+        input: AlloyBytes::from(Bytes::clone(&sealed.data)),
     }
 }
 
@@ -512,7 +512,7 @@ pub fn build_unsigned_eip1559_envelope(
         max_fee_per_gas: fees.max_fee_per_gas,
         max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
         gas_limit: fees.gas_limit,
-        input: sealed.data.clone(),
+        input: Bytes::clone(&sealed.data),
         signature_hash,
         wallet_mode,
     }
@@ -535,7 +535,7 @@ pub fn sign_sealed_tx_to_raw_rlp(
 ) -> Result<SignedEip1559Tx, ExecError> {
     validate_fee_params(fees)?;
     let tx = build_eip1559_from_sealed(chain, sealed, fees);
-    sign_eoa_tx_to_raw_rlp(signer, &tx)
+    sign_owned_eoa_tx_to_raw_rlp(signer, tx)
 }
 
 /// Signs any concrete EOA [`TxEip1559`] transaction into canonical EIP-2718 raw RLP bytes using
@@ -552,15 +552,31 @@ pub fn sign_eoa_tx_to_raw_rlp(
     signer: &ExecutionSigner,
     tx: &TxEip1559,
 ) -> Result<SignedEip1559Tx, ExecError> {
+    sign_owned_eoa_tx_to_raw_rlp(signer, tx.clone())
+}
+
+fn sign_owned_eoa_tx_to_raw_rlp(
+    signer: &ExecutionSigner,
+    tx: TxEip1559,
+) -> Result<SignedEip1559Tx, ExecError> {
     validate_fee_params(Eip1559FeeParams {
         max_fee_per_gas: tx.max_fee_per_gas,
         max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
         gas_limit: tx.gas_limit,
     })?;
     let signature_hash = tx.signature_hash();
+    // `ExecutionSigner::sign_prehash` already runs `verify_recovered_address` against
+    // `signer.address()` on `signature_hash` for both `LocalPrivateKey` and `KeystoreFile`
+    // (and fails closed for `UnsignedExternal`).
     let signature = signer.sign_prehash(&signature_hash)?;
     let expected_sender = signer.address();
-    assemble_signed_eip1559(tx.clone(), signature, expected_sender)
+    assemble_signed_eip1559_prehashed(
+        tx,
+        signature_hash,
+        signature,
+        expected_sender,
+        RecoveryVerifyMode::AlreadyVerifiedBySigner,
+    )
 }
 
 /// Verifies an externally produced ECDSA `signature` (e.g., from `WalletConnect` or QR hardware
@@ -985,9 +1001,9 @@ fn sign_for(
         to: TxKind::Call(tx.to),
         value: tx.value,
         access_list: AccessList::default(),
-        input: AlloyBytes::clone(&tx.data),
+        input: AlloyBytes::from(Bytes::clone(&tx.data.0)),
     };
-    SignedEnvelope::from_signed(chain, sign_eoa_tx_to_raw_rlp(signer, &unsigned)?)
+    SignedEnvelope::from_signed(chain, sign_owned_eoa_tx_to_raw_rlp(signer, unsigned)?)
 }
 
 /// Writes a fresh secp256k1 key to a new Web3 V3 keystore at `path`, encrypted with
@@ -1077,18 +1093,36 @@ const fn validate_fee_params(fees: Eip1559FeeParams) -> Result<(), ExecError> {
     Ok(())
 }
 
-fn assemble_signed_eip1559(
+/// Whether [`assemble_signed_eip1559_prehashed`] must execute ECDSA `k256` public-key recovery
+/// against `expected_sender` (`#74`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryVerifyMode {
+    /// Run full `k256` ECDSA public-key recovery against `expected_sender` (`FC-01`; mandatory
+    /// for all externally supplied signatures).
+    Verify,
+    /// Skip redundant recovery because [`ExecutionSigner::sign_prehash`] already verified
+    /// `recover_address_from_prehash(&signature_hash) == signer.address()`.
+    AlreadyVerifiedBySigner,
+}
+
+fn assemble_signed_eip1559_prehashed(
     tx: TxEip1559,
+    signature_hash: B256,
     signature: Signature,
     expected_sender: Address,
+    verify_mode: RecoveryVerifyMode,
 ) -> Result<SignedEip1559Tx, ExecError> {
-    let signature_hash = tx.signature_hash();
-    verify_recovered_address(&signature, &signature_hash, expected_sender)?;
-    let signed = tx.into_signed(signature);
+    match verify_mode {
+        RecoveryVerifyMode::Verify => {
+            verify_recovered_address(&signature, &signature_hash, expected_sender)?;
+        }
+        RecoveryVerifyMode::AlreadyVerifiedBySigner => {}
+    }
+    let signed = Signed::new_unchecked(tx, signature, B256::ZERO);
     let encoded_len = signed.eip2718_encoded_length();
     let mut raw_buf = Vec::with_capacity(encoded_len);
     signed.eip2718_encode(&mut raw_buf);
-    let tx_hash = *signed.hash();
+    let tx_hash = keccak256(&raw_buf);
     let (inner_tx, _sig, _cached) = signed.into_parts();
     Ok(SignedEip1559Tx {
         tx_hash,
@@ -1097,6 +1131,21 @@ fn assemble_signed_eip1559(
         raw_eip2718: Bytes::from(raw_buf),
         signature_hash,
     })
+}
+
+fn assemble_signed_eip1559(
+    tx: TxEip1559,
+    signature: Signature,
+    expected_sender: Address,
+) -> Result<SignedEip1559Tx, ExecError> {
+    let signature_hash = tx.signature_hash();
+    assemble_signed_eip1559_prehashed(
+        tx,
+        signature_hash,
+        signature,
+        expected_sender,
+        RecoveryVerifyMode::Verify,
+    )
 }
 
 fn verify_recovered_address(

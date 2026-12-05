@@ -14,8 +14,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use alloy_primitives::{Address, B256};
+use hashbrown::HashMap;
 use hpm_domain::Chain;
 use hpm_pool_state::{
     AddressBytes, AuxDeltaPresencePolicy, B256Bytes, BlockHeaderRecord, CustodyKind, PoolKindTag,
@@ -124,6 +126,69 @@ enum PoolRefreshMetaRecord {
     BalancerV3 { vault: [u8; 20] },
     PendleRouter { router: [u8; 20] },
     UniV4StateView { address: [u8; 20] },
+}
+
+impl PoolRefreshMetaRecord {
+    const fn into_meta(self) -> PoolRefreshMeta {
+        match self {
+            Self::BalancerV2 { vault, pool_id } => {
+                PoolRefreshMeta::BalancerVault(BalancerVaultBinding::V2 {
+                    vault: Address::new(vault),
+                    pool_id: B256::new(pool_id),
+                })
+            }
+            Self::BalancerV3 { vault } => {
+                PoolRefreshMeta::BalancerVault(BalancerVaultBinding::V3 {
+                    vault: Address::new(vault),
+                })
+            }
+            Self::PendleRouter { router } => PoolRefreshMeta::PendleRouter(Address::new(router)),
+            Self::UniV4StateView { address } => {
+                PoolRefreshMeta::UniV4StateView(Address::new(address))
+            }
+        }
+    }
+}
+
+/// Decoded per-pool pinned-refresh metadata cached in [`IndexerStore`] for `M10` delta sync.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolRefreshMeta {
+    /// Balancer V2 or V3 Vault binding (also used by Gyroscope pools backed by a Balancer Vault).
+    BalancerVault(BalancerVaultBinding),
+    /// Pendle router address used for `market.readState(router)`.
+    PendleRouter(Address),
+    /// Uniswap v4 `StateView` lens address associated with a `PoolManager`.
+    UniV4StateView(Address),
+}
+
+impl PoolRefreshMeta {
+    /// Extracts the [`BalancerVaultBinding`] if this entry is a Balancer or Gyro Vault binding.
+    #[must_use]
+    pub const fn balancer_vault_binding(self) -> Option<BalancerVaultBinding> {
+        match self {
+            Self::BalancerVault(binding) => Some(binding),
+            Self::PendleRouter(_) | Self::UniV4StateView(_) => None,
+        }
+    }
+
+    /// Extracts the Pendle router address if this entry is a Pendle market binding.
+    #[must_use]
+    pub const fn pendle_router(self) -> Option<Address> {
+        match self {
+            Self::PendleRouter(router) => Some(router),
+            Self::BalancerVault(_) | Self::UniV4StateView(_) => None,
+        }
+    }
+
+    /// Extracts the Uniswap v4 `StateView` lens address if this entry is a v4 manager binding.
+    #[must_use]
+    pub const fn univ4_state_view(self) -> Option<Address> {
+        match self {
+            Self::UniV4StateView(address) => Some(address),
+            Self::BalancerVault(_) | Self::PendleRouter(_) => None,
+        }
+    }
 }
 
 /// Durable `rkyv` record of an RPC-discovered [`PoolSeed`] across all 9 `PoolKindTag` families.
@@ -1839,8 +1904,12 @@ impl IndexerStore {
         let versioned_path = self.snapshot_dir.join(&file_name);
         let latest_path = self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"));
 
-        snapshot.write_rkyv_file(&versioned_path)?;
-        snapshot.write_rkyv_file(&latest_path)?;
+        // Serialize ONCE, persist `versioned_path` crash-atomically, then publish `latest_path`
+        // via atomic sibling hard-link + rename + single parent-dir `sync_all` (falling back to
+        // writing the pre-encoded bytes only if `hard_link` fails across devices/filesystems).
+        let bytes = snapshot.to_rkyv_bytes()?;
+        PoolSnapshot::write_preencoded_rkyv_file(bytes.as_slice(), &versioned_path)?;
+        publish_hard_link_or_preencoded(&versioned_path, &latest_path, bytes.as_slice())?;
         Ok(versioned_path)
     }
 
@@ -2554,6 +2623,43 @@ impl IndexerStore {
         Ok(())
     }
 
+    /// Loads all persisted [`PoolRefreshMeta`] entries for `chain` in a single `redb` read
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on read/decode failure.
+    pub fn load_all_refresh_meta(
+        &self,
+        chain: Chain,
+    ) -> Result<HashMap<Address, PoolRefreshMeta>, IndexerError> {
+        let cid = chain.chain_id().0;
+        let read_txn = self.meta_db.begin_read().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin refresh meta read: {e}")))
+        })?;
+        let table = read_txn.open_table(POOL_REFRESH_META_TABLE).map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("open refresh meta table: {e}")))
+        })?;
+        let mut out = HashMap::new();
+        let mut aligned = AlignedVec::<16>::new();
+        for entry in table
+            .range((cid, [0u8; 20])..=(cid, [0xFFu8; 20]))
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("range refresh meta: {e}"))))?
+        {
+            let (k, v) = entry
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter refresh meta: {e}"))))?;
+            let addr = Address::new(k.value().1);
+            aligned.clear();
+            aligned.extend_from_slice(v.value());
+            let record = rkyv::from_bytes::<PoolRefreshMetaRecord, RkyvError>(aligned.as_slice())
+                .map_err(|e| {
+                IndexerError::Archive(Cow::Owned(format!("decode refresh meta: {e}")))
+            })?;
+            out.insert(addr, record.into_meta());
+        }
+        Ok(out)
+    }
+
     /// Looks up a previously registered [`BalancerVaultBinding`] for `(chain, pool_address)`.
     ///
     /// # Errors
@@ -2577,43 +2683,9 @@ impl IndexerStore {
         else {
             return Ok(None);
         };
-        let binding = match decode_refresh_meta(guard.value())? {
-            PoolRefreshMetaRecord::BalancerV2 { vault, pool_id } => {
-                Some(BalancerVaultBinding::V2 {
-                    vault: Address::new(vault),
-                    pool_id: B256::new(pool_id),
-                })
-            }
-            PoolRefreshMetaRecord::BalancerV3 { vault } => Some(BalancerVaultBinding::V3 {
-                vault: Address::new(vault),
-            }),
-            _ => None,
-        };
-        Ok(binding)
-    }
-
-    pub(crate) fn get_univ4_state_view(
-        &self,
-        chain: Chain,
-        manager: Address,
-    ) -> Result<Option<Address>, IndexerError> {
-        let read = self
-            .meta_db
-            .begin_read()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin StateView read: {e}"))))?;
-        let table = read
-            .open_table(POOL_REFRESH_META_TABLE)
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("open refresh meta: {e}"))))?;
-        let Some(value) = table
-            .get((chain.chain_id().0, manager.into_array()))
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("read StateView: {e}"))))?
-        else {
-            return Ok(None);
-        };
-        Ok(match decode_refresh_meta(value.value())? {
-            PoolRefreshMetaRecord::UniV4StateView { address } => Some(Address::new(address)),
-            _ => None,
-        })
+        Ok(decode_refresh_meta(guard.value())?
+            .into_meta()
+            .balancer_vault_binding())
     }
 
     /// Looks up a previously registered Pendle router address for `(chain, market_address)`.
@@ -2640,11 +2712,9 @@ impl IndexerStore {
         else {
             return Ok(None);
         };
-        let router = match decode_refresh_meta(guard.value())? {
-            PoolRefreshMetaRecord::PendleRouter { router } => Some(Address::new(router)),
-            _ => None,
-        };
-        Ok(router)
+        Ok(decode_refresh_meta(guard.value())?
+            .into_meta()
+            .pendle_router())
     }
 
     /// Returns the verified registry parent most recently observed for a child factory.
@@ -2809,6 +2879,23 @@ impl IndexerStore {
         factory_address: Address,
         last_scanned_block: u64,
     ) -> Result<(), IndexerError> {
+        self.advance_factory_watermarks_batch(chain, &[(factory_address, last_scanned_block)])
+    }
+
+    /// Persists a batch of `(factory_address, last_scanned_block)` watermark updates for `chain`
+    /// inside a single atomic `redb` write transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] on `redb` write failure.
+    pub fn advance_factory_watermarks_batch(
+        &self,
+        chain: Chain,
+        updates: &[(Address, u64)],
+    ) -> Result<(), IndexerError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
         let cid = chain.chain_id().0;
         let write_txn = self.meta_db.begin_write().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin factory watermark write: {e}")))
@@ -2817,11 +2904,13 @@ impl IndexerStore {
             let mut table = write_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("open factory watermark table: {e}")))
             })?;
-            table
-                .insert((cid, factory_address.into_array()), last_scanned_block)
-                .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("insert factory watermark: {e}")))
-                })?;
+            for &(factory_address, last_scanned_block) in updates {
+                table
+                    .insert((cid, factory_address.into_array()), last_scanned_block)
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!("insert factory watermark: {e}")))
+                    })?;
+            }
         }
         write_txn.commit().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("commit factory watermark: {e}")))
@@ -3201,22 +3290,65 @@ impl IndexerStore {
         let read_txn = self.meta_db.begin_read().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin factory creations read: {e}")))
         })?;
-        let table = read_txn
-            .open_table(FACTORY_CREATION_EVENTS_TABLE)
-            .map_err(|e| {
-                IndexerError::Store(Cow::Owned(format!("open factory creations table: {e}")))
-            })?;
-        let mut out = Vec::new();
-        for entry in table
-            .range((cid, 0u64, 0u64)..=(cid, u64::MAX, u64::MAX))
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("range factory creations: {e}"))))?
-        {
-            let (_, v) = entry.map_err(|e| {
-                IndexerError::Store(Cow::Owned(format!("iter factory creations: {e}")))
-            })?;
-            out.push(decode_factory_creation(v.value())?);
+        read_factory_creations_from_block(&read_txn, cid, 0)
+    }
+
+    /// Loads persisted factory pool-creation events for `chain` strictly after `after_block`
+    /// (`block_number > after_block`) via B-tree range scan in canonical block/log order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on read/decode failure.
+    pub fn load_factory_creations_after_block(
+        &self,
+        chain: Chain,
+        after_block: u64,
+    ) -> Result<Vec<PersistedFactoryCreation>, IndexerError> {
+        let Some(start_block) = after_block.checked_add(1) else {
+            return Ok(Vec::new());
+        };
+        let cid = chain.chain_id().0;
+        let read_txn = self.meta_db.begin_read().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin factory creations read: {e}")))
+        })?;
+        read_factory_creations_from_block(&read_txn, cid, start_block)
+    }
+
+    /// Reads current watermarks for `factories` and all factory creation events strictly above
+    /// their minimum watermark (`block_number > min_watermark`) inside a single `redb` read
+    /// transaction.
+    pub(crate) fn load_watermarks_and_creations_after_min(
+        &self,
+        chain: Chain,
+        factories: &[Address],
+    ) -> Result<(HashMap<Address, u64>, Vec<PersistedFactoryCreation>), IndexerError> {
+        if factories.is_empty() {
+            return Ok((HashMap::new(), Vec::new()));
         }
-        Ok(out)
+        let cid = chain.chain_id().0;
+        let read_txn = self.meta_db.begin_read().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin factory watermark read: {e}")))
+        })?;
+        let wm_table = read_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("open factory watermark table: {e}")))
+        })?;
+        let mut watermarks = HashMap::with_capacity(factories.len());
+        let mut min_watermark = u64::MAX;
+        for &factory in factories {
+            let wm = wm_table
+                .get((cid, factory.into_array()))
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("get factory watermark: {e}")))
+                })?
+                .map_or(0, |g| g.value());
+            min_watermark = min_watermark.min(wm);
+            watermarks.insert(factory, wm);
+        }
+        let creations = match min_watermark.checked_add(1) {
+            Some(start_block) => read_factory_creations_from_block(&read_txn, cid, start_block)?,
+            None => Vec::new(),
+        };
+        Ok((watermarks, creations))
     }
 
     /// Purges cached block headers, `ts_to_block` entries, historical wallet checkpoints, factory
@@ -3858,6 +3990,68 @@ fn factory_cursor_error(error: impl std::fmt::Display) -> IndexerError {
     IndexerError::Store(Cow::Owned(format!("factory index cursor: {error}")))
 }
 
+fn read_factory_creations_from_block(
+    read_txn: &redb::ReadTransaction,
+    cid: u64,
+    start_block: u64,
+) -> Result<Vec<PersistedFactoryCreation>, IndexerError> {
+    let table = read_txn
+        .open_table(FACTORY_CREATION_EVENTS_TABLE)
+        .map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("open factory creations table: {e}")))
+        })?;
+    let mut out = Vec::new();
+    let mut aligned = AlignedVec::<16>::new();
+    for entry in table
+        .range((cid, start_block, 0u64)..=(cid, u64::MAX, u64::MAX))
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("range factory creations: {e}"))))?
+    {
+        let (_, v) = entry
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter factory creations: {e}"))))?;
+        aligned.clear();
+        aligned.extend_from_slice(v.value());
+        let creation = rkyv::from_bytes::<PersistedFactoryCreation, RkyvError>(aligned.as_slice())
+            .map_err(|e| {
+                IndexerError::Archive(Cow::Owned(format!("decode factory creation: {e}")))
+            })?;
+        out.push(creation);
+    }
+    Ok(out)
+}
+
+fn publish_hard_link_or_preencoded(
+    canonical_path: &Path,
+    latest_path: &Path,
+    preencoded_bytes: &[u8],
+) -> Result<(), IndexerError> {
+    static LINK_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = latest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = latest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("latest.rkyv");
+    let seq = LINK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_latest = parent.join(format!(".{base_name}.link.{}.{seq}", std::process::id()));
+
+    if fs::hard_link(canonical_path, &tmp_latest).is_ok() {
+        if let Err(err) = fs::rename(&tmp_latest, latest_path) {
+            let _ = fs::remove_file(&tmp_latest);
+            return Err(IndexerError::Io(err));
+        }
+        // Defensive cleanup in the degenerate POSIX case where both names already referenced the
+        // same inode (in which case `rename` is a no-op and leaves `tmp_latest` behind).
+        let _ = fs::remove_file(&tmp_latest);
+        sync_directory(parent)?;
+        return Ok(());
+    }
+    let _ = fs::remove_file(&tmp_latest);
+    PoolSnapshot::write_preencoded_rkyv_file(preencoded_bytes, latest_path)?;
+    Ok(())
+}
+
 fn remove_file_if_exists(path: &Path) -> Result<(), IndexerError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -4012,13 +4206,6 @@ fn decode_discovered_token(raw: &[u8]) -> Result<PersistedDiscoveredToken, Index
         .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode discovered token: {e}"))))
 }
 
-fn decode_factory_creation(raw: &[u8]) -> Result<PersistedFactoryCreation, IndexerError> {
-    let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
-    aligned.extend_from_slice(raw);
-    rkyv::from_bytes::<PersistedFactoryCreation, RkyvError>(aligned.as_slice())
-        .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode factory creation: {e}"))))
-}
-
 fn decode_codehash_record(raw: &[u8]) -> Result<PersistedCodehashRecord, IndexerError> {
     let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
     aligned.extend_from_slice(raw);
@@ -4094,5 +4281,279 @@ mod cursor_tests {
             store.get_factory_watermark(chain, factory).unwrap(),
             Some(10)
         );
+    }
+
+    #[test]
+    fn write_snapshot_files_shares_inode_via_hard_link_and_survives_unlink() {
+        use hpm_pool_state::{
+            PoolBitmaps, PoolGraphCsr, PoolSnapshot, PoolSnapshotHeader, TokenMeta,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let chain = Chain::Base;
+
+        let make_snap = |block_number: u64, hash_byte: u8| {
+            let csr = PoolGraphCsr::build(1, &[], Vec::new()).unwrap();
+            let bitmaps = PoolBitmaps::from_csr(&csr);
+            let tokens = vec![TokenMeta {
+                address: super::AddressBytes::from(Address::repeat_byte(0x01)),
+                decimals: 18,
+                flags: super::TokenFlags::NONE,
+                custody_kind: super::CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            }];
+            PoolSnapshot::new(
+                PoolSnapshotHeader {
+                    chain_id: chain.chain_id().0,
+                    block_number,
+                    block_hash: super::B256Bytes::from(B256::repeat_byte(hash_byte)),
+                    parent_hash: super::B256Bytes::from(B256::repeat_byte(
+                        hash_byte.saturating_sub(1),
+                    )),
+                    state_root: super::B256Bytes::from(B256::repeat_byte(0xAA)),
+                    timestamp: 1_780_000_000u64.saturating_add(block_number),
+                },
+                tokens,
+                csr,
+                bitmaps,
+            )
+        };
+
+        let snap100 = make_snap(100, 0x10);
+        let versioned100 = store.write_snapshot_files(chain, &snap100).unwrap();
+        let latest_path = store
+            .snapshot_dir()
+            .join(format!("latest-chain-{}.rkyv", chain.chain_id().0));
+
+        assert!(versioned100.is_file());
+        assert!(latest_path.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let v_meta = std::fs::metadata(&versioned100).unwrap();
+            let l_meta = std::fs::metadata(&latest_path).unwrap();
+            assert_eq!(v_meta.dev(), l_meta.dev());
+            assert_eq!(v_meta.ino(), l_meta.ino());
+            assert_eq!(v_meta.nlink(), 2);
+        }
+
+        // Ensure zero lingering `.link.` temp files exist in `snapshot_dir`.
+        for entry in std::fs::read_dir(store.snapshot_dir()).unwrap() {
+            let name = entry.unwrap().file_name();
+            let name_str = name.to_string_lossy();
+            assert!(
+                !name_str.contains(".link."),
+                "leftover temp hard-link file: {name_str}"
+            );
+        }
+
+        // Unlinking the versioned file must leave `latest` completely readable.
+        std::fs::remove_file(&versioned100).unwrap();
+        let loaded = IndexerStore::load_snapshot_file(&latest_path).unwrap();
+        assert_eq!(loaded.header.block_number, 100);
+        assert_eq!(loaded.header.block_hash.to_b256(), B256::repeat_byte(0x10));
+
+        // Publishing block 101 atomically updates `latest` to block 101's fresh inode.
+        let snap101 = make_snap(101, 0x11);
+        let versioned101 = store.write_snapshot_files(chain, &snap101).unwrap();
+        let loaded101 = IndexerStore::load_snapshot_file(&latest_path).unwrap();
+        assert_eq!(loaded101.header.block_number, 101);
+        assert_eq!(
+            loaded101.header.block_hash.to_b256(),
+            B256::repeat_byte(0x11)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let v_meta = std::fs::metadata(&versioned101).unwrap();
+            let l_meta = std::fs::metadata(&latest_path).unwrap();
+            assert_eq!(v_meta.ino(), l_meta.ino());
+        }
+    }
+
+    #[test]
+    fn advance_factory_watermarks_batch_and_range_creations_after_block() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let chain = Chain::Base;
+        let f1 = Address::repeat_byte(0xA1);
+        let f2 = Address::repeat_byte(0xA2);
+        let f3 = Address::repeat_byte(0xA3);
+
+        // Empty batch is a clean no-op.
+        store.advance_factory_watermarks_batch(chain, &[]).unwrap();
+        assert_eq!(store.get_factory_watermark(chain, f1).unwrap(), None);
+
+        store
+            .advance_factory_watermarks_batch(chain, &[(f1, 100), (f2, 105), (f3, 110)])
+            .unwrap();
+        assert_eq!(store.get_factory_watermark(chain, f1).unwrap(), Some(100));
+        assert_eq!(store.get_factory_watermark(chain, f2).unwrap(), Some(105));
+        assert_eq!(store.get_factory_watermark(chain, f3).unwrap(), Some(110));
+
+        let make_creation =
+            |block_number: u64, log_index: u64, factory: Address| super::PersistedFactoryCreation {
+                block_number,
+                log_index,
+                block_hash: super::B256Bytes::from(B256::repeat_byte(0x55)),
+                factory: super::AddressBytes::from(factory),
+                pool_kind: super::PoolKindTag::UniV2,
+                pool_address: super::AddressBytes::from(Address::repeat_byte(0xCC)),
+                pool_id: None,
+                tokens: vec![
+                    super::AddressBytes::from(Address::repeat_byte(0x01)),
+                    super::AddressBytes::from(Address::repeat_byte(0x02)),
+                ],
+                fee_param: Some(3_000),
+                tick_spacing: None,
+                hooks: None,
+            };
+        store
+            .record_factory_creations(
+                chain,
+                &[
+                    make_creation(99, 0, f1),
+                    make_creation(100, 1, f1),
+                    make_creation(101, 2, f2),
+                    make_creation(110, 3, f3),
+                ],
+            )
+            .unwrap();
+
+        let after_100 = store
+            .load_factory_creations_after_block(chain, 100)
+            .unwrap();
+        let blocks: Vec<u64> = after_100.iter().map(|c| c.block_number).collect();
+        assert_eq!(blocks, vec![101, 110]);
+
+        let after_max = store
+            .load_factory_creations_after_block(chain, u64::MAX)
+            .unwrap();
+        assert_eq!(after_max.len(), 0);
+
+        let (wms, pending) = store
+            .load_watermarks_and_creations_after_min(chain, &[f2, f3])
+            .unwrap();
+        assert_eq!(wms.get(&f2), Some(&105));
+        assert_eq!(wms.get(&f3), Some(&110));
+        let pending_blocks: Vec<u64> = pending.iter().map(|c| c.block_number).collect();
+        assert_eq!(pending_blocks, vec![110]);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies all 4 PoolRefreshMeta variants and chain isolation in one fixture"
+    )]
+    fn load_all_refresh_meta_returns_all_bindings_in_one_read() {
+        use crate::hydration::{BalancerVaultBinding, PoolSeed};
+        use hpm_pool_state::{HookPolicy, UniV4PoolKey};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+
+        let bal_v2_pool = Address::repeat_byte(0x11);
+        let bal_v2_vault = Address::repeat_byte(0x12);
+        let bal_v2_pid = B256::repeat_byte(0x13);
+        let bal_v3_pool = Address::repeat_byte(0x21);
+        let bal_v3_vault = Address::repeat_byte(0x22);
+        let pendle_mkt = Address::repeat_byte(0x31);
+        let pendle_rtr = Address::repeat_byte(0x32);
+        let v4_mgr = Address::repeat_byte(0x41);
+        let v4_view = Address::repeat_byte(0x42);
+        let other_chain_pool = Address::repeat_byte(0x99);
+
+        let seeds = vec![
+            PoolSeed::Balancer {
+                address: bal_v2_pool,
+                vault_binding: BalancerVaultBinding::V2 {
+                    vault: bal_v2_vault,
+                    pool_id: bal_v2_pid,
+                },
+                tokens: vec![Address::repeat_byte(0x01), Address::repeat_byte(0x02)],
+                expected_codehash: None,
+            },
+            PoolSeed::Balancer {
+                address: bal_v3_pool,
+                vault_binding: BalancerVaultBinding::V3 {
+                    vault: bal_v3_vault,
+                },
+                tokens: vec![Address::repeat_byte(0x01), Address::repeat_byte(0x02)],
+                expected_codehash: None,
+            },
+            PoolSeed::Pendle {
+                market: pendle_mkt,
+                sy: Address::repeat_byte(0x03),
+                pt: Address::repeat_byte(0x04),
+                router: pendle_rtr,
+                initial_anchor: 1_000_000_000_000_000_000,
+                expected_codehash: None,
+            },
+            PoolSeed::UniV4 {
+                state_view: v4_view,
+                pool_manager: v4_mgr,
+                pool_key: UniV4PoolKey {
+                    currency0: super::AddressBytes::from(Address::repeat_byte(0x01)),
+                    currency1: super::AddressBytes::from(Address::repeat_byte(0x02)),
+                    fee: 500,
+                    tick_spacing: 10,
+                    hooks: super::AddressBytes::from(Address::ZERO),
+                },
+                hook_policy: HookPolicy::Hookless,
+                tick_window_words: 1,
+                expected_codehash: None,
+            },
+        ];
+        store
+            .register_refresh_metadata_from_seeds(Chain::Base, &seeds)
+            .unwrap();
+        store
+            .register_refresh_metadata_from_seeds(
+                Chain::ArbitrumOne,
+                &[PoolSeed::Balancer {
+                    address: other_chain_pool,
+                    vault_binding: BalancerVaultBinding::V3 {
+                        vault: bal_v3_vault,
+                    },
+                    tokens: vec![Address::repeat_byte(0x01), Address::repeat_byte(0x02)],
+                    expected_codehash: None,
+                }],
+            )
+            .unwrap();
+
+        let meta = store.load_all_refresh_meta(Chain::Base).unwrap();
+        assert_eq!(meta.len(), 4);
+        assert_eq!(
+            meta.get(&bal_v2_pool)
+                .copied()
+                .and_then(super::PoolRefreshMeta::balancer_vault_binding),
+            Some(BalancerVaultBinding::V2 {
+                vault: bal_v2_vault,
+                pool_id: bal_v2_pid,
+            })
+        );
+        assert_eq!(
+            meta.get(&bal_v3_pool)
+                .copied()
+                .and_then(super::PoolRefreshMeta::balancer_vault_binding),
+            Some(BalancerVaultBinding::V3 {
+                vault: bal_v3_vault,
+            })
+        );
+        assert_eq!(
+            meta.get(&pendle_mkt)
+                .copied()
+                .and_then(super::PoolRefreshMeta::pendle_router),
+            Some(pendle_rtr)
+        );
+        assert_eq!(
+            meta.get(&v4_mgr)
+                .copied()
+                .and_then(super::PoolRefreshMeta::univ4_state_view),
+            Some(v4_view)
+        );
+        assert!(!meta.contains_key(&other_chain_pool));
     }
 }

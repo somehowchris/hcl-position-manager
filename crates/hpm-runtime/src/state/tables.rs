@@ -16,7 +16,10 @@ use core::fmt;
 use redb::{TableDefinition, WriteTransaction};
 
 use super::StateError;
-use super::codec::{EARMARK_KEY_LEN, ID_KEY_LEN};
+use super::codec::{
+    ACTIVE_RUN_KEY_LEN, EARMARK_KEY_LEN, HOLDER_EARMARK_KEY_LEN, HOLDER_ID_KEY_LEN, ID_KEY_LEN,
+    LANDED_PENDING_KEY_LEN, RESERVED_EARMARK_KEY_LEN,
+};
 
 /// `meta`: the store's schema version and the workspaces that wrote bindings.
 pub(super) const META: TableDefinition<'_, &str, &[u8]> = TableDefinition::new(Table::Meta.name());
@@ -37,13 +40,57 @@ pub(super) const EARMARKS: TableDefinition<'_, &[u8; EARMARK_KEY_LEN], &[u8]> =
 pub(super) const RUNS: TableDefinition<'_, &[u8; ID_KEY_LEN], &[u8]> =
     TableDefinition::new(Table::Runs.name());
 
-/// Opens every table once, so a new store holds all five from its first transaction.
+/// Secondary index: currently open runs (`holder[20] ‖ run_id[32] -> ()`).
+pub(super) const IDX_ACTIVE_RUNS: TableDefinition<'_, &[u8; ACTIVE_RUN_KEY_LEN], ()> =
+    TableDefinition::new("idx_active_runs");
+
+/// Secondary index: runs by `(chain, holder)` (`chain[8] ‖ holder[20] ‖ run_id[32] -> ()`).
+pub(super) const IDX_HOLDER_RUNS: TableDefinition<'_, &[u8; HOLDER_ID_KEY_LEN], ()> =
+    TableDefinition::new("idx_holder_runs");
+
+/// Secondary index: pending records by `(chain, holder)` (`chain[8] ‖ holder[20] ‖ exec_id[32] -> ()`).
+pub(super) const IDX_HOLDER_PENDING: TableDefinition<'_, &[u8; HOLDER_ID_KEY_LEN], ()> =
+    TableDefinition::new("idx_holder_pending");
+
+/// Secondary index: in-flight pending records by `(chain, holder)` with owning `run_id[32]` value.
+pub(super) const IDX_INFLIGHT_PENDING: TableDefinition<
+    '_,
+    &[u8; HOLDER_ID_KEY_LEN],
+    &[u8; ID_KEY_LEN],
+> = TableDefinition::new("idx_inflight_pending");
+
+/// Secondary index: included/settled pending records by `(chain, block_hash)` with `block_number`.
+pub(super) const IDX_LANDED_PENDING: TableDefinition<'_, &[u8; LANDED_PENDING_KEY_LEN], u64> =
+    TableDefinition::new("idx_landed_pending");
+
+/// Secondary index: earmarks by `(chain, holder)` (`chain[8] ‖ holder[20] ‖ earmark_key[48] -> ()`).
+pub(super) const IDX_HOLDER_EARMARKS: TableDefinition<'_, &[u8; HOLDER_EARMARK_KEY_LEN], ()> =
+    TableDefinition::new("idx_holder_earmarks");
+
+/// Secondary index: non-exhausted earmarks by `(chain, holder)`.
+pub(super) const IDX_ACTIVE_EARMARKS: TableDefinition<'_, &[u8; HOLDER_EARMARK_KEY_LEN], ()> =
+    TableDefinition::new("idx_active_earmarks");
+
+/// Secondary index: reserved earmarks by owning run (`run_id[32] ‖ earmark_key[48] -> ()`).
+pub(super) const IDX_RESERVED_EARMARKS: TableDefinition<'_, &[u8; RESERVED_EARMARK_KEY_LEN], ()> =
+    TableDefinition::new("idx_reserved_earmarks");
+
+/// Opens every primary and secondary-index table once, so a new store holds them all from its
+/// first transaction.
 pub(super) fn create_all(txn: &WriteTransaction) -> Result<(), StateError> {
     txn.open_table(META)?;
     txn.open_table(BINDINGS)?;
     txn.open_table(PENDING)?;
     txn.open_table(EARMARKS)?;
     txn.open_table(RUNS)?;
+    txn.open_table(IDX_ACTIVE_RUNS)?;
+    txn.open_table(IDX_HOLDER_RUNS)?;
+    txn.open_table(IDX_HOLDER_PENDING)?;
+    txn.open_table(IDX_INFLIGHT_PENDING)?;
+    txn.open_table(IDX_LANDED_PENDING)?;
+    txn.open_table(IDX_HOLDER_EARMARKS)?;
+    txn.open_table(IDX_ACTIVE_EARMARKS)?;
+    txn.open_table(IDX_RESERVED_EARMARKS)?;
     Ok(())
 }
 
@@ -71,6 +118,18 @@ impl Table {
         Self::Pending,
         Self::Earmarks,
         Self::Runs,
+    ];
+
+    /// Names of the derived secondary-index tables maintained atomically alongside [`Self::ALL`].
+    pub const INDEX_NAMES: [&'static str; 8] = [
+        "idx_active_runs",
+        "idx_holder_runs",
+        "idx_holder_pending",
+        "idx_inflight_pending",
+        "idx_landed_pending",
+        "idx_holder_earmarks",
+        "idx_active_earmarks",
+        "idx_reserved_earmarks",
     ];
 
     /// The table's name in the redb file.

@@ -23,15 +23,16 @@
 pub use crate::swap_batch::lower_swap_batch_to_weiroll;
 
 use alloy_primitives::{Address, B256, U256};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use hpm_domain::{DiagCode, ExecutionTarget, RawCalldataPolicy};
 use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 
 use crate::error::LoweringError;
+use crate::makina::abi_padded_len;
 use crate::spec::{
-    ArgMutability, CallArg, CallArgRole, CallKind, LoweringCall, LoweringPolicy, ReturnCaptureMode,
-    ReturnDataShape, UnpinnedSlotPolicy,
+    ArgMutability, CallArg, CallArgRole, CallKind, CallList, LoweringCall, LoweringPolicy,
+    ReturnCaptureMode, ReturnDataShape, UnpinnedSlotPolicy,
 };
 
 /// Maximum addressable Weiroll state slots (`0..=126`; `0x7F` and `0xFF` are reserved sentinels).
@@ -445,6 +446,200 @@ pub fn compile_weiroll_program(
     compile_weiroll_program_for_dialect(calls, WeirollDialect::EnsoPinnedVm, policy)
 }
 
+/// Closed-form Weiroll ABI sizing metrics computed without materializing state slots or commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WeirollProgramShape {
+    pub(crate) commands_len: usize,
+    pub(crate) state_len: usize,
+    pub(crate) state_tail_bytes: usize,
+}
+
+/// Validates `calls` and computes exact Weiroll ABI sizing (`commands_len`, `state_len`,
+/// `state_tail_bytes`) with zero command/state materialization.
+pub(crate) fn estimate_weiroll_program_shape(
+    calls: &[LoweringCall],
+    dialect: WeirollDialect,
+    policy: &LoweringPolicy,
+) -> Result<WeirollProgramShape, LoweringError> {
+    if calls.is_empty() {
+        return Err(LoweringError::InvalidCallSpec(
+            "cannot lower empty Weiroll call list".to_owned(),
+        ));
+    }
+
+    let mut shape = WeirollProgramShape {
+        commands_len: 0,
+        state_len: 0,
+        state_tail_bytes: 0,
+    };
+    let mut call_return_shapes: SmallVec<[Option<ReturnDataShape>; 16]> =
+        smallvec![None; calls.len()];
+
+    for (call_idx, call) in calls.iter().enumerate() {
+        let selector = validate_estimated_weiroll_header(call_idx, call, dialect, policy)?;
+        let arg_desc_count = count_estimated_call_args(
+            call_idx,
+            call,
+            selector,
+            policy,
+            &call_return_shapes,
+            &mut shape,
+        )?;
+        match call.return_mode {
+            ReturnCaptureMode::Discard => {}
+            ReturnCaptureMode::FixedWord => {
+                push_estimated_slot(&mut shape, 32)?;
+                if let Some(entry) = call_return_shapes.get_mut(call_idx) {
+                    *entry = Some(ReturnDataShape::Fixed32);
+                }
+            }
+            ReturnCaptureMode::DynamicBytes | ReturnCaptureMode::RawTuple => {
+                push_estimated_slot(&mut shape, 32)?;
+                if let Some(entry) = call_return_shapes.get_mut(call_idx) {
+                    *entry = Some(ReturnDataShape::DynamicBytes);
+                }
+            }
+        }
+        shape.commands_len =
+            shape
+                .commands_len
+                .saturating_add(if arg_desc_count > 6 { 2 } else { 1 });
+    }
+
+    Ok(shape)
+}
+
+const fn push_estimated_slot(
+    shape: &mut WeirollProgramShape,
+    slot_byte_len: usize,
+) -> Result<(), LoweringError> {
+    let next = shape.state_len.saturating_add(1);
+    if next > WEIROLL_MAX_STATE_SLOTS {
+        return Err(LoweringError::StateCapacityExceeded {
+            code: DiagCode::E4008,
+            requested: next,
+            max_slots: WEIROLL_MAX_STATE_SLOTS,
+        });
+    }
+    shape.state_len = next;
+    shape.state_tail_bytes = shape
+        .state_tail_bytes
+        .saturating_add(32)
+        .saturating_add(abi_padded_len(slot_byte_len));
+    Ok(())
+}
+
+fn validate_estimated_weiroll_header(
+    call_idx: usize,
+    call: &LoweringCall,
+    dialect: WeirollDialect,
+    policy: &LoweringPolicy,
+) -> Result<[u8; 4], LoweringError> {
+    let selector = validate_weiroll_call_header(call_idx, call, dialect)?;
+    if let Some(allowed) = &policy.allowed_selectors
+        && !allowed.contains(&selector)
+    {
+        return Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            detail: format!(
+                "selector 0x{} is not in policy allowed_selectors",
+                hex::encode(selector)
+            ),
+        });
+    }
+    if call.call_kind == CallKind::DelegateCall
+        && dialect == WeirollDialect::MakinaVerifiedVm
+        && !policy.delegatecall_allowlist.contains(&call.target)
+    {
+        return Err(LoweringError::PolicyViolation {
+            code: DiagCode::E5005,
+            detail: format!(
+                "DELEGATECALL target {} is not in delegatecall_allowlist",
+                call.target
+            ),
+        });
+    }
+    if call.target.is_zero() {
+        return Err(LoweringError::InvalidCallSpec(
+            "Weiroll command target cannot be address(0)".to_owned(),
+        ));
+    }
+    Ok(selector)
+}
+
+fn count_estimated_call_args(
+    call_idx: usize,
+    call: &LoweringCall,
+    selector: [u8; 4],
+    policy: &LoweringPolicy,
+    call_return_shapes: &[Option<ReturnDataShape>],
+    shape: &mut WeirollProgramShape,
+) -> Result<usize, LoweringError> {
+    let mut arg_desc_count: usize = 0;
+    if call.call_kind == CallKind::CallWithValue {
+        push_estimated_slot(shape, 32)?;
+        arg_desc_count = arg_desc_count.saturating_add(1);
+    }
+
+    for (arg_idx, arg) in call.args.iter().enumerate() {
+        let _effective_role =
+            enforce_call_arg_fc03(call_idx, arg_idx, call.target, selector, arg, policy)?;
+        match arg {
+            CallArg::StaticWord { .. } => {
+                push_estimated_slot(shape, 32)?;
+                arg_desc_count = arg_desc_count.saturating_add(1);
+            }
+            CallArg::DynamicBytes { data, .. } => {
+                let slot_len = 32usize.saturating_add(abi_padded_len(data.len()));
+                push_estimated_slot(shape, slot_len)?;
+                arg_desc_count = arg_desc_count.saturating_add(1);
+            }
+            CallArg::AbiEncodedDynamicTail { data, .. } => {
+                push_estimated_slot(shape, data.len())?;
+                arg_desc_count = arg_desc_count.saturating_add(1);
+            }
+            CallArg::RuntimeReturn {
+                from_call_index,
+                shape: expected_shape,
+                ..
+            } => {
+                if *from_call_index >= call_idx {
+                    return Err(LoweringError::InvalidCallSpec(format!(
+                        "call #{call_idx} references RuntimeReturn from non-preceding call #{from_call_index}"
+                    )));
+                }
+                let Some(ret_shape) = call_return_shapes.get(*from_call_index).copied().flatten()
+                else {
+                    return Err(LoweringError::InvalidCallSpec(format!(
+                        "call #{call_idx} references RuntimeReturn from call #{from_call_index} which discards its return"
+                    )));
+                };
+                if ret_shape != *expected_shape {
+                    return Err(LoweringError::InvalidCallSpec(format!(
+                        "call #{call_idx} RuntimeReturn shape mismatch: producer is {ret_shape:?}, consumer expects {expected_shape:?}"
+                    )));
+                }
+                arg_desc_count = arg_desc_count.saturating_add(1);
+            }
+            CallArg::AfterReceiptRef { boundary_id } => {
+                return Err(LoweringError::InvalidAvailability {
+                    code: DiagCode::E4007,
+                    detail: format!(
+                        "call #{call_idx} attempted to consume AfterReceipt({boundary_id:?}) inside an atomic Weiroll bundle"
+                    ),
+                });
+            }
+        }
+    }
+
+    if arg_desc_count > 32 {
+        return Err(LoweringError::InvalidCallSpec(format!(
+            "call #{call_idx} has {arg_desc_count} arguments (Weiroll extended command maximum is 32)"
+        )));
+    }
+    Ok(arg_desc_count)
+}
+
 /// Compiles typed [`LoweringCall`]s into a selector-pinned Weiroll program for a concrete
 /// [`WeirollDialect`].
 ///
@@ -456,16 +651,63 @@ pub fn compile_weiroll_program_for_dialect(
     dialect: WeirollDialect,
     policy: &LoweringPolicy,
 ) -> Result<WeirollEncodedProgram, LoweringError> {
+    compile_weiroll_program_for_dialect_list(CallList::from_slice(calls), dialect, policy)
+}
+
+pub(crate) fn compile_weiroll_program_for_dialect_list(
+    calls: CallList<'_>,
+    dialect: WeirollDialect,
+    policy: &LoweringPolicy,
+) -> Result<WeirollEncodedProgram, LoweringError> {
     if calls.is_empty() {
         return Err(LoweringError::InvalidCallSpec(
             "cannot lower empty Weiroll call list".to_owned(),
         ));
     }
 
-    let mut state: Vec<Bytes> = Vec::new();
-    let mut commitments: Vec<SlotCommitment> = Vec::new();
-    let mut commands: Vec<B256> = Vec::with_capacity(calls.len());
-    let mut call_return_slots: Vec<Option<(u8, ReturnDataShape)>> = vec![None; calls.len()];
+    let mut est_slots: usize = 0;
+    let mut est_commands: usize = 0;
+    let mut est_static_words: usize = 0;
+    for call in calls.iter() {
+        let val_slot = usize::from(call.call_kind == CallKind::CallWithValue);
+        if val_slot != 0 && !call.native_value.is_zero() {
+            est_static_words = est_static_words.saturating_add(1);
+        }
+        let mut arg_slots: usize = 0;
+        for arg in &call.args {
+            match arg {
+                CallArg::StaticWord { word, .. } => {
+                    arg_slots = arg_slots.saturating_add(1);
+                    if !word.is_zero() {
+                        est_static_words = est_static_words.saturating_add(1);
+                    }
+                }
+                CallArg::DynamicBytes { .. } | CallArg::AbiEncodedDynamicTail { .. } => {
+                    arg_slots = arg_slots.saturating_add(1);
+                }
+                CallArg::RuntimeReturn { .. } | CallArg::AfterReceiptRef { .. } => {}
+            }
+        }
+        let ret_slot = usize::from(call.return_mode != ReturnCaptureMode::Discard);
+        est_slots = est_slots
+            .saturating_add(val_slot)
+            .saturating_add(arg_slots)
+            .saturating_add(ret_slot);
+        let desc_count = val_slot.saturating_add(call.args.len());
+        est_commands = est_commands.saturating_add(if desc_count > 6 { 2 } else { 1 });
+    }
+
+    let slot_cap = est_slots.min(WEIROLL_MAX_STATE_SLOTS);
+    let mut state: Vec<Bytes> = Vec::with_capacity(slot_cap);
+    let mut commitments: Vec<SlotCommitment> = Vec::with_capacity(slot_cap);
+    let mut commands: Vec<B256> = Vec::with_capacity(est_commands);
+    let mut call_return_slots: SmallVec<[Option<(u8, ReturnDataShape)>; 16]> =
+        smallvec![None; calls.len()];
+    let mut word_slab = BytesMut::with_capacity(
+        est_static_words
+            .min(WEIROLL_MAX_STATE_SLOTS)
+            .saturating_mul(32),
+    );
 
     for (call_idx, call) in calls.iter().enumerate() {
         let selector = validate_weiroll_call_header(call_idx, call, dialect)?;
@@ -475,6 +717,7 @@ pub fn compile_weiroll_program_for_dialect(
             selector,
             policy,
             &call_return_slots,
+            &mut word_slab,
             &mut state,
             &mut commitments,
         )?;
@@ -502,6 +745,15 @@ pub fn compile_weiroll_program_for_dialect(
         state,
         commitments,
     })
+}
+
+#[inline]
+fn alloc_word_bytes(word_slab: &mut BytesMut, word: &[u8; 32]) -> Bytes {
+    if *word == [0u8; 32] {
+        return Bytes::from_static(&[0u8; 32]);
+    }
+    word_slab.extend_from_slice(word);
+    word_slab.split_to(32).freeze()
 }
 
 fn validate_weiroll_call_header(
@@ -544,7 +796,7 @@ fn validate_weiroll_call_header(
         });
     }
     if crate::approval::has_packed_token_recipients(selector)
-        && crate::swap_batch::encode_lowering_call_calldata(call).is_err()
+        && crate::approval::has_unsafe_packed_token_recipients(call, selector)
     {
         return Err(crate::approval::public_multicall3_refusal(call_idx));
     }
@@ -557,19 +809,24 @@ fn validate_weiroll_call_header(
     Ok(selector)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows compilation buffers directly without allocating an intermediate wrapper"
+)]
 fn encode_weiroll_call_args(
     call_idx: usize,
     call: &LoweringCall,
     selector: [u8; 4],
     policy: &LoweringPolicy,
     call_return_slots: &[Option<(u8, ReturnDataShape)>],
+    word_slab: &mut BytesMut,
     state: &mut Vec<Bytes>,
     commitments: &mut Vec<SlotCommitment>,
 ) -> Result<SmallVec<[u8; 8]>, LoweringError> {
     let mut arg_descriptors: SmallVec<[u8; 8]> = SmallVec::new();
 
     if call.call_kind == CallKind::CallWithValue {
-        let val_bytes = Bytes::copy_from_slice(&call.native_value.to_be_bytes::<32>());
+        let val_bytes = alloc_word_bytes(word_slab, &call.native_value.to_be_bytes::<32>());
         let slot_idx = push_state_slot(
             state,
             commitments,
@@ -591,7 +848,7 @@ fn encode_weiroll_call_args(
                 let slot_idx = push_state_slot(
                     state,
                     commitments,
-                    Bytes::copy_from_slice(word.as_slice()),
+                    alloc_word_bytes(word_slab, &word.0),
                     *mutability,
                     effective_role,
                     ReturnDataShape::Fixed32,
@@ -618,7 +875,7 @@ fn encode_weiroll_call_args(
                 let slot_idx = push_state_slot(
                     state,
                     commitments,
-                    data.clone(),
+                    data.slice(..),
                     *mutability,
                     effective_role,
                     ReturnDataShape::DynamicBytes,

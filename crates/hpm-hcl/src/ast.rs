@@ -223,8 +223,8 @@ pub enum BlockKind {
     Unknown(Sym),
 }
 
-/// A `template` body is expanded in place of its `use`, so it holds what a file's top level holds
-/// ([`TOP_LEVEL_KINDS`]), plus `params`, which comes last.
+/// A `template` body is expanded in place of its `use`, so it holds what a file's top level holds,
+/// plus `params`, which comes last.
 const TEMPLATE_BODY_KINDS: &[BlockKind] = &[
     BlockKind::Workspace,
     BlockKind::Portfolio,
@@ -262,14 +262,130 @@ const TEMPLATE_BODY_KINDS: &[BlockKind] = &[
 ];
 
 /// Kinds that may appear at the top of a file: a template body without its trailing `params`.
-/// Which of them a given file accepts is a schema rule (a schema 1.x strategy or module, a schema
-/// 2.0.0 strategy, or a provider module).
+#[cfg(test)]
 const TOP_LEVEL_KINDS: &[BlockKind] = match TEMPLATE_BODY_KINDS.split_last() {
     Some((_params, top_level)) => top_level,
     None => &[],
 };
 
 impl BlockKind {
+    /// Resolves a top-level block keyword via direct match jump table (`None` if not top-level).
+    #[inline]
+    fn resolve_top_level(ident: &str) -> Option<Self> {
+        match ident {
+            "workspace" => Some(Self::Workspace),
+            "portfolio" => Some(Self::Portfolio),
+            "module" => Some(Self::Module),
+            "input" => Some(Self::Input),
+            "var" => Some(Self::Var),
+            "locals" => Some(Self::Locals),
+            "asset" => Some(Self::Asset),
+            "contract" => Some(Self::Contract),
+            "protocol" => Some(Self::Protocol),
+            "risk_mandate" => Some(Self::RiskMandate),
+            "read" => Some(Self::Read),
+            "position" => Some(Self::Position),
+            "template" => Some(Self::Template),
+            "use" => Some(Self::Use),
+            "output" => Some(Self::Output),
+            "deposit" => Some(Self::Action(ActionKind::Deposit)),
+            "update" => Some(Self::Action(ActionKind::Update)),
+            "withdraw" => Some(Self::Action(ActionKind::Withdraw)),
+            "swap" => Some(Self::Action(ActionKind::Swap)),
+            "claim" => Some(Self::Action(ActionKind::Claim)),
+            "borrow" => Some(Self::Action(ActionKind::Borrow)),
+            "repay" => Some(Self::Action(ActionKind::Repay)),
+            "bridge" => Some(Self::Action(ActionKind::Bridge)),
+            "call" => Some(Self::Action(ActionKind::Call)),
+            "account" => Some(Self::Account),
+            "recipient" => Some(Self::Recipient),
+            "policy" => Some(Self::Policy),
+            "interface" => Some(Self::Interface),
+            "deployment" => Some(Self::Deployment),
+            "object" => Some(Self::Object),
+            "resource" => Some(Self::Resource),
+            "venue" => Some(Self::Venue),
+            _ => None,
+        }
+    }
+
+    /// Resolves a known block keyword by its parent block (`None` at top level), returning `None`
+    /// when `ident` is unrecognized or not held by `parent`.
+    #[must_use]
+    pub fn resolve_known(ident: &str, parent: Option<Self>) -> Option<Self> {
+        match parent {
+            None => Self::resolve_top_level(ident),
+            Some(Self::Template) => {
+                if ident == "params" {
+                    Some(Self::Params)
+                } else {
+                    Self::resolve_top_level(ident)
+                }
+            }
+            Some(Self::Module | Self::Use | Self::Action(ActionKind::Update)) => {
+                (ident == "params").then_some(Self::Params)
+            }
+            Some(Self::Contract) => (ident == "facet").then_some(Self::Facet),
+            Some(Self::Protocol) => (ident == "discovery").then_some(Self::Discovery),
+            Some(Self::RiskMandate) => match ident {
+                "health" => Some(Self::Health),
+                "outflow_cap" => Some(Self::OutflowCap),
+                _ => None,
+            },
+            Some(Self::Position) => (ident == "compound").then_some(Self::Compound),
+            Some(Self::Policy | Self::Compound) => match ident {
+                "trigger" => Some(Self::Trigger),
+                "distribute" => Some(Self::Distribute),
+                _ => None,
+            },
+            Some(Self::Resource) => match ident {
+                "schema" => Some(Self::Schema),
+                "observe" => Some(Self::Observe),
+                "import" => Some(Self::Import),
+                "action" => Some(Self::Transition),
+                "valuation" => Some(Self::Valuation),
+                _ => None,
+            },
+            Some(Self::Observe) => match ident {
+                "read" => Some(Self::ReadV2),
+                "vars" => Some(Self::Vars),
+                "discover" => Some(Self::Discover),
+                "state" => Some(Self::State),
+                "drift" => Some(Self::Drift),
+                _ => None,
+            },
+            Some(Self::Import) => (ident == "refuse").then_some(Self::Refuse),
+            Some(Self::Transition) => match ident {
+                "vars" => Some(Self::Vars),
+                "quote" => Some(Self::Quote),
+                "call" => Some(Self::Call),
+                "precondition" => Some(Self::Precondition),
+                "gate" => Some(Self::Gate),
+                "yields_discovered" => Some(Self::YieldsDiscovered),
+                "binds" => Some(Self::Binds),
+                "verify" => Some(Self::Verify),
+                "settle" => Some(Self::Settle),
+                "estimate" => Some(Self::Estimate),
+                _ => None,
+            },
+            Some(Self::Settle) => match ident {
+                "gate" => Some(Self::Gate),
+                "call" => Some(Self::Call),
+                _ => None,
+            },
+            Some(Self::Call | Self::PerLeg) => (ident == "bound").then_some(Self::Bound),
+            Some(Self::Venue) => match ident {
+                "eligibility" => Some(Self::Eligibility),
+                "twap" => Some(Self::Twap),
+                "batch" => Some(Self::Batch),
+                "per_leg" => Some(Self::PerLeg),
+                _ => None,
+            },
+            Some(Self::Batch) => (ident == "command").then_some(Self::Command),
+            Some(_) => None,
+        }
+    }
+
     /// Resolves a block keyword by its parent block (`None` at the top of a file).
     ///
     /// A keyword resolves to the kind its parent holds under that name (see
@@ -278,12 +394,7 @@ impl BlockKind {
     /// top-level kinds a file accepts ([`crate::schema::check_block_tree`]).
     #[must_use]
     pub fn resolve(ident: &str, sym: Sym, parent: Option<Self>) -> Self {
-        let candidates = parent.map_or(TOP_LEVEL_KINDS, Self::nested_kinds);
-        candidates
-            .iter()
-            .copied()
-            .find(|kind| kind.keyword() == Some(ident))
-            .unwrap_or(Self::Unknown(sym))
+        Self::resolve_known(ident, parent).unwrap_or(Self::Unknown(sym))
     }
 
     /// The kind some parent holds under `ident`, for a keyword found where its parent does not
@@ -291,10 +402,44 @@ impl BlockKind {
     /// that keyword.
     #[must_use]
     pub(crate) fn misplaced(ident: &str) -> Option<Self> {
-        ALL_KNOWN_KINDS
-            .iter()
-            .copied()
-            .find(|kind| kind.keyword() == Some(ident))
+        if let Some(top) = Self::resolve_top_level(ident) {
+            return Some(top);
+        }
+        match ident {
+            "discovery" => Some(Self::Discovery),
+            "health" => Some(Self::Health),
+            "params" => Some(Self::Params),
+            "facet" => Some(Self::Facet),
+            "compound" => Some(Self::Compound),
+            "trigger" => Some(Self::Trigger),
+            "distribute" => Some(Self::Distribute),
+            "outflow_cap" => Some(Self::OutflowCap),
+            "schema" => Some(Self::Schema),
+            "observe" => Some(Self::Observe),
+            "state" => Some(Self::State),
+            "drift" => Some(Self::Drift),
+            "discover" => Some(Self::Discover),
+            "import" => Some(Self::Import),
+            "refuse" => Some(Self::Refuse),
+            "action" => Some(Self::Transition),
+            "bound" => Some(Self::Bound),
+            "precondition" => Some(Self::Precondition),
+            "gate" => Some(Self::Gate),
+            "vars" => Some(Self::Vars),
+            "quote" => Some(Self::Quote),
+            "yields_discovered" => Some(Self::YieldsDiscovered),
+            "binds" => Some(Self::Binds),
+            "verify" => Some(Self::Verify),
+            "settle" => Some(Self::Settle),
+            "estimate" => Some(Self::Estimate),
+            "valuation" => Some(Self::Valuation),
+            "eligibility" => Some(Self::Eligibility),
+            "twap" => Some(Self::Twap),
+            "batch" => Some(Self::Batch),
+            "per_leg" => Some(Self::PerLeg),
+            "command" => Some(Self::Command),
+            _ => None,
+        }
     }
 
     /// The kinds this block may hold as nested blocks.
@@ -732,6 +877,37 @@ impl AstArena {
         Self::default()
     }
 
+    /// Creates an [`AstArena`] with backing vectors pre-sized proportionally to `src_len` bytes,
+    /// eliminating repeated `RawVec` reallocations during CST lowering.
+    #[must_use]
+    pub fn with_source_len(src_len: usize) -> Self {
+        if src_len == 0 {
+            return Self::default();
+        }
+        // Cap pre-allocation hint at 1 MiB so adversarial oversized inputs cannot trigger huge
+        // upfront reservations before parsing rejects them.
+        let capped = src_len.min(1_048_576);
+        let blocks_cap = (capped / 96).clamp(4, 8_192);
+        let top_blocks_cap = (capped / 128).clamp(4, 4_096);
+        let attrs_cap = (capped / 28).clamp(8, 16_384);
+        let exprs_cap = (capped / 20).clamp(16, 32_768);
+        let items_cap = (capped / 48).clamp(8, 16_384);
+        Self {
+            strings: StringPool::new(),
+            top_blocks: Vec::with_capacity(top_blocks_cap),
+            top_attrs: Vec::new(),
+            blocks: Vec::with_capacity(blocks_cap),
+            attrs: Vec::with_capacity(attrs_cap),
+            exprs: Vec::with_capacity(exprs_cap),
+            expr_ids: Vec::with_capacity(items_cap),
+            object_entries: Vec::with_capacity(blocks_cap),
+            traversal_ops: Vec::with_capacity(items_cap),
+            labels: Vec::with_capacity(blocks_cap),
+            child_blocks: Vec::with_capacity(top_blocks_cap),
+            child_attrs: Vec::with_capacity(attrs_cap),
+        }
+    }
+
     /// Interns `s` into the embedded [`StringPool`].
     ///
     /// # Errors
@@ -958,6 +1134,7 @@ fn push_range<T: Copy>(dest: &mut Vec<T>, items: &[T]) -> Result<RangeSlice, Dom
 
 /// Every known block kind. `tests::exhaustive` fails to compile when a variant is added, until it
 /// is listed here too.
+#[cfg(test)]
 pub(crate) const ALL_KNOWN_KINDS: [BlockKind; 66] = [
     BlockKind::Workspace,
     BlockKind::Portfolio,
@@ -1219,5 +1396,53 @@ mod tests {
             Some((&BlockKind::Params, TOP_LEVEL_KINDS)),
             "the top-level kinds are the template body without its trailing `params`"
         );
+    }
+
+    #[test]
+    fn resolve_match_table_agrees_with_nested_kinds_for_every_parent_and_keyword() {
+        let sym = hpm_domain::Sym(42);
+        let all_keywords: Vec<&str> = ALL_KNOWN_KINDS
+            .iter()
+            .filter_map(|k| k.keyword())
+            .chain(["unknown_block", "", "params", "call", "read", "action"])
+            .collect();
+
+        for parent in ALL_KNOWN_KINDS.iter().map(|&k| Some(k)).chain([None]) {
+            let candidates = parent.map_or(TOP_LEVEL_KINDS, BlockKind::nested_kinds);
+            for &kw in &all_keywords {
+                let expected = candidates
+                    .iter()
+                    .copied()
+                    .find(|kind| kind.keyword() == Some(kw))
+                    .unwrap_or(BlockKind::Unknown(sym));
+                assert_eq!(
+                    BlockKind::resolve(kw, sym, parent),
+                    expected,
+                    "match-table resolve diverged for `{kw}` under {parent:?}"
+                );
+            }
+        }
+
+        for &kw in &all_keywords {
+            let expected_misplaced = ALL_KNOWN_KINDS
+                .iter()
+                .copied()
+                .find(|kind| kind.keyword() == Some(kw));
+            assert_eq!(
+                BlockKind::misplaced(kw).and_then(BlockKind::keyword),
+                expected_misplaced.and_then(BlockKind::keyword),
+                "match-table misplaced diverged for `{kw}`"
+            );
+        }
+    }
+
+    #[test]
+    fn with_source_len_handles_zero_typical_and_oversized_inputs() {
+        let empty = super::AstArena::with_source_len(0);
+        assert_eq!(empty.block_count(), 0, "empty arena has zero blocks");
+        let normal = super::AstArena::with_source_len(8_192);
+        assert_eq!(normal.block_count(), 0, "fresh arena has zero blocks");
+        let capped = super::AstArena::with_source_len(64 * 1024 * 1024);
+        assert_eq!(capped.block_count(), 0, "capped arena has zero blocks");
     }
 }

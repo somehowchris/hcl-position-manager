@@ -15,12 +15,13 @@ use crate::dag::{AmountResolution, BorrowCapEnforcement, FlowDagArena, FlowNodeP
 use crate::error::FlowGraphError;
 use crate::passes::{
     BundleGuardRequirement, FlowPlannerConfig, OptimizationAccumulator, PlannedBundle,
-    PreAsyncDecision, RewriteWitness, SwapConsolidation,
-    cross_chain::{compute_pre_lowering_bundle_digest, run_pass5_cross_chain},
-    netting::run_pass2_netting,
-    pooling::run_pass1_pooling,
-    serialization::run_pass4_serialization,
-    swap_merge::run_pass3_swap_merge,
+    PreAsyncDecision, RewriteWitness, SwapConsolidation, TopologyChange,
+    cross_chain::{compute_pre_lowering_bundle_digest, run_pass5_cross_chain_with_topo},
+    netting::run_pass2_netting_tracked,
+    pooling::run_pass1_pooling_tracked,
+    serialization::run_pass4_serialization_with_topo,
+    swap_merge::run_pass3_swap_merge_with_topo,
+    write_asset_id,
 };
 
 /// Complete output emitted by [`FlowPlanner::plan`], pairing the exact `hpm_domain::PlanResponse`
@@ -116,7 +117,7 @@ impl FlowPlanner {
             .program_id()
             .unwrap_or_else(|| compute_arena_program_id(&arena));
         arena.set_program_id(program_id);
-        let _ = arena.topo_order_verified()?;
+        let mut cached_topo = Some(arena.topo_order_verified()?);
         let _blocked = arena.propagate_branch_failures();
 
         let mut acc = OptimizationAccumulator {
@@ -125,21 +126,28 @@ impl FlowPlanner {
         };
 
         // Pass 1: Read, Approval & Claim Pooling
-        run_pass1_pooling(&mut arena, &self.config, &mut acc)?;
+        if run_pass1_pooling_tracked(&mut arena, &self.config, &mut acc)? == TopologyChange::Mutated
+        {
+            cached_topo = None;
+        }
 
         // Pass 2: Opposing-Flow Netting (Kernel-verified RewriteWitness + FC-06)
-        run_pass2_netting(&mut arena, &self.config, &mut acc)?;
+        if run_pass2_netting_tracked(&mut arena, &self.config, &mut acc)? == TopologyChange::Mutated
+        {
+            cached_topo = None;
+        }
 
         // Pass 3: Unified Multi-Position Swap Consolidation
-        run_pass3_swap_merge(&mut arena, &self.config, &mut acc)?;
+        run_pass3_swap_merge_with_topo(&mut arena, &self.config, &mut acc, &mut cached_topo)?;
 
         // Pass 4: Intra-Batch Race & Health-Factor Serialization (verified via hpm-kernel)
-        let _ = run_pass4_serialization(&mut arena, &self.config, &mut acc)?;
+        run_pass4_serialization_with_topo(&mut arena, &self.config, &mut acc, &mut cached_topo)?;
 
         // Pass 5: Cross-Chain Minimum-Movement & Async Boundary Splitting
-        let topo_order = run_pass5_cross_chain(&mut arena, &self.config, &mut acc)?;
+        let topo_order =
+            run_pass5_cross_chain_with_topo(&mut arena, &self.config, &mut acc, &mut cached_topo)?;
 
-        let (diag_envelope, ready_for_simulation) = build_plan_diagnostics(&arena, &acc);
+        let (diag_envelope, ready_for_simulation) = build_plan_diagnostics(&arena, &mut acc);
 
         let nodes: Vec<FlowNode> = arena
             .vertices()
@@ -151,7 +159,7 @@ impl FlowPlanner {
             .iter()
             .map(crate::dag::FlowGraphEdge::to_dto)
             .collect();
-        let optimization_summary = acc.to_summary();
+        let optimization_summary = acc.take_summary();
 
         let dag = ExecutionDag {
             nodes,
@@ -203,7 +211,7 @@ impl FlowPlanner {
 
 fn build_plan_diagnostics(
     arena: &FlowDagArena,
-    acc: &OptimizationAccumulator,
+    acc: &mut OptimizationAccumulator,
 ) -> (DiagnosticEnvelope, bool) {
     let any_failed_or_blocked = arena
         .vertices()
@@ -221,7 +229,7 @@ fn build_plan_diagnostics(
     });
 
     let mut diag_envelope = DiagnosticEnvelope::new();
-    for d in acc.diagnostics.iter().cloned() {
+    for d in core::mem::take(&mut acc.diagnostics) {
         diag_envelope.push(d);
     }
 
@@ -561,9 +569,9 @@ fn compute_arena_program_id(arena: &FlowDagArena) -> ProgramId {
             w.write_u8(0);
         }
         if let Some(min_out) = &v.min_amount_out {
-            w.write_u8(1)
-                .write_str(&format!("{}", min_out.asset))
-                .write_str(&min_out.amount_raw);
+            w.write_u8(1);
+            write_asset_id(&mut w, min_out.asset);
+            w.write_str(&min_out.amount_raw);
         } else {
             w.write_u8(0);
         }
@@ -623,12 +631,11 @@ pub fn compute_plan_id(
     summary: &hpm_domain::OptimizationSummary,
 ) -> PlanId {
     let mut w = CanonicalWriter::new("hpm.dev/v1/execution-plan");
-    w.write_str(SCHEMA_VERSION)
-        .write_u8(match strategy {
-            AsyncExecutionStrategy::ParallelPreAsync => 0,
-            AsyncExecutionStrategy::SequentialSourceFirst => 1,
-        })
-        .write_str(&base_currency.to_string());
+    w.write_str(SCHEMA_VERSION).write_u8(match strategy {
+        AsyncExecutionStrategy::ParallelPreAsync => 0,
+        AsyncExecutionStrategy::SequentialSourceFirst => 1,
+    });
+    write_asset_id(&mut w, base_currency);
 
     w.write_u32(u32::try_from(dag.nodes.len()).unwrap_or(u32::MAX));
     for node in &dag.nodes {
@@ -645,16 +652,16 @@ pub fn compute_plan_id(
             w.write_u8(0);
         }
         if let Some(min_out) = &node.min_amount_out {
-            w.write_u8(1)
-                .write_str(&format!("{}", min_out.asset))
-                .write_str(&min_out.amount_raw);
+            w.write_u8(1);
+            write_asset_id(&mut w, min_out.asset);
+            w.write_str(&min_out.amount_raw);
         } else {
             w.write_u8(0);
         }
         w.write_u32(u32::try_from(node.token_out.len()).unwrap_or(u32::MAX));
         for tok in &node.token_out {
-            w.write_str(&format!("{}", tok.asset))
-                .write_str(&tok.amount_raw);
+            write_asset_id(&mut w, tok.asset);
+            w.write_str(&tok.amount_raw);
         }
     }
 

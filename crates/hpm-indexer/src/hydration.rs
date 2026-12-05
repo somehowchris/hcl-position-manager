@@ -1119,51 +1119,50 @@ pub async fn hydrate_pool_snapshot_with_store(
         )
         .await?;
 
-    let bancor = native::read_bancor_states(
-        client,
-        header,
-        spans
-            .iter()
-            .filter_map(|span| native::bancor_key(span.seed)),
-    )
-    .await?;
-    let solidly_fees = native::read_solidly_fees(
-        client,
-        header,
-        spans.iter().filter_map(|span| {
-            let PoolSeed::AeroV2 {
-                address,
-                curve_kind,
-                ..
-            } = span.seed
-            else {
-                return None;
-            };
-            let factory = span.meta?.venue_anchor.to_address();
-            Some((
-                span.start,
-                factory,
-                *address,
-                *curve_kind == SolidlyCurveKind::Stable,
-            ))
-        }),
-    )
-    .await?;
-    let curve_metadata = curve::read_curve_metadata(
-        client,
-        header,
-        spans.iter().filter_map(|span| {
-            let PoolSeed::CurveNg { address, .. } = span.seed else {
-                return None;
-            };
-            Some((
-                *address,
-                span.meta.map(|meta| meta.venue_anchor.to_address()),
-            ))
-        }),
-    )
-    .await?;
-    let hook_reads = hydrate_balancer_hooks(client, header, &spans, &pass1_results).await?;
+    let (bancor, solidly_fees, curve_metadata, hook_reads) = tokio::try_join!(
+        native::read_bancor_states(
+            client,
+            header,
+            spans
+                .iter()
+                .filter_map(|span| native::bancor_key(span.seed)),
+        ),
+        native::read_solidly_fees(
+            client,
+            header,
+            spans.iter().filter_map(|span| {
+                let PoolSeed::AeroV2 {
+                    address,
+                    curve_kind,
+                    ..
+                } = span.seed
+                else {
+                    return None;
+                };
+                let factory = span.meta?.venue_anchor.to_address();
+                Some((
+                    span.start,
+                    factory,
+                    *address,
+                    *curve_kind == SolidlyCurveKind::Stable,
+                ))
+            }),
+        ),
+        curve::read_curve_metadata(
+            client,
+            header,
+            spans.iter().filter_map(|span| {
+                let PoolSeed::CurveNg { address, .. } = span.seed else {
+                    return None;
+                };
+                Some((
+                    *address,
+                    span.meta.map(|meta| meta.venue_anchor.to_address()),
+                ))
+            }),
+        ),
+        hydrate_balancer_hooks(client, header, &spans, &pass1_results),
+    )?;
 
     // 5. Decode Pass 1 responses into intermediate hydrated pool records + orthogonal PoolVenueMeta.
     let tables = TokenTables {

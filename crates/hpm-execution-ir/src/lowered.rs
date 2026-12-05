@@ -1092,24 +1092,57 @@ impl LoweredBundle {
     }
 }
 
+fn validate_single_code_pin(pin: &SealedCodePin) -> Result<(), IrError> {
+    if is_empty_or_zero_hash(pin.expected_runtime_codehash) {
+        return Err(IrError::InvalidSealedBundle(format!(
+            "sealed code pin for {} has zero or empty runtime codehash",
+            pin.address
+        )));
+    }
+    validate_sealed_proxy_expectation(pin.address, &pin.proxy)
+}
+
 fn validate_sealed_code_pins(pins: &[SealedCodePin]) -> Result<(), IrError> {
-    let mut seen_pins: BTreeMap<Address, &SealedCodePin> = BTreeMap::new();
-    for pin in pins {
-        if is_empty_or_zero_hash(pin.expected_runtime_codehash) {
-            return Err(IrError::InvalidSealedBundle(format!(
-                "sealed code pin for {} has zero or empty runtime codehash",
-                pin.address
-            )));
-        }
-        validate_sealed_proxy_expectation(pin.address, &pin.proxy)?;
-        if let Some(prev) = seen_pins.insert(pin.address, pin)
-            && *prev != *pin
+    // Fast path: when pins are strictly sorted by address (`prev < pin.address`), uniqueness is
+    // proven in a single O(N) pass with zero heap allocations.
+    let mut prev_addr: Option<Address> = None;
+    for (idx, pin) in pins.iter().enumerate() {
+        validate_single_code_pin(pin)?;
+        if let Some(prev) = prev_addr
+            && prev >= pin.address
         {
-            return Err(IrError::InvalidSealedBundle(format!(
-                "contradictory duplicate sealed_code_pins for {}",
-                pin.address
-            )));
+            // Fallback for unsorted or duplicate-address slices, preserving exact validation and
+            // contradiction-detection order from `idx` onward.
+            let mut seen_pins: BTreeMap<Address, &SealedCodePin> = BTreeMap::new();
+            if let Some(prefix) = pins.get(..idx) {
+                for prior in prefix {
+                    seen_pins.insert(prior.address, prior);
+                }
+            }
+            if let Some(prev_pin) = seen_pins.insert(pin.address, pin)
+                && *prev_pin != *pin
+            {
+                return Err(IrError::InvalidSealedBundle(format!(
+                    "contradictory duplicate sealed_code_pins for {}",
+                    pin.address
+                )));
+            }
+            if let Some(rest) = pins.get(idx.saturating_add(1)..) {
+                for later in rest {
+                    validate_single_code_pin(later)?;
+                    if let Some(prev_pin) = seen_pins.insert(later.address, later)
+                        && *prev_pin != *later
+                    {
+                        return Err(IrError::InvalidSealedBundle(format!(
+                            "contradictory duplicate sealed_code_pins for {}",
+                            later.address
+                        )));
+                    }
+                }
+            }
+            return Ok(());
         }
+        prev_addr = Some(pin.address);
     }
     Ok(())
 }
@@ -1263,4 +1296,90 @@ fn validate_postcondition_commitment(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{Address, B256};
+
+    use super::{SealedCodePin, SealedProxyExpectation, validate_sealed_code_pins};
+    use crate::graph::IrError;
+
+    fn plain_pin(byte: u8, hash_byte: u8) -> SealedCodePin {
+        SealedCodePin {
+            address: Address::repeat_byte(byte),
+            expected_runtime_codehash: B256::repeat_byte(hash_byte),
+            proxy: SealedProxyExpectation::None,
+            invoked_selectors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn validate_sealed_code_pins_handles_sorted_fast_path_and_unsorted_fallback() {
+        // Empty and strictly sorted slices pass via zero-alloc fast path.
+        assert!(validate_sealed_code_pins(&[]).is_ok());
+        assert!(
+            validate_sealed_code_pins(&[
+                plain_pin(0x01, 0xaa),
+                plain_pin(0x02, 0xbb),
+                plain_pin(0x03, 0xcc),
+            ])
+            .is_ok()
+        );
+
+        // Unsorted distinct pins pass via fallback.
+        assert!(
+            validate_sealed_code_pins(&[
+                plain_pin(0x03, 0xcc),
+                plain_pin(0x01, 0xaa),
+                plain_pin(0x02, 0xbb),
+            ])
+            .is_ok()
+        );
+
+        // Identical duplicate pin is allowed.
+        assert!(
+            validate_sealed_code_pins(&[
+                plain_pin(0x01, 0xaa),
+                plain_pin(0x02, 0xbb),
+                plain_pin(0x01, 0xaa),
+            ])
+            .is_ok()
+        );
+
+        // Contradictory duplicate (both adjacent and non-adjacent) fails closed.
+        let adj_dup = validate_sealed_code_pins(&[plain_pin(0x01, 0xaa), plain_pin(0x01, 0xbb)]);
+        assert!(matches!(adj_dup, Err(IrError::InvalidSealedBundle(_))));
+
+        let far_dup = validate_sealed_code_pins(&[
+            plain_pin(0x01, 0xaa),
+            plain_pin(0x02, 0xcc),
+            plain_pin(0x01, 0xbb),
+        ]);
+        assert!(matches!(far_dup, Err(IrError::InvalidSealedBundle(_))));
+
+        // Zero codehash fails in both sorted fast path and unsorted tail.
+        let bad_sorted = validate_sealed_code_pins(&[
+            plain_pin(0x01, 0xaa),
+            SealedCodePin {
+                address: Address::repeat_byte(0x02),
+                expected_runtime_codehash: B256::ZERO,
+                proxy: SealedProxyExpectation::None,
+                invoked_selectors: Vec::new(),
+            },
+        ]);
+        assert!(matches!(bad_sorted, Err(IrError::InvalidSealedBundle(_))));
+
+        let bad_unsorted = validate_sealed_code_pins(&[
+            plain_pin(0x03, 0xaa),
+            plain_pin(0x01, 0xbb),
+            SealedCodePin {
+                address: Address::repeat_byte(0x02),
+                expected_runtime_codehash: B256::ZERO,
+                proxy: SealedProxyExpectation::None,
+                invoked_selectors: Vec::new(),
+            },
+        ]);
+        assert!(matches!(bad_unsorted, Err(IrError::InvalidSealedBundle(_))));
+    }
 }

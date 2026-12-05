@@ -259,15 +259,22 @@ rules:
     severity: ERROR
     message: >-
       Simulation integrity violation (TM-22): disabling EIP-3607, base-fee,
-      balance, or block gas-limit checks invalidates REVM fidelity.
+      balance, or block gas-limit checks invalidates REVM / evm2 fidelity.
     metadata:
       category: security
       hpm_spec: "SPEC-03 / TM-22"
-    pattern-regex: '(disable_eip3607|disable_base_fee|disable_balance_check|disable_block_gas_limit)\s*=\s*true'
+    patterns:
+      - pattern-either:
+          - pattern-regex: '^(?:[^/\n]|/(?!/))*\b(?:disable_eip3607|disable_base_fee|disable_balance_check|disable_block_gas_limit)\s*=\s*true[^\n]*'
+          - pattern-regex: '^(?:[^/\n]|/(?!/))*\.remove\s*\([^;)]*\bEvmFeatures::(?:EIP3607|BASE_FEE_CHECK|BALANCE_CHECK|BLOCK_GAS_LIMIT_CHECK)\b[^;)]*\)'
+          - pattern-regex: '^(?:[^/\n]|/(?!/))*\.set\s*\([^;)]*\bEvmFeatures::(?:EIP3607|BASE_FEE_CHECK|BALANCE_CHECK|BLOCK_GAS_LIMIT_CHECK)\b[^;)]*,\s*false\s*\)'
+          - pattern-regex: '^(?:[^/\n]|/(?!/))*!\s*(?:\(\s*(?:(?:\w+::)*EvmFeatures::[A-Z0-9_]+\s*\|\s*)*)?(?:\w+::)*EvmFeatures::(?:EIP3607|BASE_FEE_CHECK|BALANCE_CHECK|BLOCK_GAS_LIMIT_CHECK)\b'
+      - pattern-not-regex: '\A[ \t]*(?://|\*(?=[\s/]|$)|/\*(?![^\n]*\*/[^\n]*\S))'
     paths:
       include:
         - "crates/hpm-sim/**"
         - "crates/hpm-runtime/**"
+        - "crates/hpm-exex-*/**"
 
   - id: hpm-rust-no-broadcast-channel-for-execution
     languages: [rust]

@@ -24,11 +24,20 @@ use redb::{
 use serde::de::DeserializeOwned;
 
 use super::codec::{
-    EARMARK_KEY_LEN, EarmarkRow, ID_KEY_LEN, PendingRow, SCHEMA_VERSION_KEY, STORE_SCHEMA_VERSION,
-    WorkspaceEntry, binding_key, binding_prefix, chain_prefix, check_version, decode,
-    earmark_chain_bounds, earmark_key, encode, pending_key, run_key, workspace_key,
+    EARMARK_KEY_LEN, EarmarkRow, HOLDER_EARMARK_KEY_LEN, HOLDER_ID_KEY_LEN, ID_KEY_LEN,
+    INDEX_SCHEMA_VERSION, INDEX_VERSION_KEY, LANDED_PENDING_KEY_LEN, PendingRow,
+    RESERVED_EARMARK_KEY_LEN, SCHEMA_VERSION_KEY, STORE_SCHEMA_VERSION, WorkspaceEntry,
+    active_run_holder_bounds, active_run_id_from_key, active_run_key, binding_key, binding_prefix,
+    chain_prefix, check_version, decode, earmark_chain_bounds, earmark_key,
+    earmark_key_from_holder_index, earmark_key_from_reserved_index, encode, holder_earmark_bounds,
+    holder_earmark_key, holder_id_bounds, holder_id_key, id_from_holder_id_key, landed_pending_key,
+    pending_key, reserved_earmark_bounds, reserved_earmark_key, run_key, workspace_key,
 };
-use super::tables::{BINDINGS, EARMARKS, META, PENDING, RUNS, create_all};
+use super::tables::{
+    BINDINGS, EARMARKS, IDX_ACTIVE_EARMARKS, IDX_ACTIVE_RUNS, IDX_HOLDER_EARMARKS,
+    IDX_HOLDER_PENDING, IDX_HOLDER_RUNS, IDX_INFLIGHT_PENDING, IDX_LANDED_PENDING,
+    IDX_RESERVED_EARMARKS, META, PENDING, RUNS, create_all,
+};
 use super::{
     ConservationBreach, PendingStateKind, PolicyRefusal, RecordRefusal, RunRefusal, StateError,
     StoreItem, Table,
@@ -84,17 +93,45 @@ impl StateStore {
             let fresh =
                 txn.list_tables()?.next().is_none() && txn.list_multimap_tables()?.next().is_none();
             create_all(txn)?;
-            let mut meta = txn.open_table(META)?;
-            match stored_version(&meta)? {
-                Some(version) => check_version(StoreItem::Store, version),
-                None if fresh => put(
+            let needs_backfill = {
+                let mut meta = txn.open_table(META)?;
+                match stored_version(&meta)? {
+                    Some(version) => {
+                        check_version(StoreItem::Store, version)?;
+                        stored_index_version(&meta)? != Some(INDEX_SCHEMA_VERSION)
+                    }
+                    None if fresh => {
+                        put(
+                            &mut meta,
+                            Table::Meta,
+                            SCHEMA_VERSION_KEY,
+                            &STORE_SCHEMA_VERSION,
+                        )?;
+                        put(
+                            &mut meta,
+                            Table::Meta,
+                            INDEX_VERSION_KEY,
+                            &INDEX_SCHEMA_VERSION,
+                        )?;
+                        false
+                    }
+                    None => {
+                        check_version(StoreItem::Store, 0)?;
+                        false
+                    }
+                }
+            };
+            if needs_backfill {
+                backfill_indexes(txn)?;
+                let mut meta = txn.open_table(META)?;
+                put(
                     &mut meta,
                     Table::Meta,
-                    SCHEMA_VERSION_KEY,
-                    &STORE_SCHEMA_VERSION,
-                ),
-                None => check_version(StoreItem::Store, 0),
+                    INDEX_VERSION_KEY,
+                    &INDEX_SCHEMA_VERSION,
+                )?;
             }
+            Ok(())
         })?;
         Ok(store)
     }
@@ -107,20 +144,45 @@ impl StateStore {
     /// Storage, decoding and version failures.
     pub fn snapshot(&self, chain: Chain, holder: Address) -> Result<StateSnapshot, StateError> {
         self.read(|txn| {
-            let pending = all_rows::<_, PendingRow>(&txn.open_table(PENDING)?)?
-                .into_iter()
-                .map(|row| row.record)
-                .filter(|record| record.chain == chain && record.holder == holder)
-                .collect();
-            let earmarks = chain_earmarks(&txn.open_table(EARMARKS)?, chain)?
-                .into_iter()
-                .filter(|row| row.holder == holder)
-                .map(|row| row.record)
-                .collect();
-            let runs = all_rows::<_, ApplyRun>(&txn.open_table(RUNS)?)?
-                .into_iter()
-                .filter(|run| run_holder(run) == holder && run.artifact.blocks.contains_key(&chain))
-                .collect();
+            let pending_table = txn.open_table(PENDING)?;
+            let pending_idx = txn.open_table(IDX_HOLDER_PENDING)?;
+            let (p_first, p_last) = holder_id_bounds(chain, holder);
+            let mut pending = Vec::new();
+            for entry in pending_idx.range(&p_first..=&p_last)? {
+                let (idx_key, _) = entry?;
+                if let Some(pk) = id_from_holder_id_key(idx_key.value())
+                    && let Some(row) = get_row::<_, PendingRow>(&pending_table, &pk)?
+                {
+                    pending.push(row.record);
+                }
+            }
+
+            let earmarks_table = txn.open_table(EARMARKS)?;
+            let earmarks_idx = txn.open_table(IDX_HOLDER_EARMARKS)?;
+            let (e_first, e_last) = holder_earmark_bounds(chain, holder);
+            let mut earmarks = Vec::new();
+            for entry in earmarks_idx.range(&e_first..=&e_last)? {
+                let (idx_key, _) = entry?;
+                if let Some(ek) = earmark_key_from_holder_index(idx_key.value())
+                    && let Some(row) = get_row::<_, EarmarkRow>(&earmarks_table, &ek)?
+                {
+                    earmarks.push(row.record);
+                }
+            }
+
+            let runs_table = txn.open_table(RUNS)?;
+            let runs_idx = txn.open_table(IDX_HOLDER_RUNS)?;
+            let (r_first, r_last) = holder_id_bounds(chain, holder);
+            let mut runs = Vec::new();
+            for entry in runs_idx.range(&r_first..=&r_last)? {
+                let (idx_key, _) = entry?;
+                if let Some(rk) = id_from_holder_id_key(idx_key.value())
+                    && let Some(run) = get_row::<_, ApplyRun>(&runs_table, &rk)?
+                {
+                    runs.push(run);
+                }
+            }
+
             Ok(StateSnapshot {
                 bindings: holder_bindings(&txn.open_table(BINDINGS)?, chain, holder)?,
                 pending,
@@ -142,7 +204,8 @@ impl StateStore {
         check_new_run(run)?;
         self.write(|txn| {
             let mut runs = txn.open_table(RUNS)?;
-            if let Some(stored) = get_row::<_, ApplyRun>(&runs, &run_key(&run.run))? {
+            let rk = run_key(&run.run);
+            if let Some(stored) = get_row::<_, ApplyRun>(&runs, &rk)? {
                 return if stored == *run {
                     Ok(())
                 } else {
@@ -150,16 +213,21 @@ impl StateStore {
                 };
             }
             let holder = run_holder(run);
-            if let Some(active) = all_rows::<_, ApplyRun>(&runs)?
-                .into_iter()
-                .find(|stored| run_holder(stored) == holder && is_open(&stored.state))
-            {
-                return Err(StateError::RunActive {
-                    holder,
-                    active: active.run,
-                });
+            let mut active_runs = txn.open_table(IDX_ACTIVE_RUNS)?;
+            let (first, last) = active_run_holder_bounds(holder);
+            if let Some(entry) = active_runs.range(&first..=&last)?.next() {
+                let (idx_key, _) = entry?;
+                if let Some(active) = active_run_id_from_key(idx_key.value()) {
+                    return Err(StateError::RunActive { holder, active });
+                }
             }
-            put(&mut runs, Table::Runs, &run_key(&run.run), run)
+            put(&mut runs, Table::Runs, &rk, run)?;
+            active_runs.insert(&active_run_key(holder, run.run), ())?;
+            let mut holder_runs = txn.open_table(IDX_HOLDER_RUNS)?;
+            for &chain in run.artifact.blocks.keys() {
+                holder_runs.insert(&holder_id_key(chain, holder, rk), ())?;
+            }
+            Ok(())
         })
     }
 
@@ -192,11 +260,15 @@ impl StateStore {
             check_run_advance(&stored, next_step, &state)?;
             check_steps_landed(&txn.open_table(PENDING)?, &stored, next_step, &state)?;
             let ended = !is_open(&state);
+            let holder = run_holder(&stored);
             stored.next_step = next_step;
             stored.state = state;
             put(&mut runs, Table::Runs, &run_key(&run), &stored)?;
             if ended {
-                release_held(&mut txn.open_table(EARMARKS)?, run)?;
+                txn.open_table(IDX_ACTIVE_RUNS)?
+                    .remove(&active_run_key(holder, run))?;
+                let mut earmarks = EarmarkTables::open(txn)?;
+                release_held(&mut earmarks, run)?;
             }
             Ok(())
         })
@@ -237,7 +309,14 @@ impl StateStore {
                 Some(stored) if stored.record.state != PendingState::Abandoned => {
                     Err(StateError::PendingExists(rec.executable))
                 }
-                Some(_) | None => put(&mut pending, Table::Pending, &key, &PendingRow::new(rec)),
+                Some(_) | None => {
+                    put(&mut pending, Table::Pending, &key, &PendingRow::new(rec))?;
+                    let hk = holder_id_key(rec.chain, rec.holder, key);
+                    txn.open_table(IDX_HOLDER_PENDING)?.insert(&hk, ())?;
+                    txn.open_table(IDX_INFLIGHT_PENDING)?
+                        .insert(&hk, &run_key(&rec.run))?;
+                    Ok(())
+                }
             }
         })
     }
@@ -273,9 +352,13 @@ impl StateStore {
                     to: PendingStateKind::of(&state),
                 });
             }
+            let old_landed = landed_at(&row);
             row.trail = row.trail.follow(&state);
             row.record.state = state;
-            put(&mut pending, Table::Pending, &key, &row)
+            put(&mut pending, Table::Pending, &key, &row)?;
+            let mut inflight = txn.open_table(IDX_INFLIGHT_PENDING)?;
+            let mut landed = txn.open_table(IDX_LANDED_PENDING)?;
+            sync_pending_indexes(&mut inflight, &mut landed, old_landed, &row)
         })
     }
 
@@ -325,16 +408,23 @@ impl StateStore {
                     });
                 }
             };
+            let old_landed = landed_at(&row);
             let receipt = Receipt {
                 record: &row.record,
                 tx_hash,
                 outcome,
             };
             row.destroyed = settle_bindings(txn, &receipt)?;
-            settle_earmarks(&mut txn.open_table(EARMARKS)?, &receipt)?;
+            {
+                let mut earmarks = EarmarkTables::open(txn)?;
+                settle_earmarks(&mut earmarks, &receipt)?;
+            }
             row.record.state = to;
             row.trail.block_hash = Some(outcome.block_hash);
-            put(&mut pending, Table::Pending, &key, &row)
+            put(&mut pending, Table::Pending, &key, &row)?;
+            let mut inflight = txn.open_table(IDX_INFLIGHT_PENDING)?;
+            let mut landed = txn.open_table(IDX_LANDED_PENDING)?;
+            sync_pending_indexes(&mut inflight, &mut landed, old_landed, &row)
         })
     }
 
@@ -433,11 +523,12 @@ impl StateStore {
         }
         self.write(|txn| {
             let holder = open_run_holder(txn, run)?;
-            let mut earmarks = txn.open_table(EARMARKS)?;
+            let mut earmarks = EarmarkTables::open(txn)?;
             for &(key, amount) in take {
-                let mut row = holder_earmark(&earmarks, holder, &key)?;
+                let mut row = holder_earmark(&earmarks.primary, holder, &key)?;
+                let prev_reserved = row.record.reserved.map(|(by, _)| by);
                 row.record = reserve(row.record, run, amount)?;
-                put_earmark(&mut earmarks, &row)?;
+                earmarks.put_row(&row, prev_reserved)?;
             }
             Ok(())
         })
@@ -450,7 +541,10 @@ impl StateStore {
     ///
     /// Storage, decoding and version failures.
     pub fn release_reservations(&self, run: RunId) -> Result<(), StateError> {
-        self.write(|txn| release_held(&mut txn.open_table(EARMARKS)?, run))
+        self.write(|txn| {
+            let mut earmarks = EarmarkTables::open(txn)?;
+            release_held(&mut earmarks, run)
+        })
     }
 
     /// Applies a run's state-only operations in one transaction (DD-39): `Unmanage` marks a
@@ -792,6 +886,201 @@ pub(super) fn stored_version(
         .transpose()
 }
 
+/// The store's `meta.index_version`, if it has one.
+fn stored_index_version(
+    meta: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<Option<u16>, StateError> {
+    meta.get(INDEX_VERSION_KEY)?
+        .map(|stored| {
+            serde_json::from_slice(stored.value()).map_err(|source| StateError::Corrupt {
+                table: Table::Meta,
+                source,
+            })
+        })
+        .transpose()
+}
+
+/// One-time atomic backfill populating all derived secondary index tables from authoritative
+/// primary tables (`runs`, `pending`, `earmarks`) when opening a store lacking the current
+/// `meta.index_version`.
+fn backfill_indexes(txn: &WriteTransaction) -> Result<(), StateError> {
+    let mut active_runs = txn.open_table(IDX_ACTIVE_RUNS)?;
+    active_runs.retain(|_, ()| false)?;
+    let mut holder_runs = txn.open_table(IDX_HOLDER_RUNS)?;
+    holder_runs.retain(|_, ()| false)?;
+    for run in all_rows::<_, ApplyRun>(&txn.open_table(RUNS)?)? {
+        let holder = run_holder(&run);
+        let rk = run_key(&run.run);
+        if is_open(&run.state) {
+            active_runs.insert(&active_run_key(holder, run.run), ())?;
+        }
+        for &chain in run.artifact.blocks.keys() {
+            holder_runs.insert(&holder_id_key(chain, holder, rk), ())?;
+        }
+    }
+    drop(active_runs);
+    drop(holder_runs);
+
+    let mut holder_pending = txn.open_table(IDX_HOLDER_PENDING)?;
+    holder_pending.retain(|_, ()| false)?;
+    let mut inflight_pending = txn.open_table(IDX_INFLIGHT_PENDING)?;
+    inflight_pending.retain(|_, _| false)?;
+    let mut landed_pending = txn.open_table(IDX_LANDED_PENDING)?;
+    landed_pending.retain(|_, _| false)?;
+    for row in all_rows::<_, PendingRow>(&txn.open_table(PENDING)?)? {
+        let pk = pending_key(&row.record.executable);
+        let hk = holder_id_key(row.record.chain, row.record.holder, pk);
+        holder_pending.insert(&hk, ())?;
+        if in_flight(&row.record.state) {
+            inflight_pending.insert(&hk, &run_key(&row.record.run))?;
+        }
+        if let Some((chain, block_hash, block)) = landed_at(&row) {
+            landed_pending.insert(
+                &landed_pending_key(chain, block_hash, row.record.executable),
+                block,
+            )?;
+        }
+    }
+    drop(holder_pending);
+    drop(inflight_pending);
+    drop(landed_pending);
+
+    let mut holder_earmarks = txn.open_table(IDX_HOLDER_EARMARKS)?;
+    holder_earmarks.retain(|_, ()| false)?;
+    let mut active_earmarks = txn.open_table(IDX_ACTIVE_EARMARKS)?;
+    active_earmarks.retain(|_, ()| false)?;
+    let mut reserved_earmarks = txn.open_table(IDX_RESERVED_EARMARKS)?;
+    reserved_earmarks.retain(|_, ()| false)?;
+    for row in all_rows::<_, EarmarkRow>(&txn.open_table(EARMARKS)?)? {
+        let hk = holder_earmark_key(row.holder, &row.record.key);
+        holder_earmarks.insert(&hk, ())?;
+        if row.record.state != EarmarkState::Exhausted {
+            active_earmarks.insert(&hk, ())?;
+        }
+        if let Some((by, _)) = row.record.reserved {
+            reserved_earmarks.insert(&reserved_earmark_key(by, &row.record.key), ())?;
+        }
+    }
+    Ok(())
+}
+
+/// Primary `earmarks` table bundled with its three atomically maintained secondary indexes.
+pub(super) struct EarmarkTables<'txn> {
+    pub(super) primary: redb::Table<'txn, &'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    pub(super) by_holder: redb::Table<'txn, &'static [u8; HOLDER_EARMARK_KEY_LEN], ()>,
+    pub(super) active: redb::Table<'txn, &'static [u8; HOLDER_EARMARK_KEY_LEN], ()>,
+    pub(super) reserved: redb::Table<'txn, &'static [u8; RESERVED_EARMARK_KEY_LEN], ()>,
+}
+
+impl<'txn> EarmarkTables<'txn> {
+    /// Opens the primary earmark table and all three secondary earmark index tables.
+    pub(super) fn open(txn: &'txn WriteTransaction) -> Result<Self, StateError> {
+        Ok(Self {
+            primary: txn.open_table(EARMARKS)?,
+            by_holder: txn.open_table(IDX_HOLDER_EARMARKS)?,
+            active: txn.open_table(IDX_ACTIVE_EARMARKS)?,
+            reserved: txn.open_table(IDX_RESERVED_EARMARKS)?,
+        })
+    }
+
+    /// Writes `row` after checking conservation and atomically updates every earmark index.
+    pub(super) fn put_row<R: Borrow<EarmarkRecord> + serde::Serialize>(
+        &mut self,
+        row: &EarmarkRow<R>,
+        previous_reserved_by: Option<RunId>,
+    ) -> Result<(), StateError> {
+        let record = row.record.borrow();
+        put_earmark(&mut self.primary, row)?;
+        let hk = holder_earmark_key(row.holder, &record.key);
+        self.by_holder.insert(&hk, ())?;
+        if record.state == EarmarkState::Exhausted {
+            self.active.remove(&hk)?;
+        } else {
+            self.active.insert(&hk, ())?;
+        }
+        let new_reserved_by = record.reserved.map(|(by, _)| by);
+        if previous_reserved_by != new_reserved_by {
+            if let Some(old_run) = previous_reserved_by {
+                self.reserved
+                    .remove(&reserved_earmark_key(old_run, &record.key))?;
+            }
+            if let Some(new_run) = new_reserved_by {
+                self.reserved
+                    .insert(&reserved_earmark_key(new_run, &record.key), ())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes `row` from the primary table and all secondary earmark indexes.
+    pub(super) fn remove_row(&mut self, row: &EarmarkRow) -> Result<(), StateError> {
+        let key = &row.record.key;
+        self.primary.remove(&earmark_key(key))?;
+        let hk = holder_earmark_key(row.holder, key);
+        self.by_holder.remove(&hk)?;
+        self.active.remove(&hk)?;
+        if let Some((by, _)) = row.record.reserved {
+            self.reserved.remove(&reserved_earmark_key(by, key))?;
+        }
+        Ok(())
+    }
+}
+
+/// `(chain, block hash, number)` of the block a pending record is included or settled in.
+pub(super) fn landed_at(row: &PendingRow) -> Option<(Chain, B256, u64)> {
+    match row.record.state {
+        PendingState::Included {
+            block, block_hash, ..
+        } => Some((row.record.chain, block_hash, block)),
+        PendingState::Settled { block } => row
+            .trail
+            .block_hash
+            .map(|block_hash| (row.record.chain, block_hash, block)),
+        PendingState::Written { .. }
+        | PendingState::Exported { .. }
+        | PendingState::Broadcast { .. }
+        | PendingState::Reverted { .. }
+        | PendingState::Dropped { .. }
+        | PendingState::Abandoned => None,
+    }
+}
+
+/// Synchronizes `IDX_INFLIGHT_PENDING` and `IDX_LANDED_PENDING` for a mutated pending row.
+pub(super) fn sync_pending_indexes(
+    inflight: &mut redb::Table<'_, &'static [u8; HOLDER_ID_KEY_LEN], &'static [u8; ID_KEY_LEN]>,
+    landed: &mut redb::Table<'_, &'static [u8; LANDED_PENDING_KEY_LEN], u64>,
+    old_landed: Option<(Chain, B256, u64)>,
+    row: &PendingRow,
+) -> Result<(), StateError> {
+    let hk = holder_id_key(
+        row.record.chain,
+        row.record.holder,
+        pending_key(&row.record.executable),
+    );
+    if in_flight(&row.record.state) {
+        inflight.insert(&hk, &run_key(&row.record.run))?;
+    } else {
+        inflight.remove(&hk)?;
+    }
+    let new_landed = landed_at(row);
+    if old_landed != new_landed {
+        if let Some((old_chain, old_hash, _)) = old_landed {
+            landed.remove(&landed_pending_key(
+                old_chain,
+                old_hash,
+                row.record.executable,
+            ))?;
+        }
+        if let Some((new_chain, new_hash, new_block)) = new_landed {
+            landed.insert(
+                &landed_pending_key(new_chain, new_hash, row.record.executable),
+                new_block,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a model record of another version inside a row of `table` (`E8105`).
 pub(super) const fn check_record_version(table: Table, found: u16) -> Result<(), StateError> {
     check_version(StoreItem::Record(table), found)
@@ -1073,22 +1362,27 @@ fn drop_binding(
     holder: Address,
     addr: &ResourceAddress,
 ) -> Result<(), StateError> {
-    let in_flight = all_rows::<_, PendingRow>(&txn.open_table(PENDING)?)?
-        .into_iter()
-        .map(|row| row.record)
-        .find(|record| {
-            record.chain == chain
-                && record.holder == holder
-                && in_flight(&record.state)
-                && may_touch(&record.kind, addr)
-        });
-    if let Some(record) = in_flight {
-        return Err(StateError::BindingInFlight {
-            chain,
-            holder,
-            address: addr.to_string(),
-            executable: record.executable,
-        });
+    {
+        let pending = txn.open_table(PENDING)?;
+        let inflight_idx = txn.open_table(IDX_INFLIGHT_PENDING)?;
+        let (first, last) = holder_id_bounds(chain, holder);
+        for entry in inflight_idx.range(&first..=&last)? {
+            let (idx_key, _) = entry?;
+            let Some(pk) = id_from_holder_id_key(idx_key.value()) else {
+                continue;
+            };
+            let Some(row) = get_row::<_, PendingRow>(&pending, &pk)? else {
+                continue;
+            };
+            if in_flight(&row.record.state) && may_touch(&row.record.kind, addr) {
+                return Err(StateError::BindingInFlight {
+                    chain,
+                    holder,
+                    address: addr.to_string(),
+                    executable: row.record.executable,
+                });
+            }
+        }
     }
     txn.open_table(BINDINGS)?
         .remove(binding_key(chain, holder, addr).as_slice())?;
@@ -1147,24 +1441,25 @@ pub(super) fn may_touch(kind: &PendingKind, address: &ResourceAddress) -> bool {
 
 /// Writes the earmarks a receipt creates and the spends it makes.
 fn settle_earmarks(
-    earmarks: &mut redb::Table<'_, &'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    earmarks: &mut EarmarkTables<'_>,
     receipt: &Receipt<'_>,
 ) -> Result<(), StateError> {
     let holder = receipt.record.holder;
     for created in &receipt.outcome.earmarks {
         check_created_earmark(created, receipt)?;
-        if get_row::<_, EarmarkRow>(earmarks, &earmark_key(&created.key))?.is_some() {
+        if get_row::<_, EarmarkRow>(&earmarks.primary, &earmark_key(&created.key))?.is_some() {
             return Err(StateError::EarmarkExists(created.key));
         }
-        put_earmark(earmarks, &EarmarkRow::new(holder, None, created))?;
+        earmarks.put_row(&EarmarkRow::new(holder, None, created), None)?;
     }
     for (key, spend) in &receipt.outcome.spends {
         if !receipt.owns(spend) {
             return Err(invalid(RecordRefusal::SpendNotOwned));
         }
-        let mut row = holder_earmark(earmarks, holder, key)?;
+        let mut row = holder_earmark(&earmarks.primary, holder, key)?;
+        let prev_reserved = row.record.reserved.map(|(by, _)| by);
         row.record = spent(row.record, spend.clone())?;
-        put_earmark(earmarks, &row)?;
+        earmarks.put_row(&row, prev_reserved)?;
     }
     Ok(())
 }
@@ -1202,17 +1497,24 @@ pub(super) fn holder_earmark(
 }
 
 /// Releases every reservation `run` holds.
-pub(super) fn release_held(
-    earmarks: &mut redb::Table<'_, &'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
-    run: RunId,
-) -> Result<(), StateError> {
-    let held = all_rows::<_, EarmarkRow>(&*earmarks)?
-        .into_iter()
-        .filter(|row| matches!(row.record.reserved, Some((by, _)) if by == run));
-    for mut row in held {
-        row.record.reserved = None;
-        row.record = normalized(row.record)?;
-        put_earmark(earmarks, &row)?;
+pub(super) fn release_held(earmarks: &mut EarmarkTables<'_>, run: RunId) -> Result<(), StateError> {
+    let (first, last) = reserved_earmark_bounds(run);
+    let mut keys = Vec::new();
+    for entry in earmarks.reserved.range(&first..=&last)? {
+        let (idx_key, _) = entry?;
+        if let Some(ek) = earmark_key_from_reserved_index(idx_key.value()) {
+            keys.push(ek);
+        }
+    }
+    for ek in keys {
+        let Some(mut row) = get_row::<_, EarmarkRow>(&earmarks.primary, &ek)? else {
+            continue;
+        };
+        if matches!(row.record.reserved, Some((by, _)) if by == run) {
+            row.record.reserved = None;
+            row.record = normalized(row.record)?;
+            earmarks.put_row(&row, Some(run))?;
+        }
     }
     Ok(())
 }
@@ -1464,13 +1766,21 @@ fn unmanage(
 /// The run holder's earmark rows on the run's chains that `keep` selects and that have
 /// something left, with what they have left.
 fn unspent_earmarks(
-    table: &impl ReadableTable<&'static [u8; EARMARK_KEY_LEN], &'static [u8]>,
+    earmarks: &EarmarkTables<'_>,
     scope: &OpScope<'_>,
     keep: impl Fn(&EarmarkRecord) -> bool,
 ) -> Result<Vec<(EarmarkRow, u128)>, StateError> {
     let mut found = Vec::new();
     for chain in scope.chains() {
-        for row in chain_earmarks(table, chain)? {
+        let (first, last) = holder_earmark_bounds(chain, scope.holder);
+        for entry in earmarks.active.range(&first..=&last)? {
+            let (idx_key, _) = entry?;
+            let Some(ek) = earmark_key_from_holder_index(idx_key.value()) else {
+                continue;
+            };
+            let Some(row) = get_row::<_, EarmarkRow>(&earmarks.primary, &ek)? else {
+                continue;
+            };
             if row.holder != scope.holder || !keep(&row.record) {
                 continue;
             }
@@ -1535,14 +1845,15 @@ fn release(
     policy: &str,
     released: Released<'_>,
 ) -> Result<(), StateError> {
-    let mut earmarks = txn.open_table(EARMARKS)?;
+    let mut earmarks = EarmarkTables::open(txn)?;
     let selected = unspent_earmarks(&earmarks, scope, |record| {
         record.policy == policy && released.covers(record)
     })?;
     for (mut row, left) in selected {
+        let prev_reserved = row.record.reserved.map(|(by, _)| by);
         let spend = scope.spend(row.record.key.chain, left, SpendDestination::Released)?;
         row.record = drawn(row.record, spend)?;
-        put_earmark(&mut earmarks, &row)?;
+        earmarks.put_row(&row, prev_reserved)?;
     }
     Ok(())
 }
@@ -1569,7 +1880,7 @@ fn resplit(
         .iter()
         .map(|leg| u128::from(leg.share.raw()))
         .collect();
-    let mut earmarks = txn.open_table(EARMARKS)?;
+    let mut earmarks = EarmarkTables::open(txn)?;
     let selected = unspent_earmarks(&earmarks, scope, |record| {
         record.policy == target.name && record.policy_id == from
     })?;
@@ -1578,21 +1889,22 @@ fn resplit(
         parts.fill(0);
         hpm_kernel::split_exact_u128(left, &shares, &mut parts)
             .map_err(|_| refused(PolicyRefusal::SharesCannotSplit))?;
+        let prev_reserved = row.record.reserved.map(|(by, _)| by);
         // The children copy the parent's receipt fields, never its spends or reservation.
         let spends = core::mem::take(&mut row.record.spent);
         let reserved = row.record.reserved.take();
         for (leg, &amount) in target.legs.iter().zip(&parts) {
             if amount > 0 {
-                let child = resplit_child(&earmarks, &row.record, leg.index, amount, to)?;
+                let child = resplit_child(&earmarks.primary, &row.record, leg.index, amount, to)?;
                 let child_row = EarmarkRow::new(scope.holder, Some(row.record.key), &child);
-                put_earmark(&mut earmarks, &child_row)?;
+                earmarks.put_row(&child_row, None)?;
             }
         }
         row.record.spent = spends;
         row.record.reserved = reserved;
         let spend = scope.spend(row.record.key.chain, left, SpendDestination::Resplit { to })?;
         row.record = drawn(row.record, spend)?;
-        put_earmark(&mut earmarks, &row)?;
+        earmarks.put_row(&row, prev_reserved)?;
     }
     Ok(())
 }

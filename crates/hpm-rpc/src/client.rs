@@ -3,7 +3,7 @@
 //! Provides EIP-1898 block-hash pinning, `scc` async-safe coalescing & code caching, `Multicall3`
 //! batching, adaptive `eth_getLogs`, and archive-tier historical reads.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::{fmt, future::Future};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
@@ -32,7 +32,8 @@ use crate::logs::{
 };
 use crate::multicall::{
     MULTICALL3_ADDRESS, MulticallRequest, MulticallResult, block_context_calls,
-    decode_aggregate3_output, encode_with_suffix, partition_with_suffix, verify_block_context,
+    decode_aggregate3_output_bytes, encode_with_suffix, partition_with_suffix,
+    verify_block_context,
 };
 use crate::types::{
     CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, RollupDaModel, RpcError, SnapshotHeader,
@@ -191,6 +192,21 @@ impl Drop for CodeCoalesceCleanupGuard<'_> {
     }
 }
 
+/// Cache value for block-hash-pinned `eth_getCode` responses with lock-free LRU sequence tracking.
+struct CodeCacheEntry {
+    last_access_seq: AtomicU64,
+    code: Bytes,
+}
+
+/// Cancel-safe guard resetting an `AtomicBool` latch to `false` on drop.
+struct AtomicFlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for AtomicFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Strictly RPC-only Alloy JSON-RPC client pinned to local `erpc` gateways (`SPEC-08 §3`).
 ///
 /// Uses lock-free / async-safe `scc::HashMap` (zero `dashmap`, zero `std::sync::Mutex`, zero
@@ -198,7 +214,10 @@ impl Drop for CodeCoalesceCleanupGuard<'_> {
 pub struct ErpcClient {
     config: ErpcConfig,
     clients: BTreeMap<Chain, RpcClient>,
-    code_cache: scc::HashMap<CodeCacheKey, Bytes>,
+    code_cache: scc::HashMap<CodeCacheKey, CodeCacheEntry>,
+    code_cache_seq: AtomicU64,
+    code_cache_evicting: AtomicBool,
+    max_code_cache_entries: usize,
     code_coalescer: scc::HashMap<CodeCacheKey, Arc<OnceCell<Bytes>>>,
     read_coalescer: scc::HashMap<CoalesceReadKey, Arc<OnceCell<Bytes>>>,
     telemetry: ClientTelemetryCounters,
@@ -243,6 +262,9 @@ impl ErpcClient {
             config,
             clients,
             code_cache: scc::HashMap::new(),
+            code_cache_seq: AtomicU64::new(1),
+            code_cache_evicting: AtomicBool::new(false),
+            max_code_cache_entries: MAX_CODE_CACHE_ENTRIES,
             code_coalescer: scc::HashMap::new(),
             read_coalescer: scc::HashMap::new(),
             telemetry: ClientTelemetryCounters::default(),
@@ -338,31 +360,36 @@ impl ErpcClient {
         } else {
             header.base_fee_per_gas
         };
-        let da_model = match chain {
-            Chain::EthereumMainnet => RollupDaModel::None,
+        let (da_model, priority_fee_wei) = match chain {
+            Chain::EthereumMainnet => {
+                let tip = self.fetch_priority_fee(header, base_fee_wei).await?;
+                (RollupDaModel::None, tip)
+            }
             Chain::Base | Chain::Optimism => {
-                let results = self
-                    .multicall3_pinned(header, &fees::op_stack_requests())
-                    .await?;
-                fees::decode_op_stack(header, &results)?
+                let requests = fees::op_stack_requests();
+                let (results, tip) = tokio::try_join!(
+                    self.multicall3_pinned(header, &requests),
+                    self.fetch_priority_fee(header, base_fee_wei),
+                )?;
+                (fees::decode_op_stack(header, &results)?, tip)
             }
             Chain::ArbitrumOne => {
-                let results = self
-                    .multicall3_pinned(header, &fees::arbitrum_requests())
-                    .await?;
-                fees::decode_arbitrum(header, &results)?
+                let requests = fees::arbitrum_requests();
+                let results = self.multicall3_pinned(header, &requests).await?;
+                let da_model = fees::decode_arbitrum(header, &results)?;
+                let tip = if matches!(
+                    da_model,
+                    RollupDaModel::ArbitrumNitro {
+                        collects_tips: false,
+                        ..
+                    }
+                ) {
+                    0
+                } else {
+                    self.fetch_priority_fee(header, base_fee_wei).await?
+                };
+                (da_model, tip)
             }
-        };
-        let priority_fee_wei = if matches!(
-            da_model,
-            RollupDaModel::ArbitrumNitro {
-                collects_tips: false,
-                ..
-            }
-        ) {
-            0
-        } else {
-            self.fetch_priority_fee(header, base_fee_wei).await?
         };
 
         Ok(PinnedGasQuote {
@@ -528,8 +555,11 @@ impl ErpcClient {
 
     /// Finds a mined, nonce-consuming transaction by sender and nonce in the given block range.
     ///
-    /// Scans from newest to oldest and checks continuity against the newest block. Rollup
-    /// deposits do not consume EOA nonces and are ignored.
+    /// For ranges of 3 or more blocks, probes lightweight `eth_getTransactionCount` endpoints and
+    /// binary-searches in `O(log R)` calls to fetch at most one full block (falling back to a
+    /// reverse block scan if the RPC does not serve historical `eth_getTransactionCount`). Checks
+    /// canonicality and continuity against the newest block. Rollup deposits do not consume EOA
+    /// nonces and are ignored.
     ///
     /// # Errors
     ///
@@ -542,14 +572,202 @@ impl ErpcClient {
         nonce: u64,
         blocks: RangeInclusive<u64>,
     ) -> Result<Option<B256>, RpcError> {
-        let anchor_height = *blocks.end();
         if blocks.is_empty() {
             return Err(RpcError::InvalidRange("empty transaction range".to_owned()));
         }
+        let start = *blocks.start();
+        let end = *blocks.end();
+        if end.saturating_sub(start) < 2 {
+            return self
+                .find_tx_by_nonce_linear(chain, from, nonce, start, end)
+                .await;
+        }
+        self.find_tx_by_nonce_indexed(chain, from, nonce, start, end)
+            .await
+    }
+
+    async fn find_tx_by_nonce_indexed(
+        &self,
+        chain: Chain,
+        from: Address,
+        nonce: u64,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<B256>, RpcError> {
+        let (start_prev_count, end_count) = match self
+            .fetch_nonce_window_bounds(chain, from, start, end)
+            .await
+        {
+            Ok(bounds) => bounds,
+            Err(err) if is_tx_count_fallback_error(&err) => {
+                return self
+                    .find_tx_by_nonce_linear(chain, from, nonce, start, end)
+                    .await;
+            }
+            Err(err) => return Err(err),
+        };
+
+        if start_prev_count > end_count {
+            return self
+                .find_tx_by_nonce_linear(chain, from, nonce, start, end)
+                .await;
+        }
+        if end_count <= nonce || start_prev_count > nonce {
+            return Ok(None);
+        }
+
+        let anchor = self
+            .fetch_snapshot_header(chain, BlockNumberOrTag::Number(end))
+            .await?;
+        let candidate = match self
+            .binary_search_nonce_block(
+                chain,
+                from,
+                nonce,
+                start..=end,
+                (start_prev_count, end_count),
+            )
+            .await?
+        {
+            NonceSearchOutcome::Candidate(height) => height,
+            NonceSearchOutcome::FallbackLinear => {
+                return self
+                    .find_tx_by_nonce_linear(chain, from, nonce, start, end)
+                    .await;
+            }
+            NonceSearchOutcome::NonMonotonic => {
+                self.verify_header_canonical(&anchor).await?;
+                return self
+                    .find_tx_by_nonce_linear(chain, from, nonce, start, end)
+                    .await;
+            }
+        };
+
+        let block: Option<BlockWithTransactions> = self
+            .request(
+                chain,
+                "eth_getBlockByNumber",
+                (BlockNumberOrTag::Number(candidate), true),
+            )
+            .await?;
+        let block = block.ok_or_else(|| RpcError::BlockNotFound {
+            chain,
+            selector: candidate.to_string(),
+        })?;
+        let header = snapshot_header(chain, &block.header);
+        if header.block_number != candidate {
+            return Err(RpcError::BlockContextMismatch {
+                chain,
+                block: candidate,
+                detail: "full block number",
+            });
+        }
+        if candidate == end && header.block_hash != anchor.block_hash {
+            return Err(RpcError::ReorgDetected {
+                chain,
+                expected: anchor.block_hash,
+                observed: header.block_hash,
+            });
+        }
+        if candidate.saturating_add(1) == end && header.block_hash != anchor.parent_hash {
+            return Err(RpcError::ReorgDetected {
+                chain,
+                expected: anchor.parent_hash,
+                observed: header.block_hash,
+            });
+        }
+
+        let found = scan_block_for_nonce(chain, candidate, &block.transactions, from, nonce)?;
+        if candidate == end {
+            self.verify_header_canonical(&header).await?;
+        } else {
+            tokio::try_join!(
+                self.verify_header_canonical(&header),
+                self.verify_header_canonical(&anchor),
+            )?;
+        }
+        Ok(found)
+    }
+
+    async fn fetch_nonce_window_bounds(
+        &self,
+        chain: Chain,
+        from: Address,
+        start: u64,
+        end: u64,
+    ) -> Result<(u64, u64), RpcError> {
+        if let Some(prev) = start.checked_sub(1) {
+            let (start_prev_count, end_count) = tokio::try_join!(
+                self.fetch_tx_count_at_number(chain, from, prev),
+                self.fetch_tx_count_at_number(chain, from, end),
+            )?;
+            Ok((start_prev_count, end_count))
+        } else {
+            let end_count = self.fetch_tx_count_at_number(chain, from, end).await?;
+            Ok((0, end_count))
+        }
+    }
+
+    async fn fetch_tx_count_at_number(
+        &self,
+        chain: Chain,
+        from: Address,
+        block: u64,
+    ) -> Result<u64, RpcError> {
+        let count: U64 = self
+            .request(
+                chain,
+                "eth_getTransactionCount",
+                (from, BlockNumberOrTag::Number(block)),
+            )
+            .await?;
+        Ok(count.to::<u64>())
+    }
+
+    async fn binary_search_nonce_block(
+        &self,
+        chain: Chain,
+        from: Address,
+        nonce: u64,
+        range: RangeInclusive<u64>,
+        count_bounds: (u64, u64),
+    ) -> Result<NonceSearchOutcome, RpcError> {
+        let mut lo = *range.start();
+        let mut hi = *range.end();
+        let (start_prev_count, end_count) = count_bounds;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mid_count = match self.fetch_tx_count_at_number(chain, from, mid).await {
+                Ok(count) => count,
+                Err(err) if is_tx_count_fallback_error(&err) => {
+                    return Ok(NonceSearchOutcome::FallbackLinear);
+                }
+                Err(err) => return Err(err),
+            };
+            if mid_count < start_prev_count || mid_count > end_count {
+                return Ok(NonceSearchOutcome::NonMonotonic);
+            }
+            if mid_count > nonce {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Ok(NonceSearchOutcome::Candidate(lo))
+    }
+
+    async fn find_tx_by_nonce_linear(
+        &self,
+        chain: Chain,
+        from: Address,
+        nonce: u64,
+        start: u64,
+        end: u64,
+    ) -> Result<Option<B256>, RpcError> {
         let mut anchor: Option<SnapshotHeader> = None;
         let mut parent = None;
         let mut found = None;
-        for height in blocks.rev() {
+        for height in (start..=end).rev() {
             let block: Option<BlockWithTransactions> = self
                 .request(
                     chain,
@@ -578,32 +796,12 @@ impl ErpcClient {
                     observed: header.block_hash,
                 });
             }
-            if height == anchor_height {
+            if height == end {
                 anchor = Some(header);
             }
             parent = Some(header.parent_hash);
 
-            for tx in block.transactions {
-                if tx.from != from || is_non_eoa_nonce_tx(chain, tx.kind) {
-                    continue;
-                }
-                let observed_nonce = tx.nonce.ok_or(RpcError::BlockContextMismatch {
-                    chain,
-                    block: height,
-                    detail: "missing sender transaction nonce",
-                })?;
-                if observed_nonce != U64::from(nonce) {
-                    continue;
-                }
-                if tx.hash.is_zero() || found.is_some() {
-                    return Err(RpcError::BlockContextMismatch {
-                        chain,
-                        block: height,
-                        detail: "invalid sender transaction identity",
-                    });
-                }
-                found = Some(tx.hash);
-            }
+            found = scan_block_for_nonce(chain, height, &block.transactions, from, nonce)?;
             if found.is_some() {
                 break;
             }
@@ -714,6 +912,78 @@ impl ErpcClient {
         Ok(bytes.0)
     }
 
+    async fn read_cached_code(&self, key: &CodeCacheKey) -> Option<Bytes> {
+        self.code_cache
+            .read_async(key, |_, entry| {
+                let seq = self.code_cache_seq.fetch_add(1, Ordering::Relaxed);
+                entry.last_access_seq.store(seq, Ordering::Relaxed);
+                Bytes::clone(&entry.code)
+            })
+            .await
+    }
+
+    async fn evict_code_cache_if_full(&self) {
+        if self.code_cache.len() < self.max_code_cache_entries {
+            return;
+        }
+        if self
+            .code_cache_evicting
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let _guard = AtomicFlagGuard(&self.code_cache_evicting);
+
+        let current_len = self.code_cache.len();
+        if current_len < self.max_code_cache_entries {
+            return;
+        }
+        let evict_target = (current_len / 4).max(1);
+        let mut seqs = Vec::with_capacity(current_len);
+        let _ = self
+            .code_cache
+            .any_async(|_, entry| {
+                seqs.push(entry.last_access_seq.load(Ordering::Relaxed));
+                false
+            })
+            .await;
+        if seqs.is_empty() {
+            return;
+        }
+        let nth = evict_target.min(seqs.len()).saturating_sub(1);
+        let (_, &mut cutoff_seq, _) = seqs.select_nth_unstable(nth);
+
+        let mut evicted = 0_usize;
+        self.code_cache
+            .retain_async(|_, entry| {
+                if evicted < evict_target
+                    && entry.last_access_seq.load(Ordering::Relaxed) <= cutoff_seq
+                {
+                    evicted = evicted.saturating_add(1);
+                    false
+                } else {
+                    true
+                }
+            })
+            .await;
+    }
+
+    async fn insert_cached_code(&self, key: CodeCacheKey, code: Bytes) {
+        self.evict_code_cache_if_full().await;
+        let seq = self.code_cache_seq.fetch_add(1, Ordering::Relaxed);
+        let _ = self
+            .code_cache
+            .upsert_async(
+                key,
+                CodeCacheEntry {
+                    last_access_seq: AtomicU64::new(seq),
+                    code,
+                },
+            )
+            .await;
+    }
+
     /// Fetches runtime bytecode at `address` strictly pinned to `header`'s EIP-1898 `block_hash`
     /// (`requireCanonical: true`), caching per `(chain, block_hash, address)`.
     ///
@@ -736,11 +1006,7 @@ impl ErpcClient {
             block_hash: header.block_hash,
             address,
         };
-        if let Some(entry) = self
-            .code_cache
-            .read_async(&key, |_, v| Bytes::clone(v))
-            .await
-        {
+        if let Some(entry) = self.read_cached_code(&key).await {
             self.verify_header_canonical(header).await?;
             self.telemetry.inc_code_cache_hits();
             return Ok(entry);
@@ -775,11 +1041,7 @@ impl ErpcClient {
             block_hash: header.block_hash,
             address,
         };
-        if let Some(entry) = self
-            .code_cache
-            .read_async(&key, |_, v| Bytes::clone(v))
-            .await
-        {
+        if let Some(entry) = self.read_cached_code(&key).await {
             self.telemetry.inc_code_cache_hits();
             return Ok(entry);
         }
@@ -826,11 +1088,7 @@ impl ErpcClient {
                 block_hash: header.block_hash,
                 address,
             };
-            if let Some(code) = self
-                .code_cache
-                .read_async(&key, |_, v| Bytes::clone(v))
-                .await
-            {
+            if let Some(code) = self.read_cached_code(&key).await {
                 self.telemetry.inc_code_cache_hits();
                 results.insert(address, code);
             } else {
@@ -906,23 +1164,13 @@ impl ErpcClient {
 
         let result = cell
             .get_or_try_init(|| async {
-                if let Some(cached) = self
-                    .code_cache
-                    .read_async(&key, |_, v| Bytes::clone(v))
-                    .await
-                {
+                if let Some(cached) = self.read_cached_code(&key).await {
                     self.telemetry.inc_code_cache_hits();
                     return Ok(cached);
                 }
                 match self.get_code_pinned_uncached(header, key.address).await {
                     Ok(bytes) => {
-                        if self.code_cache.len() >= MAX_CODE_CACHE_ENTRIES {
-                            self.code_cache.clear_async().await;
-                        }
-                        let _ = self
-                            .code_cache
-                            .upsert_async(key, Bytes::clone(&bytes))
-                            .await;
+                        self.insert_cached_code(key, Bytes::clone(&bytes)).await;
                         Ok(bytes)
                     }
                     Err(err @ RpcError::ReorgDetected { .. }) => {
@@ -1353,7 +1601,8 @@ impl ErpcClient {
                 .await
             {
                 Ok(raw) => {
-                    let mut decoded = decode_aggregate3_output(&raw, slice.len() + suffix.len())?;
+                    let mut decoded =
+                        decode_aggregate3_output_bytes(&raw, slice.len() + suffix.len())?;
                     if let Some(header) = context {
                         verify_block_context(
                             header,
@@ -1498,19 +1747,31 @@ impl ErpcClient {
         }
         self.verify_header_canonical(header).await?;
         let parent_checked_floor = header.block_number.saturating_sub(1);
-        for (number, hash) in observed_blocks {
-            if number >= parent_checked_floor {
-                continue;
-            }
+        let chain = header.chain;
+        let mut checks = stream::iter(
+            observed_blocks
+                .into_iter()
+                .take_while(move |&(number, _)| number < parent_checked_floor),
+        )
+        .map(|(number, hash)| async move {
             let canonical = self
-                .fetch_snapshot_header(header.chain, BlockNumberOrTag::Number(number))
+                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(number))
                 .await?;
             if canonical.block_hash != hash {
                 return Err(RpcError::ReorgDetected {
-                    chain: header.chain,
+                    chain,
                     expected: canonical.block_hash,
                     observed: hash,
                 });
+            }
+            Ok(())
+        })
+        .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+
+        while let Some(result) = checks.next().await {
+            if let Err(err) = result {
+                drop(checks);
+                return Err(err);
             }
         }
         Ok(logs)
@@ -1545,8 +1806,13 @@ impl ErpcClient {
         Ok(logs)
     }
 
-    /// Monotonic binary search resolving the latest block header in `[low_block, high_block]`
-    /// whose timestamp is `<= target_unix_secs` (`SPEC-08 §4.1`).
+    /// Bounded pure-integer secant/interpolation search with midpoint fallback resolving the
+    /// latest block header in `[low_block, high_block]` whose timestamp is `<= target_unix_secs`
+    /// (`SPEC-08 §4.1`).
+    ///
+    /// Guarantees `O(log log N)` average RPC probes on steady block times and `O(log N)`
+    /// worst-case probes on skewed or flat-timestamp plateaus while preserving exact tie-breaking
+    /// (returning the highest block number on an equal-timestamp plateau).
     ///
     /// # Errors
     ///
@@ -1588,17 +1854,38 @@ impl ErpcClient {
             return Ok(hi_hdr);
         }
 
+        let mut low_ts = best.timestamp;
+        let mut high_ts = hi_hdr.timestamp;
+        let mut strategy = TimestampProbeStrategy::Secant;
+
         while high_block - low_block > 1 {
-            let mid = low_block + (high_block - low_block) / 2;
+            let old_span = high_block - low_block;
+            let probe = next_timestamp_probe(
+                low_block,
+                high_block,
+                low_ts,
+                high_ts,
+                target_unix_secs,
+                strategy,
+            );
             let hdr = self
-                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(mid))
+                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(probe))
                 .await?;
             if hdr.timestamp <= target_unix_secs {
+                low_ts = hdr.timestamp;
                 best = hdr;
-                low_block = mid;
+                low_block = probe;
             } else {
-                high_block = mid;
+                high_ts = hdr.timestamp;
+                high_block = probe;
             }
+            let new_span = high_block - low_block;
+            // Fall back to midpoint whenever a probe shrinks the interval by less than 25%.
+            strategy = if u128::from(new_span) * 4 > u128::from(old_span) * 3 {
+                TimestampProbeStrategy::Midpoint
+            } else {
+                TimestampProbeStrategy::Secant
+            };
         }
 
         Ok(best)
@@ -1628,6 +1915,107 @@ impl ErpcClient {
         };
         Ok(bytes.0)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonceSearchOutcome {
+    Candidate(u64),
+    FallbackLinear,
+    NonMonotonic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimestampProbeStrategy {
+    Secant,
+    Midpoint,
+}
+
+fn next_timestamp_probe(
+    low_block: u64,
+    high_block: u64,
+    low_ts: u64,
+    high_ts: u64,
+    target_unix_secs: u64,
+    strategy: TimestampProbeStrategy,
+) -> u64 {
+    let span = high_block.saturating_sub(low_block);
+    let mid = low_block.saturating_add(span / 2);
+    if span <= 2 || matches!(strategy, TimestampProbeStrategy::Midpoint) {
+        return mid;
+    }
+    if high_ts <= low_ts || target_unix_secs < low_ts || target_unix_secs > high_ts {
+        return mid;
+    }
+    let ts_span = u128::from(high_ts - low_ts);
+    let ts_offset = u128::from(target_unix_secs - low_ts);
+    let block_span = u128::from(span);
+    // `block_span * ts_offset <= (u64::MAX)^2 < u128::MAX`, so pure-integer multiplication never overflows.
+    let offset = u64::try_from((block_span * ts_offset) / ts_span).unwrap_or(span / 2);
+    low_block
+        .saturating_add(offset)
+        .clamp(low_block.saturating_add(1), high_block.saturating_sub(1))
+}
+
+fn scan_block_for_nonce(
+    chain: Chain,
+    height: u64,
+    transactions: &[TransactionIdentity],
+    from: Address,
+    nonce: u64,
+) -> Result<Option<B256>, RpcError> {
+    let mut found = None;
+    for tx in transactions {
+        if tx.from != from || is_non_eoa_nonce_tx(chain, tx.kind) {
+            continue;
+        }
+        let observed_nonce = tx.nonce.ok_or(RpcError::BlockContextMismatch {
+            chain,
+            block: height,
+            detail: "missing sender transaction nonce",
+        })?;
+        if observed_nonce != U64::from(nonce) {
+            continue;
+        }
+        if tx.hash.is_zero() || found.is_some() {
+            return Err(RpcError::BlockContextMismatch {
+                chain,
+                block: height,
+                detail: "invalid sender transaction identity",
+            });
+        }
+        found = Some(tx.hash);
+    }
+    Ok(found)
+}
+
+fn is_tx_count_fallback_error(err: &RpcError) -> bool {
+    let RpcError::RpcCallFailed {
+        method: "eth_getTransactionCount",
+        detail,
+        ..
+    } = err
+    else {
+        return false;
+    };
+    let lower = detail.to_ascii_lowercase();
+    [
+        "-32601",
+        "-32602",
+        "-32004",
+        "method not found",
+        "method not supported",
+        "method is not supported",
+        "method not available",
+        "method is not available",
+        "missing trie node",
+        "pruned",
+        "state not available",
+        "historical state",
+        "archive",
+        "missing eip-1898",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 fn is_non_eoa_nonce_tx(chain: Chain, kind: U64) -> bool {
@@ -1674,4 +2062,138 @@ where
         }
     }
     read().await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use alloy_primitives::{Address, B256};
+    use bytes::Bytes;
+    use hpm_domain::Chain;
+    use url::Url;
+
+    use super::{CodeCacheKey, ErpcClient, TimestampProbeStrategy, next_timestamp_probe};
+    use crate::guard::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+
+    #[test]
+    fn secant_timestamp_probe_interpolates_clamps_and_handles_edge_cases() {
+        // Exact linear interpolation over a 1_000_000-block range with 12s blocks.
+        let low = 20_000_000_u64;
+        let high = 21_000_000_u64;
+        let low_ts = 1_700_000_000_u64;
+        let high_ts = low_ts + 1_000_000 * 12;
+        let target_block = 20_345_678_u64;
+        let target_ts = low_ts + (target_block - low) * 12;
+        assert_eq!(
+            next_timestamp_probe(
+                low,
+                high,
+                low_ts,
+                high_ts,
+                target_ts,
+                TimestampProbeStrategy::Secant
+            ),
+            target_block
+        );
+
+        // Equal-timestamp clamping strictly stays inside [low + 1, high - 1].
+        assert_eq!(
+            next_timestamp_probe(10, 20, 1_000, 1_005, 1_000, TimestampProbeStrategy::Secant),
+            11
+        );
+        assert_eq!(
+            next_timestamp_probe(10, 20, 1_000, 1_005, 1_005, TimestampProbeStrategy::Secant),
+            19
+        );
+
+        // Midpoint fallback and degenerate/non-monotonic timestamps always pick midpoint.
+        assert_eq!(
+            next_timestamp_probe(
+                10,
+                20,
+                1_000,
+                2_000,
+                1_100,
+                TimestampProbeStrategy::Midpoint
+            ),
+            15
+        );
+        assert_eq!(
+            next_timestamp_probe(10, 20, 2_000, 1_000, 1_500, TimestampProbeStrategy::Secant),
+            15
+        );
+
+        // Large u64 ranges never overflow u128 intermediate multiplication.
+        let huge = next_timestamp_probe(
+            0,
+            u64::MAX - 1,
+            0,
+            u64::MAX - 1,
+            (u64::MAX - 1) / 4,
+            TimestampProbeStrategy::Secant,
+        );
+        assert_eq!(huge, (u64::MAX - 1) / 4);
+    }
+
+    #[tokio::test]
+    async fn code_cache_evicts_oldest_quarter_without_wiping_hot_entries() {
+        let url = Url::parse("http://127.0.0.1:4000/main/evm/1").unwrap();
+        let config = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::EthereumMainnet, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap();
+        let mut client = ErpcClient::new(config).unwrap();
+        client.max_code_cache_entries = 16;
+
+        let block_hash = B256::repeat_byte(0x11);
+        let key_for = |idx: u8| CodeCacheKey {
+            chain: Chain::EthereumMainnet,
+            block_hash,
+            address: Address::repeat_byte(idx),
+        };
+
+        // Fill cache to capacity (16 entries: 1..=16).
+        for idx in 1_u8..=16 {
+            client
+                .insert_cached_code(key_for(idx), Bytes::from(vec![idx]))
+                .await;
+        }
+        assert_eq!(client.code_cache.len(), 16);
+
+        // Touch entries 1 and 2 so they become hot (LRU-promoted) before triggering eviction.
+        assert_eq!(
+            client.read_cached_code(&key_for(1)).await,
+            Some(Bytes::from(vec![1]))
+        );
+        assert_eq!(
+            client.read_cached_code(&key_for(2)).await,
+            Some(Bytes::from(vec![2]))
+        );
+
+        // Inserting the 17th entry triggers bounded 25% eviction (4 oldest entries: 3, 4, 5, 6),
+        // leaving 12 warm entries + 1 new entry = 13 entries total!
+        client
+            .insert_cached_code(key_for(17), Bytes::from(vec![17]))
+            .await;
+        assert_eq!(client.code_cache.len(), 13);
+
+        // Coldest 4 untouched entries (3..=6) were evicted.
+        for cold in 3_u8..=6 {
+            assert!(
+                client.read_cached_code(&key_for(cold)).await.is_none(),
+                "cold entry {cold} should have been evicted"
+            );
+        }
+        // Hot touched entries (1, 2), newer entries (7..=16), and freshly inserted entry (17) remain!
+        for hot in [1_u8, 2, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] {
+            assert_eq!(
+                client.read_cached_code(&key_for(hot)).await,
+                Some(Bytes::from(vec![hot])),
+                "hot entry {hot} must survive bounded 25% partial eviction"
+            );
+        }
+    }
 }

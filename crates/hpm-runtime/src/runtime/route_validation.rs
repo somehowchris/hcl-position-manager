@@ -20,33 +20,39 @@ use hpm_routing::{
 use hpm_rpc::{PinnedGasQuote, RollupDaModel};
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::{Future, poll_fn};
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use alloy_primitives::{Address, B256, U256};
-use hpm_domain::{AssetId, AssetKind, Chain, ExecutionId, ExecutionTarget, TokenDeltaDto};
+use hpm_domain::{
+    AssetId, AssetKind, Chain, ExecutionId, ExecutionTarget, ProtocolId, TokenDeltaDto,
+};
 use hpm_flow::FlowPlanOutput;
 use hpm_hcl::CompiledProgram;
 use hpm_indexer::{
-    DEFAULT_ACTIVE_BIN_WINDOW, DEFAULT_ACTIVE_TICK_WINDOW_WORDS, LazyPageCache,
+    DEFAULT_ACTIVE_BIN_WINDOW, DEFAULT_ACTIVE_TICK_WINDOW_WORDS, IndexerError, LazyPageCache,
+    PoolDiscoveryReport, PoolFeeCapKey, PoolSeed, compute_univ4_pool_id,
     hydrate_candidate_pages_for_snapshot,
 };
 use hpm_lowering::{
     AMBIENT_CROC_SWAP_SELECTOR, AMBIENT_CROC_USER_CMD_SELECTOR, BANCOR_V3_TRADE_BY_SOURCE_SELECTOR,
-    CARBON_TRADE_BY_SOURCE_SELECTOR, EKUBO_CORE_SWAP_SELECTOR, LoweringRequest, SealedBundle,
-    WOOFI_ROUTER_SWAP_SELECTOR,
+    CARBON_TRADE_BY_SOURCE_SELECTOR, EKUBO_CORE_SWAP_SELECTOR, LoweringPolicy, LoweringRequest,
+    SealedBundle, SwapVenueEncoding, WOOFI_ROUTER_SWAP_SELECTOR,
 };
 use hpm_pool_state::{
-    BinFlavor, ClmmFlavor, PancakeInfinityPoolKey, PmmFlavor, PoolKindTag, PoolSnapshot,
-    ShiftedFlavor,
+    AddressBytes, B256Bytes, BinFlavor, ClmmFlavor, PancakeInfinityPoolKey, PmmFlavor, PoolId,
+    PoolKindTag, PoolSnapshot, ShiftedFlavor,
 };
 use hpm_registry::ContractRegistry;
 use hpm_routing::{ConvexRouter, RouteCandidate, RouteRequest, RoutingResult, SwapLeg};
 use hpm_rpc::{ErpcClient, SnapshotHeader};
 use hpm_sim::{
-    PostConditionEnforcement, RegistryEnforcement, SimBackendDb, SimulationOutput,
-    SimulationRequest, Simulator, TrackedBalanceQuery,
+    DecodeEventsMode, PostConditionEnforcement, RegistryEnforcement, SimBackendDb,
+    SimulationOutput, SimulationRequest, Simulator, TrackedBalanceQuery,
 };
 
 use super::{
@@ -272,7 +278,12 @@ impl HpmRuntime {
             self.discover_route_pairs(&mut req.snapshot, rpc, &req.simulation.header, &req.route)
                 .await?;
             let pools = router.candidate_pools_for_hydration(&req.snapshot, &req.route)?;
-            if !pools.is_empty() {
+            if snapshot_needs_candidate_hydration(
+                &req.snapshot,
+                &pools,
+                DEFAULT_ACTIVE_TICK_WINDOW_WORDS,
+                DEFAULT_ACTIVE_BIN_WINDOW,
+            ) {
                 hydrate_candidate_pages_for_snapshot(
                     rpc,
                     Arc::make_mut(&mut req.snapshot),
@@ -331,6 +342,12 @@ impl HpmRuntime {
             .trades
             .iter()
             .any(|trade| matches!(trade, hpm_routing::TradeOutcome::Unroutable { .. }));
+        let mut caches = RouteBatchCaches::default();
+        let batch_base = if unfilled || routing.finalists.is_empty() {
+            None
+        } else {
+            Some(self.prepare_route_batch_base(&req, &mut caches))
+        };
         for finalist in &routing.finalists {
             let mut validation = terminal_record(finalist);
             if unfilled {
@@ -339,7 +356,18 @@ impl HpmRuntime {
                 validations.push(validation);
                 continue;
             }
-            match self.lower_route_candidate(&req, finalist) {
+            if finalist.trades.is_empty() {
+                validation.failure_detail =
+                    Some(invalid("candidate has no routed trades").to_string());
+                validations.push(validation);
+                continue;
+            }
+            let lowered_result = match batch_base.as_ref() {
+                Some(Ok(base)) => self.lower_route_candidate(&req, base, &mut caches, finalist),
+                Some(Err(error)) => Err(RuntimeError::VenueResolution(error.to_string())),
+                None => Err(invalid("batch lowering base was not prepared")),
+            };
+            match lowered_result {
                 Ok(candidate) => {
                     validation.execution_id = Some(candidate.sealed.execution_id);
                     lowered.push((validations.len(), candidate));
@@ -365,6 +393,7 @@ impl HpmRuntime {
         });
         let outputs = Simulator::new(backend)
             .with_pinned_gas_quote(gas_quote)
+            .with_decode_events_mode(DecodeEventsMode::Deferred)
             .simulate_candidates_with_tx_balance_ranges(jobs)?;
         let mut artifacts = Vec::with_capacity(lowered.len());
         for ((index, job), output) in lowered.into_iter().zip(outputs) {
@@ -420,12 +449,15 @@ impl HpmRuntime {
                 CandidateValidationOutcome::Winner { winner, .. } => artifacts
                     .into_iter()
                     .find(|(id, _, _)| *id == winner.candidate_id)
-                    .map(|(_, sealed, simulation)| LowerAndSimulateOutput {
-                        sealed,
-                        simulation,
-                        accounting_dual_valuation: None,
-                        nav_summary: None,
-                        approval_eligible: false,
+                    .map(|(_, sealed, mut simulation)| {
+                        simulation.decode_deferred_events(Some(self.registry()));
+                        LowerAndSimulateOutput {
+                            sealed,
+                            simulation,
+                            accounting_dual_valuation: None,
+                            nav_summary: None,
+                            approval_eligible: false,
+                        }
                     }),
                 _ => None,
             }
@@ -439,43 +471,166 @@ impl HpmRuntime {
         })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "seals the exact ordered backend program with candidate-specific pins"
-    )]
-    fn lower_route_candidate<'a>(
+    fn prepare_route_batch_base(
         &self,
         req: &RouteValidationRequest<'_>,
-        finalist: &'a PortfolioFinalist,
-    ) -> Result<PreparedCandidate<'a, '_>, RuntimeError> {
-        if finalist.trades.is_empty() {
-            return Err(invalid("candidate has no routed trades"));
-        }
-        let mut lowering = req.lowering.clone();
-        let mut context = req.simulation.clone();
+        caches: &mut RouteBatchCaches,
+    ) -> Result<RouteBatchBase, RuntimeError> {
+        let chain = req.lowering.chain;
+        let enforcement = req
+            .simulation
+            .registry_enforcement
+            .unwrap_or(self.config.registry_enforcement);
+        let execution = execution_backend(req.lowering.target, req.holder, req.lowering.executor);
         let mut policy = self.config.lowering_policy.clone();
         policy.erc20_return_policy = SafeErc20ReturnPolicy::RecordManifestForPostVerification;
 
-        let enforcement = context
-            .registry_enforcement
-            .unwrap_or(self.config.registry_enforcement);
-        let chain = lowering.chain;
-        let leg_groups = finalist
-            .trades
-            .iter()
-            .map(|trade| {
-                self.prepare_route_legs(req, &mut lowering, &mut context, trade, enforcement)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let _ = context.allowed_recipients.insert(req.holder);
-        let _ = context.allowed_recipients.insert(lowering.executor);
-        let _ = context.managed_accounts.insert(req.holder);
-        lowering.max_fee_per_gas = req
+        let max_fee_per_gas = req
             .gas_quote
             .base_fee_wei
             .saturating_mul(2)
             .saturating_add(req.gas_quote.priority_fee_wei);
-        lowering.max_priority_fee_per_gas = req.gas_quote.priority_fee_wei;
+        let max_priority_fee_per_gas = req.gas_quote.priority_fee_wei;
+
+        let mut base_pins = Vec::new();
+        let mut base_pinned_addrs = HashSet::new();
+        let mut base_allowed_recipients = Vec::with_capacity(6);
+        push_unique_addr(&mut base_allowed_recipients, req.holder);
+        push_unique_addr(&mut base_allowed_recipients, req.lowering.executor);
+
+        let vm = if execution == ExecutionBackendKind::DirectHolderSequence {
+            policy.raw_calldata = RawCalldataPolicy::Allowed;
+            policy.post_condition_guard_policy = PostConditionGuardPolicy::AllowUnguardedSequential;
+            None
+        } else {
+            let vm = req
+                .vm
+                .ok_or_else(|| invalid("atomic route requires a verified guard and executor"))?;
+            let mut vm_targets = Vec::with_capacity(4);
+            for target in [
+                Some(req.lowering.executor),
+                Some(req.lowering.target_address),
+                Some(vm.guard),
+                vm.delta_math,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                push_unique_addr(&mut vm_targets, target);
+            }
+            for target in vm_targets {
+                let hash = verify_route_target_cached(
+                    self.registry(),
+                    req,
+                    target,
+                    enforcement,
+                    &mut caches.pin_cache,
+                )?;
+                if base_pinned_addrs.insert(target) {
+                    base_pins.push((target, hash));
+                }
+                push_unique_addr(&mut base_allowed_recipients, target);
+            }
+            Some(vm)
+        };
+
+        let mut ordinary_targets_needing_leg_pin = Vec::new();
+        for target in req
+            .lowering
+            .calls
+            .iter()
+            .map(|call| call.target)
+            .collect::<BTreeSet<_>>()
+        {
+            let in_manifest = self
+                .registry()
+                .get_by_address(chain.chain_id(), target)
+                .is_some();
+            let pre_pinned = req.lowering.verified_codehashes.contains_key(&target)
+                || base_pinned_addrs.contains(&target);
+            if enforcement == RegistryEnforcement::RequireManifestForCertification
+                && !in_manifest
+                && !pre_pinned
+            {
+                ordinary_targets_needing_leg_pin.push(target);
+                continue;
+            }
+            let hash = verify_route_target_cached(
+                self.registry(),
+                req,
+                target,
+                enforcement,
+                &mut caches.pin_cache,
+            )?;
+            if base_pinned_addrs.insert(target) {
+                base_pins.push((target, hash));
+            }
+        }
+
+        let tracked_balances: HashSet<TrackedBalanceQuery> =
+            req.simulation.tracked_balances.iter().copied().collect();
+
+        Ok(RouteBatchBase {
+            policy,
+            execution,
+            vm,
+            enforcement,
+            max_fee_per_gas,
+            max_priority_fee_per_gas,
+            base_pins,
+            base_allowed_recipients,
+            ordinary_targets_needing_leg_pin,
+            tracked_balances,
+        })
+    }
+
+    fn lower_route_candidate<'a>(
+        &self,
+        req: &RouteValidationRequest<'_>,
+        base: &RouteBatchBase,
+        caches: &mut RouteBatchCaches,
+        finalist: &'a PortfolioFinalist,
+    ) -> Result<PreparedCandidate<'a, '_>, RuntimeError> {
+        let mut lowering = req.lowering.clone();
+        let mut context = req.simulation.clone();
+        let chain = lowering.chain;
+
+        for &(target, hash) in &base.base_pins {
+            let _ = lowering.verified_codehashes.insert(target, hash);
+        }
+        for &recipient in &base.base_allowed_recipients {
+            let _ = context.allowed_recipients.insert(recipient);
+        }
+        let _ = context.managed_accounts.insert(req.holder);
+        lowering.max_fee_per_gas = base.max_fee_per_gas;
+        lowering.max_priority_fee_per_gas = base.max_priority_fee_per_gas;
+        if base.execution == ExecutionBackendKind::DirectHolderSequence {
+            lowering.target = ExecutionTarget::RawCalldata;
+            lowering.target_address = req.holder;
+            lowering.atomicity = AtomicityRequirement::SequentialAllowed;
+            context.postcondition_enforcement =
+                Some(PostConditionEnforcement::AllowUnguardedDryRun);
+        }
+
+        let mut finalist_state = FinalistLoweringState {
+            lowering: &mut lowering,
+            context: &mut context,
+            added_tracked_balances: HashSet::new(),
+        };
+        let leg_groups = finalist
+            .trades
+            .iter()
+            .map(|trade| self.prepare_route_legs(req, base, caches, &mut finalist_state, trade))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for &target in &base.ordinary_targets_needing_leg_pin {
+            if !lowering.verified_codehashes.contains_key(&target) {
+                return Err(RuntimeError::VenueResolution(format!(
+                    "ordinary call target {target} is neither in the verified contract manifest nor pre-pinned under RequireManifestForCertification"
+                )));
+            }
+        }
+
         let zero_resets = BTreeSet::new();
         let plans: Vec<_> = finalist
             .trades
@@ -494,90 +649,33 @@ impl HpmRuntime {
             })
             .collect();
 
-        let execution = execution_backend(lowering.target, req.holder, lowering.executor);
-        let vm = if execution == ExecutionBackendKind::DirectHolderSequence {
-            lowering.target = ExecutionTarget::RawCalldata;
-            lowering.target_address = req.holder;
-            lowering.atomicity = AtomicityRequirement::SequentialAllowed;
-            policy.raw_calldata = RawCalldataPolicy::Allowed;
-            policy.post_condition_guard_policy = PostConditionGuardPolicy::AllowUnguardedSequential;
-            context.postcondition_enforcement =
-                Some(PostConditionEnforcement::AllowUnguardedDryRun);
-            None
-        } else {
-            let vm = req
-                .vm
-                .ok_or_else(|| invalid("atomic route requires a verified guard and executor"))?;
-            for target in [
-                Some(lowering.executor),
-                Some(lowering.target_address),
-                Some(vm.guard),
-                vm.delta_math,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                pin_route_target(
-                    self.registry(),
-                    chain,
-                    &req.backend,
-                    &mut lowering,
-                    target,
-                    enforcement,
-                )?;
-                let _ = context.allowed_recipients.insert(target);
-            }
-            Some(vm)
-        };
-        for target in lowering
-            .calls
-            .iter()
-            .map(|call| call.target)
-            .collect::<BTreeSet<_>>()
-        {
-            let in_manifest = self
-                .registry()
-                .get_by_address(chain.chain_id(), target)
-                .is_some();
-            let already_pinned = lowering.verified_codehashes.contains_key(&target);
-            if enforcement == RegistryEnforcement::RequireManifestForCertification
-                && !in_manifest
-                && !already_pinned
-            {
-                return Err(RuntimeError::VenueResolution(format!(
-                    "ordinary call target {target} is neither in the verified contract manifest nor pre-pinned under RequireManifestForCertification"
-                )));
-            }
-            pin_route_target(
-                self.registry(),
-                chain,
-                &req.backend,
-                &mut lowering,
-                target,
-                enforcement,
-            )?;
-        }
         let ordinary_calls = lowering.calls.len();
         let sealed = if let ([plan], 0) = (plans.as_slice(), ordinary_calls) {
-            match (execution, vm) {
+            match (base.execution, base.vm) {
                 (ExecutionBackendKind::DirectHolderSequence, _) => {
-                    lower_swap_batch_to_holder(plan, lowering, &policy)?
+                    lower_swap_batch_to_holder(plan, lowering, &base.policy)?
                 }
                 (ExecutionBackendKind::PrivateExecutorMulticall, Some(vm)) => {
-                    lower_swap_batch_to_multicall(plan, vm.guard, lowering, &policy)?
+                    lower_swap_batch_to_multicall(plan, vm.guard, lowering, &base.policy)?
                 }
                 (ExecutionBackendKind::WeirollVm, Some(vm)) => {
-                    lower_swap_batch_to_weiroll(plan, vm, lowering, &policy)?
+                    lower_swap_batch_to_weiroll(plan, vm, lowering, &base.policy)?
                 }
                 (ExecutionBackendKind::MakinaMachine, Some(vm)) => {
-                    lower_swap_batch_to_makina(plan, vm, lowering, &policy)?
+                    lower_swap_batch_to_makina(plan, vm, lowering, &base.policy)?
                 }
                 _ => return Err(invalid("unsupported route execution backend")),
             }
         } else {
-            lower_ordered_swap_batches(&plans, vm, lowering, req.swap_insertion_index, &policy)?
+            lower_ordered_swap_batches(
+                &plans,
+                base.vm,
+                lowering,
+                req.swap_insertion_index,
+                &base.policy,
+            )?
         };
-        let balance_range = (execution == ExecutionBackendKind::DirectHolderSequence
+        let balance_range = (base.execution == ExecutionBackendKind::DirectHolderSequence
             && ordinary_calls != 0)
             .then(|| {
                 let suffix = ordinary_calls.saturating_sub(req.swap_insertion_index);
@@ -595,51 +693,82 @@ impl HpmRuntime {
     fn prepare_route_legs(
         &self,
         req: &RouteValidationRequest<'_>,
-        lowering: &mut LoweringRequest,
-        context: &mut SimulationContextInput,
+        base: &RouteBatchBase,
+        caches: &mut RouteBatchCaches,
+        state: &mut FinalistLoweringState<'_>,
         trade: &RoutedTrade,
-        enforcement: RegistryEnforcement,
     ) -> Result<Vec<SwapBatchLeg>, RuntimeError> {
-        let chain = lowering.chain;
+        let chain = state.lowering.chain;
+        let executor = state.lowering.executor;
+        let same_holder_executor = req.holder == executor;
         let mut legs = Vec::with_capacity(trade.legs.len());
         for leg in &trade.legs {
-            let venue =
-                self.resolve_swap_leg_venue_with(leg, &req.snapshot, chain, |_, _, _| None)?;
-            for target in [
-                leg.pool_address,
-                venue.target(leg.pool_address),
-                venue.approval_spender(leg.pool_address),
-            ] {
+            let venue_key = VenueCacheKey {
+                pool_id: leg.pool_id,
+                pool_address: leg.pool_address,
+                protocol_tag: leg.protocol_tag,
+                protocol_id: leg.protocol_id,
+                token_in: leg.token_in,
+                token_out: leg.token_out,
+            };
+            let venue = if let Some(&cached) = caches.venue_cache.get(&venue_key) {
+                cached
+            } else {
+                let resolved =
+                    self.resolve_swap_leg_venue_with(leg, &req.snapshot, chain, |_, _, _| None)?;
+                let _ = caches.venue_cache.insert(venue_key, resolved);
+                resolved
+            };
+            let venue_target = venue.target(leg.pool_address);
+            let spender = venue.approval_spender(leg.pool_address);
+            let unique_targets = [
+                Some(leg.pool_address),
+                (venue_target != leg.pool_address).then_some(venue_target),
+                (spender != leg.pool_address && spender != venue_target).then_some(spender),
+            ];
+            for target in unique_targets.into_iter().flatten() {
                 if target.is_zero() {
                     continue;
                 }
-                let _ = context.allowed_recipients.insert(target);
-                pin_route_target(
+                let _ = state.context.allowed_recipients.insert(target);
+                let hash = verify_route_target_cached(
                     self.registry(),
-                    chain,
-                    &req.backend,
-                    lowering,
+                    req,
                     target,
-                    enforcement,
+                    base.enforcement,
+                    &mut caches.pin_cache,
                 )?;
+                let _ = state.lowering.verified_codehashes.insert(target, hash);
             }
-            let _ = context
-                .allowed_spenders
-                .insert(venue.approval_spender(leg.pool_address));
+            let _ = state.context.allowed_spenders.insert(spender);
             for asset in [leg.token_in, leg.token_out] {
                 if let AssetKind::Erc20(token) = asset.kind {
-                    pin_route_target(
+                    let hash = verify_route_target_cached(
                         self.registry(),
-                        chain,
-                        &req.backend,
-                        lowering,
+                        req,
                         token,
-                        enforcement,
+                        base.enforcement,
+                        &mut caches.pin_cache,
                     )?;
-                    for account in [req.holder, lowering.executor] {
-                        let query = TrackedBalanceQuery { account, token };
-                        if !context.tracked_balances.contains(&query) {
-                            context.tracked_balances.push(query);
+                    let _ = state.lowering.verified_codehashes.insert(token, hash);
+                    let holder_query = TrackedBalanceQuery {
+                        account: req.holder,
+                        token,
+                    };
+                    if !base.tracked_balances.contains(&holder_query)
+                        && state.added_tracked_balances.insert(holder_query)
+                    {
+                        state.context.tracked_balances.push(holder_query);
+                    }
+                    if !same_holder_executor {
+                        let executor_query = TrackedBalanceQuery {
+                            account: executor,
+                            token,
+                        };
+                        if !base.tracked_balances.contains(&executor_query)
+                            && state.added_tracked_balances.insert(executor_query)
+                        {
+                            state.context.tracked_balances.push(executor_query);
                         }
                     }
                 }
@@ -663,34 +792,317 @@ impl HpmRuntime {
         header: &SnapshotHeader,
         route: &RouteRequest,
     ) -> Result<(), RuntimeError> {
-        let mut pairs = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut pairs = Vec::new();
         for demand in &route.demands {
             if let (Some(src), Some(dst)) = (
                 erc20_asset_addr(demand.token_in),
                 erc20_asset_addr(demand.token_out),
-            ) && pairs.insert((src.min(dst), src.max(dst)))
+            ) && seen.insert((src.min(dst), src.max(dst)))
             {
-                let report = discover_pools_for_pair(
-                    rpc,
-                    header,
-                    self.registry(),
-                    self.indexer_store(),
-                    &PairDiscoveryRequest::new(header.chain, src, dst),
-                )
-                .await?;
-                hpm_indexer::hydrate_discovered_route_pools(
-                    rpc,
-                    header,
-                    self.registry(),
-                    self.indexer_store(),
-                    Arc::make_mut(snapshot),
-                    report,
-                )
-                .await?;
+                pairs.push((src, dst));
             }
+        }
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let reports = if let &[(src, dst)] = pairs.as_slice() {
+            let request = PairDiscoveryRequest::new(header.chain, src, dst);
+            let report = Box::pin(discover_pools_for_pair(
+                rpc,
+                header,
+                self.registry(),
+                self.indexer_store(),
+                &request,
+            ))
+            .await?;
+            vec![report]
+        } else {
+            let registry = self.registry();
+            let store = self.indexer_store();
+            let futures = pairs.into_iter().map(|(src, dst)| async move {
+                let request = PairDiscoveryRequest::new(header.chain, src, dst);
+                discover_pools_for_pair(rpc, header, registry, store, &request).await
+            });
+            try_join_all_pinned(futures).await?
+        };
+        for report in reports {
+            if snapshot.header.chain_id != header.chain.chain_id().0
+                || snapshot.header.block_number != header.block_number
+                || snapshot.header.block_hash.to_b256() != header.block_hash
+                || report.chain != header.chain
+                || report.scanned_to_block != header.block_number
+            {
+                return Err(RuntimeError::Indexer(IndexerError::InvalidInput(
+                    Cow::Borrowed("pair discovery and snapshot must be pinned to the same block"),
+                )));
+            }
+            if !report_has_unindexed_pools(snapshot, &report)? {
+                continue;
+            }
+            Box::pin(hpm_indexer::hydrate_discovered_route_pools(
+                rpc,
+                header,
+                self.registry(),
+                self.indexer_store(),
+                Arc::make_mut(snapshot),
+                report,
+            ))
+            .await?;
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct VenueCacheKey {
+    pool_id: PoolId,
+    pool_address: Address,
+    protocol_tag: PoolKindTag,
+    protocol_id: ProtocolId,
+    token_in: AssetId,
+    token_out: AssetId,
+}
+
+enum PinCheckOutcome {
+    Verified(B256),
+    Failed(Arc<str>),
+}
+
+#[derive(Default)]
+struct RouteBatchCaches {
+    venue_cache: HashMap<VenueCacheKey, SwapVenueEncoding>,
+    pin_cache: HashMap<Address, PinCheckOutcome>,
+}
+
+struct RouteBatchBase {
+    policy: LoweringPolicy,
+    execution: ExecutionBackendKind,
+    vm: Option<SwapVmConfig>,
+    enforcement: RegistryEnforcement,
+    max_fee_per_gas: u128,
+    max_priority_fee_per_gas: u128,
+    base_pins: Vec<(Address, B256)>,
+    base_allowed_recipients: Vec<Address>,
+    ordinary_targets_needing_leg_pin: Vec<Address>,
+    tracked_balances: HashSet<TrackedBalanceQuery>,
+}
+
+struct FinalistLoweringState<'a> {
+    lowering: &'a mut LoweringRequest,
+    context: &'a mut SimulationContextInput,
+    added_tracked_balances: HashSet<TrackedBalanceQuery>,
+}
+
+fn push_unique_addr(list: &mut Vec<Address>, addr: Address) {
+    if !list.contains(&addr) {
+        list.push(addr);
+    }
+}
+
+async fn try_join_all_pinned<F, T, E>(futures: impl IntoIterator<Item = F>) -> Result<Vec<T>, E>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    let mut pending: Vec<Option<Pin<Box<F>>>> =
+        futures.into_iter().map(|fut| Some(Box::pin(fut))).collect();
+    let total = pending.len();
+    let mut results: Vec<Option<T>> = (0..total).map(|_| None).collect();
+    let mut remaining = total;
+    poll_fn(|cx| {
+        for (slot, out) in pending.iter_mut().zip(results.iter_mut()) {
+            let Some(fut) = slot.as_mut() else {
+                continue;
+            };
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => {}
+                Poll::Ready(Ok(value)) => {
+                    *slot = None;
+                    *out = Some(value);
+                    remaining = remaining.saturating_sub(1);
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            }
+        }
+        if remaining == 0 {
+            let collected = results.iter_mut().filter_map(Option::take).collect();
+            Poll::Ready(Ok(collected))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+pub(super) fn snapshot_needs_candidate_hydration(
+    snapshot: &PoolSnapshot,
+    candidate_pool_ids: &[PoolId],
+    tick_window_words: u16,
+    bin_window: u16,
+) -> bool {
+    for &pid in candidate_pool_ids {
+        let Some(loc) = snapshot.csr.locator(pid) else {
+            continue;
+        };
+        let Ok(row) = usize::try_from(loc.row_index) else {
+            continue;
+        };
+        match loc.protocol_tag {
+            PoolKindTag::UniV3 | PoolKindTag::AeroCl | PoolKindTag::UniV4 => {
+                if tick_window_words == 0 {
+                    continue;
+                }
+                let table = match loc.protocol_tag {
+                    PoolKindTag::UniV3 => &snapshot.uni_v3,
+                    PoolKindTag::AeroCl => &snapshot.aero_cl,
+                    _ => &snapshot.uni_v4.clmm,
+                };
+                let flavor = table.flavor_at(row);
+                if flavor == Some(ClmmFlavor::AmbientL)
+                    || (flavor == Some(ClmmFlavor::EkuboQ128) && !snapshot.needs_route_pages(pid))
+                {
+                    continue;
+                }
+                let already_hydrated = table
+                    .hydrated_word_bounds
+                    .get(row)
+                    .and_then(|coverage| coverage.bounds())
+                    .zip(table.tick.get(row).zip(table.tick_spacing.get(row)))
+                    .is_some_and(|((first, last), (&tick, &spacing))| {
+                        if spacing <= 0 {
+                            return false;
+                        }
+                        let word = tick.div_euclid(spacing) >> 8;
+                        let window = i32::from(tick_window_words);
+                        first <= word.saturating_sub(window) && last >= word.saturating_add(window)
+                    });
+                if already_hydrated {
+                    continue;
+                }
+                if table.tick_spacing.get(row).is_some_and(|&ts| ts > 0) {
+                    return true;
+                }
+            }
+            PoolKindTag::DiscreteBin if bin_window > 0 && snapshot.needs_route_pages(pid) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn report_has_unindexed_pools(
+    snapshot: &PoolSnapshot,
+    report: &PoolDiscoveryReport,
+) -> Result<bool, RuntimeError> {
+    if report.pools.is_empty() {
+        return Ok(false);
+    }
+    let mut univ4_ids: Option<HashSet<B256>> = None;
+    for seed in &report.pools {
+        if !is_discovered_seed_indexed(snapshot, seed, &mut univ4_ids)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_discovered_seed_indexed(
+    working: &PoolSnapshot,
+    seed: &PoolSeed,
+    univ4_ids: &mut Option<HashSet<B256>>,
+) -> Result<bool, IndexerError> {
+    let found = match seed {
+        PoolSeed::ConvexBooster { booster, pid, .. } => working
+            .erc4626
+            .vault_addresses
+            .iter()
+            .zip(&working.erc4626.booster_pid)
+            .any(|(&address, &id)| address.to_address() == *booster && id == *pid),
+        PoolSeed::WooFi { .. } => false,
+        PoolSeed::Ambient { .. }
+        | PoolSeed::Ekubo { .. }
+        | PoolSeed::PancakeInfinityCl { .. }
+        | PoolSeed::PancakeInfinityBin { .. } => {
+            if let PoolFeeCapKey::UniV4PoolId(id) = seed.fee_cap_key()? {
+                let keys = if matches!(seed, PoolSeed::PancakeInfinityBin { .. }) {
+                    &working.discrete_bin.pool_key_id
+                } else {
+                    &working.uni_v3.pool_key_id
+                };
+                keys.contains(&B256Bytes::from(id))
+            } else {
+                false
+            }
+        }
+        PoolSeed::UniV2 { address, .. } => working
+            .uni_v2
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::AeroV2 { address, .. } => working
+            .aero_v2
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::UniV3 { address, .. } => working
+            .uni_v3
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::AeroCl { address, .. } => working
+            .aero_cl
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::UniV4 { pool_key, .. } => {
+            let target = compute_univ4_pool_id(pool_key)?;
+            let indexed = if let Some(ids) = univ4_ids.as_ref() {
+                ids
+            } else {
+                let mut ids = HashSet::with_capacity(working.uni_v4.pool_keys.len());
+                for key in &working.uni_v4.pool_keys {
+                    let _ = ids.insert(compute_univ4_pool_id(key)?);
+                }
+                univ4_ids.insert(ids)
+            };
+            indexed.contains(&target)
+        }
+        PoolSeed::CurveNg { address, .. } => working
+            .curve_ng
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::Balancer { address, .. } | PoolSeed::CowBPool { address, .. } => working
+            .balancer
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::Pendle { market, .. } => working
+            .pendle
+            .addresses
+            .contains(&AddressBytes::from(*market)),
+        PoolSeed::Erc4626 { vault, .. } => working
+            .erc4626
+            .vault_addresses
+            .contains(&AddressBytes::from(*vault)),
+        PoolSeed::CurveCrypto { address, .. } => working
+            .curve_crypto
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::GyroElliptic { address, .. } => working
+            .gyro
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::DiscreteBin { address, .. } => working
+            .discrete_bin
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::ProactivePmm { address, .. } => working
+            .proactive_pmm
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+        PoolSeed::ShiftedCp { address, .. } => working
+            .shifted_cp
+            .addresses
+            .contains(&AddressBytes::from(*address)),
+    };
+    Ok(found)
 }
 
 struct PreparedCandidate<'a, 'r> {
@@ -802,38 +1214,49 @@ fn single_trade(finalist: &PortfolioFinalist) -> Option<&RoutedTrade> {
     Some(trade)
 }
 
-fn pin_route_target(
+fn verify_route_target_cached(
     registry: &ContractRegistry,
-    chain: Chain,
-    backend: &SimBackendDb,
-    request: &mut LoweringRequest,
+    req: &RouteValidationRequest<'_>,
     target: Address,
     enforcement: RegistryEnforcement,
-) -> Result<(), RuntimeError> {
-    let hash = backend.runtime_codehash(target)?.ok_or_else(|| {
-        RuntimeError::VenueResolution(format!(
-            "route target {target} has no deployed code at the pinned block"
-        ))
-    })?;
+    pin_cache: &mut HashMap<Address, PinCheckOutcome>,
+) -> Result<B256, RuntimeError> {
+    if let Some(cached) = pin_cache.get(&target) {
+        return match cached {
+            PinCheckOutcome::Verified(hash) => Ok(*hash),
+            PinCheckOutcome::Failed(message) => {
+                Err(RuntimeError::VenueResolution(String::from(&**message)))
+            }
+        };
+    }
+    let Some(hash) = req.backend.runtime_codehash(target)? else {
+        let message = format!("route target {target} has no deployed code at the pinned block");
+        let _ = pin_cache.insert(target, PinCheckOutcome::Failed(Arc::from(message.as_str())));
+        return Err(RuntimeError::VenueResolution(message));
+    };
     if enforcement == RegistryEnforcement::RequireManifestForCertification
-        && let Some(entry) = registry.get_by_address(chain.chain_id(), target)
+        && let Some(entry) = registry.get_by_address(req.lowering.chain.chain_id(), target)
         && entry.codehash != hash
     {
-        return Err(RuntimeError::VenueResolution(format!(
+        let message = format!(
             "route target {target} ('{}') live codehash {hash:#x} disagrees with manifest codehash {:#x}",
             entry.id, entry.codehash
-        )));
+        );
+        let _ = pin_cache.insert(target, PinCheckOutcome::Failed(Arc::from(message.as_str())));
+        return Err(RuntimeError::VenueResolution(message));
     }
-    if request
+    if req
+        .lowering
         .verified_codehashes
-        .insert(target, hash)
-        .is_some_and(|expected| expected != hash)
+        .get(&target)
+        .is_some_and(|&expected| expected != hash)
     {
-        return Err(RuntimeError::VenueResolution(format!(
-            "route target {target} disagrees with its code pin"
-        )));
+        let message = format!("route target {target} disagrees with its code pin");
+        let _ = pin_cache.insert(target, PinCheckOutcome::Failed(Arc::from(message.as_str())));
+        return Err(RuntimeError::VenueResolution(message));
     }
-    Ok(())
+    let _ = pin_cache.insert(target, PinCheckOutcome::Verified(hash));
+    Ok(hash)
 }
 
 fn terminal_record(finalist: &PortfolioFinalist) -> CandidateValidation {
@@ -905,10 +1328,11 @@ fn measure_candidate(
         .tx_range_token_deltas
         .as_deref()
         .unwrap_or(&report.token_deltas);
+    let delta_index = HolderDeltaIndex::for_holder(route_deltas, holder);
     let score_asset = if let [trade] = trades {
-        measure_single_trade(result, trade, route, holder, route_deltas)?
+        measure_single_trade(result, trade, route, &delta_index)?
     } else {
-        measure_portfolio(result, trades, route, prices, holder, route_deltas)?;
+        measure_portfolio(result, trades, route, prices, &delta_index)?;
         route.base_currency
     };
     verify_pool_frames(
@@ -947,13 +1371,11 @@ fn measure_single_trade(
     result: &mut CandidateValidation,
     trade: &RoutedTrade,
     route: &RouteRequest,
-    holder: Address,
-    deltas: &[TokenDeltaDto],
+    deltas: &HolderDeltaIndex<'_>,
 ) -> Result<AssetId, CandidateFailure> {
     use CandidateValidationStatus::{FloorMissed, SimulationError};
-    let observed_in = balance_magnitude(deltas, holder, trade.token_in, BalanceDirection::Debit)?;
-    let observed_out =
-        balance_magnitude(deltas, holder, trade.token_out, BalanceDirection::Credit)?;
+    let observed_in = deltas.balance_magnitude(trade.token_in, BalanceDirection::Debit)?;
+    let observed_out = deltas.balance_magnitude(trade.token_out, BalanceDirection::Credit)?;
     result.observed_in = Some(observed_in);
     result.observed_out = Some(observed_out);
 
@@ -1018,8 +1440,7 @@ fn measure_portfolio(
     trades: &[Arc<RoutedTrade>],
     route: &RouteRequest,
     prices: &BTreeMap<AssetId, hpm_sim::AssetBasePrice>,
-    holder: Address,
-    deltas: &[TokenDeltaDto],
+    deltas: &HolderDeltaIndex<'_>,
 ) -> Result<(), CandidateFailure> {
     use CandidateValidationStatus::{FloorMissed, SimulationError};
     let mut inputs = BTreeMap::<AssetId, SpendBounds>::new();
@@ -1056,7 +1477,7 @@ fn measure_portfolio(
                 format!("cannot attribute overlapping input and output balances for {asset}"),
             ));
         }
-        let measured = balance_magnitude(deltas, holder, asset, BalanceDirection::Debit)?;
+        let measured = deltas.balance_magnitude(asset, BalanceDirection::Debit)?;
         let ceiling = requested_budget.get(&asset).copied().unwrap_or_default();
         if measured < bounds.exact_input || measured > bounds.ceiling || measured > ceiling {
             return Err((
@@ -1079,7 +1500,7 @@ fn measure_portfolio(
     let mut observed_output = U256::ZERO;
     let mut discretionary_output = U256::ZERO;
     for (asset, floor) in outputs {
-        let measured = balance_magnitude(deltas, holder, asset, BalanceDirection::Credit)?;
+        let measured = deltas.balance_magnitude(asset, BalanceDirection::Credit)?;
         if measured < floor {
             return Err((
                 FloorMissed,
@@ -1147,30 +1568,44 @@ enum BalanceDirection {
     Credit,
 }
 
-fn balance_magnitude(
-    deltas: &[TokenDeltaDto],
-    holder: Address,
-    asset: AssetId,
-    direction: BalanceDirection,
-) -> Result<U256, CandidateFailure> {
-    let raw = deltas
-        .iter()
-        .find(|delta| delta.account == holder && delta.asset == asset)
-        .map_or("0", |delta| delta.delta_raw_signed.as_str());
-    let (negative, magnitude) = raw.strip_prefix('-').map_or((false, raw), |s| (true, s));
-    let amount = U256::from_str_radix(magnitude, 10).map_err(|_| {
-        (
-            CandidateValidationStatus::SimulationError,
-            String::from("invalid observed balance delta"),
+struct HolderDeltaIndex<'a> {
+    by_asset: HashMap<AssetId, &'a str>,
+}
+
+impl<'a> HolderDeltaIndex<'a> {
+    fn for_holder(deltas: &'a [TokenDeltaDto], holder: Address) -> Self {
+        let mut by_asset = HashMap::new();
+        for delta in deltas {
+            if delta.account == holder {
+                let _ = by_asset
+                    .entry(delta.asset)
+                    .or_insert(delta.delta_raw_signed.as_str());
+            }
+        }
+        Self { by_asset }
+    }
+
+    fn balance_magnitude(
+        &self,
+        asset: AssetId,
+        direction: BalanceDirection,
+    ) -> Result<U256, CandidateFailure> {
+        let raw = self.by_asset.get(&asset).copied().unwrap_or("0");
+        let (negative, magnitude) = raw.strip_prefix('-').map_or((false, raw), |s| (true, s));
+        let amount = U256::from_str_radix(magnitude, 10).map_err(|_| {
+            (
+                CandidateValidationStatus::SimulationError,
+                String::from("invalid observed balance delta"),
+            )
+        })?;
+        Ok(
+            if matches!(direction, BalanceDirection::Debit) == negative {
+                amount
+            } else {
+                U256::ZERO
+            },
         )
-    })?;
-    Ok(
-        if matches!(direction, BalanceDirection::Debit) == negative {
-            amount
-        } else {
-            U256::ZERO
-        },
-    )
+    }
 }
 
 fn verify_pool_frames<'a>(
@@ -1178,20 +1613,37 @@ fn verify_pool_frames<'a>(
     legs: impl IntoIterator<Item = &'a SwapLeg>,
     frames: &[hpm_sim::CallFrame],
 ) -> Result<(), CandidateFailure> {
-    let mut used = BTreeSet::new();
+    let mut frames_by_target: HashMap<Address, Vec<usize>> = HashMap::new();
+    for (index, frame) in frames.iter().enumerate() {
+        if frame.committed
+            && frame.succeeded
+            && matches!(
+                frame.kind,
+                hpm_sim::CallFrameKind::Call | hpm_sim::CallFrameKind::DelegateCall
+            )
+        {
+            frames_by_target
+                .entry(frame.target)
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut used = vec![false; frames.len()];
     for leg in legs {
-        let found = frames.iter().enumerate().find(|(index, frame)| {
-            !used.contains(index)
-                && frame.target == leg.pool_address
-                && frame.committed
-                && frame.succeeded
-                && matches!(
-                    frame.kind,
-                    hpm_sim::CallFrameKind::Call | hpm_sim::CallFrameKind::DelegateCall
-                )
-                && singleton_frame_matches(snapshot, leg, &frame.input)
-        });
-        let Some((index, _)) = found else {
+        let matcher = SingletonFrameMatcher::prepare(snapshot, leg);
+        let found = if matches!(matcher, SingletonFrameMatcher::Invalid) {
+            None
+        } else {
+            frames_by_target.get(&leg.pool_address).and_then(|indices| {
+                indices.iter().copied().find(|&index| {
+                    !used.get(index).copied().unwrap_or(true)
+                        && frames
+                            .get(index)
+                            .is_some_and(|frame| matcher.matches(&frame.input))
+                })
+            })
+        };
+        let Some(index) = found else {
             return Err((
                 CandidateValidationStatus::SimulationError,
                 format!(
@@ -1200,7 +1652,9 @@ fn verify_pool_frames<'a>(
                 ),
             ));
         };
-        let _ = used.insert(index);
+        if let Some(slot) = used.get_mut(index) {
+            *slot = true;
+        }
     }
     Ok(())
 }
@@ -1272,181 +1726,296 @@ fn ekubo_config_bytes(fee: u64, tick_spacing: u32, extension: Address) -> B256 {
     config
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "verifies exact singleton selector, pool key / strategy id, and swap direction for all 8 singleton venue families"
-)]
-fn singleton_frame_matches(snapshot: &PoolSnapshot, leg: &SwapLeg, input: &[u8]) -> bool {
-    const UNIV4_SWAP: [u8; 4] = [0xf3, 0xcd, 0x91, 0x4c];
-    const INFINITY_CL_SWAP: [u8; 4] = [0xcd, 0x0c, 0xc1, 0xce];
-    const INFINITY_BIN_SWAP: [u8; 4] = [0x5c, 0x61, 0x74, 0xa6];
-    const EKUBO_CORE_RAW_SWAP: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
+enum SingletonFrameMatcher<'a> {
+    Invalid,
+    AnyFrame,
+    UniV4 {
+        expected_pool_id: B256,
+        zero_for_one: bool,
+    },
+    InfinityCl {
+        key: &'a PancakeInfinityPoolKey,
+        zero_for_one: bool,
+    },
+    Ambient {
+        pool_idx: u128,
+        in_addr: Address,
+        out_addr: Address,
+    },
+    Ekubo {
+        token0: Address,
+        token1: Address,
+        expected_config: B256,
+        is_token1: bool,
+    },
+    InfinityBin {
+        key: &'a PancakeInfinityPoolKey,
+        swap_for_y: bool,
+    },
+    WooFi {
+        in_addr: Address,
+        out_addr: Address,
+    },
+    BancorV3 {
+        in_addr: Address,
+        out_addr: Address,
+    },
+    Carbon {
+        expected_strategy: U256,
+        in_addr: Address,
+        out_addr: Address,
+    },
+}
 
-    let Some(row) = snapshot
-        .csr
-        .locator(leg.pool_id)
-        .and_then(|loc| usize::try_from(loc.row_index).ok())
-    else {
-        return false;
-    };
-    let (Some(in_addr), Some(out_addr)) = (
-        erc20_asset_addr(leg.token_in),
-        erc20_asset_addr(leg.token_out),
-    ) else {
-        return true;
-    };
+impl<'a> SingletonFrameMatcher<'a> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "precomputes pool key hash and direction once per leg for all 8 singleton venue families"
+    )]
+    fn prepare(snapshot: &'a PoolSnapshot, leg: &SwapLeg) -> Self {
+        let Some(row) = snapshot
+            .csr
+            .locator(leg.pool_id)
+            .and_then(|loc| usize::try_from(loc.row_index).ok())
+        else {
+            return Self::Invalid;
+        };
+        let (Some(in_addr), Some(out_addr)) = (
+            erc20_asset_addr(leg.token_in),
+            erc20_asset_addr(leg.token_out),
+        ) else {
+            return Self::AnyFrame;
+        };
 
-    match leg.protocol_tag {
-        PoolKindTag::UniV4 => {
-            let Some(key) = snapshot.uni_v4.pool_keys.get(row) else {
-                return false;
-            };
-            if snapshot.uni_v4.singleton_variant_at(row)
-                != Some(hpm_pool_state::SingletonVariant::UniV4)
-            {
-                return false;
-            }
-            let Ok(id) = hpm_indexer::compute_univ4_pool_id(key) else {
-                return false;
-            };
-            let zero_for_one =
-                in_addr == key.currency0.to_address() && out_addr == key.currency1.to_address();
-            let one_for_zero =
-                in_addr == key.currency1.to_address() && out_addr == key.currency0.to_address();
-            let valid_pair = zero_for_one || one_for_zero;
-            valid_pair
-                && input.starts_with(&UNIV4_SWAP)
-                && input.get(4..164).is_some_and(|data| keccak256(data) == id)
-                && input
-                    .get(164..196)
-                    .is_some_and(|data| word_bool(data) == Some(zero_for_one))
-        }
-        PoolKindTag::UniV3 => {
-            if let Some(Some(key)) = snapshot.uni_v3.pancake_infinity_key.get(row) {
+        match leg.protocol_tag {
+            PoolKindTag::UniV4 => {
+                let Some(key) = snapshot.uni_v4.pool_keys.get(row) else {
+                    return Self::Invalid;
+                };
+                if snapshot.uni_v4.singleton_variant_at(row)
+                    != Some(hpm_pool_state::SingletonVariant::UniV4)
+                {
+                    return Self::Invalid;
+                }
                 let zero_for_one =
                     in_addr == key.currency0.to_address() && out_addr == key.currency1.to_address();
                 let one_for_zero =
                     in_addr == key.currency1.to_address() && out_addr == key.currency0.to_address();
-                let valid_pair = zero_for_one || one_for_zero;
-                return valid_pair
-                    && input.starts_with(&INFINITY_CL_SWAP)
+                if !zero_for_one && !one_for_zero {
+                    return Self::Invalid;
+                }
+                let Ok(expected_pool_id) = compute_univ4_pool_id(key) else {
+                    return Self::Invalid;
+                };
+                Self::UniV4 {
+                    expected_pool_id,
+                    zero_for_one,
+                }
+            }
+            PoolKindTag::UniV3 => {
+                if let Some(Some(key)) = snapshot.uni_v3.pancake_infinity_key.get(row) {
+                    let zero_for_one = in_addr == key.currency0.to_address()
+                        && out_addr == key.currency1.to_address();
+                    let one_for_zero = in_addr == key.currency1.to_address()
+                        && out_addr == key.currency0.to_address();
+                    if !zero_for_one && !one_for_zero {
+                        return Self::Invalid;
+                    }
+                    return Self::InfinityCl { key, zero_for_one };
+                }
+                match snapshot.uni_v3.flavor_at(row) {
+                    Some(ClmmFlavor::AmbientL) => {
+                        let Some(pool_idx) = snapshot.uni_v3.ambient_pool_idx.get(row).copied()
+                        else {
+                            return Self::Invalid;
+                        };
+                        Self::Ambient {
+                            pool_idx,
+                            in_addr,
+                            out_addr,
+                        }
+                    }
+                    Some(ClmmFlavor::EkuboQ128) => {
+                        let Some(fee) = snapshot.uni_v3.ekubo_fee_q64_at(row) else {
+                            return Self::Invalid;
+                        };
+                        let Some(spacing) = snapshot.uni_v3.tick_spacing_ext_at(row) else {
+                            return Self::Invalid;
+                        };
+                        let Some(ext) = snapshot.uni_v3.ekubo_extension.get(row) else {
+                            return Self::Invalid;
+                        };
+                        let (token0, token1) = (in_addr.min(out_addr), in_addr.max(out_addr));
+                        Self::Ekubo {
+                            token0,
+                            token1,
+                            expected_config: ekubo_config_bytes(fee, spacing, ext.to_address()),
+                            is_token1: in_addr == token1,
+                        }
+                    }
+                    _ => Self::AnyFrame,
+                }
+            }
+            PoolKindTag::DiscreteBin => {
+                if snapshot.discrete_bin.flavor.get(row).copied()
+                    == Some(BinFlavor::PancakeInfinityBin)
+                {
+                    let Some(Some(key)) = snapshot.discrete_bin.pancake_infinity_key.get(row)
+                    else {
+                        return Self::Invalid;
+                    };
+                    let swap_for_y = in_addr == key.currency0.to_address()
+                        && out_addr == key.currency1.to_address();
+                    let swap_for_x = in_addr == key.currency1.to_address()
+                        && out_addr == key.currency0.to_address();
+                    if !swap_for_y && !swap_for_x {
+                        return Self::Invalid;
+                    }
+                    return Self::InfinityBin { key, swap_for_y };
+                }
+                Self::AnyFrame
+            }
+            PoolKindTag::ProactivePmm => {
+                if snapshot.proactive_pmm.flavor.get(row).copied() == Some(PmmFlavor::WooFiSpmm) {
+                    return Self::WooFi { in_addr, out_addr };
+                }
+                Self::AnyFrame
+            }
+            PoolKindTag::ShiftedCp => match snapshot.shifted_cp.flavor.get(row).copied() {
+                Some(ShiftedFlavor::BancorV3) => Self::BancorV3 { in_addr, out_addr },
+                Some(ShiftedFlavor::CarbonAsym) => {
+                    let Some(expected_strategy) = snapshot
+                        .shifted_cp
+                        .carbon_strategy_id
+                        .get(row)
+                        .map(|id| id.to_u256())
+                        .filter(|id| !id.is_zero())
+                    else {
+                        return Self::Invalid;
+                    };
+                    Self::Carbon {
+                        expected_strategy,
+                        in_addr,
+                        out_addr,
+                    }
+                }
+                _ => Self::AnyFrame,
+            },
+            _ => Self::AnyFrame,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "selector-first frame verification across all 8 singleton venue families"
+    )]
+    fn matches(&self, input: &[u8]) -> bool {
+        const UNIV4_SWAP: [u8; 4] = [0xf3, 0xcd, 0x91, 0x4c];
+        const INFINITY_CL_SWAP: [u8; 4] = [0xcd, 0x0c, 0xc1, 0xce];
+        const INFINITY_BIN_SWAP: [u8; 4] = [0x5c, 0x61, 0x74, 0xa6];
+        const EKUBO_CORE_RAW_SWAP: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
+
+        match *self {
+            Self::Invalid => false,
+            Self::AnyFrame => true,
+            Self::UniV4 {
+                expected_pool_id,
+                zero_for_one,
+            } => {
+                input.starts_with(&UNIV4_SWAP)
+                    && input
+                        .get(164..196)
+                        .is_some_and(|data| word_bool(data) == Some(zero_for_one))
+                    && input
+                        .get(4..164)
+                        .is_some_and(|data| keccak256(data) == expected_pool_id)
+            }
+            Self::InfinityCl { key, zero_for_one } => {
+                input.starts_with(&INFINITY_CL_SWAP)
+                    && input
+                        .get(196..228)
+                        .is_some_and(|data| word_bool(data) == Some(zero_for_one))
                     && input
                         .get(4..196)
                         .is_some_and(|raw| infinity_key_matches(key, raw))
-                    && input
-                        .get(196..228)
-                        .is_some_and(|data| word_bool(data) == Some(zero_for_one));
             }
-            match snapshot.uni_v3.flavor_at(row) {
-                Some(ClmmFlavor::AmbientL) => {
-                    let Some(pool_idx) = snapshot.uni_v3.ambient_pool_idx.get(row).copied() else {
+            Self::Ambient {
+                pool_idx,
+                in_addr,
+                out_addr,
+            } => {
+                if input.starts_with(&AMBIENT_CROC_SWAP_SELECTOR) {
+                    return input.get(4..132).is_some_and(|words| {
+                        ambient_words_match(words, pool_idx, in_addr, out_addr)
+                    });
+                }
+                if input.starts_with(&AMBIENT_CROC_USER_CMD_SELECTOR) {
+                    let Some(params) = input.get(4..) else {
                         return false;
                     };
-                    if input.starts_with(&AMBIENT_CROC_SWAP_SELECTOR) {
-                        return input.get(4..132).is_some_and(|words| {
+                    let callpath_ok = params
+                        .get(0..32)
+                        .is_some_and(|w| U256::from_be_slice(w) == U256::from(1u16));
+                    let cmd_offset = params
+                        .get(32..64)
+                        .and_then(|w| usize::try_from(U256::from_be_slice(w)).ok());
+                    let cmd_len = cmd_offset
+                        .and_then(|off| params.get(off..off.saturating_add(32)))
+                        .and_then(|w| usize::try_from(U256::from_be_slice(w)).ok());
+                    let cmd_words = cmd_offset.zip(cmd_len).and_then(|(off, len)| {
+                        let start = off.checked_add(32)?;
+                        let end = start.checked_add(len)?;
+                        params.get(start..end)
+                    });
+                    return callpath_ok
+                        && cmd_words.is_some_and(|words| {
                             ambient_words_match(words, pool_idx, in_addr, out_addr)
                         });
-                    }
-                    if input.starts_with(&AMBIENT_CROC_USER_CMD_SELECTOR) {
-                        let Some(params) = input.get(4..) else {
-                            return false;
-                        };
-                        let callpath_ok = params
-                            .get(0..32)
-                            .is_some_and(|w| U256::from_be_slice(w) == U256::from(1u16));
-                        let cmd_offset = params
-                            .get(32..64)
-                            .and_then(|w| usize::try_from(U256::from_be_slice(w)).ok());
-                        let cmd_len = cmd_offset
-                            .and_then(|off| params.get(off..off.saturating_add(32)))
-                            .and_then(|w| usize::try_from(U256::from_be_slice(w)).ok());
-                        let cmd_words = cmd_offset.zip(cmd_len).and_then(|(off, len)| {
-                            let start = off.checked_add(32)?;
-                            let end = start.checked_add(len)?;
-                            params.get(start..end)
-                        });
-                        return callpath_ok
-                            && cmd_words.is_some_and(|words| {
-                                ambient_words_match(words, pool_idx, in_addr, out_addr)
-                            });
-                    }
-                    false
                 }
-                Some(ClmmFlavor::EkuboQ128) => {
-                    let Some(fee) = snapshot.uni_v3.ekubo_fee_q64_at(row) else {
-                        return false;
-                    };
-                    let Some(spacing) = snapshot.uni_v3.tick_spacing_ext_at(row) else {
-                        return false;
-                    };
-                    let Some(ext) = snapshot.uni_v3.ekubo_extension.get(row) else {
-                        return false;
-                    };
-                    let (token0, token1) = (in_addr.min(out_addr), in_addr.max(out_addr));
-                    let expected_config = ekubo_config_bytes(fee, spacing, ext.to_address());
-                    let is_token1 = in_addr == token1;
-                    let key_matches = input.get(4..36).and_then(word_address) == Some(token0)
-                        && input.get(36..68).and_then(word_address) == Some(token1)
-                        && input.get(68..100) == Some(expected_config.as_slice());
-                    if input.starts_with(&EKUBO_CORE_RAW_SWAP) {
-                        return key_matches
-                            && input.get(132..164).and_then(word_bool) == Some(is_token1);
-                    }
-                    if input.starts_with(&EKUBO_CORE_SWAP_SELECTOR) {
-                        return key_matches
-                            && input.get(100..132).and_then(word_bool) == Some(is_token1);
-                    }
-                    false
-                }
-                _ => true,
+                false
             }
-        }
-        PoolKindTag::DiscreteBin => {
-            if snapshot.discrete_bin.flavor.get(row).copied() == Some(BinFlavor::PancakeInfinityBin)
-            {
-                let Some(Some(key)) = snapshot.discrete_bin.pancake_infinity_key.get(row) else {
+            Self::Ekubo {
+                token0,
+                token1,
+                expected_config,
+                is_token1,
+            } => {
+                let direction_range = if input.starts_with(&EKUBO_CORE_RAW_SWAP) {
+                    132..164
+                } else if input.starts_with(&EKUBO_CORE_SWAP_SELECTOR) {
+                    100..132
+                } else {
                     return false;
                 };
-                let swap_for_y =
-                    in_addr == key.currency0.to_address() && out_addr == key.currency1.to_address();
-                let swap_for_x =
-                    in_addr == key.currency1.to_address() && out_addr == key.currency0.to_address();
-                let valid_pair = swap_for_y || swap_for_x;
-                return valid_pair
-                    && input.starts_with(&INFINITY_BIN_SWAP)
+                input.get(4..36).and_then(word_address) == Some(token0)
+                    && input.get(36..68).and_then(word_address) == Some(token1)
+                    && input.get(68..100) == Some(expected_config.as_slice())
+                    && input.get(direction_range).and_then(word_bool) == Some(is_token1)
+            }
+            Self::InfinityBin { key, swap_for_y } => {
+                input.starts_with(&INFINITY_BIN_SWAP)
+                    && input
+                        .get(196..228)
+                        .is_some_and(|data| word_bool(data) == Some(swap_for_y))
                     && input
                         .get(4..196)
                         .is_some_and(|raw| infinity_key_matches(key, raw))
-                    && input
-                        .get(196..228)
-                        .is_some_and(|data| word_bool(data) == Some(swap_for_y));
             }
-            true
-        }
-        PoolKindTag::ProactivePmm => {
-            if snapshot.proactive_pmm.flavor.get(row).copied() == Some(PmmFlavor::WooFiSpmm) {
-                return input.starts_with(&WOOFI_ROUTER_SWAP_SELECTOR)
+            Self::WooFi { in_addr, out_addr } => {
+                input.starts_with(&WOOFI_ROUTER_SWAP_SELECTOR)
                     && input.get(4..36).and_then(word_address) == Some(in_addr)
-                    && input.get(36..68).and_then(word_address) == Some(out_addr);
+                    && input.get(36..68).and_then(word_address) == Some(out_addr)
             }
-            true
-        }
-        PoolKindTag::ShiftedCp => match snapshot.shifted_cp.flavor.get(row).copied() {
-            Some(ShiftedFlavor::BancorV3) => {
+            Self::BancorV3 { in_addr, out_addr } => {
                 input.starts_with(&BANCOR_V3_TRADE_BY_SOURCE_SELECTOR)
                     && input.get(4..36).and_then(word_address) == Some(in_addr)
                     && input.get(36..68).and_then(word_address) == Some(out_addr)
             }
-            Some(ShiftedFlavor::CarbonAsym) => {
-                let Some(expected_strategy) = snapshot
-                    .shifted_cp
-                    .carbon_strategy_id
-                    .get(row)
-                    .map(|id| id.to_u256())
-                    .filter(|id| !id.is_zero())
-                else {
-                    return false;
-                };
+            Self::Carbon {
+                expected_strategy,
+                in_addr,
+                out_addr,
+            } => {
                 if !input.starts_with(&CARBON_TRADE_BY_SOURCE_SELECTOR)
                     || input.get(4..36).and_then(word_address) != Some(in_addr)
                     || input.get(36..68).and_then(word_address) != Some(out_addr)
@@ -1478,9 +2047,7 @@ fn singleton_frame_matches(snapshot: &PoolSnapshot, leg: &SwapLeg, input: &[u8])
                         .is_some_and(|w| U256::from_be_slice(w) == expected_strategy)
                 })
             }
-            _ => true,
-        },
-        _ => true,
+        }
     }
 }
 
@@ -1727,18 +2294,19 @@ pub async fn compiled_bundle_route_request(
         demand.custody_domain = keccak256(holder).0;
         demands.push(demand);
     }
-    let first = demands
-        .first()
+    let mut demand_iter = demands.into_iter();
+    let first = demand_iter
+        .next()
         .ok_or_else(|| invalid("bundle contains no routed swaps"))?;
     let mut request = RouteRequest::single_swap(
         sim.header.to_block_ref(),
-        first.clone(),
+        first,
         sim.base_currency
             .unwrap_or_else(|| AssetId::native(bundle.chain)),
         0,
     );
     request.netting = hpm_routing::NettingMode::RouterCow;
-    request.demands = demands.into_iter().collect();
+    request.demands.extend(demand_iter);
     request.max_slippage_bps = slippage;
     request.budget = hpm_routing::SolveBudget::DETERMINISTIC;
     Ok(request)
@@ -2116,5 +2684,156 @@ mod tests {
             .is_ok(),
             "one committed frame per exact key and direction is sufficient"
         );
+        let mut wrong_selector = make_frame(100, true);
+        wrong_selector.input = Bytes::from(vec![0xde, 0xad, 0xbe, 0xef]);
+        let mut reverted = make_frame(300, true);
+        reverted.succeeded = false;
+        assert!(
+            verify_pool_frames(
+                &snapshot,
+                &legs,
+                &[
+                    wrong_selector,
+                    reverted,
+                    make_frame(100, true),
+                    make_frame(300, true),
+                ]
+            )
+            .is_ok(),
+            "decoy wrong-selector and failed frames must be skipped cleanly"
+        );
+    }
+
+    #[test]
+    fn report_has_unindexed_pools_skips_already_indexed_seeds() {
+        use std::collections::BTreeMap;
+
+        use hpm_indexer::{PoolDiscoveryReport, PoolSeed};
+        use hpm_pool_state::AddressBytes;
+
+        let chain = Chain::Base;
+        let pool_addr = Address::repeat_byte(0x42);
+        let other_addr = Address::repeat_byte(0x43);
+        let token0 = Address::repeat_byte(0x11);
+        let token1 = Address::repeat_byte(0x22);
+        let mut snapshot = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: chain.chain_id().0,
+                block_number: 100,
+                block_hash: B256::repeat_byte(0xaa).into(),
+                parent_hash: B256::ZERO.into(),
+                state_root: B256::ZERO.into(),
+                timestamp: 1_700_000_000,
+            },
+            Vec::new(),
+            PoolGraphCsr::build(0, &[], Vec::new()).expect("empty csr"),
+            PoolBitmaps::default(),
+        );
+        snapshot
+            .uni_v2
+            .addresses
+            .push(AddressBytes::from(pool_addr));
+
+        let cached_report = PoolDiscoveryReport {
+            chain,
+            scanned_to_block: 100,
+            factories_scanned: 1,
+            factories_resumed: 1,
+            cached_pools_loaded: 1,
+            newly_discovered_pools: 0,
+            tokens: Vec::new(),
+            pools: vec![PoolSeed::UniV2 {
+                address: pool_addr,
+                token0,
+                token1,
+                fee_bps: 30,
+                gas_overhead: 110_000,
+                expected_codehash: None,
+            }],
+            fee_caps: BTreeMap::new(),
+            venue_meta: BTreeMap::new(),
+        };
+        assert!(
+            !super::report_has_unindexed_pools(&snapshot, &cached_report)
+                .expect("check cached report"),
+            "already-indexed pools must not trigger Arc::make_mut snapshot cloning"
+        );
+
+        let new_report = PoolDiscoveryReport {
+            pools: vec![PoolSeed::UniV2 {
+                address: other_addr,
+                token0,
+                token1,
+                fee_bps: 30,
+                gas_overhead: 110_000,
+                expected_codehash: None,
+            }],
+            ..cached_report
+        };
+        assert!(
+            super::report_has_unindexed_pools(&snapshot, &new_report).expect("check new report"),
+            "unindexed pools must trigger hydration"
+        );
+    }
+
+    #[test]
+    fn snapshot_needs_candidate_hydration_checks_coverage_window() {
+        use hpm_pool_state::TickWordCoverage;
+
+        let csr = PoolGraphCsr::build(
+            0,
+            &[&[]],
+            vec![PoolLocator {
+                protocol_tag: PoolKindTag::UniV3,
+                flags: PoolFlags::new(PoolFlags::ACTIVE),
+                row_index: 0,
+            }],
+        )
+        .expect("single pool");
+        let mut snapshot = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: Chain::Base.chain_id().0,
+                block_number: 1,
+                block_hash: B256::ZERO.into(),
+                parent_hash: B256::ZERO.into(),
+                state_root: B256::ZERO.into(),
+                timestamp: 1,
+            },
+            Vec::new(),
+            csr,
+            PoolBitmaps::default(),
+        );
+        snapshot.uni_v3.tick.push(0);
+        snapshot.uni_v3.tick_spacing.push(10);
+        snapshot
+            .uni_v3
+            .hydrated_word_bounds
+            .push(TickWordCoverage::None);
+        assert!(
+            super::snapshot_needs_candidate_hydration(&snapshot, &[PoolId(0)], 2, 2),
+            "unhydrated CLMM pool must require hydration"
+        );
+
+        if let Some(slot) = snapshot.uni_v3.hydrated_word_bounds.first_mut() {
+            *slot = TickWordCoverage::inclusive(-2, 2);
+        }
+        assert!(
+            !super::snapshot_needs_candidate_hydration(&snapshot, &[PoolId(0)], 2, 2),
+            "CLMM pool already covering requested tick window must skip Arc::make_mut"
+        );
+    }
+
+    #[tokio::test]
+    async fn try_join_all_pinned_preserves_deterministic_order() {
+        let futs = [3_u32, 1, 2].into_iter().map(|idx| async move {
+            for _ in 0..idx {
+                tokio::task::yield_now().await;
+            }
+            Ok::<u32, &'static str>(idx.saturating_mul(10))
+        });
+        let out = super::try_join_all_pinned(futs)
+            .await
+            .expect("concurrent futures");
+        assert_eq!(out, vec![30, 10, 20], "results must keep input order");
     }
 }

@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 use crate::error::ProtocolError;
 use crate::math::clmm::{SwapDirection, composite_swap_fee_ppm, get_sqrt_ratio_at_tick};
 use crate::math::fixed::{
-    Q96, Q128_U512, WAD, WAD_U512, div_ceil_u512, isqrt_u256, mul_div_down, mul_div_u512,
+    Q128_U512, WAD, WAD_U512, isqrt_u256, mul_div_down, mul_div_u512, mul_shr_u256, mul_shr_u512,
     mul_wad_down, mul_wad_up, u256_to_u512, u512_to_u256,
 };
 
@@ -156,8 +156,120 @@ pub struct DiscreteBinQuote {
     pub post_state: DiscreteBinOverlayState,
 }
 
+/// Exact `(a * b) >> 128` for `a, b: u128` using four 64x64->128-bit multiplies (zero `as` casts).
+#[inline]
+const fn mul_u128_shr128(a: u128, b: u128) -> u128 {
+    const LO_MASK: u128 = 0xffff_ffff_ffff_ffff_u128;
+    let a_lo = a & LO_MASK;
+    let a_hi = a >> 64;
+    let b_lo = b & LO_MASK;
+    let b_hi = b >> 64;
+
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+
+    let mid = (ll >> 64) + (lh & LO_MASK) + (hl & LO_MASK);
+    hh + (lh >> 64) + (hl >> 64) + (mid >> 64)
+}
+
+/// Computes `U256::MAX / (2^128 + floor(bin_step * 2^128 / 10_000))`, which always fits in `u128`.
+fn lb_reciprocal_base_x128(bin_step: u16) -> Result<u128, ProtocolError> {
+    if bin_step == 0 || bin_step > 10_000 {
+        return Err(ProtocolError::InvalidParameters(
+            "Liquidity Book bin_step must be in 1..=10_000",
+        ));
+    }
+    let q128 = U256::ONE << 128usize;
+    let base = q128 + ((U256::from(bin_step) << 128usize) / U256::from(10_000u64));
+    let inv = U256::MAX / base;
+    u128::try_from(inv).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))
+}
+
+/// Stack-allocated power-of-two cache for multi-bin Liquidity Book / Infinity Bin swaps.
+///
+/// Precomputes `base` and `U256::MAX / base` once per swap and caches repeated squarings
+/// `p[k] = p[0]^(2^k)` (truncated `>> 128`) lazily across bins for 100% bit-exact parity with
+/// [`lb_price_from_id_x128`].
+struct LbPriceCache {
+    powers: [u128; 20],
+    computed_len: usize,
+}
+
+impl LbPriceCache {
+    fn new(bin_step: u16) -> Result<Self, ProtocolError> {
+        let p0 = lb_reciprocal_base_x128(bin_step)?;
+        let mut powers = [0u128; 20];
+        if let Some(slot) = powers.get_mut(0) {
+            *slot = p0;
+        }
+        Ok(Self {
+            powers,
+            computed_len: 1,
+        })
+    }
+
+    fn price_x128(&mut self, bin_id: i32) -> Result<U256, ProtocolError> {
+        if !(0..=LB_MAX_ID).contains(&bin_id) {
+            return Err(ProtocolError::InvalidParameters(
+                "Liquidity Book bin_id out of [0, 2^24 - 1]",
+            ));
+        }
+        let exponent = bin_id - LB_ID_OFFSET;
+        if exponent == 0 {
+            return Ok(U256::ONE << 128usize);
+        }
+        let mut remaining = exponent.unsigned_abs();
+        if remaining >= 0x10_0000 {
+            return Err(ProtocolError::Math(KernelMathError::Underflow));
+        }
+
+        let needed_len = usize::try_from(32u32.saturating_sub(remaining.leading_zeros()))
+            .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+        while self.computed_len < needed_len {
+            let prev = self
+                .powers
+                .get(self.computed_len.saturating_sub(1))
+                .copied()
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            let sq = mul_u128_shr128(prev, prev);
+            if let Some(slot) = self.powers.get_mut(self.computed_len) {
+                *slot = sq;
+            }
+            self.computed_len = self.computed_len.saturating_add(1);
+        }
+
+        let mut bit = 0usize;
+        let mut acc: Option<u128> = None;
+        while remaining > 0 {
+            if (remaining & 1) != 0 {
+                let factor = self
+                    .powers
+                    .get(bit)
+                    .copied()
+                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+                acc = Some(acc.map_or(factor, |prev| mul_u128_shr128(prev, factor)));
+            }
+            remaining >>= 1;
+            bit = bit.saturating_add(1);
+        }
+
+        let result = acc.unwrap_or(0);
+        if result == 0 {
+            return Err(ProtocolError::Math(KernelMathError::Underflow));
+        }
+        let result_u256 = U256::from(result);
+        Ok(if exponent > 0 {
+            U256::MAX / result_u256
+        } else {
+            result_u256
+        })
+    }
+}
+
 /// Computes exact Q128.128 bin price `P_i = (1 + bin_step / 10_000)^(bin_id - 2^23)` for
-/// Liquidity Book / `PancakeSwap` Infinity Bin using pure `U512` binary exponentiation.
+/// Liquidity Book / `PancakeSwap` Infinity Bin using pure integer binary exponentiation.
 ///
 /// # Errors
 ///
@@ -176,33 +288,35 @@ pub fn lb_price_from_id_x128(bin_id: i32, bin_step: u16) -> Result<U256, Protoco
     }
 
     let exponent = bin_id - LB_ID_OFFSET;
-    let q128 = U256::ONE << 128usize;
     if exponent == 0 {
-        return Ok(q128);
+        return Ok(U256::ONE << 128usize);
     }
 
     let mut remaining = exponent.unsigned_abs();
     if remaining >= 0x10_0000 {
         return Err(ProtocolError::Math(KernelMathError::Underflow));
     }
-    // The on-chain pow squares the reciprocal so each intermediate product fits uint256.
-    let base = q128 + ((U256::from(bin_step) << 128usize) / U256::from(10_000));
-    let mut squared = U256::MAX / base;
-    let mut result = q128;
+    // The on-chain pow squares the reciprocal so each intermediate product fits in u128 (< 2^128).
+    let mut squared = lb_reciprocal_base_x128(bin_step)?;
+    let mut acc: Option<u128> = None;
     while remaining > 0 {
-        if remaining & 1 != 0 {
-            result = (result * squared) >> 128usize;
+        if (remaining & 1) != 0 {
+            acc = Some(acc.map_or(squared, |prev| mul_u128_shr128(prev, squared)));
         }
-        squared = (squared * squared) >> 128usize;
         remaining >>= 1;
+        if remaining > 0 {
+            squared = mul_u128_shr128(squared, squared);
+        }
     }
-    if result.is_zero() {
+    let result = acc.unwrap_or(0);
+    if result == 0 {
         return Err(ProtocolError::Math(KernelMathError::Underflow));
     }
+    let result_u256 = U256::from(result);
     Ok(if exponent > 0 {
-        U256::MAX / result
+        U256::MAX / result_u256
     } else {
-        result
+        result_u256
     })
 }
 
@@ -248,24 +362,24 @@ pub fn lb_total_fee_wad(
     vol_accum: u32,
     fallback_fee_ppm: u32,
 ) -> U256 {
+    let max_fee = u128::from(LB_MAX_FEE_WAD);
     let base_fee = u128::from(base_factor)
         .saturating_mul(u128::from(bin_step))
         .saturating_mul(10_000_000_000u128);
     let prod = u128::from(vol_accum).saturating_mul(u128::from(bin_step));
     let var_fee = if var_fee_ctl > 0 && prod > 0 {
-        let prod_sq = U512::from(prod).saturating_mul(U512::from(prod));
-        let raw = prod_sq.saturating_mul(U512::from(var_fee_ctl));
-        // ceil(prod^2 * var_fee_ctl / 100)
-        let q =
-            div_ceil_u512(raw, U512::from(100u64)).unwrap_or_else(|_| U512::from(LB_MAX_FEE_WAD));
-        u512_to_u256(q).unwrap_or_else(|_| U256::from(LB_MAX_FEE_WAD))
+        // Any u128 overflow implies ceil(prod^2 * var_fee_ctl / 100) > 3.4e36 >> LB_MAX_FEE_WAD.
+        prod.checked_mul(prod)
+            .and_then(|sq| sq.checked_mul(u128::from(var_fee_ctl)))
+            .and_then(|raw| raw.checked_add(99))
+            .map_or(max_fee, |num| num / 100)
     } else {
-        U256::ZERO
+        0u128
     };
-    let lb_sum = U256::from(base_fee).saturating_add(var_fee);
-    let fallback_wad = U256::from(u128::from(fallback_fee_ppm).saturating_mul(1_000_000_000_000));
-    let eff = lb_sum.max(fallback_wad);
-    eff.min(U256::from(LB_MAX_FEE_WAD))
+    let lb_sum = base_fee.saturating_add(var_fee);
+    let fallback_wad = u128::from(fallback_fee_ppm).saturating_mul(1_000_000_000_000u128);
+    let eff = lb_sum.max(fallback_wad).min(max_fee);
+    U256::from(eff)
 }
 
 /// Quotes an exact-input swap stepping across hydrated constant-sum discrete bins.
@@ -382,8 +496,18 @@ impl BinCurve {
         let upper_index = lower_index
             .checked_add(spacing)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        let lower = mul_div_down(get_sqrt_ratio_at_tick(lower_index)?, WAD, Q96)?;
-        let upper = mul_div_down(get_sqrt_ratio_at_tick(upper_index)?, WAD, Q96)?;
+        let lower = mul_shr_u256(
+            get_sqrt_ratio_at_tick(lower_index)?,
+            WAD,
+            96,
+            Rounding::Down,
+        )?;
+        let upper = mul_shr_u256(
+            get_sqrt_ratio_at_tick(upper_index)?,
+            WAD,
+            96,
+            Rounding::Down,
+        )?;
         let a = U256::from(a);
         let b = U256::from(b);
         let liquidity = maverick_tick_liquidity(a, b, lower, upper)?;
@@ -405,7 +529,7 @@ impl BinCurve {
                 mul_div_u512(available, Q128_U512, price, Rounding::Up)
             }
             (Self::ConstantSum(price), SwapDirection::OneForZero) => {
-                mul_div_u512(available, price, Q128_U512, Rounding::Up)
+                mul_shr_u512(available, price, 128, Rounding::Up)
             }
             (
                 Self::Maverick {
@@ -425,7 +549,7 @@ impl BinCurve {
     fn output(self, net_in: U512, direction: SwapDirection) -> Result<U512, ProtocolError> {
         match (self, direction) {
             (Self::ConstantSum(price), SwapDirection::ZeroForOne) => {
-                mul_div_u512(net_in, price, Q128_U512, Rounding::Down)
+                mul_shr_u512(net_in, price, 128, Rounding::Down)
             }
             (Self::ConstantSum(price), SwapDirection::OneForZero) => {
                 mul_div_u512(net_in, Q128_U512, price, Rounding::Down)
@@ -589,6 +713,42 @@ pub fn quote_discrete_bin_with_fees(
         }
     };
 
+    let directional_lp_ppm = match direction {
+        SwapDirection::ZeroForOne => view.fee_a_in_ppm,
+        SwapDirection::OneForZero => view.fee_b_in_ppm,
+    };
+    let lb_fallback_ppm = if view.lb_volatility.is_some() {
+        0
+    } else {
+        directional_lp_ppm
+    };
+    // Hoist loop-invariant fee calculation outside the bin-stepping loop.
+    let static_fee_wad: Option<U256> = match view.flavor {
+        BinFlavor::LiquidityBook if view.var_fee_ctl == 0 => Some(lb_total_fee_wad(
+            view.base_factor,
+            view.bin_step,
+            0,
+            0,
+            lb_fallback_ppm,
+        )),
+        BinFlavor::LiquidityBook => None,
+        BinFlavor::MaverickV1V2 => {
+            Some(U256::from(directional_lp_ppm) * U256::from(1_000_000_000_000u64))
+        }
+        BinFlavor::PancakeInfinityBin => {
+            let ppm = composite_swap_fee_ppm(fees.protocol_fee_ppm, directional_lp_ppm)?;
+            Some(U256::from(ppm) * U256::from(1_000_000_000_000u64))
+        }
+    };
+    if let Some(fee_wad) = static_fee_wad
+        && fee_wad >= WAD
+    {
+        return Err(ProtocolError::InvalidParameters(
+            "DiscreteBin effective fee must be < 1e18",
+        ));
+    }
+    let mut lb_price_cache: Option<LbPriceCache> = None;
+
     let mut amount_remaining = amount_in
         .checked_mul(input_scale)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
@@ -655,38 +815,39 @@ pub fn quote_discrete_bin_with_fees(
         if view.flavor == BinFlavor::LiquidityBook {
             vol_accum = lb_volatility.at_bin(bin_id);
         }
-        let directional_lp_ppm = match direction {
-            SwapDirection::ZeroForOne => view.fee_a_in_ppm,
-            SwapDirection::OneForZero => view.fee_b_in_ppm,
-        };
-        let fee_wad = match view.flavor {
-            BinFlavor::LiquidityBook => lb_total_fee_wad(
+        let fee_wad = if let Some(fee) = static_fee_wad {
+            fee
+        } else {
+            let fee = lb_total_fee_wad(
                 view.base_factor,
                 view.bin_step,
                 view.var_fee_ctl,
                 vol_accum,
-                if view.lb_volatility.is_some() {
-                    0
-                } else {
-                    directional_lp_ppm
-                },
-            ),
-            BinFlavor::MaverickV1V2 => {
-                U256::from(directional_lp_ppm) * U256::from(1_000_000_000_000u64)
+                lb_fallback_ppm,
+            );
+            if fee >= WAD {
+                return Err(ProtocolError::InvalidParameters(
+                    "DiscreteBin effective fee must be < 1e18",
+                ));
             }
-            BinFlavor::PancakeInfinityBin => {
-                let ppm = composite_swap_fee_ppm(fees.protocol_fee_ppm, directional_lp_ppm)?;
-                U256::from(ppm) * U256::from(1_000_000_000_000u64)
-            }
+            fee
         };
-        if fee_wad >= WAD {
-            return Err(ProtocolError::InvalidParameters(
-                "DiscreteBin effective fee must be < 1e18",
-            ));
-        }
 
         let curve = if native_maverick {
             BinCurve::maverick(view.bin_step, direction, (bin_id, rx, ry))?
+        } else if matches!(
+            view.flavor,
+            BinFlavor::LiquidityBook | BinFlavor::PancakeInfinityBin
+        ) {
+            let price = if let Some(cache) = lb_price_cache.as_mut() {
+                cache.price_x128(bin_id)?
+            } else {
+                let mut cache = LbPriceCache::new(view.bin_step)?;
+                let p = cache.price_x128(bin_id)?;
+                lb_price_cache = Some(cache);
+                p
+            };
+            BinCurve::ConstantSum(u256_to_u512(price))
         } else {
             BinCurve::ConstantSum(u256_to_u512(bin_price_x128(
                 view.flavor,
@@ -907,5 +1068,111 @@ mod fee_tests {
         assert_eq!(q.post_state.active_id, 2);
         assert!(q.amount_out < q.amount_in);
         assert!(q.amount_out > U256::from(97_000_000_000_000_000u64));
+    }
+
+    fn ref_lb_price_from_id_x128(bin_id: i32, bin_step: u16) -> U256 {
+        let exponent = bin_id - LB_ID_OFFSET;
+        let q128 = U256::ONE << 128usize;
+        if exponent == 0 {
+            return q128;
+        }
+        let mut remaining = exponent.unsigned_abs();
+        let base = q128 + ((U256::from(bin_step) << 128usize) / U256::from(10_000u64));
+        let mut squared = U256::MAX / base;
+        let mut result = q128;
+        while remaining > 0 {
+            if remaining & 1 != 0 {
+                result = (result * squared) >> 128usize;
+            }
+            squared = (squared * squared) >> 128usize;
+            remaining >>= 1;
+        }
+        if exponent > 0 {
+            U256::MAX / result
+        } else {
+            result
+        }
+    }
+
+    fn ref_lb_total_fee_wad_u512(
+        base_factor: u16,
+        bin_step: u16,
+        var_fee_ctl: u32,
+        vol_accum: u32,
+        fallback_fee_ppm: u32,
+    ) -> U256 {
+        let base_fee = u128::from(base_factor)
+            .saturating_mul(u128::from(bin_step))
+            .saturating_mul(10_000_000_000u128);
+        let prod = u128::from(vol_accum).saturating_mul(u128::from(bin_step));
+        let var_fee = if var_fee_ctl > 0 && prod > 0 {
+            let prod_sq = U512::from(prod).saturating_mul(U512::from(prod));
+            let raw = prod_sq.saturating_mul(U512::from(var_fee_ctl));
+            let q = crate::math::fixed::div_ceil_u512(raw, U512::from(100u64))
+                .unwrap_or_else(|_| U512::from(LB_MAX_FEE_WAD));
+            u512_to_u256(q).unwrap_or_else(|_| U256::from(LB_MAX_FEE_WAD))
+        } else {
+            U256::ZERO
+        };
+        let lb_sum = U256::from(base_fee).saturating_add(var_fee);
+        let fallback_wad =
+            U256::from(u128::from(fallback_fee_ppm).saturating_mul(1_000_000_000_000));
+        lb_sum.max(fallback_wad).min(U256::from(LB_MAX_FEE_WAD))
+    }
+
+    #[test]
+    fn lb_price_cache_and_u128_fee_match_reference_bit_for_bit() {
+        for bin_step in [1u16, 10, 15, 25, 100, 1_000, 10_000] {
+            let mut cache = LbPriceCache::new(bin_step).unwrap();
+            for offset in [-100i32, -37, -15, -2, -1, 0, 1, 2, 15, 37, 100] {
+                let id = LB_ID_OFFSET + offset;
+                let expected = ref_lb_price_from_id_x128(id, bin_step);
+                assert_eq!(
+                    lb_price_from_id_x128(id, bin_step).unwrap(),
+                    expected,
+                    "lb_price_from_id_x128 mismatch for step={bin_step} offset={offset}"
+                );
+                assert_eq!(
+                    cache.price_x128(id).unwrap(),
+                    expected,
+                    "LbPriceCache mismatch for step={bin_step} offset={offset}"
+                );
+            }
+        }
+        // Extreme u128 overflow case in lb_total_fee_wad must saturate to LB_MAX_FEE_WAD identically.
+        assert_eq!(
+            lb_total_fee_wad(5_000, 100, u32::MAX, u32::MAX, 0),
+            ref_lb_total_fee_wad_u512(5_000, 100, u32::MAX, u32::MAX, 0)
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn mul_u128_shr128_matches_u256_shift(a in 0u128..u128::MAX, b in 0u128..u128::MAX) {
+            let expected = u128::try_from((U256::from(a) * U256::from(b)) >> 128usize).unwrap();
+            proptest::prop_assert_eq!(mul_u128_shr128(a, b), expected);
+        }
+
+        #[test]
+        fn lb_total_fee_wad_u128_matches_u512_reference(
+            base_factor in 0u16..=u16::MAX,
+            bin_step in 1u16..=10_000u16,
+            var_fee_ctl in 0u32..=u32::MAX,
+            vol_accum in 0u32..=u32::MAX,
+            fallback_fee_ppm in 0u32..=1_000_000u32,
+        ) {
+            proptest::prop_assert_eq!(
+                lb_total_fee_wad(base_factor, bin_step, var_fee_ctl, vol_accum, fallback_fee_ppm),
+                ref_lb_total_fee_wad_u512(
+                    base_factor,
+                    bin_step,
+                    var_fee_ctl,
+                    vol_accum,
+                    fallback_fee_ppm
+                )
+            );
+        }
     }
 }

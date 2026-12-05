@@ -2,45 +2,50 @@
 //! [`SimulationOutput`].
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_eips::eip2930::AccessList;
-use alloy_primitives::{Address, B256, U256};
-use alloy_sol_types::SolCall;
+use alloy_primitives::{Address, B256, Log, U256};
+use hashbrown::HashMap;
 use hpm_domain::{
-    AnomalyAlert, ApprovalDeltaDto, AssetId, Chain, DualValuation, FrictionBreakdown, GasBreakdown,
-    InefficiencyStatus, SimulationReport, TokenDeltaDto, ValuationCompleteness, ValuationOutcome,
+    AnomalyAlert, ApprovalDeltaDto, AssetId, Chain, DualValuation, ExecutionId, FrictionBreakdown,
+    GasBreakdown, InefficiencyStatus, SimulationReport, TokenDeltaDto, ValuationCompleteness,
+    ValuationOutcome,
 };
 use hpm_execution_ir::LoweredBundle;
 use hpm_kernel::{BPS_DENOMINATOR, Rounding, inefficiency_gap_bps_u128};
 use hpm_registry::{ContractRegistry, LiveVerificationReceipt};
-use revm::database::CacheDB;
 
-use super::allowanceCall;
 use super::certificate::{
     ReportPayloadParts, SimulationOutcomeEvidence, finalize_simulation_report,
 };
 use super::execute::{
-    ConcreteCall, ExecutedBundle, inspect_multicall3_returns, inspect_silent_token_failures,
+    ConcreteCall, ExecutedBundle, erc20_false_returns_to_subcall_failures,
+    inspect_multicall3_returns,
 };
 use super::fc10_guard::verify_mandatory_postcondition_guard;
 use super::observe::{
-    ObservedStates, collect_managed_custody_accounts, run_protocol_health_probes, static_view_u256,
+    L0ObservationCache, LazyPreViewSession, ObservedStates, encode_allowance_calldata,
+    run_protocol_health_probes, static_view_u256,
 };
 use super::prestate::{PreStateVerification, merge_verified_codehashes};
 use super::request::{
-    AssetBasePrice, RegistryEnforcement, SimulationRequest, TrackedAllowanceQuery,
-    TrackedBalanceQuery,
+    AssetBasePrice, DecodeEventsMode, RegistryEnforcement, SimulationRequest,
+    TrackedAllowanceQuery, TrackedBalanceQuery,
 };
 use crate::chain_rules::ChainSimulator;
 use crate::db::SimBackendDb;
-use crate::decode::{decode_revert_data, extract_erc20_approvals, extract_erc20_transfers};
+use crate::decode::{
+    DecodedErc20Transfer, decode_log_event, decode_revert_data, extract_erc20_approvals,
+};
 use crate::error::SimError;
 use crate::guards::{
-    BalanceReconciliationEntry, GuardEvalContext, Multicall3SubcallFailure, WitnessPinningStatus,
-    evaluate_all_guards,
+    BalanceReconciliationEntry, GuardEvalContext, HealthReading, Multicall3SubcallFailure,
+    WitnessPinningStatus, evaluate_all_guards_with_precomputed,
 };
 use crate::inspector::{CallFrame, HpmInspector, SafeModuleFailure};
+use crate::replay::Evm2ReplaySession;
 
 /// Rich simulation output pairing [`SimulationReport`] with local inspection artifacts and
 /// cryptographic outcome evidence.
@@ -54,23 +59,46 @@ pub struct SimulationOutput {
     pub call_frames: Vec<CallFrame>,
     /// ERC-20 balance changes across the requested transaction range, when it completed.
     pub tx_range_token_deltas: Option<Vec<TokenDeltaDto>>,
-    /// EIP-2930 access list recorded by `revm_inspectors::access_list::AccessListInspector`.
+    /// EIP-2930 access list recorded by [`crate::HpmAccessListInspector`].
     pub access_list: AccessList,
     /// Pre-state contract & proxy verification receipts (`FC-02`).
     pub verification_receipts: Vec<LiveVerificationReceipt>,
+    /// Raw committed logs retained when [`DecodeEventsMode::Deferred`] is enabled.
+    deferred_logs: Vec<Log>,
+}
+
+impl SimulationOutput {
+    /// Decodes any deferred committed logs into [`SimulationReport::decoded_events`] when this
+    /// output was produced under [`DecodeEventsMode::Deferred`].
+    ///
+    /// Calling this on an output produced under [`DecodeEventsMode::Eager`] (or calling it a
+    /// second time) is a cheap no-op.
+    pub fn decode_deferred_events(&mut self, registry: Option<&ContractRegistry>) {
+        if self.deferred_logs.is_empty() {
+            return;
+        }
+        let chain_id = self.report.block_ref.chain.chain_id();
+        self.report.decoded_events = self
+            .deferred_logs
+            .drain(..)
+            .map(|log| decode_log_event(&log, registry, chain_id))
+            .collect();
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct AssembleContext<'a> {
     pub(super) bundle: &'a LoweredBundle,
+    pub(super) execution_id: ExecutionId,
     pub(super) req: &'a SimulationRequest<'a>,
-    pub(super) chain_sim: &'a ChainSimulator,
-    pub(super) pre_overlay: &'a CacheDB<SimBackendDb>,
-    pub(super) post_overlay: &'a CacheDB<SimBackendDb>,
     pub(super) concrete_calls: &'a [ConcreteCall],
     pub(super) observed: &'a ObservedStates,
+    pub(super) managed_custody: &'a BTreeSet<Address>,
+    pub(super) committed_transfers: &'a [DecodedErc20Transfer],
     pub(super) balance_of_failures: &'a [(Address, Address, String)],
     pub(super) witness_pinning: WitnessPinningStatus,
+    pub(super) l0_cache: Option<&'a L0ObservationCache>,
+    pub(super) decode_events_mode: DecodeEventsMode,
 }
 
 fn build_revert_reason(
@@ -125,24 +153,28 @@ pub(super) struct EconomicsInput<'a> {
     pub(super) bundle: &'a LoweredBundle,
     pub(super) req: &'a SimulationRequest<'a>,
     pub(super) chain_sim: &'a ChainSimulator,
-    pub(super) pre_overlay: &'a CacheDB<SimBackendDb>,
-    post_overlay: &'a CacheDB<SimBackendDb>,
     pub(super) observed: &'a ObservedStates,
     pub(super) executed: &'a ExecutedBundle,
+    pub(super) l0_cache: Option<&'a L0ObservationCache>,
+    managed_custody: &'a BTreeSet<Address>,
+    committed_transfers: &'a [DecodedErc20Transfer],
     safe_failures: &'a [SafeModuleFailure],
     multicall3_failures: &'a [Multicall3SubcallFailure],
     gas_breakdown: &'a GasBreakdown,
+    gas_cost_base: U256,
     approval_deltas: &'a [ApprovalDeltaDto],
+    approval_next_values: &'a [U256],
     allowance_failures: &'a [(Address, Address, Address, String)],
     verification_receipts: &'a [LiveVerificationReceipt],
     verified_beacons: &'a [(Address, B256)],
     verified_eip7702_delegates: &'a BTreeMap<Address, B256>,
     balance_of_failures: &'a [(Address, Address, String)],
     witness_pinning: WitnessPinningStatus,
+    health_readings: &'a [HealthReading],
+    protocol_probe_failures: &'a [(String, String)],
 }
 
 struct CustodyValuationResult {
-    custody_accounts: BTreeSet<Address>,
     pre_base_u128: u128,
     post_base_u128: u128,
     unpriced_custody_assets: Vec<AssetId>,
@@ -151,15 +183,15 @@ struct CustodyValuationResult {
 fn evaluate_custody_base_values(
     bundle: &LoweredBundle,
     req: &SimulationRequest<'_>,
+    custody_accounts: &BTreeSet<Address>,
     observed: &ObservedStates,
-    erc20_transfers: &[crate::decode::DecodedErc20Transfer],
+    erc20_transfers: &[DecodedErc20Transfer],
 ) -> Result<CustodyValuationResult, SimError> {
-    let custody_accounts = collect_managed_custody_accounts(bundle, req);
     let mut unpriced_set = BTreeSet::new();
     let pre_base_u128 = compute_portfolio_base_u128(
         bundle.chain,
         req.base_currency,
-        &custody_accounts,
+        custody_accounts,
         &observed.pre.eth,
         &observed.pre.erc20,
         &req.asset_prices,
@@ -168,7 +200,7 @@ fn evaluate_custody_base_values(
     let post_base_u128 = compute_portfolio_base_u128(
         bundle.chain,
         req.base_currency,
-        &custody_accounts,
+        custody_accounts,
         &observed.post.eth,
         &observed.post.erc20,
         &req.asset_prices,
@@ -186,7 +218,6 @@ fn evaluate_custody_base_values(
         }
     }
     Ok(CustodyValuationResult {
-        custody_accounts,
         pre_base_u128,
         post_base_u128,
         unpriced_custody_assets: unpriced_set.into_iter().collect(),
@@ -195,35 +226,35 @@ fn evaluate_custody_base_values(
 
 fn evaluate_economics_and_guards(
     input: &EconomicsInput<'_>,
+    bundle_pins: BTreeMap<Address, B256>,
+    effective_outcome: EffectiveOutcome,
+    pre_views: &mut LazyPreViewSession<'_>,
 ) -> Result<EvaluatedEconomics, SimError> {
-    let effective_outcome = if input.executed.top_level_success
-        && input.safe_failures.is_empty()
-        && input.multicall3_failures.is_empty()
-    {
-        EffectiveOutcome::Succeeded
-    } else {
-        EffectiveOutcome::Failed
-    };
-    let erc20_transfers = extract_erc20_transfers(&input.executed.committed_logs);
     let reconciliations = build_reconciliations(
         input.bundle.chain,
         &input.observed.pre.erc20,
         &input.observed.post.erc20,
-        &erc20_transfers,
+        input.committed_transfers,
     );
-    let custody_val =
-        evaluate_custody_base_values(input.bundle, input.req, input.observed, &erc20_transfers)?;
+    let custody_val = evaluate_custody_base_values(
+        input.bundle,
+        input.req,
+        input.managed_custody,
+        input.observed,
+        input.committed_transfers,
+    )?;
 
     let dual_valuation = build_sim_dual_valuation(
         input.req.base_currency,
         custody_val.post_base_u128,
         input.req.realizable_unwind_override_base,
         input.gas_breakdown,
+        input.gas_cost_base,
         effective_outcome,
         input.req.mandate.max_drain_bps.raw(),
     )?;
     let effective_verified_codehashes = merge_verified_codehashes(
-        input.bundle,
+        bundle_pins,
         input.verification_receipts,
         input.verified_beacons,
     )?;
@@ -234,19 +265,8 @@ fn evaluate_economics_and_guards(
         .map(|r| r.address)
         .collect();
 
-    let mut combined_health_readings = input.req.health_readings.clone();
-    let mut protocol_probe_failures = Vec::new();
-    if effective_outcome == EffectiveOutcome::Succeeded {
-        run_protocol_health_probes(
-            input.chain_sim,
-            input.post_overlay,
-            &input.req.health_probes,
-            &mut combined_health_readings,
-            &mut protocol_probe_failures,
-        );
-    }
-
-    let postcondition_failures = verify_mandatory_postcondition_guard(input, effective_outcome);
+    let postcondition_failures =
+        verify_mandatory_postcondition_guard(input, pre_views, effective_outcome);
 
     let guard_ctx = GuardEvalContext {
         mandate: &input.req.mandate,
@@ -264,23 +284,27 @@ fn evaluate_economics_and_guards(
         safe_module_failures: input.safe_failures,
         multicall3_failures: input.multicall3_failures,
         selfdestructs: &input.executed.selfdestructs,
-        erc20_transfers: &erc20_transfers,
+        erc20_transfers: input.committed_transfers,
         reconciliations: &reconciliations,
-        health_readings: &combined_health_readings,
+        health_readings: input.health_readings,
         expected_outputs: &input.req.expected_outputs,
         chain: input.bundle.chain,
         sender: input.bundle.sender,
         executor: input.bundle.executor,
-        custody_accounts: &custody_val.custody_accounts,
+        custody_accounts: input.managed_custody,
         unpriced_custody_assets: &custody_val.unpriced_custody_assets,
         reapproval_required_addresses: &reapproval_required_addresses,
-        protocol_probe_failures: &protocol_probe_failures,
+        protocol_probe_failures: input.protocol_probe_failures,
         postcondition_failures: &postcondition_failures,
         balance_of_failures: input.balance_of_failures,
         allowance_failures: input.allowance_failures,
         witness_pinning: input.witness_pinning,
     };
-    let risk_alerts = evaluate_all_guards(&guard_ctx)?;
+    let risk_alerts = evaluate_all_guards_with_precomputed(
+        &guard_ctx,
+        Some(&input.executed.erc20_false_returns),
+        Some(input.approval_next_values),
+    )?;
     Ok(EvaluatedEconomics {
         dual_valuation,
         risk_alerts,
@@ -288,13 +312,60 @@ fn evaluate_economics_and_guards(
     })
 }
 
-pub(super) fn assemble_simulation_output(
+fn collect_combined_health_readings<'a>(
+    post_session: &mut Evm2ReplaySession<'_, SimBackendDb>,
+    req: &'a SimulationRequest<'a>,
+    effective_outcome: EffectiveOutcome,
+    merged_buf: &'a mut Vec<HealthReading>,
+) -> (&'a [HealthReading], Vec<(String, String)>) {
+    let mut probe_readings = Vec::new();
+    let mut protocol_probe_failures = Vec::new();
+    if effective_outcome == EffectiveOutcome::Succeeded && !req.health_probes.is_empty() {
+        run_protocol_health_probes(
+            post_session,
+            &req.health_probes,
+            &mut probe_readings,
+            &mut protocol_probe_failures,
+        );
+    }
+    let slice: &[HealthReading] = if probe_readings.is_empty() {
+        &req.health_readings
+    } else if req.health_readings.is_empty() {
+        *merged_buf = probe_readings;
+        merged_buf.as_slice()
+    } else {
+        merged_buf.reserve(
+            req.health_readings
+                .len()
+                .saturating_add(probe_readings.len()),
+        );
+        for hr in &req.health_readings {
+            merged_buf.push(HealthReading {
+                protocol: String::from(hr.protocol.as_str()),
+                collateral_base: hr.collateral_base,
+                debt_base: hr.debt_base,
+                liquidation_threshold_bps: hr.liquidation_threshold_bps,
+                stage: hr.stage,
+            });
+        }
+        merged_buf.extend(probe_readings);
+        merged_buf.as_slice()
+    };
+    (slice, protocol_probe_failures)
+}
+
+fn collect_execution_failures(
     ctx: AssembleContext<'_>,
-    executed: ExecutedBundle,
-    prestate: PreStateVerification,
-) -> Result<SimulationOutput, SimError> {
-    let mut verified_safes = collect_managed_custody_accounts(ctx.bundle, ctx.req);
-    verified_safes.insert(ctx.bundle.target_address);
+    executed: &ExecutedBundle,
+) -> (Vec<SafeModuleFailure>, Vec<Multicall3SubcallFailure>) {
+    let verified_safes: Cow<'_, BTreeSet<Address>> =
+        if ctx.managed_custody.contains(&ctx.bundle.target_address) {
+            Cow::Borrowed(ctx.managed_custody)
+        } else {
+            let mut set: BTreeSet<Address> = ctx.managed_custody.iter().copied().collect();
+            set.insert(ctx.bundle.target_address);
+            Cow::Owned(set)
+        };
     let safe_failures = HpmInspector::detect_verified_safe_failures(
         &executed.committed_logs,
         &executed.call_frames,
@@ -308,18 +379,29 @@ pub(super) fn assemble_simulation_output(
             &executed.tx_return_bytes,
             &ctx.req.void_return_erc20_allowlist,
         );
-        if failures.is_empty() {
-            failures.extend(inspect_silent_token_failures(&executed.call_frames));
+        if failures.is_empty() && !executed.erc20_false_returns.is_empty() {
+            failures.extend(erc20_false_returns_to_subcall_failures(
+                &executed.erc20_false_returns,
+            ));
         }
         failures
     } else {
         Vec::new()
     };
+    (safe_failures, multicall3_failures)
+}
 
-    let managed_custody = collect_managed_custody_accounts(ctx.bundle, ctx.req);
+pub(super) fn assemble_simulation_output(
+    ctx: AssembleContext<'_>,
+    pre_views: &mut LazyPreViewSession<'_>,
+    post_session: &mut Evm2ReplaySession<'_, SimBackendDb>,
+    executed: ExecutedBundle,
+    prestate: PreStateVerification,
+) -> Result<SimulationOutput, SimError> {
+    let (safe_failures, multicall3_failures) = collect_execution_failures(ctx, &executed);
     let token_deltas = build_token_deltas(
         ctx.bundle.chain,
-        &managed_custody,
+        ctx.managed_custody,
         &ctx.observed.pre.eth,
         &ctx.observed.post.eth,
         &ctx.observed.pre.erc20,
@@ -328,34 +410,69 @@ pub(super) fn assemble_simulation_output(
     let erc20_approvals = extract_erc20_approvals(&executed.committed_logs);
     let reconciled_approvals = reconcile_approval_deltas(
         ctx.bundle.chain,
-        ctx.chain_sim,
-        ctx.pre_overlay,
-        ctx.post_overlay,
+        ctx.req.header.block_hash,
+        ctx.l0_cache,
+        pre_views,
+        post_session,
         ctx.observed,
-        &managed_custody,
+        ctx.managed_custody,
         &erc20_approvals,
         &executed.call_frames,
     );
-    let gas_breakdown = build_gas_breakdown(ctx.chain_sim, ctx.bundle, &executed, ctx.req)?;
-    let econ = evaluate_economics_and_guards(&EconomicsInput {
-        bundle: ctx.bundle,
-        req: ctx.req,
-        chain_sim: ctx.chain_sim,
-        pre_overlay: ctx.pre_overlay,
-        post_overlay: ctx.post_overlay,
-        observed: ctx.observed,
-        executed: &executed,
-        safe_failures: &safe_failures,
-        multicall3_failures: &multicall3_failures,
-        gas_breakdown: &gas_breakdown,
-        approval_deltas: &reconciled_approvals.deltas,
-        allowance_failures: &reconciled_approvals.failures,
-        verification_receipts: &prestate.receipts,
-        verified_beacons: &prestate.verified_beacons,
-        verified_eip7702_delegates: &prestate.verified_eip7702_delegates,
-        balance_of_failures: ctx.balance_of_failures,
-        witness_pinning: ctx.witness_pinning,
-    })?;
+    let effective_outcome =
+        if executed.top_level_success && safe_failures.is_empty() && multicall3_failures.is_empty()
+        {
+            EffectiveOutcome::Succeeded
+        } else {
+            EffectiveOutcome::Failed
+        };
+
+    let mut merged_health_buf = Vec::new();
+    let (health_readings, protocol_probe_failures) = collect_combined_health_readings(
+        post_session,
+        ctx.req,
+        effective_outcome,
+        &mut merged_health_buf,
+    );
+
+    let chain_sim = post_session.chain_sim();
+    let (gas_breakdown, gas_cost_base) =
+        build_gas_breakdown(chain_sim, ctx.bundle, &executed, ctx.req)?;
+    let PreStateVerification {
+        bundle_pins,
+        receipts,
+        verified_beacons,
+        verified_eip7702_delegates,
+    } = prestate;
+    let econ = evaluate_economics_and_guards(
+        &EconomicsInput {
+            bundle: ctx.bundle,
+            req: ctx.req,
+            chain_sim,
+            observed: ctx.observed,
+            executed: &executed,
+            l0_cache: ctx.l0_cache,
+            managed_custody: ctx.managed_custody,
+            committed_transfers: ctx.committed_transfers,
+            safe_failures: &safe_failures,
+            multicall3_failures: &multicall3_failures,
+            gas_breakdown: &gas_breakdown,
+            gas_cost_base,
+            approval_deltas: &reconciled_approvals.deltas,
+            approval_next_values: &reconciled_approvals.next_values,
+            allowance_failures: &reconciled_approvals.failures,
+            verification_receipts: &receipts,
+            verified_beacons: &verified_beacons,
+            verified_eip7702_delegates: &verified_eip7702_delegates,
+            balance_of_failures: ctx.balance_of_failures,
+            witness_pinning: ctx.witness_pinning,
+            health_readings,
+            protocol_probe_failures: &protocol_probe_failures,
+        },
+        bundle_pins,
+        effective_outcome,
+        pre_views,
+    )?;
 
     let revert_reason = build_revert_reason(
         econ.effective_outcome,
@@ -365,10 +482,10 @@ pub(super) fn assemble_simulation_output(
         &multicall3_failures,
         ctx.req.registry,
     );
-    let (report, outcome_evidence) = finalize_simulation_report(
+    Ok(finalize_output_bundle(
         ctx,
-        &executed,
-        &prestate.receipts,
+        executed,
+        receipts,
         ReportPayloadParts {
             econ,
             revert_reason,
@@ -376,25 +493,39 @@ pub(super) fn assemble_simulation_output(
             approval_deltas: reconciled_approvals.deltas,
             gas_breakdown,
         },
-    );
+    ))
+}
 
-    Ok(SimulationOutput {
+fn finalize_output_bundle(
+    ctx: AssembleContext<'_>,
+    executed: ExecutedBundle,
+    receipts: Vec<LiveVerificationReceipt>,
+    parts: ReportPayloadParts,
+) -> SimulationOutput {
+    let (report, outcome_evidence) = finalize_simulation_report(ctx, &executed, &receipts, parts);
+    let deferred_logs = match ctx.decode_events_mode {
+        DecodeEventsMode::Eager => Vec::new(),
+        DecodeEventsMode::Deferred => executed.committed_logs,
+    };
+    let tx_range_token_deltas = executed.tx_range_balances.map(|(before, after)| {
+        build_token_deltas(
+            ctx.bundle.chain,
+            ctx.managed_custody,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &before,
+            &after,
+        )
+    });
+    SimulationOutput {
         report,
         outcome_evidence,
         call_frames: executed.call_frames,
-        tx_range_token_deltas: executed.tx_range_balances.map(|(before, after)| {
-            build_token_deltas(
-                ctx.bundle.chain,
-                &managed_custody,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &before,
-                &after,
-            )
-        }),
+        tx_range_token_deltas,
         access_list: executed.access_list,
-        verification_receipts: prestate.receipts,
-    })
+        verification_receipts: receipts,
+        deferred_logs,
+    }
 }
 
 fn build_token_deltas(
@@ -447,6 +578,7 @@ type AllowanceFailure = (Address, Address, Address, String);
 
 struct ReconciledApprovals {
     deltas: Vec<ApprovalDeltaDto>,
+    next_values: Vec<U256>,
     failures: Vec<AllowanceFailure>,
 }
 
@@ -514,13 +646,14 @@ fn collect_custody_approval_frame_queries(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal pipeline helper reconciling tracked allowances, committed logs, and custody call frames"
+    reason = "internal approval reconciliation helper taking pre/post views, optional batch L0 cache, and approval observations"
 )]
 fn reconcile_approval_deltas(
     chain: Chain,
-    chain_sim: &ChainSimulator,
-    pre_overlay: &CacheDB<SimBackendDb>,
-    post_overlay: &CacheDB<SimBackendDb>,
+    block_hash: B256,
+    l0_cache: Option<&L0ObservationCache>,
+    pre_views: &mut LazyPreViewSession<'_>,
+    post_session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     observed: &ObservedStates,
     custody_accounts: &BTreeSet<Address>,
     committed_approvals: &[crate::decode::DecodedErc20Approval],
@@ -566,13 +699,14 @@ fn reconcile_approval_deltas(
     // malformed `allowance()` call (always record a blocking `allowance_failure`, while also
     // preserving any logged Approval amount for observability in `approval_deltas`).
     for (q, last_logged) in untracked_custody {
-        let calldata = allowanceCall {
-            owner: q.owner,
-            spender: q.spender,
-        }
-        .abi_encode();
-        let pre_q = static_view_u256(chain_sim, pre_overlay, q.token, &calldata);
-        let post_q = static_view_u256(chain_sim, post_overlay, q.token, &calldata);
+        let calldata = encode_allowance_calldata(q.owner, q.spender);
+        let pre_q = pre_views.observe_pre_erc20_allowance(
+            post_session.chain_sim(),
+            block_hash,
+            q,
+            l0_cache,
+        );
+        let post_q = static_view_u256(post_session, q.token, &calldata);
         match (pre_q, post_q) {
             (Ok(before), Ok(after)) => {
                 reconciled.insert(q, (before, after));
@@ -598,19 +732,16 @@ fn reconcile_approval_deltas(
     }
 
     for (q, last_logged) in untracked_third_party {
-        let calldata = allowanceCall {
-            owner: q.owner,
-            spender: q.spender,
-        }
-        .abi_encode();
-        let before =
-            static_view_u256(chain_sim, pre_overlay, q.token, &calldata).unwrap_or(U256::ZERO);
-        let after =
-            static_view_u256(chain_sim, post_overlay, q.token, &calldata).unwrap_or(last_logged);
+        let calldata = encode_allowance_calldata(q.owner, q.spender);
+        let before = pre_views
+            .observe_pre_erc20_allowance(post_session.chain_sim(), block_hash, q, l0_cache)
+            .unwrap_or(U256::ZERO);
+        let after = static_view_u256(post_session, q.token, &calldata).unwrap_or(last_logged);
         reconciled.insert(q, (before, after));
     }
 
     let mut deltas = Vec::new();
+    let mut next_values = Vec::new();
     for (q, (before, after)) in reconciled {
         if before != after || !after.is_zero() {
             deltas.push(ApprovalDeltaDto {
@@ -620,41 +751,58 @@ fn reconcile_approval_deltas(
                 previous_raw: before.to_string(),
                 next_raw: after.to_string(),
             });
+            next_values.push(after);
         }
     }
-    ReconciledApprovals { deltas, failures }
+    ReconciledApprovals {
+        deltas,
+        next_values,
+        failures,
+    }
 }
 
 fn build_reconciliations(
     chain: Chain,
     pre_erc20: &BTreeMap<TrackedBalanceQuery, U256>,
     post_erc20: &BTreeMap<TrackedBalanceQuery, U256>,
-    transfers: &[crate::decode::DecodedErc20Transfer],
+    transfers: &[DecodedErc20Transfer],
 ) -> Vec<BalanceReconciliationEntry> {
-    let mut logged_in: BTreeMap<TrackedBalanceQuery, U256> = BTreeMap::new();
-    let mut logged_out: BTreeMap<TrackedBalanceQuery, U256> = BTreeMap::new();
+    if pre_erc20.is_empty() || transfers.is_empty() {
+        return Vec::new();
+    }
+    let mut logged_totals: HashMap<TrackedBalanceQuery, (U256, U256)> =
+        HashMap::with_capacity(pre_erc20.len());
     for xfer in transfers {
         let to_key = TrackedBalanceQuery {
             account: xfer.to,
             token: xfer.token,
         };
-        let entry_in = logged_in.entry(to_key).or_insert(U256::ZERO);
-        *entry_in = entry_in.saturating_add(xfer.amount);
+        if pre_erc20.contains_key(&to_key) {
+            let entry = logged_totals
+                .entry(to_key)
+                .or_insert((U256::ZERO, U256::ZERO));
+            entry.0 = entry.0.saturating_add(xfer.amount);
+        }
 
         let from_key = TrackedBalanceQuery {
             account: xfer.from,
             token: xfer.token,
         };
-        let entry_out = logged_out.entry(from_key).or_insert(U256::ZERO);
-        *entry_out = entry_out.saturating_add(xfer.amount);
+        if pre_erc20.contains_key(&from_key) {
+            let entry = logged_totals
+                .entry(from_key)
+                .or_insert((U256::ZERO, U256::ZERO));
+            entry.1 = entry.1.saturating_add(xfer.amount);
+        }
     }
 
     let mut out = Vec::new();
     for (&q, &pre) in pre_erc20 {
-        let post = post_erc20.get(&q).copied().unwrap_or(U256::ZERO);
-        let l_in = logged_in.get(&q).copied().unwrap_or(U256::ZERO);
-        let l_out = logged_out.get(&q).copied().unwrap_or(U256::ZERO);
+        let Some(&(l_in, l_out)) = logged_totals.get(&q) else {
+            continue;
+        };
         if l_in > l_out {
+            let post = post_erc20.get(&q).copied().unwrap_or(U256::ZERO);
             let logged_net_in = l_in.saturating_sub(l_out);
             let actual_net_in = post.saturating_sub(pre);
             out.push(BalanceReconciliationEntry {
@@ -673,7 +821,7 @@ fn build_gas_breakdown(
     bundle: &LoweredBundle,
     executed: &ExecutedBundle,
     req: &SimulationRequest<'_>,
-) -> Result<GasBreakdown, SimError> {
+) -> Result<(GasBreakdown, U256), SimError> {
     let base_fee = u128::from(chain_sim.base_fee());
     let effective_gas_price = if let ChainSimulator::ArbitrumOne(ctx) = chain_sim {
         ctx.effective_gas_price(bundle.max_fee_per_gas, bundle.max_priority_fee_per_gas)
@@ -698,19 +846,22 @@ fn build_gas_breakdown(
         U256::ZERO
     };
 
-    Ok(GasBreakdown {
-        chain: bundle.chain,
-        tx_gas_used: executed.total_gas_used,
-        gas_limit: bundle.gas_limit,
-        base_fee_wei: base_fee.to_string(),
-        priority_fee_wei: priority_fee.to_string(),
-        effective_gas_price_wei: effective_gas_price.to_string(),
-        execution_fee_wei: execution_fee.to_string(),
-        l1_data_fee_wei: executed.total_l1_data_fee.to_string(),
-        operator_fee_wei: executed.total_operator_fee.to_string(),
-        total_native_fee_wei: total_native_fee.to_string(),
-        total_fee_base_raw: total_fee_base.to_string(),
-    })
+    Ok((
+        GasBreakdown {
+            chain: bundle.chain,
+            tx_gas_used: executed.total_gas_used,
+            gas_limit: bundle.gas_limit,
+            base_fee_wei: base_fee.to_string(),
+            priority_fee_wei: priority_fee.to_string(),
+            effective_gas_price_wei: effective_gas_price.to_string(),
+            execution_fee_wei: execution_fee.to_string(),
+            l1_data_fee_wei: executed.total_l1_data_fee.to_string(),
+            operator_fee_wei: executed.total_operator_fee.to_string(),
+            total_native_fee_wei: total_native_fee.to_string(),
+            total_fee_base_raw: total_fee_base.to_string(),
+        },
+        total_fee_base,
+    ))
 }
 
 fn compute_portfolio_base_u128(
@@ -779,6 +930,7 @@ fn build_sim_dual_valuation(
     post_mark_base: u128,
     realizable_override: Option<u128>,
     gas: &GasBreakdown,
+    gas_cost_base: U256,
     outcome: EffectiveOutcome,
     max_drain_bps: u32,
 ) -> Result<DualValuation, SimError> {
@@ -793,9 +945,9 @@ fn build_sim_dual_valuation(
             inefficiency_gap_base: None,
             inefficiency_gap_bps: Some(BPS_DENOMINATOR),
             friction_breakdown: FrictionBreakdown {
-                slippage_base: "0".to_owned(),
-                protocol_exit_fees_base: "0".to_owned(),
-                gas_cost_base: gas.total_fee_base_raw.clone(),
+                slippage_base: String::from("0"),
+                protocol_exit_fees_base: String::from("0"),
+                gas_cost_base: String::from(gas.total_fee_base_raw.as_str()),
                 unexplained_leak_base: post_mark_base.to_string(),
             },
             status: InefficiencyStatus::CriticalAnomalyOrTrap,
@@ -829,7 +981,7 @@ fn build_sim_dual_valuation(
 
     let gap_bps = inefficiency_gap_bps_u128(post_mark_base, realizable)?;
     let gap_signed = format_u256_diff(U256::from(realizable), U256::from(post_mark_base));
-    let gas_base_u128 = gas.total_fee_base_raw.parse::<u128>().unwrap_or(0);
+    let gas_base_u128 = u128::try_from(gas_cost_base).unwrap_or(0);
     let raw_gap = post_mark_base.saturating_sub(realizable);
     let unexplained = raw_gap.saturating_sub(gas_base_u128);
 
@@ -853,9 +1005,9 @@ fn build_sim_dual_valuation(
         inefficiency_gap_base: Some(gap_signed),
         inefficiency_gap_bps: Some(gap_bps),
         friction_breakdown: FrictionBreakdown {
-            slippage_base: "0".to_owned(),
-            protocol_exit_fees_base: "0".to_owned(),
-            gas_cost_base: gas.total_fee_base_raw.clone(),
+            slippage_base: String::from("0"),
+            protocol_exit_fees_base: String::from("0"),
+            gas_cost_base: String::from(gas.total_fee_base_raw.as_str()),
             unexplained_leak_base: unexplained.to_string(),
         },
         status,
@@ -873,6 +1025,7 @@ fn format_u256_diff(pre: U256, post: U256) -> String {
 
 #[cfg(test)]
 mod dual_valuation_honesty_tests {
+    use alloy_primitives::U256;
     use hpm_domain::{
         AssetId, Chain, GasBreakdown, InefficiencyStatus, ValuationCompleteness, ValuationOutcome,
     };
@@ -903,6 +1056,7 @@ mod dual_valuation_honesty_tests {
             10_000_000_000_000_000_000u128,
             None,
             &sample_gas(),
+            U256::from(120_000_000_000u64),
             EffectiveOutcome::Succeeded,
             100,
         )
@@ -937,6 +1091,7 @@ mod dual_valuation_honesty_tests {
             10_000_000_000u128,
             Some(9_970_000_000u128),
             &sample_gas(),
+            U256::from(120_000_000_000u64),
             EffectiveOutcome::Succeeded,
             100,
         )

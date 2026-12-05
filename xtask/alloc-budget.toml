@@ -13,24 +13,28 @@
 # their ceilings in their own PRs.
 
 [crates]
-hpm-accounting   = { max_clones = 48 }  # 46 + 2: per-slice internal-transfer lots and typed ledger entry ids (PR-09)
-hpm-api          = { max_clones = 0 }
-hpm-bridge       = { max_clones = 11 }
-hpm-cli          = { max_clones = 1 }
-hpm-domain       = { max_clones = 1 }
-hpm-exec         = { max_clones = 16 }  # 6 + 10: executable gate, per-executable submit, keystores (PR-24)
-hpm-execution-ir = { max_clones = 15 }  # 5 + 10: the `model` module tree and the guard artifact (PR-06, PR-13)
-hpm-flow         = { max_clones = 53 }  # 28 + 25: typed diff, intents, arena and rounds (PR-21, PR-22)
-hpm-fork-proofs  = { max_clones = 1 }  # Gateway retains the request ID if the detached send fails.
-hpm-hcl          = { max_clones = 76 }  # 46 + 30: grammar v2, provider library, recipe IR, sessions (PR-14 to PR-18)
-hpm-indexer      = { max_clones = 20 }
-hpm-kernel       = { max_clones = 0 }
-hpm-lowering     = { max_clones = 35 }  # 20 + 15: lowering for EOA holders (PR-23)
-hpm-pool-state   = { max_clones = 20 }
-hpm-protocols    = { max_clones = 0 }
-hpm-registry     = { max_clones = 16 }
-hpm-routing      = { max_clones = 32 }  # 22 + 10: routing core (PR-35)
-hpm-rpc          = { max_clones = 14 }
-hpm-runtime      = { max_clones = 25 }  # 0 + 25: observation executor, state store, plan and apply (PR-19, PR-20, PR-27, PR-28)
-hpm-sim          = { max_clones = 63 }  # 48 + 15: simulator sequences and gates (PR-25, PR-26)
-hpm-wasm         = { max_clones = 0 }   # sans-IO browser WASM LSP + FlowPlanner bridge (zero clones)
+hpm-accounting    = { max_clones = 24 }  # tightened from 48 (-24 clones; in-place LotQueue relief & nested maps)
+hpm-api           = { max_clones = 0 }
+hpm-bridge        = { max_clones = 11 }
+hpm-cli           = { max_clones = 1 }
+hpm-domain        = { max_clones = 1 }
+hpm-exec          = { max_clones = 5 }   # tightened from 11 (-6 clones; Bytes::clone & zero-copy PBS fan-out)
+hpm-execution-ir  = { max_clones = 4 }   # tightened from 15 (-11 clones; flat CSR topo & zero-copy receipt decode)
+hpm-exex-core     = { max_clones = 0 }   # tightened from 10 (zero non-test clones; Phase-7 Wave P7-E)
+hpm-exex-indexer  = { max_clones = 8 }   # tightened from 10 (-2 clones; double-buffered working/spare snapshots)
+hpm-exex-sentinel = { max_clones = 8 }   # tightened from 9 (-1 clone; inverted HotExitCache & warm counterfactuals)
+hpm-flow          = { max_clones = 31 }  # tightened from 53 (-22 clones; compacted FlowVertex & O(S+D) cursor netting)
+hpm-fork-proofs   = { max_clones = 1 }   # Gateway retains the request ID if the detached send fails.
+hpm-hcl           = { max_clones = 64 }  # tightened from 76 (-12 clones; Arc virtual modules & borrowed BlockLabel)
+hpm-indexer       = { max_clones = 16 }  # tightened from 20 (-4 clones; hard-link snapshots & zero-clone hydration merge)
+hpm-kernel        = { max_clones = 0 }
+hpm-lowering      = { max_clones = 29 }  # tightened from 35 (-6 clones; borrowed CaliberInstructionRef & CallList)
+hpm-nitro-adapter = { max_clones = 0 }   # tightened from 10 (zero non-test clones; Phase-7 Wave P7-E)
+hpm-pool-state    = { max_clones = 9 }   # tightened from 20 (-11 clones; in-place zero-alloc archive validation)
+hpm-protocols     = { max_clones = 0 }
+hpm-registry      = { max_clones = 12 }  # tightened from 16 (-4 clones; Arc<JsonAbi> & AbiSelectorIndex)
+hpm-routing       = { max_clones = 22 }  # tightened from 32 (-10 clones; zero-overlay read-only paths & PoolStateUndoLog)
+hpm-rpc           = { max_clones = 9 }   # tightened from 14 (-5 clones; thread-local Brotli pool & static selectors)
+hpm-runtime       = { max_clones = 12 }  # tightened from 25 (-13 clones; RouteBatchCaches & secondary StateStore indexes)
+hpm-sim           = { max_clones = 28 }  # tightened from 39 (-11 clones; warm Evm2ReplaySession & zero-copy SimBytecode)
+hpm-wasm          = { max_clones = 0 }   # sans-IO browser WASM LSP + FlowPlanner bridge (zero clones)

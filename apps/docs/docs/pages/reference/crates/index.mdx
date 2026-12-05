@@ -35,6 +35,10 @@ Crates are grouped into the layers below. A crate depends only on crates in its 
 - [hpm-accounting](/reference/crates/hpm-accounting): Nested position accounting, Accounting NAV and Realizable Exit valuations, tax lots, and historical returns.
 - [hpm-indexer](/reference/crates/hpm-indexer): Pool state hydration, reorg-safe incremental sync, and wallet history reconstruction.
 - [hpm-bridge](/reference/crates/hpm-bridge): Cross-chain bridge adapters, arrival checks, and a durable store for cross-chain sagas.
+- [hpm-exex-core](/reference/crates/hpm-exex-core): Shared Reth ExEx feed events, three-layer CoW state overlays, HPMX framing, and zero-custody guardian wire schemas.
+- [hpm-nitro-adapter](/reference/crates/hpm-nitro-adapter): Arbitrum Nitro WebSocket feed decoder, sequencer signature verification, and Stylus state reconciliation.
+- [hpm-exex-indexer](/reference/crates/hpm-exex-indexer): In-process Reth ExEx live pool discovery, hybrid state materialization, and reorg-safe redb snapshot publication.
+- [hpm-exex-sentinel](/reference/crates/hpm-exex-sentinel): In-process Reth ExEx threat prefiltering, counterfactual evm2 simulation, hot-exit planning, and zero-custody alerts.
 - [hpm-exec](/reference/crates/hpm-exec): Isolated transaction signer and broadcaster, with a journal-before-broadcast store and nonce leases.
 
 ## Runtime, API and CLI

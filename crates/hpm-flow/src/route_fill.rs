@@ -148,6 +148,13 @@ pub fn fill_routed_queries(
 
     // 1. Validate every `(query, answer)` up-front via `hpm_kernel::verify_flow_rewrite` and
     //    compute exact-sum approvals across all queries BEFORE mutating `arena`!
+    let mut spenders_by_chain: BTreeMap<Chain, BTreeMap<&str, Address>> = BTreeMap::new();
+    for ((chain, venue), &addr) in &config.venue_spenders {
+        spenders_by_chain
+            .entry(*chain)
+            .or_default()
+            .insert(venue.as_str(), addr);
+    }
     let mut validated: Vec<ValidatedFill<'_>> = Vec::with_capacity(queries.len());
     let mut exact_approvals: BTreeMap<(HolderRef, Address, Address), u128> = BTreeMap::new();
     let mut terminal_min_out_by_holder_asset: BTreeMap<(HolderRef, AssetId), U256> =
@@ -160,7 +167,7 @@ pub fn fill_routed_queries(
                 query.id
             ))
         })?;
-        let fill = validate_query_answer(query, answer, config)?;
+        let fill = validate_query_answer(query, answer, config, &spenders_by_chain)?;
         for &(token, spender, amt) in &fill.leg_approvals {
             let entry = exact_approvals
                 .entry((query.holder, token, spender))
@@ -278,7 +285,7 @@ fn validate_query_legs(
     legs: &[SwapLegSpec],
     asset_in: AssetId,
     asset_out: AssetId,
-    config: &RouteFillConfig,
+    spenders_by_chain: &BTreeMap<Chain, BTreeMap<&str, Address>>,
 ) -> Result<CheckedLegs, FlowGraphError> {
     let mut root_leg_ins: Vec<u128> = Vec::new();
     let mut terminal_leg_outs: Vec<u128> = Vec::new();
@@ -361,7 +368,7 @@ fn validate_query_legs(
             })?;
         }
 
-        let spender_opt = resolve_leg_approval(query, venue, leg, config)?;
+        let spender_opt = resolve_leg_approval(query, venue, leg, spenders_by_chain)?;
         if let Some((token_addr, spender)) = spender_opt {
             leg_approvals.push((token_addr, spender, leg_in));
         }
@@ -441,6 +448,7 @@ fn validate_query_answer<'a>(
     query: &'a RouteQuery,
     answer: &'a RouteAnswer,
     config: &RouteFillConfig,
+    spenders_by_chain: &BTreeMap<Chain, BTreeMap<&str, Address>>,
 ) -> Result<ValidatedFill<'a>, FlowGraphError> {
     let RouteAnswer::Routed {
         venue,
@@ -519,7 +527,7 @@ fn validate_query_answer<'a>(
         FlowGraphError::InvalidInput(format!("RouteQueryId({}) min_out overflows u128", query.id))
     })?;
 
-    let checked = validate_query_legs(query, venue, legs, asset_in, asset_out, config)?;
+    let checked = validate_query_legs(query, venue, legs, asset_in, asset_out, spenders_by_chain)?;
     let enforced_min_out = verify_fill_conservation_kernel(
         query.id,
         asset_in,
@@ -568,7 +576,7 @@ fn resolve_leg_approval(
     query: &RouteQuery,
     venue: &str,
     leg: &SwapLegSpec,
-    config: &RouteFillConfig,
+    spenders_by_chain: &BTreeMap<Chain, BTreeMap<&str, Address>>,
 ) -> Result<Option<(Address, Address)>, FlowGraphError> {
     let AssetKind::Erc20(token_addr) = leg.token_in.kind else {
         return Ok(None);
@@ -576,10 +584,9 @@ fn resolve_leg_approval(
     match &leg.kind {
         LegKind::WrapNative => Ok(None),
         LegKind::Pool { pools, .. } => {
-            if let Some(&spender) = config
-                .venue_spenders
-                .iter()
-                .find_map(|((c, v), addr)| (*c == query.holder.chain && v == venue).then_some(addr))
+            if let Some(&spender) = spenders_by_chain
+                .get(&query.holder.chain)
+                .and_then(|by_venue| by_venue.get(venue))
             {
                 if spender.is_zero() {
                     return Err(FlowGraphError::InvalidInput(format!(

@@ -275,7 +275,7 @@ pub async fn dispatch(cli: Cli) -> Result<(), CliError> {
                 global_format: cli.format,
                 style,
             };
-            commands::execute::run(args, ctx).await
+            Box::pin(commands::execute::run(args, ctx)).await
         }
         Command::Status(ref args) => commands::status::run(args, &data_dir, cli.format, style),
         Command::Serve(ref args) => {

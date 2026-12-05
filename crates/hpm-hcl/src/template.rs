@@ -61,7 +61,7 @@ pub(crate) struct ExpansionResult {
 struct TemplateEntry {
     arena_idx: usize,
     block_id: BlockId,
-    raw_name: String,
+    raw_name: Arc<str>,
     span: SourceSpan,
     module_namespace: Option<Arc<str>>,
 }
@@ -71,7 +71,7 @@ struct TemplateEntry {
 struct LoadedModule {
     arena_idx: usize,
     sha256: B256,
-    param_bindings: BTreeMap<String, TypedValue>,
+    param_bindings: Option<Arc<BTreeMap<String, TypedValue>>>,
     max_subtree_depth: usize,
 }
 
@@ -99,7 +99,7 @@ pub(crate) struct ModuleLoadState {
     pub arena_identities: Vec<String>,
     pub module_singleton_blocks: Vec<ScheduledBlock>,
     pub module_digests: BTreeMap<String, B256>,
-    arena_templates: BTreeMap<(usize, String), TemplateEntry>,
+    arena_templates: Vec<BTreeMap<String, TemplateEntry>>,
     pending_module_uses: Vec<PendingModuleUse>,
     expanded_nodes: usize,
 }
@@ -155,6 +155,7 @@ pub fn extract_module_import_sources(path: &str, text: &str) -> Result<Vec<Strin
 pub(crate) fn load_modules_pass(
     root_arena: AstArena,
     modules_map: &BTreeMap<String, String>,
+    shared_modules_map: Option<&BTreeMap<String, String>>,
     contracts_dir: Option<&Path>,
     module_resolution: ModuleResolutionPolicy,
     base_env: &EvalEnv,
@@ -165,12 +166,13 @@ pub(crate) fn load_modules_pass(
         arena_identities: vec![String::from("<root>")],
         module_singleton_blocks: Vec::new(),
         module_digests: BTreeMap::new(),
-        arena_templates: BTreeMap::new(),
+        arena_templates: vec![BTreeMap::new()],
         loaded_modules: BTreeMap::new(),
         pending_module_uses: Vec::new(),
         expanded_nodes: 0,
         next_module_file_id: 1,
         modules_map,
+        shared_modules_map,
         contracts_dir,
         module_resolution,
     };
@@ -287,12 +289,13 @@ struct LoaderState<'a> {
     arena_identities: Vec<String>,
     module_singleton_blocks: Vec<ScheduledBlock>,
     module_digests: BTreeMap<String, B256>,
-    arena_templates: BTreeMap<(usize, String), TemplateEntry>,
+    arena_templates: Vec<BTreeMap<String, TemplateEntry>>,
     loaded_modules: BTreeMap<String, LoadedModule>,
     pending_module_uses: Vec<PendingModuleUse>,
     expanded_nodes: usize,
     next_module_file_id: u32,
     modules_map: &'a BTreeMap<String, String>,
+    shared_modules_map: Option<&'a BTreeMap<String, String>>,
     contracts_dir: Option<&'a Path>,
     module_resolution: ModuleResolutionPolicy,
 }
@@ -301,7 +304,7 @@ struct UseExpanderState {
     arenas: Vec<AstArena>,
     arena_identities: Vec<String>,
     blocks: Vec<ScheduledBlock>,
-    arena_templates: BTreeMap<(usize, String), TemplateEntry>,
+    arena_templates: Vec<BTreeMap<String, TemplateEntry>>,
     expanded_nodes: usize,
 }
 
@@ -344,12 +347,16 @@ impl LoaderState<'_> {
             let Some((name, bid, span)) = extracted else {
                 continue;
             };
-            let key = (arena_idx, name);
-            if let Some(prev) = self.arena_templates.get(&key) {
+            let prev_span = self
+                .arena_templates
+                .get(arena_idx)
+                .and_then(|map| map.get(name.as_str()))
+                .map(|prev| prev.span);
+            if let Some(prev_span) = prev_span {
                 diagnostics.push(
                     Diagnostic::new(
                         DiagCode::E2001,
-                        format!("duplicate template declaration `{}`", key.1),
+                        format!("duplicate template declaration `{name}`"),
                     )
                     .with_span(span)
                     .with_label(DiagnosticLabel {
@@ -358,15 +365,15 @@ impl LoaderState<'_> {
                         is_primary: true,
                     })
                     .with_label(DiagnosticLabel {
-                        span: prev.span,
+                        span: prev_span,
                         message: String::from("first declared here"),
                         is_primary: false,
                     }),
                 );
-            } else {
-                let raw_name = key.1.clone();
-                self.arena_templates.insert(
-                    key,
+            } else if let Some(map) = self.arena_templates.get_mut(arena_idx) {
+                let raw_name: Arc<str> = Arc::from(name.as_str());
+                map.insert(
+                    name,
                     TemplateEntry {
                         arena_idx,
                         block_id: bid,
@@ -385,26 +392,30 @@ impl LoaderState<'_> {
         child_arena_idx: usize,
         mod_alias: &str,
     ) {
-        let mut to_export: Vec<(String, TemplateEntry)> = Vec::new();
-        for ((a_idx, tpl_name), entry) in &self.arena_templates {
-            if *a_idx == child_arena_idx {
-                let exported_key = format!("{mod_alias}.{tpl_name}");
-                to_export.push((
-                    exported_key,
-                    TemplateEntry {
-                        arena_idx: entry.arena_idx,
-                        block_id: entry.block_id,
-                        raw_name: entry.raw_name.clone(),
-                        span: entry.span,
-                        module_namespace: entry.module_namespace.as_ref().map(Arc::clone),
-                    },
-                ));
-            }
+        let Some(child_map) = self.arena_templates.get(child_arena_idx) else {
+            return;
+        };
+        if child_map.is_empty() {
+            return;
         }
-        for (exported_name, entry) in to_export {
-            self.arena_templates
-                .entry((parent_arena_idx, exported_name))
-                .or_insert(entry);
+        let mut to_export: Vec<(String, TemplateEntry)> = Vec::with_capacity(child_map.len());
+        for (tpl_name, entry) in child_map {
+            let exported_key = format!("{mod_alias}.{tpl_name}");
+            to_export.push((
+                exported_key,
+                TemplateEntry {
+                    arena_idx: entry.arena_idx,
+                    block_id: entry.block_id,
+                    raw_name: Arc::clone(&entry.raw_name),
+                    span: entry.span,
+                    module_namespace: entry.module_namespace.as_ref().map(Arc::clone),
+                },
+            ));
+        }
+        if let Some(parent_map) = self.arena_templates.get_mut(parent_arena_idx) {
+            for (exported_name, entry) in to_export {
+                parent_map.entry(exported_name).or_insert(entry);
+            }
         }
     }
 
@@ -473,11 +484,11 @@ impl LoaderState<'_> {
         let new_arena_idx = self.arenas.len();
         let top_len = parsed.arena.top_blocks.len();
         self.arenas.push(parsed.arena);
+        self.arena_templates.push(BTreeMap::new());
         self.arena_identities
             .push(String::from(hdr.src_key.as_str()));
 
         let canonical_ns = canonical_module_namespace(&hdr.src_key);
-        let cached_bindings = hdr.param_bindings.clone();
         let shared_bindings = if hdr.param_bindings.is_empty() {
             None
         } else {
@@ -496,7 +507,7 @@ impl LoaderState<'_> {
             LoadedModule {
                 arena_idx: new_arena_idx,
                 sha256: actual_sha,
-                param_bindings: cached_bindings,
+                param_bindings: shared_bindings.as_ref().map(Arc::clone),
                 max_subtree_depth: 0,
             },
         );
@@ -505,7 +516,6 @@ impl LoaderState<'_> {
 
         // Recursively expand transitive `module` dependencies BEFORE scheduling this module's own
         // declarations so contracts/protocols appear in dependency-first topological order.
-        let src_key_saved = hdr.src_key.clone();
         module_stack.push(hdr.src_key);
         let mut max_child_depth = 0usize;
         for idx in 0..top_len {
@@ -530,9 +540,9 @@ impl LoaderState<'_> {
                 }
             }
         }
-        module_stack.pop();
-
-        if let Some(entry) = self.loaded_modules.get_mut(&src_key_saved) {
+        if let Some(src_key_saved) = module_stack.pop()
+            && let Some(entry) = self.loaded_modules.get_mut(&src_key_saved)
+        {
             entry.max_subtree_depth = max_child_depth;
         }
 
@@ -568,7 +578,7 @@ impl LoaderState<'_> {
             emit_sha_mismatch(hdr, cached_sha, diagnostics);
             return Some(cached_subtree_depth);
         }
-        if !param_bindings_equal(&existing.param_bindings, &hdr.param_bindings) {
+        if !param_bindings_equal(existing.param_bindings.as_deref(), &hdr.param_bindings) {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E2011,
@@ -656,7 +666,10 @@ impl LoaderState<'_> {
         hdr: &ModuleHeader,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> Option<String> {
-        if let Some(in_mem) = self.modules_map.get(&hdr.src_key) {
+        if let Some(in_mem) = self.modules_map.get(&hdr.src_key).or_else(|| {
+            self.shared_modules_map
+                .and_then(|shared| shared.get(&hdr.src_key))
+        }) {
             return Some(String::from(in_mem.as_str()));
         }
         if self.module_resolution == ModuleResolutionPolicy::RegistryOnly {
@@ -775,6 +788,17 @@ impl LoaderState<'_> {
 }
 
 impl UseExpanderState {
+    fn lookup_template(&self, arena_idx: usize, name: &str) -> Option<&TemplateEntry> {
+        self.arena_templates
+            .get(arena_idx)
+            .and_then(|map| map.get(name))
+            .or_else(|| {
+                (arena_idx != 0)
+                    .then(|| self.arena_templates.first().and_then(|map| map.get(name)))
+                    .flatten()
+            })
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "recursive template expansion tracks caller arena, use block, instance prefix, module namespace, scope, call stack, and diagnostics"
@@ -793,14 +817,7 @@ impl UseExpanderState {
         else {
             return;
         };
-        let lookup = self
-            .arena_templates
-            .get(&(arena_idx, String::from(inv.tpl_name.as_str())))
-            .or_else(|| {
-                self.arena_templates
-                    .get(&(0, String::from(inv.tpl_name.as_str())))
-            });
-        let Some(entry) = lookup else {
+        let Some(entry) = self.lookup_template(arena_idx, inv.tpl_name.as_str()) else {
             diagnostics.push(
                 Diagnostic::new(
                     DiagCode::E2002,
@@ -1090,9 +1107,12 @@ fn canonical_module_namespace(src_key: &str) -> Arc<str> {
 /// cosmetic call-site `SourceSpan` differences so valid diamond re-imports succeed while
 /// conflicting values fail closed).
 fn param_bindings_equal(
-    lhs: &BTreeMap<String, TypedValue>,
+    lhs: Option<&BTreeMap<String, TypedValue>>,
     rhs: &BTreeMap<String, TypedValue>,
 ) -> bool {
+    let Some(lhs) = lhs else {
+        return rhs.is_empty();
+    };
     if lhs.len() != rhs.len() {
         return false;
     }

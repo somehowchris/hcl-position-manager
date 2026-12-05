@@ -40,7 +40,8 @@ use smallvec::SmallVec;
 use crate::error::ProtocolError;
 use crate::math::balancer::{BALANCER_SWAP_GAS, BalancerExtendedView, quote_balancer_with_flavor};
 use crate::math::clmm::{
-    ClmmPoolView, ClmmPostState, SwapDirection, quote_clmm_with_flavor_and_protocol_take,
+    ClmmFlavorExtras, ClmmPoolView, ClmmPostState, ComputePostTick, SwapDirection,
+    quote_clmm_with_flavor_and_protocol_take,
 };
 use crate::math::curve_crypto::{
     CURVE_CRYPTO_SWAP_GAS, CurveCryptoPoolView, MAX_CRYPTO_COINS,
@@ -73,7 +74,7 @@ use crate::math::solidly::{
     SOLIDLY_STABLE_SWAP_GAS, SOLIDLY_VOLATILE_SWAP_GAS, quote_solidly_exact_in,
 };
 use crate::math::univ2::{UNIV2_SWAP_GAS, quote_univ2_with_flavor};
-use crate::math::univ4::quote_univ4_with_fees;
+use crate::math::univ4::quote_univ4_with_fees_and_post_tick;
 
 /// Unified exact `U256` swap quote returned across all 14 `hpm-pool-state` pool families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,43 +95,79 @@ pub struct SwapQuote {
     pub estimated_gas: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CurveBaseBalancesState {
+    balances: SmallVec<[U256; MAX_STACK_COINS]>,
+    supply: U256,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SmarDexReplayState {
+    real: [U256; 2],
+    fictitious: [U256; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FluidReplayState {
+    curves: FluidDualCurve,
+    caps: [U256; 2],
+}
+
 /// Compact mutable single-pool state held inside [`PoolOverlay`] so Stage-4 sequential replay
 /// mutates ONLY touched pools without cloning an entire [`PoolSnapshot`].
+///
+/// High-frequency pool families (`UniV2`, `AeroV2`, `Clmm`, `ShiftedCp`) remain 100% inline
+/// zero-allocation while rare oversized variants are boxed so `size_of::<OverlayPoolState>() <= 72`
+/// and `PoolOverlay` stays compact (~1.3 KB on stack instead of ~5.5 KB).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum OverlayPoolState {
     UniV2 {
-        reserve0: u128,
-        reserve1: u128,
+        reserve0_ne: [u8; 16],
+        reserve1_ne: [u8; 16],
     },
     AeroV2 {
         reserve0: U256,
         reserve1: U256,
     },
     Clmm {
-        post: ClmmPostState,
+        sqrt_price_x96: U256,
+        liquidity_ne: [u8; 16],
+        tick: i32,
     },
-    CurveBaseBalances {
-        balances: SmallVec<[U256; MAX_STACK_COINS]>,
-        supply: U256,
-    },
-    MultiCoinBalances(SmallVec<[U256; MAX_STACK_COINS]>),
-    Pendle(PendleMarketState, u8),
-    Erc4626(Erc4626EdgeState),
-    DiscreteBin(DiscreteBinOverlayState),
-    ProactivePmm(PmmReplayState),
+    CurveBaseBalances(Box<CurveBaseBalancesState>),
+    MultiCoinBalances(Box<SmallVec<[U256; MAX_STACK_COINS]>>),
+    Pendle(Box<(PendleMarketState, u8)>),
+    Erc4626(Box<Erc4626EdgeState>),
+    DiscreteBin(Box<DiscreteBinOverlayState>),
+    ProactivePmm(Box<PmmReplayState>),
     ShiftedCp {
         real_r0: U256,
         real_r1: U256,
     },
-    SmarDex {
-        real: [U256; 2],
-        fictitious: [U256; 2],
-    },
-    Carbon([CarbonOrder; 2]),
-    Fluid {
-        curves: FluidDualCurve,
-        caps: [U256; 2],
-    },
+    SmarDex(Box<SmarDexReplayState>),
+    Carbon(Box<[CarbonOrder; 2]>),
+    Fluid(Box<FluidReplayState>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostStateMode {
+    Capture,
+    Discard,
+}
+
+impl PostStateMode {
+    const fn compute_post_tick(self) -> ComputePostTick {
+        match self {
+            Self::Capture => ComputePostTick::Compute,
+            Self::Discard => ComputePostTick::Skip,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SwapEvalOptions {
+    fluid_policy: FluidSplitPolicy,
+    post_state: PostStateMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,7 +258,10 @@ impl<'a> PoolOverlay<'a> {
             token_in,
             token_out,
             amount_in,
-            self.fluid_policy,
+            SwapEvalOptions {
+                fluid_policy: self.fluid_policy,
+                post_state: PostStateMode::Discard,
+            },
         )?;
         Ok(quote)
     }
@@ -262,8 +302,14 @@ impl<'a> PoolOverlay<'a> {
             token_in,
             token_out,
             amount_in,
-            self.fluid_policy,
+            SwapEvalOptions {
+                fluid_policy: self.fluid_policy,
+                post_state: PostStateMode::Capture,
+            },
         )?;
+        let next_state = next_state.ok_or(ProtocolError::InvalidParameters(
+            "missing post-swap overlay state",
+        ))?;
         if let Some(idx) = existing_pos {
             if let Some(slot) = self.entries.get_mut(idx) {
                 slot.1 = next_state;
@@ -314,7 +360,10 @@ pub fn quote_pool_swap(
         token_in,
         token_out,
         amount_in,
-        FluidSplitPolicy::Constrained,
+        SwapEvalOptions {
+            fluid_policy: FluidSplitPolicy::Constrained,
+            post_state: PostStateMode::Discard,
+        },
     )?;
     Ok(quote)
 }
@@ -343,7 +392,10 @@ pub fn quote_pool_swap_for_execution(
         token_in,
         token_out,
         amount_in,
-        FluidSplitPolicy::OnChain,
+        SwapEvalOptions {
+            fluid_policy: FluidSplitPolicy::OnChain,
+            post_state: PostStateMode::Discard,
+        },
     )?;
     Ok(quote)
 }
@@ -388,8 +440,14 @@ pub fn apply_pool_swap(
         token_in,
         token_out,
         amount_in,
-        FluidSplitPolicy::Constrained,
+        SwapEvalOptions {
+            fluid_policy: FluidSplitPolicy::Constrained,
+            post_state: PostStateMode::Capture,
+        },
     )?;
+    let next_state = next_state.ok_or(ProtocolError::InvalidParameters(
+        "missing post-swap overlay state",
+    ))?;
     let locator = snapshot
         .csr
         .locator(pool_id)
@@ -478,8 +536,9 @@ fn eval_pool_swap(
     token_in: TokenId,
     token_out: TokenId,
     amount_in: U256,
-    fluid_policy: FluidSplitPolicy,
-) -> Result<(SwapQuote, OverlayPoolState), ProtocolError> {
+    options: SwapEvalOptions,
+) -> Result<(SwapQuote, Option<OverlayPoolState>), ProtocolError> {
+    let capture_state = matches!(options.post_state, PostStateMode::Capture);
     if amount_in.is_zero() {
         return Err(ProtocolError::ZeroInputAmount);
     }
@@ -522,9 +581,14 @@ fn eval_pool_swap(
             let direction = pair_direction(idx_in, idx_out)?;
             let (r0, r1, is_overlay) =
                 match override_state {
-                    Some(OverlayPoolState::UniV2 { reserve0, reserve1 }) => {
-                        (*reserve0, *reserve1, true)
-                    }
+                    Some(OverlayPoolState::UniV2 {
+                        reserve0_ne,
+                        reserve1_ne,
+                    }) => (
+                        u128::from_ne_bytes(*reserve0_ne),
+                        u128::from_ne_bytes(*reserve1_ne),
+                        true,
+                    ),
                     _ => {
                         (
                             snapshot.uni_v2.reserve0.get(row).copied().ok_or(
@@ -587,10 +651,10 @@ fn eval_pool_swap(
                     crossed_ticks: 0,
                     estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, fallback_gas),
                 },
-                OverlayPoolState::UniV2 {
-                    reserve0: new_r0,
-                    reserve1: new_r1,
-                },
+                capture_state.then_some(OverlayPoolState::UniV2 {
+                    reserve0_ne: new_r0.to_ne_bytes(),
+                    reserve1_ne: new_r1.to_ne_bytes(),
+                }),
             ))
         }
         PoolKindTag::AeroV2 => {
@@ -659,10 +723,10 @@ fn eval_pool_swap(
                     crossed_ticks: 0,
                     estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, fallback_gas),
                 },
-                OverlayPoolState::AeroV2 {
+                capture_state.then_some(OverlayPoolState::AeroV2 {
                     reserve0: new_r0,
                     reserve1: new_r1,
-                },
+                }),
             ))
         }
         PoolKindTag::UniV3 => eval_clmm_table(
@@ -675,6 +739,7 @@ fn eval_pool_swap(
             amount_in,
             override_state,
             None,
+            options.post_state,
         ),
         PoolKindTag::AeroCl => eval_clmm_table(
             snapshot,
@@ -686,6 +751,7 @@ fn eval_pool_swap(
             amount_in,
             override_state,
             None,
+            options.post_state,
         ),
         PoolKindTag::UniV4 => {
             let key = snapshot
@@ -721,6 +787,7 @@ fn eval_pool_swap(
                 amount_in,
                 override_state,
                 Some((key, policy, variant, effective_fee, protocol_fee)),
+                options.post_state,
             )
         }
         PoolKindTag::CurveNg => {
@@ -745,12 +812,20 @@ fn eval_pool_swap(
                 idx_out,
                 amount_in,
             )?;
-            if let Some(slot) = balances.get_mut(idx_in) {
-                *slot = q.new_balance_in;
-            }
-            if let Some(slot) = balances.get_mut(idx_out) {
-                *slot = q.new_balance_out;
-            }
+            let next_state = if capture_state {
+                if let Some(slot) = balances.get_mut(idx_in) {
+                    *slot = q.new_balance_in;
+                }
+                if let Some(slot) = balances.get_mut(idx_out) {
+                    *slot = q.new_balance_out;
+                }
+                Some(curve_balance_state(
+                    balances,
+                    curve_supply(snapshot, row, override_state),
+                ))
+            } else {
+                None
+            };
             Ok((
                 SwapQuote {
                     pool_id,
@@ -761,7 +836,7 @@ fn eval_pool_swap(
                     crossed_ticks: 0,
                     estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, CURVE_NG_SWAP_GAS),
                 },
-                curve_balance_state(balances, curve_supply(snapshot, row, override_state)),
+                next_state,
             ))
         }
         PoolKindTag::Balancer => {
@@ -851,12 +926,17 @@ fn eval_pool_swap(
                 virtual_balance_1,
             };
             let q = quote_balancer_with_flavor(&ext_view, idx_in, idx_out, amount_in)?;
-            if let Some(slot) = balances.get_mut(idx_in) {
-                *slot = q.new_balance_in;
-            }
-            if let Some(slot) = balances.get_mut(idx_out) {
-                *slot = q.new_balance_out;
-            }
+            let next_state = if capture_state {
+                if let Some(slot) = balances.get_mut(idx_in) {
+                    *slot = q.new_balance_in;
+                }
+                if let Some(slot) = balances.get_mut(idx_out) {
+                    *slot = q.new_balance_out;
+                }
+                Some(OverlayPoolState::MultiCoinBalances(Box::new(balances)))
+            } else {
+                None
+            };
             Ok((
                 SwapQuote {
                     pool_id,
@@ -867,7 +947,7 @@ fn eval_pool_swap(
                     crossed_ticks: 0,
                     estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, BALANCER_SWAP_GAS),
                 },
-                OverlayPoolState::MultiCoinBalances(balances),
+                next_state,
             ))
         }
         PoolKindTag::Pendle => {
@@ -877,8 +957,8 @@ fn eval_pool_swap(
                 SwapDirection::OneForZero => PendleSwapDirection::SyForPt,
             };
             let (state, reserve_fee_percent) =
-                if let Some(OverlayPoolState::Pendle(s, rfp)) = override_state {
-                    (*s, *rfp)
+                if let Some(OverlayPoolState::Pendle(boxed)) = override_state {
+                    **boxed
                 } else {
                     let reserve_fee_percent = *snapshot.pendle.reserve_fee_percent.get(row).ok_or(
                         ProtocolError::InvalidParameters("Pendle reserve_fee_percent missing"),
@@ -943,7 +1023,9 @@ fn eval_pool_swap(
                     crossed_ticks: 0,
                     estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, PENDLE_SWAP_GAS),
                 },
-                OverlayPoolState::Pendle(q.post_state, reserve_fee_percent),
+                capture_state.then(|| {
+                    OverlayPoolState::Pendle(Box::new((q.post_state, reserve_fee_percent)))
+                }),
             ))
         }
         PoolKindTag::Erc4626 => {
@@ -977,7 +1059,7 @@ fn eval_pool_swap(
                 .mode_at(row)
                 .unwrap_or(WrapperMode::Standard4626);
             let state = match override_state {
-                Some(OverlayPoolState::Erc4626(s)) => *s,
+                Some(OverlayPoolState::Erc4626(s)) => **s,
                 _ => Erc4626EdgeState {
                     total_assets: snapshot
                         .erc4626
@@ -1035,7 +1117,7 @@ fn eval_pool_swap(
                     crossed_ticks: 0,
                     estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, ERC4626_EDGE_GAS),
                 },
-                OverlayPoolState::Erc4626(q.post_state),
+                capture_state.then(|| OverlayPoolState::Erc4626(Box::new(q.post_state))),
             ))
         }
         PoolKindTag::CurveCrypto => {
@@ -1129,12 +1211,17 @@ fn eval_pool_swap(
                 snapshot.header.timestamp,
                 snapshot.curve_crypto.future_a_gamma_time_at(row),
             )?;
-            if let Some(slot) = balances.get_mut(idx_in) {
-                *slot = q.new_balance_in;
-            }
-            if let Some(slot) = balances.get_mut(idx_out) {
-                *slot = q.new_balance_out;
-            }
+            let next_state = if capture_state {
+                if let Some(slot) = balances.get_mut(idx_in) {
+                    *slot = q.new_balance_in;
+                }
+                if let Some(slot) = balances.get_mut(idx_out) {
+                    *slot = q.new_balance_out;
+                }
+                Some(OverlayPoolState::MultiCoinBalances(Box::new(balances)))
+            } else {
+                None
+            };
             Ok((
                 SwapQuote {
                     pool_id,
@@ -1145,7 +1232,7 @@ fn eval_pool_swap(
                     crossed_ticks: 0,
                     estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, CURVE_CRYPTO_SWAP_GAS),
                 },
-                OverlayPoolState::MultiCoinBalances(balances),
+                next_state,
             ))
         }
         PoolKindTag::GyroElliptic => {
@@ -1190,91 +1277,118 @@ fn eval_pool_swap(
                     .ok_or(ProtocolError::InvalidParameters(
                         "Gyro swap_fee_wad missing",
                     ))?;
-            let params = GyroEParams {
-                c: snapshot
-                    .gyro
-                    .c
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters("Gyro c missing"))?
-                    .to_i256(),
-                s: snapshot
-                    .gyro
-                    .s
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters("Gyro s missing"))?
-                    .to_i256(),
-                alpha: snapshot
-                    .gyro
-                    .alpha
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters("Gyro alpha missing"))?
-                    .to_i256(),
-                beta: snapshot
-                    .gyro
-                    .beta
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters("Gyro beta missing"))?
-                    .to_i256(),
-                lambda: snapshot
-                    .gyro
-                    .lambda
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters("Gyro lambda missing"))?
-                    .to_i256(),
-                tau_alpha_x: snapshot
-                    .gyro
-                    .tau_alpha_x
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters("Gyro tau_alpha_x missing"))?
-                    .to_i256(),
-                tau_alpha_y: snapshot
-                    .gyro
-                    .tau_alpha_y
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters("Gyro tau_alpha_y missing"))?
-                    .to_i256(),
-                tau_beta_x: snapshot
-                    .gyro
-                    .tau_beta_x
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters("Gyro tau_beta_x missing"))?
-                    .to_i256(),
-                tau_beta_y: snapshot
-                    .gyro
-                    .tau_beta_y
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters("Gyro tau_beta_y missing"))?
-                    .to_i256(),
-                u: snapshot
-                    .gyro
-                    .u
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters("Gyro u missing"))?
-                    .to_i256(),
-                v: snapshot
-                    .gyro
-                    .v
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters("Gyro v missing"))?
-                    .to_i256(),
-                w: snapshot
-                    .gyro
-                    .w
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters("Gyro w missing"))?
-                    .to_i256(),
-                z: snapshot
-                    .gyro
-                    .z
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters("Gyro z missing"))?
-                    .to_i256(),
-                d_sq: snapshot
-                    .gyro
-                    .d_sq
-                    .get(row)
-                    .ok_or(ProtocolError::InvalidParameters("Gyro d_sq missing"))?
-                    .to_i256(),
+            // Dispatch on `flavor` before unpacking the 12 GyroE-only derived columns.
+            let params = match flavor {
+                hpm_pool_state::GyroFlavor::Gyro2 => GyroEParams {
+                    alpha: snapshot
+                        .gyro
+                        .alpha
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro alpha missing"))?
+                        .to_i256(),
+                    beta: snapshot
+                        .gyro
+                        .beta
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro beta missing"))?
+                        .to_i256(),
+                    ..GyroEParams::zeroed()
+                },
+                hpm_pool_state::GyroFlavor::Gyro3 => GyroEParams {
+                    alpha: snapshot
+                        .gyro
+                        .alpha
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro alpha missing"))?
+                        .to_i256(),
+                    ..GyroEParams::zeroed()
+                },
+                hpm_pool_state::GyroFlavor::GyroE => GyroEParams {
+                    c: snapshot
+                        .gyro
+                        .c
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro c missing"))?
+                        .to_i256(),
+                    s: snapshot
+                        .gyro
+                        .s
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro s missing"))?
+                        .to_i256(),
+                    alpha: snapshot
+                        .gyro
+                        .alpha
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro alpha missing"))?
+                        .to_i256(),
+                    beta: snapshot
+                        .gyro
+                        .beta
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro beta missing"))?
+                        .to_i256(),
+                    lambda: snapshot
+                        .gyro
+                        .lambda
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro lambda missing"))?
+                        .to_i256(),
+                    tau_alpha_x: snapshot
+                        .gyro
+                        .tau_alpha_x
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro tau_alpha_x missing"))?
+                        .to_i256(),
+                    tau_alpha_y: snapshot
+                        .gyro
+                        .tau_alpha_y
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro tau_alpha_y missing"))?
+                        .to_i256(),
+                    tau_beta_x: snapshot
+                        .gyro
+                        .tau_beta_x
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro tau_beta_x missing"))?
+                        .to_i256(),
+                    tau_beta_y: snapshot
+                        .gyro
+                        .tau_beta_y
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro tau_beta_y missing"))?
+                        .to_i256(),
+                    u: snapshot
+                        .gyro
+                        .u
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro u missing"))?
+                        .to_i256(),
+                    v: snapshot
+                        .gyro
+                        .v
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro v missing"))?
+                        .to_i256(),
+                    w: snapshot
+                        .gyro
+                        .w
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro w missing"))?
+                        .to_i256(),
+                    z: snapshot
+                        .gyro
+                        .z
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro z missing"))?
+                        .to_i256(),
+                    d_sq: snapshot
+                        .gyro
+                        .d_sq
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("Gyro d_sq missing"))?
+                        .to_i256(),
+                },
             };
             let view = GyroPoolView {
                 flavor,
@@ -1284,12 +1398,17 @@ fn eval_pool_swap(
                 params,
             };
             let q = quote_gyro_exact_in(&view, idx_in, idx_out, amount_in)?;
-            if let Some(slot) = balances.get_mut(idx_in) {
-                *slot = q.new_balance_in;
-            }
-            if let Some(slot) = balances.get_mut(idx_out) {
-                *slot = q.new_balance_out;
-            }
+            let next_state = if capture_state {
+                if let Some(slot) = balances.get_mut(idx_in) {
+                    *slot = q.new_balance_in;
+                }
+                if let Some(slot) = balances.get_mut(idx_out) {
+                    *slot = q.new_balance_out;
+                }
+                Some(OverlayPoolState::MultiCoinBalances(Box::new(balances)))
+            } else {
+                None
+            };
             Ok((
                 SwapQuote {
                     pool_id,
@@ -1300,7 +1419,7 @@ fn eval_pool_swap(
                     crossed_ticks: 0,
                     estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, GYRO_SWAP_GAS),
                 },
-                OverlayPoolState::MultiCoinBalances(balances),
+                next_state,
             ))
         }
         PoolKindTag::DiscreteBin => {
@@ -1317,7 +1436,7 @@ fn eval_pool_swap(
                         "DiscreteBin bin page out of bounds",
                     ))?;
             let bin_overlay = match override_state {
-                Some(OverlayPoolState::DiscreteBin(st)) => Some(st),
+                Some(OverlayPoolState::DiscreteBin(st)) => Some(st.as_ref()),
                 _ => None,
             };
             let table = &snapshot.discrete_bin;
@@ -1433,12 +1552,12 @@ fn eval_pool_swap(
                         q.estimated_gas,
                     ),
                 },
-                OverlayPoolState::DiscreteBin(q.post_state),
+                capture_state.then(|| OverlayPoolState::DiscreteBin(Box::new(q.post_state))),
             ))
         }
         PoolKindTag::ProactivePmm => {
             let post = match override_state {
-                Some(OverlayPoolState::ProactivePmm(state)) => Some(*state),
+                Some(OverlayPoolState::ProactivePmm(state)) => Some(**state),
                 _ => None,
             };
             let (q, state) = eval_pmm(snapshot, row, tokens, (idx_in, idx_out), amount_in, post)?;
@@ -1452,7 +1571,7 @@ fn eval_pool_swap(
                     crossed_ticks: 0,
                     estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, q.estimated_gas),
                 },
-                OverlayPoolState::ProactivePmm(state),
+                capture_state.then(|| OverlayPoolState::ProactivePmm(Box::new(state))),
             ))
         }
         PoolKindTag::ShiftedCp => {
@@ -1464,7 +1583,7 @@ fn eval_pool_swap(
                 direction,
                 amount_in,
                 override_state,
-                fluid_policy,
+                options,
             )?;
             Ok((
                 SwapQuote {
@@ -1498,10 +1617,8 @@ fn curve_columns(
         ))?;
     let (start, end) = range_bounds(range)?;
     let balances = match state {
-        Some(
-            OverlayPoolState::MultiCoinBalances(balances)
-            | OverlayPoolState::CurveBaseBalances { balances, .. },
-        ) => CurveCoins::from_slice(balances),
+        Some(OverlayPoolState::MultiCoinBalances(balances)) => CurveCoins::from_slice(balances),
+        Some(OverlayPoolState::CurveBaseBalances(st)) => CurveCoins::from_slice(&st.balances),
         _ => table
             .balances
             .get(start..end)
@@ -1569,10 +1686,13 @@ fn curve_row(snapshot: &PoolSnapshot, pool: PoolId) -> Result<usize, ProtocolErr
     usize::try_from(locator.row_index).map_err(|_| ProtocolError::Math(KernelMathError::Overflow))
 }
 
-const fn curve_balance_state(balances: CurveCoins, supply: Option<U256>) -> OverlayPoolState {
+fn curve_balance_state(balances: CurveCoins, supply: Option<U256>) -> OverlayPoolState {
     match supply {
-        Some(supply) => OverlayPoolState::CurveBaseBalances { balances, supply },
-        None => OverlayPoolState::MultiCoinBalances(balances),
+        Some(supply) => OverlayPoolState::CurveBaseBalances(Box::new(CurveBaseBalancesState {
+            balances,
+            supply,
+        })),
+        None => OverlayPoolState::MultiCoinBalances(Box::new(balances)),
     }
 }
 
@@ -1581,8 +1701,8 @@ fn curve_supply(
     row: usize,
     state: Option<&OverlayPoolState>,
 ) -> Option<U256> {
-    if let Some(OverlayPoolState::CurveBaseBalances { supply, .. }) = state {
-        return Some(*supply);
+    if let Some(OverlayPoolState::CurveBaseBalances(st)) = state {
+        return Some(st.supply);
     }
     snapshot
         .curve_ng
@@ -1711,9 +1831,9 @@ fn eval_curve_underlying(
             crossed_ticks: 0,
             estimated_gas: estimate_pool_gas(snapshot, meta_pool, 0, 230_000),
         },
-        meta_state: OverlayPoolState::MultiCoinBalances(CurveCoins::from_slice(
+        meta_state: OverlayPoolState::MultiCoinBalances(Box::new(CurveCoins::from_slice(
             &quote.meta_balances,
-        )),
+        ))),
         base_pool,
         base_state: curve_balance_state(
             quote.base_balances,
@@ -1733,8 +1853,9 @@ fn eval_shifted_cp(
     direction: SwapDirection,
     amount_in: U256,
     override_state: Option<&OverlayPoolState>,
-    fluid_policy: FluidSplitPolicy,
-) -> Result<(ShiftedCpQuote, OverlayPoolState), ProtocolError> {
+    options: SwapEvalOptions,
+) -> Result<(ShiftedCpQuote, Option<OverlayPoolState>), ProtocolError> {
+    let capture_state = matches!(options.post_state, PostStateMode::Capture);
     let table = &snapshot.shifted_cp;
     let flavor = table
         .flavor
@@ -1753,7 +1874,7 @@ fn eval_shifted_cp(
     match flavor {
         ShiftedFlavor::CarbonAsym => {
             let orders = match override_state {
-                Some(OverlayPoolState::Carbon(orders)) => Some(*orders),
+                Some(OverlayPoolState::Carbon(orders)) => Some(**orders),
                 _ => table.carbon_orders_at(row),
             }
             .ok_or(ProtocolError::InvalidParameters(
@@ -1766,11 +1887,14 @@ fn eval_shifted_cp(
                 direction,
                 amount_in,
             )?;
-            Ok((quote, OverlayPoolState::Carbon(orders)))
+            Ok((
+                quote,
+                capture_state.then(|| OverlayPoolState::Carbon(Box::new(orders))),
+            ))
         }
         ShiftedFlavor::FluidDex => {
             let curves = match override_state {
-                Some(OverlayPoolState::Fluid { curves, .. }) => Some(*curves),
+                Some(OverlayPoolState::Fluid(st)) => Some(st.curves),
                 _ => table.fluid_curves_at(row),
             }
             .ok_or(ProtocolError::InvalidParameters(
@@ -1792,14 +1916,16 @@ fn eval_shifted_cp(
                 fee,
                 direction,
                 amount_in,
-                fluid_policy,
+                options.fluid_policy,
             )?;
             Ok((
                 quote,
-                OverlayPoolState::Fluid {
-                    curves,
-                    caps: [quote.new_real_r0, quote.new_real_r1],
-                },
+                capture_state.then(|| {
+                    OverlayPoolState::Fluid(Box::new(FluidReplayState {
+                        curves,
+                        caps: [quote.new_real_r0, quote.new_real_r1],
+                    }))
+                }),
             ))
         }
         _ => {
@@ -1811,7 +1937,7 @@ fn eval_shifted_cp(
                 };
             let (real_r0, real_r1) = match override_state {
                 Some(OverlayPoolState::ShiftedCp { real_r0, real_r1 }) => (*real_r0, *real_r1),
-                Some(OverlayPoolState::SmarDex { real: [r0, r1], .. }) => (*r0, *r1),
+                Some(OverlayPoolState::SmarDex(st)) => st.real.into(),
                 _ => (reserve_at(&table.real_r0)?, reserve_at(&table.real_r1)?),
             };
             let [max_out_0, max_out_1] =
@@ -1834,7 +1960,7 @@ fn eval_shifted_cp(
             };
             if flavor == ShiftedFlavor::SmardexFictitious {
                 let fictitious = match override_state {
-                    Some(OverlayPoolState::SmarDex { fictitious, .. }) => Some(*fictitious),
+                    Some(OverlayPoolState::SmarDex(st)) => Some(st.fictitious),
                     _ => table
                         .smardex_fictitious
                         .get(row)
@@ -1848,15 +1974,20 @@ fn eval_shifted_cp(
                 let (quote, fictitious) =
                     quote_smardex_exact_in(&view, fictitious, direction, amount_in)?;
                 let real = [quote.new_real_r0, quote.new_real_r1];
-                return Ok((quote, OverlayPoolState::SmarDex { real, fictitious }));
+                return Ok((
+                    quote,
+                    capture_state.then(|| {
+                        OverlayPoolState::SmarDex(Box::new(SmarDexReplayState { real, fictitious }))
+                    }),
+                ));
             }
             let q = quote_shifted_cp_exact_in(&view, direction, amount_in)?;
             Ok((
                 q,
-                OverlayPoolState::ShiftedCp {
+                capture_state.then_some(OverlayPoolState::ShiftedCp {
                     real_r0: q.new_real_r0,
                     real_r1: q.new_real_r1,
-                },
+                }),
             ))
         }
     }
@@ -2116,9 +2247,15 @@ fn eval_clmm_table(
         u32,
         Option<u32>,
     )>,
-) -> Result<(SwapQuote, OverlayPoolState), ProtocolError> {
+    post_state: PostStateMode,
+) -> Result<(SwapQuote, Option<OverlayPoolState>), ProtocolError> {
+    let post_tick = post_state.compute_post_tick();
     let (sqrt_price_x96, tick, liquidity) = match override_state {
-        Some(OverlayPoolState::Clmm { post }) => (post.sqrt_price_x96, post.tick, post.liquidity),
+        Some(OverlayPoolState::Clmm {
+            sqrt_price_x96,
+            liquidity_ne,
+            tick,
+        }) => (*sqrt_price_x96, *tick, u128::from_ne_bytes(*liquidity_ne)),
         _ => (
             clmm.sqrt_price_x96
                 .get(row)
@@ -2178,15 +2315,16 @@ fn eval_clmm_table(
     )
     .unwrap_or_default();
     let q = match v4_guard {
-        Some((key, policy, variant, effective_fee, singleton_fee)) => quote_univ4_with_fees(
-            key,
-            policy,
-            variant,
-            (effective_fee, singleton_fee.unwrap_or(protocol_fee)),
-            &view,
-            direction,
-            amount_in,
-        )?,
+        Some((key, policy, variant, effective_fee, singleton_fee)) => {
+            quote_univ4_with_fees_and_post_tick(
+                key,
+                policy,
+                variant,
+                (effective_fee, singleton_fee.unwrap_or(protocol_fee)),
+                &view,
+                (direction, amount_in, post_tick),
+            )?
+        }
         None if flavor == ClmmFlavor::EkuboQ128 => {
             let fee = clmm
                 .ekubo_fee_q64_at(row)
@@ -2200,6 +2338,7 @@ fn eval_clmm_table(
                 fee,
                 direction,
                 amount_in,
+                post_tick,
             )?
         }
         None if protocol_fee != 0
@@ -2224,16 +2363,20 @@ fn eval_clmm_table(
                     protocol_ppm: protocol_fee,
                     swap_ppm,
                 },
+                post_tick,
             )?
         }
         None => quote_clmm_with_flavor_and_protocol_take(
             &view,
             flavor,
-            fee_otz_ppm,
-            ambient_liq,
+            ClmmFlavorExtras {
+                fee_otz_ppm,
+                ambient_liq,
+                protocol_take: clmm.protocol_take.get(row).copied().unwrap_or_default(),
+            },
             direction,
             amount_in,
-            clmm.protocol_take.get(row).copied().unwrap_or_default(),
+            post_tick,
         )?,
     };
     Ok((
@@ -2246,7 +2389,11 @@ fn eval_clmm_table(
             crossed_ticks: q.crossed_ticks,
             estimated_gas: estimate_pool_gas(snapshot, pool_id, q.crossed_ticks, q.estimated_gas),
         },
-        OverlayPoolState::Clmm { post: q.post_state },
+        matches!(post_state, PostStateMode::Capture).then_some(OverlayPoolState::Clmm {
+            sqrt_price_x96: q.post_state.sqrt_price_x96,
+            liquidity_ne: q.post_state.liquidity.to_ne_bytes(),
+            tick: q.post_state.tick,
+        }),
     ))
 }
 
@@ -2261,12 +2408,18 @@ fn commit_state_to_snapshot(
     state: OverlayPoolState,
 ) -> Result<(), ProtocolError> {
     match (kind, state) {
-        (PoolKindTag::UniV2, OverlayPoolState::UniV2 { reserve0, reserve1 }) => {
+        (
+            PoolKindTag::UniV2,
+            OverlayPoolState::UniV2 {
+                reserve0_ne,
+                reserve1_ne,
+            },
+        ) => {
             if let Some(s) = snapshot.uni_v2.reserve0.get_mut(row) {
-                *s = reserve0;
+                *s = u128::from_ne_bytes(reserve0_ne);
             }
             if let Some(s) = snapshot.uni_v2.reserve1.get_mut(row) {
-                *s = reserve1;
+                *s = u128::from_ne_bytes(reserve1_ne);
             }
             // Clear applied TWAMM virtual offsets on in-place mutation so they are not re-applied.
             if let Some(s) = snapshot.uni_v2.twamm_virtual_offset0.get_mut(row) {
@@ -2284,19 +2437,64 @@ fn commit_state_to_snapshot(
                 *s = U256Bytes::from(reserve1);
             }
         }
-        (PoolKindTag::UniV3, OverlayPoolState::Clmm { post }) => {
-            commit_clmm_row(&mut snapshot.uni_v3, row, post);
+        (
+            PoolKindTag::UniV3,
+            OverlayPoolState::Clmm {
+                sqrt_price_x96,
+                liquidity_ne,
+                tick,
+            },
+        ) => {
+            commit_clmm_row(
+                &mut snapshot.uni_v3,
+                row,
+                ClmmPostState {
+                    sqrt_price_x96,
+                    tick,
+                    liquidity: u128::from_ne_bytes(liquidity_ne),
+                },
+            );
         }
-        (PoolKindTag::AeroCl, OverlayPoolState::Clmm { post }) => {
-            commit_clmm_row(&mut snapshot.aero_cl, row, post);
+        (
+            PoolKindTag::AeroCl,
+            OverlayPoolState::Clmm {
+                sqrt_price_x96,
+                liquidity_ne,
+                tick,
+            },
+        ) => {
+            commit_clmm_row(
+                &mut snapshot.aero_cl,
+                row,
+                ClmmPostState {
+                    sqrt_price_x96,
+                    tick,
+                    liquidity: u128::from_ne_bytes(liquidity_ne),
+                },
+            );
         }
-        (PoolKindTag::UniV4, OverlayPoolState::Clmm { post }) => {
-            commit_clmm_row(&mut snapshot.uni_v4.clmm, row, post);
+        (
+            PoolKindTag::UniV4,
+            OverlayPoolState::Clmm {
+                sqrt_price_x96,
+                liquidity_ne,
+                tick,
+            },
+        ) => {
+            commit_clmm_row(
+                &mut snapshot.uni_v4.clmm,
+                row,
+                ClmmPostState {
+                    sqrt_price_x96,
+                    tick,
+                    liquidity: u128::from_ne_bytes(liquidity_ne),
+                },
+            );
         }
-        (PoolKindTag::CurveNg, OverlayPoolState::CurveBaseBalances { balances, supply }) => {
-            commit_curve_balances(&mut snapshot.curve_ng, row, &balances)?;
+        (PoolKindTag::CurveNg, OverlayPoolState::CurveBaseBalances(st)) => {
+            commit_curve_balances(&mut snapshot.curve_ng, row, &st.balances)?;
             if let Some(slot) = snapshot.curve_ng.lp_total_supply.get_mut(row) {
-                *slot = supply.into();
+                *slot = st.supply.into();
             }
         }
         (PoolKindTag::CurveNg, OverlayPoolState::MultiCoinBalances(balances)) => {
@@ -2312,7 +2510,8 @@ fn commit_state_to_snapshot(
                 }
             }
         }
-        (PoolKindTag::Pendle, OverlayPoolState::Pendle(p, _)) => {
+        (PoolKindTag::Pendle, OverlayPoolState::Pendle(boxed)) => {
+            let (p, _) = *boxed;
             if let Some(s) = snapshot.pendle.total_pt.get_mut(row) {
                 *s = p.total_pt;
             }
@@ -2415,13 +2614,8 @@ fn commit_state_to_snapshot(
                 *s = U256Bytes::from(real_r1);
             }
         }
-        (
-            PoolKindTag::ShiftedCp,
-            OverlayPoolState::SmarDex {
-                real: [r0, r1],
-                fictitious,
-            },
-        ) => {
+        (PoolKindTag::ShiftedCp, OverlayPoolState::SmarDex(st)) => {
+            let [r0, r1] = st.real;
             let table = &mut snapshot.shifted_cp;
             if let Some(slot) = table.real_r0.get_mut(row) {
                 *slot = r0.into();
@@ -2430,10 +2624,11 @@ fn commit_state_to_snapshot(
                 *slot = r1.into();
             }
             if let Some(slot) = table.smardex_fictitious.get_mut(row) {
-                *slot = Some(fictitious.map(U256Bytes::from));
+                *slot = Some(st.fictitious.map(U256Bytes::from));
             }
         }
-        (PoolKindTag::ShiftedCp, OverlayPoolState::Carbon(orders)) => {
+        (PoolKindTag::ShiftedCp, OverlayPoolState::Carbon(boxed)) => {
+            let orders = *boxed;
             let table = &mut snapshot.shifted_cp;
             let [first, second] = orders;
             if let Some(slot) = table.carbon_orders.get_mut(row) {
@@ -2446,16 +2641,11 @@ fn commit_state_to_snapshot(
                 *slot = U256::from(second.y).into();
             }
         }
-        (
-            PoolKindTag::ShiftedCp,
-            OverlayPoolState::Fluid {
-                curves,
-                caps: [cap0, cap1],
-            },
-        ) => {
+        (PoolKindTag::ShiftedCp, OverlayPoolState::Fluid(st)) => {
+            let [cap0, cap1] = st.caps;
             let table = &mut snapshot.shifted_cp;
             if let Some(slot) = table.fluid_curves.get_mut(row) {
-                *slot = Some(curves);
+                *slot = Some(st.curves);
             }
             if let Some(slot) = table.max_out_0.get_mut(row) {
                 *slot = cap0.into();
@@ -2552,4 +2742,30 @@ fn range_bounds(range: hpm_pool_state::RangeU32) -> Result<(usize, usize), Proto
         .checked_add(len)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
     Ok((start, end))
+}
+
+#[cfg(test)]
+mod overlay_size_tests {
+    use core::mem::size_of;
+
+    use super::{OverlayPoolState, PoolOverlay};
+
+    #[test]
+    fn overlay_pool_state_and_pool_overlay_are_compact() {
+        assert!(
+            size_of::<OverlayPoolState>() <= 80,
+            "OverlayPoolState must stay <= 80 bytes, got {}",
+            size_of::<OverlayPoolState>()
+        );
+        assert!(
+            size_of::<OverlayPoolState>() <= 72,
+            "OverlayPoolState target is <= 72 bytes, got {}",
+            size_of::<OverlayPoolState>()
+        );
+        assert!(
+            size_of::<PoolOverlay<'_>>() <= 1_400,
+            "PoolOverlay must stay compact (~1.3 KB), got {}",
+            size_of::<PoolOverlay<'_>>()
+        );
+    }
 }

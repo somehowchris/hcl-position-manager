@@ -12,6 +12,10 @@
 //! - ZERO unverified addresses (every address is manifest-pinned or live-RPC-verified on-chain)
 //! - ZERO `dyn`, ZERO `unsafe`, ZERO `as` casts.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::sync::OnceLock;
+
 use alloy_primitives::{Address, address};
 use hpm_domain::{Chain, ProtocolId, ProtocolVersion, SwapWireAbi};
 use hpm_pool_state::{AddressBytes, PoolKindTag, PoolVenueMeta};
@@ -3311,21 +3315,219 @@ pub const fn distinct_protocol_family_count() -> usize {
     count
 }
 
+/// Per-chain pre-indexed O(1) lookup tables built lazily once from [`AMM_VENUES`].
+#[derive(Default)]
+struct ChainVenueIndex {
+    by_factory: HashMap<Address, &'static AmmVenueDescriptor>,
+    router_by_venue_exact: HashMap<(u8, Address), Address>,
+    router_by_protocol_fallback: HashMap<u8, Address>,
+    router_by_venue_wire: HashMap<(u8, Address, u8), Address>,
+    router_by_protocol_wire: HashMap<(u8, u8), Option<Address>>,
+    factory_registry_by_protocol_wire: HashMap<(u8, u8), Address>,
+}
+
+struct AmmVenueIndex {
+    by_chain: HashMap<u64, ChainVenueIndex>,
+}
+
+impl AmmVenueIndex {
+    fn build() -> Self {
+        let mut by_chain: HashMap<u64, ChainVenueIndex> = HashMap::new();
+        for desc in AMM_VENUES {
+            let entry = by_chain.entry(desc.chain.chain_id().0).or_default();
+            entry
+                .by_factory
+                .entry(desc.factory_or_vault)
+                .or_insert(desc);
+
+            if is_executable_descriptor(desc) {
+                let proto = desc.protocol_id.as_u8();
+                let wire = desc.wire_abi.as_u8();
+                if let Some(router) = desc.router {
+                    entry
+                        .router_by_venue_exact
+                        .entry((proto, desc.factory_or_vault))
+                        .or_insert(router);
+                    entry
+                        .router_by_protocol_fallback
+                        .entry(proto)
+                        .or_insert(router);
+                    entry
+                        .router_by_venue_wire
+                        .entry((proto, desc.factory_or_vault, wire))
+                        .or_insert(router);
+                    match entry.router_by_protocol_wire.entry((proto, wire)) {
+                        Entry::Vacant(slot) => {
+                            slot.insert(Some(router));
+                        }
+                        Entry::Occupied(mut slot) => {
+                            if *slot.get() != Some(router) {
+                                *slot.get_mut() = None;
+                            }
+                        }
+                    }
+                }
+                if matches!(
+                    desc.discovery_adapter,
+                    DiscoveryAdapterKind::SolidlyFactoryRegistry
+                ) {
+                    entry
+                        .factory_registry_by_protocol_wire
+                        .entry((proto, wire))
+                        .or_insert(desc.factory_or_vault);
+                }
+            }
+        }
+        Self { by_chain }
+    }
+
+    fn for_chain(&self, chain: Chain) -> Option<&ChainVenueIndex> {
+        self.by_chain.get(&chain.chain_id().0)
+    }
+}
+
+static AMM_VENUE_INDEX: OnceLock<AmmVenueIndex> = OnceLock::new();
+
+#[inline]
+fn venue_index() -> &'static AmmVenueIndex {
+    AMM_VENUE_INDEX.get_or_init(AmmVenueIndex::build)
+}
+
+/// O(1) runtime-indexed counterpart to [`venue_by_factory`].
+#[must_use]
+pub fn venue_by_factory_indexed(
+    chain: Chain,
+    factory_or_vault: Address,
+) -> Option<&'static AmmVenueDescriptor> {
+    venue_index()
+        .for_chain(chain)?
+        .by_factory
+        .get(&factory_or_vault)
+        .copied()
+}
+
+/// O(1) runtime-indexed counterpart to [`router_for_venue`].
+#[must_use]
+pub fn router_for_venue_indexed(
+    chain: Chain,
+    protocol: ProtocolId,
+    anchor: Address,
+) -> Option<Address> {
+    let idx = venue_index().for_chain(chain)?;
+    let proto = protocol.as_u8();
+    if let Some(&router) = idx.router_by_venue_exact.get(&(proto, anchor)) {
+        return Some(router);
+    }
+    if idx.by_factory.contains_key(&anchor) {
+        return None;
+    }
+    idx.router_by_protocol_fallback.get(&proto).copied()
+}
+
+/// O(1) runtime-indexed counterpart to [`router_for_venue_wire`].
+#[must_use]
+pub fn router_for_venue_wire_indexed(
+    chain: Chain,
+    protocol: ProtocolId,
+    anchor: Address,
+    wire_abi: SwapWireAbi,
+) -> Option<Address> {
+    venue_index()
+        .for_chain(chain)?
+        .router_by_venue_wire
+        .get(&(protocol.as_u8(), anchor, wire_abi.as_u8()))
+        .copied()
+}
+
+/// O(1) runtime-indexed counterpart to [`router_for_protocol_wire`].
+#[must_use]
+pub fn router_for_protocol_wire_indexed(
+    chain: Chain,
+    protocol: ProtocolId,
+    wire_abi: SwapWireAbi,
+) -> Option<Address> {
+    venue_index()
+        .for_chain(chain)?
+        .router_by_protocol_wire
+        .get(&(protocol.as_u8(), wire_abi.as_u8()))
+        .copied()
+        .flatten()
+}
+
+/// O(1) runtime-indexed counterpart to [`factory_registry_for_protocol_wire`].
+#[must_use]
+pub fn factory_registry_for_protocol_wire_indexed(
+    chain: Chain,
+    protocol: ProtocolId,
+    wire_abi: SwapWireAbi,
+) -> Option<Address> {
+    venue_index()
+        .for_chain(chain)?
+        .factory_registry_by_protocol_wire
+        .get(&(protocol.as_u8(), wire_abi.as_u8()))
+        .copied()
+}
+
+/// O(1) runtime-indexed counterpart to [`singleton_group_for_anchor`].
+#[must_use]
+pub fn singleton_group_for_anchor_indexed(chain: Chain, anchor: Address) -> u16 {
+    venue_by_factory_indexed(chain, anchor).map_or(SINGLETON_GROUP_NONE, |v| v.singleton_group)
+}
+
 const fn chain_eq(a: Chain, b: Chain) -> bool {
     a.chain_id().0 == b.chain_id().0
 }
 
 const fn addr_eq(a: Address, b: Address) -> bool {
-    let mut sa: &[u8] = &a.0.0;
-    let mut sb: &[u8] = &b.0.0;
-    while let (Some((xa, ra)), Some((xb, rb))) = (sa.split_first(), sb.split_first()) {
-        if *xa != *xb {
-            return false;
-        }
-        sa = ra;
-        sb = rb;
-    }
-    true
+    let [
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        a8,
+        a9,
+        a10,
+        a11,
+        a12,
+        a13,
+        a14,
+        a15,
+        a16,
+        a17,
+        a18,
+        a19,
+    ] = a.0.0;
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+        b16,
+        b17,
+        b18,
+        b19,
+    ] = b.0.0;
+    u64::from_ne_bytes([a0, a1, a2, a3, a4, a5, a6, a7])
+        == u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+        && u64::from_ne_bytes([a8, a9, a10, a11, a12, a13, a14, a15])
+            == u64::from_ne_bytes([b8, b9, b10, b11, b12, b13, b14, b15])
+        && u32::from_ne_bytes([a16, a17, a18, a19]) == u32::from_ne_bytes([b16, b17, b18, b19])
 }
 
 const fn str_eq(a: &str, b: &str) -> bool {
@@ -3389,6 +3591,67 @@ mod tests {
                 SwapWireAbi::SlipstreamCl
             ),
             None
+        );
+    }
+
+    #[test]
+    fn indexed_amm_venue_lookups_match_const_fn_counterparts_exhaustively() {
+        let unknown_anchor = Address::repeat_byte(0x42);
+        for desc in AMM_VENUES {
+            let chain = desc.chain;
+            let proto = desc.protocol_id;
+            let anchor = desc.factory_or_vault;
+            let wire = desc.wire_abi;
+
+            let c_venue = venue_by_factory(chain, anchor);
+            let i_venue = venue_by_factory_indexed(chain, anchor);
+            assert_eq!(
+                c_venue.map(|v| (
+                    v.protocol_id,
+                    v.factory_or_vault,
+                    v.router,
+                    v.singleton_group
+                )),
+                i_venue.map(|v| (
+                    v.protocol_id,
+                    v.factory_or_vault,
+                    v.router,
+                    v.singleton_group
+                )),
+            );
+            assert_eq!(
+                singleton_group_for_anchor(chain, anchor),
+                singleton_group_for_anchor_indexed(chain, anchor),
+            );
+            assert_eq!(
+                router_for_venue(chain, proto, anchor),
+                router_for_venue_indexed(chain, proto, anchor),
+            );
+            assert_eq!(
+                router_for_venue(chain, proto, unknown_anchor),
+                router_for_venue_indexed(chain, proto, unknown_anchor),
+            );
+            assert_eq!(
+                router_for_venue_wire(chain, proto, anchor, wire),
+                router_for_venue_wire_indexed(chain, proto, anchor, wire),
+            );
+            assert_eq!(
+                router_for_venue_wire(chain, proto, unknown_anchor, wire),
+                router_for_venue_wire_indexed(chain, proto, unknown_anchor, wire),
+            );
+            assert_eq!(
+                router_for_protocol_wire(chain, proto, wire),
+                router_for_protocol_wire_indexed(chain, proto, wire),
+            );
+            assert_eq!(
+                factory_registry_for_protocol_wire(chain, proto, wire),
+                factory_registry_for_protocol_wire_indexed(chain, proto, wire),
+            );
+        }
+        // Verify cross-chain miss parity as well.
+        assert_eq!(
+            venue_by_factory(Chain::Optimism, unknown_anchor).is_some(),
+            venue_by_factory_indexed(Chain::Optimism, unknown_anchor).is_some()
         );
     }
 

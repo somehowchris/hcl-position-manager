@@ -774,7 +774,7 @@ fn extract_readme_lead(path: &Path) -> String {
 /// Short plain-language summary per crate for the generated pages, condensed from each crate's
 /// README lead. Crates missing here fall back to their README lead.
 /// Each entry must be one sentence with no colon, so it is also a valid frontmatter description.
-const CRATE_SUMMARIES: [(&str, &str); 21] = [
+const CRATE_SUMMARIES: [(&str, &str); 25] = [
     (
         "hpm-accounting",
         "Nested position accounting, Accounting NAV and Realizable Exit valuations, tax lots, and historical returns.",
@@ -804,6 +804,18 @@ const CRATE_SUMMARIES: [(&str, &str); 21] = [
         "Typed execution IR for the action graph and lowered bundle envelopes.",
     ),
     (
+        "hpm-exex-core",
+        "Shared Reth ExEx feed events, three-layer CoW state overlays, HPMX framing, and zero-custody guardian wire schemas.",
+    ),
+    (
+        "hpm-exex-indexer",
+        "In-process Reth ExEx live pool discovery, hybrid state materialization, and reorg-safe redb snapshot publication.",
+    ),
+    (
+        "hpm-exex-sentinel",
+        "In-process Reth ExEx threat prefiltering, counterfactual evm2 simulation, hot-exit planning, and zero-custody alerts.",
+    ),
+    (
         "hpm-flow",
         "Terraform-style planner and optimizer for many positions at once.",
     ),
@@ -826,6 +838,10 @@ const CRATE_SUMMARIES: [(&str, &str); 21] = [
     (
         "hpm-lowering",
         "Compiles planned bundles to Weiroll, Makina, Multicall3, or policy-gated raw calldata, with onchain post-condition guards.",
+    ),
+    (
+        "hpm-nitro-adapter",
+        "Arbitrum Nitro WebSocket feed decoder, sequencer signature verification, and Stylus state reconciliation.",
     ),
     (
         "hpm-pool-state",
@@ -906,6 +922,10 @@ const CRATE_LAYERS: [(&str, &[&str]); 4] = [
             "hpm-accounting",
             "hpm-indexer",
             "hpm-bridge",
+            "hpm-exex-core",
+            "hpm-nitro-adapter",
+            "hpm-exex-indexer",
+            "hpm-exex-sentinel",
             "hpm-exec",
         ],
     ),

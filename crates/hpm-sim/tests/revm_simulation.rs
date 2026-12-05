@@ -3940,16 +3940,10 @@ fn m15_erpc_fork_db_revalidates_canonicality_on_100pct_cache_hit_and_rejects_non
     let fork_db = ErpcForkDb::new(client, hdr, BTreeMap::new()).expect("strict fork db");
     fork_db.seed_account(
         SENDER,
-        revm::state::AccountInfo {
-            balance: U256::from(10_000_000_000_000_000_000u128),
-            nonce: 0,
-            code_hash: revm::primitives::KECCAK_EMPTY,
-            code: None,
-            ..revm::state::AccountInfo::default()
-        },
+        hpm_sim::SimAccountInfo::from_balance(U256::from(10_000_000_000_000_000_000u128)),
     );
-    fork_db.seed_account(RECEIVER, revm::state::AccountInfo::default());
-    fork_db.seed_account(COINBASE, revm::state::AccountInfo::default());
+    fork_db.seed_account(RECEIVER, hpm_sim::SimAccountInfo::empty());
+    fork_db.seed_account(COINBASE, hpm_sim::SimAccountInfo::empty());
     let sim = Simulator::new(SimBackendDb::ErpcFork(fork_db));
 
     let err_reorg = sim
@@ -3971,7 +3965,7 @@ fn m15_erpc_fork_db_revalidates_canonicality_on_100pct_cache_hit_and_rejects_non
 
 #[test]
 fn shared_fork_candidates_reuse_reads_and_isolate_writes() {
-    use revm::DatabaseRef;
+    use hpm_sim::{SimAccountInfo, SimStateRead};
 
     let header = mainnet_header();
     let (port, server) =
@@ -3984,13 +3978,10 @@ fn shared_fork_candidates_reuse_reads_and_isolate_writes() {
     let fork = ErpcForkDb::new(Arc::new(client), header, BTreeMap::new()).expect("fork");
     fork.seed_account(
         SENDER,
-        revm::state::AccountInfo::from_balance(U256::from(1_000_000_000_000_000_000u128)),
+        SimAccountInfo::from_balance(U256::from(1_000_000_000_000_000_000u128)),
     );
-    fork.seed_account(
-        RECEIVER,
-        revm::state::AccountInfo::from_balance(U256::from(7)),
-    );
-    fork.seed_account(COINBASE, revm::state::AccountInfo::default());
+    fork.seed_account(RECEIVER, SimAccountInfo::from_balance(U256::from(7)));
+    fork.seed_account(COINBASE, SimAccountInfo::empty());
     let sim = Simulator::new(SimBackendDb::ErpcFork(fork.clone()));
     let mandate = default_mandate(500);
     let bundles = [10, 20].map(|amount| {
@@ -4020,14 +4011,14 @@ fn shared_fork_candidates_reuse_reads_and_isolate_writes() {
         assert!(output.report.certificate.is_some());
     }
     assert_eq!(
-        fork.basic_ref(RECEIVER)
+        fork.basic_account(RECEIVER)
             .expect("shared cached read")
             .expect("receiver")
             .balance,
         U256::from(7)
     );
     assert_eq!(
-        fork.basic_ref(SENDER)
+        fork.basic_account(SENDER)
             .expect("shared cached read")
             .expect("sender")
             .nonce,
@@ -4732,8 +4723,8 @@ fn erpc_fork_db_loads_base_l1_block_storage_when_predeploy_has_empty_code() {
     let l1_base_fee: u64 = 1_000_000_000;
     let l1_base_fee_scalar: u32 = 1_000_000;
     let mut scalar_word = [0u8; 32];
-    scalar_word[base_common_evm::L1BlockInfo::BASE_FEE_SCALAR_OFFSET
-        ..base_common_evm::L1BlockInfo::BASE_FEE_SCALAR_OFFSET + 4]
+    scalar_word[hpm_sim::BaseL1BlockInfo::BASE_FEE_SCALAR_OFFSET
+        ..hpm_sim::BaseL1BlockInfo::BASE_FEE_SCALAR_OFFSET + 4]
         .copy_from_slice(&l1_base_fee_scalar.to_be_bytes());
     let scalar_word_hex = format!("{:#x}", B256::from(scalar_word));
     let l1_base_fee_hex = format!("{:#x}", B256::from(U256::from(l1_base_fee)));
@@ -4825,14 +4816,13 @@ fn erpc_fork_db_loads_base_l1_block_storage_when_predeploy_has_empty_code() {
                     let slot_val = U256::from_str_radix(slot_str.trim_start_matches("0x"), 16)
                         .unwrap_or(U256::ZERO);
                     if addr_param == l1_block_hex {
-                        if slot_val == base_common_evm::L1BlockInfo::L1_BASE_FEE_SLOT {
+                        if slot_val == hpm_sim::BaseL1BlockInfo::L1_BASE_FEE_SLOT {
                             serde_json::json!(l1_base_fee_hex)
-                        } else if slot_val
-                            == base_common_evm::L1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT
+                        } else if slot_val == hpm_sim::BaseL1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT
                         {
                             serde_json::json!(scalar_word_hex)
                         } else if slot_val
-                            == base_common_evm::L1BlockInfo::ECOTONE_L1_BLOB_BASE_FEE_SLOT
+                            == hpm_sim::BaseL1BlockInfo::ECOTONE_L1_BLOB_BASE_FEE_SLOT
                         {
                             serde_json::json!(blob_base_fee_hex)
                         } else {
@@ -4898,8 +4888,8 @@ fn erpc_fork_db_loads_base_l1_block_storage_when_predeploy_has_empty_code() {
         BaseL1FeeConfig::LoadFromPredeploy,
     )
     .expect("base sim ctx");
-    let expected_l1_info = base_common_evm::L1BlockInfo {
-        l2_block: Some(U256::from(base_ctx.block_number)),
+    let expected_l1_info = hpm_sim::BaseL1BlockInfo {
+        l2_block: Some(base_ctx.block_number),
         l1_base_fee: U256::from(l1_base_fee),
         l1_fee_overhead: None,
         l1_base_fee_scalar: U256::from(l1_base_fee_scalar),
@@ -4909,7 +4899,6 @@ fn erpc_fork_db_loads_base_l1_block_storage_when_predeploy_has_empty_code() {
         operator_fee_constant: Some(U256::ZERO),
         da_footprint_gas_scalar: Some(0u16),
         empty_ecotone_scalars: false,
-        tx_l1_cost: None,
     };
     let placeholder_env = hpm_sim::encode_placeholder_eip1559_envelope(hpm_sim::EnvelopeFeeInput {
         chain_id: Chain::Base.chain_id().0,
@@ -6421,4 +6410,134 @@ fn w3_inspector_max_frames_halts_cleanly_without_corrupting_parent_stack() {
         matches!(res, Err(SimError::ResourceBudgetExceeded)),
         "pipeline MUST fail closed with ResourceBudgetExceeded when max_call_frames is exceeded, got {res:?}"
     );
+}
+
+fn build_parallel_test_fixture(
+    hdr: SnapshotHeader,
+    mandate: &RiskMandate,
+    deltas: &[u64],
+) -> (
+    SimBackendDb,
+    Vec<LoweredBundle>,
+    Vec<SimulationRequest<'static>>,
+) {
+    let vault_code: Vec<u8> = vec![
+        0x60, 0x00, 0x35, // CALLDATALOAD(0) -> delta
+        0x60, 0x00, 0x54, // SLOAD(0) -> old
+        0x01, // ADD -> new
+        0x80, 0x60, 0x00, 0x55, // DUP1, SSTORE(0, new)
+        0x80, 0x60, 0x00, 0x52, // DUP1, MSTORE(0, new)
+        0x60, 0xAA, 0x60, 0x20, 0x60, 0x00, 0xA1, // LOG1(0, 32, 0xAA)
+        0x60, 0x20, 0x60, 0x00, 0xF3, // RETURN(0, 32)
+    ];
+    let vault_hash = keccak256(&vault_code);
+
+    let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+    snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+    snap.insert_empty_account(COINBASE);
+    snap.insert_contract(GUARD, &vault_code, U256::ZERO, 1);
+    snap.insert_storage(GUARD, U256::ZERO, U256::from(1_000u64));
+
+    let backend =
+        SimBackendDb::OfflineWitness(OfflineWitnessDb::new(snap, WitnessMissPolicy::FailClosed));
+    let bundles: Vec<LoweredBundle> = deltas
+        .iter()
+        .map(|&delta| {
+            let mut b = build_raw_bundle(
+                &hdr,
+                mandate,
+                vec![RawCallTx {
+                    to: GUARD,
+                    value: U256::from(delta),
+                    call_data: Bytes::copy_from_slice(&U256::from(delta).to_be_bytes::<32>()),
+                }],
+                200_000,
+                5_000_000_000,
+                1_000_000_000,
+            );
+            b.verified_codehashes.insert(GUARD, vault_hash);
+            b
+        })
+        .collect();
+    let reqs: Vec<SimulationRequest<'static>> = bundles
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let mut req = default_sim_request(
+                u8::try_from(i).unwrap_or(0),
+                hdr,
+                mandate.clone(),
+                AssetId::native(Chain::EthereumMainnet),
+            );
+            req.expected_execution_id = Some(b.compute_execution_id());
+            req.allowed_recipients.insert(GUARD);
+            req.asset_prices.insert(
+                AssetId::native(Chain::EthereumMainnet),
+                AssetBasePrice::one(),
+            );
+            req.contract_checks.push(ContractVerificationSpec {
+                address: GUARD,
+                expected_codehash: vault_hash,
+                mode: ProxyVerificationMode::None,
+                proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+                expected_beacon_address: None,
+                expected_beacon_codehash: None,
+            });
+            req
+        })
+        .collect();
+    (backend, bundles, reqs)
+}
+
+#[test]
+fn parallel_simulate_candidates_is_deterministic_isolated_and_supports_deferred_events() {
+    let hdr = mainnet_header();
+    let mandate = default_mandate(500);
+    let deltas = [1u64, 2, 3, 4, 5, 6, 7, 8];
+    let (backend, bundles, reqs) = build_parallel_test_fixture(hdr, &mandate, &deltas);
+    let eager_sim =
+        Simulator::new(backend.clone()).with_access_list_mode(hpm_sim::AccessListMode::Disabled);
+    let deferred_sim = Simulator::new(backend)
+        .with_access_list_mode(hpm_sim::AccessListMode::Disabled)
+        .with_decode_events_mode(hpm_sim::DecodeEventsMode::Deferred);
+
+    let pairs: Vec<(&LoweredBundle, &SimulationRequest<'_>)> =
+        bundles.iter().zip(reqs.iter()).collect();
+    let parallel_eager = eager_sim
+        .simulate_candidates(&pairs)
+        .expect("parallel eager batch");
+    let mut parallel_deferred = deferred_sim
+        .simulate_candidates(&pairs)
+        .expect("parallel deferred batch");
+
+    assert_eq!(parallel_eager.len(), deltas.len());
+    assert_eq!(parallel_deferred.len(), deltas.len());
+
+    for (idx, (&(bundle, req), (eager_res, deferred_res))) in pairs
+        .iter()
+        .zip(parallel_eager.into_iter().zip(parallel_deferred.iter_mut()))
+        .enumerate()
+    {
+        let seq = eager_sim
+            .simulate_bundle(bundle, req)
+            .expect("sequential single bundle");
+        let par = eager_res.expect("parallel eager candidate");
+        let def = deferred_res.as_mut().expect("parallel deferred candidate");
+
+        assert_eq!(
+            par.report.approval_digest, seq.report.approval_digest,
+            "candidate {idx} approval_digest must match sequential"
+        );
+        assert_eq!(par.outcome_evidence, seq.outcome_evidence);
+        assert_eq!(par.report.token_deltas, seq.report.token_deltas);
+        assert_eq!(par.report.gas_breakdown, seq.report.gas_breakdown);
+        assert_eq!(par.report.decoded_events, seq.report.decoded_events);
+        assert_eq!(par.verification_receipts, seq.verification_receipts);
+
+        assert_eq!(def.report.approval_digest, seq.report.approval_digest);
+        assert_eq!(def.outcome_evidence, seq.outcome_evidence);
+        assert_eq!(def.report.decoded_events.len(), 0);
+        def.decode_deferred_events(req.registry);
+        assert_eq!(def.report.decoded_events, seq.report.decoded_events);
+    }
 }

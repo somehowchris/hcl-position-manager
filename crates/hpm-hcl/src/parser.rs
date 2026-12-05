@@ -65,10 +65,10 @@ pub fn source_file_from_bytes(
 /// are preserved relative to `source`, and all diagnostics are accumulated in canonical order.
 #[must_use]
 pub fn parse_source(source: &SourceFile) -> ParseOutput {
-    let mut arena = AstArena::new();
+    let text = source.text();
+    let mut arena = AstArena::with_source_len(text.len());
     let mut diagnostics = DiagnosticEnvelope::new();
 
-    let text = source.text();
     match hcl_edit::parser::parse_body(text) {
         Ok(body) => {
             lower_top_body(source, &body, 0, &mut arena, &mut diagnostics);

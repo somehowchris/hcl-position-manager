@@ -2185,6 +2185,10 @@ fn batched_rpc_futures_are_send_for_axum_and_tokio_spawn_callers() {
         assert_send(client.multicall3_pinned(header, calls));
         assert_send(client.multicall3_pinned_concurrent(header, calls, 4));
         assert_send(client.multicall3_pinned_checked_concurrent(header, calls, 4));
+        assert_send(client.find_tx_by_nonce(Chain::Base, Address::ZERO, 0, 1..=100));
+        assert_send(client.get_logs_range_checked(header, Filter::new(), 0));
+        assert_send(client.fetch_pinned_gas_quote(header));
+        assert_send(client.resolve_block_by_timestamp(Chain::Base, 1_000, 1, 100));
     }
 
     let _ = check_all;
@@ -2547,4 +2551,413 @@ async fn arbitrum_quote_decodes_the_full_arb_gas_info_tuple_and_required_reverts
             1 + usize::from(collects_tips && !revert)
         );
     }
+}
+
+fn parse_hex_u64(raw: &str) -> Result<u64, std::num::ParseIntError> {
+    u64::from_str_radix(raw.trim_start_matches("0x"), 16)
+}
+
+fn hash_for_block(height: u64) -> B256 {
+    let mut bytes = [0_u8; 32];
+    if let Some(tail) = bytes.get_mut(24..) {
+        tail.copy_from_slice(&height.to_be_bytes());
+    }
+    B256::from(bytes)
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "integration test covering O(log R) nonce search, misses, boundaries, reorg, and fallback"
+)]
+async fn find_tx_by_nonce_binary_searches_tx_count_and_fetches_at_most_one_full_block() {
+    let chain = Chain::Base;
+    let from = Address::repeat_byte(0x77);
+    let tx_at_start = B256::repeat_byte(0xa1);
+    let tx_at_mid = B256::repeat_byte(0xa2);
+    let tx_at_end = B256::repeat_byte(0xa3);
+    let full_block_fetches = Arc::new(AtomicUsize::new(0));
+    let tx_count_calls = Arc::new(AtomicUsize::new(0));
+    let reject_tx_count = Arc::new(AtomicBool::new(false));
+    let reorg_anchor = Arc::new(AtomicBool::new(false));
+    let anchor_header_calls = Arc::new(AtomicUsize::new(0));
+
+    let (url, _) = spawn_scripted_erpc(chain, {
+        let full_block_fetches = Arc::clone(&full_block_fetches);
+        let tx_count_calls = Arc::clone(&tx_count_calls);
+        let reject_tx_count = Arc::clone(&reject_tx_count);
+        let reorg_anchor = Arc::clone(&reorg_anchor);
+        let anchor_header_calls = Arc::clone(&anchor_header_calls);
+        move |id, method, params| {
+            if method == "eth_getTransactionCount" {
+                tx_count_calls.fetch_add(1, Ordering::SeqCst);
+                if reject_tx_count.load(Ordering::SeqCst) {
+                    return rpc_error(id, -32601, "method not found");
+                }
+                let block =
+                    parse_hex_u64(params.get(1).and_then(Value::as_str).unwrap()).unwrap();
+                // Nonce history for `from`:
+                // - nonce 0..=4 mined before block 100 (tx_count(99) = 5)
+                // - nonce 5 mined in block 100
+                // - nonce 6 mined in block 437
+                // - nonce 7 mined in block 1099
+                let count: u64 = if block < 100 {
+                    5
+                } else if block < 437 {
+                    6
+                } else if block < 1099 {
+                    7
+                } else {
+                    8
+                };
+                return rpc_result(id, json!(format!("0x{count:x}")));
+            }
+            if method == "eth_getBlockByNumber" {
+                let height =
+                    parse_hex_u64(params.first().and_then(Value::as_str).unwrap()).unwrap();
+                let full_txs = params.get(1).and_then(Value::as_bool) == Some(true);
+                if full_txs {
+                    full_block_fetches.fetch_add(1, Ordering::SeqCst);
+                } else if height == 1099 {
+                    anchor_header_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut resp = indexed_block(id, height, 1_700_000_000 + height * 2);
+                let hash = if !full_txs
+                    && height == 1099
+                    && reorg_anchor.load(Ordering::SeqCst)
+                    && anchor_header_calls.load(Ordering::SeqCst) >= 2
+                {
+                    B256::repeat_byte(0xee)
+                } else {
+                    hash_for_block(height)
+                };
+                set_block_field(&mut resp, "hash", json!(hash));
+                set_block_field(
+                    &mut resp,
+                    "parentHash",
+                    json!(hash_for_block(height.saturating_sub(1))),
+                );
+                if full_txs {
+                    let txs = match height {
+                        100 => json!([{"hash": tx_at_start, "type": "0x2", "from": from, "nonce": "0x5"}]),
+                        437 => json!([{"hash": tx_at_mid, "type": "0x2", "from": from, "nonce": "0x6"}]),
+                        1099 => json!([{"hash": tx_at_end, "type": "0x2", "from": from, "nonce": "0x7"}]),
+                        _ => json!([]),
+                    };
+                    set_block_field(&mut resp, "transactions", txs);
+                }
+                return resp;
+            }
+            rpc_error(id, -32601, method)
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+
+    // 1. Out-of-range misses (before start AND after end): 0 full blocks fetched!
+    assert_eq!(
+        client
+            .find_tx_by_nonce(chain, from, 4, 100..=1099)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        client
+            .find_tx_by_nonce(chain, from, 8, 100..=1099)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        full_block_fetches.load(Ordering::SeqCst),
+        0,
+        "out-of-range nonce queries must fetch zero full blocks"
+    );
+    assert_eq!(tx_count_calls.load(Ordering::SeqCst), 4);
+
+    // 2. Interior hit (block 437 in 1000-block range): exactly 1 full block and O(log R) probes!
+    tx_count_calls.store(0, Ordering::SeqCst);
+    assert_eq!(
+        client
+            .find_tx_by_nonce(chain, from, 6, 100..=1099)
+            .await
+            .unwrap(),
+        Some(tx_at_mid)
+    );
+    assert_eq!(full_block_fetches.load(Ordering::SeqCst), 1);
+    assert!(
+        tx_count_calls.load(Ordering::SeqCst) <= 13,
+        "expected O(log 1000) tx_count calls, observed {}",
+        tx_count_calls.load(Ordering::SeqCst)
+    );
+
+    // 3. Exact start and end boundary hits: 1 full block each.
+    assert_eq!(
+        client
+            .find_tx_by_nonce(chain, from, 5, 100..=1099)
+            .await
+            .unwrap(),
+        Some(tx_at_start)
+    );
+    assert_eq!(
+        client
+            .find_tx_by_nonce(chain, from, 7, 100..=1099)
+            .await
+            .unwrap(),
+        Some(tx_at_end)
+    );
+    assert_eq!(full_block_fetches.load(Ordering::SeqCst), 3);
+
+    // 4. Reorg at anchor fails closed with ReorgDetected.
+    anchor_header_calls.store(0, Ordering::SeqCst);
+    reorg_anchor.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        client.find_tx_by_nonce(chain, from, 6, 100..=1099).await,
+        Err(RpcError::ReorgDetected { .. })
+    ));
+    reorg_anchor.store(false, Ordering::SeqCst);
+
+    // 5. Fallback to linear scan when RPC does not support eth_getTransactionCount.
+    reject_tx_count.store(true, Ordering::SeqCst);
+    assert_eq!(
+        client
+            .find_tx_by_nonce(chain, from, 6, 435..=439)
+            .await
+            .unwrap(),
+        Some(tx_at_mid)
+    );
+}
+
+#[tokio::test]
+async fn checked_log_ranges_verify_observed_block_headers_concurrently_and_fail_closed() {
+    let chain = Chain::Base;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let corrupt_block_85 = Arc::new(AtomicBool::new(false));
+
+    let (url, _) = spawn_async_scripted_erpc(chain, {
+        let in_flight = Arc::clone(&in_flight);
+        let max_in_flight = Arc::clone(&max_in_flight);
+        let corrupt_block_85 = Arc::clone(&corrupt_block_85);
+        move |id, method, params| {
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let corrupt_block_85 = Arc::clone(&corrupt_block_85);
+            async move {
+                if method == "eth_getLogs" {
+                    let logs: Vec<Value> = (80_u64..92)
+                        .map(|num| mock_log(num, hash_for_block(num)))
+                        .collect();
+                    return rpc_result(&id, Value::Array(logs));
+                }
+                if method == "eth_getBlockByNumber" {
+                    let num =
+                        parse_hex_u64(params.first().and_then(Value::as_str).unwrap()).unwrap();
+                    if num < 99 {
+                        let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(active, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    let mut resp = indexed_block(&id, num, 12_000 + num);
+                    let hash = if num == 85 && corrupt_block_85.load(Ordering::SeqCst) {
+                        B256::repeat_byte(0xee)
+                    } else {
+                        hash_for_block(num)
+                    };
+                    set_block_field(&mut resp, "hash", json!(hash));
+                    set_block_field(
+                        &mut resp,
+                        "parentHash",
+                        json!(hash_for_block(num.saturating_sub(1))),
+                    );
+                    return resp;
+                }
+                rpc_error(&id, -32601, &method)
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Number(100))
+        .await
+        .unwrap();
+
+    let logs = client
+        .get_logs_range_checked(&header, Filter::new(), 80)
+        .await
+        .unwrap();
+    assert_eq!(logs.len(), 12);
+    let peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        peak >= 2,
+        "expected concurrent block header verification >= 2 in flight, observed {peak}"
+    );
+
+    // A single non-canonical historical block fails closed with ReorgDetected.
+    corrupt_block_85.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        client
+            .get_logs_range_checked(&header, Filter::new(), 80)
+            .await,
+        Err(RpcError::ReorgDetected { expected, observed, .. })
+            if expected == B256::repeat_byte(0xee) && observed == hash_for_block(85)
+    ));
+}
+
+#[tokio::test]
+async fn secant_timestamp_search_converges_in_few_probes_and_falls_back_on_skewed_curves() {
+    let chain = Chain::EthereumMainnet;
+    let mode = Arc::new(AtomicUsize::new(0));
+    let (url, requests) = spawn_scripted_erpc(chain, {
+        let mode = Arc::clone(&mode);
+        move |id, method, params| {
+            assert_eq!(method, "eth_getBlockByNumber");
+            let num = parse_hex_u64(params.first().and_then(Value::as_str).unwrap()).unwrap();
+            let ts = match mode.load(Ordering::SeqCst) {
+                // Mode 0: steady 12-second Ethereum blocks over 1_000_000 blocks.
+                0 => 1_700_000_000 + num * 12,
+                // Mode 1: jittered block times (avg 12s +/- deterministic jitter).
+                1 => 1_700_000_000 + num * 12 + (num % 5) * 2,
+                // Mode 2: adversarial flat plateau across 50_000 blocks, then steep jump.
+                _ => {
+                    if num <= 49_900 {
+                        1_700_000_000
+                    } else {
+                        1_700_000_000 + (num - 49_900) * 100
+                    }
+                }
+            };
+            indexed_block(id, num, ts)
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+
+    // 1. Steady 1M-block range: secant resolves exact block in <= 5 total RPC calls!
+    requests.store(0, Ordering::SeqCst);
+    let target_block = 345_678_u64;
+    let found = client
+        .resolve_block_by_timestamp(chain, 1_700_000_000 + target_block * 12, 0, 1_000_000)
+        .await
+        .unwrap();
+    assert_eq!(found.block_number, target_block);
+    assert!(
+        requests.load(Ordering::SeqCst) <= 5,
+        "secant search should resolve 1M uniform blocks in <= 5 RPCs, took {}",
+        requests.load(Ordering::SeqCst)
+    );
+
+    // 2. Jittered 100k-block range: exact latest block <= target in far fewer than 18 binary-search RPCs.
+    mode.store(1, Ordering::SeqCst);
+    requests.store(0, Ordering::SeqCst);
+    let jitter_target_mid = 1_700_000_000 + 61_234 * 12 + 3;
+    let found_jitter = client
+        .resolve_block_by_timestamp(chain, jitter_target_mid, 0, 100_000)
+        .await
+        .unwrap();
+    assert_eq!(found_jitter.block_number, 61_233);
+    assert!(
+        requests.load(Ordering::SeqCst) <= 10,
+        "secant search on jittered 100k blocks took {} RPCs",
+        requests.load(Ordering::SeqCst)
+    );
+    requests.store(0, Ordering::SeqCst);
+    let jitter_target_exact = 1_700_000_000 + 61_234 * 12 + (61_234 % 5) * 2 + 1;
+    let found_jitter_exact = client
+        .resolve_block_by_timestamp(chain, jitter_target_exact, 0, 100_000)
+        .await
+        .unwrap();
+    assert_eq!(found_jitter_exact.block_number, 61_234);
+    assert!(
+        requests.load(Ordering::SeqCst) <= 10,
+        "secant search on jittered 100k blocks took {} RPCs",
+        requests.load(Ordering::SeqCst)
+    );
+
+    // 3. Adversarial plateau: midpoint fallback guarantees O(log N) calls and exact last plateau block!
+    mode.store(2, Ordering::SeqCst);
+    requests.store(0, Ordering::SeqCst);
+    let found_plateau = client
+        .resolve_block_by_timestamp(chain, 1_700_000_000, 0, 50_000)
+        .await
+        .unwrap();
+    assert_eq!(found_plateau.block_number, 49_900);
+    assert!(
+        requests.load(Ordering::SeqCst) <= 36,
+        "midpoint fallback must bound worst-case plateau search to O(log N), took {}",
+        requests.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn op_stack_gas_quote_dispatches_multicall_and_priority_fee_concurrently() {
+    let chain = Chain::Base;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+    let (url, _) = spawn_async_scripted_erpc(chain, {
+        let in_flight = Arc::clone(&in_flight);
+        let max_in_flight = Arc::clone(&max_in_flight);
+        move |id, method, params| {
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            async move {
+                let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(active, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                match method.as_str() {
+                    "eth_maxPriorityFeePerGas" => rpc_result(&id, json!("0x9")),
+                    "eth_call" => {
+                        let (to, data) = gas_quote_pinned_call(&params).unwrap();
+                        assert_eq!(to, MULTICALL3_ADDRESS);
+                        let expected: [(Address, &str, Option<&[u64]>); 9] = [
+                            (TEST_GAS_PRICE_ORACLE, "l1BaseFee()", Some(&[1_000_000_000])),
+                            (
+                                TEST_GAS_PRICE_ORACLE,
+                                "blobBaseFee()",
+                                Some(&[2_000_000_000]),
+                            ),
+                            (TEST_GAS_PRICE_ORACLE, "baseFeeScalar()", Some(&[1_000_000])),
+                            (
+                                TEST_GAS_PRICE_ORACLE,
+                                "blobBaseFeeScalar()",
+                                Some(&[500_000]),
+                            ),
+                            (TEST_GAS_PRICE_ORACLE, "isFjord()", Some(&[1])),
+                            (TEST_GAS_PRICE_ORACLE, "operatorFeeScalar()", None),
+                            (TEST_GAS_PRICE_ORACLE, "operatorFeeConstant()", None),
+                            (TEST_OP_L1_BLOCK, "operatorFeeScalar()", None),
+                            (TEST_OP_L1_BLOCK, "operatorFeeConstant()", None),
+                        ];
+                        gas_quote_batch_result(&id, &data, &expected)
+                    }
+                    _ => rpc_error(&id, -32601, &method),
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let quote = client
+        .fetch_pinned_gas_quote(&gas_quote_header(chain))
+        .await
+        .unwrap();
+    assert_eq!(quote.priority_fee_wei, 9);
+    assert_eq!(
+        max_in_flight.load(Ordering::SeqCst),
+        2,
+        "OP Stack gas quote must dispatch multicall3_pinned and fetch_priority_fee concurrently"
+    );
 }

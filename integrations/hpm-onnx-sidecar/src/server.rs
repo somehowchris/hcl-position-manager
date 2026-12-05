@@ -1,0 +1,485 @@
+//! Safe-Rust Unix domain socket server (`0600` permissions, Linux `SO_PEERCRED` UID enforcement),
+//! `HPMX` request multiplexer, latency telemetry, and graceful shutdown (`SPEC-14 §4.1` & `§5.2`).
+
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rkyv::rancor::Error as RkyvError;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Semaphore, watch};
+use tracing::{debug, info, warn};
+
+use crate::engine::InferenceRuntime;
+use crate::error::SidecarError;
+use crate::wire::{
+    ArchivedSidecarErrorResponse, ArchivedSidecarHealthRequest, ArchivedSidecarHealthResponse,
+    HPMX_FLAG_ERROR, HPMX_FLAG_NONE, HPMX_FLAG_REQUEST, HPMX_FLAG_RESPONSE, ONNX_LANE_HEALTH,
+    ONNX_LANE_TIER_A, ONNX_LANE_TIER_B, OnnxVerdict, SidecarErrorResponse, SidecarHealthRequest,
+    SidecarHealthResponse, TierAInferenceRequest, TierBInferenceRequest, access_tier_a_request,
+    access_tier_b_request, decode_verdict, read_hpmx_frame, write_hpmx_frame,
+};
+
+/// Default production Unix domain socket path (`SPEC-14 §4.1`).
+pub const DEFAULT_SOCKET_PATH: &str = "/run/hpm/onnx-sidecar.sock";
+
+/// Default maximum concurrent UDS client connections.
+pub const DEFAULT_MAX_CONCURRENT_CONNS: usize = 64;
+
+/// Configuration for [`SidecarServer`].
+#[derive(Clone, Debug)]
+pub struct SidecarServerConfig {
+    /// Filesystem path for the local Unix domain socket.
+    pub socket_path: PathBuf,
+    /// Explicitly permitted Linux peer UIDs checked via `SO_PEERCRED`.
+    /// Empty defaults to `[geteuid()]` (same-UID service isolation).
+    pub allowed_uids: Vec<u32>,
+    /// Maximum concurrent active UDS client connections.
+    pub max_concurrent_conns: usize,
+}
+
+impl SidecarServerConfig {
+    /// Builds a config for `socket_path` restricted strictly to the current effective UID.
+    pub fn same_uid(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            allowed_uids: vec![current_effective_uid()],
+            max_concurrent_conns: DEFAULT_MAX_CONCURRENT_CONNS,
+        }
+    }
+
+    /// Returns the effective UID allowlist (falling back to `[geteuid()]` if empty).
+    pub fn effective_allowed_uids(&self) -> Vec<u32> {
+        if self.allowed_uids.is_empty() {
+            vec![current_effective_uid()]
+        } else {
+            self.allowed_uids.clone()
+        }
+    }
+}
+
+/// Returns the current process effective UID in 100% safe Rust (no `/proc` required).
+pub fn current_effective_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+/// Bound Unix domain socket sidecar server ready to accept authenticated local peers.
+#[derive(Debug)]
+pub struct SidecarServer {
+    listener: UnixListener,
+    socket_path: PathBuf,
+    allowed_uids: Arc<Vec<u32>>,
+    max_concurrent_conns: usize,
+    runtime: Arc<InferenceRuntime>,
+}
+
+impl SidecarServer {
+    /// Binds `config.socket_path`, applies strict `0600` permissions, and prepares the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SidecarError::Io`] if parent directory creation, socket bind, or `chmod 0600` fails.
+    pub fn bind(
+        config: SidecarServerConfig,
+        runtime: Arc<InferenceRuntime>,
+    ) -> Result<Self, SidecarError> {
+        if let Some(parent) = config.socket_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        if config.socket_path.exists() {
+            fs::remove_file(&config.socket_path)?;
+        }
+
+        let listener = UnixListener::bind(&config.socket_path)?;
+        fs::set_permissions(&config.socket_path, Permissions::from_mode(0o600))?;
+
+        let allowed_uids = Arc::new(config.effective_allowed_uids());
+        let max_concurrent_conns = config.max_concurrent_conns.max(1);
+
+        info!(
+            socket = %config.socket_path.display(),
+            allowed_uids = ?allowed_uids,
+            backend = ?runtime.startup_report().active_backend,
+            "hpm-onnx-sidecar UDS listener bound with mode 0600"
+        );
+
+        Ok(Self {
+            listener,
+            socket_path: config.socket_path,
+            allowed_uids,
+            max_concurrent_conns,
+            runtime,
+        })
+    }
+
+    /// Returns the bound socket path.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Serves incoming UDS connections until `shutdown_rx` observes `true` or closes,
+    /// then cleans up the socket file gracefully.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SidecarError::Io`] on unrecoverable accept errors.
+    pub async fn serve(self, mut shutdown_rx: watch::Receiver<bool>) -> Result<(), SidecarError> {
+        let sem = Arc::new(Semaphore::new(self.max_concurrent_conns));
+        let mut active_tasks = tokio::task::JoinSet::new();
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = self.listener.accept() => {
+                    let (stream, _addr) = match accepted {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            warn!(error = %err, "UDS accept error");
+                            continue;
+                        }
+                    };
+
+                    // Enforce SO_PEERCRED UID verification before reading any frame bytes.
+                    let cred = match stream.peer_cred() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            warn!(error = %err, "failed to read SO_PEERCRED; rejecting peer");
+                            continue;
+                        }
+                    };
+                    if !self.allowed_uids.contains(&cred.uid()) {
+                        warn!(
+                            peer_uid = cred.uid(),
+                            peer_gid = cred.gid(),
+                            peer_pid = ?cred.pid(),
+                            "rejected unauthorized UDS peer UID via SO_PEERCRED"
+                        );
+                        continue;
+                    }
+
+                    let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                        warn!(
+                            peer_uid = cred.uid(),
+                            max_conns = self.max_concurrent_conns,
+                            "max concurrent UDS connections reached; rejecting peer"
+                        );
+                        continue;
+                    };
+
+                    let runtime = Arc::clone(&self.runtime);
+                    let conn_shutdown = shutdown_rx.clone();
+                    active_tasks.spawn(async move {
+                        let _permit = permit;
+                        handle_connection(stream, runtime, conn_shutdown).await;
+                    });
+                }
+            }
+        }
+
+        // Drain active connection handlers cleanly during shutdown.
+        while active_tasks.join_next().await.is_some() {}
+
+        if self.socket_path.exists() {
+            let _ = fs::remove_file(&self.socket_path);
+        }
+        info!(socket = %self.socket_path.display(), "hpm-onnx-sidecar shutdown complete");
+        Ok(())
+    }
+}
+
+async fn handle_connection(
+    mut stream: UnixStream,
+    runtime: Arc<InferenceRuntime>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let frame_res = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = read_hpmx_frame(&mut stream) => res,
+        };
+
+        let frame = match frame_res {
+            Ok(f) => f,
+            Err(SidecarError::PeerClosed) => break,
+            Err(err) => {
+                warn!(code = err.diag_code(), error = %err, "malformed HPMX frame; disconnecting peer");
+                let _ = send_error_frame(&mut stream, ONNX_LANE_HEALTH, &err).await;
+                let _ = stream.shutdown().await;
+                break;
+            }
+        };
+
+        let lane_id = frame.header.lane_id;
+        let flags = frame.header.flags;
+
+        if flags != HPMX_FLAG_NONE && flags != HPMX_FLAG_REQUEST {
+            let err = SidecarError::Protocol(format!(
+                "invalid request flags 0x{flags:02x} (allowed: 0x{HPMX_FLAG_NONE:02x} | 0x{HPMX_FLAG_REQUEST:02x})"
+            ));
+            warn!(lane_id, code = err.diag_code(), error = %err, "rejecting request with unsupported flags");
+            let _ = send_error_frame(&mut stream, lane_id, &err).await;
+            continue;
+        }
+
+        let response_result = match lane_id {
+            ONNX_LANE_TIER_A => dispatch_tier_a(&runtime, &frame.payload),
+            ONNX_LANE_TIER_B => dispatch_tier_b(&runtime, &frame.payload),
+            ONNX_LANE_HEALTH => dispatch_health(&runtime, &frame.payload),
+            unknown => Err(SidecarError::Protocol(format!(
+                "unknown ONNX sidecar lane_id {unknown}"
+            ))),
+        };
+
+        match response_result {
+            Ok(resp_bytes) => {
+                if let Err(io_err) =
+                    write_hpmx_frame(&mut stream, lane_id, HPMX_FLAG_RESPONSE, &resp_bytes).await
+                {
+                    warn!(error = %io_err, "failed writing HPMX response frame");
+                    break;
+                }
+            }
+            Err(err) => {
+                let disconnect = err.requires_disconnect();
+                warn!(
+                    lane_id,
+                    code = err.diag_code(),
+                    disconnect,
+                    error = %err,
+                    "request rejected"
+                );
+                let _ = send_error_frame(&mut stream, lane_id, &err).await;
+                if disconnect {
+                    let _ = stream.shutdown().await;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn dispatch_tier_a(
+    runtime: &InferenceRuntime,
+    payload: &rkyv::util::AlignedVec<16>,
+) -> Result<rkyv::util::AlignedVec<16>, SidecarError> {
+    let archived = access_tier_a_request(payload)?;
+    let verdict = runtime.infer_tier_a_archived(archived)?;
+    debug!(
+        inference_us = verdict.inference_us,
+        uncertainty_bps = verdict.uncertainty_bps,
+        probs = ?verdict.class_probs_bps,
+        "served Tier A verdict"
+    );
+    verdict.to_rkyv_bytes()
+}
+
+fn dispatch_tier_b(
+    runtime: &InferenceRuntime,
+    payload: &rkyv::util::AlignedVec<16>,
+) -> Result<rkyv::util::AlignedVec<16>, SidecarError> {
+    let archived = access_tier_b_request(payload)?;
+    let verdict = runtime.infer_tier_b_archived(archived)?;
+    debug!(
+        inference_us = verdict.inference_us,
+        uncertainty_bps = verdict.uncertainty_bps,
+        top_frames = ?verdict.top_frame_indices,
+        probs = ?verdict.class_probs_bps,
+        "served Tier B verdict"
+    );
+    verdict.to_rkyv_bytes()
+}
+
+fn dispatch_health(
+    runtime: &InferenceRuntime,
+    payload: &rkyv::util::AlignedVec<16>,
+) -> Result<rkyv::util::AlignedVec<16>, SidecarError> {
+    let archived = rkyv::access::<ArchivedSidecarHealthRequest, RkyvError>(payload.as_slice())
+        .map_err(|err| SidecarError::Bytecheck(format!("HealthRequest bytecheck failed: {err}")))?;
+    let resp = SidecarHealthResponse {
+        nonce: archived.nonce.to_native(),
+        tier_a_model_sha256: runtime.tier_a_sha256(),
+        tier_b_model_sha256: runtime.tier_b_sha256(),
+        tier_a_requests: runtime.tier_a_requests(),
+        tier_b_requests: runtime.tier_b_requests(),
+        uptime_secs: runtime.uptime_secs(),
+    };
+    rkyv::to_bytes::<RkyvError>(&resp)
+        .map_err(|err| SidecarError::Bytecheck(format!("serialize HealthResponse: {err}")))
+}
+
+async fn send_error_frame(
+    stream: &mut UnixStream,
+    lane_id: u8,
+    err: &SidecarError,
+) -> Result<(), SidecarError> {
+    let body = SidecarErrorResponse {
+        code: err.diag_code(),
+        message: err.to_string(),
+    };
+    let bytes = body.to_rkyv_bytes()?;
+    write_hpmx_frame(
+        stream,
+        lane_id,
+        HPMX_FLAG_RESPONSE | HPMX_FLAG_ERROR,
+        bytes.as_slice(),
+    )
+    .await
+}
+
+/// Safe-Rust UDS client mirroring `hpm-exex-sentinel`'s `OnnxSidecarClient` wire contract.
+#[derive(Debug)]
+pub struct SidecarClient {
+    stream: UnixStream,
+}
+
+impl SidecarClient {
+    /// Connects to a running `hpm-onnx-sidecar` Unix domain socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SidecarError::Io`] if connecting to `socket_path` fails.
+    pub async fn connect(socket_path: impl AsRef<Path>) -> Result<Self, SidecarError> {
+        let stream = UnixStream::connect(socket_path).await?;
+        Ok(Self { stream })
+    }
+
+    /// Sends a [`TierAInferenceRequest`] on `lane_id = 0` and validates the returned [`OnnxVerdict`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SidecarError`] on transport, framing, protocol, or verdict validation failures.
+    pub async fn infer_tier_a(
+        &mut self,
+        req: &TierAInferenceRequest,
+    ) -> Result<OnnxVerdict, SidecarError> {
+        let payload = req.to_rkyv_bytes()?;
+        write_hpmx_frame(
+            &mut self.stream,
+            ONNX_LANE_TIER_A,
+            HPMX_FLAG_REQUEST,
+            payload.as_slice(),
+        )
+        .await?;
+        let resp = read_hpmx_frame(&mut self.stream).await?;
+        check_error_response(&resp)?;
+        if resp.header.lane_id != ONNX_LANE_TIER_A {
+            return Err(SidecarError::Protocol(format!(
+                "expected Tier A response lane {ONNX_LANE_TIER_A}, got {}",
+                resp.header.lane_id
+            )));
+        }
+        decode_verdict(&resp.payload)
+    }
+
+    /// Sends a [`TierBInferenceRequest`] on `lane_id = 1` and validates the returned [`OnnxVerdict`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SidecarError`] on transport, framing, protocol, or verdict validation failures.
+    pub async fn infer_tier_b(
+        &mut self,
+        req: &TierBInferenceRequest,
+    ) -> Result<OnnxVerdict, SidecarError> {
+        let payload = req.to_rkyv_bytes()?;
+        write_hpmx_frame(
+            &mut self.stream,
+            ONNX_LANE_TIER_B,
+            HPMX_FLAG_REQUEST,
+            payload.as_slice(),
+        )
+        .await?;
+        let resp = read_hpmx_frame(&mut self.stream).await?;
+        check_error_response(&resp)?;
+        if resp.header.lane_id != ONNX_LANE_TIER_B {
+            return Err(SidecarError::Protocol(format!(
+                "expected Tier B response lane {ONNX_LANE_TIER_B}, got {}",
+                resp.header.lane_id
+            )));
+        }
+        decode_verdict(&resp.payload)
+    }
+
+    /// Sends a [`SidecarHealthRequest`] on `lane_id = 2` and verifies the echoed nonce.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SidecarError`] on transport, framing, or nonce mismatch.
+    pub async fn health_check(
+        &mut self,
+        nonce: u64,
+    ) -> Result<SidecarHealthResponse, SidecarError> {
+        let req = SidecarHealthRequest { nonce };
+        let payload = rkyv::to_bytes::<RkyvError>(&req)
+            .map_err(|err| SidecarError::Bytecheck(format!("serialize HealthRequest: {err}")))?;
+        write_hpmx_frame(
+            &mut self.stream,
+            ONNX_LANE_HEALTH,
+            HPMX_FLAG_REQUEST,
+            payload.as_slice(),
+        )
+        .await?;
+        let resp = read_hpmx_frame(&mut self.stream).await?;
+        check_error_response(&resp)?;
+        let archived =
+            rkyv::access::<ArchivedSidecarHealthResponse, RkyvError>(resp.payload.as_slice())
+                .map_err(|err| {
+                    SidecarError::Bytecheck(format!("HealthResponse bytecheck failed: {err}"))
+                })?;
+        let decoded: SidecarHealthResponse =
+            rkyv::deserialize::<SidecarHealthResponse, RkyvError>(archived).map_err(|err| {
+                SidecarError::Bytecheck(format!("HealthResponse deserialize failed: {err}"))
+            })?;
+        if decoded.nonce != nonce {
+            return Err(SidecarError::Protocol(format!(
+                "health nonce mismatch: expected {nonce}, got {}",
+                decoded.nonce
+            )));
+        }
+        Ok(decoded)
+    }
+}
+
+fn check_error_response(frame: &crate::wire::HpmxFrame) -> Result<(), SidecarError> {
+    if (frame.header.flags & HPMX_FLAG_ERROR) != 0 {
+        let archived =
+            rkyv::access::<ArchivedSidecarErrorResponse, RkyvError>(frame.payload.as_slice())
+                .map_err(|err| {
+                    SidecarError::Bytecheck(format!("ErrorResponse bytecheck failed: {err}"))
+                })?;
+        let code = archived.code.to_native();
+        let msg = archived.message.as_str().to_owned();
+        return Err(match code {
+            crate::error::diag_code::E9007_IPC_FRAMING_OR_BYTECHECK => SidecarError::Framing(msg),
+            crate::error::diag_code::E9121_ONNX_MANIFEST_MISMATCH => {
+                SidecarError::ManifestMismatch(msg)
+            }
+            crate::error::diag_code::E9122_ONNX_INVALID_VERDICT => {
+                SidecarError::InvalidVerdict(msg)
+            }
+            _ => SidecarError::Protocol(msg),
+        });
+    }
+    Ok(())
+}

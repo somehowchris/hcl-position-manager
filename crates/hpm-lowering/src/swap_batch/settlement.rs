@@ -4,18 +4,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, U256};
-use alloy_sol_types::{SolCall, sol};
+use alloy_sol_types::{SolCall, SolValue, sol};
 use bytes::Bytes;
 use hpm_domain::{DiagCode, ExecutionTarget, MakinaDialect};
-use hpm_execution_ir::Multicall3Call;
 
 use super::{
     EncodedSwapBatch, LegFundingMode, SwapBatchError, SwapBatchLeg, SwapBatchPlan,
     SwapIntermediateCheck, SwapOutputFloor, SwapVenueEncoding, ValidatedBatchLedger, b256_address,
     build_call, build_erc20_approve_call, build_erc20_transfer_call,
     build_erc20_transfer_from_call, collect_exact_approvals, emit_leg_funding_calls,
-    encode_address_array_tail, encode_lowering_call_calldata, encode_route_plan_calls,
-    encode_swap_leg_call, erc20_addr, index_erc20_approvals, index_permit2_approvals,
+    encode_address_array_tail, encode_route_plan_calls, encode_swap_leg_call, erc20_addr,
+    estimate_lowering_call_calldata_len, index_erc20_approvals, index_permit2_approvals,
     pinned_dynamic_tail, static_word, validate_plan_invariants,
 };
 use crate::guard::{
@@ -23,16 +22,16 @@ use crate::guard::{
     ZeroAllowanceCheck, assertSnapshotBalanceDeltasCall, assertSnapshotPostConditionsCall,
     snapshotBalancesCall,
 };
-use crate::makina::{encode_makina_program, require_makina_authorization};
+use crate::makina::{abi_padded_len, caliber_instruction_abi_size, require_makina_authorization};
 use crate::spec::{
     CallArg, CallArgRole, CallKind, LoweringCall, LoweringPolicy, LoweringRequest, MakinaContext,
     MakinaDispatchSpec, MakinaInstructionMetadata, PostConditionGuardSpec, ReturnCaptureMode,
-    ReturnDataShape,
+    ReturnDataShape, default_policy,
 };
+use crate::weiroll::estimate_weiroll_program_shape;
 use crate::{
     ERC20_APPROVE_SELECTOR, LoweringError, MULTICALL3_ADDRESS, PERMIT2_APPROVE_SELECTOR,
-    SealedBundle, WeirollDialect, compile_weiroll_program_for_dialect, encode_multicall3_envelope,
-    lower_bundle, lower_bundle_inner,
+    SealedBundle, WeirollDialect, lower_bundle, lower_bundle_inner,
 };
 
 sol! {
@@ -146,55 +145,67 @@ pub struct SwapBatchEnvelopeEstimate {
     pub atomic_singleton_eligible: bool,
 }
 
-/// Computes exact envelope counts and byte size using the same route preparation as sealing.
+/// Computes exact envelope counts and byte size using closed-form ABI sizing over the same route
+/// preparation as sealing (zero envelope buffer materialization and zero Merkle hashing).
 ///
 /// # Errors
 ///
-/// Rejects invalid plans, incompatible backends, state slot overflow and invalid Makina proofs.
+/// Rejects invalid plans, incompatible backends, state slot overflow, and invalid Makina contexts.
 pub fn estimate_swap_batch_envelope(
     plan: &SwapBatchPlan<'_>,
     backend: SwapBatchBackend<'_>,
 ) -> Result<SwapBatchEnvelopeEstimate, LoweringError> {
-    let policy = LoweringPolicy::default();
+    let policy = default_policy();
     let (calls, outer_size) = match backend {
         SwapBatchBackend::DirectHolder => (prepare_direct(plan)?, None),
         SwapBatchBackend::PrivateExecutor { guard } => {
             let program = prepare_private(plan, guard)?;
             let calls = program.calls;
-            let inner = calls
-                .iter()
-                .map(|call| {
-                    Ok(Multicall3Call {
-                        target: call.target,
-                        allow_failure: false,
-                        value: call.native_value,
-                        call_data: Bytes::from(encode_lowering_call_calldata(call)?),
-                    })
-                })
-                .collect::<Result<Vec<_>, LoweringError>>()?;
-            let size = encode_multicall3_envelope(&inner).len();
+            let any_value = calls.iter().any(|c| !c.native_value.is_zero());
+            let per_call_fixed = if any_value { 160usize } else { 128usize };
+            // 4B selector + 32B array offset + 32B array len + N*32B element offsets
+            let mut size = 68usize.saturating_add(calls.len().saturating_mul(32));
+            for call in &calls {
+                let data_len = estimate_lowering_call_calldata_len(call)?;
+                size = size
+                    .saturating_add(per_call_fixed)
+                    .saturating_add(abi_padded_len(data_len));
+            }
             (calls, Some(size))
         }
         SwapBatchBackend::Weiroll(config) => {
             let program = prepare_vm_swap_batch(plan, config)?;
-            let encoded = compile_weiroll_program_for_dialect(
+            let shape = estimate_weiroll_program_shape(
                 &program.calls,
                 WeirollDialect::EnsoPinnedVm,
-                &policy,
+                policy,
             )?;
-            let size = crate::encode_weiroll_envelope(&encoded.commands, &encoded.state).len();
+            // 4B selector + 64B offsets + 32B cmds len + cmds*32 + 32B state len + state*32 + tails
+            let size = 132usize
+                .saturating_add(
+                    shape
+                        .commands_len
+                        .saturating_add(shape.state_len)
+                        .saturating_mul(32),
+                )
+                .saturating_add(shape.state_tail_bytes);
             (program.calls, Some(size))
         }
         SwapBatchBackend::Makina { config, context } => {
-            validate_makina_context(plan, context, &policy)?;
+            if context.expected_root.is_zero() {
+                return Err(LoweringError::MakinaAuthorizationMissing {
+                    code: DiagCode::E5015,
+                });
+            }
+            validate_makina_context(plan, context, policy)?;
             let program = prepare_vm_swap_batch(plan, config)?;
-            let (_, envelope, _) = encode_makina_program(
+            let shape = estimate_weiroll_program_shape(
                 &program.calls,
-                context.metadata.dialect(),
-                context,
-                &policy,
+                WeirollDialect::MakinaVerifiedVm,
+                policy,
             )?;
-            (program.calls, Some(envelope.len()))
+            let size = estimate_makina_envelope_len(context, shape)?;
+            (program.calls, Some(size))
         }
     };
     let mut estimate = SwapBatchEnvelopeEstimate {
@@ -216,10 +227,110 @@ pub fn estimate_swap_batch_envelope(
         if outer_size.is_none() {
             estimate.total_calldata_bytes = estimate
                 .total_calldata_bytes
-                .saturating_add(encode_lowering_call_calldata(call)?.len());
+                .saturating_add(estimate_lowering_call_calldata_len(call)?);
         }
     }
     Ok(estimate)
+}
+
+fn estimate_makina_envelope_len(
+    context: &MakinaContext,
+    shape: crate::weiroll::WeirollProgramShape,
+) -> Result<usize, LoweringError> {
+    match &context.metadata {
+        MakinaInstructionMetadata::MediciV1 => {
+            // 4B selector + 128B head + 3*32B array lens + (cmds + state + proof)*32B + state tails
+            Ok(228usize
+                .saturating_add(
+                    shape
+                        .commands_len
+                        .saturating_add(shape.state_len)
+                        .saturating_add(context.merkle_proof.len())
+                        .saturating_mul(32),
+                )
+                .saturating_add(shape.state_tail_bytes))
+        }
+        MakinaInstructionMetadata::MakinaCoreV2 {
+            instruction_type,
+            affected_tokens,
+            position_tokens,
+            dispatch,
+            ..
+        }
+        | MakinaInstructionMetadata::MakinaX {
+            instruction_type,
+            affected_tokens,
+            position_tokens,
+            dispatch,
+            ..
+        } => {
+            if dispatch.expected_instruction_type() != *instruction_type {
+                return Err(LoweringError::InvalidCallSpec(format!(
+                    "Makina instruction_type {instruction_type:?} does not match dispatch {:?}",
+                    dispatch.expected_instruction_type()
+                )));
+            }
+            let primary_size = caliber_instruction_abi_size(
+                affected_tokens.len(),
+                position_tokens.len(),
+                shape.commands_len,
+                shape.state_len,
+                shape.state_tail_bytes,
+                context.merkle_proof.len(),
+            );
+            match dispatch {
+                MakinaDispatchSpec::AccountForPosition => Ok(36usize.saturating_add(primary_size)),
+                MakinaDispatchSpec::ManagePosition { paired_accounting } => {
+                    let acct_size = paired_accounting.as_ref().map_or_else(
+                        || caliber_instruction_abi_size(0, 0, 0, 0, 0, 0),
+                        |paired| {
+                            let paired_state_tail = paired.state.iter().fold(0usize, |acc, slot| {
+                                acc.saturating_add(32)
+                                    .saturating_add(abi_padded_len(slot.len()))
+                            });
+                            caliber_instruction_abi_size(
+                                paired.affected_tokens.len(),
+                                paired.position_tokens.len(),
+                                paired.commands.len(),
+                                paired.state.len(),
+                                paired_state_tail,
+                                paired.merkle_proof.len(),
+                            )
+                        },
+                    );
+                    Ok(68usize
+                        .saturating_add(primary_size)
+                        .saturating_add(acct_size))
+                }
+                MakinaDispatchSpec::Harvest { swap_orders } => {
+                    if swap_orders.iter().any(|order| {
+                        !order.input_amount.is_zero() && order.min_output_amount.is_zero()
+                    }) {
+                        return Err(LoweringError::PolicyViolation {
+                            code: DiagCode::E5005,
+                            detail: String::from(
+                                "Makina Harvest swap order with nonzero input requires a positive min_output_amount floor",
+                            ),
+                        });
+                    }
+                    let orders_tails = swap_orders.iter().fold(0usize, |acc, order| {
+                        acc.saturating_add(224)
+                            .saturating_add(abi_padded_len(order.data.len()))
+                    });
+                    let orders_size = 32usize
+                        .saturating_add(swap_orders.len().saturating_mul(32))
+                        .saturating_add(orders_tails);
+                    Ok(68usize
+                        .saturating_add(primary_size)
+                        .saturating_add(orders_size))
+                }
+                MakinaDispatchSpec::ManageFlashLoan { .. } => Err(LoweringError::InvalidCallSpec(
+                    "manageFlashLoan cannot be dispatched as a standalone top-level transaction; invoke it inside an active flash-loan callback initiated by managePosition (M1)"
+                        .to_owned(),
+                )),
+            }
+        }
+    }
 }
 
 /// Seals holder-originated transactions including all funding calls.
@@ -611,7 +722,17 @@ fn prepare_private(
             "private Multicall settlement requires a distinct executor",
         ));
     };
-    let (mut routed, mut terminal) = start_atomic_program(plan, guard, &output_floors)?;
+    let extra_calls = calls
+        .len()
+        .saturating_add(intermediate_checks.len().saturating_mul(2))
+        .saturating_add(1);
+    let (mut routed, mut terminal) = start_atomic_program(
+        plan,
+        guard,
+        &output_floors,
+        Some(plan.executor),
+        extra_calls,
+    )?;
     // Only leg-local captures are re-used here. They never become cumulative terminal floors.
     let mut checks = intermediate_checks.into_iter().peekable();
     for (index, call) in calls.into_iter().enumerate() {
@@ -634,8 +755,7 @@ fn prepare_private(
     terminal
         .snapshotBalanceDeltas
         .push(delta(root, plan.executor, U256::ZERO));
-    routed.insert(0, snapshot(guard, plan.executor, &[root]));
-    Ok(finish_program(routed, guard, terminal))
+    Ok(finish_program(routed, guard, &terminal))
 }
 
 /// Builds the exact routed VM commands' inputs, including guard and all funding calls. To derive
@@ -669,7 +789,8 @@ pub fn prepare_vm_swap_batch(
         min_amount_out: terminal_amount,
         requires_external_guard: true,
     };
-    let (mut calls, mut terminal) = start_atomic_program(plan, config.guard, &[holder_floor])?;
+    let (mut calls, mut terminal) =
+        start_atomic_program(plan, config.guard, &[holder_floor], None, 0)?;
     let root = erc20_addr(plan.token_in, 0)?;
     let mut piped_outputs = BTreeSet::new();
     for (index, leg) in plan.legs.iter().enumerate() {
@@ -836,7 +957,7 @@ pub fn prepare_vm_swap_batch(
     }
 
     sweep_static_residuals(plan, &ledger, &mut calls);
-    Ok(finish_program(calls, config.guard, terminal))
+    Ok(finish_program(calls, config.guard, &terminal))
 }
 
 fn can_pipe(
@@ -963,6 +1084,8 @@ fn start_atomic_program(
     plan: &SwapBatchPlan<'_>,
     guard: Address,
     floors: &[SwapOutputFloor],
+    leading_root_snapshot_account: Option<Address>,
+    extra_call_cap: usize,
 ) -> Result<(Vec<LoweringCall>, SnapshotPostConditionBundle), LoweringError> {
     if plan.deadline == 0 || plan.total_amount_in == U256::MAX {
         return Err(invalid(
@@ -970,7 +1093,15 @@ fn start_atomic_program(
         ));
     }
     let root = erc20_addr(plan.token_in, 0)?;
-    let mut calls = vec![snapshot(guard, plan.holder, &[root])];
+    let cap = 1usize
+        .saturating_add(usize::from(leading_root_snapshot_account.is_some()))
+        .saturating_add(floors.len())
+        .saturating_add(extra_call_cap);
+    let mut calls = Vec::with_capacity(cap);
+    if let Some(account) = leading_root_snapshot_account {
+        calls.push(snapshot(guard, account, &[root]));
+    }
+    calls.push(snapshot(guard, plan.holder, &[root]));
     let mut terminal = SnapshotPostConditionBundle {
         deadline: U256::from(plan.deadline),
         snapshotMaxSpends: vec![SnapshotMaxSpendCheck {
@@ -1043,7 +1174,7 @@ fn guard_assertion(guard: Address, selector: [u8; 4], data: &[u8]) -> LoweringCa
 fn finish_program(
     mut calls: Vec<LoweringCall>,
     address: Address,
-    terminal: SnapshotPostConditionBundle,
+    terminal: &SnapshotPostConditionBundle,
 ) -> RoutedSwapProgram {
     let min_output_check_count = u32::try_from(
         terminal
@@ -1052,13 +1183,18 @@ fn finish_program(
             .saturating_add(terminal.snapshotBalanceDeltas.len()),
     )
     .unwrap_or(u32::MAX);
-    let data = assertSnapshotPostConditionsCall { bundle: terminal }.abi_encode();
-    let guard_call = guard_assertion(address, assertSnapshotPostConditionsCall::SELECTOR, &data);
-    calls.push(guard_assertion(
-        address,
-        assertSnapshotPostConditionsCall::SELECTOR,
-        &data,
-    ));
+    let tail = Bytes::from(terminal.abi_encode_params());
+    let build_guard_call = |data: Bytes| {
+        let mut call = build_call(
+            address,
+            assertSnapshotPostConditionsCall::SELECTOR,
+            vec![pinned_dynamic_tail(data, CallArgRole::GenericStaticWord)],
+        );
+        call.call_kind = CallKind::StaticCall;
+        call
+    };
+    let guard_call = build_guard_call(tail.slice(..));
+    calls.push(build_guard_call(tail));
     RoutedSwapProgram {
         calls,
         guard: PostConditionGuardSpec {

@@ -415,7 +415,7 @@
           "strategy"
         ],
         "summary": "Strictly zero-custody unsigned EIP-1559 transaction assembly endpoint (`POST /v1/execute`).",
-        "description": "**INV-CLI-06 HARD ENFORCEMENT:**\n- Inspects the raw JSON payload BEFORE deserialization and rejects ANY private key, mnemonic,\n  seed phrase, keystore, or passphrase field with HTTP `400` (`HPM-E5005`).\n- Cryptographically verifies `SimulationCertificate::verify_authenticated_binding(execution_id,\n  approval_digest)` (`FC-01`) and ensures the certificate is NOT expired (`HPM-E7003`).\n- Verifies byte-identity against the server-cached lowered bundle and returns strictly\n  **unsigned EIP-1559 transaction payloads** for offline, hardware wallet, EIP-1193, or CLI\n  `hpm execute` signing!\n\n# Errors\n\nReturns [`ApiError::ZeroCustodyViolation`] (`400`, `HPM-E5005`) if any secret-material key is\npresent, [`ApiError::BadRequest`] on malformed JSON, [`ApiError::NotFound`] if `execution_id`\nis unknown, or [`ApiError::ApprovalRejected`] (`422`, `HPM-E7003`/`HPM-E8010`) on expired or\ntampered certificates.",
+        "description": "**INV-CLI-06 HARD ENFORCEMENT:**\n- Inspects the raw JSON payload BEFORE deserialization via the zero-allocation streaming\n  [`scan_json_bytes_for_forbidden_custody_field`] scanner (reusing the middleware's\n  [`ZeroCustodyVerified`] marker when routed through `build_router`, or scanning directly when\n  invoked standalone) and rejects ANY private key, mnemonic, seed phrase, keystore, or\n  passphrase field with HTTP `400` (`HPM-CUSTODY-REJECTED`).\n- Cryptographically verifies `SimulationCertificate::verify_authenticated_binding(execution_id,\n  approval_digest)` (`FC-01`) and ensures the certificate is NOT expired (`HPM-E7003`).\n- Verifies byte-identity against the server-cached lowered bundle and returns strictly\n  **unsigned EIP-1559 transaction payloads** for offline, hardware wallet, EIP-1193, or CLI\n  `hpm execute` signing!\n\n# Errors\n\nReturns [`ApiError::ZeroCustodyViolation`] (`400`, `HPM-CUSTODY-REJECTED`) if any\nsecret-material key is present, [`ApiError::BadRequest`] on malformed JSON,\n[`ApiError::NotFound`] if `execution_id` is unknown, [`ApiError::ApprovalRejected`] (`422`,\n`HPM-E7003`/`HPM-E8010`) on expired or tampered certificates, or [`ApiError::Internal`] on\nserialization failure.",
         "operationId": "post_execute",
         "requestBody": {
           "content": {
@@ -579,7 +579,7 @@
           "portfolio"
         ],
         "summary": "Live & recursive nested claim-graph positions (`GET /v1/positions`).",
-        "description": "# Errors\n\nReturns [`ApiError::BadRequest`] if the optional `chain` query parameter is unrecognized.",
+        "description": "# Errors\n\nReturns [`ApiError::BadRequest`] if the optional `chain` query parameter is unrecognized, or\n[`ApiError::Internal`] if JSON serialization fails.",
         "operationId": "get_positions",
         "parameters": [
           {

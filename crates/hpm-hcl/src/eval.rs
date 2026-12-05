@@ -688,21 +688,69 @@ impl<'a> EvalScope<'a> {
             budget: self.budget,
         }
     }
+}
 
+/// Stack-buffered `"{prefix}_{raw}"` key avoiding heap allocation for identifiers up to 128 bytes.
+pub(crate) enum ScopedKey {
+    Stack { buf: [u8; 128], len: u8 },
+    Heap(String),
+}
+
+impl ScopedKey {
+    /// Formats `"{prefix}_{raw}"` on the stack when `<= 128` bytes, falling back to a `String`.
+    pub(crate) fn join_underscore(prefix: &str, raw: &str) -> Self {
+        let total = prefix.len().saturating_add(1).saturating_add(raw.len());
+        if let Ok(len_u8) = u8::try_from(total)
+            && total <= 128
+        {
+            let mut buf = [0u8; 128];
+            if let Some(p_dst) = buf.get_mut(..prefix.len()) {
+                p_dst.copy_from_slice(prefix.as_bytes());
+            }
+            if let Some(sep) = buf.get_mut(prefix.len()) {
+                *sep = b'_';
+            }
+            let raw_start = prefix.len().saturating_add(1);
+            if let Some(r_dst) = buf.get_mut(raw_start..total) {
+                r_dst.copy_from_slice(raw.as_bytes());
+            }
+            Self::Stack { buf, len: len_u8 }
+        } else {
+            let mut s = String::with_capacity(total);
+            s.push_str(prefix);
+            s.push('_');
+            s.push_str(raw);
+            Self::Heap(s)
+        }
+    }
+
+    /// Borrows the formatted UTF-8 key slice.
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Stack { buf, len } => buf
+                .get(..usize::from(*len))
+                .and_then(|bytes| core::str::from_utf8(bytes).ok())
+                .unwrap_or(""),
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+}
+
+impl EvalScope<'_> {
     pub(crate) fn lookup_scoped<'m, V>(
         &self,
         map: &'m BTreeMap<String, V>,
         raw: &str,
     ) -> Option<(&'m str, &'m V)> {
         if let Some(p) = self.active_prefix {
-            let key = format!("{p}_{raw}");
-            if let Some((k, v)) = map.get_key_value(&key) {
+            let key = ScopedKey::join_underscore(p, raw);
+            if let Some((k, v)) = map.get_key_value(key.as_str()) {
                 return Some((k.as_str(), v));
             }
         }
         if let Some(ns) = self.active_module_ns {
-            let key = format!("{ns}_{raw}");
-            if let Some((k, v)) = map.get_key_value(&key) {
+            let key = ScopedKey::join_underscore(ns, raw);
+            if let Some((k, v)) = map.get_key_value(key.as_str()) {
                 return Some((k.as_str(), v));
             }
         }
@@ -1558,14 +1606,20 @@ fn resolve_action_output_ref(
             if env.action_outputs.is_empty() {
                 return None;
             }
-            let key = (verb.to_owned(), action_name.to_owned(), out_name.to_owned());
-            env.action_outputs.get(&key).or_else(|| {
-                env.action_outputs.get(&(
-                    "action".to_owned(),
-                    action_name.to_owned(),
-                    out_name.to_owned(),
-                ))
-            })
+            let mut key = (
+                String::from(verb),
+                String::from(action_name),
+                String::from(out_name),
+            );
+            if let Some(found) = env.action_outputs.get(&key) {
+                return Some(found);
+            }
+            if verb != "action" {
+                key.0.clear();
+                key.0.push_str("action");
+                return env.action_outputs.get(&key);
+            }
+            None
         });
     let Some(slot) = slot else {
         diagnostics.push(unresolved_diag(

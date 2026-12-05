@@ -17,7 +17,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::{Address, B256, U256};
 #[cfg(feature = "execution")]
@@ -562,7 +562,8 @@ pub struct HpmRuntime {
     config: RuntimeConfig,
     registry: Arc<ContractRegistry>,
     erpc: Option<Arc<ErpcClient>>,
-    fork_erpc: Option<Arc<ErpcClient>>,
+    fork_erpc: OnceLock<Arc<ErpcClient>>,
+    fork_erpc_init: Mutex<()>,
     indexer_store: Option<Arc<IndexerStore>>,
     saga_store: Option<Arc<CrossChainSagaStore>>,
     #[cfg(feature = "execution")]
@@ -576,7 +577,7 @@ impl fmt::Debug for HpmRuntime {
         let mut dbg = f.debug_struct("HpmRuntime");
         dbg.field("config", &self.config)
             .field("has_erpc", &self.erpc.is_some())
-            .field("has_fork_erpc", &self.fork_erpc.is_some())
+            .field("has_fork_erpc", &self.fork_erpc.get().is_some())
             .field("has_indexer_store", &self.indexer_store.is_some())
             .field("has_saga_store", &self.saga_store.is_some());
         #[cfg(feature = "execution")]
@@ -593,7 +594,8 @@ impl HpmRuntime {
             config,
             registry,
             erpc: None,
-            fork_erpc: None,
+            fork_erpc: OnceLock::new(),
+            fork_erpc_init: Mutex::new(()),
             indexer_store: None,
             saga_store: None,
             #[cfg(feature = "execution")]
@@ -614,7 +616,7 @@ impl HpmRuntime {
     /// runtime so live REVM fork DBs reuse a single isolated HTTP client without cloning config.
     #[must_use]
     pub fn with_fork_erpc(mut self, fork_erpc: Arc<ErpcClient>) -> Self {
-        self.fork_erpc = Some(fork_erpc);
+        self.fork_erpc = OnceLock::from(fork_erpc);
         self
     }
 
@@ -740,46 +742,64 @@ impl HpmRuntime {
     /// Returns [`RuntimeError::MissingComponent`] if `erpc` is not attached, or
     /// [`RuntimeError::Sim`] if spawning the fork DB bridge fails.
     pub fn build_live_fork_db(&self, header: SnapshotHeader) -> Result<SimBackendDb, RuntimeError> {
-        let dedicated_erpc = if let Some(ref fork_erpc) = self.fork_erpc {
-            Arc::clone(fork_erpc)
-        } else {
-            let erpc = self
-                .erpc
-                .as_deref()
-                .ok_or(RuntimeError::MissingComponent("erpc"))?;
-            // Build a single-chain dedicated `ErpcClient` for `header.chain` so `ErpcForkDb`'s
-            // OS-thread Tokio runtime owns an independent `reqwest` HTTP pool (`SPEC-03 §2.2`).
-            let cfg = erpc.config();
-            let raw_url =
-                cfg.endpoints()
-                    .get(&header.chain)
-                    .ok_or(RuntimeError::InvalidRequest(Cow::Borrowed(
-                        "no configured eRPC endpoint for requested fork header chain",
-                    )))?;
+        let dedicated_erpc = self.resolve_fork_erpc(header.chain)?;
+        let fork_db = ErpcForkDb::new(dedicated_erpc, header, BTreeMap::new())?;
+        Ok(SimBackendDb::ErpcFork(fork_db))
+    }
+
+    fn resolve_fork_erpc(&self, chain: Chain) -> Result<Arc<ErpcClient>, RuntimeError> {
+        if let Some(fork_erpc) = self.fork_erpc.get() {
+            if !fork_erpc.config().endpoints().contains_key(&chain) {
+                return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
+                    "no configured eRPC endpoint for requested fork header chain",
+                )));
+            }
+            return Ok(Arc::clone(fork_erpc));
+        }
+        let erpc = self
+            .erpc
+            .as_deref()
+            .ok_or(RuntimeError::MissingComponent("erpc"))?;
+        let cfg = erpc.config();
+        if !cfg.endpoints().contains_key(&chain) {
+            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
+                "no configured eRPC endpoint for requested fork header chain",
+            )));
+        }
+        let _init_guard = self.fork_erpc_init.lock();
+        if let Some(fork_erpc) = self.fork_erpc.get() {
+            return Ok(Arc::clone(fork_erpc));
+        }
+        // Build ONE shared dedicated `ErpcClient` covering all configured endpoints so
+        // `ErpcForkDb`'s OS-thread Tokio runtime owns an independent `reqwest` HTTP pool
+        // (`SPEC-03 §2.2`, avoiding single-threaded reactor deadlocks) while reusing the TLS
+        // store, TCP connection pool, and `code_cache` across all pinned simulations.
+        let mut endpoints = BTreeMap::new();
+        for (&endpoint_chain, raw_url) in cfg.endpoints() {
             let parsed_url = Url::parse(raw_url.as_str()).map_err(|_| {
                 RuntimeError::InvalidRequest(Cow::Borrowed(
                     "failed parsing configured eRPC endpoint URL for fork DB",
                 ))
             })?;
-            let mut single_endpoint = BTreeMap::new();
-            single_endpoint.insert(header.chain, parsed_url);
-            let policy = match cfg.policy() {
-                ErpcEndpointPolicy::LoopbackOrClusterInternal => {
-                    ErpcEndpointPolicy::LoopbackOrClusterInternal
+            endpoints.insert(endpoint_chain, parsed_url);
+        }
+        let policy = match cfg.policy() {
+            ErpcEndpointPolicy::LoopbackOrClusterInternal => {
+                ErpcEndpointPolicy::LoopbackOrClusterInternal
+            }
+            ErpcEndpointPolicy::AllowlistedHosts(hosts) => {
+                let mut owned = BTreeSet::new();
+                for host in hosts {
+                    owned.insert(String::from(host.as_str()));
                 }
-                ErpcEndpointPolicy::AllowlistedHosts(hosts) => {
-                    let mut owned = BTreeSet::new();
-                    for host in hosts {
-                        owned.insert(String::from(host.as_str()));
-                    }
-                    ErpcEndpointPolicy::AllowlistedHosts(owned)
-                }
-            };
-            let single_cfg = ErpcConfig::from_endpoints(single_endpoint, policy, cfg.path_mode())?;
-            Arc::new(ErpcClient::new(single_cfg)?)
+                ErpcEndpointPolicy::AllowlistedHosts(owned)
+            }
         };
-        let fork_db = ErpcForkDb::new(dedicated_erpc, header, BTreeMap::new())?;
-        Ok(SimBackendDb::ErpcFork(fork_db))
+        let fork_cfg = ErpcConfig::from_endpoints(endpoints, policy, cfg.path_mode())?
+            .with_timeouts(cfg.connect_timeout(), cfg.request_timeout());
+        let built = Arc::new(ErpcClient::new(fork_cfg)?);
+        let _ = self.fork_erpc.set(Arc::clone(&built));
+        Ok(built)
     }
 
     /// Synchronizes the active [`PoolSnapshot`] for `chain` to the latest canonical head via
@@ -891,7 +911,12 @@ impl HpmRuntime {
                 .router
                 .lock()
                 .candidate_pools_for_hydration(&snapshot, route_request)?;
-            if !candidate_pools.is_empty() {
+            if route_validation::snapshot_needs_candidate_hydration(
+                &snapshot,
+                &candidate_pools,
+                DEFAULT_ACTIVE_TICK_WINDOW_WORDS,
+                DEFAULT_ACTIVE_BIN_WINDOW,
+            ) {
                 let client = self
                     .erpc
                     .as_deref()
@@ -5062,6 +5087,59 @@ mod venue_resolution_tests {
                 router: pool_bal2,
                 wire_kind: ShiftedWireKind::CowAmm,
             }
+        );
+    }
+
+    #[test]
+    fn build_live_fork_db_caches_and_reuses_dedicated_erpc_client() {
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::{ErpcClient, ErpcConfig, HpmRuntime, RuntimeConfig, RuntimeError};
+
+        let base = AssetId::native(Chain::Base);
+        let config = RuntimeConfig::strict_defaults(base).expect("runtime config");
+        let contracts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let registry = Arc::new(ContractRegistry::load_from_dir(&contracts_dir).expect("registry"));
+        let connect_timeout = Duration::from_secs(7);
+        let request_timeout = Duration::from_secs(19);
+        let erpc_cfg = ErpcConfig::from_base_url("http://127.0.0.1:4000", &[Chain::Base])
+            .expect("erpc config")
+            .with_timeouts(connect_timeout, request_timeout);
+        let erpc = Arc::new(ErpcClient::new(erpc_cfg).expect("erpc client"));
+        let runtime = HpmRuntime::new(config, registry).with_erpc(Arc::clone(&erpc));
+
+        let first = runtime
+            .resolve_fork_erpc(Chain::Base)
+            .expect("first fork erpc");
+        let second = runtime
+            .resolve_fork_erpc(Chain::Base)
+            .expect("second fork erpc");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "subsequent fork DB constructions must reuse the cached dedicated ErpcClient"
+        );
+        assert!(
+            !Arc::ptr_eq(&first, &erpc),
+            "fork ErpcClient must stay isolated from self.erpc to avoid single-threaded reactor deadlocks"
+        );
+        assert_eq!(
+            first.config().connect_timeout(),
+            connect_timeout,
+            "cached fork ErpcClient must preserve connect_timeout"
+        );
+        assert_eq!(
+            first.config().request_timeout(),
+            request_timeout,
+            "cached fork ErpcClient must preserve request_timeout"
+        );
+        assert!(
+            matches!(
+                runtime.resolve_fork_erpc(Chain::EthereumMainnet),
+                Err(RuntimeError::InvalidRequest(_))
+            ),
+            "unconfigured chain must fail closed"
         );
     }
 }

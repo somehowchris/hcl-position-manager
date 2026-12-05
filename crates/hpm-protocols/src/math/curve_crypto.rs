@@ -374,8 +374,224 @@ fn positive(value: I512) -> Result<U512, ProtocolError> {
     U512::try_from(value).map_err(|_| UNSAFE_BALANCES)
 }
 
+const fn shl1_limbs(limbs: [u64; 8]) -> [u64; 8] {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = limbs;
+    [
+        a0 << 1,
+        (a1 << 1) | (a0 >> 63),
+        (a2 << 1) | (a1 >> 63),
+        (a3 << 1) | (a2 >> 63),
+        (a4 << 1) | (a3 >> 63),
+        (a5 << 1) | (a4 >> 63),
+        (a6 << 1) | (a5 >> 63),
+        (a7 << 1) | (a6 >> 63),
+    ]
+}
+
+const fn add_limbs(a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = a;
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = b;
+    let (r0, c0) = a0.overflowing_add(b0);
+    let (s1, c1a) = a1.overflowing_add(b1);
+    let (r1, c1b) = s1.overflowing_add(if c0 { 1 } else { 0 });
+    let (s2, c2a) = a2.overflowing_add(b2);
+    let (r2, c2b) = s2.overflowing_add(if c1a || c1b { 1 } else { 0 });
+    let (s3, c3a) = a3.overflowing_add(b3);
+    let (r3, c3b) = s3.overflowing_add(if c2a || c2b { 1 } else { 0 });
+    let (s4, c4a) = a4.overflowing_add(b4);
+    let (r4, c4b) = s4.overflowing_add(if c3a || c3b { 1 } else { 0 });
+    let (s5, c5a) = a5.overflowing_add(b5);
+    let (r5, c5b) = s5.overflowing_add(if c4a || c4b { 1 } else { 0 });
+    let (s6, c6a) = a6.overflowing_add(b6);
+    let (r6, c6b) = s6.overflowing_add(if c5a || c5b { 1 } else { 0 });
+    let (s7, _) = a7.overflowing_add(b7);
+    let (r7, _) = s7.overflowing_add(if c6a || c6b { 1 } else { 0 });
+    [r0, r1, r2, r3, r4, r5, r6, r7]
+}
+
+const fn pow10_u512_const(mut exp: usize) -> U512 {
+    let mut acc = [1u64, 0, 0, 0, 0, 0, 0, 0];
+    while exp > 0 {
+        let x2 = shl1_limbs(acc);
+        let x4 = shl1_limbs(x2);
+        let x8 = shl1_limbs(x4);
+        acc = add_limbs(x8, x2);
+        exp -= 1;
+    }
+    U512::from_limbs(acc)
+}
+
+const fn pow10_i512_const(exp: usize) -> I512 {
+    I512::from_raw(pow10_u512_const(exp))
+}
+
+/// Compile-time powers of 10 (`10^0..=10^48`) as `U512` for zero-cost threshold comparisons.
+const POW10_U512: [U512; 49] = [
+    pow10_u512_const(0),
+    pow10_u512_const(1),
+    pow10_u512_const(2),
+    pow10_u512_const(3),
+    pow10_u512_const(4),
+    pow10_u512_const(5),
+    pow10_u512_const(6),
+    pow10_u512_const(7),
+    pow10_u512_const(8),
+    pow10_u512_const(9),
+    pow10_u512_const(10),
+    pow10_u512_const(11),
+    pow10_u512_const(12),
+    pow10_u512_const(13),
+    pow10_u512_const(14),
+    pow10_u512_const(15),
+    pow10_u512_const(16),
+    pow10_u512_const(17),
+    pow10_u512_const(18),
+    pow10_u512_const(19),
+    pow10_u512_const(20),
+    pow10_u512_const(21),
+    pow10_u512_const(22),
+    pow10_u512_const(23),
+    pow10_u512_const(24),
+    pow10_u512_const(25),
+    pow10_u512_const(26),
+    pow10_u512_const(27),
+    pow10_u512_const(28),
+    pow10_u512_const(29),
+    pow10_u512_const(30),
+    pow10_u512_const(31),
+    pow10_u512_const(32),
+    pow10_u512_const(33),
+    pow10_u512_const(34),
+    pow10_u512_const(35),
+    pow10_u512_const(36),
+    pow10_u512_const(37),
+    pow10_u512_const(38),
+    pow10_u512_const(39),
+    pow10_u512_const(40),
+    pow10_u512_const(41),
+    pow10_u512_const(42),
+    pow10_u512_const(43),
+    pow10_u512_const(44),
+    pow10_u512_const(45),
+    pow10_u512_const(46),
+    pow10_u512_const(47),
+    pow10_u512_const(48),
+];
+
+/// Compile-time powers of 10 (`10^0..=10^48`) as `I512` avoiding runtime `U512::pow`.
+const POW10_I512: [I512; 49] = [
+    pow10_i512_const(0),
+    pow10_i512_const(1),
+    pow10_i512_const(2),
+    pow10_i512_const(3),
+    pow10_i512_const(4),
+    pow10_i512_const(5),
+    pow10_i512_const(6),
+    pow10_i512_const(7),
+    pow10_i512_const(8),
+    pow10_i512_const(9),
+    pow10_i512_const(10),
+    pow10_i512_const(11),
+    pow10_i512_const(12),
+    pow10_i512_const(13),
+    pow10_i512_const(14),
+    pow10_i512_const(15),
+    pow10_i512_const(16),
+    pow10_i512_const(17),
+    pow10_i512_const(18),
+    pow10_i512_const(19),
+    pow10_i512_const(20),
+    pow10_i512_const(21),
+    pow10_i512_const(22),
+    pow10_i512_const(23),
+    pow10_i512_const(24),
+    pow10_i512_const(25),
+    pow10_i512_const(26),
+    pow10_i512_const(27),
+    pow10_i512_const(28),
+    pow10_i512_const(29),
+    pow10_i512_const(30),
+    pow10_i512_const(31),
+    pow10_i512_const(32),
+    pow10_i512_const(33),
+    pow10_i512_const(34),
+    pow10_i512_const(35),
+    pow10_i512_const(36),
+    pow10_i512_const(37),
+    pow10_i512_const(38),
+    pow10_i512_const(39),
+    pow10_i512_const(40),
+    pow10_i512_const(41),
+    pow10_i512_const(42),
+    pow10_i512_const(43),
+    pow10_i512_const(44),
+    pow10_i512_const(45),
+    pow10_i512_const(46),
+    pow10_i512_const(47),
+    pow10_i512_const(48),
+];
+
+#[inline]
 fn pow10(exp: usize) -> I512 {
-    I512::from_raw(U512::from(10).pow(U512::from(exp)))
+    POW10_I512
+        .get(exp)
+        .copied()
+        .unwrap_or_else(|| I512::from_raw(U512::from(10u64).pow(U512::from(exp))))
+}
+
+#[inline]
+fn pow10_u512(exp: usize) -> U512 {
+    POW10_U512
+        .get(exp)
+        .copied()
+        .unwrap_or_else(|| U512::from(10u64).pow(U512::from(exp)))
+}
+
+/// O(1) `bit_len()`-guided divisor lookup matching the descending exponent table in `Cubic::scaled`.
+fn cubic_scale_divisor(threshold: U512, flavor: CryptoFlavor) -> I512 {
+    let bits = threshold.bit_len();
+    // 2^66 < 10^20 < 2^67; 2^159 < 10^48 < 2^160.
+    if bits <= 66 {
+        return I512::ONE;
+    }
+    if bits >= 161 {
+        return pow10(30);
+    }
+    // 1233 / 4096 = 0.301025390625 <= log10(2), so floor(log10(threshold)) in {est_dec, est_dec + 1}.
+    let est_dec = (bits.saturating_sub(1).saturating_mul(1233)) >> 12;
+    let max_dec = est_dec.saturating_add(1).min(48);
+    match flavor {
+        CryptoFlavor::Three => {
+            // Thresholds: 48, 44, 40, 36, 32, 28, 24, 20.
+            let hi = (max_dec / 4) * 4;
+            if hi >= 20 && threshold > pow10_u512(hi) {
+                return pow10(hi - 18);
+            }
+            if hi >= 24 {
+                let lo = hi - 4;
+                if threshold > pow10_u512(lo) {
+                    return pow10(lo - 18);
+                }
+            }
+        }
+        CryptoFlavor::Two => {
+            // Thresholds: 48, 46, 44, 42, 40, 38, 36, 34, 32, 30, 28, 26, 24, 20 (note gap at 22).
+            let raw_hi = max_dec & !1;
+            let hi = if raw_hi == 22 { 20 } else { raw_hi };
+            if hi >= 20 && threshold > pow10_u512(hi) {
+                return pow10(hi - 18);
+            }
+            let prev = match hi.cmp(&24) {
+                core::cmp::Ordering::Equal => 20,
+                core::cmp::Ordering::Greater => hi - 2,
+                core::cmp::Ordering::Less => 0,
+            };
+            if prev >= 20 && threshold > pow10_u512(prev) {
+                return pow10(prev - 18);
+            }
+        }
+    }
+    I512::ONE
 }
 
 fn twocrypto_coefficients(
@@ -454,15 +670,7 @@ impl Cubic {
                 .min(delta1.unsigned_abs())
                 .min(self.a.unsigned_abs())
         };
-        let exponents: &[usize] = if matches!(flavor, CryptoFlavor::Three) {
-            &[48, 44, 40, 36, 32, 28, 24, 20]
-        } else {
-            &[48, 46, 44, 42, 40, 38, 36, 34, 32, 30, 28, 26, 24, 20]
-        };
-        let divisor = exponents
-            .iter()
-            .find(|&&exp| threshold > pow10(exp).unsigned_abs())
-            .map_or(I512::ONE, |&exp| pow10(exp - 18));
+        let divisor = cubic_scale_divisor(threshold, flavor);
         let (mult, div) = if matches!(flavor, CryptoFlavor::Two) {
             (I512::ONE, I512::ONE)
         } else if self.a.unsigned_abs() > self.b.unsigned_abs() {
@@ -802,4 +1010,60 @@ pub fn quote_curve_crypto_exchange_at_time(
         new_balance_in,
         new_balance_out,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::U512;
+
+    use super::{CryptoFlavor, POW10_I512, POW10_U512, cubic_scale_divisor, pow10};
+    use crate::math::fixed::I512;
+
+    fn ref_cubic_scale_divisor(threshold: U512, flavor: CryptoFlavor) -> I512 {
+        let exponents: &[usize] = if matches!(flavor, CryptoFlavor::Three) {
+            &[48, 44, 40, 36, 32, 28, 24, 20]
+        } else {
+            &[48, 46, 44, 42, 40, 38, 36, 34, 32, 30, 28, 26, 24, 20]
+        };
+        exponents
+            .iter()
+            .find(|&&exp| threshold > U512::from(10u64).pow(U512::from(exp)))
+            .map_or(I512::ONE, |&exp| {
+                I512::from_raw(U512::from(10u64).pow(U512::from(exp - 18)))
+            })
+    }
+
+    #[test]
+    fn pow10_const_tables_and_bit_len_scale_divisor_match_reference_exhaustively() {
+        for exp in 0usize..=48 {
+            let expected_u = U512::from(10u64).pow(U512::from(exp));
+            let expected_i = I512::from_raw(expected_u);
+            assert_eq!(POW10_U512.get(exp).copied().unwrap(), expected_u);
+            assert_eq!(POW10_I512.get(exp).copied().unwrap(), expected_i);
+            assert_eq!(pow10(exp), expected_i);
+        }
+
+        let mut samples: Vec<U512> = vec![U512::ZERO, U512::ONE];
+        for exp in 0usize..=50 {
+            let p = U512::from(10u64).pow(U512::from(exp));
+            samples.push(p.saturating_sub(U512::ONE));
+            samples.push(p);
+            samples.push(p + U512::ONE);
+        }
+        for bits in 0usize..=200 {
+            let p2 = U512::ONE << bits;
+            samples.push(p2.saturating_sub(U512::ONE));
+            samples.push(p2);
+            samples.push(p2 + U512::ONE);
+        }
+        for threshold in samples {
+            for flavor in [CryptoFlavor::Two, CryptoFlavor::Three] {
+                assert_eq!(
+                    cubic_scale_divisor(threshold, flavor),
+                    ref_cubic_scale_divisor(threshold, flavor),
+                    "divisor mismatch at threshold={threshold}"
+                );
+            }
+        }
+    }
 }

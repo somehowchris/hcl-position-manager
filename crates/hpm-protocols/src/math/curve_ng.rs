@@ -208,19 +208,31 @@ pub fn compute_d_with_precision(
         .ok_or(ProtocolError::InvalidParameters(
             "Curve Ann must be >= A_PRECISION",
         ))?;
+    let n_plus_one = n
+        .checked_add(one)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let term_s = if a_precision == 1 {
+        ann.checked_mul(sum)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+    } else {
+        mul_div_down(ann, sum, a_prec)?
+    };
+    let mut xp_n: SmallVec<[U256; MAX_STACK_COINS]> = SmallVec::with_capacity(n_usize);
+    for &x in xp {
+        xp_n.push(
+            x.checked_mul(n)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?,
+        );
+    }
 
     let mut d = sum;
     for _ in 0..MAX_NEWTON_ITERS {
         let mut d_p = d;
-        for &x in xp {
-            let denom = x
-                .checked_mul(n)
-                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        for &denom in &xp_n {
             d_p = mul_div_down(d_p, d, denom)?;
         }
         let d_prev = d;
         // D = (Ann * S / a_prec + D_P * N) * D / ((Ann - a_prec) * D / a_prec + (N + 1) * D_P)
-        let term_s = mul_div_down(ann, sum, a_prec)?;
         let term_dp_n = d_p
             .checked_mul(n)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
@@ -228,10 +240,13 @@ pub fn compute_d_with_precision(
             .checked_add(term_dp_n)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
 
-        let denom_a = mul_div_down(ann_minus, d, a_prec)?;
-        let n_plus_one = n
-            .checked_add(one)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let denom_a = if a_precision == 1 {
+            ann_minus
+                .checked_mul(d)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+        } else {
+            mul_div_down(ann_minus, d, a_prec)?
+        };
         let denom_b = n_plus_one
             .checked_mul(d_p)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
@@ -1032,5 +1047,36 @@ mod metapool_tests {
         assert_eq!(base_only.base_lp_total_supply, base.lp_total_supply);
         assert_eq!(base_only.meta_balances, meta_balances);
         assert!(quote_curve_metapool_underlying(&meta, 100, WAD, base, 0, 4, dx).is_err());
+    }
+
+    #[test]
+    fn compute_d_with_precision_hoisted_matches_unhoisted_for_all_precisions() {
+        let xp = [
+            U256::from(1_200_000u64) * WAD,
+            U256::from(950_000u64) * WAD,
+            U256::from(1_050_000u64) * WAD,
+        ];
+        for (amp, prec) in [(200u64, 1u64), (20_000, 100), (200_000, 1_000)] {
+            let fast = compute_d_with_precision(&xp, U256::from(amp), prec).unwrap();
+            let n = U256::from(3u64);
+            let ann = U256::from(amp) * n;
+            let a_prec = U256::from(prec);
+            let sum = xp.iter().copied().fold(U256::ZERO, |acc, x| acc + x);
+            let mut d = sum;
+            for _ in 0..MAX_NEWTON_ITERS {
+                let mut d_p = d;
+                for &x in &xp {
+                    d_p = mul_div_down(d_p, d, x * n).unwrap();
+                }
+                let d_prev = d;
+                let num = mul_div_down(ann, sum, a_prec).unwrap() + d_p * n;
+                let den = mul_div_down(ann - a_prec, d, a_prec).unwrap() + (n + U256::ONE) * d_p;
+                d = mul_div_down(num, d, den).unwrap();
+                if d.abs_diff(d_prev) <= U256::ONE {
+                    break;
+                }
+            }
+            assert_eq!(fast, d, "compute_d mismatch for amp={amp} prec={prec}");
+        }
     }
 }

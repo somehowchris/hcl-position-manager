@@ -163,7 +163,7 @@ impl ResourceAddress {
 
     /// Writes the display text into a canonical digest.
     pub fn write_canonical(&self, w: &mut CanonicalWriter) {
-        w.write_str(&self.to_string());
+        w.write_display(self);
     }
 
     /// Bytes of the display text after the shared `position.` prefix.
