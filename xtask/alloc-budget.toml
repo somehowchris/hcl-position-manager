@@ -21,7 +21,7 @@ hpm-domain        = { max_clones = 1 }
 hpm-exec          = { max_clones = 5 }   # tightened from 11 (-6 clones; Bytes::clone & zero-copy PBS fan-out)
 hpm-execution-ir  = { max_clones = 4 }   # tightened from 15 (-11 clones; flat CSR topo & zero-copy receipt decode)
 hpm-exex-core     = { max_clones = 0 }   # tightened from 10 (zero non-test clones; Phase-7 Wave P7-E)
-hpm-exex-indexer  = { max_clones = 8 }   # tightened from 10 (-2 clones; double-buffered working/spare snapshots)
+hpm-exex-indexer  = { max_clones = 3 }   # tightened from 10 (-7 clones; double-buffered snapshots & borrowed revert planning)
 hpm-exex-sentinel = { max_clones = 8 }   # tightened from 9 (-1 clone; inverted HotExitCache & warm counterfactuals)
 hpm-flow          = { max_clones = 31 }  # tightened from 53 (-22 clones; compacted FlowVertex & O(S+D) cursor netting)
 hpm-fork-proofs   = { max_clones = 1 }   # Gateway retains the request ID if the detached send fails.

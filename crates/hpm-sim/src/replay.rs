@@ -26,26 +26,32 @@ use std::sync::Arc;
 
 use alloy_consensus::transaction::{Recovered, SignerRecoverable, Transaction};
 use alloy_consensus::{EthereumTxEnvelope, TxEip1559, TxEip4844};
-use alloy_eips::eip2718::Decodable2718;
+use alloy_eips::eip2718::{Decodable2718, Encodable2718, Typed2718};
 use alloy_eips::eip2930::AccessList;
+use alloy_eips::eip7702::SignedAuthorization;
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, Log, TxKind, U256};
 use base_common_consensus::{DEPOSIT_TX_TYPE_ID, TxDeposit};
 use base_common_l1_fees::L1FeeParams;
 use evm2::bytecode::Bytecode as Evm2Bytecode;
 use evm2::ethereum::{TxEnvelope as Evm2TxEnvelope, ethereum_tx_registry};
 use evm2::evm::{
-    AccountInfo as Evm2AccountInfo, CacheDB, DatabaseRef as Evm2DatabaseRef, DbRef, TxResultExt,
+    AccountInfo as Evm2AccountInfo, BEACON_ROOTS_ADDRESS, CacheDB, DatabaseRef as Evm2DatabaseRef,
+    DbRef, ExecutedTx, HISTORY_STORAGE_ADDRESS, SystemTx, TxResultExt,
 };
-use evm2::interpreter::InstrStop;
-use evm2::{BaseEvmTypes, Evm, EvmFeatures, ExecutionConfig, Precompiles, Version};
+use evm2::interpreter::{InstrStop, Interpreter, Message, MessageResult};
+use evm2::{
+    BaseEvmTypes, Evm, EvmFeatures, EvmTypesHost, ExecutionConfig, Inspector, InspectorConfig,
+    Precompiles, SpecId, Version,
+};
 use parking_lot::Mutex;
 
 use crate::access_list::{
     AccessListMode, HpmAccessListInspector, cached_base_precompile_addresses,
 };
 use crate::base_b20_fallback::{
-    B20FallbackTxOutcome, B20FallbackTxRequest, execute_base_b20_fallback_tx,
-    execute_base_b20_fallback_view, is_base_native_precompile_address,
+    B20FallbackTxOutcome, B20FallbackTxRequest, compute_op_base_fork_transition_delta,
+    execute_base_b20_fallback_tx, execute_base_b20_fallback_view, execute_base_deposit_tx,
+    is_base_native_precompile_address,
 };
 use crate::chain_rules::{
     BASE_L1_BLOCK_PREDEPLOY, BaseSimContext, BaseUpgradeId, ChainSimulator,
@@ -739,6 +745,10 @@ impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
         self.chain_sim = chain_sim.share();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches read-only view across Ethereum, OP/Base, and Base B20 fallback with memory-limit enforcement"
+    )]
     pub(crate) fn static_view_bytes(
         &mut self,
         to: Address,
@@ -755,12 +765,15 @@ impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
                 to,
                 calldata,
                 DEFAULT_VIEW_GAS_LIMIT,
+                ctx.memory_limit_bytes,
                 true,
-            );
+            )
+            .map(|out| out.output);
         }
 
         let chain_id = self.chain_sim.chain().chain_id().0;
         *self.last_db_error.lock() = None;
+        let mut mem_insp = MemoryLimitOogInspector::default();
 
         let call_outcome: Result<(ViewCallOutput, bool), SimError> = match &mut self.engine {
             ViewOnlyEngine::Ethereum(view_evm) => {
@@ -772,12 +785,27 @@ impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
                     DEFAULT_VIEW_GAS_LIMIT,
                     0,
                 );
-                match view_evm.call_tx(&tx) {
-                    Ok(res) => classify_view_tx_result(res).map(|out| (out, false)),
-                    Err(err) => Err(SimError::from_evm2_handler_error(
-                        err,
-                        self.last_db_error.lock().take(),
-                    )),
+                match view_evm
+                    .transact_with_inspector(&tx, &mut mem_insp)
+                    .map(ExecutedTx::discard)
+                {
+                    Ok(res) => {
+                        if mem_insp.memory_limit_exceeded {
+                            Err(SimError::ResourceBudgetExceeded)
+                        } else {
+                            classify_view_tx_result(res).map(|out| (out, false))
+                        }
+                    }
+                    Err(err) => {
+                        if mem_insp.memory_limit_exceeded {
+                            Err(SimError::ResourceBudgetExceeded)
+                        } else {
+                            Err(SimError::from_evm2_handler_error(
+                                err,
+                                self.last_db_error.lock().take(),
+                            ))
+                        }
+                    }
                 }
             }
             ViewOnlyEngine::OpBase(view_evm) => {
@@ -789,12 +817,22 @@ impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
                     DEFAULT_VIEW_GAS_LIMIT,
                     0,
                 );
-                match view_evm.call_tx(&tx) {
-                    Ok(res) => classify_view_tx_result(res).map(|out| (out, false)),
+                view_evm.ext_mut().clear_current_tx();
+                let res = view_evm
+                    .transact_with_inspector(&tx, &mut mem_insp)
+                    .map(ExecutedTx::discard);
+                let b20_triggered = view_evm.ext().b20_fallback_triggered;
+                view_evm.ext_mut().clear_current_tx();
+                match res {
+                    Ok(res) => {
+                        if mem_insp.memory_limit_exceeded {
+                            Err(SimError::ResourceBudgetExceeded)
+                        } else {
+                            classify_view_tx_result(res).map(|out| (out, false))
+                        }
+                    }
                     Err(err) => {
-                        if SimError::is_b20_fallback_handler_error(&err)
-                            || view_evm.ext().b20_fallback_triggered
-                        {
+                        if SimError::is_b20_fallback_handler_error(&err) || b20_triggered {
                             Ok((
                                 ViewCallOutput {
                                     output: Bytes::new(),
@@ -802,6 +840,8 @@ impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
                                 },
                                 true,
                             ))
+                        } else if mem_insp.memory_limit_exceeded {
+                            Err(SimError::ResourceBudgetExceeded)
                         } else {
                             Err(SimError::from_evm2_handler_error(
                                 err,
@@ -822,8 +862,10 @@ impl<'a, B: SimStateRead> ViewOnlyEvmSession<'a, B> {
                 to,
                 calldata,
                 DEFAULT_VIEW_GAS_LIMIT,
+                ctx.memory_limit_bytes,
                 true,
-            );
+            )
+            .map(|out| out.output);
         }
         Ok(view_out.output)
     }
@@ -1231,20 +1273,26 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
     ///
     /// Returns [`SimError`] on transaction validation failure, database failure, or budget
     /// exhaustion.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "public replay API accepts owned Option<Bytes> for backward-compatible caller ergonomics"
-    )]
     pub fn execute_eth_tx(
         &mut self,
         tx: &Recovered<EthereumTxEnvelope<TxEip4844>>,
         raw_eip2718: Option<Bytes>,
         opts: ReplayOptions,
     ) -> Result<ReplayTxOutcome, SimError> {
+        // Price recovered rollup transactions from their exact signed EIP-2718 envelope
+        // (preserving signature, tx type, access list, and EIP-7702 authorizations) when raw
+        // bytes were not supplied explicitly.
+        let encoded_raw = match raw_eip2718 {
+            Some(raw) => Some(raw),
+            None if !matches!(self.chain_sim, ChainSimulator::EthereumMainnet(_)) => {
+                Some(Bytes::from(tx.inner().encoded_2718()))
+            }
+            None => None,
+        };
         let sender = tx.signer();
         let evm2_tx = Evm2TxEnvelope::from(tx.inner().clone());
         let recovered = Recovered::new_unchecked(evm2_tx, sender);
-        self.execute_recovered_evm2_tx(recovered, raw_eip2718.as_ref(), opts)
+        self.execute_recovered_evm2_tx(recovered, encoded_raw.as_ref(), opts)
     }
 
     /// Decodes and executes a raw EIP-2718 transaction byte slice (supporting Ethereum types
@@ -1363,18 +1411,19 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                 "Base B20 fallback view invoked on non-Base simulator".to_owned(),
             ));
         };
-        let output = execute_base_b20_fallback_view(
+        let view_out = execute_base_b20_fallback_view(
             ctx,
             &self.state_view(),
             caller,
             to,
             calldata,
             gas_limit,
+            self.tx_memory_limit,
             caller == DEFAULT_VIEW_CALLER,
         )?;
         Ok(ViewCallOutput {
-            output,
-            gas_used: 0,
+            output: view_out.output,
+            gas_used: view_out.gas_used,
         })
     }
 
@@ -1387,6 +1436,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         gas_limit: u64,
         caller_nonce: u64,
     ) -> Result<(ViewCallOutput, bool), SimError> {
+        let mut mem_insp = MemoryLimitOogInspector::default();
         match &mut self.engine {
             ReplayEngine::Ethereum {
                 view_evm: Some(view_evm),
@@ -1400,12 +1450,27 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                     gas_limit,
                     caller_nonce,
                 );
-                match view_evm.call_tx(&tx) {
-                    Ok(res) => classify_view_tx_result(res).map(|out| (out, false)),
-                    Err(err) => Err(SimError::from_evm2_handler_error(
-                        err,
-                        self.take_last_db_error(),
-                    )),
+                match view_evm
+                    .transact_with_inspector(&tx, &mut mem_insp)
+                    .map(ExecutedTx::discard)
+                {
+                    Ok(res) => {
+                        if mem_insp.memory_limit_exceeded {
+                            Err(SimError::ResourceBudgetExceeded)
+                        } else {
+                            classify_view_tx_result(res).map(|out| (out, false))
+                        }
+                    }
+                    Err(err) => {
+                        if mem_insp.memory_limit_exceeded {
+                            Err(SimError::ResourceBudgetExceeded)
+                        } else {
+                            Err(SimError::from_evm2_handler_error(
+                                err,
+                                self.take_last_db_error(),
+                            ))
+                        }
+                    }
                 }
             }
             ReplayEngine::OpBase {
@@ -1420,12 +1485,22 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                     gas_limit,
                     caller_nonce,
                 );
-                match view_evm.call_tx(&tx) {
-                    Ok(res) => classify_view_tx_result(res).map(|out| (out, false)),
+                view_evm.ext_mut().clear_current_tx();
+                let res = view_evm
+                    .transact_with_inspector(&tx, &mut mem_insp)
+                    .map(ExecutedTx::discard);
+                let b20_triggered = view_evm.ext().b20_fallback_triggered;
+                view_evm.ext_mut().clear_current_tx();
+                match res {
+                    Ok(res) => {
+                        if mem_insp.memory_limit_exceeded {
+                            Err(SimError::ResourceBudgetExceeded)
+                        } else {
+                            classify_view_tx_result(res).map(|out| (out, false))
+                        }
+                    }
                     Err(err) => {
-                        if SimError::is_b20_fallback_handler_error(&err)
-                            || view_evm.ext().b20_fallback_triggered
-                        {
+                        if SimError::is_b20_fallback_handler_error(&err) || b20_triggered {
                             Ok((
                                 ViewCallOutput {
                                     output: Bytes::new(),
@@ -1433,6 +1508,8 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                                 },
                                 true,
                             ))
+                        } else if mem_insp.memory_limit_exceeded {
+                            Err(SimError::ResourceBudgetExceeded)
                         } else {
                             Err(SimError::from_evm2_handler_error(
                                 err,
@@ -1448,12 +1525,29 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coordinates L2 tx-type validation, warm-engine B20 trigger reset, execution, and fallback dispatch"
+    )]
     fn execute_recovered_evm2_tx(
         &mut self,
         tx: Recovered<Evm2TxEnvelope>,
         raw_eip2718: Option<&Bytes>,
         opts: ReplayOptions,
     ) -> Result<ReplayTxOutcome, SimError> {
+        // Enforce L2 transaction-type rules before selecting either execution engine:
+        // Base and Optimism reject EIP-4844 blob transactions (type 3).
+        if matches!(
+            self.chain_sim,
+            ChainSimulator::BaseMainnet(_) | ChainSimulator::Optimism(_)
+        ) && tx.inner().as_eip4844().is_some()
+        {
+            return Err(SimError::InvalidTxEnv(format!(
+                "EIP-4844 blob transactions (type 3) are unsupported on {}",
+                self.chain_sim.chain()
+            )));
+        }
+
         self.ensure_tx_evm_config_for_opts(opts);
 
         if let ChainSimulator::BaseMainnet(ref base_ctx) = self.chain_sim
@@ -1503,6 +1597,9 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                 (res, (active_tx, None, None))
             }
             ReplayEngine::OpBase { tx_evm, .. } => {
+                // Clear per-tx fallback and FastLZ bookkeeping BEFORE pre-execution validation
+                // runs so an early validation error on tx N+1 can never inherit tx N's trigger.
+                tx_evm.ext_mut().clear_current_tx();
                 let chain_id = self.chain_sim.chain().chain_id().0;
                 let enveloped = raw_eip2718.map_or_else(
                     || placeholder_envelope_for_evm2_tx(&active_tx, chain_id),
@@ -1525,7 +1622,9 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                     |ext: OpBaseTxResultExt| (ext.l1_fee_wei, ext.operator_fee_wei),
                 );
                 let cached_flz = tx_evm.ext().active_fastlz_size;
-                if res.is_err() && tx_evm.ext().b20_fallback_triggered {
+                let b20_triggered = tx_evm.ext().b20_fallback_triggered;
+                tx_evm.ext_mut().clear_current_tx();
+                if res.is_err() && b20_triggered {
                     res = Ok(NativeRunOutcome::B20FallbackRequired);
                 }
                 let (op_inner, op_signer) = op_tx.into_parts();
@@ -1578,10 +1677,9 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
             || placeholder_envelope_for_evm2_tx(&tx, 42161),
             Bytes::clone,
         );
-        let gas_price = nitro.effective_gas_price(
-            tx.inner().max_fee_per_gas(),
-            tx.inner().max_priority_fee_per_gas().unwrap_or(0),
-        );
+        let max_fee = tx.inner().max_fee_per_gas();
+        let max_tip = tx.inner().max_priority_fee_per_gas().unwrap_or(max_fee);
+        let gas_price = nitro.effective_gas_price(max_fee, max_tip);
         let (posting_gas, posting_fee) = nitro.posting_charge(&envelope, gas_price)?;
         let remaining_gas = tx
             .inner()
@@ -1605,13 +1703,14 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         } else {
             ArbitrumTipPolicy::ZeroTips
         };
+        let base_fee = u128::from(nitro.l2.base_fee);
         if let ReplayEngine::Ethereum { tx_evm, .. } = &mut self.engine {
             tx_evm
                 .overlay_db_mut()
                 .insert_account_info(&caller, debited.to_evm2_no_code());
         }
         Ok(PreparedArbitrumTx {
-            tx: adjust_tx_for_arbitrum(tx, remaining_gas, tip_policy),
+            tx: adjust_tx_for_arbitrum(tx, remaining_gas, tip_policy, base_fee),
             posting_fee,
             saved_sender: Some((caller, current_sender)),
         })
@@ -1623,12 +1722,8 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         sender_override: Option<Address>,
         opts: ReplayOptions,
     ) -> Result<ReplayTxOutcome, SimError> {
-        let (chain_id, normal_block, zero_fee_block) = match &self.chain_sim {
-            ChainSimulator::BaseMainnet(ctx) | ChainSimulator::Optimism(ctx) => (
-                ctx.header.chain.chain_id().0,
-                ctx.build_op_base_block_env(false),
-                ctx.build_op_base_block_env(true),
-            ),
+        let ctx = match &self.chain_sim {
+            ChainSimulator::BaseMainnet(ctx) | ChainSimulator::Optimism(ctx) => ctx,
             other => {
                 return Err(SimError::InvalidTxEnv(format!(
                     "OP deposit transaction (0x7e) is unsupported on {}",
@@ -1636,71 +1731,148 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                 )));
             }
         };
-        let b20_detection = self.base_b20_detection();
         let deposit = TxDeposit::decode_2718_exact(raw_tx)
             .map_err(|err| SimError::InvalidTxEnv(format!("malformed OP deposit tx: {err}")))?;
         let caller = sender_override.unwrap_or(deposit.from);
-
-        self.ensure_tx_evm_config_for_opts(opts);
-        let prior_sender = self.state_view().basic_account(caller)?;
-        let sender_nonce = prior_sender.as_ref().map_or(0, |a| a.nonce);
-        let mint_wei = U256::from(deposit.mint);
-        let op_tx = build_op_deposit_envelope(chain_id, caller, sender_nonce, deposit);
-        self.clear_last_db_error();
-
-        let precompiles: &'static [Address] = if matches!(opts.access_list, AccessListMode::Enabled)
-        {
-            self.cached_precompile_exclusions()
+        let effective_memory_limit = if opts.memory_limit_bytes == 0 {
+            ctx.memory_limit_bytes
         } else {
-            &[]
+            opts.memory_limit_bytes
         };
-        let ReplayEngine::OpBase { tx_evm, .. } = &mut self.engine else {
-            return Err(SimError::EvmExecutionError(
-                "internal engine mismatch for OP deposit tx".to_owned(),
-            ));
-        };
-        if !mint_wei.is_zero() {
-            let mut minted = prior_sender
-                .as_ref()
-                .map_or_else(SimAccountInfo::empty, SimAccountInfo::without_code);
-            minted.balance = minted.balance.saturating_add(mint_wei);
-            tx_evm
-                .overlay_db_mut()
-                .insert_account_info(&caller, minted.to_evm2_no_code());
+        let raw_owned = Bytes::copy_from_slice(raw_tx);
+        let b20_outcome = execute_base_deposit_tx(
+            ctx,
+            &self.state_view(),
+            &deposit,
+            caller,
+            raw_owned,
+            opts.access_list,
+            opts.max_call_frames,
+            effective_memory_limit,
+        )?;
+        let outcome = convert_b20_outcome(b20_outcome, opts);
+        if matches!(opts.commit_mode, ReplayCommitMode::Commit) {
+            self.committed_delta.merge(&outcome.state_delta);
+            self.apply_delta_to_tx_and_view_evm(&outcome.state_delta);
+            self.bump_overlay_epoch();
+            self.view_synced_epoch = self.overlay_epoch;
         }
-        tx_evm.set_block(zero_fee_block);
-        let run_result = run_single_tx_on_evm(
-            tx_evm,
-            &op_tx,
-            opts,
-            b20_detection,
-            &mut self.hpm_inspector,
-            &mut self.al_inspector,
-            precompiles,
-            &[],
-            |_| (U256::ZERO, U256::ZERO),
-        );
-        tx_evm.set_block(normal_block);
-        if !mint_wei.is_zero()
-            && (matches!(opts.commit_mode, ReplayCommitMode::Discard)
-                || !matches!(run_result, Ok(NativeRunOutcome::Executed(_))))
-        {
-            restore_cached_account(tx_evm.overlay_db_mut(), caller, prior_sender);
+        Ok(outcome)
+    }
+
+    /// Applies block-start system transitions (`EIP-2935` parent block hash history, `EIP-4788`
+    /// parent beacon block root, and OP Stack / Base fork transitions such as Canyon
+    /// `Create2Deployer` and Denim `BaseTime`) directly into this session's committed overlay.
+    ///
+    /// System writes are immediately visible to subsequent transactions and views in this session
+    /// and are preserved in [`Self::committed_delta`] / [`Self::into_delta`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError`] if a system contract reverts/halts unexpectedly, if a mandatory fork
+    /// transition precondition is violated, or on backing database errors.
+    pub fn apply_block_start_system_transitions(
+        &mut self,
+        sys_ctx: BlockStartSystemContext,
+    ) -> Result<(), SimError> {
+        let eip2935_active = match &self.chain_sim {
+            ChainSimulator::EthereumMainnet(ctx) => ctx.spec_id.to_evm2().enables(SpecId::PRAGUE),
+            ChainSimulator::BaseMainnet(ctx) | ChainSimulator::Optimism(ctx) => {
+                ctx.upgrade.is_enabled_in(BaseUpgradeId::Isthmus)
+            }
+            ChainSimulator::ArbitrumOne(_) => false,
+        };
+        if eip2935_active {
+            let parent_hash = sys_ctx
+                .parent_block_hash
+                .unwrap_or_else(|| self.chain_sim.effective_parent_hash());
+            let has_code = match self.state_view().basic_account(HISTORY_STORAGE_ADDRESS) {
+                Ok(Some(info)) => !info.is_empty_code_hash(),
+                Ok(None) => false,
+                Err(SimError::MissingWitness { .. }) if sys_ctx.parent_block_hash.is_none() => {
+                    false
+                }
+                Err(err) => return Err(err),
+            };
+            if has_code {
+                self.run_system_call(
+                    HISTORY_STORAGE_ADDRESS,
+                    Bytes::copy_from_slice(parent_hash.as_slice()),
+                )?;
+            }
         }
 
-        match run_result {
-            Ok(NativeRunOutcome::Executed(outcome)) => {
-                if matches!(opts.commit_mode, ReplayCommitMode::Commit) {
-                    self.commit_tx_delta(&outcome.state_delta);
-                }
-                Ok(*outcome)
+        let eip4788_active = match &self.chain_sim {
+            ChainSimulator::EthereumMainnet(ctx) => ctx.spec_id.to_evm2().enables(SpecId::CANCUN),
+            ChainSimulator::BaseMainnet(ctx) | ChainSimulator::Optimism(ctx) => {
+                ctx.upgrade.is_enabled_in(BaseUpgradeId::Ecotone)
             }
-            Ok(NativeRunOutcome::B20FallbackRequired) => Err(SimError::EvmExecutionError(
-                "OP deposit transaction unexpectedly triggered Base B20 fallback".to_owned(),
-            )),
-            Ok(NativeRunOutcome::ResourceBudgetExceeded) => Err(SimError::ResourceBudgetExceeded),
-            Err(handler_err) => Err(SimError::from_evm2_handler_error(
-                handler_err,
+            ChainSimulator::ArbitrumOne(_) => false,
+        };
+        if eip4788_active && let Some(beacon_root) = sys_ctx.parent_beacon_block_root {
+            let has_code = match self.state_view().basic_account(BEACON_ROOTS_ADDRESS) {
+                Ok(Some(info)) => !info.is_empty_code_hash(),
+                Ok(None) => false,
+                Err(err) => return Err(err),
+            };
+            if has_code {
+                self.run_system_call(
+                    BEACON_ROOTS_ADDRESS,
+                    Bytes::copy_from_slice(beacon_root.as_slice()),
+                )?;
+            }
+        }
+
+        if let ChainSimulator::BaseMainnet(ref ctx) | ChainSimulator::Optimism(ref ctx) =
+            self.chain_sim
+        {
+            let fork_delta = compute_op_base_fork_transition_delta(ctx, &self.state_view())?;
+            if !fork_delta.is_empty() {
+                self.apply_overlay_delta(&fork_delta);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn run_system_call(&mut self, contract: Address, data: Bytes) -> Result<(), SimError> {
+        self.clear_last_db_error();
+        let sys_tx = SystemTx::new(contract, data);
+        let outcome = match &mut self.engine {
+            ReplayEngine::Ethereum { tx_evm, .. } => match tx_evm.system_call(sys_tx) {
+                Ok(executed) => {
+                    let mut delta = CoWStateDelta::new();
+                    let Ok(res) = executed.commit_with(&mut delta);
+                    Ok((res.status, res.stop, delta))
+                }
+                Err(err) => Err(err),
+            },
+            ReplayEngine::OpBase { tx_evm, .. } => {
+                tx_evm.ext_mut().clear_current_tx();
+                match tx_evm.system_call(sys_tx) {
+                    Ok(executed) => {
+                        let mut delta = CoWStateDelta::new();
+                        let Ok(res) = executed.commit_with(&mut delta);
+                        Ok((res.status, res.stop, delta))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        };
+        match outcome {
+            Ok((status, stop, delta)) => {
+                if !status {
+                    return Err(SimError::EvmExecutionError(format!(
+                        "block-start system call to {contract} failed: {stop:?}"
+                    )));
+                }
+                if !delta.is_empty() {
+                    self.commit_tx_delta(&delta);
+                }
+                Ok(())
+            }
+            Err(err) => Err(SimError::from_evm2_handler_error(
+                err,
                 self.take_last_db_error(),
             )),
         }
@@ -1787,7 +1959,8 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
             fastlz_size,
             opts.access_list,
             opts.max_call_frames,
-        );
+            opts.memory_limit_bytes,
+        )?;
         let b20_outcome = execute_base_b20_fallback_tx(ctx, &self.state_view(), req)?;
         let outcome = convert_b20_outcome(b20_outcome, opts);
         if matches!(opts.commit_mode, ReplayCommitMode::Commit) {
@@ -1916,21 +2089,57 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
     }
 }
 
+/// Inputs for block-start system transitions (`EIP-2935`, `EIP-4788`, and OP Stack / Base fork
+/// transitions such as Canyon `Create2Deployer` and Denim `BaseTime`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockStartSystemContext {
+    /// Optional `EIP-4788` parent beacon block root written to `BEACON_ROOTS_ADDRESS`.
+    pub parent_beacon_block_root: Option<B256>,
+    /// Optional explicit parent block hash written to `HISTORY_STORAGE_ADDRESS` (`EIP-2935`).
+    /// When `None`, derived automatically from [`ChainSimulator`].
+    pub parent_block_hash: Option<B256>,
+}
+
 /// Fast-path sequential overlay derivation over raw EIP-2718 transactions (`SPEC-14` / `SPEC-15`,
 /// OP 200ms Flashblocks Layer-1 derivation).
 ///
-/// Runs all transactions through a single warm uninspected [`Evm2ReplaySession`] with
-/// `LOG_COLLECTION` disabled and returns the accumulated [`CoWStateDelta`] with zero cloning.
+/// Applies block-start system transitions (`EIP-2935`, `EIP-4788`, and OP Stack / Base fork
+/// transitions including Denim `BaseTime`) before replaying `raw_txs` through a single warm
+/// uninspected [`Evm2ReplaySession`] with `LOG_COLLECTION` disabled and returns the accumulated
+/// [`CoWStateDelta`] (including system writes) with zero cloning.
 ///
 /// # Errors
 ///
-/// Returns [`SimError`] if any transaction fails decoding, validation, resource limits, or base
-/// state reads.
+/// Returns [`SimError`] if block-start system transitions or any transaction fail decoding,
+/// validation, resource limits, or base state reads.
 pub fn derive_subblock_overlay<B: SimStateRead>(
     chain_sim: &ChainSimulator,
     base: &B,
     raw_txs: &[Bytes],
     memory_limit_bytes: u64,
+) -> Result<CoWStateDelta, SimError> {
+    derive_subblock_overlay_with_system_context(
+        chain_sim,
+        base,
+        raw_txs,
+        memory_limit_bytes,
+        BlockStartSystemContext::default(),
+    )
+}
+
+/// Variant of [`derive_subblock_overlay`] accepting an explicit [`BlockStartSystemContext`]
+/// (such as the `EIP-4788` parent beacon block root) applied before transaction 0 of the block.
+///
+/// # Errors
+///
+/// Returns [`SimError`] if block-start system transitions or any transaction fail decoding,
+/// validation, resource limits, or base state reads.
+pub fn derive_subblock_overlay_with_system_context<B: SimStateRead>(
+    chain_sim: &ChainSimulator,
+    base: &B,
+    raw_txs: &[Bytes],
+    memory_limit_bytes: u64,
+    sys_ctx: BlockStartSystemContext,
 ) -> Result<CoWStateDelta, SimError> {
     let effective_limit = if memory_limit_bytes == 0 {
         chain_sim.memory_limit_bytes()
@@ -1939,11 +2148,50 @@ pub fn derive_subblock_overlay<B: SimStateRead>(
     };
     let sim = chain_sim.share().with_memory_limit_bytes(effective_limit);
     let mut session = Evm2ReplaySession::new(sim, base);
+    session.apply_block_start_system_transitions(sys_ctx)?;
     let opts = ReplayOptions::fast_uninspected(effective_limit);
     for raw_tx in raw_txs {
         let _ = session.execute_raw_eip2718_tx(raw_tx.as_ref(), None, opts)?;
     }
     Ok(session.into_delta())
+}
+
+/// Zero-step-overhead `evm2` inspector capturing nested `InstrStop::MemoryLimitOOG` halts even
+/// when full call-frame inspection is disabled (`ReplayCallFramesMode::Skip` or static views).
+#[derive(Clone, Copy, Debug, Default)]
+struct MemoryLimitOogInspector {
+    memory_limit_exceeded: bool,
+}
+
+impl<T: EvmTypesHost> Inspector<T> for MemoryLimitOogInspector {
+    #[inline]
+    fn inspector_config(&self) -> InspectorConfig {
+        InspectorConfig::without_steps()
+    }
+
+    #[inline]
+    fn call_end(
+        &mut self,
+        _interp: &mut Interpreter<'_, '_, T>,
+        _message: &Message<T>,
+        result: &mut MessageResult<T>,
+    ) {
+        if result.stop == InstrStop::MemoryLimitOOG {
+            self.memory_limit_exceeded = true;
+        }
+    }
+
+    #[inline]
+    fn create_end(
+        &mut self,
+        _interp: &mut Interpreter<'_, '_, T>,
+        _message: &Message<T>,
+        result: &mut MessageResult<T>,
+    ) {
+        if result.stop == InstrStop::MemoryLimitOOG {
+            self.memory_limit_exceeded = true;
+        }
+    }
 }
 
 enum NativeRunOutcome {
@@ -1954,7 +2202,8 @@ enum NativeRunOutcome {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal helper borrows reusable inspectors and static precompile exclusions to avoid per-tx heap allocations"
+    clippy::too_many_lines,
+    reason = "internal helper dispatches across inspector combinations while avoiding per-tx heap allocations"
 )]
 fn run_single_tx_on_evm<T, F>(
     evm: &mut Evm<'_, T>,
@@ -1968,7 +2217,7 @@ fn run_single_tx_on_evm<T, F>(
     extract_fees: F,
 ) -> Result<NativeRunOutcome, evm2::registry::HandlerError>
 where
-    T: evm2::EvmTypes<Tx: alloy_eips::eip2718::Typed2718>,
+    T: evm2::EvmTypes<Tx: Typed2718>,
     F: FnOnce(T::TxResultExt) -> (U256, U256),
 {
     let use_hpm = matches!(opts.call_frames, ReplayCallFramesMode::Collect);
@@ -1989,18 +2238,23 @@ where
         );
     }
 
-    let exec_result = if use_hpm || use_al {
-        let mut pair = (
-            use_hpm.then_some(&mut *hpm_inspector),
-            use_al.then_some(&mut *al_inspector),
-        );
+    let mut mem_inspector = MemoryLimitOogInspector::default();
+    let exec_result = if use_hpm {
+        let mut pair = (&mut *hpm_inspector, use_al.then_some(&mut *al_inspector));
+        evm.transact_with_inspector(tx, &mut pair)
+    } else if use_al {
+        let mut pair = (&mut mem_inspector, &mut *al_inspector);
         evm.transact_with_inspector(tx, &mut pair)
     } else {
-        evm.transact(tx)
+        evm.transact_with_inspector(tx, &mut mem_inspector)
     };
 
     let b20_triggered = use_hpm && hpm_inspector.b20_fallback_required();
-    let budget_exceeded = use_hpm && hpm_inspector.budget_exceeded();
+    let budget_exceeded = if use_hpm {
+        hpm_inspector.budget_exceeded()
+    } else {
+        mem_inspector.memory_limit_exceeded
+    };
 
     match exec_result {
         Err(err) => {
@@ -2083,41 +2337,68 @@ fn build_b20_fallback_request(
     fastlz_size: Option<u32>,
     access_list_mode: AccessListMode,
     max_call_frames: usize,
-) -> B20FallbackTxRequest {
+    memory_limit_bytes: u64,
+) -> Result<B20FallbackTxRequest, SimError> {
     let (inner, caller) = tx.into_parts();
+    let tx_type = inner.ty();
+    let chain_id = inner.chain_id();
     let kind = inner.kind();
     let value = inner.value();
     let nonce = inner.nonce();
     let gas_limit = inner.gas_limit();
-    let max_fee_per_gas = inner.max_fee_per_gas();
-    let max_priority_fee_per_gas = inner.max_priority_fee_per_gas().unwrap_or(0);
-    let (data, access_list) = match inner {
-        Evm2TxEnvelope::Legacy(t) => (t.input, AccessList::default()),
-        Evm2TxEnvelope::Eip2930(t) => (t.input, t.access_list),
-        Evm2TxEnvelope::Eip1559(t) => (t.input, t.access_list),
-        Evm2TxEnvelope::Eip4844(v) => match v {
-            alloy_consensus::TxEip4844Variant::TxEip4844(t) => (t.input, t.access_list),
-            alloy_consensus::TxEip4844Variant::TxEip4844WithSidecar(t) => {
-                (t.tx.input, t.tx.access_list)
-            }
-        },
-        Evm2TxEnvelope::Eip7702(t) => (t.input, t.access_list),
+    let (gas_price, max_priority_fee_per_gas, data, access_list, authorization_list) = match inner {
+        Evm2TxEnvelope::Legacy(t) => (
+            t.gas_price,
+            None,
+            t.input,
+            AccessList::default(),
+            Vec::new(),
+        ),
+        Evm2TxEnvelope::Eip2930(t) => (t.gas_price, None, t.input, t.access_list, Vec::new()),
+        Evm2TxEnvelope::Eip1559(t) => (
+            t.max_fee_per_gas,
+            Some(t.max_priority_fee_per_gas),
+            t.input,
+            t.access_list,
+            Vec::new(),
+        ),
+        Evm2TxEnvelope::Eip4844(_) => {
+            return Err(SimError::InvalidTxEnv(
+                "EIP-4844 blob transactions (type 3) are unsupported on Base".to_owned(),
+            ));
+        }
+        Evm2TxEnvelope::Eip7702(t) => {
+            let auths = t
+                .authorization_list()
+                .map_or_else(Vec::new, <[SignedAuthorization]>::to_vec);
+            (
+                t.max_fee_per_gas,
+                Some(t.max_priority_fee_per_gas),
+                t.input,
+                t.access_list,
+                auths,
+            )
+        }
     };
-    B20FallbackTxRequest {
+    Ok(B20FallbackTxRequest {
+        tx_type,
+        chain_id,
         caller,
         kind,
         data,
         value,
         nonce,
         gas_limit,
-        max_fee_per_gas,
+        gas_price,
         max_priority_fee_per_gas,
         access_list,
+        authorization_list,
         enveloped_tx,
         fastlz_size,
         access_list_mode,
         max_call_frames,
-    }
+        memory_limit_bytes,
+    })
 }
 
 fn build_replay_engine<'a, B: SimStateRead>(
@@ -2368,9 +2649,9 @@ fn convert_b20_outcome(b20: B20FallbackTxOutcome, opts: ReplayOptions) -> Replay
         status: b20.status,
         stop_reason,
         gas_used: b20.gas_used,
-        state_gas_spent: 0,
-        floor_gas: 0,
-        refunded: 0,
+        state_gas_spent: b20.state_gas_spent,
+        floor_gas: b20.floor_gas,
+        refunded: b20.refunded,
         output: b20.output,
         created_address: b20.created_address,
         logs: if collect_logs { b20.logs } else { Vec::new() },
@@ -2440,15 +2721,22 @@ fn adjust_tx_for_arbitrum(
     tx: Recovered<Evm2TxEnvelope>,
     gas_limit: u64,
     tip_policy: ArbitrumTipPolicy,
+    base_fee: u128,
 ) -> Recovered<Evm2TxEnvelope> {
     let (mut inner, signer) = tx.into_parts();
     let zero_tips = matches!(tip_policy, ArbitrumTipPolicy::ZeroTips);
     match &mut inner {
         Evm2TxEnvelope::Legacy(legacy) => {
             legacy.gas_limit = gas_limit;
+            if zero_tips && legacy.gas_price > base_fee {
+                legacy.gas_price = base_fee;
+            }
         }
         Evm2TxEnvelope::Eip2930(eip2930) => {
             eip2930.gas_limit = gas_limit;
+            if zero_tips && eip2930.gas_price > base_fee {
+                eip2930.gas_price = base_fee;
+            }
         }
         Evm2TxEnvelope::Eip1559(eip1559) => {
             eip1559.gas_limit = gas_limit;
@@ -2550,26 +2838,6 @@ fn clear_mutable_cache_keep_contracts<ExtDB>(cache_db: &mut CacheDB<ExtDB>) {
     cache_db.cache.accounts.clear();
     cache_db.cache.storage.clear();
     cache_db.cache.block_hashes.clear();
-}
-
-fn build_op_deposit_envelope(
-    chain_id: u64,
-    caller: Address,
-    nonce: u64,
-    deposit: TxDeposit,
-) -> Recovered<OpBaseTx> {
-    let envelope = Evm2TxEnvelope::Eip1559(TxEip1559 {
-        chain_id,
-        nonce,
-        gas_limit: deposit.gas_limit,
-        max_fee_per_gas: 0,
-        max_priority_fee_per_gas: 0,
-        to: deposit.to,
-        value: deposit.value,
-        access_list: AccessList::default(),
-        input: deposit.input,
-    });
-    Recovered::new_unchecked(OpBaseTx::static_view(envelope), caller)
 }
 
 fn restore_cached_account<ExtDB>(
@@ -2972,5 +3240,1056 @@ mod tests {
             U256::from(7u64),
             "ViewOnlyEvmSession must read L0 storage"
         );
+    }
+
+    fn deterministic_low_s_sig() -> Signature {
+        Signature::new(
+            U256::from_be_bytes(
+                b256!("0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").0,
+            ),
+            U256::from(1u64),
+            false,
+        )
+    }
+
+    fn is_activated_calldata() -> Bytes {
+        let sel = alloy_primitives::keccak256(b"isActivated(bytes32)");
+        let mut out = Vec::with_capacity(36);
+        out.extend_from_slice(&sel.0[..4]);
+        out.extend_from_slice(&[0u8; 32]);
+        Bytes::from(out)
+    }
+
+    /// Contract that performs a STATICCALL to `target` with empty calldata (or returns 0),
+    /// ignoring failure, then returns 32-byte value `1`.
+    fn parent_catching_inner_call_bytecode(inner: Address) -> Vec<u8> {
+        let mut code = Vec::new();
+        // CALL(gas=0x100000, addr=inner, value=0, argOff=0, argLen=0, retOff=0, retLen=0)
+        code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00]);
+        code.push(0x73); // PUSH20 inner
+        code.extend_from_slice(inner.as_slice());
+        code.extend_from_slice(&[0x62, 0x10, 0x00, 0x00]); // PUSH3 0x100000
+        code.push(0xf1); // CALL
+        code.push(0x50); // POP (catch / swallow inner failure)
+        // Return uint256(1)
+        code.extend_from_slice(&[0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+        code
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential test covering Legacy, EIP-2930, EIP-7702, and wrong-chain-id B20 fallback"
+    )]
+    fn b20_fallback_preserves_legacy_eip2930_eip7702_and_rejects_wrong_chain_id() {
+        use alloy_consensus::{TxEip2930, TxEip7702, TxLegacy};
+        use alloy_eips::eip2930::AccessListItem;
+        use alloy_eips::eip7702::Authorization;
+
+        let hdr = base_denim_header(); // base_fee = 10
+        let activation_reg = crate::base_b20_fallback::BASE_ACTIVATION_REGISTRY;
+        let calldata = is_activated_calldata();
+        let delegate = address!("0x6666666666666666666666666666666666666666");
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+        snap.insert_empty_account(COINBASE);
+        snap.insert_contract(activation_reg, &[0xef], U256::ZERO, 1);
+        snap.insert_contract(delegate, &[0x00], U256::ZERO, 1);
+
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+        let sim = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            COINBASE,
+            BaseL1FeeConfig::explicit(BaseL1BlockInfo::zero(hdr.block_number)),
+        )
+        .expect("base denim sim")
+        .with_prevrandao(hdr.prevrandao.expect("prevrandao"));
+
+        let opts = ReplayOptions::full_certification(64, DEFAULT_SIM_MEMORY_LIMIT_BYTES);
+        let sig = deterministic_low_s_sig();
+
+        // 1. Legacy tx with fixed gas_price = 50 (base_fee = 10) targeting B20 directly:
+        // must pay fixed gas_price = 50, NOT base_fee + 0 = 10!
+        let legacy_tx = EthereumTxEnvelope::Legacy(
+            TxLegacy {
+                chain_id: Some(Chain::Base.chain_id().0),
+                nonce: 0,
+                gas_price: 50,
+                gas_limit: 200_000,
+                to: TxKind::Call(activation_reg),
+                value: U256::ZERO,
+                input: Bytes::clone(&calldata),
+            }
+            .into_signed(sig),
+        );
+        let mut sess_legacy = Evm2ReplaySession::new(sim.share(), &db);
+        let start_bal = sess_legacy
+            .state_view()
+            .basic_account(SENDER)
+            .expect("read")
+            .expect("sender")
+            .balance;
+        let out_legacy = sess_legacy
+            .execute_eth_tx(&Recovered::new_unchecked(legacy_tx, SENDER), None, opts)
+            .expect("legacy B20 tx succeeds");
+        assert!(out_legacy.is_success());
+        let post_bal = sess_legacy
+            .state_view()
+            .basic_account(SENDER)
+            .expect("read")
+            .expect("sender")
+            .balance;
+        assert_eq!(
+            start_bal.saturating_sub(post_bal),
+            U256::from(out_legacy.gas_used).saturating_mul(U256::from(50u64)),
+            "Legacy B20 tx must charge fixed gas_price=50, not EIP-1559 base_fee=10"
+        );
+
+        // 2. EIP-2930 tx with fixed gas_price = 50 targeting B20 directly:
+        let eip2930_tx = EthereumTxEnvelope::Eip2930(
+            TxEip2930 {
+                chain_id: Chain::Base.chain_id().0,
+                nonce: 0,
+                gas_price: 50,
+                gas_limit: 200_000,
+                to: TxKind::Call(activation_reg),
+                value: U256::ZERO,
+                access_list: AccessList(vec![AccessListItem {
+                    address: delegate,
+                    storage_keys: vec![B256::ZERO],
+                }]),
+                input: Bytes::clone(&calldata),
+            }
+            .into_signed(sig),
+        );
+        let mut sess_2930 = Evm2ReplaySession::new(sim.share(), &db);
+        let out_2930 = sess_2930
+            .execute_eth_tx(&Recovered::new_unchecked(eip2930_tx, SENDER), None, opts)
+            .expect("EIP-2930 B20 tx succeeds");
+        assert!(out_2930.is_success());
+        let post_bal_2930 = sess_2930
+            .state_view()
+            .basic_account(SENDER)
+            .expect("read")
+            .expect("sender")
+            .balance;
+        assert_eq!(
+            start_bal.saturating_sub(post_bal_2930),
+            U256::from(out_2930.gas_used).saturating_mul(U256::from(50u64)),
+            "EIP-2930 B20 tx must charge fixed gas_price=50"
+        );
+
+        // 3. EIP-7702 tx targeting B20 directly: must apply authorization_list delegation!
+        let auth = Authorization {
+            chain_id: U256::from(Chain::Base.chain_id().0),
+            address: delegate,
+            nonce: 0,
+        }
+        .into_signed(sig);
+        let recovered_authority = auth.recover_authority().expect("valid auth sig");
+        let eip7702_tx = EthereumTxEnvelope::Eip7702(
+            TxEip7702 {
+                chain_id: Chain::Base.chain_id().0,
+                nonce: 0,
+                gas_limit: 300_000,
+                max_fee_per_gas: 50,
+                max_priority_fee_per_gas: 1,
+                to: activation_reg,
+                value: U256::ZERO,
+                access_list: AccessList::default(),
+                authorization_list: vec![auth],
+                input: Bytes::clone(&calldata),
+            }
+            .into_signed(sig),
+        );
+        let mut sess_7702 = Evm2ReplaySession::new(sim.share(), &db);
+        let out_7702 = sess_7702
+            .execute_eth_tx(&Recovered::new_unchecked(eip7702_tx, SENDER), None, opts)
+            .expect("EIP-7702 B20 tx succeeds");
+        assert!(out_7702.is_success());
+        let auth_acct = sess_7702
+            .state_view()
+            .basic_account(recovered_authority)
+            .expect("auth acct read")
+            .expect("EIP-7702 authority must exist after delegation");
+        let auth_code = sess_7702
+            .state_view()
+            .code_by_hash(auth_acct.code_hash)
+            .expect("EIP-7702 delegation bytecode");
+        assert_eq!(
+            auth_code.eip7702_address(),
+            Some(delegate),
+            "EIP-7702 authorization must be applied during B20 fallback"
+        );
+
+        // 4. Wrong chain_id targeting B20 directly: must be rejected (NOT overwritten with 8453)!
+        let wrong_chain_tx = EthereumTxEnvelope::Eip1559(
+            TxEip1559 {
+                chain_id: 1, // Mainnet instead of Base 8453
+                nonce: 0,
+                gas_limit: 200_000,
+                max_fee_per_gas: 50,
+                max_priority_fee_per_gas: 1,
+                to: TxKind::Call(activation_reg),
+                value: U256::ZERO,
+                access_list: AccessList::default(),
+                input: calldata,
+            }
+            .into_signed(sig),
+        );
+        let mut sess_wrong = Evm2ReplaySession::new(sim, &db);
+        let err = sess_wrong
+            .execute_eth_tx(
+                &Recovered::new_unchecked(wrong_chain_tx, SENDER),
+                None,
+                opts,
+            )
+            .expect_err("wrong chain_id must fail B20 fallback validation");
+        assert!(matches!(err, SimError::InvalidTxEnv(_)));
+    }
+
+    #[test]
+    fn warm_session_clears_b20_fallback_trigger_before_tx_validation() {
+        let hdr = base_denim_header();
+        let activation_reg = crate::base_b20_fallback::BASE_ACTIVATION_REGISTRY;
+        let caller_contract = address!("0x5000000000000000000000000000000000000077");
+        // Calls BASE_ACTIVATION_REGISTRY indirectly so evm2 runs before_execution, trips
+        // `tx_evm.ext().b20_fallback_triggered = true`, and routes to B20 fallback.
+        let indirect_b20_code = parent_catching_inner_call_bytecode(activation_reg);
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+        snap.insert_empty_account(COINBASE);
+        snap.insert_contract(activation_reg, &[0xef], U256::ZERO, 1);
+        snap.insert_contract(caller_contract, &indirect_b20_code, U256::ZERO, 1);
+        snap.insert_contract(CONTRACT, &counter_contract_bytecode(), U256::ZERO, 1);
+
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+        let sim = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            COINBASE,
+            BaseL1FeeConfig::explicit(BaseL1BlockInfo::zero(hdr.block_number)),
+        )
+        .expect("base denim sim")
+        .with_prevrandao(hdr.prevrandao.expect("prevrandao"));
+
+        let mut session = Evm2ReplaySession::new(sim, &db);
+        let opts = ReplayOptions::fast_uninspected(DEFAULT_SIM_MEMORY_LIMIT_BYTES);
+
+        // Tx 1: trips evm2's B20 precompile interceptor and succeeds via B20 fallback (nonce 0 -> 1).
+        let tx1 = ReplayTxRequest::eip1559_call(
+            SENDER,
+            caller_contract,
+            U256::ZERO,
+            Bytes::new(),
+            0,
+            300_000,
+            100,
+            1,
+        );
+        let out1 = session
+            .execute_tx(&tx1, opts)
+            .expect("indirect B20 call succeeds via fallback");
+        assert!(out1.is_success());
+
+        // Tx 2 on the SAME warm session: wrong chain_id (1 != 8453) targeting regular CONTRACT.
+        // Pre-execution validation MUST fail directly in evm2 without inheriting tx1's B20 trigger!
+        let bad_chain_tx = EthereumTxEnvelope::Eip1559(
+            TxEip1559 {
+                chain_id: 1,
+                nonce: 1,
+                gas_limit: 200_000,
+                max_fee_per_gas: 100,
+                max_priority_fee_per_gas: 1,
+                to: TxKind::Call(CONTRACT),
+                value: U256::ZERO,
+                access_list: AccessList::default(),
+                input: Bytes::new(),
+            }
+            .into_signed(deterministic_low_s_sig()),
+        );
+        let err = session
+            .execute_eth_tx(&Recovered::new_unchecked(bad_chain_tx, SENDER), None, opts)
+            .expect_err("wrong chain_id tx must fail validation");
+        assert!(matches!(err, SimError::InvalidTxEnv(_)));
+        assert!(
+            !err.to_string().contains("Base B20"),
+            "early validation error on tx N+1 must not be misclassified as B20 fallback: {err}"
+        );
+    }
+
+    #[test]
+    fn base_and_optimism_reject_eip4844_blob_transactions() {
+        let base_hdr = base_denim_header();
+        let op_hdr = SnapshotHeader {
+            chain: Chain::Optimism,
+            block_number: 135_000_000,
+            block_hash: b256!("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            parent_hash: b256!(
+                "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ),
+            state_root: b256!("0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+            timestamp: 1_783_526_500, // Optimism Azul/Karst
+            base_fee_per_gas: 10,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(b256!(
+                "0x3333333333333333333333333333333333333333333333333333333333333333"
+            )),
+        };
+
+        let make_blob_tx = |chain_id: u64, to: Address| {
+            let mut blob_hash = B256::repeat_byte(0x42);
+            blob_hash.0[0] = alloy_eips::eip4844::VERSIONED_HASH_VERSION_KZG;
+            EthereumTxEnvelope::Eip4844(
+                TxEip4844 {
+                    chain_id,
+                    nonce: 0,
+                    gas_limit: 100_000,
+                    max_fee_per_gas: 100,
+                    max_priority_fee_per_gas: 1,
+                    to,
+                    value: U256::ZERO,
+                    access_list: AccessList::default(),
+                    blob_versioned_hashes: vec![blob_hash],
+                    max_fee_per_blob_gas: 100,
+                    input: Bytes::new(),
+                }
+                .into_signed(deterministic_low_s_sig()),
+            )
+        };
+
+        for (hdr, target) in [
+            (base_hdr, CONTRACT),
+            (base_hdr, crate::base_b20_fallback::BASE_ACTIVATION_REGISTRY),
+            (op_hdr, CONTRACT),
+        ] {
+            let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+            snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+            snap.insert_empty_account(COINBASE);
+            snap.insert_contract(target, &[0x00], U256::ZERO, 1);
+            let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+            let sim = ChainSimulator::for_header(
+                hdr,
+                SimulationBlockMode::HistoricalReplay,
+                COINBASE,
+                BaseL1FeeConfig::explicit(BaseL1BlockInfo::zero(hdr.block_number)),
+            )
+            .expect("l2 sim")
+            .with_prevrandao(hdr.prevrandao.expect("prevrandao"));
+
+            let mut session = Evm2ReplaySession::new(sim, &db);
+            let blob_tx = make_blob_tx(hdr.chain.chain_id().0, target);
+            let err = session
+                .execute_eth_tx(
+                    &Recovered::new_unchecked(blob_tx, SENDER),
+                    None,
+                    ReplayOptions::full_certification(64, DEFAULT_SIM_MEMORY_LIMIT_BYTES),
+                )
+                .expect_err("EIP-4844 blob tx must be rejected on Base and Optimism");
+            assert!(
+                matches!(err, SimError::InvalidTxEnv(_)),
+                "expected InvalidTxEnv for EIP-4844 on {}, got {err:?}",
+                hdr.chain
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "regression test covers Azul gas cap, reverting deposit mint/nonce, real BASEFEE, and B20 precompile deposit"
+    )]
+    fn op_deposit_tx_azul_gas_cap_revert_failed_real_basefee_and_b20() {
+        let mut hdr = base_denim_header();
+        hdr.base_fee_per_gas = 123_456_789;
+        let basefee_contract = address!("0x5000000000000000000000000000000000000011");
+        let revert_contract = address!("0x5000000000000000000000000000000000000012");
+        let halt_contract = address!("0x5000000000000000000000000000000000000013");
+        let activation_reg = crate::base_b20_fallback::BASE_ACTIVATION_REGISTRY;
+        let unfunded_depositor = address!("0x1000000000000000000000000000000000000088");
+
+        // BASEFEE; PUSH1 0; SSTORE; BASEFEE; PUSH1 0; MSTORE; PUSH1 32; PUSH1 0; RETURN
+        let basefee_code = [
+            0x48u8, 0x60, 0x00, 0x55, 0x48, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        // PUSH1 99; PUSH1 0; SSTORE; PUSH1 0; PUSH1 0; REVERT
+        let revert_code = [0x60u8, 0x63, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xfd];
+        // INVALID (0xfe) -> triggers FailedDeposit post-Regolith
+        let halt_code = [0xfeu8];
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        snap.insert_eoa(unfunded_depositor, U256::ZERO, 3);
+        snap.insert_empty_account(COINBASE);
+        snap.insert_contract(basefee_contract, &basefee_code, U256::ZERO, 1);
+        snap.insert_contract(revert_contract, &revert_code, U256::ZERO, 1);
+        snap.insert_contract(halt_contract, &halt_code, U256::ZERO, 1);
+        snap.insert_contract(activation_reg, &[0xef], U256::ZERO, 1);
+
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+        let sim = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            COINBASE,
+            BaseL1FeeConfig::realistic_offline_post_jovian(hdr.block_number),
+        )
+        .expect("base denim sim")
+        .with_prevrandao(hdr.prevrandao.expect("prevrandao"));
+
+        let mut session = Evm2ReplaySession::new(sim, &db);
+        let opts = ReplayOptions::full_certification(64, DEFAULT_SIM_MEMORY_LIMIT_BYTES);
+
+        // 1. High-gas Azul deposit (> 16_777_216 cap!) + real BASEFEE visibility + zero fee debit.
+        let high_gas_deposit = TxDeposit {
+            source_hash: B256::repeat_byte(0x01),
+            from: unfunded_depositor,
+            to: TxKind::Call(basefee_contract),
+            mint: 0,
+            value: U256::ZERO,
+            gas_limit: alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA + 1_000_000,
+            is_system_transaction: false,
+            input: Bytes::new(),
+        };
+        let out1 = session
+            .execute_raw_eip2718_tx(&high_gas_deposit.encoded_2718(), None, opts)
+            .expect("high-gas Azul deposit must succeed");
+        assert!(out1.is_success());
+        assert_eq!(
+            U256::from_be_slice(out1.output.as_ref()),
+            U256::from(123_456_789u64),
+            "deposit must observe real positive block BASEFEE, not 0"
+        );
+        assert_eq!(out1.l1_fee_wei, U256::ZERO);
+        assert_eq!(out1.operator_fee_wei, U256::ZERO);
+        let acc1 = session
+            .state_view()
+            .basic_account(unfunded_depositor)
+            .expect("read")
+            .expect("depositor");
+        assert_eq!(acc1.nonce, 4);
+        assert_eq!(acc1.balance, U256::ZERO);
+
+        // 2. Reverting deposit preserves mint + nonce increment while reverting inner storage.
+        let revert_deposit = TxDeposit {
+            source_hash: B256::repeat_byte(0x02),
+            from: unfunded_depositor,
+            to: TxKind::Call(revert_contract),
+            mint: 1_000,
+            value: U256::from(500u64),
+            gas_limit: 200_000,
+            is_system_transaction: false,
+            input: Bytes::new(),
+        };
+        let out2 = session
+            .execute_raw_eip2718_tx(&revert_deposit.encoded_2718(), None, opts)
+            .expect("reverting deposit settles cleanly");
+        assert!(!out2.is_success());
+        assert_eq!(out2.stop_reason, ReplayStopReason::Revert);
+        let acc2 = session
+            .state_view()
+            .basic_account(unfunded_depositor)
+            .expect("read")
+            .expect("depositor");
+        assert_eq!(
+            acc2.balance,
+            U256::from(1_000u64),
+            "mint preserved on revert"
+        );
+        assert_eq!(acc2.nonce, 5, "nonce incremented on revert");
+        assert_eq!(
+            session
+                .state_view()
+                .storage_at(revert_contract, U256::ZERO)
+                .expect("slot"),
+            U256::ZERO,
+            "inner storage write reverted"
+        );
+
+        // 3. Halted deposit AND is_system_transaction=true post-Regolith settle as FailedDeposit
+        // preserving mint + nonce bump.
+        let halt_deposit = TxDeposit {
+            source_hash: B256::repeat_byte(0x03),
+            from: unfunded_depositor,
+            to: TxKind::Call(halt_contract),
+            mint: 250,
+            value: U256::ZERO,
+            gas_limit: 200_000,
+            is_system_transaction: false,
+            input: Bytes::new(),
+        };
+        let out3 = session
+            .execute_raw_eip2718_tx(&halt_deposit.encoded_2718(), None, opts)
+            .expect("halted deposit settles as FailedDeposit");
+        assert!(!out3.is_success());
+        assert_eq!(
+            out3.stop_reason,
+            ReplayStopReason::Halt("FailedDeposit".to_owned())
+        );
+        let acc3 = session
+            .state_view()
+            .basic_account(unfunded_depositor)
+            .expect("read")
+            .expect("depositor");
+        assert_eq!(acc3.balance, U256::from(1_250u64));
+        assert_eq!(acc3.nonce, 6);
+
+        let sys_deposit = TxDeposit {
+            source_hash: B256::repeat_byte(0x04),
+            from: unfunded_depositor,
+            to: TxKind::Call(basefee_contract),
+            mint: 50,
+            value: U256::ZERO,
+            gas_limit: 200_000,
+            is_system_transaction: true,
+            input: Bytes::new(),
+        };
+        let out4 = session
+            .execute_raw_eip2718_tx(&sys_deposit.encoded_2718(), None, opts)
+            .expect("post-Regolith system deposit settles as FailedDeposit");
+        assert!(!out4.is_success());
+        assert_eq!(
+            out4.stop_reason,
+            ReplayStopReason::Halt("FailedDeposit".to_owned())
+        );
+        let acc4 = session
+            .state_view()
+            .basic_account(unfunded_depositor)
+            .expect("read")
+            .expect("depositor");
+        assert_eq!(acc4.balance, U256::from(1_300u64));
+        assert_eq!(acc4.nonce, 7);
+
+        // 4. B-12: Deposit directly targeting Base B20 native precompile executes cleanly!
+        let b20_deposit = TxDeposit {
+            source_hash: B256::repeat_byte(0x05),
+            from: unfunded_depositor,
+            to: TxKind::Call(activation_reg),
+            mint: 700,
+            value: U256::ZERO,
+            gas_limit: 200_000,
+            is_system_transaction: false,
+            input: is_activated_calldata(),
+        };
+        let out5 = session
+            .execute_raw_eip2718_tx(&b20_deposit.encoded_2718(), None, opts)
+            .expect("deposit reaching Base B20 must execute via deposit-capable fallback");
+        assert!(out5.is_success());
+        assert_eq!(out5.output.len(), 32);
+        let acc5 = session
+            .state_view()
+            .basic_account(unfunded_depositor)
+            .expect("read")
+            .expect("depositor");
+        assert_eq!(acc5.balance, U256::from(2_000u64));
+        assert_eq!(acc5.nonce, 8);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "regression test verifies EIP-2935, EIP-4788, and Denim BaseTime block-start transitions in Flashblock 0"
+    )]
+    fn derive_subblock_overlay_applies_block_start_system_transitions_for_flashblock_zero() {
+        let hdr = base_denim_header();
+        let beacon_root =
+            b256!("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+        let base_time_addr = address!("0x4200000000000000000000000000000000000030");
+        let proxy_admin_addr = address!("0x4200000000000000000000000000000000000018");
+        let base_time_impl_addr = address!("0xc0D3C0d3C0d3C0D3c0d3C0d3c0D3C0d3c0d30030");
+        let impl_slot = U256::from_be_bytes(
+            b256!("0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc").0,
+        );
+        let admin_slot = U256::from_be_bytes(
+            b256!("0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103").0,
+        );
+
+        // Minimal faithful system contracts:
+        // If CALLER == SYSTEM_ADDRESS (0xffff...fffe): SSTORE(0, CALLDATALOAD(0)); STOP
+        // Else: MSTORE(0, SLOAD(0)); RETURN(0, 32)
+        let mut sys_contract_code = Vec::new();
+        sys_contract_code.push(0x33); // CALLER
+        sys_contract_code.push(0x73); // PUSH20 SYSTEM_ADDRESS
+        sys_contract_code.extend_from_slice(evm2::evm::SYSTEM_ADDRESS.as_slice());
+        sys_contract_code.push(0x14); // EQ
+        sys_contract_code.extend_from_slice(&[0x60, 0x25, 0x57]); // PUSH1 37, JUMPI
+        sys_contract_code.extend_from_slice(&[
+            0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ]);
+        // offset 37: JUMPDEST; CALLDATALOAD(0); SSTORE(0, val); STOP
+        assert_eq!(sys_contract_code.len(), 37);
+        sys_contract_code.extend_from_slice(&[0x5b, 0x60, 0x00, 0x35, 0x60, 0x00, 0x55, 0x00]);
+
+        // Observer contract in Flashblock 0:
+        // 1. STATICCALL(HISTORY_STORAGE_ADDRESS) -> SSTORE(0, ret0)
+        // 2. STATICCALL(BEACON_ROOTS_ADDRESS)    -> SSTORE(1, ret1)
+        // 3. EXTCODESIZE(base_time_impl_addr)    -> SSTORE(2, size)
+        let observer = address!("0x5000000000000000000000000000000000000099");
+        let mut obs_code = Vec::new();
+        for (slot_idx, sys_addr) in [(0u8, HISTORY_STORAGE_ADDRESS), (1u8, BEACON_ROOTS_ADDRESS)] {
+            // STATICCALL(gas=50000, addr=sys_addr, argOff=0, argLen=0, retOff=0, retLen=32)
+            obs_code.extend_from_slice(&[0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00]);
+            obs_code.push(0x73);
+            obs_code.extend_from_slice(sys_addr.as_slice());
+            obs_code.extend_from_slice(&[0x61, 0xc3, 0x50, 0xfa, 0x50]); // PUSH2 50000, STATICCALL, POP
+            obs_code.extend_from_slice(&[0x60, 0x00, 0x51, 0x60, slot_idx, 0x55]); // MLOAD(0), SSTORE(slot_idx)
+        }
+        obs_code.push(0x73);
+        obs_code.extend_from_slice(base_time_impl_addr.as_slice());
+        obs_code.extend_from_slice(&[0x3b, 0x60, 0x02, 0x55, 0x00]); // EXTCODESIZE, SSTORE(2), STOP
+
+        let sig = deterministic_low_s_sig();
+        let inner_tx = TxEip1559 {
+            chain_id: Chain::Base.chain_id().0,
+            nonce: 0,
+            gas_limit: 500_000,
+            max_fee_per_gas: 100,
+            max_priority_fee_per_gas: 1,
+            to: TxKind::Call(observer),
+            value: U256::ZERO,
+            access_list: AccessList::default(),
+            input: Bytes::new(),
+        };
+        let raw_tx = Bytes::from(inner_tx.into_signed(sig).encoded_2718());
+        let env = EthereumTxEnvelope::<TxEip4844>::decode_2718_exact(raw_tx.as_ref())
+            .expect("valid signed tx");
+        let signer = env.recover_signer().expect("signer");
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        snap.insert_eoa(signer, U256::from(10_000_000_000_000_000_000u128), 0);
+        snap.insert_empty_account(COINBASE);
+        snap.insert_contract(HISTORY_STORAGE_ADDRESS, &sys_contract_code, U256::ZERO, 1);
+        snap.insert_contract(BEACON_ROOTS_ADDRESS, &sys_contract_code, U256::ZERO, 1);
+        snap.insert_contract(base_time_addr, &[0x60, 0x00, 0x00], U256::ZERO, 1);
+        snap.insert_storage(base_time_addr, impl_slot, U256::ZERO);
+        snap.insert_storage(
+            base_time_addr,
+            admin_slot,
+            U256::from_be_slice(proxy_admin_addr.as_slice()),
+        );
+        snap.insert_contract(observer, &obs_code, U256::ZERO, 1);
+
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+        let sim = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HypotheticalChildBlock {
+                next_block_number: hdr.block_number + 1,
+                next_timestamp: hdr.timestamp + 2,
+                next_base_fee: None,
+            },
+            COINBASE,
+            BaseL1FeeConfig::explicit(BaseL1BlockInfo::zero(hdr.block_number + 1)),
+        )
+        .expect("base denim next child sim")
+        .with_prevrandao(hdr.prevrandao.expect("prevrandao"));
+
+        let overlay = derive_subblock_overlay_with_system_context(
+            &sim,
+            &db,
+            &[raw_tx],
+            DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            BlockStartSystemContext {
+                parent_beacon_block_root: Some(beacon_root),
+                parent_block_hash: None, // auto-derives hdr.block_hash for NextChildBlock!
+            },
+        )
+        .expect("flashblock 0 overlay derivation succeeds");
+
+        let layered = LayeredOverlayDb::with_active(&db, &overlay);
+        // 1. User tx in Flashblock 0 observed all three updated block-start states!
+        assert_eq!(
+            layered.storage_at(observer, U256::ZERO).expect("slot 0"),
+            U256::from_be_bytes(hdr.block_hash.0),
+            "Flashblock 0 tx must observe EIP-2935 parent block hash"
+        );
+        assert_eq!(
+            layered
+                .storage_at(observer, U256::from(1u64))
+                .expect("slot 1"),
+            U256::from_be_bytes(beacon_root.0),
+            "Flashblock 0 tx must observe EIP-4788 parent beacon root"
+        );
+        assert!(
+            layered
+                .storage_at(observer, U256::from(2u64))
+                .expect("slot 2")
+                > U256::ZERO,
+            "Flashblock 0 tx must observe installed Denim BaseTime implementation code"
+        );
+        // 2. Returned overlay preserves all system writes!
+        assert_eq!(
+            layered
+                .storage_at(HISTORY_STORAGE_ADDRESS, U256::ZERO)
+                .expect("history slot"),
+            U256::from_be_bytes(hdr.block_hash.0)
+        );
+        assert_eq!(
+            layered
+                .storage_at(BEACON_ROOTS_ADDRESS, U256::ZERO)
+                .expect("beacon slot"),
+            U256::from_be_bytes(beacon_root.0)
+        );
+        assert_eq!(
+            layered
+                .storage_at(base_time_addr, impl_slot)
+                .expect("base_time impl slot"),
+            U256::from_be_slice(base_time_impl_addr.as_slice())
+        );
+        assert!(
+            overlay.accounts.contains_key(&base_time_impl_addr),
+            "overlay must include installed BaseTime implementation account"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "regression test verifies nested caught MemoryLimitOOG across uninspected, inspected, view, and B20 engines"
+    )]
+    fn nested_memory_limit_oog_caught_by_parent_fails_all_engines() {
+        let inner = address!("0x50000000000000000000000000000000000000aa");
+        let parent = address!("0x50000000000000000000000000000000000000bb");
+        // Inner contract expands memory to 16 KiB (> 4 KiB tight limit), triggering MemoryLimitOOG.
+        let inner_oom_code = [0x60u8, 0x01, 0x61, 0x40, 0x00, 0x52, 0x00];
+        let parent_catch_code = parent_catching_inner_call_bytecode(inner);
+
+        let tight_limit: u64 = 4_096;
+
+        // 1. Mainnet evm2 (inspected, uninspected, AND static view!)
+        let eth_hdr = mainnet_header();
+        let mut eth_snap = OfflineWitnessSnapshot::pinned_to(eth_hdr);
+        eth_snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+        eth_snap.insert_empty_account(COINBASE);
+        eth_snap.insert_contract(inner, &inner_oom_code, U256::ZERO, 1);
+        eth_snap.insert_contract(parent, &parent_catch_code, U256::ZERO, 1);
+        let eth_db = OfflineWitnessDb::new(eth_snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+        let eth_sim = ChainSimulator::for_header(
+            eth_hdr,
+            SimulationBlockMode::HistoricalReplay,
+            COINBASE,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("eth sim")
+        .with_prevrandao(eth_hdr.prevrandao.expect("prevrandao"))
+        .with_memory_limit_bytes(tight_limit);
+
+        let tx = ReplayTxRequest::eip1559_call(
+            SENDER,
+            parent,
+            U256::ZERO,
+            Bytes::new(),
+            0,
+            2_000_000,
+            100,
+            1,
+        );
+        let mut sess = Evm2ReplaySession::new(eth_sim.share(), &eth_db);
+        assert_eq!(
+            sess.execute_tx(&tx, ReplayOptions::full_certification(64, tight_limit))
+                .expect_err("inspected evm2 must reject caught nested MemoryLimitOOG"),
+            SimError::ResourceBudgetExceeded
+        );
+        assert_eq!(
+            sess.execute_tx(&tx, ReplayOptions::fast_uninspected(tight_limit))
+                .expect_err("uninspected evm2 must reject caught nested MemoryLimitOOG"),
+            SimError::ResourceBudgetExceeded
+        );
+        assert_eq!(
+            sess.static_view_call(parent, Bytes::new())
+                .expect_err("static view must reject caught nested MemoryLimitOOG"),
+            SimError::ResourceBudgetExceeded
+        );
+
+        // 2. Base REVM fallback (regular B20 fallback tx, deposit tx, AND B20 fallback view!)
+        let base_hdr = base_denim_header();
+        let mut base_snap = OfflineWitnessSnapshot::pinned_to(base_hdr);
+        base_snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+        base_snap.insert_empty_account(COINBASE);
+        base_snap.insert_contract(inner, &inner_oom_code, U256::ZERO, 1);
+        base_snap.insert_contract(parent, &parent_catch_code, U256::ZERO, 1);
+        let base_db = OfflineWitnessDb::new(base_snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+        let base_sim = ChainSimulator::for_header(
+            base_hdr,
+            SimulationBlockMode::HistoricalReplay,
+            COINBASE,
+            BaseL1FeeConfig::explicit(BaseL1BlockInfo::zero(base_hdr.block_number)),
+        )
+        .expect("base sim")
+        .with_prevrandao(base_hdr.prevrandao.expect("prevrandao"))
+        .with_memory_limit_bytes(tight_limit);
+        let base_ctx = match &base_sim {
+            ChainSimulator::BaseMainnet(ctx) => ctx,
+            other => {
+                assert!(
+                    matches!(other, ChainSimulator::BaseMainnet(_)),
+                    "expected BaseMainnet, got {other:?}"
+                );
+                return;
+            }
+        };
+
+        assert_eq!(
+            execute_base_b20_fallback_tx(
+                base_ctx,
+                &base_db,
+                B20FallbackTxRequest {
+                    tx_type: 2,
+                    chain_id: Some(8453),
+                    caller: SENDER,
+                    kind: TxKind::Call(parent),
+                    data: Bytes::new(),
+                    value: U256::ZERO,
+                    nonce: 0,
+                    gas_limit: 2_000_000,
+                    gas_price: 100,
+                    max_priority_fee_per_gas: Some(1),
+                    access_list: AccessList::default(),
+                    authorization_list: Vec::new(),
+                    enveloped_tx: Bytes::from_static(&[0x02, 0xc0]),
+                    fastlz_size: None,
+                    access_list_mode: AccessListMode::Disabled,
+                    max_call_frames: 64,
+                    memory_limit_bytes: tight_limit,
+                },
+            )
+            .expect_err("B20 REVM fallback tx must reject caught nested MemoryLimitOOG"),
+            SimError::ResourceBudgetExceeded
+        );
+
+        let deposit = TxDeposit {
+            source_hash: B256::repeat_byte(0x99),
+            from: SENDER,
+            to: TxKind::Call(parent),
+            mint: 0,
+            value: U256::ZERO,
+            gas_limit: 2_000_000,
+            is_system_transaction: false,
+            input: Bytes::new(),
+        };
+        let mut base_sess = Evm2ReplaySession::new(base_sim.share(), &base_db);
+        assert_eq!(
+            base_sess
+                .execute_raw_eip2718_tx(
+                    &deposit.encoded_2718(),
+                    None,
+                    ReplayOptions::full_certification(64, tight_limit),
+                )
+                .expect_err("OP deposit must reject caught nested MemoryLimitOOG"),
+            SimError::ResourceBudgetExceeded
+        );
+
+        assert_eq!(
+            execute_base_b20_fallback_view(
+                base_ctx,
+                &base_db,
+                SENDER,
+                parent,
+                Bytes::new(),
+                2_000_000,
+                tight_limit,
+                false,
+            )
+            .expect_err("B20 fallback view must reject caught nested MemoryLimitOOG"),
+            SimError::ResourceBudgetExceeded
+        );
+    }
+
+    #[test]
+    fn execute_eth_tx_prices_rollup_fees_from_actual_signed_envelope() {
+        use alloy_consensus::TxEip2930;
+        use alloy_eips::eip2930::AccessListItem;
+
+        let hdr = base_denim_header();
+        let sig = deterministic_low_s_sig();
+        // Rich EIP-2930 envelope with multiple access-list entries + real signature bytes so its
+        // FastLZ compressed length differs sharply from a stripped placeholder EIP-1559 envelope.
+        let eip2930_signed = TxEip2930 {
+            chain_id: Chain::Base.chain_id().0,
+            nonce: 0,
+            gas_price: 50,
+            gas_limit: 300_000,
+            to: TxKind::Call(CONTRACT),
+            value: U256::ZERO,
+            access_list: AccessList(vec![
+                AccessListItem {
+                    address: CONTRACT,
+                    storage_keys: vec![
+                        B256::repeat_byte(0x11),
+                        B256::repeat_byte(0x22),
+                        B256::repeat_byte(0x33),
+                    ],
+                },
+                AccessListItem {
+                    address: address!("0x7777777777777777777777777777777777777777"),
+                    storage_keys: vec![B256::repeat_byte(0x44), B256::repeat_byte(0x55)],
+                },
+            ]),
+            input: Bytes::from(U256::from(77u64).to_be_bytes::<32>()),
+        }
+        .into_signed(sig);
+        let env = EthereumTxEnvelope::<TxEip4844>::Eip2930(eip2930_signed);
+        let exact_raw = Bytes::from(env.encoded_2718());
+        let recovered = Recovered::new_unchecked(env, SENDER);
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        snap.insert_eoa(SENDER, U256::from(10_000_000_000_000_000_000u128), 0);
+        snap.insert_empty_account(COINBASE);
+        snap.insert_contract(CONTRACT, &counter_contract_bytecode(), U256::ZERO, 1);
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+
+        let sim = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            COINBASE,
+            BaseL1FeeConfig::realistic_offline_post_jovian(hdr.block_number),
+        )
+        .expect("base sim")
+        .with_prevrandao(hdr.prevrandao.expect("prevrandao"));
+
+        let opts = ReplayOptions::full_certification(64, DEFAULT_SIM_MEMORY_LIMIT_BYTES);
+        let mut s_none = Evm2ReplaySession::new(sim.share(), &db);
+        let out_none = s_none
+            .execute_eth_tx(&recovered, None, opts)
+            .expect("execute_eth_tx without raw bytes");
+        let mut s_raw = Evm2ReplaySession::new(sim, &db);
+        let out_raw = s_raw
+            .execute_eth_tx(&recovered, Some(exact_raw), opts)
+            .expect("execute_eth_tx with exact raw bytes");
+
+        assert!(out_none.l1_fee_wei > U256::ZERO);
+        assert_eq!(
+            out_none.l1_fee_wei, out_raw.l1_fee_wei,
+            "Base L1 DA fee must match exact signed EIP-2718 envelope"
+        );
+        assert_eq!(
+            out_none.operator_fee_wei, out_raw.operator_fee_wei,
+            "Base operator fee must match exact signed EIP-2718 envelope"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "regression test verifies Nitro tip policy across Legacy and EIP-2930 for both collects_tips modes"
+    )]
+    fn arbitrum_nitro_tip_policy_consistent_for_legacy_and_eip2930() {
+        use alloy_consensus::{TxEip2930, TxLegacy};
+        use hpm_rpc::RollupDaModel;
+
+        let hdr = SnapshotHeader {
+            chain: Chain::ArbitrumOne,
+            block_number: 320_000_000,
+            block_hash: b256!("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            parent_hash: b256!(
+                "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ),
+            state_root: b256!("0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+            timestamp: 1_770_000_000, // post-Dia Osaka
+            base_fee_per_gas: 100,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(b256!(
+                "0x4444444444444444444444444444444444444444444444444444444444444444"
+            )),
+        };
+        // GASPRICE; PUSH1 0; MSTORE; PUSH1 32; PUSH1 0; RETURN
+        let gasprice_code = [0x3au8, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        let initial_balance = U256::from(10_000_000_000_000_000_000u128);
+        snap.insert_eoa(SENDER, initial_balance, 0);
+        snap.insert_empty_account(COINBASE);
+        snap.insert_contract(CONTRACT, &gasprice_code, U256::ZERO, 1);
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+
+        let sig = deterministic_low_s_sig();
+        let legacy_env = EthereumTxEnvelope::<TxEip4844>::Legacy(
+            TxLegacy {
+                chain_id: Some(Chain::ArbitrumOne.chain_id().0),
+                nonce: 0,
+                gas_price: 500,
+                gas_limit: 500_000,
+                to: TxKind::Call(CONTRACT),
+                value: U256::ZERO,
+                input: Bytes::from_static(&[1, 2, 3, 4]),
+            }
+            .into_signed(sig),
+        );
+        let eip2930_env = EthereumTxEnvelope::<TxEip4844>::Eip2930(
+            TxEip2930 {
+                chain_id: Chain::ArbitrumOne.chain_id().0,
+                nonce: 0,
+                gas_price: 500,
+                gas_limit: 500_000,
+                to: TxKind::Call(CONTRACT),
+                value: U256::ZERO,
+                access_list: AccessList::default(),
+                input: Bytes::from_static(&[1, 2, 3, 4]),
+            }
+            .into_signed(sig),
+        );
+
+        let opts = ReplayOptions::full_certification(64, DEFAULT_SIM_MEMORY_LIMIT_BYTES);
+
+        for collects_tips in [false, true] {
+            let expected_price: u128 = if collects_tips { 500 } else { 100 };
+            let da_model = RollupDaModel::ArbitrumNitro {
+                l1_base_fee_estimate_wei: 100_000,
+                per_l1_calldata_byte_wei: 100_000,
+                l2_base_fee_wei: 100,
+                brotli_level: 1,
+                collects_tips,
+            };
+            let sim = ChainSimulator::for_header(
+                hdr,
+                SimulationBlockMode::HistoricalReplay,
+                COINBASE,
+                BaseL1FeeConfig::LoadFromPredeploy,
+            )
+            .expect("arb sim")
+            .with_prevrandao(hdr.prevrandao.expect("prevrandao"))
+            .with_arbitrum_da_model(da_model)
+            .expect("arb da model");
+
+            for env in [legacy_env.clone(), eip2930_env.clone()] {
+                let raw = Bytes::from(env.encoded_2718());
+                let expected_posting_gas = da_model.estimate_l1_da_fee_wei(&raw) / expected_price;
+                assert!(
+                    expected_posting_gas > 0,
+                    "test must exercise non-zero Nitro posting gas"
+                );
+                let expected_posting_fee =
+                    U256::from(expected_posting_gas).saturating_mul(U256::from(expected_price));
+
+                let mut session = Evm2ReplaySession::new(sim.share(), &db);
+                let out = session
+                    .execute_eth_tx(&Recovered::new_unchecked(env, SENDER), None, opts)
+                    .expect("arb tx succeeds");
+                assert!(out.is_success());
+                assert_eq!(
+                    U256::from_be_slice(out.output.as_ref()),
+                    U256::from(expected_price),
+                    "GASPRICE opcode must honor collects_tips={collects_tips}"
+                );
+                assert_eq!(
+                    out.l1_fee_wei, expected_posting_fee,
+                    "posting fee must use effective price for collects_tips={collects_tips}"
+                );
+                let post_bal = session
+                    .state_view()
+                    .basic_account(SENDER)
+                    .expect("read")
+                    .expect("sender")
+                    .balance;
+                let expected_debit = expected_posting_fee.saturating_add(
+                    U256::from(out.gas_used).saturating_mul(U256::from(expected_price)),
+                );
+                assert_eq!(
+                    initial_balance.saturating_sub(post_bal),
+                    expected_debit,
+                    "sender debit must match posting + execution fee at effective price"
+                );
+            }
+        }
     }
 }

@@ -1148,4 +1148,29 @@ mod bpool_tests {
             );
         }
     }
+
+    #[test]
+    fn weighted_75_25_unit_input_preserves_balancer_pow_up_error_allowance() {
+        // Regression test (A-01): zero-fee 75/25 Balancer weighted pool with unit scaling,
+        // balance_in = 10^18 - 1, balance_out = 10^18, amount_in = 1.
+        // Exponent is 0.75 / 0.25 = 3.0, which does NOT skip `MAX_POW_RELATIVE_ERROR` in
+        // Balancer FixedPoint.powUp; on-chain output MUST be 0 (never 1).
+        let params = WeightedSwapParams {
+            balance_in: WAD - U256::ONE,
+            weight_in: U256::from(750_000_000_000_000_000u64),
+            scale_in: WAD,
+            balance_out: WAD,
+            weight_out: U256::from(250_000_000_000_000_000u64),
+            scale_out: WAD,
+            swap_fee_wad: 0,
+        };
+        let quote = quote_weighted_exact_in(params, U256::ONE).unwrap();
+        assert_eq!(
+            quote.amount_out,
+            U256::ZERO,
+            "75/25 weighted pool must match Balancer on-chain powUp rounding (0, not 1)"
+        );
+        assert_eq!(quote.new_balance_in, WAD);
+        assert_eq!(quote.new_balance_out, WAD);
+    }
 }

@@ -14,7 +14,10 @@ use hpm_domain::DiagCode;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
-use crate::error::{ApiError, CustodyScanOutcome, scan_json_bytes_for_forbidden_custody_field};
+use crate::error::{
+    ApiError, CustodyScanOutcome, has_json_content_type,
+    scan_json_bytes_for_forbidden_custody_field,
+};
 use crate::metrics::ApiMetrics;
 use crate::state::ApiState;
 
@@ -693,24 +696,50 @@ pub async fn zero_custody_post_guard_middleware(
         .into_response();
     };
 
-    if matches!(
-        scan_json_bytes_for_forbidden_custody_field(&bytes),
-        Ok(CustodyScanOutcome::ForbiddenFieldDetected)
-    ) {
-        let (instance, trace_id) = extensions_error_context(&parts.extensions);
-        state.metrics().record_zero_custody_rejection();
-        tracing::warn!(
-            error_code = "HPM-CUSTODY-REJECTED",
-            route = %instance,
-            trace_id = %trace_id,
-            "zero_custody_payload_rejected"
-        );
-        return ApiError::ZeroCustodyViolation { instance, trace_id }.into_response();
+    match scan_json_bytes_for_forbidden_custody_field(&bytes) {
+        Ok(CustodyScanOutcome::Clean) => {
+            let _ = parts.extensions.insert(ZeroCustodyVerified);
+            let rebuilt = Request::from_parts(parts, Body::from(bytes));
+            next.run(rebuilt).await
+        }
+        Ok(CustodyScanOutcome::ForbiddenFieldDetected) => {
+            let (instance, trace_id) = extensions_error_context(&parts.extensions);
+            state.metrics().record_zero_custody_rejection();
+            tracing::warn!(
+                error_code = "HPM-CUSTODY-REJECTED",
+                route = %instance,
+                trace_id = %trace_id,
+                "zero_custody_payload_rejected"
+            );
+            ApiError::ZeroCustodyViolation { instance, trace_id }.into_response()
+        }
+        Err(scan_err) => {
+            let (instance, trace_id) = extensions_error_context(&parts.extensions);
+            if !has_json_content_type(&parts.headers) {
+                return ApiError::UnsupportedMediaType {
+                    detail: String::from("expected request with `Content-Type: application/json`"),
+                    instance,
+                    trace_id,
+                }
+                .into_response();
+            }
+            tracing::warn!(
+                route = %instance,
+                trace_id = %trace_id,
+                "zero_custody_scanner_rejected_unparseable_json"
+            );
+            ApiError::BadRequest {
+                diag_code: DiagCode::E1003,
+                title: "Malformed JSON Request Body",
+                detail: format!(
+                    "request body could not be verified by zero-custody JSON scanner: {scan_err}"
+                ),
+                instance,
+                trace_id,
+            }
+            .into_response()
+        }
     }
-
-    let _ = parts.extensions.insert(ZeroCustodyVerified);
-    let rebuilt = Request::from_parts(parts, Body::from(bytes));
-    next.run(rebuilt).await
 }
 
 /// Returns current Unix timestamp in seconds (monotonic fallback `0` if system clock precedes epoch).

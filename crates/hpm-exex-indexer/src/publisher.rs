@@ -23,9 +23,9 @@ use hpm_domain::Chain;
 use hpm_exex_core::{
     BulkSendOutcome, DEFAULT_BULK_LANE_CAPACITY, DEFAULT_MAX_HPMX_FRAME_BYTES,
     DEFAULT_PRIORITY_LANE_CAPACITY, DualLaneChannel, DualLaneItem, DualLaneReceiver,
-    DualLaneSender, DualLaneTrySendError, ExExCoreError, HPMX_FLAG_RESPONSE, HPMX_HEADER_LEN,
-    HPMX_WIRE_VERSION, HpmxHeader, INDEXER_LANE_WATCHLIST_SYNC, IndexerIpcEvent, PeerIdentity,
-    PeerUidAllowlist, PublishedSnapshotHeader, SecureUdsListener, SentinelWatchlistSync,
+    DualLaneSender, ExExCoreError, HPMX_FLAG_RESPONSE, HPMX_HEADER_LEN, HPMX_WIRE_VERSION,
+    HpmxHeader, INDEXER_LANE_WATCHLIST_SYNC, IndexerIpcEvent, PeerIdentity, PeerUidAllowlist,
+    PrioritySendOutcome, PublishedSnapshotHeader, SecureUdsListener, SentinelWatchlistSync,
     WatchlistAck, crc32c, deserialize_rkyv_payload, read_hpmx_frame_into, rkyv_to_aligned_bytes,
     write_preencoded_hpmx_frame_vectored,
 };
@@ -199,7 +199,18 @@ struct LastDiskSnapshot {
     pools: String,
     bridges: Option<String>,
     protocols: Option<String>,
-    last_digest: B256Bytes,
+    /// Exact BLAKE3 digest of the `.rkyv` bytes on disk at `pools` (`D1-07`).
+    file_blake3: B256Bytes,
+    /// O(delta) rolling state digest updated across off-cadence blocks.
+    rolling_state_digest: B256Bytes,
+}
+
+#[derive(Debug, Default)]
+struct PinnedSnapshotPaths {
+    /// Snapshot path referenced by the most recent durable (`Durability::Immediate`) WAL checkpoint.
+    durable_checkpoint: Option<PathBuf>,
+    /// Snapshot path referenced by the currently active (possibly GroupCommit-unflushed) checkpoint.
+    active_checkpoint: Option<PathBuf>,
 }
 
 /// Lock-free in-process snapshot registry (`scc::HashMap` + `watch::Sender`), crash-atomic `.rkyv`
@@ -215,6 +226,7 @@ pub struct SnapshotPublisher {
     uds_subscribers: Mutex<Vec<UdsSubscriberSlot>>,
     retained_files: Mutex<VecDeque<RetainedGenerationFiles>>,
     last_disk: Mutex<Option<LastDiskSnapshot>>,
+    pinned_paths: Mutex<PinnedSnapshotPaths>,
 }
 
 impl SnapshotPublisher {
@@ -236,7 +248,49 @@ impl SnapshotPublisher {
             uds_subscribers: Mutex::new(Vec::new()),
             retained_files: Mutex::new(VecDeque::new()),
             last_disk: Mutex::new(None),
+            pinned_paths: Mutex::new(PinnedSnapshotPaths::default()),
         })
+    }
+
+    /// Pins `path` as the snapshot file referenced by the last durable (`Durability::Immediate`)
+    /// WAL checkpoint so retention pruning NEVER unlinks it until superseded by a newly-fsynced
+    /// durable checkpoint (`D1-06`).
+    pub fn pin_durable_checkpoint_path(&self, path: impl AsRef<Path>) {
+        let p = path.as_ref();
+        {
+            let mut pinned = self.pinned_paths.lock();
+            pinned.durable_checkpoint = if p.as_os_str().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(p))
+            };
+        }
+        self.prune_unpinned_generations();
+    }
+
+    /// Pins `path` as the snapshot file referenced by the currently active (possibly
+    /// `GroupCommit`-unflushed) checkpoint so staging a subsequent snapshot with `retention = 1`
+    /// never unlinks the active checkpoint's file before WAL commit & activation (`D1-06`).
+    pub fn pin_active_checkpoint_path(&self, path: impl AsRef<Path>) {
+        let p = path.as_ref();
+        {
+            let mut pinned = self.pinned_paths.lock();
+            pinned.active_checkpoint = if p.as_os_str().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(p))
+            };
+        }
+        self.prune_unpinned_generations();
+    }
+
+    /// Returns the latest O(delta) rolling state digest maintained across off-cadence blocks.
+    #[must_use]
+    pub fn latest_rolling_state_digest(&self) -> Option<B256Bytes> {
+        self.last_disk
+            .lock()
+            .as_ref()
+            .map(|d| d.rolling_state_digest)
     }
 
     /// Returns the active publisher configuration.
@@ -403,18 +457,20 @@ impl SnapshotPublisher {
                 last_guard.as_mut().map(|prev| {
                     let mut hasher = blake3::Hasher::new();
                     hasher.update(ROLLING_SNAPSHOT_DIGEST_DOMAIN);
-                    hasher.update(&prev.last_digest.0);
+                    hasher.update(&prev.rolling_state_digest.0);
                     hasher.update(&pools.header.block_number.to_le_bytes());
                     hasher.update(&pools.header.block_hash.0);
                     hasher.update(&pools.header.parent_hash.0);
                     if let Some(delta_bytes) = delta_digest {
                         hasher.update(delta_bytes);
                     }
-                    let digest = B256Bytes(*hasher.finalize().as_bytes());
-                    prev.last_digest = digest;
+                    prev.rolling_state_digest = B256Bytes(*hasher.finalize().as_bytes());
+                    // D1-07: ALWAYS publish the exact BLAKE3 digest matching the `.rkyv` bytes on
+                    // disk at `prev.pools` so `verify_and_read_pool_snapshot` succeeds on every
+                    // advertised header, even between cadenced disk checkpoints.
                     (
                         String::from(prev.pools.as_str()),
-                        digest,
+                        prev.file_blake3,
                         prev.bridges.as_deref().map(String::from),
                         prev.protocols.as_deref().map(String::from),
                     )
@@ -457,6 +513,19 @@ impl SnapshotPublisher {
     /// `lane_id = 1`.
     #[must_use]
     pub fn activate_staged(&self, staged: StagedPublication) -> SnapshotPublicationOutcome {
+        self.activate_staged_with_pre_events(staged, &[])
+    }
+
+    /// Atomically activates a staged publication into `scc::HashMap` and `tokio::sync::watch`,
+    /// prunes unpinned superseded `.rkyv` generations (`D1-06`), broadcasts `pre_events` (such as
+    /// `EntityDiscovered` and `BlockDelta`) strictly **before** broadcasting
+    /// [`IndexerIpcEvent::SnapshotPublished`] (`D1-15`), and returns the publication outcome.
+    #[must_use]
+    pub fn activate_staged_with_pre_events(
+        &self,
+        staged: StagedPublication,
+        pre_events: &[Arc<IndexerIpcEvent>],
+    ) -> SnapshotPublicationOutcome {
         let _ = self
             .latest_by_chain
             .upsert_sync(staged.chain, Arc::clone(&staged.published));
@@ -464,12 +533,19 @@ impl SnapshotPublisher {
             .watch_tx
             .send_replace(Some(Arc::clone(&staged.published)));
 
-        let warnings = if self.has_subscribers() {
+        // Re-evaluate unpinned retention now that the newly activated snapshot replaced the prior one.
+        self.prune_unpinned_generations();
+
+        let mut warnings = Vec::new();
+        if self.has_subscribers() {
+            for ev in pre_events {
+                warnings.extend(self.broadcast_event(ev));
+            }
             let event_header = copy_published_header(&staged.published.header);
-            self.broadcast_event(&Arc::new(IndexerIpcEvent::SnapshotPublished(event_header)))
-        } else {
-            Vec::new()
-        };
+            warnings.extend(
+                self.broadcast_event(&Arc::new(IndexerIpcEvent::SnapshotPublished(event_header))),
+            );
+        }
 
         SnapshotPublicationOutcome {
             snapshot: staged.published,
@@ -505,6 +581,10 @@ impl SnapshotPublisher {
     /// When UDS subscribers are attached, `event` is serialized (`rkyv`) and checksummed
     /// (`CRC32C`) strictly **once** into a shared `Arc<PreencodedHpmxFrame>` fanned out across
     /// every UDS peer.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fanned-out dual-lane broadcast handling in-process and single-encode UDS subscribers with explicit priority overflow handling"
+    )]
     pub fn broadcast_event(&self, event: &Arc<IndexerIpcEvent>) -> Vec<ExExIndexerWarning> {
         let mut warnings = Vec::new();
         let is_priority = event.is_priority_lane();
@@ -516,17 +596,29 @@ impl SnapshotPublisher {
                 let mut dead_ids = Vec::new();
                 for slot in subs.iter() {
                     if is_priority {
-                        match slot.sender.try_send_priority(Arc::clone(event)) {
-                            Ok(()) => {}
-                            Err(DualLaneTrySendError::Closed(_)) => {
-                                dead_ids.push(slot.id);
+                        match slot.sender.send_priority_or_buffer(Arc::clone(event)) {
+                            PrioritySendOutcome::Enqueued => {}
+                            PrioritySendOutcome::BufferedInOverflow { overflow_depth } => {
+                                tracing::warn!(
+                                    subscriber_id = slot.id,
+                                    overflow_depth,
+                                    "lane_id = 0 priority queue full; buffered priority event in FIFO overflow ring"
+                                );
                             }
-                            Err(DualLaneTrySendError::Full(_)) => {
+                            PrioritySendOutcome::OverflowRequiresResync {
+                                missed_priority_events,
+                            } => {
                                 tracing::error!(
                                     subscriber_id = slot.id,
-                                    priority_capacity = slot.sender.priority_capacity(),
-                                    "lane_id = 0 priority queue full on subscriber; priority alert backpressured"
+                                    missed_priority_events,
+                                    "lane_id = 0 priority overflow saturated; evicted bulk deltas and flagged subscriber for resync"
                                 );
+                                warnings.push(ExExIndexerWarning::SlowIpcSubscriberCoalesced {
+                                    total_coalesced: missed_priority_events,
+                                });
+                            }
+                            PrioritySendOutcome::Closed => {
+                                dead_ids.push(slot.id);
                             }
                         }
                     } else if let BulkSendOutcome::Coalesced {
@@ -553,17 +645,29 @@ impl SnapshotPublisher {
                     let mut dead_ids = Vec::new();
                     for slot in uds_subs.iter() {
                         if is_priority {
-                            match slot.sender.try_send_priority(Arc::clone(&frame)) {
-                                Ok(()) => {}
-                                Err(DualLaneTrySendError::Closed(_)) => {
-                                    dead_ids.push(slot.id);
+                            match slot.sender.send_priority_or_buffer(Arc::clone(&frame)) {
+                                PrioritySendOutcome::Enqueued => {}
+                                PrioritySendOutcome::BufferedInOverflow { overflow_depth } => {
+                                    tracing::warn!(
+                                        subscriber_id = slot.id,
+                                        overflow_depth,
+                                        "lane_id = 0 UDS priority queue full; buffered priority frame in FIFO overflow ring"
+                                    );
                                 }
-                                Err(DualLaneTrySendError::Full(_)) => {
+                                PrioritySendOutcome::OverflowRequiresResync {
+                                    missed_priority_events,
+                                } => {
                                     tracing::error!(
                                         subscriber_id = slot.id,
-                                        priority_capacity = slot.sender.priority_capacity(),
-                                        "lane_id = 0 priority queue full on UDS subscriber; priority alert backpressured"
+                                        missed_priority_events,
+                                        "lane_id = 0 UDS priority overflow saturated; flagging wedged peer for resync disconnect"
                                     );
+                                    warnings.push(ExExIndexerWarning::SlowIpcSubscriberCoalesced {
+                                        total_coalesced: missed_priority_events,
+                                    });
+                                }
+                                PrioritySendOutcome::Closed => {
+                                    dead_ids.push(slot.id);
                                 }
                             }
                         } else if let BulkSendOutcome::Coalesced {
@@ -636,13 +740,12 @@ impl SnapshotPublisher {
                 pools: String::from(pool_path_str.as_str()),
                 bridges: bridge_path_str.as_deref().map(String::from),
                 protocols: protocol_path_str.as_deref().map(String::from),
-                last_digest: pool_blake3,
+                file_blake3: pool_blake3,
+                rolling_state_digest: pool_blake3,
             });
         }
 
-        // Enforce rolling retained-generations cleanup (never delete currently published file).
-        let retained_limit = self.config.retained_generations.max(1);
-        let mut stale = Vec::new();
+        // Track generation files and prune only unpinned, inactive entries beyond retention (`D1-06`).
         {
             let mut q = self.retained_files.lock();
             q.push_back(RetainedGenerationFiles {
@@ -650,9 +753,53 @@ impl SnapshotPublisher {
                 bridges: bridge_path_buf,
                 protocols: protocol_path_buf,
             });
+        }
+        self.prune_unpinned_generations();
+
+        Ok((
+            pool_path_str,
+            pool_blake3,
+            bridge_path_str,
+            protocol_path_str,
+        ))
+    }
+
+    fn prune_unpinned_generations(&self) {
+        let retained_limit = self.config.retained_generations.max(1);
+
+        // Snapshot all protected `.rkyv` paths (active published chains, latest staged disk file,
+        // active WAL checkpoint, and last durable `GroupCommit` WAL checkpoint).
+        let mut protected_paths: Vec<PathBuf> = Vec::new();
+        self.latest_by_chain.iter_sync(|_, snap| {
+            protected_paths.push(PathBuf::from(snap.header.rkyv_snapshot_path.as_str()));
+            true
+        });
+        if let Some(last) = self.last_disk.lock().as_ref() {
+            protected_paths.push(PathBuf::from(last.pools.as_str()));
+        }
+        {
+            let pinned = self.pinned_paths.lock();
+            if let Some(ref durable) = pinned.durable_checkpoint {
+                protected_paths.push(PathBuf::from(durable.as_path()));
+            }
+            if let Some(ref active) = pinned.active_checkpoint {
+                protected_paths.push(PathBuf::from(active.as_path()));
+            }
+        }
+
+        let mut stale = Vec::new();
+        {
+            let mut q = self.retained_files.lock();
             while q.len() > retained_limit {
-                if let Some(old) = q.pop_front() {
-                    stale.push(old);
+                let removable_idx = q
+                    .iter()
+                    .position(|entry| !protected_paths.iter().any(|p| p == &entry.pools));
+                if let Some(idx) = removable_idx {
+                    if let Some(old) = q.remove(idx) {
+                        stale.push(old);
+                    }
+                } else {
+                    break;
                 }
             }
         }
@@ -665,13 +812,6 @@ impl SnapshotPublisher {
                 let _ = fs::remove_file(&pp);
             }
         }
-
-        Ok((
-            pool_path_str,
-            pool_blake3,
-            bridge_path_str,
-            protocol_path_str,
-        ))
     }
 }
 
@@ -875,6 +1015,17 @@ async fn run_outbound_peer_loop(
     publisher: Arc<SnapshotPublisher>,
 ) {
     while let Some(item) = receiver.recv().await {
+        // D1-08: If priority overflow saturated while this remote peer was wedged, close the UDS
+        // stream immediately so the peer detects EOF and performs a full snapshot resync instead
+        // of silently missing a risk signal or reorg.
+        if receiver.take_priority_resync_required() {
+            tracing::error!(
+                subscriber_id,
+                missed_priority = receiver.missed_priority_count(),
+                "closing wedged HPMX UDS peer stream to force full resync after lane_id = 0 overflow"
+            );
+            break;
+        }
         let frame = match item {
             DualLaneItem::Priority(f) | DualLaneItem::Bulk(f) => f,
         };
@@ -1178,6 +1329,279 @@ mod tests {
         assert!(saw_risk, "lane_id = 0 ProtocolRiskSignal must never drop");
         assert!(saw_ack, "lane_id = 0 WatchlistAck must never drop");
         assert!(saw_bulk, "lane_id = 1 SnapshotPublished expected");
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_task.await;
+    }
+
+    #[test]
+    fn d1_06_retention_preserves_active_and_durable_checkpoint_snapshots() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = SnapshotPublisherConfig::new(dir.path().join("snaps"));
+        cfg.retained_generations = 1;
+        let publisher = SnapshotPublisher::new(cfg).expect("publisher");
+
+        // 1. Publish gen 1 and pin it as the durable GroupCommit checkpoint.
+        let gen1 = publisher
+            .publish(
+                Chain::Base,
+                Arc::new(empty_pool_snapshot(1)),
+                Arc::new(BridgeStateSnapshot::empty(
+                    Chain::Base,
+                    1,
+                    B256Bytes([1; 32]),
+                )),
+                Arc::new(ProtocolStateSnapshot::empty(
+                    Chain::Base,
+                    1,
+                    B256Bytes([1; 32]),
+                )),
+                SnapshotDiskPolicy::ForceWrite,
+            )
+            .expect("gen 1");
+        let gen1_path = PathBuf::from(&gen1.snapshot.header.rkyv_snapshot_path);
+        publisher.pin_durable_checkpoint_path(&gen1_path);
+        publisher.pin_active_checkpoint_path(&gen1_path);
+
+        // 2. Stage gen 2 with retained_generations = 1: BEFORE activation, gen 1 MUST still exist!
+        let staged2 = publisher
+            .stage_publication(
+                Chain::Base,
+                Arc::new(empty_pool_snapshot(2)),
+                Arc::new(BridgeStateSnapshot::empty(
+                    Chain::Base,
+                    2,
+                    B256Bytes([2; 32]),
+                )),
+                Arc::new(ProtocolStateSnapshot::empty(
+                    Chain::Base,
+                    2,
+                    B256Bytes([2; 32]),
+                )),
+                SnapshotDiskPolicy::ForceWrite,
+            )
+            .expect("stage gen 2");
+        assert!(
+            gen1_path.exists(),
+            "staging with retention=1 must NEVER unlink active/durable checkpoint snapshot"
+        );
+        let gen2 = publisher.activate_staged(staged2);
+        let gen2_path = PathBuf::from(&gen2.snapshot.header.rkyv_snapshot_path);
+        publisher.pin_active_checkpoint_path(&gen2_path);
+
+        // 3. Publish 6 more ForceWrite generations (simulating GroupCommit > 4 blocks without fsync).
+        let mut last_path = gen2_path;
+        for blk in 3u64..=8u64 {
+            let out = publisher
+                .publish(
+                    Chain::Base,
+                    Arc::new(empty_pool_snapshot(blk)),
+                    Arc::new(BridgeStateSnapshot::empty(
+                        Chain::Base,
+                        blk,
+                        B256Bytes([3; 32]),
+                    )),
+                    Arc::new(ProtocolStateSnapshot::empty(
+                        Chain::Base,
+                        blk,
+                        B256Bytes([3; 32]),
+                    )),
+                    SnapshotDiskPolicy::ForceWrite,
+                )
+                .expect("publish");
+            last_path = PathBuf::from(&out.snapshot.header.rkyv_snapshot_path);
+            publisher.pin_active_checkpoint_path(&last_path);
+            assert!(
+                gen1_path.exists(),
+                "durable GroupCommit checkpoint snapshot at block 1 must survive across block {blk}"
+            );
+        }
+
+        // 4. Once durable checkpoint advances to block 8, gen 1 is unpinned and pruned!
+        publisher.pin_durable_checkpoint_path(&last_path);
+        assert!(
+            !gen1_path.exists(),
+            "superseded durable checkpoint snapshot should be pruned once unpinned"
+        );
+        assert!(last_path.exists());
+    }
+
+    #[test]
+    fn d1_07_off_cadence_publication_digest_matches_advertised_snapshot_file() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = SnapshotPublisherConfig::new(dir.path().join("snaps"));
+        cfg.rkyv_checkpoint_cadence_blocks = 5;
+        let publisher = SnapshotPublisher::new(cfg).expect("publisher");
+
+        // Block 100 writes to disk (cadence boundary); blocks 101..104 are off-cadence.
+        let mut prev_rolling = None;
+        for blk in 100u64..=105u64 {
+            let staged = publisher
+                .stage_publication_with_delta_digest(
+                    Chain::Base,
+                    Arc::new(empty_pool_snapshot(blk)),
+                    Arc::new(BridgeStateSnapshot::empty(
+                        Chain::Base,
+                        blk,
+                        B256Bytes([4; 32]),
+                    )),
+                    Arc::new(ProtocolStateSnapshot::empty(
+                        Chain::Base,
+                        blk,
+                        B256Bytes([4; 32]),
+                    )),
+                    SnapshotDiskPolicy::OnCadence,
+                    PoolValidationState::Unvalidated,
+                    Some(&blk.to_le_bytes()),
+                )
+                .expect("stage");
+            let out = publisher.activate_staged(staged);
+            // EVERY advertised header MUST pass verify_and_read_pool_snapshot!
+            let bytes = verify_and_read_pool_snapshot(&out.snapshot.header)
+                .expect("advertised snapshot path and BLAKE3 digest must always match");
+            assert!(!bytes.is_empty());
+
+            // Meanwhile the separate rolling state digest advances on off-cadence blocks.
+            let rolling = publisher.latest_rolling_state_digest().expect("rolling");
+            if let Some(prev) = prev_rolling {
+                assert_ne!(
+                    rolling, prev,
+                    "rolling state digest must still advance on block {blk}"
+                );
+            }
+            prev_rolling = Some(rolling);
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises both in-process and live UDS priority lane saturation and resync behavior"
+    )]
+    async fn d1_08_priority_lane_saturation_buffers_bursts_and_signals_resync_in_process_and_uds() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = SnapshotPublisherConfig::new(dir.path().join("snaps"));
+        cfg.priority_lane_capacity = 2;
+        cfg.bulk_lane_capacity = 4;
+        let publisher = Arc::new(SnapshotPublisher::new(cfg).expect("publisher"));
+
+        // --- Part A: In-process subscriber ---
+        let (_sub_id, mut rx) = publisher.subscribe_events();
+        let make_ack = |rev: u64| {
+            Arc::new(IndexerIpcEvent::WatchlistAck {
+                chain_id: Chain::Base.chain_id().0,
+                revision: rev,
+            })
+        };
+
+        // 4 priority events with cap=2: 2 primary + 2 overflow ring => ZERO drops, ZERO resync!
+        for rev in 1u64..=4u64 {
+            let warns = publisher.broadcast_event(&make_ack(rev));
+            assert_eq!(warns.len(), 0);
+        }
+        assert!(!rx.priority_resync_required());
+        for expected in 1u64..=4u64 {
+            let item = rx.try_recv().expect("buffered FIFO priority event");
+            assert!(
+                matches!(
+                    item,
+                    DualLaneItem::Priority(ref ev)
+                        if matches!(
+                            ev.as_ref(),
+                            IndexerIpcEvent::WatchlistAck { revision, .. } if *revision == expected
+                        )
+                ),
+                "expected priority WatchlistAck revision {expected}, got {item:?}"
+            );
+        }
+
+        // Sustained saturation: 6 priority events with cap=2 => primary(2) + overflow(2) + 2 overflows!
+        let mut saw_warning = false;
+        for rev in 10u64..=15u64 {
+            if !publisher.broadcast_event(&make_ack(rev)).is_empty() {
+                saw_warning = true;
+            }
+        }
+        assert!(
+            saw_warning,
+            "sustained priority overflow must surface warning"
+        );
+        assert!(
+            rx.priority_resync_required(),
+            "in-process subscriber must be explicitly flagged for resync on sustained overflow"
+        );
+        assert!(rx.missed_priority_count() >= 2);
+        // Drain and verify the newest priority event (revision 15) was retained!
+        let mut revs = Vec::new();
+        while let Some(DualLaneItem::Priority(ev)) = rx.try_recv() {
+            if let IndexerIpcEvent::WatchlistAck { revision, .. } = ev.as_ref() {
+                revs.push(*revision);
+            }
+        }
+        assert_eq!(revs.last().copied(), Some(15));
+
+        // --- Part B: UDS subscriber overflow forces resync disconnect instead of silent drop ---
+        let sock_path = dir.path().join("d1-08.sock");
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+        let (server, _wl_rx) =
+            IndexerUdsServer::bind(&sock_path, allowlist, Arc::clone(&publisher)).expect("bind");
+        let server = Arc::new(server);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn({
+            let srv = Arc::clone(&server);
+            async move {
+                srv.serve(shutdown_rx).await;
+            }
+        });
+
+        let stream = UnixStream::connect(&sock_path).await.expect("connect");
+        let (mut client_read, _client_write) = stream.into_split();
+        for _ in 0..50 {
+            if publisher.uds_subscribers.lock().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(publisher.uds_subscribers.lock().len(), 1);
+
+        // Send a tight synchronous burst of 32 priority events before yielding so the UDS
+        // subscriber's priority cap=2 + overflow=2 saturates immediately!
+        let mut uds_overflowed = false;
+        for rev in 100u64..132u64 {
+            if !publisher.broadcast_event(&make_ack(rev)).is_empty() {
+                uds_overflowed = true;
+            }
+        }
+        assert!(uds_overflowed, "expected UDS priority overflow");
+
+        // The outbound peer loop must terminate the wedged stream with EOF (PeerClosed) so the
+        // remote peer detects it and performs a full resync instead of silently missing alerts!
+        let mut saw_eof = false;
+        for _ in 0..64 {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                read_hpmx_frame(&mut client_read, DEFAULT_MAX_HPMX_FRAME_BYTES),
+            )
+            .await
+            .expect("read timeout")
+            {
+                Ok(_) => {}
+                Err(ExExCoreError::PeerClosed) => {
+                    saw_eof = true;
+                    break;
+                }
+                Err(other) => {
+                    assert!(
+                        matches!(other, ExExCoreError::PeerClosed),
+                        "unexpected UDS read error: {other:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            saw_eof,
+            "wedged UDS peer must be cleanly disconnected for resync upon priority overflow"
+        );
 
         let _ = shutdown_tx.send(true);
         let _ = server_task.await;

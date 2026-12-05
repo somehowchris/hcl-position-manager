@@ -33,7 +33,7 @@ use hpm_lowering::guard::{
 
 use crate::error::SentinelError;
 use crate::policy::{ActionLadderConfig, ProtectEconomics, TriggerClass};
-use crate::simulator::FiredTrigger;
+use crate::simulator::{AdminMutationKind, FiredTrigger, MAX_ORACLE_FEED_DECIMALS, pow10_u256};
 
 /// Rolling window length in seconds for the Layer-4 cumulative griefing cost cap (`24 hours`).
 pub const GRIEFING_BUDGET_WINDOW_SECS: u64 = 86_400;
@@ -288,7 +288,7 @@ pub fn assemble_precondition_bundle(
         ..PreconditionBundle::default()
     };
     for trigger in fired_triggers {
-        append_trigger_precondition(&mut bundle, trigger);
+        append_trigger_precondition(&mut bundle, trigger)?;
     }
 
     if precondition_check_count(&bundle) == 0 {
@@ -300,7 +300,10 @@ pub fn assemble_precondition_bundle(
     Ok(bundle)
 }
 
-fn append_trigger_precondition(bundle: &mut PreconditionBundle, trigger: &FiredTrigger) {
+fn append_trigger_precondition(
+    bundle: &mut PreconditionBundle,
+    trigger: &FiredTrigger,
+) -> Result<(), SentinelError> {
     match trigger {
         FiredTrigger::PoolReserveDrain {
             pool,
@@ -315,6 +318,7 @@ fn append_trigger_precondition(bundle: &mut PreconditionBundle, trigger: &FiredT
                     account: *pool,
                     maxBalance: *post_balance,
                 });
+            Ok(())
         }
         FiredTrigger::VaultSharePriceDrop {
             vault,
@@ -329,20 +333,11 @@ fn append_trigger_precondition(bundle: &mut PreconditionBundle, trigger: &FiredT
                     scaleShares: *scale_shares,
                     maxAssetsOut: *post_assets_out,
                 });
+            Ok(())
         }
-        FiredTrigger::ProxyOrAdminMutation {
-            target,
-            old_codehash: Some(expected_old),
-            ..
-        } => {
-            bundle.codehashChangedChecks.push(CodehashChangedCheck {
-                target: *target,
-                expectedOldCodehash: *expected_old,
-            });
+        FiredTrigger::ProxyOrAdminMutation { .. } => {
+            append_proxy_or_admin_precondition(bundle, trigger)
         }
-        FiredTrigger::ProxyOrAdminMutation {
-            old_codehash: None, ..
-        } => {}
         FiredTrigger::LendingHealthFactor {
             pool,
             hf_call_data,
@@ -358,6 +353,7 @@ fn append_trigger_precondition(bundle: &mut PreconditionBundle, trigger: &FiredT
                     maxValue: *max_raw_hf,
                 });
             }
+            Ok(())
         }
         FiredTrigger::PriceDepegBps {
             spot_call_target,
@@ -382,17 +378,148 @@ fn append_trigger_precondition(bundle: &mut PreconditionBundle, trigger: &FiredT
                         minAbsDiff: *min_abs_diff,
                     });
             }
+            Ok(())
         }
         FiredTrigger::LpRangeCliff { .. } | FiredTrigger::OracleShock { .. } => {
-            append_static_range_or_oracle_precondition(bundle, trigger);
+            append_static_range_or_oracle_precondition(bundle, trigger)
         }
+    }
+}
+
+fn append_proxy_or_admin_precondition(
+    bundle: &mut PreconditionBundle,
+    trigger: &FiredTrigger,
+) -> Result<(), SentinelError> {
+    let FiredTrigger::ProxyOrAdminMutation {
+        target,
+        kind,
+        old_codehash,
+        new_codehash,
+        old_impl,
+        new_impl,
+        impl_getter_selector,
+        ..
+    } = trigger
+    else {
+        return Ok(());
+    };
+
+    if old_codehash.is_some_and(|h| h.is_zero()) || new_codehash.is_some_and(|h| h.is_zero()) {
+        return Err(SentinelError::AntiBaitCredibilityFailed(format!(
+            "zero placeholder codehash on {target} cannot bind GuardV2 precondition"
+        )));
+    }
+
+    match kind {
+        AdminMutationKind::ProxyImplChanged | AdminMutationKind::BeaconImplChanged => {
+            if let (Some(old_addr), Some(new_addr), Some(selector)) =
+                (*old_impl, *new_impl, *impl_getter_selector)
+                && old_addr != new_addr
+            {
+                let old_u = U256::from_be_slice(old_addr.as_slice());
+                let new_u = U256::from_be_slice(new_addr.as_slice());
+                let call_data = Bytes::copy_from_slice(&selector);
+                if new_u > old_u {
+                    bundle.staticCallUintGeChecks.push(StaticCallUintGeCheck {
+                        target: *target,
+                        callData: call_data,
+                        wordOffset: 0,
+                        minValue: new_u,
+                    });
+                } else {
+                    bundle.staticCallUintLeChecks.push(StaticCallUintLeCheck {
+                        target: *target,
+                        callData: call_data,
+                        wordOffset: 0,
+                        maxValue: new_u,
+                    });
+                }
+            }
+            Ok(())
+        }
+        AdminMutationKind::CodehashDrift
+        | AdminMutationKind::SelfDestruct
+        | AdminMutationKind::UnexpectedEip7702 => {
+            if let Some(expected_old) = *old_codehash {
+                if let Some(observed_new) = *new_codehash
+                    && observed_new == expected_old
+                {
+                    return Err(SentinelError::AntiBaitCredibilityFailed(format!(
+                        "unchanged runtime codehash on {target} cannot bind CodehashChangedCheck"
+                    )));
+                }
+                bundle.codehashChangedChecks.push(CodehashChangedCheck {
+                    target: *target,
+                    expectedOldCodehash: expected_old,
+                });
+            }
+            Ok(())
+        }
+        AdminMutationKind::DiamondFacetCut
+        | AdminMutationKind::ProtocolPaused
+        | AdminMutationKind::TimelockQueued => Ok(()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OracleScaleRound {
+    Down,
+    Up,
+}
+
+fn scale_e18_to_feed_decimals(
+    price_e18: U256,
+    feed_decimals: u8,
+    round: OracleScaleRound,
+) -> Result<U256, SentinelError> {
+    if feed_decimals > MAX_ORACLE_FEED_DECIMALS {
+        return Err(SentinelError::AntiBaitCredibilityFailed(format!(
+            "oracle feed_decimals {feed_decimals} exceeds supported maximum {MAX_ORACLE_FEED_DECIMALS}"
+        )));
+    }
+    if feed_decimals == 18 {
+        return Ok(price_e18);
+    }
+    if feed_decimals < 18 {
+        let shift = 18u8.saturating_sub(feed_decimals);
+        let factor = pow10_u256(shift).ok_or_else(|| {
+            SentinelError::AntiBaitCredibilityFailed("oracle decimal scaling overflow".to_owned())
+        })?;
+        match round {
+            OracleScaleRound::Down => price_e18.checked_div(factor).ok_or_else(|| {
+                SentinelError::AntiBaitCredibilityFailed(
+                    "oracle decimal scaling division error".to_owned(),
+                )
+            }),
+            OracleScaleRound::Up => hpm_kernel::mul_div_ceil_u256(
+                price_e18.into_limbs(),
+                U256::from(1u64).into_limbs(),
+                factor.into_limbs(),
+            )
+            .map(U256::from_limbs)
+            .map_err(|_| {
+                SentinelError::AntiBaitCredibilityFailed(
+                    "oracle decimal scaling ceil overflow".to_owned(),
+                )
+            }),
+        }
+    } else {
+        let shift = feed_decimals.saturating_sub(18);
+        let factor = pow10_u256(shift).ok_or_else(|| {
+            SentinelError::AntiBaitCredibilityFailed("oracle decimal scaling overflow".to_owned())
+        })?;
+        price_e18.checked_mul(factor).ok_or_else(|| {
+            SentinelError::AntiBaitCredibilityFailed(
+                "oracle native threshold scaling overflow".to_owned(),
+            )
+        })
     }
 }
 
 fn append_static_range_or_oracle_precondition(
     bundle: &mut PreconditionBundle,
     trigger: &FiredTrigger,
-) {
+) -> Result<(), SentinelError> {
     match trigger {
         FiredTrigger::LpRangeCliff {
             breached_lower,
@@ -417,32 +544,59 @@ fn append_static_range_or_oracle_precondition(
                     minValue: *observed_metric_word,
                 });
             }
+            Ok(())
         }
         FiredTrigger::OracleShock {
             oracle,
             old_price_e18,
             new_price_e18,
+            price_jump_tripped,
             price_call_data,
             price_word_offset,
+            feed_decimals,
+            updated_at_word_offset,
+            max_stale_timestamp_secs,
             ..
         } if !price_call_data.is_empty() => {
-            if *new_price_e18 <= *old_price_e18 {
+            if *price_jump_tripped {
+                if *new_price_e18 <= *old_price_e18 {
+                    let native_max = scale_e18_to_feed_decimals(
+                        *new_price_e18,
+                        *feed_decimals,
+                        OracleScaleRound::Down,
+                    )?;
+                    bundle.staticCallUintLeChecks.push(StaticCallUintLeCheck {
+                        target: *oracle,
+                        callData: Bytes::clone(price_call_data),
+                        wordOffset: *price_word_offset,
+                        maxValue: native_max,
+                    });
+                } else {
+                    let native_min = scale_e18_to_feed_decimals(
+                        *new_price_e18,
+                        *feed_decimals,
+                        OracleScaleRound::Up,
+                    )?;
+                    bundle.staticCallUintGeChecks.push(StaticCallUintGeCheck {
+                        target: *oracle,
+                        callData: Bytes::clone(price_call_data),
+                        wordOffset: *price_word_offset,
+                        minValue: native_min,
+                    });
+                }
+            }
+            if let Some(max_stale_ts) = *max_stale_timestamp_secs {
+                let ts_offset = updated_at_word_offset.unwrap_or(3);
                 bundle.staticCallUintLeChecks.push(StaticCallUintLeCheck {
                     target: *oracle,
                     callData: Bytes::clone(price_call_data),
-                    wordOffset: *price_word_offset,
-                    maxValue: *new_price_e18,
-                });
-            } else {
-                bundle.staticCallUintGeChecks.push(StaticCallUintGeCheck {
-                    target: *oracle,
-                    callData: Bytes::clone(price_call_data),
-                    wordOffset: *price_word_offset,
-                    minValue: *new_price_e18,
+                    wordOffset: ts_offset,
+                    maxValue: U256::from(max_stale_ts),
                 });
             }
+            Ok(())
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
@@ -820,6 +974,9 @@ mod tests {
                 old_codehash: Some(B256::repeat_byte(0xaa)),
                 new_codehash: Some(B256::repeat_byte(0xbb)),
                 storage_slot: None,
+                old_impl: None,
+                new_impl: None,
+                impl_getter_selector: None,
             },
         ];
 
@@ -951,5 +1108,195 @@ mod tests {
         ledger
             .check_24h_griefing_budget(pos, 2_000, v_pre, U256::from(1_500u64), 300)
             .expect("budget restored after reorg rollback");
+    }
+
+    #[test]
+    fn proxy_upgrade_guard_binds_implementation_getter_not_proxy_codehash_and_rejects_zero() {
+        use crate::simulator::{EIP1967_IMPLEMENTATION_SLOT, SELECTOR_PROXY_IMPLEMENTATION};
+
+        let proxy = address!("0x4444444444444444444444444444444444444444");
+        let old_impl = address!("0x1000000000000000000000000000000000000001");
+        let higher_impl = address!("0x2000000000000000000000000000000000000002");
+        let lower_impl = address!("0x0500000000000000000000000000000000000005");
+        let deadline = U256::from(1_800_000_000u64);
+
+        // 1. EIP-1967 impl upgrade (higher address) -> StaticCallUintGeCheck, NEVER CodehashChangedCheck!
+        let up_bundle = assemble_precondition_bundle(
+            deadline,
+            &[FiredTrigger::ProxyOrAdminMutation {
+                target: proxy,
+                kind: AdminMutationKind::ProxyImplChanged,
+                old_codehash: None,
+                new_codehash: None,
+                storage_slot: Some(EIP1967_IMPLEMENTATION_SLOT),
+                old_impl: Some(old_impl),
+                new_impl: Some(higher_impl),
+                impl_getter_selector: Some(SELECTOR_PROXY_IMPLEMENTATION),
+            }],
+        )
+        .expect("proxy upgrade with getter must build valid bundle");
+        assert_eq!(up_bundle.codehashChangedChecks.len(), 0);
+        assert_eq!(up_bundle.staticCallUintGeChecks.len(), 1);
+        let up_ge = up_bundle
+            .staticCallUintGeChecks
+            .first()
+            .expect("one ge check");
+        assert_eq!(up_ge.callData.as_ref(), &SELECTOR_PROXY_IMPLEMENTATION);
+        assert_eq!(up_ge.minValue, U256::from_be_slice(higher_impl.as_slice()));
+
+        // 2. EIP-1967 impl upgrade (lower address) -> StaticCallUintLeCheck.
+        let down_bundle = assemble_precondition_bundle(
+            deadline,
+            &[FiredTrigger::ProxyOrAdminMutation {
+                target: proxy,
+                kind: AdminMutationKind::ProxyImplChanged,
+                old_codehash: None,
+                new_codehash: None,
+                storage_slot: Some(EIP1967_IMPLEMENTATION_SLOT),
+                old_impl: Some(old_impl),
+                new_impl: Some(lower_impl),
+                impl_getter_selector: Some(SELECTOR_PROXY_IMPLEMENTATION),
+            }],
+        )
+        .expect("lower impl upgrade must build StaticCallUintLeCheck");
+        assert_eq!(down_bundle.codehashChangedChecks.len(), 0);
+        assert_eq!(down_bundle.staticCallUintLeChecks.len(), 1);
+        assert_eq!(
+            down_bundle
+                .staticCallUintLeChecks
+                .first()
+                .expect("one le check")
+                .maxValue,
+            U256::from_be_slice(lower_impl.as_slice())
+        );
+
+        // 3. Zero placeholder codehash must fail closed with E9111!
+        let zero_err = assemble_precondition_bundle(
+            deadline,
+            &[FiredTrigger::ProxyOrAdminMutation {
+                target: proxy,
+                kind: AdminMutationKind::ProxyImplChanged,
+                old_codehash: Some(B256::ZERO),
+                new_codehash: Some(B256::ZERO),
+                storage_slot: Some(EIP1967_IMPLEMENTATION_SLOT),
+                old_impl: Some(old_impl),
+                new_impl: Some(higher_impl),
+                impl_getter_selector: Some(SELECTOR_PROXY_IMPLEMENTATION),
+            }],
+        )
+        .expect_err("zero placeholder codehash must fail closed");
+        assert_eq!(zero_err.diag_code(), DiagCode::E9111);
+
+        // 4. Direct CodehashDrift with verified distinct non-zero hashes uses CodehashChangedCheck.
+        let direct_bundle = assemble_precondition_bundle(
+            deadline,
+            &[FiredTrigger::ProxyOrAdminMutation {
+                target: proxy,
+                kind: AdminMutationKind::CodehashDrift,
+                old_codehash: Some(B256::repeat_byte(0xaa)),
+                new_codehash: Some(B256::repeat_byte(0xbb)),
+                storage_slot: None,
+                old_impl: None,
+                new_impl: None,
+                impl_getter_selector: None,
+            }],
+        )
+        .expect("direct codehash drift must build CodehashChangedCheck");
+        assert_eq!(direct_bundle.codehashChangedChecks.len(), 1);
+        assert_eq!(
+            direct_bundle
+                .codehashChangedChecks
+                .first()
+                .expect("one codehash check")
+                .expectedOldCodehash,
+            B256::repeat_byte(0xaa)
+        );
+    }
+
+    #[test]
+    fn oracle_guard_scales_8_decimal_chainlink_thresholds_and_checks_updated_at_for_stale() {
+        use crate::simulator::SELECTOR_CHAINLINK_LATEST_ROUND_DATA;
+
+        let oracle = address!("0x5555555555555555555555555555555555555555");
+        let deadline = U256::from(1_800_000_000u64);
+        let call_data = Bytes::from_static(&SELECTOR_CHAINLINK_LATEST_ROUND_DATA);
+        let p_2000 = U256::from(2_000u64).saturating_mul(U256::from(1_000_000_000_000_000_000u128));
+        let p_1800 = U256::from(1_800u64).saturating_mul(U256::from(1_000_000_000_000_000_000u128));
+        let p_2300 = U256::from(2_300u64).saturating_mul(U256::from(1_000_000_000_000_000_000u128));
+
+        // 1. 8-decimal Chainlink downward shock: $2,000 -> $1,800 (1e18 normalized -> 180_000_000_000 raw).
+        let down = assemble_precondition_bundle(
+            deadline,
+            &[FiredTrigger::OracleShock {
+                oracle,
+                old_price_e18: p_2000,
+                new_price_e18: p_1800,
+                observed_jump_bps: 1_000,
+                price_jump_tripped: true,
+                stale_secs: 30,
+                sequencer_down: false,
+                price_call_data: Bytes::clone(&call_data),
+                price_word_offset: 1,
+                feed_decimals: 8,
+                updated_at_word_offset: Some(3),
+                max_stale_timestamp_secs: None,
+            }],
+        )
+        .expect("downward 8-dec Chainlink guard");
+        assert_eq!(down.staticCallUintLeChecks.len(), 1);
+        assert_eq!(down.staticCallUintGeChecks.len(), 0);
+        let down_le = down.staticCallUintLeChecks.first().expect("one le check");
+        assert_eq!(down_le.wordOffset, 1);
+        assert_eq!(down_le.maxValue, U256::from(180_000_000_000u64));
+
+        // 2. 8-decimal Chainlink upward shock: $2,000 -> $2,300 (1e18 normalized -> 230_000_000_000 raw).
+        let up = assemble_precondition_bundle(
+            deadline,
+            &[FiredTrigger::OracleShock {
+                oracle,
+                old_price_e18: p_2000,
+                new_price_e18: p_2300,
+                observed_jump_bps: 1_500,
+                price_jump_tripped: true,
+                stale_secs: 30,
+                sequencer_down: false,
+                price_call_data: Bytes::clone(&call_data),
+                price_word_offset: 1,
+                feed_decimals: 8,
+                updated_at_word_offset: Some(3),
+                max_stale_timestamp_secs: None,
+            }],
+        )
+        .expect("upward 8-dec Chainlink guard");
+        assert_eq!(up.staticCallUintGeChecks.len(), 1);
+        assert_eq!(up.staticCallUintLeChecks.len(), 0);
+        let up_ge = up.staticCallUintGeChecks.first().expect("one ge check");
+        assert_eq!(up_ge.wordOffset, 1);
+        assert_eq!(up_ge.minValue, U256::from(230_000_000_000u64));
+
+        // 3. Stale-feed trigger (no price jump) -> checks word 3 (updatedAt <= max_stale_ts), NOT price!
+        let stale = assemble_precondition_bundle(
+            deadline,
+            &[FiredTrigger::OracleShock {
+                oracle,
+                old_price_e18: p_2000,
+                new_price_e18: p_2000,
+                observed_jump_bps: 0,
+                price_jump_tripped: false,
+                stale_secs: 7_200,
+                sequencer_down: false,
+                price_call_data: call_data,
+                price_word_offset: 1,
+                feed_decimals: 8,
+                updated_at_word_offset: Some(3),
+                max_stale_timestamp_secs: Some(1_799_990_000),
+            }],
+        )
+        .expect("stale feed updatedAt guard");
+        assert_eq!(stale.staticCallUintGeChecks.len(), 0);
+        assert_eq!(stale.staticCallUintLeChecks.len(), 1);
+        let stale_le = stale.staticCallUintLeChecks.first().expect("one le check");
+        assert_eq!(stale_le.wordOffset, 3);
+        assert_eq!(stale_le.maxValue, U256::from(1_799_990_000u64));
     }
 }

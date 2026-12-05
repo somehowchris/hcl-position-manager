@@ -266,6 +266,12 @@ impl MdbxStateBridge {
 /// Pins a block-hash-locked Reth MDBX [`StateProviderBox`] from `provider_factory` and wraps it
 /// into a zero-`dyn` [`CanonicalStateReader::MdbxLocal`].
 ///
+/// Tries `state_by_block_hash(block_hash)` first (covering both in-memory canonical blocks and
+/// historical MDBX state) and then `history_by_block_hash(block_hash)`. Strictly fails closed with
+/// [`MdbxBridgeError::ProviderPin`] if state for `block_hash` is unavailable — NEVER substitutes
+/// `provider_factory.latest()` or mislabels a newer state snapshot with an older
+/// `(block_number, block_hash)` (`W2-03`).
+///
 /// # Errors
 ///
 /// Returns [`MdbxBridgeError::ProviderPin`] if Reth cannot open state at `block_hash`, or
@@ -279,13 +285,18 @@ pub fn pin_canonical_mdbx_reader<P>(
 where
     P: StateProviderFactory,
 {
-    let provider = provider_factory
-        .state_by_block_hash(block_hash)
-        .map_err(|source| MdbxBridgeError::ProviderPin {
-            block_number,
-            block_hash,
-            source,
-        })?;
+    let provider = match provider_factory.state_by_block_hash(block_hash) {
+        Ok(state) => state,
+        Err(_state_err) => {
+            provider_factory
+                .history_by_block_hash(block_hash)
+                .map_err(|source| MdbxBridgeError::ProviderPin {
+                    block_number,
+                    block_hash,
+                    source,
+                })?
+        }
+    };
     let handle = MdbxStateBridge::spawn(
         chain,
         block_number,
@@ -294,53 +305,4 @@ where
         DEFAULT_STATE_CHANNEL_CAPACITY,
     )?;
     Ok(CanonicalStateReader::MdbxLocal(handle))
-}
-
-/// Pins a block-hash-locked Reth MDBX [`StateProviderBox`] via [`pin_canonical_mdbx_reader`],
-/// falling back to `provider_factory.latest()` with a structured warning ONLY if historical state
-/// for `block_hash` is unavailable in the local provider (e.g., pruned historical catch-up or
-/// notification-only test harness).
-///
-/// # Errors
-///
-/// Returns [`MdbxBridgeError`] if neither `state_by_block_hash` nor `latest` can be opened, or
-/// if spawning the worker thread fails.
-pub fn pin_canonical_mdbx_reader_or_latest<P>(
-    provider_factory: &P,
-    chain: Chain,
-    block_number: u64,
-    block_hash: B256,
-) -> Result<CanonicalStateReader, MdbxBridgeError>
-where
-    P: StateProviderFactory,
-{
-    match pin_canonical_mdbx_reader(provider_factory, chain, block_number, block_hash) {
-        Ok(reader) => Ok(reader),
-        Err(MdbxBridgeError::ProviderPin { source, .. }) => {
-            tracing::warn!(
-                target: "hpm::reth_mainnet::mdbx",
-                block_number,
-                block_hash = %block_hash,
-                error = %source,
-                "state_by_block_hash unavailable; falling back to latest Reth MDBX state snapshot"
-            );
-            let latest =
-                provider_factory
-                    .latest()
-                    .map_err(|latest_err| MdbxBridgeError::ProviderPin {
-                        block_number,
-                        block_hash,
-                        source: latest_err,
-                    })?;
-            let handle = MdbxStateBridge::spawn(
-                chain,
-                block_number,
-                block_hash,
-                latest,
-                DEFAULT_STATE_CHANNEL_CAPACITY,
-            )?;
-            Ok(CanonicalStateReader::MdbxLocal(handle))
-        }
-        Err(err) => Err(err),
-    }
 }

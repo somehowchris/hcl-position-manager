@@ -25,6 +25,8 @@ struct L0ViewEnvKey {
     block_number: u64,
     timestamp: u64,
     chain_id: u64,
+    beneficiary: Address,
+    prevrandao: B256,
 }
 
 impl L0ViewEnvKey {
@@ -35,6 +37,8 @@ impl L0ViewEnvKey {
             block_number: chain_sim.block_number(),
             timestamp: chain_sim.timestamp(),
             chain_id: chain_sim.chain().chain_id().0,
+            beneficiary: chain_sim.beneficiary(),
+            prevrandao: chain_sim.prevrandao(),
         }
     }
 }
@@ -696,6 +700,146 @@ mod tests {
             getAccountLiquidityCall { account: acct }
                 .abi_encode()
                 .as_slice()
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "regression test verifies both COINBASE and PREVRANDAO isolation across balanceOf and allowance caches"
+    )]
+    fn l0_observation_cache_binds_beneficiary_and_prevrandao_for_balance_and_allowance() {
+        use crate::chain_rules::{BaseL1FeeConfig, MAINNET_BPO2_TIMESTAMP, SimulationBlockMode};
+        use crate::db::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+        use alloy_primitives::b256;
+        use hpm_domain::Chain;
+        use hpm_rpc::SnapshotHeader;
+
+        let hdr = SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 24_000_000,
+            block_hash: b256!("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            parent_hash: b256!(
+                "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ),
+            state_root: b256!("0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+            timestamp: MAINNET_BPO2_TIMESTAMP + 60,
+            base_fee_per_gas: 10,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(b256!(
+                "0x1111111111111111111111111111111111111111111111111111111111111111"
+            )),
+        };
+
+        let token_coinbase = address!("0x3000000000000000000000000000000000000001");
+        let token_randao = address!("0x3000000000000000000000000000000000000002");
+        let holder = address!("0x4000000000000000000000000000000000000001");
+        let spender = address!("0x4000000000000000000000000000000000000002");
+        let coinbase_a = address!("0x00000000000000000000000000000000000000aa");
+        let coinbase_b = address!("0x00000000000000000000000000000000000000bb");
+        let randao_a = B256::from(U256::from(0x1111u64));
+        let randao_b = B256::from(U256::from(0x2222u64));
+
+        // COINBASE; PUSH1 0; MSTORE; PUSH1 32; PUSH1 0; RETURN
+        let coinbase_code = [0x41u8, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        // PREVRANDAO; PUSH1 0; MSTORE; PUSH1 32; PUSH1 0; RETURN
+        let randao_code = [0x44u8, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        snap.insert_contract(token_coinbase, &coinbase_code, U256::ZERO, 1);
+        snap.insert_contract(token_randao, &randao_code, U256::ZERO, 1);
+        let backend = SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+
+        let sim_a = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            coinbase_a,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("sim_a")
+        .with_prevrandao(randao_a);
+        let sim_b = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            coinbase_b,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("sim_b")
+        .with_prevrandao(randao_b);
+
+        let cache = L0ObservationCache::new();
+        let mut views = LazyPreViewSession::new(&backend);
+
+        let bal_q_cb = TrackedBalanceQuery {
+            account: holder,
+            token: token_coinbase,
+        };
+        let allow_q_cb = TrackedAllowanceQuery {
+            owner: holder,
+            token: token_coinbase,
+            spender,
+        };
+        let bal_q_rd = TrackedBalanceQuery {
+            account: holder,
+            token: token_randao,
+        };
+        let allow_q_rd = TrackedAllowanceQuery {
+            owner: holder,
+            token: token_randao,
+            spender,
+        };
+
+        assert_eq!(
+            views
+                .observe_pre_erc20_balance(&sim_a, hdr.block_hash, bal_q_cb, Some(&cache))
+                .expect("bal cb a"),
+            U256::from(0xaa_u64)
+        );
+        assert_eq!(
+            views
+                .observe_pre_erc20_balance(&sim_b, hdr.block_hash, bal_q_cb, Some(&cache))
+                .expect("bal cb b"),
+            U256::from(0xbb_u64)
+        );
+        assert_eq!(
+            views
+                .observe_pre_erc20_allowance(&sim_a, hdr.block_hash, allow_q_cb, Some(&cache))
+                .expect("allow cb a"),
+            U256::from(0xaa_u64)
+        );
+        assert_eq!(
+            views
+                .observe_pre_erc20_allowance(&sim_b, hdr.block_hash, allow_q_cb, Some(&cache))
+                .expect("allow cb b"),
+            U256::from(0xbb_u64)
+        );
+
+        assert_eq!(
+            views
+                .observe_pre_erc20_balance(&sim_a, hdr.block_hash, bal_q_rd, Some(&cache))
+                .expect("bal rd a"),
+            U256::from(0x1111u64)
+        );
+        assert_eq!(
+            views
+                .observe_pre_erc20_balance(&sim_b, hdr.block_hash, bal_q_rd, Some(&cache))
+                .expect("bal rd b"),
+            U256::from(0x2222u64)
+        );
+        assert_eq!(
+            views
+                .observe_pre_erc20_allowance(&sim_a, hdr.block_hash, allow_q_rd, Some(&cache))
+                .expect("allow rd a"),
+            U256::from(0x1111u64)
+        );
+        assert_eq!(
+            views
+                .observe_pre_erc20_allowance(&sim_b, hdr.block_hash, allow_q_rd, Some(&cache))
+                .expect("allow rd b"),
+            U256::from(0x2222u64)
         );
     }
 }

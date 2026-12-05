@@ -5,7 +5,7 @@
 //! `E9004` sequence-gap recovery (`ADR-001`, `ADR-030`, `SPEC-14 §2.3`).
 
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,6 +75,54 @@ pub enum NitroFeedSourceKind {
     StandardRelay,
     /// Optional authenticated local Nitro Fast Feed relay.
     FastFeed,
+}
+
+/// Reason why Layer-1 Nitro preconfirmation emission is suspended awaiting Layer-0 canonical
+/// catch-up (`D2-18`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-cause preconfirmation desynchronization taxonomy"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CanonicalSyncReason {
+    /// Sequencer feed encountered an `E9004` sequence gap (`observed > expected`) and must not
+    /// re-anchor or emit speculative deltas over an obsolete canonical parent.
+    SequenceGap {
+        /// Next expected sequence number before the gap.
+        expected_sequence: u64,
+        /// Observed sequence number that opened the gap.
+        observed_sequence: u64,
+    },
+    /// Per-block Layer-1 preconfirmation window reached [`MAX_PRECONF_SUBBLOCK_COUNT`] while
+    /// canonical Layer-0 block delivery lagged behind.
+    PreconfWindowRollover {
+        /// Canonical parent block hash that became obsolete on rollover.
+        stale_parent_hash: B256,
+        /// First sequencer sequence number that exceeded the subblock window.
+        rollover_sequence: u64,
+    },
+}
+
+/// Synchronization state between Layer-1 speculative Nitro preconfirmations and Layer-0 canonical
+/// block reconciliation (`D2-18`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-state preconfirmation synchronization machine"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NitroPreconfSyncState {
+    /// Layer-1 preconfirmations are anchored to the current `canonical_parent_hash` and may be
+    /// emitted downstream.
+    #[default]
+    Synced,
+    /// Layer-1 preconfirmation emission is suspended until canonical state advances past
+    /// `stale_parent_hash`.
+    AwaitingCanonicalSync {
+        /// Cause of the desynchronization.
+        reason: CanonicalSyncReason,
+        /// Obsolete Layer-0 parent hash at the time desynchronization occurred.
+        stale_parent_hash: B256,
+    },
 }
 
 /// Configuration for [`NitroFeedClient`].
@@ -267,6 +315,8 @@ struct NitroFeedTelemetryInner {
     signature_rejections_e9006: AtomicU64,
     reconnect_count: AtomicU64,
     delayed_inbox_messages: AtomicU64,
+    preconf_events_suppressed: AtomicU64,
+    awaiting_canonical_sync: AtomicBool,
 }
 
 /// Lock-free `Arc`-shared telemetry handle for [`NitroFeedClient`].
@@ -301,6 +351,20 @@ impl NitroFeedTelemetry {
             delayed_inbox_messages: self.inner.delayed_inbox_messages.load(Ordering::Relaxed),
         }
     }
+
+    /// Returns whether Layer-1 preconfirmation emission is currently suspended awaiting canonical
+    /// Layer-0 catch-up (`D2-18`).
+    #[must_use]
+    pub fn awaiting_canonical_sync(&self) -> bool {
+        self.inner.awaiting_canonical_sync.load(Ordering::Relaxed)
+    }
+
+    /// Returns the total number of Layer-1 preconfirmation messages suppressed while awaiting
+    /// canonical Layer-0 catch-up (`D2-18`).
+    #[must_use]
+    pub fn preconf_events_suppressed(&self) -> u64 {
+        self.inner.preconf_events_suppressed.load(Ordering::Relaxed)
+    }
 }
 
 /// Self-hosted Arbitrum One Nitro sequencer `WebSocket` feed client and canonical event driver.
@@ -313,6 +377,8 @@ pub struct NitroFeedClient {
     canonical_parent_hash: B256,
     active_preconf_payload_id: Option<B256>,
     next_preconf_index: u32,
+    preconf_sync_state: NitroPreconfSyncState,
+    canonical_parent_watch: Option<watch::Receiver<B256>>,
 }
 
 impl NitroFeedClient {
@@ -343,6 +409,8 @@ impl NitroFeedClient {
             canonical_parent_hash: B256::ZERO,
             active_preconf_payload_id: None,
             next_preconf_index: 0,
+            preconf_sync_state: NitroPreconfSyncState::Synced,
+            canonical_parent_watch: None,
         })
     }
 
@@ -354,6 +422,22 @@ impl NitroFeedClient {
             self.canonical_parent_hash = tip.hash;
         }
         self.reconciler = Some(reconciler);
+        self
+    }
+
+    /// Attaches a canonical parent block-hash watch channel so live WebSocket loops
+    /// (`run_once` / `run_with_reconnect`) observe Layer-0 canonical catch-up asynchronously
+    /// before re-anchoring Layer-1 preconfirmations (`D2-18`).
+    #[must_use]
+    pub fn with_canonical_parent_watch(
+        mut self,
+        canonical_parent_rx: watch::Receiver<B256>,
+    ) -> Self {
+        let initial_hash = *canonical_parent_rx.borrow();
+        if initial_hash != B256::ZERO && self.canonical_parent_hash == B256::ZERO {
+            self.canonical_parent_hash = initial_hash;
+        }
+        self.canonical_parent_watch = Some(canonical_parent_rx);
         self
     }
 
@@ -384,12 +468,100 @@ impl NitroFeedClient {
         &self.decoder
     }
 
+    /// Returns the current Layer-1 preconfirmation synchronization state (`D2-18`).
+    #[must_use]
+    pub const fn preconf_sync_state(&self) -> NitroPreconfSyncState {
+        self.preconf_sync_state
+    }
+
+    /// Marks the Layer-1 preconfirmation feed as desynchronized (`AwaitingCanonicalSync`),
+    /// invalidates the active Layer-1 preconfirmation cursor, and suppresses further
+    /// `PreconfDelta` emission until Layer-0 canonical state advances past the stale parent
+    /// (`D2-18`).
+    ///
+    /// Does **not** clear the decoder's sequence anchor; re-anchoring happens only once canonical
+    /// catch-up advances the parent hash.
+    pub fn mark_awaiting_canonical_sync(&mut self, reason: CanonicalSyncReason) {
+        let stale_parent_hash = match self.preconf_sync_state {
+            NitroPreconfSyncState::AwaitingCanonicalSync {
+                stale_parent_hash, ..
+            } => stale_parent_hash,
+            NitroPreconfSyncState::Synced => self.canonical_parent_hash,
+        };
+        self.preconf_sync_state = NitroPreconfSyncState::AwaitingCanonicalSync {
+            reason,
+            stale_parent_hash,
+        };
+        self.active_preconf_payload_id = None;
+        self.next_preconf_index = 0;
+        self.telemetry
+            .inner
+            .awaiting_canonical_sync
+            .store(true, Ordering::Relaxed);
+    }
+
     /// Updates the canonical Layer-0 parent block hash and resets the per-block Layer-1
     /// preconfirmation subblock counter cleanly.
-    pub const fn set_canonical_parent(&mut self, parent_block_hash: B256) {
+    ///
+    /// If the client was [`NitroPreconfSyncState::AwaitingCanonicalSync`] and `parent_block_hash`
+    /// advances past `stale_parent_hash`, transitions back to [`NitroPreconfSyncState::Synced`]
+    /// and clears the sequence anchor so incoming post-catch-up feed frames re-anchor cleanly
+    /// (`D2-18`). Passing the same `stale_parent_hash` keeps the feed suspended.
+    pub fn set_canonical_parent(&mut self, parent_block_hash: B256) {
         self.canonical_parent_hash = parent_block_hash;
         self.active_preconf_payload_id = None;
         self.next_preconf_index = 0;
+        if let NitroPreconfSyncState::AwaitingCanonicalSync {
+            stale_parent_hash, ..
+        } = self.preconf_sync_state
+            && parent_block_hash != stale_parent_hash
+        {
+            self.preconf_sync_state = NitroPreconfSyncState::Synced;
+            self.decoder.tracker_mut().clear_sequence_anchor();
+            self.telemetry
+                .inner
+                .awaiting_canonical_sync
+                .store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Explicitly resumes Layer-1 preconfirmations after Layer-0 canonical state catches up to
+    /// `new_parent_hash`, optionally pinning the exact `next_expected_sequence` anchor (`D2-18`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NitroAdapterError::FeedTransport`] (`E9004`) if the client is awaiting canonical
+    /// catch-up and `new_parent_hash` still equals `stale_parent_hash`.
+    pub fn resume_after_canonical_catchup(
+        &mut self,
+        new_parent_hash: B256,
+        next_expected_sequence: Option<u64>,
+    ) -> Result<(), NitroAdapterError> {
+        if let NitroPreconfSyncState::AwaitingCanonicalSync {
+            stale_parent_hash, ..
+        } = self.preconf_sync_state
+            && new_parent_hash == stale_parent_hash
+        {
+            return Err(NitroAdapterError::FeedTransport(format!(
+                "refusing to resume Nitro preconfirmations on stale canonical parent {stale_parent_hash:#x}"
+            )));
+        }
+        self.canonical_parent_hash = new_parent_hash;
+        self.active_preconf_payload_id = None;
+        self.next_preconf_index = 0;
+        self.preconf_sync_state = NitroPreconfSyncState::Synced;
+        self.telemetry
+            .inner
+            .awaiting_canonical_sync
+            .store(false, Ordering::Relaxed);
+        if let Some(next_seq) = next_expected_sequence {
+            self.decoder
+                .tracker_mut()
+                .resync_expected_sequence(next_seq);
+        } else {
+            self.decoder.tracker_mut().clear_sequence_anchor();
+        }
+        Ok(())
     }
 
     /// Returns the active Layer-0 canonical parent block hash attached to emitted `PreconfDelta`
@@ -397,6 +569,20 @@ impl NitroFeedClient {
     #[must_use]
     pub const fn canonical_parent_hash(&self) -> B256 {
         self.canonical_parent_hash
+    }
+
+    fn poll_canonical_parent_watch(&mut self) -> bool {
+        let latest = self
+            .canonical_parent_watch
+            .as_mut()
+            .map(|rx| *rx.borrow_and_update());
+        if let Some(new_hash) = latest
+            && new_hash != self.canonical_parent_hash
+        {
+            self.set_canonical_parent(new_hash);
+            return true;
+        }
+        false
     }
 
     /// Sans-IO decoder entrypoint: validates one raw Broadcast Feed v2 JSON WebSocket frame and
@@ -411,6 +597,7 @@ impl NitroFeedClient {
         &mut self,
         raw_json: &str,
     ) -> Result<(Vec<ChainFeedEvent>, Vec<DecodedFeedMessage>), NitroAdapterError> {
+        self.poll_canonical_parent_watch();
         self.telemetry
             .inner
             .frames_received
@@ -420,6 +607,12 @@ impl NitroFeedClient {
             Ok(msgs) => msgs,
             Err(err) => {
                 self.record_decode_error_telemetry(&err);
+                if let NitroAdapterError::SequenceGap { expected, observed } = err {
+                    self.mark_awaiting_canonical_sync(CanonicalSyncReason::SequenceGap {
+                        expected_sequence: expected,
+                        observed_sequence: observed,
+                    });
+                }
                 return Err(err);
             }
         };
@@ -452,6 +645,9 @@ impl NitroFeedClient {
     /// [`ChainFeedEvent::CanonicalCommitted`] or [`ChainFeedEvent::CanonicalReorged`] onto `tx`
     /// with bounded backpressure.
     ///
+    /// Returns `Ok(None)` when `block_hash` is an idempotent duplicate of the current canonical
+    /// tip (`D2-17`).
+    ///
     /// # Errors
     ///
     /// Returns [`NitroAdapterError::FeedTransport`] (`E9004`) if no reconciler is attached or the
@@ -460,14 +656,16 @@ impl NitroFeedClient {
         &mut self,
         block_hash: B256,
         tx: &mpsc::Sender<ChainFeedEvent>,
-    ) -> Result<ReconciliationSummary, NitroAdapterError> {
+    ) -> Result<Option<ReconciliationSummary>, NitroAdapterError> {
         let Some(reconciler) = self.reconciler.as_mut() else {
             return Err(NitroAdapterError::FeedTransport(
                 "cannot reconcile canonical block without an attached NitroCanonicalReconciler"
                     .to_owned(),
             ));
         };
-        let (event, summary) = reconciler.reconcile_and_build_event(block_hash).await?;
+        let Some((event, summary)) = reconciler.reconcile_and_build_event(block_hash).await? else {
+            return Ok(None);
+        };
         let new_tip_hash = summary.block_hash;
         tx.send(event).await.map_err(|_| {
             NitroAdapterError::FeedTransport(
@@ -479,7 +677,7 @@ impl NitroFeedClient {
             .inner
             .canonical_events_emitted
             .fetch_add(1, Ordering::Relaxed);
-        Ok(summary)
+        Ok(Some(summary))
     }
 
     /// Opens ONE WebSocket session to the configured local Nitro relay (preferring Fast Feed when
@@ -603,15 +801,16 @@ impl NitroFeedClient {
     }
 
     /// Runs the self-hosted Nitro WebSocket client in a resilient reconnect loop with bounded
-    /// exponential backoff and automatic `E9004` sequence-gap recovery.
+    /// exponential backoff and canonical-gated `E9004` sequence-gap recovery (`D2-18`).
     ///
     /// - On `E9006` (`InvalidSignature`) or non-reconnectable errors (`DisallowedEndpoint`,
     ///   `DecompressionLimitExceeded`, `Decode`, `ContinuityMismatch`): **fails closed
     ///   immediately** without reconnecting.
-    /// - On `E9004` (`SequenceGap` or `FeedTransport`): clears the sequence anchor for post-gap
-    ///   re-synchronization, backs off exponentially (pure integer doubling capped at
-    ///   `reconnect_backoff_max`), and reconnects until `shutdown` fires or
-    ///   `max_reconnect_attempts` is exhausted.
+    /// - On `E9004` `SequenceGap`: enters [`NitroPreconfSyncState::AwaitingCanonicalSync`] without
+    ///   clearing the sequence anchor over an obsolete canonical parent, waits for Layer-0
+    ///   canonical catch-up (when a canonical-parent watch is attached) before re-anchoring, backs
+    ///   off exponentially, and reconnects until `shutdown` fires or `max_reconnect_attempts` is
+    ///   exhausted.
     ///
     /// # Errors
     ///
@@ -629,6 +828,7 @@ impl NitroFeedClient {
             if *shutdown.borrow() {
                 return Ok(());
             }
+            self.poll_canonical_parent_watch();
 
             let decoded_before = self
                 .telemetry
@@ -656,12 +856,14 @@ impl NitroFeedClient {
                         current_backoff = self.config.reconnect_backoff_initial;
                     }
 
-                    // On E9004 sequence gap, clear the sequence anchor so the reconnected feed
-                    // re-anchors cleanly after canonical state catch-up.
-                    if matches!(err, NitroAdapterError::SequenceGap { .. }) {
-                        self.decoder.tracker_mut().clear_sequence_anchor();
-                        self.active_preconf_payload_id = None;
-                        self.next_preconf_index = 0;
+                    // D2-18: NEVER clear the sequence anchor on SequenceGap over an obsolete
+                    // canonical parent! Mark AwaitingCanonicalSync and re-anchor ONLY after
+                    // Layer-0 canonical state catches up past `stale_parent_hash`.
+                    if let NitroAdapterError::SequenceGap { expected, observed } = err {
+                        self.mark_awaiting_canonical_sync(CanonicalSyncReason::SequenceGap {
+                            expected_sequence: expected,
+                            observed_sequence: observed,
+                        });
                     }
 
                     consecutive_attempts = consecutive_attempts.saturating_add(1);
@@ -679,9 +881,14 @@ impl NitroFeedClient {
                         code = %err.diag_code(),
                         attempt = consecutive_attempts,
                         backoff_ms = u64::try_from(current_backoff.as_millis()).unwrap_or(u64::MAX),
+                        sync_state = ?self.preconf_sync_state,
                         error = %err,
-                        "[E9004] Nitro feed disconnected or hit sequence gap; reconnecting with backoff"
+                        "[E9004] Nitro feed disconnected or hit sequence gap; awaiting canonical sync / backoff before reconnect"
                     );
+
+                    if self.wait_for_canonical_catchup_or_shutdown(shutdown).await {
+                        return Ok(());
+                    }
 
                     tokio::select! {
                         biased;
@@ -692,10 +899,54 @@ impl NitroFeedClient {
                         }
                         () = time::sleep(current_backoff) => {}
                     }
+                    self.poll_canonical_parent_watch();
 
                     current_backoff =
                         next_backoff_duration(current_backoff, self.config.reconnect_backoff_max);
                 }
+            }
+        }
+    }
+
+    async fn wait_for_canonical_catchup_or_shutdown(
+        &mut self,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> bool {
+        loop {
+            let NitroPreconfSyncState::AwaitingCanonicalSync {
+                stale_parent_hash, ..
+            } = self.preconf_sync_state
+            else {
+                return false;
+            };
+            let Some(parent_rx) = self.canonical_parent_watch.as_mut() else {
+                return false;
+            };
+            let current = *parent_rx.borrow_and_update();
+            if current != stale_parent_hash {
+                self.set_canonical_parent(current);
+                return false;
+            }
+            let wait_result = tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return true;
+                    }
+                    None
+                }
+                parent_changed = parent_rx.changed() => {
+                    if parent_changed.is_err() {
+                        return false;
+                    }
+                    Some(*parent_rx.borrow_and_update())
+                }
+            };
+            if let Some(new_hash) = wait_result
+                && new_hash != stale_parent_hash
+            {
+                self.set_canonical_parent(new_hash);
+                return false;
             }
         }
     }
@@ -706,9 +957,37 @@ impl NitroFeedClient {
             return None;
         }
 
+        // D2-18: Suppress all speculative preconfirmation deltas while awaiting canonical catch-up.
+        if matches!(
+            self.preconf_sync_state,
+            NitroPreconfSyncState::AwaitingCanonicalSync { .. }
+        ) {
+            self.telemetry
+                .inner
+                .preconf_events_suppressed
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+
+        // D2-18: Do NOT silently reset `preconf_index` to 0 over an obsolete canonical parent when
+        // Layer-1 messages outpace canonical block delivery (`MAX_PRECONF_SUBBLOCK_COUNT` rollover).
         if self.next_preconf_index >= MAX_PRECONF_SUBBLOCK_COUNT {
-            self.active_preconf_payload_id = None;
-            self.next_preconf_index = 0;
+            let stale_parent_hash = self.canonical_parent_hash;
+            self.mark_awaiting_canonical_sync(CanonicalSyncReason::PreconfWindowRollover {
+                stale_parent_hash,
+                rollover_sequence: msg.sequence_number,
+            });
+            self.telemetry
+                .inner
+                .preconf_events_suppressed
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                stale_parent = %stale_parent_hash,
+                rollover_seq = msg.sequence_number,
+                max_subblocks = MAX_PRECONF_SUBBLOCK_COUNT,
+                "[E9004] Nitro Layer-1 preconfirmation window exceeded while canonical lagged; awaiting canonical sync"
+            );
+            return None;
         }
 
         let preconf_index = self.next_preconf_index;
@@ -870,4 +1149,225 @@ async fn send_events_bounded(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_consensus::{EthereumTxEnvelope, SignableTransaction as _, TxEip1559, TxEip4844};
+    use alloy_eips::eip2718::Encodable2718 as _;
+    use alloy_eips::eip2930::AccessList;
+    use alloy_primitives::{Bytes, Signature as AlloySignature, TxKind, U256};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use k256::ecdsa::SigningKey;
+
+    use super::*;
+    use crate::decode::{
+        BroadcastFeedMessage, BroadcastMessage, L1IncomingMessage, L1IncomingMessageHeader,
+        L1MessageKind, L2MessageKind, MessageWithMetadata, NITRO_BROADCAST_FEED_VERSION,
+        compress_brotli_nitro,
+    };
+
+    fn sample_signed_eip1559_tx(nonce: u64) -> Bytes {
+        let sk = SigningKey::from_slice(&[0x42u8; 32]).expect("test key");
+        let tx = TxEip1559 {
+            chain_id: Chain::ArbitrumOne.chain_id().0,
+            nonce,
+            gas_limit: 21_000,
+            max_fee_per_gas: 20_000_000,
+            max_priority_fee_per_gas: 1_000_000,
+            to: TxKind::Call(Address::repeat_byte(0x99)),
+            value: U256::from(100u64),
+            input: Bytes::new(),
+            access_list: AccessList::default(),
+        };
+        let sighash = tx.signature_hash();
+        let (sig, rec_id) = sk
+            .sign_prehash_recoverable(sighash.as_slice())
+            .expect("sign eip1559");
+        let b64 = sig.to_bytes();
+        let r = U256::from_be_slice(b64.get(0..32).expect("r"));
+        let s = U256::from_be_slice(b64.get(32..64).expect("s"));
+        let alloy_sig = AlloySignature::new(r, s, rec_id.is_y_odd());
+        let env = EthereumTxEnvelope::<TxEip4844>::Eip1559(tx.into_signed(alloy_sig));
+        Bytes::from(env.encoded_2718())
+    }
+
+    fn make_frame_json(seq: u64, nonce: u64) -> String {
+        let raw_tx = sample_signed_eip1559_tx(nonce);
+        let mut l2 = vec![L2MessageKind::SignedCompressedTx.as_u8()];
+        l2.extend_from_slice(&compress_brotli_nitro(&raw_tx, 4).expect("brotli"));
+        let frame = BroadcastMessage {
+            version: NITRO_BROADCAST_FEED_VERSION,
+            messages: vec![BroadcastFeedMessage {
+                sequence_number: seq,
+                message: MessageWithMetadata {
+                    message: L1IncomingMessage {
+                        header: L1IncomingMessageHeader {
+                            kind: L1MessageKind::L2Message.as_u8(),
+                            sender: Address::ZERO,
+                            block_number: 22_000_000,
+                            timestamp: 1_796_350_000u64.saturating_add(seq),
+                            request_id: None,
+                            base_fee_l1: Some(U256::from(20_000_000_000u64)),
+                        },
+                        l2_msg: BASE64_STANDARD.encode(&l2),
+                    },
+                    delayed_messages_read: 0,
+                },
+                signature: None,
+                block_hash: None,
+                block_metadata: None,
+            }],
+            confirmed_sequence_number_message: None,
+        };
+        serde_json::to_string(&frame).expect("serialize frame")
+    }
+
+    #[test]
+    fn sequence_gap_suspends_preconfs_and_reanchors_only_after_canonical_catchup() {
+        let cfg = NitroFeedConfig::local("ws://127.0.0.1:9642").expect("cfg");
+        let mut client = NitroFeedClient::new(cfg).expect("client");
+        let parent_a = B256::repeat_byte(0xaa);
+        let parent_b = B256::repeat_byte(0xbb);
+        client.set_canonical_parent(parent_a);
+
+        let (evs0, _) = client
+            .process_raw_ws_text(&make_frame_json(10, 0))
+            .expect("seq 10");
+        assert_eq!(evs0.len(), 1);
+        assert_eq!(client.preconf_sync_state(), NitroPreconfSyncState::Synced);
+
+        // Sequence gap 10 -> 12 must enter AwaitingCanonicalSync and MUST NOT clear anchor.
+        let err = client
+            .process_raw_ws_text(&make_frame_json(12, 1))
+            .expect_err("seq 12 gap must fail");
+        assert!(matches!(
+            err,
+            NitroAdapterError::SequenceGap {
+                expected: 11,
+                observed: 12
+            }
+        ));
+        assert_eq!(
+            client.preconf_sync_state(),
+            NitroPreconfSyncState::AwaitingCanonicalSync {
+                reason: CanonicalSyncReason::SequenceGap {
+                    expected_sequence: 11,
+                    observed_sequence: 12,
+                },
+                stale_parent_hash: parent_a,
+            }
+        );
+        assert!(client.telemetry_handle().awaiting_canonical_sync());
+        assert_eq!(
+            client.decoder().tracker().expected_next_seq(),
+            Some(11),
+            "sequence anchor must NOT be cleared before canonical catch-up"
+        );
+
+        // Re-setting the SAME stale parent MUST NOT resume preconfirmations or clear anchor.
+        client.set_canonical_parent(parent_a);
+        assert!(matches!(
+            client.preconf_sync_state(),
+            NitroPreconfSyncState::AwaitingCanonicalSync { .. }
+        ));
+        assert_eq!(client.decoder().tracker().expected_next_seq(), Some(11));
+        assert!(
+            client
+                .resume_after_canonical_catchup(parent_a, Some(12))
+                .is_err(),
+            "resume on stale parent must be refused"
+        );
+
+        // Canonical advances to parent_b -> re-anchors and resumes preconfirmations cleanly.
+        client
+            .resume_after_canonical_catchup(parent_b, Some(12))
+            .expect("canonical catch-up to parent_b");
+        assert_eq!(client.preconf_sync_state(), NitroPreconfSyncState::Synced);
+        assert!(!client.telemetry_handle().awaiting_canonical_sync());
+
+        let (evs_post, _) = client
+            .process_raw_ws_text(&make_frame_json(12, 1))
+            .expect("seq 12 after canonical catch-up");
+        assert!(matches!(
+            evs_post.as_slice(),
+            [ChainFeedEvent::PreconfDelta {
+                parent_block_hash,
+                preconf_index: 0,
+                ..
+            }] if *parent_block_hash == parent_b
+        ));
+    }
+
+    #[test]
+    fn ten_message_rollover_during_canonical_lag_suspends_until_canonical_advances() {
+        let cfg = NitroFeedConfig::local("ws://127.0.0.1:9642").expect("cfg");
+        let mut client = NitroFeedClient::new(cfg).expect("client");
+        let parent_a = B256::repeat_byte(0x11);
+        let parent_b = B256::repeat_byte(0x22);
+        client.set_canonical_parent(parent_a);
+
+        // Fill all MAX_PRECONF_SUBBLOCK_COUNT (10) slots over parent_a.
+        for i in 0..u64::from(MAX_PRECONF_SUBBLOCK_COUNT) {
+            let (evs, _) = client
+                .process_raw_ws_text(&make_frame_json(100u64.saturating_add(i), i))
+                .expect("subblock within window");
+            assert!(matches!(
+                evs.as_slice(),
+                [ChainFeedEvent::PreconfDelta {
+                    parent_block_hash,
+                    preconf_index,
+                    ..
+                }] if *parent_block_hash == parent_a
+                    && u64::from(*preconf_index) == i
+            ));
+        }
+        assert_eq!(client.preconf_sync_state(), NitroPreconfSyncState::Synced);
+
+        // 11th message (rollover) while canonical is still at parent_a MUST suspend emission
+        // instead of silently restarting at preconf_index=0 over obsolete parent_a!
+        let rollover_seq = 100u64.saturating_add(u64::from(MAX_PRECONF_SUBBLOCK_COUNT));
+        let (evs_rollover, _) = client
+            .process_raw_ws_text(&make_frame_json(rollover_seq, rollover_seq))
+            .expect("rollover message decodes cleanly");
+        assert!(
+            evs_rollover.is_empty(),
+            "rollover over obsolete canonical parent must emit ZERO PreconfDelta events"
+        );
+        assert_eq!(
+            client.preconf_sync_state(),
+            NitroPreconfSyncState::AwaitingCanonicalSync {
+                reason: CanonicalSyncReason::PreconfWindowRollover {
+                    stale_parent_hash: parent_a,
+                    rollover_sequence: rollover_seq,
+                },
+                stale_parent_hash: parent_a,
+            }
+        );
+
+        // Subsequent message while canonical still lags MUST also be suppressed.
+        let lag_seq = rollover_seq.saturating_add(1);
+        let (evs_lag, _) = client
+            .process_raw_ws_text(&make_frame_json(lag_seq, lag_seq))
+            .expect("lagged message decodes cleanly");
+        assert_eq!(evs_lag.len(), 0);
+        assert_eq!(client.telemetry_handle().preconf_events_suppressed(), 2);
+
+        // Once canonical advances to parent_b, preconfirmations resume cleanly at index 0 over parent_b.
+        client.set_canonical_parent(parent_b);
+        assert_eq!(client.preconf_sync_state(), NitroPreconfSyncState::Synced);
+        let resume_seq = lag_seq.saturating_add(1);
+        let (evs_resume, _) = client
+            .process_raw_ws_text(&make_frame_json(resume_seq, resume_seq))
+            .expect("post-catchup message");
+        assert!(matches!(
+            evs_resume.as_slice(),
+            [ChainFeedEvent::PreconfDelta {
+                parent_block_hash,
+                preconf_index: 0,
+                ..
+            }] if *parent_block_hash == parent_b
+        ));
+    }
 }

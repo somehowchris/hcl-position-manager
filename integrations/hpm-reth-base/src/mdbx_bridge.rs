@@ -106,13 +106,17 @@ impl BaseMdbxStateBridge {
     }
 
     /// Opens a block-hash-pinned [`StateProviderBox`] from Reth's [`StateProviderFactory`]
-    /// (`state_by_block_hash`, falling back to `history_by_block_hash`) and spawns a
-    /// [`BaseMdbxStateBridge`] worker serving it.
+    /// (`state_by_block_hash`, falling back strictly to `history_by_block_hash` for the **same**
+    /// `block_hash`) and spawns a [`BaseMdbxStateBridge`] worker serving it.
+    ///
+    /// **Fail-closed (`W2-03`):** NEVER falls back to `factory.latest()` and NEVER relabels a
+    /// different block's state provider with `(block_number, block_hash)`.
     ///
     /// # Errors
     ///
-    /// Returns [`MdbxBridgeError::ProviderLookup`] if Reth has no state for `block_hash`, or
-    /// [`MdbxBridgeError::ThreadSpawn`] if the worker thread cannot be spawned.
+    /// Returns [`MdbxBridgeError::ProviderLookup`] if Reth has neither live nor historical state
+    /// for the exact `block_hash`, or [`MdbxBridgeError::ThreadSpawn`] if the worker thread
+    /// cannot be spawned.
     pub fn from_factory<F>(
         factory: &F,
         chain: Chain,
@@ -123,13 +127,19 @@ impl BaseMdbxStateBridge {
     where
         F: StateProviderFactory,
     {
-        let provider = factory
-            .state_by_block_hash(block_hash)
-            .or_else(|_| factory.history_by_block_hash(block_hash))
-            .map_err(|err| MdbxBridgeError::ProviderLookup {
-                block_hash,
-                detail: err.to_string(),
-            })?;
+        let provider = match factory.state_by_block_hash(block_hash) {
+            Ok(provider) => provider,
+            Err(state_err) => {
+                factory
+                    .history_by_block_hash(block_hash)
+                    .map_err(|history_err| MdbxBridgeError::ProviderLookup {
+                        block_hash,
+                        detail: format!(
+                            "block {block_number} ({block_hash}): state_by_block_hash failed ({state_err}); history_by_block_hash failed ({history_err})"
+                        ),
+                    })?
+            }
+        };
         Self::spawn(chain, block_number, block_hash, provider, capacity)
     }
 

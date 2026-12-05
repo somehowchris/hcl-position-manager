@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +26,7 @@ use hpm_pool_state::{
     U256Bytes, apply_forward_delta,
 };
 use hpm_rpc::SnapshotHeader;
+use parking_lot::Mutex as SyncMutex;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
@@ -1691,6 +1693,7 @@ pub struct IndexerStore {
     meta_db: Database,
     active_snapshots: scc::HashMap<Chain, Arc<PoolSnapshot>>,
     chain_sync_locks: scc::HashMap<Chain, Arc<AsyncMutex<()>>>,
+    chain_publish_locks: scc::HashMap<Chain, Arc<SyncMutex<()>>>,
 }
 
 impl IndexerStore {
@@ -1804,6 +1807,7 @@ impl IndexerStore {
 
         let active_snapshots = scc::HashMap::new();
         let chain_sync_locks = scc::HashMap::new();
+        let chain_publish_locks = scc::HashMap::new();
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             snapshot_dir,
@@ -1811,7 +1815,28 @@ impl IndexerStore {
             meta_db,
             active_snapshots,
             chain_sync_locks,
+            chain_publish_locks,
         })
+    }
+
+    fn chain_publish_lock(&self, chain: Chain) -> Arc<SyncMutex<()>> {
+        if let Some(lock) = self
+            .chain_publish_locks
+            .read_sync(&chain, |_, v| Arc::clone(v))
+        {
+            return lock;
+        }
+        let created = Arc::new(SyncMutex::new(()));
+        match self
+            .chain_publish_locks
+            .insert_sync(chain, Arc::clone(&created))
+        {
+            Ok(()) => created,
+            Err(_) => self
+                .chain_publish_locks
+                .read_sync(&chain, |_, v| Arc::clone(v))
+                .unwrap_or(created),
+        }
     }
 
     /// Returns the per-chain async synchronization lock serializing delta sync, journal
@@ -1877,6 +1902,8 @@ impl IndexerStore {
     ) -> Result<Arc<PoolSnapshot>, IndexerError> {
         snapshot.validate_invariants()?;
         let arc = Arc::new(snapshot);
+        let publish_lock = self.chain_publish_lock(chain);
+        let _publish_guard = publish_lock.lock();
         let _ = self.active_snapshots.upsert_sync(chain, Arc::clone(&arc));
         Ok(arc)
     }
@@ -1886,6 +1913,18 @@ impl IndexerStore {
         chain: Chain,
         snapshot: &PoolSnapshot,
     ) -> Result<PathBuf, IndexerError> {
+        let (versioned_path, latest_path, bytes) = self.prepare_snapshot_write(chain, snapshot)?;
+        let publish_lock = self.chain_publish_lock(chain);
+        let _publish_guard = publish_lock.lock();
+        write_versioned_and_latest_files(&versioned_path, &latest_path, bytes.as_slice())?;
+        Ok(versioned_path)
+    }
+
+    fn prepare_snapshot_write(
+        &self,
+        chain: Chain,
+        snapshot: &PoolSnapshot,
+    ) -> Result<(PathBuf, PathBuf, AlignedVec), IndexerError> {
         snapshot.validate_invariants()?;
         let cid = chain.chain_id().0;
         if snapshot.header.chain_id != cid {
@@ -1903,14 +1942,8 @@ impl IndexerStore {
         );
         let versioned_path = self.snapshot_dir.join(&file_name);
         let latest_path = self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"));
-
-        // Serialize ONCE, persist `versioned_path` crash-atomically, then publish `latest_path`
-        // via atomic sibling hard-link + rename + single parent-dir `sync_all` (falling back to
-        // writing the pre-encoded bytes only if `hard_link` fails across devices/filesystems).
         let bytes = snapshot.to_rkyv_bytes()?;
-        PoolSnapshot::write_preencoded_rkyv_file(bytes.as_slice(), &versioned_path)?;
-        publish_hard_link_or_preencoded(&versioned_path, &latest_path, bytes.as_slice())?;
-        Ok(versioned_path)
+        Ok((versioned_path, latest_path, bytes))
     }
 
     /// Crash-safely resets ALL persisted snapshot files, discovery seeds/watermarks, factory
@@ -1925,39 +1958,54 @@ impl IndexerStore {
     /// # Errors
     ///
     /// Returns [`IndexerError`] on `redb` or filesystem removal failure.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "executes ordered crash-safe marker commit, locked snapshot unlink, meta table purge, and journal reset"
+    )]
     pub fn reset_chain_state_for_rehydrate(&self, chain: Chain) -> Result<(), IndexerError> {
         let cid = chain.chain_id().0;
 
         self.set_pending_chain_reset(chain, true)?;
 
+        let current_gen_file = self
+            .journal
+            .current_generation(chain)
+            .ok()
+            .flatten()
+            .map(|generation| self.snapshot_dir.join(generation.snapshot_file));
+
         // 1. Evict the active in-memory snapshot and unlink ALL on-disk `.rkyv` snapshot files
         //    for `chain` FIRST (`latest-chain-{cid}.rkyv`, any committed generation snapshot file,
         //    and versioned `chain-{cid}-block-*.rkyv` files) so a crash mid-reset can NEVER
         //    reactivate an old snapshot via `no_journal_fallback`!
-        let _ = self.active_snapshots.remove_sync(&chain);
-        let latest_path = self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"));
-        remove_file_if_exists(&latest_path)?;
-        if let Ok(Some(generation)) = self.journal.current_generation(chain) {
-            remove_file_if_exists(&self.snapshot_dir.join(&generation.snapshot_file))?;
-        }
-        let versioned_prefix = format!("chain-{cid}-block-");
-        if self.snapshot_dir.is_dir() {
-            for entry in fs::read_dir(&self.snapshot_dir)? {
-                let entry = entry?;
-                let file_name = entry.file_name();
-                if let Some(name) = file_name.to_str()
-                    && name.starts_with(&versioned_prefix)
-                    && Path::new(name)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("rkyv"))
-                {
-                    remove_file_if_exists(&entry.path())?;
+        {
+            let publish_lock = self.chain_publish_lock(chain);
+            let _publish_guard = publish_lock.lock();
+            let _ = self.active_snapshots.remove_sync(&chain);
+            let latest_path = self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"));
+            remove_file_if_exists(&latest_path)?;
+            if let Some(gen_path) = current_gen_file {
+                remove_file_if_exists(&gen_path)?;
+            }
+            let versioned_prefix = format!("chain-{cid}-block-");
+            if self.snapshot_dir.is_dir() {
+                for entry in fs::read_dir(&self.snapshot_dir)? {
+                    let entry = entry?;
+                    let file_name = entry.file_name();
+                    if let Some(name) = file_name.to_str()
+                        && name.starts_with(&versioned_prefix)
+                        && Path::new(name)
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("rkyv"))
+                    {
+                        remove_file_if_exists(&entry.path())?;
+                    }
                 }
             }
+            // Durably persist all directory-entry unlinks on disk before clearing `history_cache.redb`
+            // or `index.redb`, so sudden power loss can NEVER resurrect an unlinked `.rkyv` snapshot.
+            sync_directory(&self.snapshot_dir)?;
         }
-        // Durably persist all directory-entry unlinks on disk before clearing `history_cache.redb`
-        // or `index.redb`, so sudden power loss can NEVER resurrect an unlinked `.rkyv` snapshot.
-        sync_directory(&self.snapshot_dir)?;
 
         // 2. Clear all 9 per-chain discovery/cache/metadata tables in `meta_db` in ONE ACID write
         //    transaction SECOND (before clearing `RedbJournal`).
@@ -2139,8 +2187,14 @@ impl IndexerStore {
         chain: Chain,
         snapshot: PoolSnapshot,
     ) -> Result<(Arc<PoolSnapshot>, PathBuf), IndexerError> {
-        let versioned_path = self.write_snapshot_files(chain, &snapshot)?;
+        let (versioned_path, latest_path, bytes) = self.prepare_snapshot_write(chain, &snapshot)?;
         let arc = Arc::new(snapshot);
+        // Serialize same-chain snapshot file swaps together with `active_snapshots` publication so
+        // two concurrent writers (including writers targeting the same `(chain, block_hash)`) can
+        // never diverge between in-memory `active_snapshot(chain)` and on-disk `latest-chain-*`.
+        let publish_lock = self.chain_publish_lock(chain);
+        let _publish_guard = publish_lock.lock();
+        write_versioned_and_latest_files(&versioned_path, &latest_path, bytes.as_slice())?;
         let _ = self.active_snapshots.upsert_sync(chain, Arc::clone(&arc));
         Ok((arc, versioned_path))
     }
@@ -4019,24 +4073,55 @@ fn read_factory_creations_from_block(
     Ok(out)
 }
 
-fn publish_hard_link_or_preencoded(
-    canonical_path: &Path,
+fn write_versioned_and_latest_files(
+    versioned_path: &Path,
     latest_path: &Path,
     preencoded_bytes: &[u8],
 ) -> Result<(), IndexerError> {
-    static LINK_SEQ: AtomicU64 = AtomicU64::new(0);
-    let parent = latest_path
+    static PUBLISH_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = versioned_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let base_name = latest_path
+    let versioned_name = versioned_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("snapshot.rkyv");
+    let latest_name = latest_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("latest.rkyv");
-    let seq = LINK_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_latest = parent.join(format!(".{base_name}.link.{}.{seq}", std::process::id()));
+    let seq = PUBLISH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_versioned = parent.join(format!(".{versioned_name}.tmp.{pid}.{seq}"));
+    let tmp_latest = parent.join(format!(".{latest_name}.link.{pid}.{seq}"));
 
-    if fs::hard_link(canonical_path, &tmp_latest).is_ok() {
+    // 1. Write & fsync the writer's private temporary inode BEFORE exposing it at any shared
+    //    filename so concurrent writers for the same `(chain, block_hash)` can never replace the
+    //    inode before `latest_path` is linked.
+    let write_tmp = (|| -> Result<(), std::io::Error> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_versioned)?;
+        file.write_all(preencoded_bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_tmp {
+        let _ = fs::remove_file(&tmp_versioned);
+        return Err(IndexerError::Io(err));
+    }
+
+    // 2. Hard-link `tmp_latest` directly from the writer's unique `tmp_versioned` inode before
+    //    renaming both into place so both paths publish the exact same writer-owned inode.
+    let linked = fs::hard_link(&tmp_versioned, &tmp_latest).is_ok();
+    if let Err(err) = fs::rename(&tmp_versioned, versioned_path) {
+        let _ = fs::remove_file(&tmp_versioned);
+        let _ = fs::remove_file(&tmp_latest);
+        return Err(IndexerError::Io(err));
+    }
+    if linked {
         if let Err(err) = fs::rename(&tmp_latest, latest_path) {
             let _ = fs::remove_file(&tmp_latest);
             return Err(IndexerError::Io(err));
@@ -4048,6 +4133,7 @@ fn publish_hard_link_or_preencoded(
         return Ok(());
     }
     let _ = fs::remove_file(&tmp_latest);
+    sync_directory(parent)?;
     PoolSnapshot::write_preencoded_rkyv_file(preencoded_bytes, latest_path)?;
     Ok(())
 }
@@ -4370,6 +4456,130 @@ mod cursor_tests {
             let v_meta = std::fs::metadata(&versioned101).unwrap();
             let l_meta = std::fs::metadata(&latest_path).unwrap();
             assert_eq!(v_meta.ino(), l_meta.ino());
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-round concurrent same-block stress test verifying memory, latest, versioned, and inode parity"
+    )]
+    fn concurrent_same_chain_same_block_publish_keeps_memory_and_disk_identical() {
+        use hpm_pool_state::{
+            PoolBitmaps, PoolGraphCsr, PoolSnapshot, PoolSnapshotHeader, TokenMeta,
+        };
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(IndexerStore::open(dir.path()).unwrap());
+        let chain = Chain::Base;
+        let block_number = 555u64;
+        let shared_hash = B256::repeat_byte(0x77);
+        let latest_path = store
+            .snapshot_dir()
+            .join(format!("latest-chain-{}.rkyv", chain.chain_id().0));
+
+        let make_variant = |variant_tag: u64| {
+            let csr = PoolGraphCsr::build(1, &[], Vec::new()).unwrap();
+            let bitmaps = PoolBitmaps::from_csr(&csr);
+            let tokens = vec![TokenMeta {
+                address: super::AddressBytes::from(Address::repeat_byte(0x01)),
+                decimals: 18,
+                flags: super::TokenFlags::NONE,
+                custody_kind: super::CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000u128
+                    .saturating_add(u128::from(variant_tag)),
+            }];
+            PoolSnapshot::new(
+                PoolSnapshotHeader {
+                    chain_id: chain.chain_id().0,
+                    block_number,
+                    block_hash: super::B256Bytes::from(shared_hash),
+                    parent_hash: super::B256Bytes::from(B256::repeat_byte(0x76)),
+                    state_root: super::B256Bytes::from(B256::repeat_byte(0xAA)),
+                    timestamp: 1_780_000_000u64.saturating_add(variant_tag),
+                },
+                tokens,
+                csr,
+                bitmaps,
+            )
+        };
+
+        // Run repeated concurrent publication rounds targeting the EXACT same `(chain, block_hash)`
+        // with distinct snapshot payloads so any inode race or lockless ordering mismatch between
+        // `versioned_path`, `latest_path`, and `active_snapshots` is caught deterministically.
+        for round in 0u64..16u64 {
+            let threads = 4usize;
+            let barrier = Arc::new(Barrier::new(threads));
+            let mut handles = Vec::with_capacity(threads);
+            let mut versioned_path_opt = None;
+            for tid in 0..threads {
+                let store_c = Arc::clone(&store);
+                let barrier_c = Arc::clone(&barrier);
+                let variant = round
+                    .saturating_mul(100)
+                    .saturating_add(u64::try_from(tid).unwrap_or(0))
+                    .saturating_add(1);
+                let snap = make_variant(variant);
+                handles.push(std::thread::spawn(move || {
+                    let _ = barrier_c.wait();
+                    store_c.publish_snapshot(chain, snap).unwrap().1
+                }));
+            }
+            for h in handles {
+                versioned_path_opt = Some(h.join().unwrap());
+            }
+            let versioned_path = versioned_path_opt.unwrap();
+
+            let in_mem = store
+                .active_snapshot(chain)
+                .expect("active snapshot published");
+            let on_disk_latest = IndexerStore::load_snapshot_file(&latest_path).unwrap();
+            let on_disk_versioned = IndexerStore::load_snapshot_file(&versioned_path).unwrap();
+
+            assert_eq!(
+                in_mem.header.timestamp, on_disk_latest.header.timestamp,
+                "round {round}: in-memory active_snapshot must match on-disk latest"
+            );
+            assert_eq!(
+                in_mem.tokens.first().map(|t| t.base_price_hint_e18),
+                on_disk_latest.tokens.first().map(|t| t.base_price_hint_e18),
+                "round {round}: in-memory token payload must match on-disk latest"
+            );
+            assert_eq!(
+                on_disk_versioned.header.timestamp, on_disk_latest.header.timestamp,
+                "round {round}: versioned file and latest file must match"
+            );
+            assert_eq!(
+                on_disk_versioned
+                    .tokens
+                    .first()
+                    .map(|t| t.base_price_hint_e18),
+                on_disk_latest.tokens.first().map(|t| t.base_price_hint_e18),
+                "round {round}: versioned file and latest file payload must match"
+            );
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let v_meta = std::fs::metadata(&versioned_path).unwrap();
+                let l_meta = std::fs::metadata(&latest_path).unwrap();
+                assert_eq!(
+                    v_meta.ino(),
+                    l_meta.ino(),
+                    "round {round}: versioned and latest must publish the exact same writer inode"
+                );
+            }
+
+            // Verify no leftover `.tmp.` or `.link.` temp files remain.
+            for entry in std::fs::read_dir(store.snapshot_dir()).unwrap() {
+                let name = entry.unwrap().file_name();
+                let name_str = name.to_string_lossy();
+                assert!(
+                    !name_str.contains(".tmp.") && !name_str.contains(".link."),
+                    "round {round}: leftover temp file: {name_str}"
+                );
+            }
         }
     }
 

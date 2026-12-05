@@ -17,7 +17,7 @@
 //!   anti-honeypot quarantine on `PoolBitmaps::active_pools`, and gates every mutation with
 //!   [`PoolSnapshot::validate_invariants`] (`E9205`).
 
-use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256};
 use alloy_sol_types::{SolCall, sol};
 use hashbrown::{HashMap, HashSet};
 use hpm_indexer::{AeroV2AuxDelta, Erc4626AuxDelta, ReversibleAuxiliaryDelta};
@@ -25,7 +25,10 @@ use hpm_pool_state::{
     AddressBytes, ClmmDelta, CustodyKind, PoolBitmaps, PoolGraphCsr, PoolId, PoolKindTag,
     PoolLocator, PoolSnapshot, PoolSnapshotHeader, PoolVenueMeta, RangeU32, ReversibleBlockDelta,
     SolidlyCurveKind, TickWordCoverage, TokenFlags, TokenId, TokenMeta, U256Bytes, UniV2Delta,
+    VaultPauseState,
 };
+use hpm_protocols::abi::solidly_v2 as solidly_v2_abi;
+use hpm_protocols::math::erc4626::vault_wide_max_redeem_shares;
 use hpm_protocols::math::univ4::{
     POOLS_SLOT as UNIV4_POOLS_SLOT, pool_liquidity_slot as univ4_liquidity_slot,
     pool_state_slot as univ4_state_slot, pool_tick_bitmap_slot as univ4_tick_bitmap_slot,
@@ -33,7 +36,9 @@ use hpm_protocols::math::univ4::{
 };
 use hpm_sim::{Evm2ReplaySession, SimStateRead};
 
-use crate::discovery::{DiscoveredEntityRecord, InitialLiquidity, pool_kind_from_u8};
+use crate::discovery::{
+    DiscoveredEntityRecord, DiscoveredPoolParams, InitialLiquidity, pool_kind_from_u8,
+};
 use crate::error::ExExIndexerError;
 
 /// Deterministic periodic Tier-A vs Tier-B cross-verification interval in blocks (`SPEC-15 §4.1`).
@@ -41,6 +46,18 @@ pub const CROSS_VERIFY_INTERVAL_BLOCKS: u64 = 1_000;
 
 /// Canonical Uniswap v2 `Pair` packed reserves slot (`reserve0`, `reserve1`, `blockTimestampLast`).
 pub const UNIV2_RESERVES_SLOT: u64 = 8;
+
+/// Canonical Solidly / Aerodrome / Velodrome v2 `reserve0` storage slot (strictly gated by
+/// [`SlotLayoutKind::SolidlyV2Pinned`]).
+pub const SOLIDLY_V2_RESERVE0_SLOT: u64 = 8;
+
+/// Canonical Solidly / Aerodrome / Velodrome v2 `reserve1` storage slot (strictly gated by
+/// [`SlotLayoutKind::SolidlyV2Pinned`]).
+pub const SOLIDLY_V2_RESERVE1_SLOT: u64 = 9;
+
+/// Canonical Solidly / Aerodrome / Velodrome v2 `blockTimestampLast` storage slot (strictly gated
+/// by [`SlotLayoutKind::SolidlyV2Pinned`]).
+pub const SOLIDLY_V2_TIMESTAMP_SLOT: u64 = 10;
 
 /// Canonical Uniswap v3 `Pool` `slot0` storage slot.
 pub const UNIV3_SLOT0_SLOT: u64 = 0;
@@ -56,6 +73,17 @@ pub const UNIV3_TICK_BITMAP_MAPPING_SLOT: u64 = 6;
 
 /// Canonical Morpho Blue `Morpho.sol` `market` mapping base storage slot.
 pub const MORPHO_BLUE_MARKET_SLOT: u64 = 3;
+
+/// Neutral non-zero receiver address used when probing ERC-4626 `maxDeposit(receiver)` (`D1-18`).
+///
+/// Using a non-zero address avoids vaults that return `0` for `address(0)` receiver probes.
+pub const ERC4626_PROBE_RECEIVER: Address = address!("0000000000000000000000000000000000001111");
+
+/// Maximum supported ERC-20 decimal precision for safe `10^decimals` `U256` scaling.
+const MAX_SUPPORTED_TOKEN_DECIMALS: u8 = 36;
+
+/// Fee denominator in parts-per-million (`100% = 1_000_000`).
+const PPM_DENOMINATOR: u32 = 1_000_000;
 
 mod view_sol {
     use super::sol;
@@ -74,8 +102,23 @@ mod view_sol {
         function liquidity() external view returns (uint128);
         function totalAssets() external view returns (uint256);
         function totalSupply() external view returns (uint256);
+        function asset() external view returns (address);
+        function balanceOf(address account) external view returns (uint256);
         function maxDeposit(address receiver) external view returns (uint256);
-        function maxRedeem(address owner) external view returns (uint256);
+        function decimals() external view returns (uint8);
+        function fee() external view returns (uint24);
+        function tickSpacing() external view returns (int24);
+        function stable() external view returns (bool);
+        function getFee(address pool, bool stable) external view returns (uint256);
+        function metadata() external view returns (
+            uint256 dec0,
+            uint256 dec1,
+            uint256 r0,
+            uint256 r1,
+            bool st,
+            address t0,
+            address t1
+        );
         function market(bytes32 id) external view returns (
             uint128 totalSupplyAssets,
             uint128 totalSupplyShares,
@@ -84,6 +127,14 @@ mod view_sol {
             uint128 lastUpdate,
             uint128 fee
         );
+    }
+}
+
+mod solidly_single_fee_sol {
+    use super::sol;
+
+    sol! {
+        function getFee(address pool) external view returns (uint256);
     }
 }
 
@@ -207,6 +258,17 @@ pub fn encode_univ2_slot8(reserve0: u128, reserve1: u128, block_timestamp_last: 
     let r1 = U256::from(reserve1 & mask_112).wrapping_shl(112);
     let ts = U256::from(block_timestamp_last).wrapping_shl(224);
     r0 | r1 | ts
+}
+
+/// Decoded Solidly v2 (`AeroV2`) reserves and last update timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedSolidlyV2Reserves {
+    /// Token 0 reserve (`uint256`).
+    pub reserve0: U256,
+    /// Token 1 reserve (`uint256`).
+    pub reserve1: U256,
+    /// Last block timestamp truncated to `uint32`.
+    pub block_timestamp_last: u32,
 }
 
 /// Decodes Solidly v2 (`AeroV2`) reserves from separate 256-bit reserve words and timestamp word.
@@ -479,9 +541,10 @@ pub struct DecodedErc4626State {
     pub total_assets: U256,
     /// `totalSupply()`.
     pub total_supply: U256,
-    /// `maxDeposit(address(0))`.
+    /// `maxDeposit(ERC4626_PROBE_RECEIVER)` clamped to `0` when deposits are paused.
     pub max_deposit: U256,
-    /// `maxRedeem(address(0))`.
+    /// Vault-wide redeemable share capacity derived from `asset.balanceOf(vault)` via
+    /// [`vault_wide_max_redeem_shares`] (never `maxRedeem(address(0))`).
     pub max_redeem: U256,
 }
 
@@ -709,6 +772,103 @@ impl SlotDecoderRegistry {
         })
     }
 
+    /// Returns `true` iff materializing Solidly v2 (`AeroV2`) reserves for
+    /// `(pool, verified_codehash)` at `block_number` will execute a Tier-B `Evm2ReplaySession`
+    /// static view call (either because the pool is unpinned / failed over or because periodic
+    /// cross-verification is due) (`D1-17`).
+    #[must_use]
+    pub fn needs_solidly_v2_session(
+        &self,
+        pool: Address,
+        verified_codehash: B256,
+        block_number: u64,
+    ) -> bool {
+        let layout = self.resolve_layout(pool, verified_codehash);
+        if layout != SlotLayoutKind::SolidlyV2Pinned {
+            return true;
+        }
+        self.needs_cross_verify((pool, verified_codehash), block_number)
+    }
+
+    /// Materializes Solidly v2 (`AeroV2`) reserves for `(pool, verified_codehash)` at
+    /// `block_number`, gating direct slot `8`/`9`/`10` decoding strictly behind
+    /// [`SlotLayoutKind::SolidlyV2Pinned`] with Tier-B `getReserves()` cross-verification and
+    /// permanent `E9201` failover on any drift (`D1-17`).
+    ///
+    /// Unpinned or failed-over pools NEVER read raw slots `8`/`9` and execute Tier-B
+    /// `Evm2ReplaySession::static_view_call(getReserves())` instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::SlotDecoderDrift`] if a Tier-B session is required but absent,
+    /// or [`ExExIndexerError::Simulation`] / [`ExExIndexerError::PoolSnapshotV8InvariantViolation`]
+    /// if local state or Tier-B static view execution fails.
+    pub fn materialize_solidly_v2_reserves<B: SimStateRead>(
+        &mut self,
+        pool: Address,
+        verified_codehash: B256,
+        block_number: u64,
+        state: &B,
+        session: Option<&mut Evm2ReplaySession<'_, B>>,
+    ) -> Result<MaterializedValue<DecodedSolidlyV2Reserves>, ExExIndexerError> {
+        let key = (pool, verified_codehash);
+        let layout = self.resolve_layout(pool, verified_codehash);
+
+        if layout == SlotLayoutKind::SolidlyV2Pinned {
+            let r0_word = state.storage_at(pool, U256::from(SOLIDLY_V2_RESERVE0_SLOT))?;
+            let r1_word = state.storage_at(pool, U256::from(SOLIDLY_V2_RESERVE1_SLOT))?;
+            let ts_word = state.storage_at(pool, U256::from(SOLIDLY_V2_TIMESTAMP_SLOT))?;
+            let (r0, r1, ts) = decode_solidly_v2_reserves(r0_word, r1_word, ts_word);
+            let tier_a = DecodedSolidlyV2Reserves {
+                reserve0: r0,
+                reserve1: r1,
+                block_timestamp_last: ts,
+            };
+
+            if let Some(sess) = session
+                && self.needs_cross_verify(key, block_number)
+            {
+                let tier_b = fetch_solidly_v2_reserves_tier_b(sess, pool)?;
+                if tier_a.reserve0 != tier_b.reserve0 || tier_a.reserve1 != tier_b.reserve1 {
+                    self.force_permanent_failover(pool, verified_codehash);
+                    let err = ExExIndexerError::SlotDecoderDrift {
+                        address: pool,
+                        codehash: verified_codehash,
+                        detail: format!(
+                            "SolidlyV2 slots 8/9 ({}, {}) != getReserves() ({}, {})",
+                            tier_a.reserve0, tier_a.reserve1, tier_b.reserve0, tier_b.reserve1
+                        ),
+                    };
+                    return Ok(MaterializedValue {
+                        value: tier_b,
+                        used_tier_a: false,
+                        drift_error: Some(err),
+                    });
+                }
+                self.last_verified_block.insert(key, block_number);
+            }
+
+            return Ok(MaterializedValue {
+                value: tier_a,
+                used_tier_a: true,
+                drift_error: None,
+            });
+        }
+
+        // Unpinned or failed-over Solidly pool: execute Tier-B local view call (never blind slots!).
+        let sess = session.ok_or_else(|| ExExIndexerError::SlotDecoderDrift {
+            address: pool,
+            codehash: verified_codehash,
+            detail: "Tier-B Evm2ReplaySession required for SolidlyV2 LocalViewFallback".to_owned(),
+        })?;
+        let tier_b = fetch_solidly_v2_reserves_tier_b(sess, pool)?;
+        Ok(MaterializedValue {
+            value: tier_b,
+            used_tier_a: false,
+            drift_error: None,
+        })
+    }
+
     /// Materializes Uniswap v3 / Slipstream CL `(slot0, liquidity)` with Tier-A direct decoding and
     /// periodic Tier-B `slot0()` + `liquidity()` `static_view_call` cross-verification (`E9201`
     /// permanent failover on any divergence!).
@@ -878,15 +1038,41 @@ impl SlotDecoderRegistry {
         })
     }
 
-    /// Materializes an ERC-4626 vault via Tier-B local `Evm2ReplaySession::static_view_call`
-    /// (`totalAssets`, `totalSupply`, `maxDeposit`, `maxRedeem`).
+    /// Materializes an ERC-4626 vault via Tier-B local `Evm2ReplaySession::static_view_call`,
+    /// computing vault-wide redemption capacity from `asset.balanceOf(vault)` (`D1-18`) rather
+    /// than querying `maxRedeem(address(0))`.
     ///
     /// # Errors
     ///
-    /// Returns [`ExExIndexerError::Simulation`] if any static view call reverts or fails.
+    /// Returns [`ExExIndexerError::Simulation`] or
+    /// [`ExExIndexerError::PoolSnapshotV8InvariantViolation`] if any static view call or exact
+    /// share conversion fails.
     pub fn materialize_erc4626_tier_b<B: SimStateRead>(
         session: &mut Evm2ReplaySession<'_, B>,
         vault: Address,
+    ) -> Result<DecodedErc4626State, ExExIndexerError> {
+        Self::materialize_erc4626_tier_b_with_context(session, vault, None, VaultPauseState::Active)
+    }
+
+    /// Materializes an ERC-4626 vault via Tier-B local `Evm2ReplaySession::static_view_call` using
+    /// an optional known `asset_hint` and explicit `pause_state` (`D1-18`).
+    ///
+    /// `max_deposit` is probed against [`ERC4626_PROBE_RECEIVER`] (non-zero) and clamped to `0`
+    /// when deposits are paused. `max_redeem` is computed vault-wide from
+    /// `asset.balanceOf(vault)` via [`vault_wide_max_redeem_shares`] instead of calling
+    /// `maxRedeem(address(0))` (which returns `0` for any ERC-4626 vault whose zero address holds
+    /// zero shares).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::Simulation`] or
+    /// [`ExExIndexerError::PoolSnapshotV8InvariantViolation`] if static view calls or exact share
+    /// conversion fail.
+    pub fn materialize_erc4626_tier_b_with_context<B: SimStateRead>(
+        session: &mut Evm2ReplaySession<'_, B>,
+        vault: Address,
+        asset_hint: Option<Address>,
+        pause_state: VaultPauseState,
     ) -> Result<DecodedErc4626State, ExExIndexerError> {
         let total_assets_raw = session
             .static_view_call(
@@ -906,33 +1092,68 @@ impl SlotDecoderRegistry {
         let total_supply = view_sol::totalSupplyCall::abi_decode_returns(total_supply_raw.as_ref())
             .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?;
 
-        let max_deposit_raw = session
-            .static_view_call(
-                vault,
-                Bytes::from(
-                    view_sol::maxDepositCall {
-                        receiver: Address::ZERO,
-                    }
-                    .abi_encode(),
-                ),
-            )?
-            .output;
-        let max_deposit = view_sol::maxDepositCall::abi_decode_returns(max_deposit_raw.as_ref())
-            .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?;
+        let max_deposit = if matches!(
+            pause_state,
+            VaultPauseState::FullyPaused | VaultPauseState::DepositsPaused
+        ) {
+            U256::ZERO
+        } else {
+            let max_deposit_raw = session
+                .static_view_call(
+                    vault,
+                    Bytes::from(
+                        view_sol::maxDepositCall {
+                            receiver: ERC4626_PROBE_RECEIVER,
+                        }
+                        .abi_encode(),
+                    ),
+                )?
+                .output;
+            view_sol::maxDepositCall::abi_decode_returns(max_deposit_raw.as_ref())
+                .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?
+        };
 
-        let max_redeem_raw = session
-            .static_view_call(
-                vault,
-                Bytes::from(
-                    view_sol::maxRedeemCall {
-                        owner: Address::ZERO,
-                    }
-                    .abi_encode(),
-                ),
-            )?
-            .output;
-        let max_redeem = view_sol::maxRedeemCall::abi_decode_returns(max_redeem_raw.as_ref())
-            .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?;
+        let max_redeem = if matches!(
+            pause_state,
+            VaultPauseState::FullyPaused | VaultPauseState::RedemptionsPaused
+        ) || total_supply.is_zero()
+            || total_assets.is_zero()
+        {
+            U256::ZERO
+        } else {
+            let underlying_asset = if let Some(addr) = asset_hint.filter(|addr| !addr.is_zero()) {
+                addr
+            } else {
+                let asset_raw = session
+                    .static_view_call(vault, Bytes::from(view_sol::assetCall {}.abi_encode()))?
+                    .output;
+                view_sol::assetCall::abi_decode_returns(asset_raw.as_ref()).map_err(|e| {
+                    ExExIndexerError::PoolSnapshotV8InvariantViolation(format!(
+                        "ERC-4626 asset() decode failed: {e}"
+                    ))
+                })?
+            };
+            let liquid_balance_raw = session
+                .static_view_call(
+                    underlying_asset,
+                    Bytes::from(view_sol::balanceOfCall { account: vault }.abi_encode()),
+                )?
+                .output;
+            let liquid_balance = view_sol::balanceOfCall::abi_decode_returns(
+                liquid_balance_raw.as_ref(),
+            )
+            .map_err(|e| {
+                ExExIndexerError::PoolSnapshotV8InvariantViolation(format!(
+                    "ERC-4626 underlying balanceOf(vault) decode failed: {e}"
+                ))
+            })?;
+            vault_wide_max_redeem_shares(liquid_balance, total_assets, total_supply, pause_state)
+                .map_err(|e| {
+                    ExExIndexerError::PoolSnapshotV8InvariantViolation(format!(
+                        "ERC-4626 vault_wide_max_redeem_shares overflow: {e}"
+                    ))
+                })?
+        };
 
         Ok(DecodedErc4626State {
             total_assets,
@@ -1222,9 +1443,145 @@ impl PoolSnapshotMutator {
         Ok(())
     }
 
+    /// Hydrates missing venue parameters (`token0_decimals`, `token1_decimals`, `fee_ppm`,
+    /// `tick_spacing`, `is_stable`) on a newly discovered AMM pool record using local Tier-B
+    /// `Evm2ReplaySession::static_view_call` reads against post-block state (`D1-12`).
+    ///
+    /// Any view call that reverts or returns out-of-range data leaves the corresponding field
+    /// `None` so admission fails closed rather than publishing fabricated routing parameters.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "closed protocol parameter hydrator covering ERC-20 decimals, CLMM fee/tickSpacing, and Solidly metadata/getFee"
+    )]
+    pub fn hydrate_discovered_pool_params<B: SimStateRead>(
+        snapshot: &PoolSnapshot,
+        record: &mut DiscoveredEntityRecord,
+        session: &mut Evm2ReplaySession<'_, B>,
+    ) {
+        let hpm_exex_core::DiscoveredEntityKind::AmmPool {
+            address,
+            pool_kind_tag,
+            tokens,
+            ..
+        } = &record.entity
+        else {
+            return;
+        };
+        let Some(kind) = pool_kind_from_u8(*pool_kind_tag) else {
+            return;
+        };
+        if !is_supported_amm_admission_kind(kind) {
+            return;
+        }
+        let (Some(&tok0_bytes), Some(&tok1_bytes)) = (tokens.first(), tokens.get(1)) else {
+            return;
+        };
+        let pool_addr = address.to_address();
+
+        if record.pool_params.token0_decimals.is_none() {
+            record.pool_params.token0_decimals =
+                hydrate_token_decimals(snapshot, tok0_bytes, session);
+        }
+        if record.pool_params.token1_decimals.is_none() {
+            record.pool_params.token1_decimals =
+                hydrate_token_decimals(snapshot, tok1_bytes, session);
+        }
+
+        match kind {
+            PoolKindTag::UniV2 => {
+                if record.pool_params.fee_ppm.is_none()
+                    && let Some(fee) = query_pool_fee_ppm(session, pool_addr)
+                {
+                    record.pool_params.fee_ppm = Some(fee);
+                }
+            }
+            PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+                if record.pool_params.fee_ppm.is_none()
+                    && let Some(fee) = query_pool_fee_ppm(session, pool_addr)
+                {
+                    record.pool_params.fee_ppm = Some(fee);
+                }
+                if record.pool_params.tick_spacing.is_none()
+                    && let Ok(res) = session.static_view_call(
+                        pool_addr,
+                        Bytes::from(view_sol::tickSpacingCall {}.abi_encode()),
+                    )
+                    && let Ok(ts) =
+                        view_sol::tickSpacingCall::abi_decode_returns(res.output.as_ref())
+                {
+                    let ts_i32 = ts.as_i32();
+                    if ts_i32 > 0 {
+                        record.pool_params.tick_spacing = Some(ts_i32);
+                    }
+                }
+            }
+            PoolKindTag::AeroV2 => {
+                if (record.pool_params.is_stable.is_none()
+                    || record.pool_params.token0_decimals.is_none()
+                    || record.pool_params.token1_decimals.is_none())
+                    && let Ok(res) = session.static_view_call(
+                        pool_addr,
+                        Bytes::from(view_sol::metadataCall {}.abi_encode()),
+                    )
+                    && let Ok(meta) =
+                        view_sol::metadataCall::abi_decode_returns(res.output.as_ref())
+                {
+                    if record.pool_params.is_stable.is_none() {
+                        record.pool_params.is_stable = Some(meta.st);
+                    }
+                    if record.pool_params.token0_decimals.is_none() {
+                        record.pool_params.token0_decimals = decimals_from_pow10(meta.dec0);
+                    }
+                    if record.pool_params.token1_decimals.is_none() {
+                        record.pool_params.token1_decimals = decimals_from_pow10(meta.dec1);
+                    }
+                }
+
+                if record.pool_params.is_stable.is_none()
+                    && let Ok(res) = session.static_view_call(
+                        pool_addr,
+                        Bytes::from(view_sol::stableCall {}.abi_encode()),
+                    )
+                    && let Ok(st) = view_sol::stableCall::abi_decode_returns(res.output.as_ref())
+                {
+                    record.pool_params.is_stable = Some(st);
+                }
+
+                if record.pool_params.fee_ppm.is_none() {
+                    let factory = record
+                        .pool_params
+                        .factory_address
+                        .map(AddressBytes::to_address)
+                        .filter(|addr| !addr.is_zero());
+                    if let (Some(factory_addr), Some(is_stable)) =
+                        (factory, record.pool_params.is_stable)
+                    {
+                        let curve_kind = if is_stable {
+                            SolidlyCurveKind::Stable
+                        } else {
+                            SolidlyCurveKind::Volatile
+                        };
+                        record.pool_params.fee_ppm = query_solidly_factory_fee_ppm(
+                            session,
+                            factory_addr,
+                            pool_addr,
+                            curve_kind,
+                        );
+                    }
+                    if record.pool_params.fee_ppm.is_none() {
+                        record.pool_params.fee_ppm = query_pool_fee_ppm(session, pool_addr);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Structurally appends a newly discovered AMM pool (`UniV2`, `AeroV2`, `UniV3`, `AeroCl`)
     /// into `snapshot`, rebuilding CSR and [`PoolBitmaps`] while strictly enforcing anti-honeypot
-    /// quarantine (`UnverifiedHeuristic` NEVER enters `PoolBitmaps::active_pools`!).
+    /// quarantine (`UnverifiedHeuristic` NEVER enters `PoolBitmaps::active_pools`!), pre-checking
+    /// supported pool kinds before touching `snapshot.tokens` (`D1-11`), and refusing incomplete
+    /// venue parameters rather than fabricating defaults (`D1-12`).
     ///
     /// # Errors
     ///
@@ -1252,6 +1609,10 @@ impl PoolSnapshotMutator {
         let Some(kind) = pool_kind_from_u8(*pool_kind_tag) else {
             return Ok(None);
         };
+        // D1-11: Check supported pool kind strictly BEFORE touching `snapshot.tokens`.
+        if !is_supported_amm_admission_kind(kind) {
+            return Ok(None);
+        }
         if tokens.len() < 2 {
             return Ok(None);
         }
@@ -1272,14 +1633,26 @@ impl PoolSnapshotMutator {
             return Ok(None);
         }
 
-        let t0 = ensure_token(snapshot, tok0_addr)?;
-        let t1 = ensure_token(snapshot, tok1_addr)?;
+        // D1-12: Require authentic venue parameters & decimals BEFORE mutating `snapshot.tokens`.
+        let Some(resolved) = resolve_admissible_pool_params(
+            snapshot,
+            None,
+            kind,
+            tok0_bytes,
+            tok1_bytes,
+            &record.pool_params,
+        ) else {
+            return Ok(None);
+        };
+
+        let t0 = ensure_token_with_decimals(snapshot, tok0_addr, resolved.dec0)?;
+        let t1 = ensure_token_with_decimals(snapshot, tok1_addr, resolved.dec1)?;
 
         let new_pid = PoolId(snapshot.csr.num_pools);
         let flags = record.to_pool_flags(initial_liquidity);
 
-        let row_index = match kind {
-            PoolKindTag::UniV2 => {
+        let row_index = match resolved.kind_params {
+            ResolvedPoolKindParams::UniV2 { fee_bps } => {
                 let row = u32::try_from(snapshot.uni_v2.pool_ids.len()).map_err(|_| {
                     ExExIndexerError::PoolSnapshotV8InvariantViolation(
                         "uni_v2 capacity exceeded".to_owned(),
@@ -1289,11 +1662,16 @@ impl PoolSnapshotMutator {
                 snapshot.uni_v2.addresses.push(*address);
                 snapshot.uni_v2.reserve0.push(0);
                 snapshot.uni_v2.reserve1.push(0);
-                snapshot.uni_v2.fee_bps.push(30);
+                snapshot.uni_v2.fee_bps.push(fee_bps);
                 snapshot.uni_v2.gas_overhead.push(105_000);
                 row
             }
-            PoolKindTag::AeroV2 => {
+            ResolvedPoolKindParams::AeroV2 {
+                curve_kind,
+                dec0_scale,
+                dec1_scale,
+                fee_ppm,
+            } => {
                 let row = u32::try_from(snapshot.aero_v2.pool_ids.len()).map_err(|_| {
                     ExExIndexerError::PoolSnapshotV8InvariantViolation(
                         "aero_v2 capacity exceeded".to_owned(),
@@ -1301,24 +1679,27 @@ impl PoolSnapshotMutator {
                 })?;
                 snapshot.aero_v2.pool_ids.push(new_pid);
                 snapshot.aero_v2.addresses.push(*address);
-                snapshot.aero_v2.curve_kind.push(SolidlyCurveKind::Volatile);
+                snapshot.aero_v2.curve_kind.push(curve_kind);
                 snapshot.aero_v2.reserve0.push(U256Bytes::default());
                 snapshot.aero_v2.reserve1.push(U256Bytes::default());
                 snapshot
                     .aero_v2
                     .dec0_scale
-                    .push(U256Bytes::from(U256::from(1_000_000_000_000_000_000u64)));
+                    .push(U256Bytes::from(dec0_scale));
                 snapshot
                     .aero_v2
                     .dec1_scale
-                    .push(U256Bytes::from(U256::from(1_000_000_000_000_000_000u64)));
-                snapshot.aero_v2.fee_ppm.push(3_000);
+                    .push(U256Bytes::from(dec1_scale));
+                snapshot.aero_v2.fee_ppm.push(fee_ppm);
                 if !snapshot.aero_v2.fee_cap_ppm.is_empty() {
-                    snapshot.aero_v2.fee_cap_ppm.push(3_000);
+                    snapshot.aero_v2.fee_cap_ppm.push(fee_ppm);
                 }
                 row
             }
-            PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+            ResolvedPoolKindParams::Clmm {
+                fee_ppm,
+                tick_spacing,
+            } => {
                 let clmm = if kind == PoolKindTag::UniV3 {
                     &mut snapshot.uni_v3
                 } else {
@@ -1335,16 +1716,15 @@ impl PoolSnapshotMutator {
                     .push(U256Bytes::from(U256::from(1u128 << 96)));
                 clmm.tick.push(0);
                 clmm.liquidity.push(0);
-                clmm.fee_ppm.push(3_000);
+                clmm.fee_ppm.push(fee_ppm);
                 if !clmm.fee_cap_ppm.is_empty() {
-                    clmm.fee_cap_ppm.push(3_000);
+                    clmm.fee_cap_ppm.push(fee_ppm);
                 }
-                clmm.tick_spacing.push(60);
+                clmm.tick_spacing.push(tick_spacing);
                 clmm.tick_page_range.push(RangeU32::default());
                 clmm.hydrated_word_bounds.push(TickWordCoverage::None);
                 row
             }
-            _ => return Ok(None),
         };
 
         // Rebuild CSR borrowing existing pool->token slices directly from `snapshot.csr`
@@ -1397,6 +1777,9 @@ impl PoolSnapshotMutator {
     /// [`PoolSnapshot::validate_invariants`] check, borrowing existing token slices directly from
     /// `snapshot.csr` (zero per-pool `Vec<TokenId>` clones) and updating `pool_addr_index` in O(1).
     ///
+    /// Unsupported pool kinds (e.g. `UniV4`) and pools with unhydrated venue parameters or token
+    /// decimals are skipped BEFORE mutating `snapshot.tokens` (`D1-11`, `D1-12`).
+    ///
     /// # Errors
     ///
     /// Returns [`ExExIndexerError::PoolSnapshotV8InvariantViolation`] (`E9205`) if capacity limits
@@ -1441,6 +1824,10 @@ impl PoolSnapshotMutator {
             let Some(kind) = pool_kind_from_u8(*pool_kind_tag) else {
                 continue;
             };
+            // D1-11: Filter unsupported pool kinds strictly BEFORE touching `snapshot.tokens`!
+            if !is_supported_amm_admission_kind(kind) {
+                continue;
+            }
             if tokens.len() < 2 {
                 continue;
             }
@@ -1454,14 +1841,36 @@ impl PoolSnapshotMutator {
                 continue;
             }
 
-            let t0 = ensure_token_indexed(snapshot, &mut token_index, tok0_bytes)?;
-            let t1 = ensure_token_indexed(snapshot, &mut token_index, tok1_bytes)?;
+            // D1-12: Validate real venue parameters & token decimals BEFORE mutating `snapshot.tokens`!
+            let Some(resolved) = resolve_admissible_pool_params(
+                snapshot,
+                Some(&token_index),
+                kind,
+                tok0_bytes,
+                tok1_bytes,
+                &record.pool_params,
+            ) else {
+                continue;
+            };
+
+            let t0 = ensure_token_indexed_with_decimals(
+                snapshot,
+                &mut token_index,
+                tok0_bytes,
+                resolved.dec0,
+            )?;
+            let t1 = ensure_token_indexed_with_decimals(
+                snapshot,
+                &mut token_index,
+                tok1_bytes,
+                resolved.dec1,
+            )?;
 
             let new_pid = PoolId(next_pid_raw);
             let flags = record.to_pool_flags(initial_liquidity);
 
-            let row_index = match kind {
-                PoolKindTag::UniV2 => {
+            let row_index = match resolved.kind_params {
+                ResolvedPoolKindParams::UniV2 { fee_bps } => {
                     let row = u32::try_from(snapshot.uni_v2.pool_ids.len()).map_err(|_| {
                         ExExIndexerError::PoolSnapshotV8InvariantViolation(
                             "uni_v2 capacity exceeded".to_owned(),
@@ -1471,11 +1880,16 @@ impl PoolSnapshotMutator {
                     snapshot.uni_v2.addresses.push(*address);
                     snapshot.uni_v2.reserve0.push(0);
                     snapshot.uni_v2.reserve1.push(0);
-                    snapshot.uni_v2.fee_bps.push(30);
+                    snapshot.uni_v2.fee_bps.push(fee_bps);
                     snapshot.uni_v2.gas_overhead.push(105_000);
                     row
                 }
-                PoolKindTag::AeroV2 => {
+                ResolvedPoolKindParams::AeroV2 {
+                    curve_kind,
+                    dec0_scale,
+                    dec1_scale,
+                    fee_ppm,
+                } => {
                     let row = u32::try_from(snapshot.aero_v2.pool_ids.len()).map_err(|_| {
                         ExExIndexerError::PoolSnapshotV8InvariantViolation(
                             "aero_v2 capacity exceeded".to_owned(),
@@ -1483,24 +1897,27 @@ impl PoolSnapshotMutator {
                     })?;
                     snapshot.aero_v2.pool_ids.push(new_pid);
                     snapshot.aero_v2.addresses.push(*address);
-                    snapshot.aero_v2.curve_kind.push(SolidlyCurveKind::Volatile);
+                    snapshot.aero_v2.curve_kind.push(curve_kind);
                     snapshot.aero_v2.reserve0.push(U256Bytes::default());
                     snapshot.aero_v2.reserve1.push(U256Bytes::default());
                     snapshot
                         .aero_v2
                         .dec0_scale
-                        .push(U256Bytes::from(U256::from(1_000_000_000_000_000_000u64)));
+                        .push(U256Bytes::from(dec0_scale));
                     snapshot
                         .aero_v2
                         .dec1_scale
-                        .push(U256Bytes::from(U256::from(1_000_000_000_000_000_000u64)));
-                    snapshot.aero_v2.fee_ppm.push(3_000);
+                        .push(U256Bytes::from(dec1_scale));
+                    snapshot.aero_v2.fee_ppm.push(fee_ppm);
                     if !snapshot.aero_v2.fee_cap_ppm.is_empty() {
-                        snapshot.aero_v2.fee_cap_ppm.push(3_000);
+                        snapshot.aero_v2.fee_cap_ppm.push(fee_ppm);
                     }
                     row
                 }
-                PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+                ResolvedPoolKindParams::Clmm {
+                    fee_ppm,
+                    tick_spacing,
+                } => {
                     let clmm = if kind == PoolKindTag::UniV3 {
                         &mut snapshot.uni_v3
                     } else {
@@ -1517,16 +1934,15 @@ impl PoolSnapshotMutator {
                         .push(U256Bytes::from(U256::from(1u128 << 96)));
                     clmm.tick.push(0);
                     clmm.liquidity.push(0);
-                    clmm.fee_ppm.push(3_000);
+                    clmm.fee_ppm.push(fee_ppm);
                     if !clmm.fee_cap_ppm.is_empty() {
-                        clmm.fee_cap_ppm.push(3_000);
+                        clmm.fee_cap_ppm.push(fee_ppm);
                     }
-                    clmm.tick_spacing.push(60);
+                    clmm.tick_spacing.push(tick_spacing);
                     clmm.tick_page_range.push(RangeU32::default());
                     clmm.hydrated_word_bounds.push(TickWordCoverage::None);
                     row
                 }
-                _ => continue,
             };
 
             next_pid_raw = next_pid_raw.checked_add(1).ok_or_else(|| {
@@ -1720,10 +2136,209 @@ pub fn find_pool_by_address(
     None
 }
 
-fn ensure_token_indexed(
+#[derive(Clone, Copy, Debug)]
+enum ResolvedPoolKindParams {
+    UniV2 {
+        fee_bps: u16,
+    },
+    AeroV2 {
+        curve_kind: SolidlyCurveKind,
+        dec0_scale: U256,
+        dec1_scale: U256,
+        fee_ppm: u32,
+    },
+    Clmm {
+        fee_ppm: u32,
+        tick_spacing: i32,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResolvedAmmAdmissionParams {
+    dec0: u8,
+    dec1: u8,
+    kind_params: ResolvedPoolKindParams,
+}
+
+#[inline]
+const fn is_supported_amm_admission_kind(kind: PoolKindTag) -> bool {
+    matches!(
+        kind,
+        PoolKindTag::UniV2 | PoolKindTag::AeroV2 | PoolKindTag::UniV3 | PoolKindTag::AeroCl
+    )
+}
+
+#[inline]
+fn pow10_u256(decimals: u8) -> Option<U256> {
+    if decimals > MAX_SUPPORTED_TOKEN_DECIMALS {
+        return None;
+    }
+    Some(U256::from(10u64).saturating_pow(U256::from(decimals)))
+}
+
+fn decimals_from_pow10(scale: U256) -> Option<u8> {
+    let mut cur = U256::from(1u64);
+    for dec in 0..=MAX_SUPPORTED_TOKEN_DECIMALS {
+        if cur == scale {
+            return Some(dec);
+        }
+        cur = cur.checked_mul(U256::from(10u64))?;
+    }
+    None
+}
+
+fn lookup_existing_token_decimals(
+    snapshot: &PoolSnapshot,
+    token_index: Option<&HashMap<AddressBytes, TokenId>>,
+    target: AddressBytes,
+) -> Option<u8> {
+    if let Some(index) = token_index {
+        let id = index.get(&target).copied()?;
+        let pos = usize::try_from(id.0).ok()?;
+        return snapshot.tokens.get(pos).map(|meta| meta.decimals);
+    }
+    snapshot
+        .tokens
+        .iter()
+        .find(|meta| meta.address == target)
+        .map(|meta| meta.decimals)
+}
+
+fn hydrate_token_decimals<B: SimStateRead>(
+    snapshot: &PoolSnapshot,
+    target: AddressBytes,
+    session: &mut Evm2ReplaySession<'_, B>,
+) -> Option<u8> {
+    if let Some(dec) = lookup_existing_token_decimals(snapshot, None, target) {
+        return Some(dec);
+    }
+    let addr = target.to_address();
+    if addr.is_zero() {
+        return Some(18);
+    }
+    let res = session
+        .static_view_call(addr, Bytes::from(view_sol::decimalsCall {}.abi_encode()))
+        .ok()?;
+    let dec = view_sol::decimalsCall::abi_decode_returns(res.output.as_ref()).ok()?;
+    (dec <= MAX_SUPPORTED_TOKEN_DECIMALS).then_some(dec)
+}
+
+fn query_pool_fee_ppm<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    pool: Address,
+) -> Option<u32> {
+    let res = session
+        .static_view_call(pool, Bytes::from(view_sol::feeCall {}.abi_encode()))
+        .ok()?;
+    let fee = view_sol::feeCall::abi_decode_returns(res.output.as_ref()).ok()?;
+    let fee_u32 = fee.to::<u32>();
+    (fee_u32 < PPM_DENOMINATOR).then_some(fee_u32)
+}
+
+fn query_solidly_factory_fee_ppm<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    factory: Address,
+    pool: Address,
+    curve_kind: SolidlyCurveKind,
+) -> Option<u32> {
+    let stable = matches!(curve_kind, SolidlyCurveKind::Stable);
+    if let Ok(res) = session.static_view_call(
+        factory,
+        Bytes::from(view_sol::getFeeCall { pool, stable }.abi_encode()),
+    ) && let Ok(bps) = view_sol::getFeeCall::abi_decode_returns(res.output.as_ref())
+        && let Ok(bps_u32) = u32::try_from(bps)
+        && let Some(ppm) = bps_u32.checked_mul(100)
+        && ppm < PPM_DENOMINATOR
+    {
+        return Some(ppm);
+    }
+    if let Ok(res) = session.static_view_call(
+        factory,
+        Bytes::from(solidly_single_fee_sol::getFeeCall { pool }.abi_encode()),
+    ) && let Ok(bps) =
+        solidly_single_fee_sol::getFeeCall::abi_decode_returns(res.output.as_ref())
+        && let Ok(bps_u32) = u32::try_from(bps)
+        && let Some(ppm) = bps_u32.checked_mul(100)
+        && ppm < PPM_DENOMINATOR
+    {
+        return Some(ppm);
+    }
+    None
+}
+
+fn resolve_admissible_pool_params(
+    snapshot: &PoolSnapshot,
+    token_index: Option<&HashMap<AddressBytes, TokenId>>,
+    kind: PoolKindTag,
+    tok0: AddressBytes,
+    tok1: AddressBytes,
+    params: &DiscoveredPoolParams,
+) -> Option<ResolvedAmmAdmissionParams> {
+    if !is_supported_amm_admission_kind(kind) {
+        return None;
+    }
+
+    let dec0 = lookup_existing_token_decimals(snapshot, token_index, tok0)
+        .or_else(|| tok0.to_address().is_zero().then_some(18))
+        .or_else(|| {
+            params
+                .token0_decimals
+                .filter(|&d| d <= MAX_SUPPORTED_TOKEN_DECIMALS)
+        })?;
+    let dec1 = lookup_existing_token_decimals(snapshot, token_index, tok1)
+        .or_else(|| tok1.to_address().is_zero().then_some(18))
+        .or_else(|| {
+            params
+                .token1_decimals
+                .filter(|&d| d <= MAX_SUPPORTED_TOKEN_DECIMALS)
+        })?;
+
+    let kind_params = match kind {
+        PoolKindTag::UniV2 => {
+            let fee_ppm = params.fee_ppm.filter(|&f| f < PPM_DENOMINATOR)?;
+            let fee_bps = u16::try_from(fee_ppm / 100).ok()?;
+            ResolvedPoolKindParams::UniV2 { fee_bps }
+        }
+        PoolKindTag::AeroV2 => {
+            let is_stable = params.is_stable?;
+            let fee_ppm = params.fee_ppm.filter(|&f| f < PPM_DENOMINATOR)?;
+            let dec0_scale = pow10_u256(dec0)?;
+            let dec1_scale = pow10_u256(dec1)?;
+            let curve_kind = if is_stable {
+                SolidlyCurveKind::Stable
+            } else {
+                SolidlyCurveKind::Volatile
+            };
+            ResolvedPoolKindParams::AeroV2 {
+                curve_kind,
+                dec0_scale,
+                dec1_scale,
+                fee_ppm,
+            }
+        }
+        PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+            let fee_ppm = params.fee_ppm.filter(|&f| f < PPM_DENOMINATOR)?;
+            let tick_spacing = params.tick_spacing.filter(|&ts| ts > 0)?;
+            ResolvedPoolKindParams::Clmm {
+                fee_ppm,
+                tick_spacing,
+            }
+        }
+        _ => return None,
+    };
+
+    Some(ResolvedAmmAdmissionParams {
+        dec0,
+        dec1,
+        kind_params,
+    })
+}
+
+fn ensure_token_indexed_with_decimals(
     snapshot: &mut PoolSnapshot,
     token_index: &mut HashMap<AddressBytes, TokenId>,
     target: AddressBytes,
+    decimals: u8,
 ) -> Result<TokenId, ExExIndexerError> {
     if let Some(&id) = token_index.get(&target) {
         return Ok(id);
@@ -1736,7 +2351,7 @@ fn ensure_token_indexed(
     let tok_id = TokenId(next_id);
     snapshot.tokens.push(TokenMeta {
         address: target,
-        decimals: 18,
+        decimals,
         flags: TokenFlags::NONE,
         custody_kind: if target.to_address().is_zero() {
             CustodyKind::Native
@@ -1749,7 +2364,11 @@ fn ensure_token_indexed(
     Ok(tok_id)
 }
 
-fn ensure_token(snapshot: &mut PoolSnapshot, addr: Address) -> Result<TokenId, ExExIndexerError> {
+fn ensure_token_with_decimals(
+    snapshot: &mut PoolSnapshot,
+    addr: Address,
+    decimals: u8,
+) -> Result<TokenId, ExExIndexerError> {
     let target = AddressBytes::from(addr);
     if let Some(pos) = snapshot.tokens.iter().position(|t| t.address == target) {
         let id = u32::try_from(pos).map_err(|_| {
@@ -1766,7 +2385,7 @@ fn ensure_token(snapshot: &mut PoolSnapshot, addr: Address) -> Result<TokenId, E
     })?;
     snapshot.tokens.push(TokenMeta {
         address: target,
-        decimals: 18,
+        decimals,
         flags: TokenFlags::NONE,
         custody_kind: if addr.is_zero() {
             CustodyKind::Native
@@ -1776,6 +2395,27 @@ fn ensure_token(snapshot: &mut PoolSnapshot, addr: Address) -> Result<TokenId, E
         base_price_hint_e18: 0,
     });
     Ok(TokenId(next_id))
+}
+
+fn fetch_solidly_v2_reserves_tier_b<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    pool: Address,
+) -> Result<DecodedSolidlyV2Reserves, ExExIndexerError> {
+    let raw = session
+        .static_view_call(
+            pool,
+            Bytes::from(solidly_v2_abi::getReservesCall {}.abi_encode()),
+        )?
+        .output;
+    let decoded = solidly_v2_abi::getReservesCall::abi_decode_returns(raw.as_ref())
+        .map_err(|e| ExExIndexerError::PoolSnapshotV8InvariantViolation(e.to_string()))?;
+    let ts_low = u256_low_u128(decoded.blockTimestampLast) & u128::from(u32::MAX);
+    let ts = u32::try_from(ts_low).unwrap_or(0);
+    Ok(DecodedSolidlyV2Reserves {
+        reserve0: decoded.reserve0,
+        reserve1: decoded.reserve1,
+        block_timestamp_last: ts,
+    })
 }
 
 fn fetch_univ2_reserves_tier_b<B: SimStateRead>(
@@ -2047,5 +2687,452 @@ mod tests {
         assert!(!after_failover.used_tier_a);
         assert!(after_failover.drift_error.is_none());
         assert_eq!(after_failover.value.reserve0, 9_999_999);
+    }
+
+    /// Builds a real executable EVM runtime contract dispatching 4-byte selectors to static
+    /// ABI-encoded return payloads (reverts on unknown selectors).
+    fn build_selector_return_runtime(entries: &[([u8; 4], Vec<u8>)]) -> Bytes {
+        let mut code = Vec::new();
+        // PUSH1 0, CALLDATALOAD, PUSH1 224, SHR -> [selector]
+        code.extend_from_slice(&[0x60, 0x00, 0x35, 0x60, 0xE0, 0x1C]);
+        let mut patch_positions = Vec::with_capacity(entries.len());
+        for (sel, _) in entries {
+            code.push(0x80); // DUP1
+            code.push(0x63); // PUSH4
+            code.extend_from_slice(sel);
+            code.push(0x14); // EQ
+            code.push(0x61); // PUSH2 <target_pc>
+            let pos = code.len();
+            code.extend_from_slice(&[0x00, 0x00]);
+            code.push(0x57); // JUMPI
+            patch_positions.push(pos);
+        }
+        // Fallback: REVERT(0, 0)
+        code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xFD]);
+
+        for ((_, ret_bytes), patch_pos) in entries.iter().zip(patch_positions) {
+            let target_pc = u16::try_from(code.len()).expect("code len fits u16");
+            let target_be = target_pc.to_be_bytes();
+            if let Some(slot) = code.get_mut(patch_pos..patch_pos.saturating_add(2)) {
+                slot.copy_from_slice(&target_be);
+            }
+
+            code.push(0x5B); // JUMPDEST
+            for (chunk_idx, chunk) in ret_bytes.chunks(32).enumerate() {
+                let mut word = [0u8; 32];
+                if let Some(dst) = word.get_mut(..chunk.len()) {
+                    dst.copy_from_slice(chunk);
+                }
+                code.push(0x7F); // PUSH32
+                code.extend_from_slice(&word);
+                let offset = u16::try_from(chunk_idx.saturating_mul(32)).expect("offset u16");
+                code.push(0x61); // PUSH2
+                code.extend_from_slice(&offset.to_be_bytes());
+                code.push(0x52); // MSTORE
+            }
+            let ret_len = u16::try_from(ret_bytes.len()).expect("ret len u16");
+            code.push(0x61); // PUSH2 len
+            code.extend_from_slice(&ret_len.to_be_bytes());
+            code.extend_from_slice(&[0x60, 0x00, 0xF3]); // PUSH1 0, RETURN
+        }
+        Bytes::from(code)
+    }
+
+    fn base_empty_snapshot() -> PoolSnapshot {
+        use hpm_domain::BlockRef;
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: 100,
+            hash: B256::repeat_byte(0x10),
+            parent_hash: B256::repeat_byte(0x09),
+            state_root: B256::repeat_byte(0x20),
+            timestamp: 1_750_000_000,
+        });
+        let csr = PoolGraphCsr::build(0, &[], Vec::new()).expect("empty csr");
+        PoolSnapshot::new(header, Vec::new(), csr, PoolBitmaps::default())
+    }
+
+    #[test]
+    fn d1_11_unsupported_v4_pool_with_unseen_token_never_mutates_token_table() {
+        use hpm_exex_core::{DiscoveredEntityKind, DiscoveryTrustTier};
+        use hpm_pool_state::B256Bytes;
+
+        let mut snap = base_empty_snapshot();
+        let mut addr_index = build_pool_addr_index(&snap);
+        let unseen_tok0 = Address::repeat_byte(0xE1);
+        let unseen_tok1 = Address::repeat_byte(0xE2);
+
+        let v4_record = DiscoveredEntityRecord {
+            chain_id: Chain::Base.chain_id().0,
+            block_number: 101,
+            block_hash: B256Bytes([0x11; 32]),
+            tx_hash: B256Bytes([0x22; 32]),
+            codehash: B256Bytes([0x33; 32]),
+            impl_address: None,
+            impl_codehash: None,
+            safety_flags: crate::discovery::SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT
+                | crate::discovery::SAFETY_FLAG_NON_7702,
+            entity: DiscoveredEntityKind::AmmPool {
+                address: AddressBytes::from(Address::repeat_byte(0xF4)),
+                pool_kind_tag: crate::discovery::pool_kind_to_u8(PoolKindTag::UniV4),
+                singleton_pool_id: None,
+                tokens: vec![
+                    AddressBytes::from(unseen_tok0),
+                    AddressBytes::from(unseen_tok1),
+                ],
+                wire_abi: 0,
+                trust_tier: DiscoveryTrustTier::RegistryVerified,
+            },
+            pool_params: DiscoveredPoolParams {
+                fee_ppm: Some(500),
+                tick_spacing: Some(10),
+                token0_decimals: Some(6),
+                token1_decimals: Some(18),
+                ..DiscoveredPoolParams::default()
+            },
+        };
+
+        // Single admission must skip unsupported UniV4 without adding tokens.
+        let single_res = PoolSnapshotMutator::admit_discovered_amm_pool(
+            &mut snap,
+            &v4_record,
+            None,
+            InitialLiquidity::Empty,
+        )
+        .expect("single admission must not fail");
+        assert!(single_res.is_none());
+        assert_eq!(snap.tokens.len(), 0);
+        assert_eq!(snap.csr.num_tokens, 0);
+        snap.validate_invariants()
+            .expect("snapshot invariants remain valid after skipped UniV4");
+
+        // Batch admission must also skip unsupported UniV4 without leaving tokens.len() > csr.num_tokens.
+        let batch_res = PoolSnapshotMutator::admit_discovered_amm_pools_batch(
+            &mut snap,
+            &[(&v4_record, None)],
+            InitialLiquidity::Empty,
+            &mut addr_index,
+        )
+        .expect("batch admission must not fail");
+        assert_eq!(batch_res.len(), 0);
+        assert_eq!(snap.tokens.len(), 0);
+        assert_eq!(snap.csr.num_tokens, 0);
+        snap.validate_invariants()
+            .expect("snapshot invariants remain valid after batch skipped UniV4");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "hydrates real 5-bps V3 and 6-dec/18-dec stable Solidly contracts via evm2 and verifies admission"
+    )]
+    fn d1_12_materializes_real_5bps_v3_and_6dec_stable_solidly_params_and_refuses_incomplete() {
+        use alloy_primitives::aliases::{I24, U24};
+        use hpm_exex_core::{DiscoveredEntityKind, DiscoveryTrustTier};
+        use hpm_pool_state::B256Bytes;
+
+        let usdc = Address::repeat_byte(0xC6);
+        let weth = Address::repeat_byte(0xC8);
+        let v3_pool = Address::repeat_byte(0xD3);
+        let solidly_pool = Address::repeat_byte(0xD2);
+        let solidly_factory = Address::repeat_byte(0xDF);
+
+        // Mock EVM contracts for USDC (6 decimals), WETH (18 decimals), 5-bps V3 pool (ts=10),
+        // and a 6-dec/18-dec stable Solidly pool (4 bps = 400 ppm via factory.getFee).
+        let usdc_code = build_selector_return_runtime(&[(
+            view_sol::decimalsCall::SELECTOR,
+            view_sol::decimalsCall::abi_encode_returns(&6u8),
+        )]);
+        let weth_code = build_selector_return_runtime(&[(
+            view_sol::decimalsCall::SELECTOR,
+            view_sol::decimalsCall::abi_encode_returns(&18u8),
+        )]);
+        let v3_code = build_selector_return_runtime(&[
+            (
+                view_sol::feeCall::SELECTOR,
+                view_sol::feeCall::abi_encode_returns(&U24::from(500u32)),
+            ),
+            (
+                view_sol::tickSpacingCall::SELECTOR,
+                view_sol::tickSpacingCall::abi_encode_returns(&I24::try_from(10i32).expect("i24")),
+            ),
+        ]);
+        let solidly_pool_code = build_selector_return_runtime(&[(
+            view_sol::metadataCall::SELECTOR,
+            view_sol::metadataCall::abi_encode_returns(&view_sol::metadataReturn {
+                dec0: U256::from(1_000_000u64),
+                dec1: U256::from(1_000_000_000_000_000_000u64),
+                r0: U256::from(5_000_000u64),
+                r1: U256::from(2_000_000_000_000_000_000u64),
+                st: true,
+                t0: usdc,
+                t1: weth,
+            }),
+        )]);
+        let solidly_factory_code = build_selector_return_runtime(&[(
+            view_sol::getFeeCall::SELECTOR,
+            view_sol::getFeeCall::abi_encode_returns(&U256::from(4u64)), // 4 bps = 400 ppm
+        )]);
+
+        let mut witness = OfflineWitnessSnapshot::new();
+        witness.insert_contract(usdc, usdc_code.as_ref(), U256::ZERO, 1);
+        witness.insert_contract(weth, weth_code.as_ref(), U256::ZERO, 1);
+        witness.insert_contract(v3_pool, v3_code.as_ref(), U256::ZERO, 1);
+        witness.insert_contract(solidly_pool, solidly_pool_code.as_ref(), U256::ZERO, 1);
+        witness.insert_contract(
+            solidly_factory,
+            solidly_factory_code.as_ref(),
+            U256::ZERO,
+            1,
+        );
+        let db = OfflineWitnessDb::new(witness, WitnessMissPolicy::AllowEmptyAccountLookup);
+        let mut session = Evm2ReplaySession::new(test_chain_sim(), &db);
+
+        let mut snap = base_empty_snapshot();
+        let mut addr_index = build_pool_addr_index(&snap);
+
+        // 1. Unhydrated incomplete record MUST be refused without mutating snapshot.tokens!
+        let mut v3_rec = DiscoveredEntityRecord {
+            chain_id: Chain::Base.chain_id().0,
+            block_number: 101,
+            block_hash: B256Bytes([0x11; 32]),
+            tx_hash: B256Bytes([0x21; 32]),
+            codehash: B256Bytes(keccak256(&v3_code).0),
+            impl_address: None,
+            impl_codehash: None,
+            safety_flags: crate::discovery::SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT
+                | crate::discovery::SAFETY_FLAG_NON_7702,
+            entity: DiscoveredEntityKind::AmmPool {
+                address: AddressBytes::from(v3_pool),
+                pool_kind_tag: crate::discovery::pool_kind_to_u8(PoolKindTag::UniV3),
+                singleton_pool_id: None,
+                tokens: vec![AddressBytes::from(usdc), AddressBytes::from(weth)],
+                wire_abi: 0,
+                trust_tier: DiscoveryTrustTier::RegistryVerified,
+            },
+            pool_params: DiscoveredPoolParams::default(),
+        };
+        let refused = PoolSnapshotMutator::admit_discovered_amm_pools_batch(
+            &mut snap,
+            &[(&v3_rec, None)],
+            InitialLiquidity::Empty,
+            &mut addr_index,
+        )
+        .expect("incomplete pool refused cleanly");
+        assert!(
+            refused.is_empty(),
+            "incomplete V3 params must not fabricate 30bps/ts60"
+        );
+        assert_eq!(snap.tokens.len(), 0);
+
+        // 2. Hydrate V3 + Stable Solidly records from on-chain state and admit both!
+        let mut solidly_rec = DiscoveredEntityRecord {
+            chain_id: Chain::Base.chain_id().0,
+            block_number: 101,
+            block_hash: B256Bytes([0x11; 32]),
+            tx_hash: B256Bytes([0x22; 32]),
+            codehash: B256Bytes(keccak256(&solidly_pool_code).0),
+            impl_address: None,
+            impl_codehash: None,
+            safety_flags: crate::discovery::SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT
+                | crate::discovery::SAFETY_FLAG_NON_7702,
+            entity: DiscoveredEntityKind::AmmPool {
+                address: AddressBytes::from(solidly_pool),
+                pool_kind_tag: crate::discovery::pool_kind_to_u8(PoolKindTag::AeroV2),
+                singleton_pool_id: None,
+                tokens: vec![AddressBytes::from(usdc), AddressBytes::from(weth)],
+                wire_abi: 0,
+                trust_tier: DiscoveryTrustTier::RegistryVerified,
+            },
+            pool_params: DiscoveredPoolParams {
+                factory_address: Some(AddressBytes::from(solidly_factory)),
+                ..DiscoveredPoolParams::default()
+            },
+        };
+
+        PoolSnapshotMutator::hydrate_discovered_pool_params(&snap, &mut v3_rec, &mut session);
+        PoolSnapshotMutator::hydrate_discovered_pool_params(&snap, &mut solidly_rec, &mut session);
+
+        let admitted = PoolSnapshotMutator::admit_discovered_amm_pools_batch(
+            &mut snap,
+            &[(&v3_rec, None), (&solidly_rec, None)],
+            InitialLiquidity::Empty,
+            &mut addr_index,
+        )
+        .expect("hydrated admission");
+        assert_eq!(admitted.len(), 2);
+
+        // Verify exact 5-bps V3 parameters (NOT fabricated 3_000 / 60!)
+        assert_eq!(snap.uni_v3.fee_ppm.first().copied(), Some(500));
+        assert_eq!(snap.uni_v3.tick_spacing.first().copied(), Some(10));
+
+        // Verify exact 6-dec/18-dec stable Solidly parameters (NOT Volatile / 1e18 / 3_000!)
+        assert_eq!(
+            snap.aero_v2.curve_kind.first().copied(),
+            Some(SolidlyCurveKind::Stable)
+        );
+        assert_eq!(
+            snap.aero_v2
+                .dec0_scale
+                .first()
+                .copied()
+                .map(U256Bytes::to_u256),
+            Some(U256::from(1_000_000u64))
+        );
+        assert_eq!(
+            snap.aero_v2
+                .dec1_scale
+                .first()
+                .copied()
+                .map(U256Bytes::to_u256),
+            Some(U256::from(1_000_000_000_000_000_000u64))
+        );
+        assert_eq!(snap.aero_v2.fee_ppm.first().copied(), Some(400));
+
+        // Verify USDC recorded as 6 decimals and WETH as 18 decimals in `snapshot.tokens`.
+        let usdc_meta = snap
+            .tokens
+            .iter()
+            .find(|t| t.address == AddressBytes::from(usdc))
+            .expect("usdc token meta");
+        let weth_meta = snap
+            .tokens
+            .iter()
+            .find(|t| t.address == AddressBytes::from(weth))
+            .expect("weth token meta");
+        assert_eq!(usdc_meta.decimals, 6);
+        assert_eq!(weth_meta.decimals, 18);
+    }
+
+    #[test]
+    fn d1_17_solidly_v2_gates_slot_reads_behind_pinned_layout_and_fails_over_on_drift() {
+        let pool_unpinned = Address::repeat_byte(0xB1);
+        let pool_drifting = Address::repeat_byte(0xB2);
+
+        let true_r0 = U256::from(7_777_000_000u64);
+        let true_r1 = U256::from(8_888_000_000u64);
+        let true_ts = U256::from(1_793_901_700u64);
+        let get_reserves_code = build_selector_return_runtime(&[(
+            solidly_v2_abi::getReservesCall::SELECTOR,
+            solidly_v2_abi::getReservesCall::abi_encode_returns(
+                &solidly_v2_abi::getReservesReturn {
+                    reserve0: true_r0,
+                    reserve1: true_r1,
+                    blockTimestampLast: true_ts,
+                },
+            ),
+        )]);
+        let codehash = keccak256(&get_reserves_code);
+
+        // Put WRONG decoy data in slots 8 & 9 on both pools to prove blind slot reads never happen!
+        let mut witness = OfflineWitnessSnapshot::new();
+        for addr in [pool_unpinned, pool_drifting] {
+            witness.insert_contract(addr, get_reserves_code.as_ref(), U256::ZERO, 1);
+            witness.insert_storage(
+                addr,
+                U256::from(SOLIDLY_V2_RESERVE0_SLOT),
+                U256::from(111u64),
+            );
+            witness.insert_storage(
+                addr,
+                U256::from(SOLIDLY_V2_RESERVE1_SLOT),
+                U256::from(222u64),
+            );
+            witness.insert_storage(addr, U256::from(SOLIDLY_V2_TIMESTAMP_SLOT), true_ts);
+        }
+
+        let db = OfflineWitnessDb::new(witness, WitnessMissPolicy::AllowEmptyAccountLookup);
+        let mut session = Evm2ReplaySession::new(test_chain_sim(), &db);
+        let mut reg = SlotDecoderRegistry::new();
+
+        // 1. Unpinned Solidly pool MUST NOT blindly read slots 8/9: requires Tier-B session and returns truth.
+        assert!(reg.needs_solidly_v2_session(pool_unpinned, codehash, 100));
+        assert!(
+            reg.materialize_solidly_v2_reserves(pool_unpinned, codehash, 100, &db, None)
+                .is_err(),
+            "unpinned Solidly pool without Tier-B session must fail closed"
+        );
+        let unpinned_res = reg
+            .materialize_solidly_v2_reserves(pool_unpinned, codehash, 100, &db, Some(&mut session))
+            .expect("unpinned Tier-B fallback");
+        assert!(!unpinned_res.used_tier_a);
+        assert_eq!(unpinned_res.value.reserve0, true_r0);
+        assert_eq!(unpinned_res.value.reserve1, true_r1);
+
+        // 2. Pinned Solidly pool with wrong slot 8/9 layout triggers E9201 failover and returns Tier-B truth!
+        reg.pin_binding(pool_drifting, codehash, SlotLayoutKind::SolidlyV2Pinned);
+        let drift_res = reg
+            .materialize_solidly_v2_reserves(pool_drifting, codehash, 100, &db, Some(&mut session))
+            .expect("pinned drift cross-check");
+        assert!(!drift_res.used_tier_a);
+        assert_eq!(
+            drift_res
+                .drift_error
+                .as_ref()
+                .map(ExExIndexerError::diag_code),
+            Some(DiagCode::E9201)
+        );
+        assert_eq!(drift_res.value.reserve0, true_r0);
+        assert_eq!(drift_res.value.reserve1, true_r1);
+        assert!(reg.is_failed_over(pool_drifting, codehash));
+    }
+
+    #[test]
+    fn d1_18_erc4626_computes_vault_wide_redeem_capacity_without_max_redeem_zero() {
+        let vault = Address::repeat_byte(0x46);
+        let underlying = Address::repeat_byte(0xA5);
+
+        // Vault has totalAssets = 10_000, totalSupply = 5_000 (share price = 2.0),
+        // underlying.balanceOf(vault) = 6_000 => vault-wide max_redeem = floor(6_000 * 5_000 / 10_000) = 3_000!
+        // Notice `maxRedeem` is NOT even needed and returning 0 for address(0) never clamps it!
+        let vault_code = build_selector_return_runtime(&[
+            (
+                view_sol::totalAssetsCall::SELECTOR,
+                view_sol::totalAssetsCall::abi_encode_returns(&U256::from(10_000u64)),
+            ),
+            (
+                view_sol::totalSupplyCall::SELECTOR,
+                view_sol::totalSupplyCall::abi_encode_returns(&U256::from(5_000u64)),
+            ),
+            (
+                view_sol::maxDepositCall::SELECTOR,
+                view_sol::maxDepositCall::abi_encode_returns(&U256::from(1_000_000u64)),
+            ),
+            (
+                view_sol::assetCall::SELECTOR,
+                view_sol::assetCall::abi_encode_returns(&underlying),
+            ),
+        ]);
+        let underlying_code = build_selector_return_runtime(&[(
+            view_sol::balanceOfCall::SELECTOR,
+            view_sol::balanceOfCall::abi_encode_returns(&U256::from(6_000u64)),
+        )]);
+
+        let mut witness = OfflineWitnessSnapshot::new();
+        witness.insert_contract(vault, vault_code.as_ref(), U256::ZERO, 1);
+        witness.insert_contract(underlying, underlying_code.as_ref(), U256::ZERO, 1);
+        let db = OfflineWitnessDb::new(witness, WitnessMissPolicy::AllowEmptyAccountLookup);
+        let mut session = Evm2ReplaySession::new(test_chain_sim(), &db);
+
+        let active = SlotDecoderRegistry::materialize_erc4626_tier_b(&mut session, vault)
+            .expect("healthy ERC-4626 materialization");
+        assert_eq!(active.total_assets, U256::from(10_000u64));
+        assert_eq!(active.total_supply, U256::from(5_000u64));
+        assert_eq!(active.max_deposit, U256::from(1_000_000u64));
+        assert_eq!(
+            active.max_redeem,
+            U256::from(3_000u64),
+            "vault-wide max_redeem must reflect liquid underlying balance, not maxRedeem(address(0)) == 0"
+        );
+
+        let paused = SlotDecoderRegistry::materialize_erc4626_tier_b_with_context(
+            &mut session,
+            vault,
+            Some(underlying),
+            VaultPauseState::RedemptionsPaused,
+        )
+        .expect("paused ERC-4626 materialization");
+        assert_eq!(paused.max_redeem, U256::ZERO);
+        assert_eq!(paused.max_deposit, U256::from(1_000_000u64));
     }
 }

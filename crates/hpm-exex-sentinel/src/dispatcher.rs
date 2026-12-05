@@ -113,6 +113,46 @@ pub struct AtomicExitCommitResult {
     pub replacement_uuid: Option<[u8; 16]>,
 }
 
+/// Result returned by [`SentinelStateStore::reserve_exit_dispatch_seq`].
+///
+/// Reserves strictly monotonic `intent_seq` and optional Ethereum `replacementUuid` durably
+/// BEFORE transport delivery, while deferring Layer-4 cooldown and 24-hour spend budget
+/// charging until transport delivery outcome is reconciled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DispatchSeqReservation {
+    /// Strictly monotonic 1-based `intent_seq` durably allocated before transport dispatch.
+    pub intent_seq: u64,
+    /// Derived & persisted RFC-4122 builder `replacementUuid`, when requested.
+    pub replacement_uuid: Option<[u8; 16]>,
+}
+
+/// Transport delivery classification for [`GuardianIntentDispatcher::dispatch_trigger_intent_classified`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-variant transport delivery outcome distinguishing pre-send vs in-flight failures"
+)]
+#[derive(Debug)]
+pub enum DispatchFailureDisposition {
+    /// Transport failed strictly before any frame bytes were sent to the guardian (e.g., socket
+    /// connection refused, missing socket, `SO_PEERCRED` mismatch, or connect timeout).
+    /// Cooldown and 24-hour spend budget MUST NOT be charged.
+    DefinitelyNotDelivered(SentinelError),
+    /// Frame bytes began transmitting (or read ack failed/timed out after write), so the guardian
+    /// may have received and acted on the intent. Cooldown and 24-hour spend budget MUST be
+    /// charged conservatively.
+    AmbiguousInFlight(SentinelError),
+}
+
+impl DispatchFailureDisposition {
+    /// Consumes this disposition and returns the underlying [`SentinelError`].
+    #[must_use]
+    pub fn into_error(self) -> SentinelError {
+        match self {
+            Self::DefinitelyNotDelivered(err) | Self::AmbiguousInFlight(err) => err,
+        }
+    }
+}
+
 /// Crash-atomic durable `redb 5.0.0` store backing `ExExCheckpoint`, monotonic `intent_seq`,
 /// Layer-4 anti-griefing charges, and pending L1 `replacementUuid`s (`SPEC-14 §2.4 & §5.2`).
 #[derive(Debug)]
@@ -576,8 +616,218 @@ impl SentinelStateStore {
         })
     }
 
+    /// Durably allocates monotonic `intent_seq` and optionally persists the deterministic L1
+    /// `replacementUuid` in one `Durability::Immediate` transaction **without** charging the
+    /// Layer-4 cooldown or 24-hour protection spend budget yet.
+    ///
+    /// Call [`Self::record_griefing_charge_pruned`] after transport dispatch succeeds or enters
+    /// an ambiguous in-flight state; if transport fails strictly before delivery or the guardian
+    /// rejects the intent pre-submission, call [`Self::ack_pending_replacement_uuids`] to remove
+    /// any unused `replacement_uuid` while preserving monotonic `intent_seq`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) on `redb` commit failure.
+    pub fn reserve_exit_dispatch_seq(
+        &self,
+        params: &AtomicExitCommitParams,
+    ) -> Result<DispatchSeqReservation, SentinelError> {
+        let chain_id = params.chain.chain_id().0;
+        let mut write_txn = self.db.begin_write().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("begin reserve exit seq write: {err}"))
+        })?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
+            })?;
+
+        let intent_seq = {
+            let mut seq_table = write_txn.open_table(INTENT_SEQ_TABLE).map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("open intent_seq table: {err}"))
+            })?;
+            let current = seq_table
+                .get(chain_id)
+                .map_err(|err| SentinelError::WalOrCheckpoint(format!("read intent_seq: {err}")))?
+                .map_or(0, |g| g.value());
+            let next = current.checked_add(1).ok_or_else(|| {
+                SentinelError::WalOrCheckpoint("guardian intent_seq u64 overflow".to_owned())
+            })?;
+            seq_table.insert(chain_id, next).map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("write intent_seq: {err}"))
+            })?;
+            next
+        };
+
+        let replacement_uuid = match params.uuid_mode {
+            ReplacementUuidCommitMode::RecordForEthereum => {
+                let uuid = derive_replacement_uuid(
+                    params.chain,
+                    intent_seq,
+                    params.position_key,
+                    params.exit_plan_digest,
+                );
+                let uuid_key = encode_pending_uuid_key(params.block_hash, uuid);
+                let mut uuid_table = write_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
+                    SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
+                })?;
+                uuid_table
+                    .insert(uuid_key.as_slice(), chain_id)
+                    .map_err(|err| SentinelError::WalOrCheckpoint(format!("insert uuid: {err}")))?;
+                Some(uuid)
+            }
+            ReplacementUuidCommitMode::Skip => None,
+        };
+
+        write_txn.commit().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("commit reserve exit seq: {err}"))
+        })?;
+
+        Ok(DispatchSeqReservation {
+            intent_seq,
+            replacement_uuid,
+        })
+    }
+
+    /// Durably records a Layer-4 [`GriefingCostCharge`] and prunes entries strictly older than
+    /// 24 hours in a single `Durability::Immediate` `redb` transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) on storage failure.
+    pub fn record_griefing_charge_pruned(
+        &self,
+        intent_seq: u64,
+        charge: GriefingCostCharge,
+    ) -> Result<(), SentinelError> {
+        let prune_cutoff_secs = charge
+            .timestamp_secs
+            .saturating_sub(GRIEFING_BUDGET_WINDOW_SECS);
+        let (charge_key, charge_val) = encode_griefing_charge_row(intent_seq, charge);
+
+        let mut write_txn = self.db.begin_write().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("begin pruned charge write: {err}"))
+        })?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
+            })?;
+        {
+            let mut charges_table =
+                write_txn
+                    .open_table(GRIEFING_CHARGES_TABLE)
+                    .map_err(|err| {
+                        SentinelError::WalOrCheckpoint(format!(
+                            "open griefing_charges table: {err}"
+                        ))
+                    })?;
+            prune_expired_griefing_charges(&mut charges_table, prune_cutoff_secs)?;
+            charges_table
+                .insert(charge_key.as_slice(), charge_val.as_slice())
+                .map_err(|err| {
+                    SentinelError::WalOrCheckpoint(format!("insert griefing charge: {err}"))
+                })?;
+        }
+        write_txn.commit().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("commit pruned charge: {err}"))
+        })?;
+        Ok(())
+    }
+
+    /// Non-destructively peeks all pending L1 builder `replacementUuid` values tied to
+    /// `orphaned_block_hash` using an exact B-tree prefix range scan (`O(log N + K)`).
+    ///
+    /// Pair with [`Self::ack_pending_replacement_uuids`] AFTER the guardian returns
+    /// `GuardianIntentStatus::Cancelled` so unacknowledged UUIDs remain durable across crashes
+    /// and transport timeouts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) on storage failure.
+    pub fn peek_pending_replacement_uuids(
+        &self,
+        orphaned_block_hash: B256,
+    ) -> Result<Vec<[u8; 16]>, SentinelError> {
+        let (range_start, range_end) = pending_uuid_block_range(orphaned_block_hash);
+        let mut uuids: Vec<[u8; 16]> = Vec::new();
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|err| SentinelError::WalOrCheckpoint(format!("begin uuid peek: {err}")))?;
+        let table = read_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
+        })?;
+        for entry in table
+            .range(range_start.as_slice()..=range_end.as_slice())
+            .map_err(|err| SentinelError::WalOrCheckpoint(format!("range peek uuids: {err}")))?
+        {
+            let (k_guard, _) = entry
+                .map_err(|err| SentinelError::WalOrCheckpoint(format!("read uuid row: {err}")))?;
+            let k = k_guard.value();
+            if let Some(u_slice) = k.get(32..48)
+                && let Ok(uuid) = <[u8; 16]>::try_from(u_slice)
+            {
+                uuids.push(uuid);
+            }
+        }
+        Ok(uuids)
+    }
+
+    /// Durably removes ONLY the acknowledged `replacementUuid` entries tied to
+    /// `orphaned_block_hash` in a `Durability::Immediate` transaction, leaving any other pending
+    /// UUIDs intact. Returns the number of entries actually removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) on storage failure.
+    pub fn ack_pending_replacement_uuids(
+        &self,
+        orphaned_block_hash: B256,
+        acknowledged_uuids: &[[u8; 16]],
+    ) -> Result<usize, SentinelError> {
+        if acknowledged_uuids.is_empty() {
+            return Ok(0);
+        }
+        let mut write_txn = self
+            .db
+            .begin_write()
+            .map_err(|err| SentinelError::WalOrCheckpoint(format!("begin uuid ack: {err}")))?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
+            })?;
+        let mut removed: usize = 0;
+        {
+            let mut table = write_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
+            })?;
+            for &uuid in acknowledged_uuids {
+                let key = encode_pending_uuid_key(orphaned_block_hash, uuid);
+                if table
+                    .remove(key.as_slice())
+                    .map_err(|err| {
+                        SentinelError::WalOrCheckpoint(format!("remove ack uuid: {err}"))
+                    })?
+                    .is_some()
+                {
+                    removed = removed.saturating_add(1);
+                }
+            }
+        }
+        write_txn
+            .commit()
+            .map_err(|err| SentinelError::WalOrCheckpoint(format!("commit uuid ack: {err}")))?;
+        Ok(removed)
+    }
+
     /// Drains all pending L1 builder `replacementUuid` values tied to `orphaned_block_hash` using
     /// an exact B-tree prefix range scan (`O(log N + K)`).
+    ///
+    /// Prefer [`Self::peek_pending_replacement_uuids`] followed by
+    /// [`Self::ack_pending_replacement_uuids`] when dispatching over IPC so cancellations remain
+    /// durable until guardian acknowledgement.
     ///
     /// # Errors
     ///
@@ -586,70 +836,35 @@ impl SentinelStateStore {
         &self,
         orphaned_block_hash: B256,
     ) -> Result<Vec<[u8; 16]>, SentinelError> {
-        let mut range_start = [0u8; 48];
-        let mut range_end = [0xffu8; 48];
-        if let Some(dst) = range_start.get_mut(0..32) {
-            dst.copy_from_slice(orphaned_block_hash.as_slice());
+        let uuids = self.peek_pending_replacement_uuids(orphaned_block_hash)?;
+        if !uuids.is_empty() {
+            let _ = self.ack_pending_replacement_uuids(orphaned_block_hash, &uuids)?;
         }
-        if let Some(dst) = range_end.get_mut(0..32) {
-            dst.copy_from_slice(orphaned_block_hash.as_slice());
-        }
-
-        let mut matching_keys: Vec<[u8; 48]> = Vec::new();
-        let mut uuids: Vec<[u8; 16]> = Vec::new();
-        {
-            let read_txn = self
-                .db
-                .begin_read()
-                .map_err(|err| SentinelError::WalOrCheckpoint(format!("begin uuid read: {err}")))?;
-            let table = read_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
-                SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
-            })?;
-            for entry in table
-                .range(range_start.as_slice()..=range_end.as_slice())
-                .map_err(|err| SentinelError::WalOrCheckpoint(format!("range uuids: {err}")))?
-            {
-                let (k_guard, _) = entry.map_err(|err| {
-                    SentinelError::WalOrCheckpoint(format!("read uuid row: {err}"))
-                })?;
-                let k = k_guard.value();
-                if let (Ok(full_key), Some(u_slice)) = (<[u8; 48]>::try_from(k), k.get(32..48))
-                    && let Ok(uuid) = <[u8; 16]>::try_from(u_slice)
-                {
-                    matching_keys.push(full_key);
-                    uuids.push(uuid);
-                }
-            }
-        }
-
-        if matching_keys.is_empty() {
-            return Ok(uuids);
-        }
-
-        let mut write_txn = self
-            .db
-            .begin_write()
-            .map_err(|err| SentinelError::WalOrCheckpoint(format!("begin uuid drain: {err}")))?;
-        write_txn
-            .set_durability(Durability::Immediate)
-            .map_err(|err| {
-                SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
-            })?;
-        {
-            let mut table = write_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
-                SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
-            })?;
-            for key in &matching_keys {
-                let _ = table.remove(key.as_slice()).map_err(|err| {
-                    SentinelError::WalOrCheckpoint(format!("remove drained uuid: {err}"))
-                })?;
-            }
-        }
-        write_txn
-            .commit()
-            .map_err(|err| SentinelError::WalOrCheckpoint(format!("commit uuid drain: {err}")))?;
         Ok(uuids)
     }
+}
+
+fn encode_pending_uuid_key(block_hash: B256, uuid: [u8; 16]) -> [u8; 48] {
+    let mut key = [0u8; 48];
+    if let Some(dst) = key.get_mut(0..32) {
+        dst.copy_from_slice(block_hash.as_slice());
+    }
+    if let Some(dst) = key.get_mut(32..48) {
+        dst.copy_from_slice(&uuid);
+    }
+    key
+}
+
+fn pending_uuid_block_range(block_hash: B256) -> ([u8; 48], [u8; 48]) {
+    let mut range_start = [0u8; 48];
+    let mut range_end = [0xffu8; 48];
+    if let Some(dst) = range_start.get_mut(0..32) {
+        dst.copy_from_slice(block_hash.as_slice());
+    }
+    if let Some(dst) = range_end.get_mut(0..32) {
+        dst.copy_from_slice(block_hash.as_slice());
+    }
+    (range_start, range_end)
 }
 
 fn encode_griefing_charge_row(intent_seq: u64, charge: GriefingCostCharge) -> ([u8; 48], [u8; 40]) {
@@ -763,16 +978,20 @@ impl GuardianDispatcherConfig {
         Ok(())
     }
 
-    /// Creates a validated configuration targeting [`DEFAULT_GUARDIAN_SOCKET_PATH`].
+    /// Creates a validated configuration targeting [`DEFAULT_GUARDIAN_SOCKET_PATH`] with
+    /// fail-closed `SO_PEERCRED` peer verification restricted to the current effective UID.
     ///
     /// # Errors
     ///
-    /// Returns [`SentinelError::GuardianIpcAuthFailed`] (`E9130`) if `hmac_secret.len() < 32`.
+    /// Returns [`SentinelError::GuardianIpcAuthFailed`] (`E9130`) if `hmac_secret.len() < 32` or
+    /// if the effective process UID cannot be resolved.
     pub fn with_default_socket(hmac_secret: Zeroizing<Vec<u8>>) -> Result<Self, SentinelError> {
+        let allowlist = PeerUidAllowlist::same_effective_uid()
+            .map_err(|err| SentinelError::GuardianIpcAuthFailed(err.to_string()))?;
         let cfg = Self {
             socket_path: PathBuf::from(DEFAULT_GUARDIAN_SOCKET_PATH),
             hmac_secret,
-            allowed_peer_uids: None,
+            allowed_peer_uids: Some(allowlist),
             request_timeout: DEFAULT_GUARDIAN_DISPATCH_TIMEOUT,
             intent_ttl_secs: DEFAULT_GUARDIAN_INTENT_TTL_SECS,
         };
@@ -955,8 +1174,27 @@ impl GuardianIntentDispatcher {
         &self,
         intent: &ProtectionTriggerIntent,
     ) -> Result<ProtectionIntentAck, SentinelError> {
-        let payload = rkyv_to_aligned_bytes(intent)?;
-        self.dispatch_raw_frame(
+        self.dispatch_trigger_intent_classified(intent)
+            .await
+            .map_err(DispatchFailureDisposition::into_error)
+    }
+
+    /// Transmits an authenticated [`ProtectionTriggerIntent`] and classifies any transport error
+    /// as [`DispatchFailureDisposition::DefinitelyNotDelivered`] vs
+    /// [`DispatchFailureDisposition::AmbiguousInFlight`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchFailureDisposition`] indicating whether any intent bytes reached the
+    /// transport socket before the error occurred.
+    pub async fn dispatch_trigger_intent_classified(
+        &self,
+        intent: &ProtectionTriggerIntent,
+    ) -> Result<ProtectionIntentAck, DispatchFailureDisposition> {
+        let payload = rkyv_to_aligned_bytes(intent).map_err(|err| {
+            DispatchFailureDisposition::DefinitelyNotDelivered(SentinelError::Core(err))
+        })?;
+        self.dispatch_raw_frame_classified(
             GUARDIAN_LANE_TRIGGER_INTENT,
             intent.intent_seq,
             intent.chain_id,
@@ -977,13 +1215,14 @@ impl GuardianIntentDispatcher {
         cancel: &ProtectionIntentCancel,
     ) -> Result<ProtectionIntentAck, SentinelError> {
         let payload = rkyv_to_aligned_bytes(cancel)?;
-        self.dispatch_raw_frame(
+        self.dispatch_raw_frame_classified(
             GUARDIAN_LANE_INTENT_CANCEL,
             cancel.intent_seq,
             cancel.chain_id,
             payload.as_slice(),
         )
         .await
+        .map_err(DispatchFailureDisposition::into_error)
     }
 
     async fn connect_verified_stream(&self) -> Result<UnixStream, SentinelError> {
@@ -995,11 +1234,13 @@ impl GuardianIntentDispatcher {
         Ok(stream)
     }
 
-    async fn exchange_once(
+    async fn exchange_once_tracked(
         conn: &mut PooledGuardianConn,
         lane_id: u8,
         payload: &[u8],
+        stage: &mut DeliveryStage,
     ) -> Result<HpmxHeader, ExExCoreError> {
+        *stage = DeliveryStage::WriteStarted;
         write_hpmx_frame_vectored(
             &mut conn.stream,
             lane_id,
@@ -1016,26 +1257,31 @@ impl GuardianIntentDispatcher {
         .await
     }
 
-    async fn dispatch_raw_frame(
+    async fn dispatch_raw_frame_classified(
         &self,
         lane_id: u8,
         expected_seq: u64,
         expected_chain_id: u64,
         payload: &[u8],
-    ) -> Result<ProtectionIntentAck, SentinelError> {
+    ) -> Result<ProtectionIntentAck, DispatchFailureDisposition> {
         let mut pooled = self.pool.lock().await.take();
+        let mut stage = DeliveryStage::BeforeWrite;
 
         let exchange = async {
             let (mut conn, header) = if let Some(mut existing) = pooled.take() {
-                match Self::exchange_once(&mut existing, lane_id, payload).await {
+                match Self::exchange_once_tracked(&mut existing, lane_id, payload, &mut stage).await
+                {
                     Ok(hdr) => (existing, hdr),
                     Err(err) if is_retryable_stale_conn_error(&err) => {
+                        stage = DeliveryStage::BeforeWrite;
                         let stream = self.connect_verified_stream().await?;
                         let mut fresh = PooledGuardianConn {
                             stream,
                             read_buf: existing.read_buf,
                         };
-                        let hdr = Self::exchange_once(&mut fresh, lane_id, payload).await?;
+                        let hdr =
+                            Self::exchange_once_tracked(&mut fresh, lane_id, payload, &mut stage)
+                                .await?;
                         (fresh, hdr)
                     }
                     Err(err) => return Err(SentinelError::Core(err)),
@@ -1046,7 +1292,8 @@ impl GuardianIntentDispatcher {
                     stream,
                     read_buf: HpmxAlignedBuf::with_capacity(512),
                 };
-                let hdr = Self::exchange_once(&mut fresh, lane_id, payload).await?;
+                let hdr =
+                    Self::exchange_once_tracked(&mut fresh, lane_id, payload, &mut stage).await?;
                 (fresh, hdr)
             };
 
@@ -1069,14 +1316,25 @@ impl GuardianIntentDispatcher {
             Ok(ack)
         };
 
-        tokio::time::timeout(self.config.request_timeout, exchange)
+        let result = tokio::time::timeout(self.config.request_timeout, exchange)
             .await
-            .map_err(|_| {
-                SentinelError::GuardianIpcAuthFailed(
+            .unwrap_or_else(|_| {
+                Err(SentinelError::GuardianIpcAuthFailed(
                     "guardian UDS dispatch timed out waiting for ProtectionIntentAck".to_owned(),
-                )
-            })?
+                ))
+            });
+
+        result.map_err(|err| match stage {
+            DeliveryStage::BeforeWrite => DispatchFailureDisposition::DefinitelyNotDelivered(err),
+            DeliveryStage::WriteStarted => DispatchFailureDisposition::AmbiguousInFlight(err),
+        })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeliveryStage {
+    BeforeWrite,
+    WriteStarted,
 }
 
 fn is_retryable_stale_conn_error(err: &ExExCoreError) -> bool {
@@ -1456,5 +1714,141 @@ mod tests {
         assert_eq!(ack2.intent_seq, 2);
 
         server.await.expect("mock guardian clean exit");
+    }
+
+    #[test]
+    fn with_default_socket_enforces_same_effective_uid_peer_allowlist() {
+        let expected = PeerUidAllowlist::same_effective_uid().expect("resolve current euid");
+        let cfg = GuardianDispatcherConfig::with_default_socket(Zeroizing::new(vec![0x77u8; 32]))
+            .expect("valid default socket config");
+        assert_eq!(cfg.allowed_peer_uids, Some(expected));
+        assert_eq!(cfg.socket_path, PathBuf::from(DEFAULT_GUARDIAN_SOCKET_PATH));
+    }
+
+    #[test]
+    fn peek_and_ack_pending_replacement_uuids_preserves_unacknowledged_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SentinelStateStore::open(dir.path().join("peek_ack.redb")).expect("open store");
+        let block_hash = B256::repeat_byte(0x42);
+        let u1 = derive_replacement_uuid(
+            Chain::EthereumMainnet,
+            1,
+            B256::repeat_byte(0x01),
+            B256::repeat_byte(0x10),
+        );
+        let u2 = derive_replacement_uuid(
+            Chain::EthereumMainnet,
+            2,
+            B256::repeat_byte(0x02),
+            B256::repeat_byte(0x20),
+        );
+        store
+            .record_pending_replacement_uuid(1, block_hash, u1)
+            .expect("record u1");
+        store
+            .record_pending_replacement_uuid(1, block_hash, u2)
+            .expect("record u2");
+
+        // Peek is non-destructive across repeated reads.
+        let peek1 = store
+            .peek_pending_replacement_uuids(block_hash)
+            .expect("peek 1");
+        let peek2 = store
+            .peek_pending_replacement_uuids(block_hash)
+            .expect("peek 2");
+        assert_eq!(peek1.len(), 2);
+        assert_eq!(peek1, peek2);
+
+        // Acking only u1 preserves u2 durably.
+        assert_eq!(
+            store
+                .ack_pending_replacement_uuids(block_hash, &[u1])
+                .expect("ack u1"),
+            1
+        );
+        let remaining = store
+            .peek_pending_replacement_uuids(block_hash)
+            .expect("peek remaining");
+        assert_eq!(remaining, vec![u2]);
+
+        // Acking u2 clears the rest.
+        assert_eq!(
+            store
+                .ack_pending_replacement_uuids(block_hash, &[u2])
+                .expect("ack u2"),
+            1
+        );
+        assert_eq!(
+            store
+                .peek_pending_replacement_uuids(block_hash)
+                .expect("peek empty")
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn reserve_seq_without_charge_and_refused_socket_classifies_not_delivered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SentinelStateStore::open(dir.path().join("reserve.redb")).expect("open store");
+        let params = AtomicExitCommitParams {
+            chain: Chain::EthereumMainnet,
+            position_key: B256::repeat_byte(0xaa),
+            block_number: 22_000_000,
+            block_hash: B256::repeat_byte(0xbb),
+            timestamp_secs: 1_800_000_000,
+            cost_base: U256::from(5_000u64),
+            exit_plan_digest: B256::repeat_byte(0xcc),
+            uuid_mode: ReplacementUuidCommitMode::RecordForEthereum,
+        };
+        let reserved = store
+            .reserve_exit_dispatch_seq(&params)
+            .expect("reserve seq");
+        assert_eq!(reserved.intent_seq, 1);
+        assert!(reserved.replacement_uuid.is_some());
+        assert!(
+            store
+                .load_griefing_charges()
+                .expect("load charges")
+                .is_empty(),
+            "reservation must not charge griefing budget before dispatch"
+        );
+
+        let missing_sock = dir.path().join("nonexistent-guardian.sock");
+        let dispatcher = GuardianIntentDispatcher::new(GuardianDispatcherConfig {
+            socket_path: missing_sock,
+            hmac_secret: Zeroizing::new(vec![0x5au8; 32]),
+            allowed_peer_uids: Some(PeerUidAllowlist::same_effective_uid().expect("euid")),
+            request_timeout: Duration::from_millis(250),
+            intent_ttl_secs: 10,
+        })
+        .expect("valid dispatcher");
+        let intent = dispatcher
+            .build_signed_trigger_intent(&TriggerIntentBuildParams {
+                intent_seq: reserved.intent_seq,
+                overlay_pin: sample_pin(),
+                policy_id: B256::repeat_byte(0x01),
+                holder: address!("0x1111111111111111111111111111111111111111"),
+                position_key: params.position_key,
+                confirmation_tier: GuardianConfirmationTier::Tier2CanonicalBlock,
+                custody_tier: GuardianCustodyTier::Tier2SafePresigned,
+                trigger_evidence_blake3: B256::repeat_byte(0x03),
+                threat_tx_hash: Some(B256::repeat_byte(0x04)),
+                exit_plan_digest: params.exit_plan_digest,
+                unwind_pct_bps: 10_000,
+                c_bribe_max_wei: 500_000_000_000_000,
+                bundle_conditioning: BundleConditioningMode::L1AtomicBackrun,
+                replacement_uuid: reserved.replacement_uuid,
+                now_unix_secs: params.timestamp_secs,
+            })
+            .expect("sign trigger");
+        let err = dispatcher
+            .dispatch_trigger_intent_classified(&intent)
+            .await
+            .expect_err("missing socket must fail");
+        assert!(matches!(
+            err,
+            DispatchFailureDisposition::DefinitelyNotDelivered(_)
+        ));
     }
 }

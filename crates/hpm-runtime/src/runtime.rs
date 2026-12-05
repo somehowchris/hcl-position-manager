@@ -553,6 +553,12 @@ pub struct WalletAnalyticsBundle {
     pub json: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForkErpcSource {
+    Derived,
+    Explicit,
+}
+
 /// Zero-`dyn` end-to-end runtime orchestrator (`SPEC-02`, `SPEC-03`, `SPEC-07`, `SPEC-08`).
 ///
 /// Ties together compilation, 5-pass DAG planning, convex CFMM routing, concrete lowering, local
@@ -563,6 +569,7 @@ pub struct HpmRuntime {
     registry: Arc<ContractRegistry>,
     erpc: Option<Arc<ErpcClient>>,
     fork_erpc: OnceLock<Arc<ErpcClient>>,
+    fork_erpc_source: ForkErpcSource,
     fork_erpc_init: Mutex<()>,
     indexer_store: Option<Arc<IndexerStore>>,
     saga_store: Option<Arc<CrossChainSagaStore>>,
@@ -595,6 +602,7 @@ impl HpmRuntime {
             registry,
             erpc: None,
             fork_erpc: OnceLock::new(),
+            fork_erpc_source: ForkErpcSource::Derived,
             fork_erpc_init: Mutex::new(()),
             indexer_store: None,
             saga_store: None,
@@ -605,10 +613,14 @@ impl HpmRuntime {
         }
     }
 
-    /// Attaches a strictly RPC-only [`ErpcClient`].
+    /// Attaches a strictly RPC-only [`ErpcClient`], invalidating any previously cached derived
+    /// fork client so subsequent fork reads target the new client.
     #[must_use]
     pub fn with_erpc(mut self, erpc: Arc<ErpcClient>) -> Self {
         self.erpc = Some(erpc);
+        if self.fork_erpc_source == ForkErpcSource::Derived {
+            self.fork_erpc = OnceLock::new();
+        }
         self
     }
 
@@ -617,6 +629,7 @@ impl HpmRuntime {
     #[must_use]
     pub fn with_fork_erpc(mut self, fork_erpc: Arc<ErpcClient>) -> Self {
         self.fork_erpc = OnceLock::from(fork_erpc);
+        self.fork_erpc_source = ForkErpcSource::Explicit;
         self
     }
 
@@ -5141,5 +5154,185 @@ mod venue_resolution_tests {
             ),
             "unconfigured chain must fail closed"
         );
+    }
+
+    async fn spawn_mock_fork_rpc(
+        block_number: u64,
+        block_hash: B256,
+        parent_hash: B256,
+        timestamp: u64,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Json;
+        use axum::routing::post;
+        use serde_json::{Value, json};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cl = Arc::clone(&hits);
+        let hash_hex = format!("{block_hash:#x}");
+        let parent_hex = format!("{parent_hash:#x}");
+        let number_hex = format!("{block_number:#x}");
+        let ts_hex = format!("{timestamp:#x}");
+        let app = axum::Router::new().fallback(post(move |Json(req): Json<Value>| {
+            let hits = Arc::clone(&hits_cl);
+            let hash_hex = hash_hex.clone();
+            let parent_hex = parent_hex.clone();
+            let number_hex = number_hex.clone();
+            let ts_hex = ts_hex.clone();
+            async move {
+                let _ = hits.fetch_add(1, Ordering::SeqCst);
+                let id = req.get("id").cloned().unwrap_or_else(|| Value::from(1));
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "number": number_hex,
+                        "hash": hash_hex,
+                        "parentHash": parent_hex,
+                        "nonce": "0x0000000000000000",
+                        "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                        "logsBloom": format!("0x{}", "00".repeat(256)),
+                        "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                        "stateRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                        "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                        "miner": "0x0000000000000000000000000000000000000000",
+                        "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                        "difficulty": "0x0",
+                        "extraData": "0x",
+                        "gasLimit": "0x1c9c380",
+                        "gasUsed": "0x5208",
+                        "timestamp": ts_hex,
+                        "baseFeePerGas": "0x3b9aca00",
+                        "transactions": [],
+                        "uncles": []
+                    }
+                }))
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback mock rpc");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), hits, handle)
+    }
+
+    #[tokio::test]
+    async fn with_erpc_invalidates_derived_fork_client_cache_for_subsequent_fork_reads() {
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        use alloy_primitives::B256;
+        use hpm_rpc::SnapshotHeader;
+        use hpm_sim::SimBackendDb;
+
+        use super::{ErpcClient, ErpcConfig, HpmRuntime, RuntimeConfig};
+
+        let hash_a = B256::repeat_byte(0xAA);
+        let parent_a = B256::repeat_byte(0x11);
+        let hash_b = B256::repeat_byte(0xBB);
+        let parent_b = B256::repeat_byte(0x22);
+        let (url_a, hits_a, srv_a) =
+            spawn_mock_fork_rpc(100, hash_a, parent_a, 1_700_000_100).await;
+        let (url_b, hits_b, srv_b) =
+            spawn_mock_fork_rpc(200, hash_b, parent_b, 1_700_000_200).await;
+
+        let base = AssetId::native(Chain::Base);
+        let config = RuntimeConfig::strict_defaults(base).expect("runtime config");
+        let contracts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let registry = Arc::new(ContractRegistry::load_from_dir(&contracts_dir).expect("registry"));
+
+        let erpc_a = Arc::new(
+            ErpcClient::new(
+                ErpcConfig::from_base_url(&url_a, &[Chain::Base]).expect("erpc config A"),
+            )
+            .expect("erpc client A"),
+        );
+        let erpc_b = Arc::new(
+            ErpcClient::new(
+                ErpcConfig::from_base_url(&url_b, &[Chain::Base]).expect("erpc config B"),
+            )
+            .expect("erpc client B"),
+        );
+
+        let runtime =
+            HpmRuntime::new(config.clone(), Arc::clone(&registry)).with_erpc(Arc::clone(&erpc_a));
+        let first_fork_client = runtime
+            .resolve_fork_erpc(Chain::Base)
+            .expect("first derived fork client");
+
+        let mk_header = |block_number, block_hash, parent_hash, timestamp| SnapshotHeader {
+            chain: Chain::Base,
+            block_number,
+            block_hash,
+            parent_hash,
+            state_root: B256::ZERO,
+            timestamp,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+        let fork_a = match runtime
+            .build_live_fork_db(mk_header(100, hash_a, parent_a, 1_700_000_100))
+            .expect("build fork DB against A")
+        {
+            SimBackendDb::ErpcFork(db) => Some(db),
+            SimBackendDb::OfflineWitness(_) => None,
+        }
+        .expect("expected ErpcFork backend for A");
+        tokio::task::spawn_blocking(move || fork_a.verify_header_canonical())
+            .await
+            .expect("join fork A check")
+            .expect("fork read against server A must succeed");
+        assert!(hits_a.load(Ordering::SeqCst) >= 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+        let hits_a_before_replace = hits_a.load(Ordering::SeqCst);
+
+        // Replace eRPC client via `with_erpc`: derived fork cache MUST be invalidated!
+        let runtime = runtime.with_erpc(Arc::clone(&erpc_b));
+        let second_fork_client = runtime
+            .resolve_fork_erpc(Chain::Base)
+            .expect("rebuilt derived fork client");
+        assert!(
+            !Arc::ptr_eq(&first_fork_client, &second_fork_client),
+            "with_erpc must invalidate the previously derived fork client cache"
+        );
+
+        let fork_b = match runtime
+            .build_live_fork_db(mk_header(200, hash_b, parent_b, 1_700_000_200))
+            .expect("build fork DB against B")
+        {
+            SimBackendDb::ErpcFork(db) => Some(db),
+            SimBackendDb::OfflineWitness(_) => None,
+        }
+        .expect("expected ErpcFork backend for B");
+        tokio::task::spawn_blocking(move || fork_b.verify_header_canonical())
+            .await
+            .expect("join fork B check")
+            .expect("subsequent fork read after with_erpc must succeed against server B");
+        assert!(hits_b.load(Ordering::SeqCst) >= 1);
+        assert_eq!(hits_a.load(Ordering::SeqCst), hits_a_before_replace);
+
+        // Explicit `with_fork_erpc` override remains respected regardless of builder call order.
+        let explicit_runtime = HpmRuntime::new(config, registry)
+            .with_fork_erpc(Arc::clone(&erpc_b))
+            .with_erpc(Arc::clone(&erpc_a));
+        let resolved_explicit = explicit_runtime
+            .resolve_fork_erpc(Chain::Base)
+            .expect("explicit fork client");
+        assert!(Arc::ptr_eq(&resolved_explicit, &erpc_b));
+
+        srv_a.abort();
+        srv_b.abort();
     }
 }

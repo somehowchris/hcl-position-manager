@@ -23,7 +23,7 @@ use hpm_hcl::intel::{
     complete_at_cursor_with_arena, complete_at_cursor_with_mapper, definition_at_cursor,
     definition_at_cursor_with_mapper, definition_at_cursor_with_symbols, diagnostics_for_span,
     extract_ast_fallback_graph_from_arena, format_scaled_u256, hover_at_cursor,
-    hover_at_cursor_with_arena, hover_at_cursor_with_mapper,
+    hover_at_cursor_with_arena, hover_at_cursor_with_mapper, parse_best_effort,
 };
 use hpm_hcl::{
     AstArena, BlockKind, CompileMode, CompileOptions, CompiledFile, CompiledProgram,
@@ -271,7 +271,7 @@ pub(crate) fn analyze_hcl_internal(
     // compilation, diagnostics, solved/fallback graph extraction, and cursor-intel caching.
     let parsed = parse_source(&source_file);
     let has_syntax_errors = parsed.diagnostics.has_errors();
-    let schema_generation = detect_schema_generation(&parsed.arena);
+    let mut schema_generation = detect_schema_generation(&parsed.arena);
     let line_index = Utf16LineIndex::new(req.source.as_str());
     let mapper = Utf16Mapper::from_index(req.source.as_str(), &line_index);
 
@@ -311,10 +311,19 @@ pub(crate) fn analyze_hcl_internal(
             Some(format!("{}", strategy.program_digest)),
             build_solved_v2_graph(&strategy, &root_arena, &mapper, &diagnostics),
         ),
-        None => (
-            None,
-            extract_ast_fallback_graph_from_arena(&root_arena, &mapper, &diagnostics),
-        ),
+        None => {
+            let fallback_graph = if has_syntax_errors {
+                // On syntax errors (e.g. unclosed braces while typing `position "pending" {`),
+                // keep strict compilation diagnostics intact while running best-effort brace
+                // recovery for the live display graph.
+                let recovered = parse_best_effort(req.source.as_str(), None);
+                schema_generation = detect_schema_generation(&recovered);
+                extract_ast_fallback_graph_from_arena(&recovered, &mapper, &diagnostics)
+            } else {
+                extract_ast_fallback_graph_from_arena(&root_arena, &mapper, &diagnostics)
+            };
+            (None, fallback_graph)
+        }
     };
 
     let active_node_id = req
@@ -1970,6 +1979,42 @@ swap "swap_on_base" {
         assert_eq!(
             cached_def, direct_def,
             "cached definition must match direct definition identically"
+        );
+    }
+
+    #[test]
+    fn wasm_fallback_graph_recovers_unfinished_position_block_while_preserving_strict_diagnostics()
+    {
+        // Regression test (A-11): while typing `position "pending" {` without a closing brace,
+        // strict diagnostics must report the syntax error (`!resp.ok`) AND the fallback display
+        // graph must still recover and render `pos:pending`.
+        let unfinished = "workspace \"demo\" {\n  chain = \"base\"\n}\n\nposition \"pending\" {\n  chain = \"base\"\n";
+        let resp = analyze_hcl(
+            None,
+            &HclAnalyzeRequest {
+                version: 7,
+                path: Some("strategy.hcl".to_owned()),
+                source: unfinished.to_owned(),
+                cursor_utf16: None,
+                input_bindings: BTreeMap::new(),
+            },
+        );
+        assert!(
+            !resp.ok,
+            "unfinished block with missing closing brace must fail strict compilation"
+        );
+        assert!(
+            !resp.diagnostics.is_empty(),
+            "strict parser diagnostics must be preserved on syntax error"
+        );
+        assert!(
+            resp.graph.nodes.iter().any(|n| n.id == "pos:pending"),
+            "best-effort fallback graph must recover and render pos:pending; got {:?}",
+            resp.graph
+                .nodes
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>()
         );
     }
 }

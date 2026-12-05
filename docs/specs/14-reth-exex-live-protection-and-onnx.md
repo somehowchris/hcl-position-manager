@@ -428,12 +428,12 @@ Adversaries routinely broadcast reverting or soon-cancelled mempool transactions
    - *Standalone private frontrun fallback* (only when our exit invalidates `T_threat`): strictly gated on a 5-point credibility proof: (i) `T_threat.nonce == onchain_nonce(from)`, (ii) `balance(from) >= gas_limit * max_fee + value`, (iii) `T_threat.max_priority_fee >= p75_recent_block_tip`, (iv) zero prior nonce-replacement churn from `from` in the last 5 blocks, and (v) a counterfactual `evm2` bait-probe varying `block.coinbase` and `tx.gasprice` confirms `T_threat` does not conditionally revert under builder execution.
 2. **Layer 2 — On-Chain Protocol-Free Inclusion-Time Preconditions (`HpmPostConditionGuardV2`, Landed in `contracts/src/HpmPostConditionGuardV2.sol`):**
    - Additive CREATE2 deployment through deterministic proxy `0x4e59b44847b379578588920cA78FbF26c0B4956C` compiled reproducibly with **`solc 0.8.39`** (`cancun`, `optimizer_runs=200`, `via_ir=false`, `bytecode_hash=none`, `cbor_metadata=false`), preserving **zero persistent storage (`0` `SLOAD`/`SSTORE`), exact `1` `TLOAD` + `1` `TSTORE` (inherited v1 snapshot only), zero held funds (`0` `payable`/`receive`/`fallback`), zero privileged roles, and all 15 v1 selectors inherited verbatim via `is HpmPostConditionGuard`**:
-     - **Runtime size:** `11,851 B` (`12,725 B` margin under EIP-170 `24,576 B`; initcode `11,879 B`; v1 untouched at `8,134 B`)
-     - **Runtime codehash:** `0x50bc92ca1e0ee29ecc0daa7bd3aef2c4b7489b760f639569291e3cc709eecba8`
-     - **Initcode keccak:** `0x49eb14f1e6d1010577262136389c4c4da6d08405f688d5dbe124ddd73fe5ef92`
+     - **Runtime size:** `11,672 B` (`12,904 B` margin under EIP-170 `24,576 B`; initcode `11,700 B`; v1 untouched at `8,134 B`)
+     - **Runtime codehash:** `0x21aac58892de87a30297c16112d4c94e3fc9cdffaf2987765fabdb4e066e5fd4`
+     - **Initcode keccak:** `0xbf4f9c2f5550db4805c2d386ab015ec5bc7a14d4f221897cac7918a8bdd30c4d`
      - **Salt (`keccak256("hpm.HpmPostConditionGuard.v2")`):** `0xd0b98bacd2d26d04e596869a8756faa4fd3de7866bc02ce96c1745de0e398495`
-     - **Predicted CREATE2 address:** `0xfd3ecb4A6941AE5Ca78BA0210819AB7c6bff2453`
-     - **Verification:** Forge `136/136` tests passing (`38/38` in `HpmPostConditionGuardV2Test`, including `8 × 2,048 = 16,384` fuzz runs) and Slither `0.11.6` `0` High / `0` Medium.
+     - **Predicted CREATE2 address:** `0xfbdDE09c03A02449384592A24C4E40D1DAB99698`
+     - **Verification:** Forge `139/139` tests passing (`41/41` in `HpmPostConditionGuardV2Test`, including `8 × 2,048 = 16,384` fuzz runs and 512 KiB return-bomb DoS tests) and Slither `0.11.6` `0` High / `0` Medium.
    - **Protocol-Free Core (`ADR-028`) — Exact Landed V2 Function Selectors** (`wordOffset`/`offA`/`offB` are 0-based 32-byte word indices, `byteOffset = uint256(wordOffset) * 32`; exact overflow-free signed `|a - b|` via sign-bit bijection `raw ^ (1 << 255)`):
      1. `0x3bc996c5` — `assertCodehashChanged(address target, bytes32 expectedOldCodehash)`
      2. `0x75e8fcc4` — `assertErc20BalanceAtMost(address token, address account, uint256 maxBalance)`

@@ -25,7 +25,10 @@ hpm-domain = { path = "../../crates/hpm-domain" }
 hpm-exex-core = { path = "../../crates/hpm-exex-core" }
 hpm-exex-indexer = { path = "../../crates/hpm-exex-indexer" }
 hpm-exex-sentinel = { path = "../../crates/hpm-exex-sentinel" }
+hpm-indexer = { path = "../../crates/hpm-indexer" }
+hpm-kernel = { path = "../../crates/hpm-kernel" }
 hpm-pool-state = { path = "../../crates/hpm-pool-state" }
+hpm-rpc = { path = "../../crates/hpm-rpc" }
 hpm-sim = { path = "../../crates/hpm-sim" }
 
 # === Base Node Stack (Pinned exact base/base rev matching xtask check-base-rev D4) ===

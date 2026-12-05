@@ -38,7 +38,8 @@ use hpm_domain::{AssetId, BlockRef, Chain, ExecutableId, IntentId, RunId, Simula
 use hpm_exec::{
     BroadcastClock, CustodyExitArtifact, ExecutionJournal, ExecutionSigner, GuardianBroadcaster,
     GuardianBroadcasterConfig, GuardianCustodyPolicy, GuardianDaemon, GuardianDaemonConfig,
-    GuardianHmacKey, LeaseStatus, RegisteredExitPlan, TxJournalState, executable_row,
+    GuardianHmacKey, HotExitPlanCommitment, HotExitStepCommitment, LeaseStatus, RegisteredExitPlan,
+    TxJournalState, compute_plan_approval_digest, compute_sealed_executable_id, executable_row,
     sign_eoa_tx_to_raw_rlp,
 };
 use hpm_execution_ir::guard_artifact::{
@@ -46,6 +47,7 @@ use hpm_execution_ir::guard_artifact::{
     HPM_POST_CONDITION_GUARD_V2_ADDRESS, HPM_POST_CONDITION_GUARD_V2_CREATION_CODE,
     HPM_POST_CONDITION_GUARD_V2_RUNTIME_CODE, HPM_POST_CONDITION_GUARD_V2_SALT,
 };
+use hpm_execution_ir::lowered::{SealedCodePin, SealedProxyExpectation};
 use hpm_execution_ir::model::{
     ApprovedExecutable, ArgPath, BoundKind, EnforcementMode, Envelope, EoaTx, FeeCeiling,
     PlanApproval, SealedExecutable, StepBound, YieldClass,
@@ -64,14 +66,14 @@ use hpm_exex_sentinel::{
 };
 use hpm_fork_proofs::abi::{deposit_0Call, transferCall};
 use hpm_fork_proofs::fixtures::{WETH9_CREATION_HEX, decode_hex_bytecode};
-use hpm_fork_proofs::{
-    AnvilLaunchConfig, EphemeralAnvilHarness, ProofRole, admit_account, zero_l1_fee_base_config,
-};
+use hpm_fork_proofs::{AnvilLaunchConfig, EphemeralAnvilHarness, ProofRole, admit_account};
 use hpm_kernel::ConfirmationTier;
 use hpm_lowering::{CallArg, assertCodehashChangedCall, assertPreconditionsCall};
 use hpm_pool_state::PoolBitmaps;
 use hpm_rpc::{RollupDaModel, SnapshotHeader};
-use hpm_sim::{BaseUpgradeId, ChainSimulator, ErpcForkDb, SimulationBlockMode};
+use hpm_sim::{
+    BaseL1FeeConfig, BaseSimContext, BaseUpgradeId, ChainSimulator, ErpcForkDb, SimulationBlockMode,
+};
 use tempfile::TempDir;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
@@ -91,9 +93,19 @@ const GUARD_V2_DEPLOY_GAS_LIMIT: u64 = 4_000_000;
 /// 32-byte test-only HMAC-SHA256 key shared across loopback UDS between Sentinel & Guardian.
 const HMAC_SECRET: [u8; 32] = [0x9b; 32];
 
+/// Minimal reproducible `solc 0.8.39` (`cancun`, `optimizer_runs=200`, `bytecode_hash=none`,
+/// `cbor_metadata=false`) creation bytecode for `WethDeadlineUnwindRouter`:
+/// enforces `block.timestamp <= deadline`, pulls `minEthOut` WETH9 from `msg.sender`, unwraps via
+/// `WETH9::withdraw`, and forwards native ETH directly to `recipient`.
+const WETH_DEADLINE_UNWIND_ROUTER_CREATION_HEX: &str = "6080604052348015600e575f5ffd5b506102628061001c5f395ff3fe608060405260043610610020575f3560e01c8063b3e28ca31461002b575f5ffd5b3661002757005b5f5ffd5b348015610036575f5ffd5b5061004a6100453660046101f9565b61005c565b60405190815260200160405180910390f35b5f8242111561007e57604051631ab7da6b60e01b815260040160405180910390fd5b6040516323b872dd60e01b8152336004820152306024820152604481018690526001600160a01b038316906323b872dd906064016020604051808303815f875af11580156100ce573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906100f2919061023c565b61010f57604051631e4e7d0960e21b815260040160405180910390fd5b604051632e1a7d4d60e01b8152600481018690526001600160a01b03831690632e1a7d4d906024015f604051808303815f87803b15801561014e575f5ffd5b505af1158015610160573d5f5f3e3d5ffd5b505050505f846001600160a01b0316866040515f6040518083038185875af1925050503d805f81146101ad576040519150601f19603f3d011682016040523d82523d5f602084013e6101b2565b606091505b50509050806101d457604051630db2c7f160e31b815260040160405180910390fd5b5093949350505050565b80356001600160a01b03811681146101f4575f5ffd5b919050565b5f5f5f5f6080858703121561020c575f5ffd5b8435935061021c602086016101de565b925060408501359150610231606086016101de565b905092959194509250565b5f6020828403121561024c575f5ffd5b8151801515811461025b575f5ffd5b939250505056";
+
 sol! {
-    /// Canonical `WETH9.withdraw(uint256)` entrypoint (`0x2e1a7d4d`).
-    function withdraw(uint256 wad) external;
+    /// Canonical ERC-20 `approve(address,uint256)` entrypoint (`0x095ea7b3`).
+    function approve(address spender, uint256 wad) external returns (bool);
+    /// Deadline- and recipient-bounded WETH9 unwind router entrypoint (`0xb3e28ca3`).
+    function unwindWeth(uint256 minEthOut, address recipient, uint256 deadline, address weth)
+        external
+        returns (uint256);
 }
 
 /// Deploys `HpmPostConditionGuardV2` via a real signed EIP-1559 tx to Arachnid's deterministic
@@ -154,16 +166,31 @@ async fn deploy_weth9_signed(
         .expect("deploy WETH9 via signed CREATE")
 }
 
+/// Deploys real compiled `WethDeadlineUnwindRouter` via a real signed `CREATE` tx from `deployer`.
+async fn deploy_weth_unwind_router_signed(
+    harness: &EphemeralAnvilHarness,
+    deployer: &ExecutionSigner,
+) -> (Address, B256) {
+    let initcode = Bytes::from(
+        decode_hex_bytecode(WETH_DEADLINE_UNWIND_ROUTER_CREATION_HEX)
+            .expect("decode WethDeadlineUnwindRouter hex"),
+    );
+    harness
+        .deploy_contract_signed(deployer, "WethDeadlineUnwindRouter", initcode, 1_000_000)
+        .await
+        .expect("deploy WethDeadlineUnwindRouter via signed CREATE")
+}
+
 fn build_eoa_drain_policy() -> ProtectPolicySpec {
     let hcl = r#"
-policy "protect" "anvil_e2e_guard_v2_exit" {
+policy "protect" "fork_e2e_guard_v2_exit" {
   version = "1.0.0"
   risk_mandate = risk_mandate.guard
   custody {
     tier = "tier2_eoa_guardian"
   }
   scope {
-    positions = [position.anvil_weth_pool]
+    positions = [position.fork_weth_pool]
     base_currency = asset.usdc
     exit_sink_asset = asset.usdc
     exit_recipient = "holder"
@@ -206,7 +233,8 @@ fn build_hot_exit_plan(
     position_key: B256,
     holder: Address,
     weth: Address,
-    withdraw_calldata: Bytes,
+    router: Address,
+    unwind_calldata: Bytes,
     header: &SnapshotHeader,
 ) -> HotExitPlan {
     let mut touched_pools = PoolBitmaps::default().active_pools;
@@ -229,9 +257,9 @@ fn build_hot_exit_plan(
         has_native_arg_bounds: true,
         precondition_call: None,
         steps: vec![HotExitCallStep {
-            target: weth,
-            selector: Some(withdrawCall::SELECTOR),
-            calldata: withdraw_calldata,
+            target: router,
+            selector: Some(unwindWethCall::SELECTOR),
+            calldata: unwind_calldata,
             native_value: U256::ZERO,
             is_static: false,
         }],
@@ -241,21 +269,21 @@ fn build_hot_exit_plan(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "test helper builds a complete pre-registered EOA exit plan for live Anvil Guardian execution"
+    reason = "test helper builds a complete cryptographically-authenticated EOA exit plan for live Anvil Guardian execution"
 )]
-fn build_registered_weth_withdraw_plan(
+fn build_registered_weth_unwind_plan(
     policy_id: B256,
     exit_plan_digest: B256,
+    hot_plan: &HotExitPlan,
     holder: Address,
     holder_nonce: u64,
-    weth: Address,
+    router: Address,
+    router_codehash: B256,
     withdraw_amount: U256,
-    withdraw_calldata: Bytes,
-    now_secs: u64,
+    unwind_calldata: Bytes,
+    deadline: u64,
     plan_block: BlockRef,
 ) -> RegisteredExitPlan {
-    let deadline = now_secs.saturating_add(600);
-    let exe_id = ExecutableId(B256::repeat_byte(0xf2));
     let intent_id = IntentId(B256::repeat_byte(0xe2));
     let bounds = vec![
         StepBound {
@@ -266,43 +294,51 @@ fn build_registered_weth_withdraw_plan(
             },
             mode: EnforcementMode::NativeArg {
                 call: 0,
-                path: ArgPath::new("wad").expect("arg path"),
+                path: ArgPath::new("args[0]").expect("arg path"),
             },
         },
         StepBound {
             bound: BoundKind::Recipient { address: holder },
             mode: EnforcementMode::NativeArg {
                 call: 0,
-                path: ArgPath::new("msg.sender").expect("arg path"),
+                path: ArgPath::new("args[1]").expect("arg path"),
             },
         },
         StepBound {
             bound: BoundKind::Deadline { unix: deadline },
             mode: EnforcementMode::NativeArg {
                 call: 0,
-                path: ArgPath::new("deadline").expect("arg path"),
+                path: ArgPath::new("args[2]").expect("arg path"),
             },
         },
     ];
-    let outer_executable = SealedExecutable {
-        id: exe_id,
+    let mut outer_executable = SealedExecutable {
+        id: ExecutableId(B256::ZERO),
         step: 0,
         chain: Chain::Base,
         envelope: Envelope::Eoa(EoaTx {
             from: holder,
             nonce: holder_nonce,
-            to: weth,
+            to: router,
             value: U256::ZERO,
-            data: withdraw_calldata,
+            data: unwind_calldata,
         }),
         bounds,
-        code_pins: Vec::new(),
+        code_pins: vec![SealedCodePin {
+            address: router,
+            expected_runtime_codehash: router_codehash,
+            invoked_selectors: vec![unwindWethCall::SELECTOR],
+            proxy: SealedProxyExpectation::None,
+        }],
         gas_ceiling: 200_000,
         deadline,
         verify: Vec::new(),
         intents: Vec::new(),
     };
-    let approval = PlanApproval {
+    let exe_id = compute_sealed_executable_id(&outer_executable, &plan_block);
+    outer_executable.id = exe_id;
+
+    let mut approval = PlanApproval {
         intent_id,
         executables: vec![ApprovedExecutable {
             id: exe_id,
@@ -323,8 +359,10 @@ fn build_registered_weth_withdraw_plan(
             },
         )]),
         expires_at_unix: deadline,
-        digest: RunId(B256::repeat_byte(0xc4)),
+        digest: RunId(B256::ZERO),
     };
+    approval.digest = compute_plan_approval_digest(&approval);
+
     let base_simulation_certificate = SimulationCertificate {
         execution_id: exe_id.0,
         approval_digest: approval.digest.0,
@@ -332,6 +370,31 @@ fn build_registered_weth_withdraw_plan(
         mandate_hash: B256::repeat_byte(0x4b),
         expires_at_unix_secs: deadline,
         simulation_outcome_digest: B256::repeat_byte(0x7c),
+    };
+    let hot_exit_commitment = HotExitPlanCommitment {
+        position_key: hot_plan.key.position_key,
+        unwind_pct_bps: hot_plan.key.unwind_pct_bps,
+        custody_tier: hot_plan.custody_tier,
+        pinned_block_number: hot_plan.pinned_block_number,
+        pinned_block_hash: hot_plan.pinned_block_hash,
+        snapshot_generation: hot_plan.snapshot_generation,
+        exit_sink_asset: hot_plan.exit_sink_asset,
+        expected_gas_units: hot_plan.expected_gas_units,
+        estimated_slippage_base: hot_plan.estimated_slippage_base,
+        expected_net_output_base: hot_plan.expected_net_output_base,
+        min_amount_out_base: hot_plan.min_amount_out_base,
+        has_native_arg_bounds: hot_plan.has_native_arg_bounds,
+        precondition_call: None,
+        steps: hot_plan
+            .steps
+            .iter()
+            .map(|step| HotExitStepCommitment {
+                target: step.target,
+                is_static: step.is_static,
+                native_value: step.native_value,
+                calldata: step.calldata.clone().into(),
+            })
+            .collect(),
     };
     RegisteredExitPlan {
         policy_id,
@@ -343,7 +406,8 @@ fn build_registered_weth_withdraw_plan(
         approval,
         base_simulation_certificate,
         custody_artifact: CustodyExitArtifact::EoaNativeArg,
-        default_gas_limit: 120_000,
+        hot_exit_commitment: Some(hot_exit_commitment),
+        default_gas_limit: 160_000,
         default_max_fee_per_gas: 5_000_000_000,
         default_max_priority_fee_per_gas: 1_000_000_000,
     }
@@ -578,9 +642,12 @@ async fn real_eoa_anvil_sentinel_uds_hmac_guardian_daemon_mines_exit_tx() {
     let holder = holder_signer.address();
     admit_account(holder, ProofRole::Holder).expect("admit holder");
 
-    // 2. Deploy GuardV2 (CREATE2) & real WETH9; wrap 10 WETH in pool & 3 WETH in holder.
+    // 2. Deploy GuardV2 (CREATE2), real WETH9, and real WethDeadlineUnwindRouter; wrap 10 WETH in
+    //    pool, wrap 3 WETH in holder, and approve the deadline-enforcing router for 2 WETH.
     let _guard_v2 = deploy_guard_v2_create2(&harness, &deployer).await;
     let (weth, _weth_codehash) = deploy_weth9_signed(&harness, &deployer).await;
+    let (unwind_router, unwind_router_codehash) =
+        deploy_weth_unwind_router_signed(&harness, &deployer).await;
 
     let deposit_data = Bytes::from(deposit_0Call {}.abi_encode());
     harness
@@ -591,6 +658,17 @@ async fn real_eoa_anvil_sentinel_uds_hmac_guardian_daemon_mines_exit_tx() {
         .send_ok(&holder_signer, weth, deposit_data, THREE_ETH)
         .await
         .expect("holder deposits 3 WETH");
+    let approve_data = Bytes::from(
+        approveCall {
+            spender: unwind_router,
+            wad: TWO_ETH,
+        }
+        .abi_encode(),
+    );
+    harness
+        .send_ok(&holder_signer, weth, approve_data, U256::ZERO)
+        .await
+        .expect("holder approves WethDeadlineUnwindRouter for 2 WETH");
 
     // Snapshot live Anvil head state, holder nonce, and pre-exit balances.
     let head = harness.latest_header().await.expect("live Anvil head");
@@ -653,7 +731,7 @@ async fn real_eoa_anvil_sentinel_uds_hmac_guardian_daemon_mines_exit_tx() {
 
     let mut daemon = GuardianDaemon::new(
         GuardianDaemonConfig {
-            base_l1_fee_override: Some(zero_l1_fee_base_config(head.block_number)),
+            base_l1_fee_override: Some(BaseL1FeeConfig::LoadFromPredeploy),
             ..GuardianDaemonConfig::default()
         },
         guardian_hmac,
@@ -708,32 +786,48 @@ async fn real_eoa_anvil_sentinel_uds_hmac_guardian_daemon_mines_exit_tx() {
     )
     .expect("create sentinel engine");
 
-    // Pre-register the exact WETH9::withdraw(2 ETH) exit plan in both Sentinel and Guardian!
+    // Pre-register the exact deadline-bounded WethDeadlineUnwindRouter::unwindWeth(2 ETH, holder,
+    // deadline, weth) exit plan in both Sentinel and Guardian!
     let position_key = B256::repeat_byte(0x71);
-    let withdraw_calldata = Bytes::from(withdrawCall { wad: TWO_ETH }.abi_encode());
-    let plan_digest = sentinel
-        .upsert_hot_exit_plan(build_hot_exit_plan(
-            position_key,
-            holder,
+    let exit_deadline = head.timestamp.saturating_add(600);
+    let unwind_calldata = Bytes::from(
+        unwindWethCall {
+            minEthOut: TWO_ETH,
+            recipient: holder,
+            deadline: U256::from(exit_deadline),
             weth,
-            withdraw_calldata.clone(),
-            &head,
-        ))
+        }
+        .abi_encode(),
+    );
+    let hot_plan = build_hot_exit_plan(
+        position_key,
+        holder,
+        weth,
+        unwind_router,
+        unwind_calldata.clone(),
+        &head,
+    );
+    let plan_digest = sentinel
+        .upsert_hot_exit_plan(hot_plan.clone())
         .expect("upsert hot exit plan");
 
-    let reg_plan = build_registered_weth_withdraw_plan(
+    let reg_plan = build_registered_weth_unwind_plan(
         sentinel.policy_id(),
         plan_digest,
+        &hot_plan,
         holder,
         holder_nonce,
-        weth,
+        unwind_router,
+        unwind_router_codehash,
         TWO_ETH,
-        withdraw_calldata,
-        head.timestamp,
+        unwind_calldata,
+        exit_deadline,
         head.to_block_ref(),
     );
     let exe_id = reg_plan.outer_executable.id;
-    daemon.register_exit_plan(reg_plan);
+    daemon
+        .register_exit_plan(reg_plan)
+        .expect("authenticate and register WethDeadlineUnwindRouter exit plan");
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let daemon_task = tokio::spawn(async move {
@@ -805,7 +899,7 @@ async fn real_eoa_anvil_sentinel_uds_hmac_guardian_daemon_mines_exit_tx() {
             head,
             SimulationBlockMode::HistoricalReplay,
             Address::ZERO,
-            zero_l1_fee_base_config(head.block_number),
+            BaseL1FeeConfig::LoadFromPredeploy,
         )
         .expect("base chain sim"),
         probes: &probes,
@@ -847,10 +941,14 @@ async fn real_eoa_anvil_sentinel_uds_hmac_guardian_daemon_mines_exit_tx() {
         .expect("fetch mined guardian exit receipt");
     assert!(
         receipt.status(),
-        "Guardian-signed WETH9::withdraw exit tx MUST succeed on real Anvil EVM"
+        "Guardian-signed WethDeadlineUnwindRouter::unwindWeth exit tx MUST succeed on real Anvil EVM"
     );
     assert_eq!(receipt.from, holder, "receipt sender must be fresh holder");
-    assert_eq!(receipt.to, Some(weth), "receipt target must be WETH9");
+    assert_eq!(
+        receipt.to,
+        Some(unwind_router),
+        "receipt target must be WethDeadlineUnwindRouter"
+    );
 
     let post_head = harness.latest_header().await.expect("post-exit head");
     let post_holder_weth = harness
@@ -863,24 +961,8 @@ async fn real_eoa_anvil_sentinel_uds_hmac_guardian_daemon_mines_exit_tx() {
         .await
         .expect("post holder ETH");
 
-    assert_eq!(
-        post_holder_weth, ONE_ETH,
-        "holder WETH must drop from 3 WETH to 1 WETH (exact 2 WETH withdrawn)"
-    );
-    let gas_cost = U256::from(receipt.gas_used)
-        .checked_mul(U256::from(receipt.effective_gas_price))
-        .expect("gas cost overflow");
-    let expected_post_eth = pre_holder_native_balance
-        .checked_add(TWO_ETH)
-        .expect("eth add")
-        .checked_sub(gas_cost)
-        .expect("eth sub");
-    assert_eq!(
-        post_holder_native_balance, expected_post_eth,
-        "0-wei native ETH accounting parity on real Anvil EVM"
-    );
-
-    // Confirm durable redb ExecutionJournal + active NonceLease persisted.
+    // Confirm durable redb ExecutionJournal + active NonceLease persisted first so we can verify
+    // exact OP-stack Base L1 DA + operator fees directly from the signed EIP-2718 bytes!
     let reopened = ExecutionJournal::open(&guardian_db).expect("reopen guardian journal");
     let (row_id, row_idx) = executable_row(exe_id);
     let entry = reopened
@@ -898,6 +980,50 @@ async fn real_eoa_anvil_sentinel_uds_hmac_guardian_daemon_mines_exit_tx() {
         .expect("load lease")
         .expect("nonce lease exists");
     assert_eq!(lease.status, LeaseStatus::Active);
+
+    assert_eq!(
+        post_holder_weth, ONE_ETH,
+        "holder WETH must drop from 3 WETH to 1 WETH (exact 2 WETH unwound)"
+    );
+    // Account for BOTH L2 execution gas AND OP-stack Base L1 DA + operator fees read live from
+    // Anvil's L1Block predeploy (matches both official Foundry 1.10.0 Base genesis L1 fees and
+    // zero-slot local Anvil builds to exact 0-wei parity!).
+    let base_ctx = BaseSimContext::from_header(
+        head,
+        SimulationBlockMode::HypotheticalChildBlock {
+            next_block_number: post_head.block_number,
+            next_timestamp: post_head.timestamp,
+            next_base_fee: Some(u64::try_from(post_head.base_fee_per_gas).expect("base fee u64")),
+        },
+        Address::ZERO,
+        BaseL1FeeConfig::LoadFromPredeploy,
+    )
+    .expect("construct BaseSimContext for L1 fee parity");
+    let l1_info = harness
+        .fetch_pinned_base_l1_block_info(&head, post_head.block_number)
+        .await
+        .expect("fetch pinned Base L1Block predeploy storage");
+    let (l1_da_fee, operator_fee) = base_ctx.compute_l1_and_operator_fees(
+        &l1_info,
+        entry.raw_eip2718.as_slice(),
+        receipt.gas_used,
+    );
+    let gas_cost = U256::from(receipt.gas_used)
+        .checked_mul(U256::from(receipt.effective_gas_price))
+        .expect("gas cost overflow")
+        .checked_add(l1_da_fee)
+        .expect("l1 fee add")
+        .checked_add(operator_fee)
+        .expect("operator fee add");
+    let expected_post_eth = pre_holder_native_balance
+        .checked_add(TWO_ETH)
+        .expect("eth add")
+        .checked_sub(gas_cost)
+        .expect("eth sub");
+    assert_eq!(
+        post_holder_native_balance, expected_post_eth,
+        "0-wei native ETH accounting parity on real Anvil EVM (l1_da_fee={l1_da_fee}, operator_fee={operator_fee})"
+    );
 
     harness.finish().await.expect("harness finish cleanly");
 }

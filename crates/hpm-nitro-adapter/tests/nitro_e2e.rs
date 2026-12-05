@@ -182,6 +182,8 @@ fn build_signed_broadcast_item(
             delayed_messages_read: delayed_read,
         },
         signature: None,
+        block_hash: None,
+        block_metadata: None,
     };
     let digest = compute_feed_message_hash(
         Chain::ArbitrumOne.chain_id().0,
@@ -694,41 +696,55 @@ struct Block101MockParams<'a> {
     tx0_hash: B256,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "integration test block fixture constructs block JSON, receipts JSON, and traces JSON"
+)]
 fn build_block_101_mock(
     p: &Block101MockParams<'_>,
     accounts_101: HashMap<Address, MockAccountState>,
 ) -> MockBlockData {
-    let trace_101 = vec![PrestateTxTraceEntry {
-        tx_hash: Some(p.tx0_hash),
-        result: Some(PrestateDiffFrame {
-            pre: BTreeMap::from([(
-                ARB_GAS_INFO_PRECOMPILE,
-                PrestateAccountState {
-                    storage: BTreeMap::from([(U256::from(1u64), U256::from(10u64))]),
-                    ..PrestateAccountState::default()
-                },
-            )]),
-            post: BTreeMap::from([
-                (
-                    p.stylus_addr,
-                    PrestateAccountState {
-                        balance: Some(U256::ZERO),
-                        nonce: Some(1),
-                        code: Some(Bytes::clone(p.stylus_code)),
-                        storage: BTreeMap::from([(U256::from(0u64), U256::from(88u64))]),
-                    },
-                ),
-                (
+    // Realistic Arbitrum system tx (type 0x69) raw envelope with hash = keccak256(raw).
+    let sys_raw = Bytes::from_static(&[0x69, 0xc4, 0x80, 0x80, 0x80, 0x80]);
+    let sys_tx_hash = keccak256(&sys_raw);
+    let trace_101 = vec![
+        PrestateTxTraceEntry {
+            tx_hash: Some(p.tx0_hash),
+            result: Some(PrestateDiffFrame {
+                pre: BTreeMap::from([(
                     ARB_GAS_INFO_PRECOMPILE,
                     PrestateAccountState {
-                        storage: BTreeMap::from([(U256::from(1u64), U256::from(11u64))]),
+                        storage: BTreeMap::from([(U256::from(1u64), U256::from(10u64))]),
                         ..PrestateAccountState::default()
                     },
-                ),
-            ]),
-        }),
-        error: None,
-    }];
+                )]),
+                post: BTreeMap::from([
+                    (
+                        p.stylus_addr,
+                        PrestateAccountState {
+                            balance: Some(U256::ZERO),
+                            nonce: Some(1),
+                            code: Some(Bytes::clone(p.stylus_code)),
+                            storage: BTreeMap::from([(U256::from(0u64), U256::from(88u64))]),
+                        },
+                    ),
+                    (
+                        ARB_GAS_INFO_PRECOMPILE,
+                        PrestateAccountState {
+                            storage: BTreeMap::from([(U256::from(1u64), U256::from(11u64))]),
+                            ..PrestateAccountState::default()
+                        },
+                    ),
+                ]),
+            }),
+            error: None,
+        },
+        PrestateTxTraceEntry {
+            tx_hash: Some(sys_tx_hash),
+            result: Some(PrestateDiffFrame::default()),
+            error: None,
+        },
+    ];
 
     MockBlockData {
         block_json: make_mock_block_json(
@@ -747,11 +763,12 @@ fn build_block_101_mock(
                     "input": "0x"
                 },
                 {
-                    "hash": format!("{:#x}", B256::repeat_byte(0xde)),
+                    "hash": format!("{sys_tx_hash:#x}"),
                     "from": format!("{:#x}", p.sender_addr),
                     "to": format!("{:#x}", p.stylus_addr),
                     "type": "0x69",
                     "transactionIndex": "0x1",
+                    "raw": format!("0x{}", hex::encode(&sys_raw)),
                     "input": "0x"
                 }
             ]),
@@ -778,7 +795,7 @@ fn build_block_101_mock(
                 ]
             },
             {
-                "transactionHash": format!("{:#x}", B256::repeat_byte(0xde)),
+                "transactionHash": format!("{sys_tx_hash:#x}"),
                 "transactionIndex": "0x1",
                 "blockNumber": "0x65",
                 "blockHash": format!("{:#x}", p.block_101_hash),
@@ -1106,7 +1123,8 @@ async fn e2e_loopback_ws_and_rpc_into_state_overlay_stack() {
     let summary = client
         .reconcile_canonical_block(fx.block_101_hash, &tx)
         .await
-        .expect("reconcile block 101");
+        .expect("reconcile block 101")
+        .expect("new block 101 must emit canonical summary");
     assert_eq!(summary.delayed_or_system_tx_count, 1);
     assert_eq!(
         summary.arbos_precompiles_touched,
@@ -1322,12 +1340,14 @@ async fn e2e_canonical_reorg_emits_canonical_reorged_with_exact_ancestry() {
     let (ev_100, _) = reconciler
         .reconcile_and_build_event(ancestor_100)
         .await
-        .expect("commit 100");
+        .expect("commit 100")
+        .expect("block 100 emits event");
     assert!(matches!(ev_100, ChainFeedEvent::CanonicalCommitted { .. }));
     let (ev_orphaned, _) = reconciler
         .reconcile_and_build_event(orphaned_101)
         .await
-        .expect("commit orphaned 101");
+        .expect("commit orphaned 101")
+        .expect("block 101 emits event");
     assert!(matches!(
         ev_orphaned,
         ChainFeedEvent::CanonicalCommitted { .. }
@@ -1336,7 +1356,8 @@ async fn e2e_canonical_reorg_emits_canonical_reorged_with_exact_ancestry() {
     let (reorg_ev, _) = reconciler
         .reconcile_and_build_event(replacement_102)
         .await
-        .expect("reorg to replacement 102");
+        .expect("reorg to replacement 102")
+        .expect("reorg emits event");
     assert!(matches!(
         reorg_ev,
         ChainFeedEvent::CanonicalReorged {
@@ -1352,6 +1373,10 @@ async fn e2e_canonical_reorg_emits_canonical_reorged_with_exact_ancestry() {
     assert_eq!(reconciler.tip().map(|t| t.hash), Some(replacement_102));
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end async WebSocket reconnect and canonical catch-up gating scenario"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_ws_reconnect_recovers_from_e9004_sequence_gap() {
     let (seq_sk, seq_addr) = test_key(0x61);
@@ -1421,7 +1446,13 @@ async fn e2e_ws_reconnect_recovers_from_e9004_sequence_gap() {
     cfg.reconnect_backoff_max = Duration::from_millis(30);
     cfg.max_reconnect_attempts = Some(3);
 
-    let mut client = NitroFeedClient::new(cfg).expect("client");
+    let parent_before = B256::repeat_byte(0x41);
+    let parent_after = B256::repeat_byte(0x42);
+    let (parent_tx, parent_rx) = watch::channel(parent_before);
+
+    let mut client = NitroFeedClient::new(cfg)
+        .expect("client")
+        .with_canonical_parent_watch(parent_rx);
     let telemetry = client.telemetry_handle();
     let (tx, mut rx) = client.bounded_event_channel();
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -1429,12 +1460,60 @@ async fn e2e_ws_reconnect_recovers_from_e9004_sequence_gap() {
     let runner =
         tokio::spawn(async move { client.run_with_reconnect(&tx, &mut shutdown_rx).await });
 
-    let mut received = Vec::new();
-    for _ in 0..3 {
+    // First preconf arrives anchored to parent_before.
+    let ev0 = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for initial preconf")
+        .expect("event channel open");
+    assert!(matches!(
+        ev0,
+        ChainFeedEvent::PreconfDelta {
+            parent_block_hash,
+            preconf_index: 0,
+            ..
+        } if parent_block_hash == parent_before
+    ));
+
+    // Wait until the E9004 sequence gap places the feed into AwaitingCanonicalSync.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !telemetry.awaiting_canonical_sync() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for AwaitingCanonicalSync after E9004 sequence gap"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // D2-18: While canonical parent has NOT advanced past parent_before, NO post-gap PreconfDelta
+    // may be emitted over the obsolete canonical parent!
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), rx.recv())
+            .await
+            .is_err(),
+        "post-gap preconfirmations must remain suppressed until canonical catches up"
+    );
+    assert_eq!(conns.load(Ordering::SeqCst), 1);
+
+    // Advance canonical state to parent_after -> client re-anchors, reconnects, and emits seq 12 & 13
+    // cleanly anchored to parent_after!
+    parent_tx
+        .send(parent_after)
+        .expect("publish new canonical parent");
+
+    let mut received = vec![ev0];
+    for expected_idx in 0u32..2 {
         let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("timed out waiting for recovered event")
             .expect("event channel open");
+        assert!(matches!(
+            ev,
+            ChainFeedEvent::PreconfDelta {
+                parent_block_hash,
+                preconf_index,
+                ..
+            } if parent_block_hash == parent_after && preconf_index == expected_idx
+        ));
         received.push(ev);
     }
     let _ = shutdown_tx.send(true);
@@ -1444,6 +1523,7 @@ async fn e2e_ws_reconnect_recovers_from_e9004_sequence_gap() {
     let snap = telemetry.snapshot();
     assert_eq!(snap.sequence_gaps_e9004, 1);
     assert!(snap.reconnect_count >= 1);
+    assert!(!telemetry.awaiting_canonical_sync());
     assert!(conns.load(Ordering::SeqCst) >= 2);
 }
 

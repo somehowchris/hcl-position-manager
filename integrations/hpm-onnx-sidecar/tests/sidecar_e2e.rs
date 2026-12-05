@@ -575,3 +575,117 @@ fn deterministic_bps_normalization_and_extreme_inputs_never_fail() -> Result<(),
 
     Ok(())
 }
+
+#[tokio::test]
+async fn d1_20_sidecar_reaps_completed_connections_and_preserves_files_and_live_listeners()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bundle = load_and_verify_manifest(&manifest_path(), &repo_root())?;
+    let runtime = Arc::new(InferenceRuntime::from_verified_manifest(&bundle)?);
+    let tmp = tempfile::tempdir()?;
+
+    // 1. Refuse binding over a pre-existing regular file and preserve its contents intact.
+    let regular_file = tmp.path().join("important.dat");
+    fs::write(&regular_file, b"keep-me-intact")?;
+    let err = SidecarServer::bind(
+        SidecarServerConfig::same_uid(&regular_file),
+        Arc::clone(&runtime),
+    );
+    assert!(
+        matches!(err, Err(SidecarError::Framing(_))),
+        "binding over regular file must fail closed"
+    );
+    assert_eq!(fs::read(&regular_file)?, b"keep-me-intact");
+
+    // 2. Refuse binding over a symlink.
+    let symlink_path = tmp.path().join("link.sock");
+    std::os::unix::fs::symlink(&regular_file, &symlink_path)?;
+    let link_err = SidecarServer::bind(
+        SidecarServerConfig::same_uid(&symlink_path),
+        Arc::clone(&runtime),
+    );
+    assert!(
+        matches!(link_err, Err(SidecarError::Framing(_))),
+        "binding over symlink must fail closed"
+    );
+    assert_eq!(fs::read(&regular_file)?, b"keep-me-intact");
+
+    // 3. Clean up a stale dead socket file (ECONNREFUSED) before binding.
+    let stale_sock = tmp.path().join("stale.sock");
+    {
+        let dead = std::os::unix::net::UnixListener::bind(&stale_sock)?;
+        drop(dead);
+    }
+    assert!(stale_sock.exists());
+
+    // 4. Bind live server over stale socket, verify second bind refuses to replace live listener.
+    let server = SidecarServer::bind(
+        SidecarServerConfig::same_uid(&stale_sock),
+        Arc::clone(&runtime),
+    )?;
+    let tracked = server.tracked_task_counter();
+
+    let live_conflict = SidecarServer::bind(
+        SidecarServerConfig::same_uid(&stale_sock),
+        Arc::clone(&runtime),
+    );
+    assert!(
+        matches!(
+            live_conflict,
+            Err(SidecarError::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::AddrInUse
+        ),
+        "binding over a live listener must fail with AddrInUse"
+    );
+    assert!(stale_sock.exists(), "live socket file must remain intact");
+
+    // 5. Repeated connect/request/disconnect cycles while serving MUST reap JoinSet continuously!
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { server.serve(shutdown_rx).await });
+
+    for cycle in 1u64..=32u64 {
+        let mut client = SidecarClient::connect(&stale_sock).await?;
+        let resp = client.health_check(cycle).await?;
+        assert_eq!(resp.nonce, cycle);
+        drop(client);
+    }
+
+    // Allow the accept loop to reap the final disconnected handler task.
+    for _ in 0..50 {
+        if tracked.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        tracked.load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "JoinSet must reap completed connection tasks continuously while serving"
+    );
+
+    let _ = shutdown_tx.send(true);
+    handle.await??;
+    assert!(
+        !stale_sock.exists(),
+        "inode-verified cleanup must remove own socket on shutdown"
+    );
+
+    // 6. Inode-verified Drop MUST NOT remove a replacement file/socket at the same path.
+    let swap_sock = tmp.path().join("swap.sock");
+    let first = SidecarServer::bind(
+        SidecarServerConfig::same_uid(&swap_sock),
+        Arc::clone(&runtime),
+    )?;
+    fs::remove_file(&swap_sock)?;
+    let replacement = SidecarServer::bind(
+        SidecarServerConfig::same_uid(&swap_sock),
+        Arc::clone(&runtime),
+    )?;
+    drop(first);
+    assert!(
+        swap_sock.exists(),
+        "dropping old server must NOT delete replacement socket with different inode"
+    );
+    drop(replacement);
+    assert!(!swap_sock.exists());
+
+    Ok(())
+}

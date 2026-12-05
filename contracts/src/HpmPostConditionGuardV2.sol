@@ -409,20 +409,29 @@ contract HpmPostConditionGuardV2 is HpmPostConditionGuard {
     function _staticCallSingleUint(address target, bytes memory callData)
         internal
         view
-        returns (uint256)
+        returns (uint256 word)
     {
         if (target.code.length == 0) {
             revert EmptyContractCode(target);
         }
-        (bool ok, bytes memory ret) = target.staticcall(callData);
+        bool ok;
+        uint256 retLen;
+        /// @solidity memory-safe-assembly
+        assembly {
+            ok := staticcall(gas(), target, add(callData, 0x20), mload(callData), 0, 0)
+            retLen := returndatasize()
+        }
         if (!ok) {
             revert StaticCallFailed(target);
         }
-        uint256 retLen = ret.length;
         if (retLen != 32) {
             revert StaticCallInvalidReturnDataLength(target, retLen);
         }
-        return abi.decode(ret, (uint256));
+        /// @solidity memory-safe-assembly
+        assembly {
+            returndatacopy(0x00, 0, 32)
+            word := mload(0x00)
+        }
     }
 
     function _staticCallWord(address target, bytes calldata callData, uint16 wordOffset)
@@ -436,11 +445,18 @@ contract HpmPostConditionGuardV2 is HpmPostConditionGuard {
         if (target.code.length == 0) {
             revert EmptyContractCode(target);
         }
-        (bool ok, bytes memory ret) = target.staticcall(callData);
+        bool ok;
+        uint256 retLen;
+        /// @solidity memory-safe-assembly
+        assembly {
+            let ptr := mload(0x40)
+            calldatacopy(ptr, callData.offset, callData.length)
+            ok := staticcall(gas(), target, ptr, callData.length, 0, 0)
+            retLen := returndatasize()
+        }
         if (!ok) {
             revert StaticCallFailed(target);
         }
-        uint256 retLen = ret.length;
         if (retLen == 0 || (retLen & 31) != 0) {
             revert StaticCallInvalidReturnDataLength(target, retLen);
         }
@@ -448,8 +464,10 @@ contract HpmPostConditionGuardV2 is HpmPostConditionGuard {
         if (retLen < byteOffset + 32) {
             revert StaticCallReturnDataOutOfBounds(target, wordOffset, retLen);
         }
-        assembly ("memory-safe") {
-            word := mload(add(add(ret, 0x20), byteOffset))
+        /// @solidity memory-safe-assembly
+        assembly {
+            returndatacopy(0x00, byteOffset, 32)
+            word := mload(0x00)
         }
     }
 

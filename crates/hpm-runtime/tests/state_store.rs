@@ -3653,3 +3653,53 @@ fn state_store_backfills_secondary_indexes_when_opening_legacy_v1_db() {
         .verify_invariants()
         .expect("invariants hold after drop_reorged");
 }
+
+#[test]
+fn state_store_rebuilds_missing_index_table_when_index_version_marker_is_current() {
+    const IDX_ACTIVE_RUNS: TableDefinition<'_, &[u8; 52], ()> =
+        TableDefinition::new("idx_active_runs");
+
+    let fixture = Fixture::new();
+    let active_run = apply_run(run_id(0x81), HOLDER, 1);
+    {
+        let store = fixture.open();
+        store.begin_run(&active_run).expect("begin active run");
+    }
+
+    // Delete ONLY `idx_active_runs` while preserving `meta.index_version` and every other table.
+    {
+        let db = redb::Database::open(&fixture.path).expect("raw open");
+        let txn = db.begin_write().expect("raw write");
+        {
+            let meta = txn.open_table(RAW_META).expect("open meta");
+            assert!(
+                meta.get("index_version")
+                    .expect("read index_version")
+                    .is_some(),
+                "index_version marker must remain intact for this regression test"
+            );
+        }
+        assert!(
+            txn.delete_table(IDX_ACTIVE_RUNS)
+                .expect("delete idx_active_runs"),
+            "idx_active_runs must exist before targeted deletion"
+        );
+        txn.commit().expect("commit targeted index deletion");
+    }
+
+    // Reopening must detect the missing index table BEFORE create_all, backfill it from `runs`,
+    // and continue rejecting a second open run for the same holder.
+    let store = fixture.open();
+    store
+        .verify_invariants()
+        .expect("rebuilt store must satisfy all primary/index invariants");
+    let duplicate = apply_run(run_id(0x82), HOLDER, 1);
+    assert!(
+        matches!(
+            store.begin_run(&duplicate),
+            Err(StateError::RunActive { holder, active })
+                if holder == HOLDER && active == active_run.run
+        ),
+        "rebuilt idx_active_runs must reject a second open run for the same holder"
+    );
+}

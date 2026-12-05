@@ -1520,6 +1520,151 @@ pub(crate) fn require_makina_authorization(
         })
 }
 
+/// Verifies full Makina Weiroll `FC-03` constraints, slot-index bitmap, Merkle leaf & proof root
+/// match (including paired accounting instruction for `managePosition`), and dispatch invariants,
+/// returning the exact ABI-encoded outer envelope byte length without materializing the envelope
+/// buffer.
+#[expect(
+    clippy::too_many_lines,
+    reason = "mirrors encode_makina_program authorization checks with closed-form ABI sizing"
+)]
+pub(crate) fn verify_makina_program_and_estimate_len(
+    calls: CallList<'_>,
+    ctx: &MakinaContext,
+    policy: &LoweringPolicy,
+) -> Result<usize, LoweringError> {
+    if ctx.expected_root.is_zero() {
+        return Err(LoweringError::MakinaAuthorizationMissing {
+            code: DiagCode::E5015,
+        });
+    }
+    let encoded =
+        compile_weiroll_program_for_dialect_list(calls, WeirollDialect::MakinaVerifiedVm, policy)?;
+    let checked_bitmap = compute_slot_index_bitmap(&encoded.commitments, encoded.state.len())?;
+    let merkle_leaf = compute_makina_leaf(
+        &ctx.metadata,
+        &encoded.commands,
+        &encoded.state,
+        checked_bitmap,
+    )?;
+    let computed_root = compute_merkle_root_from_proof(merkle_leaf, &ctx.merkle_proof);
+    if computed_root != ctx.expected_root {
+        return Err(LoweringError::MerkleRootMismatch {
+            code: DiagCode::E5015,
+            expected_root: ctx.expected_root,
+            computed_root,
+        });
+    }
+    let state_tail_bytes = StateSlots::Bytes(&encoded.state).tail_bytes();
+    match &ctx.metadata {
+        MakinaInstructionMetadata::MediciV1 => {
+            // 4B selector + 128B head + 3*32B array lens + (cmds + state + proof)*32B + state tails
+            Ok(228usize
+                .saturating_add(
+                    encoded
+                        .commands
+                        .len()
+                        .saturating_add(encoded.state.len())
+                        .saturating_add(ctx.merkle_proof.len())
+                        .saturating_mul(32),
+                )
+                .saturating_add(state_tail_bytes))
+        }
+        MakinaInstructionMetadata::MakinaCoreV2 {
+            position_id,
+            is_debt,
+            instruction_type,
+            affected_tokens,
+            position_tokens,
+            dispatch,
+            ..
+        }
+        | MakinaInstructionMetadata::MakinaX {
+            position_id,
+            is_debt,
+            instruction_type,
+            affected_tokens,
+            position_tokens,
+            dispatch,
+            ..
+        } => {
+            if dispatch.expected_instruction_type() != *instruction_type {
+                return Err(LoweringError::InvalidCallSpec(format!(
+                    "Makina instruction_type {instruction_type:?} does not match dispatch {:?}",
+                    dispatch.expected_instruction_type()
+                )));
+            }
+            let primary_size = caliber_instruction_abi_size(
+                affected_tokens.len(),
+                position_tokens.len(),
+                encoded.commands.len(),
+                encoded.state.len(),
+                state_tail_bytes,
+                ctx.merkle_proof.len(),
+            );
+            match dispatch {
+                MakinaDispatchSpec::AccountForPosition => Ok(36usize.saturating_add(primary_size)),
+                MakinaDispatchSpec::ManagePosition { paired_accounting } => {
+                    let acct_size = if let Some(paired) = paired_accounting.as_ref() {
+                        let debt_kind = if *is_debt {
+                            DebtPositionKind::Debt
+                        } else {
+                            DebtPositionKind::Asset
+                        };
+                        verify_paired_accounting(
+                            *position_id,
+                            debt_kind,
+                            paired,
+                            ctx.expected_root,
+                            policy,
+                        )?;
+                        let paired_state_tail = StateSlots::Bytes(&paired.state).tail_bytes();
+                        caliber_instruction_abi_size(
+                            paired.affected_tokens.len(),
+                            paired.position_tokens.len(),
+                            paired.commands.len(),
+                            paired.state.len(),
+                            paired_state_tail,
+                            paired.merkle_proof.len(),
+                        )
+                    } else {
+                        caliber_instruction_abi_size(0, 0, 0, 0, 0, 0)
+                    };
+                    Ok(68usize
+                        .saturating_add(primary_size)
+                        .saturating_add(acct_size))
+                }
+                MakinaDispatchSpec::Harvest { swap_orders } => {
+                    if swap_orders.iter().any(|order| {
+                        !order.input_amount.is_zero() && order.min_output_amount.is_zero()
+                    }) {
+                        return Err(LoweringError::PolicyViolation {
+                            code: DiagCode::E5005,
+                            detail: String::from(
+                                "Makina Harvest swap order with nonzero input requires a positive min_output_amount floor",
+                            ),
+                        });
+                    }
+                    let orders_tails = swap_orders.iter().fold(0usize, |acc, order| {
+                        acc.saturating_add(224)
+                            .saturating_add(abi_padded_len(order.data.len()))
+                    });
+                    let orders_size = 32usize
+                        .saturating_add(swap_orders.len().saturating_mul(32))
+                        .saturating_add(orders_tails);
+                    Ok(68usize
+                        .saturating_add(primary_size)
+                        .saturating_add(orders_size))
+                }
+                MakinaDispatchSpec::ManageFlashLoan { .. } => Err(LoweringError::InvalidCallSpec(
+                    "manageFlashLoan cannot be dispatched as a standalone top-level transaction; invoke it inside an active flash-loan callback initiated by managePosition (M1)"
+                        .to_owned(),
+                )),
+            }
+        }
+    }
+}
+
 pub(crate) fn encode_makina_program(
     calls: CallList<'_>,
     dialect: MakinaDialect,

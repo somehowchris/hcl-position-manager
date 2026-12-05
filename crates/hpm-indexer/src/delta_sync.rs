@@ -122,8 +122,9 @@ pub enum NonLogRefreshMode {
     /// including blocks with zero emitted logs).
     #[default]
     EveryBlock,
-    /// Only re-queries non-log pools whose contract address (or backing Balancer Vault address,
-    /// for Balancer pools) emitted at least one canonical log in the current block.
+    /// Only re-queries non-log pools whose contract address (or backing Balancer Vault address
+    /// for Balancer pools, or SY token address for Pendle markets) emitted at least one canonical
+    /// log (of any event topic) in the current block.
     TouchedByLogsOnly,
 }
 
@@ -486,6 +487,7 @@ impl<'a> DeltaSyncEngine<'a> {
                     self.fetch_and_merge_new_pool_logs(
                         chain,
                         remaining_headers,
+                        &lookup,
                         &new_watch_addrs,
                         &mut logs_by_block,
                     )
@@ -551,6 +553,10 @@ impl<'a> DeltaSyncEngine<'a> {
         Ok(FactoryWatch { factories, venues })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "pins canonical headers, splits TouchedByLogsOnly non-log emitters from topic-filtered pools, and verifies log parity"
+    )]
     async fn fetch_verified_headers_and_logs(
         &self,
         chain: Chain,
@@ -596,15 +602,44 @@ impl<'a> DeltaSyncEngine<'a> {
             }
 
             // 2. Fetch logs AFTER canonical headers are pinned.
-            let watched = lookup.watched_addresses();
-            let raw_logs = if watched.is_empty() {
-                Vec::new()
-            } else {
-                let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
-                scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                scan_req.addresses = watched;
-                scan_req.topics[0] = Some(delta_sync_topic0s());
-                self.client.get_logs_adaptive(&scan_req).await?
+            let raw_logs = match self.non_log_refresh_mode {
+                NonLogRefreshMode::EveryBlock => {
+                    let watched = lookup.watched_addresses();
+                    if watched.is_empty() {
+                        Vec::new()
+                    } else {
+                        let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
+                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                        scan_req.addresses = watched;
+                        scan_req.topics[0] = Some(delta_sync_topic0s());
+                        self.client.get_logs_adaptive(&scan_req).await?
+                    }
+                }
+                NonLogRefreshMode::TouchedByLogsOnly => {
+                    // Non-log emitters (CurveNg, Balancer pools/vaults, Pendle markets/SY tokens,
+                    // ERC-4626 vaults) can mutate state via arbitrary events outside
+                    // `delta_sync_topic0s()` (e.g., ERC-4626 strategy-report events or Pendle SY
+                    // yield accrual). Scan those emitters without a `topic0` filter while keeping
+                    // the `delta_sync_topic0s()` filter for purely log-reconstructible addresses.
+                    let non_log_addrs = lookup.non_log_emitter_addresses();
+                    let log_only_addrs = lookup.log_only_watched_addresses();
+                    let mut combined = Vec::new();
+                    if !log_only_addrs.is_empty() {
+                        let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
+                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                        scan_req.addresses = log_only_addrs;
+                        scan_req.topics[0] = Some(delta_sync_topic0s());
+                        combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
+                    }
+                    if !non_log_addrs.is_empty() {
+                        let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
+                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                        scan_req.addresses = non_log_addrs;
+                        scan_req.topics[0] = None;
+                        combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
+                    }
+                    combined
+                }
             };
             let logs_by_block = group_canonical_logs_by_block(raw_logs);
 
@@ -1013,6 +1048,7 @@ impl<'a> DeltaSyncEngine<'a> {
         &self,
         chain: Chain,
         remaining_headers: &[SnapshotHeader],
+        lookup: &PoolAddressLookup,
         new_watch_addrs: &[Address],
         logs_by_block: &mut BTreeMap<u64, Vec<Log>>,
     ) -> Result<(), IndexerError> {
@@ -1024,12 +1060,45 @@ impl<'a> DeltaSyncEngine<'a> {
         if new_watch_addrs.is_empty() {
             return Ok(());
         }
-        let mut scan_req =
-            LogScanRequest::new(chain, first_hdr.block_number, last_hdr.block_number);
-        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-        scan_req.addresses = new_watch_addrs.to_vec();
-        scan_req.topics[0] = Some(delta_sync_topic0s());
-        let raw_logs = self.client.get_logs_adaptive(&scan_req).await?;
+        let raw_logs = match self.non_log_refresh_mode {
+            NonLogRefreshMode::EveryBlock => {
+                let mut scan_req =
+                    LogScanRequest::new(chain, first_hdr.block_number, last_hdr.block_number);
+                scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                scan_req.addresses = new_watch_addrs.to_vec();
+                scan_req.topics[0] = Some(delta_sync_topic0s());
+                self.client.get_logs_adaptive(&scan_req).await?
+            }
+            NonLogRefreshMode::TouchedByLogsOnly => {
+                let mut log_only_addrs = Vec::new();
+                let mut non_log_addrs = Vec::new();
+                for &addr in new_watch_addrs {
+                    if lookup.is_non_log_emitter(addr) {
+                        non_log_addrs.push(addr);
+                    } else {
+                        log_only_addrs.push(addr);
+                    }
+                }
+                let mut combined = Vec::new();
+                if !log_only_addrs.is_empty() {
+                    let mut scan_req =
+                        LogScanRequest::new(chain, first_hdr.block_number, last_hdr.block_number);
+                    scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                    scan_req.addresses = log_only_addrs;
+                    scan_req.topics[0] = Some(delta_sync_topic0s());
+                    combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
+                }
+                if !non_log_addrs.is_empty() {
+                    let mut scan_req =
+                        LogScanRequest::new(chain, first_hdr.block_number, last_hdr.block_number);
+                    scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                    scan_req.addresses = non_log_addrs;
+                    scan_req.topics[0] = None;
+                    combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
+                }
+                combined
+            }
+        };
 
         self.client.verify_header_canonical(last_hdr).await?;
         let mut expected_hash_by_block: HashMap<u64, B256> =
@@ -2759,6 +2828,7 @@ struct PoolAddressLookup {
     balancer: HashMap<Address, u32>,
     balancer_vaults: Vec<Address>,
     pendle: HashMap<Address, u32>,
+    pendle_sy_tokens: Vec<Address>,
     erc4626: HashMap<Address, u32>,
     watched_factories: HashMap<Address, PoolKindTag>,
 }
@@ -2866,6 +2936,10 @@ async fn fetch_header_batch(
 }
 
 impl PoolAddressLookup {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "indexes all 9 pool families plus Balancer vaults, Pendle SY tokens, and watched factories in one snapshot pass"
+    )]
     fn from_snapshot(
         snap: &PoolSnapshot,
         refresh_meta: &HashMap<Address, PoolRefreshMeta>,
@@ -2942,9 +3016,29 @@ impl PoolAddressLookup {
             }
         }
         let mut pendle = HashMap::with_capacity(snap.pendle.addresses.len());
-        for (idx, addr) in snap.pendle.addresses.iter().enumerate() {
+        let mut pendle_sy_tokens = Vec::new();
+        for (idx, (&pool_id, addr)) in snap
+            .pendle
+            .pool_ids
+            .iter()
+            .zip(snap.pendle.addresses.iter())
+            .enumerate()
+        {
             if let Ok(r) = u32::try_from(idx) {
                 pendle.insert(addr.to_address(), r);
+            }
+            // Canonical Pendle CSR token order is `[PT, SY]` -> index 1 is `SY`.
+            if let Some(sy_tid) = snap
+                .csr
+                .tokens_for_pool(pool_id)
+                .and_then(|toks| toks.get(1).copied())
+                && let Ok(sy_idx) = usize::try_from(sy_tid.0)
+                && let Some(token) = snap.tokens.get(sy_idx)
+            {
+                let sy_addr = token.address.to_address();
+                if !pendle_sy_tokens.contains(&sy_addr) {
+                    pendle_sy_tokens.push(sy_addr);
+                }
             }
         }
         let mut erc4626 = HashMap::with_capacity(snap.erc4626.vault_addresses.len());
@@ -2968,6 +3062,7 @@ impl PoolAddressLookup {
             balancer,
             balancer_vaults,
             pendle,
+            pendle_sy_tokens,
             erc4626,
             watched_factories,
         })
@@ -2985,6 +3080,7 @@ impl PoolAddressLookup {
                 .saturating_add(self.balancer.len())
                 .saturating_add(self.balancer_vaults.len())
                 .saturating_add(self.pendle.len())
+                .saturating_add(self.pendle_sy_tokens.len())
                 .saturating_add(self.erc4626.len())
                 .saturating_add(self.watched_factories.len()),
         );
@@ -2997,8 +3093,61 @@ impl PoolAddressLookup {
         set.extend(self.balancer.keys().copied());
         set.extend(self.balancer_vaults.iter().copied());
         set.extend(self.pendle.keys().copied());
+        set.extend(self.pendle_sy_tokens.iter().copied());
         set.extend(self.erc4626.keys().copied());
         set.extend(self.watched_factories.keys().copied());
+        set.sort_unstable();
+        set.dedup();
+        set
+    }
+
+    fn is_non_log_emitter(&self, addr: Address) -> bool {
+        self.curve_ng.contains_key(&addr)
+            || self.balancer.contains_key(&addr)
+            || self.balancer_vaults.contains(&addr)
+            || self.pendle.contains_key(&addr)
+            || self.pendle_sy_tokens.contains(&addr)
+            || self.erc4626.contains_key(&addr)
+    }
+
+    fn non_log_emitter_addresses(&self) -> Vec<Address> {
+        let mut set: Vec<Address> = Vec::with_capacity(
+            self.curve_ng
+                .len()
+                .saturating_add(self.balancer.len())
+                .saturating_add(self.balancer_vaults.len())
+                .saturating_add(self.pendle.len())
+                .saturating_add(self.pendle_sy_tokens.len())
+                .saturating_add(self.erc4626.len()),
+        );
+        set.extend(self.curve_ng.keys().copied());
+        set.extend(self.balancer.keys().copied());
+        set.extend(self.balancer_vaults.iter().copied());
+        set.extend(self.pendle.keys().copied());
+        set.extend(self.pendle_sy_tokens.iter().copied());
+        set.extend(self.erc4626.keys().copied());
+        set.sort_unstable();
+        set.dedup();
+        set
+    }
+
+    fn log_only_watched_addresses(&self) -> Vec<Address> {
+        let mut set: Vec<Address> = Vec::with_capacity(
+            self.uni_v2
+                .len()
+                .saturating_add(self.aero_v2.len())
+                .saturating_add(self.uni_v3.len())
+                .saturating_add(self.aero_cl.len())
+                .saturating_add(self.uni_v4_managers.len())
+                .saturating_add(self.watched_factories.len()),
+        );
+        set.extend(self.uni_v2.keys().copied());
+        set.extend(self.aero_v2.keys().copied());
+        set.extend(self.uni_v3.keys().copied());
+        set.extend(self.aero_cl.keys().copied());
+        set.extend(self.uni_v4_managers.iter().copied());
+        set.extend(self.watched_factories.keys().copied());
+        set.retain(|addr| !self.is_non_log_emitter(*addr));
         set.sort_unstable();
         set.dedup();
         set
@@ -5207,8 +5356,9 @@ fn collect_watch_addresses_for_seed(seed: &PoolSeed, out: &mut BTreeSet<Address>
                 }
             }
         }
-        PoolSeed::Pendle { market, .. } => {
+        PoolSeed::Pendle { market, sy, .. } => {
             out.insert(*market);
+            out.insert(*sy);
         }
         PoolSeed::Erc4626 { vault, .. } => {
             out.insert(*vault);

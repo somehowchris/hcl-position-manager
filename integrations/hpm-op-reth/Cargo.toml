@@ -17,7 +17,10 @@ hpm-domain = { path = "../../crates/hpm-domain" }
 hpm-exex-core = { path = "../../crates/hpm-exex-core" }
 hpm-exex-indexer = { path = "../../crates/hpm-exex-indexer" }
 hpm-exex-sentinel = { path = "../../crates/hpm-exex-sentinel" }
+hpm-indexer = { path = "../../crates/hpm-indexer" }
+hpm-kernel = { path = "../../crates/hpm-kernel" }
 hpm-pool-state = { path = "../../crates/hpm-pool-state" }
+hpm-rpc = { path = "../../crates/hpm-rpc" }
 hpm-sim = { path = "../../crates/hpm-sim" }
 
 # === Pinned Upstream ethereum-optimism/optimism op-reth/v2.10.0 (alloy-* =2.5.0 & revm =43.0.3) ===
@@ -59,6 +62,8 @@ url = "2.5"
 
 [dev-dependencies]
 k256 = { version = "0.13.4", default-features = false, features = ["ecdsa", "sha256"] }
+reth-chain-state = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.7.0-2" }
+reth-chainspec = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.7.0-2" }
 reth-provider = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.7.0-2", features = ["test-utils"] }
 tempfile = "3.20"
 

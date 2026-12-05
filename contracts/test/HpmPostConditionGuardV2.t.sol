@@ -272,6 +272,38 @@ contract MockStateMutatingTarget {
     }
 }
 
+/// @notice Adversarial target that returns or reverts with an arbitrarily large payload
+///         (return-bomb DoS test fixture).
+contract MockReturnBombTarget {
+    uint256 private _bombSize;
+    uint256 private _wordOffset;
+    uint256 private _wordValue;
+    bool private _shouldRevert;
+
+    function configure(uint256 bombSize, uint256 wordOffset, uint256 wordValue, bool shouldRevert)
+        external
+    {
+        _bombSize = bombSize;
+        _wordOffset = wordOffset;
+        _wordValue = wordValue;
+        _shouldRevert = shouldRevert;
+    }
+
+    fallback() external {
+        uint256 size = _bombSize;
+        uint256 byteOffset = _wordOffset << 5;
+        uint256 val = _wordValue;
+        bool doRevert = _shouldRevert;
+        /// @solidity memory-safe-assembly
+        assembly {
+            let ptr := mload(0x40)
+            mstore(add(ptr, byteOffset), val)
+            if doRevert { revert(ptr, size) }
+            return(ptr, size)
+        }
+    }
+}
+
 /// @notice Real contract actor modeling a Safe executing an atomic MultiSend batch with genuine
 ///         `msg.sender` (no caller spoofing).
 contract MockSafeExecutor {
@@ -323,6 +355,7 @@ contract HpmPostConditionGuardV2Test {
     MockRawBytesTarget private rawTargetB;
     MockRevertingTarget private revTarget;
     MockStateMutatingTarget private mutTarget;
+    MockReturnBombTarget private bombTarget;
     MockSafeExecutor private safe;
 
     function setUp() public {
@@ -339,6 +372,7 @@ contract HpmPostConditionGuardV2Test {
         rawTargetB = new MockRawBytesTarget();
         revTarget = new MockRevertingTarget();
         mutTarget = new MockStateMutatingTarget(guard);
+        bombTarget = new MockReturnBombTarget();
         safe = new MockSafeExecutor();
 
         // Fund FUNDED_EOA via a genuine native transfer so it exists in state with empty code.
@@ -1925,5 +1959,132 @@ contract HpmPostConditionGuardV2Test {
             )
         );
         guard.assertPostConditions(b);
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Return-Bomb Bounded-Copy Regression Tests (C1-01)
+    // -------------------------------------------------------------------------
+
+    function _measureDirectZeroBufferStaticCallGas(address target)
+        internal
+        view
+        returns (uint256 gasUsed)
+    {
+        uint256 gasBefore = gasleft();
+        /// @solidity memory-safe-assembly
+        assembly {
+            pop(staticcall(gas(), target, 0, 0, 0, 0))
+        }
+        gasUsed = gasBefore - gasleft();
+    }
+
+    function testReturnBombStaticCallWordReadsSingleWordWithBoundedGas() public {
+        // 512 KiB (16,384 words): copying the entire payload into caller memory costs > 570k gas,
+        // whereas bounded 32-byte returndatacopy into scratch space adds < 25k gas overhead.
+        uint256 bombSize = 512 * 1024;
+        bombTarget.configure(bombSize, 0, 42, false);
+
+        uint256 directGas = _measureDirectZeroBufferStaticCallGas(address(bombTarget));
+        // Tight gas budget: enough for the target + bounded guard overhead, far less than 2x target
+        // memory expansion required if the guard materialized the entire return buffer.
+        uint256 tightBudget = directGas + 120_000;
+        require(tightBudget < directGas * 2, "test budget must exclude full return-data copy");
+
+        guard.assertStaticCallUintLe{gas: tightBudget}(address(bombTarget), hex"12345678", 0, 42);
+        guard.assertStaticCallUintGe{gas: tightBudget}(address(bombTarget), hex"12345678", 0, 42);
+
+        // Non-zero word offset near the start also succeeds under the tight budget.
+        bombTarget.configure(bombSize, 7, 99, false);
+        guard.assertStaticCallUintLe{gas: tightBudget}(address(bombTarget), hex"12345678", 7, 99);
+        guard.assertStaticCallUintGe{gas: tightBudget}(address(bombTarget), hex"12345678", 7, 99);
+
+        // Comparator breach still surfaces its exact custom error without running out of gas.
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuardV2.StaticCallUintAboveMax.selector,
+                address(bombTarget),
+                7,
+                98,
+                99
+            )
+        );
+        guard.assertStaticCallUintLe{gas: tightBudget}(address(bombTarget), hex"12345678", 7, 98);
+    }
+
+    function testReturnBombStaticCallWordRevertingPayloadFailsCleanlyWithBoundedGas() public {
+        uint256 bombSize = 512 * 1024;
+        bombTarget.configure(bombSize, 0, 0, true);
+
+        uint256 directGas = _measureDirectZeroBufferStaticCallGas(address(bombTarget));
+        uint256 tightBudget = directGas + 120_000;
+        require(tightBudget < directGas * 2, "test budget must exclude full revert-data copy");
+
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuardV2.StaticCallFailed.selector, address(bombTarget)
+            )
+        );
+        guard.assertStaticCallUintLe{gas: tightBudget}(address(bombTarget), hex"12345678", 0, 100);
+
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuardV2.StaticCallFailed.selector, address(bombTarget)
+            )
+        );
+        guard.assertStaticCallUintGe{gas: tightBudget}(address(bombTarget), hex"12345678", 0, 0);
+    }
+
+    function testReturnBombStaticCallSingleUintRejectsHugeSuccessAndRevertWithBoundedGas() public {
+        uint256 bombSize = 512 * 1024;
+
+        // Huge successful payload (> 32 bytes) fails closed on returndatasize without copying.
+        bombTarget.configure(bombSize, 0, 10, false);
+        uint256 directSuccessGas = _measureDirectZeroBufferStaticCallGas(address(bombTarget));
+        uint256 tightSuccessBudget = directSuccessGas + 120_000;
+        require(
+            tightSuccessBudget < directSuccessGas * 2,
+            "test budget must exclude full return-data copy"
+        );
+
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuardV2.StaticCallInvalidReturnDataLength.selector,
+                address(bombTarget),
+                bombSize
+            )
+        );
+        guard.assertErc20BalanceAtMost{gas: tightSuccessBudget}(address(bombTarget), ALICE, 100);
+
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuardV2.StaticCallInvalidReturnDataLength.selector,
+                address(bombTarget),
+                bombSize
+            )
+        );
+        guard.assertErc4626ShareRateAtMost{gas: tightSuccessBudget}(address(bombTarget), 1e18, 1e18);
+
+        // Huge reverting payload fails closed on StaticCallFailed without copying revert data.
+        bombTarget.configure(bombSize, 0, 0, true);
+        uint256 directRevertGas = _measureDirectZeroBufferStaticCallGas(address(bombTarget));
+        uint256 tightRevertBudget = directRevertGas + 120_000;
+        require(
+            tightRevertBudget < directRevertGas * 2,
+            "test budget must exclude full revert-data copy"
+        );
+
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuardV2.StaticCallFailed.selector, address(bombTarget)
+            )
+        );
+        guard.assertErc20BalanceAtMost{gas: tightRevertBudget}(address(bombTarget), ALICE, 100);
+
+        HEVM.expectRevert(
+            abi.encodeWithSelector(
+                HpmPostConditionGuardV2.StaticCallFailed.selector, address(bombTarget)
+            )
+        );
+        guard.assertErc4626ShareRateAtMost{gas: tightRevertBudget}(address(bombTarget), 1e18, 1e18);
     }
 }

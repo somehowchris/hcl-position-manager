@@ -17,6 +17,7 @@ hpm-domain = { path = "../../crates/hpm-domain" }
 hpm-exex-core = { path = "../../crates/hpm-exex-core" }
 hpm-exex-indexer = { path = "../../crates/hpm-exex-indexer" }
 hpm-exex-sentinel = { path = "../../crates/hpm-exex-sentinel" }
+hpm-kernel = { path = "../../crates/hpm-kernel" }
 hpm-pool-state = { path = "../../crates/hpm-pool-state" }
 hpm-sim = { path = "../../crates/hpm-sim" }
 

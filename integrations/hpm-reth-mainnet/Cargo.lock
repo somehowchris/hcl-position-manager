@@ -4476,6 +4476,7 @@ dependencies = [
  "hpm-exex-core",
  "hpm-exex-indexer",
  "hpm-exex-sentinel",
+ "hpm-kernel",
  "hpm-pool-state",
  "hpm-sim",
  "reth-chainspec",

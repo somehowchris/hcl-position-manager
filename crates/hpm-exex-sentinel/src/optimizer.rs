@@ -497,6 +497,11 @@ fn validate_optimization_input(input: &ExitOptimizationInput<'_>) -> Result<(), 
             "at least one candidate bid tier is required".to_owned(),
         ));
     }
+    if input.native_price.native_price_base_num.is_zero() {
+        return Err(SentinelError::ProtectPolicyInvalidThresholdBps(
+            "native_price_base_num must be non-zero".to_owned(),
+        ));
+    }
     if input.native_price.native_price_base_den.is_zero() {
         return Err(SentinelError::ProtectPolicyInvalidThresholdBps(
             "native_price_base_den must be non-zero".to_owned(),
@@ -1070,5 +1075,54 @@ policy "protect" "test_shield" {
         .expect("expected catastrophic override Fire");
         assert_eq!(plan.rail, InclusionRail::OptimismFlashblocks200msPga);
         assert!(plan.used_catastrophic_override);
+    }
+
+    #[test]
+    fn zero_native_price_numerator_is_rejected_with_e9101() {
+        let policy = base_policy();
+        let tiers = [BidTierSpec {
+            label: "flashblock_p95",
+            priority_fee_per_gas_wei: 100_000_000,
+            p_incl_bps: 9_700,
+        }];
+        let env = ChainFeeEnvironment::BasePostDenim {
+            l2_base_fee_wei: 50_000_000,
+            da_model: RollupDaModel::OpStack {
+                l1_base_fee_wei: 10_000_000_000,
+                blob_base_fee_wei: 1_000_000_000,
+                base_fee_scalar: 1_368,
+                blob_fee_scalar: 810_949,
+                is_fjord: true,
+                operator_fee_scalar: 100,
+                operator_fee_constant: 100_000,
+            },
+            l1_block_info: None,
+            upgrade: BaseUpgradeId::Denim,
+            block_timestamp: 1_800_000_000,
+        };
+        let zero_quote = NativePriceQuote {
+            native_price_base_num: U256::ZERO,
+            native_price_base_den: U256::from(1_000_000_000_000_000_000u128),
+        };
+        let input = ExitOptimizationInput {
+            policy: &policy,
+            confirmation_tier: ConfirmationTier::Tier1SequencerPreconf,
+            fee_env: &env,
+            native_price: zero_quote,
+            v_pre_base: U256::from(100_000_000_000u64),
+            v_post_unprotected_base: U256::from(60_000_000_000u64),
+            c_slippage_base: U256::from(1_000_000_000u64),
+            forgone_yield_base: U256::from(10_000_000u64),
+            exit_gas_limit: 400_000,
+            reentry_gas_limit: 300_000,
+            exit_tx_rlp: &[0x11u8; 300],
+            p_material_bps: 9_800,
+            l1_bundle_mode: None,
+            bid_tiers: &tiers,
+        };
+
+        let err = optimize_protection_exit(&input)
+            .expect_err("zero native_price_base_num must fail closed");
+        assert_eq!(err.diag_code(), hpm_domain::DiagCode::E9101);
     }
 }

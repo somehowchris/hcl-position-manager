@@ -594,6 +594,12 @@ impl ErpcClient {
         start: u64,
         end: u64,
     ) -> Result<Option<B256>, RpcError> {
+        // Pin the canonical upper-bound header BEFORE issuing any nonce-count probe so that a
+        // mid-probe reorg cannot hide a transaction behind an early `Ok(None)` miss.
+        let anchor = self
+            .fetch_snapshot_header(chain, BlockNumberOrTag::Number(end))
+            .await?;
+
         let (start_prev_count, end_count) = match self
             .fetch_nonce_window_bounds(chain, from, start, end)
             .await
@@ -608,17 +614,16 @@ impl ErpcClient {
         };
 
         if start_prev_count > end_count {
+            self.verify_header_canonical(&anchor).await?;
             return self
                 .find_tx_by_nonce_linear(chain, from, nonce, start, end)
                 .await;
         }
         if end_count <= nonce || start_prev_count > nonce {
+            self.verify_header_canonical(&anchor).await?;
             return Ok(None);
         }
 
-        let anchor = self
-            .fetch_snapshot_header(chain, BlockNumberOrTag::Number(end))
-            .await?;
         let candidate = match self
             .binary_search_nonce_block(
                 chain,
@@ -630,12 +635,7 @@ impl ErpcClient {
             .await?
         {
             NonceSearchOutcome::Candidate(height) => height,
-            NonceSearchOutcome::FallbackLinear => {
-                return self
-                    .find_tx_by_nonce_linear(chain, from, nonce, start, end)
-                    .await;
-            }
-            NonceSearchOutcome::NonMonotonic => {
+            NonceSearchOutcome::FallbackLinear | NonceSearchOutcome::NonMonotonic => {
                 self.verify_header_canonical(&anchor).await?;
                 return self
                     .find_tx_by_nonce_linear(chain, from, nonce, start, end)

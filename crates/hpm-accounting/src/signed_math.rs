@@ -268,12 +268,7 @@ pub fn checked_mul_div_u256_val(
 }
 
 /// Two-digit ASCII decimal lookup table (`"00"`, `"01"`, ..., `"99"`).
-const DEC_DIGITS_LUT: [u8; 200] = *b"\
-0001020304050607080910111213141516171819\
-2021222324252627282930313233343536373839\
-4041424344454647484950515253545556575859\
-6061626364656667686970717273747576777879\
-8081828384858687888990919293949596979899";
+const DEC_DIGITS_LUT: [u8; 200] = *b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
 #[inline]
 fn write_u64_digits_backwards(mut val: u64, buf: &mut [u8; 78], mut pos: usize) -> usize {
@@ -658,6 +653,17 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dec_digits_lut_encodes_all_hundred_pairs() {
+        for n in 0usize..100usize {
+            let expected = format!("{n:02}");
+            let pair = DEC_DIGITS_LUT
+                .get(n * 2..n * 2 + 2)
+                .expect("pair in bounds");
+            assert_eq!(pair, expected.as_bytes(), "DEC_DIGITS_LUT mismatch at {n}");
         }
     }
 }

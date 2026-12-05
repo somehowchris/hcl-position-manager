@@ -72,7 +72,8 @@ RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 SystemCallArchitectures=native
-SystemCallFilter=@system-service ~@network-io ~@mount ~@privileged ~@resources ~@reboot ~@swap ~@module ~@debug
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @module @debug @cpu-emulation @obsolete @raw-io
 SystemCallErrorNumber=EPERM
 
 [Install]

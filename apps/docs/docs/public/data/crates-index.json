@@ -103,7 +103,7 @@
       "public_api_counts": {
         "consts": 15,
         "enums": 10,
-        "functions": 69,
+        "functions": 70,
         "structs": 84,
         "traits": 0,
         "type_aliases": 0
@@ -335,13 +335,14 @@
         "compute_gate_certificate_digest",
         "compute_guardian_caliber_v2_leaf",
         "compute_guardian_medici_v1_leaf",
+        "compute_plan_approval_digest",
+        "compute_registered_exit_plan_digest",
         "compute_safe_eip712_tx_hash",
-        "decode_and_recover_eip1559_raw_rlp",
-        "diag_code_to_u16",
-        "executable_row"
+        "compute_sealed_executable_id"
       ],
       "key_structs": [
         "ActiveBundleRecord",
+        "ActiveL2ExitRecord",
         "AuthorisedAttempt",
         "BackfillLegacyBroadcastRequest",
         "BackfillPendingTxRequest",
@@ -349,18 +350,17 @@
         "BroadcastReceipt",
         "BroadcastedTx",
         "Broadcaster",
-        "Eip1559FeeParams",
-        "ExecutableAuthorization",
-        "ExecutableRecord",
-        "ExecutionJournal"
+        "BundleCancelResult",
+        "BundleCancelTarget",
+        "Eip1559FeeParams"
       ],
       "name": "hpm-exec",
       "public_api_counts": {
         "consts": 7,
-        "enums": 24,
-        "functions": 32,
-        "structs": 46,
-        "traits": 0,
+        "enums": 28,
+        "functions": 40,
+        "structs": 55,
+        "traits": 1,
         "type_aliases": 0
       },
       "rustdoc_path": "/rustdoc/hpm_exec/index.html",
@@ -465,21 +465,21 @@
         "BlockStateDeltaHeader",
         "BundleDiffView",
         "CanonicalBlockFrame",
+        "CommittedBlockTransition",
         "CommittedReceiptLog",
         "DeployedCodeDiff",
         "DiscoveredEntityEvent",
         "DualLaneChannel",
         "DualLaneReceiver",
         "DualLaneSender",
-        "ExExCheckpoint",
-        "GuardianIntentVerifier"
+        "ExExCheckpoint"
       ],
       "name": "hpm-exex-core",
       "public_api_counts": {
         "consts": 57,
-        "enums": 22,
+        "enums": 23,
         "functions": 25,
-        "structs": 38,
+        "structs": 39,
         "traits": 0,
         "type_aliases": 1
       },
@@ -512,35 +512,35 @@
         "block_header_to_snapshot_header",
         "build_pool_addr_index",
         "bytecode_keccak256",
+        "cctp_domain_to_chain_id",
+        "cctp_v2_correlation_key",
         "chainlink_answer_updated_topic",
         "classify_static_proxy_kind",
         "compute_deviation_bps_u256",
         "compute_entity_key",
         "compute_share_price_wad",
-        "decode_balancer_v3_packed_balance",
-        "decode_cctp_used_nonce",
-        "decode_clmm_tick_words"
+        "decode_balancer_v3_packed_balance"
       ],
       "key_structs": [
         "BlockExtractionResult",
         "BridgeBlockOutcome",
         "BridgeBlockUndo",
         "BridgeCorridorState",
+        "BridgeIndexerStateSnapshot",
         "BridgeStateIndexer",
         "BridgeStateSnapshot",
         "Channel1Signal",
         "Channel2Signal",
         "Channel3Candidate",
         "Channel3TraceResult",
-        "CreatedContractSignal",
-        "DecodedBalancerV3Balance"
+        "CreatedContractSignal"
       ],
       "name": "hpm-exex-indexer",
       "public_api_counts": {
-        "consts": 59,
+        "consts": 63,
         "enums": 12,
-        "functions": 49,
-        "structs": 59,
+        "functions": 52,
+        "structs": 66,
         "traits": 0,
         "type_aliases": 1
       },
@@ -570,8 +570,8 @@
         "CoinbaseBaitProbeStatus",
         "CounterfactualTxInput",
         "DirectHitReason",
-        "ExitOptimizationOutcome",
-        "ExitRecipientTarget"
+        "DispatchFailureDisposition",
+        "ExitOptimizationOutcome"
       ],
       "key_functions": [
         "apply_onnx_verdict_policy",
@@ -603,10 +603,10 @@
       ],
       "name": "hpm-exex-sentinel",
       "public_api_counts": {
-        "consts": 25,
-        "enums": 29,
-        "functions": 31,
-        "structs": 67,
+        "consts": 33,
+        "enums": 32,
+        "functions": 34,
+        "structs": 71,
         "traits": 0,
         "type_aliases": 0
       },
@@ -988,14 +988,15 @@
     {
       "key_enums": [
         "ArbitrumOrderingMode",
+        "CanonicalSyncReason",
         "DecodedNitroTx",
         "L1MessageKind",
         "L2MessageKind",
         "NitroAdapterError",
         "NitroEndpointPolicy",
         "NitroFeedSourceKind",
-        "SenderRecoveryMode",
-        "SignatureHashMode"
+        "NitroPreconfSyncState",
+        "SenderRecoveryMode"
       ],
       "key_functions": [
         "address_from_verifying_key",
@@ -1028,9 +1029,9 @@
       "name": "hpm-nitro-adapter",
       "public_api_counts": {
         "consts": 31,
-        "enums": 9,
-        "functions": 31,
-        "structs": 34,
+        "enums": 11,
+        "functions": 32,
+        "structs": 36,
         "traits": 0,
         "type_aliases": 0
       },
@@ -1411,8 +1412,8 @@
         "decode_revert_data",
         "default_void_return_erc20_allowlist",
         "derive_subblock_overlay",
-        "encode_placeholder_eip1559_envelope",
-        "erc20_approval_topic"
+        "derive_subblock_overlay_with_system_context",
+        "encode_placeholder_eip1559_envelope"
       ],
       "key_structs": [
         "AccountStorageOverlay",
@@ -1423,17 +1424,17 @@
         "BaseScheduleEvidence",
         "BaseSimContext",
         "BaseUpgradeSchedule",
+        "BlockStartSystemContext",
         "CallFrame",
         "CertifiedWaveSpendAttestation",
-        "CoWStateDelta",
-        "ContractVerificationSpec"
+        "CoWStateDelta"
       ],
       "name": "hpm-sim",
       "public_api_counts": {
         "consts": 40,
         "enums": 25,
-        "functions": 30,
-        "structs": 47,
+        "functions": 31,
+        "structs": 48,
         "traits": 1,
         "type_aliases": 0
       },
@@ -1494,6 +1495,6 @@
       ]
     }
   ],
-  "first_party_pub_traits": 5,
+  "first_party_pub_traits": 6,
   "schema_version": "1.0.0"
 }

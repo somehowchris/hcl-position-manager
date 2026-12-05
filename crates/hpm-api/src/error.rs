@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use axum::Json;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use hpm_domain::{DiagCode, Diagnostic, SCHEMA_VERSION};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -115,6 +115,17 @@ pub enum ApiError {
     PayloadTooLarge {
         /// Maximum allowed bytes.
         max_bytes: usize,
+        /// Request path.
+        instance: String,
+        /// Active trace ID.
+        trace_id: String,
+    },
+    /// Request `Content-Type` header is missing or not a supported JSON media type
+    /// (`415 Unsupported Media Type`).
+    #[error("unsupported media type: {detail}")]
+    UnsupportedMediaType {
+        /// Sanitized detail message.
+        detail: String,
         /// Request path.
         instance: String,
         /// Active trace ID.
@@ -301,6 +312,22 @@ impl ApiError {
                     ),
                 )
             }
+            Self::UnsupportedMediaType {
+                detail,
+                instance,
+                trace_id,
+            } => (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                build_problem(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    DiagCode::E1003,
+                    "Unsupported Media Type",
+                    detail.as_str(),
+                    instance,
+                    trace_id,
+                    &[],
+                ),
+            ),
             Self::ZeroCustodyViolation { instance, trace_id } => {
                 let mut problem = build_problem(
                     StatusCode::BAD_REQUEST,
@@ -723,6 +750,74 @@ impl<'de> Visitor<'de> for ZeroCustodyScanner<'_> {
         }
         Ok(())
     }
+}
+
+/// Returns `true` iff `headers` carries a JSON `Content-Type` matching Axum's `Json` extractor
+/// (`application/json` or `application/*+json`, with optional RFC 9110 media-type parameters such
+/// as `; charset=utf-8`).
+#[must_use]
+pub fn has_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let mut segments = raw.split(';');
+    let Some(essence) = segments.next().map(str::trim) else {
+        return false;
+    };
+    let Some((media_type, subtype)) = essence.split_once('/') else {
+        return false;
+    };
+    if !media_type.eq_ignore_ascii_case("application") {
+        return false;
+    }
+    let is_tchar = |b: u8| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    };
+    if subtype.is_empty() || !subtype.bytes().all(is_tchar) {
+        return false;
+    }
+    let subtype_is_json = subtype.eq_ignore_ascii_case("json")
+        || subtype.rsplit_once('+').is_some_and(|(prefix, suffix)| {
+            !prefix.is_empty() && suffix.eq_ignore_ascii_case("json")
+        });
+    if !subtype_is_json {
+        return false;
+    }
+    for param in segments {
+        let trimmed = param.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = trimmed.split_once('=') else {
+            return false;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || value.is_empty() || !name.bytes().all(is_tchar) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Streams raw JSON `bytes` to detect forbidden secret-material keys without allocating a DOM
@@ -1949,13 +2044,25 @@ mod zero_custody_scanner_tests {
         }
     }
 
+    fn json_unicode_escape(ch: u8) -> String {
+        format!("{}u{:04x}", '\\', u32::from(ch))
+    }
+
     #[test]
     fn streaming_scanner_rejects_escaped_keys_deeply_nested_objects_and_arrays() {
+        let escaped_underscore_key = format!(
+            r#"{{"source":"ok","private{}key":"0xdead"}}"#,
+            json_unicode_escape(b'_')
+        );
+        let escaped_upper_mnemonic = format!(
+            r#"{{"{}NEMONIC":"abandon abandon"}}"#,
+            json_unicode_escape(b'M')
+        );
         let cases = [
             // Unicode-escaped underscore in `private_key`
-            r#"{"source":"ok","private\u005fkey":"0xdead"}"#,
+            escaped_underscore_key.as_str(),
             // Unicode-escaped uppercase letter in `MNEMONIC`
-            r#"{"\u004dNEMONIC":"abandon abandon"}"#,
+            escaped_upper_mnemonic.as_str(),
             // Escaped quote inside key containing `seed`
             r#"{"my\"seed\"field":"abc"}"#,
             // Deeply nested inside arrays of objects
@@ -1971,6 +2078,52 @@ mod zero_custody_scanner_tests {
                 scan_json_bytes_for_forbidden_custody_field(raw.as_bytes()).ok(),
                 Some(CustodyScanOutcome::ForbiddenFieldDetected),
                 "scanner must detect forbidden field in `{raw}`"
+            );
+        }
+    }
+
+    #[test]
+    fn has_json_content_type_matches_axum_json_media_type_rules() {
+        use axum::http::{HeaderMap, HeaderValue, header};
+
+        use super::has_json_content_type;
+
+        assert!(
+            !has_json_content_type(&HeaderMap::new()),
+            "missing Content-Type must be rejected"
+        );
+        for valid in [
+            "application/json",
+            "APPLICATION/JSON",
+            "application/json; charset=utf-8",
+            r#"application/json; charset="utf-8""#,
+            "application/problem+json",
+            "application/vnd.api+json; charset=utf-8",
+        ] {
+            let mut headers = HeaderMap::new();
+            let _ = headers.insert(header::CONTENT_TYPE, HeaderValue::from_str(valid).unwrap());
+            assert!(
+                has_json_content_type(&headers),
+                "expected `{valid}` to be accepted as JSON media type"
+            );
+        }
+        for invalid in [
+            "text/plain",
+            "text/plain; charset=utf-8",
+            "text/json",
+            "application/octet-stream",
+            "application/+json",
+            "application/json extra",
+            "application/json; malformed_param",
+        ] {
+            let mut headers = HeaderMap::new();
+            let _ = headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(invalid).unwrap(),
+            );
+            assert!(
+                !has_json_content_type(&headers),
+                "expected `{invalid}` to be rejected as non-JSON media type"
             );
         }
     }

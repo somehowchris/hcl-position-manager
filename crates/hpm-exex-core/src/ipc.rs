@@ -6,11 +6,12 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, Permissions};
-use std::io::IoSlice;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::io::{self, IoSlice};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use hpm_domain::DiagCode;
 use parking_lot::Mutex;
@@ -476,8 +477,8 @@ pub async fn write_preencoded_hpmx_frame_vectored<W: AsyncWrite + Unpin + Send>(
             writer.write_vectored(&bufs).await?
         };
         if written == 0 {
-            return Err(ExExCoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
+            return Err(ExExCoreError::Io(io::Error::new(
+                io::ErrorKind::WriteZero,
                 "failed to write complete HPMX frame",
             )));
         }
@@ -670,23 +671,31 @@ pub fn verify_peer_cred(
     Ok(identity)
 }
 
-/// Safe-Rust Unix domain socket listener enforcing `0600` socket file permissions and Linux
-/// `SO_PEERCRED` peer UID verification (`SPEC-14 §3.6 & §4.1`, `SPEC-15 §5.4`).
+/// Safe-Rust Unix domain socket listener enforcing `0600` permissions and `SO_PEERCRED` auth.
+///
+/// Refuses pre-existing symlinks, non-socket files, and live listeners on bind, and verifies
+/// filesystem inode `(dev, ino)` before unlinking on cleanup (`SPEC-14 §3.6 & §4.1`, `SPEC-15 §5.4`).
 #[derive(Debug)]
 pub struct SecureUdsListener {
     listener: UnixListener,
     socket_path: PathBuf,
+    socket_dev: u64,
+    socket_ino: u64,
     allowlist: PeerUidAllowlist,
 }
 
 impl SecureUdsListener {
-    /// Binds a Unix domain socket at `socket_path`, refuses pre-existing symlinks, applies strict
-    /// `0600` (`rw-------`) filesystem permissions, and prepares `SO_PEERCRED` verification.
+    /// Binds a Unix domain socket at `socket_path`, refuses pre-existing symlinks, non-socket
+    /// files, and active live listeners, applies strict `0600` (`rw-------`) filesystem
+    /// permissions, records the created socket inode for safe cleanup, and prepares `SO_PEERCRED`
+    /// verification.
     ///
     /// # Errors
     ///
-    /// Returns [`ExExCoreError::IpcFraming`] if `socket_path` is a symlink or if post-chmod
-    /// permissions do not match `0600`, or [`ExExCoreError::Io`] on filesystem/socket errors.
+    /// Returns [`ExExCoreError::IpcFraming`] if `socket_path` is a symlink, a non-socket file, or
+    /// if post-chmod permissions do not match `0600`, or [`ExExCoreError::Io`] on filesystem or
+    /// socket errors (including [`std::io::ErrorKind::AddrInUse`] when a live listener is already
+    /// serving at `socket_path`).
     pub fn bind(
         socket_path: impl AsRef<Path>,
         allowlist: PeerUidAllowlist,
@@ -698,21 +707,22 @@ impl SecureUdsListener {
             fs::create_dir_all(parent)?;
         }
 
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() {
-                return Err(ExExCoreError::IpcFraming(format!(
-                    "refusing to bind UDS over symlink {}",
-                    path.display()
-                )));
-            }
-            fs::remove_file(&path)?;
-        }
+        prepare_uds_bind_path(&path)?;
 
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, Permissions::from_mode(0o600))?;
-        let mode = fs::symlink_metadata(&path)?.permissions().mode() & 0o777;
+        let bound_meta = fs::symlink_metadata(&path)?;
+        let mode = bound_meta.permissions().mode() & 0o777;
+        if bound_meta.file_type().is_symlink() || !bound_meta.file_type().is_socket() {
+            return Err(ExExCoreError::IpcFraming(format!(
+                "bound UDS path {} is not a Unix socket",
+                path.display()
+            )));
+        }
+        let socket_dev = bound_meta.dev();
+        let socket_ino = bound_meta.ino();
         if mode != 0o600 {
-            let _ = fs::remove_file(&path);
+            cleanup_inode_verified_socket(&path, socket_dev, socket_ino);
             return Err(ExExCoreError::IpcFraming(format!(
                 "expected UDS permissions 0600 on {}, observed 0{mode:o}",
                 path.display()
@@ -728,6 +738,8 @@ impl SecureUdsListener {
         Ok(Self {
             listener,
             socket_path: path,
+            socket_dev,
+            socket_ino,
             allowlist,
         })
     }
@@ -757,17 +769,75 @@ impl SecureUdsListener {
         Ok((stream, identity))
     }
 
-    /// Explicitly removes the bound Unix socket file from the filesystem.
+    /// Explicitly removes the bound Unix socket file from the filesystem strictly when its
+    /// filesystem inode `(dev, ino)` still matches the socket created by this listener.
     pub fn cleanup_socket(&self) {
-        if self.socket_path.exists() {
-            let _ = fs::remove_file(&self.socket_path);
-        }
+        cleanup_inode_verified_socket(&self.socket_path, self.socket_dev, self.socket_ino);
     }
 }
 
 impl Drop for SecureUdsListener {
     fn drop(&mut self) {
         self.cleanup_socket();
+    }
+}
+
+fn prepare_uds_bind_path(path: &Path) -> Result<(), ExExCoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                return Err(ExExCoreError::IpcFraming(format!(
+                    "refusing to bind UDS over symlink {}",
+                    path.display()
+                )));
+            }
+            if !ft.is_socket() {
+                return Err(ExExCoreError::IpcFraming(format!(
+                    "refusing to unlink non-socket path {} before UDS bind",
+                    path.display()
+                )));
+            }
+            match StdUnixStream::connect(path) {
+                Ok(probe_stream) => {
+                    drop(probe_stream);
+                    Err(ExExCoreError::Io(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "refusing to replace active UDS listener at {}",
+                            path.display()
+                        ),
+                    )))
+                }
+                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                    fs::remove_file(path)?;
+                    Ok(())
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    Err(ExExCoreError::Io(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "refusing to replace busy active UDS listener at {}",
+                            path.display()
+                        ),
+                    )))
+                }
+                Err(err) => Err(ExExCoreError::Io(err)),
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(ExExCoreError::Io(err)),
+    }
+}
+
+fn cleanup_inode_verified_socket(path: &Path, expected_dev: u64, expected_ino: u64) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_socket()
+        && meta.dev() == expected_dev
+        && meta.ino() == expected_ino
+    {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -787,6 +857,32 @@ pub enum BulkSendOutcome {
         /// Cumulative number of coalesced bulk items on this channel.
         total_coalesced: u64,
     },
+}
+
+/// Outcome of non-blocking reliable priority enqueue ([`DualLaneSender::send_priority_or_buffer`]).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed four-outcome priority lane enqueue and resync result"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrioritySendOutcome {
+    /// Delivered directly into the primary `lane_id = 0` channel.
+    Enqueued,
+    /// Primary `lane_id = 0` channel was full; preserved intact in FIFO order inside the bounded
+    /// priority overflow buffer so zero priority alerts or reorgs are lost.
+    BufferedInOverflow {
+        /// Current depth of the bounded priority overflow buffer.
+        overflow_depth: usize,
+    },
+    /// Both the primary priority channel and the bounded overflow buffer were saturated by a
+    /// wedged subscriber: non-priority bulk deltas were evicted, the newest priority item was
+    /// retained, and the subscriber was explicitly flagged `priority_resync_required`.
+    OverflowRequiresResync {
+        /// Cumulative number of priority items displaced past the hard overflow bound.
+        missed_priority_events: u64,
+    },
+    /// Receiver was dropped; channel is closed.
+    Closed,
 }
 
 /// Error returned by non-blocking [`DualLaneSender::try_send_priority`].
@@ -813,6 +909,15 @@ pub enum DualLaneItem<P, B> {
     Priority(P),
     /// Coalesce-on-lag `lane_id = 1` bulk snapshot/delta/discovery item.
     Bulk(B),
+}
+
+#[derive(Debug)]
+struct PriorityOverflowState<P> {
+    capacity: usize,
+    queue: Mutex<VecDeque<P>>,
+    has_pending: AtomicBool,
+    resync_required: AtomicBool,
+    missed_total: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -845,6 +950,13 @@ impl DualLaneChannel {
         let p_cap = priority_capacity.max(1);
         let b_cap = bulk_capacity.max(1);
         let (priority_tx, priority_rx) = mpsc::channel(p_cap);
+        let priority_overflow = Arc::new(PriorityOverflowState {
+            capacity: p_cap,
+            queue: Mutex::new(VecDeque::new()),
+            has_pending: AtomicBool::new(false),
+            resync_required: AtomicBool::new(false),
+            missed_total: AtomicU64::new(0),
+        });
         let bulk = Arc::new(BulkLaneState {
             capacity: b_cap,
             queue: Mutex::new(VecDeque::with_capacity(b_cap.min(1_024))),
@@ -854,11 +966,13 @@ impl DualLaneChannel {
         let sender = DualLaneSender {
             priority_tx,
             priority_capacity: p_cap,
+            priority_overflow: Arc::clone(&priority_overflow),
             bulk: Arc::clone(&bulk),
         };
         let receiver = DualLaneReceiver {
             priority_rx,
             priority_capacity: p_cap,
+            priority_overflow,
             bulk,
         };
         (sender, receiver)
@@ -867,13 +981,14 @@ impl DualLaneChannel {
 
 /// Producer handle for [`DualLaneChannel`].
 ///
-/// `lane_id = 0` (`send_priority` / `try_send_priority`) NEVER drops items; `lane_id = 1`
-/// (`send_bulk`) coalesces the oldest buffered item when lagging (`W9252`) and never blocks the
-/// producer or stalls `lane_id = 0`.
+/// `lane_id = 0` (`send_priority` / `try_send_priority` / `send_priority_or_buffer`) NEVER
+/// silently drops items; `lane_id = 1` (`send_bulk`) coalesces the oldest buffered item when
+/// lagging (`W9252`) and never blocks the producer or stalls `lane_id = 0`.
 #[derive(Debug)]
 pub struct DualLaneSender<P, B> {
     priority_tx: mpsc::Sender<P>,
     priority_capacity: usize,
+    priority_overflow: Arc<PriorityOverflowState<P>>,
     bulk: Arc<BulkLaneState<B>>,
 }
 
@@ -896,6 +1011,23 @@ impl<P, B> DualLaneSender<P, B> {
         self.bulk.coalesced_total.load(Ordering::Relaxed)
     }
 
+    /// Returns `true` iff the paired [`DualLaneReceiver`] has been flagged as requiring resync
+    /// due to sustained priority-lane overflow.
+    #[must_use]
+    pub fn priority_resync_required(&self) -> bool {
+        self.priority_overflow
+            .resync_required
+            .load(Ordering::Acquire)
+    }
+
+    /// Evicts all queued non-priority `lane_id = 1` items, returning how many items were cleared.
+    pub fn clear_bulk(&self) -> usize {
+        let mut guard = self.bulk.queue.lock();
+        let evicted = guard.len();
+        guard.clear();
+        evicted
+    }
+
     /// Enqueues a high-priority `lane_id = 0` item, awaiting backpressure if full — NEVER drops.
     ///
     /// # Errors
@@ -916,6 +1048,119 @@ impl<P, B> DualLaneSender<P, B> {
             mpsc::error::TrySendError::Full(val) => DualLaneTrySendError::Full(val),
             mpsc::error::TrySendError::Closed(val) => DualLaneTrySendError::Closed(val),
         })
+    }
+
+    /// Enqueues a high-priority `lane_id = 0` item without blocking the producer and without EVER
+    /// silently discarding it:
+    /// 1. Fast path: sends directly into the primary `lane_id = 0` channel when no overflow is
+    ///    pending and capacity is available.
+    /// 2. Burst path: preserves FIFO ordering inside the bounded priority overflow buffer (same
+    ///    capacity as the primary lane) and wakes the receiver.
+    /// 3. Sustained saturation path: evicts stale non-priority `lane_id = 1` bulk deltas, retains
+    ///    the newest critical priority event inside the bounded buffer, increments
+    ///    `missed_priority_count`, and explicitly sets `priority_resync_required = true` so the
+    ///    consumer NEVER silently misses an alert or reorg.
+    pub fn send_priority_or_buffer(&self, item: P) -> PrioritySendOutcome {
+        if !self.priority_overflow.has_pending.load(Ordering::Acquire) {
+            match self.priority_tx.try_send(item) {
+                Ok(()) => return PrioritySendOutcome::Enqueued,
+                Err(mpsc::error::TrySendError::Closed(_)) => return PrioritySendOutcome::Closed,
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    return self.enqueue_into_priority_overflow(returned);
+                }
+            }
+        }
+        self.enqueue_into_priority_overflow(item)
+    }
+
+    fn enqueue_into_priority_overflow(&self, item: P) -> PrioritySendOutcome {
+        if self.priority_tx.is_closed() {
+            return PrioritySendOutcome::Closed;
+        }
+        let mut overflow = self.priority_overflow.queue.lock();
+
+        // Drain any buffered overflow items back into the primary mpsc channel first to preserve
+        // strict FIFO ordering whenever the consumer has freed slots.
+        while let Some(front) = overflow.pop_front() {
+            match self.priority_tx.try_send(front) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    overflow.clear();
+                    self.priority_overflow
+                        .has_pending
+                        .store(false, Ordering::Release);
+                    return PrioritySendOutcome::Closed;
+                }
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    overflow.push_front(returned);
+                    break;
+                }
+            }
+        }
+
+        if overflow.is_empty() {
+            match self.priority_tx.try_send(item) {
+                Ok(()) => {
+                    self.priority_overflow
+                        .has_pending
+                        .store(false, Ordering::Release);
+                    return PrioritySendOutcome::Enqueued;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.priority_overflow
+                        .has_pending
+                        .store(false, Ordering::Release);
+                    return PrioritySendOutcome::Closed;
+                }
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    overflow.push_back(returned);
+                    let depth = overflow.len();
+                    self.priority_overflow
+                        .has_pending
+                        .store(true, Ordering::Release);
+                    drop(overflow);
+                    self.bulk.notify.notify_one();
+                    return PrioritySendOutcome::BufferedInOverflow {
+                        overflow_depth: depth,
+                    };
+                }
+            }
+        }
+
+        if overflow.len() < self.priority_overflow.capacity {
+            overflow.push_back(item);
+            let depth = overflow.len();
+            self.priority_overflow
+                .has_pending
+                .store(true, Ordering::Release);
+            drop(overflow);
+            self.bulk.notify.notify_one();
+            return PrioritySendOutcome::BufferedInOverflow {
+                overflow_depth: depth,
+            };
+        }
+
+        // Bounded overflow is completely saturated: evict non-priority bulk deltas, retain the
+        // newest critical priority event, and explicitly flag resync_required!
+        let _ = overflow.pop_front();
+        overflow.push_back(item);
+        self.priority_overflow
+            .has_pending
+            .store(true, Ordering::Release);
+        self.priority_overflow
+            .resync_required
+            .store(true, Ordering::Release);
+        let missed = self
+            .priority_overflow
+            .missed_total
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        drop(overflow);
+        let _ = self.clear_bulk();
+        self.bulk.notify.notify_one();
+        PrioritySendOutcome::OverflowRequiresResync {
+            missed_priority_events: missed,
+        }
     }
 
     /// Enqueues a `lane_id = 1` bulk item without blocking, coalescing the oldest buffered bulk
@@ -970,12 +1215,13 @@ impl DualLaneSender<IndexerIpcEvent, IndexerIpcEvent> {
     }
 }
 
-/// Consumer handle for [`DualLaneChannel`]. Always drains `lane_id = 0` strictly ahead of
-/// `lane_id = 1`.
+/// Consumer handle for [`DualLaneChannel`]. Always drains `lane_id = 0` (primary channel then
+/// bounded priority overflow in strict FIFO order) strictly ahead of `lane_id = 1`.
 #[derive(Debug)]
 pub struct DualLaneReceiver<P, B> {
     priority_rx: mpsc::Receiver<P>,
     priority_capacity: usize,
+    priority_overflow: Arc<PriorityOverflowState<P>>,
     bulk: Arc<BulkLaneState<B>>,
 }
 
@@ -998,18 +1244,56 @@ impl<P, B> DualLaneReceiver<P, B> {
         self.bulk.coalesced_total.load(Ordering::Relaxed)
     }
 
+    /// Returns `true` iff sustained `lane_id = 0` saturation exceeded the bounded priority
+    /// overflow buffer, signaling that this consumer MUST perform a full state resync.
+    #[must_use]
+    pub fn priority_resync_required(&self) -> bool {
+        self.priority_overflow
+            .resync_required
+            .load(Ordering::Acquire)
+    }
+
+    /// Atomically reads and clears the `priority_resync_required` flag.
+    pub fn take_priority_resync_required(&self) -> bool {
+        self.priority_overflow
+            .resync_required
+            .swap(false, Ordering::AcqRel)
+    }
+
+    /// Returns the cumulative number of priority items displaced after saturating both the
+    /// primary priority queue and bounded overflow buffer.
+    #[must_use]
+    pub fn missed_priority_count(&self) -> u64 {
+        self.priority_overflow.missed_total.load(Ordering::Acquire)
+    }
+
     /// Attempts to receive the next available item without awaiting, strictly preferring
     /// `lane_id = 0` over `lane_id = 1`.
     pub fn try_recv(&mut self) -> Option<DualLaneItem<P, B>> {
-        Self::try_recv_split(&mut self.priority_rx, &self.bulk)
+        Self::try_recv_split(&mut self.priority_rx, &self.priority_overflow, &self.bulk)
     }
 
     fn try_recv_split(
         priority_rx: &mut mpsc::Receiver<P>,
+        priority_overflow: &PriorityOverflowState<P>,
         bulk: &BulkLaneState<B>,
     ) -> Option<DualLaneItem<P, B>> {
         if let Ok(prio) = priority_rx.try_recv() {
             return Some(DualLaneItem::Priority(prio));
+        }
+        if priority_overflow.has_pending.load(Ordering::Acquire) {
+            let mut guard = priority_overflow.queue.lock();
+            if let Some(prio) = guard.pop_front() {
+                if guard.is_empty() {
+                    priority_overflow
+                        .has_pending
+                        .store(false, Ordering::Release);
+                }
+                return Some(DualLaneItem::Priority(prio));
+            }
+            priority_overflow
+                .has_pending
+                .store(false, Ordering::Release);
         }
         let bulk_item = bulk.queue.lock().pop_front();
         bulk_item.map(DualLaneItem::Bulk)
@@ -1019,18 +1303,26 @@ impl<P, B> DualLaneReceiver<P, B> {
     /// Returns `None` once all senders have been dropped and both lanes are completely drained.
     pub async fn recv(&mut self) -> Option<DualLaneItem<P, B>> {
         loop {
-            if let Some(item) = Self::try_recv_split(&mut self.priority_rx, &self.bulk) {
+            if let Some(item) =
+                Self::try_recv_split(&mut self.priority_rx, &self.priority_overflow, &self.bulk)
+            {
                 return Some(item);
             }
             if self.priority_rx.is_closed() {
-                return Self::try_recv_split(&mut self.priority_rx, &self.bulk);
+                return Self::try_recv_split(
+                    &mut self.priority_rx,
+                    &self.priority_overflow,
+                    &self.bulk,
+                );
             }
 
             let notified = self.bulk.notify.notified();
             tokio::pin!(notified);
-            // Register wake interest before re-checking bulk queue to prevent lost wakeups.
+            // Register wake interest before re-checking overflow & bulk queues to prevent lost wakeups.
             notified.as_mut().enable();
-            if let Some(item) = Self::try_recv_split(&mut self.priority_rx, &self.bulk) {
+            if let Some(item) =
+                Self::try_recv_split(&mut self.priority_rx, &self.priority_overflow, &self.bulk)
+            {
                 return Some(item);
             }
 
@@ -1039,11 +1331,21 @@ impl<P, B> DualLaneReceiver<P, B> {
                 maybe_prio = self.priority_rx.recv() => {
                     match maybe_prio {
                         Some(prio) => return Some(DualLaneItem::Priority(prio)),
-                        None => return Self::try_recv_split(&mut self.priority_rx, &self.bulk),
+                        None => {
+                            return Self::try_recv_split(
+                                &mut self.priority_rx,
+                                &self.priority_overflow,
+                                &self.bulk,
+                            );
+                        }
                     }
                 }
                 () = notified => {
-                    if let Some(item) = Self::try_recv_split(&mut self.priority_rx, &self.bulk) {
+                    if let Some(item) = Self::try_recv_split(
+                        &mut self.priority_rx,
+                        &self.priority_overflow,
+                        &self.bulk,
+                    ) {
                         return Some(item);
                     }
                 }
@@ -1419,6 +1721,153 @@ mod tests {
         // Coalesce-on-lag retains the newest 1,024 bulk items (3976..5000).
         assert_eq!(received_bulk.first().copied(), Some(3_976));
         assert_eq!(received_bulk.last().copied(), Some(4_999));
+    }
+
+    #[tokio::test]
+    async fn d1_19_secure_uds_listener_preserves_regular_files_live_listeners_and_verifies_inode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("allowlist");
+
+        // 1. Refuse regular file and leave contents intact.
+        let reg_path = dir.path().join("important.txt");
+        fs::write(&reg_path, b"do-not-delete").expect("write regular file");
+        let reg_err =
+            SecureUdsListener::bind(&reg_path, allowlist.clone()).expect_err("must refuse file");
+        assert!(matches!(reg_err, ExExCoreError::IpcFraming(_)));
+        assert_eq!(
+            fs::read(&reg_path).expect("read regular file"),
+            b"do-not-delete"
+        );
+
+        // 2. Refuse directory.
+        let subdir = dir.path().join("subdir");
+        fs::create_dir(&subdir).expect("mkdir");
+        let dir_err =
+            SecureUdsListener::bind(&subdir, allowlist.clone()).expect_err("must refuse dir");
+        assert!(matches!(dir_err, ExExCoreError::IpcFraming(_)));
+        assert!(subdir.is_dir());
+
+        // 3. Refuse symlink.
+        let link_path = dir.path().join("sym.sock");
+        std::os::unix::fs::symlink(&reg_path, &link_path).expect("symlink");
+        let sym_err =
+            SecureUdsListener::bind(&link_path, allowlist.clone()).expect_err("must refuse link");
+        assert!(matches!(sym_err, ExExCoreError::IpcFraming(_)));
+        assert_eq!(
+            fs::read(&reg_path).expect("target intact"),
+            b"do-not-delete"
+        );
+
+        // 4. Clean up stale dead socket (ECONNREFUSED) and bind cleanly.
+        let sock_path = dir.path().join("indexer.sock");
+        {
+            let stale = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind stale");
+            drop(stale);
+        }
+        assert!(sock_path.exists());
+        let live = SecureUdsListener::bind(&sock_path, allowlist.clone()).expect("bind over stale");
+
+        // 5. Refuse replacing a live listener with AddrInUse!
+        let conflict = SecureUdsListener::bind(&sock_path, allowlist.clone())
+            .expect_err("must refuse live listener");
+        assert!(matches!(
+            conflict,
+            ExExCoreError::Io(ref io_err) if io_err.kind() == io::ErrorKind::AddrInUse
+        ));
+        assert!(sock_path.exists());
+
+        // 6. Inode-verified Drop MUST NOT remove a replacement socket at the same path.
+        fs::remove_file(&sock_path).expect("simulate path swap");
+        let replacement =
+            SecureUdsListener::bind(&sock_path, allowlist).expect("bind replacement socket");
+        drop(live);
+        assert!(
+            sock_path.exists(),
+            "old listener Drop must not unlink replacement socket with different inode"
+        );
+        drop(replacement);
+        assert!(
+            !sock_path.exists(),
+            "replacement listener Drop must clean up its own matching inode"
+        );
+    }
+
+    #[tokio::test]
+    async fn d1_08_dual_lane_priority_overflow_preserves_fifo_and_signals_resync() {
+        let (tx, mut rx) = DualLaneChannel::with_capacities::<u64, u64>(2, 4);
+
+        // Queue bulk items first so we can verify priority preempts bulk and saturation evicts bulk.
+        assert_eq!(tx.send_bulk(100), BulkSendOutcome::Enqueued);
+        assert_eq!(tx.send_bulk(101), BulkSendOutcome::Enqueued);
+
+        // Burst of 4 priority items (capacity 2 + overflow 2): zero items lost, exact FIFO!
+        assert_eq!(tx.send_priority_or_buffer(1), PrioritySendOutcome::Enqueued);
+        assert_eq!(tx.send_priority_or_buffer(2), PrioritySendOutcome::Enqueued);
+        assert_eq!(
+            tx.send_priority_or_buffer(3),
+            PrioritySendOutcome::BufferedInOverflow { overflow_depth: 1 }
+        );
+        assert_eq!(
+            tx.send_priority_or_buffer(4),
+            PrioritySendOutcome::BufferedInOverflow { overflow_depth: 2 }
+        );
+        assert!(!rx.priority_resync_required());
+
+        // Drain 1 item and send item 5 -> must flush 3 into mpsc before 5 to preserve strict FIFO!
+        assert_eq!(rx.try_recv(), Some(DualLaneItem::Priority(1)));
+        assert_eq!(
+            tx.send_priority_or_buffer(5),
+            PrioritySendOutcome::BufferedInOverflow { overflow_depth: 2 }
+        );
+        assert!(!rx.priority_resync_required());
+
+        // Drain all 4 remaining priority items -> exact FIFO [2, 3, 4, 5], ahead of bulk!
+        let mut drained = Vec::new();
+        for _ in 0..4 {
+            drained.push(rx.try_recv());
+        }
+        assert_eq!(
+            drained,
+            vec![
+                Some(DualLaneItem::Priority(2)),
+                Some(DualLaneItem::Priority(3)),
+                Some(DualLaneItem::Priority(4)),
+                Some(DualLaneItem::Priority(5)),
+            ]
+        );
+        // Bulk items still intact when saturation wasn't exceeded.
+        assert_eq!(rx.try_recv(), Some(DualLaneItem::Bulk(100)));
+        assert_eq!(rx.try_recv(), Some(DualLaneItem::Bulk(101)));
+
+        // Sustained saturation beyond capacity + overflow -> explicit resync flag + bulk evicted!
+        assert_eq!(tx.send_bulk(200), BulkSendOutcome::Enqueued);
+        for v in 10u64..14 {
+            let _ = tx.send_priority_or_buffer(v);
+        }
+        assert!(!rx.priority_resync_required());
+        assert_eq!(
+            tx.send_priority_or_buffer(14),
+            PrioritySendOutcome::OverflowRequiresResync {
+                missed_priority_events: 1
+            }
+        );
+        assert!(rx.priority_resync_required());
+        assert_eq!(rx.missed_priority_count(), 1);
+        assert!(rx.take_priority_resync_required());
+        assert!(!rx.priority_resync_required());
+
+        // Newest critical priority event (14) retained, stale bulk item (200) evicted.
+        let mut final_items = Vec::new();
+        while let Some(item) = rx.try_recv() {
+            final_items.push(item);
+        }
+        assert!(final_items.contains(&DualLaneItem::Priority(14)));
+        assert!(
+            !final_items
+                .iter()
+                .any(|i| matches!(i, DualLaneItem::Bulk(_))),
+            "sustained priority saturation must evict stale bulk deltas"
+        );
     }
 
     proptest! {

@@ -108,6 +108,20 @@ impl ChainFeedEvent {
     }
 }
 
+/// Single canonical block paired with its own exact per-block post-execution [`BundleDiffView`].
+///
+/// Used by multi-block commit and reorg APIs (`process_committed_transitions` /
+/// `process_reorg_transitions`) so every intermediate block in a multi-block batch preserves its
+/// exact pre/post state transition and reversible undo record without collapsing state diffs onto
+/// the tip block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedBlockTransition {
+    /// Canonical block header & transaction frame.
+    pub frame: CanonicalBlockFrame,
+    /// Exact account, storage, deployed-code, and receipt-log diff for [`Self::frame`] alone.
+    pub diff: Arc<BundleDiffView>,
+}
+
 /// Canonical block header & transaction frame carried inside
 /// [`ChainFeedEvent::CanonicalCommitted`] and [`ChainFeedEvent::CanonicalReorged`].
 #[derive(Clone, Debug, PartialEq, Eq)]

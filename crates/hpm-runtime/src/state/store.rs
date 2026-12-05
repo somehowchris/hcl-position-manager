@@ -19,7 +19,7 @@ use hpm_execution_ir::model::{
 };
 use redb::{
     Database, DatabaseError, Durability, Key, ReadTransaction, ReadableDatabase, ReadableTable,
-    WriteTransaction,
+    TableHandle as _, WriteTransaction,
 };
 use serde::de::DeserializeOwned;
 
@@ -90,8 +90,14 @@ impl StateStore {
         })?;
         let store = Self { db };
         store.write(|txn| {
-            let fresh =
-                txn.list_tables()?.next().is_none() && txn.list_multimap_tables()?.next().is_none();
+            let existing_tables: BTreeSet<String> = txn
+                .list_tables()?
+                .map(|handle| handle.name().to_owned())
+                .collect();
+            let fresh = existing_tables.is_empty() && txn.list_multimap_tables()?.next().is_none();
+            let missing_index_table = Table::INDEX_NAMES
+                .iter()
+                .any(|&name| !existing_tables.contains(name));
             create_all(txn)?;
             let needs_backfill = {
                 let mut meta = txn.open_table(META)?;
@@ -99,6 +105,7 @@ impl StateStore {
                     Some(version) => {
                         check_version(StoreItem::Store, version)?;
                         stored_index_version(&meta)? != Some(INDEX_SCHEMA_VERSION)
+                            || missing_index_table
                     }
                     None if fresh => {
                         put(

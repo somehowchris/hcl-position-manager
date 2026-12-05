@@ -386,14 +386,20 @@ fn sent_001_002_all_seven_triggers_hcl_e9100_e9102_and_guard_v2_preconditions() 
             sequencer_up: true,
             price_call_data: Bytes::from_static(&[0xfe, 0xaf, 0x96, 0x8c]),
             price_word_offset: 1,
+            feed_decimals: 18,
+            updated_at_word_offset: Some(3),
+            observed_updated_at_secs: Some(BASE_DENIM_TIMESTAMP.saturating_sub(4_200)),
         }],
         admin_mutations: vec![AdminMutationObservation {
             target: PROXY_ADDR,
             kind: AdminMutationKind::ProxyImplChanged,
-            old_codehash: Some(B256::repeat_byte(0x11)),
-            new_codehash: Some(B256::repeat_byte(0x22)),
+            old_codehash: None,
+            new_codehash: None,
             storage_slot: None,
             selector: None,
+            old_impl: Some(Address::repeat_byte(0x11)),
+            new_impl: Some(Address::repeat_byte(0x22)),
+            impl_getter_selector: Some(hpm_exex_sentinel::SELECTOR_PROXY_IMPLEMENTATION),
         }],
     };
 
@@ -903,8 +909,8 @@ async fn sent_004_005_thin_wrapper_empty_calldata_depth3_onnx_and_sigkill_w9151_
                             frame.deserialize_payload().expect("health req");
                         let resp = SidecarHealthResponse {
                             nonce: req.nonce,
-                            tier_a_model_sha256: [0x52; 32],
-                            tier_b_model_sha256: [0xd2; 32],
+                            tier_a_model_sha256: hpm_exex_sentinel::PINNED_TIER_A_MODEL_SHA256,
+                            tier_b_model_sha256: hpm_exex_sentinel::PINNED_TIER_B_MODEL_SHA256,
                             tier_a_requests: 1,
                             tier_b_requests: 1,
                             uptime_secs: 1,
@@ -926,7 +932,7 @@ async fn sent_004_005_thin_wrapper_empty_calldata_depth3_onnx_and_sigkill_w9151_
                             class_probs_bps: a_probs,
                             uncertainty_bps: a_unc,
                             top_frame_indices: a_top,
-                            model_sha256: [0x52; 32],
+                            model_sha256: hpm_exex_sentinel::PINNED_TIER_A_MODEL_SHA256,
                             inference_us: 65,
                         };
                         let _ = write_hpmx_rkyv(
@@ -946,7 +952,7 @@ async fn sent_004_005_thin_wrapper_empty_calldata_depth3_onnx_and_sigkill_w9151_
                             class_probs_bps: b_probs,
                             uncertainty_bps: b_unc,
                             top_frame_indices: b_top,
-                            model_sha256: [0xd2; 32],
+                            model_sha256: hpm_exex_sentinel::PINNED_TIER_B_MODEL_SHA256,
                             inference_us: 110,
                         };
                         let _ = write_hpmx_rkyv(
@@ -971,8 +977,8 @@ async fn sent_004_005_thin_wrapper_empty_calldata_depth3_onnx_and_sigkill_w9151_
         tier_b_timeout: Duration::from_millis(50),
         health_timeout: Duration::from_millis(200),
         allowed_peer_uids: Some(allowlist.clone()),
-        expected_tier_a_sha256: None,
-        expected_tier_b_sha256: None,
+        expected_tier_a_sha256: Some(hpm_exex_sentinel::PINNED_TIER_A_MODEL_SHA256),
+        expected_tier_b_sha256: Some(hpm_exex_sentinel::PINNED_TIER_B_MODEL_SHA256),
     });
     let health = onnx_client.health_check(999).await.expect("health check");
     assert_eq!(health.nonce, 999);
@@ -1029,6 +1035,15 @@ async fn sent_004_005_thin_wrapper_empty_calldata_depth3_onnx_and_sigkill_w9151_
         GuardianDispatchTransport::Tier0UnsignedOnly,
     )
     .expect("engine");
+    engine.set_onnx_chain_qualification(hpm_exex_sentinel::OnnxChainQualification {
+        chain: Chain::Base,
+        tier_a_sha256: hpm_exex_sentinel::PINNED_TIER_A_MODEL_SHA256,
+        tier_b_sha256: hpm_exex_sentinel::PINNED_TIER_B_MODEL_SHA256,
+        shadow_blocks_observed: hpm_exex_sentinel::MIN_ONNX_SHADOW_BLOCKS,
+        shadow_days_observed: hpm_exex_sentinel::MIN_ONNX_SHADOW_DAYS,
+        observed_fpr_bps: 1,
+        max_fpr_bps: hpm_exex_sentinel::DEFAULT_ONNX_MAX_FPR_BPS,
+    });
     let pos1 = B256::repeat_byte(0xa1);
     let pos2 = B256::repeat_byte(0xa2);
     engine
@@ -1598,19 +1613,37 @@ async fn sent_006_007_008_op_200ms_flashblocks_w9152_and_arbitrum_nitro_stylus_d
         timestamp: arb_now + 1,
         ..arb_h
     };
+    let trace_tx_hash = B256::repeat_byte(0x99);
     let trace_entry = PrestateTxTraceEntry {
-        tx_hash: Some(B256::repeat_byte(0x99)),
+        tx_hash: Some(trace_tx_hash),
         result: Some(PrestateDiffFrame {
             pre: pre_map,
             post: post_map,
         }),
         error: None,
     };
+    let trace_tx = hpm_nitro_adapter::NitroRpcTransaction {
+        hash: trace_tx_hash,
+        from: address!("0x1111111111111111111111111111111111111111"),
+        to: Some(stylus_addr),
+        tx_type: Some(0x02),
+        transaction_index: Some(0),
+        ..hpm_nitro_adapter::NitroRpcTransaction::default()
+    };
+    let trace_receipt = hpm_nitro_adapter::NitroRpcReceipt {
+        transaction_hash: trace_tx_hash,
+        transaction_index: 0,
+        block_number: arb_h_next.block_number,
+        block_hash: arb_h_next.block_hash,
+        status: Some(1),
+        gas_used: 21_000,
+        logs: Vec::new(),
+    };
     let (bundle_diff, summary) = convert_prestate_traces_to_bundle_diff(
         arb_h_next.block_number,
         arb_h_next.block_hash,
-        &[],
-        &[],
+        &[trace_tx],
+        &[trace_receipt],
         &[trace_entry],
     )
     .expect("reconcile Stylus 0xEFF000 prestate diff");

@@ -1504,6 +1504,157 @@ fn build_bundle_outputs(
     })
 }
 
+/// Compact copyable handle to an immutable, deduplicated predecessor-bundle set stored in
+/// [`PredBundleArena`]. Allows O(1) sharing across non-writing DAG chains with zero copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PredBundleSet {
+    Empty,
+    Single(u32),
+    Set(u32),
+}
+
+struct PredBundleArena {
+    data: Vec<u32>,
+    ranges: Vec<(usize, usize)>,
+    seen_gen: Vec<u32>,
+    cur_gen: u32,
+}
+
+impl PredBundleArena {
+    const fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            ranges: Vec::new(),
+            seen_gen: Vec::new(),
+            cur_gen: 0,
+        }
+    }
+
+    fn slice_of(&self, set_id: u32) -> &[u32] {
+        usize::try_from(set_id)
+            .ok()
+            .and_then(|i| self.ranges.get(i).copied())
+            .and_then(|(start, end)| self.data.get(start..end))
+            .unwrap_or(&[])
+    }
+
+    fn next_gen(&mut self, bundle_count: usize) -> u32 {
+        if self.seen_gen.len() < bundle_count {
+            self.seen_gen.resize(bundle_count, 0);
+        }
+        let next = self.cur_gen.wrapping_add(1);
+        if next == 0 {
+            self.seen_gen.fill(0);
+            self.cur_gen = 1;
+        } else {
+            self.cur_gen = next;
+        }
+        self.cur_gen
+    }
+
+    /// Resolves predecessor bundles for `preds`:
+    /// - Fast path (`O(in_degree)`, zero set scans/copies): if all non-empty predecessors carry
+    ///   the same [`PredBundleSet`] (covering every single-predecessor chain node and identical
+    ///   diamond joins), returns `Some(shared)`.
+    /// - General join path (`O(sum(|pred_set|))`): merges distinct sets into `out_buf` via
+    ///   generation-stamped deduplication and returns `None`.
+    fn resolve_predecessors(
+        &mut self,
+        preds: &[usize],
+        node_to_bundle: &[Option<u32>],
+        node_pred_set: &[PredBundleSet],
+        bundle_count: usize,
+        out_buf: &mut SmallVec<[u32; 4]>,
+    ) -> Option<PredBundleSet> {
+        let mut unique: Option<PredBundleSet> = None;
+        let mut needs_merge = false;
+        for &p in preds {
+            let p_set = node_to_bundle.get(p).copied().flatten().map_or_else(
+                || {
+                    node_pred_set
+                        .get(p)
+                        .copied()
+                        .unwrap_or(PredBundleSet::Empty)
+                },
+                PredBundleSet::Single,
+            );
+            if p_set == PredBundleSet::Empty {
+                continue;
+            }
+            match unique {
+                None => unique = Some(p_set),
+                Some(prev) if prev == p_set => {}
+                Some(_) => {
+                    needs_merge = true;
+                    break;
+                }
+            }
+        }
+        if !needs_merge {
+            return Some(unique.unwrap_or(PredBundleSet::Empty));
+        }
+
+        out_buf.clear();
+        let gen_stamp = self.next_gen(bundle_count);
+        for &p in preds {
+            if let Some(b_id) = node_to_bundle.get(p).copied().flatten() {
+                self.push_unique(b_id, gen_stamp, out_buf);
+            } else {
+                match node_pred_set
+                    .get(p)
+                    .copied()
+                    .unwrap_or(PredBundleSet::Empty)
+                {
+                    PredBundleSet::Empty => {}
+                    PredBundleSet::Single(b_id) => self.push_unique(b_id, gen_stamp, out_buf),
+                    PredBundleSet::Set(set_id) => {
+                        if let Some((start, end)) = usize::try_from(set_id)
+                            .ok()
+                            .and_then(|i| self.ranges.get(i).copied())
+                        {
+                            let mut idx = start;
+                            while idx < end {
+                                if let Some(&b_id) = self.data.get(idx) {
+                                    self.push_unique(b_id, gen_stamp, out_buf);
+                                }
+                                idx = idx.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn push_unique(&mut self, b_id: u32, gen_stamp: u32, out_buf: &mut SmallVec<[u32; 4]>) {
+        if let Ok(bi) = usize::try_from(b_id)
+            && let Some(slot) = self.seen_gen.get_mut(bi)
+            && *slot != gen_stamp
+        {
+            *slot = gen_stamp;
+            out_buf.push(b_id);
+        }
+    }
+
+    fn intern_slice(&mut self, items: &[u32]) -> Result<PredBundleSet, FlowGraphError> {
+        match items {
+            [] => Ok(PredBundleSet::Empty),
+            &[only] => Ok(PredBundleSet::Single(only)),
+            many => {
+                let set_id = u32::try_from(self.ranges.len())
+                    .map_err(|_| FlowGraphError::CapacityExceeded)?;
+                let start = self.data.len();
+                self.data.extend_from_slice(many);
+                let end = self.data.len();
+                self.ranges.push((start, end));
+                Ok(PredBundleSet::Set(set_id))
+            }
+        }
+    }
+}
+
 /// Materializes convex, acyclic [`AtomicBundle`]s respecting explicit `batch_id`s and splitting any
 /// group where an external bundle sits on a directed path `A1 -> B1 -> A2`, then verifies the
 /// contracted bundle graph via `hpm_kernel::verify_topo_order` and populates explicit
@@ -1517,7 +1668,8 @@ fn materialize_bundles_and_boundaries(
     let n = arena.node_count();
     let in_adj = arena.build_in_adjacency();
     let mut node_to_bundle: Vec<Option<u32>> = vec![None; n];
-    let mut effective_pred_bundles: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); n];
+    let mut node_pred_set: Vec<PredBundleSet> = vec![PredBundleSet::Empty; n];
+    let mut pred_arena = PredBundleArena::new();
     let mut open_bundle_for_key: BTreeMap<BundleKey, u32> = BTreeMap::new();
     let mut bundle_members: Vec<(BundleKey, Vec<GraphIdx>)> = Vec::new();
     let mut bundle_out_adj: Vec<SmallVec<[usize; 4]>> = Vec::new();
@@ -1532,32 +1684,37 @@ fn materialize_bundles_and_boundaries(
             continue;
         };
 
-        // Propagate predecessor bundles forward in topological order (O(in_degree), zero BFS).
-        pred_buf.clear();
-        if let Some(preds) = in_adj.get(u_i) {
-            for &p in preds {
-                if let Some(b_id) = node_to_bundle.get(p).copied().flatten() {
-                    if !pred_buf.contains(&b_id) {
-                        pred_buf.push(b_id);
-                    }
-                } else if let Some(p_preds) = effective_pred_bundles.get(p) {
-                    for &b_id in p_preds {
-                        if !pred_buf.contains(&b_id) {
-                            pred_buf.push(b_id);
-                        }
-                    }
-                }
-            }
-        }
+        // Propagate predecessor bundles forward in topological order: O(1) sharing along
+        // non-writing chains and O(sum(|pred_set|)) generation-stamped dedup on joins.
+        let preds = in_adj.get(u_i).map_or(&[][..], SmallVec::as_slice);
+        let resolved = pred_arena.resolve_predecessors(
+            preds,
+            &node_to_bundle,
+            &node_pred_set,
+            bundle_members.len(),
+            &mut pred_buf,
+        );
 
         if !vertex.is_active() || !vertex.is_onchain_write() {
-            if !pred_buf.is_empty()
-                && let Some(slot) = effective_pred_bundles.get_mut(u_i)
-            {
-                slot.extend_from_slice(&pred_buf);
+            let stored = match resolved {
+                Some(shared) => shared,
+                None => pred_arena.intern_slice(&pred_buf)?,
+            };
+            if let Some(slot) = node_pred_set.get_mut(u_i) {
+                *slot = stored;
             }
             continue;
         }
+        let single_arr: [u32; 1];
+        let pred_slice: &[u32] = match resolved {
+            Some(PredBundleSet::Empty) => &[],
+            Some(PredBundleSet::Single(b_id)) => {
+                single_arr = [b_id];
+                &single_arr
+            }
+            Some(PredBundleSet::Set(set_id)) => pred_arena.slice_of(set_id),
+            None => pred_buf.as_slice(),
+        };
         let key: BundleKey = (
             vertex.wave,
             vertex.chain,
@@ -1572,7 +1729,7 @@ fn materialize_bundles_and_boundaries(
                 &bundle_out_adj,
                 &mut bundle_scratch,
                 candidate_id,
-                &pred_buf,
+                pred_slice,
             ) {
             candidate_id
         } else {
@@ -1592,7 +1749,7 @@ fn materialize_bundles_and_boundaries(
         {
             members.push(idx);
         }
-        for &pred_b in &pred_buf {
+        for &pred_b in pred_slice {
             if pred_b != chosen_bundle
                 && let (Ok(pb_i), Ok(cb_i)) =
                     (usize::try_from(pred_b), usize::try_from(chosen_bundle))
@@ -2381,6 +2538,191 @@ mod tests {
             v2_reqs.as_slice(),
             expected.as_slice(),
             "v2 must receive all 69 upstream boundaries including produced_boundary 68"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "regression fixture constructs a 128-bundle fan-in + 2000-node pure chain DAG"
+    )]
+    fn materialize_bundles_shares_predecessor_sets_across_fanin_and_long_pure_chain() {
+        // Regression test (A-13): B independent bundles feed a pure join node followed by a
+        // chain of L pure non-writing nodes, which then feeds a downstream write node carrying
+        // the same BundleKey as upstream bundle 0 (after passing through another bundle 1!).
+        // 1. PredBundleArena must store only O(B) entries (1 shared set for all L chain nodes),
+        //    never O(L * B) storage or O(L * B^2) comparisons.
+        // 2. Transitive cycle prevention must split the downstream write into a new bundle
+        //    because bundle 0 -> bundle 1 -> ... -> downstream write exists via the pure chain!
+        const NUM_BUNDLES: usize = 128;
+        const PURE_CHAIN_LEN: usize = 2_000;
+
+        let make_vertex =
+            |label: String, kind: FlowNodeKind, sender_byte: u8| crate::dag::FlowVertex {
+                idx: GraphIdx(0),
+                label,
+                kind,
+                chain: Chain::Base,
+                position_id: None,
+                pool_id: None,
+                target: ExecutionTarget::Weiroll,
+                sender: Address::repeat_byte(sender_byte),
+                executor: Address::repeat_byte(sender_byte),
+                wave: 0,
+                batch_id: None,
+                bundle_id: None,
+                produced_boundary: None,
+                required_boundaries: SmallVec::new(),
+                stage: hpm_domain::Stage::Transaction,
+                availability: Availability::Const,
+                state: NodeStateDto::Ready,
+                custody: None,
+                resources: SmallVec::new(),
+                entitlements: SmallVec::new(),
+                token_in: SmallVec::new(),
+                token_out: SmallVec::new(),
+                min_amount_out: None,
+                makina_lock: MakinaLockStatus::Unlocked,
+                pre_async_safety: PreAsyncSafetyFlags::default(),
+                payload: FlowNodePayload::Generic,
+                source_span: None,
+            };
+
+        let mut arena = FlowDagArena::new();
+        let mut bundle_nodes = Vec::with_capacity(NUM_BUNDLES);
+        for b in 0..NUM_BUNDLES {
+            // Distinct sender/executor gives each upstream write its own independent bundle.
+            let sender_byte = u8::try_from(b + 1).expect("fits u8");
+            let idx = arena
+                .push_vertex(make_vertex(
+                    format!("w_{b}"),
+                    FlowNodeKind::Deposit,
+                    sender_byte,
+                ))
+                .expect("push write");
+            bundle_nodes.push(idx);
+        }
+        let add_dep = |arena: &mut FlowDagArena, from: GraphIdx, to: GraphIdx| {
+            arena
+                .push_edge(crate::dag::FlowGraphEdge {
+                    from,
+                    to,
+                    kind: DependencyKind::TokenFlow,
+                    asset: None,
+                    amount_raw: None,
+                    base_value_raw: None,
+                })
+                .expect("push edge");
+        };
+
+        // Add an explicit edge bundle 0 -> bundle 1 so merging a downstream node into bundle 0
+        // would form a cycle 0 -> 1 -> 0!
+        let b0 = *bundle_nodes.first().expect("b0");
+        let b1 = *bundle_nodes.get(1).expect("b1");
+        add_dep(&mut arena, b0, b1);
+
+        // Pure non-writing join node receiving all B bundles.
+        let join_idx = arena
+            .push_vertex(make_vertex(
+                "pure_join".to_owned(),
+                FlowNodeKind::CompilePure,
+                0xFF,
+            ))
+            .expect("push join");
+        for &b_node in &bundle_nodes {
+            add_dep(&mut arena, b_node, join_idx);
+        }
+
+        // Long chain of L pure non-writing CompilePure nodes.
+        let mut prev = join_idx;
+        for step in 0..PURE_CHAIN_LEN {
+            let cur = arena
+                .push_vertex(make_vertex(
+                    format!("pure_{step}"),
+                    FlowNodeKind::CompilePure,
+                    0xFF,
+                ))
+                .expect("push pure");
+            add_dep(&mut arena, prev, cur);
+            prev = cur;
+        }
+
+        // Downstream write sharing BundleKey with bundle 0 (sender_byte = 1).
+        let sink_idx = arena
+            .push_vertex(make_vertex(
+                "sink_same_key_as_0".to_owned(),
+                FlowNodeKind::Deposit,
+                1,
+            ))
+            .expect("push sink");
+        add_dep(&mut arena, prev, sink_idx);
+
+        // Direct PredBundleArena sharing assertion on the exact fan-in + chain topology.
+        let n = arena.node_count();
+        let in_adj = arena.build_in_adjacency();
+        let mut node_to_bundle: Vec<Option<u32>> = vec![None; n];
+        let mut node_pred_set: Vec<PredBundleSet> = vec![PredBundleSet::Empty; n];
+        let mut pred_arena = PredBundleArena::new();
+        let mut buf: SmallVec<[u32; 4]> = SmallVec::new();
+        for (b, &gidx) in bundle_nodes.iter().enumerate() {
+            if let Some(slot) = node_to_bundle.get_mut(usize::try_from(gidx.0).unwrap()) {
+                *slot = Some(u32::try_from(b).unwrap());
+            }
+        }
+        // Vertices were pushed in exact topological order (0..n).
+        let topo: Vec<GraphIdx> = (0..n)
+            .map(|i| GraphIdx(u32::try_from(i).unwrap()))
+            .collect();
+        for &gidx in &topo {
+            let ui = usize::try_from(gidx.0).unwrap();
+            if node_to_bundle.get(ui).copied().flatten().is_some() || gidx == sink_idx {
+                continue;
+            }
+            let preds = in_adj.get(ui).map_or(&[][..], SmallVec::as_slice);
+            let stored = pred_arena
+                .resolve_predecessors(
+                    preds,
+                    &node_to_bundle,
+                    &node_pred_set,
+                    NUM_BUNDLES,
+                    &mut buf,
+                )
+                .unwrap_or_else(|| pred_arena.intern_slice(&buf).expect("intern"));
+            if let Some(slot) = node_pred_set.get_mut(ui) {
+                *slot = stored;
+            }
+        }
+        assert_eq!(
+            pred_arena.ranges.len(),
+            1,
+            "all {PURE_CHAIN_LEN} pure chain nodes must share the single interned join set"
+        );
+        assert_eq!(
+            pred_arena.data.len(),
+            NUM_BUNDLES,
+            "PredBundleArena storage must stay O(B) ({NUM_BUNDLES}), never O(L * B)"
+        );
+        assert_eq!(
+            node_pred_set.get(usize::try_from(prev.0).unwrap()),
+            node_pred_set.get(usize::try_from(join_idx.0).unwrap()),
+            "tail of pure chain must share exact PredBundleSet handle with join node"
+        );
+
+        // Full end-to-end bundle materialization must split sink_idx into bundle #NUM_BUNDLES
+        // (preserving acyclicity across 0 -> 1 -> join -> ... -> sink_idx).
+        let mut acc = OptimizationAccumulator::default();
+        materialize_bundles_and_boundaries(&mut arena, &topo, &[], &mut acc)
+            .expect("materialize bundles");
+        assert_eq!(
+            acc.atomic_bundles.len(),
+            NUM_BUNDLES + 1,
+            "downstream write after 0 -> 1 -> pure chain must split into a new bundle ({NUM_BUNDLES} + 1)"
+        );
+        assert!(
+            acc.atomic_bundles
+                .last()
+                .is_some_and(|b| b.node_indices == vec![sink_idx]),
+            "final split bundle must contain sink_idx cleanly"
         );
     }
 }

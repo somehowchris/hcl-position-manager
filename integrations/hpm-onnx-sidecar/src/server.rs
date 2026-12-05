@@ -2,9 +2,12 @@
 //! `HPMX` request multiplexer, latency telemetry, and graceful shutdown (`SPEC-14 §4.1` & `§5.2`).
 
 use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::io;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rkyv::rancor::Error as RkyvError;
 use tokio::io::AsyncWriteExt;
@@ -70,17 +73,23 @@ pub fn current_effective_uid() -> u32 {
 pub struct SidecarServer {
     listener: UnixListener,
     socket_path: PathBuf,
+    socket_dev: u64,
+    socket_ino: u64,
     allowed_uids: Arc<Vec<u32>>,
     max_concurrent_conns: usize,
     runtime: Arc<InferenceRuntime>,
+    tracked_tasks: Arc<AtomicUsize>,
 }
 
 impl SidecarServer {
-    /// Binds `config.socket_path`, applies strict `0600` permissions, and prepares the server.
+    /// Binds `config.socket_path`, refuses symlinks, non-socket files, and active listeners,
+    /// applies strict `0600` permissions, and prepares the server.
     ///
     /// # Errors
     ///
-    /// Returns [`SidecarError::Io`] if parent directory creation, socket bind, or `chmod 0600` fails.
+    /// Returns [`SidecarError::Framing`] if `socket_path` is a symlink, a non-socket file, or
+    /// fails `0600` permission verification, or [`SidecarError::Io`] on filesystem/socket errors
+    /// (including `AddrInUse` when a live listener already owns the socket).
     pub fn bind(
         config: SidecarServerConfig,
         runtime: Arc<InferenceRuntime>,
@@ -91,12 +100,23 @@ impl SidecarServer {
             fs::create_dir_all(parent)?;
         }
 
-        if config.socket_path.exists() {
-            fs::remove_file(&config.socket_path)?;
-        }
+        prepare_uds_bind_path(&config.socket_path)?;
 
         let listener = UnixListener::bind(&config.socket_path)?;
         fs::set_permissions(&config.socket_path, Permissions::from_mode(0o600))?;
+        let bound_meta = fs::symlink_metadata(&config.socket_path)?;
+        let bound_mode = bound_meta.permissions().mode() & 0o777;
+        if bound_meta.file_type().is_symlink()
+            || !bound_meta.file_type().is_socket()
+            || bound_mode != 0o600
+        {
+            return Err(SidecarError::Framing(format!(
+                "expected mode-0600 UDS socket at {}, observed mode 0{bound_mode:o}",
+                config.socket_path.display()
+            )));
+        }
+        let socket_dev = bound_meta.dev();
+        let socket_ino = bound_meta.ino();
 
         let allowed_uids = Arc::new(config.effective_allowed_uids());
         let max_concurrent_conns = config.max_concurrent_conns.max(1);
@@ -111,9 +131,12 @@ impl SidecarServer {
         Ok(Self {
             listener,
             socket_path: config.socket_path,
+            socket_dev,
+            socket_ino,
             allowed_uids,
             max_concurrent_conns,
             runtime,
+            tracked_tasks: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -122,8 +145,20 @@ impl SidecarServer {
         &self.socket_path
     }
 
+    /// Returns a shared handle tracking the live number of unreaped connection handler tasks held
+    /// in the server's `JoinSet` (strictly `O(active_connections)` while serving).
+    pub fn tracked_task_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.tracked_tasks)
+    }
+
+    /// Removes the bound Unix socket file strictly when its filesystem inode `(dev, ino)` still
+    /// matches the socket created by this server instance.
+    pub fn cleanup_socket(&self) {
+        cleanup_inode_verified_socket(&self.socket_path, self.socket_dev, self.socket_ino);
+    }
+
     /// Serves incoming UDS connections until `shutdown_rx` observes `true` or closes,
-    /// then cleans up the socket file gracefully.
+    /// continuously reaping completed connection tasks and cleaning up the socket file gracefully.
     ///
     /// # Errors
     ///
@@ -133,6 +168,14 @@ impl SidecarServer {
         let mut active_tasks = tokio::task::JoinSet::new();
 
         loop {
+            while let Some(res) = active_tasks.try_join_next() {
+                if let Err(join_err) = res {
+                    warn!(error = %join_err, "UDS connection task aborted");
+                }
+            }
+            self.tracked_tasks
+                .store(active_tasks.len(), Ordering::Release);
+
             if *shutdown_rx.borrow() {
                 break;
             }
@@ -142,6 +185,18 @@ impl SidecarServer {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
+                }
+                Some(res) = active_tasks.join_next(), if !active_tasks.is_empty() => {
+                    if let Err(join_err) = res {
+                        warn!(error = %join_err, "UDS connection task aborted");
+                    }
+                    while let Some(extra) = active_tasks.try_join_next() {
+                        if let Err(join_err) = extra {
+                            warn!(error = %join_err, "UDS connection task aborted");
+                        }
+                    }
+                    self.tracked_tasks
+                        .store(active_tasks.len(), Ordering::Release);
                 }
                 accepted = self.listener.accept() => {
                     let (stream, _addr) = match accepted {
@@ -185,18 +240,88 @@ impl SidecarServer {
                         let _permit = permit;
                         handle_connection(stream, runtime, conn_shutdown).await;
                     });
+                    self.tracked_tasks
+                        .store(active_tasks.len(), Ordering::Release);
                 }
             }
         }
 
         // Drain active connection handlers cleanly during shutdown.
-        while active_tasks.join_next().await.is_some() {}
-
-        if self.socket_path.exists() {
-            let _ = fs::remove_file(&self.socket_path);
+        while let Some(res) = active_tasks.join_next().await {
+            if let Err(join_err) = res {
+                warn!(error = %join_err, "UDS connection task aborted during shutdown");
+            }
         }
+        self.tracked_tasks.store(0, Ordering::Release);
+
+        self.cleanup_socket();
         info!(socket = %self.socket_path.display(), "hpm-onnx-sidecar shutdown complete");
         Ok(())
+    }
+}
+
+impl Drop for SidecarServer {
+    fn drop(&mut self) {
+        self.cleanup_socket();
+    }
+}
+
+fn prepare_uds_bind_path(path: &Path) -> Result<(), SidecarError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                return Err(SidecarError::Framing(format!(
+                    "refusing to bind UDS over symlink {}",
+                    path.display()
+                )));
+            }
+            if !ft.is_socket() {
+                return Err(SidecarError::Framing(format!(
+                    "refusing to unlink non-socket path {} before UDS bind",
+                    path.display()
+                )));
+            }
+            match StdUnixStream::connect(path) {
+                Ok(probe_stream) => {
+                    drop(probe_stream);
+                    Err(SidecarError::Io(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "refusing to replace live UDS listener at {}",
+                            path.display()
+                        ),
+                    )))
+                }
+                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                    fs::remove_file(path)?;
+                    Ok(())
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    Err(SidecarError::Io(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "refusing to replace busy live UDS listener at {}",
+                            path.display()
+                        ),
+                    )))
+                }
+                Err(err) => Err(SidecarError::Io(err)),
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(SidecarError::Io(err)),
+    }
+}
+
+fn cleanup_inode_verified_socket(path: &Path, expected_dev: u64, expected_ino: u64) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_socket()
+        && meta.dev() == expected_dev
+        && meta.ino() == expected_ino
+    {
+        let _ = fs::remove_file(path);
     }
 }
 

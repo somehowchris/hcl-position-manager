@@ -2600,3 +2600,182 @@ fn duplicate_token_address_rejected_in_sorted_and_unsorted_token_tables() {
     assert!(PoolSnapshot::access_archived(dup_bytes.as_slice()).is_err());
     assert!(PoolSnapshot::from_rkyv_bytes(dup_bytes.as_slice()).is_err());
 }
+
+#[test]
+fn active_pool_missing_from_by_protocol_rejected_by_validators_and_excluded_from_filters() {
+    // Regression test (A-02): an active UniV2 pool absent from `by_protocol[UniV2]` must:
+    // 1. Fail full owned (`validate_invariants`), full archived (`access_archived`),
+    //    `from_rkyv_bytes`, incremental (`validate_incremental_reserve_mutation`), and
+    //    prevalidated (`access_archived_prevalidated` when partition becomes empty); AND
+    // 2. Never survive a protocol-exclusion filter (or full mask) in `PoolBitmaps::eligible_pools`
+    //    even if constructed directly in memory without running validation.
+    let mut snap = sample_snapshot().unwrap();
+    let uni_v2_pid = snap.uni_v2.pool_ids.first().copied().unwrap();
+    assert!(
+        snap.bitmaps.active_pools.contains(uni_v2_pid.0),
+        "sample UniV2 pool must be active"
+    );
+    snap.bitmaps
+        .by_protocol
+        .get_mut(PoolKindTag::UniV2.index())
+        .expect("UniV2 bitmap")
+        .remove(uni_v2_pid.0);
+
+    assert!(
+        matches!(snap.validate_invariants(), Err(PoolStateError::Archive(_))),
+        "validate_invariants must reject pool missing from by_protocol[UniV2]"
+    );
+    assert!(
+        matches!(
+            snap.validate_incremental_reserve_mutation(&[]),
+            Err(PoolStateError::Archive(_))
+        ),
+        "validate_incremental_reserve_mutation must reject pool missing from by_protocol[UniV2]"
+    );
+    let raw_bytes = snap.to_rkyv_bytes().unwrap();
+    assert!(
+        matches!(
+            PoolSnapshot::access_archived(raw_bytes.as_slice()),
+            Err(PoolStateError::Archive(_))
+        ),
+        "access_archived must reject pool missing from by_protocol[UniV2]"
+    );
+    assert!(
+        matches!(
+            PoolSnapshot::from_rkyv_bytes(raw_bytes.as_slice()),
+            Err(PoolStateError::Archive(_))
+        ),
+        "from_rkyv_bytes must reject pool missing from by_protocol[UniV2]"
+    );
+    if snap.uni_v2.pool_ids.len() == 1 {
+        assert!(
+            matches!(
+                PoolSnapshot::access_archived_prevalidated(raw_bytes.as_slice()),
+                Err(PoolStateError::Archive(_))
+            ),
+            "access_archived_prevalidated must reject empty by_protocol[UniV2] for non-empty SoA"
+        );
+    }
+
+    // Even if a caller constructs the malformed `PoolBitmaps` directly in memory and excludes
+    // UniV2 (triggering the former subtraction path where excluded_count < included_count),
+    // the missing active UniV2 pool MUST NOT survive!
+    let all_mask: u16 = (1u16 << PoolKindTag::COUNT) - 1;
+    let exclude_univ2 = all_mask ^ PoolKindTag::UniV2.mask_bit();
+    let filtered_excl = snap
+        .bitmaps
+        .eligible_pools(exclude_univ2, SubgraphFilterFlags::DEFAULT_ROUTING);
+    assert!(
+        !filtered_excl.contains(uni_v2_pid.0),
+        "active UniV2 pool missing from by_protocol[UniV2] must not survive UniV2 exclusion"
+    );
+    assert_eq!(
+        filtered_excl,
+        naive_eligible_pools(
+            &snap.bitmaps,
+            exclude_univ2,
+            SubgraphFilterFlags::DEFAULT_ROUTING
+        ),
+        "eligible_pools must match union semantics on malformed bitmaps when excluding UniV2"
+    );
+    let filtered_all = snap
+        .bitmaps
+        .eligible_pools(u16::MAX, SubgraphFilterFlags::DEFAULT_ROUTING);
+    assert!(
+        !filtered_all.contains(uni_v2_pid.0),
+        "pool missing from all by_protocol partitions must not leak under full mask"
+    );
+    assert_eq!(
+        filtered_all,
+        naive_eligible_pools(
+            &snap.bitmaps,
+            u16::MAX,
+            SubgraphFilterFlags::DEFAULT_ROUTING
+        ),
+        "eligible_pools must match union semantics on malformed bitmaps under full mask"
+    );
+}
+
+#[test]
+fn cyclic_curve_base_pool_links_rejected_by_validators() {
+    // Regression test supporting A-03: cyclic `curve_ng.base_pool_id` links are rejected by both
+    // owned and archived snapshot validators.
+    let base = sample_snapshot().unwrap();
+    let tokens = base.tokens.clone();
+    let flags =
+        PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+    let pair = [TokenId(0), TokenId(1)];
+    let csr = PoolGraphCsr::build(
+        u32::try_from(tokens.len()).unwrap(),
+        &[pair.as_slice(), pair.as_slice()],
+        vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::CurveNg,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::CurveNg,
+                flags,
+                row_index: 1,
+            },
+        ],
+    )
+    .unwrap();
+    let bitmaps = PoolBitmaps::from_csr(&csr);
+    let mut snap = PoolSnapshot::new(base.header, tokens, csr, bitmaps);
+    for idx in 0u32..2u32 {
+        snap.curve_ng.pool_ids.push(PoolId(idx));
+        snap.curve_ng
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(
+                u8::try_from(idx + 0x10).unwrap(),
+            )));
+        snap.curve_ng.coin_range.push(RangeU32 {
+            start: idx * 2,
+            len: 2,
+        });
+        snap.curve_ng.initial_a.push(100);
+        snap.curve_ng.future_a.push(100);
+        snap.curve_ng.initial_a_time.push(0);
+        snap.curve_ng.future_a_time.push(0);
+        snap.curve_ng.fee.push(4_000_000);
+        snap.curve_ng.offpeg_fee_multiplier.push(0);
+        snap.curve_ng.admin_fee.push(0);
+        snap.curve_ng
+            .balances
+            .push(U256Bytes::from(U256::from(1_000u64)));
+        snap.curve_ng
+            .balances
+            .push(U256Bytes::from(U256::from(1_000u64)));
+        snap.curve_ng
+            .stored_rates
+            .push(U256Bytes::from(U256::from(1_000_000_000_000_000_000u64)));
+        snap.curve_ng
+            .stored_rates
+            .push(U256Bytes::from(U256::from(1_000_000_000_000_000_000u64)));
+    }
+    // Create a 2-cycle: pool 0 -> base pool 1, pool 1 -> base pool 0.
+    snap.curve_ng.base_pool_id = vec![1, 0];
+
+    assert!(
+        matches!(snap.validate_invariants(), Err(PoolStateError::Archive(_))),
+        "validate_invariants must reject cyclic curve_ng.base_pool_id"
+    );
+    let bytes = snap.to_rkyv_bytes().unwrap();
+    assert!(
+        matches!(
+            PoolSnapshot::access_archived(bytes.as_slice()),
+            Err(PoolStateError::Archive(_))
+        ),
+        "access_archived must reject cyclic curve_ng.base_pool_id"
+    );
+
+    // Acyclic link (pool 0 -> base pool 1, pool 1 -> NO_LINKED_POOL) must still pass.
+    snap.curve_ng.base_pool_id = vec![1, NO_LINKED_POOL];
+    snap.validate_invariants()
+        .expect("acyclic curve_ng.base_pool_id must be accepted");
+    let ok_bytes = snap.to_rkyv_bytes().unwrap();
+    PoolSnapshot::access_archived(ok_bytes.as_slice())
+        .expect("archived acyclic curve_ng.base_pool_id must be accepted");
+}

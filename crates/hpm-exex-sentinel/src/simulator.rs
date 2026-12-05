@@ -44,6 +44,21 @@ pub const SELECTOR_ERC20_APPROVE: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
 /// Canonical ERC-721/1155 `setApprovalForAll(address,bool)` 4-byte selector (`0xa22cb465`).
 pub const SELECTOR_SET_APPROVAL_FOR_ALL: [u8; 4] = [0xa2, 0x2c, 0xb4, 0x65];
 
+/// Canonical EIP-1967 / Transparent / Beacon `implementation()` 4-byte selector (`0x5c60da1b`).
+pub const SELECTOR_PROXY_IMPLEMENTATION: [u8; 4] = [0x5c, 0x60, 0xda, 0x1b];
+
+/// Canonical EIP-1967 `admin()` 4-byte selector (`0xf851a440`).
+pub const SELECTOR_PROXY_ADMIN: [u8; 4] = [0xf8, 0x51, 0xa4, 0x40];
+
+/// Canonical EIP-1967 `beacon()` 4-byte selector (`0x59659e90`).
+pub const SELECTOR_PROXY_BEACON: [u8; 4] = [0x59, 0x65, 0x9e, 0x90];
+
+/// Canonical Chainlink `latestRoundData()` 4-byte selector (`0xfeaf968c`).
+pub const SELECTOR_CHAINLINK_LATEST_ROUND_DATA: [u8; 4] = [0xfe, 0xaf, 0x96, 0x8c];
+
+/// Maximum supported oracle decimal scale (`10^38` fits cleanly inside `U256`).
+pub const MAX_ORACLE_FEED_DECIMALS: u8 = 38;
+
 /// Canonical flashloan entry selectors (`Aave v3` + `ERC-3156` + `Balancer`).
 const FLASHLOAN_SELECTORS: [[u8; 4]; 3] = [
     [0xab, 0x9c, 0x4b, 0x5d], // Aave flashLoan
@@ -417,6 +432,12 @@ pub struct OracleShockObservation {
     pub price_call_data: Bytes,
     /// 0-based 32-byte word offset of the oracle answer word (`1` for Chainlink `latestRoundData`).
     pub price_word_offset: u16,
+    /// Native decimal precision of the oracle feed answer (`8` for Chainlink USD feeds, `18` for ETH).
+    pub feed_decimals: u8,
+    /// Optional 0-based 32-byte word offset of `updatedAt` in the oracle query return (`Some(3)` for Chainlink).
+    pub updated_at_word_offset: Option<u16>,
+    /// Observed on-chain `updatedAt` Unix timestamp in seconds (binds stale-feed `GuardV2` checks).
+    pub observed_updated_at_secs: Option<u64>,
 }
 
 /// Observed structural/admin mutation for [`TriggerClass::ProxyOrAdminMutation`].
@@ -426,14 +447,22 @@ pub struct AdminMutationObservation {
     pub target: Address,
     /// Specific mutation classification.
     pub kind: AdminMutationKind,
-    /// Expected pre-mutation runtime `EXTCODEHASH` (binds `CodehashChangedCheck` in `GuardV2`).
+    /// Expected pre-mutation runtime `EXTCODEHASH` of `target` (only when `target`'s own bytecode changed).
     pub old_codehash: Option<B256>,
-    /// Observed post-mutation runtime `EXTCODEHASH`, if changed.
+    /// Observed post-mutation runtime `EXTCODEHASH` of `target`, if changed.
     pub new_codehash: Option<B256>,
     /// Mutated storage slot (e.g., EIP-1967 slot), if observed directly.
     pub storage_slot: Option<B256>,
     /// Affected 4-byte selector (e.g., `DiamondCut` or Timelock target selector).
     pub selector: Option<[u8; 4]>,
+    /// Previous implementation / admin / beacon address for proxy/beacon upgrades.
+    pub old_impl: Option<Address>,
+    /// Newly observed implementation / admin / beacon address for proxy/beacon upgrades.
+    pub new_impl: Option<Address>,
+    /// Verified 4-byte getter selector exposed by `target` returning the changed implementation
+    /// address in ABI word 0 (e.g., `implementation()` `0x5c60da1b`, `admin()` `0xf851a440`,
+    /// `beacon()` `0x59659e90`).
+    pub impl_getter_selector: Option<[u8; 4]>,
 }
 
 /// Complete deterministic observations fed into [`evaluate_triggers`].
@@ -574,14 +603,22 @@ pub enum FiredTrigger {
         new_price_e18: U256,
         /// Observed jump in basis points.
         observed_jump_bps: u32,
+        /// `true` iff price jump crossed `max_jump_bps` (binds native-decimal answer guard).
+        price_jump_tripped: bool,
         /// Observed staleness in seconds.
         stale_secs: u64,
         /// `true` iff L2 sequencer uptime feed tripped.
         sequencer_down: bool,
         /// `GuardV2` `STATICCALL` calldata.
         price_call_data: Bytes,
-        /// `GuardV2` word offset.
+        /// `GuardV2` word offset of the oracle answer word.
         price_word_offset: u16,
+        /// Native decimal precision of the oracle feed answer (`8` for Chainlink USD feeds).
+        feed_decimals: u8,
+        /// Optional `GuardV2` word offset of `updatedAt` (`Some(3)` for Chainlink `latestRoundData`).
+        updated_at_word_offset: Option<u16>,
+        /// Maximum on-chain `updatedAt` Unix timestamp bound when stale-feed trigger fired.
+        max_stale_timestamp_secs: Option<u64>,
     },
     /// Proxy/beacon/diamond upgrade, pause, timelock, codehash drift, `SELFDESTRUCT`, or EIP-7702.
     ProxyOrAdminMutation {
@@ -589,12 +626,18 @@ pub enum FiredTrigger {
         target: Address,
         /// Mutation kind.
         kind: AdminMutationKind,
-        /// Pre-mutation codehash (binds `GuardV2` `CodehashChangedCheck` when present).
+        /// Pre-mutation codehash (binds `GuardV2` `CodehashChangedCheck` ONLY on direct bytecode mutations).
         old_codehash: Option<B256>,
         /// Post-mutation codehash, if changed.
         new_codehash: Option<B256>,
         /// Mutated storage slot, if known.
         storage_slot: Option<B256>,
+        /// Previous implementation / admin / beacon address for proxy/beacon upgrades.
+        old_impl: Option<Address>,
+        /// Newly observed implementation / admin / beacon address for proxy/beacon upgrades.
+        new_impl: Option<Address>,
+        /// Verified 4-byte getter selector exposed on `target` returning the changed implementation.
+        impl_getter_selector: Option<[u8; 4]>,
     },
 }
 
@@ -773,15 +816,24 @@ fn eval_oracle_and_admin_triggers(
                         item.old_price_e18,
                     )
                 };
+                let max_stale_timestamp_secs = if stale_tripped {
+                    item.observed_updated_at_secs
+                } else {
+                    None
+                };
                 fired.push(FiredTrigger::OracleShock {
                     oracle: item.oracle,
                     old_price_e18: item.old_price_e18,
                     new_price_e18: item.new_price_e18,
                     observed_jump_bps,
+                    price_jump_tripped: jump_tripped,
                     stale_secs: item.stale_secs,
                     sequencer_down,
                     price_call_data: Bytes::clone(&item.price_call_data),
                     price_word_offset: item.price_word_offset,
+                    feed_decimals: item.feed_decimals,
+                    updated_at_word_offset: item.updated_at_word_offset,
+                    max_stale_timestamp_secs,
                 });
             }
         }
@@ -796,6 +848,9 @@ fn eval_oracle_and_admin_triggers(
                     old_codehash: item.old_codehash,
                     new_codehash: item.new_codehash,
                     storage_slot: item.storage_slot,
+                    old_impl: item.old_impl,
+                    new_impl: item.new_impl,
+                    impl_getter_selector: item.impl_getter_selector,
                 });
             }
         }
@@ -841,7 +896,9 @@ fn eval_oracle_risk_signal(
     if !watched_addresses.is_empty() && !watched_addresses.contains(&oracle_addr) {
         return None;
     }
-    if *deviation_bps < u32::from(rule.max_jump_bps) && *stale_secs <= rule.max_heartbeat_secs {
+    let price_jump_tripped = *deviation_bps >= u32::from(rule.max_jump_bps);
+    let stale_tripped = *stale_secs > rule.max_heartbeat_secs;
+    if !price_jump_tripped && !stale_tripped {
         return None;
     }
     Some(FiredTrigger::OracleShock {
@@ -849,10 +906,14 @@ fn eval_oracle_risk_signal(
         old_price_e18: U256::from_be_bytes(old_answer_e18.0),
         new_price_e18: U256::from_be_bytes(new_answer_e18.0),
         observed_jump_bps: *deviation_bps,
+        price_jump_tripped,
         stale_secs: *stale_secs,
         sequencer_down: false,
-        price_call_data: Bytes::from_static(&[0xfe, 0xaf, 0x96, 0x8c]),
+        price_call_data: Bytes::from_static(&SELECTOR_CHAINLINK_LATEST_ROUND_DATA),
         price_word_offset: 1,
+        feed_decimals: 18,
+        updated_at_word_offset: Some(3),
+        max_stale_timestamp_secs: None,
     })
 }
 
@@ -862,7 +923,24 @@ struct ClassifiedAdminRisk {
     old_codehash: Option<B256>,
     new_codehash: Option<B256>,
     storage_slot: Option<B256>,
+    old_impl: Option<Address>,
+    new_impl: Option<Address>,
+    impl_getter_selector: Option<[u8; 4]>,
     already_watch_checked: bool,
+}
+
+const fn simple_admin_risk(target: Address, kind: AdminMutationKind) -> ClassifiedAdminRisk {
+    ClassifiedAdminRisk {
+        target,
+        kind,
+        old_codehash: None,
+        new_codehash: None,
+        storage_slot: None,
+        old_impl: None,
+        new_impl: None,
+        impl_getter_selector: None,
+        already_watch_checked: false,
+    }
 }
 
 fn classify_admin_risk_kind(
@@ -871,40 +949,46 @@ fn classify_admin_risk_kind(
 ) -> Option<ClassifiedAdminRisk> {
     let is_watched =
         |addr: Address| watched_addresses.is_empty() || watched_addresses.contains(&addr);
-    let simple = |target: Address, mutation_kind: AdminMutationKind| ClassifiedAdminRisk {
-        target,
-        kind: mutation_kind,
-        old_codehash: None,
-        new_codehash: None,
-        storage_slot: None,
-        already_watch_checked: false,
-    };
     match kind {
         ProtocolRiskKind::ProxyImplementationChanged {
             contract,
+            old_impl,
+            new_impl,
             old_codehash,
             new_codehash,
             ..
         } => Some(ClassifiedAdminRisk {
-            target: Address::from(contract.0),
-            kind: AdminMutationKind::ProxyImplChanged,
             old_codehash: Some(B256::from(old_codehash.0)),
             new_codehash: Some(B256::from(new_codehash.0)),
             storage_slot: Some(EIP1967_IMPLEMENTATION_SLOT),
-            already_watch_checked: false,
+            old_impl: Some(Address::from(old_impl.0)),
+            new_impl: Some(Address::from(new_impl.0)),
+            impl_getter_selector: Some(SELECTOR_PROXY_IMPLEMENTATION),
+            ..simple_admin_risk(
+                Address::from(contract.0),
+                AdminMutationKind::ProxyImplChanged,
+            )
         }),
-        ProtocolRiskKind::BeaconImplementationChanged { beacon, .. } => Some(ClassifiedAdminRisk {
+        ProtocolRiskKind::BeaconImplementationChanged {
+            beacon,
+            old_impl,
+            new_impl,
+            ..
+        } => Some(ClassifiedAdminRisk {
             storage_slot: Some(EIP1967_BEACON_SLOT),
-            ..simple(
+            old_impl: Some(Address::from(old_impl.0)),
+            new_impl: Some(Address::from(new_impl.0)),
+            impl_getter_selector: Some(SELECTOR_PROXY_IMPLEMENTATION),
+            ..simple_admin_risk(
                 Address::from(beacon.0),
                 AdminMutationKind::BeaconImplChanged,
             )
         }),
-        ProtocolRiskKind::DiamondFacetCut { diamond, .. } => Some(simple(
+        ProtocolRiskKind::DiamondFacetCut { diamond, .. } => Some(simple_admin_risk(
             Address::from(diamond.0),
             AdminMutationKind::DiamondFacetCut,
         )),
-        ProtocolRiskKind::ProtocolPausedOrCapChanged { target, .. } => Some(simple(
+        ProtocolRiskKind::ProtocolPausedOrCapChanged { target, .. } => Some(simple_admin_risk(
             Address::from(target.0),
             AdminMutationKind::ProtocolPaused,
         )),
@@ -914,16 +998,15 @@ fn classify_admin_risk_kind(
             target,
             ..
         } => {
-            if matches!(stage, TimelockStage::Cancelled) {
-                return None;
-            }
             let call_target = Address::from(target.0);
-            if !is_watched(Address::from(timelock.0)) && !is_watched(call_target) {
+            if matches!(stage, TimelockStage::Cancelled)
+                || (!is_watched(Address::from(timelock.0)) && !is_watched(call_target))
+            {
                 return None;
             }
             Some(ClassifiedAdminRisk {
                 already_watch_checked: true,
-                ..simple(call_target, AdminMutationKind::TimelockQueued)
+                ..simple_admin_risk(call_target, AdminMutationKind::TimelockQueued)
             })
         }
         ProtocolRiskKind::BridgeRiskStateChanged {
@@ -932,25 +1015,19 @@ fn classify_admin_risk_kind(
             rate_limit_remaining_bps,
             disputed_root,
             ..
-        } => {
-            if *pause_mask == 0 && *rate_limit_remaining_bps > 0 && disputed_root.is_none() {
-                return None;
-            }
-            Some(simple(
-                Address::from(contract.0),
-                AdminMutationKind::ProtocolPaused,
-            ))
-        }
+        } => (*pause_mask != 0 || *rate_limit_remaining_bps == 0 || disputed_root.is_some()).then(
+            || simple_admin_risk(Address::from(contract.0), AdminMutationKind::ProtocolPaused),
+        ),
         ProtocolRiskKind::MetamorphicOrSelfdestructDetected { contract, codehash } => {
             Some(ClassifiedAdminRisk {
                 old_codehash: Some(B256::from(codehash.0)),
-                ..simple(Address::from(contract.0), AdminMutationKind::SelfDestruct)
+                ..simple_admin_risk(Address::from(contract.0), AdminMutationKind::SelfDestruct)
             })
         }
         ProtocolRiskKind::UnexpectedEip7702Delegation { account, .. } => {
             Some(ClassifiedAdminRisk {
                 old_codehash: Some(KECCAK256_EMPTY),
-                ..simple(
+                ..simple_admin_risk(
                     Address::from(account.0),
                     AdminMutationKind::UnexpectedEip7702,
                 )
@@ -982,6 +1059,9 @@ fn eval_admin_risk_signal(
         old_codehash: classified.old_codehash,
         new_codehash: classified.new_codehash,
         storage_slot: classified.storage_slot,
+        old_impl: classified.old_impl,
+        new_impl: classified.new_impl,
+        impl_getter_selector: classified.impl_getter_selector,
     })
 }
 
@@ -1076,11 +1156,86 @@ pub enum PositionStateProbe {
         /// Monitored proxy or implementation contract address.
         target: Address,
     },
+    /// Reads spot and TWAP prices via `STATICCALL` pre- and post-tx to populate
+    /// [`PriceDepegObservation`] (`TriggerClass::PriceDepegBps`).
+    SpotTwapDepeg {
+        /// Monitored pool or oracle pair address.
+        pool: Address,
+        /// Target address for spot price `STATICCALL`.
+        spot_call_target: Address,
+        /// ABI calldata for spot price `STATICCALL`.
+        spot_call_data: Bytes,
+        /// 0-based 32-byte word offset in spot return buffer.
+        spot_word_offset: u16,
+        /// Rational numerator scaling raw spot word to `1e18` price units (`>= 1`).
+        spot_scale_num: U256,
+        /// Rational denominator scaling raw spot word to `1e18` price units (`>= 1`).
+        spot_scale_den: U256,
+        /// Target address for TWAP price `STATICCALL`.
+        twap_call_target: Address,
+        /// ABI calldata for TWAP price `STATICCALL`.
+        twap_call_data: Bytes,
+        /// 0-based 32-byte word offset in TWAP return buffer.
+        twap_word_offset: u16,
+        /// Rational numerator scaling raw TWAP word to `1e18` price units (`>= 1`).
+        twap_scale_num: U256,
+        /// Rational denominator scaling raw TWAP word to `1e18` price units (`>= 1`).
+        twap_scale_den: U256,
+    },
+    /// Reads concentrated-liquidity pool tick and unsigned metric word (e.g. `slot0()`) to
+    /// populate [`LpRangeObservation`] (`TriggerClass::LpRangeCliff`).
+    LpRange {
+        /// Monitored concentrated-liquidity pool address.
+        pool: Address,
+        /// Position lower tick bound.
+        tick_lower: i32,
+        /// Position upper tick bound.
+        tick_upper: i32,
+        /// Target address for pool state `STATICCALL`.
+        state_call_target: Address,
+        /// ABI calldata for pool state `STATICCALL` (e.g., `slot0()` `0x3850c7bd`).
+        state_call_data: Bytes,
+        /// 0-based 32-byte word offset of the signed ABI `int24`/`int32` tick word (`1` for `slot0`).
+        tick_word_offset: u16,
+        /// 0-based 32-byte word offset of the unsigned metric word (`0` for `sqrtPriceX96`).
+        metric_word_offset: u16,
+    },
+    /// Reads a lending borrower's health factor via `STATICCALL` (e.g., Aave v3
+    /// `getUserAccountData(account)` word 5) to populate [`LendingHealthObservation`]
+    /// (`TriggerClass::LendingHealthFactor`).
+    LendingHealth {
+        /// Lending pool / market contract address.
+        pool: Address,
+        /// Monitored borrower / holder account address.
+        account: Address,
+        /// ABI calldata for health-factor `STATICCALL`.
+        hf_call_data: Bytes,
+        /// 0-based 32-byte word offset of the unsigned health-factor word.
+        hf_word_offset: u16,
+        /// Multiplier scaling basis points into raw health-factor units (`1e14` for `1e18` HF).
+        hf_bps_to_raw_scale: U256,
+    },
+    /// Reads an oracle feed (e.g., Chainlink `latestRoundData()`) and optional L2 sequencer uptime
+    /// feed pre- and post-tx to populate [`OracleShockObservation`] (`TriggerClass::OracleShock`).
+    OracleFeed {
+        /// Oracle contract address.
+        oracle: Address,
+        /// ABI calldata for oracle query (e.g., `latestRoundData()` `0xfeaf968c`).
+        price_call_data: Bytes,
+        /// 0-based 32-byte word offset of the signed `int256` price answer word (`1` for Chainlink).
+        price_word_offset: u16,
+        /// Optional 0-based 32-byte word offset of the `updatedAt` timestamp word (`Some(3)` for Chainlink).
+        updated_at_word_offset: Option<u16>,
+        /// Native decimal precision of the oracle answer (e.g., `8` for Chainlink USD feeds).
+        feed_decimals: u8,
+        /// Optional L2 sequencer uptime feed address (`latestRoundData()` word 1 `answer == 0` means up).
+        sequencer_uptime_feed: Option<Address>,
+    },
 }
 
 impl PositionStateProbe {
     /// Pre-encodes the static-view ABI calldata for this probe into a reusable [`Bytes`] buffer
-    /// (`None` for storage-only probes such as [`Self::ProxyAndCodehash`]).
+    /// (`None` for storage-only or multi-call probes).
     #[must_use]
     pub fn encode_calldata(&self) -> Option<Bytes> {
         match self {
@@ -1104,7 +1259,14 @@ impl PositionStateProbe {
                 }
                 Some(Bytes::copy_from_slice(&call))
             }
-            Self::ProxyAndCodehash { .. } => None,
+            Self::LpRange {
+                state_call_data, ..
+            } => Some(Bytes::clone(state_call_data)),
+            Self::LendingHealth { hf_call_data, .. } => Some(Bytes::clone(hf_call_data)),
+            Self::OracleFeed {
+                price_call_data, ..
+            } => Some(Bytes::clone(price_call_data)),
+            Self::ProxyAndCodehash { .. } | Self::SpotTwapDepeg { .. } => None,
         }
     }
 }
@@ -1247,6 +1409,38 @@ impl StructuralDiffSignals {
     }
 }
 
+/// Closed classification of why a pre- or post-tx state probe failed and was preserved as
+/// `Unknown` rather than coerced to `0`.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed zero-allocation probe failure ontology"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProbeReadFailureKind {
+    /// Static view call reverted, halted, or failed EVM execution.
+    ViewCallFailed,
+    /// Static view call returned fewer bytes than required for the configured word offset.
+    ShortReturnData,
+    /// Underlying canonical/overlay state storage read failed.
+    StorageReadFailed,
+    /// Returned ABI word could not be decoded (e.g., negative oracle answer, invalid tick, or overflow).
+    InvalidDecodedWord,
+    /// Probe configuration had a zero rational denominator or unsupported decimal scale.
+    InvalidScaleConfig,
+}
+
+/// Structured record of a pre- or post-tx state probe that failed to read cleanly and was
+/// preserved as `Unknown` rather than coerced to `0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProbeReadFailure {
+    /// Zero-based index of the failed probe inside the `probes` slice.
+    pub probe_index: usize,
+    /// Target contract queried by the failed probe.
+    pub target: Address,
+    /// Classification of the probe failure.
+    pub kind: ProbeReadFailureKind,
+}
+
 /// Complete Stage-2 counterfactual `evm2` evaluation result.
 #[derive(Clone, Debug)]
 pub struct CounterfactualSimResult {
@@ -1258,6 +1452,8 @@ pub struct CounterfactualSimResult {
     pub structural: StructuralDiffSignals,
     /// Pre- and post-tx deterministic trigger observations.
     pub observations: TriggerObservations,
+    /// Pre- and post-tx state probes that failed and were preserved as `Unknown` (never coerced to `0`).
+    pub probe_failures: Vec<ProbeReadFailure>,
     /// Deterministic triggers that fired under the active policy.
     pub fired_triggers: Vec<FiredTrigger>,
     /// Pre-tx realizable portfolio value in `base_currency` smallest units (`V_pre`).
@@ -1272,6 +1468,7 @@ pub struct CounterfactualSimResult {
 struct CachedPreProbes {
     encoded_calldata: Vec<Option<Bytes>>,
     pre_readings: Vec<ProbeReading>,
+    pre_failures: Vec<ProbeReadFailure>,
 }
 
 /// Pin-scoped cache of pre-tx probe readings and pre-encoded static-view calldata (`TMPO19-24`).
@@ -1312,13 +1509,14 @@ impl PreProbeCache {
                 .iter()
                 .map(PositionStateProbe::encode_calldata)
                 .collect();
-            let pre_readings =
+            let (pre_readings, pre_failures) =
                 capture_probe_readings_with_calldata(session, probes, &encoded_calldata)?;
             self.entries.insert(
                 fp,
                 CachedPreProbes {
                     encoded_calldata,
                     pre_readings,
+                    pre_failures,
                 },
             );
         }
@@ -1334,38 +1532,133 @@ fn probes_fingerprint(probes: &[PositionStateProbe]) -> B256 {
     let mut w = CanonicalWriter::new(PROBE_CACHE_FINGERPRINT_DOMAIN);
     w.write_u64(u64::try_from(probes.len()).unwrap_or(u64::MAX));
     for probe in probes {
-        match probe {
-            PositionStateProbe::PoolTokenBalance {
-                pool,
-                token,
-                fallback_storage_slot,
-                ..
-            } => {
-                w.write_u8(1).write_address(*pool).write_address(*token);
-                match fallback_storage_slot {
-                    Some(slot) => {
-                        w.write_u8(1).write_u256(*slot);
-                    }
-                    None => {
-                        w.write_u8(0);
-                    }
-                }
-            }
-            PositionStateProbe::VaultShareRate {
-                vault,
-                scale_shares,
-                ..
-            } => {
-                w.write_u8(2)
-                    .write_address(*vault)
-                    .write_u256(*scale_shares);
-            }
-            PositionStateProbe::ProxyAndCodehash { target } => {
-                w.write_u8(3).write_address(*target);
-            }
-        }
+        write_probe_fingerprint(&mut w, probe);
     }
     w.finalize()
+}
+
+fn write_probe_fingerprint(w: &mut CanonicalWriter, probe: &PositionStateProbe) {
+    match probe {
+        PositionStateProbe::PoolTokenBalance {
+            pool,
+            token,
+            fallback_storage_slot,
+            ..
+        } => {
+            w.write_u8(1).write_address(*pool).write_address(*token);
+            match fallback_storage_slot {
+                Some(slot) => {
+                    w.write_u8(1).write_u256(*slot);
+                }
+                None => {
+                    w.write_u8(0);
+                }
+            }
+        }
+        PositionStateProbe::VaultShareRate {
+            vault,
+            scale_shares,
+            ..
+        } => {
+            w.write_u8(2)
+                .write_address(*vault)
+                .write_u256(*scale_shares);
+        }
+        PositionStateProbe::ProxyAndCodehash { target } => {
+            w.write_u8(3).write_address(*target);
+        }
+        other => write_extended_probe_fingerprint(w, other),
+    }
+}
+
+fn write_extended_probe_fingerprint(w: &mut CanonicalWriter, probe: &PositionStateProbe) {
+    match probe {
+        PositionStateProbe::SpotTwapDepeg {
+            pool,
+            spot_call_target,
+            spot_call_data,
+            spot_word_offset,
+            spot_scale_num,
+            spot_scale_den,
+            twap_call_target,
+            twap_call_data,
+            twap_word_offset,
+            twap_scale_num,
+            twap_scale_den,
+        } => {
+            w.write_u8(4)
+                .write_address(*pool)
+                .write_address(*spot_call_target)
+                .write_bytes(spot_call_data.as_ref())
+                .write_u16(*spot_word_offset)
+                .write_u256(*spot_scale_num)
+                .write_u256(*spot_scale_den)
+                .write_address(*twap_call_target)
+                .write_bytes(twap_call_data.as_ref())
+                .write_u16(*twap_word_offset)
+                .write_u256(*twap_scale_num)
+                .write_u256(*twap_scale_den);
+        }
+        PositionStateProbe::LpRange {
+            pool,
+            tick_lower,
+            tick_upper,
+            state_call_target,
+            state_call_data,
+            tick_word_offset,
+            metric_word_offset,
+        } => {
+            w.write_u8(5)
+                .write_address(*pool)
+                .write_bytes(&tick_lower.to_be_bytes())
+                .write_bytes(&tick_upper.to_be_bytes())
+                .write_address(*state_call_target)
+                .write_bytes(state_call_data.as_ref())
+                .write_u16(*tick_word_offset)
+                .write_u16(*metric_word_offset);
+        }
+        PositionStateProbe::LendingHealth {
+            pool,
+            account,
+            hf_call_data,
+            hf_word_offset,
+            hf_bps_to_raw_scale,
+        } => {
+            w.write_u8(6)
+                .write_address(*pool)
+                .write_address(*account)
+                .write_bytes(hf_call_data.as_ref())
+                .write_u16(*hf_word_offset)
+                .write_u256(*hf_bps_to_raw_scale);
+        }
+        PositionStateProbe::OracleFeed {
+            oracle,
+            price_call_data,
+            price_word_offset,
+            updated_at_word_offset,
+            feed_decimals,
+            sequencer_uptime_feed,
+        } => {
+            w.write_u8(7)
+                .write_address(*oracle)
+                .write_bytes(price_call_data.as_ref())
+                .write_u16(*price_word_offset)
+                .write_u8(*feed_decimals);
+            if let Some(off) = updated_at_word_offset {
+                w.write_u8(1).write_u16(*off);
+            } else {
+                w.write_u8(0);
+            }
+            if let Some(addr) = sequencer_uptime_feed {
+                w.write_u8(1).write_address(*addr);
+            } else {
+                w.write_u8(0);
+            }
+        }
+        PositionStateProbe::PoolTokenBalance { .. }
+        | PositionStateProbe::VaultShareRate { .. }
+        | PositionStateProbe::ProxyAndCodehash { .. } => {}
+    }
 }
 
 /// Reusable warm Stage-2 counterfactual `evm2 1.0.0` simulation session bound to an immutable
@@ -1502,14 +1795,19 @@ fn execute_counterfactual_with_cached_pre(
     let outcome = execute_tx_input(session, tx_input, opts)?;
 
     let mut observations = TriggerObservations::default();
+    let mut probe_failures = Vec::with_capacity(cached_pre.pre_failures.len());
+    probe_failures.extend_from_slice(&cached_pre.pre_failures);
+    let effective_timestamp = overlay.pin().effective_timestamp;
     let (v_pre_base, v_post_unprotected_base) = if outcome.is_success() {
         session.apply_overlay_delta(&outcome.state_delta);
-        let post_readings =
+        let (post_readings, post_failures) =
             capture_probe_readings_with_calldata(session, probes, &cached_pre.encoded_calldata)?;
+        probe_failures.extend(post_failures);
         reconcile_probe_observations(
             probes,
             &cached_pre.pre_readings,
             &post_readings,
+            effective_timestamp,
             &mut observations,
         )
     } else {
@@ -1517,8 +1815,11 @@ fn execute_counterfactual_with_cached_pre(
         (pre_val, pre_val)
     };
 
-    let structural =
+    let mut structural =
         extract_structural_diff_signals(&outcome, overlay, pinned_codehashes, watched_addresses);
+    if outcome.is_success() {
+        enrich_proxy_getter_selectors(session, &mut structural.admin_mutations);
+    }
     observations
         .admin_mutations
         .extend(structural.admin_mutations.iter().copied());
@@ -1531,6 +1832,7 @@ fn execute_counterfactual_with_cached_pre(
         outcome,
         structural,
         observations,
+        probe_failures,
         fired_triggers,
         v_pre_base,
         v_post_unprotected_base,
@@ -1596,11 +1898,12 @@ pub fn simulate_counterfactual_tx(
         .iter()
         .map(PositionStateProbe::encode_calldata)
         .collect();
-    let pre_readings =
+    let (pre_readings, pre_failures) =
         capture_probe_readings_with_calldata(&mut session, probes, &encoded_calldata)?;
     let cached = CachedPreProbes {
         encoded_calldata,
         pre_readings,
+        pre_failures,
     };
     execute_counterfactual_with_cached_pre(
         overlay,
@@ -1797,7 +2100,17 @@ pub fn extract_structural_diff_signals<S: SimStateRead>(
 
     inspect_storage_and_code_deltas(&outcome.state_delta, pre_state, watched_addresses, &mut sig);
     inspect_committed_logs(&outcome.logs, watched_addresses, &mut sig);
+    collect_selfdestruct_mutations(outcome, pre_state, watched_addresses, &mut sig);
 
+    sig
+}
+
+fn collect_selfdestruct_mutations<S: SimStateRead>(
+    outcome: &ReplayTxOutcome,
+    pre_state: &S,
+    watched_addresses: &HashSet<Address>,
+    sig: &mut StructuralDiffSignals,
+) {
     for sd in &outcome.selfdestructs {
         if watched_addresses.is_empty() || watched_addresses.contains(&sd.contract) {
             let old_hash = pre_state
@@ -1812,11 +2125,12 @@ pub fn extract_structural_diff_signals<S: SimStateRead>(
                 new_codehash: None,
                 storage_slot: None,
                 selector: None,
+                old_impl: None,
+                new_impl: None,
+                impl_getter_selector: None,
             });
         }
     }
-
-    sig
 }
 
 fn inspect_storage_and_code_deltas<S: SimStateRead>(
@@ -1825,52 +2139,49 @@ fn inspect_storage_and_code_deltas<S: SimStateRead>(
     watched_addresses: &HashSet<Address>,
     sig: &mut StructuralDiffSignals,
 ) {
+    let eip1967_slots = [
+        (
+            EIP1967_IMPLEMENTATION_SLOT_U256,
+            EIP1967_IMPLEMENTATION_SLOT,
+            StructuralSignalFlags::EIP1967_IMPL_WRITE,
+            AdminMutationKind::ProxyImplChanged,
+        ),
+        (
+            EIP1967_ADMIN_SLOT_U256,
+            EIP1967_ADMIN_SLOT,
+            StructuralSignalFlags::EIP1967_ADMIN_WRITE,
+            AdminMutationKind::ProxyImplChanged,
+        ),
+        (
+            EIP1967_BEACON_SLOT_U256,
+            EIP1967_BEACON_SLOT,
+            StructuralSignalFlags::EIP1967_BEACON_WRITE,
+            AdminMutationKind::BeaconImplChanged,
+        ),
+    ];
+
     for (&addr, overlay) in &delta.storage {
         let is_watched = watched_addresses.is_empty() || watched_addresses.contains(&addr);
-        if overlay
-            .slots
-            .contains_key(&EIP1967_IMPLEMENTATION_SLOT_U256)
-        {
-            sig.flags.set(StructuralSignalFlags::EIP1967_IMPL_WRITE);
-            if is_watched {
-                let old_hash = pre_state
-                    .basic_account(addr)
-                    .ok()
-                    .flatten()
-                    .map(|acc| acc.normalized_code_hash());
-                sig.admin_mutations.push(AdminMutationObservation {
-                    target: addr,
-                    kind: AdminMutationKind::ProxyImplChanged,
-                    old_codehash: old_hash,
-                    new_codehash: None,
-                    storage_slot: Some(EIP1967_IMPLEMENTATION_SLOT),
-                    selector: None,
-                });
+        for (slot_u256, slot_b256, flag, kind) in eip1967_slots {
+            let Some(&new_val) = overlay.slots.get(&slot_u256) else {
+                continue;
+            };
+            sig.flags.set(flag);
+            if !is_watched {
+                continue;
             }
-        }
-        if overlay.slots.contains_key(&EIP1967_ADMIN_SLOT_U256) {
-            sig.flags.set(StructuralSignalFlags::EIP1967_ADMIN_WRITE);
-            if is_watched {
+            let old_val = pre_state.storage_at(addr, slot_u256).unwrap_or(U256::ZERO);
+            if old_val != new_val {
                 sig.admin_mutations.push(AdminMutationObservation {
                     target: addr,
-                    kind: AdminMutationKind::ProxyImplChanged,
+                    kind,
                     old_codehash: None,
                     new_codehash: None,
-                    storage_slot: Some(EIP1967_ADMIN_SLOT),
+                    storage_slot: Some(slot_b256),
                     selector: None,
-                });
-            }
-        }
-        if overlay.slots.contains_key(&EIP1967_BEACON_SLOT_U256) {
-            sig.flags.set(StructuralSignalFlags::EIP1967_BEACON_WRITE);
-            if is_watched {
-                sig.admin_mutations.push(AdminMutationObservation {
-                    target: addr,
-                    kind: AdminMutationKind::BeaconImplChanged,
-                    old_codehash: None,
-                    new_codehash: None,
-                    storage_slot: Some(EIP1967_BEACON_SLOT),
-                    selector: None,
+                    old_impl: Some(address_from_u256(old_val)),
+                    new_impl: Some(address_from_u256(new_val)),
+                    impl_getter_selector: None,
                 });
             }
         }
@@ -1913,6 +2224,9 @@ fn inspect_storage_and_code_deltas<S: SimStateRead>(
                 new_codehash: Some(next_hash),
                 storage_slot: None,
                 selector: None,
+                old_impl: None,
+                new_impl: None,
+                impl_getter_selector: None,
             });
         }
 
@@ -1924,6 +2238,9 @@ fn inspect_storage_and_code_deltas<S: SimStateRead>(
                 new_codehash: Some(next_hash),
                 storage_slot: None,
                 selector: None,
+                old_impl: None,
+                new_impl: None,
+                impl_getter_selector: None,
             });
         }
     }
@@ -1954,6 +2271,9 @@ fn inspect_committed_logs(
                     new_codehash: None,
                     storage_slot: None,
                     selector: None,
+                    old_impl: None,
+                    new_impl: None,
+                    impl_getter_selector: None,
                 });
             }
         } else if topic0 == TOPIC_DIAMOND_CUT {
@@ -1966,6 +2286,9 @@ fn inspect_committed_logs(
                     new_codehash: None,
                     storage_slot: None,
                     selector: None,
+                    old_impl: None,
+                    new_impl: None,
+                    impl_getter_selector: None,
                 });
             }
         } else if topic0 == TOPIC_CALL_SCHEDULED {
@@ -1977,11 +2300,15 @@ fn inspect_committed_logs(
                     new_codehash: None,
                     storage_slot: None,
                     selector: None,
+                    old_impl: None,
+                    new_impl: None,
+                    impl_getter_selector: None,
                 });
             }
         } else if topic0 == TOPIC_UPGRADED {
             sig.flags.set(StructuralSignalFlags::EIP1967_IMPL_WRITE);
             if is_watched {
+                let new_impl = log.topics().get(1).copied().map(Address::from_word);
                 sig.admin_mutations.push(AdminMutationObservation {
                     target: log.address,
                     kind: AdminMutationKind::ProxyImplChanged,
@@ -1989,11 +2316,15 @@ fn inspect_committed_logs(
                     new_codehash: None,
                     storage_slot: Some(EIP1967_IMPLEMENTATION_SLOT),
                     selector: None,
+                    old_impl: None,
+                    new_impl,
+                    impl_getter_selector: None,
                 });
             }
         } else if topic0 == TOPIC_BEACON_UPGRADED {
             sig.flags.set(StructuralSignalFlags::EIP1967_BEACON_WRITE);
             if is_watched {
+                let new_impl = log.topics().get(1).copied().map(Address::from_word);
                 sig.admin_mutations.push(AdminMutationObservation {
                     target: log.address,
                     kind: AdminMutationKind::BeaconImplChanged,
@@ -2001,6 +2332,9 @@ fn inspect_committed_logs(
                     new_codehash: None,
                     storage_slot: Some(EIP1967_BEACON_SLOT),
                     selector: None,
+                    old_impl: None,
+                    new_impl,
+                    impl_getter_selector: None,
                 });
             }
         } else if topic0 == TOPIC_APPROVAL
@@ -2021,8 +2355,43 @@ fn inspect_committed_logs(
     }
 }
 
+fn enrich_proxy_getter_selectors<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    mutations: &mut [AdminMutationObservation],
+) {
+    for mutation in mutations {
+        if !matches!(
+            mutation.kind,
+            AdminMutationKind::ProxyImplChanged | AdminMutationKind::BeaconImplChanged
+        ) || mutation.impl_getter_selector.is_some()
+        {
+            continue;
+        }
+        let candidate_selector = match mutation.storage_slot {
+            Some(slot) if slot == EIP1967_ADMIN_SLOT => SELECTOR_PROXY_ADMIN,
+            Some(slot) if slot == EIP1967_BEACON_SLOT => SELECTOR_PROXY_BEACON,
+            _ => SELECTOR_PROXY_IMPLEMENTATION,
+        };
+        if let Some(getter_addr) =
+            probe_proxy_getter_address(session, mutation.target, candidate_selector)
+        {
+            match mutation.new_impl {
+                Some(expected_new) if expected_new == getter_addr => {
+                    mutation.impl_getter_selector = Some(candidate_selector);
+                }
+                None => {
+                    mutation.new_impl = Some(getter_addr);
+                    mutation.impl_getter_selector = Some(candidate_selector);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum ProbeReading {
+    Unknown,
     PoolBalance(U256),
     VaultAssetsOut(U256),
     ProxyCodehash {
@@ -2030,6 +2399,23 @@ enum ProbeReading {
         impl_slot: U256,
         admin_slot: U256,
         beacon_slot: U256,
+        impl_getter: Option<Address>,
+        admin_getter: Option<Address>,
+        beacon_getter: Option<Address>,
+    },
+    SpotTwap {
+        spot_price_e18: U256,
+        twap_price_e18: U256,
+    },
+    LpState {
+        tick: i32,
+        metric_word: U256,
+    },
+    HealthFactorBps(u32),
+    OracleState {
+        price_e18: U256,
+        updated_at_secs: Option<u64>,
+        sequencer_up: bool,
     },
 }
 
@@ -2037,75 +2423,511 @@ fn capture_probe_readings_with_calldata<B: SimStateRead>(
     session: &mut Evm2ReplaySession<'_, B>,
     probes: &[PositionStateProbe],
     encoded_calldata: &[Option<Bytes>],
-) -> Result<Vec<ProbeReading>, SentinelError> {
+) -> Result<(Vec<ProbeReading>, Vec<ProbeReadFailure>), SentinelError> {
     let mut readings = Vec::with_capacity(probes.len());
+    let mut failures = Vec::new();
 
     for (idx, probe) in probes.iter().enumerate() {
-        match probe {
-            PositionStateProbe::PoolTokenBalance {
-                token,
-                fallback_storage_slot,
-                ..
-            } => {
-                let calldata = encoded_calldata
-                    .get(idx)
-                    .and_then(Option::as_ref)
-                    .map_or_else(|| probe.encode_calldata().unwrap_or_default(), Bytes::clone);
-                let bal = match session.static_view_call(*token, calldata) {
-                    Ok(out) if out.output.len() >= 32 => {
-                        out.output.get(..32).map_or(U256::ZERO, U256::from_be_slice)
-                    }
-                    _ => match fallback_storage_slot {
-                        Some(slot) => session.state_view().storage_at(*token, *slot)?,
-                        None => U256::ZERO,
+        let pre_encoded = encoded_calldata.get(idx).and_then(Option::as_ref);
+        let reading = capture_single_probe(session, idx, probe, pre_encoded, &mut failures)?;
+        readings.push(reading);
+    }
+
+    Ok((readings, failures))
+}
+
+fn capture_single_probe<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    idx: usize,
+    probe: &PositionStateProbe,
+    pre_encoded: Option<&Bytes>,
+    failures: &mut Vec<ProbeReadFailure>,
+) -> Result<ProbeReading, SentinelError> {
+    match probe {
+        PositionStateProbe::PoolTokenBalance {
+            token,
+            fallback_storage_slot,
+            ..
+        } => Ok(capture_pool_balance_probe(
+            session,
+            idx,
+            *token,
+            *fallback_storage_slot,
+            probe,
+            pre_encoded,
+            failures,
+        )),
+        PositionStateProbe::VaultShareRate { vault, .. } => Ok(capture_vault_share_probe(
+            session,
+            idx,
+            *vault,
+            probe,
+            pre_encoded,
+            failures,
+        )),
+        PositionStateProbe::ProxyAndCodehash { target } => {
+            capture_proxy_probe(session, idx, *target, failures)
+        }
+        PositionStateProbe::SpotTwapDepeg { .. } => {
+            Ok(capture_spot_twap_probe(session, idx, probe, failures))
+        }
+        PositionStateProbe::LpRange { .. } => Ok(capture_lp_range_probe(
+            session,
+            idx,
+            probe,
+            pre_encoded,
+            failures,
+        )),
+        PositionStateProbe::LendingHealth { .. } => Ok(capture_lending_health_probe(
+            session,
+            idx,
+            probe,
+            pre_encoded,
+            failures,
+        )),
+        PositionStateProbe::OracleFeed { .. } => Ok(capture_oracle_feed_probe(
+            session,
+            idx,
+            probe,
+            pre_encoded,
+            failures,
+        )),
+    }
+}
+
+fn capture_pool_balance_probe<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    idx: usize,
+    token: Address,
+    fallback_storage_slot: Option<U256>,
+    probe: &PositionStateProbe,
+    pre_encoded: Option<&Bytes>,
+    failures: &mut Vec<ProbeReadFailure>,
+) -> ProbeReading {
+    let calldata =
+        pre_encoded.map_or_else(|| probe.encode_calldata().unwrap_or_default(), Bytes::clone);
+    let view_res = read_static_word(session, token, calldata, 0);
+    match view_res {
+        Ok(word) => ProbeReading::PoolBalance(U256::from_be_bytes(word)),
+        Err(kind) => {
+            if let Some(slot) = fallback_storage_slot {
+                session.state_view().storage_at(token, slot).map_or_else(
+                    |_| {
+                        failures.push(ProbeReadFailure {
+                            probe_index: idx,
+                            target: token,
+                            kind: ProbeReadFailureKind::StorageReadFailed,
+                        });
+                        ProbeReading::Unknown
                     },
-                };
-                readings.push(ProbeReading::PoolBalance(bal));
-            }
-            PositionStateProbe::VaultShareRate { vault, .. } => {
-                let calldata = encoded_calldata
-                    .get(idx)
-                    .and_then(Option::as_ref)
-                    .map_or_else(|| probe.encode_calldata().unwrap_or_default(), Bytes::clone);
-                let assets = match session.static_view_call(*vault, calldata) {
-                    Ok(out) if out.output.len() >= 32 => {
-                        out.output.get(..32).map_or(U256::ZERO, U256::from_be_slice)
-                    }
-                    _ => U256::ZERO,
-                };
-                readings.push(ProbeReading::VaultAssetsOut(assets));
-            }
-            PositionStateProbe::ProxyAndCodehash { target } => {
-                let view = session.state_view();
-                let codehash = view
-                    .basic_account(*target)?
-                    .map_or(KECCAK256_EMPTY, |acc| acc.normalized_code_hash());
-                let impl_slot = view
-                    .storage_at(*target, EIP1967_IMPLEMENTATION_SLOT_U256)
-                    .unwrap_or(U256::ZERO);
-                let admin_slot = view
-                    .storage_at(*target, EIP1967_ADMIN_SLOT_U256)
-                    .unwrap_or(U256::ZERO);
-                let beacon_slot = view
-                    .storage_at(*target, EIP1967_BEACON_SLOT_U256)
-                    .unwrap_or(U256::ZERO);
-                readings.push(ProbeReading::ProxyCodehash {
-                    codehash,
-                    impl_slot,
-                    admin_slot,
-                    beacon_slot,
+                    ProbeReading::PoolBalance,
+                )
+            } else {
+                failures.push(ProbeReadFailure {
+                    probe_index: idx,
+                    target: token,
+                    kind,
                 });
+                ProbeReading::Unknown
             }
         }
     }
+}
 
-    Ok(readings)
+fn capture_vault_share_probe<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    idx: usize,
+    vault: Address,
+    probe: &PositionStateProbe,
+    pre_encoded: Option<&Bytes>,
+    failures: &mut Vec<ProbeReadFailure>,
+) -> ProbeReading {
+    let calldata =
+        pre_encoded.map_or_else(|| probe.encode_calldata().unwrap_or_default(), Bytes::clone);
+    match read_static_word(session, vault, calldata, 0) {
+        Ok(word) => ProbeReading::VaultAssetsOut(U256::from_be_bytes(word)),
+        Err(kind) => {
+            failures.push(ProbeReadFailure {
+                probe_index: idx,
+                target: vault,
+                kind,
+            });
+            ProbeReading::Unknown
+        }
+    }
+}
+
+fn capture_proxy_probe<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    idx: usize,
+    target: Address,
+    failures: &mut Vec<ProbeReadFailure>,
+) -> Result<ProbeReading, SentinelError> {
+    let (codehash, impl_slot, admin_slot, beacon_slot) = {
+        let view = session.state_view();
+        let codehash = view
+            .basic_account(target)?
+            .map_or(KECCAK256_EMPTY, |acc| acc.normalized_code_hash());
+        let Ok(impl_slot) = view.storage_at(target, EIP1967_IMPLEMENTATION_SLOT_U256) else {
+            failures.push(ProbeReadFailure {
+                probe_index: idx,
+                target,
+                kind: ProbeReadFailureKind::StorageReadFailed,
+            });
+            return Ok(ProbeReading::Unknown);
+        };
+        let Ok(admin_slot) = view.storage_at(target, EIP1967_ADMIN_SLOT_U256) else {
+            failures.push(ProbeReadFailure {
+                probe_index: idx,
+                target,
+                kind: ProbeReadFailureKind::StorageReadFailed,
+            });
+            return Ok(ProbeReading::Unknown);
+        };
+        let Ok(beacon_slot) = view.storage_at(target, EIP1967_BEACON_SLOT_U256) else {
+            failures.push(ProbeReadFailure {
+                probe_index: idx,
+                target,
+                kind: ProbeReadFailureKind::StorageReadFailed,
+            });
+            return Ok(ProbeReading::Unknown);
+        };
+        (codehash, impl_slot, admin_slot, beacon_slot)
+    };
+    let impl_getter = probe_proxy_getter_address(session, target, SELECTOR_PROXY_IMPLEMENTATION);
+    let admin_getter = probe_proxy_getter_address(session, target, SELECTOR_PROXY_ADMIN);
+    let beacon_getter = probe_proxy_getter_address(session, target, SELECTOR_PROXY_BEACON);
+    Ok(ProbeReading::ProxyCodehash {
+        codehash,
+        impl_slot,
+        admin_slot,
+        beacon_slot,
+        impl_getter,
+        admin_getter,
+        beacon_getter,
+    })
+}
+
+fn capture_spot_twap_probe<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    idx: usize,
+    probe: &PositionStateProbe,
+    failures: &mut Vec<ProbeReadFailure>,
+) -> ProbeReading {
+    let PositionStateProbe::SpotTwapDepeg {
+        spot_call_target,
+        spot_call_data,
+        spot_word_offset,
+        spot_scale_num,
+        spot_scale_den,
+        twap_call_target,
+        twap_call_data,
+        twap_word_offset,
+        twap_scale_num,
+        twap_scale_den,
+        ..
+    } = probe
+    else {
+        return ProbeReading::Unknown;
+    };
+    if spot_scale_den.is_zero() || twap_scale_den.is_zero() {
+        failures.push(ProbeReadFailure {
+            probe_index: idx,
+            target: *spot_call_target,
+            kind: ProbeReadFailureKind::InvalidScaleConfig,
+        });
+        return ProbeReading::Unknown;
+    }
+    let spot_word = match read_static_word(
+        session,
+        *spot_call_target,
+        Bytes::clone(spot_call_data),
+        *spot_word_offset,
+    ) {
+        Ok(w) => w,
+        Err(kind) => {
+            failures.push(ProbeReadFailure {
+                probe_index: idx,
+                target: *spot_call_target,
+                kind,
+            });
+            return ProbeReading::Unknown;
+        }
+    };
+    let twap_word = match read_static_word(
+        session,
+        *twap_call_target,
+        Bytes::clone(twap_call_data),
+        *twap_word_offset,
+    ) {
+        Ok(w) => w,
+        Err(kind) => {
+            failures.push(ProbeReadFailure {
+                probe_index: idx,
+                target: *twap_call_target,
+                kind,
+            });
+            return ProbeReading::Unknown;
+        }
+    };
+    let spot_price_e18 = scale_rational_floor(
+        U256::from_be_bytes(spot_word),
+        *spot_scale_num,
+        *spot_scale_den,
+    );
+    let twap_price_e18 = scale_rational_floor(
+        U256::from_be_bytes(twap_word),
+        *twap_scale_num,
+        *twap_scale_den,
+    );
+    ProbeReading::SpotTwap {
+        spot_price_e18,
+        twap_price_e18,
+    }
+}
+
+fn capture_lp_range_probe<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    idx: usize,
+    probe: &PositionStateProbe,
+    pre_encoded: Option<&Bytes>,
+    failures: &mut Vec<ProbeReadFailure>,
+) -> ProbeReading {
+    let PositionStateProbe::LpRange {
+        state_call_target,
+        state_call_data,
+        tick_word_offset,
+        metric_word_offset,
+        ..
+    } = probe
+    else {
+        return ProbeReading::Unknown;
+    };
+    let calldata = pre_encoded.map_or_else(|| Bytes::clone(state_call_data), Bytes::clone);
+    let Ok(out) = session.static_view_call(*state_call_target, calldata) else {
+        failures.push(ProbeReadFailure {
+            probe_index: idx,
+            target: *state_call_target,
+            kind: ProbeReadFailureKind::ViewCallFailed,
+        });
+        return ProbeReading::Unknown;
+    };
+    let Some(tick_word) = extract_abi_word(&out.output, *tick_word_offset) else {
+        failures.push(ProbeReadFailure {
+            probe_index: idx,
+            target: *state_call_target,
+            kind: ProbeReadFailureKind::ShortReturnData,
+        });
+        return ProbeReading::Unknown;
+    };
+    let Some(metric_word_bytes) = extract_abi_word(&out.output, *metric_word_offset) else {
+        failures.push(ProbeReadFailure {
+            probe_index: idx,
+            target: *state_call_target,
+            kind: ProbeReadFailureKind::ShortReturnData,
+        });
+        return ProbeReading::Unknown;
+    };
+    let Some(tick) = decode_abi_i32_word(&tick_word) else {
+        failures.push(ProbeReadFailure {
+            probe_index: idx,
+            target: *state_call_target,
+            kind: ProbeReadFailureKind::InvalidDecodedWord,
+        });
+        return ProbeReading::Unknown;
+    };
+    ProbeReading::LpState {
+        tick,
+        metric_word: U256::from_be_bytes(metric_word_bytes),
+    }
+}
+
+fn capture_lending_health_probe<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    idx: usize,
+    probe: &PositionStateProbe,
+    pre_encoded: Option<&Bytes>,
+    failures: &mut Vec<ProbeReadFailure>,
+) -> ProbeReading {
+    let PositionStateProbe::LendingHealth {
+        pool,
+        hf_call_data,
+        hf_word_offset,
+        hf_bps_to_raw_scale,
+        ..
+    } = probe
+    else {
+        return ProbeReading::Unknown;
+    };
+    if hf_bps_to_raw_scale.is_zero() {
+        failures.push(ProbeReadFailure {
+            probe_index: idx,
+            target: *pool,
+            kind: ProbeReadFailureKind::InvalidScaleConfig,
+        });
+        return ProbeReading::Unknown;
+    }
+    let calldata = pre_encoded.map_or_else(|| Bytes::clone(hf_call_data), Bytes::clone);
+    match read_static_word(session, *pool, calldata, *hf_word_offset) {
+        Ok(word) => {
+            let raw_hf = U256::from_be_bytes(word);
+            let scaled = raw_hf
+                .checked_div(*hf_bps_to_raw_scale)
+                .unwrap_or(U256::ZERO);
+            let hf_bps = u32::try_from(scaled).unwrap_or(u32::MAX);
+            ProbeReading::HealthFactorBps(hf_bps)
+        }
+        Err(kind) => {
+            failures.push(ProbeReadFailure {
+                probe_index: idx,
+                target: *pool,
+                kind,
+            });
+            ProbeReading::Unknown
+        }
+    }
+}
+
+fn capture_oracle_feed_probe<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    idx: usize,
+    probe: &PositionStateProbe,
+    pre_encoded: Option<&Bytes>,
+    failures: &mut Vec<ProbeReadFailure>,
+) -> ProbeReading {
+    let PositionStateProbe::OracleFeed {
+        oracle,
+        price_call_data,
+        price_word_offset,
+        updated_at_word_offset,
+        feed_decimals,
+        sequencer_uptime_feed,
+    } = probe
+    else {
+        return ProbeReading::Unknown;
+    };
+    if *feed_decimals > MAX_ORACLE_FEED_DECIMALS {
+        failures.push(ProbeReadFailure {
+            probe_index: idx,
+            target: *oracle,
+            kind: ProbeReadFailureKind::InvalidScaleConfig,
+        });
+        return ProbeReading::Unknown;
+    }
+    let calldata = pre_encoded.map_or_else(|| Bytes::clone(price_call_data), Bytes::clone);
+    let Ok(out) = session.static_view_call(*oracle, calldata) else {
+        failures.push(ProbeReadFailure {
+            probe_index: idx,
+            target: *oracle,
+            kind: ProbeReadFailureKind::ViewCallFailed,
+        });
+        return ProbeReading::Unknown;
+    };
+    let Some(price_word) = extract_abi_word(&out.output, *price_word_offset) else {
+        failures.push(ProbeReadFailure {
+            probe_index: idx,
+            target: *oracle,
+            kind: ProbeReadFailureKind::ShortReturnData,
+        });
+        return ProbeReading::Unknown;
+    };
+    // Reject negative signed int256 oracle answers cleanly as Unknown.
+    if (price_word[0] & 0x80) != 0 {
+        failures.push(ProbeReadFailure {
+            probe_index: idx,
+            target: *oracle,
+            kind: ProbeReadFailureKind::InvalidDecodedWord,
+        });
+        return ProbeReading::Unknown;
+    }
+    let Some(price_e18) =
+        scale_feed_decimals_to_e18(U256::from_be_bytes(price_word), *feed_decimals)
+    else {
+        failures.push(ProbeReadFailure {
+            probe_index: idx,
+            target: *oracle,
+            kind: ProbeReadFailureKind::InvalidDecodedWord,
+        });
+        return ProbeReading::Unknown;
+    };
+
+    let updated_at_secs = if let Some(u_off) = *updated_at_word_offset {
+        let Some(ts_word) = extract_abi_word(&out.output, u_off) else {
+            failures.push(ProbeReadFailure {
+                probe_index: idx,
+                target: *oracle,
+                kind: ProbeReadFailureKind::ShortReturnData,
+            });
+            return ProbeReading::Unknown;
+        };
+        let Ok(ts) = u64::try_from(U256::from_be_bytes(ts_word)) else {
+            failures.push(ProbeReadFailure {
+                probe_index: idx,
+                target: *oracle,
+                kind: ProbeReadFailureKind::InvalidDecodedWord,
+            });
+            return ProbeReading::Unknown;
+        };
+        Some(ts)
+    } else {
+        None
+    };
+
+    let Some(sequencer_up) =
+        read_sequencer_uptime_status(session, idx, *sequencer_uptime_feed, failures)
+    else {
+        return ProbeReading::Unknown;
+    };
+
+    ProbeReading::OracleState {
+        price_e18,
+        updated_at_secs,
+        sequencer_up,
+    }
+}
+
+fn read_sequencer_uptime_status<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    idx: usize,
+    sequencer_uptime_feed: Option<Address>,
+    failures: &mut Vec<ProbeReadFailure>,
+) -> Option<bool> {
+    let Some(seq_addr) = sequencer_uptime_feed else {
+        return Some(true);
+    };
+    match read_static_word(
+        session,
+        seq_addr,
+        Bytes::from_static(&SELECTOR_CHAINLINK_LATEST_ROUND_DATA),
+        1,
+    ) {
+        Ok(seq_word) => {
+            if (seq_word[0] & 0x80) != 0 {
+                failures.push(ProbeReadFailure {
+                    probe_index: idx,
+                    target: seq_addr,
+                    kind: ProbeReadFailureKind::InvalidDecodedWord,
+                });
+                return None;
+            }
+            Some(U256::from_be_bytes(seq_word).is_zero())
+        }
+        Err(kind) => {
+            failures.push(ProbeReadFailure {
+                probe_index: idx,
+                target: seq_addr,
+                kind,
+            });
+            None
+        }
+    }
 }
 
 fn reconcile_probe_observations(
     probes: &[PositionStateProbe],
     pre: &[ProbeReading],
     post: &[ProbeReading],
+    effective_timestamp: u64,
     obs: &mut TriggerObservations,
 ) -> (U256, U256) {
     let mut v_pre_total = U256::ZERO;
@@ -2115,7 +2937,8 @@ fn reconcile_probe_observations(
         let (Some(&pre_r), Some(&post_r)) = (pre.get(idx), post.get(idx)) else {
             continue;
         };
-        let (delta_pre, delta_post) = reconcile_single_probe(probe, pre_r, post_r, obs);
+        let (delta_pre, delta_post) =
+            reconcile_single_probe(probe, pre_r, post_r, effective_timestamp, obs);
         v_pre_total = v_pre_total.saturating_add(delta_pre);
         v_post_total = v_post_total.saturating_add(delta_post);
     }
@@ -2127,8 +2950,52 @@ fn reconcile_single_probe(
     probe: &PositionStateProbe,
     pre_r: ProbeReading,
     post_r: ProbeReading,
+    effective_timestamp: u64,
     obs: &mut TriggerObservations,
 ) -> (U256, U256) {
+    if let Some(vals) = reconcile_pool_or_vault_probe(probe, pre_r, post_r, obs) {
+        return vals;
+    }
+    if let (
+        PositionStateProbe::ProxyAndCodehash { target },
+        ProbeReading::ProxyCodehash {
+            codehash: pre_hash,
+            impl_slot: pre_impl,
+            admin_slot: pre_admin,
+            beacon_slot: pre_beacon,
+            ..
+        },
+        ProbeReading::ProxyCodehash {
+            codehash: post_hash,
+            impl_slot: post_impl,
+            admin_slot: post_admin,
+            beacon_slot: post_beacon,
+            impl_getter,
+            admin_getter,
+            beacon_getter,
+        },
+    ) = (probe, pre_r, post_r)
+    {
+        record_proxy_probe_diffs(
+            *target,
+            (pre_hash, post_hash),
+            (pre_impl, post_impl, impl_getter),
+            (pre_admin, post_admin, admin_getter),
+            (pre_beacon, post_beacon, beacon_getter),
+            &mut obs.admin_mutations,
+        );
+        return (U256::ZERO, U256::ZERO);
+    }
+    reconcile_extended_probe(probe, pre_r, post_r, effective_timestamp, obs);
+    (U256::ZERO, U256::ZERO)
+}
+
+fn reconcile_pool_or_vault_probe(
+    probe: &PositionStateProbe,
+    pre_r: ProbeReading,
+    post_r: ProbeReading,
+    obs: &mut TriggerObservations,
+) -> Option<(U256, U256)> {
     match (probe, pre_r, post_r) {
         (
             PositionStateProbe::PoolTokenBalance {
@@ -2150,10 +3017,26 @@ fn reconcile_single_probe(
             });
             let pre_share = scale_bps_floor(pre_bal, *position_share_bps);
             let post_share = scale_bps_floor(post_bal, *position_share_bps);
-            (
+            Some((
                 scale_rational_floor(pre_share, *unit_price_base_num, *unit_price_base_den),
                 scale_rational_floor(post_share, *unit_price_base_num, *unit_price_base_den),
-            )
+            ))
+        }
+        // D2-03: Preserve post-read failure as Unknown — never coerce into 0 / 100% loss!
+        (
+            PositionStateProbe::PoolTokenBalance {
+                position_share_bps,
+                unit_price_base_num,
+                unit_price_base_den,
+                ..
+            },
+            ProbeReading::PoolBalance(pre_bal),
+            ProbeReading::Unknown,
+        ) => {
+            let pre_share = scale_bps_floor(pre_bal, *position_share_bps);
+            let pre_valuation =
+                scale_rational_floor(pre_share, *unit_price_base_num, *unit_price_base_den);
+            Some((pre_valuation, pre_valuation))
         }
         (
             PositionStateProbe::VaultShareRate {
@@ -2174,46 +3057,173 @@ fn reconcile_single_probe(
             });
             let pre_u = scale_rational_floor(*held_shares, pre_assets, *scale_shares);
             let post_u = scale_rational_floor(*held_shares, post_assets, *scale_shares);
-            (
+            Some((
                 scale_rational_floor(pre_u, *asset_price_base_num, *asset_price_base_den),
                 scale_rational_floor(post_u, *asset_price_base_num, *asset_price_base_den),
-            )
+            ))
         }
+        // D2-03: Preserve post-read failure as Unknown — never coerce into 0 / 100% loss!
         (
-            PositionStateProbe::ProxyAndCodehash { target },
-            ProbeReading::ProxyCodehash {
-                codehash: pre_hash,
-                impl_slot: pre_impl,
-                admin_slot: pre_admin,
-                beacon_slot: pre_beacon,
+            PositionStateProbe::VaultShareRate {
+                scale_shares,
+                held_shares,
+                asset_price_base_num,
+                asset_price_base_den,
+                ..
             },
-            ProbeReading::ProxyCodehash {
-                codehash: post_hash,
-                impl_slot: post_impl,
-                admin_slot: post_admin,
-                beacon_slot: post_beacon,
+            ProbeReading::VaultAssetsOut(pre_assets),
+            ProbeReading::Unknown,
+        ) => {
+            let pre_u = scale_rational_floor(*held_shares, pre_assets, *scale_shares);
+            let pre_val = scale_rational_floor(pre_u, *asset_price_base_num, *asset_price_base_den);
+            Some((pre_val, pre_val))
+        }
+        _ => None,
+    }
+}
+
+fn reconcile_extended_probe(
+    probe: &PositionStateProbe,
+    pre_r: ProbeReading,
+    post_r: ProbeReading,
+    effective_timestamp: u64,
+    obs: &mut TriggerObservations,
+) {
+    match (probe, pre_r, post_r) {
+        (
+            PositionStateProbe::SpotTwapDepeg {
+                pool,
+                spot_call_target,
+                spot_call_data,
+                spot_word_offset,
+                twap_call_target,
+                twap_call_data,
+                twap_word_offset,
+                ..
+            },
+            ProbeReading::SpotTwap { .. },
+            ProbeReading::SpotTwap {
+                spot_price_e18,
+                twap_price_e18,
             },
         ) => {
-            record_proxy_probe_diffs(
-                *target,
-                (pre_hash, post_hash),
-                (pre_impl, post_impl),
-                (pre_admin, post_admin),
-                (pre_beacon, post_beacon),
-                &mut obs.admin_mutations,
-            );
-            (U256::ZERO, U256::ZERO)
+            obs.price_depegs.push(PriceDepegObservation {
+                pool: *pool,
+                spot_price_e18,
+                twap_price_e18,
+                spot_call_target: *spot_call_target,
+                spot_call_data: Bytes::clone(spot_call_data),
+                spot_word_offset: *spot_word_offset,
+                twap_call_target: *twap_call_target,
+                twap_call_data: Bytes::clone(twap_call_data),
+                twap_word_offset: *twap_word_offset,
+            });
         }
-        _ => (U256::ZERO, U256::ZERO),
+        (
+            PositionStateProbe::LpRange {
+                pool,
+                tick_lower,
+                tick_upper,
+                state_call_target,
+                state_call_data,
+                metric_word_offset,
+                ..
+            },
+            ProbeReading::LpState { .. },
+            ProbeReading::LpState { tick, metric_word },
+        ) => {
+            obs.lp_ranges.push(LpRangeObservation {
+                pool: *pool,
+                tick_lower: *tick_lower,
+                tick_upper: *tick_upper,
+                post_tick: tick,
+                post_single_sided_skew_bps: compute_lp_single_sided_skew_bps(
+                    *tick_lower,
+                    *tick_upper,
+                    tick,
+                ),
+                state_call_target: *state_call_target,
+                state_call_data: Bytes::clone(state_call_data),
+                metric_word_offset: *metric_word_offset,
+                observed_metric_word: metric_word,
+            });
+        }
+        _ => reconcile_lending_and_oracle_probe(probe, pre_r, post_r, effective_timestamp, obs),
+    }
+}
+
+fn reconcile_lending_and_oracle_probe(
+    probe: &PositionStateProbe,
+    pre_r: ProbeReading,
+    post_r: ProbeReading,
+    effective_timestamp: u64,
+    obs: &mut TriggerObservations,
+) {
+    match (probe, pre_r, post_r) {
+        (
+            PositionStateProbe::LendingHealth {
+                pool,
+                account,
+                hf_call_data,
+                hf_word_offset,
+                hf_bps_to_raw_scale,
+            },
+            ProbeReading::HealthFactorBps(pre_hf_bps),
+            ProbeReading::HealthFactorBps(post_hf_bps),
+        ) => {
+            obs.lending_health.push(LendingHealthObservation {
+                pool: *pool,
+                account: *account,
+                pre_hf_bps,
+                post_hf_bps,
+                hf_call_data: Bytes::clone(hf_call_data),
+                hf_word_offset: *hf_word_offset,
+                hf_bps_to_raw_scale: *hf_bps_to_raw_scale,
+            });
+        }
+        (
+            PositionStateProbe::OracleFeed {
+                oracle,
+                price_call_data,
+                price_word_offset,
+                updated_at_word_offset,
+                feed_decimals,
+                ..
+            },
+            ProbeReading::OracleState {
+                price_e18: pre_price_e18,
+                ..
+            },
+            ProbeReading::OracleState {
+                price_e18: post_price_e18,
+                updated_at_secs,
+                sequencer_up,
+            },
+        ) => {
+            let stale_secs = updated_at_secs.map_or(0, |ts| effective_timestamp.saturating_sub(ts));
+            obs.oracle_shocks.push(OracleShockObservation {
+                oracle: *oracle,
+                old_price_e18: pre_price_e18,
+                new_price_e18: post_price_e18,
+                stale_secs,
+                sequencer_up,
+                price_call_data: Bytes::clone(price_call_data),
+                price_word_offset: *price_word_offset,
+                feed_decimals: *feed_decimals,
+                updated_at_word_offset: *updated_at_word_offset,
+                observed_updated_at_secs: updated_at_secs,
+            });
+        }
+        _ => {}
     }
 }
 
 fn record_proxy_probe_diffs(
     target: Address,
     hashes: (B256, B256),
-    impl_slots: (U256, U256),
-    admin_slots: (U256, U256),
-    beacon_slots: (U256, U256),
+    impl_state: (U256, U256, Option<Address>),
+    admin_state: (U256, U256, Option<Address>),
+    beacon_state: (U256, U256, Option<Address>),
     out: &mut Vec<AdminMutationObservation>,
 ) {
     let (pre_hash, post_hash) = hashes;
@@ -2225,35 +3235,158 @@ fn record_proxy_probe_diffs(
             new_codehash: Some(post_hash),
             storage_slot: None,
             selector: None,
+            old_impl: None,
+            new_impl: None,
+            impl_getter_selector: None,
         });
     }
     let slot_checks = [
         (
-            impl_slots,
+            impl_state,
             AdminMutationKind::ProxyImplChanged,
             EIP1967_IMPLEMENTATION_SLOT,
+            SELECTOR_PROXY_IMPLEMENTATION,
         ),
         (
-            admin_slots,
+            admin_state,
             AdminMutationKind::ProxyImplChanged,
             EIP1967_ADMIN_SLOT,
+            SELECTOR_PROXY_ADMIN,
         ),
         (
-            beacon_slots,
+            beacon_state,
             AdminMutationKind::BeaconImplChanged,
             EIP1967_BEACON_SLOT,
+            SELECTOR_PROXY_BEACON,
         ),
     ];
-    for ((pre_s, post_s), kind, slot) in slot_checks {
+    for ((pre_s, post_s, post_getter), kind, slot, getter_sel) in slot_checks {
         if pre_s != post_s {
+            let old_impl = address_from_u256(pre_s);
+            let new_impl = address_from_u256(post_s);
+            let verified_selector = if post_getter == Some(new_impl) {
+                Some(getter_sel)
+            } else {
+                None
+            };
             out.push(AdminMutationObservation {
                 target,
                 kind,
-                old_codehash: Some(pre_hash),
-                new_codehash: Some(post_hash),
+                old_codehash: None,
+                new_codehash: None,
                 storage_slot: Some(slot),
                 selector: None,
+                old_impl: Some(old_impl),
+                new_impl: Some(new_impl),
+                impl_getter_selector: verified_selector,
             });
+        }
+    }
+}
+
+fn read_static_word<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    target: Address,
+    calldata: Bytes,
+    word_offset: u16,
+) -> Result<[u8; 32], ProbeReadFailureKind> {
+    let out = session
+        .static_view_call(target, calldata)
+        .map_err(|_| ProbeReadFailureKind::ViewCallFailed)?;
+    extract_abi_word(&out.output, word_offset).ok_or(ProbeReadFailureKind::ShortReturnData)
+}
+
+fn extract_abi_word(data: &[u8], word_offset: u16) -> Option<[u8; 32]> {
+    let start = usize::from(word_offset).checked_mul(32)?;
+    let end = start.checked_add(32)?;
+    let slice = data.get(start..end)?;
+    <[u8; 32]>::try_from(slice).ok()
+}
+
+fn probe_proxy_getter_address<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    target: Address,
+    selector: [u8; 4],
+) -> Option<Address> {
+    let word = read_static_word(session, target, Bytes::copy_from_slice(&selector), 0).ok()?;
+    let addr_slice = word.get(12..32)?;
+    let addr_bytes = <[u8; 20]>::try_from(addr_slice).ok()?;
+    Some(Address::from(addr_bytes))
+}
+
+fn address_from_u256(slot_val: U256) -> Address {
+    let bytes = slot_val.to_be_bytes::<32>();
+    let mut addr = [0u8; 20];
+    if let Some(src) = bytes.get(12..32) {
+        addr.copy_from_slice(src);
+    }
+    Address::from(addr)
+}
+
+fn decode_abi_i32_word(word: &[u8; 32]) -> Option<i32> {
+    let tail = word.get(28..32)?;
+    let low = <[u8; 4]>::try_from(tail).ok()?;
+    let val = i32::from_be_bytes(low);
+    let prefix = word.get(..28)?;
+    if val >= 0 {
+        if prefix.iter().all(|&b| b == 0x00) {
+            Some(val)
+        } else {
+            None
+        }
+    } else if prefix.iter().all(|&b| b == 0xff) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn compute_lp_single_sided_skew_bps(tick_lower: i32, tick_upper: i32, post_tick: i32) -> u16 {
+    let full = u16::try_from(BPS_DENOMINATOR).unwrap_or(10_000);
+    if tick_upper <= tick_lower || post_tick <= tick_lower || post_tick >= tick_upper {
+        return full;
+    }
+    let span_i64 = i64::from(tick_upper).saturating_sub(i64::from(tick_lower));
+    let dist_lo = i64::from(post_tick).saturating_sub(i64::from(tick_lower));
+    let dist_hi = i64::from(tick_upper).saturating_sub(i64::from(post_tick));
+    let dominant = dist_lo.max(dist_hi);
+    let Ok(tick_range_u64) = u64::try_from(span_i64) else {
+        return full;
+    };
+    let Ok(dom_u64) = u64::try_from(dominant) else {
+        return full;
+    };
+    if tick_range_u64 == 0 {
+        return full;
+    }
+    let bps = dom_u64
+        .saturating_mul(u64::from(full))
+        .checked_div(tick_range_u64)
+        .unwrap_or_else(|| u64::from(full));
+    u16::try_from(bps.min(u64::from(full))).unwrap_or(full)
+}
+
+pub(crate) fn pow10_u256(exp: u8) -> Option<U256> {
+    let mut acc = U256::from(1u64);
+    let ten = U256::from(10u64);
+    for _ in 0..exp {
+        acc = acc.checked_mul(ten)?;
+    }
+    Some(acc)
+}
+
+fn scale_feed_decimals_to_e18(raw_answer: U256, feed_decimals: u8) -> Option<U256> {
+    match feed_decimals.cmp(&18) {
+        core::cmp::Ordering::Equal => Some(raw_answer),
+        core::cmp::Ordering::Less => {
+            let shift = 18u8.checked_sub(feed_decimals)?;
+            let factor = pow10_u256(shift)?;
+            raw_answer.checked_mul(factor)
+        }
+        core::cmp::Ordering::Greater => {
+            let shift = feed_decimals.checked_sub(18)?;
+            let factor = pow10_u256(shift)?;
+            raw_answer.checked_div(factor)
         }
     }
 }
@@ -2474,14 +3607,20 @@ mod tests {
                 sequencer_up: true,
                 price_call_data: Bytes::from_static(&[0xfe, 0xaf, 0x96, 0x8c]),
                 price_word_offset: 1,
+                feed_decimals: 18,
+                updated_at_word_offset: Some(3),
+                observed_updated_at_secs: Some(1_770_000_000),
             }],
             admin_mutations: vec![AdminMutationObservation {
                 target: proxy,
                 kind: AdminMutationKind::ProxyImplChanged,
-                old_codehash: Some(B256::repeat_byte(0xAA)),
-                new_codehash: Some(B256::repeat_byte(0xBB)),
+                old_codehash: None,
+                new_codehash: None,
                 storage_slot: Some(EIP1967_IMPLEMENTATION_SLOT),
                 selector: None,
+                old_impl: Some(Address::repeat_byte(0x01)),
+                new_impl: Some(Address::repeat_byte(0x02)),
+                impl_getter_selector: Some(SELECTOR_PROXY_IMPLEMENTATION),
             }],
         };
 
@@ -2898,6 +4037,459 @@ mod tests {
                 .storage_at(proxy, EIP1967_IMPLEMENTATION_SLOT_U256)
                 .expect("read overlay"),
             U256::ZERO
+        );
+    }
+
+    /// Minimal EVM contract:
+    /// - If `calldatasize == 64`: `SSTORE(calldata[0..32], calldata[32..64]); STOP`
+    /// - Otherwise: loads slots `0..word_count` into memory and returns `32 * word_count` bytes.
+    fn storage_backed_view_contract(word_count: u8) -> Vec<u8> {
+        let mut code = Vec::new();
+        // CALLDATASIZE; PUSH1 64; EQ; PUSH1 <write_pc>; JUMPI
+        code.extend_from_slice(&[0x36, 0x60, 0x40, 0x14, 0x60]);
+        let jump_patch_idx = code.len();
+        code.push(0x00); // placeholder for write_pc
+        code.push(0x57); // JUMPI
+
+        // Read path: for i in 0..word_count: PUSH1 i; SLOAD; PUSH1 (i*32); MSTORE
+        for i in 0..word_count {
+            code.extend_from_slice(&[0x60, i, 0x54, 0x60, i.saturating_mul(32), 0x52]);
+        }
+        // PUSH1 (word_count * 32); PUSH1 0; RETURN
+        code.extend_from_slice(&[0x60, word_count.saturating_mul(32), 0x60, 0x00, 0xf3]);
+
+        let write_pc = u8::try_from(code.len()).expect("tiny contract pc");
+        if let Some(slot) = code.get_mut(jump_patch_idx) {
+            *slot = write_pc;
+        }
+        // JUMPDEST; PUSH1 32; CALLDATALOAD; PUSH1 0; CALLDATALOAD; SSTORE; STOP
+        code.extend_from_slice(&[0x5b, 0x60, 0x20, 0x35, 0x60, 0x00, 0x35, 0x55, 0x00]);
+        code
+    }
+
+    fn encode_sstore_calldata(slot: u64, value: U256) -> Bytes {
+        let mut buf = [0u8; 64];
+        buf[..32].copy_from_slice(&U256::from(slot).to_be_bytes::<32>());
+        buf[32..64].copy_from_slice(&value.to_be_bytes::<32>());
+        Bytes::copy_from_slice(&buf)
+    }
+
+    fn test_mainnet_header() -> SnapshotHeader {
+        SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 22_000_000,
+            block_hash: B256::repeat_byte(0x11),
+            parent_hash: B256::repeat_byte(0x10),
+            state_root: B256::repeat_byte(0x22),
+            timestamp: 1_770_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0x33)),
+        }
+    }
+
+    fn run_single_contract_sim(
+        snapshot: OfflineWitnessSnapshot,
+        header: SnapshotHeader,
+        caller: Address,
+        target: Address,
+        calldata: Bytes,
+        probes: &[PositionStateProbe],
+    ) -> CounterfactualSimResult {
+        let reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            snapshot,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let pin = OverlayPin::from_block_ref(
+            header.to_block_ref(),
+            header.base_fee_per_gas,
+            B256::repeat_byte(0x33),
+            0,
+        );
+        let overlay = StateOverlayStack::new(pin, reader);
+        let chain_sim = ChainSimulator::for_header(
+            header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::repeat_byte(0xfe),
+            BaseL1FeeConfig::zero(header.block_number),
+        )
+        .expect("chain sim");
+        let tx_input = CounterfactualTxInput::Structured {
+            tx_hash: B256::repeat_byte(0x77),
+            request: Box::new(ReplayTxRequest::eip1559_call(
+                caller,
+                target,
+                U256::ZERO,
+                calldata,
+                0,
+                300_000,
+                2_000_000_000,
+                1_000_000_000,
+            )),
+        };
+        simulate_counterfactual_tx(
+            &overlay,
+            chain_sim,
+            &tx_input,
+            probes,
+            &all_rules(),
+            &HashSet::new(),
+            &HashSet::new(),
+            CounterfactualSimConfig::default(),
+        )
+        .expect("counterfactual sim must succeed")
+    }
+
+    #[test]
+    fn counterfactual_sim_fires_spot_twap_depeg_from_probe() {
+        let caller = address!("0x1000000000000000000000000000000000000001");
+        let pool = address!("0x2000000000000000000000000000000000000002");
+        let header = test_mainnet_header();
+        let mut snapshot = OfflineWitnessSnapshot::pinned_to(header);
+        snapshot.insert_eoa(caller, U256::from(10_000_000_000_000_000_000u128), 0);
+        // Word 0 = spot price (1e18), Word 1 = TWAP price (1e18).
+        snapshot.insert_contract(pool, &storage_backed_view_contract(2), U256::ZERO, 1);
+        snapshot.insert_storage(
+            pool,
+            U256::from(0u64),
+            U256::from(1_000_000_000_000_000_000u128),
+        );
+        snapshot.insert_storage(
+            pool,
+            U256::from(1u64),
+            U256::from(1_000_000_000_000_000_000u128),
+        );
+
+        let probes = [PositionStateProbe::SpotTwapDepeg {
+            pool,
+            spot_call_target: pool,
+            spot_call_data: Bytes::from_static(&[0x38, 0x50, 0xc7, 0xbd]),
+            spot_word_offset: 0,
+            spot_scale_num: U256::from(1u64),
+            spot_scale_den: U256::from(1u64),
+            twap_call_target: pool,
+            twap_call_data: Bytes::from_static(&[0x38, 0x50, 0xc7, 0xbd]),
+            twap_word_offset: 1,
+            twap_scale_num: U256::from(1u64),
+            twap_scale_den: U256::from(1u64),
+        }];
+        // Candidate tx moves spot from 1.00e18 to 0.90e18 (1000 bps depeg >= 150 bps).
+        let res = run_single_contract_sim(
+            snapshot,
+            header,
+            caller,
+            pool,
+            encode_sstore_calldata(0, U256::from(900_000_000_000_000_000u128)),
+            &probes,
+        );
+        assert_eq!(res.probe_failures.len(), 0);
+        assert_eq!(res.observations.price_depegs.len(), 1);
+        assert!(res.fired_triggers.iter().any(|t| matches!(
+            t,
+            FiredTrigger::PriceDepegBps {
+                observed_depeg_bps: 1_000,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn counterfactual_sim_fires_lp_range_cliff_from_probe() {
+        let caller = address!("0x1000000000000000000000000000000000000001");
+        let pool = address!("0x2000000000000000000000000000000000000003");
+        let header = test_mainnet_header();
+        let mut snapshot = OfflineWitnessSnapshot::pinned_to(header);
+        snapshot.insert_eoa(caller, U256::from(10_000_000_000_000_000_000u128), 0);
+        // Word 0 = sqrtPriceX96, Word 1 = signed int24 tick.
+        snapshot.insert_contract(pool, &storage_backed_view_contract(2), U256::ZERO, 1);
+        snapshot.insert_storage(
+            pool,
+            U256::from(0u64),
+            U256::from(79_228_162_514_264_337_593u128),
+        );
+        snapshot.insert_storage(pool, U256::from(1u64), U256::ZERO); // tick 0 inside [-1000, 1000]
+
+        let probes = [PositionStateProbe::LpRange {
+            pool,
+            tick_lower: -1_000,
+            tick_upper: 1_000,
+            state_call_target: pool,
+            state_call_data: Bytes::from_static(&[0x38, 0x50, 0xc7, 0xbd]),
+            tick_word_offset: 1,
+            metric_word_offset: 0,
+        }];
+        // Candidate tx drives signed tick to -995 (two's complement int256) within 10-tick buffer!
+        let neg_995_word = U256::MAX.wrapping_sub(U256::from(994u64));
+        let res = run_single_contract_sim(
+            snapshot,
+            header,
+            caller,
+            pool,
+            encode_sstore_calldata(1, neg_995_word),
+            &probes,
+        );
+        assert_eq!(res.probe_failures.len(), 0);
+        assert_eq!(res.observations.lp_ranges.len(), 1);
+        assert!(res.fired_triggers.iter().any(|t| matches!(
+            t,
+            FiredTrigger::LpRangeCliff {
+                post_tick: -995,
+                breached_lower: true,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn counterfactual_sim_fires_lending_health_factor_from_probe() {
+        let caller = address!("0x1000000000000000000000000000000000000001");
+        let lending_pool = address!("0x2000000000000000000000000000000000000004");
+        let borrower = address!("0x3000000000000000000000000000000000000004");
+        let header = test_mainnet_header();
+        let mut snapshot = OfflineWitnessSnapshot::pinned_to(header);
+        snapshot.insert_eoa(caller, U256::from(10_000_000_000_000_000_000u128), 0);
+        // Word 5 = healthFactor (1e18 scaled, like Aave v3 getUserAccountData).
+        snapshot.insert_contract(
+            lending_pool,
+            &storage_backed_view_contract(6),
+            U256::ZERO,
+            1,
+        );
+        snapshot.insert_storage(
+            lending_pool,
+            U256::from(5u64),
+            U256::from(1_500_000_000_000_000_000u128), // 1.50x = 15_000 bps
+        );
+
+        let probes = [PositionStateProbe::LendingHealth {
+            pool: lending_pool,
+            account: borrower,
+            hf_call_data: Bytes::from_static(&[0xbf, 0x92, 0x85, 0x7c]),
+            hf_word_offset: 5,
+            hf_bps_to_raw_scale: U256::from(100_000_000_000_000u64), // 1e14
+        }];
+        // Candidate tx drops health factor to 1.04x (10_400 bps <= 10_500 critical).
+        let res = run_single_contract_sim(
+            snapshot,
+            header,
+            caller,
+            lending_pool,
+            encode_sstore_calldata(5, U256::from(1_040_000_000_000_000_000u128)),
+            &probes,
+        );
+        assert_eq!(res.probe_failures.len(), 0);
+        assert_eq!(res.observations.lending_health.len(), 1);
+        assert!(res.fired_triggers.iter().any(|t| matches!(
+            t,
+            FiredTrigger::LendingHealthFactor {
+                pre_hf_bps: 15_000,
+                post_hf_bps: 10_400,
+                is_critical: true,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn counterfactual_sim_fires_oracle_shock_from_8_decimal_chainlink_probe() {
+        let caller = address!("0x1000000000000000000000000000000000000001");
+        let oracle = address!("0x2000000000000000000000000000000000000005");
+        let header = test_mainnet_header();
+        let mut snapshot = OfflineWitnessSnapshot::pinned_to(header);
+        snapshot.insert_eoa(caller, U256::from(10_000_000_000_000_000_000u128), 0);
+        // Chainlink latestRoundData layout: word 0=roundId, word 1=answer (8 decimals), word 3=updatedAt.
+        snapshot.insert_contract(oracle, &storage_backed_view_contract(5), U256::ZERO, 1);
+        snapshot.insert_storage(oracle, U256::from(1u64), U256::from(200_000_000_000u64)); // $2,000.00 (8 dec)
+        snapshot.insert_storage(
+            oracle,
+            U256::from(3u64),
+            U256::from(header.timestamp.saturating_sub(60)),
+        );
+
+        let probes = [PositionStateProbe::OracleFeed {
+            oracle,
+            price_call_data: Bytes::from_static(&SELECTOR_CHAINLINK_LATEST_ROUND_DATA),
+            price_word_offset: 1,
+            updated_at_word_offset: Some(3),
+            feed_decimals: 8,
+            sequencer_uptime_feed: None,
+        }];
+        // Candidate tx moves Chainlink answer from $2,000 to $1,800 (1000 bps >= 500 bps).
+        let res = run_single_contract_sim(
+            snapshot,
+            header,
+            caller,
+            oracle,
+            encode_sstore_calldata(1, U256::from(180_000_000_000u64)),
+            &probes,
+        );
+        assert_eq!(res.probe_failures.len(), 0);
+        assert_eq!(res.observations.oracle_shocks.len(), 1);
+        assert!(res.fired_triggers.iter().any(|t| matches!(
+            t,
+            FiredTrigger::OracleShock {
+                observed_jump_bps: 1_000,
+                price_jump_tripped: true,
+                feed_decimals: 8,
+                ..
+            }
+        )));
+    }
+
+    /// Mock contract whose view behavior is controlled by slot 0:
+    /// - slot 0 == 0: returns 32-byte word from slot 1 (normal read)
+    /// - slot 0 == 1: REVERT(0, 0)
+    /// - slot 0 == 2: RETURN(0, 16) (short 16-byte payload)
+    ///
+    /// Calling with 64-byte calldata sets `SSTORE(calldata[0..32], calldata[32..64])`.
+    fn toggleable_fault_view_contract() -> Vec<u8> {
+        let mut code = Vec::new();
+        // if calldatasize == 64 -> write_pc
+        code.extend_from_slice(&[0x36, 0x60, 0x40, 0x14, 0x60]);
+        let write_patch = code.len();
+        code.push(0x00);
+        code.push(0x57);
+
+        // mode = SLOAD(0)
+        // if mode == 1 -> revert_pc
+        code.extend_from_slice(&[0x60, 0x00, 0x54, 0x60, 0x01, 0x14, 0x60]);
+        let revert_patch = code.len();
+        code.push(0x00);
+        code.push(0x57);
+
+        // if mode == 2 -> short_pc
+        code.extend_from_slice(&[0x60, 0x00, 0x54, 0x60, 0x02, 0x14, 0x60]);
+        let short_patch = code.len();
+        code.push(0x00);
+        code.push(0x57);
+
+        // normal: MSTORE(0, SLOAD(1)); RETURN(0, 32)
+        code.extend_from_slice(&[
+            0x60, 0x01, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ]);
+
+        let revert_pc = u8::try_from(code.len()).expect("revert pc");
+        if let Some(slot) = code.get_mut(revert_patch) {
+            *slot = revert_pc;
+        }
+        code.extend_from_slice(&[0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd]);
+
+        let short_pc = u8::try_from(code.len()).expect("short pc");
+        if let Some(slot) = code.get_mut(short_patch) {
+            *slot = short_pc;
+        }
+        code.extend_from_slice(&[0x5b, 0x60, 0x10, 0x60, 0x00, 0xf3]);
+
+        let write_pc = u8::try_from(code.len()).expect("write pc");
+        if let Some(slot) = code.get_mut(write_patch) {
+            *slot = write_pc;
+        }
+        code.extend_from_slice(&[0x5b, 0x60, 0x20, 0x35, 0x60, 0x00, 0x35, 0x55, 0x00]);
+        code
+    }
+
+    #[test]
+    fn post_read_revert_and_short_data_are_preserved_as_unknown_never_zero() {
+        let caller = address!("0x1000000000000000000000000000000000000001");
+        let target = address!("0x2000000000000000000000000000000000000006");
+        let pool = address!("0x2000000000000000000000000000000000000007");
+        let header = test_mainnet_header();
+        let code = toggleable_fault_view_contract();
+
+        let vault_probe = [PositionStateProbe::VaultShareRate {
+            vault: target,
+            scale_shares: U256::from(1_000_000u64),
+            held_shares: U256::from(1_000_000u64),
+            asset_price_base_num: U256::from(1u64),
+            asset_price_base_den: U256::from(1u64),
+        }];
+        let token_probe = [PositionStateProbe::PoolTokenBalance {
+            pool,
+            token: target,
+            fallback_storage_slot: None,
+            position_share_bps: 10_000,
+            unit_price_base_num: U256::from(1u64),
+            unit_price_base_den: U256::from(1u64),
+        }];
+
+        // Case 1: VaultShareRate post-read reverts -> Unknown, zero loss, no false 100%-loss trigger!
+        let mut snap1 = OfflineWitnessSnapshot::pinned_to(header);
+        snap1.insert_eoa(caller, U256::from(10_000_000_000_000_000_000u128), 0);
+        snap1.insert_contract(target, &code, U256::ZERO, 1);
+        snap1.insert_storage(target, U256::from(0u64), U256::ZERO);
+        snap1.insert_storage(target, U256::from(1u64), U256::from(1_000_000u64));
+        let res_revert = run_single_contract_sim(
+            snap1,
+            header,
+            caller,
+            target,
+            encode_sstore_calldata(0, U256::from(1u64)),
+            &vault_probe,
+        );
+        assert!(res_revert.outcome.is_success());
+        assert_eq!(res_revert.fired_triggers.len(), 0);
+        assert_eq!(res_revert.observations.vault_share_rates.len(), 0);
+        assert_eq!(res_revert.v_pre_base, U256::from(1_000_000u64));
+        assert_eq!(res_revert.v_post_unprotected_base, U256::from(1_000_000u64));
+        assert_eq!(res_revert.delta_loss_base, U256::ZERO);
+        assert_eq!(
+            res_revert.probe_failures,
+            vec![ProbeReadFailure {
+                probe_index: 0,
+                target,
+                kind: ProbeReadFailureKind::ViewCallFailed,
+            }]
+        );
+
+        // Case 2: VaultShareRate post-read returns short 16-byte buffer -> Unknown, zero loss!
+        let mut snap2 = OfflineWitnessSnapshot::pinned_to(header);
+        snap2.insert_eoa(caller, U256::from(10_000_000_000_000_000_000u128), 0);
+        snap2.insert_contract(target, &code, U256::ZERO, 1);
+        snap2.insert_storage(target, U256::from(0u64), U256::ZERO);
+        snap2.insert_storage(target, U256::from(1u64), U256::from(1_000_000u64));
+        let res_short = run_single_contract_sim(
+            snap2,
+            header,
+            caller,
+            target,
+            encode_sstore_calldata(0, U256::from(2u64)),
+            &vault_probe,
+        );
+        assert_eq!(res_short.fired_triggers.len(), 0);
+        assert_eq!(res_short.delta_loss_base, U256::ZERO);
+        assert_eq!(
+            res_short.probe_failures,
+            vec![ProbeReadFailure {
+                probe_index: 0,
+                target,
+                kind: ProbeReadFailureKind::ShortReturnData,
+            }]
+        );
+
+        // Case 3: PoolTokenBalance without fallback_storage_slot post-read reverts -> Unknown!
+        let mut snap3 = OfflineWitnessSnapshot::pinned_to(header);
+        snap3.insert_eoa(caller, U256::from(10_000_000_000_000_000_000u128), 0);
+        snap3.insert_contract(target, &code, U256::ZERO, 1);
+        snap3.insert_storage(target, U256::from(0u64), U256::ZERO);
+        snap3.insert_storage(target, U256::from(1u64), U256::from(5_000_000u64));
+        let res_token = run_single_contract_sim(
+            snap3,
+            header,
+            caller,
+            target,
+            encode_sstore_calldata(0, U256::from(1u64)),
+            &token_probe,
+        );
+        assert_eq!(res_token.fired_triggers.len(), 0);
+        assert_eq!(res_token.observations.pool_reserves.len(), 0);
+        assert_eq!(res_token.delta_loss_base, U256::ZERO);
+        assert_eq!(
+            res_token.probe_failures,
+            vec![ProbeReadFailure {
+                probe_index: 0,
+                target,
+                kind: ProbeReadFailureKind::ViewCallFailed,
+            }]
         );
     }
 }

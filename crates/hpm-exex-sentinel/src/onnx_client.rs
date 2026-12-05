@@ -19,13 +19,13 @@
 //!   bypass `evm2`, `hpm_kernel::protection_math`, `hpm-exec::gate`, or `HpmPostConditionGuardV2`.
 
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use hashbrown::{HashMap, HashSet};
-use hpm_domain::CanonicalWriter;
+use hpm_domain::{CanonicalWriter, Chain};
 use hpm_exex_core::{
     DEFAULT_ONNX_SOCKET_PATH, ExExCoreError, HPMX_FLAG_ERROR, HPMX_FLAG_REQUEST, HpmxAlignedBuf,
     HpmxHeader, MAX_ONNX_FRAME_BYTES, ONNX_LANE_HEALTH, ONNX_LANE_TIER_A, ONNX_LANE_TIER_B,
@@ -40,7 +40,9 @@ use hpm_sim::{CallFrame, CallFrameKind};
 use tokio::net::UnixStream;
 
 use crate::error::{OnnxTierLabel, SentinelError, SentinelWarning};
-use crate::policy::{OnnxAssistConfig, OnnxAssistMode};
+use crate::policy::{
+    MIN_ONNX_SHADOW_BLOCKS, MIN_ONNX_SHADOW_DAYS, OnnxAssistConfig, OnnxAssistMode,
+};
 use crate::prefilter::WRAPPER_PROMOTION_MAX_AGE_BLOCKS;
 use crate::simulator::StructuralDiffSignals;
 
@@ -52,6 +54,342 @@ pub const DEFAULT_TIER_B_TIMEOUT: Duration = Duration::from_micros(3_000);
 
 /// Default hard wall-clock deadline for sidecar health/manifest verification probes (`50 ms`).
 pub const DEFAULT_ONNX_HEALTH_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Pinned SHA-256 digest of `models/fixtures/tier_a_sentinel_v1.onnx` from `models/manifest.toml`.
+pub const PINNED_TIER_A_MODEL_SHA256: [u8; 32] = [
+    0x52, 0xe0, 0x68, 0x62, 0xc7, 0x9c, 0x78, 0x7e, 0x60, 0xf1, 0xc0, 0xe1, 0xbe, 0xda, 0xab, 0x09,
+    0xe4, 0x86, 0xdc, 0xc5, 0xc3, 0x63, 0x82, 0xdc, 0xd3, 0x8b, 0xca, 0x16, 0x68, 0xf4, 0xb8, 0x17,
+];
+
+/// Pinned SHA-256 digest of `models/fixtures/tier_b_sentinel_v1.onnx` from `models/manifest.toml`.
+pub const PINNED_TIER_B_MODEL_SHA256: [u8; 32] = [
+    0xd2, 0xc2, 0x68, 0xf8, 0xf5, 0x1d, 0xfc, 0xa8, 0x71, 0x24, 0x4a, 0x55, 0xbe, 0x4b, 0xcc, 0xdc,
+    0x58, 0x7d, 0x0e, 0x91, 0x2b, 0xe6, 0xe9, 0xc6, 0x44, 0xa9, 0x26, 0xc7, 0x9f, 0x61, 0x76, 0xb9,
+];
+
+/// Default maximum false-positive rate in basis points pinned in `models/manifest.toml` (`5 bps`).
+pub const DEFAULT_ONNX_MAX_FPR_BPS: u16 = 5;
+
+/// Rollout stage declared in `models/manifest.toml` (`SPEC-14 §4.3`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed three-stage ONNX rollout ontology matching models/manifest.toml"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OnnxRolloutStage {
+    /// Shadow telemetry only: ML verdicts NEVER alter transaction routing or `p_material_bps`.
+    #[default]
+    Shadow,
+    /// Advisory alert / uncertainty-clamp stage (ML never elevates automated exit odds).
+    AdvisoryClamp,
+    /// Qualified production policy-gated stage (still strictly bounded by `INV-SENT-07`).
+    PolicyGated,
+}
+
+/// Pinned Tier-A and Tier-B SHA-256 digests and rollout modes parsed from `models/manifest.toml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedOnnxModelManifest {
+    /// Pinned SHA-256 digest of the Tier-A `.onnx` artifact.
+    pub tier_a_sha256: [u8; 32],
+    /// Pinned SHA-256 digest of the Tier-B `.onnx` artifact.
+    pub tier_b_sha256: [u8; 32],
+    /// Declared rollout stage for Tier-A.
+    pub tier_a_rollout_mode: OnnxRolloutStage,
+    /// Declared rollout stage for Tier-B.
+    pub tier_b_rollout_mode: OnnxRolloutStage,
+    /// Maximum allowable false-positive rate in basis points across both tiers.
+    pub max_fpr_bps: u16,
+}
+
+impl PinnedOnnxModelManifest {
+    /// Returns the compile-time pinned manifest matching `models/manifest.toml`.
+    #[must_use]
+    pub const fn canonical_default() -> Self {
+        Self {
+            tier_a_sha256: PINNED_TIER_A_MODEL_SHA256,
+            tier_b_sha256: PINNED_TIER_B_MODEL_SHA256,
+            tier_a_rollout_mode: OnnxRolloutStage::Shadow,
+            tier_b_rollout_mode: OnnxRolloutStage::Shadow,
+            max_fpr_bps: DEFAULT_ONNX_MAX_FPR_BPS,
+        }
+    }
+
+    /// Returns the most conservative (lowest-privilege) rollout stage across Tier A and Tier B.
+    #[must_use]
+    pub const fn effective_rollout_stage(&self) -> OnnxRolloutStage {
+        match (self.tier_a_rollout_mode, self.tier_b_rollout_mode) {
+            (OnnxRolloutStage::Shadow, _) | (_, OnnxRolloutStage::Shadow) => {
+                OnnxRolloutStage::Shadow
+            }
+            (OnnxRolloutStage::AdvisoryClamp, _) | (_, OnnxRolloutStage::AdvisoryClamp) => {
+                OnnxRolloutStage::AdvisoryClamp
+            }
+            (OnnxRolloutStage::PolicyGated, OnnxRolloutStage::PolicyGated) => {
+                OnnxRolloutStage::PolicyGated
+            }
+        }
+    }
+}
+
+/// Per-chain shadow qualification record required before `PolicyGated` may activate when the
+/// manifest's `rollout_mode` is `"shadow"` (`SPEC-14 §4.3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnnxChainQualification {
+    /// Chain on which the shadow soak was measured.
+    pub chain: Chain,
+    /// Pinned Tier-A model digest that completed the shadow soak.
+    pub tier_a_sha256: [u8; 32],
+    /// Pinned Tier-B model digest that completed the shadow soak.
+    pub tier_b_sha256: [u8; 32],
+    /// Total canonical blocks observed in shadow mode.
+    pub shadow_blocks_observed: u64,
+    /// Total calendar days observed in shadow mode.
+    pub shadow_days_observed: u64,
+    /// Observed false-positive rate in basis points.
+    pub observed_fpr_bps: u16,
+    /// Maximum allowed false-positive rate in basis points from `models/manifest.toml`.
+    pub max_fpr_bps: u16,
+}
+
+impl OnnxChainQualification {
+    /// Returns `true` iff this record qualifies `(chain, expected_tier_a, expected_tier_b)` for
+    /// promotion beyond `"shadow"` rollout mode.
+    #[must_use]
+    pub fn is_qualified(
+        &self,
+        chain: Chain,
+        expected_tier_a: [u8; 32],
+        expected_tier_b: [u8; 32],
+    ) -> bool {
+        if is_zero_sha256(expected_tier_a) || is_zero_sha256(expected_tier_b) {
+            return false;
+        }
+        self.chain == chain
+            && self.tier_a_sha256 == expected_tier_a
+            && self.tier_b_sha256 == expected_tier_b
+            && self.shadow_blocks_observed >= MIN_ONNX_SHADOW_BLOCKS
+            && self.shadow_days_observed >= MIN_ONNX_SHADOW_DAYS
+            && self.max_fpr_bps > 0
+            && self.observed_fpr_bps <= self.max_fpr_bps
+    }
+}
+
+/// Resolves the effective [`OnnxAssistMode`] after enforcing manifest rollout stage and per-chain
+/// qualification (`SPEC-14 §4.3`).
+///
+/// Guarantees that HCL `mode = "policy_gated"` CANNOT activate `PolicyGated` when the manifest
+/// rollout stage is [`OnnxRolloutStage::Shadow`] without a valid matching
+/// [`OnnxChainQualification`] record and non-zero pinned Tier-A/Tier-B SHA-256 digests.
+#[must_use]
+pub fn resolve_effective_onnx_mode(
+    requested: OnnxAssistMode,
+    rollout_stage: OnnxRolloutStage,
+    qualification: Option<&OnnxChainQualification>,
+    chain: Chain,
+    expected_tier_a: Option<[u8; 32]>,
+    expected_tier_b: Option<[u8; 32]>,
+) -> OnnxAssistMode {
+    match requested {
+        OnnxAssistMode::Disabled => OnnxAssistMode::Disabled,
+        OnnxAssistMode::Shadow => OnnxAssistMode::Shadow,
+        OnnxAssistMode::AdvisoryClamp | OnnxAssistMode::PolicyGated => {
+            let (Some(pin_a), Some(pin_b)) = (expected_tier_a, expected_tier_b) else {
+                return OnnxAssistMode::Shadow;
+            };
+            if is_zero_sha256(pin_a) || is_zero_sha256(pin_b) {
+                return OnnxAssistMode::Shadow;
+            }
+            let qualified = qualification.is_some_and(|q| q.is_qualified(chain, pin_a, pin_b));
+            match rollout_stage {
+                OnnxRolloutStage::Shadow => {
+                    if qualified {
+                        requested
+                    } else {
+                        OnnxAssistMode::Shadow
+                    }
+                }
+                OnnxRolloutStage::AdvisoryClamp => {
+                    if requested == OnnxAssistMode::PolicyGated && !qualified {
+                        OnnxAssistMode::AdvisoryClamp
+                    } else {
+                        requested
+                    }
+                }
+                OnnxRolloutStage::PolicyGated => requested,
+            }
+        }
+    }
+}
+
+/// Loads and parses `models/manifest.toml` without external TOML dependencies.
+///
+/// Fails closed with [`SentinelError::OnnxManifestMismatch`] (`E9121`) if Tier-A or Tier-B
+/// SHA-256 digests are missing, malformed, or all-zero.
+///
+/// # Errors
+///
+/// Returns [`SentinelError::OnnxManifestMismatch`] (`E9121`) if the manifest cannot be read or
+/// lacks valid non-zero Tier-A and Tier-B SHA-256 entries.
+pub fn load_pinned_model_manifest(path: &Path) -> Result<PinnedOnnxModelManifest, SentinelError> {
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        SentinelError::OnnxManifestMismatch(format!(
+            "failed to read ONNX model manifest {}: {err}",
+            path.display()
+        ))
+    })?;
+    parse_pinned_model_manifest(&raw)
+}
+
+#[derive(Default)]
+struct ManifestEntryAcc {
+    tier: Option<String>,
+    sha256: Option<[u8; 32]>,
+    rollout_mode: Option<OnnxRolloutStage>,
+    max_fpr_bps: Option<u16>,
+}
+
+type TierEntrySlot = Option<([u8; 32], OnnxRolloutStage, u16)>;
+
+fn flush_manifest_entry(
+    acc: ManifestEntryAcc,
+    tier_a: &mut TierEntrySlot,
+    tier_b: &mut TierEntrySlot,
+) -> Result<(), SentinelError> {
+    let Some(tier) = acc.tier else {
+        return Ok(());
+    };
+    let digest = acc.sha256.ok_or_else(|| {
+        SentinelError::OnnxManifestMismatch(format!(
+            "manifest entry for tier '{tier}' missing onnx_sha256"
+        ))
+    })?;
+    if is_zero_sha256(digest) {
+        return Err(SentinelError::OnnxManifestMismatch(format!(
+            "manifest entry for tier '{tier}' has all-zero onnx_sha256"
+        )));
+    }
+    let stage = acc.rollout_mode.unwrap_or(OnnxRolloutStage::Shadow);
+    let max_fpr = acc.max_fpr_bps.unwrap_or(DEFAULT_ONNX_MAX_FPR_BPS);
+    match tier.as_str() {
+        "tier_a" => *tier_a = Some((digest, stage, max_fpr)),
+        "tier_b" => *tier_b = Some((digest, stage, max_fpr)),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_manifest_kv(
+    acc: &mut ManifestEntryAcc,
+    key: &str,
+    val: &str,
+) -> Result<(), SentinelError> {
+    match key {
+        "tier" => acc.tier = unquote_toml_str(val).map(str::to_owned),
+        "onnx_sha256" => {
+            let hex_str = unquote_toml_str(val).ok_or_else(|| {
+                SentinelError::OnnxManifestMismatch(
+                    "onnx_sha256 must be a quoted 64-hex-char string".to_owned(),
+                )
+            })?;
+            acc.sha256 = Some(decode_sha256_hex(hex_str)?);
+        }
+        "rollout_mode" => {
+            let mode_str = unquote_toml_str(val).ok_or_else(|| {
+                SentinelError::OnnxManifestMismatch(
+                    "rollout_mode must be a quoted string".to_owned(),
+                )
+            })?;
+            acc.rollout_mode = Some(parse_rollout_stage(mode_str)?);
+        }
+        "max_fpr_bps" => {
+            let parsed = val.parse::<u16>().map_err(|err| {
+                SentinelError::OnnxManifestMismatch(format!("invalid max_fpr_bps '{val}': {err}"))
+            })?;
+            acc.max_fpr_bps = Some(parsed);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Parses pinned Tier-A/Tier-B digests and rollout stages from raw `models/manifest.toml` text.
+///
+/// # Errors
+///
+/// Returns [`SentinelError::OnnxManifestMismatch`] (`E9121`) if either tier is absent, has a
+/// malformed/zero SHA-256 digest, or has an unrecognized `rollout_mode`.
+pub fn parse_pinned_model_manifest(raw: &str) -> Result<PinnedOnnxModelManifest, SentinelError> {
+    let mut tier_a: TierEntrySlot = None;
+    let mut tier_b: TierEntrySlot = None;
+    let mut current: Option<ManifestEntryAcc> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "[[models]]" {
+            if let Some(prev) = current.take() {
+                flush_manifest_entry(prev, &mut tier_a, &mut tier_b)?;
+            }
+            current = Some(ManifestEntryAcc::default());
+            continue;
+        }
+        if let Some(acc) = current.as_mut()
+            && let Some((key_raw, val_raw)) = trimmed.split_once('=')
+        {
+            apply_manifest_kv(acc, key_raw.trim(), val_raw.trim())?;
+        }
+    }
+    if let Some(last) = current.take() {
+        flush_manifest_entry(last, &mut tier_a, &mut tier_b)?;
+    }
+
+    let (first_digest, first_stage, fpr_a) = tier_a.ok_or_else(|| {
+        SentinelError::OnnxManifestMismatch("manifest missing tier_a model entry".to_owned())
+    })?;
+    let (second_digest, second_stage, fpr_b) = tier_b.ok_or_else(|| {
+        SentinelError::OnnxManifestMismatch("manifest missing tier_b model entry".to_owned())
+    })?;
+    Ok(PinnedOnnxModelManifest {
+        tier_a_sha256: first_digest,
+        tier_b_sha256: second_digest,
+        tier_a_rollout_mode: first_stage,
+        tier_b_rollout_mode: second_stage,
+        max_fpr_bps: fpr_a.min(fpr_b),
+    })
+}
+
+fn is_zero_sha256(digest: [u8; 32]) -> bool {
+    digest == [0u8; 32]
+}
+
+fn unquote_toml_str(raw: &str) -> Option<&str> {
+    raw.strip_prefix('"')?.strip_suffix('"')
+}
+
+fn decode_sha256_hex(hex_str: &str) -> Result<[u8; 32], SentinelError> {
+    let bytes = hex::decode(hex_str).map_err(|err| {
+        SentinelError::OnnxManifestMismatch(format!("invalid onnx_sha256 hex '{hex_str}': {err}"))
+    })?;
+    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+        SentinelError::OnnxManifestMismatch(format!(
+            "onnx_sha256 length {} != 32 bytes",
+            bytes.len()
+        ))
+    })
+}
+
+fn parse_rollout_stage(s: &str) -> Result<OnnxRolloutStage, SentinelError> {
+    match s {
+        "shadow" => Ok(OnnxRolloutStage::Shadow),
+        "advisory_clamp" => Ok(OnnxRolloutStage::AdvisoryClamp),
+        "policy_gated" => Ok(OnnxRolloutStage::PolicyGated),
+        other => Err(SentinelError::OnnxManifestMismatch(format!(
+            "unsupported manifest rollout_mode '{other}'"
+        ))),
+    }
+}
 
 /// 64-entry exact fixed-point Q16 lookup table for `floor(65536 * log2(1 + i / 64))` (`i = 0..64`).
 /// Used by zero-float [`integer_log2_q8`] and [`integer_shannon_entropy_bps`].
@@ -658,15 +996,104 @@ pub struct OnnxClientConfig {
 
 impl Default for OnnxClientConfig {
     fn default() -> Self {
+        let allowlist = PeerUidAllowlist::same_effective_uid()
+            .unwrap_or_else(|_| PeerUidAllowlist::from_uids(Vec::new()));
         Self {
             socket_path: PathBuf::from(DEFAULT_ONNX_SOCKET_PATH),
             tier_a_timeout: DEFAULT_TIER_A_TIMEOUT,
             tier_b_timeout: DEFAULT_TIER_B_TIMEOUT,
             health_timeout: DEFAULT_ONNX_HEALTH_TIMEOUT,
-            allowed_peer_uids: None,
-            expected_tier_a_sha256: None,
-            expected_tier_b_sha256: None,
+            allowed_peer_uids: Some(allowlist),
+            expected_tier_a_sha256: Some(PINNED_TIER_A_MODEL_SHA256),
+            expected_tier_b_sha256: Some(PINNED_TIER_B_MODEL_SHA256),
         }
+    }
+}
+
+impl OnnxClientConfig {
+    /// Builds a validated configuration targeting [`DEFAULT_ONNX_SOCKET_PATH`] with fail-closed
+    /// `SO_PEERCRED` peer UID authentication and canonical SHA-256 model digests from
+    /// `models/manifest.toml`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::OnnxSidecarProtocol`] (`E9120`) if effective UID resolution fails,
+    /// or [`SentinelError::OnnxManifestMismatch`] (`E9121`) if pinned digests are invalid.
+    pub fn with_default_socket() -> Result<Self, SentinelError> {
+        let allowlist = PeerUidAllowlist::same_effective_uid()
+            .map_err(|err| SentinelError::OnnxSidecarProtocol(err.to_string()))?;
+        let cfg = Self {
+            socket_path: PathBuf::from(DEFAULT_ONNX_SOCKET_PATH),
+            tier_a_timeout: DEFAULT_TIER_A_TIMEOUT,
+            tier_b_timeout: DEFAULT_TIER_B_TIMEOUT,
+            health_timeout: DEFAULT_ONNX_HEALTH_TIMEOUT,
+            allowed_peer_uids: Some(allowlist),
+            expected_tier_a_sha256: Some(PINNED_TIER_A_MODEL_SHA256),
+            expected_tier_b_sha256: Some(PINNED_TIER_B_MODEL_SHA256),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Loads pinned Tier-A and Tier-B SHA-256 digests from `manifest_path` (`models/manifest.toml`)
+    /// and enables `SO_PEERCRED` verification for the current effective UID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::OnnxManifestMismatch`] (`E9121`) if the manifest cannot be parsed
+    /// or lacks valid non-zero digests, or [`SentinelError::OnnxSidecarProtocol`] (`E9120`) if the
+    /// effective UID cannot be resolved.
+    pub fn from_manifest_file(
+        socket_path: PathBuf,
+        manifest_path: &Path,
+    ) -> Result<(Self, PinnedOnnxModelManifest), SentinelError> {
+        let manifest = load_pinned_model_manifest(manifest_path)?;
+        let allowlist = PeerUidAllowlist::same_effective_uid()
+            .map_err(|err| SentinelError::OnnxSidecarProtocol(err.to_string()))?;
+        let cfg = Self {
+            socket_path,
+            tier_a_timeout: DEFAULT_TIER_A_TIMEOUT,
+            tier_b_timeout: DEFAULT_TIER_B_TIMEOUT,
+            health_timeout: DEFAULT_ONNX_HEALTH_TIMEOUT,
+            allowed_peer_uids: Some(allowlist),
+            expected_tier_a_sha256: Some(manifest.tier_a_sha256),
+            expected_tier_b_sha256: Some(manifest.tier_b_sha256),
+        };
+        cfg.validate()?;
+        Ok((cfg, manifest))
+    }
+
+    /// Validates that `SO_PEERCRED` peer UID allowlist and non-zero Tier-A/Tier-B SHA-256 digests
+    /// are pinned before active inference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::OnnxSidecarProtocol`] (`E9120`) if `allowed_peer_uids` is missing,
+    /// or [`SentinelError::OnnxManifestMismatch`] (`E9121`) if either pinned SHA-256 digest is
+    /// missing or all-zero.
+    pub fn validate(&self) -> Result<(), SentinelError> {
+        if self.allowed_peer_uids.is_none() {
+            return Err(SentinelError::OnnxSidecarProtocol(
+                "ONNX client requires SO_PEERCRED allowed_peer_uids".to_owned(),
+            ));
+        }
+        match self.expected_tier_a_sha256 {
+            Some(d) if !is_zero_sha256(d) => {}
+            _ => {
+                return Err(SentinelError::OnnxManifestMismatch(
+                    "ONNX client requires non-zero pinned expected_tier_a_sha256".to_owned(),
+                ));
+            }
+        }
+        match self.expected_tier_b_sha256 {
+            Some(d) if !is_zero_sha256(d) => {}
+            _ => {
+                return Err(SentinelError::OnnxManifestMismatch(
+                    "ONNX client requires non-zero pinned expected_tier_b_sha256".to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -806,10 +1233,13 @@ impl OnnxSidecarClient {
     }
 
     async fn connect_verified_stream(&self) -> Result<UnixStream, ExExCoreError> {
+        let Some(allowlist) = &self.config.allowed_peer_uids else {
+            return Err(ExExCoreError::OnnxProtocol(
+                "ONNX client requires SO_PEERCRED allowed_peer_uids".to_owned(),
+            ));
+        };
         let stream = UnixStream::connect(&self.config.socket_path).await?;
-        if let Some(allowlist) = &self.config.allowed_peer_uids {
-            verify_peer_cred(&stream, allowlist)?;
-        }
+        verify_peer_cred(&stream, allowlist)?;
         Ok(stream)
     }
 
@@ -867,6 +1297,13 @@ impl OnnxSidecarClient {
     /// Returns [`SentinelError::OnnxManifestMismatch`] (`E9121`),
     /// [`SentinelError::OnnxSidecarProtocol`] (`E9120`), or [`SentinelError::Io`].
     pub async fn health_check(&self, nonce: u64) -> Result<SidecarHealthResponse, SentinelError> {
+        self.config.validate()?;
+        let expected_a = self.config.expected_tier_a_sha256.ok_or_else(|| {
+            SentinelError::OnnxManifestMismatch("missing pinned Tier-A SHA-256".to_owned())
+        })?;
+        let expected_b = self.config.expected_tier_b_sha256.ok_or_else(|| {
+            SentinelError::OnnxManifestMismatch("missing pinned Tier-B SHA-256".to_owned())
+        })?;
         let req = SidecarHealthRequest { nonce };
         let payload = rkyv_to_aligned_bytes(&req)?;
         let fut = async {
@@ -893,16 +1330,12 @@ impl OnnxSidecarClient {
                     resp.nonce
                 )));
             }
-            if let Some(expected_a) = self.config.expected_tier_a_sha256
-                && resp.tier_a_model_sha256 != expected_a
-            {
+            if resp.tier_a_model_sha256 != expected_a {
                 return Err(SentinelError::OnnxManifestMismatch(
                     "sidecar Tier-A model SHA-256 mismatch".to_owned(),
                 ));
             }
-            if let Some(expected_b) = self.config.expected_tier_b_sha256
-                && resp.tier_b_model_sha256 != expected_b
-            {
+            if resp.tier_b_model_sha256 != expected_b {
                 return Err(SentinelError::OnnxManifestMismatch(
                     "sidecar Tier-B model SHA-256 mismatch".to_owned(),
                 ));
@@ -925,6 +1358,21 @@ impl OnnxSidecarClient {
         deadline: Duration,
         expected_sha256: Option<[u8; 32]>,
     ) -> Result<OnnxCallOutcome, SentinelError> {
+        let expected = match expected_sha256 {
+            Some(digest) if !is_zero_sha256(digest) => digest,
+            _ => {
+                return Err(SentinelError::OnnxManifestMismatch(format!(
+                    "ONNX {} active inference requires non-zero pinned model_sha256",
+                    tier.as_str()
+                )));
+            }
+        };
+        if self.config.allowed_peer_uids.is_none() {
+            return Err(SentinelError::OnnxSidecarProtocol(
+                "ONNX client requires SO_PEERCRED allowed_peer_uids".to_owned(),
+            ));
+        }
+
         let (mut conn, header) =
             match tokio::time::timeout(deadline, self.exchange_pooled(lane_id, payload)).await {
                 Err(_) => {
@@ -973,9 +1421,7 @@ impl OnnxSidecarClient {
         conn.read_buf.clear();
         *self.pool.lock().await = Some(conn);
 
-        if let Some(expected) = expected_sha256
-            && verdict.model_sha256 != expected
-        {
+        if verdict.model_sha256 != expected {
             return Err(SentinelError::OnnxManifestMismatch(format!(
                 "ONNX {} verdict model_sha256 mismatch",
                 tier.as_str()
@@ -1511,5 +1957,140 @@ mod tests {
             ));
         }
         server.await.expect("persistent server clean exit");
+    }
+
+    #[test]
+    fn default_onnx_config_enforces_peer_uid_and_matches_repo_models_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/manifest.toml");
+        let manifest =
+            load_pinned_model_manifest(&manifest_path).expect("load models/manifest.toml");
+        assert_eq!(manifest.tier_a_sha256, PINNED_TIER_A_MODEL_SHA256);
+        assert_eq!(manifest.tier_b_sha256, PINNED_TIER_B_MODEL_SHA256);
+        assert_eq!(manifest.tier_a_rollout_mode, OnnxRolloutStage::Shadow);
+        assert_eq!(manifest.tier_b_rollout_mode, OnnxRolloutStage::Shadow);
+        assert_eq!(manifest.max_fpr_bps, DEFAULT_ONNX_MAX_FPR_BPS);
+
+        let expected_uids = PeerUidAllowlist::same_effective_uid().expect("current euid");
+        let default_cfg = OnnxClientConfig::default();
+        default_cfg
+            .validate()
+            .expect("default config must be valid");
+        assert_eq!(default_cfg.allowed_peer_uids, Some(expected_uids.clone()));
+        assert_eq!(
+            default_cfg.expected_tier_a_sha256,
+            Some(PINNED_TIER_A_MODEL_SHA256)
+        );
+        assert_eq!(
+            default_cfg.expected_tier_b_sha256,
+            Some(PINNED_TIER_B_MODEL_SHA256)
+        );
+
+        let socket_cfg =
+            OnnxClientConfig::with_default_socket().expect("with_default_socket valid");
+        assert_eq!(socket_cfg.allowed_peer_uids, Some(expected_uids));
+    }
+
+    #[tokio::test]
+    async fn active_inference_fails_closed_without_pinned_digest_or_peer_uid() {
+        let req = TierAInferenceRequest::boxed_empty();
+
+        let no_digest = OnnxSidecarClient::new(OnnxClientConfig {
+            expected_tier_a_sha256: None,
+            ..OnnxClientConfig::default()
+        });
+        let err_missing = no_digest
+            .infer_tier_a(&req)
+            .await
+            .expect_err("missing Tier-A digest must fail closed");
+        assert_eq!(err_missing.diag_code(), DiagCode::E9121);
+
+        let zero_digest = OnnxSidecarClient::new(OnnxClientConfig {
+            expected_tier_a_sha256: Some([0u8; 32]),
+            ..OnnxClientConfig::default()
+        });
+        let err_zero = zero_digest
+            .infer_tier_a(&req)
+            .await
+            .expect_err("all-zero Tier-A digest must fail closed");
+        assert_eq!(err_zero.diag_code(), DiagCode::E9121);
+
+        let no_uids = OnnxSidecarClient::new(OnnxClientConfig {
+            allowed_peer_uids: None,
+            ..OnnxClientConfig::default()
+        });
+        let err_uids = no_uids
+            .infer_tier_a(&req)
+            .await
+            .expect_err("missing peer UID allowlist must fail closed");
+        assert_eq!(err_uids.diag_code(), DiagCode::E9120);
+    }
+
+    #[test]
+    fn shadow_rollout_blocks_hcl_policy_gated_until_explicit_chain_qualification() {
+        // Without qualification, HCL PolicyGated is strictly capped to Shadow when rollout=Shadow.
+        assert_eq!(
+            resolve_effective_onnx_mode(
+                OnnxAssistMode::PolicyGated,
+                OnnxRolloutStage::Shadow,
+                None,
+                Chain::Base,
+                Some(PINNED_TIER_A_MODEL_SHA256),
+                Some(PINNED_TIER_B_MODEL_SHA256),
+            ),
+            OnnxAssistMode::Shadow
+        );
+
+        // Insufficient shadow blocks or excessive FPR stays in Shadow.
+        let short_soak = OnnxChainQualification {
+            chain: Chain::Base,
+            tier_a_sha256: PINNED_TIER_A_MODEL_SHA256,
+            tier_b_sha256: PINNED_TIER_B_MODEL_SHA256,
+            shadow_blocks_observed: MIN_ONNX_SHADOW_BLOCKS - 1,
+            shadow_days_observed: MIN_ONNX_SHADOW_DAYS,
+            observed_fpr_bps: 2,
+            max_fpr_bps: 5,
+        };
+        assert_eq!(
+            resolve_effective_onnx_mode(
+                OnnxAssistMode::PolicyGated,
+                OnnxRolloutStage::Shadow,
+                Some(&short_soak),
+                Chain::Base,
+                Some(PINNED_TIER_A_MODEL_SHA256),
+                Some(PINNED_TIER_B_MODEL_SHA256),
+            ),
+            OnnxAssistMode::Shadow
+        );
+
+        // Valid chain + digest + soak qualification unlocks PolicyGated!
+        let qualified = OnnxChainQualification {
+            shadow_blocks_observed: MIN_ONNX_SHADOW_BLOCKS,
+            ..short_soak
+        };
+        assert_eq!(
+            resolve_effective_onnx_mode(
+                OnnxAssistMode::PolicyGated,
+                OnnxRolloutStage::Shadow,
+                Some(&qualified),
+                Chain::Base,
+                Some(PINNED_TIER_A_MODEL_SHA256),
+                Some(PINNED_TIER_B_MODEL_SHA256),
+            ),
+            OnnxAssistMode::PolicyGated
+        );
+
+        // Qualification for Base does NOT unlock Arbitrum.
+        assert_eq!(
+            resolve_effective_onnx_mode(
+                OnnxAssistMode::PolicyGated,
+                OnnxRolloutStage::Shadow,
+                Some(&qualified),
+                Chain::ArbitrumOne,
+                Some(PINNED_TIER_A_MODEL_SHA256),
+                Some(PINNED_TIER_B_MODEL_SHA256),
+            ),
+            OnnxAssistMode::Shadow
+        );
     }
 }

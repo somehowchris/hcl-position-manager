@@ -1142,21 +1142,29 @@ const fn mutable_proxy_tag(policy: MutableProxyPolicy) -> u8 {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal cache key helper binds every view-environment and verification-policy dimension"
+)]
 fn verification_cache_key(
     block_hash: B256,
     effective_block_number: u64,
     effective_timestamp: u64,
     chain_id: u64,
+    beneficiary: Address,
+    prevrandao: B256,
     spec: &ContractVerificationSpec,
     metamorphic: MetamorphicPolicy,
     resolved_beacon: Option<Address>,
 ) -> B256 {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"hpm.prestate.contract.v1");
+    hasher.update(b"hpm.prestate.contract.v2");
     hasher.update(block_hash.as_slice());
     hasher.update(&effective_block_number.to_be_bytes());
     hasher.update(&effective_timestamp.to_be_bytes());
     hasher.update(&chain_id.to_be_bytes());
+    hasher.update(beneficiary.as_slice());
+    hasher.update(prevrandao.as_slice());
     hasher.update(spec.address.as_slice());
     hasher.update(spec.expected_codehash.as_slice());
     hasher.update(&[
@@ -1246,6 +1254,8 @@ fn run_single_contract_verification(
         session.chain_sim().block_number(),
         session.chain_sim().timestamp(),
         session.chain_sim().chain().chain_id().0,
+        session.chain_sim().beneficiary(),
+        session.chain_sim().prevrandao(),
         spec,
         req.mandate.metamorphic,
         resolved_beacon,
@@ -1315,8 +1325,18 @@ fn read_account_bytecode_and_hash<D: SimStateRead>(
     let Some(info) = state.basic_account(address)? else {
         return Ok((SimBytecode::empty(), KECCAK256_EMPTY));
     };
+    let expected_hash = info.normalized_code_hash();
     if let Some(code) = info.code {
         let hash = code.code_hash();
+        if hash != expected_hash {
+            return Err(SimError::VerificationFailed {
+                code: DiagCode::E3031,
+                address,
+                detail: format!(
+                    "account code_hash {expected_hash:#x} disagrees with runtime bytecode keccak256 {hash:#x}"
+                ),
+            });
+        }
         return Ok((code, hash));
     }
     if info.is_empty_code_hash() {
@@ -1324,6 +1344,15 @@ fn read_account_bytecode_and_hash<D: SimStateRead>(
     }
     let code = state.code_by_hash(info.code_hash)?;
     let hash = code.code_hash();
+    if hash != expected_hash {
+        return Err(SimError::VerificationFailed {
+            code: DiagCode::E3031,
+            address,
+            detail: format!(
+                "account code_hash {expected_hash:#x} disagrees with runtime bytecode keccak256 {hash:#x}"
+            ),
+        });
+    }
     Ok((code, hash))
 }
 
@@ -1331,4 +1360,226 @@ fn read_account_bytecode_and_hash<D: SimStateRead>(
 #[must_use]
 pub fn runtime_codehash(bytecode: &[u8]) -> B256 {
     keccak256(bytecode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain_rules::{BaseL1FeeConfig, ChainSimulator, MAINNET_BPO2_TIMESTAMP};
+    use crate::db::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+    use crate::pipeline::request::{PostConditionEnforcement, SimulationRequest};
+    use alloy_primitives::{address, b256};
+    use hpm_domain::{
+        AssetId, BorrowAuthority, Bps, Chain, HealthBand, MandateMode, PlanId, ProtocolId,
+        RawCalldataPolicy, RiskMandate,
+    };
+
+    fn test_header() -> SnapshotHeader {
+        SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 24_000_000,
+            block_hash: b256!("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            parent_hash: b256!(
+                "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ),
+            state_root: b256!("0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+            timestamp: MAINNET_BPO2_TIMESTAMP + 60,
+            base_fee_per_gas: 10,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(b256!(
+                "0x1111111111111111111111111111111111111111111111111111111111111111"
+            )),
+        }
+    }
+
+    fn test_request(
+        hdr: SnapshotHeader,
+        beneficiary: Address,
+        prevrandao: B256,
+    ) -> SimulationRequest<'static> {
+        SimulationRequest {
+            plan_id: PlanId(B256::repeat_byte(0x01)),
+            header: hdr,
+            block_mode: SimulationBlockMode::HistoricalReplay,
+            beneficiary,
+            prevrandao,
+            base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
+            mandate: RiskMandate {
+                name: "prestate-cache-test".to_owned(),
+                chains: BTreeSet::from([Chain::EthereumMainnet]),
+                protocols: BTreeSet::from([ProtocolId::Weth]),
+                max_slippage_bps: Bps::new(100).expect("slippage"),
+                max_drain_bps: Bps::new(1_000).expect("drain"),
+                health: HealthBand::new(15_000, 500, 12_000, BorrowAuthority::Forbidden)
+                    .expect("health"),
+                mode: MandateMode::Passive,
+                raw_calldata: RawCalldataPolicy::Allowed,
+                metamorphic: MetamorphicPolicy::RejectSelfDestruct,
+            },
+            base_currency: AssetId::native(Chain::EthereumMainnet),
+            expected_execution_id: None,
+            postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
+            registry_enforcement: RegistryEnforcement::AllowUnregisteredDryRun,
+            registry: None,
+            contract_checks: Vec::new(),
+            tracked_balances: Vec::new(),
+            tracked_allowances: Vec::new(),
+            allowed_spenders: BTreeSet::new(),
+            allowed_recipients: BTreeSet::new(),
+            managed_accounts: BTreeSet::new(),
+            void_return_erc20_allowlist: BTreeSet::new(),
+            expected_safe_module: None,
+            asset_prices: BTreeMap::new(),
+            realizable_unwind_override_base: None,
+            health_readings: Vec::new(),
+            health_probes: Vec::new(),
+            expected_outputs: Vec::new(),
+            max_call_frames: 128,
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "regression test verifies both beneficiary and prevrandao proxy receipt cache isolation"
+    )]
+    fn cached_proxy_verification_binds_beneficiary_and_prevrandao() {
+        let hdr = test_header();
+        let proxy_coinbase = address!("0x1000000000000000000000000000000000000001");
+        let proxy_randao = address!("0x1000000000000000000000000000000000000002");
+        let impl_a = address!("0x200000000000000000000000000000000000000a");
+        let impl_b = address!("0x200000000000000000000000000000000000000b");
+        let randao_a = B256::left_padding_from(impl_a.as_slice());
+        let randao_b = B256::left_padding_from(impl_b.as_slice());
+
+        // CompoundMTokenDelegator-like contract returning COINBASE (0x41) or PREVRANDAO (0x44)
+        // on implementation().
+        let code_return_coinbase = [0x41u8, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        let code_return_randao = [0x44u8, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        let first_impl_code = [0x60u8, 0x01, 0x00];
+        let second_impl_code = [0x60u8, 0x02, 0x00];
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        let proxy_cb_hash =
+            snap.insert_contract(proxy_coinbase, &code_return_coinbase, U256::ZERO, 1);
+        let proxy_rd_hash = snap.insert_contract(proxy_randao, &code_return_randao, U256::ZERO, 1);
+        let impl_a_hash = snap.insert_contract(impl_a, &first_impl_code, U256::ZERO, 1);
+        let _impl_b_hash = snap.insert_contract(impl_b, &second_impl_code, U256::ZERO, 1);
+
+        let backend = SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let shared_cache = PreStateVerificationCache::new();
+
+        // 1. Different beneficiary (`COINBASE`) must not reuse cached receipt.
+        let spec_cb = ContractVerificationSpec {
+            address: proxy_coinbase,
+            expected_codehash: proxy_cb_hash,
+            mode: ProxyVerificationMode::CompoundMTokenDelegator {
+                expected_impl_codehash: impl_a_hash,
+            },
+            proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+            expected_beacon_address: None,
+            expected_beacon_codehash: None,
+        };
+        let sim_cb_a = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            impl_a,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("sim_cb_a")
+        .with_prevrandao(randao_a);
+        let req_cb_a = test_request(hdr, impl_a, randao_a);
+        let mut session_a = Evm2ReplaySession::new(sim_cb_a, &backend);
+        let mut local_a = HashMap::new();
+        let receipt_a = run_single_contract_verification(
+            &mut session_a,
+            &spec_cb,
+            &req_cb_a,
+            None,
+            &mut local_a,
+            Some(&shared_cache),
+        )
+        .expect("beneficiary impl_a matches expected_impl_codehash");
+        assert_eq!(receipt_a.verified_implementation, Some(impl_a));
+
+        let sim_cb_b = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            impl_b,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("sim_cb_b")
+        .with_prevrandao(randao_a);
+        let req_cb_b = test_request(hdr, impl_b, randao_a);
+        let mut session_b = Evm2ReplaySession::new(sim_cb_b, &backend);
+        let mut local_b = HashMap::new();
+        let err_cb_b = run_single_contract_verification(
+            &mut session_b,
+            &spec_cb,
+            &req_cb_b,
+            None,
+            &mut local_b,
+            Some(&shared_cache),
+        )
+        .expect_err("different beneficiary must not reuse impl_a cached receipt");
+        assert!(matches!(err_cb_b, SimError::VerificationFailed { .. }));
+
+        // 2. Different PREVRANDAO must not reuse cached receipt.
+        let spec_rd = ContractVerificationSpec {
+            address: proxy_randao,
+            expected_codehash: proxy_rd_hash,
+            mode: ProxyVerificationMode::CompoundMTokenDelegator {
+                expected_impl_codehash: impl_a_hash,
+            },
+            proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+            expected_beacon_address: None,
+            expected_beacon_codehash: None,
+        };
+        let sim_rd_a = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            impl_a,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("sim_rd_a")
+        .with_prevrandao(randao_a);
+        let req_rd_a = test_request(hdr, impl_a, randao_a);
+        let mut session_rd_a = Evm2ReplaySession::new(sim_rd_a, &backend);
+        let mut local_rd_a = HashMap::new();
+        let receipt_rd_a = run_single_contract_verification(
+            &mut session_rd_a,
+            &spec_rd,
+            &req_rd_a,
+            None,
+            &mut local_rd_a,
+            Some(&shared_cache),
+        )
+        .expect("prevrandao impl_a matches expected_impl_codehash");
+        assert_eq!(receipt_rd_a.verified_implementation, Some(impl_a));
+
+        let sim_rd_b = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            impl_a,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("sim_rd_b")
+        .with_prevrandao(randao_b);
+        let req_rd_b = test_request(hdr, impl_a, randao_b);
+        let mut session_rd_b = Evm2ReplaySession::new(sim_rd_b, &backend);
+        let mut local_rd_b = HashMap::new();
+        let err_rd_b = run_single_contract_verification(
+            &mut session_rd_b,
+            &spec_rd,
+            &req_rd_b,
+            None,
+            &mut local_rd_b,
+            Some(&shared_cache),
+        )
+        .expect_err("different prevrandao must not reuse impl_a cached receipt");
+        assert!(matches!(err_rd_b, SimError::VerificationFailed { .. }));
+    }
 }

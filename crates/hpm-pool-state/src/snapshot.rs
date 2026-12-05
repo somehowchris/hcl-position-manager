@@ -162,8 +162,9 @@ impl PoolBitmaps {
     /// Computes the eligible pool bitmap via SIMD bitwise intersections in O(1) blocks.
     ///
     /// `allowed_protocol_mask` uses [`PoolKindTag::mask_bit`] (`u16::MAX` allows all protocols).
-    /// Relies on the [`Self::from_csr`] partition invariant that every pool present in the
-    /// eligibility filter bitmaps belongs to its protocol's [`Self::by_protocol`] partition.
+    /// Always anchors membership in the allowed [`Self::by_protocol`] partitions before applying
+    /// active filter intersections, so pools missing from `by_protocol` in a directly-constructed
+    /// snapshot can never leak past protocol exclusions.
     #[must_use]
     pub fn eligible_pools(
         &self,
@@ -183,32 +184,6 @@ impl PoolBitmaps {
         let active_filters = filters.get_mut(..filter_count).unwrap_or(&mut []);
         if active_filters.len() > 1 {
             active_filters.sort_unstable_by_key(|bm| bm.len());
-        }
-
-        let included_count = effective_mask.count_ones();
-        let excluded_mask = ALL_PROTOCOLS_MASK & !effective_mask;
-        let excluded_count = excluded_mask.count_ones();
-
-        // Fast path: when at least one filter flag is set and either all protocols are allowed or
-        // fewer protocols are excluded than included, intersect the smallest filter bitmaps first
-        // and subtract only excluded protocol partitions (skipping all 14 protocol unions when
-        // `effective_mask == ALL_PROTOCOLS_MASK`).
-        if !active_filters.is_empty() && excluded_count < included_count {
-            let mut acc = intersect_sorted_filters(active_filters);
-            if excluded_mask != 0 {
-                for tag in PoolKindTag::ALL {
-                    if (excluded_mask & tag.mask_bit()) != 0
-                        && let Some(bm) = self.by_protocol.get(tag.index())
-                        && !bm.is_empty()
-                    {
-                        if acc.is_empty() {
-                            return acc;
-                        }
-                        acc -= bm;
-                    }
-                }
-            }
-            return acc;
         }
 
         self.eligible_pools_by_union(effective_mask, active_filters)
@@ -297,26 +272,6 @@ impl PoolBitmaps {
         }
         acc
     }
-}
-
-fn intersect_sorted_filters(filters: &[&RoaringBitmap]) -> RoaringBitmap {
-    let Some(&f0) = filters.first() else {
-        return RoaringBitmap::new();
-    };
-    let mut acc = if let Some(&f1) = filters.get(1) {
-        f0 & f1
-    } else {
-        let mut single = RoaringBitmap::new();
-        single |= f0;
-        return single;
-    };
-    for &bm in filters.get(2..).unwrap_or(&[]) {
-        if acc.is_empty() {
-            return acc;
-        }
-        acc &= bm;
-    }
-    acc
 }
 
 /// Zero-copy `rkyv` disk/memory layout for [`PoolSnapshot`] (stores Roaring bitmaps in their
@@ -747,13 +702,16 @@ impl PoolSnapshot {
         Ok(archived)
     }
 
-    /// Borrows a zero-copy [`ArchivedPoolSnapshotArchive`] in O(1) structural validation time
-    /// without running O(N) CSR incidence, `SoA` range, or Roaring bitmap scans.
+    /// Borrows a zero-copy [`ArchivedPoolSnapshotArchive`] after `rkyv` `bytecheck` and O(1)
+    /// header/table checks, skipping the full semantic CSR incidence, `SoA` range, and Roaring
+    /// container scans performed by [`Self::access_archived`].
     ///
-    /// Validates 16-byte buffer alignment, `rkyv` `bytecheck` memory safety, `format_version`,
-    /// valid [`Chain`] ID, and O(1) top-level header/table length consistency (`tokens`,
-    /// `pool_locator`, `token_offsets`, `pool_offsets`, incidence array parity, `venue_meta`, and
-    /// total `SoA` row count).
+    /// Note on complexity: `rkyv::access` performs a linear `O(N)` `bytecheck` traversal over the
+    /// archived vectors to guarantee memory safety with zero `unsafe`. Only the subsequent semantic
+    /// checks—16-byte buffer alignment, `format_version`, valid [`Chain`] ID, top-level
+    /// header/table length consistency (`tokens`, `pool_locator`, `token_offsets`, `pool_offsets`,
+    /// incidence array parity, `venue_meta`, total `SoA` row count), and O(1) `by_protocol`
+    /// bitmap emptiness parity—run in `O(1)` time.
     ///
     /// # Security & Preconditions
     ///
@@ -764,9 +722,10 @@ impl PoolSnapshot {
     ///
     /// # Errors
     ///
-    /// Returns [`PoolStateError::Archive`], [`PoolStateError::CapacityExceeded`], or
-    /// [`PoolStateError::Domain`] if `bytes` are misaligned, fail `rkyv` `bytecheck`, have an
-    /// unsupported format version or chain ID, or fail O(1) header/table length checks.
+    /// Returns [`PoolStateError::Archive`], [`PoolStateError::BitmapIo`],
+    /// [`PoolStateError::CapacityExceeded`], or [`PoolStateError::Domain`] if `bytes` are
+    /// misaligned, fail `rkyv` `bytecheck`, have an unsupported format version or chain ID, or
+    /// fail the O(1) header/table length or protocol-bitmap emptiness checks.
     pub fn access_archived_prevalidated(
         bytes: &[u8],
     ) -> Result<&ArchivedPoolSnapshotArchive, PoolStateError> {
@@ -826,8 +785,17 @@ impl PoolSnapshot {
         check_optional_col_len(archived.venue_meta.len(), num_pools, "archived venue_meta")?;
         let mut total_soa_rows: usize = 0;
         for tag in PoolKindTag::ALL {
+            let soa_len = archived_soa_pool_ids(archived, tag).len();
+            if let Some(raw_bm) = archived.by_protocol_bytes.get(tag.index()) {
+                let bm_empty = roaring_bytes_is_empty(raw_bm.as_slice())?;
+                if (soa_len == 0) != bm_empty {
+                    return Err(PoolStateError::Archive(format!(
+                        "archived by_protocol[{tag:?}] emptiness mismatch for SoA row count {soa_len}"
+                    )));
+                }
+            }
             total_soa_rows = total_soa_rows
-                .checked_add(archived_soa_pool_ids(archived, tag).len())
+                .checked_add(soa_len)
                 .ok_or(PoolStateError::CapacityExceeded)?;
         }
         if total_soa_rows != num_pools {
@@ -940,11 +908,7 @@ impl PoolSnapshot {
             self.csr.num_pools,
             "touching_hubs",
         )?;
-        for tag in PoolKindTag::ALL {
-            if let Some(bm) = self.bitmaps.by_protocol.get(tag.index()) {
-                validate_bitmap_bounds(bm, self.csr.num_pools, "by_protocol")?;
-            }
-        }
+        self.validate_by_protocol_bounds_and_cardinalities()?;
 
         for &pid in touched_pool_ids {
             let idx = usize::try_from(pid.0).map_err(|_| PoolStateError::CapacityExceeded)?;
@@ -987,6 +951,23 @@ impl PoolSnapshot {
                             pid.0, loc.protocol_tag
                         )));
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_by_protocol_bounds_and_cardinalities(&self) -> Result<(), PoolStateError> {
+        for tag in PoolKindTag::ALL {
+            if let Some(bm) = self.bitmaps.by_protocol.get(tag.index()) {
+                validate_bitmap_bounds(bm, self.csr.num_pools, "by_protocol")?;
+                let expected = u64::try_from(self.soa_pool_ids(tag).len())
+                    .map_err(|_| PoolStateError::CapacityExceeded)?;
+                if bm.len() != expected {
+                    return Err(PoolStateError::Archive(format!(
+                        "by_protocol[{tag:?}] cardinality {} != SoA row count {expected}",
+                        bm.len()
+                    )));
                 }
             }
         }
@@ -2364,6 +2345,8 @@ fn validate_owned_locators_and_bitmaps(snap: &PoolSnapshot) -> Result<(), PoolSt
     for tag in PoolKindTag::ALL {
         if let Some(bm) = snap.bitmaps.by_protocol.get(tag.index()) {
             validate_bitmap_bounds(bm, snap.csr.num_pools, "by_protocol")?;
+            let expected = u64::try_from(tables.get(tag.index()).map_or(0, |ids| ids.len()))
+                .map_err(|_| PoolStateError::CapacityExceeded)?;
             for pid in bm {
                 let idx = usize::try_from(pid).map_err(|_| PoolStateError::CapacityExceeded)?;
                 let Some(loc) = snap.csr.pool_locator.get(idx) else {
@@ -2378,6 +2361,55 @@ fn validate_owned_locators_and_bitmaps(snap: &PoolSnapshot) -> Result<(), PoolSt
                     )));
                 }
             }
+            if bm.len() != expected {
+                return Err(PoolStateError::Archive(format!(
+                    "by_protocol[{tag:?}] cardinality {} != SoA row count {expected}",
+                    bm.len()
+                )));
+            }
+        }
+    }
+    validate_curve_base_pool_acyclic(snap.curve_ng.base_pool_id.len(), |row| {
+        let base_id = snap.curve_ng.base_pool_id.get(row).copied()?;
+        if base_id == NO_LINKED_POOL {
+            return None;
+        }
+        let idx = usize::try_from(base_id).ok()?;
+        let loc = snap.csr.pool_locator.get(idx)?;
+        if loc.protocol_tag != PoolKindTag::CurveNg {
+            return None;
+        }
+        usize::try_from(loc.row_index).ok()
+    })?;
+    Ok(())
+}
+
+fn validate_curve_base_pool_acyclic(
+    row_count: usize,
+    next_row: impl Fn(usize) -> Option<usize>,
+) -> Result<(), PoolStateError> {
+    for start_row in 0..row_count {
+        let Some(first) = next_row(start_row) else {
+            continue;
+        };
+        if first == start_row {
+            return Err(PoolStateError::Archive(format!(
+                "curve_ng row {start_row} base_pool_id references itself"
+            )));
+        }
+        let mut slow = first;
+        let mut fast = next_row(first);
+        while let Some(f) = fast {
+            if f == slow || f == start_row {
+                return Err(PoolStateError::Archive(format!(
+                    "curve_ng base_pool_id cycle detected starting at row {start_row}"
+                )));
+            }
+            let Some(next_slow) = next_row(slow) else {
+                break;
+            };
+            slow = next_slow;
+            fast = next_row(f).and_then(&next_row);
         }
     }
     Ok(())
@@ -3802,17 +3834,30 @@ fn validate_roaring_bitmap_container(
     Ok(())
 }
 
+fn roaring_bytes_is_empty(bytes: &[u8]) -> Result<bool, PoolStateError> {
+    let cookie = read_u32_le(bytes, 0)?;
+    if cookie == ROARING_COOKIE_NO_RUN {
+        let count = read_u32_le(bytes, 4)?;
+        Ok(count == 0)
+    } else if (cookie & 0xFFFF) == ROARING_COOKIE_RUN {
+        Ok(false)
+    } else {
+        Err(bitmap_io_err("unknown roaring cookie value"))
+    }
+}
+
 /// Validates a serialized Roaring portable binary stream completely in-place with zero heap
 /// allocations and zero `unsafe`, checking format integrity, `< num_pools` bounds, and optional
-/// per-protocol locator tag agreement.
+/// per-protocol locator tag agreement. Returns the verified total element cardinality.
 fn validate_roaring_bytes_in_place(
     bytes: &[u8],
     num_pools: u32,
     name: &str,
     expected_tag: Option<(PoolKindTag, &[crate::ids::ArchivedPoolLocator])>,
-) -> Result<(), PoolStateError> {
+) -> Result<u64, PoolStateError> {
     let header = parse_roaring_header(bytes)?;
     let mut pos = header.data_start;
+    let mut total_cardinality: u64 = 0;
 
     let (desc_chunks, _) = header.descriptions.as_chunks::<4>();
     for (idx, &[k0, k1, c0, c1]) in desc_chunks.iter().enumerate() {
@@ -3828,6 +3873,9 @@ fn validate_roaring_bytes_in_place(
         }
 
         let cardinality = u32::from(u16::from_le_bytes([c0, c1])).saturating_add(1);
+        total_cardinality = total_cardinality
+            .checked_add(u64::from(cardinality))
+            .ok_or(PoolStateError::CapacityExceeded)?;
         let is_run = header.run_bitmap.is_some_and(|bm| {
             bm.get(idx / 8)
                 .is_some_and(|&byte| (byte & (1u8 << (idx % 8))) != 0)
@@ -3853,7 +3901,7 @@ fn validate_roaring_bytes_in_place(
             "roaring bitmap contains unexpected trailing bytes",
         ));
     }
-    Ok(())
+    Ok(total_cardinality)
 }
 
 fn validate_archived_locators_and_bitmaps(
@@ -3898,25 +3946,25 @@ fn validate_archived_locators_and_bitmaps(
         }
     }
 
-    validate_roaring_bytes_in_place(
+    let _ = validate_roaring_bytes_in_place(
         archive.active_pools_bytes.as_slice(),
         num_pools_u32,
         "archived active_pools",
         None,
     )?;
-    validate_roaring_bytes_in_place(
+    let _ = validate_roaring_bytes_in_place(
         archive.hook_safe_pools_bytes.as_slice(),
         num_pools_u32,
         "archived hook_safe_pools",
         None,
     )?;
-    validate_roaring_bytes_in_place(
+    let _ = validate_roaring_bytes_in_place(
         archive.liquid_tier_pools_bytes.as_slice(),
         num_pools_u32,
         "archived liquid_tier_pools",
         None,
     )?;
-    validate_roaring_bytes_in_place(
+    let _ = validate_roaring_bytes_in_place(
         archive.touching_hubs_bytes.as_slice(),
         num_pools_u32,
         "archived touching_hubs",
@@ -3926,14 +3974,33 @@ fn validate_archived_locators_and_bitmaps(
     let locators = archive.csr.pool_locator.as_slice();
     for tag in PoolKindTag::ALL {
         if let Some(raw_bm) = archive.by_protocol_bytes.get(tag.index()) {
-            validate_roaring_bytes_in_place(
+            let card = validate_roaring_bytes_in_place(
                 raw_bm.as_slice(),
                 num_pools_u32,
                 "archived by_protocol",
                 Some((tag, locators)),
             )?;
+            let expected = u64::try_from(tables.get(tag.index()).map_or(0, |ids| ids.len()))
+                .map_err(|_| PoolStateError::CapacityExceeded)?;
+            if card != expected {
+                return Err(PoolStateError::Archive(format!(
+                    "archived by_protocol[{tag:?}] cardinality {card} != SoA row count {expected}"
+                )));
+            }
         }
     }
+    validate_curve_base_pool_acyclic(archive.curve_ng.base_pool_id.len(), |row| {
+        let base_id = archive.curve_ng.base_pool_id.get(row)?.to_native();
+        if base_id == NO_LINKED_POOL {
+            return None;
+        }
+        let idx = usize::try_from(base_id).ok()?;
+        let loc = locators.get(idx)?;
+        if archived_tag_to_native(&loc.protocol_tag) != PoolKindTag::CurveNg {
+            return None;
+        }
+        usize::try_from(loc.row_index.to_native()).ok()
+    })?;
     Ok(())
 }
 

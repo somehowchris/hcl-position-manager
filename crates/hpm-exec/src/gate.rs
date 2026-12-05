@@ -1322,6 +1322,27 @@ impl ReplacementKind {
 /// Returns [`ExecError::ApprovalMismatch`], [`ExecError::ApprovalExpired`],
 /// [`ExecError::GateFailed`], [`ExecError::OutOfOrder`] or [`ExecError::AboveCeiling`] as listed,
 /// and [`ExecError::JournalStorage`] if the journal cannot be read.
+/// Controls whether [`check_run_order`] permits retrying an unbroadcasted
+/// `ReservedPendingBroadcast` private PBS executable row (`C2-11`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingPbsRetryPolicy {
+    /// Standard strict executable gate: any existing row fails with `AlreadySubmitted`.
+    Deny,
+    /// Guardian L1 PBS retry: an unbroadcasted `ReservedPendingBroadcast` row whose persisted
+    /// `submission_rail` is `PrivatePbsBundle` and whose `(chain, sender, nonce, envelope)` match
+    /// `exe` may be retried without hitting spurious `AlreadySubmitted`.
+    AllowUnbroadcastedPbs,
+}
+
+/// Pre-broadcast gate for a sealed executable (design §11.1, DD-40).
+///
+/// Validates approval membership, envelope/sender/nonce/fee/gas/deadline bounds, gate certificate
+/// binding, and run-order/journal invariants before issuing an [`ExecutableAuthorization`].
+///
+/// # Errors
+///
+/// Returns [`ExecError`] on any approval, envelope, fee, deadline, certificate, or run-order
+/// violation.
 pub fn verify_executable_gate(
     approval: &PlanApproval,
     exe: &SealedExecutable,
@@ -1329,6 +1350,28 @@ pub fn verify_executable_gate(
     journal: &ExecutionJournal,
     now_secs: u64,
     signed: &SignedEnvelope,
+) -> Result<ExecutableAuthorization, ExecError> {
+    verify_executable_gate_with_pbs_policy(
+        approval,
+        exe,
+        cert,
+        journal,
+        now_secs,
+        signed,
+        PendingPbsRetryPolicy::Deny,
+    )
+}
+
+/// Guardian-internal executable gate supporting crash-safe retry of unbroadcasted
+/// `ReservedPendingBroadcast` `PrivatePbsBundle` rows (`C2-11`).
+pub(crate) fn verify_executable_gate_with_pbs_policy(
+    approval: &PlanApproval,
+    exe: &SealedExecutable,
+    cert: &GateCertificate,
+    journal: &ExecutionJournal,
+    now_secs: u64,
+    signed: &SignedEnvelope,
+    pbs_retry: PendingPbsRetryPolicy,
 ) -> Result<ExecutableAuthorization, ExecError> {
     let tx = eoa_tx(exe)?;
     let gas_ceiling = approved_slot(approval, exe)?.gas_ceiling;
@@ -1343,7 +1386,14 @@ pub fn verify_executable_gate(
         cert.gate_block.timestamp,
         ExpiryWitness::GateBlock,
     )?;
-    check_run_order(approval, exe, journal, cert.gate_block.number)?;
+    check_run_order(
+        approval,
+        exe,
+        tx,
+        journal,
+        cert.gate_block.number,
+        pbs_retry,
+    )?;
     check_gate_fresh(exe, cert, now_secs)?;
     check_certified_bytes(exe, cert, signed)?;
     check_ceilings(exe, signed, fee_ceiling, gas_ceiling)?;
@@ -1753,8 +1803,10 @@ const fn check_not_expired(
 fn check_run_order(
     approval: &PlanApproval,
     exe: &SealedExecutable,
+    tx: &EoaTx,
     journal: &ExecutionJournal,
     gate_block: u64,
+    pbs_retry: PendingPbsRetryPolicy,
 ) -> Result<(), ExecError> {
     let entries = if exe.step == 0 {
         journal.load_executable_entries_batch(std::slice::from_ref(&exe.id))?
@@ -1767,8 +1819,26 @@ fn check_run_order(
         }
         journal.load_executable_entries_batch(&ids)?
     };
-    if entries.first().and_then(Option::as_ref).is_some() {
-        return Err(out_of_order(exe, OrderFailureReason::AlreadySubmitted));
+    if let Some(existing) = entries.first().and_then(Option::as_ref) {
+        #[expect(
+            clippy::suspicious_operation_groupings,
+            reason = "EoaTx sender field is named `from` while JournalEntry field is named `sender`"
+        )]
+        let same_envelope = existing.chain == exe.chain
+            && existing.sender == tx.from
+            && existing.nonce == tx.nonce
+            && existing.tx_envelope_hash == exe.id.0;
+        let resumable_pbs = pbs_retry == PendingPbsRetryPolicy::AllowUnbroadcastedPbs
+            && existing.state == TxJournalState::ReservedPendingBroadcast
+            && existing.submission_rail.is_private_pbs()
+            && same_envelope
+            && existing
+                .executable
+                .as_ref()
+                .is_some_and(|rec| !rec.was_cancelled());
+        if !resumable_pbs {
+            return Err(out_of_order(exe, OrderFailureReason::AlreadySubmitted));
+        }
     }
     let predecessor_entries = entries.get(1..).unwrap_or_default();
     for (entry_opt, step) in predecessor_entries.iter().zip(0..exe.step) {

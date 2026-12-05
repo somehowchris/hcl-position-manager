@@ -1319,7 +1319,7 @@ mod v2_tests {
 
     #[test]
     fn guard_v2_assert_preconditions_call_round_trips_abi() {
-        let guard_addr = address!("fd3ecb4A6941AE5Ca78BA0210819AB7c6bff2453");
+        let guard_addr = hpm_execution_ir::guard_artifact::HPM_POST_CONDITION_GUARD_V2_ADDRESS;
         let target = address!("1111111111111111111111111111111111111111");
         let token = address!("2222222222222222222222222222222222222222");
         let account = address!("3333333333333333333333333333333333333333");
@@ -1392,7 +1392,7 @@ mod v2_tests {
 
     #[test]
     fn zero_clone_post_conditions_and_lending_invariants_match_sol_abi() {
-        let guard_addr = address!("fd3ecb4A6941AE5Ca78BA0210819AB7c6bff2453");
+        let guard_addr = hpm_execution_ir::guard_artifact::HPM_POST_CONDITION_GUARD_V2_ADDRESS;
         let a = address!("1111111111111111111111111111111111111111");
         let b = address!("2222222222222222222222222222222222222222");
         let c = address!("3333333333333333333333333333333333333333");

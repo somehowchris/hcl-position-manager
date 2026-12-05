@@ -115,7 +115,7 @@ const WATCH_ANY_SECURITY_MASK: u16 = WATCH_POOL
 
 /// Landed `HpmPostConditionGuardV2` predicted CREATE2 address (`ADR-030`, `SPEC-15 §2.1`).
 pub const HPM_POST_CONDITION_GUARD_V2_ADDRESS: Address =
-    address!("fd3ecb4A6941AE5Ca78BA0210819AB7c6bff2453");
+    address!("fbdDE09c03A02449384592A24C4E40D1DAB99698");
 
 mod topic_sol {
     use alloy_sol_types::sol;
@@ -1075,23 +1075,45 @@ impl ThreeChannelExtractor {
     /// Executes full 3-channel extraction for `frame` and `diff`.
     ///
     /// When `parent_state` is `Some`, admitted Channel-3 candidates with non-empty `raw_eip2718`
-    /// bytes are replayed via [`Evm2ReplaySession::execute_raw_eip2718_tx`] using
-    /// [`ReplayOptions::counterfactual`] (`64 MiB` cap, zero per-opcode step overhead).
+    /// bytes are replayed sequentially in canonical `tx_index` order via
+    /// [`Evm2ReplaySession::execute_raw_eip2718_tx`] (`Commit` mode, `64 MiB` cap) so every
+    /// transaction executes against its exact post-predecessor pre-state (`D1-09`).
     ///
     /// # Errors
     ///
     /// Returns [`ExExIndexerError::SelectiveTraceRequiredTargetFailed`] (`E9202`) if constructing
-    /// the local [`ChainSimulator`] for a required trace fails.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "linear 3-channel extraction pipeline (Ch1 logs -> Ch2 BundleState -> Ch3 priority scheduler & replay)"
-    )]
+    /// the local [`ChainSimulator`] or replaying a required `SilentWatchedStorageMutation` target
+    /// fails.
     pub fn extract_block(
         &self,
         frame: &CanonicalBlockFrame,
         diff: &BundleDiffView,
         watch: &ExtractionWatchSets,
         parent_state: Option<&CanonicalStateReader>,
+    ) -> Result<BlockExtractionResult, ExExIndexerError> {
+        self.extract_block_with_overlay(frame, diff, watch, parent_state, None)
+    }
+
+    /// Executes full 3-channel extraction for `frame` and `diff`, layering an optional prior-block
+    /// [`CoWStateDelta`] overlay over `parent_state` (used during multi-block commit batches so
+    /// block `N+1` replays against block `N`'s post-state without reopening the database).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::SelectiveTraceRequiredTargetFailed`] (`E9202`) if constructing
+    /// the local [`ChainSimulator`] or replaying a required `SilentWatchedStorageMutation` target
+    /// fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "linear 3-channel extraction pipeline (Ch1 logs -> Ch2 BundleState -> Ch3 priority scheduler & sequential replay)"
+    )]
+    pub fn extract_block_with_overlay(
+        &self,
+        frame: &CanonicalBlockFrame,
+        diff: &BundleDiffView,
+        watch: &ExtractionWatchSets,
+        parent_state: Option<&CanonicalStateReader>,
+        prior_overlay: Option<&CoWStateDelta>,
     ) -> Result<BlockExtractionResult, ExExIndexerError> {
         let mut out = BlockExtractionResult::default();
         let chain_id = self.chain.chain_id().0;
@@ -1504,14 +1526,25 @@ impl ThreeChannelExtractor {
                 });
         }
 
-        // Execute admitted Channel-3 replays against local parent-block state if available.
+        // Execute admitted Channel-3 replays sequentially in canonical `tx_index` order against
+        // each transaction's actual in-block pre-state (`D1-09`), carrying forward committed state
+        // transitions from earlier transactions in the block (including non-admitted predecessors).
         if let Some(base_state) = parent_state
             && !admitted.is_empty()
         {
-            let replayable_exists = admitted
-                .iter()
-                .any(|c| tx_by_index(frame, c.tx_index).is_some_and(|t| !t.raw_eip2718.is_empty()));
-            if replayable_exists {
+            let mut admitted_by_tx_index: HashMap<u32, usize> =
+                HashMap::with_capacity(admitted.len());
+            let mut max_target_tx_index: Option<u32> = None;
+            for (cand_idx, cand) in admitted.iter().enumerate() {
+                if tx_by_index(frame, cand.tx_index).is_some_and(|t| !t.raw_eip2718.is_empty()) {
+                    admitted_by_tx_index.insert(cand.tx_index, cand_idx);
+                    max_target_tx_index = Some(
+                        max_target_tx_index.map_or(cand.tx_index, |prev| prev.max(cand.tx_index)),
+                    );
+                }
+            }
+
+            if let Some(max_tx_index) = max_target_tx_index {
                 let chain_sim = ChainSimulator::for_header(
                     frame.to_snapshot_header(),
                     SimulationBlockMode::HistoricalReplay,
@@ -1526,16 +1559,51 @@ impl ThreeChannelExtractor {
                 })?
                 .with_memory_limit_bytes(DEFAULT_SIM_MEMORY_LIMIT_BYTES);
 
-                let mut session = Evm2ReplaySession::new(chain_sim, base_state);
-                let opts = ReplayOptions::counterfactual(4_096, DEFAULT_SIM_MEMORY_LIMIT_BYTES);
+                let mut session =
+                    Evm2ReplaySession::with_layers(chain_sim, base_state, prior_overlay, None);
+                let pred_opts = ReplayOptions::fast_uninspected(DEFAULT_SIM_MEMORY_LIMIT_BYTES);
+                let target_opts =
+                    ReplayOptions::candidate_screening(4_096, DEFAULT_SIM_MEMORY_LIMIT_BYTES);
+
+                let mut ordered_tx_positions: Vec<usize> = frame
+                    .transactions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tx)| tx.tx_index <= max_tx_index)
+                    .map(|(pos, _)| pos)
+                    .collect();
+                let is_sorted = ordered_tx_positions.windows(2).all(|w| {
+                    w.first()
+                        .and_then(|&a| frame.transactions.get(a))
+                        .zip(w.get(1).and_then(|&b| frame.transactions.get(b)))
+                        .is_none_or(|(a, b)| a.tx_index <= b.tx_index)
+                });
+                if !is_sorted {
+                    ordered_tx_positions.sort_unstable_by_key(|&pos| {
+                        frame
+                            .transactions
+                            .get(pos)
+                            .map_or(u32::MAX, |tx| tx.tx_index)
+                    });
+                }
+
+                let replayable_admitted_count = admitted_by_tx_index.len();
                 let started = Instant::now();
                 let mut replayed_count: usize = 0;
 
-                for cand in &admitted {
+                for pos in ordered_tx_positions {
+                    let Some(tx) = frame.transactions.get(pos) else {
+                        continue;
+                    };
+                    if tx.raw_eip2718.is_empty() {
+                        continue;
+                    }
+
                     let elapsed_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     if elapsed_ms >= self.max_ch3_time_budget_ms && replayed_count > 0 {
-                        let newly_trimmed = admitted.len().saturating_sub(replayed_count);
+                        let newly_trimmed =
+                            replayable_admitted_count.saturating_sub(replayed_count);
                         out.ch3_trimmed_count = out.ch3_trimmed_count.saturating_add(newly_trimmed);
                         out.warnings
                             .push(ExExIndexerWarning::SelectiveTraceBudgetTrimmed {
@@ -1547,47 +1615,61 @@ impl ThreeChannelExtractor {
                         break;
                     }
 
-                    let Some(tx) = tx_by_index(frame, cand.tx_index) else {
-                        continue;
-                    };
-                    if tx.raw_eip2718.is_empty() {
-                        continue;
-                    }
-
-                    match session.execute_raw_eip2718_tx(
-                        tx.raw_eip2718.as_ref(),
-                        Some(tx.sender),
-                        opts,
-                    ) {
-                        Ok(outcome) => {
-                            replayed_count = replayed_count.saturating_add(1);
-                            out.ch3_traces.push(Channel3TraceResult {
-                                tx_index: tx.tx_index,
-                                tx_hash: tx.tx_hash,
-                                reason: cand.reason,
-                                succeeded: outcome.is_success(),
-                                gas_used: outcome.gas_used,
-                                call_frames: outcome.call_frames,
-                                selfdestructs: outcome.selfdestructs,
-                                safe_module_failures: outcome.safe_module_failures,
-                                state_delta: outcome.state_delta,
-                            });
-                        }
-                        Err(sim_err) => {
-                            if cand.reason == Channel3TriggerReason::SilentWatchedStorageMutation {
-                                return Err(ExExIndexerError::SelectiveTraceRequiredTargetFailed {
+                    if let Some(&cand_idx) = admitted_by_tx_index.get(&tx.tx_index) {
+                        let Some(cand) = admitted.get(cand_idx) else {
+                            continue;
+                        };
+                        match session.execute_raw_eip2718_tx(
+                            tx.raw_eip2718.as_ref(),
+                            Some(tx.sender),
+                            target_opts,
+                        ) {
+                            Ok(outcome) => {
+                                replayed_count = replayed_count.saturating_add(1);
+                                out.ch3_traces.push(Channel3TraceResult {
+                                    tx_index: tx.tx_index,
                                     tx_hash: tx.tx_hash,
-                                    detail: sim_err.to_string(),
+                                    reason: cand.reason,
+                                    succeeded: outcome.is_success(),
+                                    gas_used: outcome.gas_used,
+                                    call_frames: outcome.call_frames,
+                                    selfdestructs: outcome.selfdestructs,
+                                    safe_module_failures: outcome.safe_module_failures,
+                                    state_delta: outcome.state_delta,
                                 });
                             }
-                            tracing::warn!(
-                                block_number,
-                                tx_hash = %tx.tx_hash,
-                                reason = ?cand.reason,
-                                err = %sim_err,
-                                "non-critical Channel-3 replay skipped; Channel-2 post-block state preserved"
-                            );
+                            Err(sim_err) => {
+                                if cand.reason
+                                    == Channel3TriggerReason::SilentWatchedStorageMutation
+                                {
+                                    return Err(
+                                        ExExIndexerError::SelectiveTraceRequiredTargetFailed {
+                                            tx_hash: tx.tx_hash,
+                                            detail: sim_err.to_string(),
+                                        },
+                                    );
+                                }
+                                tracing::warn!(
+                                    block_number,
+                                    tx_hash = %tx.tx_hash,
+                                    reason = ?cand.reason,
+                                    err = %sim_err,
+                                    "non-critical Channel-3 replay skipped; Channel-2 post-block state preserved"
+                                );
+                            }
                         }
+                    } else if let Err(sim_err) = session.execute_raw_eip2718_tx(
+                        tx.raw_eip2718.as_ref(),
+                        Some(tx.sender),
+                        pred_opts,
+                    ) {
+                        tracing::warn!(
+                            block_number,
+                            tx_index = tx.tx_index,
+                            tx_hash = %tx.tx_hash,
+                            err = %sim_err,
+                            "Channel-3 predecessor tx replay failed; continuing sequential block prefix"
+                        );
                     }
                 }
             }
@@ -1959,6 +2041,145 @@ mod tests {
         assert!(
             !trace.call_frames.is_empty(),
             "HpmInspector must capture live evm2 call frames"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "full two-transaction EIP-1559 CREATE + Call sequential Channel-3 replay regression test"
+    )]
+    fn d1_09_ch3_replays_block_prefix_sequentially_carrying_deploy_and_nonce_into_tx1() {
+        use alloy_consensus::{Signed, TxEip1559, TxEnvelope};
+        use alloy_eips::eip2718::Encodable2718;
+        use alloy_primitives::{Signature, TxKind};
+        use hpm_exex_core::{RawCommittedTx, TxExecutionStatus};
+        use hpm_sim::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+
+        let deployer = Address::repeat_byte(0xAA);
+        let deployed_addr = deployer.create(0);
+
+        // Init code that deploys 6-byte runtime: PUSH1 0x42, PUSH1 0x00, SSTORE, STOP
+        let deploy_init_code = Bytes::from_static(&[
+            0x65, 0x60, 0x42, 0x60, 0x00, 0x55, 0x00, // PUSH6 0x604260005500
+            0x60, 0x00, // PUSH1 0x00
+            0x52, // MSTORE
+            0x60, 0x06, // PUSH1 0x06
+            0x60, 0x1a, // PUSH1 0x1a
+            0xf3, // RETURN
+        ]);
+
+        let mut witness = OfflineWitnessSnapshot::new();
+        witness.insert_eoa(
+            deployer,
+            U256::from(10u64).saturating_pow(U256::from(18u64)),
+            0,
+        );
+        let reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            witness,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+
+        // Tx 0 (non-admitted predecessor): CREATE contract at `deployer.create(0)` with nonce 0.
+        let tx0 = TxEip1559 {
+            chain_id: Chain::EthereumMainnet.chain_id().0,
+            nonce: 0,
+            gas_limit: 200_000,
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 1_000_000,
+            to: TxKind::Create,
+            value: U256::ZERO,
+            access_list: alloy_eips::eip2930::AccessList::default(),
+            input: deploy_init_code,
+        };
+        let raw_tx0 = Bytes::from(
+            TxEnvelope::Eip1559(Signed::new_unchecked(
+                tx0,
+                Signature::test_signature(),
+                B256::repeat_byte(0x10),
+            ))
+            .encoded_2718(),
+        );
+
+        // Tx 1 (admitted SilentWatchedStorageMutation): nonce 1 calls the contract deployed in tx 0.
+        let tx1 = TxEip1559 {
+            chain_id: Chain::EthereumMainnet.chain_id().0,
+            nonce: 1,
+            gas_limit: 100_000,
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 1_000_000,
+            to: TxKind::Call(deployed_addr),
+            value: U256::ZERO,
+            access_list: alloy_eips::eip2930::AccessList::default(),
+            input: Bytes::new(),
+        };
+        let raw_tx1 = Bytes::from(
+            TxEnvelope::Eip1559(Signed::new_unchecked(
+                tx1,
+                Signature::test_signature(),
+                B256::repeat_byte(0x11),
+            ))
+            .encoded_2718(),
+        );
+
+        let mut frame = sample_block_frame(Chain::EthereumMainnet, 1_001);
+        frame.excess_blob_gas = Some(0);
+        frame.transactions = vec![
+            RawCommittedTx {
+                tx_index: 0,
+                tx_hash: B256::repeat_byte(0x10),
+                sender: deployer,
+                to: None,
+                raw_eip2718: raw_tx0,
+                status_code: TxExecutionStatus::Succeeded,
+                gas_used: 90_000,
+            },
+            RawCommittedTx {
+                tx_index: 1,
+                tx_hash: B256::repeat_byte(0x11),
+                sender: deployer,
+                to: Some(deployed_addr),
+                raw_eip2718: raw_tx1,
+                status_code: TxExecutionStatus::Succeeded,
+                gas_used: 45_000,
+            },
+        ];
+
+        let diff = BundleDiffView {
+            first_block: 1_001,
+            ..BundleDiffView::default()
+        };
+
+        let mut watch = ExtractionWatchSets::for_chain(Chain::EthereumMainnet);
+        // Watch `deployed_addr` as a bridge target so ONLY tx 1 (calling `deployed_addr`) is
+        // admitted in Channel 3 (`CustodyOrBridgeDeepWrapper`), while tx 0 (`CREATE`) is an
+        // unadmitted earlier transaction in the same block!
+        watch.watched_bridges.insert(deployed_addr);
+        watch.rebuild_addr_flags();
+
+        let extractor = ThreeChannelExtractor::new(Chain::EthereumMainnet);
+        let res = extractor
+            .extract_block(&frame, &diff, &watch, Some(&reader))
+            .expect("sequential Channel-3 replay must not fail with E9202");
+
+        assert_eq!(res.ch3_admitted.len(), 1);
+        assert_eq!(res.ch3_admitted.first().map(|c| c.tx_index), Some(1));
+        assert_eq!(res.ch3_traces.len(), 1);
+        let trace = res.ch3_traces.first().expect("tx 1 trace present");
+        assert_eq!(trace.tx_index, 1);
+        assert_eq!(trace.tx_hash, B256::repeat_byte(0x11));
+        assert!(
+            trace.succeeded,
+            "tx 1 calling tx 0's deployed contract must succeed"
+        );
+        assert_eq!(
+            trace
+                .state_delta
+                .storage
+                .get(&deployed_addr)
+                .and_then(|acct| acct.slots.get(&U256::ZERO).copied()),
+            Some(U256::from(0x42u64)),
+            "tx 1 must execute tx 0's newly deployed bytecode and write slot 0 = 0x42"
         );
     }
 }

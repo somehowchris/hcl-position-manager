@@ -234,9 +234,25 @@ impl SimBytecode {
         }
     }
 
-    /// Pre-seeds the cached keccak256 hash when already known by the caller.
+    /// Pre-seeds the cached keccak256 hash after verifying it against
+    /// [`Self::original_byte_slice`].
+    ///
+    /// Always caches the true `keccak256` digest of the bytecode so a mismatched caller-supplied
+    /// hash can never poison cached verification hashes.
     #[inline]
     pub fn seed_hash(&self, hash: B256) {
+        let actual = keccak256(self.original_byte_slice());
+        if actual == hash {
+            self.inner.seed_hash(hash);
+        } else {
+            self.inner.seed_hash(actual);
+        }
+    }
+
+    /// Internal fast-path hash seed used only immediately after computing `keccak256` over the
+    /// exact same bytecode bytes.
+    #[inline]
+    pub(crate) fn seed_verified_hash(&self, hash: B256) {
         self.inner.seed_hash(hash);
     }
 
@@ -780,13 +796,19 @@ impl CoWStateDelta {
 
     /// Inserts or replaces an account header override, stripping inline `code` into
     /// [`Self::contracts`] (`TMPO19-29`).
+    ///
+    /// Rejects mismatched `(code_hash, bytecode)` pairs fail-closed without mutating the delta.
     pub fn insert_account(&mut self, address: Address, info: SimAccountInfo) {
         let stripped = info.without_code();
         if let Some(code) = info.code {
-            let hash = stripped.normalized_code_hash();
-            if hash != KECCAK256_EMPTY {
-                code.seed_hash(hash);
-                self.contracts.insert(hash, code);
+            let expected_hash = stripped.normalized_code_hash();
+            let actual_hash = keccak256(code.original_byte_slice());
+            if actual_hash != expected_hash {
+                return;
+            }
+            if actual_hash != KECCAK256_EMPTY {
+                code.seed_verified_hash(actual_hash);
+                self.contracts.insert(actual_hash, code);
             }
         }
         self.set_account_entry(address, Some(stripped));
@@ -799,11 +821,15 @@ impl CoWStateDelta {
         self.storage.entry(address).or_default().clear_and_wipe();
     }
 
-    /// Inserts runtime bytecode keyed by `code_hash`.
+    /// Inserts runtime bytecode keyed by `code_hash` after verifying `keccak256(bytecode)`.
     pub fn insert_contract(&mut self, code_hash: B256, bytecode: SimBytecode) {
         if code_hash != KECCAK256_EMPTY && !code_hash.is_zero() {
-            bytecode.seed_hash(code_hash);
-            self.contracts.insert(code_hash, bytecode);
+            let actual_hash = keccak256(bytecode.original_byte_slice());
+            if actual_hash != code_hash {
+                return;
+            }
+            bytecode.seed_verified_hash(actual_hash);
+            self.contracts.insert(actual_hash, bytecode);
         }
     }
 
@@ -887,9 +913,10 @@ impl CoWStateDelta {
         let stripped = current.map(|acc| {
             if let Some(ref code) = acc.code {
                 let hash = acc.normalized_code_hash();
-                if hash != KECCAK256_EMPTY {
-                    code.seed_hash(hash);
-                    self.contracts.insert(hash, code.share());
+                let actual_hash = keccak256(code.original_byte_slice());
+                if actual_hash == hash && actual_hash != KECCAK256_EMPTY {
+                    code.seed_verified_hash(actual_hash);
+                    self.contracts.insert(actual_hash, code.share());
                 }
             }
             acc.without_code()
@@ -957,7 +984,7 @@ impl StateChangeSink for CoWStateDelta {
     fn bytecode(&mut self, code_hash: B256, code: &Evm2Bytecode) -> Result<(), Self::Error> {
         if code_hash != KECCAK256_EMPTY && !code_hash.is_zero() {
             let sim_code = SimBytecode::from_evm2(clone_evm2_bytecode(code));
-            sim_code.seed_hash(code_hash);
+            sim_code.seed_verified_hash(code_hash);
             self.contracts.insert(code_hash, sim_code);
         }
         Ok(())
@@ -1138,7 +1165,7 @@ impl<B: SimStateRead> SimStateRead for LayeredOverlayDb<'_, B> {
                     return Ok(U256::ZERO);
                 }
             }
-            if layer.deleted_accounts > 0 && matches!(layer.accounts.get(&address), Some(None)) {
+            if !layer.accounts.is_empty() && matches!(layer.accounts.get(&address), Some(None)) {
                 return Ok(U256::ZERO);
             }
         }
@@ -1277,7 +1304,7 @@ impl OfflineWitnessSnapshot {
                     "malformed contract/delegation bytecode at {address}: {err}"
                 ))
             })?;
-        bytecode.seed_hash(code_hash);
+        bytecode.seed_verified_hash(code_hash);
         self.code_by_hash.insert(code_hash, bytecode);
         let info = SimAccountInfo::new(balance, nonce, code_hash, None);
         self.accounts.insert(address, info);
@@ -1301,7 +1328,7 @@ impl OfflineWitnessSnapshot {
         let raw = Bytes::copy_from_slice(runtime_bytecode);
         let bytecode = SimBytecode::from_raw_checked(Bytes::clone(&raw))
             .unwrap_or_else(|_| SimBytecode::from_legacy_unchecked(raw));
-        bytecode.seed_hash(code_hash);
+        bytecode.seed_verified_hash(code_hash);
         self.code_by_hash.insert(code_hash, bytecode);
         let info = SimAccountInfo::new(balance, nonce, code_hash, None);
         self.accounts.insert(address, info);
@@ -1554,7 +1581,9 @@ struct ForkStateCache {
 impl ForkStateCache {
     fn clear(&self) {
         self.accounts.clear();
-        self.code_by_hash.clear();
+        // Retain verified content-addressed `code_by_hash` across cache clears: bytecode keyed
+        // by `keccak256(bytes)` is immutable, so keeping it guarantees a concurrent fetch or
+        // `basic_account` -> `code_by_hash` sequence never observes missing code after a clear.
         self.storage.clear();
         self.block_hashes.clear();
     }
@@ -1941,7 +1970,7 @@ async fn fetch_basic_pinned(
         // Live RPC state may hold pre-EIP-3541 legacy contracts starting with `0xEF` as well as
         // valid EIP-7702 delegation designators (`SimBytecode::from_stored`).
         let bytecode = SimBytecode::from_stored(Bytes(code_bytes));
-        bytecode.seed_hash(code_hash);
+        bytecode.seed_verified_hash(code_hash);
         let info = SimAccountInfo::new(balance, nonce, code_hash, None);
         Ok(Some((info, Some(bytecode))))
     } else if balance.is_zero() && nonce == 0 {
@@ -2098,8 +2127,8 @@ impl ErpcForkDb {
         !self.inner.known_nonces.is_empty()
     }
 
-    /// Clears all cached accounts, bytecodes, storage slots, ancestor block hashes, and pinned gas
-    /// quotes (`TMPO19-24`).
+    /// Clears mutable cached accounts, storage slots, ancestor block hashes, and pinned gas quotes
+    /// while retaining immutable content-addressed bytecodes (`TMPO19-24`).
     pub fn clear_cache(&self) {
         self.inner.cache.clear();
         *self.inner.gas_quote.lock() = None;
@@ -2155,19 +2184,46 @@ impl ErpcForkDb {
     }
 
     /// Pre-warms the snapshot cache with a known account state (e.g., prefetched via `Multicall3`),
-    /// stripping inline `code` into `code_by_hash` per `TMPO19-29`.
-    pub fn seed_account(&self, address: Address, info: SimAccountInfo) {
+    /// verifying any attached bytecode against `info.normalized_code_hash()` before stripping
+    /// inline `code` into `code_by_hash` per `TMPO19-29`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::VerificationFailed`] (`E3031`) if `info.code` is present and
+    /// `keccak256(bytecode)` disagrees with `info.normalized_code_hash()`, failing closed before
+    /// publishing anything to the shared cache.
+    pub fn try_seed_account(&self, address: Address, info: SimAccountInfo) -> Result<(), SimError> {
         let stripped = info.without_code();
         if let Some(code) = info.code {
-            let hash = stripped.normalized_code_hash();
-            if hash != KECCAK256_EMPTY {
-                code.seed_hash(hash);
+            let expected_hash = stripped.normalized_code_hash();
+            let actual_hash = keccak256(code.original_byte_slice());
+            if actual_hash != expected_hash {
+                return Err(SimError::VerificationFailed {
+                    code: hpm_domain::DiagCode::E3031,
+                    address,
+                    detail: format!(
+                        "seeded bytecode keccak256 {actual_hash:#x} disagrees with account code_hash {expected_hash:#x}"
+                    ),
+                });
+            }
+            if actual_hash != KECCAK256_EMPTY {
+                code.seed_verified_hash(actual_hash);
                 // Publish bytecode BEFORE the account entry so concurrent readers never observe
                 // a non-empty `code_hash` before `code_by_hash` is populated.
-                self.inner.cache.code_by_hash.insert(hash, code);
+                self.inner.cache.code_by_hash.insert(actual_hash, code);
             }
         }
         self.inner.cache.accounts.insert(address, Some(stripped));
+        Ok(())
+    }
+
+    /// Pre-warms the snapshot cache with a known account state (e.g., prefetched via `Multicall3`),
+    /// stripping inline `code` into `code_by_hash` per `TMPO19-29`.
+    ///
+    /// Rejects mismatched `(code_hash, bytecode)` pairs fail-closed before publishing to the
+    /// shared cache; call [`Self::try_seed_account`] to inspect the verification error.
+    pub fn seed_account(&self, address: Address, info: SimAccountInfo) {
+        let _ = self.try_seed_account(address, info);
     }
 
     /// Pre-warms a pinned storage slot into the snapshot cache.
@@ -2640,5 +2696,237 @@ mod tests {
         assert_eq!(delta.deleted_accounts, 0);
         let touched: Vec<Address> = delta.touched_addresses().copied().collect();
         assert_eq!(touched, vec![acct]);
+    }
+
+    fn dummy_erpc_fork_db() -> ErpcForkDb {
+        let header = SnapshotHeader {
+            chain: hpm_domain::Chain::EthereumMainnet,
+            block_number: 24_000_000,
+            block_hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0xBB),
+            state_root: B256::repeat_byte(0xCC),
+            timestamp: 1_800_000_000,
+            base_fee_per_gas: 10,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0x11)),
+        };
+        let cfg = hpm_rpc::ErpcConfig::from_base_url("http://127.0.0.1:1", &[header.chain])
+            .expect("dummy erpc config");
+        let client = Arc::new(ErpcClient::new(cfg).expect("dummy erpc client"));
+        ErpcForkDb::new(client, header, BTreeMap::new()).expect("fork db")
+    }
+
+    #[test]
+    fn seed_account_verifies_bytecode_hash_and_rejects_mismatched_seed() {
+        let addr = Address::repeat_byte(0x55);
+        let trusted_bytes = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]);
+        let trusted_hash = keccak256(&trusted_bytes);
+        let malicious_bytes = Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0xf3]);
+        let malicious_hash = keccak256(&malicious_bytes);
+        assert_ne!(trusted_hash, malicious_hash);
+
+        // SimBytecode::seed_hash must never poison the cached hash with a forged digest.
+        let malicious_code = SimBytecode::from_stored(Bytes::clone(&malicious_bytes));
+        malicious_code.seed_hash(trusted_hash);
+        assert_eq!(malicious_code.code_hash(), malicious_hash);
+
+        let fork_db = dummy_erpc_fork_db();
+        let forged_info = SimAccountInfo::new(
+            U256::ZERO,
+            1,
+            trusted_hash,
+            Some(SimBytecode::from_stored(Bytes::clone(&malicious_bytes))),
+        );
+        let err = fork_db
+            .try_seed_account(addr, forged_info.share())
+            .expect_err("mismatched (code_hash, bytecode) must fail closed");
+        assert!(matches!(
+            err,
+            SimError::VerificationFailed {
+                code: hpm_domain::DiagCode::E3031,
+                ..
+            }
+        ));
+
+        // Legacy infallible wrapper also rejects mismatched seeds without publishing to cache.
+        fork_db.seed_account(addr, forged_info);
+        assert!(
+            matches!(
+                fork_db.code_by_hash(trusted_hash),
+                Err(SimError::MissingWitness { .. })
+            ),
+            "mismatched bytecode must never be published under forged hash"
+        );
+
+        // CoWStateDelta::insert_account and insert_contract also reject mismatches.
+        let mut delta = CoWStateDelta::new();
+        delta.insert_contract(
+            trusted_hash,
+            SimBytecode::from_stored(Bytes::clone(&malicious_bytes)),
+        );
+        assert!(!delta.contracts.contains_key(&trusted_hash));
+        delta.insert_account(
+            addr,
+            SimAccountInfo::new(
+                U256::ZERO,
+                1,
+                trusted_hash,
+                Some(SimBytecode::from_stored(Bytes::clone(&malicious_bytes))),
+            ),
+        );
+        assert!(!delta.contracts.contains_key(&trusted_hash));
+        assert!(!delta.accounts.contains_key(&addr));
+
+        // Contract verification against the real code_hash fails when bytes disagree.
+        let obs = hpm_registry::LiveContractObservation {
+            address: addr,
+            expected_codehash: trusted_hash,
+            runtime_bytecode: malicious_code.original_byte_slice(),
+            observed_implementation: None,
+            implementation_runtime_bytecode: None,
+            unitroller_slot2_address: None,
+            diamond_facets: &[],
+        };
+        let verify_res = hpm_registry::verify_live_contract_with_hash(
+            &hpm_registry::ProxyVerificationMode::None,
+            &obs,
+            malicious_code.code_hash(),
+            hpm_domain::MetamorphicPolicy::RejectSelfDestruct,
+            hpm_registry::MutableProxyPolicy::PinImplementationStrict,
+        );
+        assert!(
+            verify_res.is_err(),
+            "verification must fail when bytecode hash disagrees with expected pin"
+        );
+
+        // Valid matching (code_hash, bytecode) still seeds cleanly.
+        let valid_code = SimBytecode::from_stored(Bytes::clone(&trusted_bytes));
+        fork_db
+            .try_seed_account(
+                addr,
+                SimAccountInfo::new(U256::from(1u64), 1, trusted_hash, Some(valid_code)),
+            )
+            .expect("matching seed succeeds");
+        assert_eq!(
+            fork_db
+                .code_by_hash(trusted_hash)
+                .expect("published bytecode")
+                .original_byte_slice(),
+            trusted_bytes.as_ref()
+        );
+    }
+
+    #[test]
+    fn direct_cow_accounts_none_insertion_shadows_lower_storage() {
+        let acct = Address::repeat_byte(0x44);
+        let slot = U256::from(7u64);
+
+        let mut snap = OfflineWitnessSnapshot::new();
+        snap.insert_eoa(acct, U256::from(10u64), 1);
+        snap.insert_storage(acct, slot, U256::from(999u64));
+        let base = OfflineWitnessDb::new(snap, WitnessMissPolicy::FailClosed);
+
+        let mut l1 = CoWStateDelta::new();
+        l1.insert_storage(acct, slot, U256::from(888u64));
+
+        // Directly mutate public `accounts` map without going through `delete_account`.
+        let mut active = CoWStateDelta::new();
+        active.accounts.insert(acct, None);
+        assert_eq!(active.deleted_accounts, 0);
+
+        let overlay = LayeredOverlayDb::with_layers(&base, Some(&l1), None, Some(&active));
+        assert_eq!(
+            overlay.basic_account(acct).expect("deleted account read"),
+            None
+        );
+        assert_eq!(
+            overlay
+                .storage_at(acct, slot)
+                .expect("deleted account storage must read zero"),
+            U256::ZERO
+        );
+    }
+
+    #[test]
+    fn fork_cache_clear_retains_content_addressed_code_under_concurrency() {
+        const RAW_CODE: &[u8] = &[0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        let addr = Address::repeat_byte(0x66);
+        let code_bytes = Bytes::from_static(RAW_CODE);
+        let code_hash = keccak256(&code_bytes);
+        let fork_db = dummy_erpc_fork_db();
+        fork_db
+            .try_seed_account(
+                addr,
+                SimAccountInfo::new(
+                    U256::from(5u64),
+                    1,
+                    code_hash,
+                    Some(SimBytecode::from_stored(code_bytes)),
+                ),
+            )
+            .expect("seed contract");
+        fork_db.seed_storage(addr, U256::from(1u64), U256::from(42u64));
+
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                let db = fork_db.clone();
+                let b = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    b.wait();
+                    for _ in 0..2_000 {
+                        let fetched = db
+                            .code_by_hash(code_hash)
+                            .expect("content-addressed bytecode must stay available across clears");
+                        assert_eq!(fetched.original_byte_slice(), RAW_CODE);
+                    }
+                });
+            }
+            let db = fork_db.clone();
+            let b = Arc::clone(&barrier);
+            scope.spawn(move || {
+                b.wait();
+                for _ in 0..2_000 {
+                    db.clear_cache();
+                    db.seed_account(
+                        addr,
+                        SimAccountInfo::new(
+                            U256::from(5u64),
+                            1,
+                            code_hash,
+                            Some(SimBytecode::from_stored(Bytes::from_static(RAW_CODE))),
+                        ),
+                    );
+                }
+            });
+        });
+
+        // Final clear wipes mutable caches (accounts, storage) while retaining immutable bytecode.
+        fork_db.clear_cache();
+        assert_eq!(
+            fork_db
+                .code_by_hash(code_hash)
+                .expect("code retained after clear")
+                .original_byte_slice(),
+            RAW_CODE
+        );
+        assert!(
+            fork_db
+                .inner
+                .cache
+                .accounts
+                .get_with(&addr, |_| ())
+                .is_none(),
+            "accounts cache must be cleared"
+        );
+        assert!(
+            fork_db
+                .inner
+                .cache
+                .storage
+                .get_copied(&(addr, U256::from(1u64)))
+                .is_none(),
+            "storage cache must be cleared"
+        );
     }
 }

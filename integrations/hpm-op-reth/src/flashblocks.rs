@@ -85,6 +85,9 @@ pub struct ExecutionPayloadBaseV1 {
     /// EIP-4399 `prev_randao` / mix hash.
     #[serde(default)]
     pub prev_randao: B256,
+    /// Optional EIP-4788 parent beacon block root carried on Optimism Ecotone+ Flashblock 0.
+    #[serde(default)]
+    pub parent_beacon_block_root: Option<B256>,
 }
 
 /// Incremental subblock execution delta carried on every Optimism Flashblock (`index 0..10`).
@@ -169,9 +172,10 @@ pub enum FlashblocksValidationOutcome {
 pub struct FlashblocksSequenceValidator {
     canonical_block_number: u64,
     canonical_block_hash: B256,
+    canonical_timestamp: Option<u64>,
+    canonical_timestamp_ms: Option<u64>,
     active_payload_id: Option<B256>,
-    active_parent_hash: Option<B256>,
-    active_base_timestamp_secs: Option<u64>,
+    active_base: Option<ExecutionPayloadBaseV1>,
     last_applied_index: Option<u32>,
 }
 
@@ -182,9 +186,31 @@ impl FlashblocksSequenceValidator {
         Self {
             canonical_block_number,
             canonical_block_hash,
+            canonical_timestamp: None,
+            canonical_timestamp_ms: None,
             active_payload_id: None,
-            active_parent_hash: None,
-            active_base_timestamp_secs: None,
+            active_base: None,
+            last_applied_index: None,
+        }
+    }
+
+    /// Initializes the validator anchored to the active Layer-0 canonical tip and its exact
+    /// canonical Unix timestamp (seconds and optional milliseconds) so invalidation restores
+    /// Layer-0 time cleanly (`W2-07`).
+    #[must_use]
+    pub const fn new_with_timestamp(
+        canonical_block_number: u64,
+        canonical_block_hash: B256,
+        canonical_timestamp: u64,
+        canonical_timestamp_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            canonical_block_number,
+            canonical_block_hash,
+            canonical_timestamp: Some(canonical_timestamp),
+            canonical_timestamp_ms,
+            active_payload_id: None,
+            active_base: None,
             last_applied_index: None,
         }
     }
@@ -201,10 +227,39 @@ impl FlashblocksSequenceValidator {
         self.canonical_block_hash
     }
 
+    /// Returns the currently tracked canonical Layer-0 Unix timestamp in seconds, if known.
+    #[must_use]
+    pub const fn canonical_timestamp(&self) -> Option<u64> {
+        self.canonical_timestamp
+    }
+
+    /// Returns the currently tracked canonical Layer-0 Unix timestamp in milliseconds, if known.
+    #[must_use]
+    pub const fn canonical_timestamp_ms(&self) -> Option<u64> {
+        self.canonical_timestamp_ms
+    }
+
+    /// Records the canonical Layer-0 block timestamp when the active overlay is strictly at Layer 0.
+    pub const fn remember_canonical_timestamp(
+        &mut self,
+        timestamp_secs: u64,
+        timestamp_ms: Option<u64>,
+    ) {
+        self.canonical_timestamp = Some(timestamp_secs);
+        self.canonical_timestamp_ms = timestamp_ms;
+    }
+
     /// Returns the active Flashblocks `payload_id`, if a contiguous sequence is in flight.
     #[must_use]
     pub const fn active_payload_id(&self) -> Option<B256> {
         self.active_payload_id
+    }
+
+    /// Returns the immutable [`ExecutionPayloadBaseV1`] announced on Flashblock index 0 and
+    /// carried across subblocks `0..=9` of the active pending block (`W2-06`).
+    #[must_use]
+    pub const fn active_base(&self) -> Option<&ExecutionPayloadBaseV1> {
+        self.active_base.as_ref()
     }
 
     /// Returns the highest contiguous subblock index applied on top of Layer 0, if any.
@@ -218,6 +273,24 @@ impl FlashblocksSequenceValidator {
     pub fn on_canonical_committed(&mut self, block_number: u64, block_hash: B256) {
         self.canonical_block_number = block_number;
         self.canonical_block_hash = block_hash;
+        self.canonical_timestamp = None;
+        self.canonical_timestamp_ms = None;
+        self.invalidate_sequence();
+    }
+
+    /// Advances the Layer-0 canonical tip on 2-second `ChainCommitted` along with its canonical
+    /// timestamp and drops superseded subblock state immediately.
+    pub fn on_canonical_committed_with_timestamp(
+        &mut self,
+        block_number: u64,
+        block_hash: B256,
+        timestamp_secs: u64,
+        timestamp_ms: Option<u64>,
+    ) {
+        self.canonical_block_number = block_number;
+        self.canonical_block_hash = block_hash;
+        self.canonical_timestamp = Some(timestamp_secs);
+        self.canonical_timestamp_ms = timestamp_ms;
         self.invalidate_sequence();
     }
 
@@ -225,14 +298,31 @@ impl FlashblocksSequenceValidator {
     pub fn on_canonical_reorg_or_revert(&mut self, block_number: u64, block_hash: B256) {
         self.canonical_block_number = block_number;
         self.canonical_block_hash = block_hash;
+        self.canonical_timestamp = None;
+        self.canonical_timestamp_ms = None;
+        self.invalidate_sequence();
+    }
+
+    /// Resets Layer-0 canonical tip and canonical timestamp and discards all active Flashblocks
+    /// state on reorg or revert.
+    pub fn on_canonical_reorg_or_revert_with_timestamp(
+        &mut self,
+        block_number: u64,
+        block_hash: B256,
+        timestamp_secs: u64,
+        timestamp_ms: Option<u64>,
+    ) {
+        self.canonical_block_number = block_number;
+        self.canonical_block_hash = block_hash;
+        self.canonical_timestamp = Some(timestamp_secs);
+        self.canonical_timestamp_ms = timestamp_ms;
         self.invalidate_sequence();
     }
 
     /// Clears active subblock sequence tracking without mutating Layer-0 canonical anchors.
     pub fn invalidate_sequence(&mut self) {
         self.active_payload_id = None;
-        self.active_parent_hash = None;
-        self.active_base_timestamp_secs = None;
+        self.active_base = None;
         self.last_applied_index = None;
     }
 
@@ -256,43 +346,7 @@ impl FlashblocksSequenceValidator {
         }
 
         if payload.index == 0 {
-            let Some(base) = payload.base else {
-                self.invalidate_sequence();
-                return FlashblocksValidationOutcome::Discontinuity {
-                    code: DiagCode::W9152,
-                    reason: "OP Flashblock index 0 missing mandatory `base` payload".to_owned(),
-                };
-            };
-
-            if base.parent_hash != self.canonical_block_hash {
-                self.invalidate_sequence();
-                return FlashblocksValidationOutcome::Discontinuity {
-                    code: DiagCode::W9152,
-                    reason: format!(
-                        "OP Flashblock index 0 parent_hash {} != Layer-0 canonical tip {} (height {})",
-                        base.parent_hash, self.canonical_block_hash, self.canonical_block_number
-                    ),
-                };
-            }
-
-            let timestamp_ms = payload
-                .timestamp_ms
-                .unwrap_or_else(|| base.timestamp.saturating_mul(1_000));
-            self.active_payload_id = Some(payload.payload_id);
-            self.active_parent_hash = Some(base.parent_hash);
-            self.active_base_timestamp_secs = Some(base.timestamp);
-            self.last_applied_index = Some(0);
-
-            return FlashblocksValidationOutcome::Accepted(Box::new(
-                ChainFeedEvent::PreconfDelta {
-                    chain: Chain::Optimism,
-                    parent_block_hash: base.parent_hash,
-                    payload_id: payload.payload_id,
-                    preconf_index: 0,
-                    timestamp_ms,
-                    txs_raw_rlp: payload.diff.transactions,
-                },
-            ));
+            return self.validate_index_zero(payload);
         }
 
         if payload.base.is_some() {
@@ -321,16 +375,17 @@ impl FlashblocksSequenceValidator {
             };
         }
 
-        let Some(parent_block_hash) = self.active_parent_hash else {
+        let Some(active_base) = self.active_base.as_ref() else {
             self.invalidate_sequence();
             return FlashblocksValidationOutcome::Discontinuity {
                 code: DiagCode::W9152,
-                reason: "OP Flashblock follow-up arrived without active Layer-0 parent anchor"
+                reason: "OP Flashblock follow-up arrived without active Layer-0 base anchor"
                     .to_owned(),
             };
         };
 
-        let base_ts = self.active_base_timestamp_secs.unwrap_or(0);
+        let parent_block_hash = active_base.parent_hash;
+        let base_ts = active_base.timestamp;
         let timestamp_ms = payload.timestamp_ms.unwrap_or_else(|| {
             base_ts
                 .saturating_mul(1_000)
@@ -344,6 +399,59 @@ impl FlashblocksSequenceValidator {
             parent_block_hash,
             payload_id: payload.payload_id,
             preconf_index: payload.index,
+            timestamp_ms,
+            txs_raw_rlp: payload.diff.transactions,
+        }))
+    }
+
+    fn validate_index_zero(
+        &mut self,
+        payload: FlashblocksPayloadV1,
+    ) -> FlashblocksValidationOutcome {
+        let Some(base) = payload.base else {
+            self.invalidate_sequence();
+            return FlashblocksValidationOutcome::Discontinuity {
+                code: DiagCode::W9152,
+                reason: "OP Flashblock index 0 missing mandatory `base` payload".to_owned(),
+            };
+        };
+
+        if base.parent_hash != self.canonical_block_hash {
+            self.invalidate_sequence();
+            return FlashblocksValidationOutcome::Discontinuity {
+                code: DiagCode::W9152,
+                reason: format!(
+                    "OP Flashblock index 0 parent_hash {} != Layer-0 canonical tip {} (height {})",
+                    base.parent_hash, self.canonical_block_hash, self.canonical_block_number
+                ),
+            };
+        }
+
+        let expected_block_number = self.canonical_block_number.saturating_add(1);
+        if base.block_number != expected_block_number {
+            self.invalidate_sequence();
+            return FlashblocksValidationOutcome::Discontinuity {
+                code: DiagCode::W9152,
+                reason: format!(
+                    "OP Flashblock index 0 block_number {} != expected Layer-0 child height {expected_block_number}",
+                    base.block_number
+                ),
+            };
+        }
+
+        let parent_block_hash = base.parent_hash;
+        let timestamp_ms = payload
+            .timestamp_ms
+            .unwrap_or_else(|| base.timestamp.saturating_mul(1_000));
+        self.active_payload_id = Some(payload.payload_id);
+        self.active_base = Some(base);
+        self.last_applied_index = Some(0);
+
+        FlashblocksValidationOutcome::Accepted(Box::new(ChainFeedEvent::PreconfDelta {
+            chain: Chain::Optimism,
+            parent_block_hash,
+            payload_id: payload.payload_id,
+            preconf_index: 0,
             timestamp_ms,
             txs_raw_rlp: payload.diff.transactions,
         }))

@@ -450,6 +450,69 @@ impl HotExitCache {
         Ok(&entry.plan)
     }
 
+    /// Strict O(1) lookup of a fresh, block-hash-pinned [`HotExitPlan`] verifying that the cached
+    /// plan matches the active `expected_chain`, `expected_holder`, `expected_custody_tier`,
+    /// `key` (position + unwind fraction), and `Tier2EoaGuardian` `NativeArg` enforcement (`E7100`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::EoaGuardUnenforceable`] (`E7100`) if `expected_custody_tier` is
+    /// [`GuardianCustodyTier::Tier2EoaGuardian`] and the cached plan lacks protocol-native arg
+    /// bounds, or [`SentinelError::HotExitRouteUnavailable`] (`E9110`) if the entry is missing,
+    /// stale, or mismatches `chain`, `holder`, `custody_tier`, or `key`.
+    pub fn lookup_fresh_verified(
+        &mut self,
+        key: HotExitCacheKey,
+        expected_block_hash: B256,
+        expected_chain: Chain,
+        expected_holder: Address,
+        expected_custody_tier: GuardianCustodyTier,
+    ) -> Result<&HotExitPlan, SentinelError> {
+        if self.chain != expected_chain {
+            return Err(SentinelError::HotExitRouteUnavailable(format!(
+                "hot exit cache chain {} != expected chain {expected_chain}",
+                self.chain
+            )));
+        }
+        let plan = self.lookup_fresh(key, expected_block_hash)?;
+        if plan.chain != expected_chain {
+            return Err(SentinelError::HotExitRouteUnavailable(format!(
+                "hot exit plan chain {} != expected chain {expected_chain}",
+                plan.chain
+            )));
+        }
+        if plan.holder != expected_holder {
+            return Err(SentinelError::HotExitRouteUnavailable(format!(
+                "hot exit plan holder {} != expected holder {expected_holder}",
+                plan.holder
+            )));
+        }
+        if plan.key != key {
+            return Err(SentinelError::HotExitRouteUnavailable(format!(
+                "hot exit plan key ({}, {} bps) != requested ({}, {} bps)",
+                plan.key.position_key,
+                plan.key.unwind_pct_bps,
+                key.position_key,
+                key.unwind_pct_bps
+            )));
+        }
+        if plan.custody_tier != expected_custody_tier {
+            return Err(SentinelError::HotExitRouteUnavailable(format!(
+                "hot exit plan custody tier {:?} != expected {:?}",
+                plan.custody_tier, expected_custody_tier
+            )));
+        }
+        if expected_custody_tier == GuardianCustodyTier::Tier2EoaGuardian
+            && !plan.has_native_arg_bounds
+        {
+            return Err(SentinelError::EoaGuardUnenforceable(format!(
+                "position {} under Tier2EoaGuardian requires protocol-native NativeArg bounds",
+                plan.key.position_key
+            )));
+        }
+        Ok(plan)
+    }
+
     /// Applies an incremental [`BlockStateDeltaHeader`] from `ExEx` #2 (`lane_id = 1`) in
     /// strictly `O(N_touched_plans)` time:
     /// - Marks ONLY cached plans indexed under `delta.touched_pool_ids` as stale (`E9110` until
@@ -683,5 +746,70 @@ mod tests {
         // Reorg clears all plans cleanly.
         cache.invalidate_all_on_reorg(99, B256::repeat_byte(0x09));
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn lookup_fresh_verified_rejects_custody_tier_holder_and_chain_mismatch() {
+        let h1 = B256::repeat_byte(0x11);
+        let mut cache = HotExitCache::new(Chain::Base, 100, h1, 1);
+        let plan = sample_plan(
+            0x01,
+            h1,
+            &[10],
+            GuardianCustodyTier::Tier2SafePresigned,
+            NativeArgBounds::Absent,
+        );
+        let key = plan.key;
+        let holder = plan.holder;
+        cache.upsert_plan(plan).expect("insert plan");
+
+        // Exact match succeeds.
+        assert!(
+            cache
+                .lookup_fresh_verified(
+                    key,
+                    h1,
+                    Chain::Base,
+                    holder,
+                    GuardianCustodyTier::Tier2SafePresigned,
+                )
+                .is_ok()
+        );
+
+        // Custody tier mismatch (e.g. Safe plan requested for EOA guardian) fails closed.
+        let tier_err = cache
+            .lookup_fresh_verified(
+                key,
+                h1,
+                Chain::Base,
+                holder,
+                GuardianCustodyTier::Tier2EoaGuardian,
+            )
+            .expect_err("mismatched custody_tier must fail");
+        assert_eq!(tier_err.diag_code(), DiagCode::E9110);
+
+        // Holder mismatch fails closed.
+        let holder_err = cache
+            .lookup_fresh_verified(
+                key,
+                h1,
+                Chain::Base,
+                Address::repeat_byte(0x99),
+                GuardianCustodyTier::Tier2SafePresigned,
+            )
+            .expect_err("mismatched holder must fail");
+        assert_eq!(holder_err.diag_code(), DiagCode::E9110);
+
+        // Chain mismatch fails closed.
+        let chain_err = cache
+            .lookup_fresh_verified(
+                key,
+                h1,
+                Chain::EthereumMainnet,
+                holder,
+                GuardianCustodyTier::Tier2SafePresigned,
+            )
+            .expect_err("mismatched chain must fail");
+        assert_eq!(chain_err.diag_code(), DiagCode::E9110);
     }
 }

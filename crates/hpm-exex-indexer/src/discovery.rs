@@ -38,7 +38,8 @@ use hpm_protocols::abi::{
     uniswap_v4 as uni_v4_abi,
 };
 use hpm_protocols::amm_registry::{
-    AMM_VENUES, AmmVenueDescriptor, SINGLETON_GROUP_NONE, gas_profile_for_wire_abi,
+    AMM_VENUES, AmmVenueDescriptor, DiscoveryAdapterKind, SINGLETON_GROUP_NONE,
+    gas_profile_for_wire_abi,
 };
 use hpm_protocols::math::univ4::{
     AllowlistedHookEntry, HookBytecodeStatus, classify_hook_policy, compute_pool_id,
@@ -50,6 +51,8 @@ use hpm_registry::{
 use hpm_sim::{
     BaseL1FeeConfig, ChainSimulator, Evm2ReplaySession, SimStateRead, SimulationBlockMode,
 };
+use rkyv::rancor::Error as RkyvError;
+use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use smallvec::SmallVec;
 
@@ -263,6 +266,28 @@ const fn selector_to_bit(sel: [u8; 4]) -> u128 {
     }
 }
 
+/// Venue-specific pool parameters extracted from Tier-1 creation logs or hydrated from post-block
+/// on-chain contract views (`SPEC-15 §3.1 & §4.2`).
+///
+/// Missing fields stay `None` rather than fabricating default fees, tick spacings, curve kinds, or
+/// 18-decimal scales.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct DiscoveredPoolParams {
+    /// Swap fee in parts-per-million (`500` = 5 bps, `3_000` = 30 bps), if observed/hydrated.
+    pub fee_ppm: Option<u32>,
+    /// CLMM tick spacing (`10`, `60`, `200`, ...), if observed/hydrated.
+    pub tick_spacing: Option<i32>,
+    /// Solidly v2 stable-curve flag (`Some(true)` = Stable, `Some(false)` = Volatile).
+    pub is_stable: Option<bool>,
+    /// Token 0 ERC-20 decimals (`6` for USDC, `18` for WETH), if hydrated.
+    pub token0_decimals: Option<u8>,
+    /// Token 1 ERC-20 decimals, if hydrated.
+    pub token1_decimals: Option<u8>,
+    /// Originating factory contract address (for factory-level fee queries such as Solidly
+    /// `getFee(pool, stable)`).
+    pub factory_address: Option<AddressBytes>,
+}
+
 /// Durable provenance record stored for every discovered entity (`SPEC-15 §5.3`).
 #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct DiscoveredEntityRecord {
@@ -284,6 +309,8 @@ pub struct DiscoveredEntityRecord {
     pub safety_flags: u8,
     /// Structured entity metadata.
     pub entity: DiscoveredEntityKind,
+    /// Venue-specific pool parameters extracted from the creation event or hydrated from state.
+    pub pool_params: DiscoveredPoolParams,
 }
 
 /// Initial liquidity observation used when computing [`PoolFlags`] for a newly discovered pool.
@@ -474,11 +501,81 @@ pub struct DiscoveryBlockOutcome {
 /// effective bytecode keccak256 hash.
 const CODE_ANALYSIS_CACHE_CAPACITY: usize = 16_384;
 
+/// Serializable full-state snapshot of [`UniversalDiscoveryEngine`] (`D1-05`).
+///
+/// Persisted atomically alongside the `redb` WAL checkpoint so dynamic factories, discovered
+/// entities, rejected contracts, proxy bindings, and verified codehashes survive warm restarts
+/// intact (`SPEC-15 §4.3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct DiscoveryStateSnapshot {
+    /// Numeric EVM chain ID.
+    pub chain_id: u64,
+    /// All watched factories (seed + dynamically approved child factories).
+    pub factories: Vec<FactoryWatchRecord>,
+    /// All discovered entity records keyed by deterministic 32-byte entity key.
+    pub entities: Vec<(B256Bytes, DiscoveredEntityRecord)>,
+    /// All fail-closed rejected contracts (`E3033` / `E3034`).
+    pub rejected: Vec<RejectedContractRecord>,
+    /// Tracked proxy implementation bindings `(proxy, impl_addr, impl_codehash)`.
+    pub proxy_impl_bindings: Vec<(AddressBytes, AddressBytes, B256Bytes)>,
+    /// Reverse beacon-to-children index `(beacon, children)`.
+    pub beacon_reverse_index: Vec<(AddressBytes, Vec<AddressBytes>)>,
+    /// Explicitly allowlisted pool addresses and trust tiers.
+    pub explicitly_allowlisted_pools: Vec<(AddressBytes, DiscoveryTrustTier)>,
+    /// Authenticated Solidly / Aero.xyz `FactoryRegistry` emitters.
+    pub authorized_solidly_registries: Vec<(AddressBytes, DiscoveryTrustTier)>,
+    /// Authenticated Curve `AddressProviderNG` emitters.
+    pub authorized_curve_registries: Vec<(AddressBytes, DiscoveryTrustTier)>,
+    /// Bytecode-verified non-7702, non-SELFDESTRUCT runtime codehashes.
+    pub verified_codehashes: Vec<(B256Bytes, u8)>,
+}
+
+impl DiscoveryStateSnapshot {
+    /// Serializes this discovery state snapshot into aligned `rkyv 0.8.18` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] if serialization fails.
+    pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExIndexerError> {
+        rkyv::to_bytes::<RkyvError>(self).map_err(|e| {
+            ExExIndexerError::WalOrCheckpointCorrupt(format!("serialize discovery snapshot: {e}"))
+        })
+    }
+
+    /// Validates (`bytecheck`) and deserializes a [`DiscoveryStateSnapshot`] from raw `rkyv` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] if `bytecheck` or deserialization fails.
+    pub fn from_rkyv_bytes(bytes: &[u8]) -> Result<Self, ExExIndexerError> {
+        if bytes.as_ptr().align_offset(16) == 0 {
+            return Self::from_aligned_rkyv_bytes(bytes);
+        }
+        let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
+        aligned.extend_from_slice(bytes);
+        Self::from_aligned_rkyv_bytes(aligned.as_slice())
+    }
+
+    fn from_aligned_rkyv_bytes(bytes: &[u8]) -> Result<Self, ExExIndexerError> {
+        let archived =
+            rkyv::access::<ArchivedDiscoveryStateSnapshot, RkyvError>(bytes).map_err(|e| {
+                ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                    "discovery snapshot bytecheck: {e}"
+                ))
+            })?;
+        rkyv::deserialize::<Self, RkyvError>(archived).map_err(|e| {
+            ExExIndexerError::WalOrCheckpointCorrupt(format!("discovery snapshot deserialize: {e}"))
+        })
+    }
+}
+
 /// Universal 2-tier exchange, bridge, and protocol discovery engine with anti-honeypot quarantine.
 #[derive(Clone, Debug)]
 pub struct UniversalDiscoveryEngine {
     chain: Chain,
     factories: BTreeMap<Address, FactoryWatchRecord>,
+    authorized_solidly_registries: BTreeMap<Address, DiscoveryTrustTier>,
+    authorized_curve_registries: BTreeMap<Address, DiscoveryTrustTier>,
     entities: BTreeMap<B256, DiscoveredEntityRecord>,
     rejected: BTreeMap<Address, RejectedContractRecord>,
     proxy_impl_bindings: BTreeMap<Address, (Address, B256)>,
@@ -487,6 +584,7 @@ pub struct UniversalDiscoveryEngine {
     explicitly_allowlisted_pools: HashMap<Address, DiscoveryTrustTier>,
     verified_codehashes: HashMap<B256, u8>,
     code_analysis_cache: HashMap<B256, (bool, SelectorFingerprint)>,
+    state_epoch: u64,
 }
 
 impl UniversalDiscoveryEngine {
@@ -495,16 +593,32 @@ impl UniversalDiscoveryEngine {
     #[must_use]
     pub fn for_chain(chain: Chain) -> Self {
         let mut factories = BTreeMap::new();
+        let mut authorized_solidly_registries = BTreeMap::new();
+        let mut authorized_curve_registries = BTreeMap::new();
         for venue in AMM_VENUES {
             if venue.chain == chain {
-                factories
-                    .entry(venue.factory_or_vault)
-                    .or_insert_with(|| FactoryWatchRecord::from_amm_venue(venue));
+                let rec = FactoryWatchRecord::from_amm_venue(venue);
+                factories.entry(venue.factory_or_vault).or_insert(rec);
+                match venue.discovery_adapter {
+                    DiscoveryAdapterKind::SolidlyFactoryRegistry => {
+                        authorized_solidly_registries
+                            .entry(venue.factory_or_vault)
+                            .or_insert(rec.trust_tier);
+                    }
+                    DiscoveryAdapterKind::CurveAddressProvider => {
+                        authorized_curve_registries
+                            .entry(venue.factory_or_vault)
+                            .or_insert(rec.trust_tier);
+                    }
+                    _ => {}
+                }
             }
         }
         Self {
             chain,
             factories,
+            authorized_solidly_registries,
+            authorized_curve_registries,
             entities: BTreeMap::new(),
             rejected: BTreeMap::new(),
             proxy_impl_bindings: BTreeMap::new(),
@@ -513,6 +627,7 @@ impl UniversalDiscoveryEngine {
             explicitly_allowlisted_pools: HashMap::new(),
             verified_codehashes: HashMap::new(),
             code_analysis_cache: HashMap::new(),
+            state_epoch: 0,
         }
     }
 
@@ -521,10 +636,23 @@ impl UniversalDiscoveryEngine {
     #[must_use]
     pub fn with_contract_registry(mut self, registry: &ContractRegistry) -> Self {
         for venue in hpm_indexer::composed_venues_for_chain(registry, self.chain) {
-            self.factories
-                .entry(venue.factory_or_vault)
-                .or_insert_with(|| FactoryWatchRecord::from_composed_venue(&venue));
+            let rec = FactoryWatchRecord::from_composed_venue(&venue);
+            self.factories.entry(venue.factory_or_vault).or_insert(rec);
+            match venue.discovery_adapter {
+                DiscoveryAdapterKind::SolidlyFactoryRegistry => {
+                    self.authorized_solidly_registries
+                        .entry(venue.factory_or_vault)
+                        .or_insert(rec.trust_tier);
+                }
+                DiscoveryAdapterKind::CurveAddressProvider => {
+                    self.authorized_curve_registries
+                        .entry(venue.factory_or_vault)
+                        .or_insert(rec.trust_tier);
+                }
+                _ => {}
+            }
         }
+        self.state_epoch = self.state_epoch.saturating_add(1);
         self
     }
 
@@ -538,11 +666,36 @@ impl UniversalDiscoveryEngine {
     /// Explicitly pins/allowlists an address (promoting it out of `UnverifiedHeuristic` quarantine).
     pub fn allowlist_pool(&mut self, pool: Address, tier: DiscoveryTrustTier) {
         self.explicitly_allowlisted_pools.insert(pool, tier);
+        self.state_epoch = self.state_epoch.saturating_add(1);
     }
 
     /// Registers a custom verified factory/singleton watch record (useful for tests & new deploys).
     pub fn register_factory(&mut self, record: FactoryWatchRecord) {
         self.factories.insert(record.address.to_address(), record);
+        self.state_epoch = self.state_epoch.saturating_add(1);
+    }
+
+    /// Authorizes an authentic Solidly / Aero.xyz `FactoryRegistry` address whose `Approve` logs
+    /// may dynamically register `RegistryVerified` child factories.
+    pub fn register_solidly_factory_registry(
+        &mut self,
+        address: Address,
+        trust_tier: DiscoveryTrustTier,
+    ) {
+        self.authorized_solidly_registries
+            .insert(address, trust_tier);
+        self.state_epoch = self.state_epoch.saturating_add(1);
+    }
+
+    /// Authorizes an authentic Curve `AddressProviderNG` address whose `AddressModified` logs may
+    /// dynamically register `RegistryVerified` child Curve factories.
+    pub fn register_curve_address_provider(
+        &mut self,
+        address: Address,
+        trust_tier: DiscoveryTrustTier,
+    ) {
+        self.authorized_curve_registries.insert(address, trust_tier);
+        self.state_epoch = self.state_epoch.saturating_add(1);
     }
 
     /// Registers a Beacon -> child proxy relationship in the O(k) reverse beacon index.
@@ -550,7 +703,122 @@ impl UniversalDiscoveryEngine {
         let children = self.beacon_reverse_index.entry(beacon).or_default();
         if !children.contains(&proxy) {
             children.push(proxy);
+            self.state_epoch = self.state_epoch.saturating_add(1);
         }
+    }
+
+    /// Monotonic state mutation counter used to persist dirty discovery state alongside WAL commits.
+    #[must_use]
+    pub const fn state_epoch(&self) -> u64 {
+        self.state_epoch
+    }
+
+    /// Captures a complete serializable [`DiscoveryStateSnapshot`] of this engine.
+    #[must_use]
+    pub fn state_snapshot(&self) -> DiscoveryStateSnapshot {
+        DiscoveryStateSnapshot {
+            chain_id: self.chain.chain_id().0,
+            factories: self.factories.values().copied().collect(),
+            entities: self
+                .entities
+                .iter()
+                .map(|(&k, rec)| (B256Bytes::from(k), copy_discovered_record(rec)))
+                .collect(),
+            rejected: self.rejected.values().map(copy_rejected_record).collect(),
+            proxy_impl_bindings: self
+                .proxy_impl_bindings
+                .iter()
+                .map(|(&proxy, &(impl_addr, codehash))| {
+                    (
+                        AddressBytes::from(proxy),
+                        AddressBytes::from(impl_addr),
+                        B256Bytes::from(codehash),
+                    )
+                })
+                .collect(),
+            beacon_reverse_index: self
+                .beacon_reverse_index
+                .iter()
+                .map(|(&beacon, children)| {
+                    (
+                        AddressBytes::from(beacon),
+                        children.iter().copied().map(AddressBytes::from).collect(),
+                    )
+                })
+                .collect(),
+            explicitly_allowlisted_pools: self
+                .explicitly_allowlisted_pools
+                .iter()
+                .map(|(&addr, &tier)| (AddressBytes::from(addr), tier))
+                .collect(),
+            authorized_solidly_registries: self
+                .authorized_solidly_registries
+                .iter()
+                .map(|(&addr, &tier)| (AddressBytes::from(addr), tier))
+                .collect(),
+            authorized_curve_registries: self
+                .authorized_curve_registries
+                .iter()
+                .map(|(&addr, &tier)| (AddressBytes::from(addr), tier))
+                .collect(),
+            verified_codehashes: self
+                .verified_codehashes
+                .iter()
+                .map(|(&hash, &flags)| (B256Bytes::from(hash), flags))
+                .collect(),
+        }
+    }
+
+    /// Restores full persisted discovery state from a [`DiscoveryStateSnapshot`] (used on warm
+    /// restart and crash-atomic reorg recovery).
+    pub fn restore_from_state_snapshot(&mut self, snap: DiscoveryStateSnapshot) {
+        self.factories.clear();
+        for rec in snap.factories {
+            self.factories.insert(rec.address.to_address(), rec);
+        }
+        self.entities.clear();
+        for (key, rec) in snap.entities {
+            self.entities.insert(key.to_b256(), rec);
+        }
+        self.rejected.clear();
+        for rec in snap.rejected {
+            self.rejected.insert(rec.address.to_address(), rec);
+        }
+        self.proxy_impl_bindings.clear();
+        for (proxy, impl_addr, codehash) in snap.proxy_impl_bindings {
+            self.proxy_impl_bindings.insert(
+                proxy.to_address(),
+                (impl_addr.to_address(), codehash.to_b256()),
+            );
+        }
+        self.beacon_reverse_index.clear();
+        for (beacon, children) in snap.beacon_reverse_index {
+            let mut list = SmallVec::new();
+            for child in children {
+                list.push(child.to_address());
+            }
+            self.beacon_reverse_index.insert(beacon.to_address(), list);
+        }
+        self.explicitly_allowlisted_pools.clear();
+        for (addr, tier) in snap.explicitly_allowlisted_pools {
+            self.explicitly_allowlisted_pools
+                .insert(addr.to_address(), tier);
+        }
+        self.authorized_solidly_registries.clear();
+        for (addr, tier) in snap.authorized_solidly_registries {
+            self.authorized_solidly_registries
+                .insert(addr.to_address(), tier);
+        }
+        self.authorized_curve_registries.clear();
+        for (addr, tier) in snap.authorized_curve_registries {
+            self.authorized_curve_registries
+                .insert(addr.to_address(), tier);
+        }
+        self.verified_codehashes.clear();
+        for (hash, flags) in snap.verified_codehashes {
+            self.verified_codehashes.insert(hash.to_b256(), flags);
+        }
+        self.state_epoch = self.state_epoch.saturating_add(1);
     }
 
     /// Returns all currently watched factory/singleton addresses.
@@ -644,24 +912,27 @@ impl UniversalDiscoveryEngine {
                 continue;
             };
 
-            // Dynamic child-factory expansion: FactoryRegistry.Approve & Curve AddressProviderNG
+            // Dynamic child-factory expansion: ONLY authenticated configured/manifest registries
+            // (`SolidlyFactoryRegistry` / `CurveAddressProvider`) may introduce `RegistryVerified`
+            // child factories (never accept spoofed topic-only emitters!).
             if sig.topic0 == factory_registry_approve_topic() {
-                if let Some(child_factory) = decode_topic_address(log.topics.get(1).copied())
+                if let Some(&registry_tier) = self.authorized_solidly_registries.get(&log.address)
+                    && registry_tier.is_routing_eligible()
+                    && let Some(child_factory) = decode_topic_address(log.topics.get(1).copied())
                     && !child_factory.is_zero()
                     && !self.factories.contains_key(&child_factory)
                 {
-                    let parent_tier = self
-                        .factories
-                        .get(&log.address)
-                        .map_or(DiscoveryTrustTier::RegistryVerified, |f| f.trust_tier);
+                    let parent_meta = self.factories.get(&log.address).copied();
                     let child_record = FactoryWatchRecord {
                         address: AddressBytes::from(child_factory),
                         pool_kind_tag: pool_kind_to_u8(PoolKindTag::AeroV2),
                         wire_abi: SwapWireAbi::SolidlyV2.as_u8(),
-                        protocol_id: ProtocolId::AeroMetaDex.as_u8(),
-                        version: ProtocolVersion::MetaDex.as_u8(),
+                        protocol_id: parent_meta
+                            .map_or(ProtocolId::AeroMetaDex.as_u8(), |f| f.protocol_id),
+                        version: parent_meta
+                            .map_or(ProtocolVersion::MetaDex.as_u8(), |f| f.version),
                         singleton_group: SINGLETON_GROUP_NONE,
-                        trust_tier: parent_tier,
+                        trust_tier: DiscoveryTrustTier::RegistryVerified,
                     };
                     self.factories.insert(child_factory, child_record);
                     outcome
@@ -672,10 +943,13 @@ impl UniversalDiscoveryEngine {
                 continue;
             }
             if sig.topic0 == disc_sol::AddressModified::SIGNATURE_HASH {
-                if let Ok(decoded) = disc_sol::AddressModified::decode_raw_log(
-                    log.topics.iter().copied(),
-                    log.data.as_ref(),
-                ) && !decoded.newAddress.is_zero()
+                if let Some(&registry_tier) = self.authorized_curve_registries.get(&log.address)
+                    && registry_tier.is_routing_eligible()
+                    && let Ok(decoded) = disc_sol::AddressModified::decode_raw_log(
+                        log.topics.iter().copied(),
+                        log.data.as_ref(),
+                    )
+                    && !decoded.newAddress.is_zero()
                     && !self.factories.contains_key(&decoded.newAddress)
                 {
                     let child_record = FactoryWatchRecord {
@@ -763,6 +1037,7 @@ impl UniversalDiscoveryEngine {
                     impl_codehash: impl_codehash.map(B256Bytes::from),
                     safety_flags,
                     entity,
+                    pool_params: parsed_pool.pool_params,
                 };
                 self.insert_entity_reversible(entity_key, record, &mut outcome);
             }
@@ -943,6 +1218,12 @@ impl UniversalDiscoveryEngine {
 
             let entity_key =
                 compute_entity_key(self.chain, created.address, None, entity.kind_tag());
+            let tier2_safety_flags = if created.eip1167_target.is_some() && impl_hash.is_none() {
+                // Clone implementation bytecode could not be resolved -> leave unverified!
+                0
+            } else {
+                SAFETY_FLAGS_ALL_CLEAN
+            };
             let record = DiscoveredEntityRecord {
                 chain_id,
                 block_number,
@@ -951,10 +1232,20 @@ impl UniversalDiscoveryEngine {
                 codehash: B256Bytes::from(created.codehash),
                 impl_address: impl_addr.map(AddressBytes::from),
                 impl_codehash: impl_hash.map(B256Bytes::from),
-                safety_flags: SAFETY_FLAGS_ALL_CLEAN,
+                safety_flags: tier2_safety_flags,
                 entity,
+                pool_params: DiscoveredPoolParams::default(),
             };
             self.insert_entity_reversible(entity_key, record, &mut outcome);
+        }
+
+        if !outcome.undo.inserted_entity_keys.is_empty()
+            || !outcome.undo.overwritten_entities.is_empty()
+            || !outcome.undo.inserted_factories.is_empty()
+            || !outcome.undo.inserted_rejections.is_empty()
+            || !outcome.undo.overwritten_proxy_bindings.is_empty()
+        {
+            self.state_epoch = self.state_epoch.saturating_add(1);
         }
 
         Ok(outcome)
@@ -973,7 +1264,8 @@ impl UniversalDiscoveryEngine {
             affected_keys.push(*key);
         }
         for (key, old_record) in undo.overwritten_entities.iter().rev() {
-            self.entities.insert(key.to_b256(), old_record.clone());
+            self.entities
+                .insert(key.to_b256(), copy_discovered_record(old_record));
             affected_keys.push(*key);
         }
         for factory in &undo.inserted_factories {
@@ -993,6 +1285,14 @@ impl UniversalDiscoveryEngine {
                     self.proxy_impl_bindings.remove(&proxy_addr);
                 }
             }
+        }
+        if !undo.inserted_entity_keys.is_empty()
+            || !undo.overwritten_entities.is_empty()
+            || !undo.inserted_factories.is_empty()
+            || !undo.inserted_rejections.is_empty()
+            || !undo.overwritten_proxy_bindings.is_empty()
+        {
+            self.state_epoch = self.state_epoch.saturating_add(1);
         }
         affected_keys
     }
@@ -1058,7 +1358,10 @@ impl UniversalDiscoveryEngine {
             trust_tier,
         };
 
-        if let Some(prev) = self.entities.insert(entity_key, record.clone()) {
+        if let Some(prev) = self
+            .entities
+            .insert(entity_key, copy_discovered_record(&record))
+        {
             outcome
                 .undo
                 .overwritten_entities
@@ -1099,9 +1402,13 @@ impl UniversalDiscoveryEngine {
 
         let mut impl_address: Option<Address> = None;
         let mut impl_codehash: Option<B256> = None;
-        let mut safety_flags: u8 = SAFETY_FLAG_NON_7702 | SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT;
+        // Fail closed: require actual runtime bytecode (and resolved clone implementation
+        // bytecode) evidence before setting NON_7702 / CLEAN_NO_SELFDESTRUCT!
+        let mut safety_flags: u8 = 0;
 
-        if let Some(ref code) = bytecode_opt {
+        if let Some(ref code) = bytecode_opt
+            && !code.is_empty()
+        {
             if let Some(delegate) = extract_eip7702_delegate(code.as_ref()) {
                 return (
                     codehash,
@@ -1129,47 +1436,88 @@ impl UniversalDiscoveryEngine {
                     clone_hash,
                     deployed_codes,
                     post_state,
-                ) && scan_evm_bytecode_for_selfdestruct(clone_code.as_ref())
+                ) && !clone_code.is_empty()
                 {
-                    return (
-                        codehash,
-                        impl_address,
-                        impl_codehash,
-                        0,
-                        Some((
-                            3033,
-                            format!(
-                                "EIP-1167 clone target {clone_target} contains SELFDESTRUCT (0xFF)"
-                            ),
-                            ProtocolRiskKind::MetamorphicOrSelfdestructDetected {
-                                contract: AddressBytes::from(clone_target),
-                                codehash: B256Bytes::from(clone_hash),
-                            },
-                        )),
-                    );
+                    if let Some(delegate) = extract_eip7702_delegate(clone_code.as_ref()) {
+                        return (
+                            codehash,
+                            Some(delegate),
+                            impl_codehash,
+                            0,
+                            Some((
+                                3034,
+                                format!(
+                                    "EIP-1167 clone target {clone_target} carries EIP-7702 designator -> {delegate}"
+                                ),
+                                ProtocolRiskKind::UnexpectedEip7702Delegation {
+                                    account: AddressBytes::from(clone_target),
+                                    delegate: AddressBytes::from(delegate),
+                                },
+                            )),
+                        );
+                    }
+                    if !self.verified_codehashes.contains_key(&clone_hash) {
+                        if scan_evm_bytecode_for_selfdestruct(clone_code.as_ref()) {
+                            return (
+                                codehash,
+                                impl_address,
+                                impl_codehash,
+                                0,
+                                Some((
+                                    3033,
+                                    format!(
+                                        "EIP-1167 clone target {clone_target} contains SELFDESTRUCT (0xFF)"
+                                    ),
+                                    ProtocolRiskKind::MetamorphicOrSelfdestructDetected {
+                                        contract: AddressBytes::from(clone_target),
+                                        codehash: B256Bytes::from(clone_hash),
+                                    },
+                                )),
+                            );
+                        }
+                        if clone_hash != KECCAK256_EMPTY && !clone_hash.is_zero() {
+                            self.verified_codehashes.insert(
+                                clone_hash,
+                                SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT | SAFETY_FLAG_NON_7702,
+                            );
+                        }
+                    }
+                    safety_flags |= SAFETY_FLAG_NON_7702 | SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT;
                 }
-            } else if !self.verified_codehashes.contains_key(&codehash) {
-                if scan_evm_bytecode_for_selfdestruct(code.as_ref()) {
-                    return (
-                        codehash,
-                        None,
-                        None,
-                        0,
-                        Some((
-                            3033,
-                            format!("pool {address} runtime bytecode contains SELFDESTRUCT (0xFF)"),
-                            ProtocolRiskKind::MetamorphicOrSelfdestructDetected {
-                                contract: AddressBytes::from(address),
-                                codehash: B256Bytes::from(codehash),
-                            },
-                        )),
-                    );
+            } else {
+                if !self.verified_codehashes.contains_key(&codehash) {
+                    if scan_evm_bytecode_for_selfdestruct(code.as_ref()) {
+                        return (
+                            codehash,
+                            None,
+                            None,
+                            0,
+                            Some((
+                                3033,
+                                format!(
+                                    "pool {address} runtime bytecode contains SELFDESTRUCT (0xFF)"
+                                ),
+                                ProtocolRiskKind::MetamorphicOrSelfdestructDetected {
+                                    contract: AddressBytes::from(address),
+                                    codehash: B256Bytes::from(codehash),
+                                },
+                            )),
+                        );
+                    }
+                    if codehash != KECCAK256_EMPTY && !codehash.is_zero() {
+                        self.verified_codehashes.insert(
+                            codehash,
+                            SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT | SAFETY_FLAG_NON_7702,
+                        );
+                    }
                 }
-                if codehash != KECCAK256_EMPTY && !codehash.is_zero() {
-                    self.verified_codehashes
-                        .insert(codehash, SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT);
-                }
+                safety_flags |= SAFETY_FLAG_NON_7702 | SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT;
             }
+        } else if codehash != KECCAK256_EMPTY
+            && !codehash.is_zero()
+            && self.verified_codehashes.contains_key(&codehash)
+        {
+            safety_flags |= SAFETY_FLAG_NON_7702 | SAFETY_FLAG_CLEAN_NO_SELFDESTRUCT;
         }
 
         // Hook Policy classification for Uniswap v4 / PancakeSwap Infinity
@@ -1214,6 +1562,7 @@ struct ParsedTier1Pool {
     pool_kind_tag: u8,
     tokens: Vec<Address>,
     v4_pool_key: Option<UniV4PoolKey>,
+    pool_params: DiscoveredPoolParams,
 }
 
 #[expect(
@@ -1233,17 +1582,28 @@ fn decode_tier1_creation_log(
         tx_hash: log.tx_hash,
         detail: format!("{label}: {detail}"),
     };
+    let factory_address = Some(AddressBytes::from(log.address));
 
     if topic0 == uni_v2_abi::PairCreated::SIGNATURE_HASH {
         let ev =
             uni_v2_abi::PairCreated::decode_raw_log(log.topics.iter().copied(), log.data.as_ref())
                 .map_err(|e| map_corrupt("UniV2 PairCreated", e.to_string()))?;
+        let fee_ppm = if factory.protocol_id == ProtocolId::PancakeSwapV2.as_u8() {
+            Some(2_500u32)
+        } else {
+            Some(3_000u32)
+        };
         return Ok(Some(ParsedTier1Pool {
             pool_address: ev.pair,
             singleton_pool_id: None,
             pool_kind_tag: pool_kind_to_u8(PoolKindTag::UniV2),
             tokens: vec![ev.token0, ev.token1],
             v4_pool_key: None,
+            pool_params: DiscoveredPoolParams {
+                fee_ppm,
+                factory_address,
+                ..DiscoveredPoolParams::default()
+            },
         }));
     }
 
@@ -1259,6 +1619,11 @@ fn decode_tier1_creation_log(
             pool_kind_tag: pool_kind_to_u8(PoolKindTag::AeroV2),
             tokens: vec![ev.token0, ev.token1],
             v4_pool_key: None,
+            pool_params: DiscoveredPoolParams {
+                is_stable: Some(ev.stable),
+                factory_address,
+                ..DiscoveredPoolParams::default()
+            },
         }));
     }
 
@@ -1266,12 +1631,21 @@ fn decode_tier1_creation_log(
         let ev =
             uni_v3_abi::PoolCreated::decode_raw_log(log.topics.iter().copied(), log.data.as_ref())
                 .map_err(|e| map_corrupt("UniV3 PoolCreated", e.to_string()))?;
+        let fee_ppm = u32::try_from(ev.fee)
+            .map_err(|_| map_corrupt("UniV3 PoolCreated", "fee overflows u32".to_owned()))?;
+        let tick_spacing = ev.tickSpacing.as_i32();
         return Ok(Some(ParsedTier1Pool {
             pool_address: ev.pool,
             singleton_pool_id: None,
             pool_kind_tag: pool_kind_to_u8(PoolKindTag::UniV3),
             tokens: vec![ev.token0, ev.token1],
             v4_pool_key: None,
+            pool_params: DiscoveredPoolParams {
+                fee_ppm: Some(fee_ppm),
+                tick_spacing: Some(tick_spacing),
+                factory_address,
+                ..DiscoveredPoolParams::default()
+            },
         }));
     }
 
@@ -1287,6 +1661,11 @@ fn decode_tier1_creation_log(
             pool_kind_tag: pool_kind_to_u8(PoolKindTag::AeroCl),
             tokens: vec![ev.token0, ev.token1],
             v4_pool_key: None,
+            pool_params: DiscoveredPoolParams {
+                tick_spacing: Some(ev.tickSpacing.as_i32()),
+                factory_address,
+                ..DiscoveredPoolParams::default()
+            },
         }));
     }
 
@@ -1311,6 +1690,12 @@ fn decode_tier1_creation_log(
             pool_kind_tag: pool_kind_to_u8(PoolKindTag::UniV4),
             tokens: vec![ev.currency0, ev.currency1],
             v4_pool_key: Some(key),
+            pool_params: DiscoveredPoolParams {
+                fee_ppm: Some(fee_u32),
+                tick_spacing: Some(ts_i32),
+                factory_address,
+                ..DiscoveredPoolParams::default()
+            },
         }));
     }
 
@@ -1323,6 +1708,10 @@ fn decode_tier1_creation_log(
             pool_kind_tag: pool_kind_to_u8(PoolKindTag::UniV3),
             tokens: vec![ev.token0, ev.token1],
             v4_pool_key: None,
+            pool_params: DiscoveredPoolParams {
+                factory_address,
+                ..DiscoveredPoolParams::default()
+            },
         }));
     }
 
@@ -1336,6 +1725,10 @@ fn decode_tier1_creation_log(
             pool_kind_tag: pool_kind_to_u8(PoolKindTag::Balancer),
             tokens: Vec::new(),
             v4_pool_key: None,
+            pool_params: DiscoveredPoolParams {
+                factory_address,
+                ..DiscoveredPoolParams::default()
+            },
         }));
     }
 
@@ -1351,6 +1744,10 @@ fn decode_tier1_creation_log(
             pool_kind_tag: pool_kind_to_u8(PoolKindTag::Balancer),
             tokens: Vec::new(),
             v4_pool_key: None,
+            pool_params: DiscoveredPoolParams {
+                factory_address,
+                ..DiscoveredPoolParams::default()
+            },
         }));
     }
 
@@ -1364,6 +1761,10 @@ fn decode_tier1_creation_log(
             pool_kind_tag: pool_kind_to_u8(PoolKindTag::Balancer),
             tokens: Vec::new(),
             v4_pool_key: None,
+            pool_params: DiscoveredPoolParams {
+                factory_address,
+                ..DiscoveredPoolParams::default()
+            },
         }));
     }
 
@@ -1379,6 +1780,10 @@ fn decode_tier1_creation_log(
             pool_kind_tag: pool_kind_to_u8(PoolKindTag::Pendle),
             tokens: vec![ev.pt],
             v4_pool_key: None,
+            pool_params: DiscoveredPoolParams {
+                factory_address,
+                ..DiscoveredPoolParams::default()
+            },
         }));
     }
 
@@ -1394,6 +1799,10 @@ fn decode_tier1_creation_log(
             pool_kind_tag: pool_kind_to_u8(PoolKindTag::CurveNg),
             tokens: ev.coins,
             v4_pool_key: None,
+            pool_params: DiscoveredPoolParams {
+                factory_address,
+                ..DiscoveredPoolParams::default()
+            },
         }));
     }
 
@@ -1407,6 +1816,10 @@ fn decode_tier1_creation_log(
             pool_kind_tag: pool_kind_to_u8(PoolKindTag::DiscreteBin),
             tokens: vec![ev.tokenX, ev.tokenY],
             v4_pool_key: None,
+            pool_params: DiscoveredPoolParams {
+                factory_address,
+                ..DiscoveredPoolParams::default()
+            },
         }));
     }
 
@@ -1578,6 +1991,103 @@ fn probe_address_view(
     let addr_slice = bytes.get(12..32)?;
     let addr = Address::from_slice(addr_slice);
     if addr.is_zero() { None } else { Some(addr) }
+}
+
+fn copy_discovered_entity_kind(entity: &DiscoveredEntityKind) -> DiscoveredEntityKind {
+    match entity {
+        DiscoveredEntityKind::AmmPool {
+            address,
+            singleton_pool_id,
+            pool_kind_tag,
+            wire_abi,
+            tokens,
+            trust_tier,
+        } => DiscoveredEntityKind::AmmPool {
+            address: *address,
+            singleton_pool_id: *singleton_pool_id,
+            pool_kind_tag: *pool_kind_tag,
+            wire_abi: *wire_abi,
+            tokens: {
+                let mut copy = Vec::with_capacity(tokens.len());
+                copy.extend_from_slice(tokens);
+                copy
+            },
+            trust_tier: *trust_tier,
+        },
+        DiscoveredEntityKind::BridgeContract {
+            protocol_tag,
+            address,
+            role,
+        } => DiscoveredEntityKind::BridgeContract {
+            protocol_tag: *protocol_tag,
+            address: *address,
+            role: *role,
+        },
+        DiscoveredEntityKind::LendingMarket {
+            protocol_id,
+            market_address,
+            market_id,
+            collateral_asset,
+            debt_asset,
+        } => DiscoveredEntityKind::LendingMarket {
+            protocol_id: *protocol_id,
+            market_address: *market_address,
+            market_id: *market_id,
+            collateral_asset: *collateral_asset,
+            debt_asset: *debt_asset,
+        },
+        DiscoveredEntityKind::VaultContract {
+            address,
+            underlying_asset,
+            share_token,
+        } => DiscoveredEntityKind::VaultContract {
+            address: *address,
+            underlying_asset: *underlying_asset,
+            share_token: *share_token,
+        },
+        DiscoveredEntityKind::OracleFeed {
+            address,
+            feed_id,
+            base_asset,
+            quote_asset,
+        } => DiscoveredEntityKind::OracleFeed {
+            address: *address,
+            feed_id: *feed_id,
+            base_asset: *base_asset,
+            quote_asset: *quote_asset,
+        },
+        DiscoveredEntityKind::GovernanceOrTimelock {
+            address,
+            min_delay_secs,
+        } => DiscoveredEntityKind::GovernanceOrTimelock {
+            address: *address,
+            min_delay_secs: *min_delay_secs,
+        },
+    }
+}
+
+fn copy_discovered_record(rec: &DiscoveredEntityRecord) -> DiscoveredEntityRecord {
+    DiscoveredEntityRecord {
+        chain_id: rec.chain_id,
+        block_number: rec.block_number,
+        block_hash: rec.block_hash,
+        tx_hash: rec.tx_hash,
+        codehash: rec.codehash,
+        impl_address: rec.impl_address,
+        impl_codehash: rec.impl_codehash,
+        safety_flags: rec.safety_flags,
+        entity: copy_discovered_entity_kind(&rec.entity),
+        pool_params: rec.pool_params,
+    }
+}
+
+fn copy_rejected_record(rec: &RejectedContractRecord) -> RejectedContractRecord {
+    RejectedContractRecord {
+        address: rec.address,
+        codehash: rec.codehash,
+        diag_code_u16: rec.diag_code_u16,
+        reason: String::from(rec.reason.as_str()),
+    }
 }
 
 /// Computes `keccak256` of `bytes` (re-exported convenience for bytecode pinning).
@@ -1780,5 +2290,292 @@ mod tests {
                 .to_pool_flags(InitialLiquidity::NonZero)
                 .contains(PoolFlags::HOOK_SAFE)
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies spoofed vs authentic Solidly and Curve registry emitters"
+    )]
+    fn d1_01_spoofed_registry_emitters_cannot_register_verified_child_factories() {
+        let mut engine = UniversalDiscoveryEngine::for_chain(Chain::Base);
+        let attacker_contract = Address::repeat_byte(0xEE);
+        let evil_solidly_factory = Address::repeat_byte(0xE1);
+        let evil_curve_factory = Address::repeat_byte(0xE2);
+
+        let approve_data: LogData = disc_sol::Approve {
+            poolFactory: evil_solidly_factory,
+            votingRewardsFactory: Address::repeat_byte(0x11),
+            gaugeFactory: Address::repeat_byte(0x12),
+        }
+        .encode_log_data();
+        let addr_mod_data: LogData = disc_sol::AddressModified {
+            id: U256::from(1u64),
+            newAddress: evil_curve_factory,
+            version: U256::from(1u64),
+        }
+        .encode_log_data();
+
+        // Also test authentic Curve AddressProviderNG & authentic SolidlyFactoryRegistry!
+        let authentic_solidly_registry = Address::repeat_byte(0x71);
+        engine.register_solidly_factory_registry(
+            authentic_solidly_registry,
+            DiscoveryTrustTier::ManifestPinned,
+        );
+        let legit_solidly_factory = Address::repeat_byte(0x72);
+        let legit_approve_data: LogData = disc_sol::Approve {
+            poolFactory: legit_solidly_factory,
+            votingRewardsFactory: Address::repeat_byte(0x21),
+            gaugeFactory: Address::repeat_byte(0x22),
+        }
+        .encode_log_data();
+
+        let legit_curve_factory = Address::repeat_byte(0x73);
+        let legit_curve_data: LogData = disc_sol::AddressModified {
+            id: U256::from(3u64),
+            newAddress: legit_curve_factory,
+            version: U256::from(2u64),
+        }
+        .encode_log_data();
+
+        let frame = make_frame(Chain::Base, 300);
+        let diff = BundleDiffView {
+            first_block: 300,
+            receipt_logs: vec![
+                CommittedReceiptLog {
+                    block_number: 300,
+                    tx_index: 0,
+                    tx_hash: B256::repeat_byte(0xA1),
+                    log_index: 0,
+                    address: attacker_contract,
+                    topics: approve_data.topics().iter().copied().collect(),
+                    data: approve_data.data,
+                },
+                CommittedReceiptLog {
+                    block_number: 300,
+                    tx_index: 0,
+                    tx_hash: B256::repeat_byte(0xA1),
+                    log_index: 1,
+                    address: attacker_contract,
+                    topics: addr_mod_data.topics().iter().copied().collect(),
+                    data: addr_mod_data.data,
+                },
+                CommittedReceiptLog {
+                    block_number: 300,
+                    tx_index: 1,
+                    tx_hash: B256::repeat_byte(0xA2),
+                    log_index: 2,
+                    address: authentic_solidly_registry,
+                    topics: legit_approve_data.topics().iter().copied().collect(),
+                    data: legit_approve_data.data,
+                },
+                CommittedReceiptLog {
+                    block_number: 300,
+                    tx_index: 2,
+                    tx_hash: B256::repeat_byte(0xA3),
+                    log_index: 3,
+                    address: hpm_protocols::amm_registry::CURVE_ADDRESS_PROVIDER_NG,
+                    topics: legit_curve_data.topics().iter().copied().collect(),
+                    data: legit_curve_data.data,
+                },
+            ],
+            ..BundleDiffView::default()
+        };
+
+        let extractor = ThreeChannelExtractor::new(Chain::Base);
+        let watch = ExtractionWatchSets::for_chain(Chain::Base);
+        let extracted = extractor
+            .extract_block(&frame, &diff, &watch, None)
+            .expect("extract");
+        let outcome = engine
+            .process_block(&frame, &diff, &extracted, None)
+            .expect("process");
+
+        assert!(
+            !engine.factories().contains_key(&evil_solidly_factory),
+            "spoofed Approve emitter MUST NOT register a child factory"
+        );
+        assert!(
+            !engine.factories().contains_key(&evil_curve_factory),
+            "spoofed AddressModified emitter MUST NOT register a child factory"
+        );
+        assert_eq!(
+            engine
+                .factories()
+                .get(&legit_solidly_factory)
+                .map(|f| f.trust_tier),
+            Some(DiscoveryTrustTier::RegistryVerified)
+        );
+        assert_eq!(
+            engine
+                .factories()
+                .get(&legit_curve_factory)
+                .map(|f| f.trust_tier),
+            Some(DiscoveryTrustTier::RegistryVerified)
+        );
+        assert_eq!(outcome.undo.inserted_factories.len(), 2);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies missing bytecode, unresolved clone, and verified bytecode safety gates"
+    )]
+    fn d1_10_missing_pool_or_clone_bytecode_stays_unverified_and_inactive() {
+        let mut engine = UniversalDiscoveryEngine::for_chain(Chain::Base);
+        let factory = Address::repeat_byte(0x51);
+        engine.register_factory(FactoryWatchRecord {
+            address: AddressBytes::from(factory),
+            pool_kind_tag: pool_kind_to_u8(PoolKindTag::UniV2),
+            wire_abi: SwapWireAbi::UniV2.as_u8(),
+            protocol_id: ProtocolId::UniswapV2.as_u8(),
+            version: ProtocolVersion::V2.as_u8(),
+            singleton_group: SINGLETON_GROUP_NONE,
+            trust_tier: DiscoveryTrustTier::ManifestPinned,
+        });
+
+        let tok0 = Address::repeat_byte(0x01);
+        let tok1 = Address::repeat_byte(0x02);
+        let pool_no_code = Address::repeat_byte(0x61);
+        let pool_unresolved_clone = Address::repeat_byte(0x62);
+        let pool_verified_clean = Address::repeat_byte(0x63);
+        let missing_clone_impl = Address::repeat_byte(0x64);
+
+        // EIP-1167 minimal proxy pointing to `missing_clone_impl` whose runtime code is absent!
+        let mut eip1167_code = Vec::with_capacity(45);
+        eip1167_code
+            .extend_from_slice(&[0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73]);
+        eip1167_code.extend_from_slice(missing_clone_impl.as_slice());
+        eip1167_code.extend_from_slice(&[
+            0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b,
+            0xf3,
+        ]);
+        let clone_bytes = Bytes::from(eip1167_code);
+        let clone_hash = keccak256(&clone_bytes);
+
+        let clean_bytes = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]);
+        let clean_hash = keccak256(&clean_bytes);
+
+        let log_no_code: LogData = uni_v2_abi::PairCreated {
+            token0: tok0,
+            token1: tok1,
+            pair: pool_no_code,
+            _3: U256::from(1u64),
+        }
+        .encode_log_data();
+        let log_clone: LogData = uni_v2_abi::PairCreated {
+            token0: tok0,
+            token1: tok1,
+            pair: pool_unresolved_clone,
+            _3: U256::from(2u64),
+        }
+        .encode_log_data();
+        let log_clean: LogData = uni_v2_abi::PairCreated {
+            token0: tok0,
+            token1: tok1,
+            pair: pool_verified_clean,
+            _3: U256::from(3u64),
+        }
+        .encode_log_data();
+
+        let frame = make_frame(Chain::Base, 400);
+        let diff = BundleDiffView {
+            first_block: 400,
+            account_diffs: vec![
+                AccountDiff {
+                    address: pool_unresolved_clone,
+                    status: AccountTransitionKind::Created,
+                    prev_nonce: 0,
+                    next_nonce: 1,
+                    prev_balance: U256::ZERO,
+                    next_balance: U256::ZERO,
+                    prev_codehash: KECCAK256_EMPTY,
+                    next_codehash: clone_hash,
+                },
+                AccountDiff {
+                    address: pool_verified_clean,
+                    status: AccountTransitionKind::Created,
+                    prev_nonce: 0,
+                    next_nonce: 1,
+                    prev_balance: U256::ZERO,
+                    next_balance: U256::ZERO,
+                    prev_codehash: KECCAK256_EMPTY,
+                    next_codehash: clean_hash,
+                },
+            ],
+            deployed_codes: vec![
+                DeployedCodeDiff {
+                    codehash: clone_hash,
+                    bytecode: Bytes::clone(&clone_bytes),
+                },
+                DeployedCodeDiff {
+                    codehash: clean_hash,
+                    bytecode: Bytes::clone(&clean_bytes),
+                },
+            ],
+            receipt_logs: vec![
+                CommittedReceiptLog {
+                    block_number: 400,
+                    tx_index: 0,
+                    tx_hash: B256::repeat_byte(0xB1),
+                    log_index: 0,
+                    address: factory,
+                    topics: log_no_code.topics().iter().copied().collect(),
+                    data: log_no_code.data,
+                },
+                CommittedReceiptLog {
+                    block_number: 400,
+                    tx_index: 1,
+                    tx_hash: B256::repeat_byte(0xB2),
+                    log_index: 1,
+                    address: factory,
+                    topics: log_clone.topics().iter().copied().collect(),
+                    data: log_clone.data,
+                },
+                CommittedReceiptLog {
+                    block_number: 400,
+                    tx_index: 2,
+                    tx_hash: B256::repeat_byte(0xB3),
+                    log_index: 2,
+                    address: factory,
+                    topics: log_clean.topics().iter().copied().collect(),
+                    data: log_clean.data,
+                },
+            ],
+            ..BundleDiffView::default()
+        };
+
+        let extractor = ThreeChannelExtractor::new(Chain::Base);
+        let mut watch = ExtractionWatchSets::for_chain(Chain::Base);
+        watch.known_factories.insert(factory);
+        let extracted = extractor
+            .extract_block(&frame, &diff, &watch, None)
+            .expect("extract");
+        let outcome = engine
+            .process_block(&frame, &diff, &extracted, None)
+            .expect("discover");
+
+        assert_eq!(outcome.records.len(), 3);
+        let (_, rec_no_code) = outcome.records.first().expect("no_code");
+        let (_, rec_clone) = outcome.records.get(1).expect("clone");
+        let (_, rec_clean) = outcome.records.get(2).expect("clean");
+
+        // Missing runtime bytecode -> MUST stay unverified and inactive!
+        assert!(!rec_no_code.is_active_pool_eligible());
+        let flags_no_code = rec_no_code.to_pool_flags(InitialLiquidity::NonZero);
+        assert!(!flags_no_code.contains(PoolFlags::VERIFIED_CODEHASH));
+        assert!(!flags_no_code.contains(PoolFlags::ACTIVE));
+
+        // EIP-1167 clone whose implementation bytecode could not be read -> MUST stay unverified!
+        assert!(!rec_clone.is_active_pool_eligible());
+        let flags_clone = rec_clone.to_pool_flags(InitialLiquidity::NonZero);
+        assert!(!flags_clone.contains(PoolFlags::VERIFIED_CODEHASH));
+        assert!(!flags_clone.contains(PoolFlags::ACTIVE));
+
+        // Pool with verified clean bytecode -> eligible, VERIFIED_CODEHASH + ACTIVE set!
+        assert!(rec_clean.is_active_pool_eligible());
+        let flags_clean = rec_clean.to_pool_flags(InitialLiquidity::NonZero);
+        assert!(flags_clean.contains(PoolFlags::VERIFIED_CODEHASH));
+        assert!(flags_clean.contains(PoolFlags::ACTIVE));
     }
 }

@@ -23,9 +23,10 @@ pub use antibait::{
 };
 pub use dispatcher::{
     AtomicExitCommitParams, AtomicExitCommitResult, DEFAULT_GUARDIAN_DISPATCH_TIMEOUT,
-    DEFAULT_GUARDIAN_INTENT_TTL_SECS, GuardianDispatchTransport, GuardianDispatcherConfig,
-    GuardianIntentDispatcher, ReplacementUuidCommitMode, SentinelStateStore, Tier0IntentSink,
-    Tier0UnsignedWebhookPayload, TriggerIntentBuildParams, derive_replacement_uuid,
+    DEFAULT_GUARDIAN_INTENT_TTL_SECS, DispatchFailureDisposition, DispatchSeqReservation,
+    GuardianDispatchTransport, GuardianDispatcherConfig, GuardianIntentDispatcher,
+    ReplacementUuidCommitMode, SentinelStateStore, Tier0IntentSink, Tier0UnsignedWebhookPayload,
+    TriggerIntentBuildParams, derive_replacement_uuid,
 };
 pub use engine::{
     CandidateEvalContext, CandidateEvalOutcome, ChainEventOutcome, FinishedHeightToken,
@@ -34,12 +35,15 @@ pub use engine::{
 pub use error::{OnnxTierLabel, SentinelError, SentinelWarning};
 pub use hot_exit::{HotExitCache, HotExitCacheKey, HotExitCallStep, HotExitPlan, NativeArgBounds};
 pub use onnx_client::{
-    DEFAULT_ONNX_HEALTH_TIMEOUT, DEFAULT_TIER_A_TIMEOUT, DEFAULT_TIER_B_TIMEOUT, OnnxCallOutcome,
-    OnnxClientConfig, OnnxInferenceBackend, OnnxPolicyEffect, OnnxSidecarClient, TierACodeCache,
-    TierAFeatureInput, TierAFlags, TierBEconomicSignals, TierBFeatureInput,
+    DEFAULT_ONNX_HEALTH_TIMEOUT, DEFAULT_ONNX_MAX_FPR_BPS, DEFAULT_TIER_A_TIMEOUT,
+    DEFAULT_TIER_B_TIMEOUT, OnnxCallOutcome, OnnxChainQualification, OnnxClientConfig,
+    OnnxInferenceBackend, OnnxPolicyEffect, OnnxRolloutStage, OnnxSidecarClient,
+    PINNED_TIER_A_MODEL_SHA256, PINNED_TIER_B_MODEL_SHA256, PinnedOnnxModelManifest,
+    TierACodeCache, TierAFeatureInput, TierAFlags, TierBEconomicSignals, TierBFeatureInput,
     apply_onnx_verdict_policy, calldata_entropy_and_nonzero_bps, encode_tier_a_request,
     encode_tier_a_request_cached, encode_tier_b_request, integer_log2_q8_u64, integer_log2_q8_u256,
-    integer_shannon_entropy_bps, pack_selector_i32, scan_evm_opcodes_18,
+    integer_shannon_entropy_bps, load_pinned_model_manifest, pack_selector_i32,
+    parse_pinned_model_manifest, resolve_effective_onnx_mode, scan_evm_opcodes_18,
 };
 pub use optimizer::{
     BidTierSpec, ChainFeeBreakdownWei, ChainFeeEnvironment, ExitOptimizationInput,
@@ -66,10 +70,13 @@ pub use simulator::{
     CounterfactualSimSession, CounterfactualTxInput, DEFAULT_SENTINEL_MAX_CALL_FRAMES,
     DEFAULT_SIM_QUEUE_CAPACITY, EIP1967_ADMIN_SLOT, EIP1967_BEACON_SLOT,
     EIP1967_IMPLEMENTATION_SLOT, FiredTrigger, LendingHealthObservation, LpRangeObservation,
-    OracleShockObservation, PoolReserveObservation, PositionStateProbe, PriceDepegObservation,
-    SELECTOR_ERC20_APPROVE, SELECTOR_ERC20_BALANCE_OF, SELECTOR_ERC4626_CONVERT_TO_ASSETS,
-    SELECTOR_SET_APPROVAL_FOR_ALL, SimCandidate, SimCandidateQueue, SimPriority,
-    StructuralDiffSignals, StructuralSignalFlags, TriggerObservations, VaultShareRateObservation,
-    evaluate_risk_signal, evaluate_triggers, extract_structural_diff_signals,
-    probe_coinbase_and_gasprice_bait, simulate_counterfactual_tx, simulate_frontrun_preserving,
+    MAX_ORACLE_FEED_DECIMALS, OracleShockObservation, PoolReserveObservation, PositionStateProbe,
+    PriceDepegObservation, ProbeReadFailure, ProbeReadFailureKind,
+    SELECTOR_CHAINLINK_LATEST_ROUND_DATA, SELECTOR_ERC20_APPROVE, SELECTOR_ERC20_BALANCE_OF,
+    SELECTOR_ERC4626_CONVERT_TO_ASSETS, SELECTOR_PROXY_ADMIN, SELECTOR_PROXY_BEACON,
+    SELECTOR_PROXY_IMPLEMENTATION, SELECTOR_SET_APPROVAL_FOR_ALL, SimCandidate, SimCandidateQueue,
+    SimPriority, StructuralDiffSignals, StructuralSignalFlags, TriggerObservations,
+    VaultShareRateObservation, evaluate_risk_signal, evaluate_triggers,
+    extract_structural_diff_signals, probe_coinbase_and_gasprice_bait, simulate_counterfactual_tx,
+    simulate_frontrun_preserving,
 };

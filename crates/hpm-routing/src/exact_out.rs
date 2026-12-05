@@ -231,11 +231,7 @@ where
     let one = U256::from(1u64);
     let cap = max_amount_in.min(U256::from(u128::MAX));
     let cap_bits = cap.saturating_sub(one).bit_len();
-    let budget_iters = if cap_bits <= 8 {
-        cap_bits
-    } else {
-        usize::try_from(MAX_BISECTION_ITERATIONS).unwrap_or(128)
-    };
+    let budget_iters = cap_bits;
     let initial_upper = cap.saturating_add(one);
     let mut state = SecantState {
         short: U256::ZERO,
@@ -616,6 +612,49 @@ mod tests {
             (target, target),
             "the identity closes on the target itself"
         );
+    }
+
+    #[test]
+    fn exact_out_retains_cap_bits_probe_bound_above_256() {
+        // Regression test (A-08): for ceiling = 512, target = 1, f(x) = floor(x / 512),
+        // ceil_log2(512) = 9, so search must finish in <= 9 probes after the initial probe.
+        let ceiling = U256::from(512u64);
+        let target = U256::from(1u64);
+        let calls = Cell::new(0u32);
+        let solution = solve_exact_in_for_out(target, ceiling, |x| {
+            calls.set(calls.get() + 1);
+            Ok(x / ceiling)
+        })
+        .expect("512 covers target 1");
+        assert_eq!(
+            (solution.amount_in, solution.amount_out),
+            (ceiling, target),
+            "least covering input for floor(x / 512) >= 1 is 512"
+        );
+        assert!(
+            solution.iterations <= 9,
+            "ceiling=512 must take <= cap_bits (9) probes after initial probe, took {}",
+            solution.iterations
+        );
+        assert_eq!(
+            calls.get(),
+            solution.iterations + 1,
+            "total probes must equal iterations + 1"
+        );
+
+        // Also check step functions at larger ceilings > 256 (powers of two and non-powers of two).
+        for cap_u64 in [257u64, 512, 1_000, 1_024, 65_536, 1_000_000] {
+            let cap = U256::from(cap_u64);
+            let bound = ceil_log2(cap_u64);
+            let sol = solve_exact_in_for_out(U256::from(1u64), cap, |x| Ok(x / cap))
+                .expect("step function covers at cap");
+            assert_eq!(sol.amount_in, cap, "exact least cover for cap={cap_u64}");
+            assert!(
+                sol.iterations <= bound,
+                "cap={cap_u64} took {} iterations > ceil_log2={bound}",
+                sol.iterations
+            );
+        }
     }
 
     #[test]

@@ -2471,18 +2471,18 @@ tier = 1
 archetype = "PostConditionGuardV2"
 chain_id = 8453
 chain_name = "base"
-address = "0xfd3ecb4A6941AE5Ca78BA0210819AB7c6bff2453"
+address = "0xfbdDE09c03A02449384592A24C4E40D1DAB99698"
 abi_path = "abis/hpm/HpmPostConditionGuardV2.json"
 abi_sha256 = "4103e93d6c4f6a97c6a5bbfb2b13c3e5d7a0b51d6f5ff882cdbc4dc04bfe0238"
 abi_entries = 55
 abi_source = "first-party:jq -S .abi of the contracts/foundry.toml build"
-codehash = "0x50bc92ca1e0ee29ecc0daa7bd3aef2c4b7489b760f639569291e3cc709eecba8"
+codehash = "0x21aac58892de87a30297c16112d4c94e3fc9cdffaf2987765fabdb4e066e5fd4"
 proxy_kind = "None"
 verified_at_block = 65776074
 verified_rpc = "https://mainnet.base.org"
 source_repo = "somehowchris/hcl-position-manager"
 status = "predicted"
-deployment = { kind = "create2", factory = "0x4e59b44847b379578588920cA78FbF26c0B4956C", salt = "0xd0b98bacd2d26d04e596869a8756faa4fd3de7866bc02ce96c1745de0e398495", initcode_keccak = "0x49eb14f1e6d1010577262136389c4c4da6d08405f688d5dbe124ddd73fe5ef92" }
+deployment = { kind = "create2", factory = "0x4e59b44847b379578588920cA78FbF26c0B4956C", salt = "0xd0b98bacd2d26d04e596869a8756faa4fd3de7866bc02ce96c1745de0e398495", initcode_keccak = "0xbf4f9c2f5550db4805c2d386ab015ec5bc7a14d4f221897cac7918a8bdd30c4d" }
 
 [[contracts]]
 id = "hpm_post_condition_guard_v2_eth"
@@ -2492,18 +2492,18 @@ tier = 1
 archetype = "PostConditionGuardV2"
 chain_id = 1
 chain_name = "ethereum"
-address = "0xfd3ecb4A6941AE5Ca78BA0210819AB7c6bff2453"
+address = "0xfbdDE09c03A02449384592A24C4E40D1DAB99698"
 abi_path = "abis/hpm/HpmPostConditionGuardV2.json"
 abi_sha256 = "4103e93d6c4f6a97c6a5bbfb2b13c3e5d7a0b51d6f5ff882cdbc4dc04bfe0238"
 abi_entries = 55
 abi_source = "first-party:jq -S .abi of the contracts/foundry.toml build"
-codehash = "0x50bc92ca1e0ee29ecc0daa7bd3aef2c4b7489b760f639569291e3cc709eecba8"
+codehash = "0x21aac58892de87a30297c16112d4c94e3fc9cdffaf2987765fabdb4e066e5fd4"
 proxy_kind = "None"
 verified_at_block = 26553330
 verified_rpc = "https://ethereum-rpc.publicnode.com"
 source_repo = "somehowchris/hcl-position-manager"
 status = "predicted"
-deployment = { kind = "create2", factory = "0x4e59b44847b379578588920cA78FbF26c0B4956C", salt = "0xd0b98bacd2d26d04e596869a8756faa4fd3de7866bc02ce96c1745de0e398495", initcode_keccak = "0x49eb14f1e6d1010577262136389c4c4da6d08405f688d5dbe124ddd73fe5ef92" }
+deployment = { kind = "create2", factory = "0x4e59b44847b379578588920cA78FbF26c0B4956C", salt = "0xd0b98bacd2d26d04e596869a8756faa4fd3de7866bc02ce96c1745de0e398495", initcode_keccak = "0xbf4f9c2f5550db4805c2d386ab015ec5bc7a14d4f221897cac7918a8bdd30c4d" }
 
 [[contracts]]
 id = "hpm_post_condition_guard_v2_op"
@@ -2513,18 +2513,18 @@ tier = 1
 archetype = "PostConditionGuardV2"
 chain_id = 10
 chain_name = "optimism"
-address = "0xfd3ecb4A6941AE5Ca78BA0210819AB7c6bff2453"
+address = "0xfbdDE09c03A02449384592A24C4E40D1DAB99698"
 abi_path = "abis/hpm/HpmPostConditionGuardV2.json"
 abi_sha256 = "4103e93d6c4f6a97c6a5bbfb2b13c3e5d7a0b51d6f5ff882cdbc4dc04bfe0238"
 abi_entries = 55
 abi_source = "first-party:jq -S .abi of the contracts/foundry.toml build"
-codehash = "0x50bc92ca1e0ee29ecc0daa7bd3aef2c4b7489b760f639569291e3cc709eecba8"
+codehash = "0x21aac58892de87a30297c16112d4c94e3fc9cdffaf2987765fabdb4e066e5fd4"
 proxy_kind = "None"
 verified_at_block = 160373404
 verified_rpc = "https://optimism-rpc.publicnode.com"
 source_repo = "somehowchris/hcl-position-manager"
 status = "predicted"
-deployment = { kind = "create2", factory = "0x4e59b44847b379578588920cA78FbF26c0B4956C", salt = "0xd0b98bacd2d26d04e596869a8756faa4fd3de7866bc02ce96c1745de0e398495", initcode_keccak = "0x49eb14f1e6d1010577262136389c4c4da6d08405f688d5dbe124ddd73fe5ef92" }
+deployment = { kind = "create2", factory = "0x4e59b44847b379578588920cA78FbF26c0B4956C", salt = "0xd0b98bacd2d26d04e596869a8756faa4fd3de7866bc02ce96c1745de0e398495", initcode_keccak = "0xbf4f9c2f5550db4805c2d386ab015ec5bc7a14d4f221897cac7918a8bdd30c4d" }
 
 [[contracts]]
 id = "hpm_post_condition_guard_v2_arb"
@@ -2534,18 +2534,18 @@ tier = 1
 archetype = "PostConditionGuardV2"
 chain_id = 42161
 chain_name = "arbitrum"
-address = "0xfd3ecb4A6941AE5Ca78BA0210819AB7c6bff2453"
+address = "0xfbdDE09c03A02449384592A24C4E40D1DAB99698"
 abi_path = "abis/hpm/HpmPostConditionGuardV2.json"
 abi_sha256 = "4103e93d6c4f6a97c6a5bbfb2b13c3e5d7a0b51d6f5ff882cdbc4dc04bfe0238"
 abi_entries = 55
 abi_source = "first-party:jq -S .abi of the contracts/foundry.toml build"
-codehash = "0x50bc92ca1e0ee29ecc0daa7bd3aef2c4b7489b760f639569291e3cc709eecba8"
+codehash = "0x21aac58892de87a30297c16112d4c94e3fc9cdffaf2987765fabdb4e066e5fd4"
 proxy_kind = "None"
 verified_at_block = 529943234
 verified_rpc = "https://arbitrum-one-rpc.publicnode.com"
 source_repo = "somehowchris/hcl-position-manager"
 status = "predicted"
-deployment = { kind = "create2", factory = "0x4e59b44847b379578588920cA78FbF26c0B4956C", salt = "0xd0b98bacd2d26d04e596869a8756faa4fd3de7866bc02ce96c1745de0e398495", initcode_keccak = "0x49eb14f1e6d1010577262136389c4c4da6d08405f688d5dbe124ddd73fe5ef92" }
+deployment = { kind = "create2", factory = "0x4e59b44847b379578588920cA78FbF26c0B4956C", salt = "0xd0b98bacd2d26d04e596869a8756faa4fd3de7866bc02ce96c1745de0e398495", initcode_keccak = "0xbf4f9c2f5550db4805c2d386ab015ec5bc7a14d4f221897cac7918a8bdd30c4d" }
 
 # aero.xyz on Base (design Appendix A.1): dromos-labs/metadex-public@2ce1816 and metadex-slipstream-public@f99f209,
 # read at Base block 64184800. None is a proxy; the Metarouter's libraries run by DELEGATECALL.

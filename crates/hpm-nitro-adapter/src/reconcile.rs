@@ -14,7 +14,13 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, address, keccak256};
+use alloy_consensus::{Signed, TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxEnvelope, TxLegacy};
+use alloy_eips::eip2718::Encodable2718;
+use alloy_eips::eip2930::{AccessList, AccessListItem};
+use alloy_eips::eip7702::{Authorization, SignedAuthorization};
+use alloy_primitives::{
+    Address, B256, Bytes, KECCAK256_EMPTY, Signature, TxKind, U256, address, keccak256,
+};
 use hpm_domain::{BlockRef, Chain};
 use hpm_exex_core::{
     AccountDiff, AccountTransitionKind, BundleDiffView, CanonicalBlockFrame, ChainFeedEvent,
@@ -769,6 +775,40 @@ impl NitroRpcClient {
             .await?;
         Ok(raw.0)
     }
+
+    /// Fetches the raw signed EIP-2718 / Arbitrum typed transaction bytes for `tx_hash` via
+    /// `eth_getRawTransactionByHash` and verifies `keccak256(raw) == tx_hash` fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NitroAdapterError::RpcTransport`] or [`NitroAdapterError::Decode`] (`E9007`) if
+    /// the transaction is missing, empty, or fails hash verification.
+    pub async fn get_raw_transaction_by_hash(
+        &self,
+        tx_hash: B256,
+    ) -> Result<Bytes, NitroAdapterError> {
+        let hash_hex = format!("{tx_hash:#x}");
+        let raw_opt: Option<Bytes> = self
+            .rpc_call("eth_getRawTransactionByHash", &(hash_hex,))
+            .await?;
+        let raw = raw_opt.ok_or_else(|| {
+            NitroAdapterError::Decode(format!(
+                "eth_getRawTransactionByHash returned null for {tx_hash:#x}"
+            ))
+        })?;
+        if raw.is_empty() {
+            return Err(NitroAdapterError::Decode(format!(
+                "eth_getRawTransactionByHash returned empty bytes for {tx_hash:#x}"
+            )));
+        }
+        let computed = keccak256(raw.as_ref());
+        if computed != tx_hash {
+            return Err(NitroAdapterError::Decode(format!(
+                "eth_getRawTransactionByHash hash mismatch for {tx_hash:#x}: computed {computed:#x}"
+            )));
+        }
+        Ok(raw)
+    }
 }
 
 #[derive(Serialize)]
@@ -911,6 +951,42 @@ impl NitroRpcBlock {
     }
 }
 
+/// EIP-2930 access-list entry returned inside [`NitroRpcTransaction`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct NitroRpcAccessListItem {
+    /// Contract address in the access list.
+    pub address: Address,
+    /// Storage keys pre-warmed for [`Self::address`].
+    #[serde(default, rename = "storageKeys")]
+    pub storage_keys: Vec<B256>,
+}
+
+/// EIP-7702 authorization entry returned inside [`NitroRpcTransaction`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct NitroRpcAuthorizationItem {
+    /// Target chain ID (`0` for cross-chain authorization).
+    #[serde(rename = "chainId", deserialize_with = "deserialize_opt_u256_flexible")]
+    pub chain_id: Option<U256>,
+    /// Delegate contract address.
+    pub address: Address,
+    /// Authority account nonce.
+    #[serde(deserialize_with = "deserialize_hex_u64")]
+    pub nonce: u64,
+    /// ECDSA `yParity` (`0` or `1`).
+    #[serde(
+        default,
+        rename = "yParity",
+        deserialize_with = "deserialize_opt_hex_u8"
+    )]
+    pub y_parity: Option<u8>,
+    /// ECDSA `r` scalar.
+    #[serde(default, deserialize_with = "deserialize_opt_u256_flexible")]
+    pub r: Option<U256>,
+    /// ECDSA `s` scalar.
+    #[serde(default, deserialize_with = "deserialize_opt_u256_flexible")]
+    pub s: Option<U256>,
+}
+
 /// Transaction object embedded inside [`NitroRpcBlock`].
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct NitroRpcTransaction {
@@ -937,6 +1013,104 @@ pub struct NitroRpcTransaction {
     /// Transaction input / calldata bytes.
     #[serde(default)]
     pub input: Bytes,
+    /// Transaction sender nonce.
+    #[serde(default, deserialize_with = "deserialize_opt_hex_u64")]
+    pub nonce: Option<u64>,
+    /// Transaction gas limit.
+    #[serde(default, deserialize_with = "deserialize_opt_hex_u64")]
+    pub gas: Option<u64>,
+    /// Legacy / EIP-2930 gas price in wei.
+    #[serde(
+        default,
+        rename = "gasPrice",
+        deserialize_with = "deserialize_opt_hex_u128"
+    )]
+    pub gas_price: Option<u128>,
+    /// EIP-1559 / EIP-4844 / EIP-7702 `maxFeePerGas` in wei.
+    #[serde(
+        default,
+        rename = "maxFeePerGas",
+        deserialize_with = "deserialize_opt_hex_u128"
+    )]
+    pub max_fee_per_gas: Option<u128>,
+    /// EIP-1559 / EIP-4844 / EIP-7702 `maxPriorityFeePerGas` in wei.
+    #[serde(
+        default,
+        rename = "maxPriorityFeePerGas",
+        deserialize_with = "deserialize_opt_hex_u128"
+    )]
+    pub max_priority_fee_per_gas: Option<u128>,
+    /// Native ETH value transferred in wei.
+    #[serde(default, deserialize_with = "deserialize_opt_u256_flexible")]
+    pub value: Option<U256>,
+    /// Optional EIP-155 / typed chain ID.
+    #[serde(
+        default,
+        rename = "chainId",
+        deserialize_with = "deserialize_opt_hex_u64"
+    )]
+    pub chain_id: Option<u64>,
+    /// Optional EIP-2930 access list.
+    #[serde(default, rename = "accessList")]
+    pub access_list: Option<Vec<NitroRpcAccessListItem>>,
+    /// Optional EIP-4844 `maxFeePerBlobGas`.
+    #[serde(
+        default,
+        rename = "maxFeePerBlobGas",
+        deserialize_with = "deserialize_opt_hex_u128"
+    )]
+    pub max_fee_per_blob_gas: Option<u128>,
+    /// Optional EIP-4844 versioned blob hashes.
+    #[serde(default, rename = "blobVersionedHashes")]
+    pub blob_versioned_hashes: Option<Vec<B256>>,
+    /// Optional EIP-7702 authorization list.
+    #[serde(default, rename = "authorizationList")]
+    pub authorization_list: Option<Vec<NitroRpcAuthorizationItem>>,
+    /// ECDSA `v` recovery value.
+    #[serde(default, deserialize_with = "deserialize_opt_hex_u64")]
+    pub v: Option<u64>,
+    /// Typed ECDSA `yParity` (`0` or `1`).
+    #[serde(
+        default,
+        rename = "yParity",
+        deserialize_with = "deserialize_opt_hex_u8"
+    )]
+    pub y_parity: Option<u8>,
+    /// ECDSA `r` scalar.
+    #[serde(default, deserialize_with = "deserialize_opt_u256_flexible")]
+    pub r: Option<U256>,
+    /// ECDSA `s` scalar.
+    #[serde(default, deserialize_with = "deserialize_opt_u256_flexible")]
+    pub s: Option<U256>,
+}
+
+impl Default for NitroRpcTransaction {
+    fn default() -> Self {
+        Self {
+            hash: B256::ZERO,
+            from: Address::ZERO,
+            to: None,
+            tx_type: None,
+            transaction_index: None,
+            raw: None,
+            input: Bytes::new(),
+            nonce: None,
+            gas: None,
+            gas_price: None,
+            max_fee_per_gas: None,
+            max_priority_fee_per_gas: None,
+            value: None,
+            chain_id: None,
+            access_list: None,
+            max_fee_per_blob_gas: None,
+            blob_versioned_hashes: None,
+            authorization_list: None,
+            v: None,
+            y_parity: None,
+            r: None,
+            s: None,
+        }
+    }
 }
 
 /// Transaction receipt returned by `eth_getBlockReceipts`.
@@ -1194,6 +1368,23 @@ pub fn convert_prestate_traces_to_bundle_diff(
     receipts: &[NitroRpcReceipt],
     traces: &[PrestateTxTraceEntry],
 ) -> Result<(BundleDiffView, ReconciliationSummary), NitroAdapterError> {
+    // D2-16: Require complete matching receipts and traces for every transaction in the block.
+    if receipts.len() != txs.len() {
+        return Err(NitroAdapterError::Decode(format!(
+            "incomplete block receipts for block {block_number} ({block_hash:#x}): got {} receipts for {} txs",
+            receipts.len(),
+            txs.len()
+        )));
+    }
+    if traces.len() != txs.len() {
+        return Err(NitroAdapterError::Decode(format!(
+            "incomplete prestateTracer entries for block {block_number} ({block_hash:#x}): got {} traces for {} txs",
+            traces.len(),
+            txs.len()
+        )));
+    }
+    validate_receipt_set_completeness(block_number, block_hash, txs, receipts)?;
+
     let mut accounts: BTreeMap<Address, AccountAccumulator> = BTreeMap::new();
     let mut slots: BTreeMap<(Address, U256), SlotAccumulator> = BTreeMap::new();
     let mut deployed_codes_map: BTreeMap<B256, Bytes> = BTreeMap::new();
@@ -1201,6 +1392,7 @@ pub fn convert_prestate_traces_to_bundle_diff(
 
     accumulate_prestate_traces(
         block_hash,
+        txs,
         traces,
         &mut accounts,
         &mut slots,
@@ -1252,22 +1444,75 @@ pub fn convert_prestate_traces_to_bundle_diff(
     Ok((diff, summary))
 }
 
+fn validate_receipt_set_completeness(
+    block_number: u64,
+    block_hash: B256,
+    txs: &[NitroRpcTransaction],
+    receipts: &[NitroRpcReceipt],
+) -> Result<(), NitroAdapterError> {
+    let mut by_hash: HashMap<B256, &NitroRpcReceipt> = HashMap::with_capacity(receipts.len());
+    for receipt in receipts {
+        if receipt.block_hash != block_hash || receipt.block_number != block_number {
+            return Err(NitroAdapterError::ContinuityMismatch {
+                chain: Chain::ArbitrumOne,
+                expected_block: block_number,
+                observed_block: receipt.block_number,
+                expected_parent: block_hash,
+                observed_parent: receipt.block_hash,
+            });
+        }
+        if by_hash.insert(receipt.transaction_hash, receipt).is_some() {
+            return Err(NitroAdapterError::Decode(format!(
+                "duplicate receipt for tx {:#x} in block {block_number}",
+                receipt.transaction_hash
+            )));
+        }
+    }
+    for tx in txs {
+        let Some(receipt) = by_hash.get(&tx.hash).copied() else {
+            return Err(NitroAdapterError::Decode(format!(
+                "missing receipt for tx {:#x} in block {block_number}",
+                tx.hash
+            )));
+        };
+        if !matches!(receipt.status, Some(0 | 1)) {
+            return Err(NitroAdapterError::Decode(format!(
+                "missing or invalid receipt status {:?} for tx {:#x} in block {block_number}",
+                receipt.status, tx.hash
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn accumulate_prestate_traces(
     block_hash: B256,
+    txs: &[NitroRpcTransaction],
     traces: &[PrestateTxTraceEntry],
     accounts: &mut BTreeMap<Address, AccountAccumulator>,
     slots: &mut BTreeMap<(Address, U256), SlotAccumulator>,
     deployed_codes_map: &mut BTreeMap<B256, Bytes>,
     arbos_touched: &mut BTreeSet<Address>,
 ) -> Result<(), NitroAdapterError> {
-    for (idx, trace_entry) in traces.iter().enumerate() {
+    for (idx, (tx, trace_entry)) in txs.iter().zip(traces.iter()).enumerate() {
+        if let Some(trace_tx_hash) = trace_entry.tx_hash
+            && trace_tx_hash != tx.hash
+        {
+            return Err(NitroAdapterError::Decode(format!(
+                "prestateTracer txHash mismatch at index {idx} in block {block_hash:#x}: expected {:#x}, got {trace_tx_hash:#x}",
+                tx.hash
+            )));
+        }
         if let Some(err_msg) = &trace_entry.error {
             return Err(NitroAdapterError::Decode(format!(
                 "prestateTracer error on tx index {idx} in block {block_hash:#x}: {err_msg}"
             )));
         }
         let Some(frame) = &trace_entry.result else {
-            continue;
+            return Err(NitroAdapterError::Decode(format!(
+                "missing prestateTracer result on tx index {idx} ({:#x}) in block {block_hash:#x}",
+                tx.hash
+            )));
         };
 
         // Zero-allocation 2-pointer merge over sorted `BTreeMap` pre/post iterators.
@@ -1535,20 +1780,255 @@ fn code_bytes_hash(code: &[u8]) -> B256 {
     }
 }
 
-/// Builds a [`CanonicalBlockFrame`] from a fetched [`NitroRpcBlock`] and its verified receipts.
+/// Reconstructs and `keccak256`-verifies the signed EIP-2718 raw transaction envelope for `tx`
+/// (`D2-15`), NEVER substituting raw calldata (`tx.input`).
+///
+/// Returns `Ok(Some(bytes))` if `tx.raw` was provided and hash-verified OR if standard Ethereum
+/// typed fields (`0x00..=0x04`) reconstructed a hash-verified envelope. Returns `Ok(None)` when
+/// an RPC fallback (`eth_getRawTransactionByHash`) is required (e.g., Arbitrum system tx types
+/// `0x64..=0x6b` or partial block JSON lacking signature fields).
 ///
 /// # Errors
 ///
-/// Returns [`NitroAdapterError::Decode`] (`E9007`) if transaction count mismatches receipts or an
-/// index overflows `u32`.
+/// Returns [`NitroAdapterError::Decode`] (`E9007`) if `tx.raw` is empty or fails `keccak256` hash
+/// verification, or if reconstructed typed EIP-2718 bytes do not match `tx.hash`.
+pub fn reconstruct_signed_eip2718_envelope(
+    tx: &NitroRpcTransaction,
+) -> Result<Option<Bytes>, NitroAdapterError> {
+    if let Some(raw) = &tx.raw {
+        if raw.is_empty() {
+            return Err(NitroAdapterError::Decode(format!(
+                "tx {:#x} carries empty raw EIP-2718 envelope",
+                tx.hash
+            )));
+        }
+        let computed = keccak256(raw.as_ref());
+        if computed != tx.hash {
+            return Err(NitroAdapterError::Decode(format!(
+                "tx {:#x} raw EIP-2718 hash mismatch: computed {computed:#x}",
+                tx.hash
+            )));
+        }
+        return Ok(Some(Bytes::clone(raw)));
+    }
+
+    let tx_type = tx.tx_type.unwrap_or(0);
+    if is_arbitrum_system_tx_type(tx_type) {
+        return Ok(None);
+    }
+
+    let encoded = match tx_type {
+        0x00 => reconstruct_legacy_envelope(tx),
+        0x01 => reconstruct_eip2930_envelope(tx),
+        0x02 => reconstruct_eip1559_envelope(tx),
+        0x03 => reconstruct_eip4844_envelope(tx),
+        0x04 => reconstruct_eip7702_envelope(tx),
+        _ => return Ok(None),
+    };
+    let Some(bytes) = encoded else {
+        return Ok(None);
+    };
+    let computed = keccak256(&bytes);
+    if computed != tx.hash {
+        return Err(NitroAdapterError::Decode(format!(
+            "reconstructed EIP-2718 tx hash mismatch for {:#x}: computed {computed:#x}",
+            tx.hash
+        )));
+    }
+    Ok(Some(Bytes::from(bytes)))
+}
+
+fn reconstruct_legacy_envelope(tx: &NitroRpcTransaction) -> Option<Vec<u8>> {
+    let nonce = tx.nonce?;
+    let gas_limit = tx.gas?;
+    let gas_price = tx.gas_price?;
+    let value = tx.value?;
+    let r = tx.r?;
+    let s = tx.s?;
+    let v = tx.v?;
+    let (chain_id, y_parity) = if v >= 35 {
+        let adjusted = v.checked_sub(35)?;
+        (Some(adjusted / 2), (adjusted % 2) == 1)
+    } else if v == 27 || v == 28 {
+        (None, v == 28)
+    } else {
+        return None;
+    };
+    let inner = TxLegacy {
+        chain_id,
+        nonce,
+        gas_price,
+        gas_limit,
+        to: tx.to.map_or(TxKind::Create, TxKind::Call),
+        value,
+        input: Bytes::clone(&tx.input),
+    };
+    let env = TxEnvelope::Legacy(Signed::new_unhashed(inner, Signature::new(r, s, y_parity)));
+    Some(env.encoded_2718())
+}
+
+fn reconstruct_eip2930_envelope(tx: &NitroRpcTransaction) -> Option<Vec<u8>> {
+    let inner = TxEip2930 {
+        chain_id: tx.chain_id.unwrap_or(Chain::ArbitrumOne.chain_id().0),
+        nonce: tx.nonce?,
+        gas_price: tx.gas_price?,
+        gas_limit: tx.gas?,
+        to: tx.to.map_or(TxKind::Create, TxKind::Call),
+        value: tx.value?,
+        access_list: build_alloy_access_list(tx.access_list.as_deref()),
+        input: Bytes::clone(&tx.input),
+    };
+    let sig = Signature::new(tx.r?, tx.s?, resolve_typed_y_parity(tx)?);
+    Some(TxEnvelope::Eip2930(Signed::new_unhashed(inner, sig)).encoded_2718())
+}
+
+fn reconstruct_eip1559_envelope(tx: &NitroRpcTransaction) -> Option<Vec<u8>> {
+    let inner = TxEip1559 {
+        chain_id: tx.chain_id.unwrap_or(Chain::ArbitrumOne.chain_id().0),
+        nonce: tx.nonce?,
+        gas_limit: tx.gas?,
+        max_fee_per_gas: tx.max_fee_per_gas?,
+        max_priority_fee_per_gas: tx.max_priority_fee_per_gas?,
+        to: tx.to.map_or(TxKind::Create, TxKind::Call),
+        value: tx.value?,
+        access_list: build_alloy_access_list(tx.access_list.as_deref()),
+        input: Bytes::clone(&tx.input),
+    };
+    let sig = Signature::new(tx.r?, tx.s?, resolve_typed_y_parity(tx)?);
+    Some(TxEnvelope::Eip1559(Signed::new_unhashed(inner, sig)).encoded_2718())
+}
+
+fn reconstruct_eip4844_envelope(tx: &NitroRpcTransaction) -> Option<Vec<u8>> {
+    let mut blob_hashes = Vec::new();
+    if let Some(src) = &tx.blob_versioned_hashes {
+        blob_hashes.extend_from_slice(src);
+    }
+    let inner = TxEip4844 {
+        chain_id: tx.chain_id.unwrap_or(Chain::ArbitrumOne.chain_id().0),
+        nonce: tx.nonce?,
+        gas_limit: tx.gas?,
+        max_fee_per_gas: tx.max_fee_per_gas?,
+        max_priority_fee_per_gas: tx.max_priority_fee_per_gas?,
+        to: tx.to?,
+        value: tx.value?,
+        access_list: build_alloy_access_list(tx.access_list.as_deref()),
+        blob_versioned_hashes: blob_hashes,
+        max_fee_per_blob_gas: tx.max_fee_per_blob_gas?,
+        input: Bytes::clone(&tx.input),
+    };
+    let sig = Signature::new(tx.r?, tx.s?, resolve_typed_y_parity(tx)?);
+    Some(TxEnvelope::Eip4844(Signed::new_unhashed(inner.into(), sig)).encoded_2718())
+}
+
+fn reconstruct_eip7702_envelope(tx: &NitroRpcTransaction) -> Option<Vec<u8>> {
+    let auth_items = tx.authorization_list.as_deref()?;
+    let mut auth_list = Vec::with_capacity(auth_items.len());
+    for item in auth_items {
+        let auth = Authorization {
+            chain_id: item.chain_id.unwrap_or(U256::ZERO),
+            address: item.address,
+            nonce: item.nonce,
+        };
+        auth_list.push(SignedAuthorization::new_unchecked(
+            auth,
+            item.y_parity?,
+            item.r?,
+            item.s?,
+        ));
+    }
+    let inner = TxEip7702 {
+        chain_id: tx.chain_id.unwrap_or(Chain::ArbitrumOne.chain_id().0),
+        nonce: tx.nonce?,
+        gas_limit: tx.gas?,
+        max_fee_per_gas: tx.max_fee_per_gas?,
+        max_priority_fee_per_gas: tx.max_priority_fee_per_gas?,
+        to: tx.to?,
+        value: tx.value?,
+        access_list: build_alloy_access_list(tx.access_list.as_deref()),
+        authorization_list: auth_list,
+        input: Bytes::clone(&tx.input),
+    };
+    let sig = Signature::new(tx.r?, tx.s?, resolve_typed_y_parity(tx)?);
+    Some(TxEnvelope::Eip7702(Signed::new_unhashed(inner, sig)).encoded_2718())
+}
+
+fn resolve_typed_y_parity(tx: &NitroRpcTransaction) -> Option<bool> {
+    if let Some(yp) = tx.y_parity {
+        return match yp {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
+    }
+    match tx.v? {
+        0 | 27 => Some(false),
+        1 | 28 => Some(true),
+        _ => None,
+    }
+}
+
+fn build_alloy_access_list(items: Option<&[NitroRpcAccessListItem]>) -> AccessList {
+    let Some(list) = items else {
+        return AccessList::default();
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list {
+        let mut storage_keys = Vec::with_capacity(entry.storage_keys.len());
+        storage_keys.extend_from_slice(&entry.storage_keys);
+        out.push(AccessListItem {
+            address: entry.address,
+            storage_keys,
+        });
+    }
+    AccessList(out)
+}
+
+/// Builds a [`CanonicalBlockFrame`] from a fetched [`NitroRpcBlock`] and its verified receipts.
+///
+/// Enforces fail-closed completeness (`D2-15` & `D2-16`):
+/// - Every transaction must have a real hash-verified EIP-2718 raw envelope (from `tx.raw` or
+///   reconstructed from typed fields — NEVER substituted with `tx.input` calldata!).
+/// - Every transaction must have a unique matching receipt in the same block with an explicit
+///   `status` (`0` or `1`) and matching `transaction_index`.
+///
+/// # Errors
+///
+/// Returns [`NitroAdapterError::Decode`] (`E9007`) or [`NitroAdapterError::ContinuityMismatch`]
+/// (`E9003`) if receipts are missing/mismatched or any transaction lacks a valid EIP-2718 envelope.
 pub fn build_canonical_block_frame(
     block: &NitroRpcBlock,
     receipts: &[NitroRpcReceipt],
 ) -> Result<CanonicalBlockFrame, NitroAdapterError> {
+    if receipts.len() != block.transactions.len() {
+        return Err(NitroAdapterError::Decode(format!(
+            "incomplete block receipts for block {} ({:#x}): got {} receipts for {} txs",
+            block.number,
+            block.hash,
+            receipts.len(),
+            block.transactions.len()
+        )));
+    }
     let mut receipt_by_hash: HashMap<B256, &NitroRpcReceipt> =
         HashMap::with_capacity(receipts.len());
     for receipt in receipts {
-        receipt_by_hash.insert(receipt.transaction_hash, receipt);
+        if receipt.block_hash != block.hash || receipt.block_number != block.number {
+            return Err(NitroAdapterError::ContinuityMismatch {
+                chain: Chain::ArbitrumOne,
+                expected_block: block.number,
+                observed_block: receipt.block_number,
+                expected_parent: block.hash,
+                observed_parent: receipt.block_hash,
+            });
+        }
+        if receipt_by_hash
+            .insert(receipt.transaction_hash, receipt)
+            .is_some()
+        {
+            return Err(NitroAdapterError::Decode(format!(
+                "duplicate receipt for tx {:#x} in block {}",
+                receipt.transaction_hash, block.number
+            )));
+        }
     }
 
     let mut committed_txs = Vec::with_capacity(block.transactions.len());
@@ -1559,16 +2039,34 @@ pub fn build_canonical_block_frame(
                 NitroAdapterError::Decode("block transaction index exceeds u32".to_owned())
             })?,
         };
-        let receipt = receipt_by_hash.get(&tx.hash).copied();
-        let status_code = match receipt.and_then(|r| r.status) {
-            Some(0) => TxExecutionStatus::Reverted,
-            _ => TxExecutionStatus::Succeeded,
+        let Some(receipt) = receipt_by_hash.get(&tx.hash).copied() else {
+            return Err(NitroAdapterError::Decode(format!(
+                "missing receipt for tx {:#x} in block {}",
+                tx.hash, block.number
+            )));
         };
-        let gas_used = receipt.map_or(0, |r| r.gas_used);
-        let raw_eip2718 = tx
-            .raw
-            .as_ref()
-            .map_or_else(|| Bytes::clone(&tx.input), Bytes::clone);
+        if receipt.transaction_index != tx_index {
+            return Err(NitroAdapterError::Decode(format!(
+                "receipt transaction_index {} != tx_index {tx_index} for tx {:#x}",
+                receipt.transaction_index, tx.hash
+            )));
+        }
+        let status_code = match receipt.status {
+            Some(0) => TxExecutionStatus::Reverted,
+            Some(1) => TxExecutionStatus::Succeeded,
+            other => {
+                return Err(NitroAdapterError::Decode(format!(
+                    "missing or invalid receipt status {other:?} for tx {:#x}",
+                    tx.hash
+                )));
+            }
+        };
+        let raw_eip2718 = reconstruct_signed_eip2718_envelope(tx)?.ok_or_else(|| {
+            NitroAdapterError::Decode(format!(
+                "tx {:#x} missing raw EIP-2718 envelope and complete typed signing fields",
+                tx.hash
+            ))
+        })?;
         committed_txs.push(RawCommittedTx {
             tx_index,
             tx_hash: tx.hash,
@@ -1576,7 +2074,7 @@ pub fn build_canonical_block_frame(
             to: tx.to,
             raw_eip2718,
             status_code,
-            gas_used,
+            gas_used: receipt.gas_used,
         });
     }
 
@@ -1669,11 +2167,20 @@ impl NitroCanonicalReconciler {
         &self,
         block_hash: B256,
     ) -> Result<ReconciledBlock, NitroAdapterError> {
-        let (block, receipts, traces) = tokio::try_join!(
+        let (mut block, receipts, traces) = tokio::try_join!(
             self.rpc.get_block_by_hash(block_hash),
             self.rpc.get_block_receipts(block_hash),
             self.rpc.debug_trace_block_prestate_diff(block_hash),
         )?;
+
+        // D2-15: Ensure every tx carries a real hash-verified EIP-2718 raw envelope via typed
+        // reconstruction or `eth_getRawTransactionByHash` fallback (never substituting `tx.input`).
+        for tx in &mut block.transactions {
+            if reconstruct_signed_eip2718_envelope(tx)?.is_none() {
+                let raw = self.rpc.get_raw_transaction_by_hash(tx.hash).await?;
+                tx.raw = Some(raw);
+            }
+        }
 
         let frame = build_canonical_block_frame(&block, &receipts)?;
         let (diff, summary) = convert_prestate_traces_to_bundle_diff(
@@ -1690,8 +2197,12 @@ impl NitroCanonicalReconciler {
         })
     }
 
-    /// Reconciles `block_hash`, checks continuity against the retained canonical window, and emits
-    /// either [`ChainFeedEvent::CanonicalCommitted`] or [`ChainFeedEvent::CanonicalReorged`].
+    /// Reconciles `block_hash`, checks continuity against the retained canonical window, and emits:
+    /// - `Ok(None)` for idempotent duplicate heads / already-committed canonical blocks (`D2-17`).
+    /// - `Ok(Some((ChainFeedEvent::CanonicalCommitted, summary)))` for single-block advances AND
+    ///   contiguous multi-block forward catch-up batches where the current tip is a direct ancestor.
+    /// - `Ok(Some((ChainFeedEvent::CanonicalReorged, summary)))` ONLY when at least one previously
+    ///   committed canonical block was actually orphaned (`!reverted_blocks.is_empty()`).
     ///
     /// # Errors
     ///
@@ -1700,7 +2211,12 @@ impl NitroCanonicalReconciler {
     pub async fn reconcile_and_build_event(
         &mut self,
         block_hash: B256,
-    ) -> Result<(ChainFeedEvent, ReconciliationSummary), NitroAdapterError> {
+    ) -> Result<Option<(ChainFeedEvent, ReconciliationSummary)>, NitroAdapterError> {
+        // D2-17: Exact duplicate head or already-committed canonical block -> idempotent no-op!
+        if self.canonical_window.iter().any(|b| b.hash == block_hash) {
+            return Ok(None);
+        }
+
         let reconciled = self.reconcile_block(block_hash).await?;
         let target_ref = reconciled.frame.header;
 
@@ -1711,8 +2227,12 @@ impl NitroCanonicalReconciler {
                 blocks: vec![reconciled.frame],
                 diff: Arc::new(reconciled.diff),
             };
-            return Ok((event, reconciled.summary));
+            return Ok(Some((event, reconciled.summary)));
         };
+
+        if target_ref.number == current_tip.number && target_ref.hash == current_tip.hash {
+            return Ok(None);
+        }
 
         // Fast path: contiguous child of current canonical tip.
         let expected_next = current_tip.number.saturating_add(1);
@@ -1723,10 +2243,24 @@ impl NitroCanonicalReconciler {
                 blocks: vec![reconciled.frame],
                 diff: Arc::new(reconciled.diff),
             };
-            return Ok((event, reconciled.summary));
+            return Ok(Some((event, reconciled.summary)));
         }
 
-        // Reorg path: walk parent hashes until locating a common ancestor inside canonical_window.
+        // Ancestry walk: locate common ancestor inside canonical_window (supports BOTH forward
+        // multi-block catch-up batches AND genuine reorgs!).
+        let (ancestor_idx, mut branch_reversed) = self
+            .walk_to_common_ancestor(reconciled, current_tip, expected_next)
+            .await?;
+        self.apply_ancestor_branch(ancestor_idx, &mut branch_reversed)
+    }
+
+    async fn walk_to_common_ancestor(
+        &self,
+        reconciled: ReconciledBlock,
+        current_tip: BlockRef,
+        expected_next: u64,
+    ) -> Result<(usize, Vec<ReconciledBlock>), NitroAdapterError> {
+        let target_ref = reconciled.frame.header;
         let mut branch_reversed = vec![reconciled];
         let mut cursor_parent = target_ref.parent_hash;
         let mut common_ancestor_pos = self
@@ -1753,7 +2287,14 @@ impl NitroCanonicalReconciler {
                 observed_parent: target_ref.parent_hash,
             });
         };
+        Ok((ancestor_idx, branch_reversed))
+    }
 
+    fn apply_ancestor_branch(
+        &mut self,
+        ancestor_idx: usize,
+        branch_reversed: &mut Vec<ReconciledBlock>,
+    ) -> Result<Option<(ChainFeedEvent, ReconciliationSummary)>, NitroAdapterError> {
         let keep_len = ancestor_idx.saturating_add(1);
         let mut reverted_blocks = Vec::new();
         while self.canonical_window.len() > keep_len {
@@ -1768,7 +2309,7 @@ impl NitroCanonicalReconciler {
         let mut diffs = Vec::with_capacity(branch_reversed.len());
         let mut tip_summary = None;
 
-        for blk in branch_reversed {
+        for blk in branch_reversed.drain(..) {
             self.push_canonical_ref(blk.frame.header);
             committed_blocks.push(blk.frame);
             diffs.push(blk.diff);
@@ -1779,13 +2320,23 @@ impl NitroCanonicalReconciler {
         let summary = tip_summary.ok_or_else(|| {
             NitroAdapterError::Decode("empty replacement branch during Nitro reorg".to_owned())
         })?;
-        let event = ChainFeedEvent::CanonicalReorged {
-            chain: Chain::ArbitrumOne,
-            reverted_blocks,
-            committed_blocks,
-            new_diff: Arc::new(merged_diff),
+        // D2-17: Forward catch-up where `current_tip` is a direct ancestor (`reverted_blocks` is
+        // empty) MUST emit `CanonicalCommitted` in ascending order, NEVER `CanonicalReorged`!
+        let event = if reverted_blocks.is_empty() {
+            ChainFeedEvent::CanonicalCommitted {
+                chain: Chain::ArbitrumOne,
+                blocks: committed_blocks,
+                diff: Arc::new(merged_diff),
+            }
+        } else {
+            ChainFeedEvent::CanonicalReorged {
+                chain: Chain::ArbitrumOne,
+                reverted_blocks,
+                committed_blocks,
+                new_diff: Arc::new(merged_diff),
+            }
         };
-        Ok((event, summary))
+        Ok(Some((event, summary)))
     }
 
     fn push_canonical_ref(&mut self, block: BlockRef) {
@@ -2428,6 +2979,7 @@ mod tests {
                 transaction_index: Some(0),
                 raw: None,
                 input: Bytes::new(),
+                ..NitroRpcTransaction::default()
             },
             NitroRpcTransaction {
                 hash: B256::repeat_byte(0x02),
@@ -2437,6 +2989,7 @@ mod tests {
                 transaction_index: Some(1),
                 raw: None,
                 input: Bytes::new(),
+                ..NitroRpcTransaction::default()
             },
         ];
         let receipts = vec![
@@ -2565,5 +3118,346 @@ mod tests {
                 .expect("destroyed slot"),
             U256::ZERO
         );
+    }
+
+    #[test]
+    fn reconstructs_signed_eip2718_without_raw_field_and_never_substitutes_calldata() {
+        let to_addr = address!("0x2222222222222222222222222222222222222222");
+        let calldata = Bytes::from_static(&[0xa9, 0x05, 0x9c, 0xbb, 0x11, 0x22]);
+        let r = U256::from(0x1234_5678u64);
+        let s = U256::from(0x8765_4321u64);
+        let inner = TxEip1559 {
+            chain_id: Chain::ArbitrumOne.chain_id().0,
+            nonce: 42,
+            gas_limit: 120_000,
+            max_fee_per_gas: 200_000_000,
+            max_priority_fee_per_gas: 10_000_000,
+            to: TxKind::Call(to_addr),
+            value: U256::from(1_000_000u64),
+            access_list: AccessList::default(),
+            input: Bytes::clone(&calldata),
+        };
+        let env = TxEnvelope::Eip1559(Signed::new_unhashed(inner, Signature::new(r, s, true)));
+        let expected_raw = Bytes::from(env.encoded_2718());
+        let expected_hash = keccak256(expected_raw.as_ref());
+
+        // Block tx WITHOUT `raw` field but WITH typed EIP-1559 fields -> reconstructs exact envelope!
+        let rpc_tx = NitroRpcTransaction {
+            hash: expected_hash,
+            from: address!("0x1111111111111111111111111111111111111111"),
+            to: Some(to_addr),
+            tx_type: Some(0x02),
+            transaction_index: Some(0),
+            raw: None,
+            input: Bytes::clone(&calldata),
+            nonce: Some(42),
+            gas: Some(120_000),
+            max_fee_per_gas: Some(200_000_000),
+            max_priority_fee_per_gas: Some(10_000_000),
+            value: Some(U256::from(1_000_000u64)),
+            chain_id: Some(Chain::ArbitrumOne.chain_id().0),
+            y_parity: Some(1),
+            r: Some(r),
+            s: Some(s),
+            ..NitroRpcTransaction::default()
+        };
+        let block_hash = B256::repeat_byte(0x55);
+        let block = NitroRpcBlock {
+            number: 300_000_001,
+            hash: block_hash,
+            parent_hash: B256::repeat_byte(0x54),
+            state_root: B256::repeat_byte(0x99),
+            timestamp: 1_800_000_000,
+            base_fee_per_gas: Some(100_000_000),
+            excess_blob_gas: Some(0),
+            mix_hash: Some(B256::repeat_byte(0x77)),
+            l1_block_number: Some(22_000_000),
+            transactions: vec![rpc_tx],
+        };
+        let receipt = NitroRpcReceipt {
+            transaction_hash: expected_hash,
+            transaction_index: 0,
+            block_number: 300_000_001,
+            block_hash,
+            status: Some(1),
+            gas_used: 55_000,
+            logs: Vec::new(),
+        };
+        let frame = build_canonical_block_frame(&block, core::slice::from_ref(&receipt))
+            .expect("typed EIP-1559 tx without raw must reconstruct valid EIP-2718 bytes");
+        assert_eq!(frame.transactions.len(), 1);
+        let first_tx = frame.transactions.first().expect("one tx");
+        assert_eq!(first_tx.raw_eip2718, expected_raw);
+        assert_ne!(
+            first_tx.raw_eip2718, calldata,
+            "raw_eip2718 must NEVER be raw calldata"
+        );
+
+        // Missing both `raw` AND typed signing fields -> fails closed with E9007!
+        let incomplete_block = NitroRpcBlock {
+            transactions: vec![NitroRpcTransaction {
+                hash: expected_hash,
+                from: address!("0x1111111111111111111111111111111111111111"),
+                to: Some(to_addr),
+                tx_type: Some(0x02),
+                transaction_index: Some(0),
+                raw: None,
+                input: calldata,
+                ..NitroRpcTransaction::default()
+            }],
+            ..block
+        };
+        let err = build_canonical_block_frame(&incomplete_block, &[receipt])
+            .expect_err("missing raw & typed fields must fail closed");
+        assert_eq!(err.diag_code(), DiagCode::E9007);
+    }
+
+    #[test]
+    fn rejects_missing_receipts_and_missing_or_empty_traces_fail_closed() {
+        let block_number = 300_000_010u64;
+        let block_hash = B256::repeat_byte(0xcd);
+        let stylus_addr = Address::repeat_byte(0x57);
+        let (txs, receipts) = build_stylus_txs_and_receipts(block_number, block_hash, stylus_addr);
+        let traces = build_stylus_traces(
+            stylus_addr,
+            Address::repeat_byte(0x88),
+            Address::repeat_byte(0x99),
+            &Bytes::from_static(&[0xEF, 0xF0, 0x00, 0x01]),
+        );
+
+        // 1. Missing receipt -> E9007 fail closed!
+        let missing_receipt_err = convert_prestate_traces_to_bundle_diff(
+            block_number,
+            block_hash,
+            &txs,
+            receipts.get(..1).expect("first receipt"),
+            &traces,
+        )
+        .expect_err("missing receipt must fail closed");
+        assert_eq!(missing_receipt_err.diag_code(), DiagCode::E9007);
+
+        // 2. Missing trace entry -> E9007 fail closed!
+        let missing_trace_err = convert_prestate_traces_to_bundle_diff(
+            block_number,
+            block_hash,
+            &txs,
+            &receipts,
+            traces.get(..1).expect("first trace"),
+        )
+        .expect_err("missing trace must fail closed");
+        assert_eq!(missing_trace_err.diag_code(), DiagCode::E9007);
+
+        // 3. Trace with `result: None` -> E9007 fail closed (never silently skipped)!
+        let mut null_result_traces = traces;
+        if let Some(second) = null_result_traces.get_mut(1) {
+            second.result = None;
+        }
+        let null_res_err = convert_prestate_traces_to_bundle_diff(
+            block_number,
+            block_hash,
+            &txs,
+            &receipts,
+            &null_result_traces,
+        )
+        .expect_err("trace with result=None must fail closed");
+        assert_eq!(null_res_err.diag_code(), DiagCode::E9007);
+
+        // 4. Receipt missing explicit status in build_canonical_block_frame -> E9007 fail closed!
+        let raw_tx = Bytes::from_static(&[0x64, 0x01, 0x02]);
+        let tx_hash = keccak256(&raw_tx);
+        let block = NitroRpcBlock {
+            number: block_number,
+            hash: block_hash,
+            parent_hash: B256::repeat_byte(0xcc),
+            state_root: B256::repeat_byte(0xee),
+            timestamp: 1_800_000_010,
+            base_fee_per_gas: Some(100_000_000),
+            excess_blob_gas: Some(0),
+            mix_hash: Some(B256::ZERO),
+            l1_block_number: None,
+            transactions: vec![NitroRpcTransaction {
+                hash: tx_hash,
+                from: Address::repeat_byte(0x10),
+                to: Some(stylus_addr),
+                tx_type: Some(0x64),
+                transaction_index: Some(0),
+                raw: Some(raw_tx),
+                input: Bytes::new(),
+                ..NitroRpcTransaction::default()
+            }],
+        };
+        let mut no_status_receipt = receipts.first().expect("first receipt").clone();
+        no_status_receipt.transaction_hash = tx_hash;
+        no_status_receipt.status = None;
+        let status_err = build_canonical_block_frame(&block, &[no_status_receipt])
+            .expect_err("missing receipt status must fail closed");
+        assert_eq!(status_err.diag_code(), DiagCode::E9007);
+    }
+
+    async fn spawn_reorg_mock_rpc(
+        blocks_map: HashMap<String, (u64, B256, B256)>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind rpc");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..40usize {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let blocks_ref = blocks_map.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let req_str = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                    let Some((_, body)) = req_str.split_once("\r\n\r\n") else {
+                        return;
+                    };
+                    let Ok(v): Result<serde_json::Value, _> = serde_json::from_str(body) else {
+                        return;
+                    };
+                    let id = v.get("id").and_then(serde_json::Value::as_u64).unwrap_or(1);
+                    let method = v
+                        .get("method")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let hash_arg = v
+                        .get("params")
+                        .and_then(|p| p.get(0))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let result = match method {
+                        "eth_getBlockByHash" => {
+                            let (num, h, parent) = blocks_ref
+                                .get(hash_arg)
+                                .copied()
+                                .expect("known mock block hash");
+                            serde_json::json!({
+                                "number": format!("0x{num:x}"),
+                                "hash": format!("{h:#x}"),
+                                "parentHash": format!("{parent:#x}"),
+                                "stateRoot": format!("{:#x}", B256::repeat_byte(0xaa)),
+                                "timestamp": format!("0x{:x}", 1_800_000_000u64.saturating_add(num)),
+                                "baseFeePerGas": "0x5f5e100",
+                                "transactions": []
+                            })
+                        }
+                        "eth_getBlockReceipts" | "debug_traceBlockByHash" => serde_json::json!([]),
+                        _ => serde_json::Value::Null,
+                    };
+                    let resp_body = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result
+                    })
+                    .to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+        (addr, server)
+    }
+
+    #[tokio::test]
+    async fn reconciler_distinguishes_duplicate_head_forward_catchup_and_genuine_reorg() {
+        let h100 = B256::repeat_byte(0x10);
+        let h101 = B256::repeat_byte(0x11);
+        let h102 = B256::repeat_byte(0x12);
+        let h103 = B256::repeat_byte(0x13);
+        let h102_fork = B256::repeat_byte(0x22);
+        let h103_fork = B256::repeat_byte(0x23);
+
+        let blocks_map: HashMap<String, (u64, B256, B256)> = HashMap::from([
+            (format!("{h101:#x}"), (101, h101, h100)),
+            (format!("{h102:#x}"), (102, h102, h101)),
+            (format!("{h103:#x}"), (103, h103, h102)),
+            (format!("{h102_fork:#x}"), (102, h102_fork, h101)),
+            (format!("{h103_fork:#x}"), (103, h103_fork, h102_fork)),
+        ]);
+        let (addr, server) = spawn_reorg_mock_rpc(blocks_map).await;
+
+        let rpc = NitroRpcClient::new(
+            NitroRpcConfig::local(&format!("http://{addr}")).expect("local rpc cfg"),
+        )
+        .expect("rpc client");
+        let mut reconciler = NitroCanonicalReconciler::new(rpc, 16);
+        reconciler.seed_canonical_tip(BlockRef {
+            chain: Chain::ArbitrumOne,
+            number: 100,
+            hash: h100,
+            parent_hash: B256::repeat_byte(0x09),
+            state_root: B256::repeat_byte(0xaa),
+            timestamp: 1_800_000_100,
+        });
+
+        // 1. Exact duplicate head -> idempotent Ok(None)!
+        assert!(
+            reconciler
+                .reconcile_and_build_event(h100)
+                .await
+                .expect("duplicate head ok")
+                .is_none()
+        );
+
+        // 2. Skipped forward notification (100 -> 103) -> CanonicalCommitted [101, 102, 103], NEVER reorg!
+        let (catchup_ev, catchup_sum) = reconciler
+            .reconcile_and_build_event(h103)
+            .await
+            .expect("forward catch-up ok")
+            .expect("must emit CanonicalCommitted");
+        assert_eq!(catchup_sum.block_number, 103);
+        let ChainFeedEvent::CanonicalCommitted { blocks, .. } = catchup_ev else {
+            assert!(
+                matches!(catchup_ev, ChainFeedEvent::CanonicalCommitted { .. }),
+                "expected CanonicalCommitted for forward catch-up, got {catchup_ev:?}"
+            );
+            return;
+        };
+        let nums: Vec<u64> = blocks.iter().map(|b| b.header.number).collect();
+        assert_eq!(nums, vec![101, 102, 103]);
+
+        // Duplicate tip 103 -> Ok(None)!
+        assert!(
+            reconciler
+                .reconcile_and_build_event(h103)
+                .await
+                .expect("dup 103 ok")
+                .is_none()
+        );
+
+        // 3. Genuine reorg (102', 103' branching off 101) -> CanonicalReorged with non-empty reverted [102, 103]!
+        let (reorg_ev, reorg_sum) = reconciler
+            .reconcile_and_build_event(h103_fork)
+            .await
+            .expect("reorg ok")
+            .expect("must emit CanonicalReorged");
+        assert_eq!(reorg_sum.block_hash, h103_fork);
+        let ChainFeedEvent::CanonicalReorged {
+            reverted_blocks,
+            committed_blocks,
+            ..
+        } = reorg_ev
+        else {
+            assert!(
+                matches!(reorg_ev, ChainFeedEvent::CanonicalReorged { .. }),
+                "expected CanonicalReorged, got {reorg_ev:?}"
+            );
+            return;
+        };
+        let rev_hashes: Vec<B256> = reverted_blocks.iter().map(|b| b.hash).collect();
+        let com_hashes: Vec<B256> = committed_blocks.iter().map(|b| b.header.hash).collect();
+        assert_eq!(rev_hashes, vec![h102, h103]);
+        assert_eq!(com_hashes, vec![h102_fork, h103_fork]);
+
+        server.abort();
     }
 }

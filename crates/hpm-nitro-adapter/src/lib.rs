@@ -72,20 +72,22 @@ pub use decode::{
 };
 pub use error::NitroAdapterError;
 pub use feed::{
-    DEFAULT_FEED_CONNECT_TIMEOUT, DEFAULT_FEED_EVENT_CAPACITY, DEFAULT_FEED_READ_TIMEOUT,
-    DEFAULT_MAX_WS_FRAME_BYTES, DEFAULT_NITRO_FEED_URL, DEFAULT_RECONNECT_INITIAL_BACKOFF,
-    DEFAULT_RECONNECT_MAX_BACKOFF, NITRO_HEADER_CHAIN_ID, NITRO_HEADER_FEED_CLIENT_VERSION,
-    NitroFeedClient, NitroFeedConfig, NitroFeedSourceKind, NitroFeedTelemetry,
-    NitroFeedTelemetrySnapshot, compute_preconf_payload_id,
+    CanonicalSyncReason, DEFAULT_FEED_CONNECT_TIMEOUT, DEFAULT_FEED_EVENT_CAPACITY,
+    DEFAULT_FEED_READ_TIMEOUT, DEFAULT_MAX_WS_FRAME_BYTES, DEFAULT_NITRO_FEED_URL,
+    DEFAULT_RECONNECT_INITIAL_BACKOFF, DEFAULT_RECONNECT_MAX_BACKOFF, NITRO_HEADER_CHAIN_ID,
+    NITRO_HEADER_FEED_CLIENT_VERSION, NitroFeedClient, NitroFeedConfig, NitroFeedSourceKind,
+    NitroFeedTelemetry, NitroFeedTelemetrySnapshot, NitroPreconfSyncState,
+    compute_preconf_payload_id,
 };
 pub use reconcile::{
     ARBOS_STATE_ADDRESS, DEFAULT_MAX_REORG_DEPTH, DEFAULT_NITRO_RPC_CONNECT_TIMEOUT,
     DEFAULT_NITRO_RPC_REQUEST_TIMEOUT, DEFAULT_NITRO_RPC_URL, NitroCanonicalReconciler,
-    NitroEndpointPolicy, NitroRpcBlock, NitroRpcBlockHeader, NitroRpcClient, NitroRpcConfig,
-    NitroRpcLog, NitroRpcReceipt, NitroRpcStateBridge, NitroRpcTransaction, NitroStateBridgeGuard,
-    PrestateAccountState, PrestateDiffFrame, PrestateTxTraceEntry, ReconciledBlock,
-    ReconciliationSummary, STYLUS_WASM_PREFIX, StylusContractMutation, build_canonical_block_frame,
+    NitroEndpointPolicy, NitroRpcAccessListItem, NitroRpcAuthorizationItem, NitroRpcBlock,
+    NitroRpcBlockHeader, NitroRpcClient, NitroRpcConfig, NitroRpcLog, NitroRpcReceipt,
+    NitroRpcStateBridge, NitroRpcTransaction, NitroStateBridgeGuard, PrestateAccountState,
+    PrestateDiffFrame, PrestateTxTraceEntry, ReconciledBlock, ReconciliationSummary,
+    STYLUS_WASM_PREFIX, StylusContractMutation, build_canonical_block_frame,
     convert_prestate_traces_to_bundle_diff, is_arbitrum_system_tx_type, is_arbos_precompile,
-    is_stylus_wasm_bytecode, merge_bundle_diffs, redact_url_for_debug,
-    validate_local_nitro_rpc_url, validate_local_nitro_ws_url,
+    is_stylus_wasm_bytecode, merge_bundle_diffs, reconstruct_signed_eip2718_envelope,
+    redact_url_for_debug, validate_local_nitro_rpc_url, validate_local_nitro_ws_url,
 };

@@ -63,8 +63,9 @@ pub const ARBITRUM_BLOCK_INTERVAL_MS: u64 = 250;
 /// Post-Timeboost Arbitrum One PGA ordering round interval in milliseconds (`125 ms`).
 pub const ARBITRUM_PGA_ROUND_INTERVAL_MS: u64 = 125;
 
-/// Domain-separation prefix hashed into Arbitrum Nitro Feed v2 sequencer message digests.
-pub const NITRO_FEED_V2_DOMAIN: &[u8] = b"Arbitrum Feed item:";
+/// Domain-separation prefix hashed into Arbitrum Nitro Feed v2 sequencer message digests
+/// (`OffchainLabs/nitro/broadcaster/message/message.go`: `uniquifyingPrefix`).
+pub const NITRO_FEED_V2_DOMAIN: &[u8] = b"Arbitrum Nitro Feed:";
 
 /// Maximum valid Nitro Brotli compression quality level (`0..=11`).
 pub const MAX_NITRO_BROTLI_LEVEL: u8 = 11;
@@ -112,10 +113,11 @@ pub struct ConfirmedSequenceNumberMessage {
 
 /// One sequenced Arbitrum Nitro broadcast item with metadata and optional ECDSA signature.
 ///
-/// Accepts both canonical Go Nitro nested JSON
-/// (`{"sequenceNumber": ..., "message": {"message": {"header": ..., "l2Msg": ...}, "delayedMessagesRead": ...}, "signature": ...}`)
-/// and flattened `SPEC-14` shorthand JSON
-/// (`{"sequenceNumber": ..., "message": {"header": ..., "l2Msg": ...}, "delayedMessagesRead": ..., "signature": ...}`).
+/// Matches upstream Go Nitro `broadcaster/message/message.go` (`BroadcastFeedMessage`):
+/// - Serializes the ECDSA signature under canonical `"signatureV2"`.
+/// - Deserializes both canonical `"signatureV2"` and legacy `"signature"` fields, plus optional
+///   `"blockHash"` and `"blockMetadata"`, in either nested Go Nitro JSON or flattened `SPEC-14`
+///   shorthand JSON.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BroadcastFeedMessage {
     /// Strictly contiguous zero-gap sequencer message index.
@@ -123,12 +125,25 @@ pub struct BroadcastFeedMessage {
     pub sequence_number: u64,
     /// Incoming L1/L2 message paired with its monotonic delayed inbox read counter.
     pub message: MessageWithMetadata,
-    /// Optional base64-encoded (or `0x`-hex) 65-byte secp256k1 sequencer signature (`r || s || v`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional base64-encoded (or `0x`-hex) 65-byte secp256k1 sequencer signature (`r || s || v`,
+    /// wire field `"signatureV2"`).
+    #[serde(rename = "signatureV2", skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// Optional L2 block hash included in Go Nitro `SignatureHash` when present.
+    #[serde(default, rename = "blockHash", skip_serializing_if = "Option::is_none")]
+    pub block_hash: Option<B256>,
+    /// Optional L2 block metadata bytes included in Go Nitro `SignatureHash` when non-empty.
+    #[serde(
+        default,
+        rename = "blockMetadata",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_bytes_base64"
+    )]
+    pub block_metadata: Option<Bytes>,
 }
 
-/// Intermediate wire helper supporting both Go Nitro nested and flattened `SPEC-14` JSON shapes.
+/// Intermediate wire helper supporting canonical Go Nitro (`signatureV2`, `blockHash`,
+/// `blockMetadata`), legacy (`signature`), and flattened `SPEC-14` JSON shapes.
 #[derive(Deserialize)]
 struct BroadcastFeedMessageWire {
     #[serde(rename = "sequenceNumber")]
@@ -136,8 +151,18 @@ struct BroadcastFeedMessageWire {
     message: MessageOrIncomingWire,
     #[serde(default, rename = "delayedMessagesRead")]
     delayed_messages_read: Option<u64>,
+    #[serde(default, rename = "signatureV2")]
+    signature_v2: Option<String>,
     #[serde(default)]
     signature: Option<String>,
+    #[serde(default, rename = "blockHash")]
+    block_hash: Option<B256>,
+    #[serde(
+        default,
+        rename = "blockMetadata",
+        deserialize_with = "deserialize_optional_bytes_flexible"
+    )]
+    block_metadata: Option<Bytes>,
 }
 
 #[derive(Deserialize)]
@@ -163,9 +188,48 @@ impl<'de> Deserialize<'de> for BroadcastFeedMessage {
         Ok(Self {
             sequence_number: wire.sequence_number,
             message,
-            signature: wire.signature,
+            signature: wire.signature_v2.or(wire.signature),
+            block_hash: wire.block_hash,
+            block_metadata: wire.block_metadata,
         })
     }
+}
+
+#[expect(
+    clippy::ref_option,
+    reason = "serde serialize_with requires &Option<T> parameter signature"
+)]
+fn serialize_optional_bytes_base64<S>(val: &Option<Bytes>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match val {
+        Some(bytes) => serializer.serialize_str(&BASE64_STANDARD.encode(bytes.as_ref())),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn deserialize_optional_bytes_flexible<'de, D>(deserializer: D) -> Result<Option<Bytes>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    let Some(raw) = opt else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Some(Bytes::new()));
+    }
+    if let Some(hex_body) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        let decoded = hex::decode(hex_body).map_err(de::Error::custom)?;
+        return Ok(Some(Bytes::from(decoded)));
+    }
+    let decoded = BASE64_STANDARD.decode(trimmed).map_err(de::Error::custom)?;
+    Ok(Some(Bytes::from(decoded)))
 }
 
 /// Arbitrum Nitro `MessageWithMetadata` pairing an [`L1IncomingMessage`] with the delayed L1-to-L2
@@ -222,27 +286,30 @@ impl L1IncomingMessageHeader {
     }
 }
 
-/// Arbitrum Nitro `L1MessageType` discriminants carried in [`L1IncomingMessageHeader::kind`].
+/// Arbitrum Nitro `L1MessageType` discriminants carried in [`L1IncomingMessageHeader::kind`]
+/// (aligned 1:1 with upstream Go Nitro `arbos/arbostypes/incomingmessage.go`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum L1MessageKind {
     /// Standard sequencer L2 message (`3`) whose `l2Msg` starts with an [`L2MessageKind`] tag.
     L2Message,
-    /// L1-funded L2 contract/user call (`4`).
-    L2FundedByL1,
-    /// Explicit `ArbOS` end-of-block marker (`7`).
+    /// Explicit `ArbOS` end-of-block marker (`6`, `L1MessageType_EndOfBlock`).
     EndOfBlock,
-    /// Delayed L1-to-L2 retryable ticket submission (`9`).
+    /// L1-funded L2 contract/user call (`7`, `L1MessageType_L2FundedByL1`).
+    L2FundedByL1,
+    /// Rollup event system message (`8`, `L1MessageType_RollupEvent`).
+    RollupEvent,
+    /// Delayed L1-to-L2 retryable ticket submission (`9`, `L1MessageType_SubmitRetryable`).
     SubmitRetryable,
-    /// Sequencer batch used for gas estimation (`10`).
+    /// Sequencer batch used for gas estimation (`10`, `L1MessageType_BatchForGasEstimation`).
     BatchForGasEstimation,
-    /// Chain initialization system message (`11`).
+    /// Chain initialization system message (`11`, `L1MessageType_Initialize`).
     Initialize,
-    /// Delayed L1-to-L2 ETH deposit (`12`).
+    /// Delayed L1-to-L2 ETH deposit (`12`, `L1MessageType_EthDeposit`).
     EthDeposit,
-    /// `ArbOS` batch posting fee report (`13`).
+    /// `ArbOS` batch posting fee report (`13`, `L1MessageType_BatchPostingReport`).
     BatchPostingReport,
-    /// Explicit invalid-message tombstone (`14`).
+    /// Explicit invalid-message tombstone (`0xff`, `L1MessageType_Invalid`).
     Invalid,
     /// Unrecognized future `ArbOS` L1 message kind.
     Unknown(u8),
@@ -254,14 +321,15 @@ impl L1MessageKind {
     pub const fn from_u8(raw: u8) -> Self {
         match raw {
             3 => Self::L2Message,
-            4 => Self::L2FundedByL1,
-            7 => Self::EndOfBlock,
+            6 => Self::EndOfBlock,
+            7 => Self::L2FundedByL1,
+            8 => Self::RollupEvent,
             9 => Self::SubmitRetryable,
             10 => Self::BatchForGasEstimation,
             11 => Self::Initialize,
             12 => Self::EthDeposit,
             13 => Self::BatchPostingReport,
-            14 => Self::Invalid,
+            0xff => Self::Invalid,
             other => Self::Unknown(other),
         }
     }
@@ -271,14 +339,15 @@ impl L1MessageKind {
     pub const fn as_u8(self) -> u8 {
         match self {
             Self::L2Message => 3,
-            Self::L2FundedByL1 => 4,
-            Self::EndOfBlock => 7,
+            Self::EndOfBlock => 6,
+            Self::L2FundedByL1 => 7,
+            Self::RollupEvent => 8,
             Self::SubmitRetryable => 9,
             Self::BatchForGasEstimation => 10,
             Self::Initialize => 11,
             Self::EthDeposit => 12,
             Self::BatchPostingReport => 13,
-            Self::Invalid => 14,
+            Self::Invalid => 0xff,
             Self::Unknown(raw) => raw,
         }
     }
@@ -987,8 +1056,17 @@ pub fn compress_brotli_nitro(raw: &[u8], quality: u8) -> Result<Bytes, NitroAdap
     Ok(Bytes::from(out))
 }
 
-/// Computes the canonical signing digest for a Nitro [`BroadcastFeedMessage`] with zero heap
-/// allocations via streaming [`Keccak256`].
+/// Computes the canonical signing digest for a Nitro [`BroadcastFeedMessage`].
+///
+/// Matches upstream Go Nitro `broadcaster/message/message.go`
+/// (`BroadcastFeedMessage.SignatureHash(chainId)`) with zero heap allocations via streaming
+/// [`Keccak256`].
+///
+/// Exact byte layout hashed:
+/// `keccak256("Arbitrum Nitro Feed:" || chain_id_be64 || sequence_number_be64 || [block_hash] ||
+/// [block_metadata] || delayed_messages_read_be64 || header.kind || header.sender ||
+/// header.block_number_be64 || header.timestamp_be64 || [header.request_id] ||
+/// [minimal_be(header.base_fee_l1)] || raw_l2_msg)`.
 #[must_use]
 pub fn compute_feed_message_hash(
     chain_id: u64,
@@ -997,25 +1075,34 @@ pub fn compute_feed_message_hash(
     mode: SignatureHashMode,
 ) -> B256 {
     let header = msg.message.message.header;
-    let l2_msg_hash = keccak256(raw_l2_msg);
     let mut hasher = Keccak256::new();
     hasher.update(NITRO_FEED_V2_DOMAIN);
     hasher.update(chain_id.to_be_bytes());
     hasher.update(msg.sequence_number.to_be_bytes());
+    if let Some(block_hash) = msg.block_hash {
+        hasher.update(block_hash.as_slice());
+    }
+    if let Some(block_meta) = &msg.block_metadata
+        && !block_meta.is_empty()
+    {
+        hasher.update(block_meta.as_ref());
+    }
     hasher.update(msg.message.delayed_messages_read.to_be_bytes());
     hasher.update([header.kind]);
     hasher.update(header.sender.as_slice());
     hasher.update(header.block_number.to_be_bytes());
     hasher.update(header.timestamp.to_be_bytes());
-    match header.request_id {
-        Some(req_id) => hasher.update(req_id.as_slice()),
-        None => hasher.update(B256::ZERO.as_slice()),
+    if let Some(req_id) = header.request_id {
+        hasher.update(req_id.as_slice());
     }
-    match header.base_fee_l1 {
-        Some(base_fee) => hasher.update(base_fee.to_be_bytes::<32>()),
-        None => hasher.update(B256::ZERO.as_slice()),
+    if let Some(base_fee) = header.base_fee_l1 {
+        let be = base_fee.to_be_bytes::<32>();
+        let first_nz = be.iter().position(|&b| b != 0).unwrap_or(be.len());
+        if let Some(minimal) = be.get(first_nz..) {
+            hasher.update(minimal);
+        }
     }
-    hasher.update(l2_msg_hash.as_slice());
+    hasher.update(raw_l2_msg);
 
     let item_hash = hasher.finalize();
     match mode {
@@ -1205,6 +1292,7 @@ pub fn decode_l2_message_payload_with_recovery(
             txs.push(deposit);
         }
         other @ (L1MessageKind::EndOfBlock
+        | L1MessageKind::RollupEvent
         | L1MessageKind::BatchForGasEstimation
         | L1MessageKind::Initialize
         | L1MessageKind::BatchPostingReport
@@ -1996,6 +2084,8 @@ mod tests {
                 delayed_messages_read: delayed_read,
             },
             signature: None,
+            block_hash: None,
+            block_metadata: None,
         };
         if let Some(sk) = signer {
             let digest = compute_feed_message_hash(
@@ -2446,5 +2536,144 @@ mod tests {
         assert_eq!(first.delayed_messages_read, 42);
         assert_eq!(first.heartbeat_count, 1);
         assert_eq!(first.header.base_fee_l1, Some(U256::from(1_000_000_000u64)));
+    }
+
+    #[test]
+    fn l1_message_kinds_match_upstream_go_nitro_incomingmessage_constants() {
+        let expected = [
+            (3u8, L1MessageKind::L2Message),
+            (6u8, L1MessageKind::EndOfBlock),
+            (7u8, L1MessageKind::L2FundedByL1),
+            (8u8, L1MessageKind::RollupEvent),
+            (9u8, L1MessageKind::SubmitRetryable),
+            (10u8, L1MessageKind::BatchForGasEstimation),
+            (11u8, L1MessageKind::Initialize),
+            (12u8, L1MessageKind::EthDeposit),
+            (13u8, L1MessageKind::BatchPostingReport),
+            (0xffu8, L1MessageKind::Invalid),
+        ];
+        for (discriminant, kind) in expected {
+            assert_eq!(
+                L1MessageKind::from_u8(discriminant),
+                kind,
+                "from_u8({discriminant}) mismatch"
+            );
+            assert_eq!(kind.as_u8(), discriminant, "as_u8({kind:?}) mismatch");
+        }
+        // Previously misassigned values 4 and 14 must NOT map to L2FundedByL1 / Invalid!
+        assert_eq!(L1MessageKind::from_u8(4), L1MessageKind::Unknown(4));
+        assert_eq!(L1MessageKind::from_u8(5), L1MessageKind::Unknown(5));
+        assert_eq!(L1MessageKind::from_u8(14), L1MessageKind::Unknown(14));
+    }
+
+    #[test]
+    fn go_nitro_signature_v2_wire_format_and_exact_signature_hash_golden_vector() {
+        let sk = SigningKey::from_bytes(&[0x42u8; 32].into()).expect("signing key");
+        let signer_addr = address_from_verifying_key(sk.verifying_key()).expect("addr");
+        let chain_id = Chain::ArbitrumOne.chain_id().0;
+        let seq = 123_456u64;
+        let delayed = 789u64;
+        let block_hash = B256::repeat_byte(0xab);
+        let block_meta = Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]);
+        let sender = address!("0x1111111111111111111111111111111111111111");
+        let l1_block = 22_000_001u64;
+        let ts = 1_796_340_999u64;
+        let base_fee_l1 = U256::from(0x03b9_aca0u64); // 62_500_000 -> minimal BE = [0x03, 0xb9, 0xac, 0xa0]
+        let raw_l2_msg = [L2MessageKind::Heartbeat.as_u8()];
+
+        // Compute independent golden byte-for-byte digest per Go Nitro broadcaster/message/message.go:
+        // keccak256("Arbitrum Nitro Feed:" || chainId || seq || blockHash || blockMetadata ||
+        //           delayedMessagesRead || kind || poster || blockNumber || timestamp ||
+        //           [requestId omitted when nil] || minimalBE(baseFeeL1) || raw_l2_msg)
+        let mut expected_preimage = Vec::new();
+        expected_preimage.extend_from_slice(b"Arbitrum Nitro Feed:");
+        expected_preimage.extend_from_slice(&chain_id.to_be_bytes());
+        expected_preimage.extend_from_slice(&seq.to_be_bytes());
+        expected_preimage.extend_from_slice(block_hash.as_slice());
+        expected_preimage.extend_from_slice(block_meta.as_ref());
+        expected_preimage.extend_from_slice(&delayed.to_be_bytes());
+        expected_preimage.push(L1MessageKind::L2Message.as_u8());
+        expected_preimage.extend_from_slice(sender.as_slice());
+        expected_preimage.extend_from_slice(&l1_block.to_be_bytes());
+        expected_preimage.extend_from_slice(&ts.to_be_bytes());
+        // requestId is None -> omitted (NOT 32 zero bytes!)
+        expected_preimage.extend_from_slice(&[0x03, 0xb9, 0xac, 0xa0]); // Go (*big.Int).Bytes()
+        expected_preimage.extend_from_slice(&raw_l2_msg); // raw l2Msg directly, NOT keccak256(l2Msg)!
+        let golden_digest = keccak256(&expected_preimage);
+
+        let sig_bytes = sign_digest_65(&sk, golden_digest);
+        let sig_b64 = BASE64_STANDARD.encode(sig_bytes);
+        let meta_b64 = BASE64_STANDARD.encode(block_meta.as_ref());
+        let l2_b64 = BASE64_STANDARD.encode(raw_l2_msg);
+
+        // Parse canonical Go Nitro JSON with "signatureV2", "blockHash", and "blockMetadata"!
+        let wire_json = format!(
+            r#"{{
+                "version": 1,
+                "messages": [
+                    {{
+                        "sequenceNumber": {seq},
+                        "message": {{
+                            "message": {{
+                                "header": {{
+                                    "kind": 3,
+                                    "sender": "{sender:#x}",
+                                    "blockNumber": {l1_block},
+                                    "timestamp": {ts},
+                                    "requestId": null,
+                                    "baseFeeL1": "0x3b9aca0"
+                                }},
+                                "l2Msg": "{l2_b64}"
+                            }},
+                            "delayedMessagesRead": {delayed}
+                        }},
+                        "signatureV2": "{sig_b64}",
+                        "blockHash": "{block_hash:#x}",
+                        "blockMetadata": "{meta_b64}"
+                    }}
+                ]
+            }}"#
+        );
+
+        let parsed: BroadcastMessage =
+            serde_json::from_str(&wire_json).expect("deserialize Go Nitro signatureV2 frame");
+        let first_msg = parsed.messages.first().expect("one parsed message");
+        let computed = compute_feed_message_hash(
+            chain_id,
+            first_msg,
+            &raw_l2_msg,
+            SignatureHashMode::NitroFeedV2,
+        );
+        assert_eq!(
+            computed, golden_digest,
+            "compute_feed_message_hash must match Go Nitro SignatureHash byte-for-byte"
+        );
+        assert_eq!(first_msg.block_hash, Some(block_hash));
+        assert_eq!(first_msg.block_metadata, Some(block_meta));
+        assert_eq!(
+            first_msg.message.message.header.base_fee_l1,
+            Some(base_fee_l1)
+        );
+
+        // Verify serialization emits canonical "signatureV2" field!
+        let re_encoded = serde_json::to_string(first_msg).expect("serialize");
+        assert!(
+            re_encoded.contains("\"signatureV2\""),
+            "serialized BroadcastFeedMessage must use canonical Go Nitro field name signatureV2"
+        );
+
+        // Full NitroFrameDecoder signature verification succeeds end-to-end!
+        let mut decoder = NitroFrameDecoder::new(NitroDecoderConfig {
+            chain_id,
+            signature_verifier: Some(NitroSignatureVerifier::new(signer_addr)),
+            ..NitroDecoderConfig::default()
+        });
+        let parsed_msgs = decoder
+            .decode_json_frame(&wire_json)
+            .expect("verified Go Nitro signatureV2 frame must decode");
+        assert_eq!(parsed_msgs.len(), 1);
+        let decoded_first = parsed_msgs.first().expect("one decoded msg");
+        assert_eq!(decoded_first.sequence_number, seq);
+        assert_eq!(decoded_first.verified_signer, Some(signer_addr));
     }
 }

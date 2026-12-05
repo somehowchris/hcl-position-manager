@@ -547,7 +547,8 @@ impl ClaimGraph {
     }
 
     /// Verifies attribution conservation (`sum(held_attributions) + residual == observed_quantity`)
-    /// for EVERY custody root carrying primary held attributions, delegating directly to
+    /// for EVERY registered custody root (including unattributed roots with `total_attributed = 0`
+    /// and `rounding_residual = observed_quantity`), delegating directly to
     /// `hpm_kernel::verify_claim_attribution` when quantities fit in `u128` (and checked `U256`
     /// arithmetic for full 256-bit quantities).
     ///
@@ -570,28 +571,44 @@ impl ClaimGraph {
     fn verify_all_attributions_indexed(
         &self,
     ) -> Result<Vec<(usize, VerifiedRootAttribution)>, AccountingError> {
+        let mut results = Vec::with_capacity(self.claims.len());
         if self.attributions.is_empty() {
-            return Ok(Vec::new());
+            for (idx, claim) in self.claims.iter().enumerate() {
+                results.push((
+                    idx,
+                    VerifiedRootAttribution {
+                        root_hash: claim.root.canonical_hash(),
+                        observed_quantity: claim.observed_quantity,
+                        total_attributed: U256::ZERO,
+                        rounding_residual: claim.observed_quantity,
+                    },
+                ));
+            }
+            return Ok(results);
         }
+
         let mut per_root: BTreeMap<CustodyRootKey, Vec<U256>> = BTreeMap::new();
         for attr in &self.attributions {
             if attr.branch_mode == CustodyNodeMode::Held {
                 per_root.entry(attr.root).or_default().push(attr.quantity);
             }
         }
-        if per_root.is_empty() {
-            return Ok(Vec::new());
-        }
 
-        let mut results = Vec::with_capacity(per_root.len());
         for (idx, claim) in self.claims.iter().enumerate() {
-            let Some(items) = per_root.get(&claim.root) else {
-                continue;
-            };
+            let root_hash = claim.root.canonical_hash();
+            let items = per_root.get(&claim.root).map_or(&[][..], Vec::as_slice);
             if items.is_empty() {
+                results.push((
+                    idx,
+                    VerifiedRootAttribution {
+                        root_hash,
+                        observed_quantity: claim.observed_quantity,
+                        total_attributed: U256::ZERO,
+                        rounding_residual: claim.observed_quantity,
+                    },
+                ));
                 continue;
             }
-            let root_hash = claim.root.canonical_hash();
             if !claim.is_effectively_held() {
                 return Err(AccountingError::InvalidInput(format!(
                     "pledged or look-through custody root {root_hash} cannot carry primary Held attributions"

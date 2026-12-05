@@ -18,15 +18,14 @@
 
 use std::sync::OnceLock;
 
-use alloy_consensus::transaction::{Recovered, Transaction, TxEip4844Variant};
+use alloy_consensus::transaction::{Recovered, Transaction};
 use alloy_consensus::{TxEip1559, TxEip2930, TxLegacy};
 use alloy_eips::eip2718::Typed2718;
 use alloy_eips::eip2930::AccessList;
-use alloy_eips::eip4844::DATA_GAS_PER_BLOB;
 use alloy_primitives::{Address, Bytes, TxKind, U256};
 use base_common_flz::flz_compress_len;
 use base_common_l1_fees::L1FeeParams;
-use evm2::ethereum::{LazyTxEip7702, TxEnvelope, eip1559, eip2930, eip4844, eip7702, legacy};
+use evm2::ethereum::{LazyTxEip7702, TxEnvelope, eip1559, eip2930, eip7702, legacy};
 use evm2::evm::handler::{GasSettlement, TxHandlerHooks};
 use evm2::evm::precompile::{PrecompileOutput, PrecompileProvider};
 use evm2::evm::{PrewarmSet, TxResult};
@@ -173,34 +172,19 @@ impl OpBaseTx {
     }
 
     #[inline]
-    pub(crate) const fn as_eip4844(&self) -> Option<&TxEip4844Variant> {
-        self.envelope.as_eip4844()
-    }
-
-    #[inline]
     pub(crate) const fn as_eip7702(&self) -> Option<&LazyTxEip7702> {
         self.envelope.as_eip7702()
     }
 
-    /// Computes the maximum L2 upfront balance requirement (`gas_limit * max_fee + blob_fee_cap +
-    /// value`) mirroring Ethereum's pre-execution balance check.
+    /// Computes the maximum L2 upfront balance requirement (`gas_limit * max_fee + value`)
+    /// mirroring OP Stack / Base pre-execution balance validation (type-3 blob txs are rejected
+    /// on L2).
     #[must_use]
     pub(crate) fn max_gas_plus_value(&self) -> U256 {
         let gas_limit = U256::from(self.envelope.gas_limit());
         let max_fee = U256::from(self.envelope.max_fee_per_gas());
-        let max_gas_cost = gas_limit.saturating_mul(max_fee);
-        let blob_cost = self
-            .envelope
-            .max_fee_per_blob_gas()
-            .zip(self.envelope.blob_versioned_hashes())
-            .map_or(U256::ZERO, |(blob_fee_cap, hashes)| {
-                let blob_count = u64::try_from(hashes.len()).unwrap_or(u64::MAX);
-                U256::from(blob_count)
-                    .saturating_mul(U256::from(DATA_GAS_PER_BLOB))
-                    .saturating_mul(U256::from(blob_fee_cap))
-            });
-        max_gas_cost
-            .saturating_add(blob_cost)
+        gas_limit
+            .saturating_mul(max_fee)
             .saturating_add(self.envelope.value())
     }
 }
@@ -698,8 +682,11 @@ pub(crate) fn cached_op_base_precompile_addresses(
     &[]
 }
 
-/// Builds the OP Stack / Base `evm2` transaction registry over Ethereum types `0..=4` using
-/// [`OpBaseTxHooks`].
+/// Builds the OP Stack / Base `evm2` transaction registry over L2-supported Ethereum types
+/// (`0`, `1`, `2`, `4`) using [`OpBaseTxHooks`].
+///
+/// EIP-4844 type-3 blob transactions are intentionally omitted: Base and Optimism L2 consensus
+/// envelopes reject blob transactions.
 #[must_use]
 pub(crate) fn op_base_tx_registry(
     spec: OpBaseSpecId,
@@ -731,16 +718,6 @@ pub(crate) fn op_base_tx_registry(
             handler(
                 eip1559::prepare_with_hooks::<OpBaseEvmTypes, OpBaseTxHooks>,
                 eip1559::execute_prepared::<OpBaseEvmTypes, OpBaseTxHooks>,
-            ),
-        );
-    }
-    if base_spec.enables(SpecId::CANCUN) {
-        registry.register(
-            3,
-            OpBaseTx::as_eip4844,
-            handler(
-                eip4844::prepare_with_hooks::<OpBaseEvmTypes, OpBaseTxHooks>,
-                eip4844::execute_prepared::<OpBaseEvmTypes, OpBaseTxHooks>,
             ),
         );
     }

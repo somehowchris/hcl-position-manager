@@ -2732,6 +2732,96 @@ async fn find_tx_by_nonce_binary_searches_tx_count_and_fetches_at_most_one_full_
 }
 
 #[tokio::test]
+async fn find_tx_by_nonce_anchors_before_probing_and_fails_closed_on_negative_lookup_reorg() {
+    let chain = Chain::Base;
+    let from = Address::repeat_byte(0x88);
+    let anchor_header_calls = Arc::new(AtomicUsize::new(0));
+    let tx_count_calls = Arc::new(AtomicUsize::new(0));
+    let first_tx_count_saw_anchor = Arc::new(AtomicBool::new(false));
+
+    let (url, _) = spawn_scripted_erpc(chain, {
+        let anchor_header_calls = Arc::clone(&anchor_header_calls);
+        let tx_count_calls = Arc::clone(&tx_count_calls);
+        let first_tx_count_saw_anchor = Arc::clone(&first_tx_count_saw_anchor);
+        move |id, method, params| {
+            if method == "eth_getTransactionCount" {
+                let n = tx_count_calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 && anchor_header_calls.load(Ordering::SeqCst) >= 1 {
+                    first_tx_count_saw_anchor.store(true, Ordering::SeqCst);
+                }
+                let _block = parse_hex_u64(params.get(1).and_then(Value::as_str).unwrap()).unwrap();
+                // Simulate a stale fork view during probes returning count=5 for both bounds,
+                // which would produce an early `Ok(None)` for nonce 4 (below start) or nonce 8
+                // (at/above end) unless canonicality is re-verified against the pre-probe anchor.
+                let count: u64 = 5;
+                return rpc_result(id, json!(format!("0x{count:x}")));
+            }
+            if method == "eth_getBlockByNumber" {
+                let height =
+                    parse_hex_u64(params.first().and_then(Value::as_str).unwrap()).unwrap();
+                let call_idx = if height == 200 {
+                    anchor_header_calls.fetch_add(1, Ordering::SeqCst) + 1
+                } else {
+                    1
+                };
+                let mut resp = indexed_block(id, height, 1_700_000_000 + height * 2);
+                // First anchor call (before probing) sees hash_for_block(200);
+                // post-probe canonicality check sees a reorged block hash!
+                let hash = if height == 200 && call_idx >= 2 {
+                    B256::repeat_byte(0xdd)
+                } else {
+                    hash_for_block(height)
+                };
+                set_block_field(&mut resp, "hash", json!(hash));
+                set_block_field(
+                    &mut resp,
+                    "parentHash",
+                    json!(hash_for_block(height.saturating_sub(1))),
+                );
+                return resp;
+            }
+            rpc_error(id, -32601, method)
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+
+    // Negative lookup where `end_count <= nonce` (5 <= 8): must acquire anchor BEFORE probing and
+    // reject mid-probe reorg with `ReorgDetected` instead of returning `Ok(None)`.
+    let err_high = client
+        .find_tx_by_nonce(chain, from, 8, 100..=200)
+        .await
+        .expect_err("reorg on high-nonce negative lookup must fail closed");
+    assert!(
+        matches!(err_high, RpcError::ReorgDetected { .. }),
+        "expected ReorgDetected, got {err_high:?}"
+    );
+    assert!(
+        first_tx_count_saw_anchor.load(Ordering::SeqCst),
+        "anchor header must be fetched BEFORE any eth_getTransactionCount probe"
+    );
+
+    // Negative lookup where `start_prev_count > nonce` (5 > 4): must also fail closed on reorg.
+    anchor_header_calls.store(0, Ordering::SeqCst);
+    tx_count_calls.store(0, Ordering::SeqCst);
+    first_tx_count_saw_anchor.store(false, Ordering::SeqCst);
+    let err_low = client
+        .find_tx_by_nonce(chain, from, 4, 100..=200)
+        .await
+        .expect_err("reorg on low-nonce negative lookup must fail closed");
+    assert!(
+        matches!(err_low, RpcError::ReorgDetected { .. }),
+        "expected ReorgDetected, got {err_low:?}"
+    );
+    assert!(
+        first_tx_count_saw_anchor.load(Ordering::SeqCst),
+        "anchor header must be fetched BEFORE any eth_getTransactionCount probe"
+    );
+}
+
+#[tokio::test]
 async fn checked_log_ranges_verify_observed_block_headers_concurrently_and_fail_closed() {
     let chain = Chain::Base;
     let in_flight = Arc::new(AtomicUsize::new(0));

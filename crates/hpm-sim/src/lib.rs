@@ -96,10 +96,11 @@ pub use pipeline::{
     verify_certificate_against_bundle, verify_report_matches_certificate,
 };
 pub use replay::{
-    DEFAULT_VIEW_CALLER, DEFAULT_VIEW_CALLER_BALANCE_WEI, DEFAULT_VIEW_GAS_LIMIT,
-    Evm2ReplaySession, ReplayCallFramesMode, ReplayCommitMode, ReplayDbStats, ReplayLogsMode,
-    ReplayOptions, ReplayStopReason, ReplayTxOutcome, ReplayTxRequest, ViewCallOutput,
-    derive_subblock_overlay,
+    BlockStartSystemContext, DEFAULT_VIEW_CALLER, DEFAULT_VIEW_CALLER_BALANCE_WEI,
+    DEFAULT_VIEW_GAS_LIMIT, Evm2ReplaySession, ReplayCallFramesMode, ReplayCommitMode,
+    ReplayDbStats, ReplayLogsMode, ReplayOptions, ReplayStopReason, ReplayTxOutcome,
+    ReplayTxRequest, ViewCallOutput, derive_subblock_overlay,
+    derive_subblock_overlay_with_system_context,
 };
 
 /// Canonical schema version for simulation reports.

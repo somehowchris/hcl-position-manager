@@ -649,6 +649,9 @@ impl HpmInspector {
     }
 
     fn finish_frame<E>(&mut self, result: &MessageResultExt<E>, deployed_address: Option<Address>) {
+        if result.stop == InstrStop::MemoryLimitOOG {
+            self.budget_exceeded = true;
+        }
         if self.untracked_depth > 0 {
             self.untracked_depth = self.untracked_depth.saturating_sub(1);
             return;

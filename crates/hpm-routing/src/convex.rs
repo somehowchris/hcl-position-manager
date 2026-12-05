@@ -2174,6 +2174,22 @@ impl Stage3PathModelCache {
         materialize_split_candidate(paths, &indexed_weights, backend, iters, 0.0)
     }
 
+    /// Returns `true` iff every path in `paths` is an exact, uncapped analytical constant-product
+    /// curve (zero 17-point sampling, zero marginal interpolation, zero approximate capacity cap),
+    /// so KKT sufficiency holds on the exact true AMM curves.
+    #[must_use]
+    pub(crate) fn all_paths_exact_analytical(&self, paths: &[&CandidatePath]) -> bool {
+        !paths.is_empty()
+            && paths.iter().all(|path| {
+                self.entries
+                    .iter()
+                    .find(|entry| entry.hops == path.hops)
+                    .is_some_and(
+                        |entry| matches!(entry.cp, CachedCp::Cp(cp) if cp.max_in_cap.is_infinite()),
+                    )
+            })
+    }
+
     fn solve_kkt_from_models(
         &mut self,
         snapshot: &PoolSnapshot,

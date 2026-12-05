@@ -15,7 +15,7 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256, address, b256, keccak256};
 use axum::Json;
 use axum::extract::{Extension, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use bytes::Bytes;
 use hpm_domain::{
@@ -64,7 +64,7 @@ use crate::dto::{
     parse_chain_param, parse_execution_target_label,
 };
 use crate::error::{
-    ApiError, CustodyScanOutcome, ProblemDetailsDto, map_runtime_error,
+    ApiError, CustodyScanOutcome, ProblemDetailsDto, has_json_content_type, map_runtime_error,
     scan_json_bytes_for_forbidden_custody_field,
 };
 use crate::handlers::portfolio::is_strictly_loopback_url;
@@ -1809,6 +1809,7 @@ struct ExecuteUnsignedResponseView<'a> {
 )]
 pub async fn post_execute(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     ext: Option<Extension<TraceContext>>,
     session_ext: Option<Extension<AuthenticatedSession>>,
     custody_verified: Option<Extension<ZeroCustodyVerified>>,
@@ -1822,23 +1823,52 @@ pub async fn post_execute(
 
     // 1. HARD ZERO-CUSTODY GATE (`INV-CLI-06`): defense-in-depth alongside global POST middleware!
     //    When routed through `build_router`, `zero_custody_post_guard_middleware` has already run
-    //    the streaming `ZeroCustodyScanner` and inserted `ZeroCustodyVerified`; when invoked
-    //    directly without middleware (e.g. unit tests), scan raw bytes directly before parsing.
+    //    the streaming `ZeroCustodyScanner` and inserted `ZeroCustodyVerified` ONLY on `Clean`;
+    //    when invoked directly without middleware (e.g. unit tests), scan raw bytes directly and
+    //    fail closed unless the scanner explicitly returns `CustodyScanOutcome::Clean`.
     //    Strictly log ONLY fixed code `HPM-CUSTODY-REJECTED` — NEVER raw rejected key names!
-    if custody_verified.is_none()
-        && matches!(
-            scan_json_bytes_for_forbidden_custody_field(&body),
-            Ok(CustodyScanOutcome::ForbiddenFieldDetected)
-        )
-    {
-        state.metrics().record_zero_custody_rejection();
-        tracing::warn!(
-            error_code = "HPM-CUSTODY-REJECTED",
-            route = "/v1/execute",
-            trace_id = %trace_id,
-            "zero_custody_guard_rejected_secret_field"
-        );
-        return Err(ApiError::ZeroCustodyViolation { instance, trace_id });
+    if custody_verified.is_none() {
+        match scan_json_bytes_for_forbidden_custody_field(&body) {
+            Ok(CustodyScanOutcome::Clean) => {}
+            Ok(CustodyScanOutcome::ForbiddenFieldDetected) => {
+                state.metrics().record_zero_custody_rejection();
+                tracing::warn!(
+                    error_code = "HPM-CUSTODY-REJECTED",
+                    route = "/v1/execute",
+                    trace_id = %trace_id,
+                    "zero_custody_guard_rejected_secret_field"
+                );
+                return Err(ApiError::ZeroCustodyViolation { instance, trace_id });
+            }
+            Err(scan_err) => {
+                if !has_json_content_type(&headers) {
+                    return Err(ApiError::UnsupportedMediaType {
+                        detail: String::from(
+                            "expected request with `Content-Type: application/json`",
+                        ),
+                        instance,
+                        trace_id,
+                    });
+                }
+                return Err(ApiError::BadRequest {
+                    diag_code: DiagCode::E1003,
+                    title: "Malformed ExecuteRequest Payload",
+                    detail: format!(
+                        "request body could not be verified by zero-custody JSON scanner: {scan_err}"
+                    ),
+                    instance,
+                    trace_id,
+                });
+            }
+        }
+    }
+
+    if !has_json_content_type(&headers) {
+        return Err(ApiError::UnsupportedMediaType {
+            detail: String::from("expected request with `Content-Type: application/json`"),
+            instance,
+            trace_id,
+        });
     }
 
     let req: ExecuteRequest =

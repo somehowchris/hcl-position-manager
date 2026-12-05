@@ -7,23 +7,24 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes};
 use hashbrown::HashMap;
 use hpm_domain::{BlockRef, Chain};
 use hpm_exex_core::{
     BlockStateDeltaHeader, BundleDiffView, CanonicalBlockFrame, CanonicalStateReader,
-    ChainFeedEvent, CommittedReceiptLog, DeployedCodeDiff, DiscoveredEntityEvent,
+    ChainFeedEvent, CommittedBlockTransition, CommittedReceiptLog, DiscoveredEntityEvent,
     DiscoveredEntityKind, ExExCheckpoint, IndexerIpcEvent, ProtocolRiskSignal,
     PublishedSnapshotHeader, SentinelWatchlistSync, WatchlistAck,
 };
 use hpm_indexer::ReversibleAuxiliaryDelta;
 use hpm_pool_state::{
     AddressBytes, B256Bytes, BlockHeaderRecord, PoolId, PoolKindTag, PoolSnapshot,
-    PoolSnapshotHeader, ReversibleBlockDelta, apply_forward_delta, apply_reverse_deltas,
+    PoolSnapshotHeader, ReversibleBlockDelta, VaultPauseState, apply_forward_delta,
+    apply_reverse_deltas,
 };
 use hpm_sim::{
-    BaseL1FeeConfig, ChainSimulator, Evm2ReplaySession, LayeredOverlayDb, OfflineWitnessDb,
-    OfflineWitnessSnapshot, SimStateRead, SimulationBlockMode, WitnessMissPolicy,
+    BaseL1FeeConfig, ChainSimulator, CoWStateDelta, Evm2ReplaySession, LayeredOverlayDb,
+    OfflineWitnessDb, OfflineWitnessSnapshot, SimStateRead, SimulationBlockMode, WitnessMissPolicy,
 };
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
@@ -34,15 +35,14 @@ use crate::error::{ExExIndexerError, ExExIndexerWarning};
 use crate::extract::{ExtractionWatchSets, MAX_CH3_TXS_PER_BLOCK, ThreeChannelExtractor};
 use crate::materialize::{
     CROSS_VERIFY_INTERVAL_BLOCKS, PoolSnapshotMutator, SlotDecoderRegistry, build_pool_addr_index,
-    decode_solidly_v2_reserves,
 };
 use crate::protocols::{ProtocolRiskThresholds, ProtocolStateIndexer};
 use crate::publisher::{
     PoolValidationState, SnapshotDiskPolicy, SnapshotPublisher, SnapshotPublisherConfig,
 };
 use crate::wal::{
-    DEFAULT_EXEX_UNDO_DEPTH, ExExUndoWal, FinishedHeightBarrier, PoolBlockUndoRecord,
-    WalBlockCommitInput, WalDurabilityPolicy, block_header_to_snapshot_header,
+    DEFAULT_EXEX_UNDO_DEPTH, ExExSubsystemStateSnapshot, ExExUndoWal, FinishedHeightBarrier,
+    PoolBlockUndoRecord, WalBlockCommitInput, WalDurabilityPolicy, block_header_to_snapshot_header,
     snapshot_header_to_block_header,
 };
 
@@ -89,15 +89,20 @@ impl ExExIndexerConfig {
     }
 }
 
-/// Complete structured outcome returned by [`ExExIndexerEngine::process_event`].
+/// Complete structured outcome returned by [`ExExIndexerEngine::process_event`] and
+/// [`ExExIndexerEngine::process_committed_transitions`].
 #[derive(Debug)]
 pub struct IndexerStepOutcome {
     /// Safe canonical block height to emit via Reth `ExExEvent::FinishedHeight`.
     ///
-    /// - `Some(height)` **ONLY** after [`ExExUndoWal::commit_block_atomic`] succeeds with
-    ///   `Durability::Immediate` and mints a [`crate::wal::FinishedHeightBarrier`].
+    /// - `Some(height)` **ONLY** after a WAL commit succeeds with `Durability::Immediate` and
+    ///   mints a [`crate::wal::FinishedHeightBarrier`] (preserving the highest durable barrier
+    ///   reached mid-batch under `GroupCommit`, `D1-14`).
     /// - **ALWAYS `None`** on `CanonicalReverted`, `PreconfDelta`, and `PendingMempoolTx`!
     pub finished_height_to_emit: Option<u64>,
+    /// Exact durable `(block_number, block_hash)` pair matching [`Self::finished_height_to_emit`]
+    /// (`D1-14`), so Reth hosts never need to match the tip checkpoint to recover the durable hash.
+    pub finished_block_to_emit: Option<(u64, B256)>,
     /// Latest durable [`ExExCheckpoint`] after processing this event.
     pub checkpoint: ExExCheckpoint,
     /// Latest published immutable snapshot header (present on canonical commit/revert/reorg).
@@ -112,6 +117,12 @@ pub struct IndexerStepOutcome {
     pub reorged_entity_keys: Vec<B256Bytes>,
     /// Number of selective Channel-3 `evm2` traces executed during this event.
     pub ch3_traces_executed: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolIndexRollback {
+    Preserve,
+    Rebuild,
 }
 
 #[derive(Debug)]
@@ -131,6 +142,7 @@ struct SparePoolCatchupEntry {
 pub struct ExExIndexerEngine {
     chain: Chain,
     enable_channel3_replay: bool,
+    protocol_risk_thresholds: ProtocolRiskThresholds,
     state_reader: Option<CanonicalStateReader>,
     wal: ExExUndoWal,
     publisher: Arc<SnapshotPublisher>,
@@ -146,17 +158,20 @@ pub struct ExExIndexerEngine {
     pool_addr_index: HashMap<AddressBytes, (PoolKindTag, u32, PoolId)>,
     checkpoint: ExExCheckpoint,
     watchlist_revision: u64,
+    last_persisted_subsystem_epochs: (u64, u64, u64),
 }
 
 impl ExExIndexerEngine {
     /// Opens (or cold-starts) the single-writer [`ExExIndexerEngine`] for `config.chain`.
     ///
     /// - Validates `initial_pools.validate_invariants()` (`E9205`) and chain parity (`E9003`).
-    /// - On warm restart with an existing `redb` checkpoint, restores the committed `PoolSnapshot`
-    ///   from the checkpoint's crash-atomic `.rkyv` file (or verifies `initial_pools` matches the
-    ///   checkpoint height/hash, else fails closed with `E9206`).
+    /// - On warm restart with an existing `redb` checkpoint, restores `working_pools` from the
+    ///   checkpoint's crash-atomic `.rkyv` file AND restores persisted discovery, bridge, and
+    ///   extended protocol state from `EXEX_SUBSYSTEM_STATE_TABLE` (`D1-05`) before staging and
+    ///   activating the recovered snapshot.
     /// - On cold start, writes the baseline crash-atomic `.rkyv` snapshot, commits the genesis
-    ///   checkpoint in `redb` (`Durability::Immediate`), and activates readers.
+    ///   checkpoint + initial subsystem state in `redb` (`Durability::Immediate`), pins the durable
+    ///   snapshot path (`D1-06`), and activates readers.
     ///
     /// # Errors
     ///
@@ -189,23 +204,37 @@ impl ExExIndexerEngine {
         let extractor =
             ThreeChannelExtractor::new(chain).with_max_ch3_txs(config.max_ch3_txs_per_block);
         let mut watch_sets = ExtractionWatchSets::for_chain(chain);
-        let discovery = UniversalDiscoveryEngine::for_chain(chain);
+        let mut discovery = UniversalDiscoveryEngine::for_chain(chain);
         let decoders = SlotDecoderRegistry::new()
             .with_cross_verify_interval(config.cross_verify_interval_blocks);
-        let bridges = BridgeStateIndexer::for_chain(chain);
-        let protocols = ProtocolStateIndexer::new(chain, config.protocol_risk_thresholds);
+        let mut bridges = BridgeStateIndexer::for_chain(chain);
+        let mut protocols = ProtocolStateIndexer::new(chain, config.protocol_risk_thresholds);
 
-        let (working_pools, checkpoint) =
-            recover_or_init_pools(chain, initial_pools, &wal, &publisher, &bridges, &protocols)?;
+        let (working_pools, checkpoint) = recover_or_init_pools(
+            chain,
+            initial_pools,
+            &wal,
+            &publisher,
+            &mut discovery,
+            &mut bridges,
+            &mut protocols,
+            &mut watch_sets,
+        )?;
 
         let pool_addr_index = build_pool_addr_index(&working_pools);
-        seed_watch_sets_from_state(&mut watch_sets, &working_pools, &bridges);
+        seed_watch_sets_from_state(&mut watch_sets, &working_pools, &bridges, &protocols);
         watch_sets.rebuild_addr_flags();
         let watchlist_revision = checkpoint.watchlist_revision;
+        let last_persisted_subsystem_epochs = (
+            discovery.state_epoch(),
+            bridges.state_epoch(),
+            protocols.state_epoch(),
+        );
 
         Ok(Self {
             chain,
             enable_channel3_replay: config.enable_channel3_replay,
+            protocol_risk_thresholds: config.protocol_risk_thresholds,
             state_reader,
             wal,
             publisher,
@@ -221,6 +250,7 @@ impl ExExIndexerEngine {
             pool_addr_index,
             checkpoint,
             watchlist_revision,
+            last_persisted_subsystem_epochs,
         })
     }
 
@@ -232,9 +262,24 @@ impl ExExIndexerEngine {
     ///
     /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] (`E9001`) on WAL storage failure.
     pub fn flush_durable(&mut self) -> Result<Option<u64>, ExExIndexerError> {
+        Ok(self.flush_durable_block()?.map(|(num, _)| num))
+    }
+
+    /// Forces an explicit [`redb::Durability::Immediate`] `fdatasync` barrier on the underlying
+    /// WAL, pinning the newly durable checkpoint snapshot path (`D1-06`) and returning the exact
+    /// durable `(block_number, block_hash)` pair (`D1-14`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExIndexerError::WalOrCheckpointCorrupt`] (`E9001`) on WAL storage failure.
+    pub fn flush_durable_block(&mut self) -> Result<Option<(u64, B256)>, ExExIndexerError> {
         if let Some((ckpt, barrier)) = self.wal.flush_durable(self.chain)? {
             self.checkpoint = ckpt;
-            return Ok(Some(barrier.block_number()));
+            self.publisher
+                .pin_durable_checkpoint_path(&self.checkpoint.rkyv_snapshot_file);
+            self.publisher
+                .pin_active_checkpoint_path(&self.checkpoint.rkyv_snapshot_file);
+            return Ok(Some((barrier.block_number(), barrier.block_hash_b256())));
         }
         Ok(None)
     }
@@ -448,9 +493,118 @@ impl ExExIndexerEngine {
         }
     }
 
+    /// Commits a multi-block sequence where every block carries its OWN exact pre/post
+    /// [`BundleDiffView`] (`D1-03`), carrying forward a cumulative [`CoWStateDelta`] overlay so
+    /// each block has exact intermediate state, exact per-block undo records, and exact Channel-3
+    /// pre-state!
+    ///
+    /// Under [`WalDurabilityPolicy::GroupCommit`], preserves the highest durable
+    /// `(block_number, block_hash)` barrier achieved anywhere in the batch (`D1-14`).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on chain/parent continuity errors (`E9003`), materialization errors, invariant
+    /// violations (`E9205`), or WAL failures (`E9001`).
+    pub fn process_committed_transitions(
+        &mut self,
+        transitions: &[CommittedBlockTransition],
+    ) -> Result<IndexerStepOutcome, ExExIndexerError> {
+        let mut combined = self.empty_step_outcome();
+        if transitions.is_empty() {
+            return Ok(combined);
+        }
+
+        let mut prior_overlay: Option<CoWStateDelta> = None;
+        for transition in transitions {
+            if transition.frame.header.chain != self.chain {
+                return Err(ExExIndexerError::OverlayPinContinuityMismatch {
+                    chain: self.chain,
+                    expected_block: self.checkpoint.block_number,
+                    observed_block: transition.frame.header.number,
+                    expected_parent: self.checkpoint.block_hash.to_b256(),
+                    observed_parent: transition.frame.header.parent_hash,
+                });
+            }
+            let step = self.apply_committed_block_with_overlay(
+                &transition.frame,
+                &transition.diff,
+                prior_overlay.as_ref(),
+            )?;
+            // Carry forward this block's committed state diff so subsequent blocks in the same
+            // batch observe the exact intermediate post-state.
+            let block_delta = transition.diff.to_cow_state_delta();
+            match prior_overlay.as_mut() {
+                Some(acc) => acc.merge_owned(block_delta),
+                None => prior_overlay = Some(block_delta),
+            }
+            accumulate_step_outcome(&mut combined, step);
+        }
+        Ok(combined)
+    }
+
+    /// Processes a canonical reorg unwinding `reverted_blocks` back to the common ancestor and then
+    /// applying exact per-block [`CommittedBlockTransition`]s (`D1-03`).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on reorg depth overflow (`E9002`), anchor hash mismatch (`E9003`), missing undo
+    /// records (`E9204`), or commit errors.
+    pub fn process_reorg_transitions(
+        &mut self,
+        reverted_blocks: &[BlockRef],
+        transitions: &[CommittedBlockTransition],
+    ) -> Result<IndexerStepOutcome, ExExIndexerError> {
+        let (ancestor_number, ancestor_hash) = if let Some(first_new) = transitions.first() {
+            let ancestor_num = first_new
+                .frame
+                .header
+                .number
+                .checked_sub(1)
+                .ok_or_else(|| ExExIndexerError::OverlayPinContinuityMismatch {
+                    chain: self.chain,
+                    expected_block: 1,
+                    observed_block: first_new.frame.header.number,
+                    expected_parent: self.checkpoint.block_hash.to_b256(),
+                    observed_parent: first_new.frame.header.parent_hash,
+                })?;
+            (ancestor_num, first_new.frame.header.parent_hash)
+        } else if let Some(first_old) = reverted_blocks.first() {
+            let ancestor_num = first_old.number.checked_sub(1).ok_or_else(|| {
+                ExExIndexerError::OverlayPinContinuityMismatch {
+                    chain: self.chain,
+                    expected_block: 1,
+                    observed_block: first_old.number,
+                    expected_parent: self.checkpoint.block_hash.to_b256(),
+                    observed_parent: first_old.parent_hash,
+                }
+            })?;
+            (ancestor_num, first_old.parent_hash)
+        } else {
+            return Ok(self.empty_step_outcome());
+        };
+
+        let (reorged_entity_keys, reverted_header, mut warnings) =
+            self.unwind_to_ancestor(ancestor_number, ancestor_hash)?;
+
+        if transitions.is_empty() {
+            let mut out = self.empty_step_outcome();
+            out.published_header = Some(reverted_header);
+            out.warnings = warnings;
+            out.reorged_entity_keys = reorged_entity_keys;
+            return Ok(out);
+        }
+
+        let mut committed = self.process_committed_transitions(transitions)?;
+        warnings.append(&mut committed.warnings);
+        committed.warnings = warnings;
+        committed.reorged_entity_keys = reorged_entity_keys;
+        Ok(committed)
+    }
+
     fn empty_step_outcome(&self) -> IndexerStepOutcome {
         IndexerStepOutcome {
             finished_height_to_emit: None,
+            finished_block_to_emit: None,
             checkpoint: copy_checkpoint(&self.checkpoint),
             published_header: None,
             discovered_entities: Vec::new(),
@@ -471,30 +625,33 @@ impl ExExIndexerEngine {
             return Ok(combined);
         }
 
-        let last_idx = blocks.len().saturating_sub(1);
-        for (idx, frame) in blocks.iter().enumerate() {
-            let step = if blocks.len() == 1 {
-                self.apply_committed_block(frame, diff)?
-            } else {
-                let scope = if idx == last_idx {
-                    BlockDiffScope::IncludePostState
-                } else {
-                    BlockDiffScope::LogsOnly
-                };
-                let scoped = slice_bundle_diff_for_block(diff, frame.header.number, scope);
-                self.apply_committed_block(frame, &scoped)?
-            };
-            combined.finished_height_to_emit = step.finished_height_to_emit;
-            combined.checkpoint = step.checkpoint;
-            combined.published_header = step.published_header;
-            combined
-                .discovered_entities
-                .extend(step.discovered_entities);
-            combined.risk_signals.extend(step.risk_signals);
-            combined.warnings.extend(step.warnings);
-            combined.ch3_traces_executed = combined
-                .ch3_traces_executed
-                .saturating_add(step.ch3_traces_executed);
+        if blocks.len() == 1 {
+            if let Some(frame) = blocks.first() {
+                let step = self.apply_committed_block_with_overlay(frame, diff, None)?;
+                accumulate_step_outcome(&mut combined, step);
+            }
+            return Ok(combined);
+        }
+
+        // D1-03: Refuse multi-block aggregate state diffs fail-closed! Feeding logs-only for
+        // intermediate blocks and lumping all account/storage diffs onto the final block corrupts
+        // intermediate snapshots and per-block undo records on partial tip revert. Callers with
+        // multi-block state mutations MUST supply exact per-block transitions via
+        // `process_committed_transitions` / `process_reorg_transitions`.
+        let has_aggregate_state_diffs = !diff.account_diffs.is_empty()
+            || !diff.storage_diffs.is_empty()
+            || !diff.deployed_codes.is_empty();
+        if has_aggregate_state_diffs {
+            return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                "refusing multi-block commit ({} blocks) with aggregate account/storage/code diffs; supply per-block CommittedBlockTransition via process_committed_transitions",
+                blocks.len()
+            )));
+        }
+
+        for frame in blocks {
+            let scoped = slice_receipt_logs_for_block(diff, frame.header.number);
+            let step = self.apply_committed_block_with_overlay(frame, &scoped, None)?;
+            accumulate_step_outcome(&mut combined, step);
         }
         Ok(combined)
     }
@@ -565,12 +722,13 @@ impl ExExIndexerEngine {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "single atomic block pipeline: continuity -> 3-ch extract -> discovery -> hybrid materialize -> bridge/protocol -> stage rkyv -> ACID WAL -> activate & IPC"
+        reason = "single atomic block pipeline: continuity -> 3-ch extract -> discovery -> hydrate & materialize -> bridge/protocol -> stage rkyv -> ACID WAL -> activate & ordered IPC"
     )]
-    fn apply_committed_block(
+    fn apply_committed_block_with_overlay(
         &mut self,
         frame: &CanonicalBlockFrame,
         diff: &BundleDiffView,
+        prior_overlay: Option<&CoWStateDelta>,
     ) -> Result<IndexerStepOutcome, ExExIndexerError> {
         let block_number = frame.header.number;
         let expected_block = self.checkpoint.block_number.checked_add(1).ok_or_else(|| {
@@ -589,15 +747,19 @@ impl ExExIndexerEngine {
         }
 
         // 1. 3-Channel Extraction (Channel 1 deep logs, Channel 2 BundleState diffs, Channel 3
-        //    bounded selective evm2 HpmInspector replay <= 32 txs/block with W9251 shedding).
+        //    sequential bounded selective evm2 HpmInspector replay <= 32 txs/block).
         let ch3_reader = if self.enable_channel3_replay {
             self.state_reader.as_ref()
         } else {
             None
         };
-        let mut extracted =
-            self.extractor
-                .extract_block(frame, diff, &self.watch_sets, ch3_reader)?;
+        let mut extracted = self.extractor.extract_block_with_overlay(
+            frame,
+            diff,
+            &self.watch_sets,
+            ch3_reader,
+            prior_overlay,
+        )?;
         let ch3_traces_executed = extracted.ch3_traces.len();
         let mut warnings = core::mem::take(&mut extracted.warnings);
 
@@ -615,20 +777,12 @@ impl ExExIndexerEngine {
         }
 
         // 2. Universal 2-Tier Discovery + Anti-Honeypot Quarantine.
-        let discovery_outcome =
+        let mut discovery_outcome =
             self.discovery
                 .process_block(frame, diff, &extracted, self.state_reader.as_ref())?;
         warnings.extend(discovery_outcome.warnings);
         for sig in discovery_outcome.risk_signals {
             push_unique_risk(&mut risk_signals, sig);
-        }
-
-        // Feed newly discovered pools/bridges/protocols/oracles into live watch sets.
-        if !discovery_outcome.records.is_empty() {
-            for (_key, rec) in &discovery_outcome.records {
-                watch_discovered_entity(&mut self.watch_sets, &rec.entity);
-            }
-            self.watch_sets.rebuild_addr_flags();
         }
 
         // 3. Hybrid Tier-A / Tier-B PoolSnapshot v8 Materialization using lock-free double
@@ -688,76 +842,159 @@ impl ExExIndexerEngine {
         };
         let mut touched_pool_ids = Vec::new();
 
-        // Admit newly discovered AMM pools in ONE batched CSR + bitmap + invariant rebuild
-        // (UnverifiedHeuristic strictly quarantined out of PoolBitmaps::active_pools!).
-        if has_structural_amm_admission {
-            let batch_records: Vec<(&crate::discovery::DiscoveredEntityRecord, Option<_>)> =
-                discovery_outcome
-                    .records
-                    .iter()
-                    .filter(|(_, rec)| matches!(rec.entity, DiscoveredEntityKind::AmmPool { .. }))
-                    .map(|(_, rec)| (rec, None))
-                    .collect();
-            let admitted = PoolSnapshotMutator::admit_discovered_amm_pools_batch(
-                next_pools,
-                &batch_records,
-                InitialLiquidity::NonZero,
-                &mut self.pool_addr_index,
-            )?;
-            for pid in admitted {
-                touched_pool_ids.push(pid.0);
-            }
-        }
+        let block_overlay_needed = has_structural_amm_admission
+            || !diff.storage_diffs.is_empty()
+            || !extracted.ch1_signals.is_empty();
+        let mut block_overlay = block_overlay_needed.then(|| diff.to_cow_state_delta());
 
-        // Materialize all pools touched by Channel-2 storage diffs or Channel-1 swap/sync/mint/burn
-        // using O(1) `pool_addr_index` filtering (zero BTreeSet, zero O(N_pools) scan!).
-        let touched_pools = collect_touched_pools(diff, &extracted, &self.pool_addr_index);
+        // Hydrate real venue parameters (fee, tick_spacing, stable flag, token decimals) before
+        // admitting newly discovered AMM pools (`D1-12`), and roll back discovery/index fail-closed
+        // if admission, materialization, or invariant validation fails (`D1-13`).
+        let mut pool_addr_index_mutated = false;
+        let pool_step_result: Result<PoolSnapshotHeader, ExExIndexerError> = (|| {
+            if has_structural_amm_admission {
+                if let Some(overlay) = block_overlay.as_ref() {
+                    if let Some(reader) = self.state_reader.as_ref() {
+                        let post_state = LayeredOverlayDb::with_layers(
+                            reader,
+                            prior_overlay,
+                            None,
+                            Some(overlay),
+                        );
+                        hydrate_discovered_amm_records(
+                            next_pools,
+                            frame,
+                            &post_state,
+                            &mut discovery_outcome.records,
+                        );
+                    } else {
+                        let fallback_base = OfflineWitnessDb::new(
+                            OfflineWitnessSnapshot::new(),
+                            WitnessMissPolicy::AllowEmptyAccountLookup,
+                        );
+                        let post_state = LayeredOverlayDb::with_layers(
+                            &fallback_base,
+                            prior_overlay,
+                            None,
+                            Some(overlay),
+                        );
+                        hydrate_discovered_amm_records(
+                            next_pools,
+                            frame,
+                            &post_state,
+                            &mut discovery_outcome.records,
+                        );
+                    }
+                }
 
-        if !touched_pools.is_empty() {
-            let block_overlay = diff.to_cow_state_delta();
-            if let Some(reader) = self.state_reader.as_ref() {
-                let post_state = LayeredOverlayDb::with_active(reader, &block_overlay);
-                materialize_touched_pools(
-                    &mut self.decoders,
-                    &self.discovery,
+                let batch_records: Vec<(&crate::discovery::DiscoveredEntityRecord, Option<_>)> =
+                    discovery_outcome
+                        .records
+                        .iter()
+                        .filter(|(_, rec)| {
+                            matches!(rec.entity, DiscoveredEntityKind::AmmPool { .. })
+                        })
+                        .map(|(_, rec)| (rec, None))
+                        .collect();
+                let admitted = PoolSnapshotMutator::admit_discovered_amm_pools_batch(
                     next_pools,
-                    frame,
-                    &touched_pools,
-                    &post_state,
-                    &mut block_delta,
-                    &mut aux_delta,
-                    &mut touched_pool_ids,
+                    &batch_records,
+                    InitialLiquidity::NonZero,
+                    &mut self.pool_addr_index,
                 )?;
+                if !admitted.is_empty() {
+                    pool_addr_index_mutated = true;
+                }
+                for pid in admitted {
+                    touched_pool_ids.push(pid.0);
+                }
+            }
+
+            // Materialize all pools touched by Channel-2 storage diffs or Channel-1 swap/sync/mint/burn
+            // using O(1) `pool_addr_index` filtering, propagating EVERY failure (`D1-13`)!
+            let touched_pools = collect_touched_pools(diff, &extracted, &self.pool_addr_index);
+            if !touched_pools.is_empty() {
+                let overlay_ref = block_overlay.get_or_insert_with(|| diff.to_cow_state_delta());
+                if let Some(reader) = self.state_reader.as_ref() {
+                    let post_state = LayeredOverlayDb::with_layers(
+                        reader,
+                        prior_overlay,
+                        None,
+                        Some(overlay_ref),
+                    );
+                    materialize_touched_pools(
+                        &mut self.decoders,
+                        &self.discovery,
+                        &self.protocols,
+                        next_pools,
+                        frame,
+                        &touched_pools,
+                        &post_state,
+                        &mut block_delta,
+                        &mut aux_delta,
+                        &mut touched_pool_ids,
+                    )?;
+                } else {
+                    let fallback_base = OfflineWitnessDb::new(
+                        OfflineWitnessSnapshot::new(),
+                        WitnessMissPolicy::AllowEmptyAccountLookup,
+                    );
+                    let post_state = LayeredOverlayDb::with_layers(
+                        &fallback_base,
+                        prior_overlay,
+                        None,
+                        Some(overlay_ref),
+                    );
+                    materialize_touched_pools(
+                        &mut self.decoders,
+                        &self.discovery,
+                        &self.protocols,
+                        next_pools,
+                        frame,
+                        &touched_pools,
+                        &post_state,
+                        &mut block_delta,
+                        &mut aux_delta,
+                        &mut touched_pool_ids,
+                    )?;
+                }
+            }
+
+            let next_snapshot_header = PoolSnapshotHeader::from_block_ref(frame.header);
+            if has_structural_amm_admission {
+                PoolSnapshotMutator::finalize_and_validate(next_pools, next_snapshot_header)?;
             } else {
-                let fallback_base = OfflineWitnessDb::new(
-                    OfflineWitnessSnapshot::new(),
-                    WitnessMissPolicy::AllowEmptyAccountLookup,
-                );
-                let post_state = LayeredOverlayDb::with_active(&fallback_base, &block_overlay);
-                materialize_touched_pools(
-                    &mut self.decoders,
-                    &self.discovery,
+                let touched_pids: Vec<PoolId> =
+                    touched_pool_ids.iter().copied().map(PoolId).collect();
+                PoolSnapshotMutator::finalize_and_validate_incremental(
                     next_pools,
-                    frame,
-                    &touched_pools,
-                    &post_state,
-                    &mut block_delta,
-                    &mut aux_delta,
-                    &mut touched_pool_ids,
+                    next_snapshot_header,
+                    &touched_pids,
                 )?;
             }
-        }
+            Ok(next_snapshot_header)
+        })();
 
-        let next_snapshot_header = PoolSnapshotHeader::from_block_ref(frame.header);
-        if has_structural_amm_admission {
-            PoolSnapshotMutator::finalize_and_validate(next_pools, next_snapshot_header)?;
-        } else {
-            let touched_pids: Vec<PoolId> = touched_pool_ids.iter().copied().map(PoolId).collect();
-            PoolSnapshotMutator::finalize_and_validate_incremental(
-                next_pools,
-                next_snapshot_header,
-                &touched_pids,
-            )?;
+        let next_snapshot_header = match pool_step_result {
+            Ok(hdr) => hdr,
+            Err(err) => {
+                // D1-13: Fail closed cleanly without leaving partial discovery/index mutations or
+                // advancing the snapshot header / WAL checkpoint!
+                let _ = self.discovery.apply_undo(&discovery_outcome.undo);
+                if pool_addr_index_mutated {
+                    self.pool_addr_index = build_pool_addr_index(&self.working_pools);
+                }
+                return Err(err);
+            }
+        };
+
+        // Feed newly discovered pools/bridges/protocols/oracles into live watch sets only after
+        // admission & materialization succeeded.
+        if !discovery_outcome.records.is_empty() {
+            for (_key, rec) in &discovery_outcome.records {
+                watch_discovered_entity(&mut self.watch_sets, &rec.entity);
+            }
+            self.watch_sets.rebuild_addr_flags();
         }
 
         // 4. Bridge & Extended Protocol Indexing.
@@ -774,11 +1011,25 @@ impl ExExIndexerEngine {
         // 5. Serialize aux_delta (required for E9204), compute fast O(delta) rolling BLAKE3 digest,
         //    and stage crash-atomic .rkyv files BEFORE committing the WAL so exex_checkpoints never
         //    points to a non-existent snapshot file on crash!
-        let aux_delta_rkyv = rkyv::to_bytes::<RkyvError>(&aux_delta)
-            .map_err(|err| {
-                ExExIndexerError::WalOrCheckpointCorrupt(format!("serialize aux_delta: {err}"))
-            })?
-            .into_vec();
+        let pool_index_rollback = if pool_addr_index_mutated {
+            PoolIndexRollback::Rebuild
+        } else {
+            PoolIndexRollback::Preserve
+        };
+        let aux_delta_rkyv = match rkyv::to_bytes::<RkyvError>(&aux_delta) {
+            Ok(bytes) => bytes.into_vec(),
+            Err(err) => {
+                self.rollback_uncommitted_subsystems(
+                    &discovery_outcome.undo,
+                    &bridge_outcome.undo,
+                    &protocol_outcome.undo,
+                    pool_index_rollback,
+                );
+                return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                    "serialize aux_delta: {err}"
+                )));
+            }
+        };
         let rolling_delta_digest = compute_fast_delta_digest(&block_delta, &aux_delta_rkyv);
 
         let disk_policy = if has_structural_amm_admission {
@@ -786,7 +1037,7 @@ impl ExExIndexerEngine {
         } else {
             SnapshotDiskPolicy::OnCadence
         };
-        let staged = self.publisher.stage_publication_with_delta_digest(
+        let staged = match self.publisher.stage_publication_with_delta_digest(
             self.chain,
             Arc::clone(&next_pools_arc),
             Arc::new(self.bridges.snapshot()),
@@ -794,9 +1045,38 @@ impl ExExIndexerEngine {
             disk_policy,
             PoolValidationState::Validated,
             Some(rolling_delta_digest.as_slice()),
-        )?;
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                self.rollback_uncommitted_subsystems(
+                    &discovery_outcome.undo,
+                    &bridge_outcome.undo,
+                    &protocol_outcome.undo,
+                    pool_index_rollback,
+                );
+                return Err(err);
+            }
+        };
 
-        // 6. Single-transaction redb WAL commit -> FinishedHeightBarrier (honoring policy)!
+        // 6. Single-transaction redb WAL commit (+ atomic subsystem state whenever discovery,
+        //    bridge, or protocol state changed, `D1-05`) -> FinishedHeightBarrier (honoring policy)!
+        let current_subsystem_epochs = (
+            self.discovery.state_epoch(),
+            self.bridges.state_epoch(),
+            self.protocols.state_epoch(),
+        );
+        let subsystem_snapshot_opt =
+            (current_subsystem_epochs != self.last_persisted_subsystem_epochs).then(|| {
+                build_subsystem_state_snapshot(
+                    self.chain,
+                    block_number,
+                    B256Bytes::from(frame.header.hash),
+                    &self.discovery,
+                    &self.bridges,
+                    &self.protocols,
+                )
+            });
+
         let header_record = BlockHeaderRecord {
             block_number,
             block_hash: B256Bytes::from(frame.header.hash),
@@ -821,8 +1101,33 @@ impl ExExIndexerEngine {
             rkyv_snapshot_file: &staged.header().rkyv_snapshot_path,
             watchlist_revision: self.watchlist_revision,
         };
-        let (committed_ckpt, barrier_opt) = self.wal.commit_block_with_policy(&wal_input)?;
+        let (committed_ckpt, barrier_opt) =
+            match self.wal.commit_block_with_policy_and_subsystem_state(
+                &wal_input,
+                subsystem_snapshot_opt.as_ref(),
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.rollback_uncommitted_subsystems(
+                        &discovery_outcome.undo,
+                        &bridge_outcome.undo,
+                        &protocol_outcome.undo,
+                        pool_index_rollback,
+                    );
+                    return Err(err);
+                }
+            };
         self.checkpoint = committed_ckpt;
+        self.last_persisted_subsystem_epochs = current_subsystem_epochs;
+
+        // D1-06: Always pin active checkpoint snapshot; advance durable checkpoint pin ONLY when
+        // a Durability::Immediate barrier was achieved!
+        self.publisher
+            .pin_active_checkpoint_path(&self.checkpoint.rkyv_snapshot_file);
+        if barrier_opt.is_some() {
+            self.publisher
+                .pin_durable_checkpoint_path(&self.checkpoint.rkyv_snapshot_file);
+        }
 
         // 7. Activate in-memory readers + broadcast dual-lane IPC events strictly post-WAL commit.
         //    Lane 0 (non-droppable): ProtocolRiskSignal alerts first!
@@ -835,18 +1140,13 @@ impl ExExIndexerEngine {
             }
         }
 
-        //    Lane 1 (coalescing): SnapshotPublished, EntityDiscovered, BlockDelta.
-        let pub_outcome = self.publisher.activate_staged(staged);
-        warnings.extend(pub_outcome.warnings);
-
+        //    Lane 1 (coalescing): D1-15 — Deliver EntityDiscovered + BlockDelta strictly BEFORE
+        //    SnapshotPublished so downstream HotExitCache observes the delta first and preserves
+        //    untouched cached plans fresh!
+        let mut pre_events: Vec<Arc<IndexerIpcEvent>> = Vec::new();
         if has_subs || self.publisher.has_subscribers() {
             for disc_ev in &discovery_outcome.events {
-                let w =
-                    self.publisher
-                        .broadcast_event(&Arc::new(IndexerIpcEvent::EntityDiscovered(
-                            disc_ev.clone(),
-                        )));
-                warnings.extend(w);
+                pre_events.push(Arc::new(IndexerIpcEvent::EntityDiscovered(disc_ev.clone())));
             }
 
             let block_delta_rkyv = rkyv::to_bytes::<RkyvError>(&pool_undo.block_delta)
@@ -863,18 +1163,20 @@ impl ExExIndexerEngine {
                 block_number,
                 block_hash: B256Bytes::from(frame.header.hash),
                 parent_hash: B256Bytes::from(frame.header.parent_hash),
-                generation: pub_outcome.snapshot.header.generation,
+                generation: staged.header().generation,
                 touched_pool_ids,
                 block_delta_rkyv,
                 aux_delta_rkyv: pool_undo.aux_delta_rkyv,
                 payload_blake3: B256Bytes::default(),
             };
             delta_header.payload_blake3 = delta_header.compute_payload_blake3();
-            let w = self
-                .publisher
-                .broadcast_event(&Arc::new(IndexerIpcEvent::BlockDelta(delta_header)));
-            warnings.extend(w);
+            pre_events.push(Arc::new(IndexerIpcEvent::BlockDelta(delta_header)));
         }
+
+        let pub_outcome = self
+            .publisher
+            .activate_staged_with_pre_events(staged, &pre_events);
+        warnings.extend(pub_outcome.warnings);
 
         // Swap double-buffered `working_pools` <-> `spare_pools` now that `publisher.activate_staged`
         // dropped its reference to the previous generation.
@@ -893,6 +1195,7 @@ impl ExExIndexerEngine {
 
         Ok(IndexerStepOutcome {
             finished_height_to_emit: barrier_opt.map(FinishedHeightBarrier::block_number),
+            finished_block_to_emit: barrier_opt.map(|b| (b.block_number(), b.block_hash_b256())),
             checkpoint: copy_checkpoint(&self.checkpoint),
             published_header: Some(copy_published_header(&pub_outcome.snapshot.header)),
             discovered_entities: discovery_outcome.events,
@@ -903,6 +1206,25 @@ impl ExExIndexerEngine {
         })
     }
 
+    fn rollback_uncommitted_subsystems(
+        &mut self,
+        discovery_undo: &crate::discovery::DiscoveryBlockUndo,
+        bridge_undo: &crate::bridges::BridgeBlockUndo,
+        protocol_undo: &crate::protocols::ProtocolBlockUndo,
+        pool_index_rollback: PoolIndexRollback,
+    ) {
+        let _ = self.discovery.apply_undo(discovery_undo);
+        self.bridges.apply_undo(bridge_undo);
+        self.protocols.apply_undo(protocol_undo);
+        if matches!(pool_index_rollback, PoolIndexRollback::Rebuild) {
+            self.pool_addr_index = build_pool_addr_index(&self.working_pools);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "two-phase crash-atomic revert: read-only WAL plan -> stage & fsync ancestor .rkyv FIRST -> single ACID WAL revert + subsystem snapshot -> swap & activate"
+    )]
     fn unwind_to_ancestor(
         &mut self,
         target_block_number: u64,
@@ -915,76 +1237,125 @@ impl ExExIndexerEngine {
         ),
         ExExIndexerError,
     > {
-        self.spare_pools = None;
-        self.pending_spare_deltas.clear();
-
-        let bundle = self.wal.revert_blocks_atomic(
+        // Phase 1 (D1-04): Read-only WAL validation & descending undo extraction WITHOUT deleting
+        // any undo rows or moving the WAL checkpoint yet!
+        let plan = self.wal.prepare_revert_blocks(
             self.chain,
             target_block_number,
             expected_target_hash,
-            &self.checkpoint.rkyv_snapshot_file,
         )?;
+
+        // Phase 2: Compute the exact unwound ancestor snapshots on staging copies without mutating
+        // `self` until both `.rkyv` files AND the WAL revert transaction succeed!
+        let working_bytes = self.working_pools.to_rkyv_bytes()?;
+        let mut next_pools = PoolSnapshot::from_rkyv_bytes(working_bytes.as_slice())?;
+        let mut next_discovery = UniversalDiscoveryEngine::for_chain(self.chain);
+        next_discovery.restore_from_state_snapshot(self.discovery.state_snapshot());
+        let mut next_bridges = BridgeStateIndexer::for_chain(self.chain);
+        next_bridges.restore_from_full_state(self.bridges.full_state_snapshot());
+        let mut next_protocols =
+            ProtocolStateIndexer::new(self.chain, self.protocol_risk_thresholds);
+        next_protocols.restore_from_full_state(&self.protocols.full_state_snapshot());
 
         let mut reorged_entity_keys = Vec::new();
         let mut structural_unwound = false;
-        {
-            let working_mut = Arc::make_mut(&mut self.working_pools);
-            for entry in &bundle.entries_desc {
-                // Unwind PoolSnapshot bit-for-bit.
-                if let Some(pre_bytes) = &entry.pool_undo.pre_block_snapshot_rkyv {
-                    *working_mut = PoolSnapshot::from_rkyv_bytes(pre_bytes)?;
-                    structural_unwound = true;
-                } else {
-                    apply_reverse_deltas(
-                        working_mut,
-                        core::slice::from_ref(&entry.pool_undo.block_delta),
-                    )?;
-                    let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
-                    reverse_aux_delta_onto_snapshot(working_mut, &aux)?;
-                    working_mut.header = entry.pool_undo.prev_header;
-                }
-
-                let disc_keys = self.discovery.apply_undo(&entry.discovery_undo);
-                reorged_entity_keys.extend(disc_keys);
-                self.bridges.apply_undo(&entry.bridge_undo);
-                self.protocols.apply_undo(&entry.protocol_undo);
+        for entry in &plan.entries_desc {
+            if let Some(pre_bytes) = &entry.pool_undo.pre_block_snapshot_rkyv {
+                next_pools = PoolSnapshot::from_rkyv_bytes(pre_bytes)?;
+                structural_unwound = true;
+            } else {
+                apply_reverse_deltas(
+                    &mut next_pools,
+                    core::slice::from_ref(&entry.pool_undo.block_delta),
+                )?;
+                let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
+                reverse_aux_delta_onto_snapshot(&mut next_pools, &aux)?;
+                next_pools.header = entry.pool_undo.prev_header;
             }
 
-            // Ensure working_pools header matches restored_header even on 0-depth no-op revert.
-            let expected_snap_header =
-                block_header_to_snapshot_header(self.chain, bundle.restored_header);
-            PoolSnapshotMutator::finalize_and_validate(working_mut, expected_snap_header)?;
+            let disc_keys = next_discovery.apply_undo(&entry.discovery_undo);
+            reorged_entity_keys.extend(disc_keys);
+            next_bridges.apply_undo(&entry.bridge_undo);
+            next_protocols.apply_undo(&entry.protocol_undo);
         }
 
-        if structural_unwound {
-            self.pool_addr_index = build_pool_addr_index(&self.working_pools);
-        }
+        let expected_snap_header =
+            block_header_to_snapshot_header(self.chain, plan.restored_header);
+        PoolSnapshotMutator::finalize_and_validate(&mut next_pools, expected_snap_header)?;
+        next_bridges.set_head(
+            plan.restored_header.block_number,
+            plan.restored_header.block_hash,
+        );
+        next_protocols.set_head(
+            plan.restored_header.block_number,
+            plan.restored_header.block_hash,
+        );
 
+        let next_pools_arc = Arc::new(next_pools);
+        let unwound_subsystems = build_subsystem_state_snapshot(
+            self.chain,
+            plan.restored_header.block_number,
+            plan.restored_header.block_hash,
+            &next_discovery,
+            &next_bridges,
+            &next_protocols,
+        );
+
+        // Phase 3 (D1-04): Stage & fsync the NEW ancestor `.rkyv` files to disk FIRST!
+        // If a crash happens before Phase 4, the WAL still points to the old tip (pinned by D1-06)
+        // with all undo rows intact!
         let staged = self.publisher.stage_publication_with_delta_digest(
             self.chain,
-            Arc::clone(&self.working_pools),
-            Arc::new(self.bridges.snapshot()),
-            Arc::new(self.protocols.snapshot()),
+            Arc::clone(&next_pools_arc),
+            Arc::new(next_bridges.snapshot()),
+            Arc::new(next_protocols.snapshot()),
             SnapshotDiskPolicy::ForceWrite,
             PoolValidationState::Validated,
             None,
         )?;
+
+        // Phase 4 (D1-04 + D1-05): Commit ONE Durability::Immediate WAL transaction deleting the
+        // reverted undo rows, updating exex_checkpoints to the already-fsynced ancestor `.rkyv`
+        // path, AND persisting the unwound subsystem state!
+        let bundle = self.wal.revert_blocks_atomic_with_subsystem_state(
+            self.chain,
+            target_block_number,
+            expected_target_hash,
+            &staged.header().rkyv_snapshot_path,
+            Some(&unwound_subsystems),
+        )?;
+
+        // Phase 5: Commit in-memory state, pin the durable ancestor snapshot path, activate live
+        // readers, and broadcast non-droppable EntityReorged on lane_id = 0!
+        self.spare_pools = None;
+        self.pending_spare_deltas.clear();
+        self.working_pools = next_pools_arc;
+        self.discovery = next_discovery;
+        self.bridges = next_bridges;
+        self.protocols = next_protocols;
+        self.checkpoint = bundle.checkpoint;
+        self.last_persisted_subsystem_epochs = (
+            self.discovery.state_epoch(),
+            self.bridges.state_epoch(),
+            self.protocols.state_epoch(),
+        );
+        if structural_unwound {
+            self.pool_addr_index = build_pool_addr_index(&self.working_pools);
+        }
+        self.publisher
+            .pin_durable_checkpoint_path(&self.checkpoint.rkyv_snapshot_file);
+        self.publisher
+            .pin_active_checkpoint_path(&self.checkpoint.rkyv_snapshot_file);
+
         let pub_outcome = self.publisher.activate_staged(staged);
 
-        // Record the freshly written reverted snapshot file in exex_checkpoints (never advancing
-        // finished_height!).
-        let updated_ckpt = self
-            .wal
-            .persist_snapshot_file(self.chain, &pub_outcome.snapshot.header.rkyv_snapshot_path)?;
-        self.checkpoint = updated_ckpt;
-
-        // Broadcast non-droppable EntityReorged on lane_id = 0!
-        let entity_keys_copy = reorged_entity_keys.clone();
+        let mut event_entity_keys = Vec::with_capacity(reorged_entity_keys.len());
+        event_entity_keys.extend_from_slice(&reorged_entity_keys);
         let reorg_event = IndexerIpcEvent::EntityReorged {
             chain_id: self.chain.chain_id().0,
             reverted_to_block: bundle.restored_header.block_number,
             reverted_to_hash: bundle.restored_header.block_hash,
-            entity_keys: entity_keys_copy,
+            entity_keys: event_entity_keys,
         };
         let _ = self.publisher.broadcast_event(&Arc::new(reorg_event));
 
@@ -1016,14 +1387,72 @@ fn ensure_tier_b_session<'s, 'b, B: SimStateRead>(
     slot.as_mut()
 }
 
+fn accumulate_step_outcome(combined: &mut IndexerStepOutcome, step: IndexerStepOutcome) {
+    // D1-14: Preserve the highest durable (height, hash) barrier reached anywhere in a multi-block
+    // batch rather than overwriting it with `None` on subsequent unflushed GroupCommit blocks!
+    if let Some((durable_num, durable_hash)) = step.finished_block_to_emit {
+        combined.finished_height_to_emit = Some(durable_num);
+        combined.finished_block_to_emit = Some((durable_num, durable_hash));
+    }
+    combined.checkpoint = step.checkpoint;
+    combined.published_header = step.published_header;
+    combined
+        .discovered_entities
+        .extend(step.discovered_entities);
+    combined.risk_signals.extend(step.risk_signals);
+    combined.warnings.extend(step.warnings);
+    combined.ch3_traces_executed = combined
+        .ch3_traces_executed
+        .saturating_add(step.ch3_traces_executed);
+}
+
+fn build_subsystem_state_snapshot(
+    chain: Chain,
+    block_number: u64,
+    block_hash: B256Bytes,
+    discovery: &UniversalDiscoveryEngine,
+    bridges: &BridgeStateIndexer,
+    protocols: &ProtocolStateIndexer,
+) -> ExExSubsystemStateSnapshot {
+    ExExSubsystemStateSnapshot {
+        chain_id: chain.chain_id().0,
+        block_number,
+        block_hash,
+        discovery: discovery.state_snapshot(),
+        bridges: bridges.full_state_snapshot(),
+        protocols: protocols.full_state_snapshot(),
+    }
+}
+
+fn hydrate_discovered_amm_records<B: SimStateRead>(
+    snapshot: &PoolSnapshot,
+    frame: &CanonicalBlockFrame,
+    post_state: &B,
+    records: &mut [(B256, crate::discovery::DiscoveredEntityRecord)],
+) {
+    let mut session_opt: Option<Evm2ReplaySession<'_, B>> = None;
+    let mut init_attempted = false;
+    for (_, rec) in records.iter_mut() {
+        if !matches!(rec.entity, DiscoveredEntityKind::AmmPool { .. }) {
+            continue;
+        }
+        if let Some(sess) =
+            ensure_tier_b_session(&mut session_opt, &mut init_attempted, frame, post_state)
+        {
+            PoolSnapshotMutator::hydrate_discovered_pool_params(snapshot, rec, sess);
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "disjoint field borrows prevent aliasing self.state_reader during multi-family pool materialization"
+    reason = "disjoint field borrows prevent aliasing self.state_reader during fail-closed multi-family pool materialization"
 )]
 fn materialize_touched_pools<B: SimStateRead>(
     decoders: &mut SlotDecoderRegistry,
     discovery: &UniversalDiscoveryEngine,
+    protocols: &ProtocolStateIndexer,
     working_pools: &mut PoolSnapshot,
     frame: &CanonicalBlockFrame,
     touched_pools: &[(Address, PoolKindTag, u32, PoolId)],
@@ -1053,30 +1482,29 @@ fn materialize_touched_pools<B: SimStateRead>(
                 } else {
                     None
                 };
-                let res = decoders.materialize_univ2_reserves(
+                // D1-13: Propagate materialization errors fail-closed (never publish stale reserves!).
+                let mat = decoders.materialize_univ2_reserves(
                     addr,
                     codehash,
                     block_number,
                     post_state,
                     sess,
-                );
-                if let Ok(mat) = res {
-                    if let Some(drift) = &mat.drift_error {
-                        tracing::error!(
-                            diag = %drift.diag_code(),
-                            error = %drift,
-                            "UniV2 Tier-A slot decoder failed over permanently to Tier-B"
-                        );
-                    }
-                    PoolSnapshotMutator::apply_univ2_reserves(
-                        working_pools,
-                        row_index,
-                        mat.value.reserve0,
-                        mat.value.reserve1,
-                        block_delta,
-                        touched_pool_ids,
-                    )?;
+                )?;
+                if let Some(drift) = &mat.drift_error {
+                    tracing::error!(
+                        diag = %drift.diag_code(),
+                        error = %drift,
+                        "UniV2 Tier-A slot decoder failed over permanently to Tier-B"
+                    );
                 }
+                PoolSnapshotMutator::apply_univ2_reserves(
+                    working_pools,
+                    row_index,
+                    mat.value.reserve0,
+                    mat.value.reserve1,
+                    block_delta,
+                    touched_pool_ids,
+                )?;
             }
             PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
                 let sess = if decoders.needs_clmm_session(addr, codehash, block_number) {
@@ -1089,61 +1517,111 @@ fn materialize_touched_pools<B: SimStateRead>(
                 } else {
                     None
                 };
-                let res =
-                    decoders.materialize_clmm_state(addr, codehash, block_number, post_state, sess);
-                if let Ok(mat) = res {
-                    if let Some(drift) = &mat.drift_error {
-                        tracing::error!(
-                            diag = %drift.diag_code(),
-                            error = %drift,
-                            "CLMM Tier-A slot decoder failed over permanently to Tier-B"
-                        );
-                    }
-                    PoolSnapshotMutator::apply_clmm_state(
-                        working_pools,
-                        kind,
-                        row_index,
-                        mat.value.0.sqrt_price_x96,
-                        mat.value.0.tick,
-                        mat.value.1,
-                        block_delta,
-                        touched_pool_ids,
-                    )?;
+                let mat = decoders.materialize_clmm_state(
+                    addr,
+                    codehash,
+                    block_number,
+                    post_state,
+                    sess,
+                )?;
+                if let Some(drift) = &mat.drift_error {
+                    tracing::error!(
+                        diag = %drift.diag_code(),
+                        error = %drift,
+                        "CLMM Tier-A slot decoder failed over permanently to Tier-B"
+                    );
                 }
+                PoolSnapshotMutator::apply_clmm_state(
+                    working_pools,
+                    kind,
+                    row_index,
+                    mat.value.0.sqrt_price_x96,
+                    mat.value.0.tick,
+                    mat.value.1,
+                    block_delta,
+                    touched_pool_ids,
+                )?;
             }
             PoolKindTag::AeroV2 => {
-                if let (Ok(r0_word), Ok(r1_word)) = (
-                    post_state.storage_at(addr, U256::from(8u64)),
-                    post_state.storage_at(addr, U256::from(9u64)),
-                ) {
-                    let (r0, r1, _ts) = decode_solidly_v2_reserves(r0_word, r1_word, U256::ZERO);
-                    PoolSnapshotMutator::apply_aero_v2_reserves(
-                        working_pools,
-                        row_index,
-                        r0,
-                        r1,
-                        aux_delta,
-                        touched_pool_ids,
-                    )?;
+                // D1-17: Gate Solidly v2 slot 8/9 reads behind codehash-pinned SolidlyV2Pinned
+                // layout + Tier-B getReserves() cross-verification/fallback, and fail closed (`D1-13`).
+                let sess = if decoders.needs_solidly_v2_session(addr, codehash, block_number) {
+                    ensure_tier_b_session(
+                        &mut session_opt,
+                        &mut session_init_attempted,
+                        frame,
+                        post_state,
+                    )
+                } else {
+                    None
+                };
+                let mat = decoders.materialize_solidly_v2_reserves(
+                    addr,
+                    codehash,
+                    block_number,
+                    post_state,
+                    sess,
+                )?;
+                if let Some(drift) = &mat.drift_error {
+                    tracing::error!(
+                        diag = %drift.diag_code(),
+                        error = %drift,
+                        "SolidlyV2 Tier-A slot decoder failed over permanently to Tier-B"
+                    );
                 }
+                PoolSnapshotMutator::apply_aero_v2_reserves(
+                    working_pools,
+                    row_index,
+                    mat.value.reserve0,
+                    mat.value.reserve1,
+                    aux_delta,
+                    touched_pool_ids,
+                )?;
             }
             PoolKindTag::Erc4626 => {
-                if let Some(sess) = ensure_tier_b_session(
+                // D1-13 & D1-18: Require Tier-B session, pass underlying asset + pause state for
+                // vault-wide redemption capacity, and fail closed on view errors!
+                let sess = ensure_tier_b_session(
                     &mut session_opt,
                     &mut session_init_attempted,
                     frame,
                     post_state,
-                ) && let Ok(decoded) =
-                    SlotDecoderRegistry::materialize_erc4626_tier_b(sess, addr)
-                {
-                    PoolSnapshotMutator::apply_erc4626_state(
-                        working_pools,
-                        row_index,
-                        decoded,
-                        aux_delta,
-                        touched_pool_ids,
-                    )?;
-                }
+                )
+                .ok_or_else(|| ExExIndexerError::SlotDecoderDrift {
+                    address: addr,
+                    codehash,
+                    detail: "Tier-B Evm2ReplaySession required for ERC-4626 materialization"
+                        .to_owned(),
+                })?;
+                let row = usize::try_from(row_index).ok();
+                let asset_hint = row
+                    .and_then(|r| working_pools.erc4626.asset_token.get(r).copied())
+                    .and_then(|tid| usize::try_from(tid.0).ok())
+                    .and_then(|idx| working_pools.tokens.get(idx))
+                    .map(|meta| meta.address.to_address())
+                    .filter(|a| !a.is_zero())
+                    .or_else(|| {
+                        protocols
+                            .vault_state(addr)
+                            .map(|v| v.underlying_asset.to_address())
+                            .filter(|a| !a.is_zero())
+                    });
+                let pause_state = row
+                    .and_then(|r| working_pools.erc4626.pause_state.get(r).copied())
+                    .unwrap_or(VaultPauseState::Active);
+                let decoded = SlotDecoderRegistry::materialize_erc4626_tier_b_with_context(
+                    sess,
+                    addr,
+                    asset_hint,
+                    pause_state,
+                )?;
+                PoolSnapshotMutator::apply_erc4626_state(
+                    working_pools,
+                    row_index,
+                    decoded,
+                    aux_delta,
+                    touched_pool_ids,
+                )?;
             }
             _ => {}
         }
@@ -1155,6 +1633,7 @@ fn seed_watch_sets_from_state(
     watch_sets: &mut ExtractionWatchSets,
     pools: &PoolSnapshot,
     bridges: &BridgeStateIndexer,
+    protocols: &ProtocolStateIndexer,
 ) {
     for addr in &pools.uni_v2.addresses {
         watch_sets.watched_pools.insert(addr.to_address());
@@ -1173,6 +1652,15 @@ fn seed_watch_sets_from_state(
     }
     for addr in bridges.watched_addresses() {
         watch_sets.watched_bridges.insert(addr);
+    }
+    for addr in protocols.watched_oracle_addresses() {
+        watch_sets.watched_oracles.insert(addr);
+    }
+    for addr in protocols.watched_protocol_addresses() {
+        watch_sets.watched_protocols_and_proxies.insert(addr);
+    }
+    for addr in protocols.watched_morpho_singletons() {
+        watch_sets.watched_morpho_singletons.insert(addr);
     }
 }
 
@@ -1311,17 +1799,7 @@ fn push_unique_risk(out: &mut Vec<ProtocolRiskSignal>, signal: ProtocolRiskSigna
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BlockDiffScope {
-    LogsOnly,
-    IncludePostState,
-}
-
-fn slice_bundle_diff_for_block(
-    diff: &BundleDiffView,
-    block_number: u64,
-    scope: BlockDiffScope,
-) -> BundleDiffView {
+fn slice_receipt_logs_for_block(diff: &BundleDiffView, block_number: u64) -> BundleDiffView {
     let receipt_logs = diff
         .receipt_logs
         .iter()
@@ -1336,28 +1814,12 @@ fn slice_bundle_diff_for_block(
             data: Bytes::clone(&log.data),
         })
         .collect();
-    match scope {
-        BlockDiffScope::IncludePostState => BundleDiffView {
-            first_block: block_number,
-            account_diffs: diff.account_diffs.clone(),
-            storage_diffs: diff.storage_diffs.clone(),
-            deployed_codes: diff
-                .deployed_codes
-                .iter()
-                .map(|c| DeployedCodeDiff {
-                    codehash: c.codehash,
-                    bytecode: Bytes::clone(&c.bytecode),
-                })
-                .collect(),
-            receipt_logs,
-        },
-        BlockDiffScope::LogsOnly => BundleDiffView {
-            first_block: block_number,
-            account_diffs: Vec::new(),
-            storage_diffs: Vec::new(),
-            deployed_codes: Vec::new(),
-            receipt_logs,
-        },
+    BundleDiffView {
+        first_block: block_number,
+        account_diffs: Vec::new(),
+        storage_diffs: Vec::new(),
+        deployed_codes: Vec::new(),
+        receipt_logs,
     }
 }
 
@@ -1380,15 +1842,45 @@ fn decode_aligned_aux_delta(bytes: &[u8]) -> Result<ReversibleAuxiliaryDelta, Ex
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "startup recovery/initialization restoring pools, discovery, bridges, protocols, watch sets, and durable pins together"
+)]
 fn recover_or_init_pools(
     chain: Chain,
     initial_pools: PoolSnapshot,
     wal: &ExExUndoWal,
     publisher: &SnapshotPublisher,
-    bridges: &BridgeStateIndexer,
-    protocols: &ProtocolStateIndexer,
+    discovery: &mut UniversalDiscoveryEngine,
+    bridges: &mut BridgeStateIndexer,
+    protocols: &mut ProtocolStateIndexer,
+    watch_sets: &mut ExtractionWatchSets,
 ) -> Result<(Arc<PoolSnapshot>, ExExCheckpoint), ExExIndexerError> {
     if let Some(existing) = wal.load_checkpoint(chain)? {
+        // D1-05: Restore persisted discovery, bridge, and protocol state alongside working_pools
+        // BEFORE staging & publishing the recovered snapshot at `existing.block_number`!
+        if let Some(sub_state) = wal.load_subsystem_state(chain)? {
+            for (_, rec) in &sub_state.discovery.entities {
+                watch_discovered_entity(watch_sets, &rec.entity);
+            }
+            for &(proxy, _, _) in &sub_state.discovery.proxy_impl_bindings {
+                watch_sets
+                    .watched_protocols_and_proxies
+                    .insert(proxy.to_address());
+            }
+            for (beacon, children) in &sub_state.discovery.beacon_reverse_index {
+                let child_count = u32::try_from(children.len()).unwrap_or(u32::MAX);
+                watch_sets
+                    .watched_beacons
+                    .insert(beacon.to_address(), child_count);
+            }
+            discovery.restore_from_state_snapshot(sub_state.discovery);
+            bridges.restore_from_full_state(sub_state.bridges);
+            protocols.restore_from_full_state(&sub_state.protocols);
+        }
+        bridges.set_head(existing.block_number, existing.block_hash);
+        protocols.set_head(existing.block_number, existing.block_hash);
+
         let recovered_pools = if !existing.rkyv_snapshot_file.is_empty()
             && Path::new(&existing.rkyv_snapshot_file).exists()
         {
@@ -1414,16 +1906,26 @@ fn recover_or_init_pools(
             Arc::clone(&working_arc),
             Arc::new(bridges.snapshot()),
             Arc::new(protocols.snapshot()),
-            SnapshotDiskPolicy::OnCadence,
+            SnapshotDiskPolicy::ForceWrite,
             PoolValidationState::Validated,
             None,
         )?;
         let pub_outcome = publisher.activate_staged(staged);
         let updated_ckpt =
             wal.persist_snapshot_file(chain, &pub_outcome.snapshot.header.rkyv_snapshot_path)?;
+        publisher.pin_durable_checkpoint_path(&updated_ckpt.rkyv_snapshot_file);
+        publisher.pin_active_checkpoint_path(&updated_ckpt.rkyv_snapshot_file);
         Ok((working_arc, updated_ckpt))
     } else {
         let working_arc = Arc::new(initial_pools);
+        bridges.set_head(
+            working_arc.header.block_number,
+            working_arc.header.block_hash,
+        );
+        protocols.set_head(
+            working_arc.header.block_number,
+            working_arc.header.block_hash,
+        );
         let staged = publisher.stage_publication_with_delta_digest(
             chain,
             Arc::clone(&working_arc),
@@ -1434,12 +1936,23 @@ fn recover_or_init_pools(
             None,
         )?;
         let anchor_header = snapshot_header_to_block_header(working_arc.header, 0);
-        let (ckpt, _barrier) = wal.commit_genesis_checkpoint(
+        let initial_subsystems = build_subsystem_state_snapshot(
+            chain,
+            anchor_header.block_number,
+            anchor_header.block_hash,
+            discovery,
+            bridges,
+            protocols,
+        );
+        let (ckpt, _barrier) = wal.commit_genesis_checkpoint_with_subsystem_state(
             chain,
             anchor_header,
             &staged.header().rkyv_snapshot_path,
             0,
+            Some(&initial_subsystems),
         )?;
+        publisher.pin_durable_checkpoint_path(&ckpt.rkyv_snapshot_file);
+        publisher.pin_active_checkpoint_path(&ckpt.rkyv_snapshot_file);
         let _ = publisher.activate_staged(staged);
         Ok((working_arc, ckpt))
     }
@@ -1633,7 +2146,7 @@ fn reverse_aux_delta_onto_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::{Bytes, address, b256};
+    use alloy_primitives::{Bytes, U256, address, b256};
     use alloy_sol_types::{SolEvent, sol};
     use hpm_domain::DiagCode;
     use hpm_exex_core::{
@@ -2178,8 +2691,12 @@ mod tests {
 
         let reorg_hash_102 = B256::repeat_byte(0xB2);
         let reorg_hash_103 = B256::repeat_byte(0xB3);
-        let diff_b = BundleDiffView {
+        let reorg_diff_102 = BundleDiffView {
             first_block: 102,
+            ..BundleDiffView::default()
+        };
+        let reorg_diff_103 = BundleDiffView {
+            first_block: 103,
             storage_diffs: vec![StorageSlotDiff {
                 address: UNIV2_POOL_ADDR,
                 slot: U256::from(8u64),
@@ -2197,15 +2714,19 @@ mod tests {
             ..BundleDiffView::default()
         };
         let reorg = engine
-            .process_event(ChainFeedEvent::CanonicalReorged {
-                chain,
-                reverted_blocks: vec![ref_102a],
-                committed_blocks: vec![
-                    mk_frame(chain, 102, hash_101, reorg_hash_102, 1_750_000_004),
-                    mk_frame(chain, 103, reorg_hash_102, reorg_hash_103, 1_750_000_006),
+            .process_reorg_transitions(
+                &[ref_102a],
+                &[
+                    CommittedBlockTransition {
+                        frame: mk_frame(chain, 102, hash_101, reorg_hash_102, 1_750_000_004),
+                        diff: Arc::new(reorg_diff_102),
+                    },
+                    CommittedBlockTransition {
+                        frame: mk_frame(chain, 103, reorg_hash_102, reorg_hash_103, 1_750_000_006),
+                        diff: Arc::new(reorg_diff_103),
+                    },
                 ],
-                new_diff: Arc::new(diff_b),
-            })
+            )
             .expect("reorg 102a -> 102b..103b");
         assert_eq!(reorg.finished_height_to_emit, Some(103));
         assert_eq!(
@@ -2463,6 +2984,820 @@ mod tests {
         assert_eq!(
             restarted.working_pools().uni_v2.reserve1.first().copied(),
             Some(1_975_000)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies aggregate multi-block refusal and exact intermediate state recovery on tip revert"
+    )]
+    fn d1_03_multi_block_transitions_preserve_intermediate_state_on_tip_revert_and_refuse_aggregate_diff()
+     {
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let hash_100 = B256::repeat_byte(0x30);
+        let hash_101 = B256::repeat_byte(0x31);
+        let hash_102 = B256::repeat_byte(0x32);
+        let initial = build_baseline_snapshot(chain, 100, hash_100);
+        let (db, pool_codehash) = seed_univ2_witness();
+
+        let mut cfg = ExExIndexerConfig::new(chain, dir.path());
+        cfg.cross_verify_interval_blocks = 0;
+        let mut engine = ExExIndexerEngine::open(
+            cfg,
+            initial,
+            Some(CanonicalStateReader::InMemoryFixture(db)),
+        )
+        .expect("open");
+        engine.decoders_mut().pin_binding(
+            UNIV2_POOL_ADDR,
+            pool_codehash,
+            crate::materialize::SlotLayoutKind::UniV2PackedSlot8,
+        );
+
+        // 1. Multi-block CanonicalCommitted with aggregate storage_diffs MUST fail closed!
+        let agg_err = engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![
+                    mk_frame(chain, 101, hash_100, hash_101, 1_750_000_002),
+                    mk_frame(chain, 102, hash_101, hash_102, 1_750_000_004),
+                ],
+                diff: Arc::new(BundleDiffView {
+                    first_block: 101,
+                    storage_diffs: vec![StorageSlotDiff {
+                        address: UNIV2_POOL_ADDR,
+                        slot: U256::from(8u64),
+                        prev_value: crate::materialize::encode_univ2_slot8(
+                            1_000_000,
+                            2_000_000,
+                            1_750_000_000,
+                        ),
+                        next_value: crate::materialize::encode_univ2_slot8(
+                            1_000_000,
+                            2_000_000,
+                            1_750_000_004,
+                        ),
+                    }],
+                    ..BundleDiffView::default()
+                }),
+            })
+            .unwrap_err();
+        assert_eq!(agg_err.diag_code(), DiagCode::E9001);
+        assert_eq!(engine.checkpoint().block_number, 100);
+
+        // 2. Commit 2-block transition batch where block 101 mutates reserves A->B and block 102
+        //    reverses them B->A!
+        let f101 = mk_frame(chain, 101, hash_100, hash_101, 1_750_000_002);
+        let f102 = mk_frame(chain, 102, hash_101, hash_102, 1_750_000_004);
+        let ref101 = f101.header;
+        let ref102 = f102.header;
+        let d101 = BundleDiffView {
+            first_block: 101,
+            storage_diffs: vec![StorageSlotDiff {
+                address: UNIV2_POOL_ADDR,
+                slot: U256::from(8u64),
+                prev_value: crate::materialize::encode_univ2_slot8(
+                    1_000_000,
+                    2_000_000,
+                    1_750_000_000,
+                ),
+                next_value: crate::materialize::encode_univ2_slot8(
+                    2_500_000,
+                    1_500_000,
+                    1_750_000_002,
+                ),
+            }],
+            ..BundleDiffView::default()
+        };
+        let d102 = BundleDiffView {
+            first_block: 102,
+            storage_diffs: vec![StorageSlotDiff {
+                address: UNIV2_POOL_ADDR,
+                slot: U256::from(8u64),
+                prev_value: crate::materialize::encode_univ2_slot8(
+                    2_500_000,
+                    1_500_000,
+                    1_750_000_002,
+                ),
+                next_value: crate::materialize::encode_univ2_slot8(
+                    1_000_000,
+                    2_000_000,
+                    1_750_000_004,
+                ),
+            }],
+            ..BundleDiffView::default()
+        };
+        let out = engine
+            .process_committed_transitions(&[
+                CommittedBlockTransition {
+                    frame: f101,
+                    diff: Arc::new(d101),
+                },
+                CommittedBlockTransition {
+                    frame: f102,
+                    diff: Arc::new(d102),
+                },
+            ])
+            .expect("commit 2-block transitions");
+        assert_eq!(out.finished_height_to_emit, Some(102));
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve0.first().copied(),
+            Some(1_000_000)
+        );
+
+        // 3. Revert ONLY tip block 102 -> surviving block 101 MUST restore exact B (2_500_000 / 1_500_000)!
+        engine
+            .process_event(ChainFeedEvent::CanonicalReverted {
+                chain,
+                reverted_blocks: vec![ref102],
+                reverted_to: ref101,
+            })
+            .expect("revert tip block 102");
+        assert_eq!(engine.checkpoint().block_number, 101);
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve0.first().copied(),
+            Some(2_500_000),
+            "reverting tip block 102 must restore exact intermediate block-101 reserve0"
+        );
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve1.first().copied(),
+            Some(1_500_000),
+            "reverting tip block 102 must restore exact intermediate block-101 reserve1"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "simulates both pre-WAL-commit and post-WAL-commit crash points during reorg unwind"
+    )]
+    fn d1_04_revert_crash_recovery_succeeds_before_and_after_wal_commit() {
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let hash_100 = B256::repeat_byte(0x40);
+        let hash_101 = B256::repeat_byte(0x41);
+        let initial = build_baseline_snapshot(chain, 100, hash_100);
+        let (db, pool_codehash) = seed_univ2_witness();
+
+        let mut cfg = ExExIndexerConfig::new(chain, dir.path());
+        cfg.cross_verify_interval_blocks = 0;
+        let mut engine = ExExIndexerEngine::open(
+            cfg.clone(),
+            initial.clone(),
+            Some(CanonicalStateReader::InMemoryFixture(db)),
+        )
+        .expect("open");
+        engine.decoders_mut().pin_binding(
+            UNIV2_POOL_ADDR,
+            pool_codehash,
+            crate::materialize::SlotLayoutKind::UniV2PackedSlot8,
+        );
+
+        let f101 = mk_frame(chain, 101, hash_100, hash_101, 1_750_000_002);
+        let ref101 = f101.header;
+        engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![f101],
+                diff: Arc::new(BundleDiffView {
+                    first_block: 101,
+                    storage_diffs: vec![StorageSlotDiff {
+                        address: UNIV2_POOL_ADDR,
+                        slot: U256::from(8u64),
+                        prev_value: crate::materialize::encode_univ2_slot8(
+                            1_000_000,
+                            2_000_000,
+                            1_750_000_000,
+                        ),
+                        next_value: crate::materialize::encode_univ2_slot8(
+                            4_444_000,
+                            5_555_000,
+                            1_750_000_002,
+                        ),
+                    }],
+                    ..BundleDiffView::default()
+                }),
+            })
+            .expect("commit 101");
+
+        // --- Crash Point 1: Crash AFTER staging ancestor snapshot to disk, BEFORE WAL revert commit ---
+        let plan = engine
+            .wal()
+            .prepare_revert_blocks(chain, 100, hash_100)
+            .expect("prepare read-only revert plan");
+        assert_eq!(plan.entries_desc.len(), 1);
+        let staged_ancestor = engine
+            .publisher()
+            .stage_publication_with_delta_digest(
+                chain,
+                Arc::new(initial.clone()),
+                Arc::new(crate::bridges::BridgeStateSnapshot::empty(
+                    chain,
+                    100,
+                    B256Bytes::from(hash_100),
+                )),
+                Arc::new(crate::protocols::ProtocolStateSnapshot::empty(
+                    chain,
+                    100,
+                    B256Bytes::from(hash_100),
+                )),
+                SnapshotDiskPolicy::ForceWrite,
+                PoolValidationState::Validated,
+                None,
+            )
+            .expect("stage ancestor before crash");
+        let staged_ancestor_path = staged_ancestor.header().rkyv_snapshot_path.clone();
+        assert!(Path::new(&staged_ancestor_path).exists());
+        // Simulate process crash here (drop engine without WAL revert commit!).
+        drop(engine);
+
+        // Warm restart recovers tip 101 with intact undo rows AND can still revert cleanly!
+        let (db2, _) = seed_univ2_witness();
+        let recovered1 = ExExIndexerEngine::open(
+            cfg.clone(),
+            initial.clone(),
+            Some(CanonicalStateReader::InMemoryFixture(db2)),
+        )
+        .expect("recover after pre-WAL-commit crash");
+        assert_eq!(recovered1.checkpoint().block_number, 101);
+        assert_eq!(
+            recovered1.working_pools().uni_v2.reserve0.first().copied(),
+            Some(4_444_000)
+        );
+
+        // --- Crash Point 2: Crash AFTER atomic WAL revert commit pointing to staged ancestor, BEFORE activate ---
+        let unwound_subsystems = build_subsystem_state_snapshot(
+            chain,
+            100,
+            B256Bytes::from(hash_100),
+            recovered1.discovery(),
+            recovered1.bridges(),
+            recovered1.protocols(),
+        );
+        recovered1
+            .wal()
+            .revert_blocks_atomic_with_subsystem_state(
+                chain,
+                100,
+                hash_100,
+                &staged_ancestor_path,
+                Some(&unwound_subsystems),
+            )
+            .expect("atomic WAL revert pointing to pre-staged ancestor");
+        // Simulate process crash right after WAL commit (before activate_staged!).
+        drop(recovered1);
+
+        // Warm restart recovers exact ancestor block 100 cleanly from staged_ancestor_path!
+        let recovered2 = ExExIndexerEngine::open(cfg, initial, None)
+            .expect("recover after post-WAL-commit crash");
+        assert_eq!(recovered2.checkpoint().block_number, 100);
+        assert_eq!(
+            recovered2.checkpoint().block_hash,
+            B256Bytes::from(hash_100)
+        );
+        assert_eq!(
+            recovered2.working_pools().uni_v2.reserve0.first().copied(),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            recovered2.working_pools().uni_v2.reserve1.first().copied(),
+            Some(2_000_000)
+        );
+        let _ = ref101;
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "full warm-restart recovery test across dynamic factories, proxy bindings, bridges, and oracle baselines"
+    )]
+    fn d1_05_warm_restart_restores_dynamic_factories_proxy_bindings_bridges_and_oracles() {
+        use alloy_primitives::I256;
+
+        sol! {
+            event Approve(address indexed poolFactory, address indexed votingRewardsFactory, address indexed gaugeFactory);
+            event V3FundsDeposited(
+                address inputToken,
+                address outputToken,
+                uint256 inputAmount,
+                uint256 outputAmount,
+                uint256 indexed destinationChainId,
+                uint32 indexed depositId,
+                uint32 quoteTimestamp,
+                uint32 fillDeadline,
+                uint32 exclusivityDeadline,
+                address indexed depositor,
+                address recipient,
+                address exclusiveRelayer,
+                bytes message
+            );
+        }
+
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let hash_100 = B256::repeat_byte(0x50);
+        let hash_101 = B256::repeat_byte(0x51);
+        let hash_102 = B256::repeat_byte(0x52);
+        let initial = build_baseline_snapshot(chain, 100, hash_100);
+        let (db, pool_codehash) = seed_univ2_witness();
+
+        let mut cfg = ExExIndexerConfig::new(chain, dir.path());
+        cfg.cross_verify_interval_blocks = 0;
+        let mut engine = ExExIndexerEngine::open(
+            cfg.clone(),
+            initial.clone(),
+            Some(CanonicalStateReader::InMemoryFixture(db)),
+        )
+        .expect("open");
+        engine.decoders_mut().pin_binding(
+            UNIV2_POOL_ADDR,
+            pool_codehash,
+            crate::materialize::SlotLayoutKind::UniV2PackedSlot8,
+        );
+
+        // Register oracle baseline ($2,000, 8 dec) and watch proxy + oracle.
+        engine
+            .protocols_mut()
+            .register_oracle(crate::protocols::OracleFeedState {
+                oracle_kind: crate::protocols::ORACLE_KIND_CHAINLINK,
+                contract: AddressBytes::from(ORACLE_ADDR),
+                feed_id: None,
+                answer: I256Bytes::from(I256::try_from(200_000_000_000i64).expect("i256")),
+                decimals: 8,
+                confidence_bps: 0,
+                updated_at_secs: 1_750_000_000,
+                heartbeat_secs: 3_600,
+                min_answer: I256Bytes::from(I256::try_from(1_000_000_000i64).expect("i256")),
+                max_answer: I256Bytes::from(I256::try_from(1_000_000_000_000i64).expect("i256")),
+            });
+        let watched_proxy = address!("6666666666666666666666666666666666666666");
+        let new_impl = address!("7777777777777777777777777777777777777777");
+        let child_factory = address!("8888888888888888888888888888888888888888");
+        let solidly_registry = engine
+            .discovery()
+            .state_snapshot()
+            .authorized_solidly_registries
+            .first()
+            .map(|(addr, _)| addr.to_address())
+            .expect("seeded Base Solidly factory registry");
+        let across_spoke = engine
+            .bridges()
+            .watched_addresses()
+            .find(|a| {
+                engine
+                    .bridges()
+                    .full_state_snapshot()
+                    .contract_protocols
+                    .iter()
+                    .any(|(ca, tag)| {
+                        ca.to_address() == *a
+                            && *tag == crate::bridges::BridgeProtocolTag::AcrossV3.as_u8()
+                    })
+            })
+            .expect("configured Base Across SpokePool");
+
+        engine
+            .watch_sets_mut()
+            .watched_protocols_and_proxies
+            .insert(watched_proxy);
+        engine.watch_sets_mut().watched_oracles.insert(ORACLE_ADDR);
+        engine.watch_sets_mut().rebuild_addr_flags();
+
+        // Block 101:
+        //  - Authentic Aerodrome FactoryRegistry approves `child_factory`
+        //  - Proxy EIP-1967 slot updates `watched_proxy -> new_impl`
+        //  - Across SpokePool emits `V3FundsDeposited` (in-flight bridge transfer!)
+        //  - Oracle baseline updates slightly to $2,020
+        let approve_log = Approve {
+            poolFactory: child_factory,
+            votingRewardsFactory: Address::repeat_byte(0x11),
+            gaugeFactory: Address::repeat_byte(0x12),
+        }
+        .encode_log_data();
+        let deposit_log = V3FundsDeposited {
+            inputToken: TOKEN0,
+            outputToken: TOKEN0,
+            inputAmount: U256::from(1_000_000u64),
+            outputAmount: U256::from(999_000u64),
+            destinationChainId: U256::from(1u64),
+            depositId: 77,
+            quoteTimestamp: 1_750_000_000,
+            fillDeadline: 1_750_003_600,
+            exclusivityDeadline: 0,
+            depositor: Address::repeat_byte(0xAA),
+            recipient: Address::repeat_byte(0xBB),
+            exclusiveRelayer: Address::ZERO,
+            message: Bytes::new(),
+        }
+        .encode_log_data();
+        let oracle_log = AnswerUpdated {
+            current: I256::try_from(202_000_000_000i64).expect("i256"),
+            roundId: U256::from(2u64),
+            updatedAt: U256::from(1_750_000_002u64),
+        }
+        .encode_log_data();
+
+        let impl_code = Bytes::from_static(&[0x60, 0x00, 0x00]);
+        let impl_codehash = alloy_primitives::keccak256(&impl_code);
+        let diff_101 = BundleDiffView {
+            first_block: 101,
+            account_diffs: vec![AccountDiff {
+                address: new_impl,
+                status: AccountTransitionKind::Created,
+                prev_nonce: 0,
+                next_nonce: 1,
+                prev_balance: U256::ZERO,
+                next_balance: U256::ZERO,
+                prev_codehash: alloy_primitives::KECCAK256_EMPTY,
+                next_codehash: impl_codehash,
+            }],
+            storage_diffs: vec![StorageSlotDiff {
+                address: watched_proxy,
+                slot: U256::from_be_bytes(hpm_registry::EIP1967_IMPLEMENTATION_SLOT.0),
+                prev_value: U256::ZERO,
+                next_value: U256::from_be_slice(new_impl.as_slice()),
+            }],
+            deployed_codes: vec![DeployedCodeDiff {
+                codehash: impl_codehash,
+                bytecode: impl_code,
+            }],
+            receipt_logs: vec![
+                CommittedReceiptLog {
+                    block_number: 101,
+                    tx_index: 0,
+                    tx_hash: B256::repeat_byte(0xA1),
+                    log_index: 0,
+                    address: solidly_registry,
+                    topics: approve_log.topics().iter().copied().collect(),
+                    data: approve_log.data,
+                },
+                CommittedReceiptLog {
+                    block_number: 101,
+                    tx_index: 1,
+                    tx_hash: B256::repeat_byte(0xA2),
+                    log_index: 1,
+                    address: across_spoke,
+                    topics: deposit_log.topics().iter().copied().collect(),
+                    data: deposit_log.data,
+                },
+                CommittedReceiptLog {
+                    block_number: 101,
+                    tx_index: 2,
+                    tx_hash: B256::repeat_byte(0xA3),
+                    log_index: 2,
+                    address: ORACLE_ADDR,
+                    topics: oracle_log.topics().iter().copied().collect(),
+                    data: oracle_log.data,
+                },
+            ],
+        };
+
+        engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![mk_frame(chain, 101, hash_100, hash_101, 1_750_000_002)],
+                diff: Arc::new(diff_101),
+            })
+            .expect("commit block 101");
+        assert!(engine.discovery().factories().contains_key(&child_factory));
+        assert_eq!(
+            engine.discovery().proxy_impl_binding(watched_proxy),
+            Some((new_impl, impl_codehash))
+        );
+        assert_eq!(engine.bridges().snapshot().in_flight_messages.len(), 1);
+        assert_eq!(engine.protocols().snapshot().oracles.len(), 1);
+
+        // Drop engine and perform warm restart from disk!
+        drop(engine);
+        let mut restarted =
+            ExExIndexerEngine::open(cfg, initial, None).expect("warm restart with subsystems");
+
+        // 1. Dynamic factory survived restart!
+        assert!(
+            restarted
+                .discovery()
+                .factories()
+                .contains_key(&child_factory),
+            "dynamically approved child factory must survive warm restart"
+        );
+        // 2. Proxy implementation binding survived restart!
+        assert_eq!(
+            restarted.discovery().proxy_impl_binding(watched_proxy),
+            Some((new_impl, impl_codehash)),
+            "proxy implementation binding must survive warm restart"
+        );
+        // 3. In-flight bridge transfer survived restart AND was published at recovered height!
+        let pub_snap = restarted
+            .publisher()
+            .latest_for_chain(chain)
+            .expect("recovered published snapshot");
+        assert_eq!(pub_snap.bridges.block_number, 101);
+        assert_eq!(pub_snap.bridges.in_flight_messages.len(), 1);
+        // 4. Oracle baseline survived restart AND seeded watch_sets so a 10% jump on block 102
+        //    immediately triggers OracleAnomaly!
+        assert_eq!(pub_snap.protocols.block_number, 101);
+        assert_eq!(pub_snap.protocols.oracles.len(), 1);
+        let jump_log = AnswerUpdated {
+            current: I256::try_from(170_000_000_000i64).expect("i256"), // >15% drop from $2,020!
+            roundId: U256::from(3u64),
+            updatedAt: U256::from(1_750_000_004u64),
+        }
+        .encode_log_data();
+        let step102 = restarted
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![mk_frame(chain, 102, hash_101, hash_102, 1_750_000_004)],
+                diff: Arc::new(BundleDiffView {
+                    first_block: 102,
+                    receipt_logs: vec![CommittedReceiptLog {
+                        block_number: 102,
+                        tx_index: 0,
+                        tx_hash: B256::repeat_byte(0xA4),
+                        log_index: 0,
+                        address: ORACLE_ADDR,
+                        topics: jump_log.topics().iter().copied().collect(),
+                        data: jump_log.data,
+                    }],
+                    ..BundleDiffView::default()
+                }),
+            })
+            .expect("commit post-restart oracle jump");
+        assert!(
+            step102
+                .risk_signals
+                .iter()
+                .any(|s| matches!(s.kind, ProtocolRiskKind::OracleAnomaly { .. })),
+            "restored oracle baseline & watch_sets must detect OracleAnomaly after restart"
+        );
+    }
+
+    #[test]
+    fn d1_06_engine_group_commit_preserves_durable_checkpoint_snapshot_across_five_unflushed_blocks()
+     {
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let hash_100 = B256::repeat_byte(0x60);
+        let initial = build_baseline_snapshot(chain, 100, hash_100);
+        let (db, pool_codehash) = seed_univ2_witness();
+
+        let mut cfg = ExExIndexerConfig::new(chain, dir.path());
+        cfg.cross_verify_interval_blocks = 0;
+        cfg.publisher.retained_generations = 1;
+        cfg.publisher.rkyv_checkpoint_cadence_blocks = 1; // write a new .rkyv EVERY block!
+        cfg.wal_durability_policy = WalDurabilityPolicy::GroupCommit {
+            fsync_every_blocks: 6,
+        };
+
+        let mut engine = ExExIndexerEngine::open(
+            cfg,
+            initial,
+            Some(CanonicalStateReader::InMemoryFixture(db)),
+        )
+        .expect("open");
+        engine.decoders_mut().pin_binding(
+            UNIV2_POOL_ADDR,
+            pool_codehash,
+            crate::materialize::SlotLayoutKind::UniV2PackedSlot8,
+        );
+        let durable_genesis_path = PathBuf::from(&engine.checkpoint().rkyv_snapshot_file);
+        assert!(durable_genesis_path.exists());
+
+        let mut prev_hash = hash_100;
+        for step in 1u64..=5u64 {
+            let blk = 100u64.saturating_add(step);
+            let next_hash = B256::repeat_byte(0x60u8.wrapping_add(u8::try_from(step).unwrap_or(0)));
+            let out = engine
+                .process_event(ChainFeedEvent::CanonicalCommitted {
+                    chain,
+                    blocks: vec![mk_frame(
+                        chain,
+                        blk,
+                        prev_hash,
+                        next_hash,
+                        1_750_000_000u64.saturating_add(step),
+                    )],
+                    diff: Arc::new(BundleDiffView {
+                        first_block: blk,
+                        ..BundleDiffView::default()
+                    }),
+                })
+                .expect("commit unflushed group-commit block");
+            assert_eq!(out.finished_height_to_emit, None);
+            assert!(
+                durable_genesis_path.exists(),
+                "durable GroupCommit genesis snapshot must NOT be deleted on unflushed block {blk}"
+            );
+            prev_hash = next_hash;
+        }
+
+        // Block 6 hits durable fsync barrier -> durable checkpoint advances, genesis file unpinned & pruned!
+        let hash_106 = B256::repeat_byte(0x66);
+        let out6 = engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![mk_frame(chain, 106, prev_hash, hash_106, 1_750_000_006)],
+                diff: Arc::new(BundleDiffView {
+                    first_block: 106,
+                    ..BundleDiffView::default()
+                }),
+            })
+            .expect("commit durable block 106");
+        assert_eq!(out6.finished_height_to_emit, Some(106));
+        assert!(
+            !durable_genesis_path.exists(),
+            "old durable snapshot should be pruned once block 106 supersedes it"
+        );
+        assert!(Path::new(&engine.checkpoint().rkyv_snapshot_file).exists());
+    }
+
+    #[test]
+    fn d1_13_materialization_failure_fails_closed_without_advancing_snapshot_or_checkpoint() {
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let hash_100 = B256::repeat_byte(0x70);
+        let hash_101 = B256::repeat_byte(0x71);
+        let initial = build_baseline_snapshot(chain, 100, hash_100);
+
+        // Intentionally do NOT pin UNIV2_POOL_ADDR and do NOT provide a contract implementing
+        // getReserves() -> Tier-B fallback reverts/fails!
+        let cfg = ExExIndexerConfig::new(chain, dir.path());
+        let mut engine = ExExIndexerEngine::open(cfg, initial, None).expect("open");
+        let before_ckpt = copy_checkpoint(engine.checkpoint());
+
+        let err = engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![mk_frame(chain, 101, hash_100, hash_101, 1_750_000_002)],
+                diff: Arc::new(BundleDiffView {
+                    first_block: 101,
+                    storage_diffs: vec![StorageSlotDiff {
+                        address: UNIV2_POOL_ADDR,
+                        slot: U256::from(8u64),
+                        prev_value: crate::materialize::encode_univ2_slot8(
+                            1_000_000,
+                            2_000_000,
+                            1_750_000_000,
+                        ),
+                        next_value: crate::materialize::encode_univ2_slot8(
+                            9_999_999,
+                            8_888_888,
+                            1_750_000_002,
+                        ),
+                    }],
+                    ..BundleDiffView::default()
+                }),
+            })
+            .unwrap_err();
+        assert!(
+            !err.to_string().is_empty(),
+            "materialization failure must propagate error"
+        );
+        assert_eq!(
+            engine.checkpoint().block_number,
+            before_ckpt.block_number,
+            "checkpoint must NOT advance when pool materialization fails"
+        );
+        assert_eq!(
+            engine
+                .publisher()
+                .latest_for_chain(chain)
+                .map(|s| s.header.block_number),
+            Some(100),
+            "published snapshot must NOT advance to block 101 with stale reserves"
+        );
+    }
+
+    #[test]
+    fn d1_14_group_commit_multi_block_batch_preserves_mid_batch_durable_height_and_hash() {
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let hash_100 = B256::repeat_byte(0x80);
+        let hash_101 = B256::repeat_byte(0x81);
+        let hash_102 = B256::repeat_byte(0x82);
+        let hash_103 = B256::repeat_byte(0x83);
+        let initial = build_baseline_snapshot(chain, 100, hash_100);
+
+        let mut cfg = ExExIndexerConfig::new(chain, dir.path());
+        cfg.wal_durability_policy = WalDurabilityPolicy::GroupCommit {
+            fsync_every_blocks: 2,
+        };
+        let mut engine = ExExIndexerEngine::open(cfg, initial, None).expect("open");
+
+        // 3-block batch: block 101 (unflushed), block 102 (DURABLE!), block 103 (unflushed).
+        let out = engine
+            .process_committed_transitions(&[
+                CommittedBlockTransition {
+                    frame: mk_frame(chain, 101, hash_100, hash_101, 1_750_000_001),
+                    diff: Arc::new(BundleDiffView {
+                        first_block: 101,
+                        ..BundleDiffView::default()
+                    }),
+                },
+                CommittedBlockTransition {
+                    frame: mk_frame(chain, 102, hash_101, hash_102, 1_750_000_002),
+                    diff: Arc::new(BundleDiffView {
+                        first_block: 102,
+                        ..BundleDiffView::default()
+                    }),
+                },
+                CommittedBlockTransition {
+                    frame: mk_frame(chain, 103, hash_102, hash_103, 1_750_000_003),
+                    diff: Arc::new(BundleDiffView {
+                        first_block: 103,
+                        ..BundleDiffView::default()
+                    }),
+                },
+            ])
+            .expect("commit 3-block GroupCommit batch");
+
+        assert_eq!(
+            out.finished_height_to_emit,
+            Some(102),
+            "mid-batch durable barrier at 102 must NOT be overwritten with None by block 103"
+        );
+        assert_eq!(
+            out.finished_block_to_emit,
+            Some((102, hash_102)),
+            "must return exact (height, hash) of the mid-batch durable barrier"
+        );
+        assert_eq!(engine.checkpoint().block_number, 103);
+        assert_eq!(engine.checkpoint().finished_height, 102);
+
+        let flushed = engine.flush_durable_block().expect("flush_durable_block");
+        assert_eq!(flushed, Some((103, hash_103)));
+    }
+
+    #[test]
+    fn d1_15_block_delta_is_delivered_strictly_before_snapshot_published() {
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let hash_100 = B256::repeat_byte(0x90);
+        let hash_101 = B256::repeat_byte(0x91);
+        let initial = build_baseline_snapshot(chain, 100, hash_100);
+        let (db, pool_codehash) = seed_univ2_witness();
+
+        let mut cfg = ExExIndexerConfig::new(chain, dir.path());
+        cfg.cross_verify_interval_blocks = 0;
+        let mut engine = ExExIndexerEngine::open(
+            cfg,
+            initial,
+            Some(CanonicalStateReader::InMemoryFixture(db)),
+        )
+        .expect("open");
+        engine.decoders_mut().pin_binding(
+            UNIV2_POOL_ADDR,
+            pool_codehash,
+            crate::materialize::SlotLayoutKind::UniV2PackedSlot8,
+        );
+
+        let (_sub_id, mut rx) = engine.publisher().subscribe_events();
+        engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![mk_frame(chain, 101, hash_100, hash_101, 1_750_000_002)],
+                diff: Arc::new(BundleDiffView {
+                    first_block: 101,
+                    storage_diffs: vec![StorageSlotDiff {
+                        address: UNIV2_POOL_ADDR,
+                        slot: U256::from(8u64),
+                        prev_value: crate::materialize::encode_univ2_slot8(
+                            1_000_000,
+                            2_000_000,
+                            1_750_000_000,
+                        ),
+                        next_value: crate::materialize::encode_univ2_slot8(
+                            1_200_000,
+                            1_800_000,
+                            1_750_000_002,
+                        ),
+                    }],
+                    ..BundleDiffView::default()
+                }),
+            })
+            .expect("commit 101");
+
+        let mut bulk_order = Vec::new();
+        while let Some(item) = rx.try_recv() {
+            if let DualLaneItem::Bulk(ev) = item {
+                match ev.as_ref() {
+                    IndexerIpcEvent::BlockDelta(d) => {
+                        assert_eq!(d.block_number, 101);
+                        bulk_order.push("BlockDelta");
+                    }
+                    IndexerIpcEvent::SnapshotPublished(h) => {
+                        assert_eq!(h.block_number, 101);
+                        bulk_order.push("SnapshotPublished");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            bulk_order,
+            vec!["BlockDelta", "SnapshotPublished"],
+            "BlockDelta MUST be delivered strictly before SnapshotPublished on lane_id = 1"
         );
     }
 }

@@ -29,8 +29,8 @@ pub use checkpoint::{
 pub use error::ExExCoreError;
 pub use feed::{
     AccountDiff, AccountTransitionKind, BundleDiffView, CanonicalBlockFrame, ChainFeedEvent,
-    CommittedReceiptLog, DeployedCodeDiff, OverlayPin, RawCommittedTx, StorageSlotDiff,
-    TxExecutionStatus,
+    CommittedBlockTransition, CommittedReceiptLog, DeployedCodeDiff, OverlayPin, RawCommittedTx,
+    StorageSlotDiff, TxExecutionStatus,
 };
 pub use guardian_wire::{
     ArchivedBundleConditioningMode, ArchivedGuardianConfirmationTier, ArchivedGuardianCustodyTier,
@@ -51,10 +51,11 @@ pub use ipc::{
     DualLaneReceiver, DualLaneSender, DualLaneTrySendError, HPMX_FLAG_ERROR, HPMX_FLAG_NONE,
     HPMX_FLAG_REQUEST, HPMX_FLAG_RESPONSE, HPMX_HEADER_LEN, HPMX_MAGIC, HPMX_WIRE_VERSION,
     HpmxAlignedBuf, HpmxFrame, HpmxHeader, INDEXER_LANE_BULK, INDEXER_LANE_PRIORITY,
-    INDEXER_LANE_WATCHLIST_SYNC, PeerIdentity, PeerUidAllowlist, SecureUdsListener,
-    access_rkyv_payload, crc32c, current_effective_uid, deserialize_rkyv_payload, read_hpmx_frame,
-    read_hpmx_frame_into, rkyv_to_aligned_bytes, verify_peer_cred, write_hpmx_frame,
-    write_hpmx_frame_vectored, write_hpmx_rkyv, write_preencoded_hpmx_frame_vectored,
+    INDEXER_LANE_WATCHLIST_SYNC, PeerIdentity, PeerUidAllowlist, PrioritySendOutcome,
+    SecureUdsListener, access_rkyv_payload, crc32c, current_effective_uid,
+    deserialize_rkyv_payload, read_hpmx_frame, read_hpmx_frame_into, rkyv_to_aligned_bytes,
+    verify_peer_cred, write_hpmx_frame, write_hpmx_frame_vectored, write_hpmx_rkyv,
+    write_preencoded_hpmx_frame_vectored,
 };
 pub use onnx_wire::{
     ArchivedOnnxVerdict, ArchivedSidecarErrorResponse, ArchivedSidecarHealthRequest,

@@ -4870,8 +4870,15 @@ async fn cached_compile_options_share_arc_virtual_modules_unfiltered_positions_a
 
     // 3. #49: Streaming ZeroCustodyScanner rejects Unicode-escaped keys & array-nested secrets
     //    through router middleware AND when post_execute is invoked directly without middleware!
+    let json_unicode_escape = |ch: u8| format!("{}u{:04x}", '\\', u32::from(ch));
+    let escaped_underscore = json_unicode_escape(b'_');
+    let escaped_compile_payload = format!(
+        r#"{{"source":"workspace \"x\" {{ schema_version = \"1.0.0\" }}","private{escaped_underscore}key":"0xdead"}}"#
+    );
+    let escaped_direct_payload =
+        format!(r#"{{"nested":[{{"private{escaped_underscore}key":"0xdead"}}]}}"#);
     for raw_payload in [
-        r#"{"source":"workspace \"x\" { schema_version = \"1.0.0\" }","private\u005fkey":"0xdead"}"#,
+        escaped_compile_payload.as_str(),
         r#"{"source":"workspace \"x\" { schema_version = \"1.0.0\" }","items":[{"nested":[{"Wallet_Secret":"s"}]}]}"#,
     ] {
         let resp = app
@@ -4882,7 +4889,7 @@ async fn cached_compile_options_share_arc_virtual_modules_unfiltered_positions_a
                     .uri("/v1/compile")
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(SESSION_HEADER, TEST_SESSION_TOKEN)
-                    .body(Body::from(raw_payload))
+                    .body(Body::from(raw_payload.to_owned()))
                     .unwrap(),
             )
             .await
@@ -4893,12 +4900,18 @@ async fn cached_compile_options_share_arc_virtual_modules_unfiltered_positions_a
     }
 
     // Direct handler call without middleware (`custody_verified = None`) MUST still enforce INV-CLI-06!
+    let mut json_headers = http::HeaderMap::new();
+    let _ = json_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     let direct_res = hpm_api::handlers::strategy::post_execute(
         State(state.share()),
+        json_headers,
         None,
         None,
         None,
-        Bytes::from_static(br#"{"nested":[{"private\u005fkey":"0xdead"}]}"#),
+        Bytes::from(escaped_direct_payload),
     )
     .await;
     assert!(
@@ -4910,6 +4923,198 @@ async fn cached_compile_options_share_arc_virtual_modules_unfiltered_positions_a
     let direct_prob: ProblemDetailsDto =
         serde_json::from_slice(&read_body_bytes(direct_resp).await).unwrap();
     assert_eq!(direct_prob.code, "HPM-CUSTODY-REJECTED");
+}
+
+#[tokio::test]
+async fn zero_custody_scan_errors_fail_closed_and_execute_enforces_json_media_type() {
+    use axum::extract::State;
+    use axum::response::IntoResponse as _;
+    use bytes::Bytes;
+    use http::HeaderMap;
+
+    let state = build_test_state(test_api_config());
+    let app = build_router(state.share());
+
+    // Build a deeply nested JSON payload exceeding serde_json's recursion limit (128).
+    let mut deeply_nested_obj = String::with_capacity(1400);
+    for _ in 0..160 {
+        deeply_nested_obj.push_str(r#"{"a":"#);
+    }
+    deeply_nested_obj.push_str(r#"{"private_key":"0xdead"}"#);
+    for _ in 0..160 {
+        deeply_nested_obj.push('}');
+    }
+    let deeply_nested_execute = format!(
+        r#"{{"execution_id":"0x{}","approval_digest":"0x{}","unknown_deep":{deeply_nested_obj}}}"#,
+        "11".repeat(32),
+        "22".repeat(32),
+    );
+    let deeply_nested_compile = format!(
+        r#"{{"source":"workspace \"x\" {{ schema_version = \"1.0.0\" }}","extra":{deeply_nested_obj}}}"#
+    );
+
+    // 1. C1-02 (middleware): malformed AND deeply-nested JSON fail closed with 400 Bad Request
+    //    on BOTH /v1/execute and /v1/compile — never minting ZeroCustodyVerified or reaching handler!
+    for (route, body) in [
+        ("/v1/execute", r#"{"execution_id":"unterminated"#),
+        ("/v1/execute", deeply_nested_execute.as_str()),
+        ("/v1/compile", r#"{"source":"unterminated"#),
+        ("/v1/compile", deeply_nested_compile.as_str()),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(route)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "scanner error on {route} must fail closed with 400 Bad Request"
+        );
+        let prob: ProblemDetailsDto = serde_json::from_slice(&read_body_bytes(resp).await).unwrap();
+        assert_eq!(prob.code, "HPM-E1003");
+        assert!(
+            prob.detail.contains("zero-custody JSON scanner"),
+            "rejection on {route} must come from fail-closed custody scanner, got: {}",
+            prob.detail
+        );
+    }
+
+    // 2. C1-02 (direct post_execute): malformed & deeply-nested JSON MUST fail closed in the
+    //    scanner BEFORE serde_json::from_slice::<ExecuteRequest> ever runs.
+    let mut json_headers = HeaderMap::new();
+    let _ = json_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    for body in [
+        r#"{"execution_id":"unterminated"#,
+        deeply_nested_execute.as_str(),
+    ] {
+        let direct_err = hpm_api::handlers::strategy::post_execute(
+            State(state.share()),
+            json_headers.clone(),
+            None,
+            None,
+            None,
+            Bytes::from(body.to_owned()),
+        )
+        .await
+        .expect_err("direct post_execute must reject unparseable/deeply-nested JSON fail-closed");
+        let resp = direct_err.into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let prob: ProblemDetailsDto = serde_json::from_slice(&read_body_bytes(resp).await).unwrap();
+        assert_eq!(prob.code, "HPM-E1003");
+        assert!(
+            prob.detail.contains("zero-custody JSON scanner"),
+            "direct post_execute must reject before typed DTO decoding, got: {}",
+            prob.detail
+        );
+    }
+
+    // 3. C1-03: /v1/execute enforces JSON Content-Type (415 Unsupported Media Type when missing
+    //    or text/plain), accepts standard JSON media types with charset parameters, and preserves
+    //    HPM-CUSTODY-REJECTED precedence on secret fields.
+    let clean_json = r#"{"execution_id":"0x00","approval_digest":"0x00"}"#;
+    let text_plain_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/execute")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+                .body(Body::from(clean_json))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        text_plain_resp.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "POST /v1/execute with Content-Type: text/plain must return 415 Unsupported Media Type"
+    );
+
+    let missing_ct_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/execute")
+                .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+                .body(Body::from(clean_json))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        missing_ct_resp.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "POST /v1/execute without Content-Type must return 415 Unsupported Media Type"
+    );
+
+    // Direct post_execute without Content-Type / with text/plain also returns 415.
+    let direct_missing_ct = hpm_api::handlers::strategy::post_execute(
+        State(state.share()),
+        HeaderMap::new(),
+        None,
+        None,
+        None,
+        Bytes::from_static(clean_json.as_bytes()),
+    )
+    .await
+    .expect_err("direct post_execute without Content-Type must reject with 415");
+    assert_eq!(
+        direct_missing_ct.into_response().status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
+    // Valid JSON media type with charset parameter is accepted past media-type check (fails on
+    // schema fields with 400, NOT 415).
+    let charset_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/execute")
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+                .body(Body::from(clean_json))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        charset_resp.status(),
+        StatusCode::BAD_REQUEST,
+        "application/json; charset=utf-8 must pass media-type validation"
+    );
+
+    // Forbidden custody key sent under text/plain MUST still return 400 HPM-CUSTODY-REJECTED.
+    let secret_text_plain_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/execute")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+                .body(Body::from(r#"{"private_key":"0xdead"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(secret_text_plain_resp.status(), StatusCode::BAD_REQUEST);
+    let secret_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(secret_text_plain_resp).await).unwrap();
+    assert_eq!(secret_prob.code, "HPM-CUSTODY-REJECTED");
 }
 
 // Keep AssetId import used across address checks if needed

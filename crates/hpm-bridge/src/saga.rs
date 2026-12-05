@@ -21,7 +21,7 @@ use std::path::Path;
 
 use alloy_consensus::{Signed, TxEip1559};
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::{Address, B256, TxKind, U256, keccak256};
+use alloy_primitives::{Address, B256, Keccak256, TxKind, U256, keccak256};
 use hpm_domain::{
     AssetId, AssetKind, AsyncExecutionStrategy, BoundaryId, CanonicalWriter, Chain, ExecutionId,
 };
@@ -69,14 +69,17 @@ const SAGA_BY_BOUNDARY_TABLE: TableDefinition<'_, (u32, [u8; 32]), u8> =
 const ACTIVE_SAGAS_INDEX: TableDefinition<'_, &[u8; 32], ()> =
     TableDefinition::new("active_sagas_index");
 
-/// Metadata table tracking secondary index schema version and indexed saga count so legacy on-disk
-/// stores backfill once in `O(N)` on first `open()` and reopen in `O(1)` read-only thereafter
-/// (`#36`).
+/// Metadata table tracking secondary index schema version, indexed saga count, and a 128-bit
+/// XOR-homomorphic Keccak-256 fingerprint over all `bridge_sagas` `(saga_id, raw_bytes)` rows so
+/// legacy or rolled-back pre-index writes (including same-cardinality state transitions) are
+/// detected on `open()` without deserializing JSON (`#36`, `C1-07`).
 const SAGA_META_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("saga_meta");
 
 const CURRENT_INDEX_SCHEMA_VERSION: u64 = 1;
 const META_INDEX_VERSION_KEY: &str = "secondary_index_version";
 const META_INDEXED_SAGA_COUNT_KEY: &str = "indexed_saga_count";
+const META_INDEX_FP_LO_KEY: &str = "indexed_sagas_fp_lo";
+const META_INDEX_FP_HI_KEY: &str = "indexed_sagas_fp_hi";
 const SAGA_STATE_TAG_POST_ASYNC_APPROVED: u8 = 9;
 
 const fn saga_state_tag(state: SagaState) -> u8 {
@@ -965,10 +968,7 @@ impl CrossChainSagaStore {
             let mut sagas = write_txn
                 .open_table(BRIDGE_SAGAS_TABLE)
                 .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
-            let (mut by_boundary, mut active_index) = open_write_secondary_indexes(&write_txn)?;
-            let mut meta = write_txn
-                .open_table(SAGA_META_TABLE)
-                .map_err(|e| BridgeError::Storage(format!("open saga_meta failed: {e}")))?;
+            let mut indexes = open_write_secondary_indexes(&write_txn)?;
             if sagas
                 .get(&req.saga_id.0)
                 .map_err(|e| BridgeError::Storage(format!("bridge_sagas get failed: {e}")))?
@@ -1023,14 +1023,12 @@ impl CrossChainSagaStore {
                 updated_at_unix_secs: req.now_unix_secs,
             };
             let bytes = serialize_json(&rec)?;
-            sagas
-                .insert(&req.saga_id.0, bytes.as_slice())
-                .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
-            sync_saga_indexes(&mut by_boundary, &mut active_index, None, &rec)?;
+            put_saga_and_sync_indexes(&mut sagas, &mut indexes, None, &rec, bytes.as_slice())?;
             let total_sagas = sagas
                 .len()
                 .map_err(|e| BridgeError::Storage(format!("bridge_sagas len failed: {e}")))?;
-            let _ = meta
+            let _ = indexes
+                .meta
                 .insert(META_INDEXED_SAGA_COUNT_KEY, total_sagas)
                 .map_err(|e| BridgeError::Storage(format!("saga_meta count insert failed: {e}")))?;
             rec
@@ -1524,12 +1522,7 @@ impl CrossChainSagaStore {
             let mut receipt_res = write_txn
                 .open_table(RECEIPT_RES_TABLE)
                 .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
-            let mut by_boundary = write_txn
-                .open_table(SAGA_BY_BOUNDARY_TABLE)
-                .map_err(|e| BridgeError::Storage(format!("open saga_by_boundary failed: {e}")))?;
-            let mut active_index = write_txn.open_table(ACTIVE_SAGAS_INDEX).map_err(|e| {
-                BridgeError::Storage(format!("open active_sagas_index failed: {e}"))
-            })?;
+            let mut indexes = open_write_secondary_indexes(&write_txn)?;
 
             let mut saga = load_saga_from_table(&sagas, saga_id)?;
             validate_arrival_against_saga(&saga, arrival)?;
@@ -1538,8 +1531,7 @@ impl CrossChainSagaStore {
             if let Some(existing) = existing_owner {
                 handle_existing_receipt_cas(
                     &mut sagas,
-                    &mut by_boundary,
-                    &mut active_index,
+                    &mut indexes,
                     &mut saga,
                     existing,
                     saga_id,
@@ -1549,8 +1541,7 @@ impl CrossChainSagaStore {
                 claim_vacant_receipt_cas(
                     &mut sagas,
                     &mut receipt_res,
-                    &mut by_boundary,
-                    &mut active_index,
+                    &mut indexes,
                     &mut saga,
                     arrival,
                     saga_id,
@@ -1782,7 +1773,7 @@ impl CrossChainSagaStore {
             let mut claims = write_txn
                 .open_table(SUBMISSION_CLAIMS_TABLE)
                 .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
-            let (mut by_boundary, mut active_index) = open_write_secondary_indexes(&write_txn)?;
+            let mut indexes = open_write_secondary_indexes(&write_txn)?;
 
             let mut saga = load_saga_from_table(&sagas, req.saga_id)?;
             let prev = (saga.boundary_id, saga.state);
@@ -1852,10 +1843,13 @@ impl CrossChainSagaStore {
             })?;
 
             let saga_bytes = serialize_json(&saga)?;
-            sagas
-                .insert(&req.saga_id.0, saga_bytes.as_slice())
-                .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
-            sync_saga_indexes(&mut by_boundary, &mut active_index, Some(prev), &saga)?;
+            put_saga_and_sync_indexes(
+                &mut sagas,
+                &mut indexes,
+                Some(prev),
+                &saga,
+                saga_bytes.as_slice(),
+            )?;
 
             build_authenticated_boundary_envelope(
                 &saga,
@@ -2855,12 +2849,7 @@ impl CrossChainSagaStore {
             let mut claims = write_txn
                 .open_table(SUBMISSION_CLAIMS_TABLE)
                 .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
-            let mut by_boundary = write_txn
-                .open_table(SAGA_BY_BOUNDARY_TABLE)
-                .map_err(|e| BridgeError::Storage(format!("open saga_by_boundary failed: {e}")))?;
-            let mut active_index = write_txn.open_table(ACTIVE_SAGAS_INDEX).map_err(|e| {
-                BridgeError::Storage(format!("open active_sagas_index failed: {e}"))
-            })?;
+            let mut indexes = open_write_secondary_indexes(&write_txn)?;
 
             let mut rec = load_saga_from_table(&sagas, saga_id)?;
             let prev = (rec.boundary_id, rec.state);
@@ -2889,10 +2878,13 @@ impl CrossChainSagaStore {
             rec.status_note = Some(note);
             rec.updated_at_unix_secs = now_unix_secs;
             let bytes = serialize_json(&rec)?;
-            sagas
-                .insert(&saga_id.0, bytes.as_slice())
-                .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
-            sync_saga_indexes(&mut by_boundary, &mut active_index, Some(prev), &rec)?;
+            put_saga_and_sync_indexes(
+                &mut sagas,
+                &mut indexes,
+                Some(prev),
+                &rec,
+                bytes.as_slice(),
+            )?;
             rec
         };
         commit_write(write_txn)?;
@@ -2998,12 +2990,7 @@ impl CrossChainSagaStore {
             let mut claims = write_txn
                 .open_table(SUBMISSION_CLAIMS_TABLE)
                 .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
-            let mut by_boundary = write_txn
-                .open_table(SAGA_BY_BOUNDARY_TABLE)
-                .map_err(|e| BridgeError::Storage(format!("open saga_by_boundary failed: {e}")))?;
-            let mut active_index = write_txn.open_table(ACTIVE_SAGAS_INDEX).map_err(|e| {
-                BridgeError::Storage(format!("open active_sagas_index failed: {e}"))
-            })?;
+            let mut indexes = open_write_secondary_indexes(&write_txn)?;
 
             let mut saga = load_saga_from_table(&sagas, saga_id)?;
             let prev = (saga.boundary_id, saga.state);
@@ -3034,10 +3021,13 @@ impl CrossChainSagaStore {
             saga.updated_at_unix_secs = now_unix_secs;
 
             let saga_bytes = serialize_json(&saga)?;
-            sagas
-                .insert(&saga_id.0, saga_bytes.as_slice())
-                .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
-            sync_saga_indexes(&mut by_boundary, &mut active_index, Some(prev), &saga)?;
+            put_saga_and_sync_indexes(
+                &mut sagas,
+                &mut indexes,
+                Some(prev),
+                &saga,
+                saga_bytes.as_slice(),
+            )?;
             let _ = claims.remove(&saga_id.0).map_err(|e| {
                 BridgeError::Storage(format!("submission_claims remove failed: {e}"))
             })?;
@@ -3081,12 +3071,7 @@ impl CrossChainSagaStore {
             let mut claims = write_txn
                 .open_table(SUBMISSION_CLAIMS_TABLE)
                 .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
-            let mut by_boundary = write_txn
-                .open_table(SAGA_BY_BOUNDARY_TABLE)
-                .map_err(|e| BridgeError::Storage(format!("open saga_by_boundary failed: {e}")))?;
-            let mut active_index = write_txn.open_table(ACTIVE_SAGAS_INDEX).map_err(|e| {
-                BridgeError::Storage(format!("open active_sagas_index failed: {e}"))
-            })?;
+            let mut indexes = open_write_secondary_indexes(&write_txn)?;
 
             let mut saga = load_saga_from_table(&sagas, saga_id)?;
             let prev = (saga.boundary_id, saga.state);
@@ -3113,10 +3098,13 @@ impl CrossChainSagaStore {
             saga.status_note = Some(note);
             saga.updated_at_unix_secs = now_unix_secs;
             let saga_bytes = serialize_json(&saga)?;
-            sagas
-                .insert(&saga_id.0, saga_bytes.as_slice())
-                .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
-            sync_saga_indexes(&mut by_boundary, &mut active_index, Some(prev), &saga)?;
+            put_saga_and_sync_indexes(
+                &mut sagas,
+                &mut indexes,
+                Some(prev),
+                &saga,
+                saga_bytes.as_slice(),
+            )?;
             let _ = claims.remove(&saga_id.0).map_err(|e| {
                 BridgeError::Storage(format!("submission_claims remove failed: {e}"))
             })?;
@@ -3290,14 +3278,22 @@ impl CrossChainSagaStore {
         let active_tbl = read_txn
             .open_table(ACTIVE_SAGAS_INDEX)
             .map_err(|e| BridgeError::Storage(format!("open active_sagas_index failed: {e}")))?;
+        let meta_tbl = read_txn
+            .open_table(SAGA_META_TABLE)
+            .map_err(|e| BridgeError::Storage(format!("open saga_meta failed: {e}")))?;
 
         let mut sagas: BTreeMap<B256, SagaRecord> = BTreeMap::new();
+        let mut computed_fp_lo = 0u64;
+        let mut computed_fp_hi = 0u64;
         for row in sagas_tbl
             .iter()
             .map_err(|e| BridgeError::Storage(format!("bridge_sagas iter failed: {e}")))?
         {
-            let (_k, v) =
+            let (k, v) =
                 row.map_err(|e| BridgeError::Storage(format!("bridge_sagas row error: {e}")))?;
+            let (row_lo, row_hi) = saga_row_fingerprint(k.value(), v.value());
+            computed_fp_lo ^= row_lo;
+            computed_fp_hi ^= row_hi;
             let rec: SagaRecord = serde_json::from_slice(v.value())
                 .map_err(|e| BridgeError::Storage(format!("corrupt saga: {e}")))?;
             sagas.insert(rec.saga_id, rec);
@@ -3333,6 +3329,19 @@ impl CrossChainSagaStore {
         }
 
         audit_secondary_indexes(&sagas, &by_boundary_tbl, &active_tbl)?;
+        let stored_fp_lo = meta_tbl
+            .get(META_INDEX_FP_LO_KEY)
+            .map_err(|e| BridgeError::Storage(format!("saga_meta fp_lo read failed: {e}")))?
+            .map(|v| v.value());
+        let stored_fp_hi = meta_tbl
+            .get(META_INDEX_FP_HI_KEY)
+            .map_err(|e| BridgeError::Storage(format!("saga_meta fp_hi read failed: {e}")))?
+            .map(|v| v.value());
+        if stored_fp_lo != Some(computed_fp_lo) || stored_fp_hi != Some(computed_fp_hi) {
+            return Err(BridgeError::Storage(
+                "saga_meta index fingerprint disagrees with primary bridge_sagas rows".to_owned(),
+            ));
+        }
 
         Ok(())
     }
@@ -3346,20 +3355,18 @@ impl CrossChainSagaStore {
             let mut sagas = write_txn
                 .open_table(BRIDGE_SAGAS_TABLE)
                 .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
-            let mut by_boundary = write_txn
-                .open_table(SAGA_BY_BOUNDARY_TABLE)
-                .map_err(|e| BridgeError::Storage(format!("open saga_by_boundary failed: {e}")))?;
-            let mut active_index = write_txn.open_table(ACTIVE_SAGAS_INDEX).map_err(|e| {
-                BridgeError::Storage(format!("open active_sagas_index failed: {e}"))
-            })?;
+            let mut indexes = open_write_secondary_indexes(&write_txn)?;
             let mut rec = load_saga_from_table(&sagas, saga_id)?;
             let prev = (rec.boundary_id, rec.state);
             f(&mut rec)?;
             let bytes = serialize_json(&rec)?;
-            sagas
-                .insert(&saga_id.0, bytes.as_slice())
-                .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
-            sync_saga_indexes(&mut by_boundary, &mut active_index, Some(prev), &rec)?;
+            put_saga_and_sync_indexes(
+                &mut sagas,
+                &mut indexes,
+                Some(prev),
+                &rec,
+                bytes.as_slice(),
+            )?;
             rec
         };
         commit_write(write_txn)?;
@@ -3409,17 +3416,98 @@ fn validate_create_saga_request(req: &CreateSagaRequest) -> Result<(), BridgeErr
 
 type SagaBoundaryWriteTable<'txn> = redb::Table<'txn, (u32, [u8; 32]), u8>;
 type ActiveSagasWriteTable<'txn> = redb::Table<'txn, &'static [u8; 32], ()>;
+type SagaMetaWriteTable<'txn> = redb::Table<'txn, &'static str, u64>;
+
+struct SagaIndexWriteTables<'txn> {
+    by_boundary: SagaBoundaryWriteTable<'txn>,
+    active_index: ActiveSagasWriteTable<'txn>,
+    meta: SagaMetaWriteTable<'txn>,
+}
 
 fn open_write_secondary_indexes(
     write_txn: &redb::WriteTransaction,
-) -> Result<(SagaBoundaryWriteTable<'_>, ActiveSagasWriteTable<'_>), BridgeError> {
+) -> Result<SagaIndexWriteTables<'_>, BridgeError> {
     let by_boundary = write_txn
         .open_table(SAGA_BY_BOUNDARY_TABLE)
         .map_err(|e| BridgeError::Storage(format!("open saga_by_boundary failed: {e}")))?;
     let active_index = write_txn
         .open_table(ACTIVE_SAGAS_INDEX)
         .map_err(|e| BridgeError::Storage(format!("open active_sagas_index failed: {e}")))?;
-    Ok((by_boundary, active_index))
+    let meta = write_txn
+        .open_table(SAGA_META_TABLE)
+        .map_err(|e| BridgeError::Storage(format!("open saga_meta failed: {e}")))?;
+    Ok(SagaIndexWriteTables {
+        by_boundary,
+        active_index,
+        meta,
+    })
+}
+
+/// Computes a 128-bit domain-separated Keccak-256 fingerprint for a single primary `bridge_sagas`
+/// row `(saga_id, raw_bytes)`. Combined across rows via XOR, this gives an O(1)-updatable,
+/// order-independent table content digest detecting ANY pre-index writer mutation (even when row
+/// count is unchanged).
+fn saga_row_fingerprint(saga_id: &[u8; 32], row_bytes: &[u8]) -> (u64, u64) {
+    let mut hasher = Keccak256::new();
+    hasher.update(b"hpm.bridge.saga.index.fp.v1:");
+    hasher.update(saga_id);
+    hasher.update(row_bytes);
+    let digest = hasher.finalize();
+    let bytes = digest.as_slice();
+    let lo = bytes
+        .get(0..8)
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map_or(0, u64::from_le_bytes);
+    let hi = bytes
+        .get(8..16)
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map_or(0, u64::from_le_bytes);
+    (lo, hi)
+}
+
+fn put_saga_and_sync_indexes(
+    sagas: &mut redb::Table<'_, &[u8; 32], &[u8]>,
+    indexes: &mut SagaIndexWriteTables<'_>,
+    prev_boundary_and_state: Option<(BoundaryId, SagaState)>,
+    rec: &SagaRecord,
+    bytes: &[u8],
+) -> Result<(), BridgeError> {
+    let prev_raw = sagas
+        .insert(&rec.saga_id.0, bytes)
+        .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
+    sync_saga_indexes(
+        &mut indexes.by_boundary,
+        &mut indexes.active_index,
+        prev_boundary_and_state,
+        rec,
+    )?;
+    let mut fp_lo = indexes
+        .meta
+        .get(META_INDEX_FP_LO_KEY)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta fp_lo read failed: {e}")))?
+        .map_or(0, |v| v.value());
+    let mut fp_hi = indexes
+        .meta
+        .get(META_INDEX_FP_HI_KEY)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta fp_hi read failed: {e}")))?
+        .map_or(0, |v| v.value());
+    if let Some(old_guard) = prev_raw {
+        let (old_lo, old_hi) = saga_row_fingerprint(&rec.saga_id.0, old_guard.value());
+        fp_lo ^= old_lo;
+        fp_hi ^= old_hi;
+    }
+    let (new_lo, new_hi) = saga_row_fingerprint(&rec.saga_id.0, bytes);
+    fp_lo ^= new_lo;
+    fp_hi ^= new_hi;
+    let _ = indexes
+        .meta
+        .insert(META_INDEX_FP_LO_KEY, fp_lo)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta fp_lo insert failed: {e}")))?;
+    let _ = indexes
+        .meta
+        .insert(META_INDEX_FP_HI_KEY, fp_hi)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta fp_hi insert failed: {e}")))?;
+    Ok(())
 }
 
 fn open_optional_read_table<K, V>(
@@ -3467,7 +3555,40 @@ fn check_needs_index_init_or_backfill(
         .get(META_INDEXED_SAGA_COUNT_KEY)
         .map_err(|e| BridgeError::Storage(format!("saga_meta count read failed: {e}")))?
         .is_some_and(|v| v.value() == saga_len);
-    Ok(!count_ok)
+    if !count_ok {
+        return Ok(true);
+    }
+    let Some(stored_fp_lo) = meta
+        .get(META_INDEX_FP_LO_KEY)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta fp_lo read failed: {e}")))?
+        .map(|v| v.value())
+    else {
+        return Ok(true);
+    };
+    let Some(stored_fp_hi) = meta
+        .get(META_INDEX_FP_HI_KEY)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta fp_hi read failed: {e}")))?
+        .map(|v| v.value())
+    else {
+        return Ok(true);
+    };
+
+    // Verify 128-bit content fingerprint over raw `(saga_id, bytes)` rows without JSON parsing
+    // so pre-index writers that mutate saga states without changing row count are always detected.
+    let mut fp_lo = 0u64;
+    let mut fp_hi = 0u64;
+    for row in sagas
+        .iter()
+        .map_err(|e| BridgeError::Storage(format!("bridge_sagas fingerprint iter failed: {e}")))?
+    {
+        let (k, v) = row.map_err(|e| {
+            BridgeError::Storage(format!("bridge_sagas fingerprint row failed: {e}"))
+        })?;
+        let (row_lo, row_hi) = saga_row_fingerprint(k.value(), v.value());
+        fp_lo ^= row_lo;
+        fp_hi ^= row_hi;
+    }
+    Ok(fp_lo != stored_fp_lo || fp_hi != stored_fp_hi)
 }
 
 fn init_and_backfill_tables(write_txn: &redb::WriteTransaction) -> Result<(), BridgeError> {
@@ -3498,12 +3619,17 @@ fn init_and_backfill_tables(write_txn: &redb::WriteTransaction) -> Result<(), Br
         .map_err(|e| BridgeError::Storage(format!("open saga_meta failed: {e}")))?;
 
     let mut indexed_count = 0u64;
+    let mut fp_lo = 0u64;
+    let mut fp_hi = 0u64;
     for row in sagas
         .iter()
         .map_err(|e| BridgeError::Storage(format!("bridge_sagas backfill iter failed: {e}")))?
     {
-        let (_k, v) = row
+        let (k, v) = row
             .map_err(|e| BridgeError::Storage(format!("bridge_sagas backfill row failed: {e}")))?;
+        let (row_lo, row_hi) = saga_row_fingerprint(k.value(), v.value());
+        fp_lo ^= row_lo;
+        fp_hi ^= row_hi;
         let rec: SagaRecord = serde_json::from_slice(v.value()).map_err(|e| {
             BridgeError::Storage(format!("corrupt saga record during backfill: {e}"))
         })?;
@@ -3518,6 +3644,12 @@ fn init_and_backfill_tables(write_txn: &redb::WriteTransaction) -> Result<(), Br
     let _ = meta
         .insert(META_INDEXED_SAGA_COUNT_KEY, indexed_count)
         .map_err(|e| BridgeError::Storage(format!("saga_meta count insert failed: {e}")))?;
+    let _ = meta
+        .insert(META_INDEX_FP_LO_KEY, fp_lo)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta fp_lo insert failed: {e}")))?;
+    let _ = meta
+        .insert(META_INDEX_FP_HI_KEY, fp_hi)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta fp_hi insert failed: {e}")))?;
     Ok(())
 }
 
@@ -4945,8 +5077,7 @@ fn load_optional_receipt_res(
 
 fn handle_existing_receipt_cas(
     sagas: &mut redb::Table<'_, &[u8; 32], &[u8]>,
-    by_boundary: &mut redb::Table<'_, (u32, [u8; 32]), u8>,
-    active_index: &mut redb::Table<'_, &[u8; 32], ()>,
+    indexes: &mut SagaIndexWriteTables<'_>,
     saga: &mut SagaRecord,
     existing: ReceiptReservationRecord,
     saga_id: B256,
@@ -4992,24 +5123,16 @@ fn handle_existing_receipt_cas(
     saga.superseded_by = Some(existing.owner_saga_id);
     saga.updated_at_unix_secs = now_unix_secs;
     let saga_bytes = serialize_json(saga)?;
-    sagas
-        .insert(&saga_id.0, saga_bytes.as_slice())
-        .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
-    sync_saga_indexes(by_boundary, active_index, Some(prev), saga)?;
+    put_saga_and_sync_indexes(sagas, indexes, Some(prev), saga, saga_bytes.as_slice())?;
     Ok(ReservationCasOutcome::SupersededBy {
         winner_saga_id: existing.owner_saga_id,
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "atomic global receipt_res CAS updating primary saga table, receipt_res table, and secondary indexes in one transaction"
-)]
 fn claim_vacant_receipt_cas(
     sagas: &mut redb::Table<'_, &[u8; 32], &[u8]>,
     receipt_res: &mut redb::Table<'_, &[u8; 32], &[u8]>,
-    by_boundary: &mut redb::Table<'_, (u32, [u8; 32]), u8>,
-    active_index: &mut redb::Table<'_, &[u8; 32], ()>,
+    indexes: &mut SagaIndexWriteTables<'_>,
     saga: &mut SagaRecord,
     arrival: &VerifiedArrival,
     saga_id: B256,
@@ -5065,10 +5188,7 @@ fn claim_vacant_receipt_cas(
     saga.dst_block_number = Some(arrival.dst_block_number());
     saga.updated_at_unix_secs = now_unix_secs;
     let saga_bytes = serialize_json(saga)?;
-    sagas
-        .insert(&saga_id.0, saga_bytes.as_slice())
-        .map_err(|e| BridgeError::Storage(format!("bridge_sagas insert failed: {e}")))?;
-    sync_saga_indexes(by_boundary, active_index, Some(prev), saga)?;
+    put_saga_and_sync_indexes(sagas, indexes, Some(prev), saga, saga_bytes.as_slice())?;
 
     Ok(ReservationCasOutcome::Reserved(ReservationGrant {
         saga_id,

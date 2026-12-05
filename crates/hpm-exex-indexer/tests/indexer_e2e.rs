@@ -1398,23 +1398,15 @@ fn i15_05_adversarial_1_to_32_block_reorg_and_revert_bit_for_bit_restoration() {
         prev_r1 = nr1;
     }
 
-    let mut replacement_blocks = Vec::new();
+    let mut replacement_transitions = Vec::new();
     let mut rep_parent = anchor_hash;
     for step in 1u64..=5u64 {
         let h = 1_001u64.saturating_add(step);
         let nh = B256::repeat_byte(u8::try_from(0xB0u64.saturating_add(step)).unwrap_or(0xBF));
         let ts = anchor_ts.saturating_add(step.saturating_mul(2));
-        replacement_blocks.push(mk_frame(chain, h, rep_parent, nh, ts));
-        rep_parent = nh;
-    }
-    let final_reorg_hash = rep_parent;
-    let reorg_out = engine
-        .process_event(ChainFeedEvent::CanonicalReorged {
-            chain,
-            reverted_blocks: doomed_refs,
-            committed_blocks: replacement_blocks,
-            new_diff: Arc::new(BundleDiffView {
-                first_block: 1_002,
+        let diff = if step == 5 {
+            BundleDiffView {
+                first_block: h,
                 storage_diffs: vec![StorageSlotDiff {
                     address: UNIV2_POOL,
                     slot: U256::from(8u64),
@@ -1430,9 +1422,23 @@ fn i15_05_adversarial_1_to_32_block_reorg_and_revert_bit_for_bit_restoration() {
                     ),
                 }],
                 ..BundleDiffView::default()
-            }),
-        })
-        .expect("reorg 4 -> 5 blocks");
+            }
+        } else {
+            BundleDiffView {
+                first_block: h,
+                ..BundleDiffView::default()
+            }
+        };
+        replacement_transitions.push(hpm_exex_core::CommittedBlockTransition {
+            frame: mk_frame(chain, h, rep_parent, nh, ts),
+            diff: Arc::new(diff),
+        });
+        rep_parent = nh;
+    }
+    let final_reorg_hash = rep_parent;
+    let reorg_out = engine
+        .process_reorg_transitions(&doomed_refs, &replacement_transitions)
+        .expect("reorg 4 -> 5 blocks with per-block transitions");
     assert_eq!(reorg_out.finished_height_to_emit, Some(1_006));
     assert_eq!(
         engine.working_pools().uni_v2.reserve0.first().copied(),

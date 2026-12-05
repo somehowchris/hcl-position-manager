@@ -1256,6 +1256,55 @@ impl ChainSimulator {
         }
     }
 
+    /// Returns the effective block beneficiary (`COINBASE`).
+    #[must_use]
+    pub const fn beneficiary(&self) -> Address {
+        match self {
+            Self::EthereumMainnet(ctx) => ctx.beneficiary,
+            Self::BaseMainnet(ctx) | Self::Optimism(ctx) => ctx.beneficiary,
+            Self::ArbitrumOne(ctx) => ctx.l2.beneficiary,
+        }
+    }
+
+    /// Returns the effective block `PREVRANDAO` value.
+    #[must_use]
+    pub const fn prevrandao(&self) -> B256 {
+        match self {
+            Self::EthereumMainnet(ctx) => ctx.prevrandao,
+            Self::BaseMainnet(ctx) | Self::Optimism(ctx) => ctx.prevrandao,
+            Self::ArbitrumOne(ctx) => ctx.l2.prevrandao,
+        }
+    }
+
+    /// Returns the parent block hash of the effective simulated block (`header.block_hash` when
+    /// simulating a child block above `header`, otherwise `header.parent_hash`).
+    #[must_use]
+    pub(crate) const fn effective_parent_hash(&self) -> B256 {
+        match self {
+            Self::EthereumMainnet(ctx) => {
+                if ctx.block_number > ctx.header.block_number {
+                    ctx.header.block_hash
+                } else {
+                    ctx.header.parent_hash
+                }
+            }
+            Self::BaseMainnet(ctx) | Self::Optimism(ctx) => {
+                if ctx.block_number > ctx.header.block_number {
+                    ctx.header.block_hash
+                } else {
+                    ctx.header.parent_hash
+                }
+            }
+            Self::ArbitrumOne(ctx) => {
+                if ctx.l2.block_number > ctx.l2.header.block_number {
+                    ctx.l2.header.block_hash
+                } else {
+                    ctx.l2.header.parent_hash
+                }
+            }
+        }
+    }
+
     /// Returns `true` iff `self` and `other` share the exact same engine family, chain ID, and
     /// EVM spec / Base upgrade so warm `evm2` pools, `TxRegistry`, and `Precompiles` can be
     /// reused without reconstructing `Evm`.

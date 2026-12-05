@@ -63,7 +63,8 @@ pub struct RoutingScratchpad {
     dst_gen: Vec<u32>,
     dst_gen_cur: u32,
     best_to_dst: Vec<[(PoolId, u64); TOP_DST_POOLS_PER_MID]>,
-    dst_pair_counts: Vec<u16>,
+    /// Per-token 1-based slot index into `overflow_mids` (`0` = no overflow yet in current gen).
+    dst_overflow_slot: Vec<u32>,
 }
 
 impl Default for RoutingScratchpad {
@@ -81,7 +82,7 @@ impl RoutingScratchpad {
             dst_gen: Vec::new(),
             dst_gen_cur: 0,
             best_to_dst: Vec::new(),
-            dst_pair_counts: Vec::new(),
+            dst_overflow_slot: Vec::new(),
         }
     }
 
@@ -93,7 +94,7 @@ impl RoutingScratchpad {
             dst_gen: Vec::new(),
             dst_gen_cur: 0,
             best_to_dst: Vec::new(),
-            dst_pair_counts: Vec::new(),
+            dst_overflow_slot: Vec::new(),
         }
     }
 
@@ -122,7 +123,7 @@ impl RoutingScratchpad {
             let empty_top3 = [(PoolId(u32::MAX), 0u64); TOP_DST_POOLS_PER_MID];
             self.dst_gen.resize(num_tokens, 0);
             self.best_to_dst.resize(num_tokens, empty_top3);
-            self.dst_pair_counts.resize(num_tokens, 0);
+            self.dst_overflow_slot.resize(num_tokens, 0);
         }
         self.dst_gen_cur
     }
@@ -587,7 +588,7 @@ fn enumerate_paths(
         arena,
         dst_gen,
         best_to_dst,
-        dst_pair_counts,
+        dst_overflow_slot,
         ..
     } = scratch;
 
@@ -683,8 +684,10 @@ fn enumerate_paths(
     //    and Top-3 parallel pools per `(mid -> dst)` edge.
     if max_hops >= 2 {
         let empty_top3 = [(PoolId(u32::MAX), 0u64); TOP_DST_POOLS_PER_MID];
-        let mut overflow_mids: BumpVec<'_, (usize, TokenId)> = BumpVec::new_in(arena);
-        let mut overflow_pools: BumpVec<'_, (usize, PoolId, u64)> = BumpVec::new_in(arena);
+        // Per-mid arena singly-linked lists of overflow pools: O(N) total grouping across all mids.
+        // `(t_idx, tok, head_node_idx)` and `(pid, depth_score, next_node_idx)`.
+        let mut overflow_mids: BumpVec<'_, (usize, TokenId, usize)> = BumpVec::new_in(arena);
+        let mut overflow_nodes: BumpVec<'_, (PoolId, u64, usize)> = BumpVec::new_in(arena);
 
         // Backward 1-hop scan from dst: record Top-3 direct pools (mid -> dst) for every neighbor mid.
         // Only tokens with > 3 pools to dst can ever have a rate-screened pool outside Top-3 depth!
@@ -716,44 +719,48 @@ fn enumerate_paths(
                         if let Some(top3) = best_to_dst.get_mut(t_idx) {
                             *top3 = empty_top3;
                         }
-                        if let Some(cnt) = dst_pair_counts.get_mut(t_idx) {
-                            *cnt = 0;
+                        if let Some(ov_slot) = dst_overflow_slot.get_mut(t_idx) {
+                            *ov_slot = 0;
                         }
                     }
-                    let new_count = dst_pair_counts.get_mut(t_idx).map_or(0, |cnt| {
-                        *cnt = cnt.saturating_add(1);
-                        *cnt
-                    });
                     if let Some(top3) = best_to_dst.get_mut(t_idx)
                         && let Some((evicted_pid, evicted_score)) = insert_top3(top3, pid, score)
                         && screen.is_some()
+                        && let Some(ov_slot) = dst_overflow_slot.get_mut(t_idx)
                     {
-                        if new_count == 4 {
-                            overflow_mids.push((t_idx, tok));
+                        let mid_slot = if *ov_slot == 0 {
+                            let slot = overflow_mids.len();
+                            u32::try_from(slot)
+                                .ok()
+                                .and_then(|s| s.checked_add(1))
+                                .map(|encoded| {
+                                    overflow_mids.push((t_idx, tok, usize::MAX));
+                                    *ov_slot = encoded;
+                                    slot
+                                })
+                        } else {
+                            usize::try_from(ov_slot.saturating_sub(1)).ok()
+                        };
+                        if let Some(slot) = mid_slot
+                            && let Some((_, _, head)) = overflow_mids.get_mut(slot)
+                        {
+                            let node_idx = overflow_nodes.len();
+                            overflow_nodes.push((evicted_pid, evicted_score, *head));
+                            *head = node_idx;
                         }
-                        overflow_pools.push((t_idx, evicted_pid, evicted_score));
                     }
                 }
             }
         }
 
-        // For any mid with > 3 parallel pools to dst, reserve one slot for a fee-adjusted leader
-        // when it differs from the Top-3 depth leaders.
+        // For any mid with > 3 parallel pools to dst, evaluate fee-adjusted rate across ALL
+        // parallel pools in O(degree) (grouped per mid, zero depth-shortlist truncation) and
+        // reserve one slot for the best fee-adjusted leader when it differs from Top-3 depth.
         if screen.is_some() && !overflow_mids.is_empty() {
-            let mut extras: BumpVec<'_, (PoolId, u64)> = BumpVec::with_capacity_in(16, arena);
-            for &(t_idx, tok) in &overflow_mids {
+            for &(t_idx, tok, head) in &overflow_mids {
                 let Some(depth_slots) = best_to_dst.get_mut(t_idx) else {
                     continue;
                 };
-                extras.clear();
-                for &(ot, opid, oscore) in &overflow_pools {
-                    if ot == t_idx && !depth_slots.iter().any(|&(existing, _)| existing == opid) {
-                        insert_top_k_bump(&mut extras, (opid, oscore), 16);
-                    }
-                }
-                if extras.is_empty() {
-                    continue;
-                }
                 let mut rate_slots = empty_top3;
                 for &(dpid, dscore) in depth_slots.iter() {
                     if dscore == 0 {
@@ -765,21 +772,31 @@ fn enumerate_paths(
                         let _ = insert_top3(&mut rate_slots, dpid, rate);
                     }
                 }
-                for &(ep_id, _) in &extras {
+                let mut best_extra: Option<(PoolId, u64, u64)> = None;
+                let mut cur = head;
+                while let Some(&(ep_id, ep_depth, next)) = overflow_nodes.get(cur) {
+                    cur = next;
+                    if depth_slots.iter().any(|&(existing, _)| existing == ep_id) {
+                        continue;
+                    }
                     let rate =
                         neighbor_net_rate(snapshot, ep_id, tok, dst, screen, pricer.as_deref_mut());
                     if rate > 0 {
                         let _ = insert_top3(&mut rate_slots, ep_id, rate);
+                        if best_extra
+                            .is_none_or(|(bp, br, _)| rate > br || (rate == br && ep_id.0 < bp.0))
+                        {
+                            best_extra = Some((ep_id, rate, ep_depth));
+                        }
                     }
                 }
                 if let Some(&(pid, rate)) = rate_slots.iter().find(|&&(pid, score)| {
                     score > 0 && !depth_slots.iter().any(|&(existing, _)| existing == pid)
                 }) && let Some(last) = depth_slots.last_mut()
                 {
-                    let extra_depth = extras
-                        .iter()
-                        .find(|&&(ep, _)| ep == pid)
-                        .map_or_else(|| depth.score(snapshot, pid), |&(_, ds)| ds);
+                    let extra_depth = best_extra
+                        .filter(|&(bp, _, _)| bp == pid)
+                        .map_or_else(|| depth.score(snapshot, pid), |(_, _, ds)| ds);
                     *last = (pid, extra_depth.max(u64::from(rate > 0)));
                 }
             }
@@ -2295,5 +2312,267 @@ mod tests {
                 assert_eq!(fast, ref_score, "d=({d0},{d1}) h=({h0},{h1}) r=({r0},{r1})");
             }
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "self-contained 20-parallel-pool fixture testing rank-20 rate promotion"
+    )]
+    fn twenty_parallel_mid_to_dst_pools_preserves_rank20_best_rate_candidate() {
+        // Regression test (A-07): 20 parallel `mid -> dst` pools where pool #20 has the lowest
+        // depth (rank 20, outside top-3+16 depth shortlist) but the best fee-adjusted rate for a
+        // small trade. Pool #20 must still be rate-checked and reach Stage 2!
+        let make_addr = |i: u32| {
+            let mut raw = [0u8; 20];
+            if let Some(tail) = raw.get_mut(16..20) {
+                tail.copy_from_slice(&i.to_be_bytes());
+            }
+            AddressBytes::from(Address::new(raw))
+        };
+        let tokens: Vec<TokenMeta> = (0u32..3u32)
+            .map(|i| TokenMeta {
+                address: make_addr(i + 1),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            })
+            .collect();
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let src_mid = [TokenId(0), TokenId(1)];
+        let mid_dst = [TokenId(1), TokenId(2)];
+
+        let mut pool_tokens: Vec<&[TokenId]> = Vec::with_capacity(21);
+        let mut locators: Vec<PoolLocator> = Vec::with_capacity(21);
+        pool_tokens.push(src_mid.as_slice());
+        locators.push(PoolLocator {
+            protocol_tag: PoolKindTag::UniV2,
+            flags,
+            row_index: 0,
+        });
+        for row in 1u32..=20u32 {
+            pool_tokens.push(mid_dst.as_slice());
+            locators.push(PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: row,
+            });
+        }
+        let csr = PoolGraphCsr::build(3, &pool_tokens, locators).unwrap();
+        let mut bitmaps = PoolBitmaps::from_csr(&csr);
+        for pid in 0u32..21u32 {
+            bitmaps.liquid_tier_pools.insert(pid);
+        }
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: 1,
+            hash: B256::repeat_byte(0x21),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_795_000_000,
+        });
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+
+        // Pool 0: src -> mid
+        snap.uni_v2.pool_ids.push(PoolId(0));
+        snap.uni_v2.addresses.push(make_addr(100));
+        snap.uni_v2.reserve0.push(1_000_000_000_000_000_000_000);
+        snap.uni_v2.reserve1.push(1_000_000_000_000_000_000_000);
+        snap.uni_v2.fee_bps.push(30);
+        snap.uni_v2.gas_overhead.push(110_000);
+
+        // Pools 1..=19: deep pools with 100 bps fee and 1:1 price.
+        for i in 1u32..=19u32 {
+            let depth =
+                1_000_000_000_000_000_000_000u128 - u128::from(i) * 10_000_000_000_000_000_000;
+            snap.uni_v2.pool_ids.push(PoolId(i));
+            snap.uni_v2.addresses.push(make_addr(100 + i));
+            snap.uni_v2.reserve0.push(depth);
+            snap.uni_v2.reserve1.push(depth);
+            snap.uni_v2.fee_bps.push(100);
+            snap.uni_v2.gas_overhead.push(110_000);
+        }
+        // Pool 20: lowest depth (rank 20!) but 0 fee and 2x superior output price.
+        snap.uni_v2.pool_ids.push(PoolId(20));
+        snap.uni_v2.addresses.push(make_addr(120));
+        snap.uni_v2.reserve0.push(1_000_000_000_000_000_000);
+        snap.uni_v2.reserve1.push(2_000_000_000_000_000_000);
+        snap.uni_v2.fee_bps.push(0);
+        snap.uni_v2.gas_overhead.push(110_000);
+
+        let eligible = filter_eligible_pools(
+            &snap,
+            ProtocolMask::NONE,
+            SubgraphFilterFlags::DEFAULT_ROUTING,
+            None,
+        );
+        let mut scratch = RoutingScratchpad::new();
+        let gas = GasContext::new(
+            0,
+            None,
+            hpm_domain::AssetId::erc20(Chain::Base, make_addr(3).to_address()),
+            TokenId(2),
+        );
+        let sub = extract_candidate_subgraph_for_trade(
+            &snap,
+            &eligible,
+            TokenId(0),
+            TokenId(2),
+            2,
+            PathFamilies::Mixed,
+            Some(DirectScreenContext {
+                amount_in: U256::from(10_000_000_000_000u64),
+                gas,
+            }),
+            &mut scratch,
+        )
+        .unwrap();
+
+        assert!(
+            sub.pools.contains(&PoolId(20)),
+            "rank-20 low-depth high-rate pool PoolId(20) must reach Stage-2 candidate subgraph"
+        );
+        assert!(
+            sub.paths.iter().any(|p| {
+                p.hops.len() == 2
+                    && p.hops.first().map(|h| h.pool_id) == Some(PoolId(0))
+                    && p.hops.get(1).map(|h| h.pool_id) == Some(PoolId(20))
+            }),
+            "2-hop path src -> mid -> dst through PoolId(20) must be present"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "self-contained 256-mid x 5-pool overflow grouping fixture"
+    )]
+    fn overflow_pool_grouping_scales_across_many_intermediate_tokens() {
+        // Regression test (A-06): 256 distinct intermediate tokens, each with 5 parallel pools to
+        // `dst` (1,280 total `mid -> dst` pools -> 512 overflow entries across 256 overflow mids).
+        // Verifies O(N) per-mid grouping promotes the best-rate overflow pool for the reachable mid.
+        const NUM_MIDS: u32 = 256;
+        const POOLS_PER_MID: u32 = 5;
+        let num_tokens = 2 + NUM_MIDS; // 0 = src, 1 = dst, 2..2+NUM_MIDS = mids
+        let make_addr = |i: u32| {
+            let mut raw = [0u8; 20];
+            if let Some(tail) = raw.get_mut(16..20) {
+                tail.copy_from_slice(&i.to_be_bytes());
+            }
+            AddressBytes::from(Address::new(raw))
+        };
+        let tokens: Vec<TokenMeta> = (0..num_tokens)
+            .map(|i| TokenMeta {
+                address: make_addr(i + 1),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            })
+            .collect();
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+
+        let target_mid = TokenId(2 + NUM_MIDS - 1);
+        let mut pairs: Vec<[TokenId; 2]> = Vec::new();
+        let mut locators: Vec<PoolLocator> = Vec::new();
+        let mut reserves: Vec<(u128, u128, u16)> = Vec::new();
+
+        // Pool 0: src (0) -> target_mid
+        pairs.push([TokenId(0), target_mid]);
+        locators.push(PoolLocator {
+            protocol_tag: PoolKindTag::UniV2,
+            flags,
+            row_index: 0,
+        });
+        reserves.push((
+            1_000_000_000_000_000_000_000,
+            1_000_000_000_000_000_000_000,
+            30,
+        ));
+
+        let mut target_best_pid = PoolId(0);
+        for m in 0..NUM_MIDS {
+            let mid_tok = TokenId(2 + m);
+            for k in 0..POOLS_PER_MID {
+                let row = u32::try_from(pairs.len()).unwrap();
+                pairs.push([mid_tok, TokenId(1)]);
+                locators.push(PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags,
+                    row_index: row,
+                });
+                if k + 1 == POOLS_PER_MID {
+                    // 5th pool: shallowest depth, 0 bps fee, 3x price.
+                    if mid_tok == target_mid {
+                        target_best_pid = PoolId(row);
+                    }
+                    reserves.push((1_000_000_000_000_000_000, 3_000_000_000_000_000_000, 0));
+                } else {
+                    let depth = 500_000_000_000_000_000_000u128
+                        - u128::from(k) * 50_000_000_000_000_000_000;
+                    reserves.push((depth, depth, 100));
+                }
+            }
+        }
+        let pair_slices: Vec<&[TokenId]> = pairs.iter().map(<[TokenId; 2]>::as_slice).collect();
+        let csr = PoolGraphCsr::build(num_tokens, &pair_slices, locators).unwrap();
+        let mut bitmaps = PoolBitmaps::from_csr(&csr);
+        for pid in 0..u32::try_from(pairs.len()).unwrap() {
+            bitmaps.liquid_tier_pools.insert(pid);
+        }
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: 1,
+            hash: B256::repeat_byte(0x22),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_795_000_000,
+        });
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        for (idx, (r0, r1, fee)) in reserves.into_iter().enumerate() {
+            let pid_u32 = u32::try_from(idx).unwrap();
+            snap.uni_v2.pool_ids.push(PoolId(pid_u32));
+            snap.uni_v2.addresses.push(make_addr(10_000 + pid_u32));
+            snap.uni_v2.reserve0.push(r0);
+            snap.uni_v2.reserve1.push(r1);
+            snap.uni_v2.fee_bps.push(fee);
+            snap.uni_v2.gas_overhead.push(110_000);
+        }
+
+        let eligible = filter_eligible_pools(
+            &snap,
+            ProtocolMask::NONE,
+            SubgraphFilterFlags::DEFAULT_ROUTING,
+            None,
+        );
+        let mut scratch = RoutingScratchpad::new();
+        let gas = GasContext::new(
+            0,
+            None,
+            hpm_domain::AssetId::erc20(Chain::Base, make_addr(2).to_address()),
+            TokenId(1),
+        );
+        let sub = extract_candidate_subgraph_for_trade(
+            &snap,
+            &eligible,
+            TokenId(0),
+            TokenId(1),
+            2,
+            PathFamilies::Mixed,
+            Some(DirectScreenContext {
+                amount_in: U256::from(10_000_000_000_000u64),
+                gas,
+            }),
+            &mut scratch,
+        )
+        .unwrap();
+
+        assert!(
+            sub.pools.contains(&target_best_pid),
+            "grouped overflow scan must promote high-rate overflow pool {target_best_pid:?} for last mid"
+        );
     }
 }

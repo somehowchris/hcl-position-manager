@@ -19,13 +19,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_eips::eip2930::{AccessList, AccessListItem};
+use alloy_eips::eip7702::SignedAuthorization;
 use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA;
-use alloy_evm::{Evm as AlloyEvm, EvmEnv, EvmFactory};
+use alloy_evm::{Evm as AlloyEvm, EvmEnv, EvmFactory, FromTxWithEncoded};
 use alloy_primitives::{
     Address, B256, Bytes, KECCAK256_EMPTY, Log, TxKind, U256, address, keccak256,
 };
+use base_common_chains::ChainUpgrades;
+use base_common_consensus::{Predeploys, TxDeposit};
 use base_common_evm::{
-    BaseEvmFactory, BaseHaltReason, BaseSpecId, BaseTransaction, L1BlockInfo as RevmL1BlockInfo,
+    BaseEvmFactory, BaseHaltReason, BaseSpecId, BaseTime, BaseTransaction,
+    L1BlockInfo as RevmL1BlockInfo, ensure_create2_deployer,
 };
 use revm::context::{BlockEnv, CfgEnv, DBErrorMarker, TxEnv};
 use revm::context_interface::ContextTr;
@@ -38,7 +42,10 @@ use revm::interpreter::{
     InstructionResult, InterpreterResult,
 };
 use revm::state::{AccountInfo as RevmAccountInfo, Bytecode as RevmBytecode, EvmState};
-use revm::{Database as RevmDatabase, DatabaseRef as RevmDatabaseRef, Inspector};
+use revm::{
+    Database as RevmDatabase, DatabaseCommit as RevmDatabaseCommit, DatabaseRef as RevmDatabaseRef,
+    Inspector,
+};
 
 use crate::access_list::AccessListMode;
 use crate::chain_rules::{
@@ -142,6 +149,11 @@ pub(crate) fn requires_base_b20_fallback(
 /// engine.
 #[derive(Clone, Debug)]
 pub(crate) struct B20FallbackTxRequest {
+    /// EIP-2718 transaction type (`0` = Legacy, `1` = EIP-2930, `2` = EIP-1559, `4` = EIP-7702).
+    pub(crate) tx_type: u8,
+    /// Original transaction chain ID (`None` for pre-EIP-155 legacy transactions, `Some(id)`
+    /// otherwise); preserved verbatim so wrong-chain-ID transactions fail validation.
+    pub(crate) chain_id: Option<u64>,
     /// Transaction sender address.
     pub(crate) caller: Address,
     /// Target contract or call destination (`TxKind::Call` or `TxKind::Create`).
@@ -154,12 +166,14 @@ pub(crate) struct B20FallbackTxRequest {
     pub(crate) nonce: u64,
     /// Transaction gas limit.
     pub(crate) gas_limit: u64,
-    /// EIP-1559 `maxFeePerGas` (or legacy `gasPrice`) in wei.
-    pub(crate) max_fee_per_gas: u128,
-    /// EIP-1559 `maxPriorityFeePerGas` in wei.
-    pub(crate) max_priority_fee_per_gas: u128,
+    /// Fixed `gasPrice` (Legacy / EIP-2930) or `maxFeePerGas` (EIP-1559 / EIP-7702) in wei.
+    pub(crate) gas_price: u128,
+    /// EIP-1559 / EIP-7702 `maxPriorityFeePerGas` in wei (`None` for Legacy & EIP-2930).
+    pub(crate) max_priority_fee_per_gas: Option<u128>,
     /// Optional EIP-2930 pre-populated access list.
     pub(crate) access_list: AccessList,
+    /// Optional EIP-7702 signed authorization list.
+    pub(crate) authorization_list: Vec<SignedAuthorization>,
     /// Raw EIP-2718 enveloped transaction bytes for Fjord/Ecotone L1 DA & operator fee accounting.
     pub(crate) enveloped_tx: Bytes,
     /// Optional precomputed `FastLZ` compressed length of `enveloped_tx` to skip redundant
@@ -171,9 +185,21 @@ pub(crate) struct B20FallbackTxRequest {
     /// Maximum inspected call/create frames before aborting with
     /// [`SimError::ResourceBudgetExceeded`].
     pub(crate) max_call_frames: usize,
+    /// Effective per-transaction EVM memory limit in bytes (`0` inherits `ctx.memory_limit_bytes`).
+    pub(crate) memory_limit_bytes: u64,
 }
 
-/// Complete engine-agnostic outcome returned by [`execute_base_b20_fallback_tx`].
+/// Output bytes and gas telemetry returned by [`execute_base_b20_fallback_view`].
+#[derive(Clone, Debug)]
+pub(crate) struct B20FallbackViewOutput {
+    /// Raw ABI return bytes.
+    pub(crate) output: Bytes,
+    /// Transaction gas used by the static view call.
+    pub(crate) gas_used: u64,
+}
+
+/// Complete engine-agnostic outcome returned by [`execute_base_b20_fallback_tx`] and
+/// [`execute_base_deposit_tx`].
 #[derive(Clone, Debug)]
 pub(crate) struct B20FallbackTxOutcome {
     /// `true` iff top-level execution succeeded.
@@ -184,6 +210,12 @@ pub(crate) struct B20FallbackTxOutcome {
     pub(crate) halt_reason: Option<String>,
     /// Final transaction receipt gas used.
     pub(crate) gas_used: u64,
+    /// Final EIP-8037 state gas spent (0 when inactive).
+    pub(crate) state_gas_spent: u64,
+    /// EIP-7623 calldata floor gas (0 when inactive).
+    pub(crate) floor_gas: u64,
+    /// Effective gas refunded after EIP-3529 and EIP-7623 floor adjustment.
+    pub(crate) refunded: u64,
     /// Top-level return or revert bytes.
     pub(crate) output: Bytes,
     /// Newly deployed contract address if top-level transaction was `CREATE` and succeeded.
@@ -439,6 +471,9 @@ impl<CTX: ContextTr> Inspector<CTX> for B20RevmInspector {
     }
 
     fn call_end(&mut self, _context: &mut CTX, _inputs: &CallInputs, outcome: &mut CallOutcome) {
+        if outcome.result.result == InstructionResult::MemoryLimitOOG {
+            self.budget_exceeded = true;
+        }
         if self.untracked_depth > 0 {
             self.untracked_depth = self.untracked_depth.saturating_sub(1);
             return;
@@ -526,6 +561,9 @@ impl<CTX: ContextTr> Inspector<CTX> for B20RevmInspector {
         _inputs: &CreateInputs,
         outcome: &mut CreateOutcome,
     ) {
+        if outcome.result.result == InstructionResult::MemoryLimitOOG {
+            self.budget_exceeded = true;
+        }
         if self.untracked_depth > 0 {
             self.untracked_depth = self.untracked_depth.saturating_sub(1);
             return;
@@ -573,19 +611,51 @@ impl<CTX: ContextTr> Inspector<CTX> for B20RevmInspector {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct B20MemoryLimitInspector {
+    memory_limit_exceeded: bool,
+}
+
+impl<CTX: ContextTr> Inspector<CTX> for B20MemoryLimitInspector {
+    fn call_end(&mut self, _context: &mut CTX, _inputs: &CallInputs, outcome: &mut CallOutcome) {
+        if outcome.result.result == InstructionResult::MemoryLimitOOG {
+            self.memory_limit_exceeded = true;
+        }
+    }
+
+    fn create_end(
+        &mut self,
+        _context: &mut CTX,
+        _inputs: &CreateInputs,
+        outcome: &mut CreateOutcome,
+    ) {
+        if outcome.result.result == InstructionResult::MemoryLimitOOG {
+            self.memory_limit_exceeded = true;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RevmBaseFeeMode {
     Active,
     Zero,
 }
 
-fn build_revm_base_env(ctx: &BaseSimContext, base_fee_mode: RevmBaseFeeMode) -> EvmEnv<BaseSpecId> {
+fn build_revm_base_env(
+    ctx: &BaseSimContext,
+    base_fee_mode: RevmBaseFeeMode,
+    memory_limit_bytes: u64,
+) -> EvmEnv<BaseSpecId> {
     let spec_id = BaseSpecId::new(ctx.upgrade.to_base_upgrade());
     let mut cfg = CfgEnv::new_with_spec(spec_id).with_chain_id(ctx.header.chain.chain_id().0);
     if ctx.upgrade.is_enabled_in(BaseUpgradeId::Azul) {
         cfg.tx_gas_limit_cap = Some(MAX_TX_GAS_LIMIT_OSAKA);
     }
-    cfg.memory_limit = ctx.memory_limit_bytes;
+    cfg.memory_limit = if memory_limit_bytes == 0 {
+        ctx.memory_limit_bytes
+    } else {
+        memory_limit_bytes
+    };
 
     let basefee = match base_fee_mode {
         RevmBaseFeeMode::Active => ctx.base_fee,
@@ -607,6 +677,22 @@ fn build_revm_base_env(ctx: &BaseSimContext, base_fee_mode: RevmBaseFeeMode) -> 
         slot_num: 0,
     };
     EvmEnv::new(cfg, block)
+}
+
+fn zero_l1_block_info(block_number: u64) -> RevmL1BlockInfo {
+    RevmL1BlockInfo {
+        l2_block: Some(U256::from(block_number)),
+        l1_base_fee: U256::ZERO,
+        l1_fee_overhead: Some(U256::ZERO),
+        l1_base_fee_scalar: U256::ZERO,
+        l1_blob_base_fee: Some(U256::ZERO),
+        l1_blob_base_fee_scalar: Some(U256::ZERO),
+        operator_fee_scalar: Some(U256::ZERO),
+        operator_fee_constant: Some(U256::ZERO),
+        da_footprint_gas_scalar: Some(0u16),
+        empty_ecotone_scalars: false,
+        tx_l1_cost: Some(U256::ZERO),
+    }
 }
 
 fn l1_block_info_to_revm(info: &BaseL1BlockInfo) -> RevmL1BlockInfo {
@@ -642,15 +728,16 @@ fn build_access_list(
     for &addr in inspected_addresses {
         map.entry(addr).or_default();
     }
-    map.remove(&caller);
-    if let Some(target) = to {
-        map.remove(&target);
-    }
-    map.remove(&beneficiary);
+
+    // Warm EIP-2929 addresses (`caller`, `to`, `beneficiary`, precompiles) only suppress
+    // redundant bare-address entries; accessed storage keys on those addresses are preserved.
+    let is_warm_excluded = |addr: Address| {
+        addr == caller || to == Some(addr) || addr == beneficiary || is_low_eth_precompile(addr)
+    };
 
     let items = map
         .into_iter()
-        .filter(|(addr, slots)| !slots.is_empty() || !is_low_eth_precompile(*addr))
+        .filter(|(addr, slots)| !slots.is_empty() || !is_warm_excluded(*addr))
         .map(|(address, slots)| AccessListItem {
             address,
             storage_keys: slots.into_iter().collect(),
@@ -707,13 +794,9 @@ fn revm_state_to_cow_delta(state: &EvmState) -> CoWStateDelta {
             && !code.is_empty()
         {
             let raw = code.original_bytes();
-            let sim_code = SimBytecode::from_stored(Bytes::clone(&raw));
-            let hash = if account.info.code_hash.is_zero() {
-                keccak256(&raw)
-            } else {
-                account.info.code_hash
-            };
-            sim_code.seed_hash(hash);
+            let hash = keccak256(&raw);
+            let sim_code = SimBytecode::from_stored(raw);
+            sim_code.seed_verified_hash(hash);
             delta.insert_contract(hash, sim_code);
         }
 
@@ -743,6 +826,9 @@ struct ClassifiedB20Result {
     is_revert: bool,
     halt_reason: Option<String>,
     gas_used: u64,
+    state_gas_spent: u64,
+    floor_gas: u64,
+    refunded: u64,
     output: Bytes,
     created_address: Option<Address>,
     logs: Vec<Log>,
@@ -761,7 +847,11 @@ fn classify_b20_exec_result(
         return Err(SimError::ResourceBudgetExceeded);
     }
 
-    let gas_used = exec_result.tx_gas_used();
+    let gas = *exec_result.gas();
+    let gas_used = gas.tx_gas_used();
+    let state_gas_spent = gas.state_gas_spent_final();
+    let floor_gas = gas.floor_gas();
+    let refunded = gas.final_refunded();
     let (status, is_revert, halt_reason, output, created_address, logs) = match exec_result {
         ExecutionResult::Success { logs, output, .. } => {
             let (out_bytes, created) = match output {
@@ -785,6 +875,9 @@ fn classify_b20_exec_result(
         is_revert,
         halt_reason,
         gas_used,
+        state_gas_spent,
+        floor_gas,
+        refunded,
         output,
         created_address,
         logs,
@@ -806,8 +899,14 @@ pub(crate) fn execute_base_b20_fallback_tx<D: SimStateRead>(
     db: &D,
     req: B20FallbackTxRequest,
 ) -> Result<B20FallbackTxOutcome, SimError> {
+    if req.tx_type == 3 {
+        return Err(SimError::InvalidTxEnv(format!(
+            "EIP-4844 blob transactions (type 3) are unsupported on {}",
+            ctx.header.chain
+        )));
+    }
     let spec_id = BaseSpecId::new(ctx.upgrade.to_base_upgrade());
-    let env = build_revm_base_env(ctx, RevmBaseFeeMode::Active);
+    let env = build_revm_base_env(ctx, RevmBaseFeeMode::Active, req.memory_limit_bytes);
     let bridge = RevmStateReadBridge::new(db);
     let inspector = B20RevmInspector::new(req.max_call_frames, req.access_list_mode);
     let mut evm = BaseEvmFactory::new(None).create_evm_with_inspector(bridge, env, inspector);
@@ -816,26 +915,30 @@ pub(crate) fn execute_base_b20_fallback_tx<D: SimStateRead>(
         evm.ctx_mut().chain = l1_block_info_to_revm(l1_info);
     }
 
-    let tx_env = TxEnv::builder()
-        .caller(req.caller)
-        .kind(req.kind)
-        .data(req.data)
-        .value(req.value)
-        .nonce(req.nonce)
-        .gas_limit(req.gas_limit)
-        .gas_price(req.max_fee_per_gas)
-        .max_fee_per_gas(req.max_fee_per_gas)
-        .gas_priority_fee(Some(req.max_priority_fee_per_gas))
-        .access_list(req.access_list)
-        .chain_id(Some(ctx.header.chain.chain_id().0))
-        .build()
-        .map_err(|err| {
-            SimError::InvalidTxEnv(format!("Base B20 fallback tx build failed: {err:?}"))
-        })?;
+    let mut tx_env = TxEnv {
+        tx_type: req.tx_type,
+        caller: req.caller,
+        gas_limit: req.gas_limit,
+        gas_price: req.gas_price,
+        kind: req.kind,
+        value: req.value,
+        data: req.data,
+        nonce: req.nonce,
+        chain_id: req.chain_id,
+        access_list: req.access_list,
+        gas_priority_fee: req.max_priority_fee_per_gas,
+        blob_hashes: Vec::new(),
+        max_fee_per_blob_gas: 0,
+        authorization_list: Vec::new(),
+    };
+    if !req.authorization_list.is_empty() {
+        tx_env.set_signed_authorization(req.authorization_list);
+    }
 
     let enveloped_tx = req.enveloped_tx;
     let mut base_tx = BaseTransaction::new(tx_env);
     base_tx.enveloped_tx = Some(Bytes::clone(&enveloped_tx));
+    base_tx.enveloped_tx_fastlz_size = req.fastlz_size;
 
     let result_and_state = evm.transact(base_tx).map_err(|err| match err {
         EVMError::Database(RevmSimError(sim_err)) => sim_err,
@@ -890,6 +993,9 @@ pub(crate) fn execute_base_b20_fallback_tx<D: SimStateRead>(
         is_revert: classified.is_revert,
         halt_reason: classified.halt_reason,
         gas_used: classified.gas_used,
+        state_gas_spent: classified.state_gas_spent,
+        floor_gas: classified.floor_gas,
+        refunded: classified.refunded,
         output: classified.output,
         created_address: classified.created_address,
         logs: classified.logs,
@@ -905,17 +1011,238 @@ pub(crate) fn execute_base_b20_fallback_tx<D: SimStateRead>(
     })
 }
 
-/// Executes a read-only static view call against a Base B20 token or native registry precompile
-/// through the quarantined `BaseEvmFactory::new(None)` engine (`zero_basefee = true`, zero state
-/// mutations persisted).
+/// Executes an OP Stack / Base `0x7e` deposit transaction through Base's consensus REVM deposit
+/// handler (`BaseEvmFactory::new(None)`), preserving real block `BASEFEE`, `is_system_transaction`,
+/// Azul gas-cap exemption, pre-execution balance minting, nonce bumping, failed-deposit mint +
+/// nonce settlement, and Base B20 / native precompile support.
 ///
 /// # Errors
 ///
-/// Returns the underlying database [`SimError`] or [`SimError::EvmExecutionError`] if the view call
-/// reverts, halts, or fails execution.
+/// Returns [`SimError::ResourceBudgetExceeded`] on `max_call_frames` or `memory_limit` exhaustion,
+/// recovers the exact database [`SimError`], or returns [`SimError::InvalidTxEnv`] /
+/// [`SimError::EvmExecutionError`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "crate-private deposit execution adapter avoids intermediate allocation structs"
+)]
+pub(crate) fn execute_base_deposit_tx<D: SimStateRead>(
+    ctx: &BaseSimContext,
+    db: &D,
+    deposit: &TxDeposit,
+    caller: Address,
+    raw_tx: Bytes,
+    access_list_mode: AccessListMode,
+    max_call_frames: usize,
+    memory_limit_bytes: u64,
+) -> Result<B20FallbackTxOutcome, SimError> {
+    let env = build_revm_base_env(ctx, RevmBaseFeeMode::Active, memory_limit_bytes);
+    let bridge = RevmStateReadBridge::new(db);
+    let inspector = B20RevmInspector::new(max_call_frames, access_list_mode);
+    let mut evm = BaseEvmFactory::new(None).create_evm_with_inspector(bridge, env, inspector);
+
+    if let BaseL1FeeConfig::Explicit(ref l1_info) = ctx.l1_fee_config {
+        evm.ctx_mut().chain = l1_block_info_to_revm(l1_info);
+    }
+
+    let base_tx = BaseTransaction::from_encoded_tx(deposit, caller, raw_tx);
+    let result_and_state = evm.transact(base_tx).map_err(|err| match err {
+        EVMError::Database(RevmSimError(sim_err)) => sim_err,
+        EVMError::Transaction(tx_err) => SimError::InvalidTxEnv(format!(
+            "OP deposit transaction validation failed: {tx_err}"
+        )),
+        other => SimError::EvmExecutionError(format!("OP deposit execution failed: {other}")),
+    })?;
+
+    if evm.inspector().budget_exceeded {
+        return Err(SimError::ResourceBudgetExceeded);
+    }
+
+    let classified = classify_b20_exec_result(result_and_state.result)?;
+    let state = result_and_state.state;
+
+    let access_list = if matches!(access_list_mode, AccessListMode::Enabled) {
+        let to_addr = match deposit.to {
+            TxKind::Call(addr) => Some(addr),
+            TxKind::Create => None,
+        };
+        build_access_list(
+            &state,
+            &evm.inspector().accessed_addresses,
+            caller,
+            to_addr,
+            ctx.beneficiary,
+        )
+    } else {
+        AccessList::default()
+    };
+    let state_delta = revm_state_to_cow_delta(&state);
+    let diff_summary = state_delta.diff_summary();
+
+    let insp = evm.inspector_mut();
+    let call_frames = core::mem::take(&mut insp.frames);
+    let selfdestructs = core::mem::take(&mut insp.selfdestructs);
+    let safe_module_failures = core::mem::take(&mut insp.safe_module_failures);
+    let erc20_false_returns = core::mem::take(&mut insp.erc20_false_returns);
+
+    Ok(B20FallbackTxOutcome {
+        status: classified.status,
+        is_revert: classified.is_revert,
+        halt_reason: classified.halt_reason,
+        gas_used: classified.gas_used,
+        state_gas_spent: classified.state_gas_spent,
+        floor_gas: classified.floor_gas,
+        refunded: classified.refunded,
+        output: classified.output,
+        created_address: classified.created_address,
+        logs: classified.logs,
+        call_frames,
+        selfdestructs,
+        safe_module_failures,
+        erc20_false_returns,
+        access_list,
+        l1_fee_wei: U256::ZERO,
+        operator_fee_wei: U256::ZERO,
+        state_delta,
+        diff_summary,
+    })
+}
+
+/// Captures `revm::DatabaseCommit` writes produced by Base fork-transition helpers (e.g. Canyon
+/// `Create2Deployer`) into a [`CoWStateDelta`].
+struct ForkTransitionCaptureDb<'a, D: SimStateRead> {
+    bridge: RevmStateReadBridge<'a, D>,
+    delta: CoWStateDelta,
+}
+
+impl<D: SimStateRead> core::fmt::Debug for ForkTransitionCaptureDb<'_, D> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ForkTransitionCaptureDb")
+            .field("bridge", &self.bridge)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<D: SimStateRead> RevmDatabase for ForkTransitionCaptureDb<'_, D> {
+    type Error = RevmSimError;
+
+    fn basic(&mut self, address: Address) -> Result<Option<RevmAccountInfo>, Self::Error> {
+        match self.bridge.basic_ref(address) {
+            Ok(val) => Ok(val),
+            Err(RevmSimError(SimError::MissingWitness { .. })) => Ok(None),
+            Err(other) => Err(other),
+        }
+    }
+
+    fn code_by_hash(&mut self, code_hash: B256) -> Result<RevmBytecode, Self::Error> {
+        self.bridge.code_by_hash_ref(code_hash)
+    }
+
+    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
+        match self.bridge.storage_ref(address, index) {
+            Ok(val) => Ok(val),
+            Err(RevmSimError(SimError::MissingWitness { .. })) => Ok(U256::ZERO),
+            Err(other) => Err(other),
+        }
+    }
+
+    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
+        self.bridge.block_hash_ref(number)
+    }
+}
+
+impl<D: SimStateRead> RevmDatabaseCommit for ForkTransitionCaptureDb<'_, D> {
+    fn commit(&mut self, changes: EvmState) {
+        let converted = revm_state_to_cow_delta(&changes);
+        self.delta.merge_owned(converted);
+    }
+}
+
+/// Computes OP Stack / Base block-start irregular fork transitions (Canyon `Create2Deployer`
+/// force-deployment and Denim `BaseTime` predeploy installation) as a [`CoWStateDelta`].
+///
+/// Idempotent across Flashblocks `0..10`: once installed, subsequent calls return an empty delta.
+pub(crate) fn compute_op_base_fork_transition_delta<D: SimStateRead>(
+    ctx: &BaseSimContext,
+    db: &D,
+) -> Result<CoWStateDelta, SimError> {
+    let mut delta = CoWStateDelta::new();
+
+    // 1. Canyon irregular Create2Deployer force-deployment at activation boundary.
+    if ctx.upgrade == BaseUpgradeId::Canyon && ctx.is_base_mainnet() {
+        let mut capture = ForkTransitionCaptureDb {
+            bridge: RevmStateReadBridge::new(db),
+            delta: CoWStateDelta::new(),
+        };
+        ensure_create2_deployer(ChainUpgrades::mainnet(), ctx.timestamp, &mut capture)
+            .map_err(|RevmSimError(err)| err)?;
+        delta.merge_owned(capture.delta);
+    }
+
+    // 2. Base Denim `BaseTime` predeploy installation (`Predeploys::BASE_TIME`).
+    if ctx.is_base_mainnet() && ctx.upgrade.is_enabled_in(BaseUpgradeId::Denim) {
+        let current_impl = match db.storage_at(Predeploys::BASE_TIME, BaseTime::IMPLEMENTATION_SLOT)
+        {
+            Ok(slot) => slot,
+            Err(SimError::MissingWitness { .. }) => return Ok(delta),
+            Err(err) => return Err(err),
+        };
+        if current_impl == U256::ZERO {
+            let proxy_info = match db.basic_account(Predeploys::BASE_TIME) {
+                Ok(Some(info)) => info,
+                Ok(None) | Err(SimError::MissingWitness { .. }) => return Ok(delta),
+                Err(err) => return Err(err),
+            };
+            if proxy_info.is_empty_code_hash() {
+                return Err(SimError::EvmExecutionError(
+                    "BaseTime activation requires existing proxy code".to_owned(),
+                ));
+            }
+            let current_admin = db.storage_at(Predeploys::BASE_TIME, BaseTime::ADMIN_SLOT)?;
+            let expected_admin = U256::from_be_slice(Predeploys::PROXY_ADMIN.as_slice());
+            if current_admin != expected_admin {
+                return Err(SimError::EvmExecutionError(format!(
+                    "BaseTime activation requires canonical proxy admin, found {current_admin:#x}"
+                )));
+            }
+            let existing_impl = match db.basic_account(BaseTime::IMPLEMENTATION_ADDRESS) {
+                Ok(Some(info)) => info,
+                Ok(None) | Err(SimError::MissingWitness { .. }) => SimAccountInfo::empty(),
+                Err(err) => return Err(err),
+            };
+            let impl_bytes = BaseTime::implementation_bytecode();
+            let impl_hash = keccak256(&impl_bytes);
+            let impl_code = SimBytecode::from_stored(impl_bytes);
+            impl_code.seed_verified_hash(impl_hash);
+            delta.insert_contract(impl_hash, impl_code);
+            delta.insert_account(
+                BaseTime::IMPLEMENTATION_ADDRESS,
+                SimAccountInfo::new(existing_impl.balance, existing_impl.nonce, impl_hash, None),
+            );
+            delta.insert_account(Predeploys::BASE_TIME, proxy_info.without_code());
+            delta.insert_storage(
+                Predeploys::BASE_TIME,
+                BaseTime::IMPLEMENTATION_SLOT,
+                U256::from_be_slice(BaseTime::IMPLEMENTATION_ADDRESS.as_slice()),
+            );
+        }
+    }
+
+    Ok(delta)
+}
+
+/// Executes a read-only static view call against a Base B20 token or native registry precompile
+/// through the quarantined `BaseEvmFactory::new(None)` engine using zero-fee view semantics
+/// (zero block base fee, zero L1/operator fees, zero gas price, actual caller nonce from DB,
+/// zero state mutations persisted).
+///
+/// # Errors
+///
+/// Returns [`SimError::ResourceBudgetExceeded`] on memory-limit OOG, the underlying database
+/// [`SimError`], or [`SimError::EvmExecutionError`] if the view call reverts, halts, or fails.
 #[expect(
     clippy::fn_params_excessive_bools,
-    reason = "pub(crate) helper synced with replay.rs; fund_ephemeral_caller toggles synthetic view caller balance"
+    clippy::too_many_arguments,
+    reason = "pub(crate) helper synced with replay.rs; fund_ephemeral_caller toggles synthetic view caller lookup"
 )]
 pub(crate) fn execute_base_b20_fallback_view<D: SimStateRead>(
     ctx: &BaseSimContext,
@@ -924,9 +1251,15 @@ pub(crate) fn execute_base_b20_fallback_view<D: SimStateRead>(
     to: Address,
     calldata: Bytes,
     gas_limit: u64,
+    memory_limit_bytes: u64,
     fund_ephemeral_caller: bool,
-) -> Result<Bytes, SimError> {
-    let env = build_revm_base_env(ctx, RevmBaseFeeMode::Zero);
+) -> Result<B20FallbackViewOutput, SimError> {
+    let caller_nonce = if fund_ephemeral_caller {
+        0
+    } else {
+        db.basic_account(caller)?.map_or(0, |acc| acc.nonce)
+    };
+    let env = build_revm_base_env(ctx, RevmBaseFeeMode::Zero, memory_limit_bytes);
     let bridge = if fund_ephemeral_caller {
         RevmStateReadBridge::with_ephemeral_caller(
             db,
@@ -937,36 +1270,38 @@ pub(crate) fn execute_base_b20_fallback_view<D: SimStateRead>(
         RevmStateReadBridge::new(db)
     };
 
-    let mut evm = BaseEvmFactory::new(None).create_evm(bridge, env);
-    if let BaseL1FeeConfig::Explicit(ref l1_info) = ctx.l1_fee_config {
-        evm.ctx_mut().chain = l1_block_info_to_revm(l1_info);
-    }
+    let mut evm = BaseEvmFactory::new(None).create_evm_with_inspector(
+        bridge,
+        env,
+        B20MemoryLimitInspector::default(),
+    );
+    // Zero-fee view semantics: skip L1 DA and operator fee charges without touching global
+    // REVM safety check toggles (`TM-22`).
+    evm.ctx_mut().chain = zero_l1_block_info(ctx.block_number);
 
     let chain_id = ctx.header.chain.chain_id().0;
-    let max_fee = if fund_ephemeral_caller {
-        u128::from(ctx.base_fee).saturating_add(1)
-    } else {
-        0
+    let tx_env = TxEnv {
+        tx_type: 2,
+        caller,
+        gas_limit,
+        gas_price: 0,
+        kind: TxKind::Call(to),
+        value: U256::ZERO,
+        data: Bytes::clone(&calldata),
+        nonce: caller_nonce,
+        chain_id: Some(chain_id),
+        access_list: AccessList::default(),
+        gas_priority_fee: Some(0),
+        blob_hashes: Vec::new(),
+        max_fee_per_blob_gas: 0,
+        authorization_list: Vec::new(),
     };
-    let tx_env = TxEnv::builder()
-        .caller(caller)
-        .kind(TxKind::Call(to))
-        .data(Bytes::clone(&calldata))
-        .value(U256::ZERO)
-        .gas_limit(gas_limit)
-        .gas_price(0)
-        .max_fee_per_gas(max_fee)
-        .gas_priority_fee(Some(0))
-        .nonce(0)
-        .chain_id(Some(chain_id))
-        .build()
-        .map_err(|err| SimError::InvalidTxEnv(format!("Base B20 view tx build failed: {err:?}")))?;
 
     let envelope = encode_placeholder_eip1559_envelope(EnvelopeFeeInput {
         chain_id,
-        nonce: 0,
+        nonce: caller_nonce,
         gas_limit,
-        max_fee_per_gas: max_fee,
+        max_fee_per_gas: 0,
         max_priority_fee_per_gas: 0,
         to,
         value: U256::ZERO,
@@ -980,9 +1315,17 @@ pub(crate) fn execute_base_b20_fallback_view<D: SimStateRead>(
         other => SimError::EvmExecutionError(format!("Base B20 view call failed: {other}")),
     })?;
 
+    if evm.inspector().memory_limit_exceeded {
+        return Err(SimError::ResourceBudgetExceeded);
+    }
+
+    let gas_used = res.result.gas().tx_gas_used();
     match res.result {
         ExecutionResult::Success { output, .. } => match output {
-            Output::Call(bytes) | Output::Create(bytes, _) => Ok(bytes),
+            Output::Call(bytes) | Output::Create(bytes, _) => Ok(B20FallbackViewOutput {
+                output: bytes,
+                gas_used,
+            }),
         },
         ExecutionResult::Revert { output, .. } => Err(SimError::EvmExecutionError(format!(
             "Base B20 view call reverted: 0x{}",
@@ -1078,5 +1421,277 @@ mod tests {
             BaseEvmFactory::default().activation_admin_address()
         );
         assert!(ChainConfig::beryl_activation_admin_address_by_chain_id(8453).is_some());
+    }
+
+    fn base_denim_ctx(base_fee: u64, l1_cfg: BaseL1FeeConfig) -> BaseSimContext {
+        let hdr = hpm_rpc::SnapshotHeader {
+            chain: hpm_domain::Chain::Base,
+            block_number: 64_000_000,
+            block_hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0xBB),
+            state_root: B256::repeat_byte(0xCC),
+            timestamp: crate::chain_rules::BASE_DENIM_TIMESTAMP + 3_600,
+            base_fee_per_gas: u128::from(base_fee),
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0x22)),
+        };
+        BaseSimContext::from_header(
+            hdr,
+            crate::chain_rules::SimulationBlockMode::HistoricalReplay,
+            address!("0x3000000000000000000000000000000000000003"),
+            l1_cfg,
+        )
+        .expect("base denim ctx")
+        .with_prevrandao(B256::repeat_byte(0x22))
+    }
+
+    #[test]
+    fn b20_fallback_honors_per_tx_memory_limit_bytes() {
+        use crate::db::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+
+        let ctx = base_denim_ctx(
+            10,
+            BaseL1FeeConfig::explicit(BaseL1BlockInfo::zero(64_000_000)),
+        );
+        let sender = address!("0x1000000000000000000000000000000000000001");
+        let target = address!("0x5000000000000000000000000000000000000005");
+        // MSTORE(0x2000, 1); STOP -> expands memory to > 8 KiB.
+        let mem_code = [0x60u8, 0x01, 0x61, 0x20, 0x00, 0x52, 0x00];
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(ctx.header);
+        snap.insert_eoa(sender, U256::from(10_000_000_000_000_000u128), 0);
+        snap.insert_empty_account(ctx.beneficiary);
+        snap.insert_contract(target, &mem_code, U256::ZERO, 1);
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+
+        let mk_req = |memory_limit_bytes: u64| B20FallbackTxRequest {
+            tx_type: 2,
+            chain_id: Some(8453),
+            caller: sender,
+            kind: TxKind::Call(target),
+            data: Bytes::new(),
+            value: U256::ZERO,
+            nonce: 0,
+            gas_limit: 500_000,
+            gas_price: 100,
+            max_priority_fee_per_gas: Some(1),
+            access_list: AccessList::default(),
+            authorization_list: Vec::new(),
+            enveloped_tx: Bytes::from_static(&[0x02, 0xc0]),
+            fastlz_size: None,
+            access_list_mode: AccessListMode::Disabled,
+            max_call_frames: 64,
+            memory_limit_bytes,
+        };
+
+        // Context default is 64 MiB, but per-tx limit is 4 KiB -> must fail with ResourceBudgetExceeded.
+        let err = execute_base_b20_fallback_tx(&ctx, &db, mk_req(4_096))
+            .expect_err("per-tx 4 KiB memory limit must trigger ResourceBudgetExceeded");
+        assert_eq!(err, SimError::ResourceBudgetExceeded);
+
+        // With 64 KiB per-tx limit, the same tx succeeds.
+        let ok = execute_base_b20_fallback_tx(&ctx, &db, mk_req(65_536))
+            .expect("64 KiB memory limit must allow 8 KiB allocation");
+        assert!(ok.status);
+    }
+
+    #[test]
+    fn b20_fallback_view_uses_actual_caller_nonce_and_zero_fee_semantics() {
+        use crate::db::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+
+        // Positive base_fee AND realistic non-zero L1/operator fees; caller has 0 ETH balance and nonce = 7!
+        let ctx = base_denim_ctx(
+            1_000_000_000,
+            BaseL1FeeConfig::realistic_offline_post_jovian(64_000_000),
+        );
+        let unfunded_caller = address!("0x1000000000000000000000000000000000000099");
+        let mut snap = OfflineWitnessSnapshot::pinned_to(ctx.header);
+        snap.insert_eoa(unfunded_caller, U256::ZERO, 7);
+        snap.insert_contract(
+            BASE_ACTIVATION_REGISTRY,
+            &BASE_NATIVE_PRECOMPILE_CODE,
+            U256::ZERO,
+            1,
+        );
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+
+        // `isActivated(bytes32)` selector = keccak256("isActivated(bytes32)")[..4]
+        let selector = keccak256(b"isActivated(bytes32)");
+        let mut calldata = Vec::with_capacity(36);
+        calldata.extend_from_slice(&selector.0[..4]);
+        calldata.extend_from_slice(&[0u8; 32]);
+
+        let view = execute_base_b20_fallback_view(
+            &ctx,
+            &db,
+            unfunded_caller,
+            BASE_ACTIVATION_REGISTRY,
+            Bytes::from(calldata),
+            2_000_000,
+            0,
+            false,
+        )
+        .expect("B20 view must succeed for unfunded caller with nonzero nonce");
+        assert_eq!(view.output.len(), 32);
+        assert!(
+            view.gas_used > 0,
+            "B20 view must preserve non-zero gas_used telemetry"
+        );
+    }
+
+    #[test]
+    fn b20_fallback_access_list_keeps_storage_keys_on_warm_addresses_and_drops_bare_entries() {
+        use crate::db::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+
+        let ctx = base_denim_ctx(
+            10,
+            BaseL1FeeConfig::explicit(BaseL1BlockInfo::zero(64_000_000)),
+        );
+        let sender = address!("0x1000000000000000000000000000000000000001");
+        let target = address!("0x5000000000000000000000000000000000000005");
+        let slot_read = U256::from(3u64);
+        let slot_write = U256::from(7u64);
+        // SLOAD(3), POP, PUSH1 99, PUSH1 7, SSTORE, STOP
+        let code = [0x60u8, 0x03, 0x54, 0x50, 0x60, 0x63, 0x60, 0x07, 0x55, 0x00];
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(ctx.header);
+        snap.insert_eoa(sender, U256::from(10_000_000_000_000_000u128), 0);
+        snap.insert_empty_account(ctx.beneficiary);
+        snap.insert_contract(target, &code, U256::ZERO, 1);
+        snap.insert_storage(target, slot_read, U256::from(11u64));
+        snap.insert_storage(target, slot_write, U256::ZERO);
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+
+        let out = execute_base_b20_fallback_tx(
+            &ctx,
+            &db,
+            B20FallbackTxRequest {
+                tx_type: 2,
+                chain_id: Some(8453),
+                caller: sender,
+                kind: TxKind::Call(target),
+                data: Bytes::new(),
+                value: U256::ZERO,
+                nonce: 0,
+                gas_limit: 200_000,
+                gas_price: 100,
+                max_priority_fee_per_gas: Some(1),
+                access_list: AccessList::default(),
+                authorization_list: Vec::new(),
+                enveloped_tx: Bytes::from_static(&[0x02, 0xc0]),
+                fastlz_size: None,
+                access_list_mode: AccessListMode::Enabled,
+                max_call_frames: 64,
+                memory_limit_bytes: 0,
+            },
+        )
+        .expect("b20 fallback tx succeeds");
+        assert!(out.status);
+
+        let target_item = out
+            .access_list
+            .0
+            .iter()
+            .find(|item| item.address == target)
+            .expect("warm target with accessed storage keys must be kept in access list");
+        assert!(target_item.storage_keys.contains(&B256::from(slot_read)));
+        assert!(target_item.storage_keys.contains(&B256::from(slot_write)));
+        assert!(
+            !out.access_list.0.iter().any(|item| item.address == sender),
+            "bare warm caller without storage keys must be suppressed"
+        );
+        assert!(
+            !out.access_list
+                .0
+                .iter()
+                .any(|item| item.address == ctx.beneficiary),
+            "bare warm beneficiary without storage keys must be suppressed"
+        );
+    }
+
+    #[test]
+    fn b20_fallback_preserves_floor_gas_and_refunded_telemetry() {
+        use crate::db::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+
+        let ctx = base_denim_ctx(
+            10,
+            BaseL1FeeConfig::explicit(BaseL1BlockInfo::zero(64_000_000)),
+        );
+        let sender = address!("0x1000000000000000000000000000000000000001");
+        let target = address!("0x5000000000000000000000000000000000000005");
+        // SSTORE(0, 0); STOP -> clears a non-zero slot, earning an EIP-3529 gas refund.
+        let clear_code = [0x60u8, 0x00, 0x60, 0x00, 0x55, 0x00];
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(ctx.header);
+        snap.insert_eoa(sender, U256::from(10_000_000_000_000_000u128), 0);
+        snap.insert_empty_account(ctx.beneficiary);
+        snap.insert_contract(target, &clear_code, U256::ZERO, 1);
+        snap.insert_storage(target, U256::ZERO, U256::from(42u64));
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+
+        // 1. Short calldata -> clearing storage yields positive `refunded` and positive EIP-7623 `floor_gas`.
+        let out_refund = execute_base_b20_fallback_tx(
+            &ctx,
+            &db,
+            B20FallbackTxRequest {
+                tx_type: 2,
+                chain_id: Some(8453),
+                caller: sender,
+                kind: TxKind::Call(target),
+                data: Bytes::new(),
+                value: U256::ZERO,
+                nonce: 0,
+                gas_limit: 200_000,
+                gas_price: 100,
+                max_priority_fee_per_gas: Some(1),
+                access_list: AccessList::default(),
+                authorization_list: Vec::new(),
+                enveloped_tx: Bytes::from_static(&[0x02, 0xc0]),
+                fastlz_size: None,
+                access_list_mode: AccessListMode::Disabled,
+                max_call_frames: 64,
+                memory_limit_bytes: 0,
+            },
+        )
+        .expect("slot clear succeeds");
+        assert!(out_refund.status);
+        assert!(out_refund.refunded > 0, "refunded must be preserved");
+        assert!(
+            out_refund.floor_gas >= 21_000,
+            "EIP-7623 floor_gas must be preserved"
+        );
+
+        // 2. Large non-zero calldata -> EIP-7623 calldata floor binds (`floor_gas > 21_000`).
+        let big_data = Bytes::from(vec![0xaa; 512]);
+        let out_floor = execute_base_b20_fallback_tx(
+            &ctx,
+            &db,
+            B20FallbackTxRequest {
+                tx_type: 2,
+                chain_id: Some(8453),
+                caller: sender,
+                kind: TxKind::Call(target),
+                data: big_data,
+                value: U256::ZERO,
+                nonce: 0,
+                gas_limit: 500_000,
+                gas_price: 100,
+                max_priority_fee_per_gas: Some(1),
+                access_list: AccessList::default(),
+                authorization_list: Vec::new(),
+                enveloped_tx: Bytes::from_static(&[0x02, 0xc0]),
+                fastlz_size: None,
+                access_list_mode: AccessListMode::Disabled,
+                max_call_frames: 64,
+                memory_limit_bytes: 0,
+            },
+        )
+        .expect("large calldata succeeds");
+        assert!(out_floor.status);
+        assert!(
+            out_floor.floor_gas > 40_000,
+            "large calldata must produce non-trivial EIP-7623 floor_gas"
+        );
+        assert!(out_floor.gas_used >= out_floor.floor_gas);
     }
 }

@@ -1399,12 +1399,14 @@ pub(crate) fn search_active_sets_with_caches(
                 continue;
             }
 
-            // Skip re-evaluating an identical (path_ids, weights) seed produced by two Stage-2 engines.
+            // Skip re-evaluating an identical (path_ids, weights) seed in the same execution order
+            // produced by two Stage-2 engines. Execution order MUST be preserved because Stage-4
+            // sequential replay mutates shared pools in split order (and breaks remainder ties
+            // toward earlier legs).
             let mut seed_sig: SmallVec<[(u32, u64); 8]> = SmallVec::with_capacity(active.len());
             for &(p, w) in &active {
                 seed_sig.push((model_cache.intern_path_id(p), w));
             }
-            seed_sig.sort_unstable();
             if seen_seed_sigs.contains(&seed_sig) {
                 continue;
             }
@@ -2350,6 +2352,282 @@ mod tests {
         assert_eq!(
             SolveBudget::DETERMINISTIC.dual_iterations(),
             wall.dual_iterations()
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "self-contained shared-upstream 3-pool fixture verifying opposite split-seed orderings"
+    )]
+    fn split_seed_dedup_preserves_execution_order_on_shared_upstream_pool() {
+        // Regression test (A-04): two paths P1 = (Pool 0 -> Pool 1) and P2 = (Pool 0 -> Pool 2)
+        // share upstream Pool 0 (A -> M) and diverge downstream (M -> B). Because Stage 4 replays
+        // splits sequentially, reversing execution order of equal-weight seeds changes output!
+        // Opposite execution orders MUST NOT be deduplicated.
+        use alloy_primitives::{Address, B256};
+        use hpm_domain::{AssetId, BlockRef};
+        use hpm_pool_state::{
+            AddressBytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolKindTag,
+            PoolLocator, PoolSnapshotHeader, TokenFlags, TokenMeta,
+        };
+        use smallvec::smallvec;
+
+        use crate::subgraph::PathHop;
+
+        let make_addr = |b: u8| AddressBytes::from(Address::repeat_byte(b));
+        let tokens = vec![
+            TokenMeta {
+                address: make_addr(0x01),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: make_addr(0x02),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: make_addr(0x03),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+        ];
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let p0 = [TokenId(0), TokenId(1)];
+        let p1 = [TokenId(1), TokenId(2)];
+        let p2 = [TokenId(1), TokenId(2)];
+        let csr = PoolGraphCsr::build(
+            3,
+            &[p0.as_slice(), p1.as_slice(), p2.as_slice()],
+            vec![
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags,
+                    row_index: 0,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags,
+                    row_index: 1,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags,
+                    row_index: 2,
+                },
+            ],
+        )
+        .unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: 1,
+            hash: B256::repeat_byte(0x11),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_795_000_000,
+        });
+        let mut snapshot = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        for (idx, (r0, r1)) in [
+            (1_000_000u128, 1_000_000u128), // Pool 0: shared upstream A -> M
+            (200_000u128, 2_000_000u128),   // Pool 1: shallow high-price M -> B
+            (1_000_000u128, 4_000_000u128), // Pool 2: deeper medium-price M -> B
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pid_u32 = u32::try_from(idx).unwrap();
+            snapshot.uni_v2.pool_ids.push(PoolId(pid_u32));
+            snapshot
+                .uni_v2
+                .addresses
+                .push(make_addr(u8::try_from(idx + 0x10).unwrap()));
+            snapshot.uni_v2.reserve0.push(r0);
+            snapshot.uni_v2.reserve1.push(r1);
+            snapshot.uni_v2.fee_bps.push(0);
+            snapshot.uni_v2.gas_overhead.push(110_000);
+        }
+
+        let path_1 = CandidatePath {
+            hops: smallvec![
+                PathHop {
+                    pool_id: PoolId(0),
+                    token_in: TokenId(0),
+                    token_out: TokenId(1),
+                },
+                PathHop {
+                    pool_id: PoolId(1),
+                    token_in: TokenId(1),
+                    token_out: TokenId(2),
+                },
+            ],
+            heuristic_score: 100,
+        };
+        let path_2 = CandidatePath {
+            hops: smallvec![
+                PathHop {
+                    pool_id: PoolId(0),
+                    token_in: TokenId(0),
+                    token_out: TokenId(1),
+                },
+                PathHop {
+                    pool_id: PoolId(2),
+                    token_in: TokenId(1),
+                    token_out: TokenId(2),
+                },
+            ],
+            heuristic_score: 100,
+        };
+        let subgraph = CandidateSubgraph {
+            src: TokenId(0),
+            dst: TokenId(2),
+            pools: smallvec![PoolId(0), PoolId(1), PoolId(2)],
+            paths: smallvec![path_1.clone(), path_2.clone()],
+            pools_scanned: 3,
+        };
+        let amount_in = U256::from(2_000_000u64);
+        let gas_ctx = GasContext::new(
+            0,
+            None,
+            AssetId::erc20(Chain::Base, Address::repeat_byte(0x03)),
+            TokenId(2),
+        );
+
+        let seed_12 = ContinuousSplitCandidate {
+            backend: ConvexBackendUsed::ClarabelConic,
+            paths: smallvec![path_1.clone(), path_2.clone()],
+            weights: smallvec![500_000, 500_000],
+            iterations: 1,
+            relaxed_objective_out: 0.0,
+        };
+        let seed_21 = ContinuousSplitCandidate {
+            backend: ConvexBackendUsed::DualDecompositionFrankWolfe,
+            paths: smallvec![path_2, path_1],
+            weights: smallvec![500_000, 500_000],
+            iterations: 1,
+            relaxed_objective_out: 0.0,
+        };
+
+        let clock = stepping(1);
+        // Budget admits 2 single-path evals + 2 seed evals (4 total) so forward-greedy expansion
+        // cannot mask whether `seed_21` was evaluated vs falsely deduplicated against `seed_12`.
+        let gate_4 = BudgetGate::new(
+            SolveBudget::Iterations {
+                conic: 0,
+                dual: 0,
+                active_sets: 4,
+            },
+            &clock,
+        );
+        let gate_3 = BudgetGate::new(
+            SolveBudget::Iterations {
+                conic: 0,
+                dual: 0,
+                active_sets: 3,
+            },
+            &clock,
+        );
+        let only_12 = select_active_sets_with_fixed_gas(
+            &snapshot,
+            Chain::Base,
+            &subgraph,
+            std::slice::from_ref(&seed_12),
+            amount_in,
+            2,
+            0,
+            4,
+            gas_ctx,
+            &gate_3,
+        )
+        .unwrap();
+        let both_orders = select_active_sets_with_fixed_gas(
+            &snapshot,
+            Chain::Base,
+            &subgraph,
+            &[seed_12.clone(), seed_21.clone()],
+            amount_in,
+            2,
+            0,
+            4,
+            gas_ctx,
+            &gate_4,
+        )
+        .unwrap();
+
+        let gate_full = BudgetGate::new(SolveBudget::DETERMINISTIC, &clock);
+        let full_only_12 = select_active_sets_with_fixed_gas(
+            &snapshot,
+            Chain::Base,
+            &subgraph,
+            std::slice::from_ref(&seed_12),
+            amount_in,
+            2,
+            0,
+            4,
+            gas_ctx,
+            &gate_full,
+        )
+        .unwrap();
+        let full_both = select_active_sets_with_fixed_gas(
+            &snapshot,
+            Chain::Base,
+            &subgraph,
+            &[seed_12.clone(), seed_21.clone()],
+            amount_in,
+            2,
+            0,
+            4,
+            gas_ctx,
+            &gate_full,
+        )
+        .unwrap();
+        let full_with_dup = select_active_sets_with_fixed_gas(
+            &snapshot,
+            Chain::Base,
+            &subgraph,
+            &[seed_12.clone(), seed_21, seed_12],
+            amount_in,
+            2,
+            0,
+            4,
+            gas_ctx,
+            &gate_full,
+        )
+        .unwrap();
+
+        let best_12 = only_12.ranked_candidates.first().unwrap();
+        let best_both = both_orders.ranked_candidates.first().unwrap();
+        assert_eq!(
+            both_orders.evaluations, 4,
+            "both [P1, P2] and opposite-order [P2, P1] seeds must be evaluated"
+        );
+        assert!(
+            best_both.replay.total_amount_out > best_12.replay.total_amount_out,
+            "opposite execution order [P2, P1] ({}) must strictly beat [P1, P2] ({})",
+            best_both.replay.total_amount_out,
+            best_12.replay.total_amount_out
+        );
+        assert_eq!(
+            best_both.replay.legs.get(1).map(|l| l.pool_id),
+            Some(PoolId(2)),
+            "winning candidate must execute Pool 2 (path_2) before Pool 1 (path_1)"
+        );
+        assert_eq!(
+            full_both.evaluations,
+            full_only_12.evaluations + 1,
+            "opposite-order seed must add 1 evaluation (never deduplicated against [P1, P2])"
+        );
+        assert_eq!(
+            full_both.evaluations, full_with_dup.evaluations,
+            "exact same-order duplicate seed must still be deduplicated"
         );
     }
 }

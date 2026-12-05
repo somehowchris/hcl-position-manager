@@ -1233,6 +1233,53 @@ mod settlement {
         );
         Ok(())
     }
+
+    #[test]
+    fn estimate_swap_batch_envelope_rejects_mismatched_makina_expected_root()
+    -> Result<(), LoweringError> {
+        // Regression test (A-12): public `estimate_swap_batch_envelope` must enforce Makina
+        // Merkle root authorization instead of returning `atomic_singleton_eligible = true` for a
+        // mismatched nonzero `expected_root`.
+        let policy = policy();
+        let leg = fixture_leg(SwapVenueEncoding::UniV2 {
+            router: UNIV2_ROUTER,
+        });
+        let legs = [leg];
+        let zero = BTreeSet::new();
+        let plan = plan_for(&legs, &zero);
+
+        for dialect in [MakinaDialect::MediciV1, MakinaDialect::MakinaCoreV2] {
+            let mut req = authorize(&plan, dialect, &policy)?;
+            let ctx = req.makina.as_mut().ok_or_else(|| {
+                LoweringError::InvalidCallSpec("missing Makina context".to_owned())
+            })?;
+            let wrong_root = B256::repeat_byte(0xAA);
+            assert_ne!(
+                ctx.expected_root, wrong_root,
+                "test must use a distinct nonzero expected_root"
+            );
+            ctx.expected_root = wrong_root;
+
+            let err = estimate_swap_batch_envelope(
+                &plan,
+                SwapBatchBackend::Makina {
+                    config: CONFIG,
+                    context: ctx,
+                },
+            );
+            assert!(
+                matches!(
+                    err,
+                    Err(LoweringError::MerkleRootMismatch {
+                        expected_root,
+                        ..
+                    }) if expected_root == wrong_root
+                ),
+                "estimate_swap_batch_envelope({dialect:?}) must reject mismatched nonzero root with MerkleRootMismatch, got {err:?}"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[test]

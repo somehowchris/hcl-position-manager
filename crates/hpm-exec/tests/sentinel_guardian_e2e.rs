@@ -45,8 +45,10 @@ use hpm_domain::{AssetId, BlockRef, Chain, ExecutableId, IntentId, RunId, Simula
 use hpm_exec::{
     BroadcastClock, CustodyExitArtifact, ExecutionJournal, ExecutionSigner, GuardianBroadcaster,
     GuardianBroadcasterConfig, GuardianCustodyPolicy, GuardianDaemon, GuardianDaemonConfig,
-    GuardianHmacKey, L1BuilderMethod, LeaseStatus, LocalPrivateKeySigner, RegisteredExitPlan,
-    TxJournalState, decode_and_recover_eip1559_raw_rlp, executable_row,
+    GuardianHmacKey, HotExitPlanCommitment, HotExitStepCommitment, L1BuilderMethod, LeaseStatus,
+    LocalPrivateKeySigner, PinnedReplayDb, RegisteredExitPlan, TxJournalState,
+    compute_plan_approval_digest, compute_sealed_executable_id, decode_and_recover_eip1559_raw_rlp,
+    executable_row,
 };
 use hpm_execution_ir::model::{
     ApprovedExecutable, ArgPath, BoundKind, EnforcementMode, Envelope, EoaTx, FeeCeiling,
@@ -325,14 +327,53 @@ fn build_drain_witness(header: SnapshotHeader, holder: Address) -> OfflineWitnes
     OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup)
 }
 
+/// Encodes canonical Uniswap V3 `exactInputSingle` (`0x414bf389`) 8-word static tuple calldata
+/// carrying real on-chain `recipient`, `deadline`, and `amountOutMinimum` words (`C2-06`).
+fn encode_exact_input_single_calldata(
+    token_in: Address,
+    token_out: Address,
+    recipient: Address,
+    deadline: u64,
+    amount_in: U256,
+    amount_out_min: U256,
+) -> Bytes {
+    let mut out = Vec::with_capacity(4 + 8 * 32);
+    out.extend_from_slice(&[0x41, 0x4b, 0xf3, 0x89]);
+    let mut word = [0u8; 32];
+    word[12..32].copy_from_slice(token_in.as_slice());
+    out.extend_from_slice(&word);
+    word = [0u8; 32];
+    word[12..32].copy_from_slice(token_out.as_slice());
+    out.extend_from_slice(&word);
+    out.extend_from_slice(&U256::from(3_000u64).to_be_bytes::<32>());
+    word = [0u8; 32];
+    word[12..32].copy_from_slice(recipient.as_slice());
+    out.extend_from_slice(&word);
+    out.extend_from_slice(&U256::from(deadline).to_be_bytes::<32>());
+    out.extend_from_slice(&amount_in.to_be_bytes::<32>());
+    out.extend_from_slice(&amount_out_min.to_be_bytes::<32>());
+    out.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
+    Bytes::from(out)
+}
+
 fn build_hot_exit_plan(
     chain: Chain,
     position_key: B256,
     holder: Address,
     header: SnapshotHeader,
+    deadline: u64,
 ) -> HotExitPlan {
+    // Exit routes through an independent healthy pool (PoolId(1)), NOT the drained pool (PoolId(0)).
     let mut touched_pools = PoolBitmaps::default().active_pools;
-    touched_pools.insert(0);
+    touched_pools.insert(1);
+    let calldata = encode_exact_input_single_calldata(
+        TOKEN1_ADDR,
+        TOKEN0_ADDR,
+        holder,
+        deadline,
+        U256::from(2_000_000u64),
+        U256::from(1_000_000u64),
+    );
     HotExitPlan {
         key: HotExitCacheKey::new(position_key, 10_000),
         chain,
@@ -352,8 +393,8 @@ fn build_hot_exit_plan(
         precondition_call: None,
         steps: vec![HotExitCallStep {
             target: EXIT_TARGET_ADDR,
-            selector: Some([0x12, 0x34, 0x56, 0x78]),
-            calldata: Bytes::from_static(&[0x12, 0x34, 0x56, 0x78]),
+            selector: Some([0x41, 0x4b, 0xf3, 0x89]),
+            calldata,
             native_value: U256::ZERO,
             is_static: false,
         }],
@@ -366,11 +407,10 @@ fn build_registered_eoa_plan(
     policy_id: B256,
     exit_plan_digest: B256,
     holder: Address,
-    now_secs: u64,
+    deadline: u64,
     plan_block: BlockRef,
+    hot_plan: &HotExitPlan,
 ) -> RegisteredExitPlan {
-    let deadline = now_secs.saturating_add(600);
-    let exe_id = ExecutableId(B256::repeat_byte(0xe1));
     let intent_id = IntentId(B256::repeat_byte(0xd1));
     let bounds = vec![
         StepBound {
@@ -399,16 +439,17 @@ fn build_registered_eoa_plan(
             },
         },
     ];
-    let outer_executable = SealedExecutable {
-        id: exe_id,
+    let step0 = &hot_plan.steps[0];
+    let mut outer_executable = SealedExecutable {
+        id: ExecutableId(B256::ZERO),
         step: 0,
         chain,
         envelope: Envelope::Eoa(EoaTx {
             from: holder,
             nonce: 0,
-            to: EXIT_TARGET_ADDR,
-            value: U256::ZERO,
-            data: Bytes::from_static(&[0x12, 0x34, 0x56, 0x78]),
+            to: step0.target,
+            value: step0.native_value,
+            data: step0.calldata.clone(),
         }),
         bounds,
         code_pins: Vec::new(),
@@ -417,10 +458,12 @@ fn build_registered_eoa_plan(
         verify: Vec::new(),
         intents: Vec::new(),
     };
-    let approval = PlanApproval {
+    outer_executable.id = compute_sealed_executable_id(&outer_executable, &plan_block);
+
+    let mut approval = PlanApproval {
         intent_id,
         executables: vec![ApprovedExecutable {
-            id: exe_id,
+            id: outer_executable.id,
             gas_ceiling: 200_000,
         }],
         fee_ceilings: BTreeMap::from([(
@@ -438,15 +481,42 @@ fn build_registered_eoa_plan(
             },
         )]),
         expires_at_unix: deadline,
-        digest: RunId(B256::repeat_byte(0xa9)),
+        digest: RunId(B256::ZERO),
     };
+    approval.digest = compute_plan_approval_digest(&approval);
+
     let base_simulation_certificate = SimulationCertificate {
-        execution_id: exe_id.0,
+        execution_id: outer_executable.id.0,
         approval_digest: approval.digest.0,
         block_ref: plan_block,
         mandate_hash: B256::repeat_byte(0x3a),
         expires_at_unix_secs: deadline,
         simulation_outcome_digest: B256::repeat_byte(0x55),
+    };
+    let hot_exit_commitment = HotExitPlanCommitment {
+        position_key: hot_plan.key.position_key,
+        unwind_pct_bps: hot_plan.key.unwind_pct_bps,
+        custody_tier: hot_plan.custody_tier,
+        pinned_block_number: hot_plan.pinned_block_number,
+        pinned_block_hash: hot_plan.pinned_block_hash,
+        snapshot_generation: hot_plan.snapshot_generation,
+        exit_sink_asset: hot_plan.exit_sink_asset,
+        expected_gas_units: hot_plan.expected_gas_units,
+        estimated_slippage_base: hot_plan.estimated_slippage_base,
+        expected_net_output_base: hot_plan.expected_net_output_base,
+        min_amount_out_base: hot_plan.min_amount_out_base,
+        has_native_arg_bounds: hot_plan.has_native_arg_bounds,
+        precondition_call: None,
+        steps: hot_plan
+            .steps
+            .iter()
+            .map(|s| HotExitStepCommitment {
+                target: s.target,
+                is_static: s.is_static,
+                native_value: s.native_value,
+                calldata: bytes::Bytes::clone(&s.calldata.0),
+            })
+            .collect(),
     };
     RegisteredExitPlan {
         policy_id,
@@ -461,6 +531,7 @@ fn build_registered_eoa_plan(
         default_gas_limit: 100_000,
         default_max_fee_per_gas: 10_000_000_000,
         default_max_priority_fee_per_gas: 2_000_000_000,
+        hot_exit_commitment: Some(hot_exit_commitment),
     }
 }
 
@@ -576,6 +647,12 @@ async fn full_cross_boundary_base_chain_indexer_uds_sentinel_hmac_guardian_pga_b
     let guardian_listener =
         SecureUdsListener::bind(&guardian_sock, allowlist.clone()).expect("bind guardian uds");
 
+    let sentinel_pin = OverlayPin::from_block_ref(
+        h101.to_block_ref(),
+        h101.base_fee_per_gas,
+        B256::repeat_byte(0x33),
+        0,
+    );
     let guardian_clock = BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now_secs + 1)));
     let mut daemon = GuardianDaemon::new(
         GuardianDaemonConfig {
@@ -585,7 +662,7 @@ async fn full_cross_boundary_base_chain_indexer_uds_sentinel_hmac_guardian_pga_b
         hmac_key(),
         ExecutionJournal::open(&guardian_db).expect("open guardian journal"),
         GuardianCustodyPolicy::EoaNativeArgOnly,
-        build_drain_witness(h101, holder),
+        PinnedReplayDb::new(sentinel_pin, build_drain_witness(h101, holder)),
         GuardianBroadcaster::new(GuardianBroadcasterConfig {
             sequencer_rpcs: BTreeMap::from([(Chain::Base, rpc_url)]),
             ..GuardianBroadcasterConfig::default()
@@ -615,12 +692,6 @@ async fn full_cross_boundary_base_chain_indexer_uds_sentinel_hmac_guardian_pga_b
     })
     .expect("guardian dispatcher");
 
-    let sentinel_pin = OverlayPin::from_block_ref(
-        h101.to_block_ref(),
-        h101.base_fee_per_gas,
-        B256::repeat_byte(0x33),
-        0,
-    );
     let mut sentinel = SentinelEngine::new(
         StateOverlayStack::new(
             sentinel_pin,
@@ -633,31 +704,6 @@ async fn full_cross_boundary_base_chain_indexer_uds_sentinel_hmac_guardian_pga_b
         GuardianDispatchTransport::AuthenticatedUds(dispatcher),
     )
     .expect("create sentinel engine");
-
-    let hot_plan = build_hot_exit_plan(Chain::Base, position_key, holder, h101);
-    let plan_digest = sentinel
-        .upsert_hot_exit_plan(hot_plan)
-        .expect("upsert hot exit plan");
-
-    // Register the EXACT (policy_id, plan_digest) inside the isolated GuardianDaemon!
-    let reg_plan = build_registered_eoa_plan(
-        Chain::Base,
-        sentinel.policy_id(),
-        plan_digest,
-        holder,
-        now_secs + 1,
-        h100.to_block_ref(),
-    );
-    let exe_id = reg_plan.outer_executable.id;
-    daemon.register_exit_plan(reg_plan);
-
-    let (g_shutdown_tx, mut g_shutdown_rx) = watch::channel(false);
-    let guardian_task = tokio::spawn(async move {
-        daemon
-            .run_until_shutdown(&guardian_listener, &mut g_shutdown_rx)
-            .await
-            .expect("guardian daemon clean");
-    });
 
     // ------------------------------------------------------------------------
     // Step A: Live Watchlist Sync (Sentinel -> lane 2 -> Indexer -> lane 0 Ack)
@@ -801,6 +847,36 @@ async fn full_cross_boundary_base_chain_indexer_uds_sentinel_hmac_guardian_pga_b
         saw_snapshot_synced,
         "Sentinel must verify & sync lane 1 PoolSnapshot v8"
     );
+
+    // Precompute & register the synchronized block-101 hot exit plan in both Sentinel and Guardian!
+    let deadline = (now_secs + 1).saturating_add(600);
+    let hot_plan = build_hot_exit_plan(Chain::Base, position_key, holder, h101, deadline);
+    let plan_digest = sentinel
+        .upsert_hot_exit_plan(hot_plan.clone())
+        .expect("upsert hot exit plan");
+
+    // Register the EXACT (policy_id, plan_digest) inside the isolated GuardianDaemon!
+    let reg_plan = build_registered_eoa_plan(
+        Chain::Base,
+        sentinel.policy_id(),
+        plan_digest,
+        holder,
+        deadline,
+        h101.to_block_ref(),
+        &hot_plan,
+    );
+    let exe_id = reg_plan.outer_executable.id;
+    daemon
+        .register_exit_plan(reg_plan)
+        .expect("register authenticated exit plan");
+
+    let (g_shutdown_tx, mut g_shutdown_rx) = watch::channel(false);
+    let guardian_task = tokio::spawn(async move {
+        daemon
+            .run_until_shutdown(&guardian_listener, &mut g_shutdown_rx)
+            .await
+            .expect("guardian daemon clean");
+    });
 
     // ------------------------------------------------------------------------
     // Step C: Sentinel runs counterfactual evm2 + protection_math + UDS HMAC ->
@@ -1026,12 +1102,18 @@ async fn full_cross_boundary_l1_pbs_bundle_and_reorg_protection_intent_cancel() 
         SecureUdsListener::bind(&guardian_sock, allowlist.clone()).expect("bind l1 guardian");
     let guardian_clock = BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now_secs)));
 
+    let l1_pin = OverlayPin::from_block_ref(
+        h100.to_block_ref(),
+        h100.base_fee_per_gas,
+        B256::repeat_byte(0x61),
+        0,
+    );
     let mut daemon = GuardianDaemon::new(
         GuardianDaemonConfig::default(),
         hmac_key(),
         ExecutionJournal::open(&guardian_db).expect("open l1 journal"),
         GuardianCustodyPolicy::EoaNativeArgOnly,
-        build_drain_witness(h100, holder),
+        PinnedReplayDb::new(l1_pin, build_drain_witness(h100, holder)),
         GuardianBroadcaster::new(GuardianBroadcasterConfig {
             ethereum_builders: vec![builder_url],
             ethereum_bundle_method: L1BuilderMethod::EthSendBundle,
@@ -1060,12 +1142,7 @@ async fn full_cross_boundary_l1_pbs_bundle_and_reorg_protection_intent_cancel() 
 
     let mut sentinel = SentinelEngine::new(
         StateOverlayStack::new(
-            OverlayPin::from_block_ref(
-                h100.to_block_ref(),
-                h100.base_fee_per_gas,
-                B256::repeat_byte(0x61),
-                0,
-            ),
+            l1_pin,
             CanonicalStateReader::InMemoryFixture(build_drain_witness(h100, holder)),
         ),
         SentinelStateStore::open(dir.path().join("l1-sentinel.redb")).expect("l1 store"),
@@ -1076,22 +1153,23 @@ async fn full_cross_boundary_l1_pbs_bundle_and_reorg_protection_intent_cancel() 
     )
     .expect("l1 sentinel");
 
+    let deadline = now_secs.saturating_add(600);
+    let hot_l1_plan =
+        build_hot_exit_plan(Chain::EthereumMainnet, position_key, holder, h100, deadline);
     let plan_digest = sentinel
-        .upsert_hot_exit_plan(build_hot_exit_plan(
-            Chain::EthereumMainnet,
-            position_key,
-            holder,
-            h100,
-        ))
+        .upsert_hot_exit_plan(hot_l1_plan.clone())
         .expect("upsert l1 plan");
-    daemon.register_exit_plan(build_registered_eoa_plan(
-        Chain::EthereumMainnet,
-        sentinel.policy_id(),
-        plan_digest,
-        holder,
-        now_secs,
-        h99.to_block_ref(),
-    ));
+    daemon
+        .register_exit_plan(build_registered_eoa_plan(
+            Chain::EthereumMainnet,
+            sentinel.policy_id(),
+            plan_digest,
+            holder,
+            deadline,
+            h100.to_block_ref(),
+            &hot_l1_plan,
+        ))
+        .expect("register authenticated l1 plan");
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let srv_task = tokio::spawn(async move {

@@ -205,6 +205,32 @@ rules:
         - "Cargo.lock"
         - "Cargo.toml"
         - "**/Cargo.toml"
+      exclude:
+        # Isolated upstream Reth ExEx host lockfiles unconditionally pull `alloy-rpc-types-anvil`
+        # solely through upstream `reth-rpc-api` server traits; `hpm-deps-no-anvil-provider-in-reth-hosts`
+        # below still forbids any other crate (including `alloy-provider` and all HPM crates) from
+        # depending on `alloy-rpc-types-anvil`, and every `Cargo.toml` stays covered above.
+        - "integrations/hpm-op-reth/Cargo.lock"
+        - "integrations/hpm-reth-base/Cargo.lock"
+        - "integrations/hpm-reth-mainnet/Cargo.lock"
+
+  - id: hpm-deps-no-anvil-provider-in-reth-hosts
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      ADR-003 C8 violation: in isolated Reth ExEx host lockfiles, only upstream `reth-rpc-api`
+      may depend on `alloy-rpc-types-anvil` for its server trait definitions. Neither
+      `alloy-provider` (`anvil-api` feature) nor any HPM crate or other dependency may pull
+      `alloy-rpc-types-anvil`.
+    metadata:
+      category: security
+      hpm_spec: "ADR-003 C8"
+    pattern-regex: 'name = "(?!reth-rpc-api"|alloy-rpc-types-anvil")[^"\n]+"\n(?:(?!\[\[package\]\])[\s\S])*?\K"alloy-rpc-types-anvil(?:\s[^"]*)?"'
+    paths:
+      include:
+        - "integrations/hpm-op-reth/Cargo.lock"
+        - "integrations/hpm-reth-base/Cargo.lock"
+        - "integrations/hpm-reth-mainnet/Cargo.lock"
 
   - id: hpm-rust-no-weiroll-raw-data-mode
     languages: [rust]

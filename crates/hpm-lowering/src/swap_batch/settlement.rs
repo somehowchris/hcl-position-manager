@@ -22,11 +22,13 @@ use crate::guard::{
     ZeroAllowanceCheck, assertSnapshotBalanceDeltasCall, assertSnapshotPostConditionsCall,
     snapshotBalancesCall,
 };
-use crate::makina::{abi_padded_len, caliber_instruction_abi_size, require_makina_authorization};
+use crate::makina::{
+    abi_padded_len, require_makina_authorization, verify_makina_program_and_estimate_len,
+};
 use crate::spec::{
-    CallArg, CallArgRole, CallKind, LoweringCall, LoweringPolicy, LoweringRequest, MakinaContext,
-    MakinaDispatchSpec, MakinaInstructionMetadata, PostConditionGuardSpec, ReturnCaptureMode,
-    ReturnDataShape, default_policy,
+    CallArg, CallArgRole, CallKind, CallList, LoweringCall, LoweringPolicy, LoweringRequest,
+    MakinaContext, MakinaDispatchSpec, MakinaInstructionMetadata, PostConditionGuardSpec,
+    ReturnCaptureMode, ReturnDataShape, default_policy,
 };
 use crate::weiroll::estimate_weiroll_program_shape;
 use crate::{
@@ -145,12 +147,16 @@ pub struct SwapBatchEnvelopeEstimate {
     pub atomic_singleton_eligible: bool,
 }
 
-/// Computes exact envelope counts and byte size using closed-form ABI sizing over the same route
-/// preparation as sealing (zero envelope buffer materialization and zero Merkle hashing).
+/// Computes exact envelope counts and byte size over the same preparation and authorization as
+/// sealing.
+///
+/// Uses closed-form ABI sizing without materializing outer envelope buffers while preserving full
+/// Makina Weiroll `FC-03` and Merkle root verification.
 ///
 /// # Errors
 ///
-/// Rejects invalid plans, incompatible backends, state slot overflow, and invalid Makina contexts.
+/// Rejects invalid plans, incompatible backends, state slot overflow, and unauthorized or
+/// invalid Makina contexts and Merkle proofs.
 pub fn estimate_swap_batch_envelope(
     plan: &SwapBatchPlan<'_>,
     backend: SwapBatchBackend<'_>,
@@ -199,12 +205,11 @@ pub fn estimate_swap_batch_envelope(
             }
             validate_makina_context(plan, context, policy)?;
             let program = prepare_vm_swap_batch(plan, config)?;
-            let shape = estimate_weiroll_program_shape(
-                &program.calls,
-                WeirollDialect::MakinaVerifiedVm,
+            let size = verify_makina_program_and_estimate_len(
+                CallList::from_slice(&program.calls),
+                context,
                 policy,
             )?;
-            let size = estimate_makina_envelope_len(context, shape)?;
             (program.calls, Some(size))
         }
     };
@@ -231,106 +236,6 @@ pub fn estimate_swap_batch_envelope(
         }
     }
     Ok(estimate)
-}
-
-fn estimate_makina_envelope_len(
-    context: &MakinaContext,
-    shape: crate::weiroll::WeirollProgramShape,
-) -> Result<usize, LoweringError> {
-    match &context.metadata {
-        MakinaInstructionMetadata::MediciV1 => {
-            // 4B selector + 128B head + 3*32B array lens + (cmds + state + proof)*32B + state tails
-            Ok(228usize
-                .saturating_add(
-                    shape
-                        .commands_len
-                        .saturating_add(shape.state_len)
-                        .saturating_add(context.merkle_proof.len())
-                        .saturating_mul(32),
-                )
-                .saturating_add(shape.state_tail_bytes))
-        }
-        MakinaInstructionMetadata::MakinaCoreV2 {
-            instruction_type,
-            affected_tokens,
-            position_tokens,
-            dispatch,
-            ..
-        }
-        | MakinaInstructionMetadata::MakinaX {
-            instruction_type,
-            affected_tokens,
-            position_tokens,
-            dispatch,
-            ..
-        } => {
-            if dispatch.expected_instruction_type() != *instruction_type {
-                return Err(LoweringError::InvalidCallSpec(format!(
-                    "Makina instruction_type {instruction_type:?} does not match dispatch {:?}",
-                    dispatch.expected_instruction_type()
-                )));
-            }
-            let primary_size = caliber_instruction_abi_size(
-                affected_tokens.len(),
-                position_tokens.len(),
-                shape.commands_len,
-                shape.state_len,
-                shape.state_tail_bytes,
-                context.merkle_proof.len(),
-            );
-            match dispatch {
-                MakinaDispatchSpec::AccountForPosition => Ok(36usize.saturating_add(primary_size)),
-                MakinaDispatchSpec::ManagePosition { paired_accounting } => {
-                    let acct_size = paired_accounting.as_ref().map_or_else(
-                        || caliber_instruction_abi_size(0, 0, 0, 0, 0, 0),
-                        |paired| {
-                            let paired_state_tail = paired.state.iter().fold(0usize, |acc, slot| {
-                                acc.saturating_add(32)
-                                    .saturating_add(abi_padded_len(slot.len()))
-                            });
-                            caliber_instruction_abi_size(
-                                paired.affected_tokens.len(),
-                                paired.position_tokens.len(),
-                                paired.commands.len(),
-                                paired.state.len(),
-                                paired_state_tail,
-                                paired.merkle_proof.len(),
-                            )
-                        },
-                    );
-                    Ok(68usize
-                        .saturating_add(primary_size)
-                        .saturating_add(acct_size))
-                }
-                MakinaDispatchSpec::Harvest { swap_orders } => {
-                    if swap_orders.iter().any(|order| {
-                        !order.input_amount.is_zero() && order.min_output_amount.is_zero()
-                    }) {
-                        return Err(LoweringError::PolicyViolation {
-                            code: DiagCode::E5005,
-                            detail: String::from(
-                                "Makina Harvest swap order with nonzero input requires a positive min_output_amount floor",
-                            ),
-                        });
-                    }
-                    let orders_tails = swap_orders.iter().fold(0usize, |acc, order| {
-                        acc.saturating_add(224)
-                            .saturating_add(abi_padded_len(order.data.len()))
-                    });
-                    let orders_size = 32usize
-                        .saturating_add(swap_orders.len().saturating_mul(32))
-                        .saturating_add(orders_tails);
-                    Ok(68usize
-                        .saturating_add(primary_size)
-                        .saturating_add(orders_size))
-                }
-                MakinaDispatchSpec::ManageFlashLoan { .. } => Err(LoweringError::InvalidCallSpec(
-                    "manageFlashLoan cannot be dispatched as a standalone top-level transaction; invoke it inside an active flash-loan callback initiated by managePosition (M1)"
-                        .to_owned(),
-                )),
-            }
-        }
-    }
 }
 
 /// Seals holder-originated transactions including all funding calls.

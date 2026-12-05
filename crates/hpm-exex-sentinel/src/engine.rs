@@ -5,40 +5,46 @@
 //! anti-bait defense, `HotExitCache`, zero-float `hpm-kernel::protection_math` cost optimization,
 //! and zero-custody guardian dispatch.
 
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
 use hashbrown::{HashMap, HashSet};
 use hpm_domain::{BlockRef, CanonicalWriter, Chain};
 use hpm_exex_core::{
     BundleConditioningMode, CanonicalBlockFrame, CanonicalStateReader, ChainFeedEvent,
-    ExExCheckpoint, GuardianConfirmationTier, GuardianCustodyTier, IndexerIpcEvent, OnnxVerdict,
-    OverlayPin, PreconfApplyOutcome, PreconfSubblock, ProtectionIntentAck, ProtectionIntentCancel,
-    ProtectionTriggerIntent, SentinelWatchlistSync, StateOverlayStack, WatchlistAck,
+    ExExCheckpoint, ExExCoreError, GuardianConfirmationTier, GuardianCustodyTier,
+    GuardianIntentStatus, IndexerIpcEvent, OnnxVerdict, OverlayPin, PreconfApplyOutcome,
+    PreconfSubblock, ProtectionIntentAck, ProtectionIntentCancel, ProtectionTriggerIntent,
+    SentinelWatchlistSync, StateOverlayStack, WatchlistAck,
 };
 use hpm_kernel::{BPS_DENOMINATOR, ConfirmationTier, SuppressReason};
 use hpm_pool_state::B256Bytes;
-use hpm_sim::ChainSimulator;
+use hpm_rpc::SnapshotHeader;
+use hpm_sim::{
+    ChainSimulator, OfflineWitnessDb, OfflineWitnessSnapshot, SimStateRead, WitnessMissPolicy,
+};
 
 use crate::antibait::{
-    AntiGriefingLedger, AtomicL1Requirement, FrontrunPreservation, StandaloneCredibilityInput,
-    build_trigger_precondition_call, select_l1_bundle_conditioning, select_unwind_pct_bps,
+    AntiGriefingLedger, AtomicL1Requirement, FrontrunPreservation, GriefingCostCharge,
+    StandaloneCredibilityInput, build_trigger_precondition_call, select_l1_bundle_conditioning,
+    select_unwind_pct_bps,
 };
 use crate::dispatcher::{
-    AtomicExitCommitParams, DEFAULT_GUARDIAN_INTENT_TTL_SECS, GuardianDispatchTransport,
-    ReplacementUuidCommitMode, SentinelStateStore, Tier0IntentSink, Tier0UnsignedWebhookPayload,
-    TriggerIntentBuildParams,
+    AtomicExitCommitParams, DEFAULT_GUARDIAN_INTENT_TTL_SECS, DispatchFailureDisposition,
+    GuardianDispatchTransport, ReplacementUuidCommitMode, SentinelStateStore, Tier0IntentSink,
+    Tier0UnsignedWebhookPayload, TriggerIntentBuildParams,
 };
 use crate::error::{SentinelError, SentinelWarning};
 use crate::hot_exit::{HotExitCache, HotExitCacheKey, HotExitPlan};
 use crate::onnx_client::{
-    OnnxCallOutcome, OnnxInferenceBackend, TierACodeCache, TierAFeatureInput, TierAFlags,
-    TierBEconomicSignals, TierBFeatureInput, apply_onnx_verdict_policy,
-    encode_tier_a_request_cached, encode_tier_b_request,
+    OnnxCallOutcome, OnnxChainQualification, OnnxInferenceBackend, OnnxRolloutStage,
+    TierACodeCache, TierAFeatureInput, TierAFlags, TierBEconomicSignals, TierBFeatureInput,
+    apply_onnx_verdict_policy, encode_tier_a_request_cached, encode_tier_b_request,
+    resolve_effective_onnx_mode,
 };
 use crate::optimizer::{
     BidTierSpec, ChainFeeEnvironment, ExitOptimizationInput, ExitOptimizationOutcome,
     InclusionPlan, NativePriceQuote, optimize_protection_exit,
 };
-use crate::policy::{AntiGriefingFlags, OnnxAssistMode, ProtectPolicySpec};
+use crate::policy::{AntiGriefingFlags, OnnxAssistConfig, OnnxAssistMode, ProtectPolicySpec};
 use crate::prefilter::{CandidateTxSummary, PrefilterDecision, WatchlistRegistry};
 use crate::simulator::{
     CounterfactualSimConfig, CounterfactualSimResult, CounterfactualTxInput, FiredTrigger,
@@ -296,6 +302,8 @@ pub struct SentinelEngine {
     hot_exit_cache: HotExitCache,
     anti_griefing: AntiGriefingLedger,
     onnx_backend: OnnxInferenceBackend,
+    onnx_rollout_stage: OnnxRolloutStage,
+    onnx_qualification: Option<OnnxChainQualification>,
     guardian_transport: GuardianDispatchTransport,
     tier0_sink: Tier0IntentSink,
     pinned_codehashes: HashSet<B256>,
@@ -356,6 +364,8 @@ impl SentinelEngine {
             hot_exit_cache,
             anti_griefing,
             onnx_backend,
+            onnx_rollout_stage: OnnxRolloutStage::Shadow,
+            onnx_qualification: None,
             guardian_transport,
             tier0_sink: Tier0IntentSink::new(),
             pinned_codehashes: HashSet::new(),
@@ -416,6 +426,76 @@ impl SentinelEngine {
     /// Marks an address as a monitored proxy contract for Tier-B frame metadata.
     pub fn register_proxy_address(&mut self, proxy: Address) {
         self.proxy_addresses.insert(proxy);
+    }
+
+    /// Configures the manifest-declared ONNX rollout stage (defaults to [`OnnxRolloutStage::Shadow`]).
+    pub const fn set_onnx_rollout_stage(&mut self, stage: OnnxRolloutStage) {
+        self.onnx_rollout_stage = stage;
+    }
+
+    /// Registers an explicit per-chain ONNX shadow qualification record unlocking promotion out of
+    /// `"shadow"` rollout mode when chain, pinned model digests, shadow soak, and FPR bounds match.
+    pub const fn set_onnx_chain_qualification(&mut self, qualification: OnnxChainQualification) {
+        self.onnx_qualification = Some(qualification);
+    }
+
+    /// Clears any active per-chain ONNX qualification record (reverts to manifest rollout gating).
+    pub const fn clear_onnx_chain_qualification(&mut self) {
+        self.onnx_qualification = None;
+    }
+
+    /// Returns the effective [`OnnxAssistMode`] after enforcing manifest rollout stage, pinned
+    /// model digests, and per-chain shadow qualification (`SPEC-14 §4.3`).
+    #[must_use]
+    pub fn effective_onnx_mode(&self) -> OnnxAssistMode {
+        let (expected_a, expected_b) = match &self.onnx_backend {
+            OnnxInferenceBackend::Disabled => (None, None),
+            OnnxInferenceBackend::UdsSidecar(client) => (
+                client.config().expected_tier_a_sha256,
+                client.config().expected_tier_b_sha256,
+            ),
+        };
+        resolve_effective_onnx_mode(
+            self.policy.onnx_assist.mode,
+            self.onnx_rollout_stage,
+            self.onnx_qualification.as_ref(),
+            self.chain,
+            expected_a,
+            expected_b,
+        )
+    }
+
+    /// Non-destructively peeks durable, unacknowledged L1 builder `replacementUuid`s still
+    /// persisted for `orphaned_block_hash`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) on storage failure.
+    pub fn pending_reorg_cancellation_uuids(
+        &self,
+        orphaned_block_hash: B256,
+    ) -> Result<Vec<[u8; 16]>, SentinelError> {
+        self.state_store
+            .peek_pending_replacement_uuids(orphaned_block_hash)
+    }
+
+    /// Retries dispatching durable, unacknowledged L1 builder reorg cancellations for
+    /// `orphaned_blocks`. Pending UUIDs are deleted from `SentinelStateStore` ONLY after the
+    /// guardian returns [`GuardianIntentStatus::Cancelled`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::GuardianIpcAuthFailed`] (`E9130`) if the guardian rejects or fails
+    /// to acknowledge cancellation (leaving UUIDs durably persisted for subsequent retry), or
+    /// transport / storage errors.
+    pub async fn retry_pending_reorg_cancellations(
+        &self,
+        orphaned_blocks: &[BlockRef],
+        now_unix_secs: u64,
+    ) -> Result<(Vec<ProtectionIntentCancel>, Vec<ProtectionIntentAck>), SentinelError> {
+        let reorg_epoch = self.overlay.pin().reorg_epoch;
+        self.emit_reorg_cancellations(orphaned_blocks, reorg_epoch, now_unix_secs)
+            .await
     }
 
     /// Marks an address as a recently deployed / fresh contract (`age <= 50_000` blocks).
@@ -576,7 +656,7 @@ impl SentinelEngine {
         blocks: &[CanonicalBlockFrame],
         next_canonical: Option<CanonicalStateReader>,
     ) -> Result<ChainEventOutcome, SentinelError> {
-        let Some(tip) = blocks.last() else {
+        if blocks.is_empty() {
             let pin = self.overlay.pin();
             return Ok(ChainEventOutcome::CanonicalCommitted {
                 pin,
@@ -586,13 +666,53 @@ impl SentinelEngine {
                     block_hash: pin.canonical_block_hash,
                 },
             });
-        };
+        }
         let reader = next_canonical.ok_or_else(|| {
             SentinelError::WalOrCheckpoint(
                 "CanonicalCommitted requires CanonicalStateReader for the new tip".to_owned(),
             )
         })?;
-        let pin = self.overlay.commit_canonical_block(tip, reader)?;
+
+        // D2-01: Pre-validate strict contiguous continuity N+1..=N+k atomically before mutating overlay!
+        let mut expected_block = self.overlay.pin().canonical_block_number;
+        let mut expected_parent = self.overlay.pin().canonical_block_hash;
+        for blk in blocks {
+            let next_expected = expected_block.saturating_add(1);
+            if blk.header.chain != self.chain
+                || blk.header.number != next_expected
+                || blk.header.parent_hash != expected_parent
+            {
+                return Err(SentinelError::Core(
+                    ExExCoreError::OverlayPinContinuityMismatch {
+                        chain: self.chain,
+                        expected_block: next_expected,
+                        observed_block: blk.header.number,
+                        expected_parent,
+                        observed_parent: blk.header.parent_hash,
+                    },
+                ));
+            }
+            expected_block = blk.header.number;
+            expected_parent = blk.header.hash;
+        }
+
+        // Commit each contiguous block N+1..=N+k in order, attaching `reader` to tip N+k.
+        let last_idx = blocks.len().saturating_sub(1);
+        let mut pin = self.overlay.pin();
+        let mut tip_reader = Some(reader);
+        for (idx, blk) in blocks.iter().enumerate() {
+            let blk_reader = if idx == last_idx {
+                tip_reader.take().ok_or_else(|| {
+                    SentinelError::WalOrCheckpoint(
+                        "missing tip CanonicalStateReader during multi-block commit".to_owned(),
+                    )
+                })?
+            } else {
+                intermediate_block_state_reader(blk)
+            };
+            pin = self.overlay.commit_canonical_block(blk, blk_reader)?;
+        }
+
         self.pre_probe_cache.clear();
         self.sim_queue.clear();
         self.last_finished_height = pin.canonical_block_number;
@@ -772,17 +892,28 @@ impl SentinelEngine {
         to: Option<Address>,
         gas_limit: u64,
     ) -> ChainEventOutcome {
+        // D2-12: Extract real calldata, access list, EIP-7702 auth, and overlay bytecode length!
+        let parsed = extract_eip2718_tx_features(raw_eip2718.as_ref());
+        let (target_code_len, target_eip7702) = inspect_target_account_overlay(&self.overlay, to);
+        let (_, from_eip7702) = inspect_target_account_overlay(&self.overlay, Some(from));
+        let is_eip7702_delegated =
+            target_eip7702 || from_eip7702 || parsed.has_eip7702_authorizations;
+        let target_age_blocks = if to.is_some_and(|t| self.fresh_contracts.contains(&t)) {
+            0
+        } else {
+            u64::MAX
+        };
         let summary = CandidateTxSummary {
             tx_hash,
             from,
             to,
-            input: &[],
+            input: parsed.input,
             gas_limit,
-            access_list_addresses: &[],
-            access_list_slots: &[],
-            target_code_len: 0,
-            target_age_blocks: 0,
-            is_eip7702_delegated: false,
+            access_list_addresses: &parsed.access_list_addresses,
+            access_list_slots: &parsed.access_list_slots,
+            target_code_len,
+            target_age_blocks,
+            is_eip7702_delegated,
         };
         let decision = self.watchlist.filter_tx(&summary);
         let warning = match decision {
@@ -974,6 +1105,78 @@ impl SentinelEngine {
         .await
     }
 
+    fn build_tier_a_feature_request(
+        &mut self,
+        eval: &CandidateEvalContext<'_>,
+    ) -> Box<hpm_exex_core::TierAInferenceRequest> {
+        let tx_feats = extract_tx_features_from_input(&eval.tx_input);
+        let (overlay_code, target_eip7702, target_codehash) =
+            load_target_code_from_overlay(&self.overlay, eval.tx_summary.to);
+        let (_, from_eip7702) =
+            inspect_target_account_overlay(&self.overlay, Some(eval.tx_summary.from));
+
+        let calldata = if !eval.raw_calldata.is_empty() {
+            eval.raw_calldata
+        } else if !eval.tx_summary.input.is_empty() {
+            eval.tx_summary.input
+        } else {
+            tx_feats.input
+        };
+        let target_code = if eval.target_code.is_empty() {
+            overlay_code.as_slice()
+        } else {
+            eval.target_code
+        };
+
+        let mut flag_bits: u8 = 0;
+        if eval.tx_summary.to.is_none() {
+            flag_bits |= TierAFlags::IS_CREATE_TX;
+        }
+        if eval.tx_summary.is_eip7702_delegated
+            || target_eip7702
+            || from_eip7702
+            || tx_feats.has_eip7702_authorizations
+        {
+            flag_bits |= TierAFlags::IS_EIP7702_DELEGATED;
+        }
+        if eval
+            .tx_summary
+            .to
+            .is_some_and(|t| self.watchlist.is_manifest_pinned(t))
+            || target_codehash.is_some_and(|h| self.pinned_codehashes.contains(&h))
+        {
+            flag_bits |= TierAFlags::IS_MANIFEST_PINNED_TARGET;
+        }
+
+        let priority_fee_ratio_bps = compute_priority_fee_ratio_bps(
+            tx_feats.max_priority_fee_per_gas,
+            tx_feats.max_fee_per_gas,
+        );
+        let touches_watched_pool_bitmap = compute_watched_pool_bitmap(
+            &self.watchlist,
+            eval.tx_summary.to,
+            eval.tx_summary.access_list_addresses,
+            eval.tx_summary.access_list_slots,
+            &tx_feats.access_list_addresses,
+            &tx_feats.access_list_slots,
+        );
+
+        encode_tier_a_request_cached(
+            &TierAFeatureInput {
+                calldata,
+                target_code,
+                tx_value_wei: tx_feats.value_wei,
+                gas_limit: eval.tx_summary.gas_limit,
+                priority_fee_ratio_bps,
+                sender_nonce: tx_feats.nonce,
+                target_age_blocks: eval.tx_summary.target_age_blocks,
+                flags: TierAFlags::from_bits(flag_bits),
+                touches_watched_pool_bitmap,
+            },
+            &mut self.tier_a_code_cache,
+        )
+    }
+
     async fn run_prefilter_and_tier_a(
         &mut self,
         eval: &CandidateEvalContext<'_>,
@@ -985,37 +1188,23 @@ impl SentinelEngine {
             )),
             PrefilterDecision::AdmitDirect { .. } => Ok(Stage1GateOutcome::ProceedToStage2),
             PrefilterDecision::ProbeOnnxTierA { .. } => {
-                if self.policy.onnx_assist.mode == OnnxAssistMode::Disabled {
+                let effective_mode = self.effective_onnx_mode();
+                if effective_mode == OnnxAssistMode::Disabled {
                     return Ok(Stage1GateOutcome::EarlyReturn(
                         CandidateEvalOutcome::SkippedByPrefilter,
                     ));
                 }
+                if !matches!(self.onnx_backend, OnnxInferenceBackend::UdsSidecar(_)) {
+                    return Ok(Stage1GateOutcome::EarlyReturn(
+                        CandidateEvalOutcome::SkippedByPrefilter,
+                    ));
+                }
+                let tier_a_req = self.build_tier_a_feature_request(eval);
                 let OnnxInferenceBackend::UdsSidecar(client) = &self.onnx_backend else {
                     return Ok(Stage1GateOutcome::EarlyReturn(
                         CandidateEvalOutcome::SkippedByPrefilter,
                     ));
                 };
-                let mut flag_bits: u8 = 0;
-                if eval.tx_summary.to.is_none() {
-                    flag_bits |= TierAFlags::IS_CREATE_TX;
-                }
-                if eval.tx_summary.is_eip7702_delegated {
-                    flag_bits |= TierAFlags::IS_EIP7702_DELEGATED;
-                }
-                let tier_a_req = encode_tier_a_request_cached(
-                    &TierAFeatureInput {
-                        calldata: eval.raw_calldata,
-                        target_code: eval.target_code,
-                        tx_value_wei: U256::ZERO,
-                        gas_limit: eval.tx_summary.gas_limit,
-                        priority_fee_ratio_bps: 10_000,
-                        sender_nonce: 0,
-                        target_age_blocks: eval.tx_summary.target_age_blocks,
-                        flags: TierAFlags::from_bits(flag_bits),
-                        touches_watched_pool_bitmap: 0,
-                    },
-                    &mut self.tier_a_code_cache,
-                );
                 match client.infer_tier_a_encoded(&tier_a_req).await? {
                     OnnxCallOutcome::Degraded(w9151) => {
                         local_warnings.push(w9151);
@@ -1025,6 +1214,27 @@ impl SentinelEngine {
                         ))
                     }
                     OnnxCallOutcome::Verdict(verdict) => {
+                        // D2-11: In Shadow mode, record telemetry ONLY and NEVER let Tier-A score
+                        // alter whether a transaction reaches Stage-2 / dispatch!
+                        if effective_mode == OnnxAssistMode::Shadow {
+                            let malicious_bps = verdict.malicious_prob_bps();
+                            if malicious_bps >= self.policy.onnx_assist.tier_a_escalate_bps {
+                                let (top_class, top_prob) = verdict.top_class();
+                                self.warnings.push(SentinelWarning::ShadowModeAlert {
+                                    policy_label: self.policy.label.as_str().to_owned(),
+                                    position_key: eval.position_key,
+                                    summary: format!(
+                                        "ONNX Tier-A shadow verdict class={} prob={}bps malicious={}bps (escalation suppressed)",
+                                        top_class.label(),
+                                        top_prob,
+                                        malicious_bps
+                                    ),
+                                });
+                            }
+                            return Ok(Stage1GateOutcome::EarlyReturn(
+                                CandidateEvalOutcome::SkippedByPrefilter,
+                            ));
+                        }
                         if verdict.malicious_prob_bps()
                             < self.policy.onnx_assist.tier_a_escalate_bps
                         {
@@ -1051,7 +1261,8 @@ impl SentinelEngine {
             verdict: None,
             forced_alert_only: false,
         };
-        if self.policy.onnx_assist.mode == OnnxAssistMode::Disabled {
+        let effective_mode = self.effective_onnx_mode();
+        if effective_mode == OnnxAssistMode::Disabled {
             return Ok(out);
         }
         let OnnxInferenceBackend::UdsSidecar(client) = &self.onnx_backend else {
@@ -1075,13 +1286,17 @@ impl SentinelEngine {
             emitted_logs_by_address: &logs_by_addr,
         });
 
+        let effective_cfg = OnnxAssistConfig {
+            mode: effective_mode,
+            ..self.policy.onnx_assist
+        };
         match client.infer_tier_b_encoded(&tier_b_req).await? {
             OnnxCallOutcome::Degraded(w9151) => {
                 local_warnings.push(w9151);
             }
             OnnxCallOutcome::Verdict(verdict) => {
                 let effect = apply_onnx_verdict_policy(
-                    &self.policy.onnx_assist,
+                    &effective_cfg,
                     &verdict,
                     eval.base_p_material_bps,
                     &self.policy.label,
@@ -1096,6 +1311,19 @@ impl SentinelEngine {
             }
         }
         Ok(out)
+    }
+
+    const fn requires_guard_v2_precondition(&self) -> bool {
+        self.policy
+            .anti_griefing
+            .flags
+            .contains(AntiGriefingFlags::REQUIRE_GUARD_V2_PRECONDITION)
+            && matches!(
+                self.policy.custody_tier,
+                GuardianCustodyTier::Tier1MakinaLeaf
+                    | GuardianCustodyTier::Tier2SafePresigned
+                    | GuardianCustodyTier::Tier2SafeModule
+            )
     }
 
     fn prepare_hot_exit_and_optimize(
@@ -1131,33 +1359,19 @@ impl SentinelEngine {
             atomic_req,
         )?;
 
+        // D2-04 & D2-05: Bind strictly to the authorized unwind fraction (never silently pair a
+        // partial `unwind_pct_bps` with a 100% plan digest!) AND verify chain/holder/custody_tier.
         let pin = self.overlay.pin();
-        let primary_key = HotExitCacheKey::new(eval.position_key, unwind_pct_bps);
-        let full_key = HotExitCacheKey::new(eval.position_key, 10_000);
-        let active_key = if self
-            .hot_exit_cache
-            .lookup_fresh(primary_key, pin.canonical_block_hash)
-            .is_ok()
-        {
-            primary_key
-        } else {
-            let _ = self
-                .hot_exit_cache
-                .lookup_fresh(full_key, pin.canonical_block_hash)?;
-            full_key
-        };
+        let active_key = HotExitCacheKey::new(eval.position_key, unwind_pct_bps);
+        let _ = self.hot_exit_cache.lookup_fresh_verified(
+            active_key,
+            pin.canonical_block_hash,
+            self.chain,
+            eval.holder,
+            self.policy.custody_tier,
+        )?;
 
-        let requires_guard_v2 = self
-            .policy
-            .anti_griefing
-            .flags
-            .contains(AntiGriefingFlags::REQUIRE_GUARD_V2_PRECONDITION)
-            && matches!(
-                self.policy.custody_tier,
-                GuardianCustodyTier::Tier1MakinaLeaf
-                    | GuardianCustodyTier::Tier2SafePresigned
-                    | GuardianCustodyTier::Tier2SafeModule
-            );
+        let requires_guard_v2 = self.requires_guard_v2_precondition();
         if requires_guard_v2 {
             let deadline = U256::from(
                 eval.now_unix_secs
@@ -1173,23 +1387,37 @@ impl SentinelEngine {
                 .attach_precondition_call(active_key, built_guard.call)?;
         }
 
-        let plan = self
-            .hot_exit_cache
-            .lookup_fresh(active_key, pin.canonical_block_hash)?;
+        let plan = self.hot_exit_cache.lookup_fresh_verified(
+            active_key,
+            pin.canonical_block_hash,
+            self.chain,
+            eval.holder,
+            self.policy.custody_tier,
+        )?;
         let exit_plan_digest = plan.plan_digest;
         let expected_gas_units = plan.expected_gas_units;
         let estimated_slippage_base = plan.estimated_slippage_base;
         let representative_tx_rlp = Bytes::clone(&plan.representative_tx_rlp);
+
+        // D2-04(b): Scale optimizer saved-loss benefit proportionally by `unwind_pct_bps / 10_000`.
+        let (effective_v_pre, effective_v_post, effective_forgone_yield) =
+            scale_partial_exit_amounts(
+                sim_result.v_pre_base,
+                sim_result.v_post_unprotected_base,
+                sim_result.delta_loss_base,
+                eval.forgone_yield_base,
+                unwind_pct_bps,
+            )?;
 
         let opt_outcome = optimize_protection_exit(&ExitOptimizationInput {
             policy: &self.policy,
             confirmation_tier: eval.confirmation_tier,
             fee_env: eval.fee_env,
             native_price: eval.native_price,
-            v_pre_base: sim_result.v_pre_base,
-            v_post_unprotected_base: sim_result.v_post_unprotected_base,
+            v_pre_base: effective_v_pre,
+            v_post_unprotected_base: effective_v_post,
             c_slippage_base: estimated_slippage_base,
-            forgone_yield_base: eval.forgone_yield_base,
+            forgone_yield_base: effective_forgone_yield,
             exit_gas_limit: expected_gas_units,
             reentry_gas_limit: eval.reentry_gas_limit,
             exit_tx_rlp: representative_tx_rlp.as_ref(),
@@ -1241,31 +1469,34 @@ impl SentinelEngine {
         } else {
             ReplacementUuidCommitMode::Skip
         };
-        let committed = self
-            .state_store
-            .commit_exit_dispatch_state(&AtomicExitCommitParams {
-                chain: self.chain,
-                position_key: eval.position_key,
-                block_number: pin.canonical_block_number,
-                block_hash: pin.canonical_block_hash,
-                timestamp_secs: eval.now_unix_secs,
-                cost_base: inclusion_plan.c_total_base,
-                exit_plan_digest,
-                uuid_mode,
-            })?;
-        let intent_seq = committed.intent_seq;
-        self.anti_griefing.record_charge(committed.charge);
-        let replacement_uuid = committed.replacement_uuid;
+        let commit_params = AtomicExitCommitParams {
+            chain: self.chain,
+            position_key: eval.position_key,
+            block_number: pin.canonical_block_number,
+            block_hash: pin.canonical_block_hash,
+            timestamp_secs: eval.now_unix_secs,
+            cost_base: inclusion_plan.c_total_base,
+            exit_plan_digest,
+            uuid_mode,
+        };
+        // D2-09: Reserve strictly monotonic `intent_seq` durably BEFORE dispatch, deferring
+        // cooldown & 24h budget charging until transport delivery outcome is reconciled.
+        let reserved = self.state_store.reserve_exit_dispatch_seq(&commit_params)?;
+        let charge = GriefingCostCharge {
+            position_key: eval.position_key,
+            block_number: pin.canonical_block_number,
+            timestamp_secs: eval.now_unix_secs,
+            cost_base: inclusion_plan.c_total_base,
+        };
 
         let trigger_evidence_blake3 =
             compute_trigger_evidence_digest(sim_result.tx_hash, &sim_result.fired_triggers);
-
         let c_bribe_max_wei = inclusion_plan
             .max_priority_fee_per_gas_wei
             .saturating_mul(u128::from(expected_gas_units));
 
         let build_params = TriggerIntentBuildParams {
-            intent_seq,
+            intent_seq: reserved.intent_seq,
             overlay_pin: pin,
             policy_id: self.policy_id,
             holder: eval.holder,
@@ -1278,21 +1509,74 @@ impl SentinelEngine {
             unwind_pct_bps,
             c_bribe_max_wei,
             bundle_conditioning,
-            replacement_uuid,
+            replacement_uuid: reserved.replacement_uuid,
             now_unix_secs: eval.now_unix_secs,
         };
 
-        if self.policy.custody_tier == GuardianCustodyTier::Tier0UnsignedWebhook {
+        if self.policy.custody_tier == GuardianCustodyTier::Tier0UnsignedWebhook
+            || matches!(
+                self.guardian_transport,
+                GuardianDispatchTransport::Tier0UnsignedOnly
+            )
+        {
+            self.record_committed_griefing_charge(reserved.intent_seq, charge)?;
             return Ok(self.emit_tier0_webhook_outcome(&build_params, inclusion_plan, warnings));
         }
 
-        match &self.guardian_transport {
-            GuardianDispatchTransport::Tier0UnsignedOnly => {
-                Ok(self.emit_tier0_webhook_outcome(&build_params, inclusion_plan, warnings))
-            }
-            GuardianDispatchTransport::AuthenticatedUds(dispatcher) => {
-                let intent = dispatcher.build_signed_trigger_intent(&build_params)?;
-                let ack = dispatcher.dispatch_trigger_intent(&intent).await?;
+        self.dispatch_authenticated_uds_exit(
+            &build_params,
+            pin.canonical_block_hash,
+            reserved.intent_seq,
+            reserved.replacement_uuid,
+            charge,
+            inclusion_plan,
+            warnings,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal UDS dispatch reconciliation receiving verified reservation and griefing charge"
+    )]
+    async fn dispatch_authenticated_uds_exit(
+        &mut self,
+        build_params: &TriggerIntentBuildParams,
+        block_hash: B256,
+        intent_seq: u64,
+        replacement_uuid: Option<[u8; 16]>,
+        charge: GriefingCostCharge,
+        inclusion_plan: Box<InclusionPlan>,
+        warnings: Vec<SentinelWarning>,
+    ) -> Result<CandidateEvalOutcome, SentinelError> {
+        let dispatch_res = {
+            let GuardianDispatchTransport::AuthenticatedUds(dispatcher) = &self.guardian_transport
+            else {
+                self.record_committed_griefing_charge(intent_seq, charge)?;
+                return Ok(self.emit_tier0_webhook_outcome(build_params, inclusion_plan, warnings));
+            };
+            let intent = match dispatcher.build_signed_trigger_intent(build_params) {
+                Ok(i) => i,
+                Err(err) => {
+                    self.release_unused_replacement_uuid(block_hash, replacement_uuid);
+                    return Err(err);
+                }
+            };
+            let res = dispatcher.dispatch_trigger_intent_classified(&intent).await;
+            (intent, res)
+        };
+
+        let (intent, outcome) = dispatch_res;
+        match outcome {
+            Ok(ack) => {
+                if matches!(
+                    ack.status,
+                    GuardianIntentStatus::Accepted | GuardianIntentStatus::Submitted
+                ) {
+                    self.record_committed_griefing_charge(intent_seq, charge)?;
+                } else {
+                    self.release_unused_replacement_uuid(block_hash, replacement_uuid);
+                }
                 Ok(CandidateEvalOutcome::DispatchedGuardianIntent {
                     intent: Box::new(intent),
                     ack: Box::new(ack),
@@ -1300,6 +1584,37 @@ impl SentinelEngine {
                     warnings,
                 })
             }
+            Err(DispatchFailureDisposition::DefinitelyNotDelivered(err)) => {
+                self.release_unused_replacement_uuid(block_hash, replacement_uuid);
+                Err(err)
+            }
+            Err(DispatchFailureDisposition::AmbiguousInFlight(err)) => {
+                self.record_committed_griefing_charge(intent_seq, charge)?;
+                Err(err)
+            }
+        }
+    }
+
+    fn record_committed_griefing_charge(
+        &mut self,
+        intent_seq: u64,
+        charge: GriefingCostCharge,
+    ) -> Result<(), SentinelError> {
+        self.state_store
+            .record_griefing_charge_pruned(intent_seq, charge)?;
+        self.anti_griefing.record_charge(charge);
+        Ok(())
+    }
+
+    fn release_unused_replacement_uuid(
+        &self,
+        block_hash: B256,
+        replacement_uuid: Option<[u8; 16]>,
+    ) {
+        if let Some(uuid) = replacement_uuid {
+            let _ = self
+                .state_store
+                .ack_pending_replacement_uuids(block_hash, &[uuid]);
         }
     }
 
@@ -1332,15 +1647,19 @@ impl SentinelEngine {
         let mut acks = Vec::new();
 
         for block in reverted_blocks {
+            // D2-08: Peek pending UUIDs durably FIRST; delete ONLY after guardian returns Cancelled!
             let uuids = self
                 .state_store
-                .take_pending_replacement_uuids(block.hash)?;
+                .peek_pending_replacement_uuids(block.hash)?;
             if uuids.is_empty() {
                 continue;
             }
             let seq = self.state_store.next_intent_seq(self.chain.chain_id().0)?;
             match &self.guardian_transport {
                 GuardianDispatchTransport::Tier0UnsignedOnly => {
+                    let _ = self
+                        .state_store
+                        .ack_pending_replacement_uuids(block.hash, &uuids)?;
                     cancels.push(ProtectionIntentCancel {
                         intent_seq: seq,
                         chain_id: self.chain.chain_id().0,
@@ -1362,6 +1681,15 @@ impl SentinelEngine {
                         now_unix_secs,
                     )?;
                     let ack = dispatcher.dispatch_cancel_intent(&cancel).await?;
+                    if ack.status != GuardianIntentStatus::Cancelled {
+                        return Err(SentinelError::GuardianIpcAuthFailed(format!(
+                            "guardian did not acknowledge reorg cancellation for block {}: status={:?} detail={}",
+                            block.hash, ack.status, ack.detail
+                        )));
+                    }
+                    let _ = self
+                        .state_store
+                        .ack_pending_replacement_uuids(block.hash, &cancel.replacement_uuids)?;
                     cancels.push(cancel);
                     acks.push(ack);
                 }
@@ -1387,6 +1715,419 @@ impl SentinelEngine {
         };
         self.state_store.save_checkpoint(&ckpt)
     }
+}
+
+fn intermediate_block_state_reader(blk: &CanonicalBlockFrame) -> CanonicalStateReader {
+    let header = SnapshotHeader {
+        chain: blk.header.chain,
+        block_number: blk.header.number,
+        block_hash: blk.header.hash,
+        parent_hash: blk.header.parent_hash,
+        state_root: blk.header.state_root,
+        timestamp: blk.header.timestamp,
+        base_fee_per_gas: blk.base_fee_per_gas,
+        excess_blob_gas: None,
+        prevrandao: Some(blk.prevrandao),
+    };
+    CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+        OfflineWitnessSnapshot::pinned_to(header),
+        WitnessMissPolicy::AllowEmptyAccountLookup,
+    ))
+}
+
+fn scale_u256_bps_floor(amount: U256, bps: u16) -> Result<U256, SentinelError> {
+    if amount.is_zero() || bps == 0 {
+        return Ok(U256::ZERO);
+    }
+    hpm_kernel::mul_div_floor_u256(
+        amount.into_limbs(),
+        U256::from(bps).into_limbs(),
+        U256::from(BPS_DENOMINATOR).into_limbs(),
+    )
+    .map(U256::from_limbs)
+    .map_err(|_| {
+        SentinelError::ProtectPolicyInvalidThresholdBps(
+            "partial unwind floor scaling overflow".to_owned(),
+        )
+    })
+}
+
+fn scale_u256_bps_ceil(amount: U256, bps: u16) -> Result<U256, SentinelError> {
+    if amount.is_zero() || bps == 0 {
+        return Ok(U256::ZERO);
+    }
+    hpm_kernel::mul_div_ceil_u256(
+        amount.into_limbs(),
+        U256::from(bps).into_limbs(),
+        U256::from(BPS_DENOMINATOR).into_limbs(),
+    )
+    .map(U256::from_limbs)
+    .map_err(|_| {
+        SentinelError::ProtectPolicyInvalidThresholdBps(
+            "partial unwind ceil scaling overflow".to_owned(),
+        )
+    })
+}
+
+const MAX_EXTRACTED_ACCESS_LIST_ADDRS: usize = 1_024;
+const MAX_EXTRACTED_ACCESS_LIST_SLOTS: usize = 4_096;
+const EIP7702_DELEGATION_PREFIX: [u8; 3] = [0xef, 0x01, 0x00];
+
+#[derive(Default)]
+struct ExtractedTxFeatures<'a> {
+    input: &'a [u8],
+    value_wei: U256,
+    nonce: u64,
+    max_fee_per_gas: u128,
+    max_priority_fee_per_gas: u128,
+    access_list_addresses: Vec<Address>,
+    access_list_slots: Vec<(Address, B256)>,
+    has_eip7702_authorizations: bool,
+}
+
+fn scale_partial_exit_amounts(
+    v_pre_base: U256,
+    v_post_unprotected_base: U256,
+    delta_loss_base: U256,
+    forgone_yield_base: U256,
+    unwind_pct_bps: u16,
+) -> Result<(U256, U256, U256), SentinelError> {
+    if unwind_pct_bps >= 10_000 {
+        return Ok((v_pre_base, v_post_unprotected_base, forgone_yield_base));
+    }
+    let scaled_v_pre = scale_u256_bps_floor(v_pre_base, unwind_pct_bps)?;
+    let scaled_delta_loss = scale_u256_bps_floor(delta_loss_base, unwind_pct_bps)?;
+    let scaled_v_post = scaled_v_pre.saturating_sub(scaled_delta_loss);
+    let scaled_yield = scale_u256_bps_ceil(forgone_yield_base, unwind_pct_bps)?;
+    Ok((scaled_v_pre, scaled_v_post, scaled_yield))
+}
+
+fn extract_tx_features_from_input(tx_input: &CounterfactualTxInput) -> ExtractedTxFeatures<'_> {
+    match tx_input {
+        CounterfactualTxInput::RawEip2718 { raw_eip2718, .. } => {
+            extract_eip2718_tx_features(raw_eip2718.as_ref())
+        }
+        CounterfactualTxInput::Structured { request, .. } => {
+            let mut addrs = Vec::new();
+            let mut slots = Vec::new();
+            for item in request
+                .access_list
+                .0
+                .iter()
+                .take(MAX_EXTRACTED_ACCESS_LIST_ADDRS)
+            {
+                addrs.push(item.address);
+                for &slot in &item.storage_keys {
+                    if slots.len() >= MAX_EXTRACTED_ACCESS_LIST_SLOTS {
+                        break;
+                    }
+                    slots.push((item.address, slot));
+                }
+            }
+            let max_priority = if request.is_legacy {
+                request.max_fee_per_gas
+            } else {
+                request.max_priority_fee_per_gas
+            };
+            ExtractedTxFeatures {
+                input: request.data.as_ref(),
+                value_wei: request.value,
+                nonce: request.nonce,
+                max_fee_per_gas: request.max_fee_per_gas,
+                max_priority_fee_per_gas: max_priority,
+                access_list_addresses: addrs,
+                access_list_slots: slots,
+                has_eip7702_authorizations: false,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RlpItem<'a> {
+    Bytes(&'a [u8]),
+    List(&'a [u8]),
+}
+
+fn extract_eip2718_tx_features(raw: &[u8]) -> ExtractedTxFeatures<'_> {
+    let Some(&first) = raw.first() else {
+        return ExtractedTxFeatures::default();
+    };
+    if first >= 0xc0 {
+        let Some((RlpItem::List(payload), _)) = decode_rlp_item(raw) else {
+            return ExtractedTxFeatures::default();
+        };
+        let items = decode_rlp_list_items(payload, 10);
+        let gas_price = items.get(1).and_then(rlp_item_u128).unwrap_or(0);
+        return ExtractedTxFeatures {
+            nonce: items.first().and_then(rlp_item_u64).unwrap_or(0),
+            max_fee_per_gas: gas_price,
+            max_priority_fee_per_gas: gas_price,
+            value_wei: items.get(4).and_then(rlp_item_u256).unwrap_or(U256::ZERO),
+            input: items.get(5).and_then(rlp_item_bytes).unwrap_or(&[]),
+            ..ExtractedTxFeatures::default()
+        };
+    }
+
+    let Some(body) = raw.get(1..) else {
+        return ExtractedTxFeatures::default();
+    };
+    let Some((RlpItem::List(payload), _)) = decode_rlp_item(body) else {
+        return ExtractedTxFeatures::default();
+    };
+    let items = decode_rlp_list_items(payload, 14);
+    match first {
+        0x01 => {
+            let gas_price = items.get(2).and_then(rlp_item_u128).unwrap_or(0);
+            let (addrs, slots) = items
+                .get(7)
+                .map_or_else(|| (Vec::new(), Vec::new()), decode_rlp_access_list);
+            ExtractedTxFeatures {
+                nonce: items.get(1).and_then(rlp_item_u64).unwrap_or(0),
+                max_fee_per_gas: gas_price,
+                max_priority_fee_per_gas: gas_price,
+                value_wei: items.get(5).and_then(rlp_item_u256).unwrap_or(U256::ZERO),
+                input: items.get(6).and_then(rlp_item_bytes).unwrap_or(&[]),
+                access_list_addresses: addrs,
+                access_list_slots: slots,
+                has_eip7702_authorizations: false,
+            }
+        }
+        0x02..=0x04 => {
+            let (addrs, slots) = items
+                .get(8)
+                .map_or_else(|| (Vec::new(), Vec::new()), decode_rlp_access_list);
+            let has_eip7702_authorizations = first == 0x04
+                && matches!(items.get(9), Some(RlpItem::List(auth)) if !auth.is_empty());
+            ExtractedTxFeatures {
+                nonce: items.get(1).and_then(rlp_item_u64).unwrap_or(0),
+                max_priority_fee_per_gas: items.get(2).and_then(rlp_item_u128).unwrap_or(0),
+                max_fee_per_gas: items.get(3).and_then(rlp_item_u128).unwrap_or(0),
+                value_wei: items.get(6).and_then(rlp_item_u256).unwrap_or(U256::ZERO),
+                input: items.get(7).and_then(rlp_item_bytes).unwrap_or(&[]),
+                access_list_addresses: addrs,
+                access_list_slots: slots,
+                has_eip7702_authorizations,
+            }
+        }
+        0x7e => ExtractedTxFeatures {
+            value_wei: items.get(4).and_then(rlp_item_u256).unwrap_or(U256::ZERO),
+            input: items.get(7).and_then(rlp_item_bytes).unwrap_or(&[]),
+            ..ExtractedTxFeatures::default()
+        },
+        _ => ExtractedTxFeatures::default(),
+    }
+}
+
+fn decode_rlp_item(buf: &[u8]) -> Option<(RlpItem<'_>, &[u8])> {
+    let (&prefix, rest) = buf.split_first()?;
+    if prefix <= 0x7f {
+        return Some((RlpItem::Bytes(buf.get(..1)?), rest));
+    }
+    if prefix <= 0xb7 {
+        let len = usize::from(prefix.saturating_sub(0x80));
+        return Some((RlpItem::Bytes(rest.get(..len)?), rest.get(len..)?));
+    }
+    if prefix <= 0xbf {
+        let len_bytes = usize::from(prefix.saturating_sub(0xb7));
+        let len = decode_rlp_len(rest.get(..len_bytes)?)?;
+        let end = len_bytes.checked_add(len)?;
+        return Some((RlpItem::Bytes(rest.get(len_bytes..end)?), rest.get(end..)?));
+    }
+    if prefix <= 0xf7 {
+        let len = usize::from(prefix.saturating_sub(0xc0));
+        return Some((RlpItem::List(rest.get(..len)?), rest.get(len..)?));
+    }
+    let len_bytes = usize::from(prefix.saturating_sub(0xf7));
+    let len = decode_rlp_len(rest.get(..len_bytes)?)?;
+    let end = len_bytes.checked_add(len)?;
+    Some((RlpItem::List(rest.get(len_bytes..end)?), rest.get(end..)?))
+}
+
+fn decode_rlp_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() || bytes.first() == Some(&0) || bytes.len() > size_of::<usize>() {
+        return None;
+    }
+    let mut acc: usize = 0;
+    for &b in bytes {
+        acc = acc.checked_shl(8)?.checked_add(usize::from(b))?;
+    }
+    Some(acc)
+}
+
+fn decode_rlp_list_items(mut buf: &[u8], max_items: usize) -> Vec<RlpItem<'_>> {
+    let mut items = Vec::new();
+    while !buf.is_empty() && items.len() < max_items {
+        let Some((item, tail)) = decode_rlp_item(buf) else {
+            break;
+        };
+        items.push(item);
+        buf = tail;
+    }
+    items
+}
+
+fn decode_rlp_access_list(item: &RlpItem<'_>) -> (Vec<Address>, Vec<(Address, B256)>) {
+    let RlpItem::List(mut entries) = *item else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut addrs = Vec::new();
+    let mut slots = Vec::new();
+    while !entries.is_empty() && addrs.len() < MAX_EXTRACTED_ACCESS_LIST_ADDRS {
+        let Some((RlpItem::List(entry_buf), tail)) = decode_rlp_item(entries) else {
+            break;
+        };
+        entries = tail;
+        let Some((RlpItem::Bytes(addr_bytes), after_addr)) = decode_rlp_item(entry_buf) else {
+            continue;
+        };
+        let Ok(addr_arr) = <[u8; 20]>::try_from(addr_bytes) else {
+            continue;
+        };
+        let addr = Address::from(addr_arr);
+        addrs.push(addr);
+        if let Some((RlpItem::List(mut slot_list), _)) = decode_rlp_item(after_addr) {
+            while !slot_list.is_empty() && slots.len() < MAX_EXTRACTED_ACCESS_LIST_SLOTS {
+                let Some((RlpItem::Bytes(slot_bytes), slot_tail)) = decode_rlp_item(slot_list)
+                else {
+                    break;
+                };
+                slot_list = slot_tail;
+                if let Ok(slot_arr) = <[u8; 32]>::try_from(slot_bytes) {
+                    slots.push((addr, B256::from(slot_arr)));
+                }
+            }
+        }
+    }
+    (addrs, slots)
+}
+
+const fn rlp_item_bytes<'a>(item: &RlpItem<'a>) -> Option<&'a [u8]> {
+    match *item {
+        RlpItem::Bytes(b) => Some(b),
+        RlpItem::List(_) => None,
+    }
+}
+
+fn rlp_item_u64(item: &RlpItem<'_>) -> Option<u64> {
+    let b = rlp_item_bytes(item)?;
+    if b.len() > 8 {
+        return None;
+    }
+    let mut arr = [0u8; 8];
+    let offset = 8usize.saturating_sub(b.len());
+    arr.get_mut(offset..)?.copy_from_slice(b);
+    Some(u64::from_be_bytes(arr))
+}
+
+fn rlp_item_u128(item: &RlpItem<'_>) -> Option<u128> {
+    let b = rlp_item_bytes(item)?;
+    if b.len() > 16 {
+        return None;
+    }
+    let mut arr = [0u8; 16];
+    let offset = 16usize.saturating_sub(b.len());
+    arr.get_mut(offset..)?.copy_from_slice(b);
+    Some(u128::from_be_bytes(arr))
+}
+
+fn rlp_item_u256(item: &RlpItem<'_>) -> Option<U256> {
+    let b = rlp_item_bytes(item)?;
+    if b.len() > 32 {
+        return None;
+    }
+    Some(U256::from_be_slice(b))
+}
+
+fn compute_priority_fee_ratio_bps(max_priority_fee_per_gas: u128, max_fee_per_gas: u128) -> u32 {
+    if max_fee_per_gas == 0 {
+        return 0;
+    }
+    let clamped_prio = max_priority_fee_per_gas.min(max_fee_per_gas);
+    let ratio = clamped_prio
+        .saturating_mul(u128::from(BPS_DENOMINATOR))
+        .checked_div(max_fee_per_gas)
+        .unwrap_or(0);
+    u32::try_from(ratio.min(u128::from(BPS_DENOMINATOR))).unwrap_or(BPS_DENOMINATOR)
+}
+
+fn inspect_target_account_overlay(
+    overlay: &StateOverlayStack,
+    target: Option<Address>,
+) -> (usize, bool) {
+    let Some(addr) = target else {
+        return (0, false);
+    };
+    let Ok(Some(acc)) = overlay.basic_account(addr) else {
+        return (0, false);
+    };
+    let code_hash = acc.normalized_code_hash();
+    if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
+        return (0, false);
+    }
+    let Ok(code) = overlay.code_by_hash(code_hash) else {
+        return (0, false);
+    };
+    let raw = code.original_byte_slice();
+    let is_eip7702 =
+        code.is_eip7702() || raw.get(..3).is_some_and(|p| p == EIP7702_DELEGATION_PREFIX);
+    (raw.len(), is_eip7702)
+}
+
+fn load_target_code_from_overlay(
+    overlay: &StateOverlayStack,
+    target: Option<Address>,
+) -> (Vec<u8>, bool, Option<B256>) {
+    let Some(addr) = target else {
+        return (Vec::new(), false, None);
+    };
+    let Ok(Some(acc)) = overlay.basic_account(addr) else {
+        return (Vec::new(), false, None);
+    };
+    let code_hash = acc.normalized_code_hash();
+    if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
+        return (Vec::new(), false, None);
+    }
+    let Ok(code) = overlay.code_by_hash(code_hash) else {
+        return (Vec::new(), false, Some(code_hash));
+    };
+    let raw = code.original_byte_slice();
+    let is_eip7702 =
+        code.is_eip7702() || raw.get(..3).is_some_and(|p| p == EIP7702_DELEGATION_PREFIX);
+    (raw.to_vec(), is_eip7702, Some(code_hash))
+}
+
+fn compute_watched_pool_bitmap(
+    watchlist: &WatchlistRegistry,
+    to: Option<Address>,
+    summary_addrs: &[Address],
+    summary_slots: &[(Address, B256)],
+    parsed_addrs: &[Address],
+    parsed_slots: &[(Address, B256)],
+) -> u32 {
+    let mut bitmap: u32 = 0;
+    let mut mark_if_watched = |addr: Address| {
+        if watchlist.is_watched_address(addr) {
+            let bit = u32::from(addr.as_slice().first().copied().unwrap_or(0) & 31);
+            bitmap |= 1u32 << bit;
+        }
+    };
+    if let Some(target) = to {
+        mark_if_watched(target);
+    }
+    for &addr in summary_addrs {
+        mark_if_watched(addr);
+    }
+    for &(addr, _) in summary_slots {
+        mark_if_watched(addr);
+    }
+    for &addr in parsed_addrs {
+        mark_if_watched(addr);
+    }
+    for &(addr, _) in parsed_slots {
+        mark_if_watched(addr);
+    }
+    bitmap
 }
 
 fn build_tier_b_economic_signals(sim: &CounterfactualSimResult) -> TierBEconomicSignals {
@@ -1872,14 +2613,19 @@ policy "protect" "e2e_shield" {{
             transport,
         )
         .expect("engine");
+        let mut plan = sample_hot_exit_plan(
+            harness.position_key,
+            harness.holder,
+            harness.pool,
+            harness.token,
+            harness.header,
+        );
+        plan.custody_tier = engine.policy().custody_tier;
+        if plan.custody_tier == GuardianCustodyTier::Tier2EoaGuardian {
+            plan.has_native_arg_bounds = true;
+        }
         engine
-            .upsert_hot_exit_plan(sample_hot_exit_plan(
-                harness.position_key,
-                harness.holder,
-                harness.pool,
-                harness.token,
-                harness.header,
-            ))
+            .upsert_hot_exit_plan(plan)
             .expect("insert hot exit plan");
         engine
     }
@@ -2156,8 +2902,8 @@ policy "protect" "onnx_e2e_shield" {{
                 tier_b_timeout: Duration::from_millis(15),
                 health_timeout: Duration::from_millis(50),
                 allowed_peer_uids: Some(allowlist),
-                expected_tier_a_sha256: None,
-                expected_tier_b_sha256: None,
+                expected_tier_a_sha256: Some([0x11; 32]),
+                expected_tier_b_sha256: Some([0x11; 32]),
             });
 
         let harness = build_drain_harness(1_793_901_700);
@@ -2168,6 +2914,16 @@ policy "protect" "onnx_e2e_shield" {{
             OnnxInferenceBackend::UdsSidecar(Box::new(onnx_client)),
             GuardianDispatchTransport::Tier0UnsignedOnly,
         );
+        // D2-11: Explicitly qualify Base + pinned digests to promote out of default shadow rollout.
+        engine.set_onnx_chain_qualification(OnnxChainQualification {
+            chain: Chain::Base,
+            tier_a_sha256: [0x11; 32],
+            tier_b_sha256: [0x11; 32],
+            shadow_blocks_observed: crate::policy::MIN_ONNX_SHADOW_BLOCKS,
+            shadow_days_observed: crate::policy::MIN_ONNX_SHADOW_DAYS,
+            observed_fpr_bps: 1,
+            max_fpr_bps: 5,
+        });
 
         let ctx = build_drain_eval_ctx(&harness, ConfirmationTier::Tier2CanonicalBlock);
         let out = engine
@@ -2260,6 +3016,16 @@ policy "protect" "onnx_e2e_shield" {{
             OnnxInferenceBackend::UdsSidecar(Box::new(onnx_client)),
             GuardianDispatchTransport::Tier0UnsignedOnly,
         );
+        // D2-11: Explicitly qualify Base + pinned digests to promote out of default shadow rollout.
+        engine.set_onnx_chain_qualification(OnnxChainQualification {
+            chain: Chain::Base,
+            tier_a_sha256: [0x11; 32],
+            tier_b_sha256: [0x11; 32],
+            shadow_blocks_observed: crate::policy::MIN_ONNX_SHADOW_BLOCKS,
+            shadow_days_observed: crate::policy::MIN_ONNX_SHADOW_DAYS,
+            observed_fpr_bps: 1,
+            max_fpr_bps: 5,
+        });
 
         let unknown_wrapper = address!("0x9000000000000000000000000000000000000099");
         let mut ctx = build_drain_eval_ctx(&harness, ConfirmationTier::Tier2CanonicalBlock);
@@ -2290,5 +3056,782 @@ policy "protect" "onnx_e2e_shield" {{
         ));
 
         server.await.expect("mock onnx server done");
+    }
+
+    // =========================================================================
+    // D2-01..D2-12 Regression Tests
+    // =========================================================================
+
+    #[tokio::test]
+    async fn contiguous_multi_block_commit_n_to_n_plus_3_succeeds_and_gap_fails_atomically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now_secs = 1_793_901_700u64;
+        let h100 = sample_base_header(100, 0x10, 0x09, now_secs);
+        let h101 = sample_base_header(101, 0x11, 0x10, now_secs + 2);
+        let h102 = sample_base_header(102, 0x12, 0x11, now_secs + 4);
+        let h103 = sample_base_header(103, 0x13, 0x12, now_secs + 6);
+
+        let reader100 = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::pinned_to(h100),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let reader103 = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::pinned_to(h103),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let pin100 = OverlayPin::from_block_ref(
+            h100.to_block_ref(),
+            h100.base_fee_per_gas,
+            B256::repeat_byte(0x33),
+            0,
+        );
+        let store = SentinelStateStore::open(dir.path().join("multiblock.redb")).expect("store");
+        let mut engine = SentinelEngine::new(
+            StateOverlayStack::new(pin100, reader100),
+            store,
+            sample_policy("tier0_unsigned_webhook"),
+            WatchlistRegistry::new(Chain::Base),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        )
+        .expect("engine");
+
+        let frame = |hdr: SnapshotHeader| CanonicalBlockFrame {
+            header: hdr.to_block_ref(),
+            base_fee_per_gas: hdr.base_fee_per_gas,
+            excess_blob_gas: hdr.excess_blob_gas,
+            prevrandao: B256::repeat_byte(0x33),
+            timestamp_ms: Some(hdr.timestamp.saturating_mul(1_000)),
+            transactions: Vec::new(),
+        };
+
+        // Non-contiguous batch (missing block 102) must fail atomically without mutating pin 100!
+        let bad_reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::pinned_to(h103),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let gap_err = engine
+            .on_chain_event(
+                ChainFeedEvent::CanonicalCommitted {
+                    chain: Chain::Base,
+                    blocks: vec![frame(h101), frame(h103)],
+                    diff: std::sync::Arc::new(hpm_exex_core::BundleDiffView::default()),
+                },
+                Some(bad_reader),
+                None,
+                now_secs + 6,
+            )
+            .await
+            .expect_err("non-contiguous batch must fail");
+        assert_eq!(engine.overlay_pin().canonical_block_number, 100);
+        assert_eq!(gap_err.diag_code(), DiagCode::E9003);
+
+        // Contiguous multi-block commit 101..=103 advances cleanly to tip 103!
+        let out = engine
+            .on_chain_event(
+                ChainFeedEvent::CanonicalCommitted {
+                    chain: Chain::Base,
+                    blocks: vec![frame(h101), frame(h102), frame(h103)],
+                    diff: std::sync::Arc::new(hpm_exex_core::BundleDiffView::default()),
+                },
+                Some(reader103),
+                None,
+                now_secs + 6,
+            )
+            .await
+            .expect("contiguous multi-block commit N -> N+3 must succeed");
+        assert!(matches!(
+            out,
+            ChainEventOutcome::CanonicalCommitted {
+                pin,
+                finished_height,
+            } if pin.canonical_block_number == 103
+                && pin.canonical_block_hash == h103.block_hash
+                && finished_height.block_number == 103
+        ));
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test validates both partial fallback refusal and proportional optimizer scaling"
+    )]
+    #[tokio::test]
+    async fn partial_exit_refuses_100pct_fallback_and_scales_optimizer_saved_loss() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now_secs = 1_793_901_700u64;
+        let caller = address!("0x1000000000000000000000000000000000000001");
+        let pool = address!("0x2000000000000000000000000000000000000002");
+        let token = address!("0x3000000000000000000000000000000000000003");
+        let holder = address!("0x4000000000000000000000000000000000000004");
+        let position_key = B256::repeat_byte(0x77);
+        let header = sample_base_header(25_000_000, 0x11, 0x10, now_secs);
+
+        // Drain 400 bps (4%: 1_000_000 -> 960_000). Policy trigger threshold is 300 bps, while
+        // Tier-0 severe full-exit threshold is 500 bps -> select_unwind_pct_bps returns 5_000 (50%)!
+        let mut write_code = Vec::new();
+        write_code.push(0x62); // PUSH3 960_000 = 0x0ea600
+        write_code.extend_from_slice(&[0x0e, 0xa6, 0x00]);
+        write_code.extend_from_slice(&[0x60, 0x01, 0x55, 0x00]); // PUSH1 1; SSTORE; STOP
+        let mut snap = OfflineWitnessSnapshot::pinned_to(header);
+        snap.insert_eoa(caller, U256::from(10_000_000_000_000_000_000u128), 0);
+        snap.insert_contract(token, &write_code, U256::ZERO, 1);
+        snap.insert_storage(token, U256::from(1u64), U256::from(1_000_000u64));
+        let reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let pin = OverlayPin::from_block_ref(
+            header.to_block_ref(),
+            header.base_fee_per_gas,
+            B256::repeat_byte(0x33),
+            0,
+        );
+
+        let mut policy = sample_policy("tier0_unsigned_webhook");
+        policy.triggers.pool_reserve_drain = Some(crate::policy::PoolReserveDrainRule {
+            max_reserve_drain_bps: 300,
+        });
+        policy.economics.max_exit_cost_bps = 2_000;
+        policy.economics.reentry_slippage_bps = 0;
+        policy.economics.tier0_safety_mult_bps = 10_000;
+        policy.economics.tier1_safety_mult_bps = 10_000;
+        policy.economics.tier2_safety_mult_bps = 10_000;
+        policy.anti_griefing.flags = AntiGriefingFlags::from_bits(0);
+        let store = SentinelStateStore::open(dir.path().join("partial.redb")).expect("store");
+        let mut watchlist = WatchlistRegistry::new(Chain::Base);
+        watchlist.watch_pool(token);
+        watchlist.on_watchlist_ack(WatchlistAck {
+            chain_id: Chain::Base.chain_id().0,
+            revision: watchlist.revision(),
+        });
+        let mut engine = SentinelEngine::new(
+            StateOverlayStack::new(pin, reader),
+            store,
+            policy,
+            watchlist,
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        )
+        .expect("engine");
+
+        // Cache ONLY a 100% plan (missing 50% partial plan): must fail closed with E9110 instead
+        // of silently attaching the 100% plan digest to a 50% partial intent!
+        let mut full_plan = sample_hot_exit_plan(position_key, holder, pool, token, header);
+        full_plan.custody_tier = GuardianCustodyTier::Tier0UnsignedWebhook;
+        full_plan.estimated_slippage_base = U256::from(25_000u64);
+        engine.upsert_hot_exit_plan(full_plan).expect("upsert 100%");
+
+        let fee_env = sample_base_fee_env(now_secs);
+        let probes = [PositionStateProbe::PoolTokenBalance {
+            pool,
+            token,
+            fallback_storage_slot: Some(U256::from(1u64)),
+            position_share_bps: 10_000,
+            unit_price_base_num: U256::from(1u64), // v_pre = 1_000_000, delta_loss = 40_000
+            unit_price_base_den: U256::from(1u64),
+        }];
+        let tiers = [BidTierSpec {
+            label: "p90",
+            priority_fee_per_gas_wei: 100_000_000,
+            p_incl_bps: 10_000,
+        }];
+        let chain_sim = ChainSimulator::for_header(
+            header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::repeat_byte(0xfe),
+            BaseL1FeeConfig::zero(header.block_number),
+        )
+        .expect("chain sim");
+        let eval_ctx = CandidateEvalContext {
+            position_key,
+            holder,
+            confirmation_tier: ConfirmationTier::Tier0UnconfirmedMempool,
+            now_unix_secs: now_secs,
+            tx_summary: CandidateTxSummary {
+                tx_hash: B256::repeat_byte(0xab),
+                from: caller,
+                to: Some(token),
+                input: &[0xde, 0xad, 0xbe, 0xef],
+                gas_limit: 200_000,
+                access_list_addresses: &[],
+                access_list_slots: &[],
+                target_code_len: 10,
+                target_age_blocks: 100,
+                is_eip7702_delegated: false,
+            },
+            raw_calldata: &[0xde, 0xad, 0xbe, 0xef],
+            target_code: &[],
+            tx_input: CounterfactualTxInput::Structured {
+                tx_hash: B256::repeat_byte(0xab),
+                request: Box::new(ReplayTxRequest::eip1559_call(
+                    caller,
+                    token,
+                    U256::ZERO,
+                    bytes!("deadbeef"),
+                    0,
+                    200_000,
+                    2_000_000_000,
+                    100_000_000,
+                )),
+            },
+            chain_sim,
+            probes: &probes,
+            fee_env: &fee_env,
+            native_price: NativePriceQuote::per_eth(U256::from(1_000_000u64)),
+            forgone_yield_base: U256::ZERO,
+            reentry_gas_limit: 100_000,
+            base_p_material_bps: 10_000,
+            bid_tiers: &tiers,
+            frontrun_preservation: FrontrunPreservation::DoesNotPreserve,
+            standalone_credibility: None,
+            guard_v2_address: None,
+        };
+
+        // Part (a): Missing 50% plan MUST fail closed with E9110 (never fall back to 100% plan!).
+        let missing_err = engine
+            .evaluate_candidate_tx(&eval_ctx)
+            .await
+            .expect_err("missing 50% partial plan must refuse 100% fallback");
+        assert_eq!(missing_err.diag_code(), DiagCode::E9110);
+
+        // Part (b): Insert 50% plan whose slippage cost is 25_000.
+        // Full loss = 40_000 (> 25_000), but 50% scaled saved loss = 20_000 (< 25_000)!
+        // Optimizer MUST suppress instead of justifying a 50% exit with 100% of loss!
+        let mut partial_plan = sample_hot_exit_plan(position_key, holder, pool, token, header);
+        partial_plan.key = HotExitCacheKey::new(position_key, 5_000);
+        partial_plan.custody_tier = GuardianCustodyTier::Tier0UnsignedWebhook;
+        partial_plan.estimated_slippage_base = U256::from(25_000u64);
+        engine
+            .upsert_hot_exit_plan(partial_plan)
+            .expect("upsert 50% plan");
+
+        let out = engine
+            .evaluate_candidate_tx(&eval_ctx)
+            .await
+            .expect("marginal 50% partial exit evaluates cleanly");
+        assert!(
+            matches!(out, CandidateEvalOutcome::SuppressedAlertOnly { .. }),
+            "50% partial exit with 20k scaled saved loss vs 25k cost must suppress, got {out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_cached_plan_with_mismatched_custody_tier_or_holder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let harness = build_drain_harness(1_793_901_700);
+        let mut engine = build_drain_engine(
+            dir.path(),
+            &harness,
+            sample_policy("tier2_eoa_guardian"),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        );
+
+        // Replace cached plan with a Safe plan (lacking EOA NativeArg bounds): must fail closed!
+        let safe_plan = sample_hot_exit_plan(
+            harness.position_key,
+            harness.holder,
+            harness.pool,
+            harness.token,
+            harness.header,
+        );
+        assert_eq!(
+            safe_plan.custody_tier,
+            GuardianCustodyTier::Tier2SafePresigned
+        );
+        engine
+            .upsert_hot_exit_plan(safe_plan)
+            .expect("upsert Safe plan");
+
+        let ctx = build_drain_eval_ctx(&harness, ConfirmationTier::Tier2CanonicalBlock);
+        let tier_err = engine
+            .evaluate_candidate_tx(&ctx)
+            .await
+            .expect_err("Safe plan must not attach to Tier2EoaGuardian intent");
+        assert_eq!(tier_err.diag_code(), DiagCode::E9110);
+
+        // Replace with EOA plan for a DIFFERENT holder: must fail closed!
+        let mut wrong_holder_plan = sample_hot_exit_plan(
+            harness.position_key,
+            Address::repeat_byte(0x99),
+            harness.pool,
+            harness.token,
+            harness.header,
+        );
+        wrong_holder_plan.custody_tier = GuardianCustodyTier::Tier2EoaGuardian;
+        wrong_holder_plan.has_native_arg_bounds = true;
+        engine
+            .upsert_hot_exit_plan(wrong_holder_plan)
+            .expect("upsert wrong-holder plan");
+        let holder_err = engine
+            .evaluate_candidate_tx(&ctx)
+            .await
+            .expect_err("wrong-holder plan must fail closed");
+        assert_eq!(holder_err.diag_code(), DiagCode::E9110);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test exercises durable redb persistence across failed and acknowledged UDS cancel"
+    )]
+    #[tokio::test]
+    async fn reorg_cancellation_uuids_stay_durable_across_failed_cancel_and_clear_on_ack() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("reorg-cancel.sock");
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+        let secret = vec![0x66u8; 32];
+        let now_secs = 1_793_901_700u64;
+
+        let h100 = sample_base_header(100, 0xaa, 0x99, now_secs);
+        let h99 = sample_base_header(99, 0x99, 0x88, now_secs.saturating_sub(2));
+        let reader100 = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::pinned_to(h100),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let reader99 = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::pinned_to(h99),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let pin100 = OverlayPin::from_block_ref(
+            h100.to_block_ref(),
+            h100.base_fee_per_gas,
+            B256::repeat_byte(0x33),
+            0,
+        );
+        let store = SentinelStateStore::open(dir.path().join("reorg_dur.redb")).expect("store");
+        let uuid = [0x42u8; 16];
+        store
+            .record_pending_replacement_uuid(Chain::Base.chain_id().0, h100.block_hash, uuid)
+            .expect("record uuid");
+
+        // No guardian listening yet -> first cancel attempt fails!
+        let dispatcher = GuardianIntentDispatcher::new(GuardianDispatcherConfig {
+            socket_path: sock_path.clone(),
+            hmac_secret: Zeroizing::new(secret.clone()),
+            allowed_peer_uids: Some(allowlist.clone()),
+            request_timeout: Duration::from_millis(200),
+            intent_ttl_secs: 10,
+        })
+        .expect("dispatcher");
+        let mut engine = SentinelEngine::new(
+            StateOverlayStack::new(pin100, reader100),
+            store,
+            sample_policy("tier2_safe_presigned"),
+            WatchlistRegistry::new(Chain::Base),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::AuthenticatedUds(dispatcher),
+        )
+        .expect("engine");
+
+        let orphaned = vec![h100.to_block_ref()];
+        let first_err = engine
+            .on_chain_event(
+                ChainFeedEvent::CanonicalReverted {
+                    chain: Chain::Base,
+                    reverted_blocks: orphaned.clone(),
+                    reverted_to: h99.to_block_ref(),
+                },
+                Some(reader99),
+                None,
+                now_secs,
+            )
+            .await
+            .expect_err("missing guardian must fail cancel");
+        assert!(matches!(first_err, SentinelError::Io(_)));
+
+        // Pending UUID MUST still be durably stored!
+        assert_eq!(
+            engine
+                .pending_reorg_cancellation_uuids(h100.block_hash)
+                .expect("peek uuids"),
+            vec![uuid]
+        );
+
+        // Now start mock guardian returning Cancelled ack and retry!
+        let listener = SecureUdsListener::bind(&sock_path, allowlist).expect("bind guardian");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept_verified().await.expect("accept cancel");
+            let frame = read_hpmx_frame(&mut stream, MAX_GUARDIAN_FRAME_BYTES)
+                .await
+                .expect("read cancel");
+            let cancel: ProtectionIntentCancel = frame.deserialize_payload().expect("decode");
+            assert_eq!(cancel.replacement_uuids, vec![uuid]);
+            let ack = ProtectionIntentAck {
+                intent_seq: cancel.intent_seq,
+                chain_id: cancel.chain_id,
+                status: GuardianIntentStatus::Cancelled,
+                diag_code: None,
+                tx_hash: None,
+                detail: "cancelled".to_owned(),
+            };
+            write_hpmx_rkyv(
+                &mut stream,
+                GUARDIAN_LANE_INTENT_ACK,
+                HPMX_FLAG_RESPONSE,
+                &ack,
+                MAX_GUARDIAN_FRAME_BYTES,
+            )
+            .await
+            .expect("write cancel ack");
+        });
+
+        let (cancels, acks) = engine
+            .retry_pending_reorg_cancellations(&orphaned, now_secs + 1)
+            .await
+            .expect("retry cancel must succeed");
+        assert_eq!(cancels.len(), 1);
+        assert_eq!(acks.len(), 1);
+        assert_eq!(
+            acks.first().expect("one cancel ack").status,
+            GuardianIntentStatus::Cancelled
+        );
+        assert!(
+            engine
+                .pending_reorg_cancellation_uuids(h100.block_hash)
+                .expect("peek cleared")
+                .is_empty(),
+            "acknowledged UUIDs must be deleted after GuardianIntentStatus::Cancelled"
+        );
+        server.await.expect("mock guardian done");
+    }
+
+    #[tokio::test]
+    async fn connection_refused_dispatch_does_not_charge_cooldown_or_budget_for_next_valid_exit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("reconcile-guardian.sock");
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+        let secret = vec![0x88u8; 32];
+        let now_secs = 1_793_901_700u64;
+        let harness = build_drain_harness(now_secs);
+
+        let dispatcher = GuardianIntentDispatcher::new(GuardianDispatcherConfig {
+            socket_path: sock_path.clone(),
+            hmac_secret: Zeroizing::new(secret.clone()),
+            allowed_peer_uids: Some(allowlist.clone()),
+            request_timeout: Duration::from_millis(250),
+            intent_ttl_secs: 10,
+        })
+        .expect("dispatcher");
+        let mut engine = build_drain_engine(
+            dir.path(),
+            &harness,
+            sample_policy("tier2_safe_presigned"),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::AuthenticatedUds(dispatcher),
+        );
+        let ctx = build_drain_eval_ctx(&harness, ConfirmationTier::Tier2CanonicalBlock);
+
+        // 1) Guardian offline -> connection refused (DefinitelyNotDelivered).
+        let first_err = engine
+            .evaluate_candidate_tx(&ctx)
+            .await
+            .expect_err("offline guardian must fail");
+        assert!(matches!(first_err, SentinelError::Io(_)));
+
+        // 2) Bring guardian online immediately (same timestamp -> would fail cooldown if charged!).
+        let listener = SecureUdsListener::bind(&sock_path, allowlist).expect("bind guardian");
+        let server = tokio::spawn(serve_single_guardian_intent(listener, secret, now_secs));
+
+        let out = engine
+            .evaluate_candidate_tx(&ctx)
+            .await
+            .expect("retry after connection-refused must NOT be blocked by cooldown or budget");
+        let CandidateEvalOutcome::DispatchedGuardianIntent { intent, ack, .. } = out else {
+            assert!(
+                matches!(out, CandidateEvalOutcome::DispatchedGuardianIntent { .. }),
+                "expected DispatchedGuardianIntent, got {out:?}"
+            );
+            return;
+        };
+        assert_eq!(
+            intent.intent_seq, 2,
+            "monotonic intent_seq must advance even across failed pre-send attempt"
+        );
+        assert_eq!(ack.status, GuardianIntentStatus::Submitted);
+        server.await.expect("mock guardian done");
+    }
+
+    #[tokio::test]
+    async fn shadow_mode_and_unqualified_policy_gated_never_alter_dispatch_regardless_of_ml_score()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let onnx_sock = dir.path().join("onnx-shadow.sock");
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+        let listener = SecureUdsListener::bind(&onnx_sock, allowlist.clone()).expect("bind onnx");
+
+        // Serve 2 extreme Tier-A verdicts (9800 bps malicious, then 0 bps benign) for the same
+        // fresh wrapper under unqualified HCL `policy_gated` (capped to Shadow by D2-11!).
+        let server = tokio::spawn(async move {
+            for probs in [
+                [200u16, 9_800, 0, 0, 0, 0, 0, 0],
+                [10_000, 0, 0, 0, 0, 0, 0, 0],
+            ] {
+                let (mut stream, _) = listener.accept_verified().await.expect("accept shadow");
+                let _ = read_hpmx_frame(&mut stream, hpm_exex_core::MAX_ONNX_FRAME_BYTES).await;
+                let verdict = OnnxVerdict {
+                    class_probs_bps: probs,
+                    uncertainty_bps: 50,
+                    top_frame_indices: [0; 4],
+                    model_sha256: [0x22; 32],
+                    inference_us: 70,
+                };
+                write_hpmx_rkyv(
+                    &mut stream,
+                    hpm_exex_core::ONNX_LANE_TIER_A,
+                    HPMX_FLAG_RESPONSE,
+                    &verdict,
+                    hpm_exex_core::MAX_ONNX_FRAME_BYTES,
+                )
+                .await
+                .expect("write shadow verdict");
+            }
+        });
+
+        let onnx_client =
+            crate::onnx_client::OnnxSidecarClient::new(crate::onnx_client::OnnxClientConfig {
+                socket_path: onnx_sock,
+                tier_a_timeout: Duration::from_millis(50),
+                tier_b_timeout: Duration::from_millis(50),
+                health_timeout: Duration::from_millis(50),
+                allowed_peer_uids: Some(allowlist),
+                expected_tier_a_sha256: Some([0x22; 32]),
+                expected_tier_b_sha256: Some([0x22; 32]),
+            });
+
+        let harness = build_drain_harness(1_793_901_700);
+        // HCL declares `policy_gated`, but engine starts with default `Shadow` rollout and no qualification!
+        let mut engine = build_drain_engine(
+            dir.path(),
+            &harness,
+            sample_policy_with_onnx("tier0_unsigned_webhook", "policy_gated"),
+            OnnxInferenceBackend::UdsSidecar(Box::new(onnx_client)),
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        );
+        assert_eq!(engine.effective_onnx_mode(), OnnxAssistMode::Shadow);
+
+        let unknown_wrapper = address!("0x9000000000000000000000000000000000000099");
+        let mut ctx = build_drain_eval_ctx(&harness, ConfirmationTier::Tier2CanonicalBlock);
+        ctx.tx_summary.to = Some(unknown_wrapper);
+        ctx.tx_summary.input = &[];
+        ctx.tx_summary.gas_limit = 500_000;
+        ctx.tx_summary.target_code_len = 64;
+        ctx.tx_summary.target_age_blocks = 2;
+        ctx.raw_calldata = &[];
+        ctx.target_code = &[0x60, 0x00, 0x60, 0x00, 0xf4, 0x00];
+
+        // Malicious 9800 bps score MUST still yield SkippedByPrefilter (telemetry only!)
+        let out_high = engine
+            .evaluate_candidate_tx(&ctx)
+            .await
+            .expect("shadow high score");
+        assert!(matches!(out_high, CandidateEvalOutcome::SkippedByPrefilter));
+
+        // Benign 0 bps score produces the EXACT same outcome!
+        let out_low = engine
+            .evaluate_candidate_tx(&ctx)
+            .await
+            .expect("shadow low score");
+        assert!(matches!(out_low, CandidateEvalOutcome::SkippedByPrefilter));
+        assert_eq!(engine.tier0_sink().emitted().len(), 0);
+        assert!(
+            engine
+                .drain_warnings()
+                .iter()
+                .any(|w| w.diag_code() == DiagCode::W9150),
+            "shadow mode must still record W9150 telemetry"
+        );
+        server.await.expect("shadow mock done");
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test validates EIP-1559/EIP-7702 RLP extraction, prefilter access list, and Tier-A features"
+    )]
+    #[tokio::test]
+    async fn mempool_prefilter_and_tier_a_extract_real_tx_features_access_list_and_eip7702() {
+        use alloy_consensus::{Signed, TxEip1559, TxEip7702, TxEnvelope};
+        use alloy_eips::eip2718::Encodable2718;
+        use alloy_eips::eip2930::{AccessList, AccessListItem};
+        use alloy_eips::eip7702::{Authorization, SignedAuthorization};
+        use alloy_primitives::{Signature, TxKind};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now_secs = 1_793_901_700u64;
+        let caller = address!("0x1000000000000000000000000000000000000001");
+        let router = address!("0x2000000000000000000000000000000000000002");
+        let watched_pool = address!("0x3000000000000000000000000000000000000003");
+        let eip7702_target = address!("0x4000000000000000000000000000000000000004");
+        let header = sample_base_header(25_000_000, 0x11, 0x10, now_secs);
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(header);
+        snap.insert_eoa(caller, U256::from(10_000_000_000_000_000_000u128), 7);
+        snap.insert_contract(router, &[0x60, 0x00, 0xf4, 0x00], U256::ZERO, 1);
+        // EIP-7702 delegation designator bytecode: 0xef0100 || 20-byte delegate address.
+        let mut delegation_code = vec![0xef, 0x01, 0x00];
+        delegation_code.extend_from_slice(router.as_slice());
+        snap.insert_contract(eip7702_target, &delegation_code, U256::ZERO, 1);
+
+        let reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let pin = OverlayPin::from_block_ref(
+            header.to_block_ref(),
+            header.base_fee_per_gas,
+            B256::repeat_byte(0x33),
+            0,
+        );
+        let store = SentinelStateStore::open(dir.path().join("mempool_feat.redb")).expect("store");
+        let mut watchlist = WatchlistRegistry::new(Chain::Base);
+        watchlist.watch_pool(watched_pool);
+        let mut engine = SentinelEngine::new(
+            StateOverlayStack::new(pin, reader),
+            store,
+            sample_policy("tier0_unsigned_webhook"),
+            watchlist,
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        )
+        .expect("engine");
+
+        let dummy_sig = Signature::new(U256::from(1u64), U256::from(2u64), false);
+
+        // 1) EIP-1559 tx targeting unwatched `router`, touching `watched_pool` via accessList!
+        let tx_1559 = TxEip1559 {
+            chain_id: Chain::Base.chain_id().0,
+            nonce: 7,
+            gas_limit: 500_000,
+            max_fee_per_gas: 4_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000, // 2500 bps fee ratio!
+            to: TxKind::Call(router),
+            value: U256::from(2_000_000_000_000_000_000u128),
+            input: bytes!("aabbccdd01020304"),
+            access_list: AccessList(vec![AccessListItem {
+                address: watched_pool,
+                storage_keys: vec![B256::repeat_byte(0x05)],
+            }]),
+        };
+        let env_1559 = TxEnvelope::Eip1559(Signed::new_unhashed(tx_1559, dummy_sig));
+        let raw_1559 = Bytes::from(env_1559.encoded_2718());
+
+        let screened = engine
+            .on_chain_event(
+                ChainFeedEvent::PendingMempoolTx {
+                    chain: Chain::Base,
+                    tx_hash: B256::repeat_byte(0xa1),
+                    raw_eip2718: Bytes::clone(&raw_1559),
+                    seen_at_unix_ms: 1_000,
+                    from: caller,
+                    to: Some(router),
+                    nonce: 7,
+                    max_fee_per_gas: 4_000_000_000,
+                    max_priority_fee_per_gas: 1_000_000_000,
+                    gas_limit: 500_000,
+                },
+                None,
+                None,
+                now_secs,
+            )
+            .await
+            .expect("screen 1559");
+        assert!(matches!(
+            screened,
+            ChainEventOutcome::PendingMempoolScreened {
+                decision: PrefilterDecision::AdmitDirect {
+                    matched_address: Some(addr),
+                    ..
+                },
+                ..
+            } if addr == watched_pool
+        ));
+
+        // 2) EIP-7702 tx to unwatched `eip7702_target` promotes to ProbeOnnxTierA!
+        let auth = SignedAuthorization::new_unchecked(
+            Authorization {
+                chain_id: U256::from(Chain::Base.chain_id().0),
+                address: router,
+                nonce: 0,
+            },
+            0,
+            U256::from(1u64),
+            U256::from(2u64),
+        );
+        let tx_7702 = TxEip7702 {
+            chain_id: Chain::Base.chain_id().0,
+            nonce: 9,
+            gas_limit: 500_000,
+            max_fee_per_gas: 4_000_000_000,
+            max_priority_fee_per_gas: 2_000_000_000, // 5000 bps ratio
+            to: eip7702_target,
+            value: U256::from(5_000_000_000_000_000_000u128),
+            input: bytes!("11223344"),
+            access_list: AccessList::default(),
+            authorization_list: vec![auth],
+        };
+        let env_7702 = TxEnvelope::Eip7702(Signed::new_unhashed(tx_7702, dummy_sig));
+        let raw_7702 = Bytes::from(env_7702.encoded_2718());
+
+        let screened_7702 = engine
+            .on_chain_event(
+                ChainFeedEvent::PendingMempoolTx {
+                    chain: Chain::Base,
+                    tx_hash: B256::repeat_byte(0xa2),
+                    raw_eip2718: Bytes::clone(&raw_7702),
+                    seen_at_unix_ms: 2_000,
+                    from: caller,
+                    to: Some(eip7702_target),
+                    nonce: 9,
+                    max_fee_per_gas: 4_000_000_000,
+                    max_priority_fee_per_gas: 2_000_000_000,
+                    gas_limit: 500_000,
+                },
+                None,
+                None,
+                now_secs,
+            )
+            .await
+            .expect("screen 7702");
+        assert!(matches!(
+            screened_7702,
+            ChainEventOutcome::PendingMempoolScreened {
+                decision: PrefilterDecision::ProbeOnnxTierA { .. },
+                ..
+            }
+        ));
+
+        // 3) Verify Tier-A feature builder populates real value, nonce, fee ratio, calldata,
+        //    target_code_len (from overlay), watched pool bitmap, and EIP-7702 flag!
+        let harness = build_drain_harness(now_secs);
+        let mut ctx = build_drain_eval_ctx(&harness, ConfirmationTier::Tier0UnconfirmedMempool);
+        ctx.tx_summary.to = Some(router);
+        ctx.tx_summary.input = &[];
+        ctx.raw_calldata = &[];
+        ctx.target_code = &[];
+        ctx.tx_input = CounterfactualTxInput::RawEip2718 {
+            tx_hash: B256::repeat_byte(0xa1),
+            raw_eip2718: raw_1559,
+            sender_override: Some(caller),
+        };
+        let req_1559 = engine.build_tier_a_feature_request(&ctx);
+        assert_eq!(req_1559.calldata_tokens[0], 0xaa);
+        assert_eq!(req_1559.target_code_tokens[0], 0x60);
+        assert_eq!(req_1559.tier_a_meta[0], 8); // calldata_len
+        assert!(req_1559.tier_a_meta[4] > 0); // tx_value_wei log2_q8 > 0 (1.5 ETH)
+        assert!(req_1559.tier_a_meta[5] > 0); // gas_limit log2_q8 > 0
+        assert_eq!(req_1559.tier_a_meta[6], 2_500); // priority_fee_ratio_bps = 1g/4g = 2500
+        assert!(req_1559.tier_a_meta[7] > 0); // sender_nonce=7 in Q8 fixed-point log2
+        assert_eq!(req_1559.tier_a_meta[8], 4); // target_code_len from overlay
+        assert!(req_1559.tier_a_meta[13] > 0); // touches_watched_pool_bitmap popcount > 0
+
+        ctx.tx_summary.to = Some(eip7702_target);
+        ctx.tx_input = CounterfactualTxInput::RawEip2718 {
+            tx_hash: B256::repeat_byte(0xa2),
+            raw_eip2718: raw_7702,
+            sender_override: Some(caller),
+        };
+        let req_7702 = engine.build_tier_a_feature_request(&ctx);
+        assert_eq!(req_7702.tier_a_meta[6], 5_000); // 2g/4g = 5000 bps
+        assert!(req_7702.tier_a_meta[7] > req_1559.tier_a_meta[7]); // nonce 9 > nonce 7
+        assert_eq!(req_7702.tier_a_meta[11], 1); // is_eip7702_delegated flag!
     }
 }

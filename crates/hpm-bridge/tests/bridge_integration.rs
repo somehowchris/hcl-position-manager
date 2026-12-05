@@ -8530,3 +8530,200 @@ async fn p8_36_saga_secondary_indexes_lifecycle_backfill_120_terminal_and_batch_
     .await
     .expect("batch claim verification");
 }
+
+fn simulate_pre_index_manual_relay_to_credit_reserved(
+    db_path: &Path,
+    saga_id: B256,
+) -> Result<(), String> {
+    use hpm_bridge::{ReceiptReservationRecord, SagaRecord};
+
+    const SAGAS_TBL: TableDefinition<'_, &[u8; 32], &[u8]> = TableDefinition::new("bridge_sagas");
+    const RECEIPT_RES_TBL: TableDefinition<'_, &[u8; 32], &[u8]> =
+        TableDefinition::new("receipt_res");
+    const BY_BOUNDARY_TBL: TableDefinition<'_, (u32, [u8; 32]), u8> =
+        TableDefinition::new("saga_by_boundary");
+    const ACTIVE_TBL: TableDefinition<'_, &[u8; 32], ()> =
+        TableDefinition::new("active_sagas_index");
+    const META_TBL: TableDefinition<'_, &str, u64> = TableDefinition::new("saga_meta");
+
+    let receipt_key = B256::repeat_byte(0xC7);
+    let dst_block_hash = B256::repeat_byte(0xD7);
+    let dst_block_number = 63_910_077u64;
+    let delivered = U256::from(9_950_000u64);
+
+    let db = RedbDatabase::open(db_path).map_err(|e| e.to_string())?;
+    let wtxn = db.begin_write().map_err(|e| e.to_string())?;
+    {
+        let mut sagas = wtxn.open_table(SAGAS_TBL).map_err(|e| e.to_string())?;
+        let mut receipts = wtxn
+            .open_table(RECEIPT_RES_TBL)
+            .map_err(|e| e.to_string())?;
+        let active = wtxn.open_table(ACTIVE_TBL).map_err(|e| e.to_string())?;
+        let by_boundary = wtxn
+            .open_table(BY_BOUNDARY_TBL)
+            .map_err(|e| e.to_string())?;
+        let meta = wtxn.open_table(META_TBL).map_err(|e| e.to_string())?;
+
+        if sagas.len().map_err(|e| e.to_string())? != 1 {
+            return Err("bridge_sagas must hold 1 saga before rollback write".to_owned());
+        }
+        if active.len().map_err(|e| e.to_string())? != 0 {
+            return Err("active_sagas_index must be empty for NeedsManualRelay saga".to_owned());
+        }
+        if by_boundary.len().map_err(|e| e.to_string())? != 0 {
+            return Err("saga_by_boundary must be empty for NeedsManualRelay saga".to_owned());
+        }
+        if meta
+            .get("secondary_index_version")
+            .map_err(|e| e.to_string())?
+            .map(|v| v.value())
+            != Some(1)
+        {
+            return Err("secondary_index_version must stay 1 across rollback".to_owned());
+        }
+        if meta
+            .get("indexed_saga_count")
+            .map_err(|e| e.to_string())?
+            .map(|v| v.value())
+            != Some(1)
+        {
+            return Err("indexed_saga_count must stay 1 across rollback".to_owned());
+        }
+
+        let raw_saga = sagas
+            .get(&saga_id.0)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "saga row missing before rollback write".to_owned())?
+            .value()
+            .to_vec();
+        let mut saga: SagaRecord = serde_json::from_slice(&raw_saga).map_err(|e| e.to_string())?;
+        if saga.state != SagaState::NeedsManualRelay {
+            return Err("saga must be in NeedsManualRelay before pre-index transition".to_owned());
+        }
+
+        let res_rec = ReceiptReservationRecord {
+            receipt_key,
+            owner_saga_id: saga_id,
+            claim_count: 1,
+            protocol: BridgeProtocol::AcrossV3,
+            dst_block_hash,
+            dst_block_number,
+            verified_delivered_amount: delivered,
+            reserved_at_unix_secs: 1_100,
+        };
+        let res_bytes = serde_json::to_vec(&res_rec).map_err(|e| e.to_string())?;
+        let _ = receipts
+            .insert(&receipt_key.0, res_bytes.as_slice())
+            .map_err(|e| e.to_string())?;
+
+        saga.state = SagaState::CreditReserved;
+        saga.reserved_receipt_key = Some(receipt_key);
+        saga.reserve_count = 1;
+        saga.verified_delivered_amount = delivered;
+        saga.dst_block_hash = Some(dst_block_hash);
+        saga.dst_block_number = Some(dst_block_number);
+        saga.updated_at_unix_secs = 1_100;
+        let updated_bytes = serde_json::to_vec(&saga).map_err(|e| e.to_string())?;
+        let _ = sagas
+            .insert(&saga_id.0, updated_bytes.as_slice())
+            .map_err(|e| e.to_string())?;
+        if sagas.len().map_err(|e| e.to_string())? != 1 {
+            return Err("primary row count must stay unchanged".to_owned());
+        }
+    }
+    wtxn.commit().map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn saga_reopen_detects_pre_index_writer_state_transition_with_unchanged_row_count() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("c1_07_rollback_drift.redb");
+    let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
+
+    // 1. Upgrade #1: indexed writer creates a saga and moves it to `NeedsManualRelay`, evicting
+    //    it from `active_sagas_index` and `saga_by_boundary`.
+    let saga_id = {
+        let store = CrossChainSagaStore::open(&db_path).expect("open indexed store");
+        let id = rpc
+            .create_and_confirm_saga(
+                &store,
+                77,
+                BridgeProtocol::AcrossV3,
+                AsyncExecutionStrategy::ParallelPreAsync,
+            )
+            .await
+            .expect("create and confirm saga");
+        let _ = store
+            .record_needs_manual_relay(id, "temporary relayer stall", 1_050)
+            .expect("record NeedsManualRelay");
+        assert!(
+            store.list_active_sagas().expect("active sagas").is_empty(),
+            "NeedsManualRelay saga must be absent from active_sagas_index"
+        );
+        store
+            .verify_store_invariants()
+            .expect("initial indexed invariants");
+        id
+    };
+
+    // 2. Rollback: simulate a pre-index writer transitioning `NeedsManualRelay` -> `CreditReserved`
+    //    in `bridge_sagas` + `receipt_res` WITHOUT changing row count and WITHOUT touching
+    //    `active_sagas_index`, `saga_by_boundary`, or `saga_meta`.
+    simulate_pre_index_manual_relay_to_credit_reserved(&db_path, saga_id)
+        .expect("simulate pre-index state transition");
+
+    // 3. Upgrade #2: reopening MUST detect the primary content fingerprint drift and rebuild
+    //    both secondary indexes so the `CreditReserved` saga is active and indexed by boundary.
+    let reopened = CrossChainSagaStore::open(&db_path).expect("reopen after rollback drift");
+    reopened
+        .verify_store_invariants()
+        .expect("re-indexed store must pass full invariants");
+    let active_after = reopened.list_active_sagas().expect("list active sagas");
+    assert_eq!(
+        active_after.len(),
+        1,
+        "re-indexed active_sagas_index must contain the CreditReserved saga"
+    );
+    assert_eq!(
+        active_after.first().map(|s| s.saga_id),
+        Some(saga_id),
+        "active_sagas_index must point to the migrated saga"
+    );
+    assert_eq!(
+        active_after.first().map(|s| s.state),
+        Some(SagaState::CreditReserved),
+        "re-indexed active saga must report CreditReserved state"
+    );
+
+    // Approving post-async and verifying via boundary index proves `saga_by_boundary` was rebuilt too.
+    let spend = U256::from(9_900_000u64);
+    let wave = mint_bridge_wave_bundle(TEST_RECIPIENT, spend, 77, 1).expect("mint wave");
+    let exec_id = wave.attestation.execution_id();
+    let _ = reopened
+        .approve_post_async(ApprovePostAsyncRequest {
+            saga_id,
+            post_exec_id: exec_id,
+            spend_amt: spend,
+            expires_at_unix_secs: 1_500,
+            now_unix_secs: 1_110,
+        })
+        .expect("approve post-async after re-index");
+    assert_eq!(
+        reopened
+            .verify_live_post_async_boundary(BoundaryId(77), exec_id, spend, 1_120)
+            .expect("boundary index lookup after re-index")
+            .saga_id,
+        saga_id,
+        "rebuilt saga_by_boundary index must match the approved saga"
+    );
+    reopened
+        .verify_store_invariants()
+        .expect("invariants pass after post-async approval");
+    drop(reopened);
+
+    // Subsequent reopen remains consistent on the read-only fast path.
+    let reopened_again = CrossChainSagaStore::open(&db_path).expect("clean second reopen");
+    reopened_again
+        .verify_store_invariants()
+        .expect("second reopen invariants pass");
+}

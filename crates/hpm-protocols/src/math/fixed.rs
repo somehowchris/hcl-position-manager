@@ -56,6 +56,10 @@ const TWO_WAD: U256 = U256::from_limbs([2_000_000_000_000_000_000u64, 0, 0, 0]);
 const THREE_WAD: U256 = U256::from_limbs([3_000_000_000_000_000_000u64, 0, 0, 0]);
 const FOUR_WAD: U256 = U256::from_limbs([4_000_000_000_000_000_000u64, 0, 0, 0]);
 const POW_GUARD_DENOM: U256 = U256::from_limbs([1_000_000_000_000u64, 0, 0, 0]);
+/// Exact `10^54 = (10^18)^3` in `U512`, enabling exact integer 4th-root rounding
+/// `ceil((base * 10^54)^(1/4)) = ceil(sqrt(ceil(sqrt(base * 10^54))))` with zero intermediate
+/// precision loss across the entire `U256` domain (`base * 10^54 < 2^436 << 2^512`).
+const TEN_POW_54_U512: U512 = WAD_U512.wrapping_mul(WAD_U512).wrapping_mul(WAD_U512);
 
 /// Exact checked `(a * b) / 2^shift` over [`U256`] using a widening 512-bit product and right
 /// shift with zero division instructions.
@@ -565,7 +569,43 @@ pub fn exp_wad(x_wad: I256, rounding: Rounding) -> Result<U256, ProtocolError> {
     exp_e24_to_wad(x_e24, rounding)
 }
 
-/// Conservative upper bound on `(base / 1e18)^(exp / 1e18) * 1e18` (guaranteed `>=` true value).
+#[inline]
+fn add_pow_up_guard(raw: U256) -> Result<U256, ProtocolError> {
+    // Add a 1e-12 relative guard margin (at least 2 wei) strictly dominating Balancer's
+    // `FixedPoint.powUp` allowance (`mulUp(raw, MAX_POW_RELATIVE_ERROR) + 1`, where
+    // `MAX_POW_RELATIVE_ERROR = 1e-14`), so `pow_wad_up` never under-estimates Balancer's
+    // on-chain `powUp` or truncation inside ln/exp.
+    let margin = div_ceil_u256(raw, POW_GUARD_DENOM)?.max(U256::from(2u64));
+    raw.checked_add(margin)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+}
+
+#[inline]
+fn sub_pow_down_guard(raw: U256) -> Result<U256, ProtocolError> {
+    let margin = div_ceil_u256(raw, POW_GUARD_DENOM)?.max(U256::from(2u64));
+    Ok(raw.saturating_sub(margin))
+}
+
+fn pow_wad_up_general(base: U256, exp: U256) -> Result<U256, ProtocolError> {
+    let ln_b_e24 = ln_wad_to_e24(base)?;
+    let prod_e24 = mul_i256_by_u256_div_wad(ln_b_e24, exp, Rounding::Up)?;
+    let raw = exp_e24_to_wad(prod_e24, Rounding::Up)?;
+    add_pow_up_guard(raw)
+}
+
+fn pow_wad_down_general(base: U256, exp: U256) -> Result<U256, ProtocolError> {
+    let ln_b_e24 = ln_wad_to_e24(base)?;
+    let prod_e24 = mul_i256_by_u256_div_wad(ln_b_e24, exp, Rounding::Down)?;
+    let raw = exp_e24_to_wad(prod_e24, Rounding::Down)?;
+    sub_pow_down_guard(raw)
+}
+
+/// Conservative upper bound on `(base / 1e18)^(exp / 1e18) * 1e18` (guaranteed `>=` true value
+/// and `>=` Balancer v2/v3 `FixedPoint.powUp`).
+///
+/// Matches Balancer `FixedPoint.sol`: only exponents `1`, `2`, and `4` bypass the power error
+/// allowance; all other exponents (including fast paths for `3`, `1/2`, and `1/4`) apply the
+/// conservative upper guard margin.
 ///
 /// # Errors
 ///
@@ -583,42 +623,39 @@ pub fn pow_wad_up(base: U256, exp: U256) -> Result<U256, ProtocolError> {
     if exp == TWO_WAD {
         return mul_wad_up(base, base);
     }
-    if exp == THREE_WAD {
-        let sq = mul_wad_up(base, base)?;
-        return mul_wad_up(sq, base);
-    }
     if exp == FOUR_WAD {
         let sq = mul_wad_up(base, base)?;
         return mul_wad_up(sq, sq);
+    }
+    if exp == THREE_WAD {
+        let sq = mul_wad_up(base, base)?;
+        let raw = mul_wad_up(sq, base)?;
+        return add_pow_up_guard(raw);
     }
     if exp == HALF_WAD {
         let scaled = u256_to_u512(base)
             .checked_mul(WAD_U512)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        return u512_to_u256(isqrt_u512_ceil(scaled));
+        let raw = u512_to_u256(isqrt_u512_ceil(scaled))?;
+        return add_pow_up_guard(raw);
     }
     if exp == QUARTER_WAD {
         let scaled = u256_to_u512(base)
-            .checked_mul(WAD_U512)
+            .checked_mul(TEN_POW_54_U512)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        let s1 = isqrt_u512_ceil(scaled);
-        let scaled2 = s1
-            .checked_mul(WAD_U512)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        return u512_to_u256(isqrt_u512_ceil(scaled2));
+        let raw = u512_to_u256(isqrt_u512_ceil(isqrt_u512_ceil(scaled)))?;
+        return add_pow_up_guard(raw);
     }
 
-    let ln_b_e24 = ln_wad_to_e24(base)?;
-    let prod_e24 = mul_i256_by_u256_div_wad(ln_b_e24, exp, Rounding::Up)?;
-    let raw = exp_e24_to_wad(prod_e24, Rounding::Up)?;
-    // Add a 1e-12 relative guard margin (at least 2 wei) matching Balancer's `powUp` safety envelope
-    // so truncation inside ln/exp can NEVER under-estimate `powUp`.
-    let margin = div_ceil_u256(raw, POW_GUARD_DENOM)?.max(U256::from(2u64));
-    raw.checked_add(margin)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+    pow_wad_up_general(base, exp)
 }
 
-/// Conservative lower bound on `(base / 1e18)^(exp / 1e18) * 1e18` (guaranteed `<=` true value).
+/// Conservative lower bound on `(base / 1e18)^(exp / 1e18) * 1e18` (guaranteed `<=` true value
+/// and `<=` Balancer v2/v3 `FixedPoint.powDown`).
+///
+/// Matches Balancer `FixedPoint.sol`: only exponents `1`, `2`, and `4` bypass the power error
+/// allowance; all other exponents (including fast paths for `3`, `1/2`, and `1/4`) apply the
+/// conservative lower guard margin.
 ///
 /// # Errors
 ///
@@ -636,36 +673,31 @@ pub fn pow_wad_down(base: U256, exp: U256) -> Result<U256, ProtocolError> {
     if exp == TWO_WAD {
         return mul_wad_down(base, base);
     }
-    if exp == THREE_WAD {
-        let sq = mul_wad_down(base, base)?;
-        return mul_wad_down(sq, base);
-    }
     if exp == FOUR_WAD {
         let sq = mul_wad_down(base, base)?;
         return mul_wad_down(sq, sq);
+    }
+    if exp == THREE_WAD {
+        let sq = mul_wad_down(base, base)?;
+        let raw = mul_wad_down(sq, base)?;
+        return sub_pow_down_guard(raw);
     }
     if exp == HALF_WAD {
         let scaled = u256_to_u512(base)
             .checked_mul(WAD_U512)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        return u512_to_u256(isqrt_u512(scaled));
+        let raw = u512_to_u256(isqrt_u512(scaled))?;
+        return sub_pow_down_guard(raw);
     }
     if exp == QUARTER_WAD {
         let scaled = u256_to_u512(base)
-            .checked_mul(WAD_U512)
+            .checked_mul(TEN_POW_54_U512)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        let s1 = isqrt_u512(scaled);
-        let scaled2 = s1
-            .checked_mul(WAD_U512)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        return u512_to_u256(isqrt_u512(scaled2));
+        let raw = u512_to_u256(isqrt_u512(isqrt_u512(scaled)))?;
+        return sub_pow_down_guard(raw);
     }
 
-    let ln_b_e24 = ln_wad_to_e24(base)?;
-    let prod_e24 = mul_i256_by_u256_div_wad(ln_b_e24, exp, Rounding::Down)?;
-    let raw = exp_e24_to_wad(prod_e24, Rounding::Down)?;
-    let margin = div_ceil_u256(raw, POW_GUARD_DENOM)?.max(U256::from(2u64));
-    Ok(raw.saturating_sub(margin))
+    pow_wad_down_general(base, exp)
 }
 
 fn signed_from_u256(mag: U256, sign: hpm_domain::Sign) -> Result<I256, ProtocolError> {
@@ -863,9 +895,9 @@ mod tests {
     use proptest::prelude::{ProptestConfig, prop_assert_eq, proptest};
 
     use super::{
-        FOUR_WAD, HALF_WAD, QUARTER_WAD, THREE_WAD, TWO_WAD, WAD, div_ceil_u256, div_ceil_u512,
-        exp_wad, ln_wad, mul_div, mul_div_u512, mul_shr_u256, mul_shr_u512, pow_wad_down,
-        pow_wad_up,
+        FOUR_WAD, HALF_WAD, POW_GUARD_DENOM, QUARTER_WAD, THREE_WAD, TWO_WAD, WAD, div_ceil_u256,
+        div_ceil_u512, exp_wad, ln_wad, mul_div, mul_div_u512, mul_shr_u256, mul_shr_u512,
+        pow_wad_down, pow_wad_down_general, pow_wad_up, pow_wad_up_general,
     };
 
     #[test]
@@ -921,14 +953,10 @@ mod tests {
                 );
             }
         }
-        // Check exact square root identity: (sqrt(b))^2 brackets b.
+        // Check square root identity: pow_wad_down/up bracket true sqrt(b) with the guard margin.
         let b = U256::from(750_000_000_000_000_000u64);
         let s_lo = pow_wad_down(b, HALF_WAD).unwrap();
         let s_hi = pow_wad_up(b, HALF_WAD).unwrap();
-        assert!(
-            s_hi - s_lo <= U256::ONE,
-            "sqrt fast path should bracket within 1 wei: {s_lo}..={s_hi}"
-        );
         assert!(
             super::mul_wad_down(s_lo, s_lo).unwrap() <= b,
             "s_lo^2 must be <= b"
@@ -953,6 +981,69 @@ mod tests {
                 "exp(ln({x})) drifted too far: {round}"
             );
         }
+    }
+
+    #[test]
+    fn pow_wad_special_exponents_match_general_pow_and_balancer_error_allowance() {
+        // Balancer FixedPoint.powUp only skips MAX_POW_RELATIVE_ERROR for y in {1, 2, 4}.
+        // Exponents 3, 1/2, and 1/4 must include the guard margin matching general pow_wad_up/down.
+        let bases = [
+            U256::from(1u64),
+            U256::from(1_000u64),
+            WAD / U256::from(100u64),
+            WAD / U256::from(2u64),
+            U256::from(750_000_000_000_000_000u64),
+            U256::from(999_000_000_000_000_000u64),
+            WAD - U256::from(5u64),
+            WAD - U256::from(3u64),
+            WAD - U256::from(1u64),
+            U256::from(1_500_000_000_000_000_000u64),
+            U256::from(10u64) * WAD,
+        ];
+        for exp in [THREE_WAD, HALF_WAD, QUARTER_WAD] {
+            for base in bases {
+                let fast_up = pow_wad_up(base, exp).unwrap();
+                let gen_up = pow_wad_up_general(base, exp).unwrap();
+                let tol = div_ceil_u256(gen_up, POW_GUARD_DENOM)
+                    .unwrap()
+                    .max(U256::from(4u64));
+                assert!(
+                    fast_up.abs_diff(gen_up) <= tol,
+                    "pow_wad_up({base}, {exp}) fast={fast_up} drifted from general={gen_up}"
+                );
+                // Strictly conservative: fast_up must match general within a few wei (exact raw
+                // differs from e24 ln/exp raw by <= 2 wei while carrying identical guard margin).
+                assert!(
+                    fast_up.abs_diff(gen_up) <= U256::from(4u64),
+                    "pow_wad_up({base}, {exp}) fast={fast_up} vs general={gen_up} exceeded 4 wei"
+                );
+
+                let fast_down = pow_wad_down(base, exp).unwrap();
+                let gen_down = pow_wad_down_general(base, exp).unwrap();
+                assert!(
+                    fast_down.abs_diff(gen_down) <= U256::from(4u64),
+                    "pow_wad_down({base}, {exp}) fast={fast_down} vs general={gen_down} exceeded 4 wei"
+                );
+                assert!(
+                    fast_down <= fast_up,
+                    "pow_wad_down({base}, {exp}) = {fast_down} > pow_wad_up = {fast_up}"
+                );
+            }
+        }
+        // Near-WAD edge case for 75/25 weighted pools (exp = 3): (1 - 1e-18)^3 + guard >= WAD.
+        let near_wad = WAD - U256::ONE;
+        assert!(
+            pow_wad_up(near_wad, THREE_WAD).unwrap() >= WAD,
+            "pow_wad_up(WAD - 1, 3*WAD) must include error allowance so complement is 0"
+        );
+        assert!(
+            pow_wad_up(WAD - U256::from(3u64), HALF_WAD).unwrap() >= WAD,
+            "pow_wad_up(WAD - 3, 0.5*WAD) must include error allowance so complement is 0"
+        );
+        assert!(
+            pow_wad_up(WAD - U256::from(5u64), QUARTER_WAD).unwrap() >= WAD,
+            "pow_wad_up(WAD - 5, 0.25*WAD) must include error allowance so complement is 0"
+        );
     }
 
     proptest! {

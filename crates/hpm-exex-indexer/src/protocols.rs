@@ -423,6 +423,33 @@ pub struct ProtocolBlockOutcome {
     pub undo: ProtocolBlockUndo,
 }
 
+/// Full serializable internal state of [`ProtocolStateIndexer`] (`D1-05`).
+///
+/// Persisted alongside the WAL checkpoint so warm restarts restore oracle baselines, lending
+/// markets, vaults, staking gauges, timelock operations, and Channel-2 Morpho Blue market
+/// subscriptions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct ProtocolIndexerStateSnapshot {
+    /// Numeric EVM chain ID.
+    pub chain_id: u64,
+    /// Canonical block height.
+    pub block_number: u64,
+    /// Canonical block hash.
+    pub block_hash: B256Bytes,
+    /// Lending markets across Aave, Morpho, Compound, Euler, and Moonwell.
+    pub lending_markets: Vec<LendingMarketState>,
+    /// ERC-4626, Convex, and Makina vault states.
+    pub vaults: Vec<VaultProtocolState>,
+    /// Staking and vote-escrow gauges.
+    pub staking_gauges: Vec<StakingGaugeState>,
+    /// Price oracle feeds including baselines and circuit-breaker bounds.
+    pub oracles: Vec<OracleFeedState>,
+    /// Observed governance timelock operations.
+    pub timelock_ops: Vec<TimelockOperationState>,
+    /// Registered Morpho Blue `(morpho_contract, market_id)` pairs watched in Channel 2.
+    pub morpho_watched_markets: Vec<(AddressBytes, B256Bytes)>,
+}
+
 /// Extended protocol state indexer maintaining lending markets, vaults, staking gauges, oracles,
 /// and governance timelocks with exact reorg unwind and `lane_id = 0` risk alert generation.
 #[derive(Clone, Debug)]
@@ -439,6 +466,8 @@ pub struct ProtocolStateIndexer {
     /// Tracked Morpho Blue `(morpho_contract, market_id, [slot0, slot1, slot2])` tuples watched
     /// directly in Channel 2 (slots precomputed once at registration).
     morpho_watched_markets: Vec<(Address, B256, [U256; 3])>,
+    /// Monotonic mutation epoch incremented whenever tracked protocol state changes.
+    state_epoch: u64,
 }
 
 impl ProtocolStateIndexer {
@@ -456,7 +485,120 @@ impl ProtocolStateIndexer {
             oracles: BTreeMap::new(),
             timelock_ops: BTreeMap::new(),
             morpho_watched_markets: Vec::new(),
+            state_epoch: 0,
         }
+    }
+
+    /// Returns the monotonic state-mutation epoch used to skip redundant WAL subsystem writes.
+    #[must_use]
+    pub const fn state_epoch(&self) -> u64 {
+        self.state_epoch
+    }
+
+    /// Synchronizes the indexer's head `(block_number, block_hash)` without mutating records.
+    pub const fn set_head(&mut self, block_number: u64, block_hash: B256Bytes) {
+        self.block_number = block_number;
+        self.block_hash = block_hash;
+    }
+
+    /// Looks up the latest tracked [`VaultProtocolState`] for `vault`.
+    #[must_use]
+    pub fn vault_state(&self, vault: Address) -> Option<VaultProtocolState> {
+        self.vaults.get(&vault).copied()
+    }
+
+    /// Iterates over all tracked oracle feed contract addresses (for warm-restart watch-set seeding).
+    pub fn watched_oracle_addresses(&self) -> impl Iterator<Item = Address> + '_ {
+        self.oracles.values().map(|o| o.contract.to_address())
+    }
+
+    /// Iterates over all tracked Morpho Blue singleton contract addresses.
+    pub fn watched_morpho_singletons(&self) -> impl Iterator<Item = Address> + '_ {
+        self.morpho_watched_markets.iter().map(|(addr, _, _)| *addr)
+    }
+
+    /// Iterates over all tracked lending, vault, gauge, and timelock contract addresses.
+    pub fn watched_protocol_addresses(&self) -> impl Iterator<Item = Address> + '_ {
+        self.lending_markets
+            .values()
+            .map(|m| m.market_address.to_address())
+            .chain(self.vaults.keys().copied())
+            .chain(self.staking_gauges.keys().copied())
+            .chain(self.timelock_ops.values().map(|t| t.timelock.to_address()))
+    }
+
+    /// Exports the complete internal state (including Morpho watched markets and oracle baselines)
+    /// for atomic WAL persistence alongside the checkpoint (`D1-05`).
+    #[must_use]
+    pub fn full_state_snapshot(&self) -> ProtocolIndexerStateSnapshot {
+        ProtocolIndexerStateSnapshot {
+            chain_id: self.chain.chain_id().0,
+            block_number: self.block_number,
+            block_hash: self.block_hash,
+            lending_markets: self.lending_markets.values().copied().collect(),
+            vaults: self.vaults.values().copied().collect(),
+            staking_gauges: self.staking_gauges.values().copied().collect(),
+            oracles: self.oracles.values().copied().collect(),
+            timelock_ops: self.timelock_ops.values().copied().collect(),
+            morpho_watched_markets: self
+                .morpho_watched_markets
+                .iter()
+                .map(|(addr, id, _)| (AddressBytes::from(*addr), B256Bytes::from(*id)))
+                .collect(),
+        }
+    }
+
+    /// Restores the complete internal state from a persisted [`ProtocolIndexerStateSnapshot`]
+    /// during warm restart or atomic unwind (`D1-05`).
+    pub fn restore_from_full_state(&mut self, snap: &ProtocolIndexerStateSnapshot) {
+        self.block_number = snap.block_number;
+        self.block_hash = snap.block_hash;
+        self.lending_markets.clear();
+        for market in &snap.lending_markets {
+            let key = lending_key(
+                market.market_address.to_address(),
+                market.market_id.map(B256Bytes::to_b256),
+                market.asset.to_address(),
+            );
+            self.lending_markets.insert(key, *market);
+        }
+        self.vaults.clear();
+        for vault in &snap.vaults {
+            self.vaults.insert(vault.vault.to_address(), *vault);
+        }
+        self.staking_gauges.clear();
+        for gauge in &snap.staking_gauges {
+            self.staking_gauges
+                .insert(gauge.gauge_or_escrow.to_address(), *gauge);
+        }
+        self.oracles.clear();
+        for feed in &snap.oracles {
+            let key = oracle_key(
+                feed.contract.to_address(),
+                feed.feed_id.map(B256Bytes::to_b256),
+            );
+            self.oracles.insert(key, *feed);
+        }
+        self.timelock_ops.clear();
+        for op in &snap.timelock_ops {
+            let key = timelock_key(op.timelock.to_address(), op.op_id.to_b256());
+            self.timelock_ops.insert(key, *op);
+        }
+        self.morpho_watched_markets.clear();
+        for &(addr, id) in &snap.morpho_watched_markets {
+            let morpho_addr = addr.to_address();
+            let market_id = id.to_b256();
+            if !self
+                .morpho_watched_markets
+                .iter()
+                .any(|(a, m, _)| *a == morpho_addr && *m == market_id)
+            {
+                let slots = morpho_blue_market_slots(market_id);
+                self.morpho_watched_markets
+                    .push((morpho_addr, market_id, slots));
+            }
+        }
+        self.state_epoch = self.state_epoch.wrapping_add(1);
     }
 
     /// Registers an initial oracle baseline (decimals, heartbeat, circuit-breaker min/max bounds).
@@ -466,6 +608,7 @@ impl ProtocolStateIndexer {
             feed.feed_id.map(B256Bytes::to_b256),
         );
         self.oracles.insert(key, feed);
+        self.state_epoch = self.state_epoch.wrapping_add(1);
     }
 
     /// Registers a Morpho Blue `(morpho_contract, market_id)` for direct Channel-2 slot `3`
@@ -479,12 +622,14 @@ impl ProtocolStateIndexer {
             let slots = morpho_blue_market_slots(market_id);
             self.morpho_watched_markets
                 .push((morpho_contract, market_id, slots));
+            self.state_epoch = self.state_epoch.wrapping_add(1);
         }
     }
 
     /// Seeds a baseline vault state so single-block share-price drops can be detected immediately.
     pub fn register_vault(&mut self, vault: VaultProtocolState) {
         self.vaults.insert(vault.vault.to_address(), vault);
+        self.state_epoch = self.state_epoch.wrapping_add(1);
     }
 
     /// Seeds a baseline lending market state.
@@ -495,6 +640,7 @@ impl ProtocolStateIndexer {
             market.asset.to_address(),
         );
         self.lending_markets.insert(key, market);
+        self.state_epoch = self.state_epoch.wrapping_add(1);
     }
 
     /// Updates a vault's `(total_assets, total_supply, max_deposit, max_redeem)` reversibly and
@@ -533,6 +679,7 @@ impl ProtocolStateIndexer {
             pause_flags: prev.map_or(0, |v| v.pause_flags),
         };
         self.vaults.insert(vault_addr, next);
+        self.state_epoch = self.state_epoch.wrapping_add(1);
         outcome
             .undo
             .vault_diffs
@@ -1054,6 +1201,15 @@ impl ProtocolStateIndexer {
             }
         }
 
+        if !outcome.undo.lending_diffs.is_empty()
+            || !outcome.undo.vault_diffs.is_empty()
+            || !outcome.undo.gauge_diffs.is_empty()
+            || !outcome.undo.oracle_diffs.is_empty()
+            || !outcome.undo.timelock_diffs.is_empty()
+        {
+            self.state_epoch = self.state_epoch.wrapping_add(1);
+        }
+
         outcome
     }
 
@@ -1111,6 +1267,14 @@ impl ProtocolStateIndexer {
         }
         self.block_number = undo.prev_block_number;
         self.block_hash = undo.prev_block_hash;
+        if !undo.lending_diffs.is_empty()
+            || !undo.vault_diffs.is_empty()
+            || !undo.gauge_diffs.is_empty()
+            || !undo.oracle_diffs.is_empty()
+            || !undo.timelock_diffs.is_empty()
+        {
+            self.state_epoch = self.state_epoch.wrapping_add(1);
+        }
     }
 
     #[expect(
