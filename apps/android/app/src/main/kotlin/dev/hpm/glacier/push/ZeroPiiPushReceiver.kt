@@ -63,7 +63,7 @@ object ZeroPiiPushGuard {
     private val ALLOWED_TOPICS = setOf("silent_sync", "saga", "signing", "sentinel")
     private val HEX_40_REGEX = Regex("0x[0-9a-fA-F]{40}")
     private val AMOUNT_REGEX = Regex(
-        """(?i)(\$\s*\d|\b\d[\d,.'’]*(?:\.\d+)?\s*(?:usdc|usdt|eth|weth|wsteth|btc|cbbtc|dai|usd|eur|chf)\b)""",
+        """(?i)(\$\s*\d|(?<![a-z0-9])\d[\d,.'’]*(?:\.\d+)?[\s_]*(?:usdc|usdt|eth|weth|wsteth|btc|cbbtc|dai|usd|eur|chf)(?![a-z0-9]))""",
     )
     private val BANNED_KEYS = listOf("private_key", "mnemonic", "seed_phrase", "wallet_address", "balance_usd")
 
