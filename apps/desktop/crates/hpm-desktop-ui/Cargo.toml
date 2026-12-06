@@ -1,0 +1,20 @@
+[package]
+name = "hpm-desktop-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Thin Glacier Ledger desktop UI component facade with canonical AccessKit semantics (ADR-031 §1)"
+
+[dependencies]
+accesskit.workspace = true
+hpm-app-core.workspace = true
+hpm-desktop-theme.workspace = true
+iced.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,295 @@
+import HpmGlacierKit
+import SwiftUI
+
+/// macOS Historical Analytics workbench (`hpm.history.*`).
+/// Reconstructs ANY arbitrary EVM address (`ADR-010`) strictly via local eRPC with:
+/// - Determinate backfill fraction bar (`hpm.history.fraction-progress`),
+/// - Dashed Firn mark vs solid Ice realizable Equity Curve breaking cleanly on `Unpriced` checkpoints (ZERO interpolation!),
+/// - Directly aligned bottom `bps` Exit-Gap strip (NEVER dual y-axis!),
+/// - Clickable pinned per-chain `{chain_id -> block_hash}` checkpoints.
+struct HistoryWorkbenchView: View {
+    @Environment(\.glacierTheme) private var theme
+    let store: HpmCoreStore
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: GlacierSpacing.lg) {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Historical analytics")
+                            .glacierText(.pageTitle)
+                            .foregroundStyle(theme.ink)
+                        Text("Arbitrary-wallet eRPC reconstruction · Unpriced checkpoints break both lines cleanly (zero interpolation).")
+                            .glacierText(.body)
+                            .foregroundStyle(theme.ink2)
+                    }
+                    Spacer()
+                    Picker(
+                        "Window",
+                        selection: Binding(
+                            get: { store.history.windowLabel },
+                            set: { store.dispatch(.setHistoryWindow($0)) }
+                        )
+                    ) {
+                        Text("24h").tag("24h")
+                        Text("7d").tag("7d")
+                        Text("30d").tag("30d")
+                        Text("90d").tag("90d")
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 220)
+                }
+
+                // Arbitrary-address bar (`hpm.history.address-bar`)
+                HStack(spacing: GlacierSpacing.sm) {
+                    TextField(
+                        "Any EVM address (0x…) or ENS resolved via local RPC",
+                        text: Binding(
+                            get: { store.history.queryAddress },
+                            set: { store.dispatch(.updateHistoryAddress($0)) }
+                        )
+                    )
+                    .glacierText(.code)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("hpm.history.address-bar")
+
+                    Button(store.history.showReconcileTab ? "Show chart" : "Reconcile ledger") {
+                        store.dispatch(.toggleHistoryReconcile(!store.history.showReconcileTab))
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("hpm.history.reconcile-tab")
+                }
+
+                // Determinate archive backfill progress bar (`hpm.history.fraction-progress`)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Archive backfill · \(store.history.backfillCompleted) / \(store.history.backfillTotal) checkpoints")
+                            .glacierText(.label)
+                            .foregroundStyle(theme.ink2)
+                        Spacer()
+                        Text(store.history.backfillEtaLabel)
+                            .glacierText(.axisTick)
+                            .foregroundStyle(theme.ink3)
+                    }
+                    ProgressView(
+                        value: Double(store.history.backfillCompleted),
+                        total: Double(max(1, store.history.backfillTotal))
+                    )
+                    .tint(theme.signalInk)
+                }
+                .accessibilityIdentifier("hpm.history.fraction-progress")
+
+                if store.history.showReconcileTab {
+                    reconcileTable
+                } else {
+                    equityCurveSection
+                    alignedExitGapStrip
+                }
+
+                // Interactive checkpoint selector row
+                HStack(spacing: GlacierSpacing.xs) {
+                    Text("Pinned checkpoint:")
+                        .glacierText(.axisTick)
+                        .foregroundStyle(theme.ink3)
+                    ForEach(store.history.points) { pt in
+                        let selected = pt.id == store.history.pinnedPoint?.id
+                        Button {
+                            store.dispatch(.pinHistoryPoint(pt.id))
+                            GlacierHaptics.shared.play(.tick, disabled: store.testConfig.disableMotion)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if pt.isIncomplete {
+                                    GlacierStatusGlyphView(.incomplete, size: 11)
+                                }
+                                Text(pt.timestampLabel)
+                                    .glacierText(.axisTick)
+                                    .foregroundStyle(selected ? theme.onAction : theme.ink)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(selected ? theme.action : theme.well))
+                            .overlay(Capsule().strokeBorder(theme.lineHair, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                }
+            }
+            .padding(GlacierSpacing.lg)
+        }
+        .glacierScrollEdgeHardTop()
+        .background(theme.canvas)
+    }
+
+    private var equityCurveSection: some View {
+        VStack(alignment: .leading, spacing: GlacierSpacing.xs) {
+            HStack {
+                Text("Dual-valuation equity curve (dashed Firn mark vs. solid Ice exit)")
+                    .glacierText(.title)
+                    .foregroundStyle(theme.ink)
+                Spacer()
+                Text("TWR index \(String(format: "%.2f", Double(store.history.twrIndexBps) / 100.0))")
+                    .glacierText(.hash)
+                    .foregroundStyle(theme.ink2)
+            }
+
+            Canvas { ctx, size in
+                ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(theme.surface))
+                let pts = store.history.points
+                guard pts.count >= 2 else { return }
+
+                let values = pts.compactMap(\.markUnits) + pts.compactMap(\.realizableUnits)
+                let minV = (values.min() ?? 40_000_000) - 200_000
+                let maxV = (values.max() ?? 44_000_000) + 200_000
+                let span = max(Int64(1), maxV - minV)
+
+                func xPos(_ i: Int) -> CGFloat {
+                    24 + (size.width - 48) * CGFloat(i) / CGFloat(pts.count - 1)
+                }
+                func yPos(_ v: Int64) -> CGFloat {
+                    size.height - 22 - (size.height - 44) * CGFloat(v - minV) / CGFloat(span)
+                }
+
+                // Horizontal hairlines
+                for frac in [0.25, 0.5, 0.75] {
+                    let y = size.height * frac
+                    var line = Path()
+                    line.move(to: CGPoint(x: 24, y: y))
+                    line.addLine(to: CGPoint(x: size.width - 24, y: y))
+                    ctx.stroke(line, with: .color(theme.lineHair), lineWidth: 1)
+                }
+
+                // Draw Firn (dashed) & Ice (solid), breaking cleanly on nil (Unpriced) checkpoints!
+                var firnPath = Path()
+                var icePath = Path()
+                var firnOpen = false
+                var iceOpen = false
+
+                for (i, pt) in pts.enumerated() {
+                    let x = xPos(i)
+                    if let m = pt.markUnits {
+                        let p = CGPoint(x: x, y: yPos(m))
+                        if firnOpen { firnPath.addLine(to: p) } else { firnPath.move(to: p); firnOpen = true }
+                    } else {
+                        firnOpen = false
+                        // Honest unpriced gap vertical shade
+                        let gapRect = CGRect(x: x - 14, y: 12, width: 28, height: size.height - 24)
+                        ctx.fill(Path(gapRect), with: .color(theme.well))
+                        let label = ctx.resolve(Text("unpriced").font(.system(size: 10, design: .monospaced)).foregroundStyle(theme.ink3))
+                        ctx.draw(label, at: CGPoint(x: x, y: size.height * 0.5), anchor: .center)
+                    }
+
+                    if let r = pt.realizableUnits {
+                        let p = CGPoint(x: x, y: yPos(r))
+                        if iceOpen { icePath.addLine(to: p) } else { icePath.move(to: p); iceOpen = true }
+                    } else {
+                        iceOpen = false
+                    }
+                }
+
+                ctx.stroke(firnPath, with: .color(theme.ink3), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+                ctx.stroke(icePath, with: .color(theme.lagoonMark), style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+
+                // Data dots + pinned crosshair
+                for (i, pt) in pts.enumerated() {
+                    let x = xPos(i)
+                    let isPinned = pt.id == store.history.pinnedPoint?.id
+                    if isPinned {
+                        var guide = Path()
+                        guide.move(to: CGPoint(x: x, y: 8))
+                        guide.addLine(to: CGPoint(x: x, y: size.height - 8))
+                        ctx.stroke(guide, with: .color(theme.signalInk), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                    }
+                    if let r = pt.realizableUnits {
+                        let y = yPos(r)
+                        let rad: CGFloat = isPinned ? 5 : 3
+                        ctx.fill(Path(ellipseIn: CGRect(x: x - rad, y: y - rad, width: rad * 2, height: rad * 2)), with: .color(theme.lagoonInk))
+                    }
+                }
+            }
+            .frame(height: 220)
+            .clipShape(RoundedRectangle(cornerRadius: GlacierRadius.card))
+            .overlay(RoundedRectangle(cornerRadius: GlacierRadius.card).strokeBorder(theme.lineHair, lineWidth: theme.controlBorderWidth))
+            .accessibilityIdentifier("hpm.history.equity-chart")
+        }
+    }
+
+    private var alignedExitGapStrip: some View {
+        VStack(alignment: .leading, spacing: GlacierSpacing.xs) {
+            Text("Aligned exit-gap strip (bps — separate scale, never dual y-axis)")
+                .glacierText(.label)
+                .foregroundStyle(theme.ink2)
+
+            Canvas { ctx, size in
+                ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(theme.surface))
+                let pts = store.history.points
+                guard pts.count >= 2 else { return }
+                let maxBps = max(Int64(60), pts.compactMap(\.exitGapBps).max() ?? 60)
+
+                for (i, pt) in pts.enumerated() {
+                    let x = 24 + (size.width - 48) * CGFloat(i) / CGFloat(pts.count - 1)
+                    if let bps = pt.exitGapBps {
+                        let h = max(4, (size.height - 20) * CGFloat(bps) / CGFloat(maxBps))
+                        let rect = CGRect(x: x - 12, y: size.height - 10 - h, width: 24, height: h)
+                        ctx.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(bps >= 40 ? theme.saffronMark : theme.slateMark))
+                        if bps >= 40 && theme.colorScheme == .light {
+                            ctx.stroke(Path(roundedRect: rect, cornerRadius: 2), with: .color(theme.saffronInk), lineWidth: 1.5)
+                        }
+                        let label = ctx.resolve(Text("\(bps)").font(.system(size: 10, design: .monospaced)).foregroundStyle(theme.ink2))
+                        ctx.draw(label, at: CGPoint(x: x, y: rect.minY - 3), anchor: .bottom)
+                    } else {
+                        let label = ctx.resolve(Text("—").font(.system(size: 11, design: .monospaced)).foregroundStyle(theme.ink3))
+                        ctx.draw(label, at: CGPoint(x: x, y: size.height * 0.5), anchor: .center)
+                    }
+                }
+            }
+            .frame(height: 76)
+            .clipShape(RoundedRectangle(cornerRadius: GlacierRadius.input))
+            .overlay(RoundedRectangle(cornerRadius: GlacierRadius.input).strokeBorder(theme.lineHair, lineWidth: 1))
+            .accessibilityIdentifier("hpm.history.exit-gap-strip")
+        }
+    }
+
+    private var reconcileTable: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(store.history.points) { pt in
+                HStack {
+                    Text(pt.timestampLabel)
+                        .glacierText(.hash)
+                        .foregroundStyle(theme.ink)
+                        .frame(width: 72, alignment: .leading)
+                    FormattedAmountText(
+                        rawUnits: pt.markUnits,
+                        scale: 2,
+                        symbol: "USDC",
+                        availability: pt.markUnits == nil ? .unpriced : .priced,
+                        locale: store.shell.locale,
+                        redacted: store.shell.privacyMode.isRedacted,
+                        role: .hash
+                    )
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    FormattedAmountText(
+                        rawUnits: pt.realizableUnits,
+                        scale: 2,
+                        symbol: "USDC",
+                        availability: pt.realizableUnits == nil ? .unpriced : .priced,
+                        locale: store.shell.locale,
+                        redacted: store.shell.privacyMode.isRedacted,
+                        role: .hash
+                    )
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    Text(pt.exitGapBps.map { "\($0) bps" } ?? "—")
+                        .glacierText(.hash)
+                        .foregroundStyle(theme.ink2)
+                        .frame(width: 80, alignment: .trailing)
+                }
+                .padding(.horizontal, GlacierSpacing.sm)
+                .padding(.vertical, 8)
+                .background(theme.surface)
+                .glacierHairlineTop()
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: GlacierRadius.card))
+        .overlay(RoundedRectangle(cornerRadius: GlacierRadius.card).strokeBorder(theme.lineHair, lineWidth: 1))
+    }
+}

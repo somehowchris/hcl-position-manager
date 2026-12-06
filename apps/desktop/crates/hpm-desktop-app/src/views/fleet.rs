@@ -1,0 +1,910 @@
+//! Route 4: **Portfolio Fleet / Ledger Wall** (`ui-v3/fleet-1440.png` parity + Fable 5.2 upgrades).
+//!
+//! Layout grammar:
+//! - Full-bleed dark `glacier-field` panorama header (`Portfolio Fleet` + `Realizable NAV` +
+//!   vertical hairline + `Accounting mark` / `Mark-to-exit gap` + transparent **`In transit /
+//!   Awaiting Wave 1`** breakdown so mid-bridge funds NEVER look like a portfolio drop!).
+//! - Open hairline 2-column split (`1.72fr` `Exit friction across positions` scatter plot directly
+//!   on `canvas` | `1px` vertical rule | `1fr` `Needs your review` exception rows).
+//! - **Still Water** virtualized table (`hpm.fleet.table`): freezes row reorders & washes on
+//!   hover/toggle showing `"N moves pending"`, values hard-cutting in place, with the **Shared
+//!   Log Exit-Gap Ruler (`1bp–100%`)** inline on every row!
+
+use hpm_app_core::{
+    AmountFormatSpec, FleetSlice, FleetSortBy, PrivacyMode, Route, SignDisplay, StatusTone,
+    TruncateMode, format_amount_i128, format_health_factor_bps,
+};
+use hpm_desktop_theme::{DesktopTheme, GlacierSymbol};
+use hpm_desktop_ui::{
+    DEFAULT_MANDATE_CAP_BPS, GapMapDot, font_display, font_mono, font_sans, font_sans_medium,
+    gap_map_canvas, log_exit_gap_ruler_inline, map_status_tone, status_badge, status_glyph,
+    to_iced,
+};
+use iced::widget::{button, column, container, row, text, text_input};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+
+use crate::store::{DEFAULT_FLEET_WINDOW_ROWS, DesktopMessage, HpmDesktopApp};
+use crate::views::{dark_sub_bar, ghost_chip_button, section_rule};
+
+/// Render the Portfolio Fleet virtualized Ledger Wall (`ui-v3/fleet-1440.png` parity).
+#[must_use]
+pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, DesktopMessage> {
+    let p = &theme.palette;
+    let fl = &app.snapshot.fleet;
+    let field_bg = to_iced(p.glacier_field);
+    let fg_field = to_iced(p.on_glacier_field);
+    let fg_sub = fg_field.scale_alpha(0.74);
+    let fg_rule = fg_field.scale_alpha(0.24);
+    let ink_c = to_iced(p.ink);
+    let ink2_c = to_iced(p.ink_2);
+    let ink3_c = to_iced(p.ink_3);
+    let rule_c = to_iced(p.line_hair);
+    let ctrl_c = to_iced(p.line_control);
+    let sig_ink = to_iced(p.signal_ink);
+    let sig_wash = to_iced(p.signal_wash);
+    let well_c = to_iced(p.well);
+    let accent_bottom = if theme.is_dark() {
+        to_iced(p.glacier).scale_alpha(0.42)
+    } else {
+        rule_c.scale_alpha(0.30)
+    };
+
+    // Sub-bar inside unified `Positions` destination (`Fleet · Strata · History`)
+    let sub_bar = dark_sub_bar(
+        &[
+            ("Fleet", true, DesktopMessage::Navigate(Route::Fleet)),
+            ("Strata", false, DesktopMessage::Navigate(Route::Strata)),
+            ("History", false, DesktopMessage::Navigate(Route::History)),
+        ],
+        theme,
+    );
+
+    let v_field_rule = || {
+        container(text(""))
+            .width(Length::Fixed(1.0))
+            .height(Length::Fixed(58.0))
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(fg_rule)),
+                ..container::Style::default()
+            })
+    };
+
+    // Split `Realizable NAV` numeric token from trailing `USDC` unit for crisp display hierarchy
+    let nav_full = fl.total_ice_realizable.display.trim();
+    let (nav_num, nav_unit) = nav_full
+        .rsplit_once(' ')
+        .map_or((nav_full, ""), |(n, u)| (n, u));
+
+    let in_transit_str = if fl.in_transit_usdc_display.is_empty() {
+        "0.00 USDC".to_owned()
+    } else {
+        fl.in_transit_usdc_display.clone()
+    };
+    let wave1_str = if fl.awaiting_wave1_usdc_display.is_empty() {
+        "0.00 USDC".to_owned()
+    } else {
+        fl.awaiting_wave1_usdc_display.clone()
+    };
+
+    // Full-bleed dark panorama header band (`ui-v3/fleet-1440.png`)
+    let distinct_chains = {
+        let mut c: Vec<&str> = fl.rows.iter().map(|r| r.chain.as_str()).collect();
+        c.sort_unstable();
+        c.dedup();
+        c.len().max(1)
+    };
+    let hero_right = row![
+        column![
+            text("Realizable NAV")
+                .size(11.5)
+                .font(font_sans())
+                .color(fg_sub),
+            row![
+                text(nav_num.to_owned())
+                    .size(34.0)
+                    .font(font_sans_medium())
+                    .color(fg_field),
+                text(nav_unit.to_owned())
+                    .size(12.5)
+                    .font(font_sans())
+                    .color(fg_sub),
+            ]
+            .spacing(6)
+            .align_y(Alignment::End),
+        ]
+        .spacing(2),
+        v_field_rule(),
+        column![
+            column![
+                text("Accounting mark")
+                    .size(11.0)
+                    .font(font_sans())
+                    .color(fg_sub),
+                text(fl.total_firn_mark.display.clone())
+                    .size(13.0)
+                    .font(font_mono())
+                    .color(fg_field),
+            ]
+            .spacing(1),
+            column![
+                text("Mark-to-exit gap")
+                    .size(11.0)
+                    .font(font_sans())
+                    .color(fg_sub),
+                text(format_mark_to_exit_gap_display(fl))
+                    .size(12.5)
+                    .font(font_mono())
+                    .color(fg_field),
+            ]
+            .spacing(1),
+        ]
+        .spacing(6),
+        v_field_rule(),
+        column![
+            column![
+                text("In transit (bridging)")
+                    .size(11.0)
+                    .font(font_sans())
+                    .color(fg_sub),
+                text(in_transit_str)
+                    .size(13.0)
+                    .font(font_mono())
+                    .color(to_iced(p.signal_core)),
+            ]
+            .spacing(1),
+            column![
+                text("Awaiting Wave 1")
+                    .size(11.0)
+                    .font(font_sans())
+                    .color(fg_sub),
+                text(wave1_str)
+                    .size(12.0)
+                    .font(font_mono())
+                    .color(fg_field.scale_alpha(0.86)),
+            ]
+            .spacing(1),
+        ]
+        .spacing(6),
+    ]
+    .spacing(18)
+    .align_y(Alignment::End);
+
+    let hero = column![
+        container(
+            row![
+                column![
+                    text("Portfolio Fleet")
+                        .size(36.0)
+                        .font(font_display())
+                        .color(fg_field),
+                    text(format!(
+                        "{} positions on {} chains · in-transit funds accounted separately",
+                        fl.total_count, distinct_chains
+                    ))
+                    .size(13.0)
+                    .font(font_sans())
+                    .color(fg_sub),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                hero_right,
+            ]
+            .spacing(24)
+            .align_y(Alignment::End),
+        )
+        .width(Length::Fill)
+        .padding(Padding {
+            top: 14.0,
+            right: 40.0,
+            bottom: 20.0,
+            left: 40.0,
+        })
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(field_bg)),
+            ..container::Style::default()
+        }),
+        container(text(""))
+            .width(Length::Fill)
+            .height(Length::Fixed(1.0))
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(accent_bottom)),
+                ..container::Style::default()
+            }),
+    ]
+    .width(Length::Fill);
+
+    // Count Nominal / Caution / Critical for scatter legend
+    let mut crit_count = 0_usize;
+    let mut caut_count = 0_usize;
+    let mut nom_count = 0_usize;
+    for r in &fl.rows {
+        if r.tone == StatusTone::Garnet || r.exit_gap_bps >= DEFAULT_MANDATE_CAP_BPS {
+            crit_count += 1;
+        } else if r.needs_attention {
+            caut_count += 1;
+        } else {
+            nom_count += 1;
+        }
+    }
+
+    let selected_row = app
+        .fleet_selected_row_id
+        .as_deref()
+        .and_then(|id| fl.rows.iter().find(|r| r.id == id))
+        .or_else(|| fl.rows.first());
+
+    // Log-scaled scatter dots (`hpm.fleet.gap-map`)
+    let max_raw = fl
+        .rows
+        .iter()
+        .map(|r| r.realizable_raw.max(1))
+        .max()
+        .unwrap_or(1);
+    let dots: Vec<GapMapDot> = fl
+        .rows
+        .iter()
+        .map(|r| {
+            let scaled = r.realizable_raw.max(0).saturating_mul(10_000) / max_raw;
+            let is_crit = r.tone == StatusTone::Garnet || r.exit_gap_bps >= DEFAULT_MANDATE_CAP_BPS;
+            let is_sel = selected_row.is_some_and(|s| s.id == r.id);
+            GapMapDot {
+                label: r.label.clone(),
+                size_scaled: u32::try_from(scaled.clamp(250, 9_800)).unwrap_or(5_000),
+                gap_bps: r.exit_gap_bps,
+                needs_attention: r.needs_attention,
+                is_critical: is_crit,
+                is_selected: is_sel,
+            }
+        })
+        .collect();
+
+    let legend = row![
+        text(format!("● Nominal ({nom_count})"))
+            .size(11.8)
+            .font(font_sans())
+            .color(to_iced(p.lagoon_ink)),
+        text(format!("△ Caution ({caut_count})"))
+            .size(11.8)
+            .font(font_sans())
+            .color(to_iced(p.saffron_ink)),
+        text(format!("◆ Critical ({crit_count})"))
+            .size(11.8)
+            .font(font_sans())
+            .color(to_iced(p.garnet_ink)),
+    ]
+    .spacing(18)
+    .align_y(Alignment::Center);
+
+    let mut scatter_col = column![
+        text("Exit friction across positions")
+            .size(16.5)
+            .font(font_sans_medium())
+            .color(ink_c),
+        section_rule(theme),
+        gap_map_canvas(&dots, theme),
+        legend,
+        text(format!(
+            "Positions plotted · {}  Realizable size on a log scale against exit friction; outliers above the 250 bps cap are labeled directly.",
+            fl.rows.len()
+        ))
+        .size(11.5)
+        .font(font_sans())
+        .color(ink3_c),
+    ]
+    .spacing(8)
+    .width(Length::FillPortion(17));
+
+    if let Some(sel) = selected_row {
+        let sel_id = sel.id.clone();
+        scatter_col = scatter_col
+            .push(section_rule(theme))
+            .push(
+                row![
+                    status_glyph(HpmDesktopApp::symbol_for_tone(sel.tone), theme, 15.0),
+                    text(sel.label.clone())
+                        .size(13.0)
+                        .font(font_sans_medium())
+                        .color(ink_c)
+                        .width(Length::Fill),
+                    column![
+                        text("Realizable exit")
+                            .size(11.0)
+                            .font(font_sans())
+                            .color(ink3_c),
+                        text(sel.ice_realizable.display.clone())
+                            .size(12.5)
+                            .font(font_mono())
+                            .color(ink_c),
+                    ]
+                    .spacing(1),
+                    column![
+                        text("Gap").size(11.0).font(font_sans()).color(ink3_c),
+                        text(format!("{} bps", sel.exit_gap_bps))
+                            .size(12.5)
+                            .font(font_mono())
+                            .color(ink_c),
+                    ]
+                    .spacing(1),
+                    button(
+                        text("Show selected row")
+                            .size(12.0)
+                            .font(font_sans_medium())
+                            .color(sig_ink),
+                    )
+                    .on_press(DesktopMessage::SelectFleetRow(sel_id))
+                    .padding([4, 6])
+                    .style(move |_t, _s| button::Style {
+                        background: None,
+                        text_color: sig_ink,
+                        border: Border::default(),
+                        ..button::Style::default()
+                    }),
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center),
+            )
+            .push(section_rule(theme));
+    }
+
+    // Right column: `Needs your review` exception queue (`ui-v3/fleet-1440.png` parity!)
+    let min_hf_text = fl.min_health_factor_bps.map_or_else(
+        || "—".to_owned(),
+        |bps| format_health_factor_bps(bps, app.snapshot.shell.locale),
+    );
+    let attention_rows: Vec<_> = fl.rows.iter().filter(|r| r.needs_attention).collect();
+    let shown_attn = attention_rows.len().min(4);
+
+    let mut exc_col = column![
+        row![
+            text("Needs your review")
+                .size(16.5)
+                .font(font_sans_medium())
+                .color(ink_c),
+            text(format!("{}", fl.needs_attention_count))
+                .size(16.5)
+                .font(font_sans_medium())
+                .color(if fl.needs_attention_count > 0 {
+                    to_iced(p.garnet_ink)
+                } else {
+                    to_iced(p.lagoon_ink)
+                }),
+            container(text("")).width(Length::Fill),
+            text(format!("{shown_attn} of {}", attention_rows.len()))
+                .size(11.5)
+                .font(font_sans())
+                .color(ink3_c),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        text(format!("Lowest health factor {min_hf_text}"))
+            .size(12.0)
+            .font(font_sans())
+            .color(ink2_c),
+        section_rule(theme),
+    ]
+    .spacing(6)
+    .width(Length::FillPortion(10));
+
+    if attention_rows.is_empty() {
+        exc_col = exc_col.push(
+            container(
+                text("All positions within 250 bps exit-gap mandate.")
+                    .size(13.0)
+                    .font(font_sans())
+                    .color(ink2_c),
+            )
+            .padding([12, 0]),
+        );
+    } else {
+        for ar in attention_rows.iter().take(4) {
+            let is_crit =
+                ar.tone == StatusTone::Garnet || ar.exit_gap_bps >= DEFAULT_MANDATE_CAP_BPS;
+            let tag_c = if is_crit {
+                to_iced(p.garnet_ink)
+            } else {
+                to_iced(p.saffron_ink)
+            };
+            let reason = ar
+                .attention_reason
+                .as_deref()
+                .unwrap_or("Exit friction above mandate");
+            exc_col = exc_col
+                .push(
+                    button(
+                        row![
+                            column![
+                                row![
+                                    status_glyph(
+                                        if is_crit {
+                                            GlacierSymbol::Critical
+                                        } else {
+                                            GlacierSymbol::Caution
+                                        },
+                                        theme,
+                                        13.5,
+                                    ),
+                                    text(if is_crit { "Critical" } else { "Caution" })
+                                        .size(11.8)
+                                        .font(font_sans_medium())
+                                        .color(tag_c),
+                                    text(ar.label.clone())
+                                        .size(12.5)
+                                        .font(font_sans_medium())
+                                        .color(ink_c),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                                text(format!("{} · {} · {reason}", ar.chain, ar.protocol))
+                                    .size(11.2)
+                                    .font(font_sans())
+                                    .color(ink3_c),
+                            ]
+                            .spacing(3)
+                            .width(Length::Fill),
+                            column![
+                                text(ar.ice_realizable.display.clone())
+                                    .size(12.2)
+                                    .font(font_mono())
+                                    .color(ink_c),
+                                text(format!("{} bps", ar.exit_gap_bps))
+                                    .size(11.2)
+                                    .font(font_mono())
+                                    .color(ink3_c),
+                            ]
+                            .spacing(2)
+                            .align_x(Alignment::End),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press(DesktopMessage::SelectFleetRow(ar.id.clone()))
+                    .width(Length::Fill)
+                    .padding([8, 2])
+                    .style(move |_t, status| {
+                        let hov =
+                            matches!(status, button::Status::Hovered | button::Status::Pressed);
+                        button::Style {
+                            background: if hov {
+                                Some(Background::Color(well_c.scale_alpha(0.6)))
+                            } else {
+                                None
+                            },
+                            text_color: ink_c,
+                            border: Border::default(),
+                            ..button::Style::default()
+                        }
+                    }),
+                )
+                .push(section_rule(theme));
+        }
+    }
+
+    let split_v_rule = container(text(""))
+        .width(Length::Fixed(1.0))
+        .height(Length::Fixed(310.0))
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(rule_c)),
+            ..container::Style::default()
+        });
+
+    let top_split = row![scatter_col, split_v_rule, exc_col]
+        .spacing(24)
+        .align_y(Alignment::Start)
+        .width(Length::Fill);
+
+    // Bottom-ruled minimal search input + flat tonal quick chips (`ui-v3/fleet-1440.png`!)
+    let search_input = text_input("Filter wallet, protocol, chain…", &fl.search_query)
+        .on_input(DesktopMessage::FleetSearchChanged)
+        .padding([6, 4])
+        .size(13.0)
+        .font(font_sans())
+        .style(move |_t, status| {
+            let focused = matches!(status, text_input::Status::Focused { .. });
+            text_input::Style {
+                background: Background::Color(Color::TRANSPARENT),
+                border: Border {
+                    color: if focused { sig_ink } else { ctrl_c },
+                    width: 0.0,
+                    radius: 0.0.into(),
+                },
+                icon: ink3_c,
+                placeholder: ink3_c,
+                value: ink_c,
+                selection: sig_wash,
+            }
+        })
+        .width(Length::Fixed(310.0));
+
+    let underlined_search = column![
+        search_input,
+        container(text(""))
+            .width(Length::Fixed(310.0))
+            .height(Length::Fixed(1.0))
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(ctrl_c)),
+                ..container::Style::default()
+            }),
+    ];
+
+    // Still Water table reorder freeze control
+    let still_water_btn: Element<'a, DesktopMessage> = if app.fleet_still_water_frozen {
+        ghost_chip_button(
+            format!(
+                "Still Water · {} moves pending · Apply",
+                app.fleet_pending_moves
+            ),
+            true,
+            DesktopMessage::FlushFleetPendingMoves,
+            theme,
+        )
+    } else {
+        ghost_chip_button(
+            "Freeze order",
+            false,
+            DesktopMessage::SetFleetStillWater(true),
+            theme,
+        )
+    };
+
+    let toolbar = column![
+        row![
+            text("All positions")
+                .size(16.5)
+                .font(font_sans_medium())
+                .color(ink_c),
+            underlined_search,
+            container(text("")).width(Length::Fill),
+            still_water_btn,
+            text(format!("{} positions matching filter", fl.rows.len()))
+                .size(11.8)
+                .font(font_sans())
+                .color(ink3_c),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center),
+        row![
+            ghost_chip_button(
+                "all chains",
+                fl.chain_filter.is_none(),
+                DesktopMessage::FleetChainFilter(None),
+                theme,
+            ),
+            ghost_chip_button(
+                "chain:base",
+                fl.chain_filter.as_deref() == Some("base"),
+                DesktopMessage::FleetChainFilter(Some("base".to_owned())),
+                theme,
+            ),
+            ghost_chip_button(
+                "chain:ethereum",
+                fl.chain_filter.as_deref() == Some("ethereum"),
+                DesktopMessage::FleetChainFilter(Some("ethereum".to_owned())),
+                theme,
+            ),
+            ghost_chip_button(
+                "chain:arbitrum",
+                fl.chain_filter.as_deref() == Some("arbitrum"),
+                DesktopMessage::FleetChainFilter(Some("arbitrum".to_owned())),
+                theme,
+            ),
+            container(text("")).width(Length::Fill),
+            ghost_chip_button(
+                "Realizable exit ↓",
+                fl.sort_by == FleetSortBy::RealizableDesc,
+                DesktopMessage::FleetSort(FleetSortBy::RealizableDesc),
+                theme,
+            ),
+            ghost_chip_button(
+                "Gap ↓",
+                fl.sort_by == FleetSortBy::ExitGapDesc,
+                DesktopMessage::FleetSort(FleetSortBy::ExitGapDesc),
+                theme,
+            ),
+            ghost_chip_button(
+                "HF ↑",
+                fl.sort_by == FleetSortBy::HealthFactorAsc,
+                DesktopMessage::FleetSort(FleetSortBy::HealthFactorAsc),
+                theme,
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(10);
+
+    // Virtualized Still Water Ledger Wall (`hpm.fleet.table`) with shared Log Exit-Gap Ruler!
+    let total_visible = fl.rows.len();
+    let start = app
+        .fleet_window_start
+        .min(total_visible.saturating_sub(DEFAULT_FLEET_WINDOW_ROWS));
+    let end = (start + DEFAULT_FLEET_WINDOW_ROWS).min(total_visible);
+    let slice = fl.rows.get(start..end).unwrap_or(&[]);
+
+    let mut table = column![
+        section_rule(theme),
+        row![
+            text("Position")
+                .size(11.8)
+                .font(font_sans_medium())
+                .color(ink2_c)
+                .width(Length::FillPortion(3)),
+            text("Chain / protocol")
+                .size(11.8)
+                .font(font_sans_medium())
+                .color(ink2_c)
+                .width(Length::FillPortion(2)),
+            text("Mark (USDC)")
+                .size(11.8)
+                .font(font_sans_medium())
+                .color(ink2_c)
+                .width(Length::FillPortion(2)),
+            text("Realizable exit ↓")
+                .size(11.8)
+                .font(font_sans_medium())
+                .color(ink2_c)
+                .width(Length::FillPortion(2)),
+            text("Exit gap (1bp–100%)")
+                .size(11.2)
+                .font(font_mono())
+                .color(ink3_c)
+                .width(Length::Fixed(164.0)),
+            text("HF")
+                .size(11.8)
+                .font(font_sans_medium())
+                .color(ink2_c)
+                .width(Length::Fixed(52.0)),
+            text("Risk")
+                .size(11.8)
+                .font(font_sans_medium())
+                .color(ink2_c)
+                .width(Length::Fixed(98.0)),
+        ]
+        .spacing(10)
+        .padding([10, 8]),
+        section_rule(theme),
+    ]
+    .spacing(0);
+
+    let sel_wash = to_iced(p.signal_wash).scale_alpha(if theme.is_dark() { 0.45 } else { 0.55 });
+    let sel_accent = to_iced(p.signal_ink);
+    for r in slice {
+        let is_sel = selected_row.is_some_and(|s| s.id == r.id);
+        let left_bar_c = if is_sel {
+            sel_accent
+        } else {
+            Color::TRANSPARENT
+        };
+        let is_crit = r.tone == StatusTone::Garnet || r.exit_gap_bps >= DEFAULT_MANDATE_CAP_BPS;
+
+        let row_btn = button(
+            row![
+                container(text(""))
+                    .width(Length::Fixed(3.0))
+                    .height(Length::Fixed(32.0))
+                    .style(move |_t| container::Style {
+                        background: Some(Background::Color(left_bar_c)),
+                        ..container::Style::default()
+                    }),
+                row![
+                    status_glyph(HpmDesktopApp::symbol_for_tone(r.tone), theme, 15.0),
+                    text(r.label.clone())
+                        .size(13.0)
+                        .font(font_sans_medium())
+                        .color(ink_c),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Length::FillPortion(3)),
+                column![
+                    text(r.chain.clone())
+                        .size(12.2)
+                        .font(font_sans())
+                        .color(ink_c),
+                    text(r.protocol.clone())
+                        .size(11.2)
+                        .font(font_sans())
+                        .color(ink3_c),
+                ]
+                .spacing(1)
+                .width(Length::FillPortion(2)),
+                text(r.firn_mark.display.clone())
+                    .size(12.5)
+                    .font(font_mono())
+                    .color(ink2_c)
+                    .width(Length::FillPortion(2)),
+                text(r.ice_realizable.display.clone())
+                    .size(12.5)
+                    .font(font_mono())
+                    .color(ink_c)
+                    .width(Length::FillPortion(2)),
+                row![
+                    log_exit_gap_ruler_inline(r.exit_gap_bps, DEFAULT_MANDATE_CAP_BPS, theme, 98.0),
+                    text(format!("{} bp", r.exit_gap_bps))
+                        .size(11.2)
+                        .font(font_mono())
+                        .color(if is_crit {
+                            to_iced(p.garnet_ink)
+                        } else {
+                            ink2_c
+                        }),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .width(Length::Fixed(164.0)),
+                text(r.health_factor_display.clone())
+                    .size(12.2)
+                    .font(font_mono())
+                    .color(ink_c)
+                    .width(Length::Fixed(52.0)),
+                container(status_badge(
+                    HpmDesktopApp::symbol_for_tone(r.tone),
+                    if is_crit {
+                        "Critical"
+                    } else if r.needs_attention {
+                        "Review"
+                    } else {
+                        "Nominal"
+                    },
+                    map_status_tone(r.tone),
+                    theme,
+                ))
+                .width(Length::Fixed(98.0)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .on_press(DesktopMessage::SelectFleetRow(r.id.clone()))
+        .width(Length::Fill)
+        .padding([7, 4])
+        .style(move |_t, status| {
+            let hov = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            // Under Still Water freeze, suppress hover wash jitter while reading values in place
+            button::Style {
+                background: if is_sel {
+                    Some(Background::Color(sel_wash))
+                } else if hov && !app.fleet_still_water_frozen {
+                    Some(Background::Color(well_c.scale_alpha(0.55)))
+                } else {
+                    None
+                },
+                text_color: ink_c,
+                border: Border::default(),
+                ..button::Style::default()
+            }
+        });
+
+        table = table.push(row_btn).push(section_rule(theme));
+    }
+
+    let window_footer = row![
+        text(format!(
+            "Showing rows {}–{} of {} filtered ({} total) · shared log exit-gap scale 1bp–100%",
+            if total_visible == 0 { 0 } else { start + 1 },
+            end,
+            total_visible,
+            fl.total_count
+        ))
+        .size(11.2)
+        .font(font_mono())
+        .color(ink3_c),
+        container(text("")).width(Length::Fill),
+        ghost_chip_button(
+            "Prev",
+            false,
+            DesktopMessage::FleetWindowStep(
+                -isize::try_from(DEFAULT_FLEET_WINDOW_ROWS).unwrap_or(20)
+            ),
+            theme,
+        ),
+        ghost_chip_button(
+            "Next",
+            false,
+            DesktopMessage::FleetWindowStep(
+                isize::try_from(DEFAULT_FLEET_WINDOW_ROWS).unwrap_or(20)
+            ),
+            theme,
+        ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let body = container(
+        column![
+            top_split,
+            section_rule(theme),
+            toolbar,
+            table,
+            window_footer
+        ]
+        .spacing(18)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding(Padding {
+        top: 22.0,
+        right: 40.0,
+        bottom: 36.0,
+        left: 40.0,
+    });
+
+    column![sub_bar, hero, body].width(Length::Fill).into()
+}
+
+/// Formats the fleet-wide mark-to-exit friction gap (`realizable − mark`) using exact integer
+/// arithmetic, preserving locale grouping, Unicode minus (`U+2212`), and [`PrivacyMode`].
+fn format_mark_to_exit_gap_display(fl: &FleetSlice) -> String {
+    let ice = &fl.total_ice_realizable;
+    let firn = &fl.total_firn_mark;
+    if ice.decimals == firn.decimals
+        && ice.unit == firn.unit
+        && let (Ok(ice_raw), Ok(firn_raw)) = (
+            ice.raw_signed.parse::<i128>(),
+            firn.raw_signed.parse::<i128>(),
+        )
+        && let Some(gap_raw) = ice_raw.checked_sub(firn_raw)
+    {
+        let privacy =
+            if ice.privacy == PrivacyMode::Redacted || firn.privacy == PrivacyMode::Redacted {
+                PrivacyMode::Redacted
+            } else {
+                PrivacyMode::Visible
+            };
+        let display_decimals = if ice.decimals >= 18 {
+            4
+        } else {
+            ice.decimals.min(2)
+        };
+        let formatted = format_amount_i128(
+            gap_raw,
+            AmountFormatSpec {
+                raw_decimals: ice.decimals,
+                display_decimals,
+                locale: ice.locale,
+                sign: SignDisplay::ExplicitPlus,
+                privacy,
+                rounding: TruncateMode::TowardZero,
+                unit: ice.unit.as_str(),
+            },
+        );
+        return format!("{} bps · {}", fl.aggregate_exit_gap_bps, formatted.display);
+    }
+    format!("{} bps", fl.aggregate_exit_gap_bps)
+}
+
+#[cfg(test)]
+mod tests {
+    use hpm_app_core::{AppCommand, AppCore, Locale, PrivacyMode, TestHarnessConfig};
+
+    use super::format_mark_to_exit_gap_display;
+
+    #[test]
+    fn mark_to_exit_gap_computes_signed_friction_not_24h_delta() {
+        let mut core = AppCore::with_fixture_demo(TestHarnessConfig::default());
+        let fleet_en = core.snapshot().fleet.clone();
+        assert_eq!(
+            format_mark_to_exit_gap_display(&fleet_en),
+            "38 bps · \u{2212}1,673.61 USDC"
+        );
+        assert_ne!(fleet_en.delta_24h_display, "\u{2212}1,673.61 USDC");
+
+        let _ = core.dispatch(AppCommand::SetLocale {
+            locale: Locale::DeCh,
+        });
+        assert_eq!(
+            format_mark_to_exit_gap_display(&core.snapshot().fleet),
+            "38 bps · \u{2212}1\u{2019}673.61 USDC"
+        );
+
+        let _ = core.dispatch(AppCommand::SetPrivacyMode {
+            privacy: PrivacyMode::Redacted,
+        });
+        assert_eq!(
+            format_mark_to_exit_gap_display(&core.snapshot().fleet),
+            "38 bps · \u{2022}\u{2022}\u{2022}\u{2022} USDC"
+        );
+
+        let mut mismatched = fleet_en;
+        mismatched.total_firn_mark.unit = String::from("ETH");
+        assert_eq!(format_mark_to_exit_gap_display(&mismatched), "38 bps");
+    }
+}

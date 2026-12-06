@@ -1,0 +1,647 @@
+import AppKit
+import HpmGlacierKit
+import SwiftUI
+
+/// Primary macOS shell featuring:
+/// - **4 unified primary destinations** (`Review`, `Positions`, `Score`, `Protection`) + `Cmd+K` Search
+/// - **Trimmed 4-item unified toolbar** (Title, non-overflowable Snapshot Pin, `Cmd+K`, Inspector toggle;
+///   Appearance / `CVD+` / Locale live in `CommandMenu("View")` — zero toolbar pill spam!)
+/// - **Responsive width classes**:
+///   - `>= 1440pt`: Sidebar + inline Inspector open side by side
+///   - `1180–1439pt`: Sidebar auto-hides whenever Inspector opens (`~920pt` canvas at `1280pt`)
+///   - `< 1180pt`: Overlay Inspector dismissed via backdrop tap or `Esc`
+/// - Strictly honors the Two-Layer Material Boundary (SPEC-16 §3.1): explicit `.glassEffect` reserved
+///   exclusively for `Cmd+K` palette inside `GlassEffectContainer`.
+struct MacShellView: View {
+    @Environment(\.glacierTheme) private var theme
+    @Environment(\.openWindow) private var openWindow
+    @Bindable var store: HpmCoreStore
+
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var windowWidth: CGFloat = 1440
+
+    private var isOverlayInspectorWidth: Bool {
+        windowWidth < 1180
+    }
+
+    private var isMediumDesktopWidth: Bool {
+        windowWidth >= 1180 && windowWidth < 1440
+    }
+
+    private var inlineInspectorBinding: Binding<Bool> {
+        Binding(
+            get: { store.shell.inspectorVisible && !isOverlayInspectorWidth },
+            set: { desired in
+                if desired != store.shell.inspectorVisible {
+                    store.dispatch(.toggleInspector)
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .trailing) {
+                NavigationSplitView(columnVisibility: $columnVisibility) {
+                    sidebar
+                        .navigationSplitViewColumnWidth(min: 216, ideal: 236, max: 260)
+                } detail: {
+                    detailWorkbench(for: store.shell.selectedRoute)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(theme.canvas)
+                }
+                .inspector(isPresented: inlineInspectorBinding) {
+                    MacInspectorView(store: store)
+                        .inspectorColumnWidth(min: 320, ideal: 356, max: 420)
+                }
+                // Strictly 4 unified toolbar items: (1) Title, (2) Non-overflowable Snapshot Pin, (3) Cmd+K, (4) Inspector
+                .toolbar(id: "hpm.main.toolbar") {
+                    ToolbarItem(id: "hpm.snapshot-pin", placement: .navigation) {
+                        SnapshotPinPill(
+                            chainLabel: store.shell.pinnedChainLabel,
+                            blockNumber: store.shell.pinnedBlock,
+                            ageSeconds: store.shell.pinnedBlockAgeSecs,
+                            connectivity: store.shell.connectivity,
+                            isRefreshing: store.shell.isRefreshing,
+                            locale: store.shell.locale
+                        )
+                    }
+                    .customizationBehavior(.disabled)
+
+                    ToolbarItem(id: "hpm.search-palette", placement: .primaryAction) {
+                        Button {
+                            store.dispatch(.setCommandPalette(true))
+                        } label: {
+                            Label("Search", systemImage: "magnifyingglass")
+                        }
+                        .help("Open Command Palette (Cmd+K)")
+                    }
+                    .customizationBehavior(.disabled)
+
+                    ToolbarItem(id: "hpm.inspector-toggle", placement: .primaryAction) {
+                        Button {
+                            store.dispatch(.toggleInspector)
+                        } label: {
+                            Label("Inspector", systemImage: "sidebar.right")
+                        }
+                        .help("Toggle Inspector (Cmd+I)")
+                    }
+                    .customizationBehavior(.disabled)
+                }
+                .navigationTitle(store.shell.selectedRoute.title)
+
+                // Overlay Inspector for narrow windows (< 1180pt) with backdrop tap & Esc dismiss
+                if isOverlayInspectorWidth && store.shell.inspectorVisible {
+                    Color.black.opacity(0.24)
+                        .ignoresSafeArea()
+                        .onTapGesture { store.dispatch(.toggleInspector) }
+
+                    MacInspectorView(store: store, showCloseButton: true)
+                        .frame(width: 348)
+                        .frame(maxHeight: .infinity)
+                        .shadow(color: Color.black.opacity(theme.colorScheme == .dark ? 0.45 : 0.16), radius: 18, x: -6, y: 0)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                        .zIndex(2)
+                }
+
+                // Floating Cmd+K Command Palette (ONLY explicit `.glassEffect` container!)
+                if store.shell.commandPalettePresented {
+                    Color.black.opacity(0.24)
+                        .ignoresSafeArea()
+                        .onTapGesture { store.dispatch(.setCommandPalette(false)) }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .zIndex(3)
+
+                    MacCommandPaletteView(store: store)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                        .zIndex(4)
+                }
+
+                // Non-monetary transient toast bar
+                if let toast = store.shell.lastToastMessage {
+                    VStack {
+                        Spacer()
+                        HStack(spacing: GlacierSpacing.xs) {
+                            GlacierStatusGlyphView(.succeeded, size: 14)
+                            Text(toast)
+                                .glacierText(.label)
+                                .foregroundStyle(theme.ink)
+                            Button("Dismiss") { store.dispatch(.clearToast) }
+                                .glacierText(.axisTick)
+                                .foregroundStyle(theme.signalInk)
+                                .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, GlacierSpacing.md)
+                        .padding(.vertical, 10)
+                        .glacierChrome(.floatingPill, cornerRadius: GlacierRadius.pill)
+                        .padding(.bottom, GlacierSpacing.md)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .zIndex(5)
+                }
+            }
+            .onAppear {
+                windowWidth = geo.size.width
+                applyResponsiveWidthPolicy(width: geo.size.width, inspectorOpen: store.shell.inspectorVisible)
+            }
+            .onChange(of: geo.size.width) { _, newWidth in
+                windowWidth = newWidth
+                applyResponsiveWidthPolicy(width: newWidth, inspectorOpen: store.shell.inspectorVisible)
+            }
+            .onChange(of: store.shell.inspectorVisible) { _, open in
+                applyResponsiveWidthPolicy(width: windowWidth, inspectorOpen: open)
+            }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { store.handoff.isSheetPresented },
+                set: { store.dispatch(.presentSigningSheet($0)) }
+            )
+        ) {
+            MacHandoffToPhoneSheet(store: store)
+                .glacierThemed(
+                    schemeOverride: store.shell.themeMode.preferredColorScheme,
+                    contrastOverride: store.shell.contrastMode,
+                    cvdOverride: store.shell.cvdMode,
+                    disableMotion: store.testConfig.disableMotion,
+                    motionPhase: store.testConfig.motionPhase
+                )
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { store.shell.onboardingSheetPresented },
+                set: { store.dispatch(.setOnboardingPresented($0)) }
+            )
+        ) {
+            OnboardingSheetView(
+                stage: store.shell.onboardingStage,
+                hpmLink: store.handoff.hpmLink,
+                onSelectStage: { store.dispatch(.setOnboardingStage($0)) },
+                onSubmitWatchAddress: { addr in
+                    store.dispatch(.updateHistoryAddress(addr))
+                    store.dispatch(.selectRoute(.history))
+                },
+                onCompleteDemo: {
+                    store.dispatch(.setOnboardingPresented(false))
+                    store.dispatch(.selectRoute(.review))
+                },
+                onOpenQrPairing: {
+                    store.dispatch(.setOnboardingPresented(false))
+                    store.dispatch(.presentSigningSheet(true))
+                },
+                onDismiss: {
+                    store.dispatch(.setOnboardingPresented(false))
+                }
+            )
+            .frame(width: 560, height: 560)
+            .glacierThemed(
+                schemeOverride: store.shell.themeMode.preferredColorScheme,
+                contrastOverride: store.shell.contrastMode,
+                cvdOverride: store.shell.cvdMode,
+                disableMotion: store.testConfig.disableMotion,
+                motionPhase: store.testConfig.motionPhase
+            )
+        }
+    }
+
+    /// Enforces the 3 Fable 5.2 responsive desktop width classes (`>=1440`, `1180–1439`, `<1180`).
+    private func applyResponsiveWidthPolicy(width: CGFloat, inspectorOpen: Bool) {
+        if width >= 1440 {
+            columnVisibility = .all
+        } else if width >= 1180 {
+            columnVisibility = inspectorOpen ? .detailOnly : .all
+        }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Brand mark lockup (alpine-peak poppy/plum brand ink — strictly non-interactive!)
+            HStack(spacing: GlacierSpacing.xs) {
+                GlacierStatusGlyphView(.brandAlpinePeak, size: 22, color: theme.glacier)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Glacier")
+                        .glacierText(.title)
+                        .foregroundStyle(theme.ink)
+                    Text(store.shell.isFixtureDemoMode ? "Fixture · Read-Only" : "Zero-Custody Desk")
+                        .glacierText(.axisTick)
+                        .foregroundStyle(theme.ink3)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, GlacierSpacing.md)
+            .padding(.vertical, GlacierSpacing.sm)
+
+            // 4 unified primary destinations + inline sub-routes (preserving every `hpm.shell.nav-*` ID!)
+            List {
+                ForEach(GlacierPrimaryDestination.allCases) { destination in
+                    Section(destination.title) {
+                        ForEach(destination.routes) { route in
+                            let selected = store.shell.selectedRoute == route
+                            Button {
+                                store.dispatch(.selectRoute(route))
+                            } label: {
+                                HStack(spacing: GlacierSpacing.xs) {
+                                    GlacierStatusGlyphView(
+                                        route.symbol,
+                                        size: theme.isCvdPlus ? 18 : 15,
+                                        color: selected ? theme.signalInk : nil
+                                    )
+                                    Text(route.title)
+                                        .glacierText(selected ? .bodySemibold : .body)
+                                        .foregroundStyle(theme.ink)
+                                    Spacer()
+                                    if route == .sentinel && store.shell.unreadSentinelCount > 0 {
+                                        Text("\(store.shell.unreadSentinelCount)")
+                                            .glacierText(.axisTick)
+                                            .foregroundStyle(theme.garnetInk)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(theme.garnetWash))
+                                    } else if route == .sagas && !store.sagas.activeSagas.isEmpty {
+                                        Text("\(store.sagas.activeSagas.count)")
+                                            .glacierText(.axisTick)
+                                            .foregroundStyle(theme.signalInk)
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .frame(minHeight: 28)
+                                .background(
+                                    RoundedRectangle(cornerRadius: GlacierRadius.badge, style: .continuous)
+                                        .fill(selected ? theme.signalWash : .clear)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("hpm.shell.nav-\(route.rawValue)")
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            .scrollContentBackground(theme.prefersOpaqueChrome ? .hidden : .automatic)
+
+            // Calm sidebar footer with alert-pipeline heartbeat status & setup button
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    if theme.isCvdPlus {
+                        badge("CVD+")
+                    }
+                    if theme.isIncreasedContrast {
+                        badge("HC · Opaque")
+                    }
+                    badge(store.usingNativeFfi ? "UniFFI" : "RPC Local")
+                    Spacer()
+                    Button("Setup") {
+                        store.dispatch(.setOnboardingPresented(true))
+                    }
+                    .glacierText(.axisTick)
+                    .foregroundStyle(theme.signalInk)
+                    .buttonStyle(.plain)
+                }
+                Text("Zero private keys held (INV-CLI-06)")
+                    .glacierText(.axisTick)
+                    .foregroundStyle(theme.ink3)
+            }
+            .padding(GlacierSpacing.sm)
+            .glacierHairlineTop()
+        }
+        .background(theme.prefersOpaqueChrome ? theme.well : .clear)
+        .accessibilityIdentifier("hpm.shell.nav-sidebar")
+    }
+
+    private func badge(_ text: String) -> some View {
+        Text(text)
+            .glacierText(.axisTick)
+            .foregroundStyle(theme.ink2)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(RoundedRectangle(cornerRadius: 4).fill(theme.surface))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(theme.lineControl, lineWidth: 1))
+    }
+
+    @ViewBuilder
+    func detailWorkbench(for route: HpmRoute) -> some View {
+        switch route {
+        case .review:
+            ReviewDeskView(store: store)
+        case .railMap:
+            RailMapWorkbenchView(store: store)
+        case .strata:
+            StrataWorkbenchView(store: store)
+        case .fleet:
+            FleetWorkbenchView(store: store)
+        case .history:
+            HistoryWorkbenchView(store: store)
+        case .score:
+            ScoreWorkbenchView(store: store)
+        case .sentinel:
+            SentinelShieldView(store: store)
+        case .sagas:
+            SagaTrackerView(store: store)
+        }
+    }
+}
+
+/// Multi-window detached workbench root.
+struct MacDetachedWorkbenchView: View {
+    @Environment(\.glacierTheme) private var theme
+    let store: HpmCoreStore
+    let route: HpmRoute
+
+    var body: some View {
+        Group {
+            switch route {
+            case .review: ReviewDeskView(store: store)
+            case .railMap: RailMapWorkbenchView(store: store)
+            case .strata: StrataWorkbenchView(store: store)
+            case .fleet: FleetWorkbenchView(store: store)
+            case .history: HistoryWorkbenchView(store: store)
+            case .score: ScoreWorkbenchView(store: store)
+            case .sentinel: SentinelShieldView(store: store)
+            case .sagas: SagaTrackerView(store: store)
+            }
+        }
+        .background(theme.canvas)
+        .navigationTitle("Glacier · \(route.title)")
+    }
+}
+
+/// Floating `Cmd+K` Command Palette (`hpm.shell.command-palette`).
+/// Strictly read-only navigation & safe preferences — NEVER 1-keystroke blind execution!
+/// Uses the sole explicit `.glassEffect` container on macOS 26 (`GlassEffectContainer`).
+struct MacCommandPaletteView: View {
+    @Environment(\.glacierTheme) private var theme
+    let store: HpmCoreStore
+    @State private var query: String = ""
+
+    private struct PaletteItem: Identifiable {
+        let id: String
+        let title: String
+        let subtitle: String
+        let symbol: GlacierSymbol
+        let shortcut: String?
+        let perform: () -> Void
+    }
+
+    private var items: [PaletteItem] {
+        var all: [PaletteItem] = HpmRoute.allCases.map { route in
+            PaletteItem(
+                id: "route-\(route.rawValue)",
+                title: "Go to \(route.title)",
+                subtitle: route.primaryDestination.title,
+                symbol: route.symbol,
+                shortcut: "Cmd+\(route.keyboardIndex)"
+            ) {
+                store.dispatch(.selectRoute(route))
+            }
+        }
+        all.append(contentsOf: store.fleet.rows.map { row in
+            PaletteItem(
+                id: "pos-\(row.id)",
+                title: row.name,
+                subtitle: "\(row.protocolName) · \(row.chainName) · gap \(row.exitGapBps) bps",
+                symbol: row.statusSymbol,
+                shortcut: nil
+            ) {
+                store.dispatch(.selectFleetRow(row.id))
+                store.dispatch(.selectRoute(.fleet))
+            }
+        })
+        all.append(contentsOf: ReviewSlice.ReviewScenarioPreset.allCases.map { preset in
+            PaletteItem(
+                id: "scenario-\(preset.rawValue)",
+                title: "Review Scenario: \(preset.rawValue)",
+                subtitle: "Deterministic simulation preset",
+                symbol: preset == .criticalHazard || preset == .expired ? .critical : (preset == .cautionDigest || preset == .ttlExpiring ? .caution : .finalSealed),
+                shortcut: nil
+            ) {
+                store.dispatch(.selectReviewScenario(preset))
+                store.dispatch(.selectRoute(.review))
+            }
+        })
+        all.append(
+            PaletteItem(
+                id: "act-onboarding",
+                title: "Open First-Run Setup (<60s)",
+                subtitle: "Demo / Watch-only / Local Bonjour / QR pairing",
+                symbol: .live,
+                shortcut: nil
+            ) {
+                store.dispatch(.setCommandPalette(false))
+                store.dispatch(.setOnboardingPresented(true))
+            }
+        )
+        all.append(
+            PaletteItem(
+                id: "act-privacy",
+                title: store.shell.privacyMode.isRedacted ? "Reveal financial amounts" : "Redact financial amounts (••••)",
+                subtitle: "Safe preference",
+                symbol: .incomplete,
+                shortcut: "Cmd+Shift+P"
+            ) {
+                store.dispatch(.togglePrivacy)
+                store.dispatch(.setCommandPalette(false))
+            }
+        )
+        all.append(
+            PaletteItem(
+                id: "act-cvd",
+                title: store.shell.cvdMode == .plus ? "Switch CVD+ off" : "Enable CVD+ palette & patterns",
+                subtitle: "Accessibility",
+                symbol: .succeeded,
+                shortcut: nil
+            ) {
+                store.dispatch(.setCvd(store.shell.cvdMode == .plus ? .off : .plus))
+                store.dispatch(.setCommandPalette(false))
+            }
+        )
+        all.append(
+            PaletteItem(
+                id: "act-resim",
+                title: "Jump to Review & run fresh REVM simulation",
+                subtitle: "Signing always remains gated",
+                symbol: .simulated,
+                shortcut: "Cmd+Shift+Enter"
+            ) {
+                store.dispatch(.runLocalSimulation)
+                store.dispatch(.selectRoute(.review))
+            }
+        )
+
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return all }
+        return all.filter { $0.title.lowercased().contains(q) || $0.subtitle.lowercased().contains(q) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: GlacierSpacing.xs) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(theme.ink3)
+                TextField("Jump to route, position, scenario (e.g. pendle, hazard)…", text: $query)
+                    .glacierText(.bodyLg)
+                    .textFieldStyle(.plain)
+                Button("Esc") {
+                    store.dispatch(.setCommandPalette(false))
+                }
+                .glacierText(.axisTick)
+                .foregroundStyle(theme.ink3)
+                .buttonStyle(.plain)
+                .keyboardShortcut(.escape, modifiers: [])
+            }
+            .padding(GlacierSpacing.md)
+
+            Divider().overlay(theme.lineHair)
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(items) { item in
+                        Button(action: item.perform) {
+                            HStack(spacing: GlacierSpacing.sm) {
+                                GlacierStatusGlyphView(item.symbol, size: 15)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.title)
+                                        .glacierText(.bodyMedium)
+                                        .foregroundStyle(theme.ink)
+                                    Text(item.subtitle)
+                                        .glacierText(.axisTick)
+                                        .foregroundStyle(theme.ink3)
+                                }
+                                Spacer()
+                                if let shortcut = item.shortcut {
+                                    Text(shortcut)
+                                        .glacierText(.axisTick)
+                                        .foregroundStyle(theme.ink3)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(RoundedRectangle(cornerRadius: 4).fill(theme.well))
+                                }
+                            }
+                            .padding(.horizontal, GlacierSpacing.md)
+                            .padding(.vertical, 9)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 6)
+            }
+            .frame(maxHeight: 340)
+        }
+        .frame(width: 540)
+        .glacierChrome(.commandPalette, cornerRadius: GlacierRadius.panel)
+        .accessibilityIdentifier("hpm.shell.command-palette")
+    }
+}
+
+/// 340pt Menu Bar Extra live portfolio & Sentinel heartbeat popover (`hpm.shell.menubar-popover`).
+struct MacMenuBarPopoverView: View {
+    @Environment(\.glacierTheme) private var theme
+    let store: HpmCoreStore
+
+    var body: some View {
+        let sev = store.sentinel.highestSeverity
+        let shieldSym: GlacierSymbol = sev >= 3 ? .critical : (sev >= 1 ? .caution : .succeeded)
+        let shieldLabel = sev >= 3 ? "Threat · Base 200ms" : (sev >= 1 ? "1 Caution" : "Shield Nominal")
+
+        VStack(alignment: .leading, spacing: GlacierSpacing.sm) {
+            HStack {
+                GlacierStatusGlyphView(.brandAlpinePeak, size: 18, color: theme.glacier)
+                Text("Glacier Ledger")
+                    .glacierText(.bodySemibold)
+                    .foregroundStyle(theme.ink)
+                Spacer()
+                StatusPillView(symbol: shieldSym, label: shieldLabel, compact: true)
+            }
+
+            PipelineHeartbeatPill(heartbeat: store.sentinel.pipelineHeartbeat)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Net realizable exit")
+                    .glacierText(.axisTick)
+                    .foregroundStyle(theme.ink3)
+                FormattedAmountText(
+                    rawUnits: store.fleet.totalRealizableUnits,
+                    scale: 2,
+                    symbol: store.fleet.baseCurrency,
+                    locale: store.shell.locale,
+                    redacted: store.shell.privacyMode.isRedacted,
+                    role: .figure
+                )
+                .glacierLiveNumeric(value: store.fleet.totalRealizableUnits)
+                FormattedAmountText(
+                    rawUnits: store.fleet.totalDelta24hUnits,
+                    scale: 2,
+                    symbol: store.fleet.baseCurrency,
+                    showPlus: true,
+                    locale: store.shell.locale,
+                    redacted: store.shell.privacyMode.isRedacted,
+                    role: .hash
+                )
+                if store.fleet.inTransitUnits > 0 {
+                    Text("+ \(store.shell.privacyMode.isRedacted ? "••••" : store.fleet.inTransitUsdcDisplay) in bridge transit")
+                        .glacierText(.axisTick)
+                        .foregroundStyle(theme.signalInk)
+                }
+            }
+            .padding(GlacierSpacing.sm)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glacierDataSurface(.e1SeatedFocalCard, cornerRadius: GlacierRadius.input)
+
+            if let saga = store.sagas.activeSagas.first {
+                HStack(spacing: GlacierSpacing.xs) {
+                    GlacierStatusGlyphView(.bridgeAttested, size: 14)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("\(saga.bridgeProtocol) · \(saga.compactRoute)")
+                            .glacierText(.label)
+                            .foregroundStyle(theme.ink)
+                        Text("\(saga.currentConfirmations)/\(saga.targetConfirmations) \(saga.dstChainLabel) · \(saga.phase.rawValue)")
+                            .glacierText(.axisTick)
+                            .foregroundStyle(theme.ink3)
+                    }
+                    Spacer()
+                    Text(GlacierNumberFormatter.formatCountdown(seconds: saga.etaP50Secs))
+                        .glacierText(.hash)
+                        .foregroundStyle(theme.signalInk)
+                }
+                .padding(.vertical, 4)
+            }
+
+            Divider().overlay(theme.lineHair)
+
+            HStack(spacing: GlacierSpacing.xs) {
+                Button {
+                    NSApp.activate(ignoringOtherApps: true)
+                    store.dispatch(.selectRoute(.review))
+                } label: {
+                    Text("Open Review Desk")
+                        .glacierText(.labelSemibold)
+                        .foregroundStyle(theme.onAction)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.action))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    store.dispatch(.togglePrivacy)
+                } label: {
+                    Text(store.shell.privacyMode.isRedacted ? "Reveal" : "Hide ••••")
+                        .glacierText(.label)
+                        .foregroundStyle(theme.ink)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.well))
+                        .overlay(RoundedRectangle(cornerRadius: GlacierRadius.badge).strokeBorder(theme.lineControl, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(GlacierSpacing.md)
+        .frame(width: 340)
+        .background(theme.surface)
+        .accessibilityIdentifier("hpm.shell.menubar-popover")
+    }
+}

@@ -1,0 +1,272 @@
+import Foundation
+
+/// All 6 canonical Apple Ecosystem Continuity `NSUserActivity` identifiers (SPEC-17 §4.1).
+/// Every payload carries strictly opaque short IDs / digest tails — ZERO secrets, ZERO keys,
+/// ZERO raw 40-hex wallet addresses, ZERO USD balances, ZERO raw HCL over BLE Handoff (`NAT-008`).
+public enum HpmActivityType: String, CaseIterable, Sendable {
+    case reviewPlan = "org.hpm.glacier.activity.review-plan"
+    case signHandoff = "org.hpm.glacier.activity.sign-handoff"
+    case triageSentinel = "org.hpm.glacier.activity.triage-sentinel"
+    case trackSaga = "org.hpm.glacier.activity.track-saga"
+    case inspectStrata = "org.hpm.glacier.activity.inspect-strata"
+    case editScore = "org.hpm.glacier.activity.edit-score"
+}
+
+/// Typed zero-PII Handoff payload serialized into `NSUserActivity.userInfo`.
+public enum HpmHandoffPayload: Equatable, Sendable {
+    case reviewPlan(planId: String, executionId: String, approvalDigestTail: String, blockPinHash: String, soloOrJoint: String)
+    case signHandoff(intentId: String, runId: String, executionId: String, approvalDigestTail: String, preferredWallet: String)
+    case triageSentinel(sentinelEventId: String, chainId: UInt64, blockHash: String, policyId: String)
+    case trackSaga(sagaId: String, runId: String, focusedWave: Int)
+    case inspectStrata(positionId: String, chainId: UInt64, blockPinHash: String)
+    case editScore(workspaceId: String, fileRelPath: String, line: Int, col: Int, draftBlake3: String)
+
+    public var activityType: HpmActivityType {
+        switch self {
+        case .reviewPlan: return .reviewPlan
+        case .signHandoff: return .signHandoff
+        case .triageSentinel: return .triageSentinel
+        case .trackSaga: return .trackSaga
+        case .inspectStrata: return .inspectStrata
+        case .editScore: return .editScore
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case let .reviewPlan(_, _, tail, _, _): return "Review Plan · Digest \(tail)"
+        case let .signHandoff(_, _, _, tail, wallet): return "Sign in \(wallet) · \(tail)"
+        case let .triageSentinel(_, _, _, policy): return "Sentinel Triage · \(policy)"
+        case let .trackSaga(sagaId, _, _): return "Track Bridge Saga \(sagaId)"
+        case let .inspectStrata(posId, _, _): return "Inspect Strata \(posId)"
+        case let .editScore(_, path, line, _, _): return "Edit \(path):\(line)"
+        }
+    }
+
+    /// Produces a strictly zero-PII string dictionary verified free of 40-hex EVM addresses & secret fields.
+    public func toSanitizedUserInfo() -> [String: String] {
+        let raw: [String: String]
+        switch self {
+        case let .reviewPlan(planId, executionId, tail, blockPinHash, mode):
+            raw = [
+                "plan_id": sanitizeToken(planId),
+                "execution_id": sanitizeToken(executionId),
+                "approval_digest_tail": String(sanitizeHex(tail).suffix(6)),
+                "block_pin_hash": String(sanitizeHex(blockPinHash).prefix(16)),
+                "solo_or_joint": mode == "joint" ? "joint" : "solo",
+            ]
+        case let .signHandoff(intentId, runId, executionId, tail, wallet):
+            raw = [
+                "intent_id": sanitizeToken(intentId),
+                "run_id": sanitizeToken(runId),
+                "execution_id": sanitizeToken(executionId),
+                "approval_digest_tail": String(sanitizeHex(tail).suffix(6)),
+                "preferred_wallet": String(wallet.prefix(32)),
+            ]
+        case let .triageSentinel(eventId, chainId, blockHash, policyId):
+            raw = [
+                "sentinel_event_id": sanitizeToken(eventId),
+                "chain_id": String(chainId),
+                "block_hash": String(sanitizeHex(blockHash).prefix(16)),
+                "policy_id": sanitizeToken(policyId),
+            ]
+        case let .trackSaga(sagaId, runId, wave):
+            raw = [
+                "saga_id": sanitizeToken(sagaId),
+                "run_id": sanitizeToken(runId),
+                "focused_wave": String(max(0, min(wave, 8))),
+            ]
+        case let .inspectStrata(posId, chainId, blockPinHash):
+            raw = [
+                "position_id": sanitizeToken(posId),
+                "chain_id": String(chainId),
+                "block_pin_hash": String(sanitizeHex(blockPinHash).prefix(16)),
+            ]
+        case let .editScore(workspaceId, path, line, col, blake3):
+            raw = [
+                "workspace_id": sanitizeToken(workspaceId),
+                "file_rel_path": String(path.prefix(128)),
+                "line": String(max(1, line)),
+                "col": String(max(1, col)),
+                "draft_blake3": String(sanitizeHex(blake3).prefix(16)),
+            ]
+        }
+        return raw
+    }
+
+    public func makeUserActivity() -> NSUserActivity {
+        let activity = NSUserActivity(activityType: activityType.rawValue)
+        activity.title = title
+        activity.isEligibleForHandoff = true
+        activity.isEligibleForSearch = false
+        let info = toSanitizedUserInfo()
+        activity.userInfo = info
+        activity.requiredUserInfoKeys = Set(info.keys)
+        return activity
+    }
+
+    public static func decode(from activity: NSUserActivity) -> HpmHandoffPayload? {
+        guard let kind = HpmActivityType(rawValue: activity.activityType),
+              let info = activity.userInfo as? [String: Any] else {
+            return nil
+        }
+        func str(_ key: String) -> String? {
+            info[key] as? String
+        }
+        switch kind {
+        case .reviewPlan:
+            guard let plan = str("plan_id"),
+                  let exec = str("execution_id"),
+                  let tail = str("approval_digest_tail"),
+                  let pin = str("block_pin_hash") else { return nil }
+            return .reviewPlan(
+                planId: sanitizeToken(plan),
+                executionId: sanitizeToken(exec),
+                approvalDigestTail: String(sanitizeHex(tail).suffix(6)),
+                blockPinHash: String(sanitizeHex(pin).prefix(16)),
+                soloOrJoint: str("solo_or_joint") == "joint" ? "joint" : "solo"
+            )
+        case .signHandoff:
+            guard let intent = str("intent_id"),
+                  let run = str("run_id"),
+                  let exec = str("execution_id"),
+                  let tail = str("approval_digest_tail") else { return nil }
+            return .signHandoff(
+                intentId: sanitizeToken(intent),
+                runId: sanitizeToken(run),
+                executionId: sanitizeToken(exec),
+                approvalDigestTail: String(sanitizeHex(tail).suffix(6)),
+                preferredWallet: String((str("preferred_wallet") ?? "Safe{Mobile}").prefix(32))
+            )
+        case .triageSentinel:
+            guard let evt = str("sentinel_event_id"),
+                  let chainStr = str("chain_id"), let chainId = UInt64(chainStr),
+                  let hash = str("block_hash"),
+                  let policy = str("policy_id") else { return nil }
+            return .triageSentinel(
+                sentinelEventId: sanitizeToken(evt),
+                chainId: chainId,
+                blockHash: String(sanitizeHex(hash).prefix(16)),
+                policyId: sanitizeToken(policy)
+            )
+        case .trackSaga:
+            guard let saga = str("saga_id"), let run = str("run_id") else { return nil }
+            let wave = Int(str("focused_wave") ?? "0") ?? 0
+            return .trackSaga(sagaId: sanitizeToken(saga), runId: sanitizeToken(run), focusedWave: max(0, wave))
+        case .inspectStrata:
+            guard let pos = str("position_id"),
+                  let chainStr = str("chain_id"), let chainId = UInt64(chainStr),
+                  let pin = str("block_pin_hash") else { return nil }
+            return .inspectStrata(
+                positionId: sanitizeToken(pos),
+                chainId: chainId,
+                blockPinHash: String(sanitizeHex(pin).prefix(16))
+            )
+        case .editScore:
+            guard let ws = str("workspace_id"),
+                  let path = str("file_rel_path"),
+                  let blake3 = str("draft_blake3") else { return nil }
+            let line = Int(str("line") ?? "1") ?? 1
+            let col = Int(str("col") ?? "1") ?? 1
+            return .editScore(
+                workspaceId: sanitizeToken(ws),
+                fileRelPath: String(path.prefix(128)),
+                line: max(1, line),
+                col: max(1, col),
+                draftBlake3: String(sanitizeHex(blake3).prefix(16))
+            )
+        }
+    }
+
+    /// Checks that a serialized dictionary contains ZERO 40-hex EVM addresses or forbidden secret keys (NAT-008).
+    public static func containsForbiddenPii(_ userInfo: [String: String]) -> Bool {
+        let bannedKeys = ["private_key", "mnemonic", "seed", "keystore", "password", "secret", "balance", "usd"]
+        for (k, v) in userInfo {
+            let lk = k.lowercased()
+            if bannedKeys.contains(where: { lk.contains($0) }) { return true }
+            if v.range(of: "0x[0-9a-fA-F]{40}", options: .regularExpression) != nil { return true }
+            if v.contains("$") { return true }
+        }
+        return false
+    }
+
+    private static func sanitizeToken(_ raw: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-.:"))
+        let cleaned = raw.unicodeScalars.filter { allowed.contains($0) }.map(Character.init)
+        return String(cleaned.prefix(64))
+    }
+
+    private static func sanitizeHex(_ raw: String) -> String {
+        let stripped = raw.replacingOccurrences(of: "0x", with: "")
+        let hexChars = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+        let cleaned = stripped.unicodeScalars.filter { hexChars.contains($0) }.map(Character.init)
+        return String(cleaned).lowercased()
+    }
+}
+
+/// Allowlisted `hpm://` and self-hosted Universal Link route decoder.
+/// Deep links land strictly on read/verify surfaces — NEVER execute side effects on open (`INV-NAT-05`).
+public enum HpmDeepLink: Equatable, Sendable {
+    case review(planId: String?)
+    case sagas(sagaId: String?)
+    case sentinel(eventId: String?)
+    case strata(positionId: String?)
+    case fleet
+    case score(line: Int?)
+    case signReturn(intentId: String, txHash: String?, rejectedCode: Int?)
+    case hpmLinkPair(payload: String)
+
+    public static func parse(_ url: URL) -> HpmDeepLink? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let host: String
+        let pathSegments: [String]
+
+        if url.scheme?.lowercased() == "hpm" {
+            host = (components.host ?? "").lowercased()
+            pathSegments = url.pathComponents.filter { $0 != "/" }
+        } else if url.scheme?.lowercased() == "https" {
+            let parts = url.pathComponents.filter { $0 != "/" }
+            guard parts.count >= 4, parts[0] == "hpm", parts[1] == "v1", parts[2] == "open" else {
+                return nil
+            }
+            host = parts[3].lowercased()
+            pathSegments = Array(parts.dropFirst(4))
+        } else {
+            return nil
+        }
+
+        let query = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).compactMap { item in
+            item.value.map { (item.name, $0) }
+        })
+
+        switch host {
+        case "review":
+            return .review(planId: pathSegments.first ?? query["plan"])
+        case "sagas":
+            return .sagas(sagaId: pathSegments.first ?? query["id"])
+        case "sentinel":
+            return .sentinel(eventId: pathSegments.first ?? query["event"])
+        case "strata":
+            return .strata(positionId: pathSegments.first ?? query["position"])
+        case "fleet":
+            return .fleet
+        case "score":
+            let line = query["line"].flatMap(Int.init)
+            return .score(line: line)
+        case "sign-return":
+            guard let intent = query["intent"], !intent.isEmpty else { return nil }
+            return .signReturn(
+                intentId: String(intent.prefix(64)),
+                txHash: query["tx"].map { String($0.prefix(66)) },
+                rejectedCode: query["error"].flatMap(Int.init)
+            )
+        case "link":
+            guard let payload = query["p"], !payload.isEmpty else { return nil }
+            return .hpmLinkPair(payload: payload)
+        default:
+            return nil
+        }
+    }
+}

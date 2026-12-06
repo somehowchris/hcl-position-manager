@@ -1,0 +1,263 @@
+//! Route 2: **Lonser Rail Map** (`SPEC-16 §5.3 #5`, `SPEC-17 §1.3`).
+//!
+//! Renders the vector pan/zoom execution DAG canvas alongside zoom controls, atomic bundle chips,
+//! and a synchronized accessible Steps Table (`hpm.railmap.steps-grid`).
+
+use hpm_desktop_theme::{DesktopTheme, GlacierSymbol, GlowClaimant};
+use hpm_desktop_ui::{
+    BadgeTone, RailEdgeItem, RailMapProps, RailNodeItem, font_mono, font_sans, font_sans_medium,
+    map_status_tone, rail_map_canvas, status_badge, to_iced,
+};
+use iced::widget::{button, column, container, row, text};
+use iced::{Alignment, Background, Border, Element, Length};
+
+use crate::store::{DesktopMessage, HpmDesktopApp};
+use crate::views::{dark_sub_bar, ghost_chip_button, operate_hero_band, page_body, section_rule};
+
+/// Render the Rail Map route.
+#[must_use]
+pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, DesktopMessage> {
+    let p = &theme.palette;
+    let rm = &app.snapshot.rail_map;
+    let glow_live = app.glow_arbitrator().winner() == Some(GlowClaimant::LiveNode);
+
+    let zoom_controls = row![
+        status_badge(
+            GlacierSymbol::AtomicBundle,
+            rm.async_strategy.clone(),
+            BadgeTone::Neutral,
+            theme,
+        ),
+        ghost_chip_button("Zoom −", false, DesktopMessage::ZoomRailMap(-0.15), theme),
+        ghost_chip_button(
+            format!("{:.0}%", app.rail_zoom * 100.0),
+            false,
+            DesktopMessage::ResetRailZoom,
+            theme,
+        ),
+        ghost_chip_button("Zoom +", false, DesktopMessage::ZoomRailMap(0.15), theme),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let sub_bar = dark_sub_bar(
+        &[
+            (
+                "HCL Editor",
+                false,
+                DesktopMessage::Navigate(hpm_app_core::Route::Score),
+            ),
+            (
+                "Rail Map",
+                true,
+                DesktopMessage::Navigate(hpm_app_core::Route::RailMap),
+            ),
+        ],
+        theme,
+    );
+
+    let short_hash = rm.layout_hash.get(..12).unwrap_or(&rm.layout_hash);
+    let header = operate_hero_band(
+        "Rail Map",
+        format!("Multi-wave execution DAG · layout {short_hash}… (0px shift on status tick)"),
+        Some(zoom_controls.into()),
+        theme,
+    );
+
+    let mut per_lane_col: Vec<usize> = vec![0; rm.chains.len().max(1)];
+    let mut live_assigned = false;
+    let nodes: Vec<RailNodeItem> = rm
+        .nodes
+        .iter()
+        .map(|n| {
+            let lane = rm
+                .chains
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(&n.chain))
+                .unwrap_or(0);
+            let col = usize::from(n.wave).max(per_lane_col.get(lane).copied().unwrap_or(0));
+            if let Some(slot) = per_lane_col.get_mut(lane) {
+                *slot = col + 1;
+            }
+            let is_live_glow = if glow_live
+                && !live_assigned
+                && matches!(n.tone, hpm_app_core::StatusTone::Active)
+            {
+                live_assigned = true;
+                true
+            } else {
+                false
+            };
+            let symbol = if n.is_async_boundary {
+                GlacierSymbol::BridgeAttested
+            } else {
+                HpmDesktopApp::symbol_for_tone(n.tone)
+            };
+            RailNodeItem {
+                id: n.id.clone(),
+                title: n.label.clone(),
+                subtitle: format!("{} · w{}", n.protocol, n.wave),
+                chain: n.chain.clone(),
+                lane,
+                column: col,
+                symbol,
+                is_bridge: n.is_async_boundary,
+                bundle_id: n.bundle_id.clone(),
+                is_live_glow,
+            }
+        })
+        .collect();
+
+    let edges: Vec<RailEdgeItem> = rm
+        .edges
+        .iter()
+        .map(|e| {
+            let is_async = rm
+                .nodes
+                .iter()
+                .any(|n| (n.id == e.from_id || n.id == e.to_id) && n.is_async_boundary);
+            let trimmed_label = e.label.trim();
+            let dedup_label = e
+                .amount_display
+                .split_whitespace()
+                .last()
+                .and_then(|unit| {
+                    trimmed_label
+                        .strip_prefix(unit)
+                        .filter(|rest| rest.is_empty() || !rest.starts_with(char::is_alphanumeric))
+                        .map(str::trim)
+                })
+                .unwrap_or(trimmed_label);
+            let label = if dedup_label.is_empty() {
+                e.amount_display.clone()
+            } else if e.amount_display.trim().is_empty() {
+                dedup_label.to_owned()
+            } else {
+                format!("{} {dedup_label}", e.amount_display)
+            };
+            RailEdgeItem {
+                from_id: e.from_id.clone(),
+                to_id: e.to_id.clone(),
+                label,
+                is_async,
+            }
+        })
+        .collect();
+
+    let props = RailMapProps {
+        lanes: if rm.chains.is_empty() {
+            vec!["ethereum".to_owned(), "base".to_owned()]
+        } else {
+            rm.chains.clone()
+        },
+        layout_hash: rm.layout_hash.clone(),
+        nodes,
+        edges,
+        selected_id: rm.selected_node_id.clone(),
+        zoom: app.rail_zoom,
+    };
+
+    let dag = rail_map_canvas(&props, theme, DesktopMessage::SelectRailNode);
+
+    // Synchronized accessible Steps Table (`hpm.railmap.steps-grid`)
+    let mut table = column![
+        text("Synchronized Execution Steps")
+            .size(theme.type_scale.title_px)
+            .font(font_sans_medium())
+            .color(to_iced(p.ink)),
+        row![
+            text("Step")
+                .size(theme.type_scale.label_px)
+                .font(font_sans_medium())
+                .color(to_iced(p.ink_2))
+                .width(Length::FillPortion(3)),
+            text("Chain / Wave")
+                .size(theme.type_scale.label_px)
+                .font(font_sans_medium())
+                .color(to_iced(p.ink_2))
+                .width(Length::FillPortion(2)),
+            text("Lowered ABI summary")
+                .size(theme.type_scale.label_px)
+                .font(font_sans_medium())
+                .color(to_iced(p.ink_2))
+                .width(Length::FillPortion(4)),
+            text("Status")
+                .size(theme.type_scale.label_px)
+                .font(font_sans_medium())
+                .color(to_iced(p.ink_2))
+                .width(Length::FillPortion(2)),
+        ]
+        .padding([6, 8]),
+        section_rule(theme),
+    ]
+    .spacing(4);
+
+    let sig_wash = to_iced(p.signal_wash);
+    let ink_c = to_iced(p.ink);
+    for n in &rm.nodes {
+        let selected = rm.selected_node_id.as_deref() == Some(n.id.as_str());
+        let step_row = button(
+            row![
+                column![
+                    text(n.label.clone())
+                        .size(theme.type_scale.body_px)
+                        .font(font_sans_medium())
+                        .color(ink_c),
+                    text(format!("{} · {}", n.protocol, n.kind))
+                        .size(theme.type_scale.axis_tick_px)
+                        .font(font_sans())
+                        .color(to_iced(p.ink_3)),
+                ]
+                .width(Length::FillPortion(3)),
+                text(format!("{} · W{}", n.chain, n.wave))
+                    .size(theme.type_scale.hash_px)
+                    .font(font_mono())
+                    .color(to_iced(p.ink_2))
+                    .width(Length::FillPortion(2)),
+                text(n.abi_summary.clone())
+                    .size(theme.type_scale.axis_tick_px)
+                    .font(font_mono())
+                    .color(to_iced(p.ink_2))
+                    .width(Length::FillPortion(4)),
+                container(status_badge(
+                    if n.is_async_boundary {
+                        GlacierSymbol::BridgeAttested
+                    } else {
+                        HpmDesktopApp::symbol_for_tone(n.tone)
+                    },
+                    n.status.clone(),
+                    map_status_tone(n.tone),
+                    theme,
+                ))
+                .width(Length::FillPortion(2)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .on_press(DesktopMessage::SelectRailNode(n.id.clone()))
+        .width(Length::Fill)
+        .padding([8, 8])
+        .style(move |_t, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if selected || hovered {
+                    Some(Background::Color(sig_wash))
+                } else {
+                    None
+                },
+                text_color: ink_c,
+                border: Border::default(),
+                ..button::Style::default()
+            }
+        });
+        table = table.push(step_row).push(section_rule(theme));
+    }
+
+    column![
+        sub_bar,
+        header,
+        page_body(column![dag, table].spacing(18).width(Length::Fill).into()),
+    ]
+    .width(Length::Fill)
+    .into()
+}

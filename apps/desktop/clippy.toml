@@ -1,0 +1,15 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+allow-indexing-slicing-in-tests = false
+
+disallowed-types = [
+  { path = "std::sync::Mutex", reason = "Use parking_lot::Mutex; never risk poison panics (AGENTS.md)" },
+  { path = "std::sync::RwLock", reason = "Use parking_lot::RwLock; never risk poison panics (AGENTS.md)" },
+  { path = "anyhow::Error", reason = "Use concrete typed thiserror enums" },
+]
+
+disallowed-methods = [
+  { path = "std::env::set_var", reason = "Unsound in multi-threaded Rust 2024 processes" },
+  { path = "std::env::remove_var", reason = "Unsound in multi-threaded Rust 2024 processes" },
+]
