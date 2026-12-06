@@ -205,16 +205,39 @@ jobs:
           set -euo pipefail
           APP_DIR="${{ matrix.app_dir }}"
           if [[ "${{ matrix.platform_key }}" == "macos" ]] && [[ -d "${APP_DIR}" ]] && \
-             { compgen -G "${APP_DIR}/*.xcodeproj" >/dev/null || compgen -G "${APP_DIR}/*.xcworkspace" >/dev/null || [[ -f "${APP_DIR}/Package.swift" ]]; }; then
+             { compgen -G "${APP_DIR}/*.xcodeproj" >/dev/null || compgen -G "${APP_DIR}/*.xcworkspace" >/dev/null || [[ -f "${APP_DIR}/project.yml" ]] || [[ -f "${APP_DIR}/Packages/HpmGlacierKit/Package.swift" ]]; }; then
             echo "app_present=true" >> "${GITHUB_OUTPUT}"
             echo "Detected Apple native desktop project under ${APP_DIR}."
-            if [[ -f "${APP_DIR}/Package.swift" ]]; then
-              swift build --package-path "${APP_DIR}"
+            xcodebuild -version
+            swift --version
+            if [[ -f "${APP_DIR}/Packages/HpmGlacierKit/Package.swift" ]]; then
+              swift test --package-path "${APP_DIR}/Packages/HpmGlacierKit"
+            fi
+            if [[ -f "${APP_DIR}/project.yml" ]]; then
+              if ! command -v xcodegen >/dev/null 2>&1; then
+                HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet xcodegen
+              fi
+              (cd "${APP_DIR}" && xcodegen generate)
+              git diff --exit-code "${APP_DIR}/Config"
+              xcodebuild \
+                -project "${APP_DIR}/HpmGlacier.xcodeproj" \
+                -scheme HpmMacOS \
+                -configuration Debug \
+                -destination 'platform=macOS' \
+                CODE_SIGNING_ALLOWED=NO \
+                build
+              rm -rf "${APP_DIR}/HpmGlacier.xcodeproj"
             fi
           elif [[ "${{ matrix.platform_key }}" != "macos" ]] && [[ -f "${APP_DIR}/Cargo.toml" ]]; then
             echo "app_present=true" >> "${GITHUB_OUTPUT}"
-            echo "Detected Rust GPUI desktop workspace under ${APP_DIR}; building native binary..."
+            echo "Detected Rust native desktop workspace under ${APP_DIR}; building & testing..."
             cargo build --manifest-path "${APP_DIR}/Cargo.toml" --locked
+            cargo test --manifest-path "${APP_DIR}/Cargo.toml" --workspace --locked
+            if [[ "${{ matrix.platform_key }}" == "linux" ]]; then
+              OUT_DIR="native-ci-artifacts/${{ matrix.platform_label }}/desktop-shots"
+              mkdir -p "${OUT_DIR}"
+              HPM_TEST_FIXTURE_MODE=1 "${APP_DIR}/target/debug/hpm-desktop" --headless-snapshot "${OUT_DIR}"
+            fi
           else
             echo "app_present=false" >> "${GITHUB_OUTPUT}"
             echo "::notice title=Native app target pending::${APP_DIR} is not present yet; running full harness visual/a11y verification suite."
@@ -427,13 +450,45 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -d "apps/apple" ]] && \
-             { compgen -G "apps/apple/*.xcworkspace" >/dev/null || compgen -G "apps/apple/*.xcodeproj" >/dev/null; }; then
+             { compgen -G "apps/apple/*.xcworkspace" >/dev/null || compgen -G "apps/apple/*.xcodeproj" >/dev/null || [[ -f "apps/apple/project.yml" ]]; }; then
             echo "apple_present=true" >> "${GITHUB_OUTPUT}"
-            echo "Detected apps/apple Xcode project; ready to build for simulator UDID ${HPM_IOS_SIM_UDID}."
-            # Build shared Rust UniFFI XCFramework when integrations/hpm-app-ffi lands (ADR-031)
+            echo "Detected apps/apple project; building watchOS + iOS targets (sim UDID: ${HPM_IOS_SIM_UDID:-none})."
+            xcodebuild -version
             if [[ -f "integrations/hpm-app-ffi/Cargo.toml" ]]; then
-              cargo build --manifest-path integrations/hpm-app-ffi/Cargo.toml --locked
+              cargo build --manifest-path integrations/hpm-app-ffi/Cargo.toml --locked --lib --no-default-features
             fi
+            if [[ -f "apps/apple/project.yml" ]] && ! compgen -G "apps/apple/*.xcodeproj" >/dev/null; then
+              if ! command -v xcodegen >/dev/null 2>&1; then
+                HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet xcodegen
+              fi
+              (cd apps/apple && xcodegen generate)
+              git diff --exit-code apps/apple/Config
+            fi
+            xcodebuild \
+              -project apps/apple/HpmGlacier.xcodeproj \
+              -scheme HpmWatchApp \
+              -configuration Debug \
+              -destination 'generic/platform=watchOS Simulator' \
+              CODE_SIGNING_ALLOWED=NO \
+              build
+            if [[ -n "${HPM_IOS_SIM_UDID:-}" ]]; then
+              xcodebuild \
+                -project apps/apple/HpmGlacier.xcodeproj \
+                -scheme HpmIOS \
+                -configuration Debug \
+                -destination "platform=iOS Simulator,id=${HPM_IOS_SIM_UDID}" \
+                CODE_SIGNING_ALLOWED=NO \
+                test
+            else
+              xcodebuild \
+                -project apps/apple/HpmGlacier.xcodeproj \
+                -scheme HpmIOS \
+                -configuration Debug \
+                -destination 'generic/platform=iOS Simulator' \
+                CODE_SIGNING_ALLOWED=NO \
+                build
+            fi
+            rm -rf apps/apple/HpmGlacier.xcodeproj
           else
             echo "apple_present=false" >> "${GITHUB_OUTPUT}"
             echo "::notice title=Apple iOS/watchOS app pending::apps/apple/ is not present yet; running deterministic simulator status-bar probe + harness verification."
@@ -596,7 +651,10 @@ jobs:
               cargo build --manifest-path integrations/hpm-app-ffi/Cargo.toml --locked
             fi
             if [[ -x "apps/android/gradlew" ]]; then
-              (cd apps/android && ./gradlew assembleDebug assembleDebugAndroidTest --no-daemon)
+              (cd apps/android && JAVA_HOME="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}" ./gradlew assembleDebug testDebugUnitTest --no-daemon)
+            elif command -v gradle >/dev/null 2>&1; then
+              (cd apps/android && JAVA_HOME="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}" gradle wrapper --gradle-version 8.13 --no-daemon && JAVA_HOME="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}" ./gradlew assembleDebug testDebugUnitTest --no-daemon)
+              rm -f apps/android/gradlew apps/android/gradlew.bat apps/android/gradle/wrapper/gradle-wrapper.jar
             fi
           else
             bash scripts/native-ci/setup-android-emulator.sh --dry-run
