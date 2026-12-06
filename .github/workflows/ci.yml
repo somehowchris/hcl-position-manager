@@ -86,6 +86,8 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Run Sidecar Unit & Live UDS E2E Tests
         run: cargo test --locked
+      - name: Enforce Strict <2ms UDS Latency Budget (Release)
+        run: cargo test --release --locked --test sidecar_e2e live_uds_tier_a_and_tier_b_latency_under_2ms
 
   workspace-invariants:
     name: Xtask & Dependency Stack Invariants
