@@ -1,11 +1,11 @@
-//! `FirnIceBar` & **Shared Log Exit-Gap Ruler** (`1bp | 10bp | 1% | 10% | 100%`, Fable 5.2 F2,
+//! `FirnIceBar` & **Shared Log Exit-Gap Ruler** (`1 bps | 10 bps | 1% | 10% | 100%`, Fable 5.2 F2,
 //! `SPEC-16 §5.3`).
 //!
 //! Replaces the broken-axis Gap Lens with a single fixed-scale logarithmic ruler powered by
 //! `hpm_app_core::format::log_exit_gap_position_bps` (pure integer math, zero floats in domain
 //! logic!):
-//! - `1 bp -> 0`, `10 bp -> 2_500`, `100 bp (1%) -> 5_000`, `1_000 bp (10%) -> 7_500`,
-//!   `10_000 bp (100%) -> 10_000`
+//! - `1 bps -> 0`, `10 bps -> 2_500`, `100 bps (1%) -> 5_000`, `1_000 bps (10%) -> 7_500`,
+//!   `10_000 bps (100%) -> 10_000`
 //! - Plots `●` exit-gap dot + `╎` `risk_mandate` cap tick at identical coordinates across
 //!   Review Desk, Fleet, and Strata rows!
 //! - **Honesty Rule:** When `exit_available == false` (`Locked` / `NoExecutableRoute`), renders
@@ -62,7 +62,7 @@ pub fn log_ruler_unit_x(gap_bps: u32) -> f32 {
     f32::from(log_exit_gap_position_bps(gap_bps)) / 10_000.0
 }
 
-/// Render the full-width **Shared Log Exit-Gap Ruler** (`1bp | 10bp | 1% | 10% | 100%`) plotting
+/// Render the full-width **Shared Log Exit-Gap Ruler** (`1 bps | 10 bps | 1% | 10% | 100%`) plotting
 /// `●` gap dot + `╎` `risk_mandate` cap tick (`hpm.review.gap-lens`, Fable 5.2 F2).
 #[must_use]
 pub fn log_exit_gap_ruler<'a, Message: 'a>(
@@ -71,9 +71,21 @@ pub fn log_exit_gap_ruler<'a, Message: 'a>(
     gap_delta_display: &str,
     theme: &DesktopTheme,
 ) -> Element<'a, Message> {
+    log_exit_gap_ruler_inner(gap_bps, mandate_cap_bps, gap_delta_display, false, theme)
+}
+
+fn log_exit_gap_ruler_inner<'a, Message: 'a>(
+    gap_bps: u32,
+    mandate_cap_bps: u32,
+    gap_delta_display: &str,
+    stale_offline: bool,
+    theme: &DesktopTheme,
+) -> Element<'a, Message> {
     let p = &theme.palette;
     let exceeds_cap = gap_bps > mandate_cap_bps;
-    let delta_color = if exceeds_cap {
+    let delta_color = if stale_offline {
+        to_iced(p.ink_3)
+    } else if exceeds_cap {
         to_iced(p.garnet_ink)
     } else if gap_bps >= mandate_cap_bps.saturating_mul(75) / 100 {
         to_iced(p.saffron_ink)
@@ -86,17 +98,18 @@ pub fn log_exit_gap_ruler<'a, Message: 'a>(
         gap_bps,
         mandate_cap_bps,
         compact: false,
+        dimmed: stale_offline,
     })
     .width(Length::Fill)
-    .height(Length::Fixed(46.0));
+    .height(Length::Fixed(54.0));
 
     column![
         row![
             text("Exit-gap ruler")
                 .size(theme.type_scale.label_px)
                 .font(font_sans_medium())
-                .color(to_iced(p.ink)),
-            text("Shared log scale · 1 bp to 100%  ·  ╎ mandate cap")
+                .color(to_iced(if stale_offline { p.ink_2 } else { p.ink })),
+            text("Shared log scale · 1 bps to 100%  ·  ╎ mandate cap")
                 .size(theme.type_scale.axis_tick_px)
                 .font(font_sans())
                 .color(to_iced(p.ink_3)),
@@ -117,7 +130,7 @@ pub fn log_exit_gap_ruler<'a, Message: 'a>(
     .into()
 }
 
-/// Compact inline **Shared Log Exit-Gap Ruler** (`1bp..100%`) for aligned Fleet / Strata rows
+/// Compact inline **Shared Log Exit-Gap Ruler** (`1 bps..100%`) for aligned Fleet / Strata rows
 /// so every row plots `●` gap dot and `╎` mandate cap tick on the exact same horizontal scale!
 #[must_use]
 pub fn log_exit_gap_ruler_inline<'a, Message: 'a>(
@@ -131,6 +144,7 @@ pub fn log_exit_gap_ruler_inline<'a, Message: 'a>(
         gap_bps,
         mandate_cap_bps,
         compact: true,
+        dimmed: false,
     })
     .width(Length::Fixed(width_px))
     .height(Length::Fixed(18.0))
@@ -143,18 +157,31 @@ pub fn firn_ice_bar<'a, Message: 'a>(
     props: &FirnIceProps,
     theme: &DesktopTheme,
 ) -> Element<'a, Message> {
+    firn_ice_bar_with_staleness(props, false, theme)
+}
+
+/// Render [`firn_ice_bar`] with optional offline cached-snapshot dimming (`ink_3`) so stale
+/// figures cannot be mistaken for live realizable quotes.
+#[must_use]
+pub fn firn_ice_bar_with_staleness<'a, Message: 'a>(
+    props: &FirnIceProps,
+    stale_offline: bool,
+    theme: &DesktopTheme,
+) -> Element<'a, Message> {
     let p = &theme.palette;
     let reflow = theme.type_scale.preset.requires_vertical_reflow();
+    let figure_color = to_iced(if stale_offline { p.ink_3 } else { p.ink });
+    let heading_color = to_iced(if stale_offline { p.ink_2 } else { p.ink });
 
     let mark_block = column![
         text("Firn · Accounting mark (stippled)")
             .size(theme.type_scale.label_px)
             .font(font_sans())
-            .color(to_iced(p.ink_2)),
+            .color(to_iced(if stale_offline { p.ink_3 } else { p.ink_2 })),
         text(props.firn_mark_display.clone())
             .size(theme.type_scale.title_px)
             .font(font_sans_medium())
-            .color(to_iced(p.ink)),
+            .color(figure_color),
     ]
     .spacing(2);
 
@@ -164,14 +191,18 @@ pub fn firn_ice_bar<'a, Message: 'a>(
         "— · Exit unavailable".to_owned()
     };
     let ice_block = column![
-        text("Ice · Realizable exit (solid)")
-            .size(theme.type_scale.label_px)
-            .font(font_sans())
-            .color(to_iced(p.ink_2)),
+        text(if stale_offline {
+            "Ice · Cached exit (stale)"
+        } else {
+            "Ice · Realizable exit (solid)"
+        })
+        .size(theme.type_scale.label_px)
+        .font(font_sans())
+        .color(to_iced(if stale_offline { p.ink_3 } else { p.ink_2 })),
         text(ice_value)
             .size(theme.type_scale.title_px)
             .font(font_sans_medium())
-            .color(to_iced(p.ink)),
+            .color(figure_color),
     ]
     .spacing(2);
 
@@ -184,11 +215,11 @@ pub fn firn_ice_bar<'a, Message: 'a>(
         text("Exit friction gap")
             .size(theme.type_scale.label_px)
             .font(font_sans())
-            .color(to_iced(p.ink_2)),
+            .color(to_iced(if stale_offline { p.ink_3 } else { p.ink_2 })),
         text(gap_label)
             .size(theme.type_scale.body_px)
             .font(font_mono())
-            .color(to_iced(p.ink)),
+            .color(figure_color),
     ]
     .spacing(2);
 
@@ -210,6 +241,7 @@ pub fn firn_ice_bar<'a, Message: 'a>(
         is_dark: theme.is_dark(),
         gap_bps: props.gap_bps.min(10_000),
         exit_available: props.exit_available,
+        dimmed: stale_offline,
     })
     .width(Length::Fill)
     .height(Length::Fixed(58.0));
@@ -219,9 +251,11 @@ pub fn firn_ice_bar<'a, Message: 'a>(
             text(props.title.clone())
                 .size(theme.type_scale.title_px)
                 .font(font_sans_medium())
-                .color(to_iced(p.ink)),
+                .color(heading_color),
             container(text("")).width(Length::Fill),
-            text(if p.is_cvd_plus() {
+            text(if stale_offline {
+                "Cached snapshot · stale"
+            } else if p.is_cvd_plus() {
                 "CVD+ high-separation"
             } else {
                 "Shared 0–100% track"
@@ -238,10 +272,11 @@ pub fn firn_ice_bar<'a, Message: 'a>(
 
     if props.shows_log_ruler() {
         content = content.push(
-            container(log_exit_gap_ruler(
+            container(log_exit_gap_ruler_inner(
                 props.gap_bps,
                 props.mandate_cap_bps.max(1),
                 &props.gap_delta_display,
+                stale_offline,
                 theme,
             ))
             .padding([6, 0]),
@@ -288,6 +323,7 @@ struct LogGapRulerProgram {
     gap_bps: u32,
     mandate_cap_bps: u32,
     compact: bool,
+    dimmed: bool,
 }
 
 impl<Message> canvas::Program<Message> for LogGapRulerProgram {
@@ -307,7 +343,7 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
         let h = bounds.height.max(14.0);
         let pad_x = if self.compact { 6.0 } else { 14.0 };
         let span = (w - pad_x * 2.0).max(20.0);
-        let axis_y = if self.compact { h * 0.5 } else { 18.0 };
+        let axis_y = if self.compact { h * 0.5 } else { 28.0 };
 
         // Subtle base horizontal track
         frame.stroke(
@@ -317,10 +353,10 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
                 .with_width(if self.compact { 1.0 } else { 1.5 }),
         );
 
-        // 5 fixed logarithmic decade ticks: 1bp | 10bp | 1% | 10% | 100%
+        // 5 fixed logarithmic decade ticks: 1 bps | 10 bps | 1% | 10% | 100%
         let decades: [(u32, &str); 5] = [
-            (1, "1bp"),
-            (10, "10bp"),
+            (1, "1 bps"),
+            (10, "10 bps"),
             (100, "1%"),
             (1_000, "10%"),
             (10_000, "100%"),
@@ -340,13 +376,15 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
             );
             if !self.compact {
                 let lx = match idx {
-                    0 => x - 4.0,
-                    4 => (x - 28.0).max(pad_x),
-                    _ => x - 11.0,
+                    0 => x,
+                    1 => (x - 20.0).max(pad_x),
+                    2 => x - 7.0,
+                    3 => x - 11.0,
+                    _ => (x - 28.0).max(pad_x),
                 };
                 frame.fill_text(Text {
                     content: (*lbl).to_owned(),
-                    position: Point::new(lx, axis_y + 9.0),
+                    position: Point::new(lx, axis_y + 10.0),
                     color: to_iced(p.ink_3),
                     size: 11.0.into(),
                     font: font_mono(),
@@ -355,12 +393,17 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
             }
         }
 
-        // Dashed `╎` risk_mandate cap tick
+        // Dashed `╎` risk_mandate cap tick — strictly below the top label band so the tick line
+        // can NEVER overprint its own `cap: N bps` label!
         let cap_x = pad_x + span * log_ruler_unit_x(self.mandate_cap_bps.max(1));
-        let cap_color = to_iced(p.saffron_ink);
+        let cap_color = if self.dimmed {
+            to_iced(p.ink_3)
+        } else {
+            to_iced(p.saffron_ink)
+        };
         let cap_stroke = Stroke::default().with_color(cap_color).with_width(1.5);
-        let cap_top = if self.compact { 1.5 } else { 5.0 };
-        let cap_bot = if self.compact { h - 1.5 } else { axis_y + 9.0 };
+        let cap_top = if self.compact { 1.5 } else { 16.0 };
+        let cap_bot = if self.compact { h - 1.5 } else { axis_y + 8.0 };
         let mut cy = cap_top;
         while cy < cap_bot {
             let cy_end = (cy + 2.8).min(cap_bot);
@@ -371,9 +414,16 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
             cy += 4.8;
         }
         if !self.compact {
+            let cap_label = format!("cap: {} bps", self.mandate_cap_bps);
+            let est_w = f32::from(u16::try_from(cap_label.len()).unwrap_or(12)) * 6.7;
+            let cap_lx = if cap_x + 6.0 + est_w <= w - pad_x {
+                cap_x + 6.0
+            } else {
+                (cap_x - 6.0 - est_w).max(pad_x)
+            };
             frame.fill_text(Text {
-                content: format!("cap {}bp", self.mandate_cap_bps),
-                position: Point::new((cap_x - 22.0).clamp(pad_x, w - 68.0), 0.0),
+                content: cap_label,
+                position: Point::new(cap_lx, 1.0),
                 color: cap_color,
                 size: 11.0.into(),
                 font: font_mono(),
@@ -381,9 +431,11 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
             });
         }
 
-        // Filled active bar from 1bp origin to gap dot
+        // Filled active bar from 1 bps origin to gap dot
         let gap_x = pad_x + span * log_ruler_unit_x(self.gap_bps.max(1));
-        let (dot_fill, dot_stroke) = if self.gap_bps > self.mandate_cap_bps {
+        let (dot_fill, dot_stroke) = if self.dimmed {
+            (to_iced(p.ink_3).scale_alpha(0.55), to_iced(p.ink_3))
+        } else if self.gap_bps > self.mandate_cap_bps {
             (to_iced(p.garnet_mark), to_iced(p.garnet_ink))
         } else if self.gap_bps >= self.mandate_cap_bps.saturating_mul(75) / 100 {
             (to_iced(p.saffron_mark), to_iced(p.saffron_ink))
@@ -429,6 +481,7 @@ struct FirnIceCanvasProgram {
     is_dark: bool,
     gap_bps: u32,
     exit_available: bool,
+    dimmed: bool,
 }
 
 impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
@@ -487,19 +540,18 @@ impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
             let ice_w = (w * (1.0 - gap_frac)).clamp(0.0, w);
             let gap_w = (w - ice_w).max(0.0);
 
-            frame.fill_rectangle(
-                Point::new(0.0, ice_y),
-                Size::new(ice_w, bar_h),
-                to_iced(p.lagoon_mark),
-            );
+            let (ice_fill, ice_stroke) = if self.dimmed {
+                (to_iced(p.ink_3).scale_alpha(0.32), to_iced(p.line_control))
+            } else {
+                (to_iced(p.lagoon_mark), to_iced(p.lagoon_ink))
+            };
+            frame.fill_rectangle(Point::new(0.0, ice_y), Size::new(ice_w, bar_h), ice_fill);
             frame.stroke(
                 &Path::rectangle(
                     Point::new(0.5, ice_y + 0.5),
                     Size::new((ice_w - 1.0).max(0.0), bar_h - 1.0),
                 ),
-                Stroke::default()
-                    .with_color(to_iced(p.lagoon_ink))
-                    .with_width(1.0),
+                Stroke::default().with_color(ice_stroke).with_width(1.0),
             );
 
             if gap_w >= 1.5 {

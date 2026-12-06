@@ -18,9 +18,10 @@
 
 use hpm_app_core::{
     ConnectivityState, ContrastMode, CvdMode, DemoScenario, Locale, PanelVisibility, PrivacyMode,
-    Route, SignGateState,
+    Route, SignGateState, TtlBand,
 };
 use hpm_desktop_theme::{DesktopBackdrop, DesktopTheme, GlacierPalette, GlacierSymbol, radius};
+use hpm_desktop_ui::handoff_sheet::format_visual_sas;
 use hpm_desktop_ui::{
     BadgeTone, PaletteEntry, TrayAction, TrayIconSeverity, TrayStatusModel, alpine_peak_on_field,
     command_palette, font_brand_serif, font_mono, font_sans, font_sans_medium, handoff_sheet,
@@ -264,8 +265,10 @@ pub fn view<'a>(app: &'a HpmDesktopApp) -> Element<'a, DesktopMessage> {
         layers.push(command_palette(
             &sh.command_palette_query,
             &entries,
+            app.palette_selected_index,
             &theme,
             DesktopMessage::UpdatePaletteQuery,
+            DesktopMessage::PaletteConfirmSelection,
             DesktopMessage::SetCommandPalette(false),
         ));
     }
@@ -279,6 +282,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp) -> Element<'a, DesktopMessage> {
             DesktopMessage::CloseHandoffSheet,
             DesktopMessage::ReconcileHandoffNonce,
             DesktopMessage::CancelHandoff,
+            DesktopMessage::ToggleHandoffRawPayload,
         ));
     }
 
@@ -307,60 +311,65 @@ fn build_header_bar<'a>(
     let fg_pin = fg.scale_alpha(0.80);
     let poppy = to_iced(GlacierPalette::DARK.glacier);
 
-    // Item 1: Non-overflowable Snapshot Pin (borderless quiet dot + text, like `◉ Live stream`!)
-    let pin = &sh.block_pin;
-    let pin_dot_color = if sh.connectivity == ConnectivityState::Offline503 {
-        to_iced(p.garnet_mark)
-    } else if matches!(pin.tone, hpm_app_core::StatusTone::Saffron) {
-        to_iced(p.saffron_mark)
-    } else {
-        poppy
-    };
-    let pin_label = if sh.connectivity == ConnectivityState::Offline503 {
-        format!("Offline · {} {}", pin.chain_label, pin.block_display)
-    } else {
-        format!(
-            "{}s ago · {} {}",
-            pin.age_secs, pin.chain_label, pin.block_display
-        )
-    };
-    let pin_dot = Canvas::new(LiveDotProgram {
-        color: pin_dot_color,
-    })
-    .width(Length::Fixed(10.0))
-    .height(Length::Fixed(10.0));
-
-    let brand_and_pin = row![
-        button(
-            row![
-                alpine_peak_on_field(theme, 20.0),
-                text("Glacier")
-                    .size(25.0)
-                    .font(font_brand_serif())
-                    .color(fg),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .on_press(DesktopMessage::Navigate(Route::Review))
-        .padding([2, 0])
-        .style(move |_t, _s| button::Style {
-            background: None,
-            text_color: fg,
-            border: Border::default(),
-            ..button::Style::default()
-        }),
+    let brand_btn = button(
         row![
-            pin_dot,
-            text(pin_label).size(11.8).font(font_sans()).color(fg_pin),
+            alpine_peak_on_field(theme, 20.0),
+            text("Glacier")
+                .size(25.0)
+                .font(font_brand_serif())
+                .color(fg),
         ]
-        .spacing(6)
+        .spacing(8)
         .align_y(Alignment::Center),
-    ]
-    .spacing(18)
-    .align_y(Alignment::Center);
+    )
+    .on_press(DesktopMessage::Navigate(Route::Review))
+    .padding([2, 0])
+    .style(move |_t, _s| button::Style {
+        background: None,
+        text_color: fg,
+        border: Border::default(),
+        ..button::Style::default()
+    });
 
-    // Center: 4 unified top-level borderless underline destinations
+    // Hide live-looking snapshot pin during First-Run Onboarding so new operators are not
+    // shown live telemetry before connecting a wallet or entering demo mode.
+    let mut brand_and_pin = row![brand_btn].spacing(18).align_y(Alignment::Center);
+    if !app.show_onboarding {
+        let pin = &sh.block_pin;
+        let pin_dot_color = if sh.connectivity == ConnectivityState::Offline503 {
+            to_iced(p.garnet_mark)
+        } else if matches!(pin.tone, hpm_app_core::StatusTone::Saffron) {
+            to_iced(p.saffron_mark)
+        } else {
+            poppy
+        };
+        let pin_label = if sh.connectivity == ConnectivityState::Offline503 {
+            format!("Offline · {} {}", pin.chain_label, pin.block_display)
+        } else {
+            format!(
+                "{}s ago · {} {}",
+                pin.age_secs, pin.chain_label, pin.block_display
+            )
+        };
+        let pin_dot = Canvas::new(LiveDotProgram {
+            color: pin_dot_color,
+        })
+        .width(Length::Fixed(10.0))
+        .height(Length::Fixed(10.0));
+        brand_and_pin = brand_and_pin.push(
+            row![
+                pin_dot,
+                text(pin_label).size(11.8).font(font_sans()).color(fg_pin),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    // Center: 4 unified top-level borderless underline destinations.
+    // Top padding (11.5px) exactly balances bottom padding (6.0px) + spacing (4.0px) +
+    // underline height (1.5px) so label baselines align dead-center with Glacier, pin, Ctrl+K,
+    // View, and inspector icon (zero upward drift!).
     let active_dest = TopDestination::from_route(sh.route);
     let dests = [
         TopDestination::Review,
@@ -389,7 +398,10 @@ fn build_header_bar<'a>(
         .spacing(5)
         .align_y(Alignment::Center);
 
-        if dest == TopDestination::Protection && app.snapshot.sentinel.unacknowledged_count > 0 {
+        if !app.show_onboarding
+            && dest == TopDestination::Protection
+            && app.snapshot.sentinel.unacknowledged_count > 0
+        {
             lbl_row = lbl_row.push(
                 text(format!("{}", app.snapshot.sentinel.unacknowledged_count))
                     .size(10.5)
@@ -414,7 +426,12 @@ fn build_header_bar<'a>(
                 .align_x(Alignment::Center),
             )
             .on_press(DesktopMessage::Navigate(dest.default_route()))
-            .padding([6, 2])
+            .padding(Padding {
+                top: 11.5,
+                right: 2.0,
+                bottom: 6.0,
+                left: 2.0,
+            })
             .style(move |_t, status| {
                 let hov = matches!(status, button::Status::Hovered | button::Status::Pressed);
                 button::Style {
@@ -467,11 +484,16 @@ fn build_header_bar<'a>(
                     ..container::Style::default()
                 }),
         ]
-        .spacing(3)
+        .spacing(4)
         .align_x(Alignment::Center),
     )
     .on_press(DesktopMessage::ToggleViewMenu)
-    .padding([6, 6])
+    .padding(Padding {
+        top: 11.5,
+        right: 6.0,
+        bottom: 6.0,
+        left: 6.0,
+    })
     .style(move |_t, status| {
         let hov = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
@@ -842,12 +864,16 @@ fn build_sidebar<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a
         nav_group("Protection"),
         nav_item(
             Route::Sentinel,
-            if app.snapshot.sentinel.unacknowledged_count > 0 {
+            if !app.show_onboarding && app.snapshot.sentinel.unacknowledged_count > 0 {
                 GlacierSymbol::Critical
             } else {
                 GlacierSymbol::Live
             },
-            app.snapshot.sentinel.unacknowledged_count,
+            if app.show_onboarding {
+                0
+            } else {
+                app.snapshot.sentinel.unacknowledged_count
+            },
         ),
         nav_item(
             Route::Sagas,
@@ -1066,22 +1092,33 @@ fn build_inspector<'a>(
                     approval_digest_short,
                     ttl_band,
                     ..
-                } => (
-                    format!("Ready ({ttl_band:?})"),
-                    format!("…{approval_digest_short}"),
-                ),
+                } => {
+                    let band_str = match ttl_band {
+                        TtlBand::Nominal => "Nominal",
+                        TtlBand::Caution => "Expiring soon",
+                        TtlBand::Expired => "Expired",
+                    };
+                    (
+                        format!("Ready · {band_str}"),
+                        format!("\u{2026}{approval_digest_short}"),
+                    )
+                }
                 SignGateState::BlockedByHazard { .. } => {
-                    ("BlockedByHazard".to_owned(), "locked".to_owned())
+                    ("Blocked by hazard".to_owned(), "locked".to_owned())
                 }
                 SignGateState::Expired { .. } => ("Expired".to_owned(), "expired".to_owned()),
                 SignGateState::StaleBlockPin { .. } => {
-                    ("StaleBlockPin".to_owned(), "stale".to_owned())
+                    if app.snapshot.shell.connectivity == ConnectivityState::Offline503 {
+                        ("Offline (read-only)".to_owned(), "cached".to_owned())
+                    } else {
+                        ("Stale block pin".to_owned(), "stale".to_owned())
+                    }
                 }
                 SignGateState::MissingCertificate { .. } => {
-                    ("MissingCertificate".to_owned(), "none".to_owned())
+                    ("Missing certificate".to_owned(), "none".to_owned())
                 }
                 SignGateState::SimulationPending { .. } => {
-                    ("SimulationPending".to_owned(), "pending".to_owned())
+                    ("Simulation pending".to_owned(), "pending".to_owned())
                 }
             };
             body = body
@@ -1101,7 +1138,7 @@ fn build_inspector<'a>(
                 ))
                 .push(hairline_kv_row(
                     "HPM-LINK SAS",
-                    app.link_sas_code.clone(),
+                    format_visual_sas(&app.link_sas_code),
                     true,
                     theme,
                 ))
@@ -1261,7 +1298,9 @@ fn build_tray_popover<'a>(
         .into()
 }
 
-fn build_palette_entries(app: &HpmDesktopApp) -> Vec<PaletteEntry<DesktopMessage>> {
+/// Build the deterministic searchable entry catalog for the `Ctrl/Cmd+K` Command Palette.
+#[must_use]
+pub fn build_palette_entries(app: &HpmDesktopApp) -> Vec<PaletteEntry<DesktopMessage>> {
     let mut entries = vec![
         PaletteEntry {
             id: "review".to_owned(),
@@ -1462,6 +1501,44 @@ fn build_palette_entries(app: &HpmDesktopApp) -> Vec<PaletteEntry<DesktopMessage
     }
 
     entries
+}
+
+/// Map `ArrowUp` / `ArrowDown` / `Enter` keyboard events while the Command Palette is open.
+#[must_use]
+pub fn map_palette_key_event(event: &keyboard::Event) -> Option<DesktopMessage> {
+    let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+        return None;
+    };
+    if modifiers.command() {
+        return None;
+    }
+    match key {
+        Key::Named(keyboard::key::Named::ArrowUp) => Some(DesktopMessage::PaletteMoveSelection(-1)),
+        Key::Named(keyboard::key::Named::ArrowDown) => {
+            Some(DesktopMessage::PaletteMoveSelection(1))
+        }
+        Key::Named(keyboard::key::Named::Enter) => Some(DesktopMessage::PaletteConfirmSelection),
+        _ => None,
+    }
+}
+
+/// Map `Space` / `Enter` press-and-release keyboard events as the accessible Hold-to-Arm fallback
+/// on Review Desk (`repeat: true` key repeats are ignored so reduced-motion step 2 cannot auto-fire).
+#[must_use]
+pub const fn map_hold_key_event(event: &keyboard::Event) -> Option<DesktopMessage> {
+    match event {
+        keyboard::Event::KeyPressed {
+            key: Key::Named(keyboard::key::Named::Space | keyboard::key::Named::Enter),
+            modifiers,
+            repeat: false,
+            ..
+        } if modifiers.is_empty() => Some(DesktopMessage::HoldToArmPress),
+        keyboard::Event::KeyReleased {
+            key: Key::Named(keyboard::key::Named::Space | keyboard::key::Named::Enter),
+            ..
+        } => Some(DesktopMessage::HoldToArmRelease),
+        _ => None,
+    }
 }
 
 /// Map native desktop keyboard shortcuts (`Ctrl/Cmd+K`, `Ctrl/Cmd+1..8`, `Ctrl/Cmd+I`, `Ctrl+\`, `Esc`).

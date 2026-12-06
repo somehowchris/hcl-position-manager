@@ -91,27 +91,67 @@ struct RailMapProgram<Message> {
 }
 
 impl<Message> RailMapProgram<Message> {
+    fn col_count(&self) -> usize {
+        self.props
+            .nodes
+            .iter()
+            .map(|n| n.column)
+            .max()
+            .map_or(1, |m| m.saturating_add(1))
+    }
+
     fn node_rect(&self, node: &RailNodeItem, bounds: Rectangle) -> Rectangle {
-        let z = self.props.zoom.clamp(0.4, 2.0);
-        let pad_x = 104.0 * z.min(1.05);
-        let col_step = 286.0 * z;
-        let lane_count = self.props.lanes.len().max(1);
-        let lane_count_f = f32::from(u16::try_from(lane_count).unwrap_or(1));
-        let lane_h = (bounds.height / lane_count_f).max(96.0);
-        let node_w = (224.0 * z).clamp(108.0, 276.0);
-        let node_h = (58.0 * z).clamp(32.0, 74.0);
+        compute_node_rect(
+            node.column,
+            node.lane,
+            self.col_count(),
+            self.props.lanes.len().max(1),
+            self.props.zoom,
+            bounds,
+        )
+    }
+}
 
-        let col_f = f32::from(u16::try_from(node.column).unwrap_or(0));
-        let lane_f = f32::from(u16::try_from(node.lane).unwrap_or(0));
+fn compute_node_rect(
+    column: usize,
+    lane: usize,
+    col_count: usize,
+    lane_count: usize,
+    zoom: f32,
+    bounds: Rectangle,
+) -> Rectangle {
+    let z = zoom.clamp(0.4, 2.0);
+    let cols = col_count.max(1);
+    let cols_f = f32::from(u16::try_from(cols).unwrap_or(1));
+    let pad_left = 108.0 * z.min(1.05);
+    let pad_right = 28.0;
+    let avail_w = (bounds.width - pad_left - pad_right).max(240.0);
+    let gap_w = if cols > 1 {
+        (avail_w * 0.065).clamp(40.0, 76.0) * z
+    } else {
+        0.0
+    };
+    let total_gaps = gap_w * f32::from(u16::try_from(cols.saturating_sub(1)).unwrap_or(0));
+    let fit_node_w = (avail_w * z - total_gaps) / cols_f;
+    let min_w = (112.0 * z).max(88.0);
+    let max_w = (380.0 * z).max(min_w);
+    let node_w = fit_node_w.clamp(min_w, max_w);
+    let col_step = node_w + gap_w;
 
-        let x = pad_x + col_f * col_step;
-        let y = lane_f * lane_h + (lane_h - node_h) * 0.5;
-        Rectangle {
-            x,
-            y,
-            width: node_w,
-            height: node_h,
-        }
+    let lane_count_f = f32::from(u16::try_from(lane_count.max(1)).unwrap_or(1));
+    let lane_h = (bounds.height / lane_count_f).max(96.0);
+    let node_h = (58.0 * z).clamp(32.0, 74.0);
+
+    let col_f = f32::from(u16::try_from(column).unwrap_or(0));
+    let lane_f = f32::from(u16::try_from(lane).unwrap_or(0));
+
+    let x = pad_left + col_f * col_step;
+    let y = lane_f * lane_h + (lane_h - node_h) * 0.5;
+    Rectangle {
+        x,
+        y,
+        width: node_w,
+        height: node_h,
     }
 }
 
@@ -304,11 +344,15 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                 }
 
                 if show_labels && !edge.label.is_empty() && (p0.y - p1.y).abs() > 12.0 {
-                    let short_edge = truncate_label(&edge.label, 22);
+                    let short_edge = truncate_label(&edge.label, 30);
                     let cy = f32::midpoint(p0.y, p1.y);
+                    let approx_edge_w =
+                        f32::from(u16::try_from(short_edge.chars().count().min(30)).unwrap_or(16))
+                            * 6.4;
+                    let label_x = (mid_x + 12.0).min((w - approx_edge_w - 12.0).max(12.0));
                     frame.fill_text(Text {
                         content: short_edge,
-                        position: Point::new(mid_x + 12.0, cy - 7.0),
+                        position: Point::new(label_x, cy - 7.0),
                         color: to_iced(p.ink_3),
                         size: 11.0.into(),
                         font: font_mono(),
@@ -367,8 +411,11 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             }
 
             if show_labels {
-                let short_title = truncate_label(&node.title, 25);
-                let short_sub = truncate_label(&node.subtitle, 28);
+                let text_avail = (r.width - 38.0).max(32.0);
+                let title_max = chars_for_width(text_avail, 6.6, 10, 56);
+                let sub_max = chars_for_width(text_avail, 6.5, 10, 60);
+                let short_title = truncate_label(&node.title, title_max);
+                let short_sub = truncate_label(&node.subtitle, sub_max);
                 frame.fill_text(Text {
                     content: short_title,
                     position: Point::new(r.x + 26.0, r.y + 12.0),
@@ -442,6 +489,19 @@ const fn status_dot_color(p: &GlacierPalette, symbol: GlacierSymbol) -> Color {
     }
 }
 
+fn chars_for_width(avail_px: f32, char_w_px: f32, min_chars: usize, max_chars: usize) -> usize {
+    let mut count = min_chars;
+    while count < max_chars {
+        let next = count.saturating_add(1);
+        let needed = f32::from(u16::try_from(next).unwrap_or(u16::MAX)) * char_w_px;
+        if needed > avail_px {
+            break;
+        }
+        count = next;
+    }
+    count
+}
+
 fn truncate_label(raw: &str, max_chars: usize) -> String {
     if raw.chars().count() <= max_chars {
         return raw.to_owned();
@@ -449,4 +509,31 @@ fn truncate_label(raw: &str, max_chars: usize) -> String {
     let mut out: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Rectangle, chars_for_width, compute_node_rect};
+
+    #[test]
+    fn node_rects_fill_wide_canvas_proportionally_without_overlap() {
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 1_240.0,
+            height: 310.0,
+        };
+        let c0 = compute_node_rect(0, 0, 3, 2, 1.0, bounds);
+        let c1 = compute_node_rect(1, 0, 3, 2, 1.0, bounds);
+        let c2 = compute_node_rect(2, 1, 3, 2, 1.0, bounds);
+
+        // Wide enough that 30-char execution titles do not truncate
+        assert!(c0.width >= 300.0);
+        assert!(chars_for_width(c0.width - 38.0, 6.6, 10, 56) >= 34);
+        // Distinct horizontal separation between columns and clean right margin
+        assert!(c1.x - (c0.x + c0.width) >= 40.0);
+        assert!(c2.x - (c1.x + c1.width) >= 40.0);
+        assert!(c2.x + c2.width <= bounds.width - 20.0);
+        assert!(c2.x + c2.width >= bounds.width - 40.0);
+    }
 }

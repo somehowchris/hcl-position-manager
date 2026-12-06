@@ -11,7 +11,7 @@
 //! Technical `ExEx` feed liveness, ONNX Tier B `top_frame_indices`, `GuardV2` selector, rolling
 //! 24h griefing budget, and full policy pause list sit calmly below the primary triage fold.
 
-use hpm_app_core::{Route, SentinelSeverity, WhoMustAct};
+use hpm_app_core::{Locale, Route, SentinelSeverity, WhoMustAct, format_grouped_u128};
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol, radius};
 use hpm_desktop_ui::{
     BadgeTone, font_mono, font_sans, font_sans_medium, map_status_tone, status_badge, to_iced,
@@ -36,6 +36,8 @@ fn who_must_act_badge_props(
             WhoMustAct::UserActionRequired => "Your action needed".to_owned(),
             WhoMustAct::MultiSigCoSignNeeded => "Needs 2 of 3 signers".to_owned(),
         }
+    } else if custom_label.contains('_') {
+        humanize_snake_title(custom_label)
     } else {
         custom_label.to_owned()
     };
@@ -54,6 +56,7 @@ fn who_must_act_badge_props(
 pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, DesktopMessage> {
     let p = &theme.palette;
     let se = &app.snapshot.sentinel;
+    let locale = app.snapshot.shell.locale;
     let ink_c = to_iced(p.ink);
     let ink2_c = to_iced(p.ink_2);
     let ink3_c = to_iced(p.ink_3);
@@ -108,12 +111,16 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         };
         let at_risk = if lead.at_risk_display.trim().is_empty() {
             format!(
-                "Est. {} bps avoided vs {} bps exit cost",
-                lead.avoided_loss_bps, lead.exit_cost_bps
+                "Est. {} avoided vs {} exit cost",
+                format_grouped_bps(lead.avoided_loss_bps, locale),
+                format_grouped_bps(lead.exit_cost_bps, locale),
             )
         } else {
             lead.at_risk_display.clone()
         };
+        let lead_expanded = app.expanded_sentinel_details.contains(&lead.event_id);
+        let lead_block = format_grouped_block(lead.block_number, locale);
+        let lead_trigger = humanize_if_snake(&lead.trigger_kind);
         let card_bg = if is_crit {
             to_iced(p.garnet_wash)
         } else {
@@ -157,6 +164,16 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 lead.silenced_until_unix_ms.is_some(),
                 DesktopMessage::SilenceSentinelAlert(lead.event_id.clone()),
                 theme,
+            ))
+            .push(ghost_chip_button(
+                if lead_expanded {
+                    "Hide details"
+                } else {
+                    "Details"
+                },
+                lead_expanded,
+                DesktopMessage::ToggleSentinelDetails(lead.event_id.clone()),
+                theme,
             ));
         if let Some(pol) = matching_pol {
             action_row = action_row
@@ -173,74 +190,111 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 ));
         }
 
-        container(
-            column![
-                // Chunk 1: Who must act badge + chain/time
-                row![
-                    status_badge(who_sym, who_label, who_tone, theme),
-                    text(format!("{} · {} · Block #{}", lead.chain_label, lead.trigger_kind, lead.block_number))
-                        .size(12.0)
-                        .font(font_mono())
-                        .color(ink2_c),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-                // Chunk 2: ONE plain-English verdict sentence
-                text(verdict_text)
-                    .size(21.0)
-                    .font(font_sans_medium())
-                    .color(if is_crit { to_iced(p.garnet_ink) } else { ink_c }),
-                // Chunk 3: Currency at risk BEFORE bps
-                row![
-                    column![
-                        text("Value at risk")
-                            .size(11.5)
-                            .font(font_sans())
-                            .color(ink2_c),
-                        text(at_risk)
-                            .size(28.0)
-                            .font(font_sans_medium())
-                            .color(ink_c),
-                    ]
-                    .spacing(2),
-                    container(text("")).width(Length::Fixed(24.0)),
-                    column![
-                        text("Counterfactual edge")
-                            .size(11.5)
-                            .font(font_sans())
-                            .color(ink2_c),
-                        text(format!(
-                            "Saves {} bps vs {} bps exit cost",
-                            lead.avoided_loss_bps, lead.exit_cost_bps
-                        ))
-                        .size(13.5)
-                        .font(font_mono())
-                        .color(ink2_c),
-                    ]
-                    .spacing(4),
-                ]
-                .align_y(Alignment::End),
-                // Chunk 4: Focused action row + honest non-cancellation note
-                action_row,
-                text("Pause stops future automated triggers for 1 position and auto-resumes after 1h. Does not cancel sent transactions.")
-                    .size(11.2)
-                    .font(font_sans())
-                    .color(ink3_c),
+        let mut lead_col = column![
+            // Chunk 1: Who must act badge + chain/time
+            row![
+                status_badge(who_sym, who_label, who_tone, theme),
+                text(format!(
+                    "{} · {lead_trigger} · Block {lead_block}",
+                    lead.chain_label
+                ))
+                .size(12.0)
+                .font(font_mono())
+                .color(ink2_c),
             ]
-            .spacing(14),
-        )
-        .width(Length::Fill)
-        .padding([22, 26])
-        .style(move |_t| container::Style {
-            background: Some(Background::Color(card_bg)),
-            border: Border {
-                color: card_border,
-                width: if is_crit { 2.0 } else { 1.0 },
-                radius: radius::CARD.into(),
-            },
-            ..container::Style::default()
-        })
-        .into()
+            .spacing(12)
+            .align_y(Alignment::Center),
+            // Chunk 2: ONE plain-English verdict sentence
+            text(verdict_text)
+                .size(21.0)
+                .font(font_sans_medium())
+                .color(if is_crit {
+                    to_iced(p.garnet_ink)
+                } else {
+                    ink_c
+                }),
+            // Chunk 3: Currency at risk BEFORE bps
+            row![
+                column![
+                    text("Value at risk")
+                        .size(11.5)
+                        .font(font_sans())
+                        .color(ink2_c),
+                    text(at_risk)
+                        .size(28.0)
+                        .font(font_sans_medium())
+                        .color(ink_c),
+                ]
+                .spacing(2),
+                container(text("")).width(Length::Fixed(24.0)),
+                column![
+                    text("Counterfactual edge")
+                        .size(11.5)
+                        .font(font_sans())
+                        .color(ink2_c),
+                    text(format!(
+                        "Saves {} vs {} exit cost",
+                        format_grouped_bps(lead.avoided_loss_bps, locale),
+                        format_grouped_bps(lead.exit_cost_bps, locale),
+                    ))
+                    .size(13.5)
+                    .font(font_mono())
+                    .color(ink2_c),
+                ]
+                .spacing(4),
+            ]
+            .align_y(Alignment::End),
+            // Chunk 4: Focused action row + honest non-cancellation note
+            action_row,
+            text("Pause stops future automated triggers for 1 position and auto-resumes after 1h. Does not cancel sent transactions.")
+                .size(11.2)
+                .font(font_sans())
+                .color(ink3_c),
+        ]
+        .spacing(14);
+
+        if lead_expanded {
+            let frames_str = format_frame_indices(&lead.top_frame_indices);
+            lead_col = lead_col.push(
+                container(
+                    text(format!(
+                        "Policy {}  ·  Block {lead_block}  ·  GuardV2 {}  ·  ONNX Tier B frames {frames_str}  ·  ΔL {} vs C_total {}",
+                        humanize_policy_id(&lead.policy_id),
+                        lead.guard_selector,
+                        format_grouped_bps(lead.avoided_loss_bps, locale),
+                        format_grouped_bps(lead.exit_cost_bps, locale),
+                    ))
+                    .size(11.2)
+                    .font(font_mono())
+                    .color(ink2_c),
+                )
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(well)),
+                    border: Border {
+                        color: rule,
+                        width: 1.0,
+                        radius: radius::INPUT.into(),
+                    },
+                    ..container::Style::default()
+                }),
+            );
+        }
+
+        container(lead_col)
+            .width(Length::Fill)
+            .padding([22, 26])
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(card_bg)),
+                border: Border {
+                    color: card_border,
+                    width: if is_crit { 2.0 } else { 1.0 },
+                    radius: radius::CARD.into(),
+                },
+                ..container::Style::default()
+            })
+            .into()
     } else {
         container(
             row![
@@ -289,48 +343,71 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         .filter(|a| Some(a.event_id.as_str()) != lead_alert_id)
     {
         let (ws, wl, wt) = who_must_act_badge_props(alert.who_must_act, &alert.outcome_label);
-        let frames_str = alert
-            .top_frame_indices
-            .iter()
-            .map(|idx| format!("#{idx}"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let expanded = app.expanded_sentinel_details.contains(&alert.event_id);
         let plain = if alert.plain_verdict.trim().is_empty() {
             alert.summary.clone()
         } else {
             alert.plain_verdict.clone()
         };
+        let block_txt = format_grouped_block(alert.block_number, locale);
+        let policy_label = humanize_policy_id(&alert.policy_id);
+        let trigger_label = humanize_if_snake(&alert.trigger_kind);
+
+        let mut summary_col = column![
+            row![
+                status_badge(ws, wl, wt, theme),
+                text(format!("{} · {trigger_label}", alert.chain_label))
+                    .size(13.0)
+                    .font(font_sans_medium())
+                    .color(ink_c),
+                text(format!("· {policy_label} · Block {block_txt}"))
+                    .size(11.4)
+                    .font(font_mono())
+                    .color(ink3_c),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(plain).size(12.8).font(font_sans()).color(ink2_c),
+        ]
+        .spacing(4)
+        .width(Length::Fill);
+
+        if expanded {
+            let frames_str = format_frame_indices(&alert.top_frame_indices);
+            summary_col = summary_col.push(
+                container(
+                    text(format!(
+                        "GuardV2 {}  ·  ONNX Tier B frames {frames_str}  ·  ΔL {} vs C_total {}  ·  policy {}",
+                        alert.guard_selector,
+                        format_grouped_bps(alert.avoided_loss_bps, locale),
+                        format_grouped_bps(alert.exit_cost_bps, locale),
+                        alert.policy_id,
+                    ))
+                    .size(11.0)
+                    .font(font_mono())
+                    .color(ink3_c),
+                )
+                .width(Length::Fill)
+                .padding([6, 10])
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(well)),
+                    border: Border {
+                        color: rule,
+                        width: 1.0,
+                        radius: radius::INPUT.into(),
+                    },
+                    ..container::Style::default()
+                }),
+            );
+        }
+
         alerts_list = alerts_list
             .push(
                 row![
-                    column![
-                        row![
-                            status_badge(ws, wl, wt, theme),
-                            text(format!("{} · {}", alert.chain_label, alert.trigger_kind))
-                                .size(13.0)
-                                .font(font_sans_medium())
-                                .color(ink_c),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                        text(plain).size(12.8).font(font_sans()).color(ink2_c),
-                        text(format!(
-                            "GuardV2 {}  ·  ONNX Tier B frames [{}]  ·  ΔL {} bps vs C_total {} bps  ·  policy {}",
-                            alert.guard_selector,
-                            frames_str,
-                            alert.avoided_loss_bps,
-                            alert.exit_cost_bps,
-                            alert.policy_id
-                        ))
-                        .size(11.2)
-                        .font(font_mono())
-                        .color(ink3_c),
-                    ]
-                    .spacing(4)
-                    .width(Length::Fill),
+                    summary_col,
                     column![
                         text(if alert.at_risk_display.is_empty() {
-                            format!("{} bps", alert.avoided_loss_bps)
+                            format_grouped_bps(alert.avoided_loss_bps, locale)
                         } else {
                             alert.at_risk_display.clone()
                         })
@@ -338,6 +415,12 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                         .font(font_mono())
                         .color(ink_c),
                         row![
+                            ghost_chip_button(
+                                if expanded { "Hide details" } else { "Details" },
+                                expanded,
+                                DesktopMessage::ToggleSentinelDetails(alert.event_id.clone()),
+                                theme,
+                            ),
                             ghost_chip_button(
                                 if alert.acknowledged { "Ack'd" } else { "Ack" },
                                 alert.acknowledged,
@@ -384,19 +467,22 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                         .color(ink3_c),
                 ]
                 .padding([6, 0]),
-                text(format!("#{}", feed.head_block))
+                text(format_grouped_block(feed.head_block, locale))
                     .size(13.5)
                     .font(font_mono())
                     .color(ink_c),
-                text(format!("{} ms lag", feed.lag_ms))
-                    .size(11.2)
-                    .font(font_mono())
-                    .color(to_iced(match feed.tone {
-                        hpm_app_core::StatusTone::Lagoon => p.lagoon_ink,
-                        hpm_app_core::StatusTone::Saffron => p.saffron_ink,
-                        hpm_app_core::StatusTone::Garnet => p.garnet_ink,
-                        _ => p.ink_2,
-                    })),
+                text(format!(
+                    "{} ms lag",
+                    format_grouped_u128(u128::from(feed.lag_ms), locale)
+                ))
+                .size(11.2)
+                .font(font_mono())
+                .color(to_iced(match feed.tone {
+                    hpm_app_core::StatusTone::Lagoon => p.lagoon_ink,
+                    hpm_app_core::StatusTone::Saffron => p.saffron_ink,
+                    hpm_app_core::StatusTone::Garnet => p.garnet_ink,
+                    _ => p.ink_2,
+                })),
             ]
             .spacing(3)
             .width(Length::FillPortion(1)),
@@ -444,8 +530,9 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 .color(ink2_c),
             container(text("")).width(Length::Fill),
             text(format!(
-                "{} / {} bps spent",
-                se.griefing_budget_used_bps, se.griefing_budget_cap_bps
+                "{} / {} spent",
+                format_grouped_u128(u128::from(se.griefing_budget_used_bps), locale),
+                format_grouped_bps(se.griefing_budget_cap_bps, locale),
             ))
             .size(11.8)
             .font(font_mono())
@@ -484,7 +571,9 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         let scope_txt = pol
             .position_id
             .as_deref()
-            .map_or_else(|| "1 position".to_owned(), |id| format!("position {id}"));
+            .map_or_else(|| "1 position".to_owned(), humanize_position_id);
+        let policy_title = humanize_policy_id(&pol.policy_id);
+        let policy_kind = humanize_policy_kind(&pol.kind);
         pol_col = pol_col
             .push(
                 row![
@@ -503,12 +592,12 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                         theme,
                     ),
                     column![
-                        text(format!("{} ({})", pol.policy_id, pol.kind))
-                            .size(12.5)
-                            .font(font_mono())
+                        text(format!("{policy_title} · {policy_kind}"))
+                            .size(13.0)
+                            .font(font_sans_medium())
                             .color(ink_c),
                         text(format!("Scope: {scope_txt} · 1h auto-resume"))
-                            .size(11.0)
+                            .size(11.2)
                             .font(font_sans())
                             .color(ink3_c),
                     ]
@@ -544,4 +633,146 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     );
 
     column![sub_bar, header, body].width(Length::Fill).into()
+}
+
+fn format_grouped_block(block_number: u64, locale: Locale) -> String {
+    format!("#{}", format_grouped_u128(u128::from(block_number), locale))
+}
+
+fn format_grouped_bps(bps: u32, locale: Locale) -> String {
+    format!("{} bps", format_grouped_u128(u128::from(bps), locale))
+}
+
+fn format_frame_indices(indices: &[u16]) -> String {
+    if indices.is_empty() {
+        return "none".to_owned();
+    }
+    let joined = indices
+        .iter()
+        .map(|idx| format!("#{idx}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[{joined}]")
+}
+
+fn humanize_position_id(raw: &str) -> String {
+    match raw.trim() {
+        "pos_base_pendle_pt" => "Pendle v4 PT-Beefy CLM (Base)".to_owned(),
+        "pos_op_velodrome" => "Velodrome Stable Vault (Optimism)".to_owned(),
+        "pos_base_aero_cl" => "Aerodrome Slipstream WETH/USDC (Base)".to_owned(),
+        "pos_eth_aave_v3" => "Aave v3 wstETH / USDC Carry (Ethereum)".to_owned(),
+        "pos_arb_morpho" => "Morpho Blue cbBTC Vault (Arbitrum)".to_owned(),
+        other => {
+            let trimmed = other.strip_prefix("pos_").unwrap_or(other);
+            humanize_snake_title(trimmed)
+        }
+    }
+}
+
+fn humanize_policy_id(raw: &str) -> String {
+    match raw.trim() {
+        "base_clmm_shield" => "Base CLMM Shield".to_owned(),
+        "op_stable_compound" => "Optimism Stable Compound".to_owned(),
+        other => humanize_snake_title(other),
+    }
+}
+
+fn humanize_policy_kind(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "protect" => "Protection".to_owned(),
+        "compound" => "Auto-compound".to_owned(),
+        "rebalance" => "Rebalance".to_owned(),
+        _ => humanize_snake_title(raw),
+    }
+}
+
+fn humanize_if_snake(raw: &str) -> String {
+    if raw.contains('_') {
+        humanize_snake_title(raw)
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn humanize_snake_title(raw: &str) -> String {
+    let mut out = String::new();
+    for (idx, word) in raw.split(['_', '-']).filter(|w| !w.is_empty()).enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let lower = word.to_ascii_lowercase();
+        let mapped = match lower.as_str() {
+            "clmm" => Some("CLMM"),
+            "clm" => Some("CLM"),
+            "usdc" => Some("USDC"),
+            "weth" => Some("WETH"),
+            "eth" => Some("Ethereum"),
+            "op" => Some("Optimism"),
+            "arb" => Some("Arbitrum"),
+            "pt" => Some("PT"),
+            "sy" => Some("SY"),
+            "lp" => Some("LP"),
+            "rpc" => Some("RPC"),
+            "amm" => Some("AMM"),
+            "dex" => Some("DEX"),
+            "nft" => Some("NFT"),
+            "btc" => Some("BTC"),
+            "tvl" => Some("TVL"),
+            _ => None,
+        };
+        if let Some(acronym) = mapped {
+            out.push_str(acronym);
+        } else {
+            let mut chars = lower.chars();
+            if let Some(first) = chars.next() {
+                out.extend(first.to_uppercase());
+                out.push_str(chars.as_str());
+            }
+        }
+    }
+    if out.is_empty() { raw.to_owned() } else { out }
+}
+
+#[cfg(test)]
+mod tests {
+    use hpm_app_core::Locale;
+
+    use super::{
+        format_grouped_block, format_grouped_bps, humanize_policy_id, humanize_position_id,
+    };
+
+    #[test]
+    fn formats_blocks_and_bps_with_locale_grouping() {
+        assert_eq!(
+            format_grouped_block(54_218_400, Locale::EnUs),
+            "#54,218,400"
+        );
+        assert_eq!(
+            format_grouped_block(54_218_400, Locale::DeCh),
+            "#54\u{2019}218\u{2019}400"
+        );
+        assert_eq!(format_grouped_bps(1_420, Locale::EnUs), "1,420 bps");
+        assert_eq!(format_grouped_bps(1_420, Locale::DeCh), "1\u{2019}420 bps");
+    }
+
+    #[test]
+    fn humanizes_known_and_fallback_policy_and_position_ids() {
+        assert_eq!(
+            humanize_position_id("pos_base_pendle_pt"),
+            "Pendle v4 PT-Beefy CLM (Base)"
+        );
+        assert_eq!(
+            humanize_position_id("pos_op_velodrome"),
+            "Velodrome Stable Vault (Optimism)"
+        );
+        assert_eq!(
+            humanize_position_id("pos_arb_curve_lp"),
+            "Arbitrum Curve LP"
+        );
+        assert_eq!(humanize_policy_id("base_clmm_shield"), "Base CLMM Shield");
+        assert_eq!(
+            humanize_policy_id("op_stable_compound"),
+            "Optimism Stable Compound"
+        );
+    }
 }

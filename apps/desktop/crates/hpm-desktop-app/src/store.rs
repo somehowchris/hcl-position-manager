@@ -3,6 +3,7 @@
 //!
 //! Uses [`parking_lot::Mutex`] strictly (zero standard-library poisoning mutex). Zero key custody (`INV-CLI-06`).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,13 +19,18 @@ use hpm_app_core::{
 };
 use hpm_desktop_theme::{
     ContrastPreference, CvdPreference, DesktopPlatform, DesktopTheme, GlacierAppearance,
-    GlowArbitrator, GlowClaimant, MotionPolicy, ThemeConfig, TransparencyPreference,
-    TypeScalePreset,
+    GlowArbitrator, GlowClaimant, HOLD_TO_ARM_MS, MotionPolicy, ThemeConfig,
+    TransparencyPreference, TypeScalePreset,
+};
+use hpm_desktop_ui::command_palette::MAX_PALETTE_RESULTS;
+use hpm_desktop_ui::handoff_sheet::{
+    format_visual_sas, humanize_intent_id, humanize_pairing_state, humanize_platform,
+    humanize_signing_status,
 };
 use hpm_desktop_ui::{
     A11yNodeSpec, A11yRect, A11yTree, A11yTreeBuilder, ContrastSample, HandoffSheetProps,
     LiveRegion, TrayAction, TrayIconSeverity, TrayStatusModel, current_platform_label,
-    is_valid_canonical_id, present_sign_gate,
+    filter_palette_entries, is_valid_canonical_id, present_sign_gate,
 };
 use iced::widget::{qr_code, text_editor};
 use parking_lot::Mutex;
@@ -110,6 +116,10 @@ pub enum DesktopMessage {
     SetCommandPalette(bool),
     /// Update search query inside the Command Palette.
     UpdatePaletteQuery(String),
+    /// Move the highlighted row in the Command Palette (`-1` = Up, `+1` = Down).
+    PaletteMoveSelection(i8),
+    /// Activate the currently highlighted row inside the Command Palette (`Enter`).
+    PaletteConfirmSelection,
     /// Toggle the `340px` System Tray status popover.
     ToggleTrayPopover,
     /// Trigger a safe non-custodial System Tray action.
@@ -122,8 +132,12 @@ pub enum DesktopMessage {
     // --- Review Desk & Signing ---
     /// Update 6-hex plan tail confirmation field (paste supported).
     UpdateDigestInput(String),
-    /// Engage **Hold-to-Arm** (`720ms` reveal) on Review Desk export.
-    TriggerHoldToArm,
+    /// Begin a `720 ms` **Hold-to-Arm** press (or advance the reduced-motion two-step gate).
+    HoldToArmPress,
+    /// Release or exit a **Hold-to-Arm** gesture before completion (silently resets to `0`).
+    HoldToArmRelease,
+    /// Advance active **Hold-to-Arm** progress (`~16 ms` tick subscription while held).
+    HoldToArmTick,
     /// Dismiss inline Hold-to-Arm confirmation panel on Clean verdict.
     CancelHoldToArm,
     /// Record sharing/copying the active Safe `CoSignerBrief` during `CollectingSignatures`.
@@ -136,9 +150,11 @@ pub enum DesktopMessage {
     OpenHandoffSheet,
     /// Close the `HPM-LINK/1` handoff sheet.
     CloseHandoffSheet,
+    /// Toggle the collapsible raw serialized `HPM-LINK/1` JSON payload drawer in the handoff sheet.
+    ToggleHandoffRawPayload,
     /// Reconcile active signing intent nonce via local `erpc`.
     ReconcileHandoffNonce,
-    /// Abort / cancel active signing handoff (fail-closed if unverified!).
+    /// Cancel active signing handoff (fail-closed if unverified on-chain!).
     CancelHandoff,
 
     // --- Rail Map ---
@@ -184,6 +200,8 @@ pub enum DesktopMessage {
     InsertScoreSnippet(String),
 
     // --- Sentinel Shield ---
+    /// Expand or collapse forensic detail panel for a Sentinel threat alert.
+    ToggleSentinelDetails(String),
     /// Acknowledge a Sentinel threat alert.
     AckSentinelAlert(String),
     /// Silence a Sentinel alert locally for 1 hour (`3600s`).
@@ -192,6 +210,8 @@ pub enum DesktopMessage {
     PausePolicy(String),
 
     // --- Cross-Chain Sagas ---
+    /// Toggle visibility of the Cross-Chain Saga destination reorg drill controls.
+    ToggleSagaReorgDrill,
     /// Advance source confirmation (`Wave0Pending -> SourceConfirmed`).
     SagaConfirmSource(String),
     /// Observe destination fill (`SourceConfirmed -> DestObservedUnfinalized`).
@@ -238,6 +258,22 @@ pub struct HpmDesktopApp {
     pub onboarding_watch_address: String,
     /// Whether **Hold-to-Arm (`720ms`)** 6-char reveal is currently open on Clean Review Desk.
     pub arming_revealed: bool,
+    /// Whether a live `720 ms` press-and-hold gesture is actively ticking.
+    pub hold_to_arm_active: bool,
+    /// Monotonic start instant of the active `720 ms` Hold-to-Arm gesture.
+    pub hold_to_arm_started_at: Option<Instant>,
+    /// Linear integer Hold-to-Arm progress in basis points (`0..=10_000`, `10_000` = `720 ms`).
+    pub hold_to_arm_progress_bps: u16,
+    /// Reduced-motion two-step confirmation flag (`"Arm export"` -> `"Confirm handoff"`).
+    pub hold_to_arm_confirm_step: bool,
+    /// Set of Sentinel alert IDs with expanded forensic call-frame details.
+    pub expanded_sentinel_details: BTreeSet<String>,
+    /// Whether the `HPM-LINK/1` Handoff Sheet raw JSON payload drawer is expanded (`false` default).
+    pub handoff_show_raw_payload: bool,
+    /// Whether the Cross-Chain Saga reorg drill section is expanded (`false` default).
+    pub saga_show_reorg_drill: bool,
+    /// Highlighted result row index inside the `Ctrl/Cmd+K` Command Palette.
+    pub palette_selected_index: usize,
     /// Visual confirmation flag after copying a Safe `CoSignerBrief`.
     pub co_signer_copied: bool,
     /// **Still Water** freeze flag: freezes Fleet row reorders & hover washes while reading.
@@ -362,6 +398,14 @@ impl HpmDesktopApp {
             show_onboarding: false,
             onboarding_watch_address: String::new(),
             arming_revealed: false,
+            hold_to_arm_active: false,
+            hold_to_arm_started_at: None,
+            hold_to_arm_progress_bps: 0,
+            hold_to_arm_confirm_step: false,
+            expanded_sentinel_details: BTreeSet::new(),
+            handoff_show_raw_payload: false,
+            saga_show_reorg_drill: false,
+            palette_selected_index: 0,
             co_signer_copied: false,
             fleet_still_water_frozen: false,
             fleet_pending_moves: 0,
@@ -547,6 +591,67 @@ impl HpmDesktopApp {
         WidthClass::from_width_px(self.viewport_width_px)
     }
 
+    /// Returns `true` strictly when the authoritative [`SignGateState`] is `Ready` and not
+    /// locked by deterministic fixture preview mode (`INV-NAT-05`).
+    #[must_use]
+    pub const fn is_sign_gate_armed(&self) -> bool {
+        self.snapshot.review.sign_gate.is_ready() && !self.snapshot.shell.fixture_mode
+    }
+
+    /// Returns `true` when the operator's 6-character plan tail input matches the active
+    /// certified `approval_digest` tail (case-insensitive ASCII hex).
+    #[must_use]
+    pub fn is_caution_digest_matched(&self) -> bool {
+        match &self.snapshot.review.sign_gate {
+            SignGateState::Ready {
+                approval_digest_short,
+                ..
+            } => self
+                .digest_confirm_input
+                .eq_ignore_ascii_case(approval_digest_short),
+            _ => false,
+        }
+    }
+
+    /// Reset all transient `720 ms` Hold-to-Arm timer and two-step fallback fields to idle.
+    pub const fn reset_hold_to_arm(&mut self) {
+        self.hold_to_arm_active = false;
+        self.hold_to_arm_started_at = None;
+        self.hold_to_arm_progress_bps = 0;
+        self.hold_to_arm_confirm_step = false;
+    }
+
+    /// Deterministically advance an active `720 ms` Hold-to-Arm gesture to monotonic instant `now`.
+    ///
+    /// Never completes unless [`Self::is_sign_gate_armed`] holds (fail-closed across TTL expiry,
+    /// hazards, offline state, and deterministic fixture preview mode).
+    pub fn advance_hold_to_arm_at(&mut self, now: Instant) {
+        if !self.hold_to_arm_active {
+            return;
+        }
+        if !self.is_sign_gate_armed() {
+            self.reset_hold_to_arm();
+            return;
+        }
+        let Some(started) = self.hold_to_arm_started_at else {
+            self.reset_hold_to_arm();
+            return;
+        };
+        let elapsed_ms = now.saturating_duration_since(started).as_millis();
+        let hold_ms = u128::from(HOLD_TO_ARM_MS).max(1);
+        let scaled = elapsed_ms.saturating_mul(10_000) / hold_ms;
+        let clamped_bps = u16::try_from(scaled.min(10_000)).unwrap_or(10_000);
+        self.hold_to_arm_progress_bps = clamped_bps;
+        if elapsed_ms >= hold_ms {
+            self.hold_to_arm_active = false;
+            self.hold_to_arm_started_at = None;
+            self.hold_to_arm_progress_bps = 10_000;
+            self.hold_to_arm_confirm_step = false;
+            self.arming_revealed = true;
+            self.update(DesktopMessage::OpenHandoffSheet);
+        }
+    }
+
     /// Build [`HandoffSheetProps`] for the `HPM-LINK/1` Desktop-to-Mobile Signing Handoff modal.
     #[must_use]
     pub fn handoff_sheet_props(&self) -> HandoffSheetProps {
@@ -571,36 +676,43 @@ impl HpmDesktopApp {
         let (intent_id, nonce, from_addr, journal_status) = ho.active_intent.as_ref().map_or_else(
             || {
                 (
-                    "preview_unsigned".to_owned(),
+                    humanize_intent_id("preview_unsigned"),
                     84_u64,
                     "0x1111000000000000000000000000000000001111".to_owned(),
                     ho.status_message.clone(),
                 )
             },
             |rec| {
+                let status_label = humanize_signing_status(rec.status);
+                let combined_status = if ho.status_message.trim().is_empty()
+                    || ho.status_message.trim() == status_label
+                {
+                    status_label
+                } else {
+                    format!("{status_label} · {}", ho.status_message)
+                };
                 (
-                    rec.intent_id.clone(),
+                    humanize_intent_id(&rec.intent_id),
                     rec.nonce,
                     rec.submitter.clone(),
-                    format!("{:?} · {}", rec.status, ho.status_message),
+                    combined_status,
                 )
             },
         );
 
         let paired_device = ho.link_session.as_ref().map_or_else(
             || "Awaiting companion QR scan".to_owned(),
-            |d| format!("{} ({} · {:?})", d.label, d.platform, d.state),
+            |d| {
+                format!(
+                    "{} ({} · {})",
+                    d.label,
+                    humanize_platform(&d.platform),
+                    humanize_pairing_state(d.state)
+                )
+            },
         );
 
-        let sas_display = if self.link_sas_code.len() == 6 {
-            format!(
-                "{}-{}",
-                self.link_sas_code.get(..3).unwrap_or(""),
-                self.link_sas_code.get(3..).unwrap_or("")
-            )
-        } else {
-            self.link_sas_code.clone()
-        };
+        let sas_display = format_visual_sas(&self.link_sas_code);
 
         let lock_notice = if self.snapshot.shell.fixture_mode {
             Some("Fixture preview mode (HPM_TEST_FIXTURE_MODE=1): signing dispatch is locked; QR carries non-custodial HPM-LINK/1 pairing data only.".to_owned())
@@ -658,6 +770,7 @@ impl HpmDesktopApp {
             signer_chips: ho.signer_chips.clone(),
             multisig_progress,
             shelf_life_label,
+            show_raw_payload: self.handoff_show_raw_payload,
         }
     }
 
@@ -668,6 +781,8 @@ impl HpmDesktopApp {
                 self.tray_popover_open = false;
                 self.view_menu_open = false;
                 self.show_onboarding = false;
+                self.palette_selected_index = 0;
+                self.reset_hold_to_arm();
                 self.dispatch_core(AppCommand::SetCommandPalette {
                     visibility: PanelVisibility::Closed,
                 });
@@ -699,10 +814,13 @@ impl HpmDesktopApp {
                 self.view_menu_open = false;
                 self.tray_popover_open = false;
                 self.arming_revealed = false;
+                self.palette_selected_index = 0;
+                self.reset_hold_to_arm();
                 self.dispatch_core(AppCommand::SetCommandPalette {
                     visibility: PanelVisibility::Closed,
                 });
                 if self.snapshot.signing_handoff.sheet_visibility == PanelVisibility::Open {
+                    self.handoff_show_raw_payload = false;
                     self.dispatch_core(AppCommand::SetSigningSheetVisibility {
                         visibility: PanelVisibility::Closed,
                     });
@@ -788,11 +906,14 @@ impl HpmDesktopApp {
                 self.view_menu_open = false;
                 self.arming_revealed = false;
                 self.co_signer_copied = false;
+                self.digest_confirm_input.clear();
+                self.reset_hold_to_arm();
                 self.dispatch_core(AppCommand::LoadDemoScenario { scenario });
             }
             DesktopMessage::SetCommandPalette(open) => {
                 self.tray_popover_open = false;
                 self.view_menu_open = false;
+                self.palette_selected_index = 0;
                 self.dispatch_core(AppCommand::SetCommandPalette {
                     visibility: if open {
                         PanelVisibility::Open
@@ -802,7 +923,48 @@ impl HpmDesktopApp {
                 });
             }
             DesktopMessage::UpdatePaletteQuery(query) => {
+                self.palette_selected_index = 0;
                 self.dispatch_core(AppCommand::UpdateCommandPaletteQuery { query });
+            }
+            DesktopMessage::PaletteMoveSelection(delta) => {
+                let entries = crate::shell::build_palette_entries(self);
+                let count =
+                    filter_palette_entries(&entries, &self.snapshot.shell.command_palette_query)
+                        .len()
+                        .min(MAX_PALETTE_RESULTS);
+                if count == 0 {
+                    self.palette_selected_index = 0;
+                } else {
+                    let cur = self.palette_selected_index % count;
+                    let step = usize::from(delta.unsigned_abs()) % count;
+                    if delta < 0 {
+                        self.palette_selected_index = (cur + count - step) % count;
+                    } else if delta > 0 {
+                        self.palette_selected_index = (cur + step) % count;
+                    }
+                }
+            }
+            DesktopMessage::PaletteConfirmSelection => {
+                if self.snapshot.shell.command_palette != PanelVisibility::Open {
+                    return;
+                }
+                let entries = crate::shell::build_palette_entries(self);
+                let matches =
+                    filter_palette_entries(&entries, &self.snapshot.shell.command_palette_query);
+                let visible_len = matches.len().min(MAX_PALETTE_RESULTS);
+                if visible_len == 0 {
+                    return;
+                }
+                let idx = self
+                    .palette_selected_index
+                    .min(visible_len.saturating_sub(1));
+                if let Some(action) = matches.get(idx).map(|entry| entry.action.clone()) {
+                    self.palette_selected_index = 0;
+                    self.dispatch_core(AppCommand::SetCommandPalette {
+                        visibility: PanelVisibility::Closed,
+                    });
+                    self.update(action);
+                }
             }
             DesktopMessage::ToggleTrayPopover => {
                 self.view_menu_open = false;
@@ -843,6 +1005,11 @@ impl HpmDesktopApp {
                     self.dispatch_core(AppCommand::Tick {
                         now_unix_ms: now_ms,
                     });
+                    if (self.hold_to_arm_active || self.hold_to_arm_confirm_step)
+                        && !self.is_sign_gate_armed()
+                    {
+                        self.reset_hold_to_arm();
+                    }
                 }
             }
             DesktopMessage::ClearBanner => {
@@ -858,20 +1025,60 @@ impl HpmDesktopApp {
                     .collect();
                 self.digest_confirm_input = cleaned;
             }
-            DesktopMessage::TriggerHoldToArm => {
-                self.arming_revealed = true;
+            DesktopMessage::HoldToArmPress => {
+                if !self.is_sign_gate_armed() {
+                    self.reset_hold_to_arm();
+                } else if self.snapshot.shell.motion_disabled {
+                    // Reduced-motion deterministic two-step confirmation ("Arm export" -> "Confirm handoff").
+                    if self.hold_to_arm_confirm_step {
+                        self.hold_to_arm_active = false;
+                        self.hold_to_arm_started_at = None;
+                        self.hold_to_arm_progress_bps = 10_000;
+                        self.hold_to_arm_confirm_step = false;
+                        self.arming_revealed = true;
+                        self.update(DesktopMessage::OpenHandoffSheet);
+                    } else {
+                        self.hold_to_arm_active = false;
+                        self.hold_to_arm_started_at = None;
+                        self.hold_to_arm_progress_bps = 5_000;
+                        self.hold_to_arm_confirm_step = true;
+                        self.arming_revealed = true;
+                    }
+                } else if !self.hold_to_arm_active {
+                    self.hold_to_arm_active = true;
+                    self.hold_to_arm_started_at = Some(Instant::now());
+                    self.hold_to_arm_progress_bps = 0;
+                    self.hold_to_arm_confirm_step = false;
+                }
+            }
+            DesktopMessage::HoldToArmRelease => {
+                // Keep reduced-motion step 2 armed after releasing the step 1 click;
+                // otherwise an early release before 720 ms silently resets to 0.
+                if !(self.snapshot.shell.motion_disabled && self.hold_to_arm_confirm_step)
+                    && self.hold_to_arm_active
+                {
+                    self.hold_to_arm_active = false;
+                    self.hold_to_arm_started_at = None;
+                    self.hold_to_arm_progress_bps = 0;
+                }
+            }
+            DesktopMessage::HoldToArmTick => {
+                self.advance_hold_to_arm_at(Instant::now());
             }
             DesktopMessage::CancelHoldToArm => {
                 self.arming_revealed = false;
+                self.reset_hold_to_arm();
             }
             DesktopMessage::CopyCoSignerBrief => {
                 self.co_signer_copied = true;
             }
             DesktopMessage::ReplaceMultisigAtNonce(_nonce) => {
                 self.co_signer_copied = false;
+                self.reset_hold_to_arm();
                 self.dispatch_core(AppCommand::RequestSimulation);
             }
             DesktopMessage::RequestSimulation => {
+                self.reset_hold_to_arm();
                 self.dispatch_core(AppCommand::RequestSimulation);
                 if self.snapshot.shell.fixture_mode {
                     // In offline fixture mode immediately re-seal current demo scenario deterministically
@@ -908,9 +1115,14 @@ impl HpmDesktopApp {
                 });
             }
             DesktopMessage::CloseHandoffSheet => {
+                self.handoff_show_raw_payload = false;
+                self.reset_hold_to_arm();
                 self.dispatch_core(AppCommand::SetSigningSheetVisibility {
                     visibility: PanelVisibility::Closed,
                 });
+            }
+            DesktopMessage::ToggleHandoffRawPayload => {
+                self.handoff_show_raw_payload = !self.handoff_show_raw_payload;
             }
             DesktopMessage::ReconcileHandoffNonce => {
                 if let Some(intent) = self.snapshot.signing_handoff.active_intent.clone() {
@@ -1065,6 +1277,11 @@ impl HpmDesktopApp {
                 });
                 self.last_intel_micros = t0.elapsed().as_micros();
             }
+            DesktopMessage::ToggleSentinelDetails(event_id) => {
+                if !self.expanded_sentinel_details.remove(&event_id) {
+                    self.expanded_sentinel_details.insert(event_id);
+                }
+            }
             DesktopMessage::AckSentinelAlert(event_id) => {
                 self.dispatch_core(AppCommand::AcknowledgeSentinelAlert { event_id });
             }
@@ -1079,6 +1296,9 @@ impl HpmDesktopApp {
                     policy_id,
                     pause_ttl_secs: 3_600,
                 });
+            }
+            DesktopMessage::ToggleSagaReorgDrill => {
+                self.saga_show_reorg_drill = !self.saga_show_reorg_drill;
             }
             DesktopMessage::SagaConfirmSource(saga_id) => {
                 self.dispatch_core(AppCommand::SagaConfirmSource {
@@ -1265,31 +1485,33 @@ impl HpmDesktopApp {
             );
         }
 
-        // 4 calm top-bar items: Snapshot Pin, Ctrl+K, View menu, Inspector toggle
-        let pin_text = format!(
-            "{}s ago · {} {}",
-            sh.block_pin.age_secs, sh.block_pin.chain_label, sh.block_pin.block_display
-        );
-        b.push(
-            root,
-            A11yNodeSpec {
-                identifier: "hpm.shell.snapshot-pin".to_owned(),
-                role: "status",
-                label: "Pinned Block Freshness".to_owned(),
-                value: Some(pin_text),
-                description: None,
-                bounds: A11yRect::new(142.0, 12.0, 220.0, 34.0),
-                enabled: true,
-                focused: false,
-                interactive: false,
-                contrast: Some(ContrastSample {
-                    foreground_hex: p.on_glacier_field.hex.to_owned(),
-                    background_hex: p.glacier_field.hex.to_owned(),
-                    is_large_or_non_text: false,
-                }),
-                live: LiveRegion::Polite,
-            },
-        );
+        // 4 calm top-bar items: Snapshot Pin (hidden on first-run onboarding), Ctrl+K, View menu, Inspector toggle
+        if !self.show_onboarding {
+            let pin_text = format!(
+                "{}s ago · {} {}",
+                sh.block_pin.age_secs, sh.block_pin.chain_label, sh.block_pin.block_display
+            );
+            b.push(
+                root,
+                A11yNodeSpec {
+                    identifier: "hpm.shell.snapshot-pin".to_owned(),
+                    role: "status",
+                    label: "Pinned Block Freshness".to_owned(),
+                    value: Some(pin_text),
+                    description: None,
+                    bounds: A11yRect::new(142.0, 12.0, 220.0, 34.0),
+                    enabled: true,
+                    focused: false,
+                    interactive: false,
+                    contrast: Some(ContrastSample {
+                        foreground_hex: p.on_glacier_field.hex.to_owned(),
+                        background_hex: p.glacier_field.hex.to_owned(),
+                        is_large_or_non_text: false,
+                    }),
+                    live: LiveRegion::Polite,
+                },
+            );
+        }
         b.push(
             root,
             A11yNodeSpec {
@@ -1373,8 +1595,9 @@ impl HpmDesktopApp {
         match sh.route {
             Route::Review => {
                 let rev = &self.snapshot.review;
-                let is_hazard =
-                    matches!(rev.verdict, VerdictKind::HazardSlab | VerdictKind::Expired);
+                let is_offline = sh.connectivity == ConnectivityState::Offline503;
+                let is_hazard = !is_offline
+                    && matches!(rev.verdict, VerdictKind::HazardSlab | VerdictKind::Expired);
                 if is_hazard {
                     b.push(
                         root,
@@ -1402,14 +1625,22 @@ impl HpmDesktopApp {
                     } else {
                         (p.ink.hex, p.surface.hex)
                     };
+                    let (label, description) = if is_offline {
+                        (
+                            "Offline \u{2014} Cached snapshot (read-only)".to_owned(),
+                            "Showing the last verified block snapshot; signing paused until local eRPC responds.".to_owned(),
+                        )
+                    } else {
+                        (rev.verdict_headline.clone(), rev.verdict_detail.clone())
+                    };
                     b.push(
                         root,
                         A11yNodeSpec {
                             identifier: "hpm.review.verdict-band".to_owned(),
                             role: "region",
-                            label: rev.verdict_headline.clone(),
+                            label,
                             value: Some(rev.ice_realizable.display.clone()),
-                            description: Some(rev.verdict_detail.clone()),
+                            description: Some(description),
                             bounds: A11yRect::new(main_x, main_y, content_w, 148.0),
                             enabled: true,
                             focused: false,
@@ -1470,7 +1701,10 @@ impl HpmDesktopApp {
                         live: LiveRegion::Polite,
                     },
                 );
-                if rev.verdict != VerdictKind::Clean || self.arming_revealed {
+                if !is_offline
+                    && (matches!(rev.verdict, VerdictKind::Caution | VerdictKind::Stale)
+                        || self.arming_revealed)
+                {
                     b.push(
                         rail,
                         A11yNodeSpec {
@@ -1553,7 +1787,7 @@ impl HpmDesktopApp {
                     A11yNodeSpec {
                         identifier: "hpm.review.gap-lens".to_owned(),
                         role: "region",
-                        label: "Shared Log Exit-Gap Ruler (1bp to 100%)".to_owned(),
+                        label: "Shared Log Exit-Gap Ruler (1 bps to 100%)".to_owned(),
                         value: Some(rev.gap_bps_display.clone()),
                         description: Some(
                             "Fixed logarithmic scale plotting gap dot against 250 bps mandate cap."
@@ -2101,7 +2335,7 @@ impl HpmDesktopApp {
                     description: Some(
                         "Read-only jump menu; never executes blind signing.".to_owned(),
                     ),
-                    bounds: A11yRect::new((width - 560.0) * 0.5, 72.0, 560.0, 410.0),
+                    bounds: A11yRect::new((width - 560.0) * 0.5, 56.0, 560.0, 466.0),
                     enabled: true,
                     focused: true,
                     interactive: false,

@@ -1214,6 +1214,12 @@ pub struct StrataNodeView {
     pub ice_realizable: FormattedAmount,
     /// Exit friction gap in integer bps.
     pub exit_gap_bps: u32,
+    /// Native annualized earned yield / realized fees in integer bps (for shared-basis Strata microbar).
+    #[serde(default)]
+    pub earned_yield_bps: u32,
+    /// Protocol incentive emissions in integer bps (for shared-basis Strata microbar).
+    #[serde(default)]
+    pub incentive_bps: u32,
     /// Whether child nodes are currently expanded in the tree view.
     pub expanded: bool,
 }

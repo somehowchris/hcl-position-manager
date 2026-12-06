@@ -1,17 +1,25 @@
 //! `SignGateButton` — Single authoritative fail-closed signing CTA (`ADR-031 §2.2`, `SPEC-17 INV-NAT-05`).
 //!
 //! Consumes strictly [`hpm_app_core::SignGateState`] — NEVER recomputes signing eligibility!
-//! In fixture/demo mode (`fixture_mode_locked == true`), shows an explicit zero-custody preview
-//! lock note while allowing read-only inspection of the `HPM-LINK/1` handoff sheet via a separate
-//! preview control when desired.
+//! Provides both the standard single-press [`sign_gate_button`] and the real `720 ms` press-and-hold
+//! [`sign_gate_hold_button`] with Latch ring coupling, progressive 6-character fingerprint
+//! illumination (`0..=6` chars), and reduced-motion two-step confirmation fallback.
 
 use hpm_app_core::{SignGateState, TtlBand};
-use hpm_desktop_theme::{DesktopTheme, GlacierSymbol, GlowArbitrator, GlowClaimant, touch_targets};
-use iced::widget::{button, column, row, text};
-use iced::{Alignment, Background, Border, Element, Length, Shadow, Vector};
+use hpm_desktop_theme::{
+    DesktopTheme, GlacierSymbol, GlowArbitrator, GlowClaimant, HOLD_TO_ARM_MS, touch_targets,
+};
+use iced::mouse;
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path};
+use iced::widget::{button, column, container, mouse_area, row, stack, text};
+use iced::{
+    Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Shadow,
+    Size, Theme, Vector,
+};
 
-use crate::color::{font_sans, font_sans_medium, to_iced};
+use crate::color::{font_mono, font_sans, font_sans_medium, to_iced};
 use crate::glyph::{status_glyph, status_glyph_colored};
+use crate::horizon::latch_ring;
 
 /// Pure presentation descriptor derived strictly from [`SignGateState`] (testable without GUI).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +40,140 @@ pub struct SignGatePresentation {
     pub tone_tag: &'static str,
 }
 
+/// Configuration for [`sign_gate_hold_button`] (`720 ms` press-and-hold & reduced-motion fallback).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoldToArmConfig {
+    /// Single-glow viewport arbitrator (`<= 1` claimant).
+    pub glow: GlowArbitrator,
+    /// True while pointer or keyboard hold is actively advancing toward `720 ms`.
+    pub active: bool,
+    /// Linear integer hold progress in basis points (`0..=10_000`, `10_000` = `720 ms`).
+    pub progress_bps: u16,
+    /// True when reduced-motion two-step fallback is awaiting `"Confirm handoff"`.
+    pub confirm_step: bool,
+    /// True when motion is disabled (`HPM_TEST_DISABLE_MOTION=1` or OS Reduce Motion).
+    pub reduced_motion: bool,
+    /// True to reveal the 6-char `approval_digest` fingerprint progressively while holding.
+    /// Set `false` on Caution verdicts so the expected 6-hex tail is never printed near the input.
+    pub reveal_fingerprint: bool,
+    /// Remaining certificate TTL fraction (`0.0..=1.0`) coupled to **The Latch** ring.
+    pub ttl_fraction: f32,
+}
+
+/// Compute how many characters (`0..=6`) of the 6-char `approval_digest` fingerprint are
+/// illuminated at linear integer `progress_bps` (`0..=10_000`).
+#[must_use]
+pub const fn illuminated_fingerprint_chars(progress_bps: u16) -> usize {
+    if progress_bps >= 10_000 {
+        6
+    } else if progress_bps >= 8_334 {
+        5
+    } else if progress_bps >= 6_667 {
+        4
+    } else if progress_bps >= 5_000 {
+        3
+    } else if progress_bps >= 3_334 {
+        2
+    } else if progress_bps >= 1_667 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Render a progressive 6-character monospace fingerprint strip illuminating `0..=6` characters
+/// as Hold-to-Arm advances across `720 ms` (`0..=10_000 bps`).
+#[must_use]
+pub fn illuminated_fingerprint_row<'a, Message: 'a>(
+    digest_hex6: &str,
+    progress_bps: u16,
+    on_dark_field: bool,
+    theme: &DesktopTheme,
+) -> Element<'a, Message> {
+    let p = &theme.palette;
+    let lit_count = illuminated_fingerprint_chars(progress_bps);
+    let prefix_color = if on_dark_field {
+        to_iced(p.on_glacier_field).scale_alpha(0.64)
+    } else {
+        to_iced(p.ink_3)
+    };
+    let lit_fg = if on_dark_field {
+        to_iced(p.on_glacier_field)
+    } else {
+        to_iced(p.signal_ink)
+    };
+    let lit_bg = if on_dark_field {
+        to_iced(p.on_glacier_field).scale_alpha(0.18)
+    } else {
+        to_iced(p.signal_wash)
+    };
+    let lit_border = if on_dark_field {
+        to_iced(p.on_glacier_field).scale_alpha(0.60)
+    } else {
+        to_iced(p.signal_ink)
+    };
+    let dim_fg = if on_dark_field {
+        to_iced(p.on_glacier_field).scale_alpha(0.32)
+    } else {
+        to_iced(p.ink_3).scale_alpha(0.55)
+    };
+    let dim_bg = if on_dark_field {
+        to_iced(p.on_glacier_field).scale_alpha(0.06)
+    } else {
+        to_iced(p.well)
+    };
+    let dim_border = if on_dark_field {
+        to_iced(p.on_glacier_field).scale_alpha(0.18)
+    } else {
+        to_iced(p.line_hair)
+    };
+
+    let chars: Vec<char> = digest_hex6.chars().take(6).collect();
+    let mut strip = row![
+        text("\u{2026}")
+            .size(theme.type_scale.hash_px)
+            .font(font_mono())
+            .color(prefix_color),
+    ]
+    .spacing(3)
+    .align_y(Alignment::Center);
+
+    for idx in 0..6_usize {
+        let is_lit = idx < lit_count;
+        let glyph_char = if is_lit {
+            chars.get(idx).copied().unwrap_or('0')
+        } else {
+            '\u{2022}'
+        };
+        let bg = if is_lit { lit_bg } else { dim_bg };
+        let fg = if is_lit { lit_fg } else { dim_fg };
+        let border_c = if is_lit { lit_border } else { dim_border };
+        strip = strip.push(
+            container(
+                text(glyph_char.to_string())
+                    .size(theme.type_scale.hash_px)
+                    .font(font_mono())
+                    .color(fg),
+            )
+            .width(Length::Fixed(18.0))
+            .height(Length::Fixed(22.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(bg)),
+                border: Border {
+                    color: border_c,
+                    width: 1.0,
+                    radius: 3.0.into(),
+                },
+                ..container::Style::default()
+            }),
+        );
+    }
+
+    strip.into()
+}
+
 /// Derive [`SignGatePresentation`] solely from the authoritative [`SignGateState`] predicate.
 #[must_use]
 pub fn present_sign_gate(
@@ -43,7 +185,7 @@ pub fn present_sign_gate(
     if fixture_locked {
         let base_hint = gate.recovery_hint().map_or_else(
             || {
-                "Deterministic fixture preview active — signing export locked (zero custody)."
+                "Deterministic fixture preview active \u{2014} signing export locked (zero custody)."
                     .to_owned()
             },
             ToOwned::to_owned,
@@ -63,7 +205,7 @@ pub fn present_sign_gate(
             enabled: false,
             glowing: false,
             cta_label: format!("{action_verb} (Locked · Demo)"),
-            a11y_label: format!("{action_verb} — locked in deterministic fixture mode"),
+            a11y_label: format!("{action_verb} \u{2014} locked in deterministic fixture mode"),
             recovery_sentence: base_hint,
             symbol,
             tone_tag,
@@ -78,7 +220,7 @@ pub fn present_sign_gate(
         } => SignGatePresentation {
             enabled: true,
             glowing: glow.winner() == Some(GlowClaimant::ArmedSign),
-            cta_label: format!("{action_verb} · …{approval_digest_short}"),
+            cta_label: format!("{action_verb} · \u{2026}{approval_digest_short}"),
             a11y_label: format!("{action_verb} for certified digest {approval_digest_short}"),
             recovery_sentence:
                 "Certified by local evm2 REVM. Exports unsigned payload only (zero custody)."
@@ -87,26 +229,27 @@ pub fn present_sign_gate(
             tone_tag: "ready",
         },
         SignGateState::Ready {
-            approval_digest_short,
             remaining_secs,
             ttl_band: TtlBand::Caution | TtlBand::Expired,
             ..
         } => SignGatePresentation {
             enabled: true,
             glowing: glow.winner() == Some(GlowClaimant::ArmedSign),
-            cta_label: format!("{action_verb} · …{approval_digest_short} ({remaining_secs}s)"),
+            // Omit the 6-hex tail on Caution so it is not copied verbatim from right below the input!
+            cta_label: format!("{action_verb} ({remaining_secs}s)"),
             a11y_label: format!(
-                "{action_verb} — expiring soon ({remaining_secs} seconds remaining)"
+                "{action_verb} \u{2014} expiring soon ({remaining_secs} seconds remaining)"
             ),
             recovery_sentence:
-                "Certificate expires within 20 seconds — confirm quickly or re-simulate.".to_owned(),
+                "Certificate expires within 20 seconds \u{2014} confirm quickly or re-simulate."
+                    .to_owned(),
             symbol: GlacierSymbol::Caution,
             tone_tag: "caution",
         },
         SignGateState::BlockedByHazard { recovery_hint, .. } => SignGatePresentation {
             enabled: false,
             glowing: false,
-            cta_label: "Blocked — Do not sign".to_owned(),
+            cta_label: "Blocked \u{2014} Do not sign".to_owned(),
             a11y_label: "Signing blocked by critical hazard".to_owned(),
             recovery_sentence: recovery_hint.clone(),
             symbol: GlacierSymbol::Critical,
@@ -128,7 +271,7 @@ pub fn present_sign_gate(
         SignGateState::StaleBlockPin { recovery_hint, .. } => SignGatePresentation {
             enabled: false,
             glowing: false,
-            cta_label: "Locked — Stale or offline".to_owned(),
+            cta_label: "Locked \u{2014} Stale or offline".to_owned(),
             a11y_label: "Signing locked due to stale block pin or offline backend".to_owned(),
             recovery_sentence: recovery_hint.clone(),
             symbol: GlacierSymbol::Caution,
@@ -137,7 +280,7 @@ pub fn present_sign_gate(
         SignGateState::MissingCertificate { recovery_hint, .. } => SignGatePresentation {
             enabled: false,
             glowing: false,
-            cta_label: "Locked — Simulate first".to_owned(),
+            cta_label: "Locked \u{2014} Simulate first".to_owned(),
             a11y_label: "Signing locked until simulation certificate is issued".to_owned(),
             recovery_sentence: recovery_hint.clone(),
             symbol: GlacierSymbol::Incomplete,
@@ -168,62 +311,12 @@ pub fn sign_gate_button<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     let p = &theme.palette;
     let pres = present_sign_gate(gate, action_verb, fixture_locked, glow);
-
-    let (bg, fg, border_c) = if pres.enabled {
-        // Fable 5.2 semantic CTA role: dark plum `#4a1d3e` in Light, crisp parchment `#f7f2eb` in Dark!
-        (to_iced(p.action), to_iced(p.on_action), to_iced(p.action))
-    } else if pres.tone_tag == "garnet" {
-        (
-            to_iced(p.garnet_wash),
-            to_iced(p.garnet_ink),
-            to_iced(p.garnet_ink),
-        )
-    } else if pres.tone_tag == "caution" {
-        (
-            to_iced(p.saffron_wash),
-            to_iced(p.saffron_ink),
-            to_iced(p.caution_border),
-        )
-    } else {
-        (to_iced(p.well), to_iced(p.ink_3), to_iced(p.line_hair))
-    };
+    let (bg, fg, halo, effective_border, bw) = resolve_gate_colors(&pres, theme);
 
     let glyph = if pres.enabled {
         status_glyph_colored(pres.symbol, theme, 16.0, fg)
     } else {
         status_glyph(pres.symbol, theme, 16.0)
-    };
-
-    // Per-scheme glow halo (`SPEC-16` / Fable 5.2):
-    // - Light: crisp flat ice ring (`1.5px signal-ink` stroke + zero orange blur smudge)
-    // - Dark: Cherenkov cerulean `signal-core` bloom (`0 4px 20px -4px`)
-    let (halo, effective_border) = if pres.glowing {
-        if theme.is_dark() {
-            (
-                Shadow {
-                    color: to_iced(p.signal_core).scale_alpha(0.42),
-                    offset: Vector::new(0.0, 4.0),
-                    blur_radius: 20.0,
-                },
-                to_iced(p.signal_core),
-            )
-        } else {
-            (
-                Shadow {
-                    color: to_iced(p.signal_wash),
-                    offset: Vector::new(0.0, 0.0),
-                    blur_radius: 3.0,
-                },
-                to_iced(p.signal_ink),
-            )
-        }
-    } else {
-        (Shadow::default(), border_c)
-    };
-    let bw = if pres.glowing || pres.tone_tag == "garnet" {
-        1.5
-    } else {
-        theme.materials.tokens.control_border_px
     };
 
     let label_row = row![
@@ -265,13 +358,7 @@ pub fn sign_gate_button<'a, Message: Clone + 'a>(
         btn = btn.on_press(on_press);
     }
 
-    let hint_color = if pres.tone_tag == "garnet" {
-        to_iced(p.garnet_ink)
-    } else if pres.tone_tag == "caution" {
-        to_iced(p.saffron_ink)
-    } else {
-        to_iced(p.ink_3)
-    };
+    let hint_color = gate_hint_color(pres.tone_tag, p);
 
     column![
         btn,
@@ -283,4 +370,315 @@ pub fn sign_gate_button<'a, Message: Clone + 'a>(
     .spacing(6)
     .width(Length::Fill)
     .into()
+}
+
+/// Render the fail-closed signing CTA powered by a **`720 ms` Hold-to-Arm** gesture.
+///
+/// Includes `mouse_area` press/release/exit tracking, live progress fill overlay, Latch ring
+/// coupling, optional progressive 6-char fingerprint reveal, and reduced-motion two-step
+/// confirmation (`"Arm export"` -> `"Confirm handoff"`).
+#[must_use]
+pub fn sign_gate_hold_button<'a, Message: Clone + 'a>(
+    gate: &SignGateState,
+    action_verb: &str,
+    fixture_locked: bool,
+    hold: HoldToArmConfig,
+    theme: &DesktopTheme,
+    on_press: Message,
+    on_release: Message,
+) -> Element<'a, Message> {
+    let p = &theme.palette;
+    let pres = present_sign_gate(gate, action_verb, fixture_locked, hold.glow);
+    let (bg, fg, halo, effective_border, bw) = resolve_gate_colors(&pres, theme);
+    let btn_h = touch_targets::DESKTOP_PRIMARY_CTA_PX
+        .max(42.0)
+        .max(theme.type_scale.body_px + 24.0);
+
+    let clamped_bps = hold.progress_bps.min(10_000);
+    let digest_short = match gate {
+        SignGateState::Ready {
+            approval_digest_short,
+            ..
+        } => Some(approval_digest_short.as_str()),
+        _ => None,
+    };
+    let is_caution = matches!(
+        gate,
+        SignGateState::Ready {
+            ttl_band: TtlBand::Caution | TtlBand::Expired,
+            ..
+        }
+    );
+    let remaining_secs = match gate {
+        SignGateState::Ready { remaining_secs, .. } => Some(*remaining_secs),
+        _ => None,
+    };
+
+    let display_label = if !pres.enabled {
+        pres.cta_label
+    } else if hold.reduced_motion {
+        if hold.confirm_step {
+            "Confirm handoff".to_owned()
+        } else if let Some(secs) = remaining_secs
+            && is_caution
+        {
+            format!("Arm export ({secs}s)")
+        } else {
+            "Arm export".to_owned()
+        }
+    } else if hold.active {
+        let rem_bps = u32::from(10_000_u16.saturating_sub(clamped_bps));
+        let rem_ms = rem_bps.saturating_mul(HOLD_TO_ARM_MS) / 10_000;
+        format!("Hold to arm\u{2026} {rem_ms} ms")
+    } else if let Some(secs) = remaining_secs
+        && is_caution
+    {
+        format!("Hold {HOLD_TO_ARM_MS} ms · {action_verb} ({secs}s)")
+    } else {
+        format!("Hold {HOLD_TO_ARM_MS} ms · {action_verb}")
+    };
+
+    let leading: Element<'a, Message> = if pres.enabled && (hold.active || hold.confirm_step) {
+        let seal_phase = f32::from(clamped_bps) / 10_000.0;
+        latch_ring(
+            seal_phase,
+            hold.ttl_fraction,
+            is_caution,
+            false,
+            !theme.is_dark(),
+            theme,
+            17.0,
+        )
+    } else if pres.enabled {
+        status_glyph_colored(pres.symbol, theme, 16.0, fg)
+    } else {
+        status_glyph(pres.symbol, theme, 16.0)
+    };
+
+    let label_row = row![
+        leading,
+        text(display_label)
+            .size(theme.type_scale.body_px)
+            .font(font_sans_medium())
+            .color(fg),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let active_border = if pres.enabled && (hold.active || hold.confirm_step) {
+        to_iced(p.signal_core)
+    } else {
+        effective_border
+    };
+    let active_bw = if pres.enabled && (hold.active || hold.confirm_step) {
+        1.5
+    } else {
+        bw
+    };
+
+    let bg_layer = container(text(""))
+        .width(Length::Fill)
+        .height(Length::Fixed(btn_h))
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: active_border,
+                width: active_bw,
+                radius: 6.0.into(),
+            },
+            shadow: halo,
+            snap: true,
+            ..container::Style::default()
+        });
+
+    let fill_color = if theme.is_dark() {
+        to_iced(p.signal_core).scale_alpha(0.28)
+    } else {
+        to_iced(p.on_action).scale_alpha(0.20)
+    };
+    let bar_color = if theme.is_dark() {
+        to_iced(p.signal_ink)
+    } else {
+        to_iced(p.signal_core)
+    };
+
+    let fg_layer = container(label_row)
+        .width(Length::Fill)
+        .height(Length::Fixed(btn_h))
+        .padding([0, 18])
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
+
+    let button_surface: Element<'a, Message> = if pres.enabled && clamped_bps > 0 {
+        let progress_canvas = Canvas::new(HoldProgressBarProgram {
+            progress_bps: clamped_bps,
+            fill_color,
+            bar_color,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+        container(stack![bg_layer, progress_canvas, fg_layer])
+            .width(Length::Fill)
+            .height(Length::Fixed(btn_h))
+            .clip(true)
+            .into()
+    } else {
+        container(stack![bg_layer, fg_layer])
+            .width(Length::Fill)
+            .height(Length::Fixed(btn_h))
+            .into()
+    };
+
+    let interactive_surface: Element<'a, Message> = if pres.enabled {
+        mouse_area(button_surface)
+            .on_press(on_press)
+            .on_release(on_release.clone())
+            .on_exit(on_release)
+            .interaction(mouse::Interaction::Pointer)
+            .into()
+    } else {
+        button_surface
+    };
+
+    let mut out = column![interactive_surface].spacing(6).width(Length::Fill);
+
+    if pres.enabled
+        && hold.reveal_fingerprint
+        && (hold.active || hold.confirm_step || clamped_bps > 0)
+        && let Some(hex6) = digest_short
+    {
+        let lit = illuminated_fingerprint_chars(clamped_bps);
+        out = out.push(
+            row![
+                text(format!("Fingerprint {lit}/6"))
+                    .size(theme.type_scale.axis_tick_px)
+                    .font(font_sans_medium())
+                    .color(to_iced(p.ink_2)),
+                illuminated_fingerprint_row(hex6, clamped_bps, false, theme),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    let hint_text = if pres.enabled && hold.reduced_motion && hold.confirm_step {
+        "Step 2 of 2 \u{2014} click again to open unsigned handoff (Esc cancels).".to_owned()
+    } else if pres.enabled && hold.active {
+        "Keep holding until all 6 steps seal \u{2014} releasing early resets safely.".to_owned()
+    } else {
+        pres.recovery_sentence
+    };
+
+    out = out.push(
+        text(hint_text)
+            .size(theme.type_scale.axis_tick_px)
+            .font(font_sans())
+            .color(gate_hint_color(pres.tone_tag, p)),
+    );
+
+    out.into()
+}
+
+fn resolve_gate_colors(
+    pres: &SignGatePresentation,
+    theme: &DesktopTheme,
+) -> (Color, Color, Shadow, Color, f32) {
+    let p = &theme.palette;
+    let (bg, fg, border_c) = if pres.enabled {
+        // Semantic CTA role: dark plum `#4a1d3e` in Light, crisp parchment `#f7f2eb` in Dark!
+        (to_iced(p.action), to_iced(p.on_action), to_iced(p.action))
+    } else if pres.tone_tag == "garnet" {
+        (
+            to_iced(p.garnet_wash),
+            to_iced(p.garnet_ink),
+            to_iced(p.garnet_ink),
+        )
+    } else if pres.tone_tag == "caution" {
+        (
+            to_iced(p.saffron_wash),
+            to_iced(p.saffron_ink),
+            to_iced(p.caution_border),
+        )
+    } else {
+        (to_iced(p.well), to_iced(p.ink_3), to_iced(p.line_hair))
+    };
+
+    let (halo, effective_border) = if pres.glowing {
+        if theme.is_dark() {
+            (
+                Shadow {
+                    color: to_iced(p.signal_core).scale_alpha(0.42),
+                    offset: Vector::new(0.0, 4.0),
+                    blur_radius: 20.0,
+                },
+                to_iced(p.signal_core),
+            )
+        } else {
+            (
+                Shadow {
+                    color: to_iced(p.signal_wash),
+                    offset: Vector::new(0.0, 0.0),
+                    blur_radius: 3.0,
+                },
+                to_iced(p.signal_ink),
+            )
+        }
+    } else {
+        (Shadow::default(), border_c)
+    };
+    let bw = if pres.glowing || pres.tone_tag == "garnet" {
+        1.5
+    } else {
+        theme.materials.tokens.control_border_px
+    };
+
+    (bg, fg, halo, effective_border, bw)
+}
+
+fn gate_hint_color(tone_tag: &str, p: &hpm_desktop_theme::GlacierPalette) -> Color {
+    if tone_tag == "garnet" {
+        to_iced(p.garnet_ink)
+    } else if tone_tag == "caution" {
+        to_iced(p.saffron_ink)
+    } else {
+        to_iced(p.ink_3)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HoldProgressBarProgram {
+    progress_bps: u16,
+    fill_color: Color,
+    bar_color: Color,
+}
+
+impl<Message> canvas::Program<Message> for HoldProgressBarProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let frac = f32::from(self.progress_bps.min(10_000)) / 10_000.0;
+        let fill_w = (bounds.width * frac).clamp(0.0, bounds.width);
+        if fill_w > 0.5 {
+            let rect = Path::rounded_rectangle(
+                Point::ORIGIN,
+                Size::new(fill_w, bounds.height),
+                6.0.into(),
+            );
+            frame.fill(&rect, self.fill_color);
+            frame.fill_rectangle(
+                Point::new(0.0, (bounds.height - 3.0).max(0.0)),
+                Size::new(fill_w, 3.0),
+                self.bar_color,
+            );
+        }
+        vec![frame.into_geometry()]
+    }
 }

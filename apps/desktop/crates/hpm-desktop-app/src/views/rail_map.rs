@@ -24,7 +24,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     let zoom_controls = row![
         status_badge(
             GlacierSymbol::AtomicBundle,
-            rm.async_strategy.clone(),
+            humanize_async_strategy(&rm.async_strategy),
             BadgeTone::Neutral,
             theme,
         ),
@@ -59,7 +59,9 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     let short_hash = rm.layout_hash.get(..12).unwrap_or(&rm.layout_hash);
     let header = operate_hero_band(
         "Rail Map",
-        format!("Multi-wave execution DAG · layout {short_hash}… (0px shift on status tick)"),
+        format!(
+            "Execution legs, atomicity boundaries, and settlement checks · layout {short_hash}…"
+        ),
         Some(zoom_controls.into()),
         theme,
     );
@@ -96,8 +98,8 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             RailNodeItem {
                 id: n.id.clone(),
                 title: n.label.clone(),
-                subtitle: format!("{} · w{}", n.protocol, n.wave),
-                chain: n.chain.clone(),
+                subtitle: format!("{} · Wave {}", humanize_protocol(&n.protocol), n.wave),
+                chain: humanize_chain(&n.chain),
                 lane,
                 column: col,
                 symbol,
@@ -146,9 +148,9 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
 
     let props = RailMapProps {
         lanes: if rm.chains.is_empty() {
-            vec!["ethereum".to_owned(), "base".to_owned()]
+            vec!["Ethereum".to_owned(), "Base".to_owned()]
         } else {
-            rm.chains.clone()
+            rm.chains.iter().map(|c| humanize_chain(c)).collect()
         },
         layout_hash: rm.layout_hash.clone(),
         nodes,
@@ -203,13 +205,17 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                         .size(theme.type_scale.body_px)
                         .font(font_sans_medium())
                         .color(ink_c),
-                    text(format!("{} · {}", n.protocol, n.kind))
-                        .size(theme.type_scale.axis_tick_px)
-                        .font(font_sans())
-                        .color(to_iced(p.ink_3)),
+                    text(format!(
+                        "{} · {}",
+                        humanize_protocol(&n.protocol),
+                        humanize_snake_words(&n.kind)
+                    ))
+                    .size(theme.type_scale.axis_tick_px)
+                    .font(font_sans())
+                    .color(to_iced(p.ink_3)),
                 ]
                 .width(Length::FillPortion(3)),
-                text(format!("{} · W{}", n.chain, n.wave))
+                text(format!("{} · W{}", humanize_chain(&n.chain), n.wave))
                     .size(theme.type_scale.hash_px)
                     .font(font_mono())
                     .color(to_iced(p.ink_2))
@@ -225,7 +231,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     } else {
                         HpmDesktopApp::symbol_for_tone(n.tone)
                     },
-                    n.status.clone(),
+                    humanize_node_status(&n.status),
                     map_status_tone(n.tone),
                     theme,
                 ))
@@ -256,8 +262,79 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     column![
         sub_bar,
         header,
-        page_body(column![dag, table].spacing(18).width(Length::Fill).into()),
+        page_body(
+            container(
+                column![dag, table]
+                    .spacing(18)
+                    .max_width(1_240.0)
+                    .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .into(),
+        ),
     ]
     .width(Length::Fill)
     .into()
+}
+
+fn humanize_async_strategy(raw: &str) -> String {
+    match raw.trim() {
+        "parallel_pre_async" => "Parallel pre-async".to_owned(),
+        "sequential_source_first" => "Sequential source-first".to_owned(),
+        other => humanize_snake_words(other),
+    }
+}
+
+fn humanize_chain(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ethereum" | "eth" => "Ethereum".to_owned(),
+        "base" => "Base".to_owned(),
+        "arbitrum" | "arb" => "Arbitrum".to_owned(),
+        "optimism" | "op" => "Optimism".to_owned(),
+        _ => humanize_snake_words(raw),
+    }
+}
+
+fn humanize_protocol(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "aave_v3" | "aave-v3" => "Aave v3".to_owned(),
+        "across_v3" | "across-v3" => "Across v3".to_owned(),
+        "aerodrome" => "Aerodrome".to_owned(),
+        "hpm_guard" => "GuardV2".to_owned(),
+        "pendle_v4" | "pendle-v4" => "Pendle v4".to_owned(),
+        _ => humanize_snake_words(raw),
+    }
+}
+
+fn humanize_node_status(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ready" => "Ready".to_owned(),
+        "async_boundary" => "Async boundary".to_owned(),
+        "awaiting_resim" => "Awaiting re-sim".to_owned(),
+        "enforced" => "Enforced".to_owned(),
+        "settled" => "Settled".to_owned(),
+        "pending" => "Pending".to_owned(),
+        "blocked" => "Blocked".to_owned(),
+        _ => humanize_snake_words(raw),
+    }
+}
+
+fn humanize_snake_words(raw: &str) -> String {
+    let mut out = String::new();
+    for (idx, word) in raw.split(['_', '-']).filter(|w| !w.is_empty()).enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            if idx == 0 {
+                out.extend(first.to_uppercase());
+            } else {
+                out.push(first);
+            }
+            out.push_str(chars.as_str());
+        }
+    }
+    if out.is_empty() { raw.to_owned() } else { out }
 }

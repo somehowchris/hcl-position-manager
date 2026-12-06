@@ -5,16 +5,16 @@
 //! exposure rows (`≈ exposure`) in `ink-3` so zero value is ever double-counted.
 //!
 //! Upgraded with:
-//! - Crisp **3-segment fixed-zero return microbar** (`▓ costs | █ earned | ░ hollow incentives`),
-//!   computing normalized segments via `hpm_app_core::StrataMicrobar::from_raw_parts` and omitting
-//!   sub-`2px` slivers!
-//! - Shared **Log Exit-Gap Ruler (`1bp–100%`)** inline per row!
+//! - Crisp **3-segment fixed-zero return microbar** (`cost | yield | reward`), scaling every layer
+//!   against ONE shared horizontal `shared_max_bps` basis and omitting sub-`2px` slivers!
+//! - Shared **Log Exit-Gap Ruler (`1 bps–100%`)** inline per row!
 
-use hpm_app_core::{DEFAULT_MICROBAR_MIN_SLIVER_BPS, Route, StrataMicrobar};
+use hpm_app_core::{Route, format_grouped_u128};
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol};
+use hpm_desktop_ui::charts::strata_microbar_scaled;
 use hpm_desktop_ui::{
     BadgeTone, DEFAULT_MANDATE_CAP_BPS, StrataMicrobarData, font_mono, font_sans, font_sans_medium,
-    log_exit_gap_ruler_inline, status_badge, strata_microbar, to_iced,
+    log_exit_gap_ruler_inline, status_badge, to_iced,
 };
 use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Background, Border, Element, Length};
@@ -82,6 +82,18 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         theme,
     );
 
+    let locale = app.snapshot.shell.locale;
+    let shared_max_bps = st
+        .nodes
+        .iter()
+        .map(|node| {
+            node.exit_gap_bps
+                .max(node.earned_yield_bps.saturating_add(node.incentive_bps))
+        })
+        .max()
+        .unwrap_or(100)
+        .max(100);
+
     let mut tree = column![
         section_rule(theme),
         row![
@@ -90,11 +102,11 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 .font(font_sans_medium())
                 .color(ink2_c)
                 .width(Length::FillPortion(4)),
-            text("Return (▓|█|░)")
-                .size(11.2)
-                .font(font_mono())
-                .color(ink3_c)
-                .width(Length::Fixed(132.0)),
+            text("Return (cost | yield | reward)")
+                .size(11.4)
+                .font(font_sans_medium())
+                .color(ink2_c)
+                .width(Length::Fixed(192.0)),
             text("Share")
                 .size(11.8)
                 .font(font_sans_medium())
@@ -110,13 +122,14 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 .font(font_sans_medium())
                 .color(ink2_c)
                 .width(Length::FillPortion(2)),
-            text("Exit gap (1bp–100%)")
+            text("Exit gap (1 bps–100%)")
                 .size(11.2)
                 .font(font_mono())
                 .color(ink3_c)
-                .width(Length::Fixed(146.0)),
+                .width(Length::Fixed(156.0)),
         ]
         .spacing(8)
+        .align_y(Alignment::Center)
         .padding([9, 6]),
         section_rule(theme),
     ]
@@ -146,17 +159,11 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             ink_c
         };
 
-        // Shared core 3-segment fixed-zero return microbar (`< 2px` slivers omitted!)
-        let core_bar = StrataMicrobar::from_raw_parts(
-            u128::from(node.exit_gap_bps.saturating_mul(5)),
-            u128::from(node.share_bps) * 16 / 100,
-            u128::from(node.share_bps) * 6 / 100,
-            DEFAULT_MICROBAR_MIN_SLIVER_BPS,
-        );
+        // Real per-layer cost, earned yield, and protocol incentive bps on ONE shared scale
         let micro = StrataMicrobarData {
-            cost_bps: u32::from(core_bar.cost_bps),
-            earned_bps: u32::from(core_bar.earned_bps),
-            incentive_bps: u32::from(core_bar.incentive_bps),
+            cost_bps: node.exit_gap_bps,
+            earned_bps: node.earned_yield_bps,
+            incentive_bps: node.incentive_bps,
         };
 
         let well_c = to_iced(p.well);
@@ -203,7 +210,10 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     .color(text_color),
                 text(format!(
                     "{} · {} · L{} {}",
-                    node.protocol, node.chain, node.depth, node.layer_kind
+                    node.protocol,
+                    node.chain,
+                    node.depth,
+                    node.layer_kind.replace('_', " ")
                 ))
                 .size(11.0)
                 .font(font_sans())
@@ -230,7 +240,8 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         let r = button(
             row![
                 name_row,
-                container(strata_microbar(micro, theme, 120.0)).width(Length::Fixed(132.0)),
+                container(strata_microbar_scaled(micro, shared_max_bps, theme, 172.0))
+                    .width(Length::Fixed(192.0)),
                 text(share_str)
                     .size(11.2)
                     .font(font_mono())
@@ -253,14 +264,17 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                         theme,
                         84.0
                     ),
-                    text(format!("{} bp", node.exit_gap_bps))
-                        .size(11.2)
-                        .font(font_mono())
-                        .color(ink2_c),
+                    text(format!(
+                        "{} bps",
+                        format_grouped_u128(u128::from(node.exit_gap_bps), locale)
+                    ))
+                    .size(11.2)
+                    .font(font_mono())
+                    .color(ink2_c),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center)
-                .width(Length::Fixed(146.0)),
+                .width(Length::Fixed(156.0)),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -286,15 +300,32 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     }
 
     let body = page_body(
-        column![
-            tree,
-            text("3-segment fixed-zero return microbar:  ▓ hatched ember (left of 0) = Costs/friction  ·  █ solid lagoon = Earned yield  ·  ░ hollow lilac = Incentives  ·  slivers < 2px omitted.")
-                .size(11.2)
-                .font(font_sans())
-                .color(ink3_c),
-        ]
-        .spacing(14)
+        container(
+            column![
+                tree,
+                row![
+                    text("Hatched left of 0 = Costs & friction · Solid = Earned yield · Outlined = Protocol incentives · slivers < 2px omitted")
+                        .size(11.2)
+                        .font(font_sans())
+                        .color(ink3_c),
+                    container(text("")).width(Length::Fill),
+                    text(format!(
+                        "Shared scale: 0–{} bps",
+                        format_grouped_u128(u128::from(shared_max_bps), locale)
+                    ))
+                    .size(11.0)
+                    .font(font_mono())
+                    .color(ink3_c),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(14)
+            .max_width(1_240.0)
+            .width(Length::Fill),
+        )
         .width(Length::Fill)
+        .align_x(Alignment::Center)
         .into(),
     );
 

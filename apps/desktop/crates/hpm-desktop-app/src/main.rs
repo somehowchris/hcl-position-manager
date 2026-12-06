@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use hpm_app_core::{DemoScenario, Route};
+use hpm_app_core::{DemoScenario, PanelVisibility, Route, VerdictKind};
 use hpm_desktop_theme::{
     GEIST_MONO_REGULAR_BYTES, GEIST_SANS_MEDIUM_BYTES, GEIST_SANS_REGULAR_BYTES,
     INSTRUMENT_SERIF_REGULAR_BYTES,
@@ -230,18 +230,42 @@ fn main() -> ExitCode {
 }
 
 fn app_subscription(app: &HpmDesktopApp) -> Subscription<DesktopMessage> {
-    let keys = keyboard::listen().filter_map(|event| match event {
-        keyboard::Event::KeyPressed { key, modifiers, .. } => shell::map_key_event(&key, modifiers),
-        _ => None,
-    });
-    let resizes = window::resize_events().map(|(_id, sz)| DesktopMessage::WindowResized(sz.width));
-    if app.clock_is_frozen {
-        Subscription::batch([keys, resizes])
-    } else {
-        // Strictly >= 1,000ms cadence: never roll digits faster than 1s (#947)
-        let tick = time::every(Duration::from_secs(1)).map(|_| DesktopMessage::ClockTick);
-        Subscription::batch([keys, resizes, tick])
+    let mut subs: Vec<Subscription<DesktopMessage>> = vec![
+        keyboard::listen().filter_map(|event| match event {
+            keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                shell::map_key_event(&key, modifiers)
+            }
+            _ => None,
+        }),
+        window::resize_events().map(|(_id, sz)| DesktopMessage::WindowResized(sz.width)),
+    ];
+
+    if app.snapshot.shell.command_palette == PanelVisibility::Open {
+        subs.push(keyboard::listen().filter_map(|event| shell::map_palette_key_event(&event)));
+    } else if app.hold_to_arm_active
+        || (!app.show_onboarding
+            && !app.view_menu_open
+            && !app.tray_popover_open
+            && app.snapshot.shell.route == Route::Review
+            && app.snapshot.signing_handoff.sheet_visibility == PanelVisibility::Closed
+            && app.is_sign_gate_armed()
+            && (app.snapshot.review.verdict == VerdictKind::Clean
+                || app.is_caution_digest_matched()))
+    {
+        subs.push(keyboard::listen().filter_map(|event| shell::map_hold_key_event(&event)));
     }
+
+    if app.hold_to_arm_active {
+        // ~16 ms Hold-to-Arm timer subscription ONLY while actively holding toward 720 ms!
+        subs.push(time::every(Duration::from_millis(16)).map(|_| DesktopMessage::HoldToArmTick));
+    }
+
+    if !app.clock_is_frozen {
+        // Strictly >= 1,000ms cadence: never roll digits faster than 1s (#947)
+        subs.push(time::every(Duration::from_secs(1)).map(|_| DesktopMessage::ClockTick));
+    }
+
+    Subscription::batch(subs)
 }
 
 #[cfg(test)]
@@ -445,9 +469,9 @@ mod tests {
         app.update(DesktopMessage::DismissOverlays);
         assert_eq!(app.snapshot.shell.inspector, PanelVisibility::Closed);
 
-        // Clean verdict hides digest input until Hold-to-Arm reveals it
+        // Clean verdict hides digest input until Hold-to-Arm panel is revealed
         assert!(!app.arming_revealed);
-        app.update(DesktopMessage::TriggerHoldToArm);
+        app.arming_revealed = true;
         assert!(app.arming_revealed);
         let (tree, _) = app.build_a11y_snapshot("s00000009", 1440.0, 900.0);
         assert!(
@@ -472,6 +496,192 @@ mod tests {
         assert_eq!(
             app.snapshot.shell.onboarding_stage,
             OnboardingStage::PairedReady
+        );
+    }
+
+    #[test]
+    fn hold_to_arm_720ms_timer_completes_only_when_armed_and_resets_on_early_release() {
+        use hpm_desktop_theme::HOLD_TO_ARM_MS;
+        use hpm_desktop_ui::sign_gate_button::illuminated_fingerprint_chars;
+
+        // 1. Locked in fixture_mode: HoldToArmPress must never activate or open handoff.
+        let mut demo_app = HpmDesktopApp::from_config(
+            TestHarnessConfig {
+                fixture_mode: true,
+                motion: MotionMode::Enabled,
+                ..TestHarnessConfig::default()
+            },
+            DEFAULT_API_BASE_URL.to_owned(),
+            false,
+        );
+        demo_app.update(DesktopMessage::HoldToArmPress);
+        assert!(!demo_app.hold_to_arm_active);
+        assert_eq!(demo_app.hold_to_arm_progress_bps, 0);
+        assert_eq!(
+            demo_app.snapshot.signing_handoff.sheet_visibility,
+            PanelVisibility::Closed
+        );
+
+        // 2. Armed live Clean review with motion enabled: 720 ms real timer progression.
+        let mut live_app = HpmDesktopApp::from_config(
+            TestHarnessConfig {
+                fixture_mode: false,
+                motion: MotionMode::Enabled,
+                ..TestHarnessConfig::default()
+            },
+            DEFAULT_API_BASE_URL.to_owned(),
+            false,
+        );
+        // Simulate a live eRPC-backed snapshot (`with_fixture_demo` always stamps `fixture_mode = true` per NAT-002).
+        live_app.snapshot.shell.fixture_mode = false;
+        assert!(live_app.is_sign_gate_armed());
+        live_app.update(DesktopMessage::HoldToArmPress);
+        assert!(live_app.hold_to_arm_active);
+        let started = live_app
+            .hold_to_arm_started_at
+            .expect("hold start instant recorded");
+
+        // Halfway tick (< 720 ms): illuminates 3/6 chars, does NOT open handoff!
+        live_app
+            .advance_hold_to_arm_at(started + Duration::from_millis(u64::from(HOLD_TO_ARM_MS) / 2));
+        assert!(live_app.hold_to_arm_active);
+        assert_eq!(live_app.hold_to_arm_progress_bps, 5_000);
+        assert_eq!(
+            illuminated_fingerprint_chars(live_app.hold_to_arm_progress_bps),
+            3
+        );
+        assert_eq!(
+            live_app.snapshot.signing_handoff.sheet_visibility,
+            PanelVisibility::Closed
+        );
+
+        // Early release resets silently to 0 and keeps handoff closed.
+        live_app.update(DesktopMessage::HoldToArmRelease);
+        assert!(!live_app.hold_to_arm_active);
+        assert_eq!(live_app.hold_to_arm_progress_bps, 0);
+        assert_eq!(
+            live_app.snapshot.signing_handoff.sheet_visibility,
+            PanelVisibility::Closed
+        );
+
+        // Full >= 720 ms hold opens handoff sheet cleanly.
+        live_app.update(DesktopMessage::HoldToArmPress);
+        let started2 = live_app
+            .hold_to_arm_started_at
+            .expect("second hold start instant recorded");
+        live_app
+            .advance_hold_to_arm_at(started2 + Duration::from_millis(u64::from(HOLD_TO_ARM_MS)));
+        assert!(!live_app.hold_to_arm_active);
+        assert_eq!(live_app.hold_to_arm_progress_bps, 10_000);
+        assert_eq!(
+            illuminated_fingerprint_chars(live_app.hold_to_arm_progress_bps),
+            6
+        );
+        assert_eq!(
+            live_app.snapshot.signing_handoff.sheet_visibility,
+            PanelVisibility::Open
+        );
+        live_app.update(DesktopMessage::CloseHandoffSheet);
+        assert_eq!(live_app.hold_to_arm_progress_bps, 0);
+
+        // 3. Stays blocked under Hazard, Expired, and Offline even with fixture_mode=false.
+        for blocked_scenario in [
+            DemoScenario::GarnetHazard,
+            DemoScenario::ExpiredCertificate,
+            DemoScenario::OfflineReadOnly,
+        ] {
+            live_app.update(DesktopMessage::LoadDemoScenario(blocked_scenario));
+            live_app.snapshot.shell.fixture_mode = false;
+            assert!(!live_app.is_sign_gate_armed());
+            live_app.update(DesktopMessage::HoldToArmPress);
+            assert!(!live_app.hold_to_arm_active);
+            assert_eq!(live_app.hold_to_arm_progress_bps, 0);
+            assert_eq!(
+                live_app.snapshot.signing_handoff.sheet_visibility,
+                PanelVisibility::Closed
+            );
+        }
+
+        // 4. Reduced-motion two-step confirmation ("Arm export" -> "Confirm handoff").
+        let mut rm_app = HpmDesktopApp::from_config(
+            TestHarnessConfig {
+                fixture_mode: false,
+                motion: MotionMode::Disabled,
+                ..TestHarnessConfig::default()
+            },
+            DEFAULT_API_BASE_URL.to_owned(),
+            false,
+        );
+        rm_app.snapshot.shell.fixture_mode = false;
+        rm_app.update(DesktopMessage::HoldToArmPress);
+        assert!(!rm_app.hold_to_arm_active);
+        assert!(rm_app.hold_to_arm_confirm_step);
+        assert_eq!(rm_app.hold_to_arm_progress_bps, 5_000);
+        assert_eq!(
+            rm_app.snapshot.signing_handoff.sheet_visibility,
+            PanelVisibility::Closed
+        );
+        // Releasing click 1 preserves step 2.
+        rm_app.update(DesktopMessage::HoldToArmRelease);
+        assert!(rm_app.hold_to_arm_confirm_step);
+        // Click 2 opens handoff cleanly.
+        rm_app.update(DesktopMessage::HoldToArmPress);
+        assert!(!rm_app.hold_to_arm_confirm_step);
+        assert_eq!(
+            rm_app.snapshot.signing_handoff.sheet_visibility,
+            PanelVisibility::Open
+        );
+    }
+
+    #[test]
+    fn palette_keyboard_navigation_offline_a11y_and_handoff_humanization() {
+        let mut app = HpmDesktopApp::from_config(
+            TestHarnessConfig::fixture_default(),
+            DEFAULT_API_BASE_URL.to_owned(),
+            false,
+        );
+
+        // Command palette Arrow Up/Down wrap + Enter confirms highlighted entry.
+        app.update(DesktopMessage::SetCommandPalette(true));
+        assert_eq!(app.palette_selected_index, 0);
+        app.update(DesktopMessage::PaletteMoveSelection(1));
+        assert_eq!(app.palette_selected_index, 1); // Portfolio Fleet
+        app.update(DesktopMessage::PaletteConfirmSelection);
+        assert_eq!(app.snapshot.shell.command_palette, PanelVisibility::Closed);
+        assert_eq!(app.snapshot.shell.route, Route::Fleet);
+
+        // Handoff sheet humanizes preview ID, platform/state, SAS hyphenation, and hides raw JSON.
+        let props = app.handoff_sheet_props();
+        assert_eq!(props.intent_id_short, "Unsigned preview");
+        assert!(props.paired_device.contains("iOS · Awaiting SAS match"));
+        assert_eq!(props.sas_code.len(), 7);
+        assert_eq!(props.sas_code.get(3..4), Some("-"));
+        assert!(!props.show_raw_payload);
+        app.update(DesktopMessage::ToggleHandoffRawPayload);
+        assert!(app.handoff_show_raw_payload);
+        assert!(app.handoff_sheet_props().show_raw_payload);
+
+        // Cross-agent toggles work deterministically.
+        app.update(DesktopMessage::ToggleSentinelDetails("evt-1".to_owned()));
+        assert!(app.expanded_sentinel_details.contains("evt-1"));
+        app.update(DesktopMessage::ToggleSentinelDetails("evt-1".to_owned()));
+        assert!(!app.expanded_sentinel_details.contains("evt-1"));
+        assert!(!app.saga_show_reorg_drill);
+        app.update(DesktopMessage::ToggleSagaReorgDrill);
+        assert!(app.saga_show_reorg_drill);
+
+        // Offline review band hides 6-hex digest input in A11y tree.
+        app.update(DesktopMessage::Navigate(Route::Review));
+        app.update(DesktopMessage::LoadDemoScenario(
+            DemoScenario::OfflineReadOnly,
+        ));
+        let (tree, _) = app.build_a11y_snapshot("s00000010", 1440.0, 900.0);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|n| n.identifier.as_deref() == Some("hpm.review.digest-input")),
+            "offline snapshot must not expose an active 6-hex digest input"
         );
     }
 }

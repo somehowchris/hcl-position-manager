@@ -17,9 +17,7 @@ use iced::widget::{button, column, container, qr_code, row, text, text_input};
 use iced::{Alignment, Background, Border, Element, Length, Padding};
 
 use crate::store::{DesktopMessage, HpmDesktopApp};
-use crate::views::{
-    ghost_chip_button, primary_action_button, primary_on_dark_field_button, section_rule,
-};
+use crate::views::{ghost_chip_button, primary_action_button, section_rule};
 
 /// Render the calm `<60s` First-Run Onboarding screen.
 #[must_use]
@@ -37,6 +35,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     let sig_ink = to_iced(p.signal_ink);
     let sig_wash = to_iced(p.signal_wash);
     let bw = theme.materials.tokens.control_border_px;
+    let sas_display = format_sas_hyphenated(&app.link_sas_code);
 
     let hero = container(
         column![
@@ -54,38 +53,11 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 .font(font_display())
                 .color(fg_field)
                 .align_x(Alignment::Center),
-            text("Zero private keys. Strictly RPC-only local state verification. Under sixty seconds to begin.")
+            text("Zero private keys. Local RPC-only verification. Ready in under a minute.")
                 .size(14.5)
                 .font(font_sans())
                 .color(fg_field.scale_alpha(0.80))
                 .align_x(Alignment::Center),
-            row![
-                primary_on_dark_field_button(
-                    "Explore demo portfolio",
-                    DesktopMessage::SetOnboardingStage(OnboardingStage::DemoPortfolio),
-                    theme,
-                ),
-                button(
-                    text("Skip to Review Desk")
-                        .size(13.0)
-                        .font(font_sans_medium())
-                        .color(fg_field),
-                )
-                .on_press(DesktopMessage::SetOnboardingVisible(false))
-                .padding([8, 16])
-                .style(move |_t, _s| button::Style {
-                    background: None,
-                    text_color: fg_field,
-                    border: Border {
-                        color: fg_field.scale_alpha(0.36),
-                        width: 1.0,
-                        radius: 6.0.into(),
-                    },
-                    ..button::Style::default()
-                }),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
         ]
         .spacing(12)
         .align_x(Alignment::Center),
@@ -93,9 +65,9 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     .width(Length::Fill)
     .align_x(Alignment::Center)
     .padding(Padding {
-        top: 34.0,
+        top: 38.0,
         right: 32.0,
-        bottom: 18.0,
+        bottom: 22.0,
         left: 32.0,
     })
     .style(move |_t| container::Style {
@@ -127,12 +99,15 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 .spacing(8)
                 .align_y(Alignment::Center),
                 text(desc).size(12.5).font(font_sans()).color(ink2),
+                container(text("")).height(Length::Fill),
                 text(meta).size(11.2).font(font_mono()).color(ink3),
             ]
-            .spacing(6),
+            .spacing(6)
+            .height(Length::Fill),
         )
         .on_press(DesktopMessage::SetOnboardingStage(target))
         .width(Length::FillPortion(1))
+        .height(Length::Fixed(128.0))
         .padding([16, 18])
         .style(move |_t, status| {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -161,23 +136,23 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     let options_grid = row![
         card_option(
             "1. Demo portfolio",
-            "Realistic offline multi-chain review, fleet, strata, and Sentinel alerts.",
-            "Instant · 0 RPC config".to_owned(),
+            "Preview a certified multi-chain exit, fleet view, and shield alerts.",
+            "Instant · No setup".to_owned(),
             GlacierSymbol::FinalSealed,
             stage == OnboardingStage::DemoPortfolio || stage == OnboardingStage::Welcome,
             OnboardingStage::DemoPortfolio,
         ),
         card_option(
             "2. Watch-only address",
-            "Inspect any public 0x… wallet or Safe via read-only RPC reconstruction.",
-            "ADR-010 · Arbitrary wallet".to_owned(),
+            "Inspect any public 0x… wallet or Safe using read-only RPC lookups.",
+            "Read-only · Any wallet".to_owned(),
             GlacierSymbol::Simulated,
             stage == OnboardingStage::WatchOnlyAddress,
             OnboardingStage::WatchOnlyAddress,
         ),
         card_option(
-            "3. Local hpm-api",
-            "Auto-discover a self-hosted hpm-api / erpc node on loopback or LAN.",
+            "3. Local node",
+            "Connect to your self-hosted hpm-api or eRPC node on loopback or LAN.",
             app.api_base_url.clone(),
             GlacierSymbol::Live,
             stage == OnboardingStage::DiscoveringLocalNode,
@@ -185,8 +160,8 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         ),
         card_option(
             "4. Pair mobile (QR)",
-            "Connect Glacier iOS or Android over E2EE HPM-LINK/1 for unsigned handoff.",
-            format!("SAS {}", app.link_sas_code),
+            "Link Glacier on iOS or Android for encrypted unsigned handoff.",
+            format!("SAS {sas_display}"),
             GlacierSymbol::AtomicBundle,
             stage == OnboardingStage::PairedReady,
             OnboardingStage::PairedReady,
@@ -247,7 +222,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                         .font(font_sans_medium())
                         .color(ink),
                     text(format!(
-                        "Probing {} and mDNS service _hpm-link._tcp.local (zero third-party indexers).",
+                        "Scanning {} and your local network — zero third-party indexers.",
                         app.api_base_url
                     ))
                     .size(13.0)
@@ -324,11 +299,11 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                             .size(16.0)
                             .font(font_sans_medium())
                             .color(ink),
-                        text("Scan this code in Glacier iOS or Android, then confirm the 6-character BLAKE3 visual SAS matches on both screens.")
+                        text("Scan this code in Glacier on iOS or Android, then confirm the 6-character verification code matches on both screens.")
                             .size(13.0)
                             .font(font_sans())
                             .color(ink2),
-                        text(format!("Visual SAS:  {}", app.link_sas_code))
+                        text(format!("Visual SAS:  {sas_display}"))
                             .size(18.0)
                             .font(font_mono())
                             .color(ink),
@@ -393,11 +368,11 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             container(
                 row![
                     column![
-                        text("Ready in deterministic demo mode")
+                        text("Ready to explore demo mode")
                             .size(16.0)
                             .font(font_sans_medium())
                             .color(ink),
-                        text("Inspect a realistic certified unwind (42,630.50 USDC net exit, 41 bps spread), log exit-gap rulers, 3-segment Strata microbars, and Sentinel 3:14 AM triage. Signing stays strictly locked.")
+                        text("Inspect a realistic certified exit preview with zero setup, no private keys, and local RPC-only verification.")
                             .size(13.0)
                             .font(font_sans())
                             .color(ink2),
@@ -407,27 +382,19 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                                 DesktopMessage::SetOnboardingVisible(false),
                                 theme,
                             ),
-                            ghost_chip_button(
-                                "Watch an address",
-                                false,
-                                DesktopMessage::SetOnboardingStage(OnboardingStage::WatchOnlyAddress),
-                                theme,
-                            ),
-                            ghost_chip_button(
-                                "Discover local node",
-                                false,
-                                DesktopMessage::SetOnboardingStage(OnboardingStage::DiscoveringLocalNode),
-                                theme,
-                            ),
+                            text("Signing stays locked in preview mode.")
+                                .size(12.0)
+                                .font(font_sans())
+                                .color(ink3),
                         ]
-                        .spacing(8)
+                        .spacing(14)
                         .align_y(Alignment::Center),
                     ]
-                    .spacing(8)
+                    .spacing(10)
                     .width(Length::Fill),
                     column![
                         qr_thumb,
-                        text(format!("HPM-LINK/1 · {}", app.link_sas_code))
+                        text(format!("SAS {sas_display}"))
                             .size(11.0)
                             .font(font_mono())
                             .color(ink3),
@@ -459,19 +426,19 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             detail_panel,
             section_rule(theme),
             row![
-                text("Zero custody · Private keys never enter this app (INV-CLI-06)")
+                text("Zero custody · Private keys never enter this app")
                     .size(11.5)
                     .font(font_sans())
                     .color(ink3),
                 container(text("")).width(Length::Fill),
-                text("RPC-only data plane · ADR-001")
+                text("Local RPC-only verification · Zero third-party indexers")
                     .size(11.5)
-                    .font(font_mono())
+                    .font(font_sans())
                     .color(ink3),
             ],
         ]
         .spacing(16)
-        .max_width(1_080.0)
+        .max_width(1_240.0)
         .width(Length::Fill),
     )
     .width(Length::Fill)
@@ -484,4 +451,26 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     });
 
     column![hero, horizon, body].width(Length::Fill).into()
+}
+
+fn format_sas_hyphenated(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() == 6
+        && let (Some(head), Some(tail)) = (trimmed.get(..3), trimmed.get(3..))
+    {
+        format!("{head}-{tail}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_sas_hyphenated;
+
+    #[test]
+    fn formats_six_char_visual_sas_with_hyphen() {
+        assert_eq!(format_sas_hyphenated("23B886"), "23B-886");
+        assert_eq!(format_sas_hyphenated("23B-886"), "23B-886");
+    }
 }

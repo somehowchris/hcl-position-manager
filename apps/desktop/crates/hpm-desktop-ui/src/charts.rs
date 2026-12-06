@@ -55,42 +55,57 @@ impl From<CompositionBarData> for StrataMicrobarData {
     }
 }
 
-/// Compute exact pixel widths `(cost_px, earned_px, incentive_px)` for the 3-segment fixed-zero
-/// Strata return microbar, strictly omitting slivers `< 2.0px` (testable without GUI).
+/// Compute fixed-zero Strata microbar pixel widths against an explicit `shared_scale_bps`.
+///
+/// Returns `(zero_x, cost_px, earned_px, incentive_px)`, omitting slivers `< 2.0px`.
 #[must_use]
-pub fn compute_strata_microbar_px(data: StrataMicrobarData, width_px: f32) -> (f32, f32, f32, f32) {
+pub fn compute_strata_microbar_px_scaled(
+    data: StrataMicrobarData,
+    width_px: f32,
+    shared_scale_bps: u32,
+) -> (f32, f32, f32, f32) {
     let w = width_px.max(48.0);
     let zero_x = w * 0.30;
     let left_max = (zero_x - 2.0).max(1.0);
     let right_max = (w - zero_x - 2.0).max(1.0);
+    let denom = u64::from(shared_scale_bps.max(1));
 
+    let scale_side = |bps: u32, avail: f32, cap: f32| -> f32 {
+        if bps == 0 || cap < MICROBAR_MIN_SLIVER_PX {
+            return 0.0;
+        }
+        let ratio_bps = u64::from(bps).saturating_mul(10_000) / denom;
+        let raw =
+            avail * (f32::from(u16::try_from(ratio_bps.min(10_000)).unwrap_or(10_000)) / 10_000.0);
+        let clamped = raw.min(cap);
+        if clamped < MICROBAR_MIN_SLIVER_PX {
+            0.0
+        } else {
+            clamped
+        }
+    };
+
+    let cost_px = scale_side(data.cost_bps, left_max, left_max);
+    let earned_px = scale_side(data.earned_bps, right_max, right_max);
+    let rem_right = (right_max - earned_px).max(0.0);
+    let incentive_px = scale_side(data.incentive_bps, right_max, rem_right);
+    (zero_x, cost_px, earned_px, incentive_px)
+}
+
+/// Compute fixed-zero Strata microbar pixel widths using a per-bar scale floor of `2_500` bps.
+///
+/// Returns `(zero_x, cost_px, earned_px, incentive_px)`, omitting slivers `< 2.0px`.
+#[must_use]
+pub fn compute_strata_microbar_px(data: StrataMicrobarData, width_px: f32) -> (f32, f32, f32, f32) {
     let max_scale = data
         .cost_bps
         .max(data.earned_bps.saturating_add(data.incentive_bps))
         .max(2_500);
-
-    let scale_side = |bps: u32, avail: f32| -> f32 {
-        if bps == 0 {
-            return 0.0;
-        }
-        let permille = u64::from(bps).saturating_mul(1_000) / u64::from(max_scale);
-        let raw =
-            avail * (f32::from(u16::try_from(permille.min(1_000)).unwrap_or(1_000)) / 1_000.0);
-        if raw < MICROBAR_MIN_SLIVER_PX {
-            0.0
-        } else {
-            raw.min(avail)
-        }
-    };
-
-    let cost_px = scale_side(data.cost_bps, left_max);
-    let earned_px = scale_side(data.earned_bps, right_max);
-    let incentive_px = scale_side(data.incentive_bps, (right_max - earned_px).max(0.0));
-    (zero_x, cost_px, earned_px, incentive_px)
+    compute_strata_microbar_px_scaled(data, width_px, max_scale)
 }
 
-/// Render a crisp **3-segment fixed-zero Strata return microbar** (`▓ costs | █ earned | ░ incentives`),
-/// omitting slivers `< 2px` (Fable 5.2 F6).
+/// Render a crisp **3-segment fixed-zero Strata return microbar** (`costs | earned | incentives`)
+/// against a per-bar default scale, omitting slivers `< 2px` (Fable 5.2 F6).
 #[must_use]
 pub fn strata_microbar<'a, Message: 'a>(
     data: StrataMicrobarData,
@@ -99,6 +114,27 @@ pub fn strata_microbar<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Canvas::new(StrataMicrobarProgram {
         data,
+        shared_scale_bps: None,
+        palette: theme.palette,
+    })
+    .width(Length::Fixed(width_px))
+    .height(Length::Fixed(18.0))
+    .into()
+}
+
+/// Render a 3-segment fixed-zero Strata return microbar on a shared basis.
+///
+/// Scales costs, earned yield, and protocol incentives against `shared_scale_bps` across sibling layers.
+#[must_use]
+pub fn strata_microbar_scaled<'a, Message: 'a>(
+    data: StrataMicrobarData,
+    shared_scale_bps: u32,
+    theme: &DesktopTheme,
+    width_px: f32,
+) -> Element<'a, Message> {
+    Canvas::new(StrataMicrobarProgram {
+        data,
+        shared_scale_bps: Some(shared_scale_bps.max(1)),
         palette: theme.palette,
     })
     .width(Length::Fixed(width_px))
@@ -119,6 +155,7 @@ pub fn composition_bar<'a, Message: 'a>(
 #[derive(Clone, Copy)]
 struct StrataMicrobarProgram {
     data: StrataMicrobarData,
+    shared_scale_bps: Option<u32>,
     palette: GlacierPalette,
 }
 
@@ -139,7 +176,10 @@ impl<Message> canvas::Program<Message> for StrataMicrobarProgram {
         let h = bounds.height.max(12.0);
         let bar_y = 4.0;
         let bar_h = (h - 8.0).max(6.0);
-        let (zero_x, cost_px, earned_px, incentive_px) = compute_strata_microbar_px(self.data, w);
+        let (zero_x, cost_px, earned_px, incentive_px) = self.shared_scale_bps.map_or_else(
+            || compute_strata_microbar_px(self.data, w),
+            |scale| compute_strata_microbar_px_scaled(self.data, w, scale),
+        );
 
         // Quiet recessed baseline rule (open editorial, zero heavy box)
         frame.fill_rectangle(
@@ -244,6 +284,21 @@ pub struct HistoryChartPoint {
     pub pinned: bool,
 }
 
+/// Shared left gutter width aligning the History Equity Curve Y-axis with the Exit-Gap Strip below.
+const HISTORY_PAD_L: f32 = 76.0;
+
+/// Formatted Y-axis domain labels for the History Equity Curve (real base-currency units such as
+/// `USDC`, keeping the top, middle, and bottom gridlines grounded in actual portfolio values).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EquityYAxisLabels {
+    /// Top gridline label (e.g., `"432k USDC"`).
+    pub max_label: String,
+    /// Middle gridline label (e.g., `"424k"`).
+    pub mid_label: String,
+    /// Bottom gridline label (e.g., `"415k"`).
+    pub min_label: String,
+}
+
 /// Render the top History Equity Curve canvas (`dashed mark` vs `solid realizable`, with honest
 /// `Unpriced` gap breaks — `SPEC-16 §5.3 #6`).
 #[must_use]
@@ -253,6 +308,25 @@ pub fn equity_curve_canvas<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Canvas::new(EquityCurveProgram {
         points: points.to_vec(),
+        y_axis: None,
+        palette: theme.palette,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(190.0))
+    .into()
+}
+
+/// Render the top History Equity Curve canvas with real formatted base-currency `min`/`mid`/`max`
+/// Y-axis labels (e.g. `418k`, `424k`, `430k USDC`).
+#[must_use]
+pub fn equity_curve_canvas_labeled<'a, Message: 'a>(
+    points: &[HistoryChartPoint],
+    y_axis: EquityYAxisLabels,
+    theme: &DesktopTheme,
+) -> Element<'a, Message> {
+    Canvas::new(EquityCurveProgram {
+        points: points.to_vec(),
+        y_axis: Some(y_axis),
         palette: theme.palette,
     })
     .width(Length::Fill)
@@ -277,6 +351,7 @@ pub fn exit_gap_strip_canvas<'a, Message: 'a>(
 
 struct EquityCurveProgram {
     points: Vec<HistoryChartPoint>,
+    y_axis: Option<EquityYAxisLabels>,
     palette: GlacierPalette,
 }
 
@@ -295,7 +370,7 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
         let p = &self.palette;
         let w = bounds.width.max(40.0);
         let h = bounds.height.max(40.0);
-        let pad_l = 44.0;
+        let pad_l = HISTORY_PAD_L;
         let pad_r = 16.0;
         let pad_t = 16.0;
         let pad_b = 26.0;
@@ -308,14 +383,40 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
         let grid_stroke = Stroke::default()
             .with_color(to_iced(p.line_hair))
             .with_width(1.0);
-        for i in 0..=3_u8 {
-            let fy = f32::from(i) / 3.0;
+        for i in 0..=4_u8 {
+            let fy = f32::from(i) / 4.0;
             let y = pad_t + plot_h * fy;
             frame.stroke(
                 &Path::line(Point::new(pad_l, y), Point::new(pad_l + plot_w, y)),
                 grid_stroke,
             );
         }
+
+        let draw_y_tick = |frame: &mut Frame, label: &str, y: f32| {
+            let char_count = u16::try_from(label.chars().count().min(14)).unwrap_or(14);
+            let approx_w = f32::from(char_count) * 6.3;
+            let x = (pad_l - 8.0 - approx_w).max(2.0);
+            frame.fill_text(Text {
+                content: label.to_owned(),
+                position: Point::new(x, y),
+                color: to_iced(p.ink_3),
+                size: 11.0.into(),
+                font: font_mono(),
+                ..Text::default()
+            });
+        };
+
+        let (max_lbl, mid_lbl, min_lbl) =
+            self.y_axis.as_ref().map_or(("100", "50", "0"), |labels| {
+                (
+                    labels.max_label.as_str(),
+                    labels.mid_label.as_str(),
+                    labels.min_label.as_str(),
+                )
+            });
+        draw_y_tick(&mut frame, max_lbl, pad_t - 6.0);
+        draw_y_tick(&mut frame, mid_lbl, pad_t + plot_h * 0.5 - 6.0);
+        draw_y_tick(&mut frame, min_lbl, pad_t + plot_h - 7.0);
 
         let n = self.points.len();
         if n < 2 {
@@ -412,23 +513,6 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
             }
         }
 
-        frame.fill_text(Text {
-            content: "100".to_owned(),
-            position: Point::new(8.0, pad_t - 4.0),
-            color: to_iced(p.ink_3),
-            size: 11.0.into(),
-            font: font_mono(),
-            ..Text::default()
-        });
-        frame.fill_text(Text {
-            content: "0".to_owned(),
-            position: Point::new(22.0, pad_t + plot_h - 8.0),
-            color: to_iced(p.ink_3),
-            size: 11.0.into(),
-            font: font_mono(),
-            ..Text::default()
-        });
-
         vec![frame.into_geometry()]
     }
 }
@@ -453,7 +537,7 @@ impl<Message> canvas::Program<Message> for ExitGapStripProgram {
         let p = &self.palette;
         let w = bounds.width.max(40.0);
         let h = bounds.height.max(24.0);
-        let pad_l = 44.0;
+        let pad_l = HISTORY_PAD_L;
         let pad_r = 16.0;
         let plot_w = (w - pad_l - pad_r).max(10.0);
         let plot_h = (h - 22.0).max(10.0);
@@ -491,17 +575,19 @@ impl<Message> canvas::Program<Message> for ExitGapStripProgram {
             }
         }
 
+        let max_bps_txt = format!("{max_bps} bps");
+        let max_bps_w = f32::from(u16::try_from(max_bps_txt.len().min(12)).unwrap_or(8)) * 6.3;
         frame.fill_text(Text {
-            content: "bps".to_owned(),
-            position: Point::new(8.0, 8.0),
+            content: "gap".to_owned(),
+            position: Point::new((pad_l - 8.0 - 18.9).max(2.0), 8.0),
             color: to_iced(p.ink_3),
             size: 11.0.into(),
             font: font_mono(),
             ..Text::default()
         });
         frame.fill_text(Text {
-            content: format!("{max_bps}"),
-            position: Point::new(8.0, 24.0),
+            content: max_bps_txt,
+            position: Point::new((pad_l - 8.0 - max_bps_w).max(2.0), 24.0),
             color: to_iced(p.ink_3),
             size: 11.0.into(),
             font: font_mono(),
@@ -704,7 +790,7 @@ pub fn gap_map_canvas<'a, Message: 'a>(
         palette: theme.palette,
     })
     .width(Length::Fill)
-    .height(Length::Fixed(218.0))
+    .height(Length::Fixed(184.0))
     .into()
 }
 
@@ -730,8 +816,8 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
         let h = bounds.height.max(100.0);
         let pad_l = 36.0;
         let pad_r = 18.0;
-        let pad_t = 34.0;
-        let pad_b = 34.0;
+        let pad_t = 26.0;
+        let pad_b = 36.0;
         let pw = (w - pad_l - pad_r).max(20.0);
         let ph = (h - pad_t - pad_b).max(20.0);
 
@@ -811,7 +897,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
             let x = x_for_usd(usd_val);
             frame.fill_text(Text {
                 content: lbl.to_owned(),
-                position: Point::new(x - 12.0, pad_t + ph + 6.0),
+                position: Point::new(x - 12.0, pad_t + ph + 4.0),
                 color: to_iced(p.ink_3),
                 size: 11.0.into(),
                 font: font_mono(),
@@ -820,7 +906,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
         }
         frame.fill_text(Text {
             content: "Realizable size (USDC, log₁₀) · exit gap (bps, log₁₀)".to_owned(),
-            position: Point::new(pad_l + (pw * 0.25).max(0.0), h - 13.0),
+            position: Point::new(pad_l + (pw * 0.25).max(0.0), h - 12.0),
             color: to_iced(p.ink_3),
             size: 11.0.into(),
             font: font_sans(),
@@ -1025,5 +1111,42 @@ mod tests {
         assert!((history_x_for(0, 7, 44.0, 600.0) - 44.0).abs() < 1e-4);
         assert!((history_x_for(3, 7, 44.0, 600.0) - 344.0).abs() < 1e-4);
         assert!((history_x_for(6, 7, 44.0, 600.0) - 644.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn strata_microbar_shared_scale_differentiates_layers_and_omits_slivers() {
+        let top_layer = StrataMicrobarData {
+            cost_bps: 41,
+            earned_bps: 740,
+            incentive_bps: 260,
+        };
+        let lower_layer = StrataMicrobarData {
+            cost_bps: 29,
+            earned_bps: 370,
+            incentive_bps: 0,
+        };
+        let shared_max = 1_000_u32;
+
+        let (z1, c1, e1, i1) = compute_strata_microbar_px_scaled(top_layer, 172.0, shared_max);
+        let (z2, c2, e2, i2) = compute_strata_microbar_px_scaled(lower_layer, 172.0, shared_max);
+
+        // Identical fixed-zero origin across rows
+        assert!((z1 - z2).abs() < f32::EPSILON);
+        // Earned yield reflects exact 2:1 relative ratio on the shared basis
+        assert!(e1 > e2 * 1.9 && e1 < e2 * 2.1);
+        assert!(i1 >= MICROBAR_MIN_SLIVER_PX);
+        assert!((i2 - 0.0).abs() < f32::EPSILON);
+        // Sub-2px cost sliver (29/1000 * 49.6px ≈ 1.44px) is omitted cleanly; 41 bps (≈ 2.03px) shows
+        assert!(c1 >= MICROBAR_MIN_SLIVER_PX);
+        assert!((c2 - 0.0).abs() < f32::EPSILON);
+
+        // Equal earned and incentive bps share the exact same horizontal pixels-per-bps scale
+        let balanced = StrataMicrobarData {
+            cost_bps: 0,
+            earned_bps: 500,
+            incentive_bps: 500,
+        };
+        let (_zb, _cb, eb, ib) = compute_strata_microbar_px_scaled(balanced, 172.0, shared_max);
+        assert!((eb - ib).abs() < 0.05);
     }
 }

@@ -15,9 +15,15 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 
+use hpm_app_core::fixtures::{
+    DEMO_BASE_BLOCK_HASH, DEMO_CLEAN_APPROVAL_DIGEST, DEMO_CLEAN_EXECUTION_ID, DEMO_HOLDER_ADDRESS,
+    DEMO_SUBMITTER_ADDRESS,
+};
 use hpm_app_core::{
-    AppCommand, ContrastMode, CvdMode, DemoScenario, PanelVisibility, Route, TestHarnessConfig,
-    ThemeMode,
+    AppCommand, BridgeSagaRecord, BridgeSagaState, CoSignerBrief, ContrastMode, CvdMode,
+    DemoScenario, ExternalSignerTransport, OP_STACK_CHALLENGE_WINDOW_SECS, OpStackWithdrawalPhase,
+    PanelVisibility, Route, SignerSignatureChip, SigningIntentRecord, SigningIntentStatus,
+    StatusTone, TestHarnessConfig, ThemeMode, WalletVerificationView,
 };
 use hpm_desktop_theme::bundled_font_blobs;
 use hpm_desktop_ui::{
@@ -35,6 +41,18 @@ use crate::shell;
 use crate::store::{DEFAULT_API_BASE_URL, HpmDesktopApp};
 
 static REGISTER_FONTS: Once = Once::new();
+
+/// Synthetic EIP-712 `safeTxHash` used exclusively by the deterministic `review-multisig` capture.
+const DEMO_SAFE_TX_HASH: &str =
+    "0x4a2f8c91d0e3b7654c8a1f9e2b7d40536a8e1c94f2b5703d6e1a84c9b2f08401";
+
+/// Synthetic `keccak256` calldata fingerprint used by the deterministic `review-multisig` capture.
+const DEMO_CALLDATA_KECCAK: &str =
+    "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// Synthetic L2 withdrawal tx hash used by the deterministic `saga-opstack` capture.
+const DEMO_OP_WITHDRAWAL_TX_HASH: &str =
+    "0xbbbb1111cccc2222dddd3333eeee4444ffff555500006666777788889999aaaa";
 
 /// Ensure bundled offline Geist Sans & Geist Mono TTFs are registered once in `cosmic-text`.
 pub fn ensure_bundled_fonts_loaded() {
@@ -86,7 +104,7 @@ pub struct SnapshotOptions {
     pub height: u32,
     /// `HiDPI` raster scale factor (`1` default for fast deterministic CI; `2` for Retina).
     pub scale: u32,
-    /// Capture all 8 routes + Light/Dark/CVD+/HC/Hazard/Handoff matrix.
+    /// Capture all 8 routes + Light/Dark/CVD+/HC/Hazard/Expired/Offline/Armed/Multi-sig/OP-Stack matrix.
     pub all_routes: bool,
     /// Optional single route filter.
     pub route: Option<Route>,
@@ -163,85 +181,59 @@ pub fn run_headless_snapshots(opts: &SnapshotOptions) -> Result<SnapshotManifest
     let mut plan: Vec<CaptureSpec> = Vec::new();
     if opts.onboarding {
         plan.push(CaptureSpec {
-            name: "onboarding".to_owned(),
-            route: Route::Review,
             scenario: opts.scenario.unwrap_or(DemoScenario::CleanReview),
-            theme_override: None,
-            cvd_override: None,
-            contrast_override: None,
-            open_handoff: false,
-            open_palette: false,
             show_onboarding: true,
+            ..CaptureSpec::route("onboarding", Route::Review)
         });
     } else if let Some(single) = opts.route {
+        let name = single.a11y_surface();
         plan.push(CaptureSpec {
-            name: single.a11y_surface().to_owned(),
-            route: single,
             scenario: opts.scenario.unwrap_or(DemoScenario::CleanReview),
-            theme_override: None,
-            cvd_override: None,
-            contrast_override: None,
-            open_handoff: false,
-            open_palette: false,
-            show_onboarding: false,
+            ..CaptureSpec::route(name, single)
         });
     } else if opts.all_routes {
         plan.extend([
             CaptureSpec::route("review-light", Route::Review),
             CaptureSpec {
-                name: "review-dark".to_owned(),
-                route: Route::Review,
-                scenario: DemoScenario::CleanReview,
                 theme_override: Some(ThemeMode::Dark),
                 cvd_override: Some(CvdMode::Off),
                 contrast_override: Some(ContrastMode::Standard),
-                open_handoff: false,
-                open_palette: false,
-                show_onboarding: false,
+                ..CaptureSpec::route("review-dark", Route::Review)
             },
             CaptureSpec {
-                name: "review-cvd-plus".to_owned(),
-                route: Route::Review,
                 scenario: DemoScenario::SaffronTtlWarning,
                 theme_override: Some(ThemeMode::Light),
                 cvd_override: Some(CvdMode::Plus),
                 contrast_override: Some(ContrastMode::Standard),
-                open_handoff: false,
-                open_palette: false,
-                show_onboarding: false,
+                ..CaptureSpec::route("review-cvd-plus", Route::Review)
             },
             CaptureSpec {
-                name: "review-dark-hc".to_owned(),
-                route: Route::Review,
-                scenario: DemoScenario::CleanReview,
                 theme_override: Some(ThemeMode::Dark),
                 cvd_override: Some(CvdMode::Off),
                 contrast_override: Some(ContrastMode::More),
-                open_handoff: false,
-                open_palette: false,
-                show_onboarding: false,
+                ..CaptureSpec::route("review-dark-hc", Route::Review)
             },
             CaptureSpec {
-                name: "review-hazard".to_owned(),
-                route: Route::Review,
                 scenario: DemoScenario::GarnetHazard,
-                theme_override: None,
-                cvd_override: None,
-                contrast_override: None,
-                open_handoff: false,
-                open_palette: false,
-                show_onboarding: false,
+                ..CaptureSpec::route("review-hazard", Route::Review)
             },
             CaptureSpec {
-                name: "review-expired".to_owned(),
-                route: Route::Review,
                 scenario: DemoScenario::ExpiredCertificate,
-                theme_override: None,
-                cvd_override: None,
-                contrast_override: None,
-                open_handoff: false,
-                open_palette: false,
-                show_onboarding: false,
+                ..CaptureSpec::route("review-expired", Route::Review)
+            },
+            CaptureSpec {
+                scenario: DemoScenario::OfflineReadOnly,
+                ..CaptureSpec::route("review-offline", Route::Review)
+            },
+            CaptureSpec {
+                preset: CapturePreset::LiveArmed,
+                min_height: Some(980),
+                ..CaptureSpec::route("review-armed", Route::Review)
+            },
+            CaptureSpec {
+                preset: CapturePreset::MultisigCollecting,
+                min_height: Some(1_200),
+                ..CaptureSpec::route("review-multisig", Route::Review)
             },
             CaptureSpec::route("railmap", Route::RailMap),
             CaptureSpec::route("strata", Route::Strata),
@@ -251,37 +243,20 @@ pub fn run_headless_snapshots(opts: &SnapshotOptions) -> Result<SnapshotManifest
             CaptureSpec::route("sentinel", Route::Sentinel),
             CaptureSpec::route("saga", Route::Sagas),
             CaptureSpec {
-                name: "handoff-sheet".to_owned(),
-                route: Route::Review,
-                scenario: DemoScenario::CleanReview,
-                theme_override: None,
-                cvd_override: None,
-                contrast_override: None,
+                preset: CapturePreset::OpStackProve,
+                ..CaptureSpec::route("saga-opstack", Route::Sagas)
+            },
+            CaptureSpec {
                 open_handoff: true,
-                open_palette: false,
-                show_onboarding: false,
+                ..CaptureSpec::route("handoff-sheet", Route::Review)
             },
             CaptureSpec {
-                name: "command-palette".to_owned(),
-                route: Route::Review,
-                scenario: DemoScenario::CleanReview,
-                theme_override: None,
-                cvd_override: None,
-                contrast_override: None,
-                open_handoff: false,
                 open_palette: true,
-                show_onboarding: false,
+                ..CaptureSpec::route("command-palette", Route::Review)
             },
             CaptureSpec {
-                name: "onboarding".to_owned(),
-                route: Route::Review,
-                scenario: DemoScenario::CleanReview,
-                theme_override: None,
-                cvd_override: None,
-                contrast_override: None,
-                open_handoff: false,
-                open_palette: false,
                 show_onboarding: true,
+                ..CaptureSpec::route("onboarding", Route::Review)
             },
         ]);
     } else {
@@ -290,51 +265,25 @@ pub fn run_headless_snapshots(opts: &SnapshotOptions) -> Result<SnapshotManifest
         plan.extend([
             CaptureSpec::route("review", Route::Review),
             CaptureSpec {
-                name: "review-dark".to_owned(),
-                route: Route::Review,
-                scenario: DemoScenario::CleanReview,
                 theme_override: Some(ThemeMode::Dark),
                 cvd_override: Some(CvdMode::Off),
                 contrast_override: Some(ContrastMode::Standard),
-                open_handoff: false,
-                open_palette: false,
-                show_onboarding: false,
+                ..CaptureSpec::route("review-dark", Route::Review)
             },
             CaptureSpec {
-                name: "review-hazard".to_owned(),
-                route: Route::Review,
                 scenario: DemoScenario::GarnetHazard,
-                theme_override: None,
-                cvd_override: None,
-                contrast_override: None,
-                open_handoff: false,
-                open_palette: false,
-                show_onboarding: false,
+                ..CaptureSpec::route("review-hazard", Route::Review)
             },
             CaptureSpec::route("fleet", Route::Fleet),
             CaptureSpec {
-                name: "handoff".to_owned(),
-                route: Route::Review,
-                scenario: DemoScenario::CleanReview,
-                theme_override: None,
-                cvd_override: None,
-                contrast_override: None,
                 open_handoff: true,
-                open_palette: false,
-                show_onboarding: false,
+                ..CaptureSpec::route("handoff", Route::Review)
             },
             CaptureSpec::route("sentinel", Route::Sentinel),
             CaptureSpec::route("score", Route::Score),
             CaptureSpec {
-                name: "onboarding".to_owned(),
-                route: Route::Review,
-                scenario: DemoScenario::CleanReview,
-                theme_override: None,
-                cvd_override: None,
-                contrast_override: None,
-                open_handoff: false,
-                open_palette: false,
                 show_onboarding: true,
+                ..CaptureSpec::route("onboarding", Route::Review)
             },
         ]);
     }
@@ -370,9 +319,10 @@ pub fn run_headless_snapshots(opts: &SnapshotOptions) -> Result<SnapshotManifest
                 visibility: PanelVisibility::Open,
             });
         }
+        apply_capture_preset(&mut app, spec.preset);
 
         let snap_id = format!("s{:08}", idx + 1);
-        let entry = render_one_capture(&app, &spec.name, &snap_id, opts)?;
+        let entry = render_one_capture(&app, &spec.name, &snap_id, opts, spec.min_height)?;
         captures.push(entry);
     }
 
@@ -395,6 +345,15 @@ pub fn run_headless_snapshots(opts: &SnapshotOptions) -> Result<SnapshotManifest
     Ok(manifest)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CapturePreset {
+    #[default]
+    Standard,
+    LiveArmed,
+    MultisigCollecting,
+    OpStackProve,
+}
+
 struct CaptureSpec {
     name: String,
     route: Route,
@@ -405,6 +364,8 @@ struct CaptureSpec {
     open_handoff: bool,
     open_palette: bool,
     show_onboarding: bool,
+    preset: CapturePreset,
+    min_height: Option<u32>,
 }
 
 impl CaptureSpec {
@@ -419,6 +380,124 @@ impl CaptureSpec {
             open_handoff: false,
             open_palette: false,
             show_onboarding: false,
+            preset: CapturePreset::Standard,
+            min_height: None,
+        }
+    }
+}
+
+fn apply_capture_preset(app: &mut HpmDesktopApp, preset: CapturePreset) {
+    let now_ms = app.snapshot.shell.now_unix_ms;
+    match preset {
+        CapturePreset::Standard => {}
+        CapturePreset::LiveArmed => {
+            // `SignGateState::Ready` + `fixture_mode = false` activates `GlowClaimant::ArmedSign`
+            // and live export eligibility; `arming_revealed = true` renders the Hold-to-Arm state.
+            app.snapshot.shell.fixture_mode = false;
+            app.arming_revealed = true;
+        }
+        CapturePreset::MultisigCollecting => {
+            // 3h remaining inside the 4h shelf-life progress bar (`75%` filled).
+            let shelf_life_unix_ms = now_ms.saturating_add(10_800_000);
+            let status = SigningIntentStatus::CollectingSignatures {
+                signed_count: 1,
+                threshold: 2,
+                shelf_life_unix_ms,
+            };
+            app.snapshot.shell.fixture_mode = false;
+            let ho = &mut app.snapshot.signing_handoff;
+            ho.preferred_transport = ExternalSignerTransport::WalletConnectV2;
+            ho.active_digest_short = Some("bc8299".to_owned());
+            ho.plan_id = Some(DEMO_CLEAN_APPROVAL_DIGEST.to_owned());
+            ho.wallet_verification = Some(WalletVerificationView::Safe {
+                safe_tx_hash: DEMO_SAFE_TX_HASH.to_owned(),
+                to_short: "0x3333\u{2026}3333".to_owned(),
+                nonce: 84,
+                operation_label: "Call".to_owned(),
+            });
+            ho.co_signer_brief = Some(CoSignerBrief {
+                safe_url: "https://app.safe.global/transactions/tx?id=multisig_0x1111_84".to_owned(),
+                plain_summary: "Safe 2-of-3: ETH Aave v3 \u{2192} Base Aerodrome CLMM + Pendle PT (42,630.50 USDC realizable; 1 signed, 2 owners awaiting)".to_owned(),
+                safe_tx_hash: DEMO_SAFE_TX_HASH.to_owned(),
+                domain_hash: DEMO_BASE_BLOCK_HASH.to_owned(),
+                message_hash: DEMO_CLEAN_APPROVAL_DIGEST.to_owned(),
+                fixed_nonce: 84,
+                shelf_life_unix_ms,
+            });
+            // `SignerSignatureChip` stores collected owner signatures only (`signed_at_unix_ms: u64`);
+            // `views::review` renders remaining threshold slots as hollow `○ Awaiting signer`.
+            ho.signer_chips = vec![SignerSignatureChip {
+                label: "Treasury Key A".to_owned(),
+                signer_short: "0x1111\u{2026}1111".to_owned(),
+                signed_at_unix_ms: now_ms.saturating_sub(180_000),
+            }];
+            ho.active_intent = Some(SigningIntentRecord {
+                intent_id: "intent_safe_84".to_owned(),
+                run_id: "run_demo_0084".to_owned(),
+                execution_id: DEMO_CLEAN_EXECUTION_ID.to_owned(),
+                approval_digest: DEMO_CLEAN_APPROVAL_DIGEST.to_owned(),
+                approval_digest_short: "bc8299".to_owned(),
+                chain_id: 8453,
+                holder: DEMO_HOLDER_ADDRESS.to_owned(),
+                submitter: DEMO_SUBMITTER_ADDRESS.to_owned(),
+                nonce: 84,
+                safe_tx_hash: Some(DEMO_SAFE_TX_HASH.to_owned()),
+                expected_calldata_keccak: DEMO_CALLDATA_KECCAK.to_owned(),
+                max_fee_ceiling_wei: "5000000000000000".to_owned(),
+                gas_ceiling: 650_000,
+                transport: ExternalSignerTransport::WalletConnectV2,
+                wallet_name: "Safe Mobile (2-of-3)".to_owned(),
+                exported_at_block: 54_218_400,
+                created_at_unix_ms: now_ms.saturating_sub(240_000),
+                updated_at_unix_ms: now_ms.saturating_sub(180_000),
+                expires_at_unix_ms: shelf_life_unix_ms,
+                status,
+                observed_tx_hash: None,
+                last_note: Some(
+                    "1 of 2 threshold signatures collected (2 owners awaiting).".to_owned(),
+                ),
+            });
+            "02:00".clone_into(&mut ho.ttl_clock_display);
+            ho.tone = StatusTone::Active;
+            ho.status_message = status.plain_english_label();
+            ho.status = Some(status);
+        }
+        CapturePreset::OpStackProve => {
+            let op_saga = BridgeSagaRecord {
+                saga_id: "saga_op_7d02".to_owned(),
+                saga_id_short: "op7d02".to_owned(),
+                bridge_protocol: "OP Stack Canonical".to_owned(),
+                src_chain_id: 10,
+                src_chain_label: "OP".to_owned(),
+                dst_chain_id: 1,
+                dst_chain_label: "ETH".to_owned(),
+                asset_symbol: "USDC".to_owned(),
+                asset_decimals: 6,
+                expected_amount_raw: 25_000_000_000,
+                actual_delivered_amount_raw: None,
+                state: BridgeSagaState::SourceConfirmed,
+                src_tx_hash: DEMO_OP_WITHDRAWAL_TX_HASH.to_owned(),
+                src_confirmed_block: Some(132_409_120),
+                dst_block_number: None,
+                dst_block_hash: None,
+                current_confirmations: 12,
+                target_confirmations: 64,
+                reorg_rollback_count: 0,
+                wave1_resim: None,
+                wave1_approved_digest: None,
+                wave1_tx_hash: None,
+                eta_p50_secs: OP_STACK_CHALLENGE_WINDOW_SECS,
+                eta_p95_secs: OP_STACK_CHALLENGE_WINDOW_SECS,
+                updated_at_unix_ms: now_ms.saturating_sub(3_600_000),
+                status_note: "Step 2 of 3 \u{00b7} Prove withdrawal (L1) \u{2014} OptimismPortal2 output root proposed; 604,800s (7-day) fault-dispute challenge window before Finalize.".to_owned(),
+                op_stack_phase: Some(OpStackWithdrawalPhase::Prove),
+            };
+            app.dispatch_core(AppCommand::TrackBridgeSaga(Box::new(op_saga)));
+            // Keep the OP Stack 7-day withdrawal first so it sits above the fold and feeds
+            // `hpm.saga.bridge-checkpoint` in `saga-opstack.a11y.json`.
+            if app.snapshot.saga.sagas.len() > 1 {
+                app.snapshot.saga.sagas.rotate_right(1);
+            }
         }
     }
 }
@@ -428,15 +507,17 @@ fn render_one_capture(
     name: &str,
     snapshot_id: &str,
     opts: &SnapshotOptions,
+    min_height: Option<u32>,
 ) -> Result<SnapshotEntry, SnapshotError> {
     let dt = app.desktop_theme();
     let iced_theme = to_iced_theme(&dt);
+    let effective_h = min_height.map_or(opts.height, |min_h| opts.height.max(min_h));
     let logical_w = f32::from(u16::try_from(opts.width.clamp(640, 3840)).unwrap_or(1280));
-    let logical_h = f32::from(u16::try_from(opts.height.clamp(480, 2160)).unwrap_or(800));
+    let logical_h = f32::from(u16::try_from(effective_h.clamp(480, 2160)).unwrap_or(800));
     let scale_u32 = opts.scale.clamp(1, 2);
     let scale_f = f32::from(u8::try_from(scale_u32).unwrap_or(1));
     let phys_w = opts.width.clamp(640, 3840).saturating_mul(scale_u32);
-    let phys_h = opts.height.clamp(480, 2160).saturating_mul(scale_u32);
+    let phys_h = effective_h.clamp(480, 2160).saturating_mul(scale_u32);
 
     // Build and render the REAL live iced widget tree via tiny-skia software backend!
     let mut renderer =

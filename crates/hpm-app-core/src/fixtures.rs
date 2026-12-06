@@ -148,6 +148,8 @@ pub(crate) struct RawStrataRow {
     pub firn_mark_raw: i128,
     pub ice_realizable_raw: i128,
     pub exit_gap_bps: u32,
+    pub earned_yield_bps: u32,
+    pub incentive_bps: u32,
     pub expanded: bool,
 }
 
@@ -539,6 +541,8 @@ pub(crate) fn demo_strata_rows() -> Vec<RawStrataRow> {
             firn_mark_raw: 42_804_010_000,
             ice_realizable_raw: 42_630_500_000,
             exit_gap_bps: 41,
+            earned_yield_bps: 820,
+            incentive_bps: 0,
             expanded: true,
         },
         RawStrataRow {
@@ -554,6 +558,8 @@ pub(crate) fn demo_strata_rows() -> Vec<RawStrataRow> {
             firn_mark_raw: 42_804_010_000,
             ice_realizable_raw: 42_680_000_000,
             exit_gap_bps: 29,
+            earned_yield_bps: 610,
+            incentive_bps: 180,
             expanded: true,
         },
         RawStrataRow {
@@ -569,6 +575,8 @@ pub(crate) fn demo_strata_rows() -> Vec<RawStrataRow> {
             firn_mark_raw: 26_538_486_200,
             ice_realizable_raw: 26_461_600_000,
             exit_gap_bps: 29,
+            earned_yield_bps: 480,
+            incentive_bps: 310,
             expanded: true,
         },
         RawStrataRow {
@@ -584,6 +592,8 @@ pub(crate) fn demo_strata_rows() -> Vec<RawStrataRow> {
             firn_mark_raw: 16_265_523_800,
             ice_realizable_raw: 16_218_400_000,
             exit_gap_bps: 29,
+            earned_yield_bps: 0,
+            incentive_bps: 0,
             expanded: false,
         },
     ]
@@ -946,7 +956,8 @@ pub(crate) fn project_fleet_slice(
     let aggregate_gap_bps = if total_mark > 0 && total_mark >= total_real {
         let diff = total_mark.saturating_sub(total_real).unsigned_abs();
         let denom = total_mark.unsigned_abs();
-        u32::try_from(diff.saturating_mul(10_000) / denom).unwrap_or(0)
+        let num = diff.saturating_mul(10_000).saturating_add(denom / 2);
+        u32::try_from(num / denom).unwrap_or(0)
     } else {
         0
     };
@@ -1063,6 +1074,8 @@ pub(crate) fn project_strata_slice(
                 firn_mark: format_amount_i128(row.firn_mark_raw, spec),
                 ice_realizable: format_amount_i128(row.ice_realizable_raw, spec),
                 exit_gap_bps: row.exit_gap_bps,
+                earned_yield_bps: row.earned_yield_bps,
+                incentive_bps: row.incentive_bps,
                 expanded: row.expanded,
             }
         })
@@ -1311,7 +1324,7 @@ pub(crate) fn build_demo_sentinel_slice(
 
     SentinelSlice {
         overall_severity: SentinelSeverity::High,
-        summary: String::from("Base CLMM drain warning (2 alerts)"),
+        summary: String::from("Base CLMM drain warning \u{00b7} 1 action needed, 1 handled"),
         feeds: vec![
             ChainFeedHealthView {
                 chain_id: 1,

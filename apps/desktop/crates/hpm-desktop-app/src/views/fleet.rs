@@ -11,13 +11,13 @@
 //!   Log Exit-Gap Ruler (`1bp–100%`)** inline on every row!
 
 use hpm_app_core::{
-    AmountFormatSpec, FleetSlice, FleetSortBy, PrivacyMode, Route, SignDisplay, StatusTone,
-    TruncateMode, format_amount_i128, format_health_factor_bps,
+    AmountFormatSpec, FleetRowView, FleetSlice, FleetSortBy, PrivacyMode, Route, SignDisplay,
+    StatusTone, TruncateMode, format_amount_i128, format_grouped_u128, format_health_factor_bps,
 };
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol};
 use hpm_desktop_ui::{
-    DEFAULT_MANDATE_CAP_BPS, GapMapDot, font_display, font_mono, font_sans, font_sans_medium,
-    gap_map_canvas, log_exit_gap_ruler_inline, map_status_tone, status_badge, status_glyph,
+    BadgeTone, DEFAULT_MANDATE_CAP_BPS, GapMapDot, font_display, font_mono, font_sans,
+    font_sans_medium, gap_map_canvas, log_exit_gap_ruler_inline, status_badge, status_glyph,
     to_iced,
 };
 use iced::widget::{button, column, container, row, text, text_input};
@@ -87,11 +87,18 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     };
 
     // Full-bleed dark panorama header band (`ui-v3/fleet-1440.png`)
-    let distinct_chains = {
-        let mut c: Vec<&str> = fl.rows.iter().map(|r| r.chain.as_str()).collect();
-        c.sort_unstable();
-        c.dedup();
-        c.len().max(1)
+    let locale = app.snapshot.shell.locale;
+    let chain_chips = collect_chain_chips(fl);
+    let distinct_chains = chain_chips.len().max(1);
+    let pos_noun = if fl.total_count == 1 {
+        "position"
+    } else {
+        "positions"
+    };
+    let chain_noun = if distinct_chains == 1 {
+        "chain"
+    } else {
+        "chains"
     };
     let hero_right = row![
         column![
@@ -171,32 +178,37 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
 
     let hero = column![
         container(
-            row![
-                column![
-                    text("Portfolio Fleet")
-                        .size(36.0)
-                        .font(font_display())
-                        .color(fg_field),
-                    text(format!(
-                        "{} positions on {} chains · in-transit funds accounted separately",
-                        fl.total_count, distinct_chains
-                    ))
-                    .size(13.0)
-                    .font(font_sans())
-                    .color(fg_sub),
+            container(
+                row![
+                    column![
+                        text("Portfolio Fleet")
+                            .size(34.0)
+                            .font(font_display())
+                            .color(fg_field),
+                        text(format!(
+                            "{} {pos_noun} on {distinct_chains} {chain_noun} · in-transit funds accounted separately",
+                            fl.total_count
+                        ))
+                        .size(13.0)
+                        .font(font_sans())
+                        .color(fg_sub),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    hero_right,
                 ]
-                .spacing(4)
-                .width(Length::Fill),
-                hero_right,
-            ]
-            .spacing(24)
-            .align_y(Alignment::End),
+                .spacing(24)
+                .align_y(Alignment::End),
+            )
+            .max_width(1_240.0)
+            .width(Length::Fill),
         )
         .width(Length::Fill)
+        .align_x(Alignment::Center)
         .padding(Padding {
-            top: 14.0,
+            top: 10.0,
             right: 40.0,
-            bottom: 20.0,
+            bottom: 14.0,
             left: 40.0,
         })
         .style(move |_t| container::Style {
@@ -290,16 +302,17 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         .font(font_sans())
         .color(ink3_c),
     ]
-    .spacing(8)
+    .spacing(6)
     .width(Length::FillPortion(17));
 
     if let Some(sel) = selected_row {
         let sel_id = sel.id.clone();
+        let (sel_sym, _sel_lbl, _sel_tone) = fleet_row_risk(sel);
         scatter_col = scatter_col
             .push(section_rule(theme))
             .push(
                 row![
-                    status_glyph(HpmDesktopApp::symbol_for_tone(sel.tone), theme, 15.0),
+                    status_glyph(sel_sym, theme, 15.0),
                     text(sel.label.clone())
                         .size(13.0)
                         .font(font_sans_medium())
@@ -318,10 +331,13 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     .spacing(1),
                     column![
                         text("Gap").size(11.0).font(font_sans()).color(ink3_c),
-                        text(format!("{} bps", sel.exit_gap_bps))
-                            .size(12.5)
-                            .font(font_mono())
-                            .color(ink_c),
+                        text(format!(
+                            "{} bps",
+                            format_grouped_u128(u128::from(sel.exit_gap_bps), locale)
+                        ))
+                        .size(12.5)
+                        .font(font_mono())
+                        .color(ink_c),
                     ]
                     .spacing(1),
                     button(
@@ -445,10 +461,13 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                                     .size(12.2)
                                     .font(font_mono())
                                     .color(ink_c),
-                                text(format!("{} bps", ar.exit_gap_bps))
-                                    .size(11.2)
-                                    .font(font_mono())
-                                    .color(ink3_c),
+                                text(format!(
+                                    "{} bps",
+                                    format_grouped_u128(u128::from(ar.exit_gap_bps), locale)
+                                ))
+                                .size(11.2)
+                                .font(font_mono())
+                                .color(ink3_c),
                             ]
                             .spacing(2)
                             .align_x(Alignment::End),
@@ -458,7 +477,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     )
                     .on_press(DesktopMessage::SelectFleetRow(ar.id.clone()))
                     .width(Length::Fill)
-                    .padding([8, 2])
+                    .padding([6, 2])
                     .style(move |_t, status| {
                         let hov =
                             matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -480,7 +499,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
 
     let split_v_rule = container(text(""))
         .width(Length::Fixed(1.0))
-        .height(Length::Fixed(310.0))
+        .height(Length::Fixed(248.0))
         .style(move |_t| container::Style {
             background: Some(Background::Color(rule_c)),
             ..container::Style::default()
@@ -545,71 +564,52 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         )
     };
 
+    let mut chain_filter_row = row![ghost_chip_button(
+        "all chains",
+        fl.chain_filter.is_none(),
+        DesktopMessage::FleetChainFilter(None),
+        theme,
+    )]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    for chain_slug in &chain_chips {
+        let is_active = fl
+            .chain_filter
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case(chain_slug));
+        chain_filter_row = chain_filter_row.push(ghost_chip_button(
+            format!("chain:{chain_slug}"),
+            is_active,
+            DesktopMessage::FleetChainFilter(Some(chain_slug.clone())),
+            theme,
+        ));
+    }
+
+    let matching_noun = if fl.rows.len() == 1 {
+        "position"
+    } else {
+        "positions"
+    };
     let toolbar = column![
         row![
             text("All positions")
-                .size(16.5)
+                .size(16.0)
                 .font(font_sans_medium())
                 .color(ink_c),
             underlined_search,
             container(text("")).width(Length::Fill),
             still_water_btn,
-            text(format!("{} positions matching filter", fl.rows.len()))
+            text(format!("{} {matching_noun} matching filter", fl.rows.len()))
                 .size(11.8)
                 .font(font_sans())
                 .color(ink3_c),
         ]
         .spacing(16)
         .align_y(Alignment::Center),
-        row![
-            ghost_chip_button(
-                "all chains",
-                fl.chain_filter.is_none(),
-                DesktopMessage::FleetChainFilter(None),
-                theme,
-            ),
-            ghost_chip_button(
-                "chain:base",
-                fl.chain_filter.as_deref() == Some("base"),
-                DesktopMessage::FleetChainFilter(Some("base".to_owned())),
-                theme,
-            ),
-            ghost_chip_button(
-                "chain:ethereum",
-                fl.chain_filter.as_deref() == Some("ethereum"),
-                DesktopMessage::FleetChainFilter(Some("ethereum".to_owned())),
-                theme,
-            ),
-            ghost_chip_button(
-                "chain:arbitrum",
-                fl.chain_filter.as_deref() == Some("arbitrum"),
-                DesktopMessage::FleetChainFilter(Some("arbitrum".to_owned())),
-                theme,
-            ),
-            container(text("")).width(Length::Fill),
-            ghost_chip_button(
-                "Realizable exit ↓",
-                fl.sort_by == FleetSortBy::RealizableDesc,
-                DesktopMessage::FleetSort(FleetSortBy::RealizableDesc),
-                theme,
-            ),
-            ghost_chip_button(
-                "Gap ↓",
-                fl.sort_by == FleetSortBy::ExitGapDesc,
-                DesktopMessage::FleetSort(FleetSortBy::ExitGapDesc),
-                theme,
-            ),
-            ghost_chip_button(
-                "HF ↑",
-                fl.sort_by == FleetSortBy::HealthFactorAsc,
-                DesktopMessage::FleetSort(FleetSortBy::HealthFactorAsc),
-                theme,
-            ),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+        chain_filter_row,
     ]
-    .spacing(10);
+    .spacing(7);
 
     // Virtualized Still Water Ledger Wall (`hpm.fleet.table`) with shared Log Exit-Gap Ruler!
     let total_visible = fl.rows.len();
@@ -619,47 +619,90 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     let end = (start + DEFAULT_FLEET_WINDOW_ROWS).min(total_visible);
     let slice = fl.rows.get(start..end).unwrap_or(&[]);
 
+    let sort_header = |label: &'static str,
+                       active: bool,
+                       target: FleetSortBy,
+                       width: Length|
+     -> Element<'a, DesktopMessage> {
+        let fg = if active { ink_c } else { ink2_c };
+        button(text(label).size(11.6).font(font_sans_medium()).color(fg))
+            .on_press(DesktopMessage::FleetSort(target))
+            .width(width)
+            .padding([1, 0])
+            .style(move |_t, status| {
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: None,
+                    text_color: if hovered { sig_ink } else { fg },
+                    border: Border::default(),
+                    ..button::Style::default()
+                }
+            })
+            .into()
+    };
+
     let mut table = column![
         section_rule(theme),
         row![
-            text("Position")
-                .size(11.8)
-                .font(font_sans_medium())
-                .color(ink2_c)
-                .width(Length::FillPortion(3)),
+            sort_header(
+                if fl.sort_by == FleetSortBy::LabelAsc {
+                    "Position ↑"
+                } else {
+                    "Position"
+                },
+                fl.sort_by == FleetSortBy::LabelAsc,
+                FleetSortBy::LabelAsc,
+                Length::FillPortion(3),
+            ),
             text("Chain / protocol")
-                .size(11.8)
+                .size(11.6)
                 .font(font_sans_medium())
                 .color(ink2_c)
                 .width(Length::FillPortion(2)),
             text("Mark (USDC)")
-                .size(11.8)
+                .size(11.6)
                 .font(font_sans_medium())
                 .color(ink2_c)
                 .width(Length::FillPortion(2)),
-            text("Realizable exit ↓")
-                .size(11.8)
-                .font(font_sans_medium())
-                .color(ink2_c)
-                .width(Length::FillPortion(2)),
-            text("Exit gap (1bp–100%)")
-                .size(11.2)
-                .font(font_mono())
-                .color(ink3_c)
-                .width(Length::Fixed(164.0)),
-            text("HF")
-                .size(11.8)
-                .font(font_sans_medium())
-                .color(ink2_c)
-                .width(Length::Fixed(52.0)),
+            sort_header(
+                if fl.sort_by == FleetSortBy::RealizableDesc {
+                    "Realizable exit ↓"
+                } else {
+                    "Realizable exit"
+                },
+                fl.sort_by == FleetSortBy::RealizableDesc,
+                FleetSortBy::RealizableDesc,
+                Length::FillPortion(2),
+            ),
+            sort_header(
+                if fl.sort_by == FleetSortBy::ExitGapDesc {
+                    "Exit gap ↓ (bps)"
+                } else {
+                    "Exit gap (bps)"
+                },
+                fl.sort_by == FleetSortBy::ExitGapDesc,
+                FleetSortBy::ExitGapDesc,
+                Length::Fixed(172.0),
+            ),
+            sort_header(
+                if fl.sort_by == FleetSortBy::HealthFactorAsc {
+                    "HF ↑"
+                } else {
+                    "HF"
+                },
+                fl.sort_by == FleetSortBy::HealthFactorAsc,
+                FleetSortBy::HealthFactorAsc,
+                Length::Fixed(54.0),
+            ),
             text("Risk")
-                .size(11.8)
+                .size(11.6)
                 .font(font_sans_medium())
                 .color(ink2_c)
-                .width(Length::Fixed(98.0)),
+                .width(Length::Fixed(100.0)),
         ]
         .spacing(10)
-        .padding([10, 8]),
+        .align_y(Alignment::Center)
+        .padding([7, 8]),
         section_rule(theme),
     ]
     .spacing(0);
@@ -673,21 +716,22 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         } else {
             Color::TRANSPARENT
         };
-        let is_crit = r.tone == StatusTone::Garnet || r.exit_gap_bps >= DEFAULT_MANDATE_CAP_BPS;
+        let (risk_sym, risk_label, risk_tone) = fleet_row_risk(r);
+        let is_crit = matches!(risk_tone, BadgeTone::Critical);
 
         let row_btn = button(
             row![
                 container(text(""))
                     .width(Length::Fixed(3.0))
-                    .height(Length::Fixed(32.0))
+                    .height(Length::Fixed(26.0))
                     .style(move |_t| container::Style {
                         background: Some(Background::Color(left_bar_c)),
                         ..container::Style::default()
                     }),
                 row![
-                    status_glyph(HpmDesktopApp::symbol_for_tone(r.tone), theme, 15.0),
+                    status_glyph(risk_sym, theme, 15.0),
                     text(r.label.clone())
-                        .size(13.0)
+                        .size(12.8)
                         .font(font_sans_medium())
                         .color(ink_c),
                 ]
@@ -696,65 +740,57 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 .width(Length::FillPortion(3)),
                 column![
                     text(r.chain.clone())
-                        .size(12.2)
+                        .size(12.0)
                         .font(font_sans())
                         .color(ink_c),
                     text(r.protocol.clone())
-                        .size(11.2)
+                        .size(11.0)
                         .font(font_sans())
                         .color(ink3_c),
                 ]
                 .spacing(1)
                 .width(Length::FillPortion(2)),
                 text(r.firn_mark.display.clone())
-                    .size(12.5)
+                    .size(12.2)
                     .font(font_mono())
                     .color(ink2_c)
                     .width(Length::FillPortion(2)),
                 text(r.ice_realizable.display.clone())
-                    .size(12.5)
+                    .size(12.2)
                     .font(font_mono())
                     .color(ink_c)
                     .width(Length::FillPortion(2)),
                 row![
-                    log_exit_gap_ruler_inline(r.exit_gap_bps, DEFAULT_MANDATE_CAP_BPS, theme, 98.0),
-                    text(format!("{} bp", r.exit_gap_bps))
-                        .size(11.2)
-                        .font(font_mono())
-                        .color(if is_crit {
-                            to_iced(p.garnet_ink)
-                        } else {
-                            ink2_c
-                        }),
+                    log_exit_gap_ruler_inline(r.exit_gap_bps, DEFAULT_MANDATE_CAP_BPS, theme, 96.0),
+                    text(format!(
+                        "{} bps",
+                        format_grouped_u128(u128::from(r.exit_gap_bps), locale)
+                    ))
+                    .size(11.2)
+                    .font(font_mono())
+                    .color(if is_crit {
+                        to_iced(p.garnet_ink)
+                    } else {
+                        ink2_c
+                    }),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center)
-                .width(Length::Fixed(164.0)),
+                .width(Length::Fixed(172.0)),
                 text(r.health_factor_display.clone())
-                    .size(12.2)
+                    .size(12.0)
                     .font(font_mono())
                     .color(ink_c)
-                    .width(Length::Fixed(52.0)),
-                container(status_badge(
-                    HpmDesktopApp::symbol_for_tone(r.tone),
-                    if is_crit {
-                        "Critical"
-                    } else if r.needs_attention {
-                        "Review"
-                    } else {
-                        "Nominal"
-                    },
-                    map_status_tone(r.tone),
-                    theme,
-                ))
-                .width(Length::Fixed(98.0)),
+                    .width(Length::Fixed(54.0)),
+                container(status_badge(risk_sym, risk_label, risk_tone, theme))
+                    .width(Length::Fixed(100.0)),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
         )
         .on_press(DesktopMessage::SelectFleetRow(r.id.clone()))
         .width(Length::Fill)
-        .padding([7, 4])
+        .padding([5, 4])
         .style(move |_t, status| {
             let hov = matches!(status, button::Status::Hovered | button::Status::Pressed);
             // Under Still Water freeze, suppress hover wash jitter while reading values in place
@@ -777,7 +813,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
 
     let window_footer = row![
         text(format!(
-            "Showing rows {}–{} of {} filtered ({} total) · shared log exit-gap scale 1bp–100%",
+            "Showing rows {}–{} of {} filtered ({} total) · shared log exit-gap scale 1 bps–100%",
             if total_visible == 0 { 0 } else { start + 1 },
             end,
             total_visible,
@@ -815,18 +851,51 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             table,
             window_footer
         ]
-        .spacing(18)
+        .spacing(12)
+        .max_width(1_240.0)
         .width(Length::Fill),
     )
     .width(Length::Fill)
+    .align_x(Alignment::Center)
     .padding(Padding {
-        top: 22.0,
+        top: 14.0,
         right: 40.0,
-        bottom: 36.0,
+        bottom: 24.0,
         left: 40.0,
     });
 
     column![sub_bar, hero, body].width(Length::Fill).into()
+}
+
+/// Unified risk presentation across every Fleet row glyph and badge so every Nominal row
+/// consistently uses [`GlacierSymbol::Succeeded`] + [`BadgeTone::Lagoon`].
+const fn fleet_row_risk(row: &FleetRowView) -> (GlacierSymbol, &'static str, BadgeTone) {
+    if matches!(row.tone, StatusTone::Garnet) || row.exit_gap_bps >= DEFAULT_MANDATE_CAP_BPS {
+        (GlacierSymbol::Critical, "Critical", BadgeTone::Critical)
+    } else if row.needs_attention || matches!(row.tone, StatusTone::Saffron) {
+        (GlacierSymbol::Caution, "Review", BadgeTone::Saffron)
+    } else {
+        (GlacierSymbol::Succeeded, "Nominal", BadgeTone::Lagoon)
+    }
+}
+
+/// Collects sorted distinct lowercase chain slugs from `fl.rows` (preserving any active filter).
+fn collect_chain_chips(fl: &FleetSlice) -> Vec<String> {
+    let mut chips: Vec<String> = Vec::new();
+    for r in &fl.rows {
+        let slug = r.chain.trim().to_ascii_lowercase();
+        if !slug.is_empty() && !chips.contains(&slug) {
+            chips.push(slug);
+        }
+    }
+    if let Some(active) = fl.chain_filter.as_deref() {
+        let slug = active.trim().to_ascii_lowercase();
+        if !slug.is_empty() && !chips.contains(&slug) {
+            chips.push(slug);
+        }
+    }
+    chips.sort();
+    chips
 }
 
 /// Formats the fleet-wide mark-to-exit friction gap (`realizable − mark`) using exact integer
@@ -873,8 +942,28 @@ fn format_mark_to_exit_gap_display(fl: &FleetSlice) -> String {
 #[cfg(test)]
 mod tests {
     use hpm_app_core::{AppCommand, AppCore, Locale, PrivacyMode, TestHarnessConfig};
+    use hpm_desktop_theme::GlacierSymbol;
+    use hpm_desktop_ui::BadgeTone;
 
-    use super::format_mark_to_exit_gap_display;
+    use super::{collect_chain_chips, fleet_row_risk, format_mark_to_exit_gap_display};
+
+    #[test]
+    fn nominal_rows_share_lagoon_succeeded_badge_and_all_chains_are_listed() {
+        let core = AppCore::with_fixture_demo(TestHarnessConfig::default());
+        let fleet = &core.snapshot().fleet;
+
+        let chains = collect_chain_chips(fleet);
+        assert_eq!(chains, vec!["arbitrum", "base", "ethereum", "optimism"]);
+
+        let nominal_rows: Vec<_> = fleet.rows.iter().filter(|r| !r.needs_attention).collect();
+        assert_eq!(nominal_rows.len(), 4);
+        for row in nominal_rows {
+            assert_eq!(
+                fleet_row_risk(row),
+                (GlacierSymbol::Succeeded, "Nominal", BadgeTone::Lagoon)
+            );
+        }
+    }
 
     #[test]
     fn mark_to_exit_gap_computes_signed_friction_not_24h_delta() {
@@ -882,7 +971,7 @@ mod tests {
         let fleet_en = core.snapshot().fleet.clone();
         assert_eq!(
             format_mark_to_exit_gap_display(&fleet_en),
-            "38 bps · \u{2212}1,673.61 USDC"
+            "39 bps · \u{2212}1,673.61 USDC"
         );
         assert_ne!(fleet_en.delta_24h_display, "\u{2212}1,673.61 USDC");
 
@@ -891,7 +980,7 @@ mod tests {
         });
         assert_eq!(
             format_mark_to_exit_gap_display(&core.snapshot().fleet),
-            "38 bps · \u{2212}1\u{2019}673.61 USDC"
+            "39 bps · \u{2212}1\u{2019}673.61 USDC"
         );
 
         let _ = core.dispatch(AppCommand::SetPrivacyMode {
@@ -899,11 +988,11 @@ mod tests {
         });
         assert_eq!(
             format_mark_to_exit_gap_display(&core.snapshot().fleet),
-            "38 bps · \u{2022}\u{2022}\u{2022}\u{2022} USDC"
+            "39 bps · \u{2022}\u{2022}\u{2022}\u{2022} USDC"
         );
 
         let mut mismatched = fleet_en;
         mismatched.total_firn_mark.unit = String::from("ETH");
-        assert_eq!(format_mark_to_exit_gap_display(&mismatched), "38 bps");
+        assert_eq!(format_mark_to_exit_gap_display(&mismatched), "39 bps");
     }
 }
