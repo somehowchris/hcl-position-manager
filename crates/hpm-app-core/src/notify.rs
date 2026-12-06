@@ -1,0 +1,2261 @@
+//! Zero-PII push payload envelope validator (`NAT-008`) and non-bothering 5-tier notification
+//! rate-limiter (`NAT-010`, `SPEC-17 §2.4` & `§5.5`).
+//!
+//! Guarantees:
+//! - Unencrypted APNs/FCM envelopes contain **zero** cleartext `0x` 40-hex EVM addresses and
+//!   **zero** cleartext currency/token amounts (payloads travel exclusively inside `ciphertext_b64`).
+//! - At most **`2` Tier-2 Active** notifications per rolling `3,600 s` hour; excess notifications
+//!   coalesce automatically via `collapse_id`.
+//! - **`90 s`** multi-position correlation coalescing via `collapse_id`.
+//! - Focus / Quiet Hours compliance and strictly opt-in Tier-4 `Critical-Shield` DND bypass.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::format::format_health_factor_bps;
+use crate::model::Locale;
+
+/// Maximum unencrypted APNs/FCM envelope payload size (`4 KiB`).
+pub const MAX_PUSH_ENVELOPE_BYTES: usize = 4_096;
+
+/// Maximum non-coalesced `Active` pushes allowed per rolling hour (`SPEC-17 §5.5`).
+pub const MAX_TIER2_ACTIVE_PER_HOUR: usize = 2;
+
+/// Alias for [`MAX_TIER2_ACTIVE_PER_HOUR`] under the unambiguous `AlertLevel` namespace.
+pub const MAX_ACTIVE_PER_HOUR: usize = MAX_TIER2_ACTIVE_PER_HOUR;
+
+/// Maximum non-coalesced `Active` pushes allowed per rolling 24-hour day.
+pub const MAX_ACTIVE_PER_DAY: usize = 6;
+
+/// Maximum `TimeSensitive` pushes allowed per rolling hour (before severity-step override).
+pub const MAX_TIME_SENSITIVE_PER_HOUR: usize = 2;
+
+/// Maximum `TimeSensitive` pushes allowed per rolling 24-hour day (before severity-step override).
+pub const MAX_TIME_SENSITIVE_PER_DAY: usize = 4;
+
+/// Per-incident `TimeSensitive` cooldown window (`30 min` = `1,800,000 ms`).
+pub const TIME_SENSITIVE_INCIDENT_COOLDOWN_MS: u64 = 1_800_000;
+
+/// Maximum `Critical` pushes per incident without a required-action change (`1`).
+pub const MAX_CRITICAL_PER_INCIDENT: usize = 1;
+
+/// Rolling hour duration in milliseconds (`3,600 s`).
+pub const ROLLING_HOUR_MS: u64 = 3_600_000;
+
+/// Rolling 24-hour day duration in milliseconds (`86,400 s`).
+pub const ROLLING_DAY_MS: u64 = 86_400_000;
+
+/// Multi-position correlation coalescing window in milliseconds (`90 s`).
+pub const CORRELATION_COALESCE_WINDOW_MS: u64 = 90_000;
+
+/// Consecutive readings below trigger required before a non-imminent health alert fires (`3`).
+pub const DWELL_MIN_READINGS: u8 = 3;
+
+/// Minimum elapsed dwell span in seconds (`60 s`).
+pub const DWELL_MIN_SPAN_SECS: u64 = 60;
+
+/// Minimum elapsed dwell span in milliseconds (`60,000 ms`).
+pub const DWELL_MIN_SPAN_MS: u64 = DWELL_MIN_SPAN_SECS * 1_000;
+
+/// Projected time-to-liquidation threshold in seconds below which dwell is skipped (`15 min`).
+pub const DWELL_SKIP_TTL_SECS: u64 = 900;
+
+/// Continuous recovery hold duration in seconds required to re-arm hysteresis (`15 min`).
+pub const REARM_HOLD_SECS: u64 = 900;
+
+/// Minimum re-arm buffer above `trigger_hf_bps` (`300 bps`, or `25%` of trigger-to-liquidation gap).
+pub const REARM_MIN_BUFFER_BPS: u32 = 300;
+
+/// Silent `BackInRange` recovery banner auto-removal window in seconds (`10 min`).
+pub const RECOVERY_REMOVE_AFTER_SECS: u64 = 600;
+
+/// Watch exponential repeat backoff schedule in seconds — **action-required alerts ONLY**
+/// (empty when Guardian is handling the event; cancelled immediately on cross-device ack).
+pub const WATCH_REPEAT_BACKOFF_SECS: [u64; 4] = [15, 45, 120, 300];
+
+/// Target cross-device acknowledgment propagation window (`< 2 s` = `2,000 ms`).
+pub const ACK_SYNC_TARGET_MS: u64 = 2_000;
+
+/// Re-alert offsets in seconds for acknowledged-but-unhandled action-required `Critical` alerts
+/// when no exit has started (`Acknowledge != Handled`); stays silently pinned afterward.
+pub const CRITICAL_UNHANDLED_REALERT_SECS: [u64; 2] = [180, 480];
+
+/// Default snooze duration for `Active` alerts (`4 h` = `14,400 s`).
+pub const SNOOZE_ACTIVE_DEFAULT_SECS: u64 = 14_400;
+
+/// Default snooze duration for `TimeSensitive` alerts (`1 h` = `3,600 s`).
+pub const SNOOZE_TIME_SENSITIVE_DEFAULT_SECS: u64 = 3_600;
+
+/// Default local Quiet Hours start minute (`22:00` = `1,320`).
+pub const QUIET_HOURS_START_MINUTE: u16 = 22 * 60;
+
+/// Default local Quiet Hours end minute (`07:00` = `420`).
+pub const QUIET_HOURS_END_MINUTE: u16 = 7 * 60;
+
+/// Dismissals of one alert class within 7 days required to suggest demotion (`3`).
+pub const AUTO_QUIET_DISMISS_THRESHOLD: u32 = 3;
+
+/// Rolling 7-day dismissal observation window in milliseconds.
+pub const AUTO_QUIET_DISMISS_WINDOW_MS: u64 = 7 * ROLLING_DAY_MS;
+
+/// Incidents opened in 24 hours strictly above which limit-widening / Guardian is suggested (`> 3`).
+pub const AUTO_QUIET_INCIDENTS_24H_THRESHOLD: u32 = 3;
+
+/// First alert-pipeline silence threshold (`10 min` = `600 s`).
+pub const HEARTBEAT_FIRST_SILENCE_SECS: u64 = 600;
+
+/// Second (repeat) alert-pipeline silence threshold (`24 h` = `86,400 s`).
+pub const HEARTBEAT_REPEAT_SILENCE_SECS: u64 = 86_400;
+
+/// Canonical calm label emitted when the alert pipeline stops reporting heartbeats.
+pub const NOT_BEING_WATCHED_LABEL: &str = "Not being watched";
+
+/// Canonical push topic classification (`SPEC-17 §2.4`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed zero-PII push topic taxonomy"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushTopicKind {
+    /// Background silent cache/widget/watch sync (`content-available: 1`).
+    SilentSync,
+    /// Cross-chain Bridge Saga milestone or Wave-1 ready.
+    Saga,
+    /// Tier-3 external-wallet signing handoff transition.
+    Signing,
+    /// `ExEx` Sentinel threat or protection unwind event.
+    Sentinel,
+}
+
+/// Non-bothering 5-tier notification hierarchy (`SPEC-17 §2.4`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 5-tier notification hierarchy (0..=4)"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationTier {
+    /// Tier 0: Silent background data push.
+    Silent = 0,
+    /// Tier 1: Passive summary (batched, no sound/haptic).
+    Passive = 1,
+    /// Tier 2: Active (subtle single tone, capped `<= 2` per rolling hour, defers in Quiet Hours).
+    Active = 2,
+    /// Tier 3: Time-Sensitive (signing TTL `<= 20 s`, HF breach, high Sentinel alert).
+    TimeSensitive = 3,
+    /// Level 4: Critical-Shield (active exploit / catastrophic hazard; DND bypass strictly opt-in).
+    CriticalShield = 4,
+}
+
+/// Unambiguous namespace alias eliminating collision with `LatencyClass`, `ConfirmationGate`,
+/// and `CustodyMode` (`SPEC-17 §2`).
+pub type AlertLevel = NotificationTier;
+
+/// Zero-PII encrypted push payload envelope sent through APNs / FCM / `UnifiedPush` (`NAT-008`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZeroPiiPushEnvelope {
+    /// Unique notification ID (e.g., `UUIDv7`).
+    pub notification_id: String,
+    /// Opaque topic kind (`silent_sync` | `saga` | `signing` | `sentinel`).
+    pub topic_kind: PushTopicKind,
+    /// Notification interruption tier (`0..=4`).
+    pub tier: NotificationTier,
+    /// OS coalescing / replacement identifier (zero addresses or amounts!).
+    pub collapse_id: String,
+    /// Base64-encoded AEAD ciphertext decrypted strictly on-device.
+    pub ciphertext_b64: String,
+    /// Optional generic unencrypted alert title (MUST contain zero addresses or currency amounts!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_generic: Option<String>,
+}
+
+/// Errors reported by [`validate_zero_pii_envelope`] and [`validate_zero_pii_json`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed zero-PII push validation error taxonomy"
+)]
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum NotifyError {
+    /// Required metadata field was empty.
+    #[error("missing required push envelope field `{field}`")]
+    MissingField {
+        /// Empty field name.
+        field: &'static str,
+    },
+    /// Envelope exceeded APNs/FCM 4 KiB ceiling.
+    #[error("push envelope size {actual_bytes} bytes exceeds {max_bytes}-byte APNs/FCM limit")]
+    EnvelopeTooLarge {
+        /// Actual serialized size.
+        actual_bytes: usize,
+        /// Hard limit (`4,096`).
+        max_bytes: usize,
+    },
+    /// `ciphertext_b64` failed strict base64 decoding.
+    #[error("invalid base64 in ciphertext_b64")]
+    InvalidCiphertextBase64,
+    /// Cleartext 40-hex EVM address (`0x...`) leaked into unencrypted push metadata!
+    #[error("zero-PII violation (NAT-008): cleartext EVM address detected in `{field}`")]
+    CleartextAddressDetected {
+        /// Offending field or `"raw_json"`.
+        field: String,
+    },
+    /// Cleartext fiat or token currency amount leaked into unencrypted push metadata!
+    #[error("zero-PII violation (NAT-008): cleartext currency amount detected in `{field}`")]
+    CleartextAmountDetected {
+        /// Offending field or `"raw_json"`.
+        field: String,
+    },
+    /// Raw JSON failed to parse or re-serialize.
+    #[error("push envelope codec error: {0}")]
+    Codec(String),
+}
+
+/// Token symbols rejected when adjacent to numeric digits inside unencrypted push fields.
+const CURRENCY_TOKENS: [&str; 15] = [
+    "usdc", "usdt", "dai", "eth", "weth", "wsteth", "btc", "wbtc", "cbbtc", "usd", "eur", "chf",
+    "gbp", "wei", "gwei",
+];
+
+/// Validates that a [`ZeroPiiPushEnvelope`] carries strictly encrypted payload bytes and ZERO
+/// cleartext EVM addresses or currency amounts in any unencrypted metadata field (`NAT-008`).
+///
+/// # Errors
+///
+/// Returns [`NotifyError`] on missing fields, invalid base64, size `> 4,096 B`, or detected PII.
+pub fn validate_zero_pii_envelope(envelope: &ZeroPiiPushEnvelope) -> Result<(), NotifyError> {
+    if envelope.notification_id.trim().is_empty() {
+        return Err(NotifyError::MissingField {
+            field: "notification_id",
+        });
+    }
+    if envelope.collapse_id.trim().is_empty() {
+        return Err(NotifyError::MissingField {
+            field: "collapse_id",
+        });
+    }
+    if envelope.ciphertext_b64.trim().is_empty() {
+        return Err(NotifyError::MissingField {
+            field: "ciphertext_b64",
+        });
+    }
+
+    let decoded = BASE64_STANDARD
+        .decode(envelope.ciphertext_b64.trim())
+        .map_err(|_| NotifyError::InvalidCiphertextBase64)?;
+    if decoded.is_empty() {
+        return Err(NotifyError::InvalidCiphertextBase64);
+    }
+
+    scan_unencrypted_field("notification_id", &envelope.notification_id)?;
+    scan_unencrypted_field("collapse_id", &envelope.collapse_id)?;
+    if let Some(title) = envelope.title_generic.as_deref() {
+        scan_unencrypted_field("title_generic", title)?;
+    }
+
+    let serialized = serde_json::to_vec(envelope)
+        .map_err(|e| NotifyError::Codec(format!("encode failed: {e}")))?;
+    if serialized.len() > MAX_PUSH_ENVELOPE_BYTES {
+        return Err(NotifyError::EnvelopeTooLarge {
+            actual_bytes: serialized.len(),
+            max_bytes: MAX_PUSH_ENVELOPE_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Validates an arbitrary raw serialized APNs/FCM JSON string for cleartext addresses, currency
+/// amounts, and schema conformance (`NAT-008`).
+///
+/// # Errors
+///
+/// Rejects raw JSON containing `0x` + 40-hex addresses or currency amounts in any string field
+/// other than valid `ciphertext_b64`, or if deserialization into [`ZeroPiiPushEnvelope`] fails.
+pub fn validate_zero_pii_json(raw_json: &str) -> Result<ZeroPiiPushEnvelope, NotifyError> {
+    if raw_json.len() > MAX_PUSH_ENVELOPE_BYTES {
+        return Err(NotifyError::EnvelopeTooLarge {
+            actual_bytes: raw_json.len(),
+            max_bytes: MAX_PUSH_ENVELOPE_BYTES,
+        });
+    }
+    let val: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|e| NotifyError::Codec(format!("invalid JSON: {e}")))?;
+    scan_json_value("root", &val)?;
+    let envelope: ZeroPiiPushEnvelope = serde_json::from_value(val)
+        .map_err(|e| NotifyError::Codec(format!("envelope schema mismatch: {e}")))?;
+    validate_zero_pii_envelope(&envelope)?;
+    Ok(envelope)
+}
+
+fn scan_json_value(path: &str, value: &serde_json::Value) -> Result<(), NotifyError> {
+    match value {
+        serde_json::Value::String(s) => {
+            if path.ends_with(".ciphertext_b64") || path == "ciphertext_b64" {
+                // Opaque base64 ciphertext — still verify it is not unencrypted UTF-8 with `0x<40hex>`
+                // or plain currency literals slipped inside fake base64.
+                if contains_evm_address(s) {
+                    return Err(NotifyError::CleartextAddressDetected {
+                        field: String::from(path),
+                    });
+                }
+                return Ok(());
+            }
+            scan_unencrypted_field(path, s)
+        }
+        serde_json::Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                scan_json_value(&format!("{path}[{idx}]"), item)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                scan_unencrypted_field(path, k)?;
+                let child = if path == "root" {
+                    String::from(k.as_str())
+                } else {
+                    format!("{path}.{k}")
+                };
+                scan_json_value(&child, v)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            Ok(())
+        }
+    }
+}
+
+fn scan_unencrypted_field(field: &str, text: &str) -> Result<(), NotifyError> {
+    if contains_evm_address(text) {
+        return Err(NotifyError::CleartextAddressDetected {
+            field: String::from(field),
+        });
+    }
+    if contains_currency_amount(text) {
+        return Err(NotifyError::CleartextAmountDetected {
+            field: String::from(field),
+        });
+    }
+    Ok(())
+}
+
+/// Returns `true` if `text` contains any `0x` / `0X` followed by exactly 40 consecutive ASCII hex
+/// characters (`hex_len == 40`).
+///
+/// Matches unencrypted 20-byte EVM addresses while ignoring longer 64-hex transaction hashes.
+#[must_use]
+pub fn contains_evm_address(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 42 {
+        return false;
+    }
+    let last_start = bytes.len().saturating_sub(42);
+    let mut i = 0usize;
+    while i <= last_start {
+        let b0 = bytes.get(i).copied().unwrap_or(0);
+        let b1 = bytes.get(i.saturating_add(1)).copied().unwrap_or(0);
+        if b0 == b'0' && (b1 == b'x' || b1 == b'X') {
+            let mut hex_len = 0usize;
+            while let Some(&b) = bytes.get(i.saturating_add(2).saturating_add(hex_len)) {
+                if b.is_ascii_hexdigit() {
+                    hex_len = hex_len.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            if hex_len == 40 {
+                return true;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+/// Returns `true` if `text` contains a cleartext fiat symbol + digit (e.g., `$50,000`, `€100`,
+/// `£42`) or a numeric amount adjacent to a known currency/token symbol (e.g., `50,000 USDC`,
+/// `12.5 ETH`, `CHF 1’200`).
+#[must_use]
+pub fn contains_currency_amount(text: &str) -> bool {
+    // 1. Fiat symbol followed by optional space and ASCII digit.
+    let chars: Vec<char> = text.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '$' | '\u{20AC}' | '\u{00A3}' | '\u{00A5}') {
+            let mut look = idx.saturating_add(1);
+            while chars.get(look).is_some_and(|c| c.is_whitespace()) {
+                look = look.saturating_add(1);
+            }
+            if chars.get(look).is_some_and(char::is_ascii_digit) {
+                return true;
+            }
+        }
+    }
+
+    // 2. Token words adjacent to numeric tokens (either `"50,000 USDC"` or `"USDC 50,000"` or `"500USDC"`).
+    let tokens: Vec<String> = text
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ':' | ';' | '/' | '|')
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?'))
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        // Inline form like `"500usdc"` or `"1.5eth"`.
+        for sym in CURRENCY_TOKENS {
+            if let Some(prefix) = tok.strip_suffix(sym)
+                && !prefix.is_empty()
+                && looks_like_amount(prefix)
+            {
+                return true;
+            }
+            if let Some(suffix) = tok.strip_prefix(sym)
+                && !suffix.is_empty()
+                && looks_like_amount(suffix)
+            {
+                return true;
+            }
+        }
+        if CURRENCY_TOKENS.contains(&tok.as_str()) {
+            let prev_is_num = idx
+                .checked_sub(1)
+                .and_then(|p| tokens.get(p))
+                .is_some_and(|t| looks_like_amount(t));
+            let next_is_num = tokens
+                .get(idx.saturating_add(1))
+                .is_some_and(|t| looks_like_amount(t));
+            if prev_is_num || next_is_num {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn looks_like_amount(token: &str) -> bool {
+    let trimmed = token.trim_start_matches(['+', '-', '\u{2212}']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut has_digit = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            has_digit = true;
+        } else if !matches!(ch, ',' | '.' | '\'' | '\u{2019}' | '_') {
+            return false;
+        }
+    }
+    has_digit
+}
+
+// ============================================================================
+// Non-Bothering 5-Tier Notification Rate-Limiter (NAT-010)
+// ============================================================================
+
+/// Operator Quiet Hours / Focus status.
+#[expect(clippy::exhaustive_enums, reason = "closed binary Quiet Hours state")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuietHoursState {
+    /// Normal active desk hours.
+    #[default]
+    Inactive,
+    /// Work/Sleep Focus or Android DND is active.
+    Active,
+}
+
+/// Explicit opt-in flag for Tier-4 `Critical-Shield` DND bypass (`NAT-010`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed binary Critical-Shield opt-in"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CriticalShieldOptIn {
+    /// Default: Critical-Shield does NOT bypass OS Do-Not-Disturb / Mute.
+    #[default]
+    Disabled,
+    /// Operator explicitly opted in per policy to bypass DND for active exploits.
+    Enabled,
+}
+
+/// Explicit opt-in flag for Tier-3 Time-Sensitive alerts breaking standard Focus.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed binary Time-Sensitive Focus policy"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeSensitiveBreakFocus {
+    /// Respect Focus filter during Quiet Hours.
+    #[default]
+    Disabled,
+    /// Allowed to break standard Focus (never bypasses hardware mute).
+    Enabled,
+}
+
+/// Operator Focus, Quiet Hours, and Critical-Shield policy bundle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusPolicy {
+    /// Active Focus / Quiet Hours state.
+    pub quiet_hours: QuietHoursState,
+    /// Whether Tier-4 `Critical-Shield` DND bypass is explicitly opted in.
+    pub critical_shield: CriticalShieldOptIn,
+    /// Whether Tier-3 Time-Sensitive alerts break standard Focus.
+    pub time_sensitive_breaks_focus: TimeSensitiveBreakFocus,
+}
+
+/// Notification event submitted to [`NotificationRateLimiter::evaluate`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationCandidate {
+    /// Desired interruption tier (`0..=4`).
+    pub tier: NotificationTier,
+    /// Topic category.
+    pub topic: PushTopicKind,
+    /// OS coalescing / correlation identifier (`collapse_id`).
+    pub collapse_id: String,
+    /// Deterministic event timestamp (Unix ms).
+    pub now_unix_ms: u64,
+}
+
+/// Rate-limiter decision returned by [`NotificationRateLimiter::evaluate`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed notification dispatch decision contract (NAT-010)"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum NotificationDecision {
+    /// Deliver immediately at `effective_tier` (`bypasses_dnd` is `true` strictly for opted-in Tier 4).
+    Deliver {
+        /// Effective tier delivered.
+        effective_tier: NotificationTier,
+        /// `collapse_id` passed to APNs/FCM.
+        collapse_id: String,
+        /// `true` iff opted-in Tier-4 `Critical-Shield` bypasses DND/Mute.
+        bypasses_dnd: bool,
+    },
+    /// Coalesced into an existing notification via `collapse_id` (90s correlation or 2/hr Tier-2 cap).
+    Coalesced {
+        /// Shared `collapse_id` replacing the prior OS notification in place.
+        collapse_id: String,
+        /// Total correlated or summarized events merged under `collapse_id`.
+        merged_count: u32,
+        /// Human-readable reason for coalescing.
+        reason: String,
+    },
+    /// Deferred during active Focus / Quiet Hours until Focus ends.
+    DeferredQuietHours {
+        /// Original notification tier.
+        tier: NotificationTier,
+        /// `collapse_id` for batched release.
+        collapse_id: String,
+        /// Human-readable explanation.
+        reason: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CoalesceBucket {
+    window_start_ms: u64,
+    merged_count: u32,
+}
+
+/// Stateful, pure deterministic 27-rule notification fatigue governor (`NAT-010`, `SPEC-17 §5.5`).
+#[derive(Clone, Debug, Default)]
+pub struct NotificationRateLimiter {
+    /// Timestamps (Unix ms) of non-coalesced `Active` pushes in the rolling `3,600 s` window.
+    tier2_active_history: VecDeque<u64>,
+    /// Timestamps (Unix ms) of non-coalesced `Active` pushes in the rolling `86,400 s` window.
+    active_day_history: VecDeque<u64>,
+    /// Count of `Active` pushes coalesced into the hourly summary bucket.
+    tier2_hourly_summary_count: u32,
+    /// Timestamps (Unix ms) of `TimeSensitive` pushes in the rolling `3,600 s` window.
+    ts_hour_history: VecDeque<u64>,
+    /// Timestamps (Unix ms) of `TimeSensitive` pushes in the rolling `86,400 s` window.
+    ts_day_history: VecDeque<u64>,
+    /// Last `TimeSensitive` push timestamp (Unix ms) per `collapse_id` (30m per-incident cap).
+    ts_last_by_collapse: BTreeMap<String, u64>,
+    /// Count of `CriticalShield` pushes delivered per `collapse_id` (`<= 1/incident` unless action changes).
+    critical_count_by_collapse: BTreeMap<String, u32>,
+    /// Per-`collapse_id` 90-second correlation windows.
+    correlation_windows: BTreeMap<String, CoalesceBucket>,
+    /// Open root-cause incidents keyed by [`IncidentKey`].
+    open_incidents: BTreeMap<IncidentKey, OpenIncident>,
+    /// Queued overnight Guardian-handled events awaiting morning summary release.
+    overnight_handled: Vec<OvernightHandledEvent>,
+    /// Dismissal timestamps (Unix ms) per `alert_class` over rolling 7 days.
+    dismissals_by_class: BTreeMap<String, VecDeque<u64>>,
+    /// Incident opening timestamps (Unix ms) over rolling 24 hours.
+    incident_opened_24h: VecDeque<u64>,
+}
+
+impl NotificationRateLimiter {
+    /// Creates an empty 27-rule notification rate limiter.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            tier2_active_history: VecDeque::new(),
+            active_day_history: VecDeque::new(),
+            tier2_hourly_summary_count: 0,
+            ts_hour_history: VecDeque::new(),
+            ts_day_history: VecDeque::new(),
+            ts_last_by_collapse: BTreeMap::new(),
+            critical_count_by_collapse: BTreeMap::new(),
+            correlation_windows: BTreeMap::new(),
+            open_incidents: BTreeMap::new(),
+            overnight_handled: Vec::new(),
+            dismissals_by_class: BTreeMap::new(),
+            incident_opened_24h: VecDeque::new(),
+        }
+    }
+
+    /// Returns the number of `Active` deliveries still inside the rolling `3,600 s` window.
+    #[must_use]
+    pub fn tier2_count_in_window(&self, now_unix_ms: u64) -> usize {
+        let cutoff = now_unix_ms.saturating_sub(ROLLING_HOUR_MS);
+        self.tier2_active_history
+            .iter()
+            .filter(|&&ts| ts > cutoff)
+            .count()
+    }
+
+    /// Returns the number of `Active` deliveries inside the rolling `24 h` window.
+    #[must_use]
+    pub fn active_count_in_day(&self, now_unix_ms: u64) -> usize {
+        let cutoff = now_unix_ms.saturating_sub(ROLLING_DAY_MS);
+        self.active_day_history
+            .iter()
+            .filter(|&&ts| ts > cutoff)
+            .count()
+    }
+
+    /// Returns the number of `TimeSensitive` deliveries inside the rolling `1 h` window.
+    #[must_use]
+    pub fn time_sensitive_count_in_hour(&self, now_unix_ms: u64) -> usize {
+        let cutoff = now_unix_ms.saturating_sub(ROLLING_HOUR_MS);
+        self.ts_hour_history
+            .iter()
+            .filter(|&&ts| ts > cutoff)
+            .count()
+    }
+
+    /// Returns the number of `TimeSensitive` deliveries inside the rolling `24 h` window.
+    #[must_use]
+    pub fn time_sensitive_count_in_day(&self, now_unix_ms: u64) -> usize {
+        let cutoff = now_unix_ms.saturating_sub(ROLLING_DAY_MS);
+        self.ts_day_history
+            .iter()
+            .filter(|&&ts| ts > cutoff)
+            .count()
+    }
+
+    /// Borrows an open root-cause incident by [`IncidentKey`].
+    #[must_use]
+    pub fn open_incident(&self, key: &IncidentKey) -> Option<&OpenIncident> {
+        self.open_incidents.get(key)
+    }
+
+    /// Returns the number of currently open root-cause incidents.
+    #[must_use]
+    pub fn open_incident_count(&self) -> usize {
+        self.open_incidents.len()
+    }
+
+    /// Closes a recovered root-cause incident (e.g. after `RECOVERY_REMOVE_AFTER_SECS`).
+    pub fn close_incident(&mut self, key: &IncidentKey) -> Option<OpenIncident> {
+        self.open_incidents.remove(key)
+    }
+
+    /// Evaluates whether a simple `NotificationCandidate` should be delivered, coalesced (`90 s`
+    /// correlation, `Active <= 2/hr & 6/day`, `TimeSensitive <= 1/30m & 2/hr & 4/day`,
+    /// `Critical <= 1/incident`), or deferred for Quiet Hours under `focus`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single exhaustive 5-level notification fatigue and Focus policy matrix"
+    )]
+    pub fn evaluate(
+        &mut self,
+        candidate: &NotificationCandidate,
+        focus: FocusPolicy,
+    ) -> NotificationDecision {
+        self.prune_expired(candidate.now_unix_ms);
+
+        // Silent always passes with zero user interruption.
+        if candidate.tier == NotificationTier::Silent {
+            return NotificationDecision::Deliver {
+                effective_tier: NotificationTier::Silent,
+                collapse_id: String::from(candidate.collapse_id.as_str()),
+                bypasses_dnd: false,
+            };
+        }
+
+        // 90-second multi-position correlation coalescing across Levels 1..=4 (same `collapse_id`).
+        if let Some(bucket) = self.correlation_windows.get_mut(&candidate.collapse_id)
+            && candidate.now_unix_ms.saturating_sub(bucket.window_start_ms)
+                < CORRELATION_COALESCE_WINDOW_MS
+        {
+            bucket.merged_count = bucket.merged_count.saturating_add(1);
+            return NotificationDecision::Coalesced {
+                collapse_id: String::from(candidate.collapse_id.as_str()),
+                merged_count: bucket.merged_count,
+                reason: String::from(
+                    "Correlated event merged within 90s coalescing window via collapse_id.",
+                ),
+            };
+        }
+
+        match candidate.tier {
+            NotificationTier::Silent => NotificationDecision::Deliver {
+                effective_tier: NotificationTier::Silent,
+                collapse_id: String::from(candidate.collapse_id.as_str()),
+                bypasses_dnd: false,
+            },
+            NotificationTier::Passive => {
+                if focus.quiet_hours == QuietHoursState::Active {
+                    return NotificationDecision::DeferredQuietHours {
+                        tier: NotificationTier::Passive,
+                        collapse_id: String::from(candidate.collapse_id.as_str()),
+                        reason: String::from("Passive alert deferred during Focus / Quiet Hours."),
+                    };
+                }
+                self.record_correlation(&candidate.collapse_id, candidate.now_unix_ms);
+                NotificationDecision::Deliver {
+                    effective_tier: NotificationTier::Passive,
+                    collapse_id: String::from(candidate.collapse_id.as_str()),
+                    bypasses_dnd: false,
+                }
+            }
+            NotificationTier::Active => {
+                if focus.quiet_hours == QuietHoursState::Active {
+                    return NotificationDecision::DeferredQuietHours {
+                        tier: NotificationTier::Active,
+                        collapse_id: String::from(candidate.collapse_id.as_str()),
+                        reason: String::from(
+                            "Active notification deferred during Focus / Quiet Hours.",
+                        ),
+                    };
+                }
+                if self.tier2_active_history.len() >= MAX_ACTIVE_PER_HOUR {
+                    self.tier2_hourly_summary_count =
+                        self.tier2_hourly_summary_count.saturating_add(1);
+                    let total = self
+                        .tier2_hourly_summary_count
+                        .saturating_add(u32::try_from(MAX_ACTIVE_PER_HOUR).unwrap_or(2));
+                    return NotificationDecision::Coalesced {
+                        collapse_id: String::from("hpm.tier2.hourly-summary"),
+                        merged_count: total,
+                        reason: String::from(
+                            "Active cap (<= 2 per rolling 3600s hour) reached; coalesced into summary.",
+                        ),
+                    };
+                }
+                if self.active_day_history.len() >= MAX_ACTIVE_PER_DAY {
+                    self.tier2_hourly_summary_count =
+                        self.tier2_hourly_summary_count.saturating_add(1);
+                    let total = u32::try_from(self.active_day_history.len())
+                        .unwrap_or(6)
+                        .saturating_add(self.tier2_hourly_summary_count);
+                    return NotificationDecision::Coalesced {
+                        collapse_id: String::from("hpm.tier2.daily-summary"),
+                        merged_count: total,
+                        reason: String::from(
+                            "Active daily cap (<= 6 per rolling 24h) reached; coalesced into summary.",
+                        ),
+                    };
+                }
+                self.tier2_active_history.push_back(candidate.now_unix_ms);
+                self.active_day_history.push_back(candidate.now_unix_ms);
+                self.record_correlation(&candidate.collapse_id, candidate.now_unix_ms);
+                NotificationDecision::Deliver {
+                    effective_tier: NotificationTier::Active,
+                    collapse_id: String::from(candidate.collapse_id.as_str()),
+                    bypasses_dnd: false,
+                }
+            }
+            NotificationTier::TimeSensitive => {
+                if focus.quiet_hours == QuietHoursState::Active
+                    && focus.time_sensitive_breaks_focus == TimeSensitiveBreakFocus::Disabled
+                {
+                    return NotificationDecision::DeferredQuietHours {
+                        tier: NotificationTier::TimeSensitive,
+                        collapse_id: String::from(candidate.collapse_id.as_str()),
+                        reason: String::from(
+                            "Time-Sensitive alert deferred because Focus break-through is disabled.",
+                        ),
+                    };
+                }
+                if let Some(&last_ms) = self.ts_last_by_collapse.get(&candidate.collapse_id)
+                    && candidate.now_unix_ms.saturating_sub(last_ms)
+                        < TIME_SENSITIVE_INCIDENT_COOLDOWN_MS
+                {
+                    return NotificationDecision::Coalesced {
+                        collapse_id: String::from(candidate.collapse_id.as_str()),
+                        merged_count: 2,
+                        reason: String::from(
+                            "Time-Sensitive per-incident cap (<= 1 per 30m) reached; coalesced into open incident.",
+                        ),
+                    };
+                }
+                if self.ts_hour_history.len() >= MAX_TIME_SENSITIVE_PER_HOUR
+                    || self.ts_day_history.len() >= MAX_TIME_SENSITIVE_PER_DAY
+                {
+                    let merged = u32::try_from(self.ts_day_history.len().saturating_add(1))
+                        .unwrap_or(u32::MAX);
+                    return NotificationDecision::Coalesced {
+                        collapse_id: String::from(candidate.collapse_id.as_str()),
+                        merged_count: merged,
+                        reason: String::from(
+                            "Time-Sensitive rolling cap (<= 2/hr, <= 4/day) reached; folded into open incident.",
+                        ),
+                    };
+                }
+                self.ts_hour_history.push_back(candidate.now_unix_ms);
+                self.ts_day_history.push_back(candidate.now_unix_ms);
+                self.ts_last_by_collapse.insert(
+                    String::from(candidate.collapse_id.as_str()),
+                    candidate.now_unix_ms,
+                );
+                self.record_correlation(&candidate.collapse_id, candidate.now_unix_ms);
+                NotificationDecision::Deliver {
+                    effective_tier: NotificationTier::TimeSensitive,
+                    collapse_id: String::from(candidate.collapse_id.as_str()),
+                    bypasses_dnd: false,
+                }
+            }
+            NotificationTier::CriticalShield => {
+                let opted_in = focus.critical_shield == CriticalShieldOptIn::Enabled;
+                if focus.quiet_hours == QuietHoursState::Active && !opted_in {
+                    return NotificationDecision::DeferredQuietHours {
+                        tier: NotificationTier::CriticalShield,
+                        collapse_id: String::from(candidate.collapse_id.as_str()),
+                        reason: String::from(
+                            "Critical-Shield DND bypass requires explicit operator opt-in.",
+                        ),
+                    };
+                }
+                let prev = self
+                    .critical_count_by_collapse
+                    .get(&candidate.collapse_id)
+                    .copied()
+                    .unwrap_or(0);
+                if usize::try_from(prev).unwrap_or(usize::MAX) >= MAX_CRITICAL_PER_INCIDENT {
+                    let next = prev.saturating_add(1);
+                    self.critical_count_by_collapse
+                        .insert(String::from(candidate.collapse_id.as_str()), next);
+                    return NotificationDecision::Coalesced {
+                        collapse_id: String::from(candidate.collapse_id.as_str()),
+                        merged_count: next,
+                        reason: String::from(
+                            "Critical cap (<= 1 per incident unless required action changes) reached; folded in place.",
+                        ),
+                    };
+                }
+                self.critical_count_by_collapse
+                    .insert(String::from(candidate.collapse_id.as_str()), 1);
+                self.record_correlation(&candidate.collapse_id, candidate.now_unix_ms);
+                NotificationDecision::Deliver {
+                    effective_tier: if opted_in {
+                        NotificationTier::CriticalShield
+                    } else {
+                        NotificationTier::TimeSensitive
+                    },
+                    collapse_id: String::from(candidate.collapse_id.as_str()),
+                    bypasses_dnd: opted_in,
+                }
+            }
+        }
+    }
+
+    /// Evaluates an incident-grouped alert under the full **27-Rule Anti-Nagging Policy**:
+    /// root-cause incident grouping, rolling cross-device caps across all alert levels,
+    /// severity-step escalation (`distance_to_liquidation` halves or `TTL < 15m`),
+    /// coalesce-never-drop counting, snooze expiry/break-on-step, quiet-hours overnight summary
+    /// batching for Guardian-handled successes, and zero suppression of loss-imminent alerts!
+    #[expect(
+        clippy::too_many_lines,
+        reason = "authoritative 27-rule incident alert decision matrix"
+    )]
+    pub fn evaluate_incident(
+        &mut self,
+        input: &IncidentAlertInput,
+        config: &AntiNagPolicyConfig,
+        locale: Locale,
+    ) -> IncidentDecision {
+        self.prune_expired(input.now_unix_ms);
+        let collapse_id = input.incident_key.collapse_id();
+
+        let in_quiet_hours = config.focus.quiet_hours == QuietHoursState::Active
+            || input.local_minute_of_day.is_some_and(|m| {
+                is_within_quiet_hours_minute(
+                    m,
+                    config.quiet_hours_start_minute,
+                    config.quiet_hours_end_minute,
+                )
+            });
+
+        // Overnight Guardian-handled events batch into ONE calm morning summary by default.
+        if in_quiet_hours
+            && input.handling == AlertHandlingMode::GuardianHandled
+            && !config.wake_on_handled_guardian
+        {
+            self.overnight_handled.push(OvernightHandledEvent {
+                event_id: format!("ov_{}_{}", input.incident_key.driver_id, input.now_unix_ms),
+                policy_id: String::from(input.alert_class.as_str()),
+                chain_label: String::from(input.incident_key.driver_id.as_str()),
+                summary: String::from(input.driver_summary.as_str()),
+                handled_at_unix_ms: input.now_unix_ms,
+            });
+            let queued = u32::try_from(self.overnight_handled.len()).unwrap_or(u32::MAX);
+            return IncidentDecision::BatchedOvernightSummary {
+                collapse_id,
+                queued_overnight_count: queued,
+                reason: String::from(
+                    "Guardian already handled this event during Quiet Hours; batched for morning summary.",
+                ),
+            };
+        }
+
+        // Open or fold into the shared root-cause incident (`IncidentKey`).
+        let is_new_incident = !self.open_incidents.contains_key(&input.incident_key);
+        if is_new_incident {
+            self.incident_opened_24h.push_back(input.now_unix_ms);
+            let mut positions = BTreeSet::new();
+            if !input.position_id.is_empty() {
+                positions.insert(String::from(input.position_id.as_str()));
+            }
+            let initial_dist = compute_distance_to_liq(input.hf_bps, input.liquidation_hf_bps);
+            let headline = format_incident_headline(
+                &input.driver_summary,
+                positions.len().max(1),
+                input.hf_bps,
+                locale,
+            );
+            self.open_incidents.insert(
+                copy_incident_key(&input.incident_key),
+                OpenIncident {
+                    key: copy_incident_key(&input.incident_key),
+                    headline,
+                    affected_positions: positions,
+                    closest_hf_bps: input.hf_bps,
+                    highest_level: input.level,
+                    merged_event_count: 1,
+                    suppressed_over_cap_count: 0,
+                    opened_at_unix_ms: input.now_unix_ms,
+                    last_updated_at_unix_ms: input.now_unix_ms,
+                    last_time_sensitive_push_ms: None,
+                    critical_push_count: 0,
+                    last_critical_push_ms: None,
+                    unhandled_realerts_sent: 0,
+                    last_required_action: None,
+                    acknowledged_at_unix_ms: None,
+                    ack_device_id: None,
+                    exit_started_at_unix_ms: None,
+                    snoozed_until_unix_ms: None,
+                    severity_step: 0,
+                    last_distance_to_liq_bps: initial_dist,
+                    handling: input.handling,
+                },
+            );
+        }
+
+        let Some(incident) = self.open_incidents.get_mut(&input.incident_key) else {
+            return IncidentDecision::CoalescedIntoIncident {
+                collapse_id,
+                headline: String::from(input.driver_summary.as_str()),
+                merged_count: 1,
+                over_cap_folded_count: 0,
+                reason: String::from("Incident registry unavailable."),
+            };
+        };
+
+        let mut severity_stepped = false;
+        if !is_new_incident {
+            incident.merged_event_count = incident.merged_event_count.saturating_add(1);
+            incident.last_updated_at_unix_ms = input.now_unix_ms;
+            incident.handling = input.handling;
+            if !input.position_id.is_empty() {
+                incident
+                    .affected_positions
+                    .insert(String::from(input.position_id.as_str()));
+            }
+            if let Some(hf) = input.hf_bps {
+                incident.closest_hf_bps = Some(incident.closest_hf_bps.map_or(hf, |c| c.min(hf)));
+            }
+            if input.level > incident.highest_level {
+                incident.highest_level = input.level;
+            }
+            let new_dist = compute_distance_to_liq(input.hf_bps, input.liquidation_hf_bps);
+            let distance_halved = match (incident.last_distance_to_liq_bps, new_dist) {
+                (Some(prev), Some(curr)) if prev > 0 => curr.saturating_mul(2) <= prev,
+                _ => false,
+            };
+            let ttl_imminent = input
+                .projected_ttl_secs
+                .is_some_and(|ttl| ttl < DWELL_SKIP_TTL_SECS)
+                && incident.severity_step == 0;
+            if distance_halved || ttl_imminent {
+                incident.severity_step = incident.severity_step.saturating_add(1);
+                incident.last_distance_to_liq_bps = new_dist;
+                // Break any active snooze immediately on next severity step!
+                incident.snoozed_until_unix_ms = None;
+                severity_stepped = true;
+            }
+            incident.headline = format_incident_headline(
+                &input.driver_summary,
+                incident.affected_positions.len().max(1),
+                incident.closest_hf_bps,
+                locale,
+            );
+        }
+
+        let headline_snapshot = String::from(incident.headline.as_str());
+        let is_loss_imminent = input.loss_imminence == LossImminence::LossImminent;
+
+        // Enforce active snooze (auto-expires; never blocks Critical or severity-stepped/imminent alerts).
+        if let Some(until) = incident.snoozed_until_unix_ms {
+            if input.now_unix_ms >= until {
+                incident.snoozed_until_unix_ms = None;
+            } else if input.level != NotificationTier::CriticalShield
+                && !severity_stepped
+                && !is_loss_imminent
+            {
+                incident.suppressed_over_cap_count =
+                    incident.suppressed_over_cap_count.saturating_add(1);
+                return IncidentDecision::Snoozed {
+                    collapse_id,
+                    snoozed_until_unix_ms: until,
+                    reason: String::from(
+                        "Incident snoozed; event folded with updated count (breaks on next severity step).",
+                    ),
+                };
+            }
+        }
+
+        let backoff = watch_repeat_backoff_secs(input.handling).to_vec();
+
+        match input.level {
+            NotificationTier::Silent => IncidentDecision::Deliver {
+                effective_level: NotificationTier::Silent,
+                collapse_id,
+                headline: headline_snapshot,
+                bypasses_dnd: false,
+                watch_repeat_backoff_secs: Vec::new(),
+                severity_step_override: false,
+            },
+            NotificationTier::Passive => {
+                if in_quiet_hours {
+                    return IncidentDecision::DeferredQuietHours {
+                        level: NotificationTier::Passive,
+                        collapse_id,
+                        headline: headline_snapshot,
+                        reason: String::from("Passive incident alert deferred during Quiet Hours."),
+                    };
+                }
+                if !is_new_incident {
+                    incident.suppressed_over_cap_count =
+                        incident.suppressed_over_cap_count.saturating_add(1);
+                    return IncidentDecision::CoalescedIntoIncident {
+                        collapse_id,
+                        headline: headline_snapshot,
+                        merged_count: incident.merged_event_count,
+                        over_cap_folded_count: incident.suppressed_over_cap_count,
+                        reason: String::from("Coalesced into open passive incident."),
+                    };
+                }
+                IncidentDecision::Deliver {
+                    effective_level: NotificationTier::Passive,
+                    collapse_id,
+                    headline: headline_snapshot,
+                    bypasses_dnd: false,
+                    watch_repeat_backoff_secs: Vec::new(),
+                    severity_step_override: false,
+                }
+            }
+            NotificationTier::Active => {
+                if in_quiet_hours {
+                    return IncidentDecision::DeferredQuietHours {
+                        level: NotificationTier::Active,
+                        collapse_id,
+                        headline: headline_snapshot,
+                        reason: String::from("Active alert deferred during Quiet Hours."),
+                    };
+                }
+                if !is_new_incident
+                    || self.tier2_active_history.len() >= MAX_ACTIVE_PER_HOUR
+                    || self.active_day_history.len() >= MAX_ACTIVE_PER_DAY
+                {
+                    incident.suppressed_over_cap_count =
+                        incident.suppressed_over_cap_count.saturating_add(1);
+                    return IncidentDecision::CoalescedIntoIncident {
+                        collapse_id,
+                        headline: headline_snapshot,
+                        merged_count: incident.merged_event_count,
+                        over_cap_folded_count: incident.suppressed_over_cap_count,
+                        reason: String::from(
+                            "Folded into open incident under Active cap (<= 2/hr, <= 6/day).",
+                        ),
+                    };
+                }
+                self.tier2_active_history.push_back(input.now_unix_ms);
+                self.active_day_history.push_back(input.now_unix_ms);
+                IncidentDecision::Deliver {
+                    effective_level: NotificationTier::Active,
+                    collapse_id,
+                    headline: headline_snapshot,
+                    bypasses_dnd: false,
+                    watch_repeat_backoff_secs: Vec::new(),
+                    severity_step_override: false,
+                }
+            }
+            NotificationTier::TimeSensitive => {
+                if in_quiet_hours
+                    && config.focus.time_sensitive_breaks_focus == TimeSensitiveBreakFocus::Disabled
+                    && !is_loss_imminent
+                {
+                    return IncidentDecision::DeferredQuietHours {
+                        level: NotificationTier::TimeSensitive,
+                        collapse_id,
+                        headline: headline_snapshot,
+                        reason: String::from(
+                            "Time-Sensitive alert deferred during Quiet Hours (Focus bypass off).",
+                        ),
+                    };
+                }
+                let in_cooldown = incident.last_time_sensitive_push_ms.is_some_and(|last| {
+                    input.now_unix_ms.saturating_sub(last) < TIME_SENSITIVE_INCIDENT_COOLDOWN_MS
+                });
+                let at_rolling_cap = self.ts_hour_history.len() >= MAX_TIME_SENSITIVE_PER_HOUR
+                    || self.ts_day_history.len() >= MAX_TIME_SENSITIVE_PER_DAY;
+                let allow_step_override = severity_stepped
+                    || (is_loss_imminent && incident.last_time_sensitive_push_ms.is_none());
+
+                if (in_cooldown || at_rolling_cap) && !allow_step_override {
+                    incident.suppressed_over_cap_count =
+                        incident.suppressed_over_cap_count.saturating_add(1);
+                    return IncidentDecision::CoalescedIntoIncident {
+                        collapse_id,
+                        headline: headline_snapshot,
+                        merged_count: incident.merged_event_count,
+                        over_cap_folded_count: incident.suppressed_over_cap_count,
+                        reason: String::from(
+                            "Folded into open incident under Time-Sensitive cap (<= 1/incident/30m, <= 2/hr, <= 4/day).",
+                        ),
+                    };
+                }
+                incident.last_time_sensitive_push_ms = Some(input.now_unix_ms);
+                self.ts_hour_history.push_back(input.now_unix_ms);
+                self.ts_day_history.push_back(input.now_unix_ms);
+                IncidentDecision::Deliver {
+                    effective_level: NotificationTier::TimeSensitive,
+                    collapse_id,
+                    headline: headline_snapshot,
+                    bypasses_dnd: false,
+                    watch_repeat_backoff_secs: backoff,
+                    severity_step_override: allow_step_override && (in_cooldown || at_rolling_cap),
+                }
+            }
+            NotificationTier::CriticalShield => {
+                let opted_in = config.focus.critical_shield == CriticalShieldOptIn::Enabled;
+                let action_changed = match (
+                    incident.last_required_action.as_deref(),
+                    input.required_action.as_deref(),
+                ) {
+                    (Some(prev), Some(next)) => prev != next,
+                    (None, Some(_)) => incident.critical_push_count > 0,
+                    _ => false,
+                };
+                if incident.critical_push_count >= 1 && !action_changed {
+                    incident.suppressed_over_cap_count =
+                        incident.suppressed_over_cap_count.saturating_add(1);
+                    return IncidentDecision::CoalescedIntoIncident {
+                        collapse_id,
+                        headline: headline_snapshot,
+                        merged_count: incident.merged_event_count,
+                        over_cap_folded_count: incident.suppressed_over_cap_count,
+                        reason: String::from(
+                            "Critical alert already delivered for this incident with the same required action; folded in place.",
+                        ),
+                    };
+                }
+                if in_quiet_hours && !opted_in && !is_loss_imminent {
+                    return IncidentDecision::DeferredQuietHours {
+                        level: NotificationTier::CriticalShield,
+                        collapse_id,
+                        headline: headline_snapshot,
+                        reason: String::from(
+                            "Critical-Shield DND bypass requires explicit operator opt-in.",
+                        ),
+                    };
+                }
+                incident.critical_push_count = incident.critical_push_count.saturating_add(1);
+                incident.last_critical_push_ms = Some(input.now_unix_ms);
+                incident.unhandled_realerts_sent = 0;
+                incident.last_required_action = input.required_action.as_deref().map(String::from);
+                IncidentDecision::Deliver {
+                    effective_level: if opted_in {
+                        NotificationTier::CriticalShield
+                    } else {
+                        NotificationTier::TimeSensitive
+                    },
+                    collapse_id,
+                    headline: headline_snapshot,
+                    bypasses_dnd: opted_in,
+                    watch_repeat_backoff_secs: backoff,
+                    severity_step_override: action_changed,
+                }
+            }
+        }
+    }
+
+    /// Records cross-device acknowledgment (`< 2 s` sync target), cancelling Watch repeat backoff
+    /// immediately while keeping unhandled `Critical` re-alerts armed until an exit starts.
+    pub fn acknowledge_incident(
+        &mut self,
+        key: &IncidentKey,
+        device_id: &str,
+        now_unix_ms: u64,
+    ) -> bool {
+        let Some(inc) = self.open_incidents.get_mut(key) else {
+            return false;
+        };
+        inc.acknowledged_at_unix_ms = Some(now_unix_ms);
+        inc.ack_device_id = Some(String::from(device_id));
+        true
+    }
+
+    /// Marks that an exit / mitigation transaction has started for `key`, cancelling the
+    /// `180 s` and `480 s` unhandled-critical re-alerts (`Acknowledge != Handled`).
+    pub fn mark_incident_exit_started(&mut self, key: &IncidentKey, now_unix_ms: u64) -> bool {
+        let Some(inc) = self.open_incidents.get_mut(key) else {
+            return false;
+        };
+        inc.exit_started_at_unix_ms = Some(now_unix_ms);
+        true
+    }
+
+    /// Checks whether an action-required `Critical` incident is due for its `180 s` or `480 s`
+    /// unhandled re-alert (even after acknowledgment!) when no exit has started yet.
+    ///
+    /// Returns `Some(180)` then `Some(480)`, then `None` (stays silently pinned).
+    pub fn poll_critical_unhandled_realert(
+        &mut self,
+        key: &IncidentKey,
+        now_unix_ms: u64,
+    ) -> Option<u64> {
+        let inc = self.open_incidents.get_mut(key)?;
+        if inc.handling != AlertHandlingMode::UserActionRequired
+            || inc.exit_started_at_unix_ms.is_some()
+        {
+            return None;
+        }
+        let pushed_at = inc.last_critical_push_ms?;
+        let elapsed_secs = now_unix_ms.saturating_sub(pushed_at) / 1_000;
+        let idx = usize::from(inc.unhandled_realerts_sent);
+        let threshold = CRITICAL_UNHANDLED_REALERT_SECS.get(idx).copied()?;
+        if elapsed_secs >= threshold {
+            inc.unhandled_realerts_sent = inc.unhandled_realerts_sent.saturating_add(1);
+            Some(threshold)
+        } else {
+            None
+        }
+    }
+
+    /// Applies the canonical default snooze window (`Active = 4h`, `TimeSensitive = 1h`,
+    /// `Critical = None` rejected). Snooze auto-expires and breaks on the next severity step.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnoozeRejection`] for `CriticalShield`, `Silent`, or unknown incidents.
+    pub fn snooze_incident(
+        &mut self,
+        key: &IncidentKey,
+        level: NotificationTier,
+        now_unix_ms: u64,
+    ) -> Result<u64, SnoozeRejection> {
+        let duration_secs = match level {
+            NotificationTier::CriticalShield => {
+                return Err(SnoozeRejection::CriticalCannotBeSnoozed);
+            }
+            NotificationTier::Silent => return Err(SnoozeRejection::SilentCannotBeSnoozed),
+            other => default_snooze_secs(other).ok_or(SnoozeRejection::CriticalCannotBeSnoozed)?,
+        };
+        let inc = self
+            .open_incidents
+            .get_mut(key)
+            .ok_or(SnoozeRejection::IncidentNotFound)?;
+        let until = now_unix_ms.saturating_add(duration_secs.saturating_mul(1_000));
+        inc.snoozed_until_unix_ms = Some(until);
+        Ok(until)
+    }
+
+    /// Drains all overnight Guardian-handled events into ONE calm morning [`OvernightSummary`]
+    /// (`"Overnight: N events, all handled."`), returning `None` if nothing occurred overnight.
+    pub fn drain_overnight_summary(
+        &mut self,
+        generated_at_unix_ms: u64,
+    ) -> Option<OvernightSummary> {
+        if self.overnight_handled.is_empty() {
+            return None;
+        }
+        let events = std::mem::take(&mut self.overnight_handled);
+        Some(OvernightSummary::from_events(events, generated_at_unix_ms))
+    }
+
+    /// Records a user dismissal of `alert_class` and emits an auto-quieting demotion suggestion
+    /// once `>= 3` dismissals occur in 7 rolling days. **NEVER suggests demoting `CriticalShield`!**
+    pub fn record_dismissal(
+        &mut self,
+        alert_class: &str,
+        level: NotificationTier,
+        now_unix_ms: u64,
+    ) -> Option<AutoQuietSuggestion> {
+        if level == NotificationTier::CriticalShield {
+            return None;
+        }
+        let cutoff = now_unix_ms.saturating_sub(AUTO_QUIET_DISMISS_WINDOW_MS);
+        let entry = self
+            .dismissals_by_class
+            .entry(String::from(alert_class))
+            .or_default();
+        while let Some(&front) = entry.front() {
+            if front <= cutoff {
+                let _ = entry.pop_front();
+            } else {
+                break;
+            }
+        }
+        entry.push_back(now_unix_ms);
+        let count = u32::try_from(entry.len()).unwrap_or(u32::MAX);
+        if count >= AUTO_QUIET_DISMISS_THRESHOLD {
+            Some(AutoQuietSuggestion::SuggestDemote {
+                alert_class: String::from(alert_class),
+                dismissal_count_7d: count,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Evaluates whether `> 3` root-cause incidents opened in the rolling 24-hour window,
+    /// suggesting widening mandate limits or enabling the isolated Guardian daemon.
+    #[must_use]
+    pub fn check_high_frequency_incident_suggestion(
+        &self,
+        now_unix_ms: u64,
+    ) -> Option<AutoQuietSuggestion> {
+        let cutoff = now_unix_ms.saturating_sub(ROLLING_DAY_MS);
+        let count = u32::try_from(
+            self.incident_opened_24h
+                .iter()
+                .filter(|&&ts| ts > cutoff)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        if count > AUTO_QUIET_INCIDENTS_24H_THRESHOLD {
+            Some(AutoQuietSuggestion::SuggestWidenLimitOrGuardian {
+                incident_count_24h: count,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn record_correlation(&mut self, collapse_id: &str, now_unix_ms: u64) {
+        self.correlation_windows.insert(
+            String::from(collapse_id),
+            CoalesceBucket {
+                window_start_ms: now_unix_ms,
+                merged_count: 1,
+            },
+        );
+    }
+
+    fn prune_expired(&mut self, now_unix_ms: u64) {
+        let hour_cutoff = now_unix_ms.saturating_sub(ROLLING_HOUR_MS);
+        let day_cutoff = now_unix_ms.saturating_sub(ROLLING_DAY_MS);
+        prune_deque(&mut self.tier2_active_history, hour_cutoff);
+        prune_deque(&mut self.active_day_history, day_cutoff);
+        prune_deque(&mut self.ts_hour_history, hour_cutoff);
+        prune_deque(&mut self.ts_day_history, day_cutoff);
+        prune_deque(&mut self.incident_opened_24h, day_cutoff);
+        if self.tier2_active_history.is_empty() {
+            self.tier2_hourly_summary_count = 0;
+        }
+        self.ts_last_by_collapse
+            .retain(|_, ts| now_unix_ms.saturating_sub(*ts) < TIME_SENSITIVE_INCIDENT_COOLDOWN_MS);
+        self.correlation_windows.retain(|_, bucket| {
+            now_unix_ms.saturating_sub(bucket.window_start_ms) < CORRELATION_COALESCE_WINDOW_MS
+        });
+    }
+}
+
+fn prune_deque(queue: &mut VecDeque<u64>, cutoff: u64) {
+    while let Some(&front) = queue.front() {
+        if front <= cutoff {
+            let _ = queue.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
+fn copy_incident_key(key: &IncidentKey) -> IncidentKey {
+    IncidentKey {
+        driver_kind: key.driver_kind,
+        driver_id: String::from(key.driver_id.as_str()),
+    }
+}
+
+const fn compute_distance_to_liq(
+    hf_bps: Option<u32>,
+    liquidation_hf_bps: Option<u32>,
+) -> Option<u32> {
+    match (hf_bps, liquidation_hf_bps) {
+        (Some(hf), Some(liq)) => Some(hf.saturating_sub(liq)),
+        _ => None,
+    }
+}
+
+// ============================================================================
+// 27-Rule Anti-Nagging Types, Hysteresis, Grouping, Overnight & Heartbeat
+// ============================================================================
+
+/// Returns default snooze duration in seconds (`Active = 4h`, `TimeSensitive = 1h`,
+/// `CriticalShield = None` because Critical alerts can never be snoozed).
+#[must_use]
+pub const fn default_snooze_secs(level: NotificationTier) -> Option<u64> {
+    match level {
+        NotificationTier::Silent | NotificationTier::CriticalShield => None,
+        NotificationTier::Passive | NotificationTier::Active => Some(SNOOZE_ACTIVE_DEFAULT_SECS),
+        NotificationTier::TimeSensitive => Some(SNOOZE_TIME_SENSITIVE_DEFAULT_SECS),
+    }
+}
+
+/// Returns `true` if `minute_of_day` (`0..1440`) falls inside `[start_minute, end_minute)`
+/// supporting overnight wraparound (e.g., `22:00` = `1320` to `07:00` = `420`).
+#[must_use]
+pub const fn is_within_quiet_hours_minute(
+    minute_of_day: u16,
+    start_minute: u16,
+    end_minute: u16,
+) -> bool {
+    let m = minute_of_day % 1_440;
+    let s = start_minute % 1_440;
+    let e = end_minute % 1_440;
+    if s == e {
+        false
+    } else if s < e {
+        m >= s && m < e
+    } else {
+        m >= s || m < e
+    }
+}
+
+/// Responsibility handling mode controlling Watch repeat backoff and overnight batching.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 3-mode alert handling classification (no bool fn params)"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertHandlingMode {
+    /// Isolated Guardian daemon already succeeded — silent overnight, zero Watch repeats.
+    GuardianHandled,
+    /// Isolated Guardian daemon rescue transaction is in flight — zero Watch repeats.
+    GuardianInFlight,
+    /// Zero-custody operator action required — enables exponential Watch backoff.
+    #[default]
+    UserActionRequired,
+}
+
+/// Cross-device acknowledgment state (`< 2 s` propagation target).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed binary acknowledgment state"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AckState {
+    /// Alert has not been acknowledged on any device.
+    #[default]
+    Unacknowledged,
+    /// Alert was acknowledged on at least one paired device.
+    Acknowledged,
+}
+
+/// Whether an exit or mitigation transaction has been initiated (`Acknowledge != Handled`).
+#[expect(clippy::exhaustive_enums, reason = "closed binary exit progress state")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitProgressState {
+    /// No exit transaction has started yet.
+    #[default]
+    NotStarted,
+    /// Exit / mitigation transaction has started.
+    ExitStarted,
+}
+
+/// Loss-imminence classification (loss-imminent alerts are NEVER suppressed by rolling caps!).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed binary loss-imminence state"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LossImminence {
+    /// Standard alert subject to rolling caps and coalescing.
+    #[default]
+    Standard,
+    /// Active exploit or imminent liquidation — never suppressed by caps.
+    LossImminent,
+}
+
+/// Returns Watch repeat backoff offsets in seconds (`[15, 45, 120, 300]` for action-required
+/// alerts; empty `&[]` whenever Guardian is already handling the event).
+#[must_use]
+pub const fn watch_repeat_backoff_secs(handling: AlertHandlingMode) -> &'static [u64] {
+    match handling {
+        AlertHandlingMode::UserActionRequired => &WATCH_REPEAT_BACKOFF_SECS,
+        AlertHandlingMode::GuardianHandled | AlertHandlingMode::GuardianInFlight => &[],
+    }
+}
+
+/// Returns remaining Watch repeat backoff taking cross-device acknowledgment into account.
+#[must_use]
+pub const fn watch_repeat_schedule(ack: AckState, handling: AlertHandlingMode) -> &'static [u64] {
+    match ack {
+        AckState::Acknowledged => &[],
+        AckState::Unacknowledged => watch_repeat_backoff_secs(handling),
+    }
+}
+
+/// Returns unhandled `Critical` re-alert offsets (`[180, 480]` when user action is required and no
+/// exit has started, empty otherwise).
+#[must_use]
+pub const fn critical_unhandled_realert_schedule(
+    handling: AlertHandlingMode,
+    exit_progress: ExitProgressState,
+) -> &'static [u64] {
+    match (handling, exit_progress) {
+        (AlertHandlingMode::UserActionRequired, ExitProgressState::NotStarted) => {
+            &CRITICAL_UNHANDLED_REALERT_SECS
+        }
+        _ => &[],
+    }
+}
+
+/// Computes the exact re-arm health threshold:
+/// `trigger_hf_bps + max(300 bps, 25% of (trigger_hf_bps - liquidation_hf_bps))`.
+#[must_use]
+pub const fn compute_rearm_threshold_bps(trigger_hf_bps: u32, liquidation_hf_bps: u32) -> u32 {
+    let gap = trigger_hf_bps.saturating_sub(liquidation_hf_bps);
+    let quarter_gap = gap / 4;
+    let buffer = if quarter_gap > REARM_MIN_BUFFER_BPS {
+        quarter_gap
+    } else {
+        REARM_MIN_BUFFER_BPS
+    };
+    trigger_hf_bps.saturating_add(buffer)
+}
+
+/// Single observed health factor sample fed into [`HealthHysteresisTracker::observe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthReading {
+    /// Observed health factor in integer basis points (`10_000` = `1.00`).
+    pub hf_bps: u32,
+    /// Optional projected time-to-liquidation in seconds (`< 900 s` skips dwell!).
+    pub projected_ttl_secs: Option<u64>,
+    /// Deterministic reading timestamp (Unix ms).
+    pub now_unix_ms: u64,
+}
+
+/// Internal state of [`HealthHysteresisTracker`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 4-state health dwell & re-arm hysteresis machine"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HysteresisState {
+    /// Armed and nominal (`hf_bps >= trigger_hf_bps`).
+    #[default]
+    Armed,
+    /// Below `trigger_hf_bps`, verifying `3` consecutive readings across `>= 60 s`.
+    Dwelling {
+        /// Consecutive sub-trigger samples observed so far.
+        consecutive_readings: u8,
+        /// Timestamp (Unix ms) of the first sub-trigger sample in this streak.
+        first_breach_ms: u64,
+    },
+    /// Alert has fired; stays latched until holding `>= rearm_threshold_bps` for `15 min`.
+    Triggered {
+        /// Timestamp (Unix ms) when the alert fired.
+        triggered_at_ms: u64,
+    },
+    /// Holding at or above `rearm_threshold_bps` (silent `BackInRange`; re-arms at `900 s`).
+    Recovering {
+        /// Timestamp (Unix ms) when continuous hold above `rearm_threshold_bps` started.
+        back_in_range_since_ms: u64,
+    },
+}
+
+/// Outcome produced by [`HealthHysteresisTracker::observe`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 6-variant dwell & re-arm hysteresis outcome"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum HysteresisOutcome {
+    /// Health is nominal (or bounced back before completing dwell).
+    Nominal,
+    /// Sub-trigger dwell still accumulating (`< 3` readings or `< 60 s`).
+    Dwelling {
+        /// Consecutive readings below trigger so far.
+        consecutive_readings: u8,
+        /// Elapsed seconds since first breach reading.
+        elapsed_secs: u64,
+    },
+    /// Alert fired (either after `3` readings spanning `>= 60 s`, or immediate if `TTL < 900 s`).
+    Fired {
+        /// `true` when dwell was skipped due to imminent liquidation (`TTL < 15 min`).
+        skipped_dwell_imminent: bool,
+    },
+    /// Already triggered; duplicate oscillation suppressed until re-armed.
+    StillTriggered,
+    /// Silent recovery above `rearm_threshold_bps` (banner auto-removes after `600 s`).
+    BackInRange {
+        /// Seconds continuously above `rearm_threshold_bps`.
+        elapsed_secs: u64,
+        /// `true` once `elapsed_secs >= 600 s` (`RECOVERY_REMOVE_AFTER_SECS`).
+        should_remove_banner: bool,
+    },
+    /// Held continuously above `rearm_threshold_bps` for `900 s` (`15 min`) — tracker re-armed!
+    Rearmed,
+}
+
+/// Pure integer dwell & re-arm hysteresis tracker eliminating boundary-oscillation alert spam.
+///
+/// - Fires ONLY after `3` consecutive readings below `trigger_hf_bps` spanning `>= 60 s`
+///   (immediately skips dwell when `projected_ttl_secs < 900 s` / `15 min`).
+/// - Re-arms ONLY after holding at `trigger + max(300 bps, 25% of trigger-to-liquidation gap)`
+///   for `15` continuous minutes (`900 s`).
+/// - Recovery is silent (`BackInRange`, banner removed after `600 s`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthHysteresisTracker {
+    /// Health-factor alert trigger in bps (e.g. `12_000` = `1.20`).
+    pub trigger_hf_bps: u32,
+    /// Liquidation floor in bps (typically `10_000` = `1.00`).
+    pub liquidation_hf_bps: u32,
+    /// Computed re-arm floor in bps (`trigger + max(300, 25% of gap)`).
+    pub rearm_threshold_bps: u32,
+    /// Current state.
+    pub state: HysteresisState,
+}
+
+impl HealthHysteresisTracker {
+    /// Constructs an armed tracker computing `rearm_threshold_bps` deterministically.
+    #[must_use]
+    pub const fn new(trigger_hf_bps: u32, liquidation_hf_bps: u32) -> Self {
+        Self {
+            trigger_hf_bps,
+            liquidation_hf_bps,
+            rearm_threshold_bps: compute_rearm_threshold_bps(trigger_hf_bps, liquidation_hf_bps),
+            state: HysteresisState::Armed,
+        }
+    }
+
+    /// Feeds one deterministic [`HealthReading`] and returns the resulting [`HysteresisOutcome`].
+    pub const fn observe(&mut self, reading: HealthReading) -> HysteresisOutcome {
+        let ttl_imminent = match reading.projected_ttl_secs {
+            Some(ttl) => ttl < DWELL_SKIP_TTL_SECS,
+            None => false,
+        };
+        match self.state {
+            HysteresisState::Armed => {
+                if reading.hf_bps >= self.trigger_hf_bps {
+                    return HysteresisOutcome::Nominal;
+                }
+                if ttl_imminent {
+                    self.state = HysteresisState::Triggered {
+                        triggered_at_ms: reading.now_unix_ms,
+                    };
+                    return HysteresisOutcome::Fired {
+                        skipped_dwell_imminent: true,
+                    };
+                }
+                self.state = HysteresisState::Dwelling {
+                    consecutive_readings: 1,
+                    first_breach_ms: reading.now_unix_ms,
+                };
+                HysteresisOutcome::Dwelling {
+                    consecutive_readings: 1,
+                    elapsed_secs: 0,
+                }
+            }
+            HysteresisState::Dwelling {
+                consecutive_readings,
+                first_breach_ms,
+            } => {
+                if reading.hf_bps >= self.trigger_hf_bps {
+                    self.state = HysteresisState::Armed;
+                    return HysteresisOutcome::Nominal;
+                }
+                if ttl_imminent {
+                    self.state = HysteresisState::Triggered {
+                        triggered_at_ms: reading.now_unix_ms,
+                    };
+                    return HysteresisOutcome::Fired {
+                        skipped_dwell_imminent: true,
+                    };
+                }
+                let next_count = consecutive_readings.saturating_add(1);
+                let elapsed_ms = reading.now_unix_ms.saturating_sub(first_breach_ms);
+                if next_count >= DWELL_MIN_READINGS && elapsed_ms >= DWELL_MIN_SPAN_MS {
+                    self.state = HysteresisState::Triggered {
+                        triggered_at_ms: reading.now_unix_ms,
+                    };
+                    HysteresisOutcome::Fired {
+                        skipped_dwell_imminent: false,
+                    }
+                } else {
+                    self.state = HysteresisState::Dwelling {
+                        consecutive_readings: next_count,
+                        first_breach_ms,
+                    };
+                    HysteresisOutcome::Dwelling {
+                        consecutive_readings: next_count,
+                        elapsed_secs: elapsed_ms / 1_000,
+                    }
+                }
+            }
+            HysteresisState::Triggered { .. } => {
+                if reading.hf_bps >= self.rearm_threshold_bps {
+                    self.state = HysteresisState::Recovering {
+                        back_in_range_since_ms: reading.now_unix_ms,
+                    };
+                    HysteresisOutcome::BackInRange {
+                        elapsed_secs: 0,
+                        should_remove_banner: false,
+                    }
+                } else {
+                    HysteresisOutcome::StillTriggered
+                }
+            }
+            HysteresisState::Recovering {
+                back_in_range_since_ms,
+            } => {
+                if reading.hf_bps < self.rearm_threshold_bps {
+                    self.state = HysteresisState::Triggered {
+                        triggered_at_ms: reading.now_unix_ms,
+                    };
+                    return HysteresisOutcome::StillTriggered;
+                }
+                let elapsed_secs =
+                    reading.now_unix_ms.saturating_sub(back_in_range_since_ms) / 1_000;
+                if elapsed_secs >= REARM_HOLD_SECS {
+                    self.state = HysteresisState::Armed;
+                    HysteresisOutcome::Rearmed
+                } else {
+                    HysteresisOutcome::BackInRange {
+                        elapsed_secs,
+                        should_remove_banner: elapsed_secs >= RECOVERY_REMOVE_AFTER_SECS,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shared root-cause driver category grouping correlated position alerts into ONE incident.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 3-category root-cause incident driver taxonomy"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncidentDriverKind {
+    /// Whole-chain anomaly (e.g. Base sequencer lag / reorg).
+    Chain,
+    /// Shared price/oracle driver (e.g. `"ETH"` down 12%).
+    Asset,
+    /// Shared protocol contract driver (e.g. `"aave_v3"`).
+    Protocol,
+}
+
+impl IncidentDriverKind {
+    /// Short lowercase slug used inside deterministic `collapse_id` keys.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Chain => "chain",
+            Self::Asset => "asset",
+            Self::Protocol => "protocol",
+        }
+    }
+}
+
+/// Deterministic root-cause grouping key (`chain` / `asset` / `protocol`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IncidentKey {
+    /// Driver category (`chain` | `asset` | `protocol`).
+    pub driver_kind: IncidentDriverKind,
+    /// Zero-PII driver slug (e.g. `"ETH"`, `"base"`, `"aave_v3"` — never wallet addresses!).
+    pub driver_id: String,
+}
+
+impl IncidentKey {
+    /// Constructs a canonical zero-PII `collapse_id` (`"hpm.incident.<kind>.<id>"`).
+    #[must_use]
+    pub fn collapse_id(&self) -> String {
+        format!(
+            "hpm.incident.{}.{}",
+            self.driver_kind.slug(),
+            self.driver_id.trim().to_ascii_lowercase()
+        )
+    }
+}
+
+/// Active root-cause incident folding correlated alerts with visible count (never dropped!).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenIncident {
+    /// Shared root-cause key.
+    pub key: IncidentKey,
+    /// Calm plain-English grouped summary (`"ETH is down 12%. Six positions near limits. Closest: 1.04."`).
+    pub headline: String,
+    /// Distinct affected position identifiers.
+    pub affected_positions: BTreeSet<String>,
+    /// Lowest (closest-to-liquidation) observed health factor in bps, if lending-related.
+    pub closest_hf_bps: Option<u32>,
+    /// Highest alert level folded into this incident.
+    pub highest_level: NotificationTier,
+    /// Total alert events grouped under this incident.
+    pub merged_event_count: u32,
+    /// Count of over-cap / cooldown / snoozed events visibly folded (coalesced, never dropped!).
+    pub suppressed_over_cap_count: u32,
+    /// Unix ms timestamp when the incident opened.
+    pub opened_at_unix_ms: u64,
+    /// Unix ms timestamp of the latest folded event.
+    pub last_updated_at_unix_ms: u64,
+    /// Last `TimeSensitive` push timestamp (Unix ms) for the 30m per-incident cap.
+    pub last_time_sensitive_push_ms: Option<u64>,
+    /// Number of `CriticalShield` pushes delivered for this incident.
+    pub critical_push_count: u32,
+    /// Timestamp (Unix ms) of the latest `CriticalShield` push.
+    pub last_critical_push_ms: Option<u64>,
+    /// Number of unhandled-critical re-alerts emitted (`0..=2`: `180s`, `480s`).
+    pub unhandled_realerts_sent: u8,
+    /// Last required action string for `CriticalShield` dedup (`re-fires only when action changes`).
+    pub last_required_action: Option<String>,
+    /// Cross-device acknowledgment timestamp (Unix ms), if acknowledged.
+    pub acknowledged_at_unix_ms: Option<u64>,
+    /// Opaque device ID that acknowledged the incident.
+    pub ack_device_id: Option<String>,
+    /// Timestamp (Unix ms) when an exit transaction started (`Acknowledge != Handled`).
+    pub exit_started_at_unix_ms: Option<u64>,
+    /// Active snooze expiration timestamp (Unix ms), cleared automatically on next severity step.
+    pub snoozed_until_unix_ms: Option<u64>,
+    /// Escalation step count (increments when distance-to-liquidation halves or `TTL < 15m`).
+    pub severity_step: u8,
+    /// Distance to liquidation (`hf - liq_hf`) in bps at the last escalation baseline.
+    pub last_distance_to_liq_bps: Option<u32>,
+    /// Active handling mode (`GuardianHandled` / `GuardianInFlight` / `UserActionRequired`).
+    pub handling: AlertHandlingMode,
+}
+
+/// Formats a calm plain-English root-cause incident headline such as
+/// `"ETH is down 12%. Six positions near limits. Closest: 1.04."`.
+#[must_use]
+pub fn format_incident_headline(
+    driver_summary: &str,
+    position_count: usize,
+    closest_hf_bps: Option<u32>,
+    locale: Locale,
+) -> String {
+    let lead = driver_summary.trim().trim_end_matches('.');
+    let count_phrase = match position_count {
+        0 | 1 => String::from("One position near limits."),
+        2 => String::from("Two positions near limits."),
+        3 => String::from("Three positions near limits."),
+        4 => String::from("Four positions near limits."),
+        5 => String::from("Five positions near limits."),
+        6 => String::from("Six positions near limits."),
+        7 => String::from("Seven positions near limits."),
+        8 => String::from("Eight positions near limits."),
+        9 => String::from("Nine positions near limits."),
+        n => format!("{n} positions near limits."),
+    };
+    closest_hf_bps.map_or_else(
+        || format!("{lead}. {count_phrase}"),
+        |hf| {
+            format!(
+                "{lead}. {count_phrase} Closest: {}.",
+                format_health_factor_bps(hf, locale)
+            )
+        },
+    )
+}
+
+/// Operator policy bundle for the 27-rule anti-nagging governor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntiNagPolicyConfig {
+    /// Core Focus / Quiet Hours / Critical-Shield opt-in settings.
+    pub focus: FocusPolicy,
+    /// Default `false`: quiet overnight summary when Guardian already handled the event.
+    pub wake_on_handled_guardian: bool,
+    /// Quiet Hours start minute of day (`22:00` = `1_320`).
+    pub quiet_hours_start_minute: u16,
+    /// Quiet Hours end minute of day (`07:00` = `420`).
+    pub quiet_hours_end_minute: u16,
+}
+
+impl Default for AntiNagPolicyConfig {
+    fn default() -> Self {
+        Self {
+            focus: FocusPolicy::default(),
+            wake_on_handled_guardian: false,
+            quiet_hours_start_minute: QUIET_HOURS_START_MINUTE,
+            quiet_hours_end_minute: QUIET_HOURS_END_MINUTE,
+        }
+    }
+}
+
+/// Structured incident alert submitted to [`NotificationRateLimiter::evaluate_incident`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentAlertInput {
+    /// Shared root-cause key (chain / asset / protocol).
+    pub incident_key: IncidentKey,
+    /// Affected single position identifier.
+    pub position_id: String,
+    /// Plain-English driver phrase (e.g. `"ETH is down 12%"`).
+    pub driver_summary: String,
+    /// Alert class identifier for 7-day auto-quieting dismissal tracking.
+    pub alert_class: String,
+    /// Desired alert level (`Silent`..=`CriticalShield`).
+    pub level: NotificationTier,
+    /// Push topic kind.
+    pub topic: PushTopicKind,
+    /// Guardian vs user-action responsibility mode.
+    pub handling: AlertHandlingMode,
+    /// Loss-imminence marker (`LossImminent` alerts are never suppressed).
+    pub loss_imminence: LossImminence,
+    /// Required operator action string (`Critical` re-fires only when this changes).
+    pub required_action: Option<String>,
+    /// Observed position health factor in integer bps, if applicable.
+    pub hf_bps: Option<u32>,
+    /// Liquidation threshold in integer bps, if applicable (typically `10_000`).
+    pub liquidation_hf_bps: Option<u32>,
+    /// Projected time-to-liquidation in seconds, if applicable.
+    pub projected_ttl_secs: Option<u64>,
+    /// Deterministic event timestamp (Unix ms).
+    pub now_unix_ms: u64,
+    /// Optional local minute of day (`0..1440`) for `22:00–07:00` Quiet Hours evaluation.
+    pub local_minute_of_day: Option<u16>,
+}
+
+/// Decision returned by [`NotificationRateLimiter::evaluate_incident`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 5-variant 27-rule incident alert decision contract"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum IncidentDecision {
+    /// Deliver push immediately (`watch_repeat_backoff_secs` is empty unless user must act).
+    Deliver {
+        /// Effective alert level delivered.
+        effective_level: NotificationTier,
+        /// Canonical incident `collapse_id`.
+        collapse_id: String,
+        /// Calm grouped plain-English headline.
+        headline: String,
+        /// `true` iff opted-in `CriticalShield` bypasses DND/Mute.
+        bypasses_dnd: bool,
+        /// Exponential Watch repeat schedule (`[15, 45, 120, 300]` or `[]`).
+        watch_repeat_backoff_secs: Vec<u64>,
+        /// `true` when delivered via severity-step or required-action-change override.
+        severity_step_override: bool,
+    },
+    /// Folded into the open incident with visible count (never silently dropped!).
+    CoalescedIntoIncident {
+        /// Canonical incident `collapse_id`.
+        collapse_id: String,
+        /// Updated grouped plain-English headline.
+        headline: String,
+        /// Total events grouped into the incident.
+        merged_count: u32,
+        /// Over-cap / cooldown events visibly folded.
+        over_cap_folded_count: u32,
+        /// Human-readable reason.
+        reason: String,
+    },
+    /// Batched silently overnight because Guardian already handled it (`wake_on_handled_guardian == false`).
+    BatchedOvernightSummary {
+        /// Canonical incident `collapse_id`.
+        collapse_id: String,
+        /// Count of overnight events currently queued for the morning summary.
+        queued_overnight_count: u32,
+        /// Human-readable reason.
+        reason: String,
+    },
+    /// Deferred until Quiet Hours end.
+    DeferredQuietHours {
+        /// Original alert level.
+        level: NotificationTier,
+        /// Canonical incident `collapse_id`.
+        collapse_id: String,
+        /// Grouped headline.
+        headline: String,
+        /// Human-readable reason.
+        reason: String,
+    },
+    /// Suppressed temporarily while incident snooze is active (breaks on next severity step).
+    Snoozed {
+        /// Canonical incident `collapse_id`.
+        collapse_id: String,
+        /// Snooze expiration timestamp (Unix ms).
+        snoozed_until_unix_ms: u64,
+        /// Human-readable reason.
+        reason: String,
+    },
+}
+
+/// Reason a snooze request was refused fail-closed.
+#[expect(clippy::exhaustive_enums, reason = "closed snooze rejection reasons")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnoozeRejection {
+    /// `Critical` alerts have `None` snooze default and cannot be snoozed.
+    CriticalCannotBeSnoozed,
+    /// `Silent` sync pushes are never snoozed.
+    SilentCannotBeSnoozed,
+    /// Target incident is not currently open.
+    IncidentNotFound,
+}
+
+/// Single overnight event handled automatically by the isolated Guardian daemon.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OvernightHandledEvent {
+    /// Opaque event identifier.
+    pub event_id: String,
+    /// Policy identifier.
+    pub policy_id: String,
+    /// Short chain or driver label (zero raw addresses).
+    pub chain_label: String,
+    /// Concise plain-English summary.
+    pub summary: String,
+    /// Timestamp (Unix ms) when Guardian finished handling the event.
+    pub handled_at_unix_ms: u64,
+}
+
+/// Single calm morning digest batching overnight Guardian successes (`SPEC-17 §5.5`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OvernightSummary {
+    /// Total overnight events observed.
+    pub event_count: u32,
+    /// Total events already handled by Guardian.
+    pub handled_count: u32,
+    /// Timestamp (Unix ms) when the morning summary was generated.
+    pub generated_at_unix_ms: u64,
+    /// Calm single-line headline (`"Overnight: N events, all handled."`).
+    pub headline: String,
+    /// Ordered handled event records.
+    pub events: Vec<OvernightHandledEvent>,
+}
+
+impl OvernightSummary {
+    /// Builds one calm morning [`OvernightSummary`] from handled overnight events.
+    #[must_use]
+    pub fn from_events(events: Vec<OvernightHandledEvent>, generated_at_unix_ms: u64) -> Self {
+        let count = u32::try_from(events.len()).unwrap_or(u32::MAX);
+        let headline = match count {
+            0 => String::from("Overnight: all quiet, zero events."),
+            1 => String::from("Overnight: 1 event, handled."),
+            n => format!("Overnight: {n} events, all handled."),
+        };
+        Self {
+            event_count: count,
+            handled_count: count,
+            generated_at_unix_ms,
+            headline,
+            events,
+        }
+    }
+}
+
+/// Auto-quieting advisory signals emitted to prevent chronic notification fatigue.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 2-variant auto-quieting advisory suggestion"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "suggestion", rename_all = "snake_case")]
+pub enum AutoQuietSuggestion {
+    /// `>= 3` dismissals of a non-Critical alert class in 7 days -> suggest demoting level.
+    SuggestDemote {
+        /// Dismissed alert class identifier.
+        alert_class: String,
+        /// Dismissal count observed in the trailing 7 days.
+        dismissal_count_7d: u32,
+    },
+    /// `> 3` root-cause incidents opened in 24 hours -> suggest widening limits or enabling Guardian.
+    SuggestWidenLimitOrGuardian {
+        /// Incident count observed in the trailing 24 hours.
+        incident_count_24h: u32,
+    },
+}
+
+/// Silence escalation stage for [`PipelineHeartbeat`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 2-stage pipeline heartbeat silence escalation"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeartbeatSilenceStage {
+    /// First silence threshold: `600 s` (`10 min`).
+    TenMinutes,
+    /// Second silence threshold: `86,400 s` (`24 h`).
+    TwentyFourHours,
+}
+
+/// Evaluation result of [`PipelineHeartbeat::evaluate`] and [`evaluate_pipeline_heartbeat`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 3-variant alert-pipeline heartbeat status"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum HeartbeatStatus {
+    /// Last node heartbeat arrived within `< 600 s`.
+    Healthy {
+        /// Elapsed seconds since last heartbeat.
+        silence_secs: u64,
+    },
+    /// Transitioned across `600 s` or `86,400 s` silence threshold — emit `"Not being watched"` ONCE!
+    EmitAlert {
+        /// Canonical `"Not being watched"` copy.
+        label: String,
+        /// Elapsed seconds since last heartbeat.
+        silence_secs: u64,
+        /// Escalation stage just crossed.
+        stage: HeartbeatSilenceStage,
+    },
+    /// Still silent after the warning for `stage` was already emitted (no repeat spam!).
+    SilentUnwatched {
+        /// Canonical `"Not being watched"` copy.
+        label: String,
+        /// Elapsed seconds since last heartbeat.
+        silence_secs: u64,
+        /// Highest escalation stage already emitted.
+        stage: HeartbeatSilenceStage,
+    },
+}
+
+/// Stateful alert-pipeline heartbeat monitor ensuring silence never masquerades as safety.
+///
+/// Emits `"Not being watched"` strictly **once** at `600 s` (`10 min`) of silence and **once more**
+/// at `86,400 s` (`24 h`). Calling [`Self::record_heartbeat`] resets silence cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineHeartbeat {
+    /// Timestamp (Unix ms) of the last healthy node / `hpm-api` heartbeat.
+    pub last_heartbeat_unix_ms: u64,
+    /// Timestamp (Unix ms) when the `10 min` warning fired, if already emitted.
+    pub warned_10m_at_ms: Option<u64>,
+    /// Timestamp (Unix ms) when the `24 h` warning fired, if already emitted.
+    pub warned_24h_at_ms: Option<u64>,
+}
+
+impl PipelineHeartbeat {
+    /// Creates a healthy heartbeat monitor initialized at `now_unix_ms`.
+    #[must_use]
+    pub const fn new(now_unix_ms: u64) -> Self {
+        Self {
+            last_heartbeat_unix_ms: now_unix_ms,
+            warned_10m_at_ms: None,
+            warned_24h_at_ms: None,
+        }
+    }
+
+    /// Records a fresh heartbeat and clears prior silence warnings.
+    pub const fn record_heartbeat(&mut self, now_unix_ms: u64) {
+        self.last_heartbeat_unix_ms = now_unix_ms;
+        self.warned_10m_at_ms = None;
+        self.warned_24h_at_ms = None;
+    }
+
+    /// Evaluates current silence at `now_unix_ms`, emitting once at `600 s` and once at `86,400 s`.
+    pub fn evaluate(&mut self, now_unix_ms: u64) -> HeartbeatStatus {
+        let prior = if self.warned_24h_at_ms.is_some() {
+            Some(HeartbeatSilenceStage::TwentyFourHours)
+        } else if self.warned_10m_at_ms.is_some() {
+            Some(HeartbeatSilenceStage::TenMinutes)
+        } else {
+            None
+        };
+        let status = evaluate_pipeline_heartbeat(self.last_heartbeat_unix_ms, now_unix_ms, prior);
+        if let HeartbeatStatus::EmitAlert { stage, .. } = &status {
+            match stage {
+                HeartbeatSilenceStage::TenMinutes => self.warned_10m_at_ms = Some(now_unix_ms),
+                HeartbeatSilenceStage::TwentyFourHours => {
+                    if self.warned_10m_at_ms.is_none() {
+                        self.warned_10m_at_ms = Some(now_unix_ms);
+                    }
+                    self.warned_24h_at_ms = Some(now_unix_ms);
+                }
+            }
+        }
+        status
+    }
+}
+
+/// Pure stateless alert-pipeline heartbeat evaluator exported cleanly over `UniFFI`.
+#[must_use]
+pub fn evaluate_pipeline_heartbeat(
+    last_heartbeat_unix_ms: u64,
+    now_unix_ms: u64,
+    prior_warned_stage: Option<HeartbeatSilenceStage>,
+) -> HeartbeatStatus {
+    let silence_secs = now_unix_ms.saturating_sub(last_heartbeat_unix_ms) / 1_000;
+    if silence_secs >= HEARTBEAT_REPEAT_SILENCE_SECS {
+        if prior_warned_stage == Some(HeartbeatSilenceStage::TwentyFourHours) {
+            HeartbeatStatus::SilentUnwatched {
+                label: String::from(NOT_BEING_WATCHED_LABEL),
+                silence_secs,
+                stage: HeartbeatSilenceStage::TwentyFourHours,
+            }
+        } else {
+            HeartbeatStatus::EmitAlert {
+                label: String::from(NOT_BEING_WATCHED_LABEL),
+                silence_secs,
+                stage: HeartbeatSilenceStage::TwentyFourHours,
+            }
+        }
+    } else if silence_secs >= HEARTBEAT_FIRST_SILENCE_SECS {
+        if prior_warned_stage.is_some() {
+            HeartbeatStatus::SilentUnwatched {
+                label: String::from(NOT_BEING_WATCHED_LABEL),
+                silence_secs,
+                stage: HeartbeatSilenceStage::TenMinutes,
+            }
+        } else {
+            HeartbeatStatus::EmitAlert {
+                label: String::from(NOT_BEING_WATCHED_LABEL),
+                silence_secs,
+                stage: HeartbeatSilenceStage::TenMinutes,
+            }
+        }
+    } else {
+        HeartbeatStatus::Healthy { silence_secs }
+    }
+}

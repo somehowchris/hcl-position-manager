@@ -30,6 +30,7 @@ export const cratesReferenceSidebar = [
   { text: 'Overview', link: '/reference/crates' },
   { text: 'hpm-accounting', link: '/reference/crates/hpm-accounting' },
   { text: 'hpm-api', link: '/reference/crates/hpm-api' },
+  { text: 'hpm-app-core', link: '/reference/crates/hpm-app-core' },
   { text: 'hpm-bridge', link: '/reference/crates/hpm-bridge' },
   { text: 'hpm-cli', link: '/reference/crates/hpm-cli' },
   { text: 'hpm-domain', link: '/reference/crates/hpm-domain' },

@@ -1,5 +1,5 @@
 {
-  "crate_count": 25,
+  "crate_count": 26,
   "crates": [
     {
       "key_enums": [
@@ -127,6 +127,64 @@
         "hpm-rpc",
         "hpm-runtime",
         "hpm-sim"
+      ]
+    },
+    {
+      "key_enums": [
+        "AccountNonceObservation",
+        "AckState",
+        "AlertHandlingMode",
+        "AppCommand",
+        "AppEffect",
+        "AutoQuietSuggestion",
+        "BaseCurrency",
+        "BridgeSagaState",
+        "CapabilityOperation",
+        "ConfirmationGate"
+      ],
+      "key_functions": [
+        "abbreviate_hex_id",
+        "align_tabular_right",
+        "analyze_hcl_offline",
+        "apply_reconciliation_outcome",
+        "block_keyword_completions",
+        "build_a11y_id",
+        "classify_live_activity_horizon",
+        "compute_rearm_threshold_bps",
+        "contains_currency_amount",
+        "contains_evm_address",
+        "critical_unhandled_realert_schedule",
+        "default_snooze_secs"
+      ],
+      "key_structs": [
+        "AmountFormatSpec",
+        "AntiNagPolicyConfig",
+        "AppCore",
+        "B256",
+        "BlockPinView",
+        "BridgeSagaRecord",
+        "ChainFeedHealthView",
+        "CoSignerBrief",
+        "DirtySlices",
+        "DispatchOutput",
+        "FleetRowView",
+        "FleetSlice"
+      ],
+      "name": "hpm-app-core",
+      "public_api_counts": {
+        "consts": 75,
+        "enums": 66,
+        "functions": 40,
+        "structs": 80,
+        "traits": 0,
+        "type_aliases": 2
+      },
+      "rustdoc_path": "/rustdoc/hpm_app_core/index.html",
+      "summary": "Shared sans-IO native application core with view-model slices, fail-closed signing gate, HCL intel, and durable intent journal.",
+      "version": "0.1.0",
+      "workspace_deps": [
+        "hpm-domain",
+        "hpm-hcl"
       ]
     },
     {

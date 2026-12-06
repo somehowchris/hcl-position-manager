@@ -3077,6 +3077,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "hpm-app-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "hex",
+ "hmac 0.12.1",
+ "hpm-domain",
+ "hpm-hcl",
+ "redb",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "hpm-bridge"
 version = "0.1.0"
 dependencies = [
