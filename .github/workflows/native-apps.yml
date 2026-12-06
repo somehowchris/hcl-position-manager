@@ -84,7 +84,9 @@ jobs:
       !startsWith(github.ref, 'refs/tags/native-v') &&
       (github.event_name != 'workflow_dispatch' ||
        inputs.platform_filter == 'all' ||
-       inputs.platform_filter == matrix.platform_key)
+       inputs.platform_filter == 'linux' ||
+       inputs.platform_filter == 'macos' ||
+       inputs.platform_filter == 'windows')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
