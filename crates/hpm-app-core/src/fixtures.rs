@@ -1365,7 +1365,7 @@ pub(crate) fn build_demo_sentinel_slice(
         ],
         griefing_budget_used_bps: 18,
         griefing_budget_cap_bps: 150,
-        unacknowledged_count: 2,
+        unacknowledged_count: 1,
     }
 }
 
@@ -1562,7 +1562,7 @@ pub(crate) fn build_demo_bundle(
             motion_phase_bps: config.motion_phase_bps,
             fixture_mode: true,
             active_glow_target: active_glow,
-            unread_notifications: 2,
+            unread_notifications: 1,
             last_event_id: Some(String::from("evt-0001")),
             status_banner: None,
             onboarding_stage: OnboardingStage::DemoPortfolio,

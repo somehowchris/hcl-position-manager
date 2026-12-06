@@ -17,7 +17,9 @@ use iced::widget::{button, column, container, qr_code, row, text, text_input};
 use iced::{Alignment, Background, Border, Element, Length, Padding};
 
 use crate::store::{DesktopMessage, HpmDesktopApp};
-use crate::views::{ghost_chip_button, primary_action_button, section_rule};
+use crate::views::{
+    ghost_chip_button, primary_action_button, primary_on_dark_field_button, section_rule,
+};
 
 /// Render the calm `<60s` First-Run Onboarding screen.
 #[must_use]
@@ -58,7 +60,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 .color(fg_field.scale_alpha(0.80))
                 .align_x(Alignment::Center),
             row![
-                primary_action_button(
+                primary_on_dark_field_button(
                     "Explore demo portfolio",
                     DesktopMessage::SetOnboardingStage(OnboardingStage::DemoPortfolio),
                     theme,

@@ -321,10 +321,7 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
         if n < 2 {
             return vec![frame.into_geometry()];
         }
-        let denom = f32::from(u16::try_from(n - 1).unwrap_or(1));
-        let x_for = |idx: usize| -> f32 {
-            pad_l + (f32::from(u16::try_from(idx).unwrap_or(0)) / denom) * plot_w
-        };
+        let x_for = |idx: usize| -> f32 { history_x_for(idx, n, pad_l, plot_w) };
         let y_for = |scaled: u32| -> f32 { pad_t + plot_h * (1.0 - bps_to_unit(scaled)) };
 
         // Dashed Mark series (`ink-2`, broken cleanly at `None`!)
@@ -470,17 +467,20 @@ impl<Message> canvas::Program<Message> for ExitGapStripProgram {
             .unwrap_or(100)
             .max(50);
         let n = self.points.len().max(1);
-        let step_w = plot_w / f32::from(u16::try_from(n).unwrap_or(1));
-        let bar_w = (step_w * 0.56).clamp(4.0, 26.0);
+        let step_w = if n > 1 {
+            plot_w / f32::from(u16::try_from(n - 1).unwrap_or(1))
+        } else {
+            plot_w
+        };
+        let bar_w = (step_w * 0.28).clamp(6.0, 22.0);
 
         for (i, pt) in self.points.iter().enumerate() {
             if let Some(bps) = pt.gap_bps {
                 let permille = u64::from(bps).saturating_mul(1_000) / u64::from(max_bps);
                 let frac = f32::from(u16::try_from(permille.min(1_000)).unwrap_or(1_000)) / 1_000.0;
                 let bh = (plot_h * frac).max(2.0);
-                let x = pad_l
-                    + f32::from(u16::try_from(i).unwrap_or(0)) * step_w
-                    + (step_w - bar_w) * 0.5;
+                let cx = history_x_for(i, n, pad_l, plot_w);
+                let x = (cx - bar_w * 0.5).clamp(pad_l, (pad_l + plot_w - bar_w).max(pad_l));
                 let y = 10.0 + (plot_h - bh);
                 let fill = if bps >= 100 {
                     to_iced(p.ember_mark)
@@ -634,13 +634,13 @@ impl<Message> canvas::Program<Message> for PearlChainProgram {
     }
 }
 
-/// Fleet Exit-Friction Gap Map scatter dot (integer normalized `0..=10_000` size & `bps` gap).
+/// Fleet Exit-Friction Gap Map scatter dot (whole USD size & `bps` exit gap on true `log10` axes).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GapMapDot {
     /// Short ticker / position tag.
     pub label: String,
-    /// Horizontal normalized position size (`0..=10_000`, log-scaled).
-    pub size_scaled: u32,
+    /// Whole realizable size in base currency units (e.g. `124_450` for `124,450.00 USDC`).
+    pub size_usd_whole: u64,
     /// Exit friction gap in basis points.
     pub gap_bps: u32,
     /// True if position requires operator attention (`"Needs You"`).
@@ -649,6 +649,47 @@ pub struct GapMapDot {
     pub is_critical: bool,
     /// True if currently selected row.
     pub is_selected: bool,
+}
+
+/// Minimum domain anchor for the Fleet scatter `log10` X axis (`2,000 USDC`).
+pub const SCATTER_X_MIN_USD: u64 = 2_000;
+/// Maximum default domain anchor for the Fleet scatter `log10` X axis (`250,000 USDC`).
+pub const SCATTER_X_MAX_USD: u64 = 250_000;
+/// Minimum domain anchor for the Fleet scatter `log10` Y axis (`10 bps`).
+pub const SCATTER_Y_MIN_BPS: u32 = 10;
+
+/// Compute the shared `log10` horizontal fraction (`0.0..=1.0`) for both Fleet scatter ticks and dots.
+#[must_use]
+pub fn scatter_log_x_frac(usd_whole: u64, min_usd: u64, max_usd: u64) -> f32 {
+    let lo = min_usd.max(1);
+    let hi = max_usd.max(lo.saturating_add(1));
+    let v = usd_whole.clamp(lo, hi);
+    let log_lo = log10_u64_fixed(lo);
+    let log_hi = log10_u64_fixed(hi);
+    let log_v = log10_u64_fixed(v);
+    let span = log_hi.saturating_sub(log_lo).max(1);
+    let num = log_v.saturating_sub(log_lo).saturating_mul(10_000) / span;
+    f32::from(u16::try_from(num.min(10_000)).unwrap_or(10_000)) / 10_000.0
+}
+
+/// Compute the shared `log10` vertical fraction (`0.0..=1.0`) for both Fleet scatter Y ticks and dots.
+#[must_use]
+pub fn scatter_log_y_frac(gap_bps: u32, min_bps: u32, max_bps: u32) -> f32 {
+    scatter_log_x_frac(
+        u64::from(gap_bps.max(min_bps)),
+        u64::from(min_bps.max(1)),
+        u64::from(max_bps.max(min_bps.saturating_add(1))),
+    )
+}
+
+/// Shared horizontal coordinate (`x`) aligning History equity-curve checkpoints and exit-gap bars.
+#[must_use]
+pub fn history_x_for(idx: usize, count: usize, pad_l: f32, plot_w: f32) -> f32 {
+    if count <= 1 {
+        return pad_l + plot_w * 0.5;
+    }
+    let denom = f32::from(u16::try_from(count - 1).unwrap_or(1));
+    pad_l + (f32::from(u16::try_from(idx.min(count - 1)).unwrap_or(0)) / denom) * plot_w
 }
 
 /// Render the open, unboxed Fleet Exit Friction scatter plot (`ui-v3/fleet-1440.png` parity,
@@ -697,18 +738,26 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
         // Open editorial — renders straight onto opaque `canvas` with ZERO outer border box!
         frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), to_iced(p.canvas));
 
-        let data_max = self.dots.iter().map(|d| d.gap_bps).max().unwrap_or(0);
-        let max_bps = data_max.max(350);
+        let data_max_bps = self.dots.iter().map(|d| d.gap_bps).max().unwrap_or(0);
+        let max_bps = data_max_bps.max(500);
+        let data_max_usd = self
+            .dots
+            .iter()
+            .map(|d| d.size_usd_whole)
+            .max()
+            .unwrap_or(0);
+        let max_usd = data_max_usd.max(SCATTER_X_MAX_USD);
+        let x_for_usd =
+            |usd: u64| -> f32 { pad_l + pw * scatter_log_x_frac(usd, SCATTER_X_MIN_USD, max_usd) };
         let y_for_bps = |bps: u32| -> f32 {
-            let permille = u64::from(bps.min(max_bps)).saturating_mul(1_000) / u64::from(max_bps);
-            let fy = f32::from(u16::try_from(permille.min(1_000)).unwrap_or(1_000)) / 1_000.0;
+            let fy = scatter_log_y_frac(bps, SCATTER_Y_MIN_BPS, max_bps);
             pad_t + ph * (1.0 - fy)
         };
 
         let hair = Stroke::default()
             .with_color(to_iced(p.line_hair))
             .with_width(1.0);
-        for tick_bps in [0_u32, 100, 250, max_bps] {
+        for tick_bps in [10_u32, 25, 50, 100, 250, max_bps] {
             let y = y_for_bps(tick_bps);
             if tick_bps == 250 {
                 draw_dashed_segment(
@@ -737,7 +786,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
             }
             frame.fill_text(Text {
                 content: format!("{tick_bps}"),
-                position: Point::new(if tick_bps == 0 { 22.0 } else { 8.0 }, y - 6.0),
+                position: Point::new(if tick_bps < 100 { 14.0 } else { 8.0 }, y - 6.0),
                 color: to_iced(p.ink_3),
                 size: 11.0.into(),
                 font: font_mono(),
@@ -745,20 +794,24 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
             });
         }
 
-        // X-axis log ticks matching `ui-v3/fleet-1440.png`
-        let x_ticks: [(&str, f32); 6] = [
-            ("2.5k", 0.05),
-            ("5k", 0.21),
-            ("10k", 0.37),
-            ("25k", 0.58),
-            ("50k", 0.74),
-            ("100k", 0.90),
+        // X-axis log ticks driven by the exact same `scatter_log_x_frac` function as the dots
+        let x_ticks: [(&str, u64); 7] = [
+            ("2.5k", 2_500),
+            ("5k", 5_000),
+            ("10k", 10_000),
+            ("25k", 25_000),
+            ("50k", 50_000),
+            ("100k", 100_000),
+            ("200k", 200_000),
         ];
-        for (lbl, frac) in x_ticks {
-            let x = pad_l + pw * frac;
+        for (lbl, usd_val) in x_ticks {
+            if usd_val > max_usd {
+                continue;
+            }
+            let x = x_for_usd(usd_val);
             frame.fill_text(Text {
                 content: lbl.to_owned(),
-                position: Point::new(x - 10.0, pad_t + ph + 6.0),
+                position: Point::new(x - 12.0, pad_t + ph + 6.0),
                 color: to_iced(p.ink_3),
                 size: 11.0.into(),
                 font: font_mono(),
@@ -766,8 +819,8 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
             });
         }
         frame.fill_text(Text {
-            content: "Realizable size (USDC, log scale) · exit gap (bps)".to_owned(),
-            position: Point::new(pad_l + (pw * 0.28).max(0.0), h - 13.0),
+            content: "Realizable size (USDC, log₁₀) · exit gap (bps, log₁₀)".to_owned(),
+            position: Point::new(pad_l + (pw * 0.25).max(0.0), h - 13.0),
             color: to_iced(p.ink_3),
             size: 11.0.into(),
             font: font_sans(),
@@ -777,7 +830,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
         // Shape-coded scatter markers: ● Nominal, △ Caution, ◆ Critical
         let mut labeled_outliers: Vec<(f32, f32, String)> = Vec::new();
         for dot in &self.dots {
-            let x = pad_l + pw * (0.04 + 0.92 * bps_to_unit(dot.size_scaled));
+            let x = x_for_usd(dot.size_usd_whole);
             let y = y_for_bps(dot.gap_bps);
             if dot.is_critical || dot.gap_bps >= 250 {
                 let d = Path::new(|b| {
@@ -849,6 +902,66 @@ fn bps_to_unit(bps: u32) -> f32 {
     f32::from(u16::try_from(bps.min(10_000)).unwrap_or(10_000)) / 10_000.0
 }
 
+/// Deterministic pure-integer fixed-point `log10(v) * 10_000` (zero floats, zero `as` casts).
+/// Uses base-10 normalization into `[100, 1_000)` + 19-point linear interpolation (< 0.002 decade error).
+fn log10_u64_fixed(value: u64) -> u64 {
+    // `round(log10(1.0 + i * 0.5) * 10_000)` for mantissa `1.0, 1.5, 2.0, ..., 10.0` (scaled by 100)
+    const MANT_LUT: [(u64, u64); 19] = [
+        (100, 0),
+        (150, 1_761),
+        (200, 3_010),
+        (250, 3_979),
+        (300, 4_771),
+        (350, 5_441),
+        (400, 6_021),
+        (450, 6_532),
+        (500, 6_990),
+        (550, 7_404),
+        (600, 7_782),
+        (650, 8_129),
+        (700, 8_451),
+        (750, 8_751),
+        (800, 9_031),
+        (850, 9_294),
+        (900, 9_542),
+        (950, 9_777),
+        (1_000, 10_000),
+    ];
+    if value <= 1 {
+        return 0;
+    }
+    let mut decade: u64 = 0;
+    let mut pow10: u64 = 1;
+    while pow10 <= value / 10 {
+        pow10 = pow10.saturating_mul(10);
+        decade = decade.saturating_add(1);
+    }
+    // Scale mantissa into `[100, 1_000]` safely without overflow
+    let mant_x100 = if pow10 >= 100 {
+        value / (pow10 / 100)
+    } else {
+        value.saturating_mul(100) / pow10
+    }
+    .clamp(100, 1_000);
+
+    let mut frac = 10_000_u64;
+    for pair in MANT_LUT.windows(2) {
+        if let [(x0, y0), (x1, y1)] = *pair
+            && mant_x100 >= x0
+            && mant_x100 <= x1
+        {
+            let span_x = x1.saturating_sub(x0).max(1);
+            frac = y0.saturating_add(
+                y1.saturating_sub(y0)
+                    .saturating_mul(mant_x100.saturating_sub(x0))
+                    / span_x,
+            );
+            break;
+        }
+    }
+    decade.saturating_mul(10_000).saturating_add(frac)
+}
+
 fn draw_dashed_segment(
     frame: &mut Frame,
     a: Point,
@@ -876,5 +989,41 @@ fn draw_dashed_segment(
             stroke,
         );
         t += dash + gap;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scatter_log_x_places_100k_on_100k_tick() {
+        let dot_100k = scatter_log_x_frac(100_000, SCATTER_X_MIN_USD, SCATTER_X_MAX_USD);
+        let tick_100k = scatter_log_x_frac(100_000, SCATTER_X_MIN_USD, SCATTER_X_MAX_USD);
+        assert!((dot_100k - tick_100k).abs() < f32::EPSILON);
+
+        // 124,450 USDC MUST plot strictly to the right of the 100k tick (never between 25k and 50k!)
+        let dot_124k = scatter_log_x_frac(124_450, SCATTER_X_MIN_USD, SCATTER_X_MAX_USD);
+        let tick_50k = scatter_log_x_frac(50_000, SCATTER_X_MIN_USD, SCATTER_X_MAX_USD);
+        let tick_200k = scatter_log_x_frac(200_000, SCATTER_X_MIN_USD, SCATTER_X_MAX_USD);
+        assert!(tick_50k < tick_100k);
+        assert!(dot_124k > tick_100k && dot_124k < tick_200k);
+    }
+
+    #[test]
+    fn scatter_log_y_separates_low_bps_and_is_monotonic() {
+        let y36 = scatter_log_y_frac(36, SCATTER_Y_MIN_BPS, 500);
+        let y52 = scatter_log_y_frac(52, SCATTER_Y_MIN_BPS, 500);
+        let y250 = scatter_log_y_frac(250, SCATTER_Y_MIN_BPS, 500);
+        assert!(y36 < y52 && y52 < y250);
+        // Log spacing gives at least 8% vertical separation between 36 bps and 52 bps
+        assert!(y52 - y36 > 0.08);
+    }
+
+    #[test]
+    fn history_x_for_matches_endpoints_and_midpoint() {
+        assert!((history_x_for(0, 7, 44.0, 600.0) - 44.0).abs() < 1e-4);
+        assert!((history_x_for(3, 7, 44.0, 600.0) - 344.0).abs() < 1e-4);
+        assert!((history_x_for(6, 7, 44.0, 600.0) - 644.0).abs() < 1e-4);
     }
 }

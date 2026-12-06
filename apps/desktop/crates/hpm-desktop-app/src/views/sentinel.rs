@@ -120,11 +120,11 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             surface
         };
         let card_border = if is_crit { to_iced(p.garnet_ink) } else { rule };
+        // Bind pause strictly to the lead alert's owning policy — never fall back to an unrelated policy!
         let matching_pol = se
             .policies
             .iter()
-            .find(|pol| pol.policy_id == lead.policy_id)
-            .or_else(|| se.policies.first());
+            .find(|pol| pol.policy_id == lead.policy_id);
 
         let mut action_row = row![].spacing(10).align_y(Alignment::Center);
         if matches!(
@@ -272,9 +272,10 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         .into()
     };
 
-    // Additional open alerts + forensic ONNX trace (calm hairline `e0` rows below primary fold)
+    let lead_alert_id = se.alerts.first().map(|a| a.event_id.as_str());
+    // Additional open alerts & handled events (excludes lead alert above so nothing duplicates!)
     let mut alerts_list = column![
-        text("Incident Feed & Forensic Trace")
+        text("Other Incidents & Handled Activity")
             .size(16.5)
             .font(font_sans_medium())
             .color(ink_c),
@@ -282,7 +283,11 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     ]
     .spacing(8);
 
-    for alert in &se.alerts {
+    for alert in se
+        .alerts
+        .iter()
+        .filter(|a| Some(a.event_id.as_str()) != lead_alert_id)
+    {
         let (ws, wl, wt) = who_must_act_badge_props(alert.who_must_act, &alert.outcome_label);
         let frames_str = alert
             .top_frame_indices
@@ -527,11 +532,15 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     }
 
     let body = page_body(
-        column![lead_card, alerts_list, feeds_row, budget_section, pol_col]
-            .spacing(22)
-            .max_width(1_120.0)
-            .width(Length::Fill)
-            .into(),
+        container(
+            column![lead_card, alerts_list, feeds_row, budget_section, pol_col]
+                .spacing(22)
+                .max_width(1_240.0)
+                .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .into(),
     );
 
     column![sub_bar, header, body].width(Length::Fill).into()

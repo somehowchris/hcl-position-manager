@@ -152,7 +152,40 @@ pub fn view<'a>(app: &'a HpmDesktopApp) -> Element<'a, DesktopMessage> {
     // Layer B Editorial Canvas — strictly 100% opaque `canvas`, ZERO outer gutter so panoramic
     // headers bleed edge-to-edge seamlessly (`ui-v3/review-1440.png` & `fleet-1440.png`!).
     let canvas_bg = to_iced(p.canvas);
-    let main_canvas = container(scrollable(main_inner))
+    let scroller_c = to_iced(p.ink_3).scale_alpha(if theme.is_dark() { 0.34 } else { 0.28 });
+    let scroller_hover = to_iced(p.ink_2).scale_alpha(0.55);
+    let main_scroll = scrollable(main_inner)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(6)
+                .scroller_width(6)
+                .margin(1),
+        ))
+        .style(move |t, status| {
+            let mut st = scrollable::default(t, status);
+            let active = matches!(
+                status,
+                scrollable::Status::Hovered {
+                    is_vertical_scrollbar_hovered: true,
+                    ..
+                } | scrollable::Status::Dragged {
+                    is_vertical_scrollbar_dragged: true,
+                    ..
+                }
+            );
+            st.container = container::Style::default();
+            st.vertical_rail.background = None;
+            st.vertical_rail.border = Border::default();
+            st.vertical_rail.scroller.background =
+                Background::Color(if active { scroller_hover } else { scroller_c });
+            st.vertical_rail.scroller.border = Border {
+                radius: 3.0.into(),
+                width: 0.0,
+                color: iced::Color::TRANSPARENT,
+            };
+            st
+        });
+    let main_canvas = container(main_scroll)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_t| container::Style {

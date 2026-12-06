@@ -68,20 +68,18 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 .filter(|h| h.blocks_approval)
                 .map(|h| format!("{} — {}", h.title, h.detail))
                 .collect();
-            let first_detail = rev.hazards.iter().find(|h| h.blocks_approval).map_or_else(
-                || "guard_post_condition_revert()".to_owned(),
-                |h| h.title.clone(),
-            );
-            // Currency loss ALWAYS precedes bps (Fable 5.2)
+            // Currency loss ALWAYS precedes bps (Fable 5.2). Never synthesize fake `exec(...)`
+            // calldata or hardcode a source line number when the model does not supply one.
             let loss_display = format!("{}  ({})", rev.gap_amount.display, rev.gap_bps_display);
             let props = HazardSlabProps {
                 authority: HazardAuthority::BlocksApproval,
                 headline: "Blocked by hazard — Do not sign".to_owned(),
                 summary: rev.verdict_detail.clone(),
                 reasons,
-                decoded_call: format!("exec({first_detail})"),
+                decoded_call: None,
                 counterfactual_loss: loss_display,
-                score_focus_line: Some(12),
+                score_focus_line: None,
+                action_label: Some("Inspect in Strategy Score".to_owned()),
                 recovery_hint: rev
                     .sign_gate
                     .recovery_hint()
@@ -91,7 +89,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             page = page.push(hazard_slab(
                 &props,
                 theme,
-                Some(DesktopMessage::OpenScoreAtLine(12)),
+                Some(DesktopMessage::Navigate(hpm_app_core::Route::Score)),
             ));
         }
         VerdictKind::Expired => {
@@ -99,13 +97,12 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 authority: HazardAuthority::CertificateExpired,
                 headline: "Expired — Do not sign".to_owned(),
                 summary: rev.verdict_detail.clone(),
-                reasons: vec![
-                    "Server-clock-anchored simulation certificate TTL reached 00:00.".to_owned(),
-                ],
-                decoded_call: format!("plan {short_plan}"),
+                reasons: Vec::new(),
+                decoded_call: None,
                 counterfactual_loss: "Unbounded drift (stale quote — re-simulate required)"
                     .to_owned(),
                 score_focus_line: None,
+                action_label: Some("Re-simulate".to_owned()),
                 recovery_hint: rev
                     .sign_gate
                     .recovery_hint()
@@ -175,16 +172,15 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             page = page.push(protocol_provenance_strip(theme));
 
             // Single centered seated `Unsigned export` focal card flanked by delicate diagonal rays
-            let guard_count = rev.guard_checks.len().max(1);
-            let passed_count = rev
-                .guard_checks
-                .iter()
-                .filter(|g| g.tone == hpm_app_core::StatusTone::Lagoon)
-                .count()
-                .max(if rev.guard_checks.is_empty() { 4 } else { 0 });
             let guard_label = if rev.guard_checks.is_empty() {
-                "Solo unwind · 4/4 guards".to_owned()
+                "Solo unwind · guards —".to_owned()
             } else {
+                let guard_count = rev.guard_checks.len();
+                let passed_count = rev
+                    .guard_checks
+                    .iter()
+                    .filter(|g| g.tone == hpm_app_core::StatusTone::Lagoon)
+                    .count();
                 format!("Solo unwind · {passed_count}/{guard_count} guards")
             };
 
@@ -320,7 +316,6 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 ..container::Style::default()
             });
 
-            let ray_h = if app.arming_revealed { 296.0 } else { 216.0 };
             let rays = constellation_rays_canvas(
                 format!(
                     "Pinned {} {}",
@@ -328,11 +323,12 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 ),
                 format!("Gas & L1 · {gas_display}"),
                 FOCAL_CARD_WIDTH_PX,
-                ray_h,
                 theme,
             );
+            // Focal card MUST be the base child of `stack!` so the stack adopts its full intrinsic
+            // height (never clipping the TTL meter or action row!). `rays` paints strictly outside
+            // `[left_card_x - 16, right_card_x + 16]` across `Length::Fill`.
             let seated_stage = stack![
-                rays,
                 container(focal_card)
                     .width(Length::Fill)
                     .align_x(Alignment::Center)
@@ -342,6 +338,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                         bottom: 12.0,
                         left: 24.0,
                     }),
+                rays,
             ]
             .width(Length::Fill);
 
@@ -794,7 +791,10 @@ fn build_multisig_collecting_band<'a>(
         .into()
     };
 
-    let nonce = ho.co_signer_brief.as_ref().map_or(84, |b| b.fixed_nonce);
+    let nonce_label = ho.co_signer_brief.as_ref().map_or_else(
+        || "Safe nonce —".to_owned(),
+        |b| format!("Safe nonce #{}", b.fixed_nonce),
+    );
     let summary = ho.co_signer_brief.as_ref().map_or_else(
         || "Safe multi-sig awaiting remaining co-signers.".to_owned(),
         |b| b.plain_summary.clone(),
@@ -812,7 +812,7 @@ fn build_multisig_collecting_band<'a>(
                     ),
                     container(text("")).width(Length::Fill),
                     text(format!(
-                        "Safe nonce #{nonce} · shelf life {}m",
+                        "{nonce_label} · shelf life {}m",
                         shelf_rem_secs / 60
                     ))
                     .size(11.5)
@@ -845,12 +845,16 @@ fn build_multisig_collecting_band<'a>(
                         DesktopMessage::CopyCoSignerBrief,
                         theme,
                     ),
-                    ghost_chip_button(
-                        format!("Replace at nonce #{nonce}"),
-                        false,
-                        DesktopMessage::ReplaceMultisigAtNonce(nonce),
-                        theme,
-                    ),
+                    if let Some(nonce) = ho.co_signer_brief.as_ref().map(|b| b.fixed_nonce) {
+                        ghost_chip_button(
+                            format!("Replace at nonce #{nonce}"),
+                            false,
+                            DesktopMessage::ReplaceMultisigAtNonce(nonce),
+                            theme,
+                        )
+                    } else {
+                        container(text("")).into()
+                    },
                     container(text("")).width(Length::Fill),
                     button(
                         text("View Safe details")

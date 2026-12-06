@@ -2281,7 +2281,12 @@ impl AppCore {
         let mut highest = SentinelSeverity::Nominal;
         let mut unack = 0u32;
         for alert in &self.snapshot.sentinel.alerts {
-            if !alert.acknowledged {
+            if !alert.acknowledged
+                && matches!(
+                    alert.who_must_act,
+                    crate::WhoMustAct::UserActionRequired | crate::WhoMustAct::MultiSigCoSignNeeded
+                )
+            {
                 unack = unack.saturating_add(1);
                 if alert.severity > highest {
                     highest = alert.severity;

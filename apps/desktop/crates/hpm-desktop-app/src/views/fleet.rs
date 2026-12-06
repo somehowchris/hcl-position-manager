@@ -233,23 +233,22 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         .and_then(|id| fl.rows.iter().find(|r| r.id == id))
         .or_else(|| fl.rows.first());
 
-    // Log-scaled scatter dots (`hpm.fleet.gap-map`)
-    let max_raw = fl
-        .rows
-        .iter()
-        .map(|r| r.realizable_raw.max(1))
-        .max()
-        .unwrap_or(1);
+    // True whole-USDC realizable sizes for shared `log10` scatter plot (`hpm.fleet.gap-map`)
     let dots: Vec<GapMapDot> = fl
         .rows
         .iter()
         .map(|r| {
-            let scaled = r.realizable_raw.max(0).saturating_mul(10_000) / max_raw;
+            let unit_div = 10_i128.saturating_pow(u32::from(r.ice_realizable.decimals));
+            let whole_usd = if unit_div > 0 {
+                u64::try_from((r.realizable_raw.max(0) / unit_div).max(1)).unwrap_or(u64::MAX)
+            } else {
+                u64::try_from(r.realizable_raw.max(1)).unwrap_or(u64::MAX)
+            };
             let is_crit = r.tone == StatusTone::Garnet || r.exit_gap_bps >= DEFAULT_MANDATE_CAP_BPS;
             let is_sel = selected_row.is_some_and(|s| s.id == r.id);
             GapMapDot {
                 label: r.label.clone(),
-                size_scaled: u32::try_from(scaled.clamp(250, 9_800)).unwrap_or(5_000),
+                size_usd_whole: whole_usd,
                 gap_bps: r.exit_gap_bps,
                 needs_attention: r.needs_attention,
                 is_critical: is_crit,

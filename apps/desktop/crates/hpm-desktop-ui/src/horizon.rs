@@ -345,7 +345,6 @@ pub fn constellation_rays_canvas<'a, Message: 'a>(
     left_label: String,
     right_label: String,
     card_width_px: f32,
-    height_px: f32,
     theme: &DesktopTheme,
 ) -> Element<'a, Message> {
     let p = &theme.palette;
@@ -354,14 +353,12 @@ pub fn constellation_rays_canvas<'a, Message: 'a>(
         right_label,
         card_width_px,
         line_color: to_iced(p.line_control).scale_alpha(if theme.is_dark() { 0.45 } else { 0.55 }),
-        ghost_color: to_iced(p.line_hair).scale_alpha(if theme.is_dark() { 0.40 } else { 0.72 }),
         dot_color: to_iced(p.glacier),
         text_color: to_iced(p.ink_2),
-        card_bg_ghost: to_iced(p.surface).scale_alpha(if theme.is_dark() { 0.25 } else { 0.45 }),
         omit_decorative: theme.materials.omit_decorative_artwork,
     })
     .width(Length::Fill)
-    .height(Length::Fixed(height_px))
+    .height(Length::Fill)
     .into()
 }
 
@@ -370,10 +367,8 @@ struct ConstellationRaysProgram {
     right_label: String,
     card_width_px: f32,
     line_color: Color,
-    ghost_color: Color,
     dot_color: Color,
     text_color: Color,
-    card_bg_ghost: Color,
     omit_decorative: bool,
 }
 
@@ -401,54 +396,31 @@ impl<Message> canvas::Program<Message> for ConstellationRaysProgram {
         let ray_stroke = Stroke::default()
             .with_color(self.line_color)
             .with_width(1.0);
-        let ghost_stroke = Stroke::default()
-            .with_color(self.ghost_color)
-            .with_width(1.0);
 
-        // Left upper diagonal ray (from viewport edge into card shoulder, cleanly above label)
+        // Left upper diagonal ray (drawn strictly outside card shoulders so nothing overlaps focal card)
         let l_start = Point::new(0.0, 14.0);
-        let l_end = Point::new(left_card_x - 16.0, h * 0.56);
-        frame.stroke(&Path::line(l_start, l_end), ray_stroke);
-
-        let l_dot_t = 0.56;
-        let l_dot = Point::new(
-            l_start.x + (l_end.x - l_start.x) * l_dot_t,
-            l_start.y + (l_end.y - l_start.y) * l_dot_t,
-        );
-        frame.fill(&Path::circle(l_dot, 2.8), self.dot_color);
-
-        // Subtle left ghost shoulder sheet peeking below the ray (as in ui-v3)
-        let ghost_w = (left_card_x * 0.42).clamp(110.0, 210.0);
-        if left_card_x - ghost_w > 60.0 {
-            let l_ghost = Path::rounded_rectangle(
-                Point::new(left_card_x - ghost_w - 44.0, h * 0.64),
-                Size::new(ghost_w, (h * 0.34).max(24.0)),
-                8.0.into(),
+        let l_end = Point::new((left_card_x - 16.0).max(0.0), h * 0.44);
+        if left_card_x > 40.0 {
+            frame.stroke(&Path::line(l_start, l_end), ray_stroke);
+            let l_dot_t = 0.56;
+            let l_dot = Point::new(
+                l_start.x + (l_end.x - l_start.x) * l_dot_t,
+                l_start.y + (l_end.y - l_start.y) * l_dot_t,
             );
-            frame.fill(&l_ghost, self.card_bg_ghost);
-            frame.stroke(&l_ghost, ghost_stroke);
+            frame.fill(&Path::circle(l_dot, 2.8), self.dot_color);
         }
 
         // Right upper diagonal ray
         let r_start = Point::new(w, 14.0);
-        let r_end = Point::new(right_card_x + 16.0, h * 0.56);
-        frame.stroke(&Path::line(r_start, r_end), ray_stroke);
-
-        let r_dot_t = 0.56;
-        let r_dot = Point::new(
-            r_start.x + (r_end.x - r_start.x) * r_dot_t,
-            r_start.y + (r_end.y - r_start.y) * r_dot_t,
-        );
-        frame.fill(&Path::circle(r_dot, 2.8), self.dot_color);
-
-        if w - right_card_x - ghost_w > 60.0 {
-            let r_ghost = Path::rounded_rectangle(
-                Point::new(right_card_x + 44.0, h * 0.64),
-                Size::new(ghost_w, (h * 0.34).max(24.0)),
-                8.0.into(),
+        let r_end = Point::new((right_card_x + 16.0).min(w), h * 0.44);
+        if w - right_card_x > 40.0 {
+            frame.stroke(&Path::line(r_start, r_end), ray_stroke);
+            let r_dot_t = 0.56;
+            let r_dot = Point::new(
+                r_start.x + (r_end.x - r_start.x) * r_dot_t,
+                r_start.y + (r_end.y - r_start.y) * r_dot_t,
             );
-            frame.fill(&r_ghost, self.card_bg_ghost);
-            frame.stroke(&r_ghost, ghost_stroke);
+            frame.fill(&Path::circle(r_dot, 2.8), self.dot_color);
         }
 
         // Crisp left/right callout labels positioned clearly below diagonal rays (zero overlap!)

@@ -43,12 +43,14 @@ pub struct HazardSlabProps {
     pub summary: String,
     /// Additional blocking hazard descriptions.
     pub reasons: Vec<String>,
-    /// Decoded calldata / target summary (e.g. `"approve(0x9999…beef, type(uint256).max)"`).
-    pub decoded_call: String,
+    /// Optional real decoded calldata / target summary (omitted when unavailable — never synthesized!).
+    pub decoded_call: Option<String>,
     /// Counterfactual loss readout shown next to `"If signed, you lose:"`.
     pub counterfactual_loss: String,
     /// Optional 1-based HCL source line number to jump to in Strategy Score.
     pub score_focus_line: Option<u32>,
+    /// Explicit action button label matching the wired callback (e.g. `"Re-simulate"` on expired certs).
+    pub action_label: Option<String>,
     /// Explicit recovery instruction explaining how to unlock signing.
     pub recovery_hint: String,
 }
@@ -109,46 +111,53 @@ pub fn hazard_slab<'a, Message: Clone + 'a>(
         );
     }
 
-    let detail_box = container(
-        column![
+    let mut detail_col = column![].spacing(6);
+    if let Some(decoded) = props
+        .decoded_call
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        detail_col = detail_col.push(
             row![
                 text("Decoded call:")
                     .size(theme.type_scale.label_px)
                     .font(font_sans_medium())
                     .color(to_iced(p.ink_2)),
-                text(props.decoded_call.clone())
+                text(decoded.to_owned())
                     .size(theme.type_scale.hash_px)
                     .font(font_mono())
                     .color(body_ink),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            row![
-                text("If signed, you lose:")
-                    .size(theme.type_scale.label_px)
-                    .font(font_sans_medium())
-                    .color(ink),
-                text(props.counterfactual_loss.clone())
-                    .size(theme.type_scale.title_px)
-                    .font(font_sans_medium())
-                    .color(body_ink),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+        );
+    }
+    detail_col = detail_col.push(
+        row![
+            text("If signed, you lose:")
+                .size(theme.type_scale.label_px)
+                .font(font_sans_medium())
+                .color(ink),
+            text(props.counterfactual_loss.clone())
+                .size(theme.type_scale.title_px)
+                .font(font_sans_medium())
+                .color(body_ink),
         ]
-        .spacing(6),
-    )
-    .width(Length::Fill)
-    .padding([10, 14])
-    .style(move |_t| container::Style {
-        background: Some(Background::Color(surface)),
-        border: Border {
-            color: ink,
-            width: 1.0,
-            radius: radius::INPUT.into(),
-        },
-        ..container::Style::default()
-    });
+        .spacing(8)
+        .align_y(Alignment::Center),
+    );
+    let detail_box = container(detail_col)
+        .width(Length::Fill)
+        .padding([10, 14])
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(surface)),
+            border: Border {
+                color: ink,
+                width: 1.0,
+                radius: radius::INPUT.into(),
+            },
+            ..container::Style::default()
+        });
 
     body = body.push(detail_box);
 
@@ -163,10 +172,12 @@ pub fn hazard_slab<'a, Message: Clone + 'a>(
     .align_y(Alignment::Center);
 
     if let Some(msg) = on_open_in_score {
-        let btn_label = props.score_focus_line.map_or_else(
-            || "Open step in Score".to_owned(),
-            |line| format!("Open step in Score (line {line})"),
-        );
+        let btn_label = props.action_label.clone().unwrap_or_else(|| {
+            props.score_focus_line.map_or_else(
+                || "Open in Strategy Score".to_owned(),
+                |line| format!("Open step in Score (line {line})"),
+            )
+        });
         let btn = button(
             text(btn_label)
                 .size(theme.type_scale.body_px)

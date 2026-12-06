@@ -140,8 +140,6 @@ pub enum DesktopMessage {
     ReconcileHandoffNonce,
     /// Abort / cancel active signing handoff (fail-closed if unverified!).
     CancelHandoff,
-    /// Jump from `HazardSlab` directly to a line in Strategy Score.
-    OpenScoreAtLine(u32),
 
     // --- Rail Map ---
     /// Select a node in the Lonser Rail Map DAG.
@@ -940,12 +938,6 @@ impl HpmDesktopApp {
                         visibility: PanelVisibility::Closed,
                     });
                 }
-            }
-            DesktopMessage::OpenScoreAtLine(line) => {
-                self.score_focus_line = Some(line);
-                self.dispatch_core(AppCommand::Navigate {
-                    route: Route::Score,
-                });
             }
             DesktopMessage::SelectRailNode(node_id) => {
                 self.dispatch_core(AppCommand::SelectRailNode {

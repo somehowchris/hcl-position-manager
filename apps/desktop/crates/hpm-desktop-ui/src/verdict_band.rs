@@ -66,17 +66,12 @@ pub fn panoramic_clean_hero<'a, Message: Clone + 'a>(
     let fg_sub = fg.scale_alpha(0.82);
     let fg_meta = fg.scale_alpha(0.68);
 
-    // Primary CTA uses semantic `action` / `on_action` role tokens (Fable 5.2):
-    // - Light: rich dusk-plum `#4a1d3e` with `#fcf8f2` text (AAA 12.89:1) + whisper rim on dark sky
-    // - Dark: crisp luminous parchment `#f7f2eb` with `#150c13` text (AAA 17.18:1) — ZERO coral/ember!
-    let action_bg = to_iced(p.action);
-    let action_fg = to_iced(p.on_action);
-    // Light primary `#4a1d3e` on `#211120` dark sky uses high-contrast rim (`>= 4.5:1` WCAG 1.4.11)
-    let action_border = if theme.is_dark() {
-        action_bg
-    } else {
-        fg.scale_alpha(0.55)
-    };
+    // Primary CTA on dark velvet `glacier-field` (Fable 5.2 Round 2 fix #3):
+    // Always uses luminous parchment (`on_glacier_field`) with dark `glacier_field` text in BOTH
+    // Light (16.96:1 AAA) and Dark (14.06:1 AAA) so the primary action unmistakably leads and never
+    // collapses plum-on-plum (1.32:1) beneath a bright secondary button!
+    let action_bg = fg;
+    let action_fg = field_bg;
     let is_dark = theme.is_dark();
 
     let mut primary_btn = button(
@@ -95,20 +90,11 @@ pub fn panoramic_clean_hero<'a, Message: Clone + 'a>(
     .style(move |_t, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         let eff_bg = if hovered {
-            if is_dark {
-                Color {
-                    r: action_bg.r * 0.94,
-                    g: action_bg.g * 0.94,
-                    b: action_bg.b * 0.94,
-                    a: 1.0,
-                }
-            } else {
-                Color {
-                    r: (action_bg.r + 0.06).min(1.0),
-                    g: (action_bg.g + 0.04).min(1.0),
-                    b: (action_bg.b + 0.06).min(1.0),
-                    a: 1.0,
-                }
+            Color {
+                r: action_bg.r * 0.93,
+                g: action_bg.g * 0.93,
+                b: action_bg.b * 0.93,
+                a: 1.0,
             }
         } else {
             action_bg
@@ -117,8 +103,8 @@ pub fn panoramic_clean_hero<'a, Message: Clone + 'a>(
             background: Some(Background::Color(eff_bg)),
             text_color: action_fg,
             border: Border {
-                color: action_border,
-                width: if is_dark { 0.0 } else { 1.0 },
+                color: action_bg,
+                width: 0.0,
                 radius: 6.0.into(),
             },
             ..button::Style::default()
@@ -128,24 +114,11 @@ pub fn panoramic_clean_hero<'a, Message: Clone + 'a>(
         primary_btn = primary_btn.on_press(msg);
     }
 
-    // Secondary CTA (`"View certificate"`):
-    // - Light: luminous crisp parchment `#fcf8f2` with dark plum `#211120` text (`ui-v3/review-1440.png`!)
-    // - Dark: translucent velvet outline with crisp `#fbf7f2` text so primary parchment dominates!
-    let sec_bg = if is_dark {
-        field_bg
-    } else {
-        to_iced(p.on_glacier_field)
-    };
-    let sec_fg = if is_dark {
-        to_iced(p.on_glacier_field)
-    } else {
-        to_iced(p.glacier_field)
-    };
-    let sec_border = if is_dark {
-        fg.scale_alpha(0.38)
-    } else {
-        to_iced(p.line_hair).scale_alpha(0.35)
-    };
+    // Secondary CTA (`"View certificate"`): consistent calm velvet outline in both themes
+    // so the luminous parchment primary CTA always dominates!
+    let sec_bg = field_bg;
+    let sec_fg = fg;
+    let sec_border = fg.scale_alpha(0.42);
     let secondary_btn = button(
         container(
             text(secondary_label)
@@ -164,11 +137,7 @@ pub fn panoramic_clean_hero<'a, Message: Clone + 'a>(
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
             background: Some(Background::Color(if hovered {
-                if is_dark {
-                    fg.scale_alpha(0.10)
-                } else {
-                    sec_bg.scale_alpha(0.92)
-                }
+                fg.scale_alpha(0.10)
             } else {
                 sec_bg
             })),

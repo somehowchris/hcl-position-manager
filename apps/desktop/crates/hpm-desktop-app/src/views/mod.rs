@@ -271,6 +271,45 @@ pub fn ghost_chip_button<'a>(
     .into()
 }
 
+/// High-contrast luminous parchment primary CTA for dark velvet `glacier-field` bands
+/// (`16.96:1` Light / `14.06:1` Dark AAA — never collapses plum-on-plum!).
+#[must_use]
+pub fn primary_on_dark_field_button<'a>(
+    label: impl Into<String>,
+    msg: DesktopMessage,
+    theme: &DesktopTheme,
+) -> Element<'a, DesktopMessage> {
+    let p = &theme.palette;
+    let bg = to_iced(p.on_glacier_field);
+    let fg = to_iced(p.glacier_field);
+    button(
+        text(label.into())
+            .size(13.0)
+            .font(font_sans_medium())
+            .color(fg),
+    )
+    .on_press(msg)
+    .padding([9, 18])
+    .style(move |_t, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if hovered {
+                bg.scale_alpha(0.92)
+            } else {
+                bg
+            })),
+            text_color: fg,
+            border: Border {
+                color: bg,
+                width: 0.0,
+                radius: 6.0.into(),
+            },
+            ..button::Style::default()
+        }
+    })
+    .into()
+}
+
 /// Minimal flat primary editorial button styled with canonical `action` / `on_action` tokens
 /// (`#4a1d3e`/`#fcf8f2` Light, crisp luminous parchment `#f7f2eb`/`#150c13` Dark!).
 #[must_use]
