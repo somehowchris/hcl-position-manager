@@ -1,0 +1,1269 @@
+//! Route 1: **Review Desk** (`ui-v3/review-1440.png` parity + Fable 5.2 Round 2 upgrades).
+//!
+//! Layout grammar:
+//! - **Offline (`HTTP 503`):** Dedicated calm `"Offline — Cached snapshot (read-only)"` band
+//!   with `"Retry local eRPC"` action, dimmed stale realizable figures (`ink_3`), zero active
+//!   6-hex confirmation input, zero conflicting `"Expired"` badge stack, and zero repeated errors.
+//! - **Clean verdict:** Full-bleed dark `glacier-field` (`#211120` Light / `#381e31` Dark) ->
+//!   centered `"Ready to export."`, scaled subtitle & provenance line (intrinsic dynamic height
+//!   for `AX3`+), twin flat `6px`-radius CTAs seated astride the curved horizon crest with real
+//!   `720 ms` press-and-hold timing (plus reduced-motion 2-step fallback) -> concentric monolith
+//!   horizon artwork -> quiet monochrome protocol provenance strip -> single centered seated
+//!   `Unsigned export` focal card flanked by delicate diagonal hairline connector rays +
+//!   **The Latch** ring coupled to `hold_to_arm_progress_bps`.
+//! - **Caution verdict:** Opaque `surface` band with `1pt` `saffron-ink`-stroked `saffron-mark`
+//!   frame, deduplicated calm reasons, inline 6-char plan tail input (NEVER printing the expected
+//!   tail beside/above the input!), and `720 ms` Hold-to-Arm `sign_gate_hold_button`.
+//! - **Hazard / Expired verdict:** Full-width top-level `2pt` `garnet-ink` **`HazardSlab`**
+//!   replacing the panorama, diagonal `garnet-mark` strip, filled critical octagon, loss in
+//!   currency before bps, single action button.
+//! - **Proceeds & Friction Bridge:** True Unicode minus `−` (`U+2212`) on all non-zero deduction
+//!   rows, visual emphasis on `"Unexplained value leak"` when it represents `>= 50%` of the gap
+//!   (integer math only, zero monetary floats), and proper singular/plural guard copy.
+
+use hpm_app_core::signing_journal::SigningIntentStatus;
+use hpm_app_core::{
+    ConnectivityState, FormattedAmount, PrivacyMode, SignGateState, VerdictKind, abbreviate_hex_id,
+};
+use hpm_desktop_theme::{DesktopTheme, GlacierSymbol, HOLD_TO_ARM_MS, radius};
+use hpm_desktop_ui::firn_ice_bar::firn_ice_bar_with_staleness;
+use hpm_desktop_ui::sign_gate_button::{
+    HoldToArmConfig, illuminated_fingerprint_chars, illuminated_fingerprint_row,
+    sign_gate_hold_button,
+};
+use hpm_desktop_ui::verdict_band::{
+    HeroHoldAction, offline_review_band, panoramic_clean_hero_hold,
+};
+use hpm_desktop_ui::{
+    BadgeTone, DEFAULT_MANDATE_CAP_BPS, FirnIceProps, HazardAuthority, HazardSlabProps,
+    TtlMeterProps, VerdictBandKind, VerdictBandProps, constellation_rays_canvas, font_mono,
+    font_sans, font_sans_medium, glacier_input_style, hazard_slab, latch_ring, map_status_tone,
+    protocol_provenance_strip, status_badge, status_glyph, to_iced, ttl_meter, verdict_band,
+};
+use iced::widget::{button, column, container, row, stack, text, text_input};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+
+use crate::store::{DesktopMessage, HpmDesktopApp};
+use crate::views::{ghost_chip_button, section_rule};
+
+const FOCAL_CARD_WIDTH_PX: f32 = 384.0;
+
+/// Select singular or plural noun form cleanly (`1 HF check` vs `2 HF checks`).
+#[must_use]
+const fn pluralize(count: u32, singular: &'static str, plural: &'static str) -> &'static str {
+    if count == 1 { singular } else { plural }
+}
+
+/// Format a monetary deduction/cost row with a leading true Unicode minus `−` (`U+2212`).
+/// Leaves zero (`0.00`), redacted (`••••`), and empty/dash placeholders untouched.
+#[must_use]
+fn format_deduction_amount(amt: &FormattedAmount) -> String {
+    let trimmed = amt.display.trim();
+    if amt.privacy == PrivacyMode::Redacted
+        || trimmed.contains('\u{2022}')
+        || trimmed.is_empty()
+        || trimmed == "\u{2014}"
+    {
+        return amt.display.clone();
+    }
+    if amt.raw_signed.trim().parse::<i128>().ok() == Some(0) {
+        return amt.display.clone();
+    }
+    let unsigned = trimmed
+        .trim_start_matches(['+', '-', '\u{2212}'])
+        .trim_start();
+    format!("\u{2212}{unsigned}")
+}
+
+/// Render a Proceeds & Friction Bridge row with optional offline dimming and strong emphasis.
+fn bridge_kv_row<'a>(
+    label: &'static str,
+    value: String,
+    emphasis: BridgeRowEmphasis,
+    stale_offline: bool,
+    theme: &DesktopTheme,
+) -> Element<'a, DesktopMessage> {
+    let p = &theme.palette;
+    let reflow = theme.type_scale.preset.requires_vertical_reflow();
+
+    let (label_color, label_font, value_color, row_bg, bar_color, share_tag) = match emphasis {
+        BridgeRowEmphasis::Normal => (
+            to_iced(if stale_offline { p.ink_3 } else { p.ink_2 }),
+            font_sans(),
+            to_iced(if stale_offline { p.ink_3 } else { p.ink }),
+            None,
+            None,
+            None,
+        ),
+        BridgeRowEmphasis::ZeroCost => (
+            to_iced(if stale_offline { p.ink_3 } else { p.ink_2 }),
+            font_sans(),
+            to_iced(p.ink_3),
+            None,
+            None,
+            None,
+        ),
+        BridgeRowEmphasis::Total => (
+            to_iced(if stale_offline { p.ink_2 } else { p.ink }),
+            font_sans_medium(),
+            to_iced(if stale_offline { p.ink_3 } else { p.ink }),
+            None,
+            None,
+            None,
+        ),
+        BridgeRowEmphasis::MinorLeak => (
+            to_iced(if stale_offline { p.ink_2 } else { p.ember_ink }),
+            font_sans_medium(),
+            to_iced(if stale_offline { p.ink_3 } else { p.ember_ink }),
+            if stale_offline {
+                None
+            } else {
+                Some(to_iced(p.ember_wash))
+            },
+            if stale_offline {
+                None
+            } else {
+                Some(to_iced(p.ember_ink))
+            },
+            None,
+        ),
+        BridgeRowEmphasis::MajorLeak { pct_of_gap } => (
+            to_iced(if stale_offline { p.ink_2 } else { p.garnet_ink }),
+            font_sans_medium(),
+            to_iced(if stale_offline { p.ink_3 } else { p.garnet_ink }),
+            if stale_offline {
+                None
+            } else {
+                Some(to_iced(p.garnet_wash))
+            },
+            if stale_offline {
+                None
+            } else {
+                Some(to_iced(p.garnet_ink))
+            },
+            pct_of_gap.map(|pct| format!("{pct}% of gap")),
+        ),
+    };
+
+    let mut label_el = row![
+        text(label)
+            .size(theme.type_scale.body_px)
+            .font(label_font)
+            .color(label_color),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if let Some(tag) = share_tag {
+        let tag_fg = to_iced(if stale_offline { p.ink_3 } else { p.garnet_ink });
+        let tag_border = tag_fg.scale_alpha(0.45);
+        label_el = label_el.push(
+            container(
+                text(tag)
+                    .size(theme.type_scale.axis_tick_px)
+                    .font(font_mono())
+                    .color(tag_fg),
+            )
+            .padding([1, 6])
+            .style(move |_t| container::Style {
+                border: Border {
+                    color: tag_border,
+                    width: 1.0,
+                    radius: 3.0.into(),
+                },
+                ..container::Style::default()
+            }),
+        );
+    }
+
+    let val_el = text(value)
+        .size(theme.type_scale.hash_px)
+        .font(font_mono())
+        .color(value_color);
+
+    let inner: Element<'a, DesktopMessage> = if reflow {
+        column![label_el, val_el].spacing(2).into()
+    } else {
+        row![label_el, container(text("")).width(Length::Fill), val_el]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into()
+    };
+
+    let content_el: Element<'a, DesktopMessage> = if let Some(accent) = bar_color {
+        let bg = row_bg.unwrap_or(Color::TRANSPARENT);
+        container(
+            row![
+                container(text(""))
+                    .width(Length::Fixed(3.0))
+                    .height(Length::Fixed(18.0))
+                    .style(move |_t| container::Style {
+                        background: Some(Background::Color(accent)),
+                        border: Border {
+                            radius: 1.5.into(),
+                            ..Border::default()
+                        },
+                        ..container::Style::default()
+                    }),
+                inner,
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([9, 10])
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                radius: 4.0.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
+    } else {
+        container(inner).padding([8, 0]).into()
+    };
+
+    column![content_el, section_rule(theme)]
+        .width(Length::Fill)
+        .into()
+}
+
+#[derive(Clone, Copy)]
+enum BridgeRowEmphasis {
+    Normal,
+    ZeroCost,
+    Total,
+    MinorLeak,
+    MajorLeak { pct_of_gap: Option<u64> },
+}
+
+/// Render the Review Desk main canvas (full-bleed edge-to-edge editorial panorama).
+#[must_use]
+pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, DesktopMessage> {
+    let p = &theme.palette;
+    let rev = &app.snapshot.review;
+    let sh = &app.snapshot.shell;
+    let is_offline = sh.connectivity == ConnectivityState::Offline503;
+    let remaining_secs = app.review_remaining_secs();
+    let ttl_fraction = f32::from(u16::try_from(remaining_secs.min(120)).unwrap_or(120)) / 120.0_f32;
+    let short_plan = abbreviate_hex_id(&rev.plan_id);
+    let gas_display = rev
+        .friction
+        .gas_cost
+        .display
+        .trim_start_matches(['-', '\u{2212}']);
+
+    let ink_c = to_iced(p.ink);
+    let ink2_c = to_iced(p.ink_2);
+    let ink3_c = to_iced(p.ink_3);
+    let surface = to_iced(p.surface);
+    let well_c = to_iced(p.well);
+    let rule_c = to_iced(p.line_hair);
+    let bw = theme.materials.tokens.control_border_px;
+
+    let mut page = column![].width(Length::Fill);
+
+    if is_offline {
+        // Dedicated calm Offline read-only band: NO Caution frame, NO active 6-hex input,
+        // NO conflicting "Expired" TTL meter, NO repeated error prose!
+        let props = VerdictBandProps {
+            kind: VerdictBandKind::Offline,
+            headline: "Local eRPC unreachable".to_owned(),
+            subtitle: "Showing the last verified block snapshot. Signing and fresh evm2 simulation are paused until local eRPC responds.".to_owned(),
+            pin_summary: format!(
+                "Cached {} {} · {}",
+                sh.block_pin.chain_label, sh.block_pin.block_display, sh.block_pin.block_hash_short
+            ),
+            caution_reasons: Vec::new(),
+            net_exit_display: rev.ice_realizable.display.clone(),
+            digest_hex6: None,
+            seal_progress: 0.0,
+            ttl_fraction: 0.0,
+        };
+        page = page.push(offline_review_band(
+            &props,
+            "Retry local eRPC".to_owned(),
+            DesktopMessage::RequestSimulation,
+            theme,
+        ));
+    } else {
+        match rev.verdict {
+            VerdictKind::HazardSlab => {
+                let reasons: Vec<String> = rev
+                    .hazards
+                    .iter()
+                    .filter(|h| h.blocks_approval)
+                    .map(|h| format!("{} \u{2014} {}", h.title, h.detail))
+                    .collect();
+                // Currency loss ALWAYS precedes bps (Fable 5.2).
+                let loss_display = format!("{}  ({})", rev.gap_amount.display, rev.gap_bps_display);
+                let props = HazardSlabProps {
+                    authority: HazardAuthority::BlocksApproval,
+                    headline: "Blocked by hazard \u{2014} Do not sign".to_owned(),
+                    summary: rev.verdict_detail.clone(),
+                    reasons,
+                    decoded_call: None,
+                    counterfactual_loss: loss_display,
+                    score_focus_line: None,
+                    action_label: Some("Inspect in Strategy Score".to_owned()),
+                    recovery_hint: rev
+                        .sign_gate
+                        .recovery_hint()
+                        .unwrap_or("Resolve blocking hazard in Strategy Score and re-simulate.")
+                        .to_owned(),
+                };
+                page = page.push(hazard_slab(
+                    &props,
+                    theme,
+                    Some(DesktopMessage::Navigate(hpm_app_core::Route::Score)),
+                ));
+            }
+            VerdictKind::Expired => {
+                let props = HazardSlabProps {
+                    authority: HazardAuthority::CertificateExpired,
+                    headline: "Expired \u{2014} Do not sign".to_owned(),
+                    summary: rev.verdict_detail.clone(),
+                    reasons: Vec::new(),
+                    decoded_call: None,
+                    counterfactual_loss:
+                        "Unbounded drift (stale quote \u{2014} re-simulate required)".to_owned(),
+                    score_focus_line: None,
+                    action_label: Some("Re-simulate".to_owned()),
+                    recovery_hint: rev
+                        .sign_gate
+                        .recovery_hint()
+                        .unwrap_or("Run a fresh local evm2 simulation to re-seal.")
+                        .to_owned(),
+                };
+                page = page.push(hazard_slab(
+                    &props,
+                    theme,
+                    Some(DesktopMessage::RequestSimulation),
+                ));
+            }
+            VerdictKind::Clean => {
+                let is_armed = app.is_sign_gate_armed();
+                let is_holding = app.hold_to_arm_active || app.hold_to_arm_confirm_step;
+                let hold_bps = app.hold_to_arm_progress_bps.min(10_000);
+                let latch_seal = if is_holding {
+                    f32::from(hold_bps) / 10_000.0
+                } else {
+                    1.0
+                };
+                let clean_subtitle = format!(
+                    "Net {} realizable after {gas_display} gas; {} exit spread (Solo unwind).",
+                    rev.ice_realizable.display, rev.gap_bps_display
+                );
+                let meta_line = format!(
+                    "Plan {short_plan}  ·  expires in {}  ·  Pinned {} {}",
+                    rev.ttl_clock_display, sh.block_pin.chain_label, sh.block_pin.block_display
+                );
+                let digest_hex6 = match &rev.sign_gate {
+                    SignGateState::Ready {
+                        approval_digest_short,
+                        ..
+                    } => Some(approval_digest_short.clone()),
+                    _ => None,
+                };
+                let props = VerdictBandProps {
+                    kind: VerdictBandKind::Clean,
+                    headline: "Ready to export.".to_owned(),
+                    subtitle: clean_subtitle,
+                    pin_summary: meta_line,
+                    caution_reasons: Vec::new(),
+                    net_exit_display: rev.ice_realizable.display.clone(),
+                    digest_hex6: digest_hex6.clone(),
+                    seal_progress: latch_seal,
+                    ttl_fraction,
+                };
+                // Size the concentric monolith horizon gracefully for both 1440x900 and 1280x800
+                let horizon_h = if app.viewport_width_px >= 1_400.0 {
+                    352.0
+                } else {
+                    296.0
+                };
+                let primary_action = if !is_armed {
+                    HeroHoldAction {
+                        label: if sh.fixture_mode {
+                            "Export unsigned payload (Demo)".to_owned()
+                        } else {
+                            rev.sign_gate.primary_label()
+                        },
+                        on_press: None,
+                        on_release: None,
+                        progress_bps: 0,
+                        active: false,
+                        confirm_step: false,
+                        locked: true,
+                    }
+                } else if sh.motion_disabled {
+                    HeroHoldAction {
+                        label: if app.hold_to_arm_confirm_step {
+                            "Confirm handoff".to_owned()
+                        } else {
+                            "Arm export".to_owned()
+                        },
+                        on_press: Some(DesktopMessage::HoldToArmPress),
+                        on_release: Some(DesktopMessage::HoldToArmRelease),
+                        progress_bps: hold_bps,
+                        active: false,
+                        confirm_step: app.hold_to_arm_confirm_step,
+                        locked: false,
+                    }
+                } else {
+                    let rem_bps = u32::from(10_000_u16.saturating_sub(hold_bps));
+                    let rem_ms = rem_bps.saturating_mul(HOLD_TO_ARM_MS) / 10_000;
+                    HeroHoldAction {
+                        label: if app.hold_to_arm_active {
+                            format!("Hold to arm\u{2026} {rem_ms} ms")
+                        } else {
+                            format!("Hold {HOLD_TO_ARM_MS} ms · Export payload")
+                        },
+                        on_press: Some(DesktopMessage::HoldToArmPress),
+                        on_release: Some(DesktopMessage::HoldToArmRelease),
+                        progress_bps: hold_bps,
+                        active: app.hold_to_arm_active,
+                        confirm_step: false,
+                        locked: false,
+                    }
+                };
+
+                page = page.push(panoramic_clean_hero_hold(
+                    &props,
+                    primary_action,
+                    "View certificate".to_owned(),
+                    DesktopMessage::OpenHandoffSheet,
+                    horizon_h,
+                    theme,
+                ));
+
+                // Quiet centered monochrome protocol provenance strip beneath dissolved horizon
+                page = page.push(protocol_provenance_strip(theme));
+
+                // Single centered seated `Unsigned export` focal card flanked by delicate diagonal rays
+                let guard_label = if rev.guard_checks.is_empty() {
+                    "Solo unwind · guards \u{2014}".to_owned()
+                } else {
+                    let guard_count = rev.guard_checks.len();
+                    let passed_count = rev
+                        .guard_checks
+                        .iter()
+                        .filter(|g| g.tone == hpm_app_core::StatusTone::Lagoon)
+                        .count();
+                    let word = if guard_count == 1 { "guard" } else { "guards" };
+                    format!("Solo unwind · {passed_count}/{guard_count} {word}")
+                };
+
+                let emblem = container(status_glyph(GlacierSymbol::AlpinePeak, theme, 15.0))
+                    .width(Length::Fixed(28.0))
+                    .height(Length::Fixed(28.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(move |_t| container::Style {
+                        background: Some(Background::Color(well_c)),
+                        border: Border {
+                            radius: 6.0.into(),
+                            ..Border::default()
+                        },
+                        ..container::Style::default()
+                    });
+
+                let latch_label = if app.hold_to_arm_active {
+                    "Arming\u{2026}"
+                } else if app.hold_to_arm_confirm_step {
+                    "Confirm"
+                } else {
+                    "Certified"
+                };
+
+                let card_head = container(
+                    row![
+                        emblem,
+                        column![
+                            text("Unsigned export")
+                                .size(13.5)
+                                .font(font_sans_medium())
+                                .color(ink_c),
+                            text(guard_label).size(11.0).font(font_sans()).color(ink2_c),
+                        ]
+                        .spacing(1)
+                        .width(Length::Fill),
+                        row![
+                            latch_ring(latch_seal, ttl_fraction, false, false, false, theme, 15.0),
+                            text(latch_label)
+                                .size(11.8)
+                                .font(font_sans_medium())
+                                .color(ink_c),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([13, 16]);
+
+                let mut card_body = column![
+                    text(format!(
+                        "Plan {short_plan}  ·  {} {}",
+                        sh.block_pin.chain_label, sh.block_pin.block_display
+                    ))
+                    .size(11.2)
+                    .font(font_mono())
+                    .color(ink3_c),
+                    column![
+                        text("Realizable Exit")
+                            .size(11.5)
+                            .font(font_sans())
+                            .color(ink2_c),
+                        text(rev.ice_realizable.display.clone())
+                            .size(24.0)
+                            .font(font_sans_medium())
+                            .color(ink_c),
+                    ]
+                    .spacing(2),
+                    row![
+                        text("Exit spread")
+                            .size(11.8)
+                            .font(font_sans())
+                            .color(ink2_c)
+                            .width(Length::Fill),
+                        text(format!(
+                            "{}  ({})",
+                            rev.gap_amount.display, rev.gap_bps_display
+                        ))
+                        .size(11.8)
+                        .font(font_mono())
+                        .color(ink_c),
+                    ]
+                    .align_y(Alignment::Center),
+                    ttl_meter(&TtlMeterProps::new(remaining_secs, 120), theme),
+                ]
+                .spacing(10);
+
+                // Couple live 6-char progressive fingerprint illumination while holding / step-2 armed.
+                if is_armed
+                    && (is_holding || hold_bps > 0)
+                    && let Some(hex6) = digest_hex6.as_deref()
+                {
+                    let lit = illuminated_fingerprint_chars(hold_bps);
+                    let mut fp_row = row![
+                        text(format!("Seal {lit}/6"))
+                            .size(11.0)
+                            .font(font_sans_medium())
+                            .color(ink2_c),
+                        illuminated_fingerprint_row(hex6, hold_bps, false, theme),
+                        container(text("")).width(Length::Fill),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+                    if app.hold_to_arm_confirm_step {
+                        fp_row = fp_row.push(ghost_chip_button(
+                            "Cancel",
+                            false,
+                            DesktopMessage::CancelHoldToArm,
+                            theme,
+                        ));
+                    }
+                    card_body = card_body.push(fp_row);
+                }
+
+                // Clean verdict NEVER shows a 6-hex text input by default; only revealed when explicitly opened.
+                if app.arming_revealed && !app.hold_to_arm_confirm_step {
+                    card_body = card_body.push(build_hold_to_arm_panel(app, theme));
+                } else {
+                    let foot_hint = if sh.fixture_mode {
+                        "Demo preview · zero custody"
+                    } else if sh.motion_disabled {
+                        if app.hold_to_arm_confirm_step {
+                            "Step 2/2: click Confirm handoff"
+                        } else {
+                            "Two-step export · Space/Enter"
+                        }
+                    } else {
+                        "Hold 720 ms · Space/Enter"
+                    };
+                    card_body = card_body.push(
+                        row![
+                            text(foot_hint)
+                                .size(11.0)
+                                .font(font_sans())
+                                .color(ink3_c)
+                                .width(Length::Fill),
+                            ghost_chip_button(
+                                "Re-simulate",
+                                false,
+                                DesktopMessage::RequestSimulation,
+                                theme,
+                            ),
+                            ghost_chip_button(
+                                "Handoff QR",
+                                false,
+                                DesktopMessage::OpenHandoffSheet,
+                                theme,
+                            ),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    );
+                }
+
+                let focal_card = container(
+                    column![
+                        card_head,
+                        section_rule(theme),
+                        container(card_body).padding([14, 16]),
+                    ]
+                    .width(Length::Fill),
+                )
+                .width(Length::Fixed(FOCAL_CARD_WIDTH_PX))
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(surface)),
+                    border: Border {
+                        color: rule_c,
+                        width: bw,
+                        radius: 10.0.into(),
+                    },
+                    ..container::Style::default()
+                });
+
+                let rays = constellation_rays_canvas(
+                    format!(
+                        "Pinned {} {}",
+                        sh.block_pin.chain_label, sh.block_pin.block_display
+                    ),
+                    format!("Gas & L1 · {gas_display}"),
+                    FOCAL_CARD_WIDTH_PX,
+                    theme,
+                );
+                // Focal card MUST be the base child of `stack!` so the stack adopts its full intrinsic
+                // height (never clipping the TTL meter or action row!).
+                let seated_stage = stack![
+                    container(focal_card)
+                        .width(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .padding(Padding {
+                            top: 6.0,
+                            right: 24.0,
+                            bottom: 12.0,
+                            left: 24.0,
+                        }),
+                    rays,
+                ]
+                .width(Length::Fill);
+
+                page = page.push(container(seated_stage).padding(Padding {
+                    top: 14.0,
+                    right: 0.0,
+                    bottom: 24.0,
+                    left: 0.0,
+                }));
+            }
+            _ => {
+                let kind = match rev.verdict {
+                    VerdictKind::Caution | VerdictKind::Stale => VerdictBandKind::Caution,
+                    _ => VerdictBandKind::Pending,
+                };
+                let mut caution_reasons: Vec<String> = rev
+                    .hazards
+                    .iter()
+                    .map(|h| format!("{} \u{2014} {}", h.title, h.detail))
+                    .collect();
+                if let Some(hint) = rev.sign_gate.recovery_hint()
+                    && !hint.trim().is_empty()
+                    && hint.trim() != rev.verdict_detail.trim()
+                    && !caution_reasons.iter().any(|r| r.trim() == hint.trim())
+                {
+                    caution_reasons.push(hint.to_owned());
+                }
+                let latch_seal = if app.hold_to_arm_active || app.hold_to_arm_confirm_step {
+                    f32::from(app.hold_to_arm_progress_bps.min(10_000)) / 10_000.0
+                } else {
+                    1.0
+                };
+                let props = VerdictBandProps {
+                    kind,
+                    headline: rev.verdict_headline.clone(),
+                    subtitle: rev.verdict_detail.clone(),
+                    pin_summary: format!(
+                        "Plan {short_plan} · {} {} · {}",
+                        sh.block_pin.chain_label,
+                        sh.block_pin.block_display,
+                        sh.block_pin.block_hash_short
+                    ),
+                    caution_reasons,
+                    net_exit_display: rev.ice_realizable.display.clone(),
+                    // Never expose expected 6-hex tail on Caution header beside the confirmation box.
+                    digest_hex6: None,
+                    seal_progress: latch_seal,
+                    ttl_fraction,
+                };
+                page = page.push(verdict_band(&props, theme));
+
+                // Inline confirmation + real 720 ms Hold-to-Arm CTA on Caution / online Stale
+                let hold_cfg = HoldToArmConfig {
+                    glow: app.glow_arbitrator(),
+                    active: app.hold_to_arm_active,
+                    progress_bps: app.hold_to_arm_progress_bps,
+                    confirm_step: app.hold_to_arm_confirm_step,
+                    reduced_motion: sh.motion_disabled,
+                    reveal_fingerprint: false,
+                    ttl_fraction,
+                };
+                let caution_rail = container(
+                    column![
+                        row![
+                            column![
+                                text(rev.plan_title.clone())
+                                    .size(theme.type_scale.title_px)
+                                    .font(font_sans_medium())
+                                    .color(ink_c),
+                                text(format!("Plan {short_plan} · Zero custody"))
+                                    .size(theme.type_scale.axis_tick_px)
+                                    .font(font_mono())
+                                    .color(ink3_c),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            ghost_chip_button(
+                                "Re-simulate (evm2)",
+                                false,
+                                DesktopMessage::RequestSimulation,
+                                theme,
+                            ),
+                            ghost_chip_button(
+                                "Handoff QR",
+                                false,
+                                DesktopMessage::OpenHandoffSheet,
+                                theme,
+                            ),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        ttl_meter(&TtlMeterProps::new(remaining_secs, 120), theme),
+                        build_hold_to_arm_panel(app, theme),
+                        sign_gate_hold_button(
+                            &rev.sign_gate,
+                            "Export unsigned payload",
+                            sh.fixture_mode,
+                            hold_cfg,
+                            theme,
+                            DesktopMessage::HoldToArmPress,
+                            DesktopMessage::HoldToArmRelease,
+                        ),
+                    ]
+                    .spacing(12),
+                )
+                .max_width(1_060.0)
+                .width(Length::Fill)
+                .padding([18, 22])
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(surface)),
+                    border: Border {
+                        color: rule_c,
+                        width: bw,
+                        radius: radius::CARD.into(),
+                    },
+                    ..container::Style::default()
+                });
+                page = page.push(
+                    container(caution_rail)
+                        .width(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .padding([20, 40]),
+                );
+            }
+        }
+    }
+
+    // Open editorial below-the-fold sections (constrained cleanly to 1060px reading measure)
+    let mut below = column![].spacing(18).max_width(1_060.0).width(Length::Fill);
+
+    // Multi-Sig `CollectingSignatures` state card (shown when collecting k-of-n signatures)
+    if let Some(multisig_el) = build_multisig_collecting_band(app, theme) {
+        below = below.push(multisig_el);
+    }
+
+    // Shared Firn & Ice Comparator + Log Exit-Gap Ruler (`1 bps | 10 bps | 1% | 10% | 100%`)
+    let firn_ice = firn_ice_bar_with_staleness(
+        &FirnIceProps {
+            title: "Solo Valuation · Firn vs Ice".to_owned(),
+            firn_mark_display: rev.firn_mark.display.clone(),
+            ice_realizable_display: rev.ice_realizable.display.clone(),
+            gap_delta_display: format_deduction_amount(&rev.gap_amount),
+            gap_bps: rev.gap_bps,
+            mandate_cap_bps: DEFAULT_MANDATE_CAP_BPS,
+            exit_available: !rev.ice_realizable.display.contains("Unpriced"),
+            unavailable_reason: None,
+        },
+        is_offline,
+        theme,
+    );
+    below = below.push(firn_ice);
+
+    // Integer-only unexplained leak share classification (zero floats in monetary math!)
+    let leak_abs = rev
+        .friction
+        .unexplained_leak
+        .raw_signed
+        .trim()
+        .parse::<i128>()
+        .map_or(0_u128, i128::unsigned_abs);
+    let gap_abs = rev
+        .gap_amount
+        .raw_signed
+        .trim()
+        .parse::<i128>()
+        .map_or(0_u128, i128::unsigned_abs);
+    let leak_emphasis = if leak_abs == 0 {
+        BridgeRowEmphasis::ZeroCost
+    } else if gap_abs == 0 || leak_abs.saturating_mul(2) >= gap_abs {
+        let pct_of_gap = leak_abs
+            .saturating_mul(100)
+            .checked_div(gap_abs)
+            .and_then(|v| u64::try_from(v.min(100)).ok());
+        BridgeRowEmphasis::MajorLeak { pct_of_gap }
+    } else {
+        BridgeRowEmphasis::MinorLeak
+    };
+
+    let row_emphasis_for_cost = |amt: &FormattedAmount| -> BridgeRowEmphasis {
+        if amt.raw_signed.trim().parse::<i128>().ok() == Some(0) {
+            BridgeRowEmphasis::ZeroCost
+        } else {
+            BridgeRowEmphasis::Normal
+        }
+    };
+
+    // Proceeds & Friction Bridge (`e0` open hairline rows with true Unicode minus `−`, U+2212)
+    let mut bridge = column![
+        container(
+            text("Proceeds & Friction Bridge")
+                .size(theme.type_scale.title_px)
+                .font(font_sans_medium())
+                .color(if is_offline { ink2_c } else { ink_c }),
+        )
+        .padding([10, 0]),
+        section_rule(theme),
+        bridge_kv_row(
+            "Gross accounting mark (Firn)",
+            rev.firn_mark.display.clone(),
+            BridgeRowEmphasis::Normal,
+            is_offline,
+            theme,
+        ),
+        bridge_kv_row(
+            "Execution + L1 DA gas",
+            format_deduction_amount(&rev.friction.gas_cost),
+            row_emphasis_for_cost(&rev.friction.gas_cost),
+            is_offline,
+            theme,
+        ),
+        bridge_kv_row(
+            "Protocol exit fees",
+            format_deduction_amount(&rev.friction.protocol_exit_fees),
+            row_emphasis_for_cost(&rev.friction.protocol_exit_fees),
+            is_offline,
+            theme,
+        ),
+        bridge_kv_row(
+            "AMM / route slippage",
+            format_deduction_amount(&rev.friction.slippage),
+            row_emphasis_for_cost(&rev.friction.slippage),
+            is_offline,
+            theme,
+        ),
+        bridge_kv_row(
+            "Unexplained value leak",
+            format_deduction_amount(&rev.friction.unexplained_leak),
+            leak_emphasis,
+            is_offline,
+            theme,
+        ),
+        bridge_kv_row(
+            "Solo realizable exit (Ice)",
+            rev.ice_realizable.display.clone(),
+            BridgeRowEmphasis::Total,
+            is_offline,
+            theme,
+        ),
+    ]
+    .width(Length::Fill);
+
+    if let Some(joint) = &rev.joint_realizable {
+        bridge = bridge.push(bridge_kv_row(
+            "Joint realizable exit",
+            joint.display.clone(),
+            BridgeRowEmphasis::Normal,
+            is_offline,
+            theme,
+        ));
+    }
+    below = below.push(bridge);
+
+    // HpmPostConditionGuardV2 verification receipts (`e0` hairline rows)
+    let mut guards = column![
+        container(
+            text("GuardV2 Pre/Post-Condition Checks")
+                .size(theme.type_scale.title_px)
+                .font(font_sans_medium())
+                .color(if is_offline { ink2_c } else { ink_c }),
+        )
+        .padding([10, 0]),
+        section_rule(theme),
+    ]
+    .spacing(6)
+    .width(Length::Fill);
+
+    for g in &rev.guard_checks {
+        guards = guards.push(
+            column![
+                row![
+                    status_badge(
+                        HpmDesktopApp::symbol_for_tone(g.tone),
+                        g.status.clone(),
+                        map_status_tone(g.tone),
+                        theme,
+                    ),
+                    column![
+                        text(g.label.clone())
+                            .size(theme.type_scale.body_px)
+                            .font(font_sans_medium())
+                            .color(if is_offline { ink2_c } else { ink_c }),
+                        text(format!(
+                            "{} · {} {} · {} min-out · {} {}",
+                            g.guard_address,
+                            g.codehash_pin_count,
+                            pluralize(g.codehash_pin_count, "codehash pin", "codehash pins"),
+                            g.min_output_check_count,
+                            g.health_check_count,
+                            pluralize(g.health_check_count, "HF check", "HF checks"),
+                        ))
+                        .size(theme.type_scale.axis_tick_px)
+                        .font(font_mono())
+                        .color(ink3_c),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                section_rule(theme),
+            ]
+            .spacing(8),
+        );
+    }
+    below = below.push(guards);
+
+    page = page.push(
+        container(below)
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .padding(Padding {
+                top: 8.0,
+                right: 40.0,
+                bottom: 40.0,
+                left: 40.0,
+            }),
+    );
+
+    page.into()
+}
+
+/// Inline 6-character plan tail confirmation panel (shown on Caution verdicts or when explicitly
+/// revealed on Clean). Intentionally NEVER prints the expected 6-hex tail beside or above the
+/// input so the operator verifies against their receipt or external wallet prompt.
+fn build_hold_to_arm_panel<'a>(
+    app: &'a HpmDesktopApp,
+    theme: &DesktopTheme,
+) -> Element<'a, DesktopMessage> {
+    let p = &theme.palette;
+    let expected_tail = match &app.snapshot.review.sign_gate {
+        SignGateState::Ready {
+            approval_digest_short,
+            ..
+        } => Some(approval_digest_short.as_str()),
+        _ => None,
+    };
+    let digest_matched =
+        expected_tail.is_some_and(|exp| app.digest_confirm_input.eq_ignore_ascii_case(exp));
+
+    let status_label = if digest_matched {
+        "Matched"
+    } else if app.digest_confirm_input.is_empty() {
+        "From receipt"
+    } else if expected_tail
+        .is_some_and(|t| t.starts_with(&app.digest_confirm_input.to_ascii_lowercase()))
+    {
+        "Matching\u{2026}"
+    } else {
+        "Mismatch"
+    };
+
+    column![
+        row![
+            column![
+                text("Confirm 6-character plan tail")
+                    .size(11.5)
+                    .font(font_sans_medium())
+                    .color(to_iced(p.ink_2)),
+                text("Enter the 6-char plan tail from your simulation receipt or external wallet prompt.")
+                    .size(11.0)
+                    .font(font_sans())
+                    .color(to_iced(p.ink_3)),
+            ]
+            .spacing(1)
+            .width(Length::Fill),
+            if app.arming_revealed {
+                ghost_chip_button("Hide", false, DesktopMessage::CancelHoldToArm, theme)
+            } else {
+                container(text("")).width(Length::Fixed(0.0)).into()
+            },
+        ]
+        .align_y(Alignment::Center),
+        row![
+            text_input(
+                "6-char plan tail\u{2026}",
+                &app.digest_confirm_input,
+            )
+            .on_input(DesktopMessage::UpdateDigestInput)
+            .padding([7, 10])
+            .size(12.0)
+            .font(font_mono())
+            .style(glacier_input_style(theme))
+            .width(Length::Fill),
+            status_badge(
+                if digest_matched {
+                    GlacierSymbol::Succeeded
+                } else {
+                    GlacierSymbol::AwaitingApproval
+                },
+                status_label,
+                if digest_matched {
+                    BadgeTone::Lagoon
+                } else {
+                    BadgeTone::Neutral
+                },
+                theme,
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(6)
+    .width(Length::Fill)
+    .into()
+}
+
+/// Multi-Sig `CollectingSignatures` coordination band (`●○` signer chips, shelf-life bar,
+/// copy `CoSignerBrief`, replace at same nonce).
+fn build_multisig_collecting_band<'a>(
+    app: &'a HpmDesktopApp,
+    theme: &DesktopTheme,
+) -> Option<Element<'a, DesktopMessage>> {
+    let ho = &app.snapshot.signing_handoff;
+    let (signed_count, threshold, shelf_life_ms) = match &ho.status {
+        Some(SigningIntentStatus::CollectingSignatures {
+            signed_count,
+            threshold,
+            shelf_life_unix_ms,
+        }) => (*signed_count, *threshold, Some(*shelf_life_unix_ms)),
+        Some(
+            SigningIntentStatus::SignatureObserved {
+                signed_count,
+                threshold,
+            }
+            | SigningIntentStatus::ThresholdMet {
+                signed_count,
+                threshold,
+            },
+        ) => (*signed_count, *threshold, None),
+        _ => {
+            if let Some(brief) = &ho.co_signer_brief {
+                let sc = u8::try_from(ho.signer_chips.len().min(255)).unwrap_or(1);
+                (sc, sc.max(2), Some(brief.shelf_life_unix_ms))
+            } else {
+                return None;
+            }
+        }
+    };
+
+    let p = &theme.palette;
+    let ink_c = to_iced(p.ink);
+    let ink2_c = to_iced(p.ink_2);
+    let sig_ink = to_iced(p.signal_ink);
+    let sig_wash = to_iced(p.signal_wash);
+    let surface = to_iced(p.surface);
+    let well = to_iced(p.well);
+    let rule = to_iced(p.line_hair);
+
+    let now_ms = app.snapshot.shell.now_unix_ms;
+    let shelf_rem_secs = shelf_life_ms.map_or(3_600, |dl| dl.saturating_sub(now_ms) / 1_000);
+    let shelf_frac = u16::try_from((shelf_rem_secs.min(14_400) * 1_000) / 14_400)
+        .unwrap_or(500)
+        .clamp(1, 1_000);
+    let shelf_rem_part = 1_000_u16.saturating_sub(shelf_frac);
+
+    let mut chips_row = row![].spacing(8).align_y(Alignment::Center);
+    for idx in 0..threshold {
+        let chip_opt = ho.signer_chips.get(usize::from(idx));
+        let signed = idx < signed_count;
+        let label = chip_opt.map_or_else(
+            || {
+                if signed {
+                    format!("● Signer {}", idx + 1)
+                } else {
+                    format!("○ Awaiting signer {}", idx + 1)
+                }
+            },
+            |c| format!("● {} ({})", c.label, c.signer_short),
+        );
+        let c_bg = if signed { to_iced(p.lagoon_wash) } else { well };
+        let c_fg = if signed {
+            to_iced(p.lagoon_ink)
+        } else {
+            ink2_c
+        };
+        chips_row = chips_row.push(
+            container(text(label).size(11.5).font(font_mono()).color(c_fg))
+                .padding([4, 9])
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(c_bg)),
+                    border: Border {
+                        color: if signed { c_fg } else { rule },
+                        width: 1.0,
+                        radius: 4.0.into(),
+                    },
+                    ..container::Style::default()
+                }),
+        );
+    }
+
+    let shelf_bar: Element<'a, DesktopMessage> = if shelf_rem_part == 0 {
+        container(text(""))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(sig_ink)),
+                ..container::Style::default()
+            })
+            .into()
+    } else {
+        row![
+            container(text(""))
+                .width(Length::FillPortion(shelf_frac))
+                .height(Length::Fill)
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(sig_ink)),
+                    ..container::Style::default()
+                }),
+            container(text(""))
+                .width(Length::FillPortion(shelf_rem_part))
+                .height(Length::Fill),
+        ]
+        .height(Length::Fill)
+        .into()
+    };
+
+    let nonce_label = ho.co_signer_brief.as_ref().map_or_else(
+        || "Safe nonce \u{2014}".to_owned(),
+        |b| format!("Safe nonce #{}", b.fixed_nonce),
+    );
+    let summary = ho.co_signer_brief.as_ref().map_or_else(
+        || "Safe multi-sig awaiting remaining co-signers.".to_owned(),
+        |b| b.plain_summary.clone(),
+    );
+
+    Some(
+        container(
+            column![
+                row![
+                    status_badge(
+                        GlacierSymbol::AwaitingApproval,
+                        format!("Collecting signatures · {signed_count} of {threshold}"),
+                        BadgeTone::Signal,
+                        theme,
+                    ),
+                    container(text("")).width(Length::Fill),
+                    text(format!(
+                        "{nonce_label} · shelf life {}m",
+                        shelf_rem_secs / 60
+                    ))
+                    .size(11.5)
+                    .font(font_mono())
+                    .color(ink2_c),
+                ]
+                .align_y(Alignment::Center),
+                text(summary).size(13.0).font(font_sans()).color(ink_c),
+                chips_row,
+                container(shelf_bar)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(6.0))
+                    .style(move |_t| container::Style {
+                        background: Some(Background::Color(sig_wash)),
+                        border: Border {
+                            color: rule,
+                            width: 1.0,
+                            radius: 3.0.into(),
+                        },
+                        ..container::Style::default()
+                    }),
+                row![
+                    ghost_chip_button(
+                        if app.co_signer_copied {
+                            "Co-signer brief copied"
+                        } else {
+                            "Copy CoSignerBrief"
+                        },
+                        app.co_signer_copied,
+                        DesktopMessage::CopyCoSignerBrief,
+                        theme,
+                    ),
+                    if let Some(nonce) = ho.co_signer_brief.as_ref().map(|b| b.fixed_nonce) {
+                        ghost_chip_button(
+                            format!("Replace at nonce #{nonce}"),
+                            false,
+                            DesktopMessage::ReplaceMultisigAtNonce(nonce),
+                            theme,
+                        )
+                    } else {
+                        container(text("")).into()
+                    },
+                    container(text("")).width(Length::Fill),
+                    button(
+                        text("View Safe details")
+                            .size(12.0)
+                            .font(font_sans_medium())
+                            .color(sig_ink),
+                    )
+                    .on_press(DesktopMessage::OpenHandoffSheet)
+                    .padding([4, 8])
+                    .style(move |_t, _s| button::Style {
+                        background: None,
+                        text_color: sig_ink,
+                        border: Border::default(),
+                        ..button::Style::default()
+                    }),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10),
+        )
+        .width(Length::Fill)
+        .padding([14, 18])
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(surface)),
+            border: Border {
+                color: sig_ink,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into(),
+    )
+}

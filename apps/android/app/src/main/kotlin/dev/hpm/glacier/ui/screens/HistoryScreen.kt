@@ -1,0 +1,361 @@
+package dev.hpm.glacier.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.unit.dp
+import dev.hpm.glacier.bridge.HistorySlice
+import dev.hpm.glacier.design.GlacierAmountFormatter
+import dev.hpm.glacier.design.GlacierPillTone
+import dev.hpm.glacier.design.GlacierStatusGlyph
+import dev.hpm.glacier.design.LocalGlacierColors
+import dev.hpm.glacier.design.LocalGlacierSpacing
+import dev.hpm.glacier.design.LocalGlacierType
+import dev.hpm.glacier.design.PrivacyRedactedText
+import dev.hpm.glacier.design.StatusPill
+import dev.hpm.glacier.design.glacierMinTouchTarget
+import dev.hpm.glacier.design.glacierTestTag
+
+/**
+ * Historical Analytics screen (`ADR-010` general arbitrary-wallet analytics, `SPEC-16 §5.3`).
+ *
+ * Strictly enforces the **No-Interpolation Gap Rule**: `Unpriced` / incomplete checkpoints
+ * break both the dashed Firn (mark) and solid Ice (realizable) series cleanly with an explicit
+ * incomplete marker and a dedicated aligned bottom `bps` Exit-Gap strip (NEVER dual y-axis!).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun HistoryScreen(
+    slice: HistorySlice,
+    privacyRedacted: Boolean,
+    localeTag: String,
+    onSelectPoint: (Int) -> Unit,
+    onQueryAddress: (String) -> Unit,
+) {
+    val colors = LocalGlacierColors.current
+    val type = LocalGlacierType.current
+    val spacing = LocalGlacierSpacing.current
+    var addressInput by remember(slice.addressDisplay) { mutableStateOf(slice.addressDisplay) }
+    val selected = slice.points.getOrNull(slice.selectedPointIndex)
+    val backfillFraction = if (slice.backfillTotal > 0) {
+        (slice.backfillCompleted.toFloat() / slice.backfillTotal.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(spacing.md),
+        verticalArrangement = Arrangement.spacedBy(spacing.lg),
+    ) {
+        Text("Historical Analytics", style = type.pageTitle, color = colors.ink)
+
+        // Arbitrary EVM address query bar (ADR-010)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedTextField(
+                value = addressInput,
+                onValueChange = { addressInput = it },
+                label = { Text("Arbitrary EVM address (RPC-only)") },
+                textStyle = type.hash,
+                singleLine = true,
+                modifier = Modifier
+                    .weight(1f)
+                    .glacierTestTag("hpm.history.address-bar", "Arbitrary wallet address input"),
+            )
+            OutlinedButton(
+                onClick = { onQueryAddress(addressInput) },
+                border = BorderStroke(1.dp, colors.lineControl),
+                modifier = Modifier
+                    .glacierMinTouchTarget()
+                    .glacierTestTag("hpm.history.query-btn", "Load wallet history via eRPC"),
+            ) {
+                Text("Load", style = type.label, color = colors.ink)
+            }
+        }
+
+        // Determinate backfill progress bar
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .glacierTestTag(
+                    "hpm.history.fraction-progress",
+                    "Backfill ${slice.backfillCompleted} of ${slice.backfillTotal} checkpoints",
+                ),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("${slice.rangeLabel} RPC archive checkpoints", style = type.label, color = colors.ink2)
+                Text(
+                    text = "${slice.backfillCompleted}/${slice.backfillTotal} \u00b7 ${slice.backfillEtaText}",
+                    style = type.axisTick,
+                    color = colors.ink3,
+                )
+            }
+            LinearProgressIndicator(
+                progress = { backfillFraction },
+                color = colors.signalInk,
+                trackColor = colors.well,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp),
+            )
+        }
+
+        // TWR / MWR / Unpriced summary row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column {
+                Text("TWR (${slice.rangeLabel})", style = type.label, color = colors.ink3)
+                PrivacyRedactedText(slice.twrDisplay, redacted = privacyRedacted, style = type.title, explicitPlus = true)
+            }
+            Column {
+                Text("MWR (${slice.rangeLabel})", style = type.label, color = colors.ink3)
+                PrivacyRedactedText(slice.mwrDisplay, redacted = privacyRedacted, style = type.title, explicitPlus = true)
+            }
+            if (slice.unpricedCount > 0) {
+                StatusPill(
+                    glyph = GlacierStatusGlyph.INCOMPLETE,
+                    label = "${slice.unpricedCount} unpriced gap",
+                    tone = GlacierPillTone.NEUTRAL,
+                )
+            }
+        }
+
+        // Top Panel: Equity Curve (dashed Firn mark vs solid Ice realizable, explicit gap breaks!)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Mark (dashed) vs Realizable (solid)", style = type.title, color = colors.ink)
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(160.dp)
+                    .background(colors.surface, RoundedCornerShape(8.dp))
+                    .border(colors.controlBorderWidthDp.dp, colors.lineHair, RoundedCornerShape(8.dp))
+                    .glacierTestTag("hpm.history.equity-chart", "Equity curve with ${slice.unpricedCount} unpriced gap breaks"),
+            ) {
+                val padX = 16.dp.toPx()
+                val padY = 18.dp.toPx()
+                val w = (size.width - padX * 2f).coerceAtLeast(1f)
+                val h = (size.height - padY * 2f).coerceAtLeast(1f)
+                val pricedValues = slice.points.flatMap { listOfNotNull(it.markMinor, it.realizableMinor) }
+                if (pricedValues.isEmpty()) return@Canvas
+                val minVal = pricedValues.min().toDouble()
+                val maxVal = pricedValues.max().toDouble().coerceAtLeast(minVal + 1.0)
+                val stepX = if (slice.points.size > 1) w / (slice.points.size - 1) else w
+                val dashEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+
+                fun yFor(minor: Long): Float {
+                    val norm = ((minor.toDouble() - minVal) / (maxVal - minVal)).toFloat().coerceIn(0f, 1f)
+                    return padY + (1f - norm) * h
+                }
+
+                // Draw segment-by-segment; BREAK cleanly across any Unpriced checkpoint (zero interpolation!)
+                for (i in 0 until slice.points.lastIndex) {
+                    val a = slice.points[i]
+                    val b = slice.points[i + 1]
+                    if (a.isUnpricedGap || b.isUnpricedGap) continue
+                    val x0 = padX + i * stepX
+                    val x1 = padX + (i + 1) * stepX
+                    val aMark = a.markMinor
+                    val bMark = b.markMinor
+                    if (aMark != null && bMark != null) {
+                        drawLine(
+                            color = colors.ink3,
+                            start = Offset(x0, yFor(aMark)),
+                            end = Offset(x1, yFor(bMark)),
+                            strokeWidth = 1.5.dp.toPx(),
+                            pathEffect = dashEffect,
+                        )
+                    }
+                    val aReal = a.realizableMinor
+                    val bReal = b.realizableMinor
+                    if (aReal != null && bReal != null) {
+                        drawLine(
+                            color = colors.lagoonMark,
+                            start = Offset(x0, yFor(aReal)),
+                            end = Offset(x1, yFor(bReal)),
+                            strokeWidth = 2.2.dp.toPx(),
+                        )
+                    }
+                }
+
+                // Highlight unpriced gaps and selected checkpoint crosshair
+                slice.points.forEachIndexed { idx, pt ->
+                    val cx = padX + idx * stepX
+                    val ptReal = pt.realizableMinor
+                    if (pt.isUnpricedGap) {
+                        drawRect(
+                            color = colors.well,
+                            topLeft = Offset(cx - 10.dp.toPx(), padY),
+                            size = Size(20.dp.toPx(), h),
+                        )
+                    } else if (ptReal != null) {
+                        val isSel = idx == slice.selectedPointIndex
+                        drawCircle(
+                            color = if (isSel) colors.signalInk else colors.lagoonMark,
+                            radius = if (isSel) 5.dp.toPx() else 3.dp.toPx(),
+                            center = Offset(cx, yFor(ptReal)),
+                        )
+                    }
+                    if (idx == slice.selectedPointIndex) {
+                        drawLine(
+                            color = colors.signalInk.copy(alpha = 0.55f),
+                            start = Offset(cx, padY),
+                            end = Offset(cx, size.height - padY),
+                            strokeWidth = 1.dp.toPx(),
+                        )
+                    }
+                }
+            }
+
+            // Directly aligned bottom panel: dedicated bps Exit-Gap strip (NEVER dual y-axis!)
+            Text("Aligned exit-gap strip (bps)", style = type.label, color = colors.ink2)
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .background(colors.surface, RoundedCornerShape(6.dp))
+                    .border(1.dp, colors.lineHair, RoundedCornerShape(6.dp))
+                    .glacierTestTag("hpm.history.exit-gap-strip", "Aligned exit-gap basis points strip"),
+            ) {
+                val padX = 16.dp.toPx()
+                val w = (size.width - padX * 2f).coerceAtLeast(1f)
+                val stepX = if (slice.points.size > 1) w / (slice.points.size - 1) else w
+                val barW = 12.dp.toPx()
+                slice.points.forEachIndexed { idx, pt ->
+                    val cx = padX + idx * stepX
+                    val gap = pt.exitGapBps
+                    if (gap != null && !pt.isUnpricedGap) {
+                        val barH = ((gap.toFloat() / 60f).coerceIn(0.1f, 1f)) * (size.height - 12.dp.toPx())
+                        drawRect(
+                            color = if (idx == slice.selectedPointIndex) colors.signalInk else colors.emberMark,
+                            topLeft = Offset(cx - barW * 0.5f, size.height - 4.dp.toPx() - barH),
+                            size = Size(barW, barH),
+                        )
+                    }
+                }
+            }
+
+            // Accessible checkpoint selector chips (>= 48dp touch targets)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                slice.points.forEachIndexed { idx, pt ->
+                    val isSel = idx == slice.selectedPointIndex
+                    OutlinedButton(
+                        onClick = { onSelectPoint(idx) },
+                        border = BorderStroke(if (isSel) 1.5.dp else 1.dp, if (isSel) colors.signalInk else colors.lineHair),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.glacierMinTouchTarget(),
+                    ) {
+                        Text(
+                            text = if (pt.isUnpricedGap) "${pt.label} (gap)" else pt.label,
+                            style = type.axisTick,
+                            color = if (isSel) colors.ink else colors.ink2,
+                        )
+                    }
+                }
+            }
+
+            // Pinned readout for selected checkpoint
+            if (selected != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.well, RoundedCornerShape(6.dp))
+                        .padding(10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Pinned ${selected.label}", style = type.label, color = colors.ink2)
+                    val selectedReal = selected.realizableMinor
+                    if (selected.isUnpricedGap || selectedReal == null) {
+                        Text("${GlacierAmountFormatter.EM_DASH_UNPRICED} unpriced", style = type.hash, color = colors.ink3)
+                    } else {
+                        val formatted = GlacierAmountFormatter.formatScaledInteger(
+                            minorUnits = selectedReal,
+                            decimals = 2,
+                            symbol = "USDC",
+                            localeTag = localeTag,
+                        )
+                        PrivacyRedactedText(
+                            value = "$formatted (${selected.exitGapBps ?: 0} bps)",
+                            redacted = privacyRedacted,
+                            style = type.hash,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Pinned per-chain block checkpoints & reconcile export gate
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .glacierTestTag("hpm.history.reconcile-tab", "Pinned block checkpoints and reconciliation"),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            HorizontalDivider(color = colors.lineHair)
+            Spacer(modifier = Modifier.height(4.dp))
+            Text("Pinned chain checkpoints", style = type.title, color = colors.ink)
+            slice.pinnedCheckpoints.forEach { cp ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(cp.chainLabel, style = type.body, color = colors.ink)
+                    Text(
+                        text = "${GlacierAmountFormatter.formatBlockNumber(cp.blockNumber, localeTag)} \u00b7 ${cp.blockHashShort}",
+                        style = type.hash,
+                        color = colors.ink3,
+                    )
+                }
+            }
+            Text(
+                text = if (slice.exportReady) "RFC 4180 CSV / JSON reconciliation ready (pinned offline snapshot)." else "Awaiting archive completion before export.",
+                style = type.axisTick,
+                color = colors.ink3,
+            )
+        }
+    }
+}

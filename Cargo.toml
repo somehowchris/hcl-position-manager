@@ -22,6 +22,7 @@ members = [
     "crates/hpm-runtime",
     "crates/hpm-api",
     "crates/hpm-wasm",
+    "crates/hpm-app-core",
     "crates/hpm-fork-proofs",
     # Phase 7 Reth ExEx live simulation, indexing & sentinel stack (Wave P7-0)
     "crates/hpm-exex-core",
@@ -66,6 +67,7 @@ hpm-exex-indexer = { path = "crates/hpm-exex-indexer" }
 hpm-exex-sentinel = { path = "crates/hpm-exex-sentinel" }
 hpm-runtime = { path = "crates/hpm-runtime", default-features = false }
 hpm-api = { path = "crates/hpm-api" }
+hpm-app-core = { path = "crates/hpm-app-core" }
 
 # === Qualified EVM / evm2 / REVM / Alloy / Base Stack (Single Family, Zero secp256k1/GMP) ===
 evm2 = { version = "=1.0.0", default-features = false, features = ["std", "map-foldhash", "parse", "asm-keccak", "c-kzg", "blst", "portable"] }

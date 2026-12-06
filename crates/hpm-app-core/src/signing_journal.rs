@@ -1,0 +1,1358 @@
+//! Durable ACID `redb` (`Durability::Immediate`) unsigned signing-intent journal (`NAT-004`).
+//!
+//! Enforces **zero double-broadcast** (`INV-NAT-06`, `SPEC-17 §2.3.3`) across wallet abandonment,
+//! explicit user rejection (`WC 4001`), iOS Jetsam suspension, and Android process death.
+//!
+//! Strictly zero private keys, zero seeds, and zero signer dependencies (`INV-CLI-06`).
+
+#[cfg(feature = "local-journal")]
+use std::path::Path;
+
+use core::fmt;
+#[cfg(feature = "local-journal")]
+use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use thiserror::Error;
+
+use crate::model::ExternalSignerTransport;
+
+/// Fixed 32-byte zero-allocation EVM hash (`0x` + 64 lowercase hex in JSON), keeping
+/// [`SigningIntentStatus`] strictly `Copy` without adding external dependencies.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct B256(pub [u8; 32]);
+
+impl B256 {
+    /// All-zero 32-byte hash (`0x00…00`).
+    pub const ZERO: Self = Self([0u8; 32]);
+
+    /// Constructs a [`B256`] from a raw 32-byte array.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Parses a `0x`-prefixed or bare 64-hex-character string into a [`B256`].
+    #[must_use]
+    pub fn from_hex(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let stripped = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        if stripped.len() != 64 {
+            return None;
+        }
+        let decoded = hex::decode(stripped).ok()?;
+        let arr: [u8; 32] = decoded.as_slice().try_into().ok()?;
+        Some(Self(arr))
+    }
+
+    /// Borrows the underlying 32 bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Formats as lowercase `0x`-prefixed 64-hex string.
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        format!("0x{}", hex::encode(self.0))
+    }
+}
+
+impl fmt::Debug for B256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "0x{}", hex::encode(self.0))
+    }
+}
+
+impl fmt::Display for B256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "0x{}", hex::encode(self.0))
+    }
+}
+
+impl Serialize for B256 {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for B256 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_hex(&raw).ok_or_else(|| de::Error::custom("expected 32-byte 64-hex B256 string"))
+    }
+}
+
+/// Shareable, zero-custody Safe co-signer brief enabling async multi-sitting `k`-of-`n` signing
+/// (`SPEC-17 §2.3.3`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoSignerBrief {
+    /// Direct Safe app URL or self-hosted review link (zero secrets).
+    pub safe_url: String,
+    /// Calm plain-English action summary shown before hex hashes.
+    pub plain_summary: String,
+    /// EIP-712 `safeTxHash` displayed natively by Safe wallets.
+    pub safe_tx_hash: String,
+    /// EIP-712 domain separator hash (`0x...`).
+    pub domain_hash: String,
+    /// EIP-712 message hash (`0x...`).
+    pub message_hash: String,
+    /// Fixed proposed Safe nonce (enables deterministic same-nonce replacement).
+    pub fixed_nonce: u64,
+    /// Co-signing shelf-life deadline (Unix ms; enforced on-chain via `GuardV2` deadline).
+    pub shelf_life_unix_ms: u64,
+}
+
+/// Visual chip summarizing one collected Safe owner signature (`●○` pips in UI).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignerSignatureChip {
+    /// Human-readable signer label (e.g., `"Treasury Key A"`).
+    pub label: String,
+    /// Abbreviated signer address (`"0x1111…1111"`).
+    pub signer_short: String,
+    /// Observation timestamp (Unix ms).
+    pub signed_at_unix_ms: u64,
+}
+
+/// Exact wallet-visible verification fields rendered inside `"What your wallet will show"`.
+///
+/// External wallets NEVER compute or display HPM's internal BLAKE3 `approval_digest` (`plan_id`).
+/// Always display these native fields alongside `plan_id` so operators cross-check authentic
+/// wallet prompts (`SPEC-17 §2.3.2`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 4-variant wallet-visible verification fingerprint taxonomy"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "wallet_kind", rename_all = "snake_case")]
+pub enum WalletVerificationView {
+    /// Safe multi-sig contract wallet (`safeTxHash`, `to`, `nonce`, operation label).
+    Safe {
+        /// EIP-712 `safeTxHash` displayed by Safe Mobile / Safe Web / Ledger clear-signing.
+        safe_tx_hash: String,
+        /// Abbreviated target contract address (`"0x3333…3333"`).
+        to_short: String,
+        /// Fixed proposed Safe nonce.
+        nonce: u64,
+        /// Operation kind label (`"Call"` or `"DelegateCall"`).
+        operation_label: String,
+    },
+    /// Standard EOA wallet (Rabby, `MetaMask`, Rainbow, Frame, Ledger).
+    Eoa {
+        /// Abbreviated `to` contract address.
+        to_short: String,
+        /// Fixed EOA transaction nonce.
+        nonce: u64,
+        /// Formatted native value string (e.g., `"0.0000 ETH"`).
+        value_display: String,
+        /// Decoded human-readable method signature or name (e.g., `"executeBatch"`).
+        method_label: String,
+    },
+    /// Generic EIP-712 typed-data signature prompt.
+    Eip712 {
+        /// EIP-712 `domainSeparator` hash (`0x...`).
+        domain_hash: String,
+        /// EIP-712 `structHash` / message hash (`0x...`).
+        message_hash: String,
+    },
+    /// OS Secure Enclave / `StrongBox` P-256 WebAuthn passkey Safe co-signer.
+    Passkey {
+        /// Relying party domain identifier (e.g., `"glacier.local"`).
+        rp_id: String,
+        /// Abbreviated WebAuthn challenge digest derived from `safeTxHash`.
+        challenge_short: String,
+    },
+}
+
+/// `redb` table storing serialized [`SigningIntentRecord`] rows keyed by `intent_id`.
+#[cfg(feature = "local-journal")]
+const SIGNING_INTENTS_TABLE: TableDefinition<'_, &str, &[u8]> =
+    TableDefinition::new("hpm_signing_intents_v1");
+
+/// Explicit lifecycle states of an external-wallet unsigned signing intent (`NAT-004`).
+///
+/// Includes multi-sig `CollectingSignatures` support and plain-English ambiguous reconciliation
+/// states (`SPEC-17 §2.3.3`). Note: HPM-side TTL expiry does NOT void a pending prompt inside an
+/// external wallet app — on-chain enforcement relies on transaction deadline / `GuardV2`.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed zero-double-broadcast signing intent state machine (single-sig + multi-sig)"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SigningIntentStatus {
+    /// Prepared and journaled locally prior to launching an external wallet.
+    Prepared,
+    /// Handed off to an external wallet / QR / `HPM-LINK/1`; awaiting wallet callback or receipt.
+    HandedOffToExternalWallet,
+    /// Wallet returned a rejection code (e.g., `WC 4001`); still MUST reconcile nonce on-chain
+    /// before permitting any retry or re-export!
+    WalletRejected,
+    /// Actively verifying on-chain nonce / Safe `ExecutionSuccess` status via `erpc`.
+    ReconcilingOnChain,
+    /// Exact matching transaction verified on-chain (at-most-once terminal success).
+    BroadcastConfirmed,
+    /// On-chain nonce / Safe logs verified strictly unused after rejection or abandonment; safe
+    /// to re-price or retry without double-broadcast risk.
+    AbandonedSafeToRetry,
+    /// Expired or invalidated (e.g., TTL elapsed or nonce consumed by another transaction).
+    Expired,
+    /// A new Safe owner signature was just observed (`signed_count` of `threshold`).
+    SignatureObserved {
+        /// Verified owner signatures observed so far.
+        signed_count: u8,
+        /// Required Safe threshold (`M` in `M-of-N`).
+        threshold: u8,
+    },
+    /// Multi-sig proposal parked below threshold awaiting additional co-signers (`k < n`).
+    CollectingSignatures {
+        /// Verified owner signatures collected so far.
+        signed_count: u8,
+        /// Required Safe threshold (`M` in `M-of-N`).
+        threshold: u8,
+        /// Co-signing shelf-life deadline (Unix ms).
+        shelf_life_unix_ms: u64,
+    },
+    /// Required multi-sig threshold reached (`signed_count >= threshold`); ready to execute.
+    ThresholdMet {
+        /// Verified owner signatures collected.
+        signed_count: u8,
+        /// Required Safe threshold.
+        threshold: u8,
+    },
+    /// Multi-sig co-signing shelf life elapsed before threshold execution.
+    ShelfLifeExpired,
+    /// Superseded cleanly by a replacement transaction executed at the same nonce.
+    SupersededAtNonce,
+    /// Explicit on-chain rejection transaction consumed this Safe nonce.
+    RejectedOnChain,
+    /// RPC node has not answered definitively yet (`"Can't tell yet — waiting on node"`).
+    OutcomeUnknownPendingRpc,
+    /// A different external transaction consumed the leased nonce.
+    NonceConsumedByExternalTx {
+        /// Verified 32-byte hash of the conflicting external transaction.
+        observed_tx_hash: B256,
+    },
+    /// Broadcast is waiting in the mempool beyond expected inclusion time.
+    BroadcastStuckInMempool {
+        /// `true` when post-condition guard & deadline keep holder funds protected.
+        is_still_safe: bool,
+    },
+}
+
+impl SigningIntentStatus {
+    /// Returns `true` when this intent still blocks any new export or retry at the same nonce.
+    #[must_use]
+    pub const fn blocks_retry(self) -> bool {
+        matches!(
+            self,
+            Self::Prepared
+                | Self::HandedOffToExternalWallet
+                | Self::WalletRejected
+                | Self::ReconcilingOnChain
+                | Self::BroadcastConfirmed
+                | Self::SignatureObserved { .. }
+                | Self::CollectingSignatures { .. }
+                | Self::ThresholdMet { .. }
+                | Self::OutcomeUnknownPendingRpc
+                | Self::BroadcastStuckInMempool { .. }
+        )
+    }
+
+    /// Returns `true` when this intent is non-terminal and should be surfaced in recovery lists.
+    #[must_use]
+    pub const fn is_pending(self) -> bool {
+        matches!(
+            self,
+            Self::Prepared
+                | Self::HandedOffToExternalWallet
+                | Self::WalletRejected
+                | Self::ReconcilingOnChain
+                | Self::SignatureObserved { .. }
+                | Self::CollectingSignatures { .. }
+                | Self::ThresholdMet { .. }
+                | Self::OutcomeUnknownPendingRpc
+                | Self::BroadcastStuckInMempool { .. }
+        )
+    }
+
+    /// Returns `true` ONLY when on-chain verification proved a retry cannot double-broadcast.
+    #[must_use]
+    pub const fn is_safe_to_retry(self) -> bool {
+        matches!(self, Self::AbandonedSafeToRetry)
+    }
+
+    /// Returns `true` when an operator may issue an explicit same-nonce Safe replacement/rejection.
+    #[must_use]
+    pub const fn allows_same_nonce_replacement(self) -> bool {
+        matches!(
+            self,
+            Self::SignatureObserved { .. }
+                | Self::CollectingSignatures { .. }
+                | Self::ShelfLifeExpired
+                | Self::BroadcastStuckInMempool { .. }
+        )
+    }
+
+    /// Calm plain-English status copy free of raw RPC jargon (`SPEC-17 §2.3.3`).
+    #[must_use]
+    pub fn plain_english_label(self) -> String {
+        match self {
+            Self::Prepared => String::from("Prepared — ready to send to wallet"),
+            Self::HandedOffToExternalWallet => String::from("Waiting for wallet confirmation"),
+            Self::WalletRejected => {
+                String::from("Cancelled in wallet — checking nonce before retry")
+            }
+            Self::ReconcilingOnChain => String::from("Checking transaction status on-chain"),
+            Self::BroadcastConfirmed => String::from("Confirmed on-chain"),
+            Self::AbandonedSafeToRetry => String::from("Nonce unused — safe to try again"),
+            Self::Expired => String::from(
+                "Expired — create a fresh quote (also dismiss any prompt still open in your wallet)",
+            ),
+            Self::SignatureObserved {
+                signed_count,
+                threshold,
+            } => format!("Signature recorded ({signed_count} of {threshold})"),
+            Self::CollectingSignatures {
+                signed_count,
+                threshold,
+                ..
+            } => format!("Waiting for co-signers ({signed_count} of {threshold} signed)"),
+            Self::ThresholdMet {
+                signed_count,
+                threshold,
+            } => format!("Ready to submit ({signed_count} of {threshold} signed)"),
+            Self::ShelfLifeExpired => {
+                String::from("Co-signing window expired — create a fresh proposal")
+            }
+            Self::SupersededAtNonce => {
+                String::from("Replaced by a newer transaction at this nonce")
+            }
+            Self::RejectedOnChain => String::from("Rejected on-chain at this nonce"),
+            Self::OutcomeUnknownPendingRpc => {
+                String::from("Can't tell yet \u{2014} waiting on node")
+            }
+            Self::NonceConsumedByExternalTx { .. } => {
+                String::from("A different transaction used this nonce")
+            }
+            Self::BroadcastStuckInMempool {
+                is_still_safe: true,
+            } => String::from("Waiting in mempool \u{2014} funds remain safe"),
+            Self::BroadcastStuckInMempool {
+                is_still_safe: false,
+            } => String::from("Delayed in mempool \u{2014} check deadline or speed up"),
+        }
+    }
+}
+
+/// Durable unsigned signing-intent record persisted BEFORE switching to any external wallet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SigningIntentRecord {
+    /// Unique intent identifier (e.g., `0x...` digest or deterministic ID).
+    pub intent_id: String,
+    /// Associated `PlanApproval` run ID.
+    pub run_id: String,
+    /// Canonical `ExecutionId` binding exact lowered calldata bytes.
+    pub execution_id: String,
+    /// Full `0x...` `approval_digest`.
+    pub approval_digest: String,
+    /// Lowercase 6-hex anti-phishing tail for Dynamic Island / live status chip.
+    pub approval_digest_short: String,
+    /// Target EVM chain ID.
+    pub chain_id: u64,
+    /// Position holder address (`0x...`, public only).
+    pub holder: String,
+    /// Transaction submitter / Safe address (`0x...`, public only).
+    pub submitter: String,
+    /// Leased EOA or Safe nonce.
+    pub nonce: u64,
+    /// Optional Safe EIP-712 `safeTxHash` when signing for a Safe multi-sig.
+    pub safe_tx_hash: Option<String>,
+    /// Expected `keccak256` digest (`0x...`) of the unsigned lowered calldata bytes.
+    pub expected_calldata_keccak: String,
+    /// Approved maximum total fee ceiling in wei (decimal string for lossless cross-language FFI).
+    pub max_fee_ceiling_wei: String,
+    /// Approved gas limit ceiling.
+    pub gas_ceiling: u64,
+    /// External zero-custody signer transport used for this handoff.
+    pub transport: ExternalSignerTransport,
+    /// Human-readable target wallet label (e.g., `"Safe Mobile"`, `"Rabby"`).
+    pub wallet_name: String,
+    /// Pinned block number when the intent was exported.
+    pub exported_at_block: u64,
+    /// Creation timestamp (Unix ms).
+    pub created_at_unix_ms: u64,
+    /// Last state mutation timestamp (Unix ms).
+    pub updated_at_unix_ms: u64,
+    /// Server-clock-anchored approval expiration timestamp (Unix ms).
+    pub expires_at_unix_ms: u64,
+    /// Current lifecycle state.
+    pub status: SigningIntentStatus,
+    /// Verified on-chain transaction hash once observed.
+    pub observed_tx_hash: Option<String>,
+    /// Human-readable diagnostic or reconciliation note.
+    pub last_note: Option<String>,
+}
+
+/// Observed transaction mined or pending at the leased EOA nonce via `erpc`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedOnChainTx {
+    /// Transaction hash (`0x...`).
+    pub tx_hash: String,
+    /// `keccak256` of the observed transaction calldata (`0x...`).
+    pub calldata_keccak: String,
+}
+
+/// Observed Safe `ExecutionSuccess` / `ExecutionFailure` log state for `safe_tx_hash` via `erpc`.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed Safe execution log reconciliation result"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SafeExecutionLog {
+    /// RPC log scan has not completed yet — fail closed and block retries.
+    Unverified,
+    /// Complete RPC log scan since `exported_at_block` confirmed no execution event exists.
+    Absent,
+    /// `ExecutionSuccess` observed for this `safeTxHash`.
+    ExecutionSuccess {
+        /// Canonical transaction hash containing `ExecutionSuccess`.
+        tx_hash: String,
+    },
+    /// `ExecutionFailure` observed for this `safeTxHash`.
+    ExecutionFailure {
+        /// Canonical transaction hash containing `ExecutionFailure`.
+        tx_hash: String,
+    },
+}
+
+/// Account-kind-specific on-chain nonce observation fetched strictly from `erpc` (`ADR-001`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed EOA vs Safe nonce reconciliation observation"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "account_kind", rename_all = "snake_case")]
+pub enum AccountNonceObservation {
+    /// Externally owned account (`eth_getTransactionCount(submitter, pending)` + `find_tx_by_nonce`).
+    Eoa {
+        /// Pending nonce reported by `erpc`.
+        pending_nonce: u64,
+        /// Matching transaction found at the leased nonce, if any.
+        tx_at_leased_nonce: Option<ObservedOnChainTx>,
+    },
+    /// Safe multi-sig contract (`safe.nonce()` + `ExecutionSuccess`/`ExecutionFailure` logs).
+    Safe {
+        /// Current `safe.nonce()` reported by `erpc`.
+        safe_nonce: u64,
+        /// Verified log query outcome for `safe_tx_hash`.
+        execution_log: SafeExecutionLog,
+    },
+}
+
+/// Optional callback/user feedback from the external wallet app accompanying reconciliation.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed external wallet feedback signal"
+)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WalletFeedback {
+    /// No terminal callback received (e.g., app returned early or resumed after process kill).
+    #[default]
+    None,
+    /// External wallet returned an explicit rejection (e.g., `WC 4001`).
+    Rejected {
+        /// Error code (e.g., `4001`).
+        code: u32,
+        /// Human-readable message.
+        reason: String,
+    },
+    /// Operator confirmed abandoning the external wallet session (or mailbox expired empty).
+    Abandoned,
+}
+
+/// Input bundle passed to [`reconcile_nonce_observation`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonceObservation {
+    /// Current deterministic clock (Unix ms).
+    pub now_unix_ms: u64,
+    /// On-chain account nonce & tx/log observation from `erpc`.
+    pub account: AccountNonceObservation,
+    /// External wallet callback status.
+    pub wallet_feedback: WalletFeedback,
+}
+
+/// Outcome returned by [`reconcile_nonce_observation`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed deterministic nonce reconciliation verdict"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ReconciliationOutcome {
+    /// Matching transaction already exists on-chain — attached cleanly with zero double-broadcast!
+    AttachedExistingBroadcast {
+        /// Verified canonical/pending tx hash.
+        tx_hash: String,
+        /// Explanatory status note.
+        note: String,
+    },
+    /// On-chain status is still ambiguous or pending — retry/re-export remains **blocked**.
+    StillPendingReconciliation {
+        /// Reason retry is blocked fail-closed.
+        reason: String,
+    },
+    /// Nonce and logs proved strictly unused AND wallet rejected/abandoned — safe to retry!
+    SafeToRetry {
+        /// Explanatory confirmation note.
+        note: String,
+    },
+    /// Intent expired cleanly with nonce still unused; fresh simulation required.
+    ExpiredUnused {
+        /// Explanatory note.
+        note: String,
+    },
+    /// Leased nonce was consumed by a *different* transaction (or reverted Safe execution);
+    /// abort and re-plan at a new nonce.
+    InvalidatedNonceConsumed {
+        /// Optional conflicting tx hash.
+        conflicting_tx_hash: Option<String>,
+        /// Explanatory note.
+        note: String,
+    },
+}
+
+impl ReconciliationOutcome {
+    /// Target [`SigningIntentStatus`] implied by this reconciliation outcome.
+    #[must_use]
+    pub const fn next_status(&self) -> SigningIntentStatus {
+        match self {
+            Self::AttachedExistingBroadcast { .. } => SigningIntentStatus::BroadcastConfirmed,
+            Self::StillPendingReconciliation { .. } => SigningIntentStatus::ReconcilingOnChain,
+            Self::SafeToRetry { .. } => SigningIntentStatus::AbandonedSafeToRetry,
+            Self::ExpiredUnused { .. } | Self::InvalidatedNonceConsumed { .. } => {
+                SigningIntentStatus::Expired
+            }
+        }
+    }
+
+    /// Returns `true` iff a retry/re-export is strictly safe after this observation.
+    #[must_use]
+    pub const fn allows_retry(&self) -> bool {
+        matches!(self, Self::SafeToRetry { .. })
+    }
+
+    /// High-resolution plain-English [`SigningIntentStatus`] preserving exact conflict tx hashes
+    /// (`NonceConsumedByExternalTx`) and ambiguous node waits (`OutcomeUnknownPendingRpc`).
+    #[must_use]
+    pub fn detailed_status(&self) -> SigningIntentStatus {
+        match self {
+            Self::AttachedExistingBroadcast { .. } => SigningIntentStatus::BroadcastConfirmed,
+            Self::StillPendingReconciliation { .. } => {
+                SigningIntentStatus::OutcomeUnknownPendingRpc
+            }
+            Self::SafeToRetry { .. } => SigningIntentStatus::AbandonedSafeToRetry,
+            Self::ExpiredUnused { .. } => SigningIntentStatus::Expired,
+            Self::InvalidatedNonceConsumed {
+                conflicting_tx_hash: Some(hex_hash),
+                ..
+            } => B256::from_hex(hex_hash).map_or(
+                SigningIntentStatus::SupersededAtNonce,
+                |observed_tx_hash| SigningIntentStatus::NonceConsumedByExternalTx {
+                    observed_tx_hash,
+                },
+            ),
+            Self::InvalidatedNonceConsumed {
+                conflicting_tx_hash: None,
+                ..
+            } => SigningIntentStatus::SupersededAtNonce,
+        }
+    }
+}
+
+/// Errors emitted by [`SigningIntentJournal`] operations.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed typed journal error contract (replaces opaque anyhow)"
+)]
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum JournalError {
+    /// Underlying `redb` I/O, transaction, or durability error.
+    #[error("signing intent journal storage error: {0}")]
+    Storage(String),
+    /// Serialization or deserialization failure on a journal row.
+    #[error("signing intent journal codec error: {0}")]
+    Codec(String),
+    /// Attempted to create a duplicate `intent_id`.
+    #[error("signing intent `{intent_id}` already exists")]
+    DuplicateIntent {
+        /// Conflicting intent ID.
+        intent_id: String,
+    },
+    /// Requested `intent_id` was not found in the journal.
+    #[error("signing intent `{intent_id}` not found")]
+    NotFound {
+        /// Missing intent ID.
+        intent_id: String,
+    },
+    /// Invalid state transition refused fail-closed.
+    #[error("invalid signing intent transition from {from:?} to {to:?}")]
+    InvalidTransition {
+        /// Existing state.
+        from: SigningIntentStatus,
+        /// Rejected target state.
+        to: SigningIntentStatus,
+    },
+    /// Retry or duplicate export refused to guarantee zero double-broadcast (`NAT-004`).
+    #[error("double-broadcast blocked for intent `{intent_id}`: {reason}")]
+    DoubleBroadcastBlocked {
+        /// Blocking intent ID.
+        intent_id: String,
+        /// Fail-closed explanation.
+        reason: String,
+    },
+    /// Input field failed basic sanity validation.
+    #[error("invalid signing intent record: {0}")]
+    InvalidRecord(String),
+}
+
+/// Pure, deterministic reconciliation predicate deciding whether a `SigningIntentRecord` already
+/// landed on-chain, remains unverified (retry blocked), expired, or is strictly safe to retry
+/// (`NAT-004`).
+#[must_use]
+pub fn reconcile_nonce_observation(
+    record: &SigningIntentRecord,
+    obs: &NonceObservation,
+) -> ReconciliationOutcome {
+    // Already confirmed on-chain: idempotent terminal state, never re-broadcast.
+    if record.status == SigningIntentStatus::BroadcastConfirmed {
+        let tx_hash = record
+            .observed_tx_hash
+            .as_deref()
+            .map_or_else(|| String::from("0x0"), String::from);
+        return ReconciliationOutcome::AttachedExistingBroadcast {
+            tx_hash,
+            note: String::from("Intent already confirmed on-chain; zero re-broadcast permitted."),
+        };
+    }
+
+    match &obs.account {
+        AccountNonceObservation::Eoa {
+            pending_nonce,
+            tx_at_leased_nonce,
+        } => reconcile_eoa(record, obs, *pending_nonce, tx_at_leased_nonce.as_ref()),
+        AccountNonceObservation::Safe {
+            safe_nonce,
+            execution_log,
+        } => reconcile_safe(record, obs, *safe_nonce, execution_log),
+    }
+}
+
+fn reconcile_eoa(
+    record: &SigningIntentRecord,
+    obs: &NonceObservation,
+    pending_nonce: u64,
+    tx_at_leased_nonce: Option<&ObservedOnChainTx>,
+) -> ReconciliationOutcome {
+    if let Some(tx) = tx_at_leased_nonce {
+        if normalized_hex_eq(&tx.calldata_keccak, &record.expected_calldata_keccak) {
+            return ReconciliationOutcome::AttachedExistingBroadcast {
+                tx_hash: String::from(tx.tx_hash.as_str()),
+                note: format!(
+                    "Matched existing broadcast at EOA nonce #{} — tracking live tx with zero double-broadcast.",
+                    record.nonce
+                ),
+            };
+        }
+        return ReconciliationOutcome::InvalidatedNonceConsumed {
+            conflicting_tx_hash: Some(String::from(tx.tx_hash.as_str())),
+            note: format!(
+                "EOA nonce #{} was consumed by a different transaction — abort and re-plan.",
+                record.nonce
+            ),
+        };
+    }
+
+    if pending_nonce > record.nonce {
+        return ReconciliationOutcome::StillPendingReconciliation {
+            reason: format!(
+                "Pending EOA nonce ({pending_nonce}) already exceeds leased nonce #{}; retry blocked until tx bytes resolve.",
+                record.nonce
+            ),
+        };
+    }
+
+    if pending_nonce < record.nonce {
+        return ReconciliationOutcome::StillPendingReconciliation {
+            reason: format!(
+                "Observed EOA nonce ({pending_nonce}) lags leased nonce #{}; waiting for canonical RPC sync.",
+                record.nonce
+            ),
+        };
+    }
+
+    // `pending_nonce == record.nonce` AND `tx_at_leased_nonce.is_none()`.
+    if obs.now_unix_ms >= record.expires_at_unix_ms {
+        return ReconciliationOutcome::ExpiredUnused {
+            note: format!(
+                "Approval expired with EOA nonce #{} verified unused; run fresh simulation.",
+                record.nonce
+            ),
+        };
+    }
+
+    classify_unused_nonce_feedback(record, &obs.wallet_feedback, "EOA")
+}
+
+fn reconcile_safe(
+    record: &SigningIntentRecord,
+    obs: &NonceObservation,
+    safe_nonce: u64,
+    execution_log: &SafeExecutionLog,
+) -> ReconciliationOutcome {
+    match execution_log {
+        SafeExecutionLog::ExecutionSuccess { tx_hash } => {
+            ReconciliationOutcome::AttachedExistingBroadcast {
+                tx_hash: String::from(tx_hash.as_str()),
+                note: format!(
+                    "Safe ExecutionSuccess verified at nonce #{} — zero double-broadcast.",
+                    record.nonce
+                ),
+            }
+        }
+        SafeExecutionLog::ExecutionFailure { tx_hash } => {
+            ReconciliationOutcome::InvalidatedNonceConsumed {
+                conflicting_tx_hash: Some(String::from(tx_hash.as_str())),
+                note: format!(
+                    "Safe ExecutionFailure observed at nonce #{} — abort and re-plan.",
+                    record.nonce
+                ),
+            }
+        }
+        SafeExecutionLog::Unverified => ReconciliationOutcome::StillPendingReconciliation {
+            reason: String::from(
+                "Safe ExecutionSuccess/ExecutionFailure log scan incomplete — retry blocked fail-closed.",
+            ),
+        },
+        SafeExecutionLog::Absent => {
+            if safe_nonce > record.nonce {
+                return ReconciliationOutcome::InvalidatedNonceConsumed {
+                    conflicting_tx_hash: None,
+                    note: format!(
+                        "Safe nonce ({safe_nonce}) moved past leased nonce #{} via another transaction — abort and re-plan.",
+                        record.nonce
+                    ),
+                };
+            }
+            if safe_nonce < record.nonce {
+                return ReconciliationOutcome::StillPendingReconciliation {
+                    reason: format!(
+                        "Observed Safe nonce ({safe_nonce}) lags leased nonce #{}; waiting for canonical RPC sync.",
+                        record.nonce
+                    ),
+                };
+            }
+            if obs.now_unix_ms >= record.expires_at_unix_ms {
+                return ReconciliationOutcome::ExpiredUnused {
+                    note: format!(
+                        "Approval expired with Safe nonce #{} verified unused; run fresh simulation.",
+                        record.nonce
+                    ),
+                };
+            }
+            classify_unused_nonce_feedback(record, &obs.wallet_feedback, "Safe")
+        }
+    }
+}
+
+fn classify_unused_nonce_feedback(
+    record: &SigningIntentRecord,
+    feedback: &WalletFeedback,
+    account_label: &str,
+) -> ReconciliationOutcome {
+    let previously_rejected = record.status == SigningIntentStatus::WalletRejected;
+    match feedback {
+        WalletFeedback::Rejected { code, reason } => ReconciliationOutcome::SafeToRetry {
+            note: format!(
+                "Wallet rejected (code {code}: {reason}); {account_label} nonce #{} verified unused — safe to retry.",
+                record.nonce
+            ),
+        },
+        WalletFeedback::Abandoned => ReconciliationOutcome::SafeToRetry {
+            note: format!(
+                "External wallet session abandoned; {account_label} nonce #{} verified unused — safe to retry.",
+                record.nonce
+            ),
+        },
+        WalletFeedback::None if previously_rejected => ReconciliationOutcome::SafeToRetry {
+            note: format!(
+                "Prior wallet rejection confirmed; {account_label} nonce #{} verified unused — safe to retry.",
+                record.nonce
+            ),
+        },
+        WalletFeedback::None => ReconciliationOutcome::StillPendingReconciliation {
+            reason: format!(
+                "{account_label} nonce #{} currently unused, but wallet session is still unconfirmed — retry blocked until rejected, abandoned, or expired.",
+                record.nonce
+            ),
+        },
+    }
+}
+
+/// Applies a [`ReconciliationOutcome`] to a mutable [`SigningIntentRecord`] in place.
+pub fn apply_reconciliation_outcome(
+    record: &mut SigningIntentRecord,
+    outcome: &ReconciliationOutcome,
+    now_unix_ms: u64,
+) {
+    record.status = outcome.next_status();
+    record.updated_at_unix_ms = now_unix_ms;
+    match outcome {
+        ReconciliationOutcome::AttachedExistingBroadcast { tx_hash, note } => {
+            record.observed_tx_hash = Some(String::from(tx_hash.as_str()));
+            record.last_note = Some(String::from(note.as_str()));
+        }
+        ReconciliationOutcome::StillPendingReconciliation { reason } => {
+            record.last_note = Some(String::from(reason.as_str()));
+        }
+        ReconciliationOutcome::SafeToRetry { note }
+        | ReconciliationOutcome::ExpiredUnused { note } => {
+            record.last_note = Some(String::from(note.as_str()));
+        }
+        ReconciliationOutcome::InvalidatedNonceConsumed {
+            conflicting_tx_hash,
+            note,
+        } => {
+            record.observed_tx_hash = conflicting_tx_hash.as_deref().map(String::from);
+            record.last_note = Some(String::from(note.as_str()));
+        }
+    }
+}
+
+fn normalized_hex_eq(lhs: &str, rhs: &str) -> bool {
+    let a = lhs
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| lhs.trim().strip_prefix("0X"))
+        .unwrap_or_else(|| lhs.trim());
+    let b = rhs
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| rhs.trim().strip_prefix("0X"))
+        .unwrap_or_else(|| rhs.trim());
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+#[cfg(feature = "local-journal")]
+fn validate_record(record: &SigningIntentRecord) -> Result<(), JournalError> {
+    if record.intent_id.trim().is_empty() {
+        return Err(JournalError::InvalidRecord(String::from(
+            "intent_id must not be empty",
+        )));
+    }
+    if record.execution_id.trim().is_empty() {
+        return Err(JournalError::InvalidRecord(String::from(
+            "execution_id must not be empty",
+        )));
+    }
+    if record.submitter.trim().is_empty() {
+        return Err(JournalError::InvalidRecord(String::from(
+            "submitter address must not be empty",
+        )));
+    }
+    if record.expected_calldata_keccak.trim().is_empty() {
+        return Err(JournalError::InvalidRecord(String::from(
+            "expected_calldata_keccak must not be empty",
+        )));
+    }
+    Ok(())
+}
+
+/// Durable ACID `redb` (`Durability::Immediate`) store tracking unsigned external-wallet signing
+/// intents (`NAT-004`).
+///
+/// Every write commits with `Durability::Immediate` (fsync before returning) so an OS process kill
+/// or Jetsam eviction immediately after handoff never loses the active nonce lease.
+#[cfg(feature = "local-journal")]
+#[derive(Debug)]
+pub struct SigningIntentJournal {
+    db: Database,
+}
+
+#[cfg(feature = "local-journal")]
+impl SigningIntentJournal {
+    /// Opens or creates a durable `redb` signing-intent journal at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::Storage`] if `redb` fails to open, create, or fsync the schema table.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
+        let db = Database::create(path.as_ref())
+            .map_err(|e| JournalError::Storage(format!("failed opening journal redb: {e}")))?;
+        let mut write_txn = db
+            .begin_write()
+            .map_err(|e| JournalError::Storage(format!("begin_write failed: {e}")))?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|e| JournalError::Storage(format!("set_durability failed: {e}")))?;
+        {
+            let _table = write_txn
+                .open_table(SIGNING_INTENTS_TABLE)
+                .map_err(|e| JournalError::Storage(format!("open table failed: {e}")))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| JournalError::Storage(format!("initial commit failed: {e}")))?;
+        Ok(Self { db })
+    }
+
+    fn begin_immediate_write(&self) -> Result<redb::WriteTransaction, JournalError> {
+        let mut write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| JournalError::Storage(format!("begin_write failed: {e}")))?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|e| JournalError::Storage(format!("set_durability failed: {e}")))?;
+        Ok(write_txn)
+    }
+
+    /// Persists a newly prepared unsigned signing intent atomically with `Durability::Immediate`.
+    ///
+    /// Fails closed with [`JournalError::DoubleBroadcastBlocked`] if any other intent for the same
+    /// `(chain_id, submitter, nonce)` is still in a blocking state (`Prepared`,
+    /// `HandedOffToExternalWallet`, `WalletRejected`, `ReconcilingOnChain`, or
+    /// `BroadcastConfirmed`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError`] on validation failure, duplicate ID, active nonce conflict, or I/O error.
+    pub fn record_prepared(
+        &self,
+        mut record: SigningIntentRecord,
+    ) -> Result<SigningIntentRecord, JournalError> {
+        validate_record(&record)?;
+        record.status = SigningIntentStatus::Prepared;
+
+        let write_txn = self.begin_immediate_write()?;
+        {
+            let mut table = write_txn
+                .open_table(SIGNING_INTENTS_TABLE)
+                .map_err(|e| JournalError::Storage(format!("open table failed: {e}")))?;
+
+            if table
+                .get(record.intent_id.as_str())
+                .map_err(|e| JournalError::Storage(format!("get failed: {e}")))?
+                .is_some()
+            {
+                return Err(JournalError::DuplicateIntent {
+                    intent_id: record.intent_id,
+                });
+            }
+
+            // Enforce single unverified intent per `(chain_id, submitter, nonce)` atomically.
+            let iter = table
+                .iter()
+                .map_err(|e| JournalError::Storage(format!("iter failed: {e}")))?;
+            for entry in iter {
+                let (_, raw_val) =
+                    entry.map_err(|e| JournalError::Storage(format!("iter entry failed: {e}")))?;
+                let existing: SigningIntentRecord = serde_json::from_slice(raw_val.value())
+                    .map_err(|e| JournalError::Codec(format!("corrupt journal entry: {e}")))?;
+                if existing.chain_id == record.chain_id
+                    && existing.nonce == record.nonce
+                    && normalized_hex_eq(&existing.submitter, &record.submitter)
+                    && existing.status.blocks_retry()
+                {
+                    return Err(JournalError::DoubleBroadcastBlocked {
+                        intent_id: existing.intent_id,
+                        reason: format!(
+                            "chain {} submitter {} nonce #{} already locked in state {:?}; reconcile on-chain before retry",
+                            record.chain_id, record.submitter, record.nonce, existing.status
+                        ),
+                    });
+                }
+            }
+
+            let encoded = serde_json::to_vec(&record)
+                .map_err(|e| JournalError::Codec(format!("encode failed: {e}")))?;
+            let _ = table
+                .insert(record.intent_id.as_str(), encoded.as_slice())
+                .map_err(|e| JournalError::Storage(format!("insert failed: {e}")))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| JournalError::Storage(format!("commit failed: {e}")))?;
+        Ok(record)
+    }
+
+    /// Transitions a `Prepared` intent to `HandedOffToExternalWallet` with `Durability::Immediate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::NotFound`] or [`JournalError::InvalidTransition`] if not `Prepared`.
+    pub fn record_handoff(
+        &self,
+        intent_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<SigningIntentRecord, JournalError> {
+        self.update_intent(intent_id, |rec| {
+            if rec.status != SigningIntentStatus::Prepared {
+                return Err(JournalError::InvalidTransition {
+                    from: rec.status,
+                    to: SigningIntentStatus::HandedOffToExternalWallet,
+                });
+            }
+            rec.status = SigningIntentStatus::HandedOffToExternalWallet;
+            rec.updated_at_unix_ms = now_unix_ms;
+            rec.last_note = Some(format!(
+                "Handed off to {} via {}.",
+                rec.wallet_name,
+                rec.transport.display_name()
+            ));
+            Ok(())
+        })
+    }
+
+    /// Records an external wallet rejection (`WalletRejected`). Note that retries remain **blocked**
+    /// until [`Self::reconcile_nonce_observation`] verifies on-chain that the nonce is unused!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError`] if the intent is missing or already terminal (`BroadcastConfirmed`).
+    pub fn record_wallet_rejected(
+        &self,
+        intent_id: &str,
+        now_unix_ms: u64,
+        reason: &str,
+    ) -> Result<SigningIntentRecord, JournalError> {
+        self.update_intent(intent_id, |rec| {
+            if !matches!(
+                rec.status,
+                SigningIntentStatus::HandedOffToExternalWallet
+                    | SigningIntentStatus::ReconcilingOnChain
+            ) {
+                return Err(JournalError::InvalidTransition {
+                    from: rec.status,
+                    to: SigningIntentStatus::WalletRejected,
+                });
+            }
+            rec.status = SigningIntentStatus::WalletRejected;
+            rec.updated_at_unix_ms = now_unix_ms;
+            rec.last_note = Some(format!(
+                "Wallet rejected ({reason}); awaiting on-chain nonce reconciliation before retry."
+            ));
+            Ok(())
+        })
+    }
+
+    /// Moves an active intent into `ReconcilingOnChain` (e.g., on foreground return or cold restart).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError`] if missing or already terminal.
+    pub fn begin_reconciliation(
+        &self,
+        intent_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<SigningIntentRecord, JournalError> {
+        self.update_intent(intent_id, |rec| {
+            if !matches!(
+                rec.status,
+                SigningIntentStatus::Prepared
+                    | SigningIntentStatus::HandedOffToExternalWallet
+                    | SigningIntentStatus::WalletRejected
+                    | SigningIntentStatus::ReconcilingOnChain
+            ) {
+                return Err(JournalError::InvalidTransition {
+                    from: rec.status,
+                    to: SigningIntentStatus::ReconcilingOnChain,
+                });
+            }
+            rec.status = SigningIntentStatus::ReconcilingOnChain;
+            rec.updated_at_unix_ms = now_unix_ms;
+            rec.last_note = Some(String::from(
+                "Reconciling on-chain nonce / Safe execution status via eRPC.",
+            ));
+            Ok(())
+        })
+    }
+
+    /// Atomically evaluates [`reconcile_nonce_observation`] and persists the resulting state with
+    /// `Durability::Immediate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::NotFound`] or storage/codec errors.
+    pub fn reconcile_nonce_observation(
+        &self,
+        intent_id: &str,
+        obs: &NonceObservation,
+    ) -> Result<(SigningIntentRecord, ReconciliationOutcome), JournalError> {
+        let write_txn = self.begin_immediate_write()?;
+        let (record, outcome) = {
+            let mut table = write_txn
+                .open_table(SIGNING_INTENTS_TABLE)
+                .map_err(|e| JournalError::Storage(format!("open table failed: {e}")))?;
+            let raw = table
+                .get(intent_id)
+                .map_err(|e| JournalError::Storage(format!("get failed: {e}")))?
+                .ok_or_else(|| JournalError::NotFound {
+                    intent_id: String::from(intent_id),
+                })?;
+            let mut rec: SigningIntentRecord = serde_json::from_slice(raw.value())
+                .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
+            drop(raw);
+
+            let outcome = reconcile_nonce_observation(&rec, obs);
+            apply_reconciliation_outcome(&mut rec, &outcome, obs.now_unix_ms);
+
+            let encoded = serde_json::to_vec(&rec)
+                .map_err(|e| JournalError::Codec(format!("encode failed: {e}")))?;
+            let _ = table
+                .insert(intent_id, encoded.as_slice())
+                .map_err(|e| JournalError::Storage(format!("insert failed: {e}")))?;
+            (rec, outcome)
+        };
+        write_txn
+            .commit()
+            .map_err(|e| JournalError::Storage(format!("commit failed: {e}")))?;
+        Ok((record, outcome))
+    }
+
+    /// Moves a multi-sig intent into [`SigningIntentStatus::CollectingSignatures`] (`k < n`) or
+    /// [`SigningIntentStatus::ThresholdMet`] (`k >= n`) with `Durability::Immediate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::InvalidTransition`] if the intent is terminal or `threshold == 0`.
+    pub fn record_multisig_progress(
+        &self,
+        intent_id: &str,
+        signed_count: u8,
+        threshold: u8,
+        shelf_life_unix_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<SigningIntentRecord, JournalError> {
+        if threshold == 0 {
+            return Err(JournalError::InvalidRecord(String::from(
+                "multi-sig threshold must be >= 1",
+            )));
+        }
+        let target = if signed_count >= threshold {
+            SigningIntentStatus::ThresholdMet {
+                signed_count,
+                threshold,
+            }
+        } else {
+            SigningIntentStatus::CollectingSignatures {
+                signed_count,
+                threshold,
+                shelf_life_unix_ms,
+            }
+        };
+        self.update_intent(intent_id, |rec| {
+            if !rec.status.is_pending() {
+                return Err(JournalError::InvalidTransition {
+                    from: rec.status,
+                    to: target,
+                });
+            }
+            rec.status = target;
+            rec.updated_at_unix_ms = now_unix_ms;
+            rec.last_note = Some(target.plain_english_label());
+            Ok(())
+        })
+    }
+
+    /// Marks an intent with a specific plain-English ambiguous or multi-sig lifecycle status
+    /// (refused if already confirmed on-chain!).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::InvalidTransition`] if already [`SigningIntentStatus::BroadcastConfirmed`].
+    pub fn set_status_note(
+        &self,
+        intent_id: &str,
+        target: SigningIntentStatus,
+        now_unix_ms: u64,
+    ) -> Result<SigningIntentRecord, JournalError> {
+        self.update_intent(intent_id, |rec| {
+            if rec.status == SigningIntentStatus::BroadcastConfirmed {
+                return Err(JournalError::InvalidTransition {
+                    from: rec.status,
+                    to: target,
+                });
+            }
+            rec.status = target;
+            rec.updated_at_unix_ms = now_unix_ms;
+            rec.last_note = Some(target.plain_english_label());
+            Ok(())
+        })
+    }
+
+    /// Marks an intent explicitly as `Expired` (refused if already `BroadcastConfirmed`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError`] if missing or already confirmed on-chain.
+    pub fn mark_expired(
+        &self,
+        intent_id: &str,
+        now_unix_ms: u64,
+        reason: &str,
+    ) -> Result<SigningIntentRecord, JournalError> {
+        self.update_intent(intent_id, |rec| {
+            if rec.status == SigningIntentStatus::BroadcastConfirmed {
+                return Err(JournalError::InvalidTransition {
+                    from: rec.status,
+                    to: SigningIntentStatus::Expired,
+                });
+            }
+            rec.status = SigningIntentStatus::Expired;
+            rec.updated_at_unix_ms = now_unix_ms;
+            rec.last_note = Some(String::from(reason));
+            Ok(())
+        })
+    }
+
+    /// Verifies fail-closed whether `intent_id` is safe to retry / re-export.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::DoubleBroadcastBlocked`] whenever the intent is still in any
+    /// unverified or already-broadcast state.
+    pub fn assert_safe_to_retry(&self, intent_id: &str) -> Result<(), JournalError> {
+        let Some(rec) = self.get_intent(intent_id)? else {
+            return Err(JournalError::NotFound {
+                intent_id: String::from(intent_id),
+            });
+        };
+        if rec.status.is_safe_to_retry() {
+            Ok(())
+        } else {
+            Err(JournalError::DoubleBroadcastBlocked {
+                intent_id: rec.intent_id,
+                reason: format!(
+                    "intent is in state {:?}; only AbandonedSafeToRetry permits retrying nonce #{}",
+                    rec.status, rec.nonce
+                ),
+            })
+        }
+    }
+
+    /// Fetches a single [`SigningIntentRecord`] by `intent_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::Storage`] or [`JournalError::Codec`] on read failure.
+    pub fn get_intent(&self, intent_id: &str) -> Result<Option<SigningIntentRecord>, JournalError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| JournalError::Storage(format!("begin_read failed: {e}")))?;
+        let table = read_txn
+            .open_table(SIGNING_INTENTS_TABLE)
+            .map_err(|e| JournalError::Storage(format!("open table failed: {e}")))?;
+        let Some(raw) = table
+            .get(intent_id)
+            .map_err(|e| JournalError::Storage(format!("get failed: {e}")))?
+        else {
+            return Ok(None);
+        };
+        let rec = serde_json::from_slice(raw.value())
+            .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
+        Ok(Some(rec))
+    }
+
+    /// Lists all pending (non-terminal) signing intents ordered by `created_at_unix_ms` ascending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::Storage`] or [`JournalError::Codec`] on read failure.
+    pub fn list_pending_intents(&self) -> Result<Vec<SigningIntentRecord>, JournalError> {
+        let mut all = self.list_all_intents()?;
+        all.retain(|r| r.status.is_pending());
+        Ok(all)
+    }
+
+    /// Lists every persisted signing intent ordered deterministically by `(created_at_unix_ms, intent_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::Storage`] or [`JournalError::Codec`] on read failure.
+    pub fn list_all_intents(&self) -> Result<Vec<SigningIntentRecord>, JournalError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| JournalError::Storage(format!("begin_read failed: {e}")))?;
+        let table = read_txn
+            .open_table(SIGNING_INTENTS_TABLE)
+            .map_err(|e| JournalError::Storage(format!("open table failed: {e}")))?;
+        let iter = table
+            .iter()
+            .map_err(|e| JournalError::Storage(format!("iter failed: {e}")))?;
+        let mut out = Vec::new();
+        for entry in iter {
+            let (_, val) =
+                entry.map_err(|e| JournalError::Storage(format!("iter entry failed: {e}")))?;
+            let rec: SigningIntentRecord = serde_json::from_slice(val.value())
+                .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
+            out.push(rec);
+        }
+        out.sort_by(|a, b| {
+            a.created_at_unix_ms
+                .cmp(&b.created_at_unix_ms)
+                .then_with(|| a.intent_id.cmp(&b.intent_id))
+        });
+        Ok(out)
+    }
+
+    fn update_intent<F>(
+        &self,
+        intent_id: &str,
+        mutate: F,
+    ) -> Result<SigningIntentRecord, JournalError>
+    where
+        F: FnOnce(&mut SigningIntentRecord) -> Result<(), JournalError>,
+    {
+        let write_txn = self.begin_immediate_write()?;
+        let rec = {
+            let mut table = write_txn
+                .open_table(SIGNING_INTENTS_TABLE)
+                .map_err(|e| JournalError::Storage(format!("open table failed: {e}")))?;
+            let raw = table
+                .get(intent_id)
+                .map_err(|e| JournalError::Storage(format!("get failed: {e}")))?
+                .ok_or_else(|| JournalError::NotFound {
+                    intent_id: String::from(intent_id),
+                })?;
+            let mut rec: SigningIntentRecord = serde_json::from_slice(raw.value())
+                .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
+            drop(raw);
+
+            mutate(&mut rec)?;
+
+            let encoded = serde_json::to_vec(&rec)
+                .map_err(|e| JournalError::Codec(format!("encode failed: {e}")))?;
+            let _ = table
+                .insert(intent_id, encoded.as_slice())
+                .map_err(|e| JournalError::Storage(format!("insert failed: {e}")))?;
+            rec
+        };
+        write_txn
+            .commit()
+            .map_err(|e| JournalError::Storage(format!("commit failed: {e}")))?;
+        Ok(rec)
+    }
+}

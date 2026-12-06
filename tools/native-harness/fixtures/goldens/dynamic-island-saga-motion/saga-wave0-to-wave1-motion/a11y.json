@@ -1,0 +1,58 @@
+{
+  "snapshot_id": "s0000000a",
+  "platform": "synthetic",
+  "viewport_width": 390.0,
+  "viewport_height": 280.0,
+  "nodes": [
+    {
+      "element_token": "s0000000a:1",
+      "identifier": "hpm.island.saga-activity",
+      "role": "region",
+      "label": "Cross-Chain Bridge Saga Live Activity",
+      "value": "100% WAVE 1 READY ON BASE",
+      "parent_token": null,
+      "depth": 1,
+      "bounds": {
+        "x": 20.0,
+        "y": 44.0,
+        "width": 350.0,
+        "height": 132.0
+      },
+      "state": {
+        "enabled": true,
+        "focused": false,
+        "interactive": false
+      },
+      "contrast": {
+        "foreground_hex": "#FBF7F1",
+        "background_hex": "#100D14",
+        "is_large_or_non_text": false
+      }
+    },
+    {
+      "element_token": "s0000000a:2",
+      "identifier": "hpm.island.open-phase-b-btn",
+      "role": "button",
+      "label": "Open Phase B Approval",
+      "value": null,
+      "parent_token": null,
+      "depth": 1,
+      "bounds": {
+        "x": 20.0,
+        "y": 206.0,
+        "width": 350.0,
+        "height": 48.0
+      },
+      "state": {
+        "enabled": true,
+        "focused": false,
+        "interactive": true
+      },
+      "contrast": {
+        "foreground_hex": "#0E060C",
+        "background_hex": "#FA9073",
+        "is_large_or_non_text": false
+      }
+    }
+  ]
+}

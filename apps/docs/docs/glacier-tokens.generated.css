@@ -2,7 +2,7 @@
 :root {
   --gl-canvas: light-dark(oklch(0.952 0.016 76), oklch(0.170 0.022 334));
   --gl-surface: light-dark(oklch(0.990 0.005 76), oklch(0.214 0.026 334));
-  --gl-raised: light-dark(oklch(1.000 0.000 0), oklch(0.256 0.028 334));
+  --gl-raised: light-dark(oklch(0.997 0.002 76), oklch(0.256 0.028 334));
   --gl-well: light-dark(oklch(0.926 0.018 70), oklch(0.138 0.020 334));
   --gl-ink: light-dark(oklch(0.185 0.024 332), oklch(0.962 0.010 74));
   --gl-ink-2: light-dark(oklch(0.410 0.024 336), oklch(0.794 0.018 355));
@@ -11,11 +11,11 @@
   --gl-line-control: light-dark(oklch(0.562 0.024 338), oklch(0.568 0.026 342));
   --gl-ring-hair: light-dark(oklch(0.185 0.024 332 / 0.10), oklch(0.962 0.010 74 / 0.12));
   --gl-glacier: light-dark(oklch(0.310 0.082 338), oklch(0.760 0.135 36));
-  --gl-glacier-field: light-dark(oklch(0.208 0.038 329), oklch(0.200 0.039 327));
+  --gl-glacier-field: light-dark(oklch(0.208 0.038 329), oklch(0.278 0.050 338));
   --gl-on-glacier: light-dark(oklch(0.980 0.009 76), oklch(0.978 0.008 76));
-  --gl-signal-core: light-dark(oklch(0.795 0.115 34), oklch(0.840 0.115 218));
-  --gl-signal-ink: light-dark(oklch(0.460 0.148 30), oklch(0.742 0.095 240));
-  --gl-signal-wash: light-dark(oklch(0.938 0.030 38), oklch(0.278 0.050 338));
+  --gl-signal-core: light-dark(oklch(0.800 0.090 222), oklch(0.840 0.115 218));
+  --gl-signal-ink: light-dark(oklch(0.465 0.110 244), oklch(0.742 0.095 240));
+  --gl-signal-wash: light-dark(oklch(0.935 0.032 232), oklch(0.285 0.045 225));
   --gl-on-signal: light-dark(var(--gl-ink), var(--gl-well));
   --gl-lagoon-wash: light-dark(oklch(0.942 0.028 178), oklch(0.272 0.040 185));
   --gl-lagoon-ink: light-dark(oklch(0.450 0.078 180), oklch(0.775 0.110 174));
@@ -35,6 +35,10 @@
   --gl-slate-mark: light-dark(oklch(0.518 0.032 336), oklch(0.632 0.030 338));
   --gl-cvd-gain-mark: light-dark(oklch(0.382 0.064 215), oklch(0.605 0.095 200));
   --gl-cvd-loss-mark: light-dark(oklch(0.610 0.142 58), oklch(0.862 0.115 75));
-  --gl-cta-bg: var(--gl-glacier);
-  --gl-cta-fg: light-dark(var(--gl-on-glacier), var(--gl-canvas));
+  --gl-action: light-dark(var(--gl-glacier), var(--gl-ink));
+  --gl-on-action: light-dark(var(--gl-on-glacier), var(--gl-canvas));
+  --gl-hcl-keyword: light-dark(var(--gl-glacier), oklch(0.880 0.045 338));
+  --gl-accent-system: light-dark(var(--gl-glacier), var(--gl-signal-ink));
+  --gl-cta-bg: light-dark(var(--gl-action), var(--gl-ink));
+  --gl-cta-fg: light-dark(var(--gl-on-action), var(--gl-canvas));
 }

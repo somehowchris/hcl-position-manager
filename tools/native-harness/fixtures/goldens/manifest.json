@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0.0",
+  "updated_at_utc": "2026-12-05T23:58:58Z",
+  "entries": {
+    "dynamic-island-saga-motion/saga-wave0-to-wave1-motion": {
+      "png_path": "dynamic-island-saga-motion/saga-wave0-to-wave1-motion/baseline.png",
+      "png_sha256": "5c50cef6dc835f7beeebed6fe00f1e1a7af56ecee88ff5aa4f3c73ae4b7472b7",
+      "a11y_path": "dynamic-island-saga-motion/saga-wave0-to-wave1-motion/a11y.json",
+      "a11y_sha256": "5a00c3f587c55d2620e8e0f2deff8f13a26de7fcaa000660e71bcdb170e33ff7"
+    },
+    "review-desk-verdict/clean-verdict-light": {
+      "png_path": "review-desk-verdict/clean-verdict-light/baseline.png",
+      "png_sha256": "2bd6f0fe27d2d30e9d24de3e1caa9ff728268987a112b4effa03a1c1f7431b40",
+      "a11y_path": "review-desk-verdict/clean-verdict-light/a11y.json",
+      "a11y_sha256": "41c749ed0ee75c7762acae1dbb205e27a572dbdf49f915e35d4edb7f13850b80"
+    },
+    "review-desk-verdict/dark-mode-clean-verdict": {
+      "png_path": "review-desk-verdict/dark-mode-clean-verdict/baseline.png",
+      "png_sha256": "5a11c7f96374bb0300087ffe9bf471d402ad6b0b6faa1ea0f641cea1bea812a7",
+      "a11y_path": "review-desk-verdict/dark-mode-clean-verdict/a11y.json",
+      "a11y_sha256": "65b1931c5a39a21b36e42ac74b2cdc7b8cf557c4a521fc2a6187d27b5d04ce05"
+    },
+    "review-desk-verdict/hazard-slab-blocked": {
+      "png_path": "review-desk-verdict/hazard-slab-blocked/baseline.png",
+      "png_sha256": "8c2670428f5a4413c90fe0f34b0acc483abb529cc142426b1391ff908d801b40",
+      "a11y_path": "review-desk-verdict/hazard-slab-blocked/a11y.json",
+      "a11y_sha256": "19f1b6d589d251dbffdaf0e46f2067b97958f6f447c379a25fcbc68d10761d45"
+    },
+    "watchos-sentinel-shield/sentinel-armed": {
+      "png_path": "watchos-sentinel-shield/sentinel-armed/baseline.png",
+      "png_sha256": "f20f77154cc980d2b200c2b2633b225e4a42e694cadcc34f67924497a1f2f9c9",
+      "a11y_path": "watchos-sentinel-shield/sentinel-armed/a11y.json",
+      "a11y_sha256": "2462ef63ccfbaebf50c48a426aec106cc587ee1311567d02054fbf92ac8bc413"
+    },
+    "watchos-sentinel-shield/sentinel-triaged-handoff": {
+      "png_path": "watchos-sentinel-shield/sentinel-triaged-handoff/baseline.png",
+      "png_sha256": "40ac693c05044536a5127173790edb968f71c92679f62263d3a4898c0c7ac82c",
+      "a11y_path": "watchos-sentinel-shield/sentinel-triaged-handoff/a11y.json",
+      "a11y_sha256": "a687d536509a8a854bb76f1328cb391beaf9e5312ff063d4231a33816fbff08e"
+    }
+  }
+}

@@ -774,7 +774,7 @@ fn extract_readme_lead(path: &Path) -> String {
 /// Short plain-language summary per crate for the generated pages, condensed from each crate's
 /// README lead. Crates missing here fall back to their README lead.
 /// Each entry must be one sentence with no colon, so it is also a valid frontmatter description.
-const CRATE_SUMMARIES: [(&str, &str); 25] = [
+const CRATE_SUMMARIES: [(&str, &str); 26] = [
     (
         "hpm-accounting",
         "Nested position accounting, Accounting NAV and Realizable Exit valuations, tax lots, and historical returns.",
@@ -782,6 +782,10 @@ const CRATE_SUMMARIES: [(&str, &str); 25] = [
     (
         "hpm-api",
         "Axum HTTP, SSE, and WebSocket server with an OpenAPI 3.1 spec, backing the Glacier Ledger web UI.",
+    ),
+    (
+        "hpm-app-core",
+        "Shared sans-IO native application core with view-model slices, fail-closed signing gate, HCL intel, and durable intent journal.",
     ),
     (
         "hpm-bridge",
@@ -931,7 +935,13 @@ const CRATE_LAYERS: [(&str, &[&str]); 4] = [
     ),
     (
         "Runtime, API and CLI",
-        &["hpm-runtime", "hpm-api", "hpm-wasm", "hpm-cli"],
+        &[
+            "hpm-runtime",
+            "hpm-api",
+            "hpm-wasm",
+            "hpm-app-core",
+            "hpm-cli",
+        ],
     ),
 ];
 

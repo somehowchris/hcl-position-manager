@@ -1,0 +1,1066 @@
+name: Native Apps — Cross-Platform Build, Harness & Visual Diff CI
+
+# Multi-platform native build, accessibility/visual-diff test harness, and PR visual attachment
+# pipeline for HCL Position Manager (hpm) across Linux, macOS (incl. iOS & watchOS simulators),
+# Windows, and Android (ADR-031 / SPEC-18).
+#
+# Security & hygiene invariants:
+# - Minimal top-level permissions (`contents: read`); elevated PR comment / preview-branch
+#   permissions are isolated strictly to `visual-diff-summary` and degrade gracefully on fork PRs.
+# - Every third-party GitHub Action is pinned to an immutable 40-char commit SHA with version tag.
+# - Zero embedded signing or wallet private keys (`INV-CLI-06`): release signing secrets exist
+#   strictly inside protected GitHub Environments and are decoded only into ephemeral `$RUNNER_TEMP`.
+# - Automatically runs deterministic harness + self-test verification today (green on PRs immediately)
+#   and activates native desktop/mobile/watch app builds as `apps/desktop/`, `apps/apple/`, and
+#   `apps/android/` land.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+    tags:
+      - "native-v*"
+  workflow_dispatch:
+    inputs:
+      platform_filter:
+        description: "Optional platform slice to run (default: all)"
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - linux
+          - macos
+          - windows
+          - ios-watchos
+          - android
+          - release
+      update_visual_baselines:
+        description: "Dry-run visual baseline regeneration (uploads staged baselines artifact; never pushes)"
+        required: false
+        default: false
+        type: boolean
+      inject_fault_selftest:
+        description: "Optional fault injection for testing PR visual-diff reporting on workflow_dispatch"
+        required: false
+        default: none
+        type: choice
+        options:
+          - none
+          - visual-shift
+          - color-drift
+          - a11y-label
+          - a11y-target-size
+          - frame-jank
+          - all
+      release_dry_run:
+        description: "Run release packaging skeleton dry-run (Job 4)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-apps-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  HPM_HARNESS_MANIFEST: tools/native-harness/Cargo.toml
+  HPM_HARNESS_SUITE: tools/native-harness/fixtures/suites/glacier-core.toml
+  HPM_HARNESS_GOLDENS: tools/native-harness/fixtures/goldens
+
+jobs:
+  # ================================================================================================
+  # Job 1 — Harness Build, Unit Tests & Live Visual-Diff Self-Test (Linux, macOS, Windows)
+  # ================================================================================================
+  harness-desktop-matrix:
+    name: Native Harness & Desktop (${{ matrix.platform_label }})
+    if: >-
+      !startsWith(github.ref, 'refs/tags/native-v') &&
+      (github.event_name != 'workflow_dispatch' ||
+       inputs.platform_filter == 'all' ||
+       inputs.platform_filter == 'linux' ||
+       inputs.platform_filter == 'macos' ||
+       inputs.platform_filter == 'windows')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform_key: linux
+            os: ubuntu-latest
+            platform_label: linux-desktop
+            doctor_platform: linux
+            native_driver: linux
+            app_dir: apps/desktop
+          - platform_key: macos
+            os: macos-15
+            platform_label: macos-desktop
+            doctor_platform: macos
+            native_driver: macos
+            app_dir: apps/apple
+          - platform_key: windows
+            os: windows-latest
+            platform_label: windows-desktop
+            doctor_platform: windows
+            native_driver: windows
+            app_dir: apps/desktop
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (v6)
+        with:
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain (1.100.0)
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          components: rustfmt, clippy
+
+      - name: Setup Python 3.14 (Cross-Platform Verification Helpers)
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0 (v6)
+        with:
+          python-version: "3.14"
+
+      - name: Restore Rust Build Cache (tools/native-harness)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2)
+        with:
+          workspaces: tools/native-harness
+          shared-key: native-harness-${{ runner.os }}
+
+      - name: Bootstrap Headless Linux Display & AT-SPI2 Bus
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/native-ci/setup-linux-display.sh --start
+
+      - name: Check Harness Rust Formatting
+        if: matrix.platform_key == 'linux'
+        shell: bash
+        run: cargo fmt --manifest-path "${HPM_HARNESS_MANIFEST}" --check
+
+      - name: Run Strict Clippy on Native Harness (Zero Warnings)
+        shell: bash
+        run: cargo clippy --manifest-path "${HPM_HARNESS_MANIFEST}" --all-targets --locked -- -D warnings
+
+      - name: Run Native Harness Unit & Integration Tests
+        shell: bash
+        run: cargo test --manifest-path "${HPM_HARNESS_MANIFEST}" --locked
+
+      - name: Build hpm-native-harness Binary
+        shell: bash
+        run: cargo build --manifest-path "${HPM_HARNESS_MANIFEST}" --locked
+
+      - name: Enforce INV-CLI-06 Zero-Custody & Banned-Crate Isolation (ADR-031 §7)
+        if: matrix.platform_key == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BANNED_REGEX='^(hpm-exec|alloy-signer-local|eth-keystore|secp256k1|alloy-signer-ledger|alloy-signer-trezor|alloy-signer-aws|alloy-signer-gcp|coins-bip32|coins-bip39|yubihsm|ethers|op-revm|rhai|alloy)$'
+          check_manifest() {
+            local manifest="$1"
+            echo "Auditing dependency graph for zero custody/banned crates: ${manifest}"
+            local hits
+            hits="$(cargo tree --manifest-path "${manifest}" --all-features --target all -e all --locked --prefix none --format '{p}' \
+              | awk '{print $1}' | sort -u | grep -E "${BANNED_REGEX}" || true)"
+            if [[ -n "${hits}" ]]; then
+              echo "ERROR: INV-CLI-06 violation in ${manifest} — forbidden custody/banned crate(s) found:" >&2
+              echo "${hits}" >&2
+              exit 1
+            fi
+          }
+          check_manifest "${HPM_HARNESS_MANIFEST}"
+          for optional_manifest in apps/desktop/Cargo.toml integrations/hpm-app-ffi/Cargo.toml; do
+            if [[ -f "${optional_manifest}" ]]; then
+              check_manifest "${optional_manifest}"
+            fi
+          done
+          echo "OK: INV-CLI-06 native zero-custody & banned-crate isolation verified."
+
+      - name: Verify Committed Golden Baselines & SHA-256 Manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/native-ci/check-golden-baselines.sh --goldens "${HPM_HARNESS_GOLDENS}"
+
+      - name: Probe Host Native Test Capabilities (doctor)
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXT=""
+          [[ "${RUNNER_OS}" == "Windows" ]] && EXT=".exe"
+          HARNESS_BIN="tools/native-harness/target/debug/hpm-native-harness${EXT}"
+          OUT_DIR="native-ci-artifacts/${{ matrix.platform_label }}"
+          mkdir -p "${OUT_DIR}"
+          "${HARNESS_BIN}" doctor --format json --platform "${{ matrix.doctor_platform }}" \
+            | tee "${OUT_DIR}/doctor.json"
+
+      - name: Detect & Build Native Desktop App Target (if present)
+        id: detect-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_DIR="${{ matrix.app_dir }}"
+          if [[ "${{ matrix.platform_key }}" == "macos" ]] && [[ -d "${APP_DIR}" ]] && \
+             { compgen -G "${APP_DIR}/*.xcodeproj" >/dev/null || compgen -G "${APP_DIR}/*.xcworkspace" >/dev/null || [[ -f "${APP_DIR}/project.yml" ]] || [[ -f "${APP_DIR}/Packages/HpmGlacierKit/Package.swift" ]]; }; then
+            echo "app_present=true" >> "${GITHUB_OUTPUT}"
+            echo "Detected Apple native desktop project under ${APP_DIR}."
+            xcodebuild -version
+            swift --version
+            if [[ -f "${APP_DIR}/Packages/HpmGlacierKit/Package.swift" ]]; then
+              swift test --package-path "${APP_DIR}/Packages/HpmGlacierKit"
+            fi
+            if [[ -f "${APP_DIR}/project.yml" ]]; then
+              if ! command -v xcodegen >/dev/null 2>&1; then
+                HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet xcodegen
+              fi
+              (cd "${APP_DIR}" && xcodegen generate)
+              git diff --exit-code "${APP_DIR}/Config"
+              xcodebuild \
+                -project "${APP_DIR}/HpmGlacier.xcodeproj" \
+                -scheme HpmMacOS \
+                -configuration Debug \
+                -destination 'platform=macOS' \
+                CODE_SIGNING_ALLOWED=NO \
+                build
+              rm -rf "${APP_DIR}/HpmGlacier.xcodeproj"
+            fi
+          elif [[ "${{ matrix.platform_key }}" != "macos" ]] && [[ -f "${APP_DIR}/Cargo.toml" ]]; then
+            echo "app_present=true" >> "${GITHUB_OUTPUT}"
+            echo "Detected Rust native desktop workspace under ${APP_DIR}; building & testing..."
+            cargo build --manifest-path "${APP_DIR}/Cargo.toml" --locked
+            cargo test --manifest-path "${APP_DIR}/Cargo.toml" --workspace --locked
+            if [[ "${{ matrix.platform_key }}" == "linux" ]]; then
+              OUT_DIR="native-ci-artifacts/${{ matrix.platform_label }}/desktop-shots"
+              mkdir -p "${OUT_DIR}"
+              HPM_TEST_FIXTURE_MODE=1 "${APP_DIR}/target/debug/hpm-desktop" --headless-snapshot "${OUT_DIR}"
+            fi
+          else
+            echo "app_present=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice title=Native app target pending::${APP_DIR} is not present yet; running full harness visual/a11y verification suite."
+          fi
+
+      - name: Execute Deterministic Visual, A11y & Motion Suite
+        id: harness-suite
+        shell: bash
+        env:
+          INJECT_FAULT: ${{ github.event_name == 'workflow_dispatch' && inputs.inject_fault_selftest || 'none' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          EXT=""
+          [[ "${RUNNER_OS}" == "Windows" ]] && EXT=".exe"
+          HARNESS_BIN="tools/native-harness/target/debug/hpm-native-harness${EXT}"
+          OUT_DIR="native-ci-artifacts/${{ matrix.platform_label }}"
+          mkdir -p "${OUT_DIR}"
+
+          DRIVER="synthetic"
+          SUITE="${HPM_HARNESS_SUITE}"
+          if [[ "${{ steps.detect-app.outputs.app_present }}" == "true" ]] && \
+             [[ -f "${{ matrix.app_dir }}/tests/native-suite.toml" ]]; then
+            DRIVER="${{ matrix.native_driver }}"
+            SUITE="${{ matrix.app_dir }}/tests/native-suite.toml"
+          fi
+
+          set +e
+          "${HARNESS_BIN}" run \
+            --suite "${SUITE}" \
+            --driver "${DRIVER}" \
+            --platform-label "${{ matrix.platform_label }}" \
+            --goldens "${HPM_HARNESS_GOLDENS}" \
+            --out "${OUT_DIR}" \
+            --inject-fault "${INJECT_FAULT}" \
+            --git-sha "${HEAD_SHA}" \
+            --format json | tee "${OUT_DIR}/run-stdout.json"
+          SUITE_EXIT=${PIPESTATUS[0]}
+          set -e
+
+          echo "suite_exit=${SUITE_EXIT}" >> "${GITHUB_OUTPUT}"
+          test -s "${OUT_DIR}/report.json"
+          test -s "${OUT_DIR}/trace.html"
+          echo "Harness suite exited with code ${SUITE_EXIT} (0=pass, 2=visual/a11y/motion diff, 3=missing golden)."
+
+      - name: Live Visual-Diff & A11y Regression Self-Test (Fault Injection)
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          EXT=""
+          [[ "${RUNNER_OS}" == "Windows" ]] && EXT=".exe"
+          HARNESS_BIN="tools/native-harness/target/debug/hpm-native-harness${EXT}"
+          SELF_OUT="native-ci-selftest/${{ matrix.platform_label }}"
+          mkdir -p "${SELF_OUT}"
+
+          set +e
+          "${HARNESS_BIN}" run \
+            --suite "${HPM_HARNESS_SUITE}" \
+            --driver synthetic \
+            --platform-label "${{ matrix.platform_label }}-selftest" \
+            --goldens "${HPM_HARNESS_GOLDENS}" \
+            --out "${SELF_OUT}" \
+            --inject-fault all \
+            --git-sha "${HEAD_SHA}" \
+            --format json >/dev/null
+          RC=$?
+          set -e
+
+          if [[ "${RC}" -ne 2 ]]; then
+            echo "ERROR: Expected fault-injection self-test exit code 2, got ${RC}" >&2
+            exit 1
+          fi
+
+          PY_BIN="python3"
+          if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import sys" >/dev/null 2>&1; then
+            PY_BIN="python"
+          fi
+          "${PY_BIN}" - "${SELF_OUT}" <<'PYEOF'
+          import json, sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          report = json.loads((root / "report.json").read_text(encoding="utf-8"))
+          assert report.get("visual_changes_detected") is True, "expected visual_changes_detected=true"
+          assert report.get("a11y_regressions_detected") is True, "expected a11y_regressions_detected=true"
+          assert report.get("motion_regressions_detected") is True, "expected motion_regressions_detected=true"
+          assert (root / report.get("html_report_path", "trace.html")).is_file(), "missing trace.html"
+
+          png_magic = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+          required_png_keys = ("baseline_png", "actual_png", "diff_heatmap_png", "side_by_side_png")
+          verified_quads = 0
+          for sc in report.get("scenarios", []):
+              for step in sc.get("steps", []):
+                  arts = step.get("artifacts", {})
+                  if all(arts.get(k) for k in required_png_keys):
+                      for k in required_png_keys:
+                          p = root / str(arts[k]).replace("\\", "/")
+                          assert p.is_file(), f"missing diff PNG: {p}"
+                          assert p.read_bytes().startswith(png_magic), f"invalid PNG header: {p}"
+                      verified_quads += 1
+          assert verified_quads >= 1, "expected at least one complete 4-PNG visual diff bundle"
+          print(f"OK: Fault-injection self-test verified ({verified_quads} complete 4-PNG visual diff bundles + trace.html).")
+          PYEOF
+
+      - name: Dry-Run Visual Baseline Update Staging (workflow_dispatch only)
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          inputs.update_visual_baselines == true &&
+          matrix.platform_key == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/native-ci/check-golden-baselines.sh \
+            --dry-run-update \
+            --harness-bin tools/native-harness/target/debug/hpm-native-harness \
+            --suite "${HPM_HARNESS_SUITE}" \
+            --goldens "${HPM_HARNESS_GOLDENS}" \
+            --stage-out staged-golden-baselines
+
+      - name: Upload Proposed Golden Baselines (Dry-Run Artifact)
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          inputs.update_visual_baselines == true &&
+          matrix.platform_key == 'linux'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0 (v6)
+        with:
+          name: proposed-golden-baselines-dryrun
+          path: staged-golden-baselines
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload Platform Visual Report & Interactive HTML Trace Artifact
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0 (v6)
+        with:
+          name: native-report-${{ matrix.platform_label }}
+          path: native-ci-artifacts/${{ matrix.platform_label }}
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Stop Headless Linux Display Services
+        if: always() && runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/native-ci/setup-linux-display.sh --stop || true
+
+      - name: Enforce Harness Suite Status
+        if: steps.harness-suite.outputs.suite_exit != '0'
+        shell: bash
+        run: |
+          echo "::error title=Native visual/a11y regression (${{ matrix.platform_label }})::hpm-native-harness exited with code ${{ steps.harness-suite.outputs.suite_exit }}. Inspect the uploaded HTML trace artifact and PR visual summary."
+          exit "${{ steps.harness-suite.outputs.suite_exit }}"
+
+  # ================================================================================================
+  # Job 2a — Mobile & Watch Simulator Matrix: iOS + watchOS Companion (macos-15)
+  # ================================================================================================
+  mobile-apple-simulators:
+    name: Mobile & Watch Simulators (iOS + watchOS on macos-15)
+    if: >-
+      !startsWith(github.ref, 'refs/tags/native-v') &&
+      (github.event_name != 'workflow_dispatch' ||
+       inputs.platform_filter == 'all' ||
+       inputs.platform_filter == 'ios-watchos')
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (v6)
+        with:
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain (1.100.0)
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+
+      - name: Restore Rust Build Cache (tools/native-harness)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2)
+        with:
+          workspaces: tools/native-harness
+          shared-key: native-harness-${{ runner.os }}
+
+      - name: Build hpm-native-harness Binary
+        shell: bash
+        run: cargo build --manifest-path "${HPM_HARNESS_MANIFEST}" --locked
+
+      - name: Boot Deterministic iOS & watchOS Companion Simulators
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/native-ci/setup-apple-simulators.sh \
+            --appearance light \
+            --content-size L \
+            --increase-contrast disabled \
+            --reduce-motion 1
+
+      - name: Probe Apple Simulator & Harness Readiness (doctor)
+        shell: bash
+        run: |
+          set -euo pipefail
+          HARNESS_BIN="tools/native-harness/target/debug/hpm-native-harness"
+          mkdir -p native-ci-artifacts/ios-simulator native-ci-artifacts/watchos-simulator
+          "${HARNESS_BIN}" doctor --format json --platform ios \
+            | tee native-ci-artifacts/ios-simulator/doctor.json
+          "${HARNESS_BIN}" doctor --format json --platform watchos \
+            | tee native-ci-artifacts/watchos-simulator/doctor.json
+
+      - name: Detect & Build Apple iOS/watchOS Targets (if apps/apple exists)
+        id: detect-apple
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -d "apps/apple" ]] && \
+             { compgen -G "apps/apple/*.xcworkspace" >/dev/null || compgen -G "apps/apple/*.xcodeproj" >/dev/null || [[ -f "apps/apple/project.yml" ]]; }; then
+            echo "apple_present=true" >> "${GITHUB_OUTPUT}"
+            echo "Detected apps/apple project; building watchOS + iOS targets (sim UDID: ${HPM_IOS_SIM_UDID:-none})."
+            xcodebuild -version
+            if [[ -f "integrations/hpm-app-ffi/Cargo.toml" ]]; then
+              cargo build --manifest-path integrations/hpm-app-ffi/Cargo.toml --locked --lib --no-default-features
+            fi
+            if [[ -f "apps/apple/project.yml" ]] && ! compgen -G "apps/apple/*.xcodeproj" >/dev/null; then
+              if ! command -v xcodegen >/dev/null 2>&1; then
+                HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet xcodegen
+              fi
+              (cd apps/apple && xcodegen generate)
+              git diff --exit-code apps/apple/Config
+            fi
+            xcodebuild \
+              -project apps/apple/HpmGlacier.xcodeproj \
+              -scheme HpmWatchApp \
+              -configuration Debug \
+              -destination 'generic/platform=watchOS Simulator' \
+              CODE_SIGNING_ALLOWED=NO \
+              build
+            if [[ -n "${HPM_IOS_SIM_UDID:-}" ]]; then
+              xcodebuild \
+                -project apps/apple/HpmGlacier.xcodeproj \
+                -scheme HpmIOS \
+                -configuration Debug \
+                -destination "platform=iOS Simulator,id=${HPM_IOS_SIM_UDID}" \
+                CODE_SIGNING_ALLOWED=NO \
+                test
+            else
+              xcodebuild \
+                -project apps/apple/HpmGlacier.xcodeproj \
+                -scheme HpmIOS \
+                -configuration Debug \
+                -destination 'generic/platform=iOS Simulator' \
+                CODE_SIGNING_ALLOWED=NO \
+                build
+            fi
+            rm -rf apps/apple/HpmGlacier.xcodeproj
+          else
+            echo "apple_present=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice title=Apple iOS/watchOS app pending::apps/apple/ is not present yet; running deterministic simulator status-bar probe + harness verification."
+          fi
+
+      - name: Run iOS & watchOS Deterministic Harness Verification
+        id: apple-suite
+        shell: bash
+        env:
+          INJECT_FAULT: ${{ github.event_name == 'workflow_dispatch' && inputs.inject_fault_selftest || 'none' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          HARNESS_BIN="tools/native-harness/target/debug/hpm-native-harness"
+
+          # Capture deterministic booted iOS simulator screenshot to verify status_bar override
+          if [[ -n "${HPM_IOS_SIM_UDID:-}" ]]; then
+            xcrun simctl io "${HPM_IOS_SIM_UDID}" screenshot \
+              native-ci-artifacts/ios-simulator/sim-booted-probe.png || true
+          fi
+
+          IOS_DRIVER="synthetic"
+          IOS_SUITE="${HPM_HARNESS_SUITE}"
+          WATCH_DRIVER="synthetic"
+          WATCH_SUITE="${HPM_HARNESS_SUITE}"
+          if [[ "${{ steps.detect-apple.outputs.apple_present }}" == "true" ]] && \
+             [[ -f "apps/apple/tests/ios-suite.toml" ]]; then
+            IOS_DRIVER="ios"
+            IOS_SUITE="apps/apple/tests/ios-suite.toml"
+          fi
+          if [[ "${{ steps.detect-apple.outputs.apple_present }}" == "true" ]] && \
+             [[ -f "apps/apple/tests/watchos-suite.toml" ]]; then
+            WATCH_DRIVER="watchos"
+            WATCH_SUITE="apps/apple/tests/watchos-suite.toml"
+          fi
+
+          set +e
+          "${HARNESS_BIN}" run \
+            --suite "${IOS_SUITE}" \
+            --driver "${IOS_DRIVER}" \
+            --platform-label ios-simulator \
+            --goldens "${HPM_HARNESS_GOLDENS}" \
+            --out native-ci-artifacts/ios-simulator \
+            --inject-fault "${INJECT_FAULT}" \
+            --git-sha "${HEAD_SHA}" \
+            --format json | tee native-ci-artifacts/ios-simulator/run-stdout.json
+          IOS_RC=${PIPESTATUS[0]}
+
+          "${HARNESS_BIN}" run \
+            --suite "${WATCH_SUITE}" \
+            --driver "${WATCH_DRIVER}" \
+            --platform-label watchos-simulator \
+            --goldens "${HPM_HARNESS_GOLDENS}" \
+            --out native-ci-artifacts/watchos-simulator \
+            --inject-fault "${INJECT_FAULT}" \
+            --git-sha "${HEAD_SHA}" \
+            --format json | tee native-ci-artifacts/watchos-simulator/run-stdout.json
+          WATCH_RC=${PIPESTATUS[0]}
+          set -e
+
+          COMBINED_RC=0
+          [[ "${IOS_RC}" -ne 0 ]] && COMBINED_RC="${IOS_RC}"
+          [[ "${WATCH_RC}" -ne 0 ]] && [[ "${COMBINED_RC}" -eq 0 ]] && COMBINED_RC="${WATCH_RC}"
+          echo "suite_exit=${COMBINED_RC}" >> "${GITHUB_OUTPUT}"
+          test -s native-ci-artifacts/ios-simulator/report.json
+          test -s native-ci-artifacts/watchos-simulator/report.json
+
+      - name: Upload iOS Simulator Report & HTML Trace Artifact
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0 (v6)
+        with:
+          name: native-report-ios-simulator
+          path: native-ci-artifacts/ios-simulator
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload watchOS Simulator Report & HTML Trace Artifact
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0 (v6)
+        with:
+          name: native-report-watchos-simulator
+          path: native-ci-artifacts/watchos-simulator
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Shut Down Apple Simulators
+        if: always()
+        shell: bash
+        run: bash scripts/native-ci/setup-apple-simulators.sh --shutdown || true
+
+      - name: Enforce Apple Simulator Suite Status
+        if: steps.apple-suite.outputs.suite_exit != '0'
+        shell: bash
+        run: |
+          echo "::error title=Apple simulator regression::iOS/watchOS harness exited with code ${{ steps.apple-suite.outputs.suite_exit }}."
+          exit "${{ steps.apple-suite.outputs.suite_exit }}"
+
+  # ================================================================================================
+  # Job 2b — Mobile Emulator Matrix: Android SDK / AVD / Demo Mode (ubuntu-latest)
+  # ================================================================================================
+  mobile-android-emulator:
+    name: Mobile Emulator (Android on ubuntu-latest)
+    if: >-
+      !startsWith(github.ref, 'refs/tags/native-v') &&
+      (github.event_name != 'workflow_dispatch' ||
+       inputs.platform_filter == 'all' ||
+       inputs.platform_filter == 'android')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (v6)
+        with:
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain (1.100.0)
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+
+      - name: Restore Rust Build Cache (tools/native-harness)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2)
+        with:
+          workspaces: tools/native-harness
+          shared-key: native-harness-${{ runner.os }}
+
+      - name: Restore Android AVD & Gradle Cache (if apps/android exists)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (v6)
+        with:
+          path: |
+            ~/.android/avd
+            ~/.gradle/caches
+          key: android-avd-api35-${{ runner.os }}-${{ hashFiles('apps/android/gradle/libs.versions.toml', 'scripts/native-ci/setup-android-emulator.sh') }}
+          restore-keys: |
+            android-avd-api35-${{ runner.os }}-
+
+      - name: Build hpm-native-harness Binary
+        shell: bash
+        run: cargo build --manifest-path "${HPM_HARNESS_MANIFEST}" --locked
+
+      - name: Detect Android App Target & Configure Deterministic Emulator / Demo Mode
+        id: detect-android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ANDROID_PRESENT=false
+          REQUIRE_EMU=0
+          if [[ -f "apps/android/gradlew" ]] || [[ -f "apps/android/build.gradle.kts" ]]; then
+            ANDROID_PRESENT=true
+            [[ -r /dev/kvm && -w /dev/kvm ]] && REQUIRE_EMU=1
+          fi
+          echo "android_present=${ANDROID_PRESENT}" >> "${GITHUB_OUTPUT}"
+
+          # Only boot full AVD when apps/android/ exists (keeps PRs fast & green today while probing SDK)
+          if [[ "${ANDROID_PRESENT}" == "true" ]]; then
+            bash scripts/native-ci/setup-android-emulator.sh \
+              --api-level 35 \
+              --theme light \
+              --font-scale 1.0 \
+              --require-emulator "${REQUIRE_EMU}"
+            if [[ -f "integrations/hpm-app-ffi/Cargo.toml" ]]; then
+              cargo build --manifest-path integrations/hpm-app-ffi/Cargo.toml --locked
+            fi
+            if [[ -x "apps/android/gradlew" ]]; then
+              (cd apps/android && JAVA_HOME="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}" ./gradlew assembleDebug testDebugUnitTest --no-daemon)
+            elif command -v gradle >/dev/null 2>&1; then
+              (cd apps/android && JAVA_HOME="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}" gradle wrapper --gradle-version 8.13 --no-daemon && JAVA_HOME="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}" ./gradlew assembleDebug testDebugUnitTest --no-daemon)
+              rm -f apps/android/gradlew apps/android/gradlew.bat apps/android/gradle/wrapper/gradle-wrapper.jar
+            fi
+          else
+            bash scripts/native-ci/setup-android-emulator.sh --dry-run
+            echo "::notice title=Android app target pending::apps/android/ is not present yet; running deterministic Android harness verification."
+          fi
+
+      - name: Probe Android Readiness (doctor) & Execute Harness Suite
+        id: android-suite
+        shell: bash
+        env:
+          INJECT_FAULT: ${{ github.event_name == 'workflow_dispatch' && inputs.inject_fault_selftest || 'none' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          HARNESS_BIN="tools/native-harness/target/debug/hpm-native-harness"
+          OUT_DIR="native-ci-artifacts/android-emulator"
+          mkdir -p "${OUT_DIR}"
+
+          "${HARNESS_BIN}" doctor --format json --platform android \
+            | tee "${OUT_DIR}/doctor.json"
+
+          DRIVER="synthetic"
+          SUITE="${HPM_HARNESS_SUITE}"
+          if [[ "${{ steps.detect-android.outputs.android_present }}" == "true" ]] && \
+             [[ "${HPM_ANDROID_EMU_READY:-false}" == "true" ]] && \
+             [[ -f "apps/android/tests/android-suite.toml" ]]; then
+            DRIVER="android"
+            SUITE="apps/android/tests/android-suite.toml"
+          fi
+
+          set +e
+          "${HARNESS_BIN}" run \
+            --suite "${SUITE}" \
+            --driver "${DRIVER}" \
+            --platform-label android-emulator \
+            --goldens "${HPM_HARNESS_GOLDENS}" \
+            --out "${OUT_DIR}" \
+            --inject-fault "${INJECT_FAULT}" \
+            --git-sha "${HEAD_SHA}" \
+            --format json | tee "${OUT_DIR}/run-stdout.json"
+          RC=${PIPESTATUS[0]}
+          set -e
+
+          echo "suite_exit=${RC}" >> "${GITHUB_OUTPUT}"
+          test -s "${OUT_DIR}/report.json"
+          test -s "${OUT_DIR}/trace.html"
+
+      - name: Upload Android Emulator Report & HTML Trace Artifact
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0 (v6)
+        with:
+          name: native-report-android-emulator
+          path: native-ci-artifacts/android-emulator
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Stop Android Emulator (if started)
+        if: always()
+        shell: bash
+        run: bash scripts/native-ci/setup-android-emulator.sh --stop || true
+
+      - name: Enforce Android Suite Status
+        if: steps.android-suite.outputs.suite_exit != '0'
+        shell: bash
+        run: |
+          echo "::error title=Android harness regression::Android harness exited with code ${{ steps.android-suite.outputs.suite_exit }}."
+          exit "${{ steps.android-suite.outputs.suite_exit }}"
+
+  # ================================================================================================
+  # Job 3 — Visual Diff Aggregator & Fork-Safe PR Attachment Publisher
+  # ================================================================================================
+  visual-diff-summary:
+    name: Visual Diff Aggregator & PR Preview Publisher
+    needs:
+      - harness-desktop-matrix
+      - mobile-apple-simulators
+      - mobile-android-emulator
+    if: >-
+      always() && !cancelled() &&
+      !startsWith(github.ref, 'refs/tags/native-v') &&
+      !(github.event_name == 'workflow_dispatch' && inputs.platform_filter == 'release')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (v6)
+        with:
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain (1.100.0)
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+
+      - name: Restore Rust Build Cache (tools/native-harness)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 (v2)
+        with:
+          workspaces: tools/native-harness
+          shared-key: native-harness-${{ runner.os }}
+
+      - name: Setup Node 22 (Zero-Dep Sticky PR Comment Manager)
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0 (v6)
+        with:
+          node-version: "22"
+
+      - name: Build hpm-native-harness Binary
+        shell: bash
+        run: cargo build --manifest-path "${HPM_HARNESS_MANIFEST}" --locked
+
+      - name: Download All Platform Native Report Artifacts
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0 (v6)
+        with:
+          pattern: native-report-*
+          path: downloaded-reports
+          merge-multiple: false
+
+      - name: Aggregate Reports, Publish Fork-Safe Diff Previews & Upsert Sticky PR Comment
+        id: aggregate
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          HARNESS_BIN="tools/native-harness/target/debug/hpm-native-harness"
+          OUT_DIR="visual-summary"
+          mkdir -p "${OUT_DIR}"
+
+          mapfile -t REPORTS < <(find downloaded-reports -type f -name 'report.json' | sort)
+          if [[ "${#REPORTS[@]}" -eq 0 ]]; then
+            echo "::warning title=No native reports found::No platform report.json artifacts were downloaded."
+            echo "reports_found=0" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "reports_found=${#REPORTS[@]}" >> "${GITHUB_OUTPUT}"
+          echo "Aggregating ${#REPORTS[@]} platform reports: ${REPORTS[*]}"
+
+          # Pass 1: Build attachments-manifest.json & initial artifact-link Markdown
+          "${HARNESS_BIN}" pr-summary \
+            --reports "${REPORTS[@]}" \
+            --out-md "${OUT_DIR}/pr-summary-initial.md" \
+            --out-manifest "${OUT_DIR}/attachments-manifest.json" \
+            --run-url "${RUN_URL}" \
+            --comment-marker "<!-- hpm-native-visual-diff -->" \
+            --max-inline-diffs 12
+
+          # Publish diff PNGs onto isolated single-commit orphan branch (or degrade cleanly on forks)
+          PR_KEY="${PR_NUMBER:-run-${GITHUB_RUN_ID}}"
+          bash scripts/native-ci/publish-visual-diffs.sh \
+            --manifest "${OUT_DIR}/attachments-manifest.json" \
+            --pr-number "${PR_KEY}" \
+            --run-id "${GITHUB_RUN_ID}" \
+            --sha "${HEAD_SHA}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --branch hpm-visual-diffs \
+            --retention-days 14 \
+            --max-prs 50 \
+            --is-fork "${IS_FORK}" \
+            --output-map "${OUT_DIR}/published-urls.json"
+
+          PUB_MODE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mode"])' "${OUT_DIR}/published-urls.json")"
+          BASE_RAW_URL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["base_raw_url"])' "${OUT_DIR}/published-urls.json")"
+          echo "publish_mode=${PUB_MODE}" >> "${GITHUB_OUTPUT}"
+
+          # Pass 2: Re-render Markdown with live inline <img> URLs when orphan publish succeeded
+          if [[ "${PUB_MODE}" == "published" ]] && [[ -n "${BASE_RAW_URL}" ]]; then
+            "${HARNESS_BIN}" pr-summary \
+              --reports "${REPORTS[@]}" \
+              --out-md "${OUT_DIR}/pr-summary.md" \
+              --out-manifest "${OUT_DIR}/attachments-manifest.json" \
+              --image-base-url "${BASE_RAW_URL}" \
+              --run-url "${RUN_URL}" \
+              --comment-marker "<!-- hpm-native-visual-diff -->" \
+              --max-inline-diffs 12
+          else
+            cp "${OUT_DIR}/pr-summary-initial.md" "${OUT_DIR}/pr-summary.md"
+          fi
+
+          # Upsert single sticky PR comment & append summary to $GITHUB_STEP_SUMMARY
+          COMMENT_ARGS=(
+            --summary-md "${OUT_DIR}/pr-summary.md"
+            --manifest "${OUT_DIR}/attachments-manifest.json"
+            --published-map "${OUT_DIR}/published-urls.json"
+            --repo "${GITHUB_REPOSITORY}"
+            --run-id "${GITHUB_RUN_ID}"
+            --head-sha "${HEAD_SHA}"
+            --is-fork "${IS_FORK}"
+            --output-md "${OUT_DIR}/final-comment.md"
+          )
+          if [[ -n "${PR_NUMBER}" ]]; then
+            COMMENT_ARGS+=(--pr-number "${PR_NUMBER}")
+          fi
+          node scripts/native-ci/upsert-pr-comment.mjs "${COMMENT_ARGS[@]}"
+
+          # Record regression status for final gate step
+          ANY_FAIL="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if d.get("any_failure") or d.get("visual_changes_detected") or d.get("a11y_regressions_detected") or d.get("motion_regressions_detected") else "false")' "${OUT_DIR}/attachments-manifest.json")"
+          echo "any_regression=${ANY_FAIL}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload Unified Visual Summary Bundle
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0 (v6)
+        with:
+          name: native-visual-summary
+          path: visual-summary
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Enforce Aggregated Visual, A11y & Matrix Gate
+        shell: bash
+        env:
+          DESKTOP_RESULT: ${{ needs.harness-desktop-matrix.result }}
+          APPLE_RESULT: ${{ needs.mobile-apple-simulators.result }}
+          ANDROID_RESULT: ${{ needs.mobile-android-emulator.result }}
+          ANY_REGRESSION: ${{ steps.aggregate.outputs.any_regression }}
+        run: |
+          set -euo pipefail
+          if [[ "${ANY_REGRESSION}" == "true" ]]; then
+            echo "::error title=Native visual/a11y regressions detected::One or more native checks reported unapproved visual, accessibility, or motion regressions. Review the sticky PR comment and HTML trace artifacts."
+            exit 2
+          fi
+          for res_name in DESKTOP_RESULT APPLE_RESULT ANDROID_RESULT; do
+            val="${!res_name}"
+            if [[ "${val}" == "failure" ]]; then
+              echo "::error title=Upstream native CI job failed::${res_name}=${val}"
+              exit 1
+            fi
+          done
+          echo "All native visual, accessibility, and cross-platform harness gates PASSED."
+
+  # ================================================================================================
+  # Job 4 — Release / Signed Native Artifact Packaging (Tags `native-v*` or workflow_dispatch)
+  # ================================================================================================
+  release-package:
+    name: Release Package & Signing Hooks (${{ matrix.target }})
+    if: >-
+      startsWith(github.ref, 'refs/tags/native-v') ||
+      (github.event_name == 'workflow_dispatch' &&
+       (inputs.release_dry_run == true || inputs.platform_filter == 'release'))
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    environment: ${{ matrix.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-appimage-deb
+            os: ubuntu-latest
+            environment: native-release-linux
+            app_dir: apps/desktop
+            artifact_formats: "AppImage, .deb"
+          - target: macos-universal-dmg
+            os: macos-15
+            environment: native-release-macos
+            app_dir: apps/apple
+            artifact_formats: "universal .app, notarized .dmg"
+          - target: windows-msix-exe
+            os: windows-latest
+            environment: native-release-windows
+            app_dir: apps/desktop
+            artifact_formats: ".msix, signed .exe"
+          - target: ios-ipa
+            os: macos-15
+            environment: native-release-ios
+            app_dir: apps/apple
+            artifact_formats: ".xcarchive, signed .ipa (incl. watchOS companion)"
+          - target: android-aab
+            os: ubuntu-latest
+            environment: native-release-android
+            app_dir: apps/android
+            artifact_formats: "signed .aab"
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (v6)
+        with:
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain (1.100.0)
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+
+      - name: Setup Python 3.14 (Release Manifest & Checksums)
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0 (v6)
+        with:
+          python-version: "3.14"
+
+      - name: Stage & Sign Native Release Artifacts (Environment Secrets Only)
+        shell: bash
+        env:
+          TARGET_ID: ${{ matrix.target }}
+          APP_DIR: ${{ matrix.app_dir }}
+          ARTIFACT_FORMATS: ${{ matrix.artifact_formats }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/native-v') }}
+          # Code-signing credentials live strictly in protected GitHub Environments (never in git)
+          HAS_LINUX_SIGN_KEY: ${{ secrets.LINUX_SIGNING_KEY != '' }}
+          HAS_APPLE_MACOS_CERT: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 != '' && secrets.APPLE_NOTARY_KEY_P8 != '' }}
+          HAS_WINDOWS_SIGN_CERT: ${{ secrets.WINDOWS_CODESIGN_CERT_PFX != '' }}
+          HAS_APPLE_IOS_CERT: ${{ secrets.APPLE_DIST_CERT_P12 != '' && secrets.IOS_PROVISIONING_PROFILE_B64 != '' }}
+          HAS_ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_B64 != '' }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="release-dist/${TARGET_ID}"
+          mkdir -p "${OUT_DIR}"
+          EPHEMERAL_SIGN_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/hpm-sign-XXXXXX")"
+          chmod 0700 "${EPHEMERAL_SIGN_DIR}"
+          trap 'rm -rf "${EPHEMERAL_SIGN_DIR}"' EXIT
+
+          APP_EXISTS=false
+          case "${TARGET_ID}" in
+            linux-appimage-deb|windows-msix-exe)
+              [[ -f "${APP_DIR}/Cargo.toml" ]] && APP_EXISTS=true ;;
+            macos-universal-dmg|ios-ipa)
+              if [[ -d "${APP_DIR}" ]] && \
+                 { compgen -G "${APP_DIR}/*.xcodeproj" >/dev/null || compgen -G "${APP_DIR}/*.xcworkspace" >/dev/null; }; then
+                APP_EXISTS=true
+              fi ;;
+            android-aab)
+              [[ -f "${APP_DIR}/gradlew" ]] && APP_EXISTS=true ;;
+          esac
+
+          SIGNING_CONFIGURED=false
+          case "${TARGET_ID}" in
+            linux-appimage-deb)  SIGNING_CONFIGURED="${HAS_LINUX_SIGN_KEY}" ;;
+            macos-universal-dmg) SIGNING_CONFIGURED="${HAS_APPLE_MACOS_CERT}" ;;
+            windows-msix-exe)    SIGNING_CONFIGURED="${HAS_WINDOWS_SIGN_CERT}" ;;
+            ios-ipa)             SIGNING_CONFIGURED="${HAS_APPLE_IOS_CERT}" ;;
+            android-aab)         SIGNING_CONFIGURED="${HAS_ANDROID_KEYSTORE}" ;;
+          esac
+
+          if [[ "${APP_EXISTS}" == "false" ]]; then
+            echo "::notice title=Release packaging dry-run (${TARGET_ID})::${APP_DIR} is not present yet; emitting release readiness manifest for ${ARTIFACT_FORMATS}."
+          else
+            case "${TARGET_ID}" in
+              linux-appimage-deb)
+                cargo build --manifest-path "${APP_DIR}/Cargo.toml" --release --locked
+                # Packaging hooks (cargo-deb / linuxdeploy AppImage + GPG/Sigstore sign using Environment secret)
+                ;;
+              macos-universal-dmg)
+                # Universal macOS arm64+x86_64 archive + Developer ID codesign (--options runtime) + xcrun notarytool submit
+                echo "macOS universal .app/.dmg build & notarization hook armed (signing_configured=${SIGNING_CONFIGURED})."
+                ;;
+              windows-msix-exe)
+                cargo build --manifest-path "${APP_DIR}/Cargo.toml" --release --locked
+                # Packaging hooks (MakeAppx .msix + WiX/Inno .exe + signtool / Trusted Signing via Environment secret)
+                ;;
+              ios-ipa)
+                # xcodebuild archive + -exportArchive signed .ipa (incl. watchOS companion target) via ephemeral keychain
+                echo "iOS + watchOS .ipa archive & signing hook armed (signing_configured=${SIGNING_CONFIGURED})."
+                ;;
+              android-aab)
+                # ./gradlew bundleRelease + jarsigner/apksigner using ephemeral keystore in ${EPHEMERAL_SIGN_DIR}
+                echo "Android .aab release bundle & signing hook armed (signing_configured=${SIGNING_CONFIGURED})."
+                ;;
+            esac
+          fi
+
+          PY_BIN="python3"
+          if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import sys" >/dev/null 2>&1; then
+            PY_BIN="python"
+          fi
+          "${PY_BIN}" - "${OUT_DIR}/release-manifest.json" "${TARGET_ID}" "${APP_DIR}" "${ARTIFACT_FORMATS}" \
+            "${RELEASE_TAG}" "${APP_EXISTS}" "${SIGNING_CONFIGURED}" "${GITHUB_SHA}" <<'PYEOF'
+          import json, sys
+          out, target, app_dir, fmts, tag, app_exists, sign_cfg, sha = sys.argv[1:]
+          payload = {
+              "schema_version": "1.0.0",
+              "target": target,
+              "app_dir": app_dir,
+              "artifact_formats": [s.strip() for s in fmts.split(",")],
+              "release_ref": tag,
+              "git_sha": sha,
+              "app_present": app_exists == "true",
+              "signing_secrets_configured": sign_cfg == "true",
+              "zero_custody_invariant": "INV-CLI-06 (signing secrets are OS distribution certificates only; zero wallet custody keys)",
+          }
+          with open(out, "w", encoding="utf-8") as fh:
+              json.dump(payload, fh, indent=2, sort_keys=True)
+              fh.write("\n")
+          PYEOF
+
+          # Generate deterministic SHA256SUMS for every staged release artifact
+          (cd "${OUT_DIR}" && "${PY_BIN}" - <<'PYEOF'
+          import hashlib
+          from pathlib import Path
+          lines = []
+          for p in sorted(Path(".").iterdir()):
+              if p.is_file() and p.name != "SHA256SUMS":
+                  lines.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}")
+          Path("SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PYEOF
+          )
+
+      - name: Upload Release Stage Artifact (${{ matrix.target }})
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0 (v6)
+        with:
+          name: native-release-${{ matrix.target }}
+          path: release-dist/${{ matrix.target }}
+          retention-days: 30
+          if-no-files-found: error

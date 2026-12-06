@@ -1,0 +1,44 @@
+# Enforce LF line endings across all source and configuration files so
+# Windows runners (`core.autocrlf=true`) match `rustfmt` and deterministic digests.
+* text=auto eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.mdx text eol=lf
+*.py text eol=lf
+*.swift text eol=lf
+*.metal text eol=lf
+*.plist text eol=lf
+*.entitlements text eol=lf
+*.kt text eol=lf
+*.kts text eol=lf
+*.xml text eol=lf
+*.properties text eol=lf
+*.css text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.hcl text eol=lf
+*.sol text eol=lf
+*.tla text eol=lf
+*.smt2 text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.png binary
+*.webp binary
+*.jpg binary
+*.jpeg binary
+*.ttf binary
+*.otf binary
+*.woff2 binary
+*.ico binary
+*.icns binary
+*.jar binary
+*.aar binary
+*.onnx binary

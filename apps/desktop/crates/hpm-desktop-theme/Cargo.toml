@@ -1,0 +1,11 @@
+[package]
+name = "hpm-desktop-theme"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Glacier Ledger ('Firn & Ice') 66-token native desktop theme, materials, offline Geist typography, and SPEC-16 spring physics"
+
+[lints]
+workspace = true

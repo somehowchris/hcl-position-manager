@@ -1,0 +1,25 @@
+# Standalone clippy configuration for tools/native-harness.
+# Mirrors root security & safety guardrails while accommodating multi-flag JSON report schemas.
+max-fn-params-bools = 2
+max-struct-bools = 5
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+allow-indexing-slicing-in-tests = false
+
+cognitive-complexity-threshold = 35
+too-many-arguments-threshold = 7
+too-many-lines-threshold = 380
+enum-variant-size-threshold = 128
+
+disallowed-types = [
+  { path = "std::sync::Mutex", reason = "Avoid poisoned mutex panics" },
+  { path = "std::sync::RwLock", reason = "Avoid poisoned rwlock panics" },
+  { path = "anyhow::Error", reason = "Use typed HarnessError enum" },
+]
+
+disallowed-methods = [
+  { path = "std::env::set_var", reason = "Unsound in multi-threaded Rust 2024 processes" },
+  { path = "std::env::remove_var", reason = "Unsound in multi-threaded Rust 2024 processes" },
+]
