@@ -1145,13 +1145,13 @@ class FixtureHpmCoreClient(
             )
 
             val fleetRows = listOf(
-                FleetPositionRow("pos_root_1", "Pendle PT-wstETH", "Pendle v4", "Base", "0x7c4e\u2026b4f2", "198,420.15 USDC", 19_842_015L, "199,110.00 USDC", "+612.40 USDC", 35, null, "hpm.status.succeeded", pinned = true),
-                FleetPositionRow("pos_root_2", "Aave v3 wstETH / USDC", "Aave v3", "Ethereum", "0x7c4e\u2026b4f2", "146,190.25 USDC", 14_619_025L, "146,612.10 USDC", "+388.10 USDC", 29, 21_400, "hpm.status.succeeded"),
-                FleetPositionRow("pos_root_3", "Morpho Gauntlet USDC", "Morpho Blue", "Arbitrum", "0xA1b2\u20269f0E", "84,300.00 USDC", 8_430_000L, "84,650.00 USDC", "+240.00 USDC", 41, 18_200, "hpm.status.caution", needsAttentionReason = "Utilization 94% — wider unwind gap"),
-                FleetPositionRow("pos_aero_4", "Aero CL WETH-USDC", "Aerodrome", "Base", "0x7c4e\u2026b4f2", "52,840.00 USDC", 5_284_000L, "53,410.00 USDC", "\u2212118.20 USDC", 107, null, "hpm.status.caution", needsAttentionReason = "Tick range boundary within 1.2%"),
-                FleetPositionRow("pos_op_5", "Velodrome sAMM LUSD", "Velodrome", "Optimism", "0xA1b2\u20269f0E", "31,210.50 USDC", 3_121_050L, "31,310.00 USDC", "+42.10 USDC", 32, null, "hpm.status.succeeded"),
-                FleetPositionRow("pos_arb_6", "GMX v2 GM ETH-USD", "GMX v2", "Arbitrum", "0x1111\u20262222", "18,950.00 USDC", 1_895_000L, "19,040.00 USDC", "+76.00 USDC", 47, null, "hpm.status.simulated"),
-                FleetPositionRow("pos_mak_7", "Makina Timelocked Vault", "Makina", "Ethereum", "0x7c4e\u2026b4f2", "Exit unavailable", 0L, "14,200.00 USDC", "0.00 USDC", 0, null, "hpm.status.incomplete", needsAttentionReason = "finalizationDelay 18h remaining", exitUnavailable = true),
+                FleetPositionRow("pos_root_1", "Pendle PT-wstETH", "Pendle v4", "Base", "0x7c4e\u2026b4f2", "198,420.15 USDC", 19_842_015L, "199,110.00 USDC", "+612.40 USDC", 35, 120, null, "hpm.status.succeeded", pinned = true),
+                FleetPositionRow("pos_root_2", "Aave v3 wstETH / USDC", "Aave v3", "Ethereum", "0x7c4e\u2026b4f2", "146,190.25 USDC", 14_619_025L, "146,612.10 USDC", "+388.10 USDC", 29, 120, 21_400, "hpm.status.succeeded"),
+                FleetPositionRow("pos_root_3", "Morpho Gauntlet USDC", "Morpho Blue", "Arbitrum", "0xA1b2\u20269f0E", "84,300.00 USDC", 8_430_000L, "84,650.00 USDC", "+240.00 USDC", 41, 120, 18_200, "hpm.status.caution", needsAttentionReason = "Utilization 94% — wider unwind gap"),
+                FleetPositionRow("pos_aero_4", "Aero CL WETH-USDC", "Aerodrome", "Base", "0x7c4e\u2026b4f2", "52,840.00 USDC", 5_284_000L, "53,410.00 USDC", "\u2212118.20 USDC", 107, 120, null, "hpm.status.caution", needsAttentionReason = "Tick range boundary within 1.2%"),
+                FleetPositionRow("pos_op_5", "Velodrome sAMM LUSD", "Velodrome", "Optimism", "0xA1b2\u20269f0E", "31,210.50 USDC", 3_121_050L, "31,310.00 USDC", "+42.10 USDC", 32, 120, null, "hpm.status.succeeded"),
+                FleetPositionRow("pos_arb_6", "GMX v2 GM ETH-USD", "GMX v2", "Arbitrum", "0x1111\u20262222", "18,950.00 USDC", 1_895_000L, "19,040.00 USDC", "+76.00 USDC", 47, 120, null, "hpm.status.simulated"),
+                FleetPositionRow("pos_mak_7", "Makina Timelocked Vault", "Makina", "Ethereum", "0x7c4e\u2026b4f2", "Exit unavailable", 0L, "14,200.00 USDC", "0.00 USDC", 0, 120, null, "hpm.status.incomplete", needsAttentionReason = "finalizationDelay 18h remaining", exitUnavailable = true),
             )
 
             val fleet = FleetSlice(

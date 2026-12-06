@@ -68,15 +68,33 @@ final class HpmIOSUITests: XCTestCase {
 
     func testHazardSlabReplacesVerdictBandAndBlocksSigning() {
         let app = launchApp(theme: "light", fixtureMode: "0")
-        let optionsMenu = app.buttons["Review options"]
-        if optionsMenu.waitForExistence(timeout: 5) {
+        let optionsMenu = app.buttons["Review options"].firstMatch
+        XCTAssertTrue(optionsMenu.waitForExistence(timeout: 5))
+        if optionsMenu.isHittable {
             optionsMenu.tap()
+        } else {
+            // iOS 26 Liquid Glass UIBarButtonItem menus can report hit point {-1, -1} despite a
+            // valid on-screen AX frame; tap the button's center coordinate directly.
+            optionsMenu.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         }
-        let hazardItem = app.buttons["Hazard"]
+        var hazardItem = app.buttons["Hazard"].firstMatch
+        if !hazardItem.waitForExistence(timeout: 3) {
+            let scenarioSubmenu = app.buttons["Scenario"].firstMatch
+            if scenarioSubmenu.waitForExistence(timeout: 2) {
+                scenarioSubmenu.tap()
+            }
+            hazardItem = app.buttons["Hazard"].firstMatch
+        }
         XCTAssertTrue(hazardItem.waitForExistence(timeout: 5))
-        hazardItem.tap()
-        XCTAssertTrue(app.descendants(matching: .any)["hpm.review.hazard-slab"].waitForExistence(timeout: 3))
-        XCTAssertFalse(app.buttons["hpm.review.export-cta"].isEnabled)
+        if hazardItem.isHittable {
+            hazardItem.tap()
+        } else {
+            hazardItem.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        XCTAssertTrue(app.descendants(matching: .any)["hpm.review.hazard-slab"].waitForExistence(timeout: 5))
+        let exportCta = app.buttons["hpm.review.export-cta"].firstMatch
+        XCTAssertTrue(exportCta.waitForExistence(timeout: 5))
+        XCTAssertFalse(exportCta.isEnabled)
     }
 
     func testCompactTabNavigationCoversAllSurfaces() {

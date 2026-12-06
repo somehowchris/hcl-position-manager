@@ -792,12 +792,13 @@ fun HoldToArmButton(
             .focusable(enabled = enabled)
             .pointerInput(enabled, fpChars, motionConfig.reducedMotion) {
                 if (!enabled) return@pointerInput
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    isHolding = true
-                    var completed = false
-                    coroutineScope {
-                        val animJob = launch {
+                coroutineScope {
+                    val gestureScope = this
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        isHolding = true
+                        var completed = false
+                        val animJob = gestureScope.launch {
                             holdProgress.snapTo(0f)
                             illuminatedCount = 0
                             if (motionConfig.reducedMotion) {
@@ -831,7 +832,7 @@ fun HoldToArmButton(
                         if (!completed) {
                             animJob.cancel()
                             illuminatedCount = 0
-                            launch {
+                            gestureScope.launch {
                                 // Early release springs back silently via GlacierMotion.Snappy
                                 holdProgress.animateTo(
                                     targetValue = 0f,
@@ -839,7 +840,7 @@ fun HoldToArmButton(
                                 )
                             }
                         } else {
-                            launch {
+                            gestureScope.launch {
                                 delay(160L)
                                 holdProgress.snapTo(0f)
                                 illuminatedCount = 0
@@ -2640,7 +2641,7 @@ fun SnapshotPinPill(
     val colors = LocalGlacierColors.current
     val type = LocalGlacierType.current
 
-    val (glyph, fg, underline, text) = when {
+    val (glyph, fg, underline, _, text) = when {
         isOffline -> SnapshotVisual(
             glyph = GlacierStatusGlyph.INCOMPLETE,
             fg = colors.garnetInk,

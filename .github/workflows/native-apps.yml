@@ -141,6 +141,7 @@ jobs:
           bash scripts/native-ci/setup-linux-display.sh --start
 
       - name: Check Harness Rust Formatting
+        if: matrix.platform_key == 'linux'
         shell: bash
         run: cargo fmt --manifest-path "${HPM_HARNESS_MANIFEST}" --check
 

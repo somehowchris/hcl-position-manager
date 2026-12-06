@@ -2897,3 +2897,114 @@ fn log_exit_gap_ruler_strata_microbar_pause_scope_onboarding_and_sentinel_verdic
         Some("\u{2022}\u{2022}\u{2022}\u{2022} USDC")
     );
 }
+
+fn request_sim_seq(core: &mut AppCore) -> Option<u64> {
+    core.dispatch(AppCommand::RequestSimulation)
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            AppEffect::SimulateStrategy { request_seq, .. } => Some(*request_seq),
+            _ => None,
+        })
+}
+
+fn clean_sim_payload(request_seq: u64, now: u64) -> Box<SimulationResultPayload> {
+    Box::new(SimulationResultPayload {
+        request_seq,
+        certificate: Some(sample_cert(now + 120_000, 120_000, 1_000)),
+        guard_checks: Vec::new(),
+        hazards: Vec::new(),
+        firn_mark_raw: 1_000_000,
+        ice_realizable_raw: 999_000,
+        joint_realizable_raw: None,
+        gap_bps: 10,
+        gas_cost_raw: 500,
+        protocol_exit_fees_raw: 500,
+        slippage_raw: 0,
+        unexplained_leak_raw: 0,
+    })
+}
+
+#[test]
+fn simulation_responses_rejected_unless_request_is_still_active() {
+    let mut core = AppCore::with_fixture_demo(TestHarnessConfig::fixture_default());
+    let now = core.snapshot().shell.now_unix_ms;
+
+    // 1. Unsolicited failure when active_sim_seq == None is rejected.
+    let initial_rev = core.revision();
+    let _ = core.dispatch(AppCommand::SimulationFailed {
+        request_seq: 1,
+        detail: String::from("unsolicited failure"),
+    });
+    assert_eq!(core.revision(), initial_rev);
+    assert!(core.sign_gate().is_ready());
+
+    // 2. Sim A superseded by B; wrong future seq ignored while B is active.
+    let seq_a = request_sim_seq(&mut core).expect("seq_a");
+    let seq_b = request_sim_seq(&mut core).expect("seq_b");
+    assert_ne!(seq_a, seq_b);
+
+    let rev_pending = core.revision();
+    let _ = core.dispatch(AppCommand::SimulationCompleted(clean_sim_payload(
+        seq_b.saturating_add(99),
+        now,
+    )));
+    assert_eq!(core.revision(), rev_pending);
+
+    // B finishes FIRST with a blocking hazard (clearing active_sim_seq = None).
+    let _ = core.dispatch(AppCommand::SimulationCompleted(Box::new(
+        SimulationResultPayload {
+            request_seq: seq_b,
+            certificate: None,
+            guard_checks: Vec::new(),
+            hazards: vec![HazardItem {
+                diag_code: String::from("E5010"),
+                title: String::from("Post-condition slippage violation"),
+                detail: String::from("Exit gap exceeded mandate cap"),
+                blocks_approval: true,
+            }],
+            firn_mark_raw: 1_000_000,
+            ice_realizable_raw: 900_000,
+            joint_realizable_raw: None,
+            gap_bps: 1_000,
+            gas_cost_raw: 500,
+            protocol_exit_fees_raw: 500,
+            slippage_raw: 99_000,
+            unexplained_leak_raw: 0,
+        },
+    )));
+    let rev_after_b = core.revision();
+    assert!(matches!(
+        core.sign_gate(),
+        SignGateState::BlockedByHazard { .. }
+    ));
+
+    // Late clean A arriving after B cleared active_sim_seq MUST NOT overwrite B's blocked gate.
+    let late_a = core.dispatch(AppCommand::SimulationCompleted(clean_sim_payload(
+        seq_a, now,
+    )));
+    assert_eq!(late_a.revision, rev_after_b);
+    assert_eq!(late_a.dirty.mask, 0);
+    assert!(matches!(
+        core.sign_gate(),
+        SignGateState::BlockedByHazard { .. }
+    ));
+
+    // 3. Sim C superseded by D; D succeeds cleanly, then late failed C MUST NOT erase D.
+    let seq_c = request_sim_seq(&mut core).expect("seq_c");
+    let seq_d = request_sim_seq(&mut core).expect("seq_d");
+    let _ = core.dispatch(AppCommand::SimulationCompleted(clean_sim_payload(
+        seq_d, now,
+    )));
+    let rev_after_d = core.revision();
+    assert!(core.sign_gate().is_ready());
+
+    let late_fail = core.dispatch(AppCommand::SimulationFailed {
+        request_seq: seq_c,
+        detail: String::from("stale cancelled sim C failed"),
+    });
+    assert_eq!(late_fail.revision, rev_after_d);
+    assert_eq!(late_fail.dirty.mask, 0);
+    assert!(core.sign_gate().is_ready());
+    assert!(core.snapshot().review.certificate.is_some());
+}

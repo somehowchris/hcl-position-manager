@@ -105,46 +105,55 @@ class UniFfiHpmCoreClient(
     private val bridge: HpmCoreBridge,
     private val fallbackDelegate: FixtureHpmCoreClient,
     private val json: Json = DefaultBridgeJson,
+    private val journalStore: SigningIntentJournalStore? = null,
 ) : HpmCoreClient, AutoCloseable {
 
     override val backendKind: String = "uniffi-native (${bridge.abiVersion})"
 
     override fun snapshot(): ViewModelSnapshot {
-        return runCatching {
-            val raw = bridge.snapshotJson()
-            json.decodeFromString<ViewModelSnapshot>(raw)
-        }.getOrElse { fallbackDelegate.snapshot() }
+        val raw = bridge.snapshotJson()
+        return RustWireAdapter.decodeSnapshot(raw, json)
     }
 
     override fun snapshotIfChanged(sinceRevision: Long): ViewModelSnapshot? {
-        return runCatching {
-            val raw = bridge.snapshotIfChangedJson(sinceRevision) ?: return null
-            json.decodeFromString<ViewModelSnapshot>(raw)
-        }.getOrElse { fallbackDelegate.snapshotIfChanged(sinceRevision) }
+        val raw = bridge.snapshotIfChangedJson(sinceRevision) ?: return null
+        return RustWireAdapter.decodeSnapshot(raw, json)
     }
 
     override fun dispatch(command: AppCommand): DispatchResult {
-        val cmdJson = json.encodeToString(command)
-        return runCatching {
-            val out = bridge.dispatchJson(cmdJson)
-            val snap = snapshot()
-            DispatchResult(
-                revision = out.revision,
-                sliceRevs = snap.sliceRevs,
-                effects = emptyList(),
-            )
-        }.getOrElse {
-            fallbackDelegate.dispatch(command)
+        val current = if (needsCurrentSnapshot(command)) snapshot() else null
+        val cmdJson = RustWireAdapter.encodeCommand(command, current, json)
+        val out = bridge.dispatchJson(cmdJson)
+        val snap = snapshot()
+        val effects = RustWireAdapter.decodeEffects(out.effectsJson, snap, json)
+        // Enforce NAT-004 write-ahead durability: persist unsigned intents BEFORE any platform
+        // wallet-launch consumer executes downstream effects.
+        for (effect in effects) {
+            if (effect is AppEffect.PersistSigningIntent) {
+                journalStore?.saveIntent(effect.intent)
+            }
         }
+        return DispatchResult(
+            revision = out.revision,
+            sliceRevs = snap.sliceRevs,
+            effects = effects,
+        )
+    }
+
+    private fun needsCurrentSnapshot(command: AppCommand): Boolean = when (command) {
+        AppCommand.ToggleHazardPreview,
+        is AppCommand.UpdateFleetFilter,
+        is AppCommand.InitiateSigningHandoff,
+        is AppCommand.ReconcileSigningIntent,
+        AppCommand.ClearSigningIntent,
+        is AppCommand.ConfirmHpmLinkSas,
+        -> true
+        else -> false
     }
 
     override fun analyzeHcl(source: String): List<HclDiagnostic> {
-        return runCatching {
-            val raw = bridge.analyzeHclJson(source)
-            json.decodeFromString<List<HclDiagnostic>>(raw)
-        }.getOrElse {
-            fallbackDelegate.analyzeHcl(source)
-        }
+        val raw = bridge.analyzeHclJson(source)
+        return RustWireAdapter.decodeHclAnalysisDiagnostics(raw, json)
     }
 
     override fun verifyHpmLinkEnvelope(
@@ -223,6 +232,7 @@ class UniFfiHpmCoreClient(
                 bridge = bridge,
                 fallbackDelegate = FixtureHpmCoreClient(config, journalStore),
                 json = json,
+                journalStore = journalStore,
             )
         }
     }

@@ -1544,10 +1544,72 @@ sealed interface AppCommand {
 @Serializable
 @JsonClassDiscriminator("effect")
 sealed interface AppEffect {
+    @Serializable @SerialName("persist_signing_intent")
+    data class PersistSigningIntent(val intent: SigningIntent) : AppEffect
+
     @Serializable @SerialName("launch_external_wallet")
     data class LaunchExternalWallet(
         val intent: SigningIntent,
         val deepLinkUri: String,
+    ) : AppEffect
+
+    @Serializable @SerialName("reconcile_nonce_on_chain")
+    data class ReconcileNonceOnChain(
+        val intentId: String,
+        val chainId: Long,
+        val submitter: String,
+        val nonce: Long,
+        val safeTxHash: String? = null,
+    ) : AppEffect
+
+    @Serializable @SerialName("cancel_request")
+    data class CancelRequest(val requestSeq: Long) : AppEffect
+
+    @Serializable @SerialName("simulate_strategy")
+    data class SimulateStrategy(
+        val requestSeq: Long,
+        val filePath: String,
+        val sourceBlake3Hex: String,
+    ) : AppEffect
+
+    @Serializable @SerialName("fetch_history_analytics")
+    data class FetchHistoryAnalytics(
+        val requestSeq: Long,
+        val address: String,
+        val windowDays: Int,
+    ) : AppEffect
+
+    @Serializable @SerialName("resync_sse_stream")
+    data class ResyncSseStream(val lastEventId: String? = null) : AppEffect
+
+    @Serializable @SerialName("request_wave1_resimulation")
+    data class RequestWave1Resimulation(
+        val sagaId: String,
+        val dstChainId: Long,
+        val dstBlockHash: String,
+        val actualDeliveredAmountRaw: String,
+    ) : AppEffect
+
+    @Serializable @SerialName("pause_policy_remote")
+    data class PausePolicyRemote(
+        val policyId: String,
+        val pauseTtlSecs: Long,
+    ) : AppEffect
+
+    @Serializable @SerialName("emit_companion_handoff")
+    data class EmitCompanionHandoff(
+        val activityType: String,
+        val entityId: String,
+    ) : AppEffect
+
+    @Serializable @SerialName("display_link_pairing_qr")
+    data class DisplayLinkPairingQr(val payloadJson: String) : AppEffect
+
+    @Serializable @SerialName("send_link_handoff")
+    data class SendLinkHandoff(
+        val sessionId: String,
+        val seq: Long,
+        val intentId: String,
     ) : AppEffect
 
     @Serializable @SerialName("update_live_signing_chip")

@@ -1078,11 +1078,8 @@ impl AppCore {
                 });
             }
             AppCommand::SimulationCompleted(payload) => {
-                if self
-                    .active_sim_seq
-                    .is_some_and(|expected| payload.request_seq < expected)
-                {
-                    // Drop superseded stale simulation response fail-closed!
+                if self.active_sim_seq != Some(payload.request_seq) {
+                    // Drop unsolicited or superseded stale simulation response fail-closed!
                     return DispatchOutput {
                         effects,
                         dirty,
@@ -1136,10 +1133,8 @@ impl AppCore {
                 request_seq,
                 detail,
             } => {
-                if self
-                    .active_sim_seq
-                    .is_some_and(|expected| request_seq < expected)
-                {
+                if self.active_sim_seq != Some(request_seq) {
+                    // Drop unsolicited or superseded stale simulation failure fail-closed!
                     return DispatchOutput {
                         effects,
                         dirty,

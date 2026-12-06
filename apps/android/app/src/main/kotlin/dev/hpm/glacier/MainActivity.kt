@@ -129,6 +129,9 @@ class MainActivity : ComponentActivity() {
                     LaunchedEffect(repository) {
                         repository.effects.collect { effect ->
                             when (effect) {
+                                is AppEffect.PersistSigningIntent -> {
+                                    repository.journalStore.saveIntent(effect.intent)
+                                }
                                 is AppEffect.LaunchExternalWallet -> {
                                     signingViewModel.launchExternalWalletIntent(
                                         context = this@MainActivity,
@@ -136,6 +139,19 @@ class MainActivity : ComponentActivity() {
                                         uriString = effect.deepLinkUri,
                                     )
                                 }
+                                is AppEffect.ReconcileNonceOnChain -> {
+                                    signingViewModel.openSheet()
+                                }
+                                is AppEffect.CancelRequest,
+                                is AppEffect.SimulateStrategy,
+                                is AppEffect.FetchHistoryAnalytics,
+                                is AppEffect.ResyncSseStream,
+                                is AppEffect.RequestWave1Resimulation,
+                                is AppEffect.PausePolicyRemote,
+                                is AppEffect.EmitCompanionHandoff,
+                                is AppEffect.DisplayLinkPairingQr,
+                                is AppEffect.SendLinkHandoff,
+                                -> Unit
                                 is AppEffect.UpdateLiveSigningChip -> {
                                     LiveProgressNotifier.postSigningHandoffChip(
                                         context = this@MainActivity,

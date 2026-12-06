@@ -226,14 +226,16 @@ struct IOSReviewScreen: View {
             for: .navigationBar
         )
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     store.dispatch(.togglePrivacy)
                 } label: {
                     Image(systemName: store.shell.privacyMode.isRedacted ? "eye.slash" : "eye")
                 }
                 .accessibilityLabel("Toggle privacy redaction")
+            }
 
+            ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Picker(
                         "Scenario",
@@ -246,6 +248,7 @@ struct IOSReviewScreen: View {
                             Text(preset.rawValue).tag(preset)
                         }
                     }
+                    .pickerStyle(.inline)
                     Divider()
                     Button(isExportDockFocused ? "Exit focus export dock" : "Focus export dock") {
                         isExportDockFocused.toggle()
