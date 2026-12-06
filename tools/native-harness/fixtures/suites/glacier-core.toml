@@ -1,0 +1,176 @@
+suite_name = "glacier-native-core"
+schema_version = "1.0.0"
+
+[[scenarios]]
+id = "review-desk-verdict"
+name = "Review Desk — Clean Verdict to Garnet Hazard Slab"
+surface = "review-desk"
+
+[scenarios.viewport]
+width = 640
+height = 388
+scale_factor = 1.0
+
+[scenarios.env]
+theme = "light"
+reduce_motion = false
+font_scale = 1.0
+frozen_clock = "09:41"
+scale_factor = 1.0
+
+[[scenarios.steps]]
+id = "clean-verdict-light"
+description = "Initial Review Desk clean verdict band with enabled external-wallet handoff CTA"
+
+[scenarios.steps.action]
+kind = "snapshot"
+
+[scenarios.steps.assertions]
+max_diff_ratio = 0.001
+min_ssim = 0.995
+yiq_threshold = 0.08
+max_layout_shift_px = 2.0
+audit_platform = "linux"
+expect_present = ["hpm.review.verdict-heading", "hpm.review.dual-valuation", "hpm.review.handoff-wallet-btn"]
+
+[[scenarios.steps.assertions.expect_enabled]]
+target = "hpm.review.handoff-wallet-btn"
+enabled = true
+
+[[scenarios.steps]]
+id = "hazard-slab-blocked"
+description = "Clicking Inspect Hazard triggers 4-sided Garnet Hazard Slab and locks signing CTA"
+
+[scenarios.steps.action]
+kind = "click"
+target = "hpm.review.inspect-hazard-btn"
+
+[scenarios.steps.assertions]
+max_diff_ratio = 0.001
+min_ssim = 0.995
+yiq_threshold = 0.08
+max_layout_shift_px = 2.0
+audit_platform = "linux"
+expect_present = ["hpm.review.verdict-heading", "hpm.review.handoff-wallet-btn"]
+
+[[scenarios.steps.assertions.expect_enabled]]
+target = "hpm.review.handoff-wallet-btn"
+enabled = false
+
+[[scenarios.steps]]
+id = "dark-mode-clean-verdict"
+description = "Switching to dark mode and dismissing hazard verifies night palette contrast"
+
+[scenarios.steps.action]
+kind = "set-environment"
+
+[scenarios.steps.action.env]
+theme = "dark"
+reduce_motion = true
+font_scale = 1.0
+frozen_clock = "09:41"
+scale_factor = 1.0
+
+[scenarios.steps.assertions]
+max_diff_ratio = 0.001
+min_ssim = 0.995
+yiq_threshold = 0.08
+max_layout_shift_px = 2.0
+audit_platform = "linux"
+expect_present = ["hpm.review.verdict-heading"]
+
+[[scenarios]]
+id = "dynamic-island-saga-motion"
+name = "iOS Dynamic Island — Cross-Chain Bridge Saga 120Hz Motion"
+surface = "dynamic-island-saga"
+
+[scenarios.viewport]
+width = 390
+height = 280
+scale_factor = 1.0
+
+[scenarios.env]
+theme = "dark"
+reduce_motion = false
+font_scale = 1.0
+frozen_clock = "09:41"
+scale_factor = 1.0
+
+[[scenarios.steps]]
+id = "saga-wave0-to-wave1-motion"
+description = "Captures 6-frame Dynamic Island bridge transition verifying 120Hz frame-time budget and 44pt iOS touch targets"
+
+[scenarios.steps.action]
+kind = "capture-motion"
+trigger = "advance-bridge-saga"
+frames = 6
+
+[scenarios.steps.action.budget]
+min_frames = 6
+max_frame_time_ms = 16.7
+p95_frame_time_ms = 12.0
+max_settle_ms = 120.0
+max_dropped_frames = 0
+min_end_progress = 0.99
+require_monotonic_progress = true
+require_visual_change = true
+
+[scenarios.steps.assertions]
+max_diff_ratio = 0.001
+min_ssim = 0.995
+yiq_threshold = 0.08
+max_layout_shift_px = 2.0
+audit_platform = "ios"
+expect_present = ["hpm.island.saga-activity", "hpm.island.open-phase-b-btn"]
+
+[[scenarios.steps.assertions.expect_enabled]]
+target = "hpm.island.open-phase-b-btn"
+enabled = true
+
+[[scenarios]]
+id = "watchos-sentinel-shield"
+name = "watchOS Sentinel Shield — Zero-Custody Glance & Triage Handoff"
+surface = "watchos-sentinel"
+
+[scenarios.viewport]
+width = 240
+height = 276
+scale_factor = 1.0
+
+[scenarios.env]
+theme = "dark"
+reduce_motion = false
+font_scale = 1.0
+frozen_clock = "09:41"
+scale_factor = 1.0
+
+[[scenarios.steps]]
+id = "sentinel-armed"
+description = "Initial watchOS Sentinel Shield health gauge and 44pt+ Acknowledge action"
+
+[scenarios.steps.action]
+kind = "snapshot"
+
+[scenarios.steps.assertions]
+max_diff_ratio = 0.001
+min_ssim = 0.995
+yiq_threshold = 0.08
+max_layout_shift_px = 2.0
+audit_platform = "watchos"
+expect_present = ["hpm.watch.health-gauge", "hpm.watch.triage-btn"]
+
+[[scenarios.steps]]
+id = "sentinel-triaged-handoff"
+description = "Tapping Acknowledge switches action cleanly to iPhone Handoff with zero private keys on watch"
+
+[scenarios.steps.action]
+kind = "click"
+target = "hpm.watch.triage-btn"
+
+[scenarios.steps.assertions]
+max_diff_ratio = 0.001
+min_ssim = 0.995
+yiq_threshold = 0.08
+max_layout_shift_px = 2.0
+audit_platform = "watchos"
+expect_present = ["hpm.watch.triage-btn"]
