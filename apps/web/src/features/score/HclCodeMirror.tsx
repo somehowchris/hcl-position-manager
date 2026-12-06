@@ -8,7 +8,7 @@
  * - Responsive editing surface with a keyboard-accessible scroll region.
  * - `EditorView.lineWrapping`: SHA-256 pins and addresses wrap instead of silently clipping.
  * - Inline `miette`-style error/warning underlines.
- * - Optional `focusLine`: saffron `cm-focus-target` line decoration, scrolled into view
+ * - Optional `focusLine`: ice `cm-focus-target` line decoration (`var(--focus-line-wash)`), scrolled into view
  *   (used by `/score?step=<id>` deep links from the Review Desk HazardSlab).
  */
 
@@ -114,17 +114,22 @@ function buildMonochromeDecorations(view: EditorView): DecorationSet {
       const to = from + tok.length;
 
       if (tok.startsWith('"')) {
+        const isUnverifiedShaPin = /^"sha256:/i.test(tok);
         ranges.push({
           from,
           to,
-          deco: Decoration.mark({ attributes: { style: "color: var(--lagoon-ink);" } }),
+          deco: Decoration.mark({
+            attributes: {
+              style: isUnverifiedShaPin ? "color: var(--ink-2);" : "color: var(--lagoon-ink);",
+            },
+          }),
         });
       } else if (HCL_KEYWORDS.has(tok)) {
         ranges.push({
           from,
           to,
           deco: Decoration.mark({
-            attributes: { style: "color: var(--glacier); font-weight: 500;" },
+            attributes: { style: "color: var(--hcl-keyword); font-weight: 500;" },
           }),
         });
       } else if (/^\d/.test(tok)) {
@@ -216,7 +221,7 @@ const glacierTheme = EditorView.theme({
     lineHeight: "1.55",
   },
   ".cm-content": {
-    caretColor: "var(--glacier)",
+    caretColor: "var(--signal-ink)",
     fontFamily: "var(--font-mono)",
   },
   ".cm-activeLine": {

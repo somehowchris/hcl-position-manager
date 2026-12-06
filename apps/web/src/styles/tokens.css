@@ -30,7 +30,7 @@
     /* Surfaces: Gonuova Sunlit Cream Parchment & Velvet Obsidian-Plum Night */
     --canvas:        light-dark(oklch(0.952 0.016 76),  oklch(0.170 0.022 334));
     --surface:       light-dark(oklch(0.990 0.005 76),  oklch(0.214 0.026 334));
-    --raised:        light-dark(oklch(1.000 0.000 0),   oklch(0.256 0.028 334));
+    --raised:        light-dark(oklch(0.997 0.002 76),  oklch(0.256 0.028 334));
     --well:          light-dark(oklch(0.926 0.018 70),  oklch(0.138 0.020 334));
 
     /* Ink Ramp & Editorial Hairlines */
@@ -41,15 +41,15 @@
     --line-control:  light-dark(oklch(0.562 0.024 338), oklch(0.568 0.026 342));
     --ring-hair:     light-dark(oklch(0.185 0.024 332 / 0.10), oklch(0.962 0.010 74 / 0.12));
 
-    /* Brand Identity — Gonuova Velvet Dusk Plum & Radiant Poppy-Vermilion */
+    /* Brand Identity — Velvet Dusk Plum (Light) & Non-Interactive Poppy-Vermilion Brand Ink (Dark) */
     --glacier:       light-dark(oklch(0.310 0.082 338), oklch(0.760 0.135 36));
-    --glacier-field: light-dark(oklch(0.208 0.038 329), oklch(0.200 0.039 327));
+    --glacier-field: light-dark(oklch(0.208 0.038 329), oklch(0.278 0.050 338));
     --on-glacier:    light-dark(oklch(0.980 0.009 76),  oklch(0.978 0.008 76));
 
-    /* Live Signal (rationed live wire: signal-ink != signal-core in BOTH schemes) */
-    --signal-core:   light-dark(oklch(0.795 0.115 34),  oklch(0.840 0.115 218));
-    --signal-ink:    light-dark(oklch(0.460 0.148 30),  oklch(0.742 0.095 240));
-    --signal-wash:   light-dark(oklch(0.938 0.030 38),  oklch(0.278 0.050 338));
+    /* Live Signal — Glacial Ice in BOTH schemes (signal-ink != signal-core; zero ember collision) */
+    --signal-core:   light-dark(oklch(0.800 0.090 222), oklch(0.840 0.115 218));
+    --signal-ink:    light-dark(oklch(0.465 0.110 244), oklch(0.742 0.095 240));
+    --signal-wash:   light-dark(oklch(0.935 0.032 232), oklch(0.285 0.045 225));
     --on-signal:     light-dark(var(--ink), var(--well));
 
     /* Six Machado-2009 Verified Semantic Families */
@@ -79,13 +79,19 @@
     --cvd-gain-mark: light-dark(oklch(0.382 0.064 215), oklch(0.605 0.095 200));
     --cvd-loss-mark: light-dark(oklch(0.610 0.142 58),  oklch(0.862 0.115 75));
 
-    /* Semantic editorial aliases (ADR-026) */
-    --paper:         var(--canvas);
-    --sheet:         var(--surface);
-    --rule:          var(--line-hair);
-    --cta-bg:        var(--glacier);
-    --cta-fg:        var(--on-glacier);
-    --selection-bg:  var(--signal-wash);
+    /* Semantic editorial & interactive role aliases (ADR-026 / Fable 5.2) */
+    --paper:            var(--canvas);
+    --sheet:            var(--surface);
+    --rule:             var(--line-hair);
+    --action:           light-dark(var(--glacier), var(--ink));
+    --on-action:        light-dark(var(--on-glacier), var(--canvas));
+    --on-glacier-field: var(--on-glacier);
+    --hcl-keyword:      light-dark(var(--glacier), oklch(0.880 0.045 338));
+    --accent-system:    light-dark(var(--glacier), var(--signal-ink));
+    --focus-line-wash:  var(--signal-wash);
+    --cta-bg:           var(--action);
+    --cta-fg:           var(--on-action);
+    --selection-bg:     var(--signal-wash);
 
     /* Velvet Dusk-Plum field ramp (Review panorama header & hero: AAA Light & Dark) */
     --field-ink:     var(--on-glacier);
@@ -95,9 +101,9 @@
     --field-wash:    color-mix(in oklch, var(--on-glacier) 12%, var(--glacier-field));
     --field-warn:    color-mix(in oklch, var(--saffron-mark) 82%, var(--on-glacier));
 
-    /* Per-scheme Poppy-Plum glow primitives (rationed to <= 1 live/armed element) */
-    --glow-stroke:   0 0 0 1.5px var(--glacier);
-    --glow-halo:     0 4px 18px -4px oklch(0.600 0.172 36 / 0.44);
+    /* Per-scheme Ice glow primitives (rationed to <= 1 live/armed element; crisp flat 3pt ring on paper) */
+    --glow-stroke:   0 0 0 1.5px var(--signal-ink);
+    --glow-halo:     0 0 0 3px var(--signal-wash);
     --glow-shadow:   var(--glow-stroke), var(--glow-halo);
 
     /* Alpine Sunset Glass elevation (specular hairline highlight + warm plum depth) */
@@ -114,14 +120,15 @@
     --muted: var(--well);               --muted-foreground: var(--ink-2);
     --border: var(--line-hair);         --input: var(--line-control);
     --ring: var(--signal-ink);          --destructive: var(--ember-ink);
-    --primary: var(--glacier);          --primary-foreground: var(--on-glacier);
+    --primary: var(--action);           --primary-foreground: var(--on-action);
     --accent: var(--signal-wash);       --accent-foreground: var(--ink);
   }
 
   [data-scheme="dark"] {
+    --cta-bg:        var(--ink);
     --cta-fg:        var(--canvas);
-    --glow-stroke:   0 0 0 1.5px var(--glacier);
-    --glow-halo:     0 4px 20px -4px oklch(0.760 0.135 36 / 0.42);
+    --glow-stroke:   0 0 0 1.5px var(--signal-core);
+    --glow-halo:     0 4px 20px -4px oklch(0.840 0.115 218 / 0.42);
     --glow-shadow:   var(--glow-stroke), var(--glow-halo);
     --shadow-card:   inset 0 1px 0 oklch(0.962 0.010 74 / 0.07), 0 12px 30px -12px oklch(0.08 0.02 334 / 0.55);
     --shadow-e3:     0 0 0 1px var(--ring-hair), inset 0 1px 0 oklch(0.962 0.010 74 / 0.09), 0 18px 40px -10px oklch(0.08 0.02 334 / 0.65);
@@ -144,7 +151,7 @@
   }
 
   @media (color-gamut: p3) {
-    :root { --signal-core: light-dark(oklch(0.795 0.125 34), oklch(0.840 0.125 218)); }
+    :root { --signal-core: light-dark(oklch(0.800 0.115 222), oklch(0.840 0.125 218)); }
   }
 
   @media (forced-colors: active) {
@@ -174,6 +181,12 @@
       --glacier: Highlight;
       --glacier-field: Canvas;
       --on-glacier: CanvasText;
+      --on-glacier-field: CanvasText;
+      --action: ButtonFace;
+      --on-action: ButtonText;
+      --hcl-keyword: CanvasText;
+      --accent-system: Highlight;
+      --focus-line-wash: Canvas;
       --cta-bg: ButtonFace;
       --cta-fg: ButtonText;
       --signal-core: Highlight;
@@ -219,7 +232,7 @@
   ::selection { background: var(--signal-wash); color: var(--ink); }
   :root {
     caret-color: var(--signal-ink);
-    accent-color: var(--glacier);
+    accent-color: var(--accent-system);
     scrollbar-color: var(--line-control) transparent;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
@@ -271,7 +284,10 @@
   --color-ink-3: var(--ink-3);               --color-line-hair: var(--line-hair);
   --color-line-control: var(--line-control);
   --color-glacier: var(--glacier);           --color-glacier-field: var(--glacier-field);
-  --color-on-glacier: var(--on-glacier);
+  --color-on-glacier: var(--on-glacier);     --color-on-glacier-field: var(--on-glacier-field);
+  --color-action: var(--action);             --color-on-action: var(--on-action);
+  --color-hcl-keyword: var(--hcl-keyword);   --color-accent-system: var(--accent-system);
+  --color-focus-line-wash: var(--focus-line-wash);
   --color-cta-bg: var(--cta-bg);             --color-cta-fg: var(--cta-fg);
   --color-signal-core: var(--signal-core);   --color-signal-ink: var(--signal-ink);
   --color-signal-wash: var(--signal-wash);   --color-on-signal: var(--on-signal);
@@ -824,7 +840,7 @@
     overflow-wrap: anywhere;
   }
   .glacier-cm-host .cm-line.cm-focus-target {
-    background-color: var(--saffron-wash);
+    background-color: var(--focus-line-wash);
   }
   .glacier-cm-host .cm-gutters {
     background-color: var(--paper);

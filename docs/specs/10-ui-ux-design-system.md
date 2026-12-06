@@ -239,7 +239,7 @@ Single canonical source of truth generated from `apps/web/src/styles/tokens.ts` 
     /* Surfaces — Gonuova Sunlit Cream Parchment / Velvet Obsidian-Plum Night */
     --canvas:        light-dark(oklch(0.952 0.016 76),  oklch(0.170 0.022 334));
     --surface:       light-dark(oklch(0.990 0.005 76),  oklch(0.214 0.026 334));
-    --raised:        light-dark(oklch(1.000 0.000 0),   oklch(0.256 0.028 334));
+    --raised:        light-dark(oklch(0.997 0.002 76),  oklch(0.256 0.028 334));
     --well:          light-dark(oklch(0.926 0.018 70),  oklch(0.138 0.020 334));
 
     /* Editorial Surface Aliases (ADR-026) */
@@ -255,15 +255,15 @@ Single canonical source of truth generated from `apps/web/src/styles/tokens.ts` 
     --ring-hair:     light-dark(oklch(0.185 0.024 332 / 0.10), oklch(0.962 0.010 74 / 0.12));
     --rule:          var(--line-hair);
 
-    /* Brand Identity — Gonuova Velvet Dusk Plum & Radiant Poppy-Vermilion */
+    /* Brand Identity — Velvet Dusk Plum (Light) & Non-Interactive Poppy-Vermilion Brand Ink (Dark) */
     --glacier:       light-dark(oklch(0.310 0.082 338), oklch(0.760 0.135 36));
-    --glacier-field: light-dark(oklch(0.208 0.038 329), oklch(0.200 0.039 327));
+    --glacier-field: light-dark(oklch(0.208 0.038 329), oklch(0.278 0.050 338));
     --on-glacier:    light-dark(oklch(0.980 0.009 76),  oklch(0.978 0.008 76));
 
-    /* Live Signal (signal-ink != signal-core in BOTH schemes) */
-    --signal-core:   light-dark(oklch(0.795 0.115 34),  oklch(0.840 0.115 218));
-    --signal-ink:    light-dark(oklch(0.460 0.148 30),  oklch(0.742 0.095 240));
-    --signal-wash:   light-dark(oklch(0.938 0.030 38),  oklch(0.278 0.050 338));
+    /* Live Signal — Glacial Ice in BOTH schemes (signal-ink != signal-core; zero ember collision) */
+    --signal-core:   light-dark(oklch(0.800 0.090 222), oklch(0.840 0.115 218));
+    --signal-ink:    light-dark(oklch(0.465 0.110 244), oklch(0.742 0.095 240));
+    --signal-wash:   light-dark(oklch(0.935 0.032 232), oklch(0.285 0.045 225));
     --on-signal:     light-dark(var(--ink), var(--well));
 
     /* Six Semantic Pastel Families */
@@ -293,9 +293,19 @@ Single canonical source of truth generated from `apps/web/src/styles/tokens.ts` 
     --cvd-gain-mark: light-dark(oklch(0.382 0.064 215), oklch(0.605 0.095 200));
     --cvd-loss-mark: light-dark(oklch(0.610 0.142 58),  oklch(0.862 0.115 75));
 
-    /* Per-scheme glow primitives (outside light-dark() because box-shadow is non-color) */
+    /* Semantic interactive & editor role aliases (ADR-026 / Fable 5.2) */
+    --action:           light-dark(var(--glacier), var(--ink));
+    --on-action:        light-dark(var(--on-glacier), var(--canvas));
+    --on-glacier-field: var(--on-glacier);
+    --hcl-keyword:      light-dark(var(--glacier), oklch(0.880 0.045 338));
+    --accent-system:    light-dark(var(--glacier), var(--signal-ink));
+    --focus-line-wash:  var(--signal-wash);
+    --cta-bg:           var(--action);
+    --cta-fg:           var(--on-action);
+
+    /* Per-scheme Ice glow primitives (outside light-dark() because box-shadow is non-color) */
     --glow-stroke:   0 0 0 1.5px var(--signal-ink);
-    --glow-halo:     0 2px 10px -2px oklch(0.800 0.135 222 / 0.55);
+    --glow-halo:     0 0 0 3px var(--signal-wash);
     --glow-shadow:   var(--glow-stroke), var(--glow-halo);
 
     /* shadcn/ui + Base UI semantic bridge (--destructive -> ember-ink; garnet is variant="hazard" ONLY!) */
@@ -305,13 +315,15 @@ Single canonical source of truth generated from `apps/web/src/styles/tokens.ts` 
     --muted: var(--well);               --muted-foreground: var(--ink-2);
     --border: var(--line-hair);         --input: var(--line-control);
     --ring: var(--signal-ink);          --destructive: var(--ember-ink);
-    --primary: var(--glacier);          --primary-foreground: light-dark(var(--on-glacier), var(--canvas));
+    --primary: var(--action);           --primary-foreground: var(--on-action);
     --accent: var(--signal-wash);       --accent-foreground: var(--ink);
   }
 
   [data-scheme="dark"] {
-    --glow-stroke:   0 0 0 1px var(--signal-core);
-    --glow-halo:     0 2px 14px -2px oklch(0.840 0.115 218 / 0.45);
+    --cta-bg:        var(--ink);
+    --cta-fg:        var(--canvas);
+    --glow-stroke:   0 0 0 1.5px var(--signal-core);
+    --glow-halo:     0 4px 20px -4px oklch(0.840 0.115 218 / 0.42);
     --glow-shadow:   var(--glow-stroke), var(--glow-halo);
   }
 
@@ -329,14 +341,14 @@ Single canonical source of truth generated from `apps/web/src/styles/tokens.ts` 
   }
 
   @media (color-gamut: p3) {
-    :root { --signal-core: light-dark(oklch(0.80 0.15 222), oklch(0.84 0.13 218)); }
+    :root { --signal-core: light-dark(oklch(0.800 0.115 222), oklch(0.840 0.125 218)); }
   }
 }
 
 @layer base {
   /* Crafted browser chrome lives in @layer base so utilities can override cleanly */
   ::selection { background: var(--signal-wash); color: var(--ink); }
-  :root { caret-color: var(--signal-ink); accent-color: var(--glacier); scrollbar-color: var(--line-control) transparent; }
+  :root { caret-color: var(--signal-ink); accent-color: var(--accent-system); scrollbar-color: var(--line-control) transparent; }
   :focus-visible { outline: 2px solid var(--signal-ink); outline-offset: 3px; }
 }
 
@@ -358,7 +370,11 @@ Single canonical source of truth generated from `apps/web/src/styles/tokens.ts` 
   --color-ink-3: var(--ink-3);               --color-line-hair: var(--line-hair);
   --color-rule: var(--rule);                 --color-line-control: var(--line-control);
   --color-glacier: var(--glacier);           --color-glacier-field: var(--glacier-field);
-  --color-on-glacier: var(--on-glacier);
+  --color-on-glacier: var(--on-glacier);     --color-on-glacier-field: var(--on-glacier-field);
+  --color-action: var(--action);             --color-on-action: var(--on-action);
+  --color-hcl-keyword: var(--hcl-keyword);   --color-accent-system: var(--accent-system);
+  --color-focus-line-wash: var(--focus-line-wash);
+  --color-cta-bg: var(--cta-bg);             --color-cta-fg: var(--cta-fg);
   --color-signal-core: var(--signal-core);   --color-signal-ink: var(--signal-ink);
   --color-signal-wash: var(--signal-wash);   --color-on-signal: var(--on-signal);
   --color-lagoon-wash: var(--lagoon-wash);   --color-lagoon-ink: var(--lagoon-ink);   --color-lagoon-mark: var(--lagoon-mark);

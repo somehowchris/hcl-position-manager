@@ -20,6 +20,11 @@ Checks enforced (fail-closed with --check, zero out-of-gamut allow-lists):
      |dL| >= 0.20, mutual luminance contrast >= 2.00:1 for achromatopsia,
      Machado-2009 dE_OK >= 0.20 across normal/protan/deutan/tritan).
   9. Machado 2009 full-severity CVD pairwise separation (>= 0.090 key pairs).
+  10. Fable 5.2 anti-collision role gates: signal-ink vs ember-ink dE_OK >= 0.10,
+      signal-ink vs lagoon-ink & cvd-gain-mark dE_OK >= 0.10, action vs ember-mark
+      dE_OK >= 0.10, on-action on action >= 7.00:1 AAA, on-glacier on glacier-field
+      >= 7.00:1 AAA, Light signal-wash vs ember-wash dE_OK >= 0.05, Dark signal-wash
+      vs raised dE_OK >= 0.04, and Dark hcl-keyword gamut / AAA / ember separation.
 
 Usage:
   python3 docs/reviews/palette-validator.py [--check] [--json] [path/to/tokens.css]
@@ -42,7 +47,7 @@ CANONICAL_THEMES: dict[str, dict[str, tuple[float, float, float]]] = {
     "light": {
         "canvas": (0.952, 0.016, 76.0),
         "surface": (0.990, 0.005, 76.0),
-        "raised": (1.000, 0.000, 0.0),
+        "raised": (0.997, 0.002, 76.0),
         "well": (0.926, 0.018, 70.0),
         "ink": (0.185, 0.024, 332.0),
         "ink-2": (0.410, 0.024, 336.0),
@@ -52,9 +57,9 @@ CANONICAL_THEMES: dict[str, dict[str, tuple[float, float, float]]] = {
         "glacier": (0.310, 0.082, 338.0),
         "glacier-field": (0.208, 0.038, 329.0),
         "on-glacier": (0.980, 0.009, 76.0),
-        "signal-core": (0.795, 0.115, 34.0),
-        "signal-ink": (0.460, 0.148, 30.0),
-        "signal-wash": (0.938, 0.030, 38.0),
+        "signal-core": (0.800, 0.090, 222.0),
+        "signal-ink": (0.465, 0.110, 244.0),
+        "signal-wash": (0.935, 0.032, 232.0),
         "lagoon-ink": (0.450, 0.078, 180.0),
         "lagoon-mark": (0.588, 0.104, 178.0),
         "lagoon-wash": (0.942, 0.028, 178.0),
@@ -85,11 +90,11 @@ CANONICAL_THEMES: dict[str, dict[str, tuple[float, float, float]]] = {
         "line-hair": (0.315, 0.026, 336.0),
         "line-control": (0.568, 0.026, 342.0),
         "glacier": (0.760, 0.135, 36.0),
-        "glacier-field": (0.200, 0.039, 327.0),
+        "glacier-field": (0.278, 0.050, 338.0),
         "on-glacier": (0.978, 0.008, 76.0),
         "signal-core": (0.840, 0.115, 218.0),
         "signal-ink": (0.742, 0.095, 240.0),
-        "signal-wash": (0.278, 0.050, 338.0),
+        "signal-wash": (0.285, 0.045, 225.0),
         "lagoon-ink": (0.775, 0.110, 174.0),
         "lagoon-mark": (0.725, 0.110, 178.0),
         "lagoon-wash": (0.272, 0.040, 185.0),
@@ -110,6 +115,9 @@ CANONICAL_THEMES: dict[str, dict[str, tuple[float, float, float]]] = {
         "cvd-loss-mark": (0.862, 0.115, 75.0),
     },
 }
+
+# Canonical Dark semantic HCL keyword color (non-coral luminous mauve; Light aliases --glacier).
+CANONICAL_DARK_HCL_KEYWORD: tuple[float, float, float] = (0.880, 0.045, 338.0)
 
 REQUIRED_TOKENS: tuple[str, ...] = tuple(CANONICAL_THEMES["light"].keys())
 SURFACES: tuple[str, ...] = ("canvas", "surface", "well", "raised")
@@ -337,10 +345,43 @@ def parse_tokens_css(css_text: str) -> dict[str, dict[str, tuple[float, float, f
     return themes
 
 
+def parse_role_aliases(css_text: str) -> dict[str, Any]:
+    """Parse Fable 5.2 semantic role aliases (--action, --on-action, --hcl-keyword) from CSS."""
+    cleaned = strip_css_comments(css_text)
+    cleaned = re.sub(
+        r"@media\s*\(\s*forced-colors\s*:\s*active\s*\)\s*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}",
+        "",
+        cleaned,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    out: dict[str, Any] = {}
+    for name in ("action", "on-action", "accent-system"):
+        m = re.search(
+            rf"--{name}\s*:\s*light-dark\(\s*var\(--([a-z0-9-]+)\)\s*,\s*var\(--([a-z0-9-]+)\)\s*\)\s*;",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        if m:
+            out[name] = {"light": m.group(1), "dark": m.group(2)}
+    kw_m = re.search(
+        r"--hcl-keyword\s*:\s*light-dark\(\s*var\(--([a-z0-9-]+)\)\s*,\s*"
+        r"oklch\(\s*([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s*\)\s*\)\s*;",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if kw_m:
+        out["hcl-keyword"] = {
+            "light": kw_m.group(1),
+            "dark": (float(kw_m.group(2)), float(kw_m.group(3)), float(kw_m.group(4))),
+        }
+    return out
+
+
 def validate_themes(
     themes: dict[str, dict[str, tuple[float, float, float]]],
     source_label: str,
     check_canonical_parity: bool = False,
+    role_aliases: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     violations: list[str] = []
     report: dict[str, Any] = {
@@ -379,6 +420,7 @@ def validate_themes(
             "signal_exclusivity": {},
             "cvd_plus": {},
             "key_cvd_pairs": {},
+            "collision_gates": {},
             "advisory_pairs": {},
         }
 
@@ -450,12 +492,27 @@ def validate_themes(
                 f"[{scheme}] on-signal ({on_sig_tok}) on signal-core = {on_sig_cr:.2f}:1 (< 7.00:1 AAA)"
             )
 
-        # 3b. Firn & Ice brand token contrast checks (ADR-026: >= 7.00:1 AAA)
+        # 3b. Firn & Ice brand token contrast checks (ADR-026 / Fable 5.2: >= 7.00:1 AAA)
         glacier_on_canvas_cr = contrast(C["glacier"], C["canvas"])
         glacier_on_surface_cr = contrast(C["glacier"], C["surface"])
         on_glacier_on_field_cr = contrast(C["on-glacier"], C["glacier-field"])
-        cta_fg_tok = "on-glacier" if scheme == "light" else "canvas"
-        cta_cr = contrast(C[cta_fg_tok], C["glacier"])
+        action_bg_tok = (
+            role_aliases["action"][scheme]
+            if role_aliases and "action" in role_aliases
+            else ("glacier" if scheme == "light" else "ink")
+        )
+        action_fg_tok = (
+            role_aliases["on-action"][scheme]
+            if role_aliases and "on-action" in role_aliases
+            else ("on-glacier" if scheme == "light" else "canvas")
+        )
+        if action_bg_tok not in C:
+            violations.append(f"[{scheme}] Unknown --action target token: --{action_bg_tok}")
+            action_bg_tok = "glacier" if scheme == "light" else "ink"
+        if action_fg_tok not in C:
+            violations.append(f"[{scheme}] Unknown --on-action target token: --{action_fg_tok}")
+            action_fg_tok = "on-glacier" if scheme == "light" else "canvas"
+        cta_cr = contrast(C[action_fg_tok], C[action_bg_tok])
         glacier_de_sig = de_ok(C["glacier"], C["signal-core"])
         glacier_field_de_sig = de_ok(C["glacier-field"], C["signal-core"])
         on_glacier_de_sig = de_ok(C["on-glacier"], C["signal-core"])
@@ -473,10 +530,10 @@ def validate_themes(
                 "apca_lc": round(apca_lc(C["on-glacier"], C["glacier-field"]), 1),
             },
             "primary_cta": {
-                "fg": cta_fg_tok,
-                "bg": "glacier",
+                "fg": action_fg_tok,
+                "bg": action_bg_tok,
                 "wcag": round(cta_cr, 2),
-                "apca_lc": round(apca_lc(C[cta_fg_tok], C["glacier"]), 1),
+                "apca_lc": round(apca_lc(C[action_fg_tok], C[action_bg_tok]), 1),
             },
             "de_ok_from_signal_core": {
                 "glacier": round(glacier_de_sig, 4),
@@ -498,7 +555,7 @@ def validate_themes(
             )
         if cta_cr < 7.00:
             violations.append(
-                f"[{scheme}] Primary CTA contrast FAIL: {cta_fg_tok} on glacier = {cta_cr:.2f}:1 (< 7.00:1 AAA)"
+                f"[{scheme}] Primary CTA contrast FAIL: {action_fg_tok} on {action_bg_tok} = {cta_cr:.2f}:1 (< 7.00:1 AAA)"
             )
         for btok, bde in (
             ("glacier", glacier_de_sig),
@@ -584,6 +641,97 @@ def validate_themes(
                     )
             scheme_data["key_cvd_pairs"][pair_key] = vals
 
+        # 8. Fable 5.2 anti-collision semantic role gates
+        sig_ink_vs_ember_ink = de_ok(C["signal-ink"], C["ember-ink"])
+        sig_ink_vs_lagoon_ink = de_ok(C["signal-ink"], C["lagoon-ink"])
+        sig_ink_vs_cvd_gain = de_ok(C["signal-ink"], C["cvd-gain-mark"])
+        action_vs_ember_mark = de_ok(C[action_bg_tok], C["ember-mark"])
+        sig_wash_vs_ember_wash = de_ok(C["signal-wash"], C["ember-wash"])
+        sig_wash_vs_raised = de_ok(C["signal-wash"], C["raised"])
+        if role_aliases and "hcl-keyword" in role_aliases:
+            kw_spec = role_aliases["hcl-keyword"][scheme]
+            hcl_kw_oklch = kw_spec if isinstance(kw_spec, tuple) else t.get(kw_spec, t["glacier"])
+            hcl_kw_lin = col(*hcl_kw_oklch)
+        else:
+            hcl_kw_oklch = t["glacier"] if scheme == "light" else CANONICAL_DARK_HCL_KEYWORD
+            hcl_kw_lin = col(*hcl_kw_oklch)
+        if check_canonical_parity and role_aliases is not None:
+            exp_action = "glacier" if scheme == "light" else "ink"
+            exp_on_action = "on-glacier" if scheme == "light" else "canvas"
+            if action_bg_tok != exp_action:
+                violations.append(
+                    f"[{scheme}] Role alias parity drift for --action: got --{action_bg_tok} != --{exp_action}"
+                )
+            if action_fg_tok != exp_on_action:
+                violations.append(
+                    f"[{scheme}] Role alias parity drift for --on-action: got --{action_fg_tok} != --{exp_on_action}"
+                )
+            if "action" not in role_aliases:
+                violations.append(f"[{scheme}] Missing required role alias --action in CSS")
+            if "on-action" not in role_aliases:
+                violations.append(f"[{scheme}] Missing required role alias --on-action in CSS")
+            if "hcl-keyword" not in role_aliases:
+                violations.append(f"[{scheme}] Missing required role alias --hcl-keyword in CSS")
+            elif scheme == "dark" and any(
+                abs(a - b) > 1e-6 for a, b in zip(hcl_kw_oklch, CANONICAL_DARK_HCL_KEYWORD)
+            ):
+                violations.append(
+                    f"[dark] Role alias parity drift for --hcl-keyword: parsed {hcl_kw_oklch} != canonical {CANONICAL_DARK_HCL_KEYWORD}"
+                )
+        hcl_kw_in_gamut = in_gamut(hcl_kw_lin)
+        hcl_kw_on_surface = contrast(hcl_kw_lin, C["surface"])
+        hcl_kw_vs_ember_ink = de_ok(hcl_kw_lin, C["ember-ink"])
+        scheme_data["collision_gates"] = {
+            "signal_ink_vs_ember_ink_de_ok": round(sig_ink_vs_ember_ink, 4),
+            "signal_ink_vs_lagoon_ink_de_ok": round(sig_ink_vs_lagoon_ink, 4),
+            "signal_ink_vs_cvd_gain_mark_de_ok": round(sig_ink_vs_cvd_gain, 4),
+            "action_token": action_bg_tok,
+            "on_action_token": action_fg_tok,
+            "action_vs_ember_mark_de_ok": round(action_vs_ember_mark, 4),
+            "on_action_on_action_wcag": round(cta_cr, 2),
+            "on_glacier_on_glacier_field_wcag": round(on_glacier_on_field_cr, 2),
+            "signal_wash_vs_ember_wash_de_ok": round(sig_wash_vs_ember_wash, 4),
+            "signal_wash_vs_raised_de_ok": round(sig_wash_vs_raised, 4),
+            "hcl_keyword_hex": hexof(hcl_kw_lin),
+            "hcl_keyword_in_gamut": hcl_kw_in_gamut,
+            "hcl_keyword_on_surface_wcag": round(hcl_kw_on_surface, 2),
+            "hcl_keyword_vs_ember_ink_de_ok": round(hcl_kw_vs_ember_ink, 4),
+        }
+        if sig_ink_vs_ember_ink < 0.10:
+            violations.append(
+                f"[{scheme}] Collision gate FAIL: signal-ink vs ember-ink dE_OK = {sig_ink_vs_ember_ink:.4f} (< 0.100)"
+            )
+        if sig_ink_vs_lagoon_ink < 0.10:
+            violations.append(
+                f"[{scheme}] Collision gate FAIL: signal-ink vs lagoon-ink dE_OK = {sig_ink_vs_lagoon_ink:.4f} (< 0.100)"
+            )
+        if sig_ink_vs_cvd_gain < 0.10:
+            violations.append(
+                f"[{scheme}] Collision gate FAIL: signal-ink vs cvd-gain-mark dE_OK = {sig_ink_vs_cvd_gain:.4f} (< 0.100)"
+            )
+        if action_vs_ember_mark < 0.10:
+            violations.append(
+                f"[{scheme}] Collision gate FAIL: action ({action_bg_tok}) vs ember-mark dE_OK = {action_vs_ember_mark:.4f} (< 0.100)"
+            )
+        if scheme == "light" and sig_wash_vs_ember_wash < 0.05:
+            violations.append(
+                f"[{scheme}] Collision gate FAIL: signal-wash vs ember-wash dE_OK = {sig_wash_vs_ember_wash:.4f} (< 0.050)"
+            )
+        if scheme == "dark" and sig_wash_vs_raised < 0.04:
+            violations.append(
+                f"[{scheme}] Collision gate FAIL: signal-wash vs raised dE_OK = {sig_wash_vs_raised:.4f} (< 0.040)"
+            )
+        if not hcl_kw_in_gamut:
+            violations.append(f"[{scheme}] Collision gate FAIL: hcl-keyword out of sRGB gamut")
+        if hcl_kw_on_surface < 7.00:
+            violations.append(
+                f"[{scheme}] Collision gate FAIL: hcl-keyword on surface = {hcl_kw_on_surface:.2f}:1 (< 7.00:1 AAA)"
+            )
+        if hcl_kw_vs_ember_ink < 0.10:
+            violations.append(
+                f"[{scheme}] Collision gate FAIL: hcl-keyword vs ember-ink dE_OK = {hcl_kw_vs_ember_ink:.4f} (< 0.100)"
+            )
+
         # Advisory pair: signal-ink vs lagoon-ink (documents why shape+label are mandatory under tritanopia)
         scheme_data["advisory_pairs"]["signal-ink vs lagoon-ink"] = {
             kind: round(de_ok(sim(C["signal-ink"], kind), sim(C["lagoon-ink"], kind)), 4)
@@ -663,6 +811,22 @@ def print_human_report(report: dict[str, Any]) -> None:
             row = "  ".join(f"{k}:{vals[k]:.3f}" for k in ("normal", "protan", "deutan", "tritan"))
             print(f"  {pair:30s} {row}")
 
+        cg = data["collision_gates"]
+        print(
+            "-- Fable 5.2 collision gates (signal-ink/action/hcl-keyword vs ember >= 0.100; "
+            "on-action & on-glacier-field >= 7.00:1 AAA)\n"
+            f"  signal-ink vs ember-ink={cg['signal_ink_vs_ember_ink_de_ok']:.4f}  "
+            f"lagoon-ink={cg['signal_ink_vs_lagoon_ink_de_ok']:.4f}  "
+            f"cvd-gain-mark={cg['signal_ink_vs_cvd_gain_mark_de_ok']:.4f}\n"
+            f"  action({cg['action_token']}) vs ember-mark={cg['action_vs_ember_mark_de_ok']:.4f}  "
+            f"on-action/action={cg['on_action_on_action_wcag']:.2f}:1  "
+            f"on-glacier/field={cg['on_glacier_on_glacier_field_wcag']:.2f}:1\n"
+            f"  signal-wash vs ember-wash={cg['signal_wash_vs_ember_wash_de_ok']:.4f}  "
+            f"vs raised={cg['signal_wash_vs_raised_de_ok']:.4f}  "
+            f"hcl-keyword({cg['hcl_keyword_hex']})={cg['hcl_keyword_on_surface_wcag']:.2f}:1 "
+            f"(vs ember-ink={cg['hcl_keyword_vs_ember_ink_de_ok']:.4f})"
+        )
+
         adv = data["advisory_pairs"]["signal-ink vs lagoon-ink"]
         row = "  ".join(f"{k}:{adv[k]:.3f}" for k in ("normal", "protan", "deutan", "tritan"))
         print(f"  [advisory] {'signal-ink vs lagoon-ink':19s} {row}")
@@ -711,15 +875,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.from_spec and args.css_path:
         parser.error("Specify either css_path or --from-spec, not both.")
 
+    role_aliases: dict[str, Any] | None = None
     if args.from_spec:
         spec_path = pathlib.Path(args.from_spec)
         css_text = extract_spec_tokens_css(spec_path.read_text(encoding="utf-8"))
         themes = parse_tokens_css(css_text)
+        role_aliases = parse_role_aliases(css_text)
         source_label = f"{spec_path} (@glacier-ledger-tokens)"
         parity = True if args.check_parity else True
     elif args.css_path:
         css_path = pathlib.Path(args.css_path)
-        themes = parse_tokens_css(css_path.read_text(encoding="utf-8"))
+        css_text = css_path.read_text(encoding="utf-8")
+        themes = parse_tokens_css(css_text)
+        role_aliases = parse_role_aliases(css_text)
         source_label = str(css_path)
         parity = args.check_parity
     else:
@@ -727,7 +895,12 @@ def main(argv: list[str] | None = None) -> int:
         source_label = "canonical SPEC-10 §3 palette"
         parity = False
 
-    report = validate_themes(themes, source_label=source_label, check_canonical_parity=parity)
+    report = validate_themes(
+        themes,
+        source_label=source_label,
+        check_canonical_parity=parity,
+        role_aliases=role_aliases,
+    )
 
     if args.json:
         print(json.dumps(report, indent=2))
