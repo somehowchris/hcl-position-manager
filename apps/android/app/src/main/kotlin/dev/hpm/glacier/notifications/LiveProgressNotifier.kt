@@ -228,7 +228,8 @@ object LiveProgressNotifier {
         val phaseIdx = saga.phase.index.coerceIn(0, 4)
         val isComplete = phaseIdx >= 4
         val keepOngoing = !isComplete && !isParkedLongHorizon
-        val isReorg = !saga.reorgNotice.isNullOrBlank()
+        val reorgNotice = saga.reorgNotice
+        val isReorg = !reorgNotice.isNullOrBlank()
         val accent = when {
             isComplete -> ARGB_LAGOON
             isReorg -> ARGB_SAFFRON
@@ -236,7 +237,7 @@ object LiveProgressNotifier {
         }
         val title = "${saga.bridgeProtocol} \u00b7 ${saga.routeLabel}"
         val body = when {
-            !saga.reorgNotice.isNullOrBlank() -> saga.reorgNotice
+            !reorgNotice.isNullOrBlank() -> reorgNotice
             isParkedLongHorizon -> "Parked to widget (<7h30m rule). Local alert scheduled for next signature milestone."
             else -> "${saga.phase.label} (${saga.confirmationsCurrent}/${saga.confirmationsTarget} ${saga.confirmationsChain})"
         }

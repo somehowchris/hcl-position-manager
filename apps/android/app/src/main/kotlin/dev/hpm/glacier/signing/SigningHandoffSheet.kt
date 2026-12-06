@@ -253,17 +253,20 @@ fun SigningHandoffSheet(
                     onReplaceAtSameNonce = onReplaceAtSameNonce,
                     onClearIntent = onClearIntent,
                 )
-            } else if (tx.isSafeBatch && handoff.coSignerBrief != null) {
-                // Async Safe co-signer brief preview ready before/during multi-sitting coordination
-                CoSignerBriefPanel(
-                    brief = handoff.coSignerBrief,
-                    copied = briefCopiedNotice,
-                    onCopy = {
-                        clipboard.setText(AnnotatedString(handoff.coSignerBrief.toShareableText()))
-                        briefCopiedNotice = true
-                    },
-                    onShare = { onShareCoSignerBrief(handoff.coSignerBrief) },
-                )
+            } else {
+                val previewBrief = handoff.coSignerBrief
+                if (tx.isSafeBatch && previewBrief != null) {
+                    // Async Safe co-signer brief preview ready before/during multi-sitting coordination
+                    CoSignerBriefPanel(
+                        brief = previewBrief,
+                        copied = briefCopiedNotice,
+                        onCopy = {
+                            clipboard.setText(AnnotatedString(previewBrief.toShareableText()))
+                            briefCopiedNotice = true
+                        },
+                        onShare = { onShareCoSignerBrief(previewBrief) },
+                    )
+                }
             }
 
             // Transport selector

@@ -102,7 +102,7 @@ fun ReviewScreen(
 
     var showJoint by remember { mutableStateOf(false) }
     var showCertificateDetails by remember { mutableStateOf(false) }
-    val activeValuation = if (showJoint && slice.jointValuation != null) slice.jointValuation else slice.soloValuation
+    val activeValuation = if (showJoint) slice.jointValuation ?: slice.soloValuation else slice.soloValuation
     val gateUi = slice.signGate.toUiModel(slice.unsignedTx.digestFingerprint6)
 
     val ttlShort = GlacierAmountFormatter.formatCountdownSeconds(slice.certificateRemainingSeconds)

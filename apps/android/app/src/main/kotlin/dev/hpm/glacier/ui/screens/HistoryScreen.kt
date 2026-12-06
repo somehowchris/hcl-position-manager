@@ -194,20 +194,24 @@ fun HistoryScreen(
                     if (a.isUnpricedGap || b.isUnpricedGap) continue
                     val x0 = padX + i * stepX
                     val x1 = padX + (i + 1) * stepX
-                    if (a.markMinor != null && b.markMinor != null) {
+                    val aMark = a.markMinor
+                    val bMark = b.markMinor
+                    if (aMark != null && bMark != null) {
                         drawLine(
                             color = colors.ink3,
-                            start = Offset(x0, yFor(a.markMinor)),
-                            end = Offset(x1, yFor(b.markMinor)),
+                            start = Offset(x0, yFor(aMark)),
+                            end = Offset(x1, yFor(bMark)),
                             strokeWidth = 1.5.dp.toPx(),
                             pathEffect = dashEffect,
                         )
                     }
-                    if (a.realizableMinor != null && b.realizableMinor != null) {
+                    val aReal = a.realizableMinor
+                    val bReal = b.realizableMinor
+                    if (aReal != null && bReal != null) {
                         drawLine(
                             color = colors.lagoonMark,
-                            start = Offset(x0, yFor(a.realizableMinor)),
-                            end = Offset(x1, yFor(b.realizableMinor)),
+                            start = Offset(x0, yFor(aReal)),
+                            end = Offset(x1, yFor(bReal)),
                             strokeWidth = 2.2.dp.toPx(),
                         )
                     }
@@ -216,18 +220,19 @@ fun HistoryScreen(
                 // Highlight unpriced gaps and selected checkpoint crosshair
                 slice.points.forEachIndexed { idx, pt ->
                     val cx = padX + idx * stepX
+                    val ptReal = pt.realizableMinor
                     if (pt.isUnpricedGap) {
                         drawRect(
                             color = colors.well,
                             topLeft = Offset(cx - 10.dp.toPx(), padY),
                             size = Size(20.dp.toPx(), h),
                         )
-                    } else if (pt.realizableMinor != null) {
+                    } else if (ptReal != null) {
                         val isSel = idx == slice.selectedPointIndex
                         drawCircle(
                             color = if (isSel) colors.signalInk else colors.lagoonMark,
                             radius = if (isSel) 5.dp.toPx() else 3.dp.toPx(),
-                            center = Offset(cx, yFor(pt.realizableMinor)),
+                            center = Offset(cx, yFor(ptReal)),
                         )
                     }
                     if (idx == slice.selectedPointIndex) {
@@ -301,11 +306,12 @@ fun HistoryScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text("Pinned ${selected.label}", style = type.label, color = colors.ink2)
-                    if (selected.isUnpricedGap || selected.realizableMinor == null) {
+                    val selectedReal = selected.realizableMinor
+                    if (selected.isUnpricedGap || selectedReal == null) {
                         Text("${GlacierAmountFormatter.EM_DASH_UNPRICED} unpriced", style = type.hash, color = colors.ink3)
                     } else {
                         val formatted = GlacierAmountFormatter.formatScaledInteger(
-                            minorUnits = selected.realizableMinor,
+                            minorUnits = selectedReal,
                             decimals = 2,
                             symbol = "USDC",
                             localeTag = localeTag,
