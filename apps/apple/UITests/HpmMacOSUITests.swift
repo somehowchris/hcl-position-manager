@@ -7,10 +7,8 @@ import XCTest
 final class HpmMacOSUITests: XCTestCase {
     private static let frozenClockMs = "1795789800000"
 
-    nonisolated override func setUpWithError() throws {
-        MainActor.assumeIsolated {
-            continueAfterFailure = false
-        }
+    override func setUp() async throws {
+        continueAfterFailure = false
     }
 
     private func launchMacApp(

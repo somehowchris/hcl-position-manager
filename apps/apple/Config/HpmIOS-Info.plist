@@ -79,5 +79,14 @@
         <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>
+    <key>UIAppFonts</key>
+    <array>
+        <string>InstrumentSerif-Regular.ttf</string>
+    </array>
+    <key>UILaunchScreen</key>
+    <dict>
+        <key>UIColorName</key>
+        <string>LaunchCanvas</string>
+    </dict>
 </dict>
 </plist>

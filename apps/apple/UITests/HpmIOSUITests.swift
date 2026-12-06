@@ -6,10 +6,8 @@ import XCTest
 final class HpmIOSUITests: XCTestCase {
     private static let frozenClockMs = "1795789800000"
 
-    nonisolated override func setUpWithError() throws {
-        MainActor.assumeIsolated {
-            continueAfterFailure = false
-        }
+    override func setUp() async throws {
+        continueAfterFailure = false
     }
 
     private func launchApp(
@@ -40,8 +38,8 @@ final class HpmIOSUITests: XCTestCase {
     func testLightBaselineReviewSurfaceAndLockedFixtureGate() {
         let app = launchApp(theme: "light", contrast: "standard", cvd: "off", locale: "en-US", fixtureMode: "1")
 
+        XCTAssertTrue(app.descendants(matching: .any)["hpm.review.verdict-band"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.descendants(matching: .any)["hpm.shell.snapshot-pin"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.descendants(matching: .any)["hpm.review.verdict-band"].exists)
         XCTAssertTrue(app.descendants(matching: .any)["hpm.review.ttl-meter"].exists)
         XCTAssertTrue(app.descendants(matching: .any)["hpm.review.firn-ice-comparator"].exists)
 

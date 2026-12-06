@@ -49,46 +49,46 @@ public enum HpmHandoffPayload: Equatable, Sendable {
         switch self {
         case let .reviewPlan(planId, executionId, tail, blockPinHash, mode):
             raw = [
-                "plan_id": sanitizeToken(planId),
-                "execution_id": sanitizeToken(executionId),
-                "approval_digest_tail": String(sanitizeHex(tail).suffix(6)),
-                "block_pin_hash": String(sanitizeHex(blockPinHash).prefix(16)),
+                "plan_id": Self.sanitizeToken(planId),
+                "execution_id": Self.sanitizeToken(executionId),
+                "approval_digest_tail": String(Self.sanitizeHex(tail).suffix(6)),
+                "block_pin_hash": String(Self.sanitizeHex(blockPinHash).prefix(16)),
                 "solo_or_joint": mode == "joint" ? "joint" : "solo",
             ]
         case let .signHandoff(intentId, runId, executionId, tail, wallet):
             raw = [
-                "intent_id": sanitizeToken(intentId),
-                "run_id": sanitizeToken(runId),
-                "execution_id": sanitizeToken(executionId),
-                "approval_digest_tail": String(sanitizeHex(tail).suffix(6)),
+                "intent_id": Self.sanitizeToken(intentId),
+                "run_id": Self.sanitizeToken(runId),
+                "execution_id": Self.sanitizeToken(executionId),
+                "approval_digest_tail": String(Self.sanitizeHex(tail).suffix(6)),
                 "preferred_wallet": String(wallet.prefix(32)),
             ]
         case let .triageSentinel(eventId, chainId, blockHash, policyId):
             raw = [
-                "sentinel_event_id": sanitizeToken(eventId),
+                "sentinel_event_id": Self.sanitizeToken(eventId),
                 "chain_id": String(chainId),
-                "block_hash": String(sanitizeHex(blockHash).prefix(16)),
-                "policy_id": sanitizeToken(policyId),
+                "block_hash": String(Self.sanitizeHex(blockHash).prefix(16)),
+                "policy_id": Self.sanitizeToken(policyId),
             ]
         case let .trackSaga(sagaId, runId, wave):
             raw = [
-                "saga_id": sanitizeToken(sagaId),
-                "run_id": sanitizeToken(runId),
+                "saga_id": Self.sanitizeToken(sagaId),
+                "run_id": Self.sanitizeToken(runId),
                 "focused_wave": String(max(0, min(wave, 8))),
             ]
         case let .inspectStrata(posId, chainId, blockPinHash):
             raw = [
-                "position_id": sanitizeToken(posId),
+                "position_id": Self.sanitizeToken(posId),
                 "chain_id": String(chainId),
-                "block_pin_hash": String(sanitizeHex(blockPinHash).prefix(16)),
+                "block_pin_hash": String(Self.sanitizeHex(blockPinHash).prefix(16)),
             ]
         case let .editScore(workspaceId, path, line, col, blake3):
             raw = [
-                "workspace_id": sanitizeToken(workspaceId),
+                "workspace_id": Self.sanitizeToken(workspaceId),
                 "file_rel_path": String(path.prefix(128)),
                 "line": String(max(1, line)),
                 "col": String(max(1, col)),
-                "draft_blake3": String(sanitizeHex(blake3).prefix(16)),
+                "draft_blake3": String(Self.sanitizeHex(blake3).prefix(16)),
             ]
         }
         return raw

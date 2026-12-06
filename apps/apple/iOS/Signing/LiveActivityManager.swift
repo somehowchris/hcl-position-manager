@@ -98,8 +98,13 @@ final class LiveActivityManager {
         let content = ActivityContent(state: state, staleDate: staleAt)
 
         if let existing = Activity<HpmExecutionActivityAttributes>.activities.first {
-            Task { await existing.update(content) }
-            activeExecutionId = existing.id
+            let existingId = existing.id
+            Task {
+                for live in Activity<HpmExecutionActivityAttributes>.activities where live.id == existingId {
+                    await live.update(content)
+                }
+            }
+            activeExecutionId = existingId
         } else {
             let attrs = HpmExecutionActivityAttributes(
                 planIdHex6: intent.approvalDigestHex6,
@@ -130,7 +135,7 @@ final class LiveActivityManager {
     ) {
         ttlThresholdTask?.cancel()
         #if os(iOS) && canImport(ActivityKit)
-        guard let existing = Activity<HpmExecutionActivityAttributes>.activities.first else { return }
+        guard let existingId = Activity<HpmExecutionActivityAttributes>.activities.first?.id else { return }
         let now = Date()
         let lead5 = HpmAmbientColors.compactSlot5(chainShort.uppercased())
         let signedState = HpmExecutionActivityAttributes.ContentState(
@@ -146,7 +151,9 @@ final class LiveActivityManager {
             tone: .sealed
         )
         Task {
-            await existing.update(ActivityContent(state: signedState, staleDate: now.addingTimeInterval(180)))
+            for live in Activity<HpmExecutionActivityAttributes>.activities where live.id == existingId {
+                await live.update(ActivityContent(state: signedState, staleDate: now.addingTimeInterval(180)))
+            }
             try? await Task.sleep(for: .milliseconds(1_600))
             let isSealed = currentConfirmations >= targetConfirmations
             let nextStage: HpmExecutionStage = isSealed ? .sealed : .confirming
@@ -164,14 +171,18 @@ final class LiveActivityManager {
             )
             let updatedAt = Date()
             if isSealed {
-                await existing.end(
-                    ActivityContent(state: confirmState, staleDate: updatedAt.addingTimeInterval(60)),
-                    dismissalPolicy: .after(updatedAt.addingTimeInterval(20))
-                )
+                for live in Activity<HpmExecutionActivityAttributes>.activities where live.id == existingId {
+                    await live.end(
+                        ActivityContent(state: confirmState, staleDate: updatedAt.addingTimeInterval(60)),
+                        dismissalPolicy: .after(updatedAt.addingTimeInterval(20))
+                    )
+                }
                 activeExecutionId = nil
                 if highestActiveLane == .activeSigning { highestActiveLane = nil }
             } else {
-                await existing.update(ActivityContent(state: confirmState, staleDate: updatedAt.addingTimeInterval(180)))
+                for live in Activity<HpmExecutionActivityAttributes>.activities where live.id == existingId {
+                    await live.update(ActivityContent(state: confirmState, staleDate: updatedAt.addingTimeInterval(180)))
+                }
             }
         }
         #endif
@@ -367,8 +378,13 @@ final class LiveActivityManager {
         let content = ActivityContent(state: state, staleDate: now.addingTimeInterval(180))
 
         if let existing = Activity<HpmSagaActivityAttributes>.activities.first(where: { $0.attributes.sagaIdShort == saga.id }) {
-            Task { await existing.update(content) }
-            activeSagaId = existing.id
+            let existingId = existing.id
+            Task {
+                for live in Activity<HpmSagaActivityAttributes>.activities where live.id == existingId {
+                    await live.update(content)
+                }
+            }
+            activeSagaId = existingId
             return
         }
 
@@ -412,7 +428,7 @@ final class LiveActivityManager {
             stageLabel: threat.stageLabel,
             statusGlyphId: threat.severity >= 3 ? "hpm.status.critical" : "hpm.status.caution",
             triggerKind: threat.triggerKind,
-            avoidedLossBpsText: redacted ? "High Impact" : "\u{0394}L \(threat.deltaLossBps) bps",
+            avoidedLossBpsText: redacted ? "High Impact" : "\u{0394}L \(GlacierNumberFormatter.formatBps(threat.deltaLossBps, locale: .enUS))",
             custodyModeLabel: threat.whoMustAct.rawValue,
             tone: threat.severity >= 3 ? .critical : .caution,
             redacted: redacted

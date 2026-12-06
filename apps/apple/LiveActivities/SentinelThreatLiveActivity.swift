@@ -15,7 +15,7 @@ struct SentinelThreatLiveActivity: Widget {
         } dynamicIsland: { context in
             let accent = HpmAmbientColors.toneColor(context.state.tone.ambientTone, scheme: .dark)
 
-            DynamicIsland {
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 5) {
                         Image(context.state.statusGlyphId)

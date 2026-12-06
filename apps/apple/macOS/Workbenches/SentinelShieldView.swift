@@ -136,7 +136,7 @@ struct SentinelShieldView: View {
                             .foregroundStyle(theme.ink3)
 
                         // Deep forensic math & ONNX class distribution tucked cleanly below the fold
-                        DisclosureGroup("Forensic evidence · \(threat.triggerKind) (\u{0394}L \(threat.deltaLossBps) bps)") {
+                        DisclosureGroup("Forensic evidence · \(threat.triggerKind) (\u{0394}L \(GlacierNumberFormatter.formatBps(threat.deltaLossBps, locale: store.shell.locale)))") {
                             VStack(alignment: .leading, spacing: GlacierSpacing.sm) {
                                 HStack(spacing: GlacierSpacing.xl) {
                                     mathMetric("Counterfactual \u{0394}L", GlacierNumberFormatter.formatBps(threat.deltaLossBps, locale: store.shell.locale))

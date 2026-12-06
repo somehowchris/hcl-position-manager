@@ -84,6 +84,7 @@ public struct GlacierShimmerModifier: ViewModifier {
 
     public func body(content: Content) -> some View {
         let shouldShow = active && (forcedPhase != nil || shimmerArmed)
+        let highlightColor = theme.surface
         Group {
             #if os(watchOS)
             content.opacity(shouldShow ? 0.72 : 1.0)
@@ -96,7 +97,7 @@ public struct GlacierShimmerModifier: ViewModifier {
                         GlacierShaders.shimmerSweep(
                             size: proxy.size,
                             phase: Float(forcedPhase),
-                            highlightColor: theme.surface,
+                            highlightColor: highlightColor,
                             reduceMotion: false
                         )
                     )
@@ -110,7 +111,7 @@ public struct GlacierShimmerModifier: ViewModifier {
                             GlacierShaders.shimmerSweep(
                                 size: proxy.size,
                                 phase: phase,
-                                highlightColor: theme.surface,
+                                highlightColor: highlightColor,
                                 reduceMotion: false
                             )
                         )

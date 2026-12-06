@@ -4,8 +4,8 @@ import WidgetKit
 
 /// Strictly zero-custody interactive `AppIntent` toggling `••••` privacy redaction in-place (< 16 ms).
 struct TogglePrivacyRedactionIntent: AppIntent {
-    static var title: LocalizedStringResource = "Toggle Privacy Redaction"
-    static var description = IntentDescription("Hides or reveals monetary balances in Glacier Ledger widgets.")
+    static let title: LocalizedStringResource = "Toggle Privacy Redaction"
+    static let description = IntentDescription("Hides or reveals monetary balances in Glacier Ledger widgets.")
 
     func perform() async throws -> some IntentResult {
         var prefs = HpmAppGroupStore.readPreferences()
@@ -18,8 +18,8 @@ struct TogglePrivacyRedactionIntent: AppIntent {
 
 /// Strictly zero-custody `AppIntent` triggering a bounded widget snapshot timeline reload.
 struct RefreshSnapshotIntent: AppIntent {
-    static var title: LocalizedStringResource = "Refresh Glacier Snapshot"
-    static var description = IntentDescription("Reloads the latest pinned-block snapshot from App Group storage.")
+    static let title: LocalizedStringResource = "Refresh Glacier Snapshot"
+    static let description = IntentDescription("Reloads the latest pinned-block snapshot from App Group storage.")
 
     func perform() async throws -> some IntentResult {
         WidgetCenter.shared.reloadAllTimelines()
@@ -29,8 +29,8 @@ struct RefreshSnapshotIntent: AppIntent {
 
 /// Cycles widget base denomination (`USDC` -> `ETH` -> `cbBTC`) without key custody.
 struct SwitchBaseCurrencyIntent: AppIntent {
-    static var title: LocalizedStringResource = "Switch Base Currency"
-    static var description = IntentDescription("Cycles displayed widget currency across USDC, ETH, and cbBTC.")
+    static let title: LocalizedStringResource = "Switch Base Currency"
+    static let description = IntentDescription("Cycles displayed widget currency across USDC, ETH, and cbBTC.")
 
     func perform() async throws -> some IntentResult {
         var prefs = HpmAppGroupStore.readPreferences()
@@ -47,8 +47,8 @@ struct SwitchBaseCurrencyIntent: AppIntent {
 
 /// Silences a passive non-critical digest row locally for 1 hour (`NAT-010`).
 struct SilencePassiveAlertIntent: AppIntent {
-    static var title: LocalizedStringResource = "Silence Passive Alert (1h)"
-    static var description = IntentDescription("Hides a passive non-critical notice from the widget digest for 1 hour.")
+    static let title: LocalizedStringResource = "Silence Passive Alert (1h)"
+    static let description = IntentDescription("Hides a passive non-critical notice from the widget digest for 1 hour.")
 
     @Parameter(title: "Item Identifier")
     var itemId: String

@@ -140,6 +140,11 @@ struct IOSShellView: View {
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
         }
+        .task {
+            if store.testConfig.frozenClockMs != nil {
+                selectedTabRaw = IOSTab.review.rawValue
+            }
+        }
         .onChange(of: store.shell.selectedRoute) { _, route in
             switch route.primaryDestination {
             case .review: selectedTabRaw = IOSTab.review.rawValue

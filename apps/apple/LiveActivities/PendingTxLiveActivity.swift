@@ -14,7 +14,7 @@ struct PendingTxLiveActivity: Widget {
             let isSealed = context.state.currentConfirmations >= context.state.targetConfirmations
             let accent = HpmAmbientColors.toneColor(context.state.tone.ambientTone, scheme: .dark)
 
-            DynamicIsland {
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     Text("\(context.attributes.chainLabel) · Nonce \(context.attributes.nonceDisplay)")
                         .font(.system(size: 12, weight: .medium))

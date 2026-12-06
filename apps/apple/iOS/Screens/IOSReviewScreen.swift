@@ -91,6 +91,7 @@ struct IOSReviewScreen: View {
                     }
                     .padding(GlacierSpacing.md)
                     .glacierDataSurface(.e1SeatedFocalCard, cornerRadius: GlacierRadius.card)
+                    .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("hpm.review.sign-rail")
 
                     // Multi-sig `CollectingSignatures` waiting card when Safe co-signatures are pending
@@ -212,6 +213,18 @@ struct IOSReviewScreen: View {
         .toolbar((isExportDockFocused || store.handoff.isSheetPresented) ? .hidden : .visible, for: .tabBar)
         .navigationTitle("Review")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(
+            (store.review.blockingHazard == nil && store.review.verdictKind != .expired && (store.review.verdictKind == .clean || store.review.verdictKind == .demoReadOnly))
+                ? theme.glacierField
+                : theme.canvas,
+            for: .navigationBar
+        )
+        .toolbarColorScheme(
+            (store.review.blockingHazard == nil && store.review.verdictKind != .expired && (store.review.verdictKind == .clean || store.review.verdictKind == .demoReadOnly))
+                ? .dark
+                : theme.colorScheme,
+            for: .navigationBar
+        )
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {

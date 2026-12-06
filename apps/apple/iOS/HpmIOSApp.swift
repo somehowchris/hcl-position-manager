@@ -161,7 +161,7 @@ struct HpmIOSApp: App {
                         chainLabel: t.chainName,
                         severity: t.severity,
                         glyphId: t.severity >= 3 ? "hpm.status.critical" : "hpm.status.caution",
-                        avoidedLossBpsText: "ΔL \(t.deltaLossBps) bps",
+                        avoidedLossBpsText: "ΔL \(GlacierNumberFormatter.formatBps(t.deltaLossBps, locale: snapshot.shell.locale))",
                         policyId: t.policyId,
                         isPassive: t.severity < 2,
                         acknowledged: t.acknowledged

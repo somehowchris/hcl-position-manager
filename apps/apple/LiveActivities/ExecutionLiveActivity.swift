@@ -24,7 +24,7 @@ struct HpmExecutionActivity: Widget {
             let isStale = context.isStale
             let dim: Double = isStale ? 0.58 : 1.0
 
-            DynamicIsland {
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 5) {
                         Image(context.state.stage.glyphId)

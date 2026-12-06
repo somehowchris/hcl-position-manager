@@ -167,31 +167,71 @@ public struct VerdictBandView: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 560)
 
-                // Provenance line + live The Latch ring (`340ms` clockwise seal -> CCW TTL countdown)
-                HStack(spacing: GlacierSpacing.xs) {
-                    TheLatchRingView(
-                        sealSequence: review.sealSequence,
-                        remainingSeconds: review.certRemainingSecs,
-                        totalSeconds: review.certTotalDurationSecs,
-                        tint: theme.onGlacierField,
-                        size: 24,
-                        onDarkField: true
-                    )
-                    Text("Plan \(review.approvalDigestHex6)")
-                        .glacierText(.hash)
-                        .foregroundStyle(theme.onGlacierField.opacity(0.76))
-                    Text("·")
-                        .foregroundStyle(theme.onGlacierField.opacity(0.42))
-                    Text("expires in \(GlacierNumberFormatter.formatCountdown(seconds: review.certRemainingSecs))")
-                        .glacierText(.hash)
-                        .glacierLiveNumeric(value: review.certRemainingSecs, countsDown: true)
-                        .foregroundStyle(review.ttlBand == .warning ? GlacierRawTokens.Dark.saffronInk.displayP3Color : theme.onGlacierField.opacity(0.86))
-                    Text("·")
-                        .foregroundStyle(theme.onGlacierField.opacity(0.42))
-                    Text("Pinned \(review.chainLabel) \(GlacierNumberFormatter.formatBlockPin(review.pinnedBlock, locale: locale))")
-                        .glacierText(.hash)
-                        .foregroundStyle(theme.onGlacierField.opacity(0.76))
-                        .lineLimit(1)
+                // Provenance line + live The Latch ring (`340ms` clockwise seal -> CCW TTL countdown).
+                // `ViewThatFits` cleanly stacks onto two balanced rows on narrow iPhones so `"expires in 01:38"`
+                // never breaks mid-phrase and `"Pinned ETH → Base #…"` never truncates.
+                let countdownColor = review.ttlBand == .warning
+                    ? GlacierRawTokens.Dark.saffronInk.displayP3Color
+                    : theme.onGlacierField.opacity(0.86)
+                let pinnedText = "Pinned \(review.chainLabel) \(GlacierNumberFormatter.formatBlockPin(review.pinnedBlock, locale: locale))"
+                let countdownLabel = "expires in \(GlacierNumberFormatter.formatCountdown(seconds: review.certRemainingSecs))"
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: GlacierSpacing.xs) {
+                        TheLatchRingView(
+                            sealSequence: review.sealSequence,
+                            remainingSeconds: review.certRemainingSecs,
+                            totalSeconds: review.certTotalDurationSecs,
+                            tint: theme.onGlacierField,
+                            size: 24,
+                            onDarkField: true
+                        )
+                        Text("Plan \(review.approvalDigestHex6)")
+                            .glacierText(.hash)
+                            .foregroundStyle(theme.onGlacierField.opacity(0.76))
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text("·")
+                            .foregroundStyle(theme.onGlacierField.opacity(0.42))
+                        Text(countdownLabel)
+                            .glacierText(.hash)
+                            .glacierLiveNumeric(value: review.certRemainingSecs, countsDown: true)
+                            .foregroundStyle(countdownColor)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text("·")
+                            .foregroundStyle(theme.onGlacierField.opacity(0.42))
+                        Text(pinnedText)
+                            .glacierText(.hash)
+                            .foregroundStyle(theme.onGlacierField.opacity(0.76))
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    VStack(spacing: 4) {
+                        HStack(spacing: GlacierSpacing.xs) {
+                            TheLatchRingView(
+                                sealSequence: review.sealSequence,
+                                remainingSeconds: review.certRemainingSecs,
+                                totalSeconds: review.certTotalDurationSecs,
+                                tint: theme.onGlacierField,
+                                size: 22,
+                                onDarkField: true
+                            )
+                            Text("Plan \(review.approvalDigestHex6)")
+                                .glacierText(.hash)
+                                .foregroundStyle(theme.onGlacierField.opacity(0.76))
+                                .fixedSize(horizontal: true, vertical: false)
+                            Text("·")
+                                .foregroundStyle(theme.onGlacierField.opacity(0.42))
+                            Text(countdownLabel)
+                                .glacierText(.hash)
+                                .glacierLiveNumeric(value: review.certRemainingSecs, countsDown: true)
+                                .foregroundStyle(countdownColor)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        Text(pinnedText)
+                            .glacierText(.hash)
+                            .foregroundStyle(theme.onGlacierField.opacity(0.76))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
                 }
                 .padding(.top, 2)
 

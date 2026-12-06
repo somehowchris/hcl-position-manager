@@ -391,6 +391,15 @@ public struct HoldToArmButton: View {
         .buttonStyle(.plain)
         .focused($isKeyboardFocused)
         .disabled(!state.isArmed)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier(accessibilityId)
+        .accessibilityLabel(state.isArmed ? "\(title), hold briefly or activate to export unsigned payload" : state.lockTitle)
+        .accessibilityValue(
+            state.isArmed
+                ? "Plan ID \(fingerprintHex6). \(walletVisibleSummary ?? "Unsigned zero-custody export.")"
+                : "Locked"
+        )
+        .accessibilityHint(state.isArmed ? "Activates external signing handoff with zero key custody." : state.recoverySentence)
         .simultaneousGesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in
@@ -410,14 +419,6 @@ public struct HoldToArmButton: View {
             winner: state.isArmed ? glowWinner : nil,
             cornerRadius: corner
         )
-        .accessibilityIdentifier(accessibilityId)
-        .accessibilityLabel(state.isArmed ? "\(title), hold briefly or activate to export unsigned payload" : state.lockTitle)
-        .accessibilityValue(
-            state.isArmed
-                ? "Plan ID \(fingerprintHex6). \(walletVisibleSummary ?? "Unsigned zero-custody export.")"
-                : "Locked"
-        )
-        .accessibilityHint(state.isArmed ? "Activates external signing handoff with zero key custody." : state.recoverySentence)
         .onDisappear {
             holdTask?.cancel()
             GlacierHaptics.shared.stopHoldToArmRamp()

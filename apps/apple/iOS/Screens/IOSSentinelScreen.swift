@@ -107,7 +107,7 @@ struct IOSSentinelScreen: View {
                             .foregroundStyle(theme.ink3)
 
                         // Forensic details tucked below the fold
-                        DisclosureGroup("Forensic details · \u{0394}L \(threat.deltaLossBps) bps") {
+                        DisclosureGroup("Forensic details · \u{0394}L \(GlacierNumberFormatter.formatBps(threat.deltaLossBps, locale: store.shell.locale))") {
                             VStack(alignment: .leading, spacing: 4) {
                                 triageRow("Trigger", threat.triggerKind)
                                 triageRow("Counterfactual \u{0394}L", GlacierNumberFormatter.formatBps(-threat.deltaLossBps, locale: store.shell.locale))
