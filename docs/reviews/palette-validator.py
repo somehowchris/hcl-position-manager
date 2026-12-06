@@ -681,6 +681,9 @@ def validate_themes(
         hcl_kw_in_gamut = in_gamut(hcl_kw_lin)
         hcl_kw_on_surface = contrast(hcl_kw_lin, C["surface"])
         hcl_kw_vs_ember_ink = de_ok(hcl_kw_lin, C["ember-ink"])
+        action_on_canvas_cr = contrast(C[action_bg_tok], C["canvas"])
+        action_on_surface_cr = contrast(C[action_bg_tok], C["surface"])
+        dark_field_cta_on_field_cr = contrast(C["on-glacier"], C["glacier-field"])
         scheme_data["collision_gates"] = {
             "signal_ink_vs_ember_ink_de_ok": round(sig_ink_vs_ember_ink, 4),
             "signal_ink_vs_lagoon_ink_de_ok": round(sig_ink_vs_lagoon_ink, 4),
@@ -688,6 +691,9 @@ def validate_themes(
             "action_token": action_bg_tok,
             "on_action_token": action_fg_tok,
             "action_vs_ember_mark_de_ok": round(action_vs_ember_mark, 4),
+            "action_on_canvas_wcag": round(action_on_canvas_cr, 2),
+            "action_on_surface_wcag": round(action_on_surface_cr, 2),
+            "dark_field_cta_on_field_wcag": round(dark_field_cta_on_field_cr, 2),
             "on_action_on_action_wcag": round(cta_cr, 2),
             "on_glacier_on_glacier_field_wcag": round(on_glacier_on_field_cr, 2),
             "signal_wash_vs_ember_wash_de_ok": round(sig_wash_vs_ember_wash, 4),
@@ -730,6 +736,19 @@ def validate_themes(
         if hcl_kw_vs_ember_ink < 0.10:
             violations.append(
                 f"[{scheme}] Collision gate FAIL: hcl-keyword vs ember-ink dE_OK = {hcl_kw_vs_ember_ink:.4f} (< 0.100)"
+            )
+        # Round 2 Fable 5.2 host-surface contrast gates (WCAG 1.4.11 >= 3.00:1)
+        if action_on_canvas_cr < 3.00:
+            violations.append(
+                f"[{scheme}] Host-surface CTA gate FAIL: action ({action_bg_tok}) on canvas = {action_on_canvas_cr:.2f}:1 (< 3.00:1)"
+            )
+        if action_on_surface_cr < 3.00:
+            violations.append(
+                f"[{scheme}] Host-surface CTA gate FAIL: action ({action_bg_tok}) on surface = {action_on_surface_cr:.2f}:1 (< 3.00:1)"
+            )
+        if dark_field_cta_on_field_cr < 3.00:
+            violations.append(
+                f"[{scheme}] Host-surface CTA gate FAIL: dark-field primary CTA (on-glacier) on glacier-field = {dark_field_cta_on_field_cr:.2f}:1 (< 3.00:1)"
             )
 
         # Advisory pair: signal-ink vs lagoon-ink (documents why shape+label are mandatory under tritanopia)

@@ -755,19 +755,15 @@ fun HoldToArmButton(
             )
         else -> Modifier
     }
-    // WCAG 1.4.11 >= 3:1 non-text contrast for plum action (#4a1d3e) seated on dark #211120 field in Light mode
-    val lightOnDarkFieldBorder = colors.onGlacierField.copy(alpha = 0.56f)
     val innerBorderColor = when {
         !enabled && isGarnetLocked -> colors.garnetInk
         !enabled -> if (onDarkField) colors.onGlacierField.copy(alpha = 0.45f) else colors.lineControl
-        onDarkField && !hostDark -> lightOnDarkFieldBorder
         hasGlow && hostDark -> colors.signalCore
         hasGlow && !hostDark -> colors.signalInk
         else -> Color.Transparent
     }
     val innerBorderWidth = when {
         !enabled && isGarnetLocked -> 1.5.dp
-        onDarkField && !hostDark -> 1.5.dp
         hasGlow -> 1.5.dp
         !enabled -> 1.dp
         else -> 0.dp
@@ -912,7 +908,7 @@ fun HoldToArmButton(
                                 fontWeight = if (lit) FontWeight.Bold else FontWeight.Normal,
                             ),
                             color = when {
-                                lit && hostDark -> colors.onAction
+                                lit && (hostDark || onDarkField) -> colors.onAction
                                 lit -> colors.signalCore
                                 else -> contentFg.copy(alpha = 0.78f)
                             },
@@ -1081,8 +1077,9 @@ fun VerdictBand(
                                 Surface(
                                     onClick = onViewCertificate,
                                     shape = RoundedCornerShape(10.dp),
-                                    color = outerColors.onGlacierField,
-                                    contentColor = outerColors.glacierField,
+                                    color = outerColors.glacierField,
+                                    contentColor = outerColors.onGlacierField,
+                                    border = BorderStroke(1.dp, outerColors.onGlacierField.copy(alpha = 0.46f)),
                                     modifier = Modifier
                                         .heightIn(min = 50.dp)
                                         .glacierMinTouchTarget(minHeight = 50.dp)

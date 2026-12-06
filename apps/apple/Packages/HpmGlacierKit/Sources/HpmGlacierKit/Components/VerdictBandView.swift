@@ -337,13 +337,13 @@ public struct VerdictBandView: View {
         } label: {
             Text("View certificate")
                 .glacierText(.bodySemibold)
-                .foregroundStyle(isDarkScheme ? theme.onGlacierField : theme.ink)
+                .foregroundStyle(theme.onGlacierField)
                 .padding(.horizontal, 20)
                 .frame(minHeight: compact ? 48 : 42)
-                .background(shape.fill(isDarkScheme ? theme.surface : theme.onGlacierField))
+                .background(shape.fill(theme.glacierField))
                 .overlay(
                     shape.strokeBorder(
-                        isDarkScheme ? theme.onGlacierField.opacity(0.48) : Color.clear,
+                        theme.onGlacierField.opacity(0.46),
                         lineWidth: 1.0
                     )
                 )

@@ -2,72 +2,76 @@
 name: Glacier Ledger
 description: "Firn & Ice (ADR-026): an editorial alpine-material signing workbench where stippled Firn marks and solid Ice exits are legible at a glance."
 colors:
-  canvas: "oklch(0.964 0.013 82)"
-  surface: "oklch(0.994 0.004 85)"
-  raised: "oklch(1.000 0.000 0)"
-  well: "oklch(0.940 0.016 82)"
-  ink: "oklch(0.190 0.016 262)"
-  ink-2: "oklch(0.415 0.016 262)"
-  ink-3: "oklch(0.505 0.014 262)"
-  line-hair: "oklch(0.865 0.014 82)"
-  line-control: "oklch(0.580 0.016 262)"
-  glacier: "oklch(0.435 0.195 264)"
-  glacier-field: "oklch(0.420 0.190 264)"
-  on-glacier: "oklch(0.985 0.006 85)"
-  signal-core: "oklch(0.800 0.135 222)"
-  signal-ink: "oklch(0.475 0.125 248)"
-  signal-wash: "oklch(0.945 0.028 228)"
-  lagoon-wash: "oklch(0.945 0.028 178)"
-  lagoon-ink: "oklch(0.455 0.080 180)"
-  lagoon-mark: "oklch(0.595 0.105 178)"
-  ember-wash: "oklch(0.948 0.024 44)"
-  ember-ink: "oklch(0.485 0.145 38)"
-  ember-mark: "oklch(0.610 0.155 40)"
-  saffron-wash: "oklch(0.955 0.042 86)"
-  saffron-ink: "oklch(0.465 0.095 74)"
+  canvas: "oklch(0.952 0.016 76)"
+  surface: "oklch(0.990 0.005 76)"
+  raised: "oklch(0.997 0.002 76)"
+  well: "oklch(0.926 0.018 70)"
+  ink: "oklch(0.185 0.024 332)"
+  ink-2: "oklch(0.410 0.024 336)"
+  ink-3: "oklch(0.498 0.020 340)"
+  line-hair: "oklch(0.855 0.016 62)"
+  line-control: "oklch(0.562 0.024 338)"
+  glacier: "oklch(0.310 0.082 338)"
+  glacier-field: "oklch(0.208 0.038 329)"
+  on-glacier: "oklch(0.980 0.009 76)"
+  action: "oklch(0.310 0.082 338)"
+  on-action: "oklch(0.980 0.009 76)"
+  signal-core: "oklch(0.800 0.090 222)"
+  signal-ink: "oklch(0.465 0.110 244)"
+  signal-wash: "oklch(0.935 0.032 232)"
+  lagoon-wash: "oklch(0.942 0.028 178)"
+  lagoon-ink: "oklch(0.450 0.078 180)"
+  lagoon-mark: "oklch(0.588 0.104 178)"
+  ember-wash: "oklch(0.942 0.028 40)"
+  ember-ink: "oklch(0.475 0.150 36)"
+  ember-mark: "oklch(0.600 0.172 36)"
+  saffron-wash: "oklch(0.950 0.042 86)"
+  saffron-ink: "oklch(0.458 0.095 74)"
   saffron-mark: "oklch(0.785 0.142 82)"
-  garnet-wash: "oklch(0.940 0.028 12)"
-  garnet-ink: "oklch(0.440 0.172 10)"
-  garnet-mark: "oklch(0.485 0.192 10)"
-  lilac-wash: "oklch(0.948 0.024 300)"
-  lilac-ink: "oklch(0.465 0.132 300)"
-  lilac-mark: "oklch(0.615 0.122 300)"
-  slate-mark: "oklch(0.530 0.032 262)"
-  cvd-gain-mark: "oklch(0.385 0.064 215)"
-  cvd-loss-mark: "oklch(0.615 0.142 58)"
-  canvas-dark: "oklch(0.158 0.024 262)"
-  surface-dark: "oklch(0.200 0.026 262)"
-  raised-dark: "oklch(0.240 0.026 262)"
-  well-dark: "oklch(0.128 0.022 262)"
-  ink-dark: "oklch(0.962 0.010 84)"
-  ink-2-dark: "oklch(0.790 0.014 255)"
-  ink-3-dark: "oklch(0.660 0.014 255)"
-  line-hair-dark: "oklch(0.300 0.022 262)"
-  line-control-dark: "oklch(0.555 0.020 262)"
-  glacier-dark: "oklch(0.720 0.135 258)"
-  glacier-field-dark: "oklch(0.325 0.135 264)"
-  on-glacier-dark: "oklch(0.975 0.008 84)"
+  garnet-wash: "oklch(0.936 0.028 12)"
+  garnet-ink: "oklch(0.435 0.170 10)"
+  garnet-mark: "oklch(0.480 0.190 10)"
+  lilac-wash: "oklch(0.942 0.026 320)"
+  lilac-ink: "oklch(0.455 0.122 318)"
+  lilac-mark: "oklch(0.595 0.124 320)"
+  slate-mark: "oklch(0.518 0.032 336)"
+  cvd-gain-mark: "oklch(0.382 0.064 215)"
+  cvd-loss-mark: "oklch(0.610 0.142 58)"
+  canvas-dark: "oklch(0.170 0.022 334)"
+  surface-dark: "oklch(0.214 0.026 334)"
+  raised-dark: "oklch(0.256 0.028 334)"
+  well-dark: "oklch(0.138 0.020 334)"
+  ink-dark: "oklch(0.962 0.010 74)"
+  ink-2-dark: "oklch(0.794 0.018 355)"
+  ink-3-dark: "oklch(0.668 0.018 352)"
+  line-hair-dark: "oklch(0.315 0.026 336)"
+  line-control-dark: "oklch(0.568 0.026 342)"
+  glacier-dark: "oklch(0.760 0.135 36)"
+  glacier-field-dark: "oklch(0.278 0.050 338)"
+  on-glacier-dark: "oklch(0.978 0.008 76)"
+  action-dark: "oklch(0.962 0.010 74)"
+  on-action-dark: "oklch(0.170 0.022 334)"
   signal-core-dark: "oklch(0.840 0.115 218)"
-  signal-ink-dark: "oklch(0.730 0.092 242)"
-  signal-wash-dark: "oklch(0.265 0.055 242)"
-  lagoon-wash-dark: "oklch(0.265 0.040 185)"
-  lagoon-ink-dark: "oklch(0.770 0.110 174)"
-  lagoon-mark-dark: "oklch(0.720 0.110 178)"
-  ember-wash-dark: "oklch(0.265 0.045 40)"
-  ember-ink-dark: "oklch(0.800 0.110 45)"
-  ember-mark-dark: "oklch(0.720 0.140 42)"
-  saffron-wash-dark: "oklch(0.265 0.040 80)"
-  saffron-ink-dark: "oklch(0.860 0.120 85)"
-  saffron-mark-dark: "oklch(0.820 0.140 82)"
-  garnet-wash-dark: "oklch(0.265 0.070 10)"
-  garnet-ink-dark: "oklch(0.760 0.130 10)"
-  garnet-mark-dark: "oklch(0.620 0.200 8)"
-  lilac-wash-dark: "oklch(0.265 0.050 300)"
-  lilac-ink-dark: "oklch(0.800 0.100 300)"
-  lilac-mark-dark: "oklch(0.720 0.120 300)"
-  slate-mark-dark: "oklch(0.620 0.030 255)"
-  cvd-gain-mark-dark: "oklch(0.600 0.095 200)"
-  cvd-loss-mark-dark: "oklch(0.860 0.115 75)"
+  signal-ink-dark: "oklch(0.742 0.095 240)"
+  signal-wash-dark: "oklch(0.285 0.045 225)"
+  lagoon-wash-dark: "oklch(0.272 0.040 185)"
+  lagoon-ink-dark: "oklch(0.775 0.110 174)"
+  lagoon-mark-dark: "oklch(0.725 0.110 178)"
+  ember-wash-dark: "oklch(0.272 0.048 36)"
+  ember-ink-dark: "oklch(0.805 0.115 42)"
+  ember-mark-dark: "oklch(0.725 0.145 38)"
+  saffron-wash-dark: "oklch(0.272 0.040 80)"
+  saffron-ink-dark: "oklch(0.862 0.120 85)"
+  saffron-mark-dark: "oklch(0.822 0.140 82)"
+  garnet-wash-dark: "oklch(0.272 0.072 12)"
+  garnet-ink-dark: "oklch(0.770 0.132 12)"
+  garnet-mark-dark: "oklch(0.630 0.200 10)"
+  lilac-wash-dark: "oklch(0.272 0.052 318)"
+  lilac-ink-dark: "oklch(0.804 0.100 318)"
+  lilac-mark-dark: "oklch(0.725 0.120 318)"
+  slate-mark-dark: "oklch(0.632 0.030 338)"
+  cvd-gain-mark-dark: "oklch(0.605 0.095 200)"
+  cvd-loss-mark-dark: "oklch(0.862 0.115 75)"
 typography:
   display:
     fontFamily: "Instrument Serif, Georgia, Times New Roman, serif"
@@ -237,26 +241,26 @@ components:
 
 Glacier Ledger is an operator's signing desk, not a dashboard. The North Star is the physical transition from granular firn to solid glacier ice: the unrealized accounting mark is drawn as stippled Firn, the verified realizable exit as solid Ice, and the friction between them as a hatched gap. The whole system exists so an operator can tell in seconds whether a plan is safe to export for signing, and why not when it is locked.
 
-The workbench uses warm peach paper, wine-plum structure and coral data series. Dark mode changes the paper and ink while preserving the same hierarchy. Cobalt-Glacier identifies the primary action, active navigation and selected tabs. Each route gives the operator one focal surface. The Review export surface uses elevation at the artwork boundary. The other routes establish hierarchy with typography, spacing and hairlines.
+The workbench uses sunlit cream parchment paper, velvet dusk-plum structure, and glacial-ice live signal. Dark mode shifts the paper to obsidian-plum night while preserving the exact same hierarchy. Velvet Dusk-Plum (`--action` Light) and luminous parchment (`--action` Dark, and on always-dark `--glacier-field` bands in both schemes) mark the primary action. Each route gives the operator one focal surface. The Review export surface uses elevation at the artwork boundary. The other routes establish hierarchy with typography, spacing and hairlines.
 
 The rejected direction is explicit: no 1990s Silverlight double-bezel grey chrome, no nested frames, no card grids of SaaS KPI tiles, no uppercase mono eyebrows, and never decorative texture behind numbers. Safety states are fail-closed and visually unmistakable: a Saffron-ruled Caution band, a 4-sided Garnet Hazard Slab, and a Seal that draws once along the Clean band's edge and settles away.
 
 **Key Characteristics:**
 - Open hairline editorial sections on warm bone paper; one elevated rail card per view.
 - Stippled Firn (mark) vs. solid Ice (exit) vs. hatched gap, CVD-proof by density, not hue.
-- One Cobalt-Glacier brand ink; Garnet reserved for blocking hazards; Saffron for caution.
+- Velvet Dusk-Plum (`--glacier` Light) & non-interactive poppy brand ink (`--glacier` Dark); Glacial Ice (`--signal-ink` / `--signal-core`) for live state; Garnet reserved strictly for blocking hazards; Saffron for caution.
 - Instrument Serif for wordmark, verdict and h1 only; Geist tabular figures for every number; Geist Mono for hashes, code and ticks.
 - Charts share one percentage coordinate system with their dimension ticks; magnitudes are proportional.
 - Fail-closed export: Sign, Copy and Download share one gate and a verified backend payload.
 
 ## Colors
 
-A warm-paper neutral world with one committed Cobalt-Glacier ink and six Machado-2009-verified semantic families; 66 OKLCH tokens (33 per scheme), 100% sRGB in gamut, validated fail-closed by `scripts/verify-palette.sh`.
+A warm-paper neutral world with Velvet Dusk-Plum brand architecture, decoupled Glacial Ice live signal, and six Machado-2009-verified semantic families; 66 OKLCH tokens (33 per scheme), 100% sRGB in gamut, validated fail-closed by `scripts/verify-palette.sh`.
 
 ### Primary
-- **Cobalt-Glacier / Glacier Blue** (`--glacier`: oklch(0.435 0.195 264) ≈ #1542ba; dark oklch(0.720 0.135 258) ≈ #6da5f8): The single brand ink. Primary pill CTA fill (Light), tab underline, active-nav hairline and icon, Seal stroke on paper, the resting fill of progress and certificate TTL meters. AAA (≥ 7:1) on canvas and surface.
-- **Cobalt Field / Deep Glacier Field** (`--glacier-field`: oklch(0.420 0.190 264) ≈ #123eb2; dark oklch(0.325 0.135 264) ≈ #0e2b78): Full-bleed field of the Clean verdict band only. Never a decorative fill elsewhere.
-- **Bone on Cobalt / Bone on Glacier** (`--on-glacier`: oklch(0.985 0.006 85) ≈ #fcfaf6; dark oklch(0.975 0.008 84) ≈ #f9f6f1): Text and Seal stroke seated on the Cobalt field and on the Light primary pill (≥ 7:1). In Dark the primary pill seats `--canvas` text on `--glacier`.
+- **Velvet Dusk-Plum / Brand Ink** (`--glacier`: oklch(0.310 0.082 338) `#4a1d3e`; dark non-interactive poppy-vermilion oklch(0.760 0.135 36) `#fa9073`): Brand mark, tab underline, and resting rule/progress accent. Interactive actions use decoupled `--action` (`--glacier` on Light canvas, luminous parchment `--ink` on Dark canvas, and `--on-glacier` parchment on always-dark `--glacier-field` bands in both schemes so primary CTAs never sit plum-on-plum).
+- **Velvet Horizon Field** (`--glacier-field`: oklch(0.208 0.038 329) `#211120`; dark oklch(0.278 0.050 338) `#381e31`): Full-bleed dark-sky horizon field paired with the stippled monolith panorama. Never a decorative fill inside data tables.
+- **Parchment on Field** (`--on-glacier`: oklch(0.980 0.009 76) `#fcf8f2`; dark oklch(0.978 0.008 76) `#fbf7f2`): Text, Seal stroke, and primary CTA fill seated on `--glacier-field` (≥ 14:1 AAA in both schemes) and primary CTA text on Light `--action` (`12.89:1` AAA).
 
 ### Secondary
 - **Cherenkov Core / Cherenkov Core** (`--signal-core`: oklch(0.800 0.135 222) ≈ #39d0fc; dark oklch(0.840 0.115 218) ≈ #66ddfc): Cherenkov live wire: at most one glowing element per view (the armed Sign CTA or a live edge). Never text.
@@ -295,7 +299,7 @@ A warm-paper neutral world with one committed Cobalt-Glacier ink and six Machado
 - **Control Stroke / Control Stroke** (`--line-control`: oklch(0.580 0.016 262) ≈ #757b84; dark oklch(0.555 0.020 262) ≈ #6d737f): Input strokes, dimension-line ticks, waterfall close rule (≥ 3:1).
 
 ### Named Rules
-**The One Cobalt Rule.** Cobalt-Glacier marks one primary action per view, active navigation, selected tabs, and progress and certificate TTL. Coral and plum carry the workbench’s data and composition.
+**Decoupled Role Rule (Fable 5.2).** Interactive `--action`, live `--signal-ink`/`--signal-core` (Glacial Ice `222°–244°`), and error/cost `--ember-*` (`36°–42°`) occupy strictly separated OKLCH hues (`ΔE_OK >= 0.10`), so an armed button or focus ring never shares the Failed/Cost hue.
 
 **The Garnet Authority Rule.** Garnet appears only when `blocks_approval === true` (the Hazard Slab) or a certificate has expired. It is never a generic destructive colour.
 
@@ -343,7 +347,7 @@ Flat by default. Depth is carried by tone and hairlines, not shadows: open secti
 ### Shadow Vocabulary
 - **Rail card** (`box-shadow: 0 1px 2px oklch(0.190 0.016 262 / 0.04), 0 8px 24px -12px oklch(0.190 0.016 262 / 0.08)`; dark adds an inset top highlight): the one elevated card per view.
 - **Popover e3** (`box-shadow: 0 0 0 1px var(--ring-hair), 0 12px 32px -8px oklch(0.190 0.016 262 / 0.14)`): provenance dialogs.
-- **Cherenkov glow** (`box-shadow: 0 0 0 1.5px var(--glacier), 0 4px 16px -4px oklch(0.435 0.195 264 / 0.45)`; dark uses `--signal-core`): the armed Sign CTA only, arbitrated by `GlowProvider`.
+- **Cherenkov ice glow** (Light: flat `0 0 0 1.5px var(--signal-ink), 0 0 0 3px var(--signal-wash)`; Dark: `0 0 0 1.5px var(--signal-core), 0 4px 20px -4px oklch(0.840 0.115 218 / 0.42)`): the armed Sign CTA only, arbitrated by `GlowProvider` (`<= 1` winner per viewport).
 
 ### Named Rules
 **The One Card Rule.** Use elevation once where the route has a focal object that benefits from it. Use open sections and hairlines for the evidence around it.
@@ -358,7 +362,7 @@ Editorial sections are square (radius 0) and defined only by their top hairline.
 
 ### Buttons
 - **Shape:** full pill (9999px).
-- **Primary:** Cobalt-Glacier fill with bone text in Light (`--on-glacier`), night text in Dark (`--canvas`), 12px × 20px, min-height 44px, one per view, never wraps.
+- **Primary:** `--action` / `--on-action` on paper (`#4a1d3e` plum / `#fcf8f2` Light, `#f7f2eb` parchment / `#150c13` Dark), and luminous parchment `--on-glacier` / `--glacier-field` on always-dark horizon fields in both schemes (`>= 14:1` AAA); min-height 42–48px, one per view, never wraps.
 - **Hover / Focus:** opacity 0.92 over 120ms exponential ease-out; 2px `--signal-ink` focus outline at 3px offset.
 - **Disabled:** `--well` ground, `--ink-3` text, and ALWAYS an `aria-describedby` sentence naming the lock and the recovery.
 - **Ghost:** borderless `--ink-2` text, `--well` wash on hover.
@@ -377,14 +381,14 @@ Editorial sections are square (radius 0) and defined only by their top hairline.
 - **Stale / error:** saffron inline notice ("Inputs changed — Reconstruct to update") and dependent downloads disabled.
 
 ### Navigation
-- **Rail:** Geist 14px/500 rows; inactive `--ink-2`; active `--ink` with a 1px Cobalt underline under the label (a block-end border inside the label box, reserved on every row so nothing shifts and it survives forced colors) and a Cobalt icon. No pill wash.
-- **Tabs vs. toggles:** view switches are underline tabs (2px Cobalt underline); parameter choices are quiet ink-weight text toggles, separated from tabs by a 1px vertical `--rule`. Never two active underlines on one row.
+- **Rail:** Geist 14px/500 rows; inactive `--ink-2`; active `--ink` with a 1px brand underline under the label (a block-end border inside the label box, reserved on every row so nothing shifts and it survives forced colors). No pill wash.
+- **Tabs vs. toggles:** view switches are underline tabs (2px brand underline); parameter choices are quiet ink-weight text toggles, separated from tabs by a 1px vertical `--rule`. Never two active underlines on one row.
 
 ### Verdict Hero Band (signature)
-Certified: Center the verdict, Solo amount, pin, expiry and Dune pill actions in a Cobalt-Glacier field (`--glacier-field`) shared seamlessly with the navigation (`color-scheme: dark` with distinct `--field-ink` / `--field-ink-2` / `--field-ink-3` hierarchy). A curved horizon opens into the etched stippled landscape (multiplying cleanly onto sunlit bone paper in Light Mode and inverting into a calm alpine-night nocturnal contour field in Dark Mode), fading gently into the certificate workspace. Caution uses `--surface` with a full 1px Saffron border, a leading caution glyph and the 1–3 triggering reasons inline. Critical uses the Hazard Slab (2px Garnet on four sides, 6px 45° hatch, octagon glyph, "If signed, you lose:", wrapped decoded-call evidence, and one Cobalt "Open step in Score" pill CTA).
+Certified: Center the verdict, Solo amount, pin, expiry and actions in a Velvet Horizon field (`--glacier-field`) shared seamlessly with the navigation (`color-scheme: dark` with distinct `--field-ink` / `--field-ink-2` / `--field-ink-3` hierarchy, luminous parchment primary CTA, and outlined secondary CTA). A curved horizon opens into the etched stippled landscape (multiplying cleanly onto sunlit parchment paper in Light Mode and inverting into a calm alpine-night nocturnal contour field in Dark Mode), fading gently into the certificate workspace. Caution uses `--surface` with a full 1px Saffron border, a leading caution glyph and the 1–3 triggering reasons inline. Critical uses the Hazard Slab (2px Garnet on four sides, 6px 45° hatch, octagon glyph, "If signed, you lose:", honest decoded-call evidence when present, and one primary recovery CTA).
 
 ### Sign Rail (signature)
-Header with an explicit status label (glyph + "Certified" / "Exported"); certificate as a hairline row with the authoritative countdown and a proportional TTL meter (recessed `--well` track with a 1px `--line-hair` outline; Cobalt fill, Saffron at ≤ 20 s, Garnet when expired, `--ink` under CVD+), omitted entirely when no certificate applies (Hazard, preview, offline, empty); a polite live region at ≤ 20s and at expiry; tabular summary figures reconciled to the active Solo/Joint basis; execution ID and certificate binding digest chips; Tier-2 digest input that never prints the answer. Export ("Export unsigned payload") and Download JSON share ONE gate and a verified `POST /v1/execute`; success expands the centered receipt smoothly into a spacious two-column ledger sheet inside the single `.firn-rail-card` (never a nested card) — decoded per-transaction verification fields (Chain, full EIP-55 From/To, Nonce, Value, Max Total Fee, Priority Fee, Calldata, and real `keccak256(0x02 || rlp([...]))` EIP-1559 signing hash) on the left and the canonical allowlist-only unsigned EIP-1559 JSON in a full-width non-clipping scrollable code well on the right — while advancing the lifecycle to `Sign externally` (awaiting external signature). On Critical Hazard, the rail terminates cleanly at the blocking evidence and a quiet secondary "Open step in Score" link (preserving the One Cobalt Rule). The payload is cached only under its exact (plan, ExecutionId, digest, expiry) tuple and is withdrawn when the certificate expires.
+Header with an explicit status label (glyph + "Certified" / "Exported"); certificate as a hairline row with the authoritative countdown and a proportional TTL meter (recessed `--well` track with a 1px `--line-hair` outline; `--glacier` fill, Saffron at ≤ 20 s, Garnet when expired, `--ink` under CVD+), omitted entirely when no certificate applies (Hazard, preview, offline, empty); a polite live region at ≤ 20s and at expiry; tabular summary figures reconciled to the active Solo/Joint basis; execution ID and certificate binding digest chips; Tier-2 digest input that never prints the answer. Export ("Export unsigned payload") and Download JSON share ONE gate and a verified `POST /v1/execute`; success expands the centered receipt smoothly into a spacious two-column ledger sheet inside the single `.firn-rail-card` (never a nested card) — decoded per-transaction verification fields (Chain, full EIP-55 From/To, Nonce, Value, Max Total Fee, Priority Fee, Calldata, and real `keccak256(0x02 || rlp([...]))` EIP-1559 signing hash) on the left and the canonical allowlist-only unsigned EIP-1559 JSON in a full-width non-clipping scrollable code well on the right — while advancing the lifecycle to `Sign externally` (awaiting external signature). On Critical Hazard, the rail terminates cleanly at the blocking evidence and a quiet secondary "Open step in Score" link (preserving the Decoupled Role Rule). The payload is cached only under its exact (plan, ExecutionId, digest, expiry) tuple and is withdrawn when the certificate expires.
 
 ### Firn & Ice Comparator and Waterfalls (signature)
 HTML bars share one percentage coordinate system with the dimension-line ticks. Realizable Exit ("Ice") uses `--lagoon-mark` / `--lagoon-ink` while friction/cost/loss uses `--ember-mark` / `--ember-ink` (`ΔE_OK >= 0.23` in both Light and Dark). Under 15% spread the axis breaks and zooms to a 500 bps window up to a 400 bps spread, then a continuous `ceil(1.25 × spread)` window, so drawn gaps grow monotonically with the spread (labelled "Axis broken · zoomed to exit friction"). Backend basis points are integers and render without a decimal ("41 bps"). Proceeds and attribution bridges are signed floating waterfalls on hairline rows that flow left-to-right from an explicit zero baseline and close to an explicit total, with a residual row when they do not.

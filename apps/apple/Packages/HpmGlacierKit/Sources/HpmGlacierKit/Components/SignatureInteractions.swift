@@ -277,7 +277,9 @@ public struct HoldToArmButton: View {
     private var baseFill: Color {
         switch state {
         case .armed:
-            return theme.action
+            // On always-dark velvet `glacierField`, use luminous parchment in BOTH schemes
+            // (`16.96:1` Light / `14.06:1` Dark) so the primary CTA never collapses plum-on-plum!
+            return onDarkField ? theme.onGlacierField : theme.action
         case .lockedHazard, .lockedExpired:
             return theme.garnetWash
         default:
@@ -288,7 +290,7 @@ public struct HoldToArmButton: View {
     private var foregroundInk: Color {
         switch state {
         case .armed:
-            return theme.onAction
+            return onDarkField ? theme.glacierField : theme.onAction
         case .lockedHazard, .lockedExpired:
             return theme.garnetInk
         default:
@@ -299,8 +301,8 @@ public struct HoldToArmButton: View {
     private var borderStroke: Color {
         switch state {
         case .armed:
-            if onDarkField && theme.colorScheme == .light {
-                return theme.onGlacierField.opacity(0.52)
+            if onDarkField {
+                return theme.onGlacierField
             }
             return theme.colorScheme == .dark ? theme.signalCore.opacity(0.65) : theme.action
         case .lockedHazard, .lockedExpired:
@@ -358,7 +360,7 @@ public struct HoldToArmButton: View {
                         HStack(spacing: 1.5) {
                             ForEach(Array(normalizedChars.enumerated()), id: \.offset) { idx, ch in
                                 let lit = isPressing && idx < illuminatedCharCount
-                                let litCharInk = theme.colorScheme == .dark
+                                let litCharInk = (theme.colorScheme == .dark || onDarkField)
                                     ? GlacierRawTokens.Light.signalInk.displayP3Color
                                     : theme.signalCore
                                 Text(String(ch))

@@ -272,10 +272,11 @@ fun ProvideDarkFieldGlacierColors(
     ).copy(
         glacierField = current.glacierField,
         onGlacierField = current.onGlacierField,
-        // Preserve host scheme flag & active scheme's CTA contrast (plum Light / parchment Dark)
+        // On always-dark velvet glacierField, primary CTA is luminous parchment in BOTH Light & Dark
+        // (16.96:1 L / 14.06:1 D AAA — never collapses plum-on-plum beneath a bright secondary!).
         isHostDark = current.isHostDark,
-        action = current.action,
-        onAction = current.onAction,
+        action = current.onGlacierField,
+        onAction = current.glacierField,
     )
     CompositionLocalProvider(LocalGlacierColors provides darkResolved, content = content)
 }
