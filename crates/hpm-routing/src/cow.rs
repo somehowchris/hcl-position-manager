@@ -1007,8 +1007,11 @@ fn direct_clmm_spot_ratio(
 }
 
 /// Returns `(depth_a, rate_num_b, rate_den_a)` for a direct active pool between `(tok_a, tok_b)`
-/// across all 9 protocol families (`UniV2`, `AeroV2`, `UniV3`, `AeroCl`, `UniV4`, `CurveNg`,
-/// `Balancer`, `Pendle`, `Erc4626`).
+/// across all 14 protocol families.
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive 14-family PoolKindTag direct spot-rate dispatch"
+)]
 fn direct_pool_spot_ratio(
     snapshot: &PoolSnapshot,
     pid: PoolId,
@@ -1097,6 +1100,78 @@ fn direct_pool_spot_ratio(
                 Some((assets, supply, assets))
             } else if tok_a == share_tok && tok_b == asset_tok {
                 Some((supply, assets, supply))
+            } else {
+                None
+            }
+        }
+        PoolKindTag::CurveCrypto => {
+            let range = *snapshot.curve_crypto.coin_range.get(row)?;
+            let slot = usize::try_from(range.start).ok()?.checked_add(idx_a)?;
+            let bal_a = snapshot.curve_crypto.balances.get(slot)?.to_u256();
+            probe_spot_ratio_for_depth(snapshot, pid, tok_a, tok_b, bal_a)
+        }
+        PoolKindTag::GyroElliptic => {
+            let range = *snapshot.gyro.token_range.get(row)?;
+            let slot = usize::try_from(range.start).ok()?.checked_add(idx_a)?;
+            let bal_a = snapshot.gyro.balances.get(slot)?.to_u256();
+            probe_spot_ratio_for_depth(snapshot, pid, tok_a, tok_b, bal_a)
+        }
+        PoolKindTag::DiscreteBin => {
+            let range = *snapshot.discrete_bin.bin_page_range.get(row)?;
+            let (_, bins_x, bins_y) = snapshot.discrete_bin.bins.page(range)?;
+            let sum_x: u128 = bins_x.iter().copied().fold(0u128, u128::saturating_add);
+            let sum_y: u128 = bins_y.iter().copied().fold(0u128, u128::saturating_add);
+            let (side_in, side_out) = if idx_a == 0 && idx_b == 1 {
+                (sum_x, sum_y)
+            } else if idx_a == 1 && idx_b == 0 {
+                (sum_y, sum_x)
+            } else {
+                return None;
+            };
+            if side_out == 0 {
+                return None;
+            }
+            let depth_a = if side_in > 0 {
+                U256::from(side_in)
+            } else {
+                let dec_a = snapshot.token_meta(tok_a).map_or(18u8, |m| m.decimals);
+                pow10_u256(dec_a).unwrap_or_else(|| U256::from(1_000_000u64))
+            };
+            probe_spot_ratio_for_depth(snapshot, pid, tok_a, tok_b, depth_a)
+        }
+        PoolKindTag::ProactivePmm => {
+            let r0 = snapshot.proactive_pmm.reserve0.get(row)?.to_u256();
+            let r1 = snapshot.proactive_pmm.reserve1.get(row)?.to_u256();
+            let (r_in, r_out) = if idx_a == 0 && idx_b == 1 {
+                (r0, r1)
+            } else if idx_a == 1 && idx_b == 0 {
+                (r1, r0)
+            } else {
+                return None;
+            };
+            if r_out.is_zero() {
+                return None;
+            }
+            let depth_a = if r_in.is_zero() {
+                let dec_a = snapshot.token_meta(tok_a).map_or(18u8, |m| m.decimals);
+                pow10_u256(dec_a).unwrap_or_else(|| U256::from(1_000_000u64))
+            } else {
+                r_in
+            };
+            probe_spot_ratio_for_depth(snapshot, pid, tok_a, tok_b, depth_a)
+        }
+        PoolKindTag::ShiftedCp => {
+            let real0 = snapshot.shifted_cp.real_r0.get(row)?.to_u256();
+            let real1 = snapshot.shifted_cp.real_r1.get(row)?.to_u256();
+            let eff0 = real0.checked_add(snapshot.shifted_cp.virtual_r0.get(row)?.to_u256())?;
+            let eff1 = real1.checked_add(snapshot.shifted_cp.virtual_r1.get(row)?.to_u256())?;
+            if eff0.is_zero() || eff1.is_zero() {
+                return None;
+            }
+            if idx_a == 0 && idx_b == 1 && !real1.is_zero() {
+                Some((real0.max(U256::from(1u64)), eff1, eff0))
+            } else if idx_a == 1 && idx_b == 0 && !real0.is_zero() {
+                Some((real1.max(U256::from(1u64)), eff0, eff1))
             } else {
                 None
             }

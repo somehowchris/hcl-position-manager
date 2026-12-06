@@ -1,20 +1,23 @@
 //! W3C `traceparent` extraction & propagation, JSON `tracing-subscriber` setup, and optional
 //! non-blocking OTLP/HTTP JSON span emission (`OTEL_EXPORTER_OTLP_ENDPOINT`, `SPEC-09 §4.7`).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{MatchedPath, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request};
+use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, Request};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use hpm_domain::DiagCode;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
-use crate::error::{ApiError, find_forbidden_custody_field};
+use crate::error::{
+    ApiError, CustodyScanOutcome, has_json_content_type,
+    scan_json_bytes_for_forbidden_custody_field,
+};
 use crate::metrics::ApiMetrics;
 use crate::state::ApiState;
 
@@ -60,18 +63,76 @@ impl AuthenticatedSession {
 }
 
 static TRACE_COUNTER: AtomicU64 = AtomicU64::new(1);
+static DEFAULT_TRACE_FLAGS: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("01"));
+static ZERO_TRACE_FLAGS: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("00"));
+
+/// Fallback 32-char zero trace ID used only if a handler runs without `trace_and_metrics_middleware`.
+const FALLBACK_TRACE_ID: &str = "00000000000000000000000000000000";
+
+/// Request extension marker proving zero-custody streaming scan passed (`INV-CLI-06`).
+///
+/// Inserted by [`zero_custody_post_guard_middleware`] after
+/// [`crate::error::scan_json_bytes_for_forbidden_custody_field`] verified the request body
+/// contains zero forbidden secret-bearing field names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZeroCustodyVerified;
 
 /// Parsed or freshly generated W3C Trace Context attached to every request via [`axum::Extension`].
+///
+/// Backed by `Arc<str>` so Axum `Extension<TraceContext>` extraction and middleware sharing incur
+/// only O(1) atomic refcount bumps with zero heap `String` copies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceContext {
     /// 32 lowercase hex characters (128-bit W3C trace ID).
-    pub trace_id: String,
+    pub trace_id: Arc<str>,
     /// 16 lowercase hex characters (64-bit W3C span ID for this HTTP handler span).
-    pub span_id: String,
+    pub span_id: Arc<str>,
     /// Optional 16 lowercase hex parent span ID from inbound `traceparent`.
-    pub parent_span_id: Option<String>,
+    pub parent_span_id: Option<Arc<str>>,
     /// 2 hex chars trace flags (`"01"` sampled by default).
-    pub trace_flags: String,
+    pub trace_flags: Arc<str>,
+}
+
+fn encode_hex_arc<const OUT_LEN: usize>(bytes: &[u8]) -> Arc<str> {
+    let mut buf = [b'0'; OUT_LEN];
+    if hex::encode_to_slice(bytes, &mut buf).is_ok()
+        && let Ok(s) = std::str::from_utf8(&buf)
+    {
+        return Arc::from(s);
+    }
+    Arc::from(hex::encode(bytes))
+}
+
+fn ascii_lowercase_fixed_arc<const N: usize>(raw: &str) -> Arc<str> {
+    if raw.len() == N {
+        let mut buf = [0u8; N];
+        for (dst, src) in buf.iter_mut().zip(raw.as_bytes().iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(s) = std::str::from_utf8(&buf) {
+            return Arc::from(s);
+        }
+    }
+    Arc::from(raw.to_ascii_lowercase())
+}
+
+fn generate_hash_bytes() -> [u8; 32] {
+    let seq = TRACE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = now_unix_nanos();
+    let mut input = [0u8; 24];
+    if let Some(slice) = input.get_mut(0..16) {
+        slice.copy_from_slice(&nanos.to_le_bytes());
+    }
+    if let Some(slice) = input.get_mut(16..24) {
+        slice.copy_from_slice(&seq.to_le_bytes());
+    }
+    *blake3::hash(&input).as_bytes()
+}
+
+fn generate_fresh_span_id() -> Arc<str> {
+    let bytes = generate_hash_bytes();
+    let span_bytes = bytes.get(16..24).unwrap_or(&[2u8; 8]);
+    encode_hex_arc::<16>(span_bytes)
 }
 
 impl TraceContext {
@@ -80,6 +141,32 @@ impl TraceContext {
     #[must_use]
     pub fn to_traceparent(&self) -> String {
         format!("00-{}-{}-{}", self.trace_id, self.span_id, self.trace_flags)
+    }
+
+    /// Formats this context directly into a [`HeaderValue`] using a stack buffer (zero heap
+    /// `String` allocation on standard W3C lengths).
+    #[must_use]
+    fn to_traceparent_header(&self) -> Option<HeaderValue> {
+        let tid = self.trace_id.as_bytes();
+        let sid = self.span_id.as_bytes();
+        let flg = self.trace_flags.as_bytes();
+        if tid.len() == 32 && sid.len() == 16 && flg.len() == 2 {
+            let mut buf = [b'-'; 55];
+            if let Some(s) = buf.get_mut(0..2) {
+                s.copy_from_slice(b"00");
+            }
+            if let Some(s) = buf.get_mut(3..35) {
+                s.copy_from_slice(tid);
+            }
+            if let Some(s) = buf.get_mut(36..52) {
+                s.copy_from_slice(sid);
+            }
+            if let Some(s) = buf.get_mut(53..55) {
+                s.copy_from_slice(flg);
+            }
+            return HeaderValue::from_bytes(&buf).ok();
+        }
+        HeaderValue::from_str(&self.to_traceparent()).ok()
     }
 
     /// Parses an inbound W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`) or generates a
@@ -100,24 +187,14 @@ impl TraceContext {
     /// (zero `rand` dependency, zero panics).
     #[must_use]
     pub fn generate_fresh() -> Self {
-        let seq = TRACE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = now_unix_nanos();
-        let mut input = [0u8; 24];
-        if let Some(slice) = input.get_mut(0..16) {
-            slice.copy_from_slice(&nanos.to_le_bytes());
-        }
-        if let Some(slice) = input.get_mut(16..24) {
-            slice.copy_from_slice(&seq.to_le_bytes());
-        }
-        let hash = blake3::hash(&input);
-        let bytes = hash.as_bytes();
+        let bytes = generate_hash_bytes();
         let trace_bytes = bytes.get(0..16).unwrap_or(&[1u8; 16]);
         let span_bytes = bytes.get(16..24).unwrap_or(&[2u8; 8]);
         Self {
-            trace_id: hex::encode(trace_bytes),
-            span_id: hex::encode(span_bytes),
+            trace_id: encode_hex_arc::<32>(trace_bytes),
+            span_id: encode_hex_arc::<16>(span_bytes),
             parent_span_id: None,
-            trace_flags: String::from("01"),
+            trace_flags: Arc::clone(&DEFAULT_TRACE_FLAGS),
         }
     }
 }
@@ -143,12 +220,16 @@ pub fn parse_w3c_traceparent(raw: &str) -> Option<TraceContext> {
     if trace_id.bytes().all(|b| b == b'0') || parent_span_id.bytes().all(|b| b == b'0') {
         return None;
     }
-    let fresh = TraceContext::generate_fresh();
+    let trace_flags = match flags {
+        "01" => Arc::clone(&DEFAULT_TRACE_FLAGS),
+        "00" => Arc::clone(&ZERO_TRACE_FLAGS),
+        other => ascii_lowercase_fixed_arc::<2>(other),
+    };
     Some(TraceContext {
-        trace_id: trace_id.to_ascii_lowercase(),
-        span_id: fresh.span_id,
-        parent_span_id: Some(parent_span_id.to_ascii_lowercase()),
-        trace_flags: flags.to_ascii_lowercase(),
+        trace_id: ascii_lowercase_fixed_arc::<32>(trace_id),
+        span_id: generate_fresh_span_id(),
+        parent_span_id: Some(ascii_lowercase_fixed_arc::<16>(parent_span_id)),
+        trace_flags,
     })
 }
 
@@ -337,6 +418,89 @@ impl Drop for InFlightRequestGuard {
     }
 }
 
+/// Zero-allocation route template holder for known `hpm-api` routes (with `Arc<str>` fallback).
+enum RouteLabel {
+    Static(&'static str),
+    Dynamic(Arc<str>),
+}
+
+impl RouteLabel {
+    fn from_matched_path(matched: Option<&MatchedPath>) -> Self {
+        let raw = matched.map_or("<unmatched>", MatchedPath::as_str);
+        match raw {
+            "/openapi.json" => Self::Static("/openapi.json"),
+            "/v1/openapi.json" => Self::Static("/v1/openapi.json"),
+            "/healthz" => Self::Static("/healthz"),
+            "/readyz" => Self::Static("/readyz"),
+            "/metrics" => Self::Static("/metrics"),
+            "/v1/compile" => Self::Static("/v1/compile"),
+            "/v1/plan" => Self::Static("/v1/plan"),
+            "/v1/simulate" => Self::Static("/v1/simulate"),
+            "/v1/review/latest" => Self::Static("/v1/review/latest"),
+            "/v1/diff" => Self::Static("/v1/diff"),
+            "/v1/execute" => Self::Static("/v1/execute"),
+            "/v1/positions" => Self::Static("/v1/positions"),
+            "/v1/protocols" => Self::Static("/v1/protocols"),
+            "/v1/sagas" => Self::Static("/v1/sagas"),
+            "/v1/sagas/{saga_id}" => Self::Static("/v1/sagas/{saga_id}"),
+            "/v1/analyze" => Self::Static("/v1/analyze"),
+            "/v1/events" => Self::Static("/v1/events"),
+            "/v1/ws" => Self::Static("/v1/ws"),
+            "<unmatched>" => Self::Static("<unmatched>"),
+            other => Self::Dynamic(Arc::from(other)),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Static(s) => s,
+            Self::Dynamic(a) => a.as_ref(),
+        }
+    }
+}
+
+/// Zero-allocation HTTP method label for standard verbs (with `Arc<str>` fallback for extensions).
+enum MethodLabel {
+    Static(&'static str),
+    Dynamic(Arc<str>),
+}
+
+impl MethodLabel {
+    fn from_method(method: &Method) -> Self {
+        match *method {
+            Method::GET => Self::Static("GET"),
+            Method::POST => Self::Static("POST"),
+            Method::OPTIONS => Self::Static("OPTIONS"),
+            Method::HEAD => Self::Static("HEAD"),
+            Method::PUT => Self::Static("PUT"),
+            Method::DELETE => Self::Static("DELETE"),
+            Method::PATCH => Self::Static("PATCH"),
+            _ => Self::Dynamic(Arc::from(method.as_str())),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Static(s) => s,
+            Self::Dynamic(a) => a.as_ref(),
+        }
+    }
+}
+
+/// Lazily materializes `(instance, trace_id)` `String`s ONLY inside cold error branches.
+fn extensions_error_context(extensions: &Extensions) -> (String, String) {
+    let instance = String::from(
+        extensions
+            .get::<MatchedPath>()
+            .map_or("<unmatched>", MatchedPath::as_str),
+    );
+    let trace_id = extensions.get::<TraceContext>().map_or_else(
+        || String::from(FALLBACK_TRACE_ID),
+        |c| String::from(c.trace_id.as_ref()),
+    );
+    (instance, trace_id)
+}
+
 /// Axum middleware that extracts/propagates W3C `traceparent`, records atomic Prometheus HTTP
 /// request metrics, logs structured JSON spans, and emits optional OTLP/HTTP JSON spans.
 pub async fn trace_and_metrics_middleware(
@@ -344,21 +508,22 @@ pub async fn trace_and_metrics_middleware(
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
+    let otlp_enabled = state.otlp().is_enabled();
     let trace_ctx = TraceContext::from_headers_or_new(req.headers());
-    let method = String::from(req.method().as_str());
+    let method = MethodLabel::from_method(req.method());
     // Strictly log and emit Axum's matched route template (NEVER raw URI paths or query strings!).
-    let route_template = req
-        .extensions()
-        .get::<MatchedPath>()
-        .map_or("<unmatched>", MatchedPath::as_str);
-    let path = String::from(route_template);
+    let route = RouteLabel::from_matched_path(req.extensions().get::<MatchedPath>());
     let start_instant = Instant::now();
-    let start_nanos = now_unix_nanos();
+    let start_nanos = if otlp_enabled { now_unix_nanos() } else { 0 };
 
-    let resp_traceparent = trace_ctx.to_traceparent();
-    let resp_trace_id = String::from(trace_ctx.trace_id.as_str());
-    let resp_span_id = String::from(trace_ctx.span_id.as_str());
-    let resp_parent_span_id = trace_ctx.parent_span_id.as_deref().map(String::from);
+    let resp_traceparent = trace_ctx.to_traceparent_header();
+    let trace_id = Arc::clone(&trace_ctx.trace_id);
+    let span_id = Arc::clone(&trace_ctx.span_id);
+    let parent_span_id = if otlp_enabled {
+        trace_ctx.parent_span_id.as_ref().map(Arc::clone)
+    } else {
+        None
+    };
 
     req.extensions_mut().insert(trace_ctx);
     state.metrics().on_request_start();
@@ -368,10 +533,10 @@ pub async fn trace_and_metrics_middleware(
 
     let span = tracing::info_span!(
         "http_request",
-        http.method = %method,
-        http.path = %path,
-        trace_id = %resp_trace_id,
-        span_id = %resp_span_id,
+        http.method = %method.as_str(),
+        http.path = %route.as_str(),
+        trace_id = %trace_id.as_ref(),
+        span_id = %span_id.as_ref(),
     );
     let entered = span.enter();
     drop(entered);
@@ -379,36 +544,38 @@ pub async fn trace_and_metrics_middleware(
     let mut response = next.run(req).await;
     let status = response.status().as_u16();
     let elapsed_ms = u64::try_from(start_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let end_nanos = now_unix_nanos();
 
     state.metrics().record_request_completed(status);
     tracing::info!(
-        http.method = %method,
-        http.path = %path,
+        http.method = %method.as_str(),
+        http.path = %route.as_str(),
         http.status = status,
         duration_ms = elapsed_ms,
-        trace_id = %resp_trace_id,
+        trace_id = %trace_id.as_ref(),
         "http_request_completed"
     );
 
-    state.otlp().record_span(CompletedHttpSpan {
-        trace_id: String::from(resp_trace_id.as_str()),
-        span_id: resp_span_id,
-        parent_span_id: resp_parent_span_id,
-        method,
-        path,
-        status_code: status,
-        start_time_unix_nano: start_nanos,
-        end_time_unix_nano: end_nanos,
-    });
+    if otlp_enabled {
+        let end_nanos = now_unix_nanos();
+        state.otlp().record_span(CompletedHttpSpan {
+            trace_id: String::from(trace_id.as_ref()),
+            span_id: String::from(span_id.as_ref()),
+            parent_span_id: parent_span_id.as_deref().map(String::from),
+            method: String::from(method.as_str()),
+            path: String::from(route.as_str()),
+            status_code: status,
+            start_time_unix_nano: start_nanos,
+            end_time_unix_nano: end_nanos,
+        });
+    }
 
-    if let Ok(val) = HeaderValue::from_str(&resp_traceparent) {
+    if let Some(val) = resp_traceparent {
         response.headers_mut().insert(TRACEPARENT_HEADER, val);
     }
-    if let Ok(val) = HeaderValue::from_str(&resp_trace_id) {
+    if let Ok(val) = HeaderValue::from_str(trace_id.as_ref()) {
         response.headers_mut().insert(TRACE_ID_HEADER, val);
     }
-    if let Ok(val) = HeaderValue::from_str(&resp_trace_id) {
+    if let Ok(val) = HeaderValue::from_str(trace_id.as_ref()) {
         response.headers_mut().insert(REQUEST_ID_HEADER, val);
     }
     response
@@ -423,22 +590,21 @@ pub async fn unary_timeout_middleware(
 ) -> Response {
     let timeout_secs = state.config().request_timeout_secs;
     let timeout_dur = state.config().request_timeout();
-    let instance = String::from(
-        req.extensions()
-            .get::<MatchedPath>()
-            .map_or("<unmatched>", MatchedPath::as_str),
-    );
-    let trace_id = req.extensions().get::<TraceContext>().map_or_else(
-        || String::from("00000000000000000000000000000000"),
-        |c| String::from(c.trace_id.as_str()),
-    );
+    let route = RouteLabel::from_matched_path(req.extensions().get::<MatchedPath>());
+    let trace_id_arc = req
+        .extensions()
+        .get::<TraceContext>()
+        .map(|c| Arc::clone(&c.trace_id));
 
     tokio::time::timeout(timeout_dur, next.run(req))
         .await
         .unwrap_or_else(|_| {
+            let trace_id = trace_id_arc
+                .as_deref()
+                .map_or_else(|| String::from(FALLBACK_TRACE_ID), String::from);
             ApiError::RequestTimeout {
                 timeout_secs,
-                instance,
+                instance: String::from(route.as_str()),
                 trace_id,
             }
             .into_response()
@@ -455,18 +621,9 @@ pub async fn session_auth_middleware(
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
-    let instance = String::from(
-        req.extensions()
-            .get::<MatchedPath>()
-            .map_or("<unmatched>", MatchedPath::as_str),
-    );
-    let trace_id = req.extensions().get::<TraceContext>().map_or_else(
-        || String::from("00000000000000000000000000000000"),
-        |c| String::from(c.trace_id.as_str()),
-    );
-
     if let Some(raw_header) = req.headers().get(&SESSION_HEADER) {
         let Ok(token) = raw_header.to_str() else {
+            let (instance, trace_id) = extensions_error_context(req.extensions());
             return ApiError::Unauthorized {
                 diag_code: DiagCode::E5005,
                 title: "Invalid X-HPM-Session Header",
@@ -482,6 +639,7 @@ pub async fn session_auth_middleware(
             req.extensions_mut().insert(session);
             return next.run(req).await;
         }
+        let (instance, trace_id) = extensions_error_context(req.extensions());
         return ApiError::Unauthorized {
             diag_code: DiagCode::E5005,
             title: "Unauthorized Session",
@@ -498,6 +656,7 @@ pub async fn session_auth_middleware(
         return next.run(req).await;
     }
 
+    let (instance, trace_id) = extensions_error_context(req.extensions());
     ApiError::Unauthorized {
         diag_code: DiagCode::E5005,
         title: "Missing X-HPM-Session Authentication",
@@ -513,8 +672,9 @@ pub async fn session_auth_middleware(
 /// Axum middleware enforcing `INV-CLI-06` recursive zero-custody rejection across ALL JSON `POST`
 /// endpoints (not just `POST /v1/execute`!) plus RFC 9457 `413 Payload Too Large` enforcement.
 ///
-/// Strictly logs ONLY fixed code `HPM-CUSTODY-REJECTED` — NEVER raw rejected key names or secret
-/// values!
+/// Uses the zero-allocation streaming [`scan_json_bytes_for_forbidden_custody_field`] visitor
+/// (zero `serde_json::Value` DOM allocation) and strictly logs ONLY fixed code
+/// `HPM-CUSTODY-REJECTED` — NEVER raw rejected key names or secret values!
 pub async fn zero_custody_post_guard_middleware(
     State(state): State<ApiState>,
     req: Request<Body>,
@@ -525,18 +685,9 @@ pub async fn zero_custody_post_guard_middleware(
     }
 
     let max_bytes = state.config().max_body_bytes;
-    let instance = String::from(
-        req.extensions()
-            .get::<MatchedPath>()
-            .map_or("<unmatched>", MatchedPath::as_str),
-    );
-    let trace_id = req.extensions().get::<TraceContext>().map_or_else(
-        || String::from("00000000000000000000000000000000"),
-        |c| String::from(c.trace_id.as_str()),
-    );
-
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let Ok(bytes) = to_bytes(body, max_bytes).await else {
+        let (instance, trace_id) = extensions_error_context(&parts.extensions);
         return ApiError::PayloadTooLarge {
             max_bytes,
             instance,
@@ -545,21 +696,50 @@ pub async fn zero_custody_post_guard_middleware(
         .into_response();
     };
 
-    if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        && find_forbidden_custody_field(&json_val).is_some()
-    {
-        state.metrics().record_zero_custody_rejection();
-        tracing::warn!(
-            error_code = "HPM-CUSTODY-REJECTED",
-            route = %instance,
-            trace_id = %trace_id,
-            "zero_custody_payload_rejected"
-        );
-        return ApiError::ZeroCustodyViolation { instance, trace_id }.into_response();
+    match scan_json_bytes_for_forbidden_custody_field(&bytes) {
+        Ok(CustodyScanOutcome::Clean) => {
+            let _ = parts.extensions.insert(ZeroCustodyVerified);
+            let rebuilt = Request::from_parts(parts, Body::from(bytes));
+            next.run(rebuilt).await
+        }
+        Ok(CustodyScanOutcome::ForbiddenFieldDetected) => {
+            let (instance, trace_id) = extensions_error_context(&parts.extensions);
+            state.metrics().record_zero_custody_rejection();
+            tracing::warn!(
+                error_code = "HPM-CUSTODY-REJECTED",
+                route = %instance,
+                trace_id = %trace_id,
+                "zero_custody_payload_rejected"
+            );
+            ApiError::ZeroCustodyViolation { instance, trace_id }.into_response()
+        }
+        Err(scan_err) => {
+            let (instance, trace_id) = extensions_error_context(&parts.extensions);
+            if !has_json_content_type(&parts.headers) {
+                return ApiError::UnsupportedMediaType {
+                    detail: String::from("expected request with `Content-Type: application/json`"),
+                    instance,
+                    trace_id,
+                }
+                .into_response();
+            }
+            tracing::warn!(
+                route = %instance,
+                trace_id = %trace_id,
+                "zero_custody_scanner_rejected_unparseable_json"
+            );
+            ApiError::BadRequest {
+                diag_code: DiagCode::E1003,
+                title: "Malformed JSON Request Body",
+                detail: format!(
+                    "request body could not be verified by zero-custody JSON scanner: {scan_err}"
+                ),
+                instance,
+                trace_id,
+            }
+            .into_response()
+        }
     }
-
-    let rebuilt = Request::from_parts(parts, Body::from(bytes));
-    next.run(rebuilt).await
 }
 
 /// Returns current Unix timestamp in seconds (monotonic fallback `0` if system clock precedes epoch).
@@ -584,4 +764,55 @@ pub fn now_unix_nanos() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{TraceContext, parse_w3c_traceparent};
+
+    #[test]
+    fn trace_context_stack_header_matches_to_traceparent() {
+        let fresh = TraceContext::generate_fresh();
+        assert_eq!(
+            fresh.trace_id.len(),
+            32,
+            "W3C trace_id must be 32 hex chars"
+        );
+        assert_eq!(fresh.span_id.len(), 16, "W3C span_id must be 16 hex chars");
+        assert_eq!(fresh.trace_flags.as_ref(), "01");
+        let hdr = fresh.to_traceparent_header();
+        assert_eq!(
+            hdr.as_ref().and_then(|v| v.to_str().ok()),
+            Some(fresh.to_traceparent().as_str()),
+            "stack-formatted traceparent header must match to_traceparent()"
+        );
+    }
+
+    #[test]
+    fn parse_w3c_traceparent_normalizes_hex_and_shares_arc_flags() {
+        let raw = "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01";
+        let Some(parsed) = parse_w3c_traceparent(raw) else {
+            assert!(
+                parse_w3c_traceparent(raw).is_some(),
+                "valid uppercase W3C traceparent must parse"
+            );
+            return;
+        };
+        assert_eq!(parsed.trace_id.as_ref(), "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(parsed.parent_span_id.as_deref(), Some("00f067aa0ba902b7"));
+        assert_eq!(parsed.trace_flags.as_ref(), "01");
+        assert_eq!(parsed.span_id.len(), 16);
+        let cloned = parsed.clone();
+        assert!(
+            Arc::ptr_eq(&parsed.trace_id, &cloned.trace_id),
+            "TraceContext::clone must share trace_id via Arc without copying"
+        );
+        assert!(
+            parse_w3c_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+                .is_none(),
+            "all-zero trace_id must be rejected"
+        );
+    }
 }

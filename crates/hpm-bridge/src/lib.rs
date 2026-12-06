@@ -75,12 +75,13 @@ pub use adapters::{
 };
 pub use error::BridgeError;
 pub use saga::{
-    ActiveSubmissionClaimRecord, ApprovePostAsyncRequest, BoundaryProofEnvelope,
-    BoundarySubmissionClaim, CURRENT_SAGA_SCHEMA_VERSION, CreateSagaRequest, CrossChainSagaStore,
-    PostAsyncApprovalRecord, PreAsyncDecision, PreAsyncEligibilityChecks, PreconditionStatus,
-    ReceiptReservationRecord, ReservationCasOutcome, ReservationGrant, SAGA_BOUNDARY_PROOF_DOMAIN,
-    SUBMISSION_CLAIM_DOMAIN, SagaRecord, SagaState, SourceBroadcastRecord,
-    evaluate_pre_async_admission, validate_arrival_request_against_saga,
+    ActiveSubmissionClaimRecord, ApprovePostAsyncRequest, BatchClaimVerificationError,
+    BoundaryProofEnvelope, BoundarySubmissionClaim, CURRENT_SAGA_SCHEMA_VERSION, CreateSagaRequest,
+    CrossChainSagaStore, PostAsyncApprovalRecord, PreAsyncDecision, PreAsyncEligibilityChecks,
+    PreconditionStatus, ReceiptReservationRecord, ReservationCasOutcome, ReservationGrant,
+    SAGA_BOUNDARY_PROOF_DOMAIN, SUBMISSION_CLAIM_DOMAIN, SagaRecord, SagaState,
+    SourceBroadcastRecord, SubmissionClaimVerificationQuery, evaluate_pre_async_admission,
+    validate_arrival_request_against_saga,
 };
 pub use verifier::{
     ArrivalCheckOutcome, ArrivalProtocolProbe, ArrivalScanWindow, ArrivalVerificationRequest,

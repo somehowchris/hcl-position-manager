@@ -1,7 +1,7 @@
 //! Shared zero-`dyn`, zero-clone (`Arc`-backed) Axum application state (`SPEC-09 §4.1`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -12,6 +12,7 @@ use hpm_domain::{
     InefficiencyStatus, PortfolioSnapshot, SCHEMA_VERSION, SignedBaseAmountDto,
     SimulationCertificate, ValuationCompleteness, ValuationOutcome,
 };
+use hpm_hcl::{CompileMode, CompileOptions, compile_str};
 use hpm_protocols::{ProtocolError, ProtocolModuleKind, ProtocolModuleRegistry};
 use hpm_registry::{ContractRegistry, RegistryError};
 use hpm_runtime::{HpmRuntime, RuntimeConfig};
@@ -152,6 +153,10 @@ struct ApiStateInner {
     config: ApiConfig,
     runtime: HpmRuntime,
     protocol_modules: ProtocolModuleRegistry,
+    /// Cached immutable `CompileMode::Check` options sharing the `Arc`-backed module corpus.
+    base_check_compile_options: CompileOptions,
+    /// Cached immutable `CompileMode::Plan` options sharing the `Arc`-backed module corpus.
+    base_plan_compile_options: CompileOptions,
     protocol_catalog: Arc<ProtocolCatalogResponse>,
     metrics: Arc<ApiMetrics>,
     events: EventBus,
@@ -205,9 +210,12 @@ impl ApiState {
         runtime: HpmRuntime,
         protocol_modules: ProtocolModuleRegistry,
     ) -> Self {
-        let protocol_catalog = Arc::new(build_protocol_catalog(
+        let base_check_compile_options = protocol_modules.build_compile_options(CompileMode::Check);
+        let base_plan_compile_options = protocol_modules.build_compile_options(CompileMode::Plan);
+        let protocol_catalog = Arc::new(build_protocol_catalog_with_options(
             &protocol_modules,
             runtime.registry(),
+            &base_check_compile_options,
         ));
         let metrics = Arc::new(ApiMetrics::new());
         let events = EventBus::new(config.sse_buffer_capacity);
@@ -224,6 +232,8 @@ impl ApiState {
                 config,
                 runtime,
                 protocol_modules,
+                base_check_compile_options,
+                base_plan_compile_options,
                 protocol_catalog,
                 metrics,
                 events,
@@ -353,6 +363,37 @@ impl ApiState {
     #[must_use]
     pub fn protocol_modules(&self) -> &ProtocolModuleRegistry {
         &self.inner.protocol_modules
+    }
+
+    /// Borrows the pre-built immutable base [`CompileOptions`] for `mode` (zero allocations;
+    /// shares the verified `ADR-025` `.hcl` module corpus via `Arc` without copying any module
+    /// source strings).
+    #[must_use]
+    pub fn base_compile_options(&self, mode: CompileMode) -> &CompileOptions {
+        match mode {
+            CompileMode::Check => &self.inner.base_check_compile_options,
+            CompileMode::Plan => &self.inner.base_plan_compile_options,
+        }
+    }
+
+    /// Builds a per-request [`CompileOptions`] carrying `input_bindings` while sharing the cached
+    /// `Arc`-backed `shared_virtual_modules` corpus via O(1) `Arc::clone`.
+    #[must_use]
+    pub fn compile_options_with_bindings(
+        &self,
+        mode: CompileMode,
+        input_bindings: BTreeMap<String, String>,
+    ) -> CompileOptions {
+        let base = self.base_compile_options(mode);
+        CompileOptions {
+            mode,
+            external_quotes: base.external_quotes,
+            module_resolution: base.module_resolution,
+            input_bindings,
+            contracts_dir: base.contracts_dir.as_deref().map(PathBuf::from),
+            modules: BTreeMap::new(),
+            shared_virtual_modules: base.shared_virtual_modules.as_ref().map(Arc::clone),
+        }
     }
 
     /// Borrows the precomputed `ADR-025` [`ProtocolCatalogResponse`].
@@ -500,6 +541,15 @@ pub fn build_protocol_catalog(
     protocol_modules: &ProtocolModuleRegistry,
     contract_registry: &ContractRegistry,
 ) -> ProtocolCatalogResponse {
+    let base_opts = protocol_modules.build_compile_options(CompileMode::Check);
+    build_protocol_catalog_with_options(protocol_modules, contract_registry, &base_opts)
+}
+
+fn build_protocol_catalog_with_options(
+    protocol_modules: &ProtocolModuleRegistry,
+    contract_registry: &ContractRegistry,
+    base_opts: &CompileOptions,
+) -> ProtocolCatalogResponse {
     let mut modules = Vec::with_capacity(protocol_modules.len());
     let mut archetype_count = 0usize;
     let mut protocol_module_count = 0usize;
@@ -530,13 +580,21 @@ pub fn build_protocol_catalog(
                 to_path: String::from(dep.as_str()),
             });
         }
-        if let Ok(compiled) =
-            protocol_modules.compile_module(entry.path.as_str(), contract_registry)
+        // Schema-2.0.0 provider modules use v2 syntax (`interface`/`deployment`/`resource`) rather
+        // than v1 `compile_str`; skip doomed v1 parses while sharing one immutable `&CompileOptions`
+        // across all v1 modules without copying the module map.
+        if entry.kind != ProtocolModuleKind::Provider
+            && let Some(src) = protocol_modules.module_source(entry.path.as_str())
         {
-            verified_contract_bindings_count =
-                verified_contract_bindings_count.saturating_add(compiled.contracts.len());
-            for slug in compiled.protocols.keys() {
-                let _ = protocol_slugs.insert(String::from(slug.as_str()));
+            let outcome = compile_str(entry.path.as_str(), src, Some(contract_registry), base_opts);
+            if !outcome.diagnostics.has_errors()
+                && let Some(compiled) = outcome.program
+            {
+                verified_contract_bindings_count =
+                    verified_contract_bindings_count.saturating_add(compiled.contracts.len());
+                for slug in compiled.protocols.keys() {
+                    let _ = protocol_slugs.insert(String::from(slug.as_str()));
+                }
             }
         }
         modules.push(ProtocolModuleDto::from_entry(entry));

@@ -4,50 +4,150 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::{Address, B256, U256, keccak256};
-use hpm_domain::DiagCode;
-use hpm_execution_ir::{LoweredBundle, SealedCodePin, SealedProxyExpectation};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256, keccak256};
+use hashbrown::HashMap;
+use hpm_domain::{DiagCode, ExecutionId, MetamorphicPolicy};
+use hpm_execution_ir::{IrError, LoweredBundle, SealedCodePin, SealedProxyExpectation};
 use hpm_registry::{
     COMPOUND_UNITROLLER_IMPL_SLOT, DiamondFacetPin, EIP1967_BEACON_SLOT,
     EIP1967_IMPLEMENTATION_SLOT, FACET_ADDRESS_SELECTOR, IMPLEMENTATION_SELECTOR,
     LiveContractObservation, LiveVerificationReceipt, MutableProxyPolicy, ObservedDiamondFacet,
     ProxyVerificationMode, eip7702_designator_codehash, extract_eip7702_delegate,
-    verify_eip7702_designator_bytes, verify_live_contract,
+    verify::PrecompileClass, verify_eip7702_designator_bytes, verify_live_contract_with_hash,
 };
 use hpm_rpc::SnapshotHeader;
-use revm::DatabaseRef;
-use revm::database::CacheDB;
 
-use super::observe::{collect_managed_custody_accounts, static_view_address};
+use super::observe::static_view_address;
 use super::request::{ContractVerificationSpec, RegistryEnforcement, SimulationRequest};
-use crate::chain_rules::{ChainSimulator, SimulationBlockMode};
-use crate::db::SimBackendDb;
+use crate::chain_rules::SimulationBlockMode;
+use crate::db::{ShardedMap, SimBackendDb, SimBytecode, SimStateRead};
 use crate::error::SimError;
+use crate::replay::Evm2ReplaySession;
+
+struct CachedReceipt {
+    address: Address,
+    verified_codehash: B256,
+    verified_implementation: Option<Address>,
+    verified_impl_codehash: Option<B256>,
+    verified_facets: Box<[DiamondFacetPin]>,
+    requires_reapproval: bool,
+}
+
+impl CachedReceipt {
+    fn from_receipt(receipt: &LiveVerificationReceipt) -> Self {
+        Self {
+            address: receipt.address,
+            verified_codehash: receipt.verified_codehash,
+            verified_implementation: receipt.verified_implementation,
+            verified_impl_codehash: receipt.verified_impl_codehash,
+            verified_facets: receipt.verified_facets.iter().copied().collect(),
+            requires_reapproval: receipt.requires_reapproval,
+        }
+    }
+
+    fn to_receipt(&self) -> LiveVerificationReceipt {
+        LiveVerificationReceipt {
+            address: self.address,
+            verified_codehash: self.verified_codehash,
+            verified_implementation: self.verified_implementation,
+            verified_impl_codehash: self.verified_impl_codehash,
+            verified_facets: self.verified_facets.to_vec(),
+            requires_reapproval: self.requires_reapproval,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CachedEip7702 {
+    None,
+    Delegated(Address),
+}
+
+impl CachedEip7702 {
+    const fn from_option(delegate: Option<Address>) -> Self {
+        match delegate {
+            Some(addr) => Self::Delegated(addr),
+            None => Self::None,
+        }
+    }
+
+    const fn into_option(self) -> Option<Address> {
+        match self {
+            Self::Delegated(addr) => Some(addr),
+            Self::None => None,
+        }
+    }
+}
+
+/// Thread-safe batch-scoped cache of pre-state contract, beacon, and EIP-7702 verification
+/// results on one immutable pinned `L0` block hash (`FC-02`, `FC-08`).
+///
+/// Strictly scoped to a single multi-candidate simulation batch; every key embeds the pinned
+/// `block_hash` (and effective block number / timestamp for view-call proxy probes) so cached
+/// entries are 100% lossless and can never leak across blocks or policies.
+#[derive(Default)]
+pub(super) struct PreStateVerificationCache {
+    eip7702_delegates: ShardedMap<(B256, Address), CachedEip7702>,
+    verified_beacons: ShardedMap<B256, (Address, B256)>,
+    verified_contracts: ShardedMap<B256, CachedReceipt>,
+}
+
+impl PreStateVerificationCache {
+    #[must_use]
+    pub(super) fn new() -> Self {
+        Self {
+            eip7702_delegates: ShardedMap::new(),
+            verified_beacons: ShardedMap::new(),
+            verified_contracts: ShardedMap::new(),
+        }
+    }
+
+    fn get_eip7702_delegate(&self, block_hash: B256, address: Address) -> Option<CachedEip7702> {
+        self.eip7702_delegates
+            .get_with(&(block_hash, address), |v| *v)
+    }
+
+    fn insert_eip7702_delegate(
+        &self,
+        block_hash: B256,
+        address: Address,
+        delegate: Option<Address>,
+    ) {
+        self.eip7702_delegates
+            .insert((block_hash, address), CachedEip7702::from_option(delegate));
+    }
+
+    fn get_beacon(&self, key: B256) -> Option<(Address, B256)> {
+        self.verified_beacons.get_with(&key, |v| *v)
+    }
+
+    fn insert_beacon(&self, key: B256, value: (Address, B256)) {
+        self.verified_beacons.insert(key, value);
+    }
+
+    fn get_receipt(&self, key: B256) -> Option<LiveVerificationReceipt> {
+        self.verified_contracts
+            .get_with(&key, CachedReceipt::to_receipt)
+    }
+
+    fn insert_receipt(&self, key: B256, receipt: &LiveVerificationReceipt) {
+        self.verified_contracts
+            .insert(key, CachedReceipt::from_receipt(receipt));
+    }
+}
 
 pub(super) struct PreStateVerification {
+    pub(super) bundle_pins: BTreeMap<Address, B256>,
     pub(super) receipts: Vec<LiveVerificationReceipt>,
     pub(super) verified_beacons: Vec<(Address, B256)>,
     pub(super) verified_eip7702_delegates: BTreeMap<Address, B256>,
 }
 
 pub(super) fn merge_verified_codehashes(
-    bundle: &LoweredBundle,
+    mut verified: BTreeMap<Address, B256>,
     verification_receipts: &[LiveVerificationReceipt],
     verified_beacons: &[(Address, B256)],
 ) -> Result<BTreeMap<Address, B256>, SimError> {
-    let mut verified = bundle.verified_codehashes.clone();
-    for (&addr, &hash) in &bundle.verified_impl_codehashes {
-        if let Some(&prev) = verified.get(&addr)
-            && prev != hash
-        {
-            return Err(SimError::VerificationFailed {
-                code: DiagCode::E3031,
-                address: addr,
-                detail: format!("contradictory bundle codehash pins for {addr}: {prev} vs {hash}"),
-            });
-        }
-        verified.insert(addr, hash);
-    }
     for &(beacon_addr, beacon_hash) in verified_beacons {
         if let Some(&pinned_beacon) = verified.get(&beacon_addr) {
             if pinned_beacon != beacon_hash {
@@ -165,7 +265,7 @@ pub(super) fn validate_bundle_context(
     bundle: &LoweredBundle,
     req: &SimulationRequest<'_>,
     backend: &SimBackendDb,
-) -> Result<(), SimError> {
+) -> Result<ExecutionId, SimError> {
     // FC-01/FC-02/FC-07/FC-10: Validate all structural sealing invariants on the bundle FIRST!
     bundle.validate_sealed_invariants()?;
 
@@ -234,14 +334,21 @@ pub(super) fn validate_bundle_context(
             bundle.mandate_hash
         )));
     }
-    if let Some(expected_exec_id) = req.expected_execution_id {
-        bundle.verify_byte_identity(expected_exec_id)?;
+    let execution_id = bundle.compute_execution_id();
+    if let Some(expected_exec_id) = req.expected_execution_id
+        && execution_id != expected_exec_id
+    {
+        return Err(IrError::ExecutionIdMismatch {
+            approved: expected_exec_id,
+            candidate: execution_id,
+        }
+        .into());
     }
-    Ok(())
+    Ok(execution_id)
 }
 
-fn sealed_proxy_to_verification_mode(
-    overlay: &CacheDB<SimBackendDb>,
+fn sealed_proxy_to_verification_mode<D: SimStateRead>(
+    state: &D,
     pin: &SealedCodePin,
 ) -> Result<ProxyVerificationMode, SimError> {
     match &pin.proxy {
@@ -315,13 +422,17 @@ fn sealed_proxy_to_verification_mode(
                     ),
                 });
             }
-            let raw = read_account_bytecode(overlay, pin.address)?;
-            let _ = verify_eip7702_designator_bytes(pin.address, &raw, *expected_delegate_address)
-                .map_err(|e| SimError::VerificationFailed {
-                    code: DiagCode::E3034,
-                    address: pin.address,
-                    detail: e.to_string(),
-                })?;
+            let (code, _) = read_account_bytecode_and_hash(state, pin.address)?;
+            let _ = verify_eip7702_designator_bytes(
+                pin.address,
+                code.original_byte_slice(),
+                *expected_delegate_address,
+            )
+            .map_err(|e| SimError::VerificationFailed {
+                code: DiagCode::E3034,
+                address: pin.address,
+                detail: e.to_string(),
+            })?;
             Ok(ProxyVerificationMode::Eip7702DelegatedEoa {
                 expected_delegate_codehash: *expected_delegate_codehash,
             })
@@ -359,15 +470,33 @@ const fn expected_sealed_impl_address(proxy: &SealedProxyExpectation) -> Option<
     }
 }
 
+fn beacon_cache_key(
+    block_hash: B256,
+    proxy_address: Address,
+    exp_beacon: Address,
+    exp_beacon_hash: B256,
+    metamorphic: MetamorphicPolicy,
+) -> B256 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"hpm.prestate.beacon.v1");
+    hasher.update(block_hash.as_slice());
+    hasher.update(proxy_address.as_slice());
+    hasher.update(exp_beacon.as_slice());
+    hasher.update(exp_beacon_hash.as_slice());
+    hasher.update(&[metamorphic_tag(metamorphic)]);
+    B256::from(*hasher.finalize().as_bytes())
+}
+
 /// Verifies intermediate EIP-1967 Beacon address and runtime bytecode for BOTH sealed pins and
 /// request-level [`ContractVerificationSpec`] entries (`FC-02`).
-fn verify_eip1967_beacon_contract(
-    overlay: &CacheDB<SimBackendDb>,
+fn verify_eip1967_beacon_contract<D: SimStateRead>(
+    state: &D,
     chain_id: hpm_domain::ChainId,
     proxy_address: Address,
     expected_beacon_address: Option<Address>,
     expected_beacon_codehash: Option<B256>,
     req: &SimulationRequest<'_>,
+    batch_cache: Option<&PreStateVerificationCache>,
 ) -> Result<(Address, B256), SimError> {
     let manifest_contract = req
         .registry
@@ -397,16 +526,29 @@ fn verify_eip1967_beacon_contract(
             })?;
     }
 
+    let cache_key = beacon_cache_key(
+        req.header.block_hash,
+        proxy_address,
+        exp_beacon,
+        exp_beacon_hash,
+        req.mandate.metamorphic,
+    );
+    if let Some(cache) = batch_cache
+        && let Some(cached) = cache.get_beacon(cache_key)
+    {
+        return Ok(cached);
+    }
+
     let beacon_slot = U256::from_be_bytes(EIP1967_BEACON_SLOT.0);
-    let beacon_val = overlay.storage_ref(proxy_address, beacon_slot)?;
+    let beacon_val = state.storage_at(proxy_address, beacon_slot)?;
     let actual_beacon = Address::from_word(B256::from(beacon_val.to_be_bytes::<32>()));
-    let beacon_runtime = read_account_bytecode(overlay, actual_beacon)?;
+    let (beacon_code, _) = read_account_bytecode_and_hash(state, actual_beacon)?;
     let actual_beacon_hash = hpm_registry::verify_beacon_runtime_bytecode(
         proxy_address,
         actual_beacon,
         exp_beacon,
         exp_beacon_hash,
-        &beacon_runtime,
+        beacon_code.original_byte_slice(),
         req.mandate.metamorphic,
     )
     .map_err(|e| SimError::VerificationFailed {
@@ -414,17 +556,22 @@ fn verify_eip1967_beacon_contract(
         address: proxy_address,
         detail: e.to_string(),
     })?;
-    Ok((actual_beacon, actual_beacon_hash))
+    let verified = (actual_beacon, actual_beacon_hash);
+    if let Some(cache) = batch_cache {
+        cache.insert_beacon(cache_key, verified);
+    }
+    Ok(verified)
 }
 
 fn verify_sealed_code_pin(
-    chain_sim: &ChainSimulator,
-    overlay: &CacheDB<SimBackendDb>,
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     chain_id: hpm_domain::ChainId,
     pin: &SealedCodePin,
     req: &SimulationRequest<'_>,
+    local_receipts: &mut HashMap<B256, CachedReceipt>,
+    batch_cache: Option<&PreStateVerificationCache>,
 ) -> Result<(LiveVerificationReceipt, Option<(Address, B256)>), SimError> {
-    let mode = sealed_proxy_to_verification_mode(overlay, pin)?;
+    let mode = sealed_proxy_to_verification_mode(&session.state_view(), pin)?;
     if let Some(registry) = req.registry {
         registry
             .validate_proxy_mode_for_address(chain_id, pin.address, &mode)
@@ -443,12 +590,13 @@ fn verify_sealed_code_pin(
         } = &pin.proxy
         {
             let beacon_pin = verify_eip1967_beacon_contract(
-                overlay,
+                &session.state_view(),
                 chain_id,
                 pin.address,
                 *expected_beacon_address,
                 *expected_beacon_codehash,
                 req,
+                batch_cache,
             )?;
             (
                 *expected_beacon_address,
@@ -467,7 +615,15 @@ fn verify_sealed_code_pin(
         expected_beacon_address,
         expected_beacon_codehash,
     };
-    let receipt = run_single_contract_verification(chain_sim, overlay, &spec, req)?;
+    let resolved_beacon = verified_beacon.map(|(addr, _)| addr);
+    let receipt = run_single_contract_verification(
+        session,
+        &spec,
+        req,
+        resolved_beacon,
+        local_receipts,
+        batch_cache,
+    )?;
 
     if let Some(exp_addr) = expected_sealed_impl_address(&pin.proxy)
         && receipt.verified_implementation != Some(exp_addr)
@@ -485,10 +641,51 @@ fn verify_sealed_code_pin(
     Ok((receipt, verified_beacon))
 }
 
-fn check_unexpected_eip7702_delegations(
-    overlay: &CacheDB<SimBackendDb>,
+fn lookup_eip7702_delegate<D: SimStateRead>(
+    state: &D,
+    block_hash: B256,
+    address: Address,
+    batch_cache: Option<&PreStateVerificationCache>,
+) -> Result<Option<Address>, SimError> {
+    if let Some(cache) = batch_cache
+        && let Some(cached) = cache.get_eip7702_delegate(block_hash, address)
+    {
+        return Ok(cached.into_option());
+    }
+    let Some(info) = state.basic_account(address)? else {
+        if let Some(cache) = batch_cache {
+            cache.insert_eip7702_delegate(block_hash, address, None);
+        }
+        return Ok(None);
+    };
+    let delegate = if let Some(code) = info.code {
+        code.eip7702_address().or_else(|| {
+            (code.len() == 23)
+                .then(|| extract_eip7702_delegate(code.original_byte_slice()))
+                .flatten()
+        })
+    } else if info.is_empty_code_hash() {
+        None
+    } else {
+        let code = state.code_by_hash(info.code_hash)?;
+        code.eip7702_address().or_else(|| {
+            (code.len() == 23)
+                .then(|| extract_eip7702_delegate(code.original_byte_slice()))
+                .flatten()
+        })
+    };
+    if let Some(cache) = batch_cache {
+        cache.insert_eip7702_delegate(block_hash, address, delegate);
+    }
+    Ok(delegate)
+}
+
+fn check_unexpected_eip7702_delegations<D: SimStateRead>(
+    state: &D,
     bundle: &LoweredBundle,
     req: &SimulationRequest<'_>,
+    managed_custody: &BTreeSet<Address>,
+    batch_cache: Option<&PreStateVerificationCache>,
 ) -> Result<(), SimError> {
     let mut declared_7702: BTreeSet<Address> = bundle
         .sealed_code_pins
@@ -501,17 +698,23 @@ fn check_unexpected_eip7702_delegations(
             declared_7702.insert(c.address);
         }
     }
-    let mut eip7702_watch = collect_managed_custody_accounts(bundle, req);
-    eip7702_watch.insert(bundle.target_address);
-    for &recip in &req.allowed_recipients {
-        eip7702_watch.insert(recip);
-    }
-    for addr in eip7702_watch {
+    let mut watch_list = Vec::with_capacity(
+        managed_custody
+            .len()
+            .saturating_add(req.allowed_recipients.len())
+            .saturating_add(1),
+    );
+    watch_list.extend(managed_custody.iter().copied());
+    watch_list.push(bundle.target_address);
+    watch_list.extend(req.allowed_recipients.iter().copied());
+    watch_list.sort_unstable();
+    watch_list.dedup();
+    let block_hash = req.header.block_hash;
+    for addr in watch_list {
         if declared_7702.contains(&addr) {
             continue;
         }
-        let raw = read_account_bytecode(overlay, addr)?;
-        if let Some(delegate) = extract_eip7702_delegate(&raw) {
+        if let Some(delegate) = lookup_eip7702_delegate(state, block_hash, addr, batch_cache)? {
             return Err(SimError::VerificationFailed {
                 code: DiagCode::E3034,
                 address: addr,
@@ -523,7 +726,11 @@ fn check_unexpected_eip7702_delegations(
 }
 
 fn collect_bundle_code_pins(bundle: &LoweredBundle) -> Result<BTreeMap<Address, B256>, SimError> {
-    let mut bundle_pins = bundle.verified_codehashes.clone();
+    let mut bundle_pins: BTreeMap<Address, B256> = bundle
+        .verified_codehashes
+        .iter()
+        .map(|(&addr, &hash)| (addr, hash))
+        .collect();
     for (&addr, &hash) in &bundle.verified_impl_codehashes {
         if let Some(&prev) = bundle_pins.get(&addr)
             && prev != hash
@@ -555,10 +762,11 @@ fn collect_bundle_code_pins(bundle: &LoweredBundle) -> Result<BTreeMap<Address, 
 }
 
 pub(super) fn verify_pre_state_contracts(
-    chain_sim: &ChainSimulator,
-    overlay: &CacheDB<SimBackendDb>,
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     bundle: &LoweredBundle,
     req: &SimulationRequest<'_>,
+    managed_custody: &BTreeSet<Address>,
+    batch_cache: Option<&PreStateVerificationCache>,
 ) -> Result<PreStateVerification, SimError> {
     if req.registry_enforcement == RegistryEnforcement::RequireManifestForCertification
         && req.registry.is_none()
@@ -569,20 +777,33 @@ pub(super) fn verify_pre_state_contracts(
             detail: "FC-02: strict certification requires a loaded ContractRegistry (req.registry == None); set RegistryEnforcement::AllowUnregisteredDryRun for unregistered dry-runs".to_owned(),
         });
     }
-    check_unexpected_eip7702_delegations(overlay, bundle, req)?;
+    check_unexpected_eip7702_delegations(
+        &session.state_view(),
+        bundle,
+        req,
+        managed_custody,
+        batch_cache,
+    )?;
     let bundle_pins = collect_bundle_code_pins(bundle)?;
 
     let mut receipts = Vec::new();
     let mut verified_beacons = Vec::new();
     let mut verified_eip7702_delegates = BTreeMap::new();
     let mut sealed_pin_addrs = BTreeSet::new();
+    let mut local_receipts: HashMap<B256, CachedReceipt> = HashMap::new();
 
     // 1. Verify EVERY sealed `SealedCodePin` first with strict policy (cannot be suppressed,
     //    and cannot downgrade manifest proxy constraints!).
     for pin in &bundle.sealed_code_pins {
         sealed_pin_addrs.insert(pin.address);
-        let (receipt, beacon_pin) =
-            verify_sealed_code_pin(chain_sim, overlay, bundle.chain.chain_id(), pin, req)?;
+        let (receipt, beacon_pin) = verify_sealed_code_pin(
+            session,
+            bundle.chain.chain_id(),
+            pin,
+            req,
+            &mut local_receipts,
+            batch_cache,
+        )?;
         if let Some(beacon) = beacon_pin {
             verified_beacons.push(beacon);
         }
@@ -600,13 +821,14 @@ pub(super) fn verify_pre_state_contracts(
     //    bundle pins or manifest proxy constraints (`FC-02`).
     for spec in &req.contract_checks {
         verify_request_contract_spec(
-            chain_sim,
-            overlay,
+            session,
             bundle.chain.chain_id(),
             &bundle_pins,
             &sealed_pin_addrs,
             spec,
             req,
+            &mut local_receipts,
+            batch_cache,
             &mut receipts,
             &mut verified_beacons,
             &mut verified_eip7702_delegates,
@@ -616,16 +838,18 @@ pub(super) fn verify_pre_state_contracts(
     // 3. INDEPENDENTLY verify remaining sealed bundle pins in `verified_codehashes` /
     //    `verified_impl_codehashes` directly against pre-state bytecode AND manifest proxy rules!
     verify_remaining_bundle_pins(
-        chain_sim,
-        overlay,
+        session,
         bundle.chain.chain_id(),
         &bundle_pins,
         &sealed_pin_addrs,
         req,
+        &mut local_receipts,
+        batch_cache,
         &mut receipts,
     )?;
 
     Ok(PreStateVerification {
+        bundle_pins,
         receipts,
         verified_beacons,
         verified_eip7702_delegates,
@@ -637,13 +861,14 @@ pub(super) fn verify_pre_state_contracts(
     reason = "internal helper verifying one request-level ContractVerificationSpec against bundle pins and manifest rules"
 )]
 fn verify_request_contract_spec(
-    chain_sim: &ChainSimulator,
-    overlay: &CacheDB<SimBackendDb>,
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     chain_id: hpm_domain::ChainId,
     bundle_pins: &BTreeMap<Address, B256>,
     sealed_pin_addrs: &BTreeSet<Address>,
     spec: &ContractVerificationSpec,
     req: &SimulationRequest<'_>,
+    local_receipts: &mut HashMap<B256, CachedReceipt>,
+    batch_cache: Option<&PreStateVerificationCache>,
     receipts: &mut Vec<LiveVerificationReceipt>,
     verified_beacons: &mut Vec<(Address, B256)>,
     verified_eip7702_delegates: &mut BTreeMap<Address, B256>,
@@ -679,18 +904,29 @@ fn verify_request_contract_spec(
                 detail: e.to_string(),
             })?;
     }
-    if matches!(spec.mode, ProxyVerificationMode::Eip1967Beacon { .. }) {
+    let resolved_beacon = if matches!(spec.mode, ProxyVerificationMode::Eip1967Beacon { .. }) {
         let beacon_pin = verify_eip1967_beacon_contract(
-            overlay,
+            &session.state_view(),
             chain_id,
             spec.address,
             spec.expected_beacon_address,
             spec.expected_beacon_codehash,
             req,
+            batch_cache,
         )?;
         verified_beacons.push(beacon_pin);
-    }
-    let receipt = run_single_contract_verification(chain_sim, overlay, spec, req)?;
+        Some(beacon_pin.0)
+    } else {
+        None
+    };
+    let receipt = run_single_contract_verification(
+        session,
+        spec,
+        req,
+        resolved_beacon,
+        local_receipts,
+        batch_cache,
+    )?;
     if let (Some(impl_addr), Some(impl_hash)) = (
         receipt.verified_implementation,
         receipt.verified_impl_codehash,
@@ -714,13 +950,18 @@ fn verify_request_contract_spec(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper verifying unreceipted sealed bundle pins with deduplication caches"
+)]
 fn verify_remaining_bundle_pins(
-    chain_sim: &ChainSimulator,
-    overlay: &CacheDB<SimBackendDb>,
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     chain_id: hpm_domain::ChainId,
     bundle_pins: &BTreeMap<Address, B256>,
     sealed_pin_addrs: &BTreeSet<Address>,
     req: &SimulationRequest<'_>,
+    local_receipts: &mut HashMap<B256, CachedReceipt>,
+    batch_cache: Option<&PreStateVerificationCache>,
     receipts: &mut Vec<LiveVerificationReceipt>,
 ) -> Result<(), SimError> {
     let already_receipted: BTreeSet<Address> = receipts.iter().map(|r| r.address).collect();
@@ -736,6 +977,19 @@ fn verify_remaining_bundle_pins(
                     address: addr,
                     detail: e.to_string(),
                 })?;
+            if req.registry_enforcement == RegistryEnforcement::RequireManifestForCertification
+                && let Some(entry) = registry.get_by_address(chain_id, addr)
+                && entry.codehash != expected_hash
+            {
+                return Err(SimError::VerificationFailed {
+                    code: DiagCode::E3031,
+                    address: addr,
+                    detail: format!(
+                        "bundle codehash pin {expected_hash:#x} for manifest contract '{}' ({addr}) disagrees with manifest codehash {:#x}",
+                        entry.id, entry.codehash
+                    ),
+                });
+            }
         }
         let spec = ContractVerificationSpec {
             address: addr,
@@ -745,7 +999,14 @@ fn verify_remaining_bundle_pins(
             expected_beacon_address: None,
             expected_beacon_codehash: None,
         };
-        let receipt = run_single_contract_verification(chain_sim, overlay, &spec, req)?;
+        let receipt = run_single_contract_verification(
+            session,
+            &spec,
+            req,
+            None,
+            local_receipts,
+            batch_cache,
+        )?;
         receipts.push(receipt);
     }
     Ok(())
@@ -753,20 +1014,29 @@ fn verify_remaining_bundle_pins(
 
 struct ProxyProbeResult {
     observed_impl: Option<Address>,
-    impl_bytes: Option<Vec<u8>>,
+    impl_code: Option<SimBytecode>,
     unitroller_slot2: Option<Address>,
     diamond_facets: Vec<ObservedDiamondFacet>,
 }
 
+const fn encode_facet_address_calldata(selector: [u8; 4]) -> [u8; 36] {
+    let [a0, a1, a2, a3] = FACET_ADDRESS_SELECTOR;
+    let [s0, s1, s2, s3] = selector;
+    [
+        a0, a1, a2, a3, s0, s1, s2, s3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+}
+
 fn probe_proxy_state(
-    chain_sim: &ChainSimulator,
-    overlay: &CacheDB<SimBackendDb>,
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     spec: &ContractVerificationSpec,
     runtime_bytes: &[u8],
+    resolved_beacon: Option<Address>,
 ) -> Result<ProxyProbeResult, SimError> {
     let mut res = ProxyProbeResult {
         observed_impl: None,
-        impl_bytes: None,
+        impl_code: None,
         unitroller_slot2: None,
         diamond_facets: Vec::new(),
     };
@@ -776,139 +1046,540 @@ fn probe_proxy_state(
         ProxyVerificationMode::None | ProxyVerificationMode::NativePrecompile { .. } => {}
         ProxyVerificationMode::Eip1967 { .. } => {
             let slot_u256 = U256::from_be_bytes(EIP1967_IMPLEMENTATION_SLOT.0);
-            let slot_val = overlay.storage_ref(spec.address, slot_u256)?;
+            let slot_val = session.state_view().storage_at(spec.address, slot_u256)?;
             let impl_addr = Address::from_word(B256::from(slot_val.to_be_bytes::<32>()));
             res.observed_impl = Some(impl_addr);
             if !impl_addr.is_zero() {
-                res.impl_bytes = Some(read_account_bytecode(overlay, impl_addr)?);
+                let (code, _) = read_account_bytecode_and_hash(&session.state_view(), impl_addr)?;
+                res.impl_code = Some(code);
             }
         }
         ProxyVerificationMode::Eip1967Beacon { .. } => {
-            let beacon_slot = U256::from_be_bytes(EIP1967_BEACON_SLOT.0);
-            let beacon_val = overlay.storage_ref(spec.address, beacon_slot)?;
-            let beacon_addr = Address::from_word(B256::from(beacon_val.to_be_bytes::<32>()));
+            let beacon_addr = if let Some(addr) = resolved_beacon {
+                addr
+            } else {
+                let beacon_slot = U256::from_be_bytes(EIP1967_BEACON_SLOT.0);
+                let beacon_val = session.state_view().storage_at(spec.address, beacon_slot)?;
+                Address::from_word(B256::from(beacon_val.to_be_bytes::<32>()))
+            };
             if !beacon_addr.is_zero() {
                 let impl_addr =
-                    static_view_address(chain_sim, overlay, beacon_addr, &IMPLEMENTATION_SELECTOR)?;
+                    static_view_address(session, beacon_addr, &IMPLEMENTATION_SELECTOR)?;
                 res.observed_impl = Some(impl_addr);
                 if !impl_addr.is_zero() {
-                    res.impl_bytes = Some(read_account_bytecode(overlay, impl_addr)?);
+                    let (code, _) =
+                        read_account_bytecode_and_hash(&session.state_view(), impl_addr)?;
+                    res.impl_code = Some(code);
                 }
             }
         }
         ProxyVerificationMode::Eip1167Clone { .. } => {
             if let Some(target) = hpm_registry::extract_eip1167_clone_target(runtime_bytes) {
                 res.observed_impl = Some(target);
-                res.impl_bytes = Some(read_account_bytecode(overlay, target)?);
+                let (code, _) = read_account_bytecode_and_hash(&session.state_view(), target)?;
+                res.impl_code = Some(code);
             }
         }
         ProxyVerificationMode::CompoundMTokenDelegator { .. } => {
-            let impl_addr =
-                static_view_address(chain_sim, overlay, spec.address, &IMPLEMENTATION_SELECTOR)?;
+            let impl_addr = static_view_address(session, spec.address, &IMPLEMENTATION_SELECTOR)?;
             res.observed_impl = Some(impl_addr);
             if !impl_addr.is_zero() {
-                res.impl_bytes = Some(read_account_bytecode(overlay, impl_addr)?);
+                let (code, _) = read_account_bytecode_and_hash(&session.state_view(), impl_addr)?;
+                res.impl_code = Some(code);
             }
         }
         ProxyVerificationMode::CompoundUnitroller { .. } => {
             let slot2 = U256::from_be_bytes(COMPOUND_UNITROLLER_IMPL_SLOT.0);
-            let slot2_val = overlay.storage_ref(spec.address, slot2)?;
+            let slot2_val = session.state_view().storage_at(spec.address, slot2)?;
             let slot2_addr = Address::from_word(B256::from(slot2_val.to_be_bytes::<32>()));
             res.unitroller_slot2 = Some(slot2_addr);
             let call_addr = static_view_address(
-                chain_sim,
-                overlay,
+                session,
                 spec.address,
                 &hpm_registry::COMPTROLLER_IMPL_SELECTOR,
             )?;
             res.observed_impl = Some(call_addr);
             if !call_addr.is_zero() {
-                res.impl_bytes = Some(read_account_bytecode(overlay, call_addr)?);
+                let (code, _) = read_account_bytecode_and_hash(&session.state_view(), call_addr)?;
+                res.impl_code = Some(code);
             }
         }
         ProxyVerificationMode::Eip2535Diamond { selector_facets } => {
             for pin in selector_facets {
-                let mut calldata = Vec::with_capacity(36);
-                calldata.extend_from_slice(&FACET_ADDRESS_SELECTOR);
-                calldata.extend_from_slice(&pin.selector);
-                calldata.extend_from_slice(&[0u8; 28]);
-                let facet_addr = static_view_address(chain_sim, overlay, spec.address, &calldata)?;
-                let facet_code = read_account_bytecode(overlay, facet_addr)?;
+                let calldata = encode_facet_address_calldata(pin.selector);
+                let facet_addr = static_view_address(session, spec.address, &calldata)?;
+                let (facet_code, _) =
+                    read_account_bytecode_and_hash(&session.state_view(), facet_addr)?;
                 res.diamond_facets.push(ObservedDiamondFacet {
                     selector: pin.selector,
                     facet_address: facet_addr,
-                    facet_runtime_bytecode: facet_code,
+                    facet_runtime_bytecode: facet_code.original_byte_slice().to_vec(),
                 });
             }
         }
         ProxyVerificationMode::Eip7702DelegatedEoa { .. } => {
             if let Some(delegate) = extract_eip7702_delegate(runtime_bytes) {
                 res.observed_impl = Some(delegate);
-                res.impl_bytes = Some(read_account_bytecode(overlay, delegate)?);
+                let (code, _) = read_account_bytecode_and_hash(&session.state_view(), delegate)?;
+                res.impl_code = Some(code);
             }
         }
     }
     Ok(res)
 }
 
+const fn metamorphic_tag(policy: MetamorphicPolicy) -> u8 {
+    match policy {
+        MetamorphicPolicy::RejectSelfDestruct => 0,
+        MetamorphicPolicy::AllowExplicitlyWaived => 1,
+    }
+}
+
+const fn mutable_proxy_tag(policy: MutableProxyPolicy) -> u8 {
+    match policy {
+        MutableProxyPolicy::PinImplementationStrict => 0,
+        MutableProxyPolicy::AllowUpgradedWithReapproval => 1,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal cache key helper binds every view-environment and verification-policy dimension"
+)]
+fn verification_cache_key(
+    block_hash: B256,
+    effective_block_number: u64,
+    effective_timestamp: u64,
+    chain_id: u64,
+    beneficiary: Address,
+    prevrandao: B256,
+    spec: &ContractVerificationSpec,
+    metamorphic: MetamorphicPolicy,
+    resolved_beacon: Option<Address>,
+) -> B256 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"hpm.prestate.contract.v2");
+    hasher.update(block_hash.as_slice());
+    hasher.update(&effective_block_number.to_be_bytes());
+    hasher.update(&effective_timestamp.to_be_bytes());
+    hasher.update(&chain_id.to_be_bytes());
+    hasher.update(beneficiary.as_slice());
+    hasher.update(prevrandao.as_slice());
+    hasher.update(spec.address.as_slice());
+    hasher.update(spec.expected_codehash.as_slice());
+    hasher.update(&[
+        metamorphic_tag(metamorphic),
+        mutable_proxy_tag(spec.proxy_policy),
+    ]);
+    if let Some(beacon) = resolved_beacon {
+        hasher.update(&[1]);
+        hasher.update(beacon.as_slice());
+    } else {
+        hasher.update(&[0]);
+    }
+    match &spec.mode {
+        ProxyVerificationMode::None => {
+            hasher.update(&[0]);
+        }
+        ProxyVerificationMode::Eip1967 {
+            expected_impl_codehash,
+        } => {
+            hasher.update(&[1]);
+            hasher.update(expected_impl_codehash.as_slice());
+        }
+        ProxyVerificationMode::Eip1967Beacon {
+            expected_impl_codehash,
+        } => {
+            hasher.update(&[2]);
+            hasher.update(expected_impl_codehash.as_slice());
+        }
+        ProxyVerificationMode::Eip1167Clone {
+            expected_impl_codehash,
+        } => {
+            hasher.update(&[3]);
+            hasher.update(expected_impl_codehash.as_slice());
+        }
+        ProxyVerificationMode::Eip2535Diamond { selector_facets } => {
+            hasher.update(&[4]);
+            hasher.update(
+                &u64::try_from(selector_facets.len())
+                    .unwrap_or(u64::MAX)
+                    .to_be_bytes(),
+            );
+            for facet in selector_facets {
+                hasher.update(&facet.selector);
+                hasher.update(facet.expected_facet_address.as_slice());
+                hasher.update(facet.expected_facet_codehash.as_slice());
+            }
+        }
+        ProxyVerificationMode::CompoundMTokenDelegator {
+            expected_impl_codehash,
+        } => {
+            hasher.update(&[5]);
+            hasher.update(expected_impl_codehash.as_slice());
+        }
+        ProxyVerificationMode::CompoundUnitroller {
+            expected_impl_codehash,
+        } => {
+            hasher.update(&[6]);
+            hasher.update(expected_impl_codehash.as_slice());
+        }
+        ProxyVerificationMode::Eip7702DelegatedEoa {
+            expected_delegate_codehash,
+        } => {
+            hasher.update(&[7]);
+            hasher.update(expected_delegate_codehash.as_slice());
+        }
+        ProxyVerificationMode::NativePrecompile { class } => {
+            hasher.update(&[8]);
+            let class_tag: u8 = match class {
+                PrecompileClass::B20 => 1,
+            };
+            hasher.update(&[class_tag]);
+        }
+    }
+    B256::from(*hasher.finalize().as_bytes())
+}
+
 fn run_single_contract_verification(
-    chain_sim: &ChainSimulator,
-    overlay: &CacheDB<SimBackendDb>,
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     spec: &ContractVerificationSpec,
     req: &SimulationRequest<'_>,
+    resolved_beacon: Option<Address>,
+    local_receipts: &mut HashMap<B256, CachedReceipt>,
+    batch_cache: Option<&PreStateVerificationCache>,
 ) -> Result<LiveVerificationReceipt, SimError> {
-    let runtime_bytes = read_account_bytecode(overlay, spec.address)?;
-    let probe = probe_proxy_state(chain_sim, overlay, spec, &runtime_bytes)?;
+    let cache_key = verification_cache_key(
+        req.header.block_hash,
+        session.chain_sim().block_number(),
+        session.chain_sim().timestamp(),
+        session.chain_sim().chain().chain_id().0,
+        session.chain_sim().beneficiary(),
+        session.chain_sim().prevrandao(),
+        spec,
+        req.mandate.metamorphic,
+        resolved_beacon,
+    );
+    if let Some(cached) = local_receipts.get(&cache_key) {
+        return Ok(cached.to_receipt());
+    }
+    if let Some(cache) = batch_cache
+        && let Some(receipt) = cache.get_receipt(cache_key)
+    {
+        local_receipts.insert(cache_key, CachedReceipt::from_receipt(&receipt));
+        return Ok(receipt);
+    }
+
+    let (runtime_code, observed_codehash) =
+        read_account_bytecode_and_hash(&session.state_view(), spec.address)?;
+    let runtime_bytes = runtime_code.original_byte_slice();
+    let probe = probe_proxy_state(session, spec, runtime_bytes, resolved_beacon)?;
 
     let obs = LiveContractObservation {
         address: spec.address,
         expected_codehash: spec.expected_codehash,
-        runtime_bytecode: &runtime_bytes,
+        runtime_bytecode: runtime_bytes,
         observed_implementation: probe.observed_impl,
-        implementation_runtime_bytecode: probe.impl_bytes.as_deref(),
+        implementation_runtime_bytecode: probe
+            .impl_code
+            .as_ref()
+            .map(SimBytecode::original_byte_slice),
         unitroller_slot2_address: probe.unitroller_slot2,
         diamond_facets: &probe.diamond_facets,
     };
 
-    verify_live_contract(&spec.mode, &obs, req.mandate.metamorphic, spec.proxy_policy).map_err(
-        |err| match err {
-            hpm_registry::RegistryError::VerificationFailed {
-                code,
-                address,
-                detail,
-            } => SimError::VerificationFailed {
-                code,
-                address,
-                detail,
-            },
-            other => SimError::VerificationFailed {
-                code: DiagCode::E3031,
-                address: spec.address,
-                detail: other.to_string(),
-            },
-        },
+    let receipt = verify_live_contract_with_hash(
+        &spec.mode,
+        &obs,
+        observed_codehash,
+        req.mandate.metamorphic,
+        spec.proxy_policy,
     )
+    .map_err(|err| match err {
+        hpm_registry::RegistryError::VerificationFailed {
+            code,
+            address,
+            detail,
+        } => SimError::VerificationFailed {
+            code,
+            address,
+            detail,
+        },
+        other => SimError::VerificationFailed {
+            code: DiagCode::E3031,
+            address: spec.address,
+            detail: other.to_string(),
+        },
+    })?;
+    local_receipts.insert(cache_key, CachedReceipt::from_receipt(&receipt));
+    if let Some(cache) = batch_cache {
+        cache.insert_receipt(cache_key, &receipt);
+    }
+    Ok(receipt)
 }
 
-fn read_account_bytecode(
-    overlay: &CacheDB<SimBackendDb>,
+fn read_account_bytecode_and_hash<D: SimStateRead>(
+    state: &D,
     address: Address,
-) -> Result<Vec<u8>, SimError> {
-    let Some(info) = overlay.basic_ref(address)? else {
-        return Ok(Vec::new());
+) -> Result<(SimBytecode, B256), SimError> {
+    let Some(info) = state.basic_account(address)? else {
+        return Ok((SimBytecode::empty(), KECCAK256_EMPTY));
     };
+    let expected_hash = info.normalized_code_hash();
     if let Some(code) = info.code {
-        return Ok(code.original_byte_slice().to_vec());
+        let hash = code.code_hash();
+        if hash != expected_hash {
+            return Err(SimError::VerificationFailed {
+                code: DiagCode::E3031,
+                address,
+                detail: format!(
+                    "account code_hash {expected_hash:#x} disagrees with runtime bytecode keccak256 {hash:#x}"
+                ),
+            });
+        }
+        return Ok((code, hash));
     }
-    if info.code_hash == revm::primitives::KECCAK_EMPTY || info.code_hash == B256::ZERO {
-        return Ok(Vec::new());
+    if info.is_empty_code_hash() {
+        return Ok((SimBytecode::empty(), KECCAK256_EMPTY));
     }
-    let code = overlay.code_by_hash_ref(info.code_hash)?;
-    Ok(code.original_byte_slice().to_vec())
+    let code = state.code_by_hash(info.code_hash)?;
+    let hash = code.code_hash();
+    if hash != expected_hash {
+        return Err(SimError::VerificationFailed {
+            code: DiagCode::E3031,
+            address,
+            detail: format!(
+                "account code_hash {expected_hash:#x} disagrees with runtime bytecode keccak256 {hash:#x}"
+            ),
+        });
+    }
+    Ok((code, hash))
 }
 
 /// Computes `keccak256` over runtime bytecode (convenience helper for test fixtures & verification).
 #[must_use]
 pub fn runtime_codehash(bytecode: &[u8]) -> B256 {
     keccak256(bytecode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain_rules::{BaseL1FeeConfig, ChainSimulator, MAINNET_BPO2_TIMESTAMP};
+    use crate::db::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+    use crate::pipeline::request::{PostConditionEnforcement, SimulationRequest};
+    use alloy_primitives::{address, b256};
+    use hpm_domain::{
+        AssetId, BorrowAuthority, Bps, Chain, HealthBand, MandateMode, PlanId, ProtocolId,
+        RawCalldataPolicy, RiskMandate,
+    };
+
+    fn test_header() -> SnapshotHeader {
+        SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 24_000_000,
+            block_hash: b256!("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            parent_hash: b256!(
+                "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ),
+            state_root: b256!("0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+            timestamp: MAINNET_BPO2_TIMESTAMP + 60,
+            base_fee_per_gas: 10,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(b256!(
+                "0x1111111111111111111111111111111111111111111111111111111111111111"
+            )),
+        }
+    }
+
+    fn test_request(
+        hdr: SnapshotHeader,
+        beneficiary: Address,
+        prevrandao: B256,
+    ) -> SimulationRequest<'static> {
+        SimulationRequest {
+            plan_id: PlanId(B256::repeat_byte(0x01)),
+            header: hdr,
+            block_mode: SimulationBlockMode::HistoricalReplay,
+            beneficiary,
+            prevrandao,
+            base_l1_fee_config: BaseL1FeeConfig::LoadFromPredeploy,
+            mandate: RiskMandate {
+                name: "prestate-cache-test".to_owned(),
+                chains: BTreeSet::from([Chain::EthereumMainnet]),
+                protocols: BTreeSet::from([ProtocolId::Weth]),
+                max_slippage_bps: Bps::new(100).expect("slippage"),
+                max_drain_bps: Bps::new(1_000).expect("drain"),
+                health: HealthBand::new(15_000, 500, 12_000, BorrowAuthority::Forbidden)
+                    .expect("health"),
+                mode: MandateMode::Passive,
+                raw_calldata: RawCalldataPolicy::Allowed,
+                metamorphic: MetamorphicPolicy::RejectSelfDestruct,
+            },
+            base_currency: AssetId::native(Chain::EthereumMainnet),
+            expected_execution_id: None,
+            postcondition_enforcement: PostConditionEnforcement::AllowUnguardedDryRun,
+            registry_enforcement: RegistryEnforcement::AllowUnregisteredDryRun,
+            registry: None,
+            contract_checks: Vec::new(),
+            tracked_balances: Vec::new(),
+            tracked_allowances: Vec::new(),
+            allowed_spenders: BTreeSet::new(),
+            allowed_recipients: BTreeSet::new(),
+            managed_accounts: BTreeSet::new(),
+            void_return_erc20_allowlist: BTreeSet::new(),
+            expected_safe_module: None,
+            asset_prices: BTreeMap::new(),
+            realizable_unwind_override_base: None,
+            health_readings: Vec::new(),
+            health_probes: Vec::new(),
+            expected_outputs: Vec::new(),
+            max_call_frames: 128,
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "regression test verifies both beneficiary and prevrandao proxy receipt cache isolation"
+    )]
+    fn cached_proxy_verification_binds_beneficiary_and_prevrandao() {
+        let hdr = test_header();
+        let proxy_coinbase = address!("0x1000000000000000000000000000000000000001");
+        let proxy_randao = address!("0x1000000000000000000000000000000000000002");
+        let impl_a = address!("0x200000000000000000000000000000000000000a");
+        let impl_b = address!("0x200000000000000000000000000000000000000b");
+        let randao_a = B256::left_padding_from(impl_a.as_slice());
+        let randao_b = B256::left_padding_from(impl_b.as_slice());
+
+        // CompoundMTokenDelegator-like contract returning COINBASE (0x41) or PREVRANDAO (0x44)
+        // on implementation().
+        let code_return_coinbase = [0x41u8, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        let code_return_randao = [0x44u8, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        let first_impl_code = [0x60u8, 0x01, 0x00];
+        let second_impl_code = [0x60u8, 0x02, 0x00];
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        let proxy_cb_hash =
+            snap.insert_contract(proxy_coinbase, &code_return_coinbase, U256::ZERO, 1);
+        let proxy_rd_hash = snap.insert_contract(proxy_randao, &code_return_randao, U256::ZERO, 1);
+        let impl_a_hash = snap.insert_contract(impl_a, &first_impl_code, U256::ZERO, 1);
+        let _impl_b_hash = snap.insert_contract(impl_b, &second_impl_code, U256::ZERO, 1);
+
+        let backend = SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let shared_cache = PreStateVerificationCache::new();
+
+        // 1. Different beneficiary (`COINBASE`) must not reuse cached receipt.
+        let spec_cb = ContractVerificationSpec {
+            address: proxy_coinbase,
+            expected_codehash: proxy_cb_hash,
+            mode: ProxyVerificationMode::CompoundMTokenDelegator {
+                expected_impl_codehash: impl_a_hash,
+            },
+            proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+            expected_beacon_address: None,
+            expected_beacon_codehash: None,
+        };
+        let sim_cb_a = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            impl_a,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("sim_cb_a")
+        .with_prevrandao(randao_a);
+        let req_cb_a = test_request(hdr, impl_a, randao_a);
+        let mut session_a = Evm2ReplaySession::new(sim_cb_a, &backend);
+        let mut local_a = HashMap::new();
+        let receipt_a = run_single_contract_verification(
+            &mut session_a,
+            &spec_cb,
+            &req_cb_a,
+            None,
+            &mut local_a,
+            Some(&shared_cache),
+        )
+        .expect("beneficiary impl_a matches expected_impl_codehash");
+        assert_eq!(receipt_a.verified_implementation, Some(impl_a));
+
+        let sim_cb_b = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            impl_b,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("sim_cb_b")
+        .with_prevrandao(randao_a);
+        let req_cb_b = test_request(hdr, impl_b, randao_a);
+        let mut session_b = Evm2ReplaySession::new(sim_cb_b, &backend);
+        let mut local_b = HashMap::new();
+        let err_cb_b = run_single_contract_verification(
+            &mut session_b,
+            &spec_cb,
+            &req_cb_b,
+            None,
+            &mut local_b,
+            Some(&shared_cache),
+        )
+        .expect_err("different beneficiary must not reuse impl_a cached receipt");
+        assert!(matches!(err_cb_b, SimError::VerificationFailed { .. }));
+
+        // 2. Different PREVRANDAO must not reuse cached receipt.
+        let spec_rd = ContractVerificationSpec {
+            address: proxy_randao,
+            expected_codehash: proxy_rd_hash,
+            mode: ProxyVerificationMode::CompoundMTokenDelegator {
+                expected_impl_codehash: impl_a_hash,
+            },
+            proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+            expected_beacon_address: None,
+            expected_beacon_codehash: None,
+        };
+        let sim_rd_a = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            impl_a,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("sim_rd_a")
+        .with_prevrandao(randao_a);
+        let req_rd_a = test_request(hdr, impl_a, randao_a);
+        let mut session_rd_a = Evm2ReplaySession::new(sim_rd_a, &backend);
+        let mut local_rd_a = HashMap::new();
+        let receipt_rd_a = run_single_contract_verification(
+            &mut session_rd_a,
+            &spec_rd,
+            &req_rd_a,
+            None,
+            &mut local_rd_a,
+            Some(&shared_cache),
+        )
+        .expect("prevrandao impl_a matches expected_impl_codehash");
+        assert_eq!(receipt_rd_a.verified_implementation, Some(impl_a));
+
+        let sim_rd_b = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            impl_a,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("sim_rd_b")
+        .with_prevrandao(randao_b);
+        let req_rd_b = test_request(hdr, impl_a, randao_b);
+        let mut session_rd_b = Evm2ReplaySession::new(sim_rd_b, &backend);
+        let mut local_rd_b = HashMap::new();
+        let err_rd_b = run_single_contract_verification(
+            &mut session_rd_b,
+            &spec_rd,
+            &req_rd_b,
+            None,
+            &mut local_rd_b,
+            Some(&shared_cache),
+        )
+        .expect_err("different prevrandao must not reuse impl_a cached receipt");
+        assert!(matches!(err_rd_b, SimError::VerificationFailed { .. }));
+    }
 }

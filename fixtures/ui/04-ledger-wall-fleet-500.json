@@ -379,7 +379,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "1076295600000000000",
+        "receipt_quantity_raw": "3587652000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -601,7 +601,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "1321017300000000000",
+        "receipt_quantity_raw": "4403391000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -897,7 +897,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "1647312900000000000",
+        "receipt_quantity_raw": "5491043000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -971,7 +971,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "1728886800000000000",
+        "receipt_quantity_raw": "5762956000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -1267,7 +1267,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "2055182400000000000",
+        "receipt_quantity_raw": "6850608000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -1565,7 +1565,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "2381478000000000000",
+        "receipt_quantity_raw": "7938260000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -1713,7 +1713,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "2544625800000000000",
+        "receipt_quantity_raw": "8482086000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -1935,7 +1935,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "2789347500000000000",
+        "receipt_quantity_raw": "9297825000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -2453,7 +2453,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "3360364800000000000",
+        "receipt_quantity_raw": "11201216000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -2677,7 +2677,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "3605086500000000000",
+        "receipt_quantity_raw": "12016955000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -2973,7 +2973,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "3931382100000000000",
+        "receipt_quantity_raw": "13104607000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -3047,7 +3047,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "4012956000000000000",
+        "receipt_quantity_raw": "13376520000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -3345,7 +3345,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "4339251600000000000",
+        "receipt_quantity_raw": "14464172000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -3641,7 +3641,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "4665547200000000000",
+        "receipt_quantity_raw": "15551824000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -3789,7 +3789,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "4828695000000000000",
+        "receipt_quantity_raw": "16095650000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -4013,7 +4013,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "5073416700000000000",
+        "receipt_quantity_raw": "16911389000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -4531,7 +4531,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "5644434000000000000",
+        "receipt_quantity_raw": "18814780000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -4753,7 +4753,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "5889155700000000000",
+        "receipt_quantity_raw": "19630519000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -5049,7 +5049,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "6215451300000000000",
+        "receipt_quantity_raw": "20718171000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -5123,7 +5123,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "6297025200000000000",
+        "receipt_quantity_raw": "20990084000",
         "risk_flags": [
           "elevated_spread"
         ],
@@ -5421,7 +5421,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "6623320800000000000",
+        "receipt_quantity_raw": "22077736000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -5717,7 +5717,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "6949616400000000000",
+        "receipt_quantity_raw": "23165388000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -5865,7 +5865,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "7112764200000000000",
+        "receipt_quantity_raw": "23709214000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -6087,7 +6087,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "7357485900000000000",
+        "receipt_quantity_raw": "24524953000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -6609,7 +6609,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "7928503200000000000",
+        "receipt_quantity_raw": "26428344000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -6831,7 +6831,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "8173224900000000000",
+        "receipt_quantity_raw": "27244083000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -7127,7 +7127,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "8499520500000000000",
+        "receipt_quantity_raw": "28331735000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -7201,7 +7201,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "8581094400000000000",
+        "receipt_quantity_raw": "28603648000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -7497,7 +7497,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "8907390000000000000",
+        "receipt_quantity_raw": "29691300000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -7795,7 +7795,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "9233685600000000000",
+        "receipt_quantity_raw": "30778952000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -7943,7 +7943,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "9396833400000000000",
+        "receipt_quantity_raw": "31322778000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -8165,7 +8165,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "9641555100000000000",
+        "receipt_quantity_raw": "32138517000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -8683,7 +8683,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "10212572400000000000",
+        "receipt_quantity_raw": "34041908000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -8905,7 +8905,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "10457294100000000000",
+        "receipt_quantity_raw": "34857647000",
         "risk_flags": [
           "elevated_spread"
         ],
@@ -9203,7 +9203,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "10783589700000000000",
+        "receipt_quantity_raw": "35945299000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -9277,7 +9277,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "10865163600000000000",
+        "receipt_quantity_raw": "36217212000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -9573,7 +9573,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "11191459200000000000",
+        "receipt_quantity_raw": "37304864000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -9871,7 +9871,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "11517754800000000000",
+        "receipt_quantity_raw": "38392516000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -10019,7 +10019,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "11680902600000000000",
+        "receipt_quantity_raw": "38936342000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -10243,7 +10243,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "11925624300000000000",
+        "receipt_quantity_raw": "39752081000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -10761,7 +10761,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "12496641600000000000",
+        "receipt_quantity_raw": "41655472000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -10983,7 +10983,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "12741363300000000000",
+        "receipt_quantity_raw": "42471211000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -11279,7 +11279,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "13067658900000000000",
+        "receipt_quantity_raw": "43558863000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -11353,7 +11353,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "13149232800000000000",
+        "receipt_quantity_raw": "43830776000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -11651,7 +11651,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "13475528400000000000",
+        "receipt_quantity_raw": "44918428000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -11947,7 +11947,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "13801824000000000000",
+        "receipt_quantity_raw": "46006080000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -12095,7 +12095,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "13964971800000000000",
+        "receipt_quantity_raw": "46549906000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -12317,7 +12317,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "14209693500000000000",
+        "receipt_quantity_raw": "47365645000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -12837,7 +12837,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "14780710800000000000",
+        "receipt_quantity_raw": "49269036000",
         "risk_flags": [
           "high_exit_friction",
           "health_factor_watch"
@@ -13062,7 +13062,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "15025432500000000000",
+        "receipt_quantity_raw": "50084775000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -13358,7 +13358,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "15351728100000000000",
+        "receipt_quantity_raw": "51172427000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -13432,7 +13432,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "15433302000000000000",
+        "receipt_quantity_raw": "51444340000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -13728,7 +13728,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "15759597600000000000",
+        "receipt_quantity_raw": "52531992000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -14026,7 +14026,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "16085893200000000000",
+        "receipt_quantity_raw": "53619644000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -14174,7 +14174,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "16249041000000000000",
+        "receipt_quantity_raw": "54163470000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -14396,7 +14396,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "16493762700000000000",
+        "receipt_quantity_raw": "54979209000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -14914,7 +14914,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "17064780000000000000",
+        "receipt_quantity_raw": "56882600000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -15136,7 +15136,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "17309501700000000000",
+        "receipt_quantity_raw": "57698339000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -15434,7 +15434,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "17635797300000000000",
+        "receipt_quantity_raw": "58785991000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -15508,7 +15508,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "17717371200000000000",
+        "receipt_quantity_raw": "59057904000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -15804,7 +15804,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "18043666800000000000",
+        "receipt_quantity_raw": "60145556000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -16102,7 +16102,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "18369962400000000000",
+        "receipt_quantity_raw": "61233208000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -16250,7 +16250,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "18533110200000000000",
+        "receipt_quantity_raw": "61777034000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -16472,7 +16472,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "18777831900000000000",
+        "receipt_quantity_raw": "62592773000",
         "risk_flags": [
           "elevated_spread"
         ],
@@ -16992,7 +16992,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "19348849200000000000",
+        "receipt_quantity_raw": "64496164000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -17214,7 +17214,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "19593570900000000000",
+        "receipt_quantity_raw": "65311903000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -17510,7 +17510,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "19919866500000000000",
+        "receipt_quantity_raw": "66399555000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -17584,7 +17584,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "20001440400000000000",
+        "receipt_quantity_raw": "66671468000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -17882,7 +17882,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "20327736000000000000",
+        "receipt_quantity_raw": "67759120000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -18178,7 +18178,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "20654031600000000000",
+        "receipt_quantity_raw": "68846772000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -18326,7 +18326,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "20817179400000000000",
+        "receipt_quantity_raw": "69390598000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -18548,7 +18548,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "21061901100000000000",
+        "receipt_quantity_raw": "70206337000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -19068,7 +19068,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "21632918400000000000",
+        "receipt_quantity_raw": "72109728000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -19292,7 +19292,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "21877640100000000000",
+        "receipt_quantity_raw": "72925467000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -19588,7 +19588,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "22203935700000000000",
+        "receipt_quantity_raw": "74013119000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -19662,7 +19662,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "22285509600000000000",
+        "receipt_quantity_raw": "74285032000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -19958,7 +19958,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "22611805200000000000",
+        "receipt_quantity_raw": "75372684000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -20254,7 +20254,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "22938100800000000000",
+        "receipt_quantity_raw": "76460336000",
         "risk_flags": [
           "elevated_spread"
         ],
@@ -20404,7 +20404,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "23101248600000000000",
+        "receipt_quantity_raw": "77004162000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -20626,7 +20626,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "23345970300000000000",
+        "receipt_quantity_raw": "77819901000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -21144,7 +21144,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "23916987600000000000",
+        "receipt_quantity_raw": "79723292000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -21366,7 +21366,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "24161709300000000000",
+        "receipt_quantity_raw": "80539031000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -21664,7 +21664,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "24488004900000000000",
+        "receipt_quantity_raw": "81626683000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -21738,7 +21738,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "24569578800000000000",
+        "receipt_quantity_raw": "81898596000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -22034,7 +22034,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "24895874400000000000",
+        "receipt_quantity_raw": "82986248000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -22330,7 +22330,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "25222170000000000000",
+        "receipt_quantity_raw": "84073900000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -22480,7 +22480,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "25385317800000000000",
+        "receipt_quantity_raw": "84617726000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -22702,7 +22702,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "25630039500000000000",
+        "receipt_quantity_raw": "85433465000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -23222,7 +23222,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "26201056800000000000",
+        "receipt_quantity_raw": "87336856000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -23444,7 +23444,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "26445778500000000000",
+        "receipt_quantity_raw": "88152595000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -23740,7 +23740,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "26772074100000000000",
+        "receipt_quantity_raw": "89240247000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -23814,7 +23814,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "26853648000000000000",
+        "receipt_quantity_raw": "89512160000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -24112,7 +24112,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "27179943600000000000",
+        "receipt_quantity_raw": "90599812000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -24408,7 +24408,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "27506239200000000000",
+        "receipt_quantity_raw": "91687464000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -24556,7 +24556,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "27669387000000000000",
+        "receipt_quantity_raw": "92231290000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -24778,7 +24778,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "27914108700000000000",
+        "receipt_quantity_raw": "93047029000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -25296,7 +25296,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "28485126000000000000",
+        "receipt_quantity_raw": "94950420000",
         "risk_flags": [
           "elevated_spread"
         ],
@@ -25520,7 +25520,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "28729847700000000000",
+        "receipt_quantity_raw": "95766159000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -25818,7 +25818,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "29056143300000000000",
+        "receipt_quantity_raw": "96853811000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -25892,7 +25892,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "29137717200000000000",
+        "receipt_quantity_raw": "97125724000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -26188,7 +26188,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "29464012800000000000",
+        "receipt_quantity_raw": "98213376000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -26484,7 +26484,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "29790308400000000000",
+        "receipt_quantity_raw": "99301028000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -26634,7 +26634,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "29953456200000000000",
+        "receipt_quantity_raw": "99844854000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -26856,7 +26856,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "30198177900000000000",
+        "receipt_quantity_raw": "100660593000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -27374,7 +27374,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "30769195200000000000",
+        "receipt_quantity_raw": "102563984000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -27596,7 +27596,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "31013916900000000000",
+        "receipt_quantity_raw": "103379723000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -27894,7 +27894,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "31340212500000000000",
+        "receipt_quantity_raw": "104467375000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -27968,7 +27968,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "31421786400000000000",
+        "receipt_quantity_raw": "104739288000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -28264,7 +28264,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "31748082000000000000",
+        "receipt_quantity_raw": "105826940000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -28560,7 +28560,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "32074377600000000000",
+        "receipt_quantity_raw": "106914592000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -28708,7 +28708,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "32237525400000000000",
+        "receipt_quantity_raw": "107458418000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -28932,7 +28932,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "32482247100000000000",
+        "receipt_quantity_raw": "108274157000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -29452,7 +29452,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "33053264400000000000",
+        "receipt_quantity_raw": "110177548000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -29674,7 +29674,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "33297986100000000000",
+        "receipt_quantity_raw": "110993287000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -29970,7 +29970,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "33624281700000000000",
+        "receipt_quantity_raw": "112080939000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -30044,7 +30044,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "33705855600000000000",
+        "receipt_quantity_raw": "112352852000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -30340,7 +30340,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "34032151200000000000",
+        "receipt_quantity_raw": "113440504000",
         "risk_flags": [
           "elevated_spread"
         ],
@@ -30638,7 +30638,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "34358446800000000000",
+        "receipt_quantity_raw": "114528156000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -30786,7 +30786,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "34521594600000000000",
+        "receipt_quantity_raw": "115071982000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -31008,7 +31008,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "34766316300000000000",
+        "receipt_quantity_raw": "115887721000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -31526,7 +31526,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "35337333600000000000",
+        "receipt_quantity_raw": "117791112000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -31750,7 +31750,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "35582055300000000000",
+        "receipt_quantity_raw": "118606851000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -32049,7 +32049,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "35908350900000000000",
+        "receipt_quantity_raw": "119694503000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -32123,7 +32123,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "35989924800000000000",
+        "receipt_quantity_raw": "119966416000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -32419,7 +32419,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "36316220400000000000",
+        "receipt_quantity_raw": "121054068000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -32715,7 +32715,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "36642516000000000000",
+        "receipt_quantity_raw": "122141720000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -32863,7 +32863,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "36805663800000000000",
+        "receipt_quantity_raw": "122685546000",
         "risk_flags": [
           "elevated_spread"
         ],
@@ -33087,7 +33087,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "37050385500000000000",
+        "receipt_quantity_raw": "123501285000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -33605,7 +33605,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "37621402800000000000",
+        "receipt_quantity_raw": "125404676000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -33827,7 +33827,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "37866124500000000000",
+        "receipt_quantity_raw": "126220415000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -34123,7 +34123,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "38192420100000000000",
+        "receipt_quantity_raw": "127308067000",
         "risk_flags": [
           "elevated_spread"
         ],
@@ -34199,7 +34199,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "38273994000000000000",
+        "receipt_quantity_raw": "127579980000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -34495,7 +34495,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "38600289600000000000",
+        "receipt_quantity_raw": "128667632000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -34791,7 +34791,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "38926585200000000000",
+        "receipt_quantity_raw": "129755284000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -34939,7 +34939,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "39089733000000000000",
+        "receipt_quantity_raw": "130299110000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -35161,7 +35161,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "39334454700000000000",
+        "receipt_quantity_raw": "131114849000",
         "risk_flags": [
           "high_exit_friction"
         ],
@@ -35683,7 +35683,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "39905472000000000000",
+        "receipt_quantity_raw": "133018240000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -35905,7 +35905,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "40150193700000000000",
+        "receipt_quantity_raw": "133833979000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -36201,7 +36201,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "40476489300000000000",
+        "receipt_quantity_raw": "134921631000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -36275,7 +36275,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "40558063200000000000",
+        "receipt_quantity_raw": "135193544000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -36571,7 +36571,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "40884358800000000000",
+        "receipt_quantity_raw": "136281196000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -36869,7 +36869,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "41210654400000000000",
+        "receipt_quantity_raw": "137368848000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -37017,7 +37017,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "10:0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
-        "receipt_quantity_raw": "41373802200000000000",
+        "receipt_quantity_raw": "137912674000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -37239,7 +37239,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "42161:0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
-        "receipt_quantity_raw": "41618523900000000000",
+        "receipt_quantity_raw": "138728413000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -37757,7 +37757,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "42189541200000000000",
+        "receipt_quantity_raw": "140631804000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -37981,7 +37981,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "receipt_quantity_raw": "42434262900000000000",
+        "receipt_quantity_raw": "141447543000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -38277,7 +38277,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "42760558500000000000",
+        "receipt_quantity_raw": "142535195000",
         "risk_flags": [],
         "unrealized_pnl_base": {
           "denom": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -38351,7 +38351,7 @@
           "raw_signed": "0"
         },
         "receipt_asset": "1:0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-        "receipt_quantity_raw": "42842132400000000000",
+        "receipt_quantity_raw": "142807108000",
         "risk_flags": [
           "high_exit_friction"
         ],

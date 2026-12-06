@@ -12,7 +12,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_primitives::{Address, B256, U256};
-use hpm_bridge::{ActiveSubmissionClaimRecord, BoundarySubmissionClaim, CrossChainSagaStore};
+use hpm_bridge::{
+    ActiveSubmissionClaimRecord, BoundarySubmissionClaim, CrossChainSagaStore,
+    SubmissionClaimVerificationQuery,
+};
 use hpm_domain::{
     AssetKind, BlockRef, BoundaryId, CanonicalWriter, Chain, ExecutableId, ExecutionId, IntentId,
     RunId, SimulationCertificate,
@@ -429,8 +432,62 @@ pub(crate) fn verify_persisted_claims_live(
                 .unwrap_or(BoundaryId(0)),
         });
     };
-    for &req_b in required_boundaries {
-        let Some(claim_ref) = claim_refs.iter().find(|r| r.boundary_id == req_b) else {
+    let (ordered_refs, queries) =
+        build_persisted_claim_queries(required_boundaries, claim_refs, now_unix_secs)?;
+
+    let live_claims = store
+        .verify_active_submission_claims_batch(&queries, execution_id, now_unix_secs)
+        .map_err(|err| ExecError::InvalidBoundaryReservation {
+            boundary_id: err.boundary_id,
+            detail: Cow::Borrowed("live CrossChainSagaStore submission claim verification failed"),
+        })?;
+
+    for (claim_ref, live) in ordered_refs.into_iter().zip(live_claims.iter()) {
+        verify_persisted_claim_match(claim_ref, live, binding_check)?;
+    }
+    Ok(())
+}
+
+fn build_persisted_claim_queries<'a>(
+    required_boundaries: &[BoundaryId],
+    claim_refs: &'a [PersistedBoundaryClaimRef],
+    now_unix_secs: u64,
+) -> Result<
+    (
+        Vec<&'a PersistedBoundaryClaimRef>,
+        Vec<SubmissionClaimVerificationQuery>,
+    ),
+    ExecError,
+> {
+    // Fast path: `claim_refs` is persisted in the exact order of `required_boundaries`, avoiding
+    // any map allocation; fall back to an O(B log B) BTreeMap index when reordered (`#74`).
+    let aligned = required_boundaries
+        .iter()
+        .zip(claim_refs.iter())
+        .all(|(&req_b, claim_ref)| claim_ref.boundary_id == req_b);
+    let ref_index: Option<BTreeMap<BoundaryId, &PersistedBoundaryClaimRef>> = if aligned {
+        None
+    } else {
+        let mut by_boundary: BTreeMap<BoundaryId, &PersistedBoundaryClaimRef> = BTreeMap::new();
+        for claim_ref in claim_refs {
+            by_boundary
+                .entry(claim_ref.boundary_id)
+                .or_insert(claim_ref);
+        }
+        Some(by_boundary)
+    };
+
+    let mut ordered_refs: Vec<&PersistedBoundaryClaimRef> =
+        Vec::with_capacity(required_boundaries.len());
+    let mut queries: Vec<SubmissionClaimVerificationQuery> =
+        Vec::with_capacity(required_boundaries.len());
+
+    for (idx, &req_b) in required_boundaries.iter().enumerate() {
+        let claim_ref = ref_index.as_ref().map_or_else(
+            || claim_refs.get(idx),
+            |by_boundary| by_boundary.get(&req_b).copied(),
+        );
+        let Some(claim_ref) = claim_ref else {
             return Err(ExecError::MissingBoundaryReservation { boundary_id: req_b });
         };
         if now_unix_secs >= claim_ref.approval_expires_at_unix_secs {
@@ -439,62 +496,63 @@ pub(crate) fn verify_persisted_claims_live(
                 detail: Cow::Borrowed("persisted boundary approval expired prior to submission"),
             });
         }
-        let live = store
-            .verify_active_submission_claim(
-                claim_ref.claim_id,
-                claim_ref.saga_id,
-                req_b,
-                execution_id,
-                now_unix_secs,
-            )
-            .map_err(|_| ExecError::InvalidBoundaryReservation {
-                boundary_id: req_b,
-                detail: Cow::Borrowed(
-                    "live CrossChainSagaStore submission claim verification failed",
-                ),
-            })?;
-        if live.approved_spend_amount != claim_ref.approved_spend_amount
-            || live.approval_expires_at_unix_secs != claim_ref.approval_expires_at_unix_secs
-        {
-            return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id: req_b,
-                detail: Cow::Borrowed(
-                    "live CrossChainSagaStore claim disagrees with persisted journal metadata",
-                ),
-            });
-        }
-        match binding_check {
-            ClaimBindingCheck::AllowUnbound => {}
-            ClaimBindingCheck::RequireBoundTx {
-                tx_index,
-                expected_tx_hash,
-            } => {
-                if !live.is_tx_hash_bound_at(tx_index, expected_tx_hash) {
-                    return Err(ExecError::InvalidBoundaryReservation {
-                        boundary_id: req_b,
-                        detail: Cow::Borrowed(
-                            "Wave 1+ submission claim is not cryptographically bound to this exact signed envelope hash; bind or reauthenticate envelopes before sending/resuming",
-                        ),
-                    });
-                }
+        ordered_refs.push(claim_ref);
+        queries.push(SubmissionClaimVerificationQuery {
+            claim_id: claim_ref.claim_id,
+            saga_id: claim_ref.saga_id,
+            expected_boundary: req_b,
+        });
+    }
+    Ok((ordered_refs, queries))
+}
+
+fn verify_persisted_claim_match(
+    claim_ref: &PersistedBoundaryClaimRef,
+    live: &ActiveSubmissionClaimRecord,
+    binding_check: ClaimBindingCheck<'_>,
+) -> Result<(), ExecError> {
+    let req_b = claim_ref.boundary_id;
+    if live.approved_spend_amount != claim_ref.approved_spend_amount
+        || live.approval_expires_at_unix_secs != claim_ref.approval_expires_at_unix_secs
+    {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id: req_b,
+            detail: Cow::Borrowed(
+                "live CrossChainSagaStore claim disagrees with persisted journal metadata",
+            ),
+        });
+    }
+    match binding_check {
+        ClaimBindingCheck::AllowUnbound => {}
+        ClaimBindingCheck::RequireBoundTx {
+            tx_index,
+            expected_tx_hash,
+        } => {
+            if !live.is_tx_hash_bound_at(tx_index, expected_tx_hash) {
+                return Err(ExecError::InvalidBoundaryReservation {
+                    boundary_id: req_b,
+                    detail: Cow::Borrowed(
+                        "Wave 1+ submission claim is not cryptographically bound to this exact signed envelope hash; bind or reauthenticate envelopes before sending/resuming",
+                    ),
+                });
             }
-            ClaimBindingCheck::RequireBoundTxOrSuperseded {
-                tx_index,
-                expected_tx_hash,
-                superseded_attempts,
-            } => {
-                let bound = live.is_tx_hash_bound_at(tx_index, expected_tx_hash)
-                    || superseded_attempts
-                        .iter()
-                        .any(|prev| live.is_tx_hash_bound_at(tx_index, prev.tx_hash));
-                if !bound {
-                    return Err(ExecError::InvalidBoundaryReservation {
-                        boundary_id: req_b,
-                        detail: Cow::Borrowed(
-                            "Wave 1+ submission claim is not bound to the staged replacement or any superseded attempt hash",
-                        ),
-                    });
-                }
+        }
+        ClaimBindingCheck::RequireBoundTxOrSuperseded {
+            tx_index,
+            expected_tx_hash,
+            superseded_attempts,
+        } => {
+            let bound = live.is_tx_hash_bound_at(tx_index, expected_tx_hash)
+                || superseded_attempts
+                    .iter()
+                    .any(|prev| live.is_tx_hash_bound_at(tx_index, prev.tx_hash));
+            if !bound {
+                return Err(ExecError::InvalidBoundaryReservation {
+                    boundary_id: req_b,
+                    detail: Cow::Borrowed(
+                        "Wave 1+ submission claim is not bound to the staged replacement or any superseded attempt hash",
+                    ),
+                });
             }
         }
     }
@@ -533,32 +591,33 @@ fn verify_required_boundaries_live(
         }
     }
 
-    let mut min_expiry: Option<(BoundaryId, u64)> = None;
-    let mut live_claims: Vec<ActiveSubmissionClaimRecord> =
+    let mut queries: Vec<SubmissionClaimVerificationQuery> =
         Vec::with_capacity(bundle.required_boundaries.len());
-    let mut claim_refs: Vec<PersistedBoundaryClaimRef> =
-        Vec::with_capacity(bundle.required_boundaries.len());
-
     for &required_id in &bundle.required_boundaries {
         let Some(&claim) = claim_map.get(&required_id) else {
             return Err(ExecError::MissingBoundaryReservation {
                 boundary_id: required_id,
             });
         };
-        let live = saga_store
-            .verify_active_submission_claim(
-                claim.claim_id(),
-                claim.saga_id(),
-                required_id,
-                exec_id,
-                now_unix_secs,
-            )
-            .map_err(|_| ExecError::InvalidBoundaryReservation {
-                boundary_id: required_id,
-                detail: Cow::Borrowed(
-                    "live CrossChainSagaStore submission claim verification failed",
-                ),
-            })?;
+        queries.push(SubmissionClaimVerificationQuery {
+            claim_id: claim.claim_id(),
+            saga_id: claim.saga_id(),
+            expected_boundary: required_id,
+        });
+    }
+
+    let live_claims = saga_store
+        .verify_active_submission_claims_batch(&queries, exec_id, now_unix_secs)
+        .map_err(|err| ExecError::InvalidBoundaryReservation {
+            boundary_id: err.boundary_id,
+            detail: Cow::Borrowed("live CrossChainSagaStore submission claim verification failed"),
+        })?;
+
+    let mut min_expiry: Option<(BoundaryId, u64)> = None;
+    let mut claim_refs: Vec<PersistedBoundaryClaimRef> =
+        Vec::with_capacity(bundle.required_boundaries.len());
+
+    for (&required_id, live) in bundle.required_boundaries.iter().zip(live_claims.iter()) {
         if live.dst_asset.chain != bundle.chain {
             return Err(ExecError::InvalidBoundaryReservation {
                 boundary_id: required_id,
@@ -595,7 +654,6 @@ fn verify_required_boundaries_live(
             approval_expires_at_unix_secs: exp,
             approved_spend_amount: live.approved_spend_amount,
         });
-        live_claims.push(live);
     }
 
     verify_bundle_debits_within_approved_spend(bundle, &live_claims)?;
@@ -1264,6 +1322,27 @@ impl ReplacementKind {
 /// Returns [`ExecError::ApprovalMismatch`], [`ExecError::ApprovalExpired`],
 /// [`ExecError::GateFailed`], [`ExecError::OutOfOrder`] or [`ExecError::AboveCeiling`] as listed,
 /// and [`ExecError::JournalStorage`] if the journal cannot be read.
+/// Controls whether [`check_run_order`] permits retrying an unbroadcasted
+/// `ReservedPendingBroadcast` private PBS executable row (`C2-11`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingPbsRetryPolicy {
+    /// Standard strict executable gate: any existing row fails with `AlreadySubmitted`.
+    Deny,
+    /// Guardian L1 PBS retry: an unbroadcasted `ReservedPendingBroadcast` row whose persisted
+    /// `submission_rail` is `PrivatePbsBundle` and whose `(chain, sender, nonce, envelope)` match
+    /// `exe` may be retried without hitting spurious `AlreadySubmitted`.
+    AllowUnbroadcastedPbs,
+}
+
+/// Pre-broadcast gate for a sealed executable (design §11.1, DD-40).
+///
+/// Validates approval membership, envelope/sender/nonce/fee/gas/deadline bounds, gate certificate
+/// binding, and run-order/journal invariants before issuing an [`ExecutableAuthorization`].
+///
+/// # Errors
+///
+/// Returns [`ExecError`] on any approval, envelope, fee, deadline, certificate, or run-order
+/// violation.
 pub fn verify_executable_gate(
     approval: &PlanApproval,
     exe: &SealedExecutable,
@@ -1271,6 +1350,28 @@ pub fn verify_executable_gate(
     journal: &ExecutionJournal,
     now_secs: u64,
     signed: &SignedEnvelope,
+) -> Result<ExecutableAuthorization, ExecError> {
+    verify_executable_gate_with_pbs_policy(
+        approval,
+        exe,
+        cert,
+        journal,
+        now_secs,
+        signed,
+        PendingPbsRetryPolicy::Deny,
+    )
+}
+
+/// Guardian-internal executable gate supporting crash-safe retry of unbroadcasted
+/// `ReservedPendingBroadcast` `PrivatePbsBundle` rows (`C2-11`).
+pub(crate) fn verify_executable_gate_with_pbs_policy(
+    approval: &PlanApproval,
+    exe: &SealedExecutable,
+    cert: &GateCertificate,
+    journal: &ExecutionJournal,
+    now_secs: u64,
+    signed: &SignedEnvelope,
+    pbs_retry: PendingPbsRetryPolicy,
 ) -> Result<ExecutableAuthorization, ExecError> {
     let tx = eoa_tx(exe)?;
     let gas_ceiling = approved_slot(approval, exe)?.gas_ceiling;
@@ -1285,7 +1386,14 @@ pub fn verify_executable_gate(
         cert.gate_block.timestamp,
         ExpiryWitness::GateBlock,
     )?;
-    check_run_order(approval, exe, journal, cert.gate_block.number)?;
+    check_run_order(
+        approval,
+        exe,
+        tx,
+        journal,
+        cert.gate_block.number,
+        pbs_retry,
+    )?;
     check_gate_fresh(exe, cert, now_secs)?;
     check_certified_bytes(exe, cert, signed)?;
     check_ceilings(exe, signed, fee_ceiling, gas_ceiling)?;
@@ -1565,12 +1673,7 @@ fn approved_slot<'a>(
             ApprovalMismatchReason::NotAtStep { step: exe.step },
         ));
     };
-    let unique: BTreeSet<ExecutableId> = approval
-        .executables
-        .iter()
-        .map(|approved| approved.id)
-        .collect();
-    if unique.len() != approval.executables.len() {
+    if has_duplicate_executable_id(&approval.executables) {
         return Err(mismatch(exe, ApprovalMismatchReason::Duplicated));
     }
     if slot.gas_ceiling != exe.gas_ceiling {
@@ -1695,39 +1798,84 @@ const fn check_not_expired(
 }
 
 /// `exe` has no journal row yet and every earlier executable of the run is confirmed at or before
-/// `gate_block` (§7.3 step 2).
+/// `gate_block` (§7.3 step 2). Loads `exe` and all predecessor rows in ONE shared `redb` read
+/// transaction (`#74`).
 fn check_run_order(
     approval: &PlanApproval,
     exe: &SealedExecutable,
+    tx: &EoaTx,
     journal: &ExecutionJournal,
     gate_block: u64,
+    pbs_retry: PendingPbsRetryPolicy,
 ) -> Result<(), ExecError> {
-    let (id, index) = executable_row(exe.id);
-    if journal.load_entry(id, index)?.is_some() {
-        return Err(out_of_order(exe, OrderFailureReason::AlreadySubmitted));
+    let entries = if exe.step == 0 {
+        journal.load_executable_entries_batch(std::slice::from_ref(&exe.id))?
+    } else {
+        let step_count = usize::from(exe.step);
+        let mut ids = Vec::with_capacity(step_count.saturating_add(1));
+        ids.push(exe.id);
+        for earlier in approval.executables.iter().take(step_count) {
+            ids.push(earlier.id);
+        }
+        journal.load_executable_entries_batch(&ids)?
+    };
+    if let Some(existing) = entries.first().and_then(Option::as_ref) {
+        #[expect(
+            clippy::suspicious_operation_groupings,
+            reason = "EoaTx sender field is named `from` while JournalEntry field is named `sender`"
+        )]
+        let same_envelope = existing.chain == exe.chain
+            && existing.sender == tx.from
+            && existing.nonce == tx.nonce
+            && existing.tx_envelope_hash == exe.id.0;
+        let resumable_pbs = pbs_retry == PendingPbsRetryPolicy::AllowUnbroadcastedPbs
+            && existing.state == TxJournalState::ReservedPendingBroadcast
+            && existing.submission_rail.is_private_pbs()
+            && same_envelope
+            && existing
+                .executable
+                .as_ref()
+                .is_some_and(|rec| !rec.was_cancelled());
+        if !resumable_pbs {
+            return Err(out_of_order(exe, OrderFailureReason::AlreadySubmitted));
+        }
     }
-    for (earlier, step) in approval.executables.iter().zip(0..exe.step) {
-        check_predecessor(exe, journal, earlier.id, step, gate_block)?;
+    let predecessor_entries = entries.get(1..).unwrap_or_default();
+    for (entry_opt, step) in predecessor_entries.iter().zip(0..exe.step) {
+        check_predecessor_entry(exe, entry_opt.as_ref(), step, gate_block)?;
     }
     Ok(())
 }
 
-/// Earlier executable `earlier`, at `step`, is confirmed by a successful receipt of its own bytes
+/// Checks for duplicate [`ExecutableId`]s in `executables`: zero-alloc pairwise scan when
+/// `len <= 16`, falling back to `BTreeSet` for larger plans (`#74`).
+fn has_duplicate_executable_id(executables: &[ApprovedExecutable]) -> bool {
+    if executables.len() <= 16 {
+        for (idx, a) in executables.iter().enumerate() {
+            if let Some(rest) = executables.get(idx.saturating_add(1)..)
+                && rest.iter().any(|b| b.id == a.id)
+            {
+                return true;
+            }
+        }
+        false
+    } else {
+        let mut seen = BTreeSet::new();
+        executables.iter().any(|approved| !seen.insert(approved.id))
+    }
+}
+
+/// Earlier executable at `step` is confirmed by a successful receipt of its own bytes
 /// (not its cancel), in a block at or before `gate_block` when it runs on `exe`'s chain. Block
 /// numbers of two chains do not compare: a predecessor on another chain is ordered by its
 /// confirmation alone, and `apply` waits for its depth on its own chain (§7.3 step 2).
-fn check_predecessor(
+fn check_predecessor_entry(
     exe: &SealedExecutable,
-    journal: &ExecutionJournal,
-    earlier: ExecutableId,
+    entry: Option<&crate::journal::JournalEntry>,
     step: u16,
     gate_block: u64,
 ) -> Result<(), ExecError> {
-    let (id, index) = executable_row(earlier);
-    let Some(entry) = journal
-        .load_entry(id, index)?
-        .filter(|entry| entry.executable.is_some())
-    else {
+    let Some(entry) = entry.filter(|entry| entry.executable.is_some()) else {
         return Err(out_of_order(
             exe,
             OrderFailureReason::PredecessorNotSent { step },
@@ -2999,6 +3147,7 @@ pub(crate) mod tests {
                 merkle_leaf: B256::ZERO,
                 merkle_proof: Vec::new(),
                 expected_root: B256::ZERO,
+                dispatch: None,
             },
             LoweredPayload::Multicall3 {
                 calls: vec![Multicall3Call {

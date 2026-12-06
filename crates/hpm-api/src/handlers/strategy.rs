@@ -15,6 +15,9 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256, address, b256, keccak256};
 use axum::Json;
 use axum::extract::{Extension, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse as _, Response};
+use bytes::Bytes;
 use hpm_domain::{
     AssetId, AssetKind, AsyncExecutionStrategy, AtomicBundle, BlockRef, BorrowAuthority, Bps,
     Chain, DiagCode, DomainError, DualValuation, ExecutionTarget, FileId, FrictionBreakdown,
@@ -49,22 +52,26 @@ use hpm_sim::{
     OfflineWitnessDb, OfflineWitnessSnapshot, PostConditionEnforcement, RegistryEnforcement,
     SimBackendDb, SimulationBlockMode, TrackedBalanceQuery, WitnessMissPolicy,
 };
+use serde::Serialize;
 use url::Url;
 
 use crate::config::RpcOverridePolicy;
 use crate::dto::{
-    ApprovalVerificationMetadataDto, ClaimGraphSummaryDto, CompileRequest, CompileResponse,
-    DiagnosticEnvelopeDto, DiffRequest, DiffResponse, DualValuationDto, ExecuteRequest,
-    ExecuteUnsignedResponse, GuardPinReceiptDto, LatestReviewResponse, PlanApiResponse,
-    PlanRequest, PositionDiffEntryDto, SimulateRequest, SimulateResponse, SimulationCertificateDto,
-    SimulationReportDto, UnsignedEip1559TxDto, parse_chain_param, parse_execution_target_label,
+    ClaimGraphSummaryDto, CompileRequest, CompileResponse, DiagnosticEnvelopeDto, DiffRequest,
+    DiffResponse, DualValuationDto, ExecuteRequest, ExecuteUnsignedResponse, GuardPinReceiptDto,
+    LatestReviewResponse, PlanApiResponse, PlanRequest, PositionDiffEntryDto, SimulateRequest,
+    SimulateResponse, SimulationCertificateDto, SimulationReportDto, UnsignedEip1559TxDto,
+    parse_chain_param, parse_execution_target_label,
 };
-use crate::error::{ApiError, ProblemDetailsDto, find_forbidden_custody_field, map_runtime_error};
+use crate::error::{
+    ApiError, CustodyScanOutcome, ProblemDetailsDto, has_json_content_type, map_runtime_error,
+    scan_json_bytes_for_forbidden_custody_field,
+};
 use crate::handlers::portfolio::is_strictly_loopback_url;
 use crate::handlers::{extract_trace_id, parse_b256_hex, parse_evm_address};
 use crate::metrics::SimGuardOutcome;
 use crate::state::{ApiState, CachedExecution, CachedPlan, LatestReviewRecord};
-use crate::telemetry::{AuthenticatedSession, TraceContext, now_unix_ms};
+use crate::telemetry::{AuthenticatedSession, TraceContext, ZeroCustodyVerified, now_unix_ms};
 
 /// Canonical Multicall3 deployment address across Ethereum Mainnet and Base.
 const CANONICAL_MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
@@ -133,19 +140,22 @@ pub async fn post_compile(
 
     let mode = parse_compile_mode(req.mode.as_deref(), &instance, &trace_id)?;
     let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let mut opts = state.protocol_modules().build_compile_options(mode);
-    for (k, v) in &req.input_bindings {
-        let _ = opts
-            .input_bindings
-            .insert(String::from(k.as_str()), String::from(v.as_str()));
-    }
-
-    let outcome = compile_str(
-        path,
-        req.source.as_str(),
-        Some(state.runtime().registry()),
-        &opts,
-    );
+    let outcome = if req.input_bindings.is_empty() {
+        compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            state.base_compile_options(mode),
+        )
+    } else {
+        let opts = state.compile_options_with_bindings(mode, req.input_bindings);
+        compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            &opts,
+        )
+    };
     let rendered = if req.render_miette && !outcome.diagnostics.diagnostics.is_empty() {
         SourceFile::new(FileId(0), path, req.source.as_str())
             .ok()
@@ -212,21 +222,24 @@ pub async fn post_plan(
     }
 
     let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let mut opts = state
-        .protocol_modules()
-        .build_compile_options(CompileMode::Check);
-    for (k, v) in &req.input_bindings {
-        let _ = opts
-            .input_bindings
-            .insert(String::from(k.as_str()), String::from(v.as_str()));
-    }
-
-    let outcome = compile_str(
-        path,
-        req.source.as_str(),
-        Some(state.runtime().registry()),
-        &opts,
-    );
+    let (outcome, input_bindings) = if req.input_bindings.is_empty() {
+        let outcome = compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            state.base_compile_options(CompileMode::Check),
+        );
+        (outcome, req.input_bindings)
+    } else {
+        let opts = state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+        let outcome = compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            &opts,
+        );
+        (outcome, opts.input_bindings)
+    };
     if outcome.diagnostics.has_errors() {
         return Err(ApiError::Unprocessable {
             diag_code: outcome
@@ -284,8 +297,19 @@ pub async fn post_plan(
             .default_owner
             .unwrap_or(DEFAULT_SIM_SENDER)
     };
-    let executor = if let Some(raw_exec) = req.executor.as_deref() {
+    let executor = if target == Some(ExecutionTarget::RawCalldata) {
+        sender
+    } else if let Some(raw_exec) = req.executor.as_deref() {
         parse_evm_address(raw_exec, "executor", &instance, &trace_id)?
+    } else if target == Some(ExecutionTarget::Multicall3)
+        && program
+            .ir
+            .graph
+            .nodes()
+            .iter()
+            .any(|node| matches!(node.op, IrOp::Swap { .. }))
+    {
+        sender
     } else {
         CANONICAL_MULTICALL3
     };
@@ -316,12 +340,19 @@ pub async fn post_plan(
     let planned = state
         .runtime()
         .plan_and_route(PlanAndRouteRequest {
-            input: PlanInput::Compiled {
-                program: &program,
-                default_target: target,
-                default_sender: sender,
-                default_executor: executor,
-            },
+            input: PlanInput::for_backend(
+                &program,
+                target.unwrap_or(program.workspace.default_backend),
+                sender,
+                executor,
+            )
+            .map_err(|e| {
+                map_runtime_error(
+                    e,
+                    String::from(instance.as_str()),
+                    String::from(trace_id.as_str()),
+                )
+            })?,
             planner_config: Some(planner_cfg),
             initial_diagnostics: outcome.diagnostics.diagnostics,
             route_request: None,
@@ -372,7 +403,7 @@ pub async fn post_plan(
         CachedPlan {
             path: String::from(path),
             source: req.source,
-            input_bindings: req.input_bindings,
+            input_bindings,
             sender,
             executor,
             backend: target.unwrap_or(program.workspace.default_backend),
@@ -440,9 +471,8 @@ pub async fn post_simulate(
 
     // 1. Resolve source/plan inputs first so cached plan parameters (backend, sender, executor,
     //    async_strategy, base_currency) are preserved verbatim when simulating by `plan_id`.
-    let (path_owned, source_owned, effective_bindings, cached_plan) = if let Some(src) =
-        req.source.as_deref()
-    {
+    //    Borrow `path`, `source`, and `input_bindings` directly without copying cached strings.
+    let cached_plan = if let Some(src) = req.source.as_deref() {
         if src.trim().is_empty() {
             return Err(ApiError::BadRequest {
                 diag_code: DiagCode::E0001,
@@ -452,12 +482,7 @@ pub async fn post_simulate(
                 trace_id,
             });
         }
-        (
-            String::from(req.path.as_deref().unwrap_or("strategy.hcl")),
-            String::from(src),
-            req.input_bindings,
-            None,
-        )
+        None
     } else if let Some(plan_id) = req.plan_id.as_deref() {
         let Some(cached) = state.get_plan(session_key.as_str(), plan_id) else {
             return Err(ApiError::NotFound {
@@ -477,15 +502,24 @@ pub async fn post_simulate(
                 trace_id,
             });
         }
-        let mut restored_bindings = BTreeMap::new();
-        for (k, v) in &cached.input_bindings {
-            let _ = restored_bindings.insert(String::from(k.as_str()), String::from(v.as_str()));
-        }
+        Some(cached)
+    } else {
+        return Err(ApiError::BadRequest {
+            diag_code: DiagCode::E1003,
+            title: "Missing Simulation Input",
+            detail: String::from("provide either `source` (HCL) or `plan_id` from POST /v1/plan"),
+            instance,
+            trace_id,
+        });
+    };
+
+    let (path_ref, source_ref, cached_bindings) = if let Some(src) = req.source.as_deref() {
+        (req.path.as_deref().unwrap_or("strategy.hcl"), src, None)
+    } else if let Some(cached) = cached_plan.as_deref() {
         (
-            String::from(cached.path.as_str()),
-            String::from(cached.source.as_str()),
-            restored_bindings,
-            Some(cached),
+            cached.path.as_str(),
+            cached.source.as_str(),
+            Some(&cached.input_bindings),
         )
     } else {
         return Err(ApiError::BadRequest {
@@ -497,18 +531,34 @@ pub async fn post_simulate(
         });
     };
 
-    let mut opts = state
-        .protocol_modules()
-        .build_compile_options(CompileMode::Check);
-    for (k, v) in effective_bindings {
-        let _ = opts.input_bindings.insert(k, v);
-    }
-    let outcome = compile_str(
-        path_owned.as_str(),
-        source_owned.as_str(),
-        Some(state.runtime().registry()),
-        &opts,
-    );
+    let outcome = if !req.input_bindings.is_empty() {
+        let opts = state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+        compile_str(
+            path_ref,
+            source_ref,
+            Some(state.runtime().registry()),
+            &opts,
+        )
+    } else if let Some(bindings_ref) = cached_bindings.filter(|b| !b.is_empty()) {
+        let mut restored = BTreeMap::new();
+        for (k, v) in bindings_ref {
+            let _ = restored.insert(String::from(k.as_str()), String::from(v.as_str()));
+        }
+        let opts = state.compile_options_with_bindings(CompileMode::Check, restored);
+        compile_str(
+            path_ref,
+            source_ref,
+            Some(state.runtime().registry()),
+            &opts,
+        )
+    } else {
+        compile_str(
+            path_ref,
+            source_ref,
+            Some(state.runtime().registry()),
+            state.base_compile_options(CompileMode::Check),
+        )
+    };
     if outcome.diagnostics.has_errors() {
         return Err(ApiError::Unprocessable {
             diag_code: outcome
@@ -569,20 +619,18 @@ pub async fn post_simulate(
     } else {
         program.workspace.default_backend
     };
-    let effective_target = match requested_target {
-        ExecutionTarget::Multicall3 => ExecutionTarget::Multicall3,
-        other => {
-            return Err(ApiError::BadRequest {
-                diag_code: DiagCode::E1003,
-                title: "Unsupported Concrete Lowering Backend",
-                detail: format!(
-                    "POST /v1/simulate concrete lowering currently supports `multicall3`; requested `{other:?}`"
-                ),
-                instance,
-                trace_id,
-            });
-        }
-    };
+    let effective_target = requested_target;
+    let raw = effective_target == ExecutionTarget::RawCalldata;
+    let vm = matches!(
+        effective_target,
+        ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. }
+    );
+    let has_swaps = program
+        .ir
+        .graph
+        .nodes()
+        .iter()
+        .any(|node| matches!(node.op, IrOp::Swap { .. }));
 
     let target_chain = if let Some(raw_chain) = req.chain.as_deref() {
         let Some(parsed) = parse_chain_param(raw_chain) else {
@@ -600,21 +648,18 @@ pub async fn post_simulate(
             .contract_calls
             .first()
             .map(|c| c.chain)
+            .or_else(|| {
+                program
+                    .ir
+                    .graph
+                    .nodes()
+                    .iter()
+                    .find(|node| matches!(node.op, IrOp::Swap { .. }))
+                    .map(|node| node.chain)
+            })
             .or_else(|| program.positions.first().map(|p| p.chain))
             .unwrap_or(Chain::EthereumMainnet)
     };
-    if !matches!(target_chain, Chain::EthereumMainnet | Chain::Base) {
-        return Err(ApiError::BadRequest {
-            diag_code: DiagCode::E1003,
-            title: "Unsupported Local REVM Chain Rules",
-            detail: format!(
-                "local REVM 43 chain rules currently support `mainnet` and `base`, got `{}`",
-                target_chain.slug()
-            ),
-            instance,
-            trace_id,
-        });
-    }
     let sim_chain = target_chain;
 
     // Resolve and validate governing risk mandate (runtime config intersected with compiled HCL
@@ -656,9 +701,67 @@ pub async fn post_simulate(
             .default_owner
             .unwrap_or(DEFAULT_SIM_SENDER)
     };
-    let executor = cached_plan
-        .as_ref()
-        .map_or(CANONICAL_MULTICALL3, |cached| cached.executor);
+    let explicit_executor = req
+        .executor
+        .as_deref()
+        .map(|addr| parse_evm_address(addr, "executor", &instance, &trace_id))
+        .transpose()?;
+    if let Some(executor) = explicit_executor
+        && cached_plan
+            .as_ref()
+            .is_some_and(|cached| cached.executor != executor)
+    {
+        return Err(ApiError::BadRequest {
+            diag_code: DiagCode::E1003,
+            title: "Conflicting Simulation Executor",
+            detail: String::from("executor conflicts with the cached plan"),
+            instance,
+            trace_id,
+        });
+    }
+    let executor = if raw {
+        sender
+    } else {
+        explicit_executor
+            .or_else(|| cached_plan.as_ref().map(|cached| cached.executor))
+            .unwrap_or(if has_swaps && !vm {
+                sender
+            } else {
+                CANONICAL_MULTICALL3
+            })
+    };
+    if vm && (executor == CANONICAL_MULTICALL3 || req.guard_address.is_none()) {
+        return Err(ApiError::BadRequest {
+            diag_code: DiagCode::E1003,
+            title: "Missing VM Deployment",
+            detail: String::from("VM simulation requires a deployed executor and guard_address"),
+            instance,
+            trace_id,
+        });
+    }
+    let needs_guard = !(raw || has_swaps && !vm && executor == sender);
+    let makina: Option<hpm_lowering::MakinaContext> = req
+        .makina_context
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|err| ApiError::BadRequest {
+            diag_code: DiagCode::E1003,
+            title: "Invalid Makina Context",
+            detail: err.to_string(),
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
+        })?;
+    let target_address = match makina.as_ref().map(|context| &context.metadata) {
+        Some(hpm_lowering::MakinaInstructionMetadata::MakinaX { module_address, .. }) => {
+            *module_address
+        }
+        _ => executor,
+    };
+    let delta_math = req
+        .delta_math
+        .as_deref()
+        .map(|address| parse_evm_address(address, "delta_math", &instance, &trace_id))
+        .transpose()?;
     let async_strategy = cached_plan
         .as_ref()
         .map_or(program.workspace.async_strategy, |cached| {
@@ -682,7 +785,7 @@ pub async fn post_simulate(
         .or_else(|| crate::handlers::portfolio::canonical_token_decimals(sim_chain, base_currency))
         .unwrap_or(18);
 
-    if program.contract_calls.is_empty() {
+    if program.contract_calls.is_empty() && !has_swaps {
         return Err(ApiError::Unprocessable {
             diag_code: DiagCode::E1003,
             title: "Strategy Contains Zero Lowerable Calls",
@@ -716,12 +819,15 @@ pub async fn post_simulate(
     let mut planned = state
         .runtime()
         .plan_and_route(PlanAndRouteRequest {
-            input: PlanInput::Compiled {
-                program: &program,
-                default_target: Some(effective_target),
-                default_sender: sender,
-                default_executor: executor,
-            },
+            input: PlanInput::for_backend(&program, effective_target, sender, executor).map_err(
+                |e| {
+                    map_runtime_error(
+                        e,
+                        String::from(instance.as_str()),
+                        String::from(trace_id.as_str()),
+                    )
+                },
+            )?,
             planner_config: Some(planner_cfg),
             initial_diagnostics: outcome.diagnostics.diagnostics,
             route_request: None,
@@ -761,8 +867,15 @@ pub async fn post_simulate(
         &trace_id,
     )?;
     let lowering_calls = translated.calls;
-    let target_selectors = translated.target_selectors;
+    let mut target_selectors = translated.target_selectors;
+    if needs_guard && executor != CANONICAL_MULTICALL3 {
+        target_selectors.entry(executor).or_default();
+        target_selectors.entry(target_address).or_default();
+    }
     let total_native_value = translated.total_native_value;
+    let routed = hpm_runtime::compiled_bundle_swaps(&program, selected_bundle)
+        .next()
+        .is_some();
     let plan_id = planned.plan.response.plan_id;
 
     let explicit_guard_addr = if let Some(raw_guard) = req.guard_address.as_deref() {
@@ -807,6 +920,8 @@ pub async fn post_simulate(
         nonce_override: req.nonce,
         guard_address,
         explicit_guard: explicit_guard_addr.is_some(),
+        needs_guard,
+        use_multicall: executor == CANONICAL_MULTICALL3,
         guard_bytes,
         guard_hash,
         multicall3_bytes: &bytecodes.multicall3,
@@ -817,15 +932,18 @@ pub async fn post_simulate(
         trace_id: &trace_id,
     };
 
-    let sim_env = if let Some(ref parsed_url) = custom_rpc_url {
-        let erpc_client = build_sim_erpc_for_url(parsed_url, sim_chain, &instance, &trace_id)?;
+    let custom_erpc = custom_rpc_url
+        .as_ref()
+        .map(|url| build_sim_erpc_for_url(url, sim_chain, &instance, &trace_id).map(Arc::new))
+        .transpose()?;
+    let sim_env = if let (Some(erpc), Some(parsed_url)) = (&custom_erpc, &custom_rpc_url) {
         prepare_live_or_offline_sim_env(
-            &erpc_client,
+            erpc,
             LiveForkBuilder::CustomLoopbackUrl(parsed_url),
             &env_params,
         )
         .await?
-    } else if let Some(erpc_arc) = server_erpc {
+    } else if let Some(erpc_arc) = &server_erpc {
         prepare_live_or_offline_sim_env(
             erpc_arc.as_ref(),
             LiveForkBuilder::ServerRuntime(state.runtime()),
@@ -851,19 +969,27 @@ pub async fn post_simulate(
         ..PostConditionBundle::default()
     };
 
+    let routing_rpc = custom_erpc.as_ref().or(server_erpc.as_ref());
+    let gas_quote = if !routed && simulation_mode == "live_fork" {
+        if let Some(rpc) = routing_rpc {
+            Some(rpc.fetch_pinned_gas_quote(&header).await.map_err(|e| {
+                map_runtime_error(
+                    e.into(),
+                    String::from(instance.as_str()),
+                    String::from(trace_id.as_str()),
+                )
+            })?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let max_priority = gas_quote.map_or(0, |quote| quote.priority_fee_wei);
     let max_fee = header
         .base_fee_per_gas
         .saturating_mul(2)
-        .max(if sim_chain == Chain::Base {
-            50_000_000
-        } else {
-            2_000_000_000
-        });
-    let max_priority = if sim_chain == Chain::Base {
-        10_000_000u128.min(max_fee)
-    } else {
-        1_000_000_000u128.min(max_fee)
-    };
+        .saturating_add(max_priority);
 
     // B1: Insert ONLY the base-currency identity price (`1:1`), exact mathematical 1:1 ETH/WETH
     // identity when `base_currency` is canonical WETH on `sim_chain`, plus verified onchain
@@ -884,7 +1010,11 @@ pub async fn post_simulate(
     let mut tracked_balances = Vec::new();
     for &addr in sim_env.verified_codehashes.keys() {
         let _ = allowed_recipients.insert(addr);
-        if addr != CANONICAL_MULTICALL3 && addr != guard_address {
+        if addr != CANONICAL_MULTICALL3
+            && addr != guard_address
+            && addr != executor
+            && addr != target_address
+        {
             tracked_balances.push(TrackedBalanceQuery {
                 account: sender,
                 token: addr,
@@ -896,7 +1026,11 @@ pub async fn post_simulate(
         }
     }
 
-    let gas_limit = estimate_bundle_gas_limit(&lowering_calls);
+    let gas_limit = if routed {
+        2_000_000
+    } else {
+        estimate_bundle_gas_limit(&lowering_calls)
+    };
     let lowering_req = LoweringRequest {
         bundle_id,
         program_id: planned.plan.program_id,
@@ -906,7 +1040,7 @@ pub async fn post_simulate(
         target: effective_target,
         sender,
         executor,
-        target_address: executor,
+        target_address,
         native_value: total_native_value,
         nonce: sim_env.nonce,
         max_fee_per_gas: max_fee,
@@ -918,72 +1052,144 @@ pub async fn post_simulate(
         sealed_code_pins: sim_env.sealed_code_pins,
         mandate_hash: mandate.canonical_hash(),
         expires_at_unix_secs: expires_at,
-        atomicity: AtomicityRequirement::AtomicSingleTx,
+        atomicity: if raw {
+            AtomicityRequirement::SequentialAllowed
+        } else {
+            AtomicityRequirement::AtomicSingleTx
+        },
         calls: lowering_calls,
-        post_condition_guard: Some(build_post_condition_guard_spec(
-            guard_address,
-            &guard_bundle,
-        )),
-        makina: None,
+        post_condition_guard: (needs_guard && !routed)
+            .then(|| build_post_condition_guard_spec(guard_address, &guard_bundle)),
+        makina,
     };
 
     let lowering_policy = LoweringPolicy {
         erc20_return_policy: SafeErc20ReturnPolicy::RecordManifestForPostVerification,
+        post_condition_guard_policy: if raw {
+            hpm_lowering::PostConditionGuardPolicy::AllowUnguardedSequential
+        } else {
+            hpm_lowering::PostConditionGuardPolicy::MandatoryForStateChanges
+        },
         ..LoweringPolicy::default()
     };
 
-    let sim_out = state
-        .runtime()
-        .lower_and_simulate(LowerAndSimulateRequest {
-            lowering_request: &lowering_req,
-            lowering_policy: Some(&lowering_policy),
-            backend: sim_env.backend,
-            sim_context: SimulationContextInput {
-                plan_id,
-                header,
-                block_mode: SimulationBlockMode::HistoricalReplay,
-                beneficiary: DEFAULT_SIM_COINBASE,
-                prevrandao: header.prevrandao.unwrap_or(b256!(
-                    "0x5e1a9d74b2c8f6039a5e1d74c2b8f3067d4a9e15b2c8603f5e9d4a1b2c7086f3"
-                )),
-                base_l1_fee_config: sim_env.base_l1_fee_config,
-                mandate,
-                base_currency: Some(base_currency),
-                postcondition_enforcement: Some(
-                    PostConditionEnforcement::MandatoryForStateChanging,
-                ),
-                registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
-                contract_checks: Vec::new(),
-                tracked_balances,
-                tracked_allowances: Vec::new(),
-                allowed_spenders: BTreeSet::new(),
-                allowed_recipients,
-                managed_accounts: BTreeSet::new(),
-                void_return_erc20_allowlist: hpm_sim::default_void_return_erc20_allowlist(
-                    sim_chain,
-                ),
-                expected_safe_module: None,
-                asset_prices,
-                realizable_unwind_override_base: None,
-                health_readings: Vec::new(),
-                health_probes: Vec::new(),
-                expected_outputs: Vec::new(),
-                max_call_frames: None,
-            },
-            // Authoritative REVM `DualValuation` from real execution (NEVER overwrite with
-            // synthetic `1e18` mark or hardcoded spread — matches `hpm-cli` `lowering_bridge.rs`!).
-            accounting: None,
-            plan_output: Some(&mut planned.plan),
-            expected_approval_digest: None,
-            now_unix_secs: now_secs,
+    let sim_context = SimulationContextInput {
+        plan_id,
+        header,
+        block_mode: SimulationBlockMode::HistoricalReplay,
+        beneficiary: DEFAULT_SIM_COINBASE,
+        prevrandao: header.prevrandao.unwrap_or(b256!(
+            "0x5e1a9d74b2c8f6039a5e1d74c2b8f3067d4a9e15b2c8603f5e9d4a1b2c7086f3"
+        )),
+        base_l1_fee_config: sim_env.base_l1_fee_config,
+        mandate,
+        base_currency: Some(base_currency),
+        postcondition_enforcement: Some(if needs_guard {
+            PostConditionEnforcement::MandatoryForStateChanging
+        } else {
+            PostConditionEnforcement::AllowUnguardedDryRun
+        }),
+        registry_enforcement: Some(RegistryEnforcement::RequireManifestForCertification),
+        contract_checks: Vec::new(),
+        tracked_balances,
+        tracked_allowances: Vec::new(),
+        allowed_spenders: BTreeSet::new(),
+        allowed_recipients,
+        managed_accounts: BTreeSet::new(),
+        void_return_erc20_allowlist: hpm_sim::default_void_return_erc20_allowlist(sim_chain),
+        expected_safe_module: None,
+        asset_prices,
+        realizable_unwind_override_base: None,
+        health_readings: Vec::new(),
+        health_probes: Vec::new(),
+        expected_outputs: Vec::new(),
+        max_call_frames: None,
+    };
+
+    let runtime_error = |error| {
+        map_runtime_error(
+            error,
+            String::from(instance.as_str()),
+            String::from(trace_id.as_str()),
+        )
+    };
+    let (program, planned, sim_out) = if routed {
+        let rpc = routing_rpc
+            .filter(|_| simulation_mode == "live_fork")
+            .map(Arc::clone)
+            .ok_or_else(|| ApiError::Unprocessable {
+                diag_code: DiagCode::E7002,
+                title: "Routed Simulation Requires Live State",
+                detail: String::from("routed swaps require a live pinned REVM witness"),
+                instance: String::from(instance.as_str()),
+                trace_id: String::from(trace_id.as_str()),
+                diagnostics: Vec::new(),
+            })?;
+        let worker_state = state.share();
+        tokio::task::spawn_blocking(move || {
+            let io = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    hpm_runtime::RuntimeError::InvalidRequest(std::borrow::Cow::Owned(format!(
+                        "cannot start pinned route worker: {err}"
+                    )))
+                })?;
+            let bundle = planned
+                .plan
+                .response
+                .dag
+                .atomic_bundles
+                .iter()
+                .find(|bundle| bundle.bundle_id == bundle_id);
+            let validated = io.block_on(worker_state.runtime().validate_live_routes(
+                hpm_runtime::LiveRouteRequest {
+                    program: &program,
+                    bundle,
+                    route: None,
+                    snapshot: None,
+                    rpc: &rpc,
+                    backend: sim_env.backend,
+                    lowering: &lowering_req,
+                    holder: sender,
+                    vm: Some(hpm_lowering::SwapVmConfig {
+                        guard: guard_address,
+                        delta_math,
+                    }),
+                    simulation: &sim_context,
+                    limit: hpm_routing::FinalistLimit::DEFAULT,
+                },
+            ))?;
+            let output = validated.into_winner(&mut planned.plan, now_secs)?;
+            Ok::<_, Box<hpm_runtime::RuntimeError>>((program, planned, output))
         })
-        .map_err(|e| {
-            map_runtime_error(
-                e,
-                String::from(instance.as_str()),
-                String::from(trace_id.as_str()),
+        .await
+        .map_err(|err| ApiError::Internal {
+            diag_code: DiagCode::E7002,
+            detail: format!("pinned route worker failed: {err}"),
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
+        })?
+        .map_err(|error| runtime_error(*error))?
+    } else {
+        let output = state
+            .runtime()
+            .lower_and_simulate_with_gas_quote(
+                LowerAndSimulateRequest {
+                    lowering_request: &lowering_req,
+                    lowering_policy: Some(&lowering_policy),
+                    backend: sim_env.backend,
+                    sim_context,
+                    accounting: None,
+                    plan_output: Some(&mut planned.plan),
+                    expected_approval_digest: None,
+                    now_unix_secs: now_secs,
+                },
+                gas_quote,
             )
-        })?;
+            .map_err(runtime_error)?;
+        (program, planned, output)
+    };
 
     let execution_id_hex = format!("{:#x}", sim_out.sealed.execution_id.0);
     let approval_digest_hex = format!("{:#x}", sim_out.simulation.report.approval_digest);
@@ -1169,7 +1375,7 @@ pub async fn post_simulate(
         &planned.plan.response,
         program.program_id,
         plan_preview_dv,
-        Some(source_owned.as_str()),
+        Some(source_ref),
     ));
 
     let sim_response = Arc::new(SimulateResponse {
@@ -1318,20 +1524,22 @@ pub async fn post_diff(
     }
 
     let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let mut opts = state
-        .protocol_modules()
-        .build_compile_options(CompileMode::Check);
-    for (k, v) in &req.input_bindings {
-        let _ = opts
-            .input_bindings
-            .insert(String::from(k.as_str()), String::from(v.as_str()));
-    }
-    let outcome = compile_str(
-        path,
-        req.source.as_str(),
-        Some(state.runtime().registry()),
-        &opts,
-    );
+    let outcome = if req.input_bindings.is_empty() {
+        compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            state.base_compile_options(CompileMode::Check),
+        )
+    } else {
+        let opts = state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+        compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            &opts,
+        )
+    };
     if outcome.diagnostics.has_errors() {
         return Err(ApiError::Unprocessable {
             diag_code: outcome
@@ -1536,11 +1744,40 @@ pub async fn post_diff(
     }))
 }
 
+/// Canonical client-side unsigned-only signing guidance echoed by `POST /v1/execute`.
+const UNSIGNED_SIGNING_INSTRUCTIONS: &str = "Sign each unsigned EIP-1559 transaction offline, with a hardware wallet (WalletConnect / EIP-1193 / EIP-712 QR), or via isolated CLI `hpm execute --approve-digest <approval_digest>`. Never transmit private keys over HTTP.";
+
+/// Zero-copy borrowed serialization mirror of [`crate::dto::ApprovalVerificationMetadataDto`].
+#[derive(Serialize)]
+struct ApprovalVerificationMetadataView<'a> {
+    verified_binding: bool,
+    custody_mode: &'static str,
+    execution_id: &'a str,
+    approval_digest: &'a str,
+    certificate_expires_at_unix_secs: u64,
+    remaining_validity_secs: u64,
+    pinned_block_number: u64,
+    pinned_block_hash: &'a str,
+}
+
+/// Zero-copy borrowed serialization mirror of [`ExecuteUnsignedResponse`] borrowing cached
+/// `UnsignedEip1559TxDto` payloads directly without deep-copying `data_hex` strings.
+#[derive(Serialize)]
+struct ExecuteUnsignedResponseView<'a> {
+    schema_version: &'static str,
+    verification: ApprovalVerificationMetadataView<'a>,
+    unsigned_transactions: &'a [UnsignedEip1559TxDto],
+    signing_instructions: &'static str,
+}
+
 /// Strictly zero-custody unsigned EIP-1559 transaction assembly endpoint (`POST /v1/execute`).
 ///
 /// **INV-CLI-06 HARD ENFORCEMENT:**
-/// - Inspects the raw JSON payload BEFORE deserialization and rejects ANY private key, mnemonic,
-///   seed phrase, keystore, or passphrase field with HTTP `400` (`HPM-E5005`).
+/// - Inspects the raw JSON payload BEFORE deserialization via the zero-allocation streaming
+///   [`scan_json_bytes_for_forbidden_custody_field`] scanner (reusing the middleware's
+///   [`ZeroCustodyVerified`] marker when routed through `build_router`, or scanning directly when
+///   invoked standalone) and rejects ANY private key, mnemonic, seed phrase, keystore, or
+///   passphrase field with HTTP `400` (`HPM-CUSTODY-REJECTED`).
 /// - Cryptographically verifies `SimulationCertificate::verify_authenticated_binding(execution_id,
 ///   approval_digest)` (`FC-01`) and ensures the certificate is NOT expired (`HPM-E7003`).
 /// - Verifies byte-identity against the server-cached lowered bundle and returns strictly
@@ -1549,10 +1786,11 @@ pub async fn post_diff(
 ///
 /// # Errors
 ///
-/// Returns [`ApiError::ZeroCustodyViolation`] (`400`, `HPM-E5005`) if any secret-material key is
-/// present, [`ApiError::BadRequest`] on malformed JSON, [`ApiError::NotFound`] if `execution_id`
-/// is unknown, or [`ApiError::ApprovalRejected`] (`422`, `HPM-E7003`/`HPM-E8010`) on expired or
-/// tampered certificates.
+/// Returns [`ApiError::ZeroCustodyViolation`] (`400`, `HPM-CUSTODY-REJECTED`) if any
+/// secret-material key is present, [`ApiError::BadRequest`] on malformed JSON,
+/// [`ApiError::NotFound`] if `execution_id` is unknown, [`ApiError::ApprovalRejected`] (`422`,
+/// `HPM-E7003`/`HPM-E8010`) on expired or tampered certificates, or [`ApiError::Internal`] on
+/// serialization failure.
 #[utoipa::path(
     post,
     path = "/v1/execute",
@@ -1571,10 +1809,12 @@ pub async fn post_diff(
 )]
 pub async fn post_execute(
     State(state): State<ApiState>,
+    headers: HeaderMap,
     ext: Option<Extension<TraceContext>>,
     session_ext: Option<Extension<AuthenticatedSession>>,
-    Json(raw_body): Json<serde_json::Value>,
-) -> Result<Json<ExecuteUnsignedResponse>, ApiError> {
+    custody_verified: Option<Extension<ZeroCustodyVerified>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
     let trace_id = extract_trace_id(ext.as_ref());
     let session_key = session_ext
         .as_ref()
@@ -1582,20 +1822,57 @@ pub async fn post_execute(
     let instance = String::from("/v1/execute");
 
     // 1. HARD ZERO-CUSTODY GATE (`INV-CLI-06`): defense-in-depth alongside global POST middleware!
+    //    When routed through `build_router`, `zero_custody_post_guard_middleware` has already run
+    //    the streaming `ZeroCustodyScanner` and inserted `ZeroCustodyVerified` ONLY on `Clean`;
+    //    when invoked directly without middleware (e.g. unit tests), scan raw bytes directly and
+    //    fail closed unless the scanner explicitly returns `CustodyScanOutcome::Clean`.
     //    Strictly log ONLY fixed code `HPM-CUSTODY-REJECTED` — NEVER raw rejected key names!
-    if find_forbidden_custody_field(&raw_body).is_some() {
-        state.metrics().record_zero_custody_rejection();
-        tracing::warn!(
-            error_code = "HPM-CUSTODY-REJECTED",
-            route = "/v1/execute",
-            trace_id = %trace_id,
-            "zero_custody_guard_rejected_secret_field"
-        );
-        return Err(ApiError::ZeroCustodyViolation { instance, trace_id });
+    if custody_verified.is_none() {
+        match scan_json_bytes_for_forbidden_custody_field(&body) {
+            Ok(CustodyScanOutcome::Clean) => {}
+            Ok(CustodyScanOutcome::ForbiddenFieldDetected) => {
+                state.metrics().record_zero_custody_rejection();
+                tracing::warn!(
+                    error_code = "HPM-CUSTODY-REJECTED",
+                    route = "/v1/execute",
+                    trace_id = %trace_id,
+                    "zero_custody_guard_rejected_secret_field"
+                );
+                return Err(ApiError::ZeroCustodyViolation { instance, trace_id });
+            }
+            Err(scan_err) => {
+                if !has_json_content_type(&headers) {
+                    return Err(ApiError::UnsupportedMediaType {
+                        detail: String::from(
+                            "expected request with `Content-Type: application/json`",
+                        ),
+                        instance,
+                        trace_id,
+                    });
+                }
+                return Err(ApiError::BadRequest {
+                    diag_code: DiagCode::E1003,
+                    title: "Malformed ExecuteRequest Payload",
+                    detail: format!(
+                        "request body could not be verified by zero-custody JSON scanner: {scan_err}"
+                    ),
+                    instance,
+                    trace_id,
+                });
+            }
+        }
+    }
+
+    if !has_json_content_type(&headers) {
+        return Err(ApiError::UnsupportedMediaType {
+            detail: String::from("expected request with `Content-Type: application/json`"),
+            instance,
+            trace_id,
+        });
     }
 
     let req: ExecuteRequest =
-        serde_json::from_value(raw_body).map_err(|err| ApiError::BadRequest {
+        serde_json::from_slice(&body).map_err(|err| ApiError::BadRequest {
             diag_code: DiagCode::E1003,
             title: "Malformed ExecuteRequest Payload",
             detail: format!("failed parsing ExecuteRequest: {err}"),
@@ -1730,7 +2007,8 @@ pub async fn post_execute(
         }
     }
 
-    if cached.certificate != cert || cached.approval_digest != format!("{approval_digest:#x}") {
+    let approval_digest_hex = format!("{approval_digest:#x}");
+    if cached.certificate != cert || cached.approval_digest != approval_digest_hex {
         state.metrics().record_risk_guard_block();
         return Err(ApiError::ApprovalRejected {
             diag_code: DiagCode::E8010,
@@ -1744,24 +2022,7 @@ pub async fn post_execute(
     }
 
     let remaining_validity_secs = cert.expires_at_unix_secs.saturating_sub(now_secs);
-    let unsigned_transactions: Vec<UnsignedEip1559TxDto> = cached
-        .unsigned_txs
-        .iter()
-        .map(|tx| UnsignedEip1559TxDto {
-            tx_index: tx.tx_index,
-            chain_id: tx.chain_id,
-            chain: String::from(tx.chain.as_str()),
-            from: String::from(tx.from.as_str()),
-            to: String::from(tx.to.as_str()),
-            nonce: tx.nonce,
-            value_wei: String::from(tx.value_wei.as_str()),
-            max_fee_per_gas_wei: String::from(tx.max_fee_per_gas_wei.as_str()),
-            max_priority_fee_per_gas_wei: String::from(tx.max_priority_fee_per_gas_wei.as_str()),
-            gas_limit: tx.gas_limit,
-            data_hex: String::from(tx.data_hex.as_str()),
-            calldata_blake3: String::from(tx.calldata_blake3.as_str()),
-        })
-        .collect();
+    let unsigned_tx_count = cached.unsigned_txs.len();
 
     let _ = state.publish_session_event(
         session_key,
@@ -1769,30 +2030,41 @@ pub async fn post_execute(
         None,
         Some(String::from(exec_key.as_str())),
         serde_json::json!({
-            "execution_id": exec_key,
-            "approval_digest": format!("{approval_digest:#x}"),
-            "unsigned_tx_count": unsigned_transactions.len(),
+            "execution_id": exec_key.as_str(),
+            "approval_digest": approval_digest_hex.as_str(),
+            "unsigned_tx_count": unsigned_tx_count,
             "custody_mode": "unsigned_client_side_only"
         }),
     );
 
-    Ok(Json(ExecuteUnsignedResponse {
-        schema_version: String::from(SCHEMA_VERSION),
-        verification: ApprovalVerificationMetadataDto {
+    let pinned_block_hash = format!("{:#x}", cert.block_ref.hash);
+    let view = ExecuteUnsignedResponseView {
+        schema_version: SCHEMA_VERSION,
+        verification: ApprovalVerificationMetadataView {
             verified_binding: true,
-            custody_mode: String::from("unsigned_client_side_only"),
-            execution_id: exec_key,
-            approval_digest: format!("{approval_digest:#x}"),
+            custody_mode: "unsigned_client_side_only",
+            execution_id: exec_key.as_str(),
+            approval_digest: approval_digest_hex.as_str(),
             certificate_expires_at_unix_secs: cert.expires_at_unix_secs,
             remaining_validity_secs,
             pinned_block_number: cert.block_ref.number,
-            pinned_block_hash: format!("{:#x}", cert.block_ref.hash),
+            pinned_block_hash: pinned_block_hash.as_str(),
         },
-        unsigned_transactions,
-        signing_instructions: String::from(
-            "Sign each unsigned EIP-1559 transaction offline, with a hardware wallet (WalletConnect / EIP-1193 / EIP-712 QR), or via isolated CLI `hpm execute --approve-digest <approval_digest>`. Never transmit private keys over HTTP.",
-        ),
-    }))
+        unsigned_transactions: cached.unsigned_txs.as_slice(),
+        signing_instructions: UNSIGNED_SIGNING_INSTRUCTIONS,
+    };
+    let encoded = serde_json::to_vec(&view).map_err(|err| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: format!("failed serializing unsigned execution response: {err}"),
+        instance,
+        trace_id,
+    })?;
+    let mut resp = (StatusCode::OK, encoded).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(resp)
 }
 
 fn reconstruct_domain_certificate(
@@ -2002,7 +2274,7 @@ fn map_compiled_call_arg(
             mutability: ArgMutability::Pinned,
         }),
         CompiledCallArgValue::Bytes(raw) => Ok(CallArg::DynamicBytes {
-            data: bytes::Bytes::copy_from_slice(raw),
+            data: Bytes::copy_from_slice(raw),
             role: CallArgRole::RawBytesPayload,
             mutability: ArgMutability::Pinned,
         }),
@@ -2086,6 +2358,10 @@ fn select_single_wave0_bundle<'a>(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "translates and validates every member of the flow bundle"
+)]
 fn translate_bundle_compiled_calls(
     program: &CompiledProgram,
     selected_bundle: &AtomicBundle,
@@ -2097,9 +2373,25 @@ fn translate_bundle_compiled_calls(
     let mut target_selectors: BTreeMap<Address, Vec<[u8; 4]>> = BTreeMap::new();
     let mut total_value = U256::ZERO;
 
+    let routed = hpm_runtime::compiled_bundle_swaps(program, selected_bundle).count();
     for &g_idx in &selected_bundle.node_indices {
         let Some(cc) = program.contract_call_for_node(NodeId(g_idx.0)) else {
-            continue;
+            if program
+                .ir
+                .graph
+                .get_node(NodeId(g_idx.0))
+                .is_some_and(|node| matches!(node.op, IrOp::Swap { .. }))
+            {
+                continue;
+            }
+            return Err(ApiError::Unprocessable {
+                diag_code: DiagCode::E1003,
+                title: "Unsupported Bundle Member",
+                detail: format!("bundle member {} has no concrete lowering", g_idx.0),
+                instance: String::from(instance),
+                trace_id: String::from(trace_id),
+                diagnostics: Vec::new(),
+            });
         };
         if cc.chain != chain {
             return Err(ApiError::Unprocessable {
@@ -2173,7 +2465,7 @@ fn translate_bundle_compiled_calls(
         });
     }
 
-    if calls.is_empty() {
+    if calls.is_empty() && routed == 0 {
         return Err(ApiError::Unprocessable {
             diag_code: DiagCode::E1003,
             title: "Selected Wave 0 Bundle Contains Zero Lowerable Calls",
@@ -2268,6 +2560,10 @@ fn build_sim_erpc_for_url(
     })
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent executor and guard deployment checks"
+)]
 struct SimEnvParams<'a> {
     chain: Chain,
     sender: Address,
@@ -2277,6 +2573,8 @@ struct SimEnvParams<'a> {
     nonce_override: Option<u64>,
     guard_address: Address,
     explicit_guard: bool,
+    needs_guard: bool,
+    use_multicall: bool,
     guard_bytes: &'a [u8],
     guard_hash: B256,
     multicall3_bytes: &'a [u8],
@@ -2406,7 +2704,10 @@ async fn prepare_live_or_offline_sim_env(
     )
     .await;
 
-    if guard_matches_onchain && !mc3_code.is_empty() && all_targets_have_live_code {
+    if (!params.needs_guard || guard_matches_onchain)
+        && (!params.use_multicall || !mc3_code.is_empty())
+        && all_targets_have_live_code
+    {
         assemble_live_fork_env(
             erpc,
             fork_builder,
@@ -2513,9 +2814,9 @@ fn derive_desired_position_targets(program: &CompiledProgram) -> BTreeMap<String
                 .iter()
                 .find_map(|vid| const_u256.get(vid).copied());
             match &ir_node.op {
-                IrOp::Deposit { protocol, target }
-                    if matches_addr(*target) || pos.protocol == Some(*protocol) =>
-                {
+                IrOp::Deposit {
+                    protocol, target, ..
+                } if matches_addr(*target) || pos.protocol == Some(*protocol) => {
                     if let Some(amt) = ir_amount {
                         net_target = net_target.saturating_add(amt);
                     }
@@ -2642,18 +2943,21 @@ async fn assemble_live_fork_env(
     fetched_targets: &BTreeMap<Address, Vec<u8>>,
     canonical_prices: BTreeMap<AssetId, AssetBasePrice>,
 ) -> Result<PreparedSimEnv, ApiError> {
-    let mc3_hash = keccak256(mc3_code);
     let mut verified_codehashes = BTreeMap::new();
-    let _ = verified_codehashes.insert(CANONICAL_MULTICALL3, mc3_hash);
-    let _ = verified_codehashes.insert(params.guard_address, params.guard_hash);
-
     let mut sealed_code_pins = Vec::with_capacity(params.target_selectors.len().saturating_add(1));
-    sealed_code_pins.push(SealedCodePin {
-        address: CANONICAL_MULTICALL3,
-        expected_runtime_codehash: mc3_hash,
-        invoked_selectors: Vec::new(),
-        proxy: SealedProxyExpectation::None,
-    });
+    if params.use_multicall {
+        let mc3_hash = keccak256(mc3_code);
+        let _ = verified_codehashes.insert(CANONICAL_MULTICALL3, mc3_hash);
+        sealed_code_pins.push(SealedCodePin {
+            address: CANONICAL_MULTICALL3,
+            expected_runtime_codehash: mc3_hash,
+            invoked_selectors: Vec::new(),
+            proxy: SealedProxyExpectation::None,
+        });
+    }
+    if params.needs_guard {
+        let _ = verified_codehashes.insert(params.guard_address, params.guard_hash);
+    }
     let mut guard_code_checks = Vec::with_capacity(params.target_selectors.len());
 
     for (&target_addr, selectors) in params.target_selectors {
@@ -2674,7 +2978,7 @@ async fn assemble_live_fork_env(
         });
     }
 
-    let base_l1_fee_config = if params.chain == Chain::Base {
+    let base_l1_fee_config = if matches!(params.chain, Chain::Base | Chain::Optimism) {
         let has_oracle = erpc
             .get_code_pinned(&live_header, BASE_GAS_PRICE_ORACLE)
             .await
@@ -2721,7 +3025,7 @@ async fn assemble_live_fork_env(
         base_l1_fee_config,
         canonical_prices,
         simulation_mode: "live_fork",
-        guard_verified_onchain: true,
+        guard_verified_onchain: params.needs_guard,
     })
 }
 
@@ -3244,6 +3548,69 @@ mod tests {
         assert_ne!(
             canonical_weth_for_chain(Chain::ArbitrumOne),
             canonical_weth_for_chain(Chain::Base)
+        );
+    }
+
+    #[test]
+    fn execute_unsigned_response_view_matches_owned_dto_byte_for_byte() {
+        let tx = UnsignedEip1559TxDto {
+            tx_index: 0,
+            chain_id: 8453,
+            chain: String::from("base"),
+            from: String::from("0x7a93c4e28b1f6d045e39a7c12d84f06b91e52a38"),
+            to: String::from("0xcA11bde05977b3631167028862bE2a173976CA11"),
+            nonce: 7,
+            value_wei: String::from("1000000000000000000"),
+            max_fee_per_gas_wei: String::from("2000000"),
+            max_priority_fee_per_gas_wei: String::from("100000"),
+            gas_limit: 250_000,
+            data_hex: String::from("0xd0e30db0"),
+            calldata_blake3: String::from(
+                "0x1111111111111111111111111111111111111111111111111111111111111111",
+            ),
+        };
+        let owned = ExecuteUnsignedResponse {
+            schema_version: String::from(SCHEMA_VERSION),
+            verification: crate::dto::ApprovalVerificationMetadataDto {
+                verified_binding: true,
+                custody_mode: String::from("unsigned_client_side_only"),
+                execution_id: String::from(
+                    "0x2222222222222222222222222222222222222222222222222222222222222222",
+                ),
+                approval_digest: String::from(
+                    "0x3333333333333333333333333333333333333333333333333333333333333333",
+                ),
+                certificate_expires_at_unix_secs: 1_795_876_500,
+                remaining_validity_secs: 290,
+                pinned_block_number: 54_218_400,
+                pinned_block_hash: String::from(
+                    "0x4444444444444444444444444444444444444444444444444444444444444444",
+                ),
+            },
+            unsigned_transactions: vec![tx],
+            signing_instructions: String::from(UNSIGNED_SIGNING_INSTRUCTIONS),
+        };
+        let view = ExecuteUnsignedResponseView {
+            schema_version: SCHEMA_VERSION,
+            verification: ApprovalVerificationMetadataView {
+                verified_binding: true,
+                custody_mode: "unsigned_client_side_only",
+                execution_id: owned.verification.execution_id.as_str(),
+                approval_digest: owned.verification.approval_digest.as_str(),
+                certificate_expires_at_unix_secs: owned
+                    .verification
+                    .certificate_expires_at_unix_secs,
+                remaining_validity_secs: owned.verification.remaining_validity_secs,
+                pinned_block_number: owned.verification.pinned_block_number,
+                pinned_block_hash: owned.verification.pinned_block_hash.as_str(),
+            },
+            unsigned_transactions: owned.unsigned_transactions.as_slice(),
+            signing_instructions: UNSIGNED_SIGNING_INSTRUCTIONS,
+        };
+        assert_eq!(
+            serde_json::to_vec(&view).ok(),
+            serde_json::to_vec(&owned).ok(),
+            "ExecuteUnsignedResponseView must serialize byte-for-byte identically to ExecuteUnsignedResponse"
         );
     }
 }

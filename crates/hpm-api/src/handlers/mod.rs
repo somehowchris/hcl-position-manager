@@ -19,7 +19,7 @@ use crate::telemetry::TraceContext;
 pub fn extract_trace_id(ext: Option<&Extension<TraceContext>>) -> String {
     ext.map_or_else(
         || String::from("00000000000000000000000000000000"),
-        |Extension(ctx)| String::from(ctx.trace_id.as_str()),
+        |Extension(ctx)| String::from(ctx.trace_id.as_ref()),
     )
 }
 

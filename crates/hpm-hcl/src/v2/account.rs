@@ -19,7 +19,8 @@ use crate::eval::{
     parse_decimal_to_u256,
 };
 use crate::schema::{
-    check_allowed_attributes, parse_chain_slug, parse_checked_address, parse_receipt_standard,
+    BlockLabel, check_allowed_attributes, parse_chain_slug, parse_checked_address,
+    parse_receipt_standard,
 };
 
 /// Returns the single label of `block` without emitting a duplicate diagnostic (label arity is
@@ -211,7 +212,10 @@ pub(super) fn compile_assets(
         check_allowed_attributes(
             arena,
             block,
-            &format!("`asset \"{name}\"`"),
+            BlockLabel::BacktickNamed {
+                kind: "asset",
+                name,
+            },
             ALLOWED_ASSET_ATTRS,
             diagnostics,
         );
@@ -733,7 +737,10 @@ pub(super) fn compile_accounts(
         check_allowed_attributes(
             arena,
             block,
-            &format!("`account \"{name}\"`"),
+            BlockLabel::BacktickNamed {
+                kind: "account",
+                name,
+            },
             ALLOWED_ACCOUNT_ATTRS,
             diagnostics,
         );

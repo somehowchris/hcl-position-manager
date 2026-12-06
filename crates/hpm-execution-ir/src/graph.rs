@@ -3,7 +3,6 @@
 
 use core::cmp::{Ordering, Reverse};
 use core::ops::Bound;
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BinaryHeap};
 
 use hpm_domain::{
@@ -467,18 +466,15 @@ impl ActionGraph {
             return Err(IrError::InvalidValue(value_id, values_len));
         }
         let key = (producer, alias.into());
-        match self.output_aliases.entry(key) {
-            Entry::Occupied(existing) => {
-                if *existing.get() != value_id {
-                    return Err(IrError::ConflictingOutputAlias {
-                        producer,
-                        alias: existing.key().1.clone(),
-                    });
-                }
+        if let Some(&existing_id) = self.output_aliases.get(&key) {
+            if existing_id != value_id {
+                return Err(IrError::ConflictingOutputAlias {
+                    producer,
+                    alias: key.1,
+                });
             }
-            Entry::Vacant(slot) => {
-                slot.insert(value_id);
-            }
+        } else {
+            self.output_aliases.insert(key, value_id);
         }
         Ok(())
     }
@@ -505,8 +501,9 @@ impl ActionGraph {
         Ok(())
     }
 
-    /// Computes a deterministic topological order via Kahn's algorithm (smallest `NodeId`
-    /// tie-breaking, zero panics, zero unchecked indexing, zero BFS vector clones).
+    /// Computes a deterministic topological order via Kahn's algorithm over a flat 2-`Vec` CSR
+    /// adjacency layout (smallest `NodeId` tie-breaking, zero panics, zero unchecked indexing,
+    /// zero per-node heap allocations).
     ///
     /// # Errors
     ///
@@ -514,25 +511,67 @@ impl ActionGraph {
     pub fn topo_order(&self) -> Result<Vec<NodeId>, IrError> {
         let n = self.nodes.len();
         let mut indegree = vec![0u32; n];
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let offsets_len = n.checked_add(1).ok_or(IrError::CapacityExceeded)?;
+        let mut offsets = vec![0usize; offsets_len];
 
         for edge in &self.edges {
             let from =
                 usize::try_from(edge.from.0).map_err(|_| IrError::InvalidNode(edge.from, n))?;
             let to = usize::try_from(edge.to.0).map_err(|_| IrError::InvalidNode(edge.to, n))?;
-            let neighbors = adj
-                .get_mut(from)
-                .ok_or(IrError::InvalidNode(edge.from, n))?;
-            neighbors.push(to);
+            if from >= n {
+                return Err(IrError::InvalidNode(edge.from, n));
+            }
             let deg = indegree
                 .get_mut(to)
                 .ok_or(IrError::InvalidNode(edge.to, n))?;
             *deg = deg.checked_add(1).ok_or(IrError::CapacityExceeded)?;
+            let out_slot = from
+                .checked_add(1)
+                .and_then(|idx| offsets.get_mut(idx))
+                .ok_or(IrError::InvalidNode(edge.from, n))?;
+            *out_slot = out_slot.checked_add(1).ok_or(IrError::CapacityExceeded)?;
         }
 
-        // Canonical determinism: sort adjacency lists and drain zero-indegree in ascending order.
-        for neighbors in &mut adj {
-            neighbors.sort_unstable();
+        // Prefix sum out-degrees into CSR row starts.
+        let mut total_edges: usize = 0;
+        for slot in &mut offsets {
+            total_edges = total_edges
+                .checked_add(*slot)
+                .ok_or(IrError::CapacityExceeded)?;
+            *slot = total_edges;
+        }
+
+        // Scatter targets into flat CSR buffer using `offsets[from]` as write cursors, then
+        // restore row starts with a single 1-element right rotation.
+        let mut targets = vec![0usize; total_edges];
+        for edge in &self.edges {
+            let from =
+                usize::try_from(edge.from.0).map_err(|_| IrError::InvalidNode(edge.from, n))?;
+            let to = usize::try_from(edge.to.0).map_err(|_| IrError::InvalidNode(edge.to, n))?;
+            let cursor = offsets
+                .get_mut(from)
+                .ok_or(IrError::InvalidNode(edge.from, n))?;
+            let pos = *cursor;
+            *cursor = cursor.checked_add(1).ok_or(IrError::CapacityExceeded)?;
+            if let Some(slot) = targets.get_mut(pos) {
+                *slot = to;
+            }
+        }
+        offsets.rotate_right(1);
+        if let Some(first) = offsets.first_mut() {
+            *first = 0;
+        }
+
+        // Canonical determinism: sort each node's contiguous adjacency slice and drain
+        // zero-indegree nodes in ascending `NodeId` order.
+        for u in 0..n {
+            if let Some(&start) = offsets.get(u)
+                && let Some(&end) = offsets.get(u.saturating_add(1))
+                && end.saturating_sub(start) > 1
+                && let Some(slice) = targets.get_mut(start..end)
+            {
+                slice.sort_unstable();
+            }
         }
 
         let mut ready: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
@@ -546,7 +585,10 @@ impl ActionGraph {
         while let Some(Reverse(u)) = ready.pop() {
             let u_u32 = u32::try_from(u).map_err(|_| IrError::CapacityExceeded)?;
             order.push(NodeId(u_u32));
-            if let Some(neighbors) = adj.get(u) {
+            if let Some(&start) = offsets.get(u)
+                && let Some(&end) = offsets.get(u.saturating_add(1))
+                && let Some(neighbors) = targets.get(start..end)
+            {
                 for &v in neighbors {
                     if let Some(deg) = indegree.get_mut(v) {
                         *deg = deg.saturating_sub(1);
@@ -726,16 +768,16 @@ fn write_availability(w: &mut CanonicalWriter, av: Availability) {
 fn write_ir_type(w: &mut CanonicalWriter, ty: IrType) {
     match ty {
         IrType::Quantity { asset } => {
-            w.write_u8(0).write_str(&asset.to_string());
+            w.write_u8(0).write_asset_id(asset);
         }
         IrType::Shares { vault } => {
-            w.write_u8(1).write_str(&vault.to_string());
+            w.write_u8(1).write_asset_id(vault);
         }
         IrType::Debt { asset } => {
-            w.write_u8(2).write_str(&asset.to_string());
+            w.write_u8(2).write_asset_id(asset);
         }
         IrType::BaseValue { denom } => {
-            w.write_u8(3).write_str(&denom.to_string());
+            w.write_u8(3).write_asset_id(denom);
         }
         IrType::Bps => {
             w.write_u8(4);
@@ -772,6 +814,10 @@ fn write_ir_type(w: &mut CanonicalWriter, ty: IrType) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive single-dispatch canonical encoding across all IrOp variants"
+)]
 fn write_op(w: &mut CanonicalWriter, op: &IrOp) {
     match op {
         IrOp::ConstLiteral { canonical_bytes } => {
@@ -793,15 +839,29 @@ fn write_op(w: &mut CanonicalWriter, op: &IrOp) {
                 .write_bytes(selector)
                 .write_u64(*max_staleness_blocks);
         }
-        IrOp::Deposit { protocol, target } => {
+        IrOp::Deposit {
+            protocol,
+            target,
+            pool_id,
+        } => {
             w.write_u8(4)
                 .write_str(protocol.tag())
                 .write_address(*target);
+            if let Some(pid) = pool_id {
+                w.write_str("pool_id").write_bytes(pid.as_slice());
+            }
         }
-        IrOp::Update { protocol, target } => {
+        IrOp::Update {
+            protocol,
+            target,
+            pool_id,
+        } => {
             w.write_u8(5)
                 .write_str(protocol.tag())
                 .write_address(*target);
+            if let Some(pid) = pool_id {
+                w.write_str("pool_id").write_bytes(pid.as_slice());
+            }
         }
         IrOp::Withdraw { protocol, target } => {
             w.write_u8(6)
@@ -812,11 +872,15 @@ fn write_op(w: &mut CanonicalWriter, op: &IrOp) {
             asset_in,
             asset_out,
             max_slippage_bps,
+            min_amount_out,
         } => {
             w.write_u8(7)
-                .write_str(&asset_in.to_string())
-                .write_str(&asset_out.to_string())
+                .write_asset_id(*asset_in)
+                .write_asset_id(*asset_out)
                 .write_u32(*max_slippage_bps);
+            if let Some(min_out) = min_amount_out {
+                w.write_str("min_amount_out").write_u256(*min_out);
+            }
         }
         IrOp::Claim { protocol, gauge } => {
             w.write_u8(8)
@@ -831,7 +895,7 @@ fn write_op(w: &mut CanonicalWriter, op: &IrOp) {
             w.write_u8(9)
                 .write_str(protocol.tag())
                 .write_address(*market)
-                .write_str(&asset.to_string());
+                .write_asset_id(*asset);
         }
         IrOp::Repay {
             protocol,
@@ -841,7 +905,7 @@ fn write_op(w: &mut CanonicalWriter, op: &IrOp) {
             w.write_u8(10)
                 .write_str(protocol.tag())
                 .write_address(*market)
-                .write_str(&asset.to_string());
+                .write_asset_id(*asset);
         }
         IrOp::Bridge {
             protocol,
@@ -852,8 +916,8 @@ fn write_op(w: &mut CanonicalWriter, op: &IrOp) {
             w.write_u8(11)
                 .write_str(protocol.tag())
                 .write_u64(dest_chain.chain_id().0)
-                .write_str(&asset_in.to_string())
-                .write_str(&asset_out.to_string());
+                .write_asset_id(*asset_in)
+                .write_asset_id(*asset_out);
         }
         IrOp::ContractCall { target, selector } => {
             w.write_u8(12).write_address(*target);
@@ -882,7 +946,7 @@ fn write_resource_key(w: &mut CanonicalWriter, key: ResourceKey) {
             w.write_u8(0)
                 .write_u64(chain.chain_id().0)
                 .write_address(owner)
-                .write_str(&asset.to_string());
+                .write_asset_id(asset);
         }
         ResourceKey::Allowance {
             chain,
@@ -935,16 +999,14 @@ fn write_entitlement(w: &mut CanonicalWriter, ent: EntitlementEffect) {
         } => {
             w.write_u8(0)
                 .write_b256(custody_root)
-                .write_str(&asset.to_string())
+                .write_asset_id(asset)
                 .write_u8(standard_tag(standard));
         }
         EntitlementEffect::Dispose {
             custody_root,
             asset,
         } => {
-            w.write_u8(1)
-                .write_b256(custody_root)
-                .write_str(&asset.to_string());
+            w.write_u8(1).write_b256(custody_root).write_asset_id(asset);
         }
         EntitlementEffect::DebtDelta {
             protocol,
@@ -953,7 +1015,7 @@ fn write_entitlement(w: &mut CanonicalWriter, ent: EntitlementEffect) {
         } => {
             w.write_u8(2)
                 .write_str(protocol.tag())
-                .write_str(&asset.to_string())
+                .write_asset_id(asset)
                 .write_u8(match direction {
                     DebtDirection::Increase => 0,
                     DebtDirection::Decrease => 1,
@@ -972,5 +1034,228 @@ const fn standard_tag(s: hpm_domain::ReceiptStandard) -> u8 {
         hpm_domain::ReceiptStandard::RebasingToken => 5,
         hpm_domain::ReceiptStandard::DebtToken => 6,
         hpm_domain::ReceiptStandard::BridgeIntent => 7,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{Address, B256, address};
+    use hpm_domain::{
+        AssetId, Availability, AvailabilityProvenance, CanonicalWriter, Chain, DependencyKind,
+        EffectSet, ProtocolId, ReceiptStandard, Stage,
+    };
+    use smallvec::smallvec;
+
+    use super::{
+        ActionGraph, IrError, NodeId, write_entitlement, write_ir_type, write_op,
+        write_resource_key,
+    };
+    use crate::ir::{DebtDirection, EntitlementEffect, IrNode, IrOp, IrType, ResourceKey};
+
+    fn dummy_node(label: &str) -> IrNode {
+        IrNode {
+            id: NodeId(0),
+            label: label.to_owned(),
+            chain: Chain::Base,
+            op: IrOp::Assert {
+                label: label.to_owned(),
+            },
+            inputs: smallvec![],
+            outputs: smallvec![],
+            stage: Stage::Const,
+            availability: Availability::Const,
+            provenance: AvailabilityProvenance::default(),
+            execution_target: None,
+            batch_id: None,
+            produced_boundary: None,
+            effects: EffectSet::from_bits(EffectSet::PURE),
+            custody: None,
+            resources: smallvec![],
+            entitlements: smallvec![],
+            source_span: None,
+        }
+    }
+
+    #[test]
+    fn csr_topo_order_handles_empty_diamond_duplicate_edges_and_cycles() {
+        // Empty graph.
+        let empty = ActionGraph::new();
+        assert_eq!(empty.topo_order().expect("empty ok"), vec![]);
+
+        // Diamond + disconnected node + duplicate edge with deterministic smallest-NodeId tie-break.
+        let mut g = ActionGraph::new();
+        let n0 = g.push_node(dummy_node("n0")).expect("n0");
+        let n1 = g.push_node(dummy_node("n1")).expect("n1");
+        let n2 = g.push_node(dummy_node("n2")).expect("n2");
+        let n3 = g.push_node(dummy_node("n3")).expect("n3");
+        let n4 = g.push_node(dummy_node("n4")).expect("n4");
+        // n2 -> n0, n2 -> n1, n0 -> n3, n1 -> n3 (duplicate), n4 disconnected.
+        g.push_edge(n2, n0, DependencyKind::TokenFlow).expect("e1");
+        g.push_edge(n2, n1, DependencyKind::TokenFlow).expect("e2");
+        g.push_edge(n0, n3, DependencyKind::TokenFlow).expect("e3");
+        g.push_edge(n1, n3, DependencyKind::TokenFlow).expect("e4");
+        g.push_edge(n1, n3, DependencyKind::ResourceOrder)
+            .expect("dup e5");
+
+        // Ready initially: {n2, n4} -> pops n2 -> unlocks n0, n1 -> ready {n0, n1, n4} -> n0, n1 -> n3 -> n4.
+        assert_eq!(
+            g.topo_order().expect("diamond ok"),
+            vec![n2, n0, n1, n3, n4]
+        );
+
+        // Adding n3 -> n2 creates a 4-node cycle (n4 remains acyclic).
+        g.push_edge(n3, n2, DependencyKind::ResourceOrder)
+            .expect("cycle edge");
+        assert_eq!(g.topo_order(), Err(IrError::CycleDetected(4)));
+    }
+
+    #[test]
+    fn write_canonical_ir_type_and_op_asset_ids_match_to_string() {
+        let native_eth = AssetId::native(Chain::EthereumMainnet);
+        let usdc_base = AssetId::erc20(
+            Chain::Base,
+            address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+        );
+        let market = address!("0x1111111111111111111111111111111111111111");
+
+        for (tag, ty, asset) in [
+            (0u8, IrType::Quantity { asset: usdc_base }, usdc_base),
+            (1u8, IrType::Shares { vault: native_eth }, native_eth),
+            (2u8, IrType::Debt { asset: usdc_base }, usdc_base),
+            (3u8, IrType::BaseValue { denom: usdc_base }, usdc_base),
+        ] {
+            let mut actual = CanonicalWriter::new("test/ir_type");
+            write_ir_type(&mut actual, ty);
+            let mut expected = CanonicalWriter::new("test/ir_type");
+            expected.write_u8(tag).write_str(&asset.to_string());
+            assert_eq!(actual.finalize(), expected.finalize());
+        }
+
+        let mut actual_swap = CanonicalWriter::new("test/op");
+        write_op(
+            &mut actual_swap,
+            &IrOp::Swap {
+                asset_in: native_eth,
+                asset_out: usdc_base,
+                max_slippage_bps: 50,
+                min_amount_out: None,
+            },
+        );
+        let mut expected_swap = CanonicalWriter::new("test/op");
+        expected_swap
+            .write_u8(7)
+            .write_str(&native_eth.to_string())
+            .write_str(&usdc_base.to_string())
+            .write_u32(50);
+        assert_eq!(actual_swap.finalize(), expected_swap.finalize());
+
+        let mut actual_lending = CanonicalWriter::new("test/op");
+        write_op(
+            &mut actual_lending,
+            &IrOp::Borrow {
+                protocol: ProtocolId::AaveV3,
+                market,
+                asset: usdc_base,
+            },
+        );
+        write_op(
+            &mut actual_lending,
+            &IrOp::Repay {
+                protocol: ProtocolId::MorphoBlue,
+                market,
+                asset: native_eth,
+            },
+        );
+        write_op(
+            &mut actual_lending,
+            &IrOp::Bridge {
+                protocol: ProtocolId::AcrossV3,
+                dest_chain: Chain::Base,
+                asset_in: native_eth,
+                asset_out: usdc_base,
+            },
+        );
+        let mut expected_lending = CanonicalWriter::new("test/op");
+        expected_lending
+            .write_u8(9)
+            .write_str(ProtocolId::AaveV3.tag())
+            .write_address(market)
+            .write_str(&usdc_base.to_string())
+            .write_u8(10)
+            .write_str(ProtocolId::MorphoBlue.tag())
+            .write_address(market)
+            .write_str(&native_eth.to_string())
+            .write_u8(11)
+            .write_str(ProtocolId::AcrossV3.tag())
+            .write_u64(Chain::Base.chain_id().0)
+            .write_str(&native_eth.to_string())
+            .write_str(&usdc_base.to_string());
+        assert_eq!(actual_lending.finalize(), expected_lending.finalize());
+    }
+
+    #[test]
+    fn write_canonical_resource_and_entitlement_asset_ids_match_to_string() {
+        let native_eth = AssetId::native(Chain::EthereumMainnet);
+        let usdc_base = AssetId::erc20(
+            Chain::Base,
+            address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+        );
+        let root = B256::repeat_byte(0xab);
+
+        let mut actual_res = CanonicalWriter::new("test/res");
+        write_resource_key(
+            &mut actual_res,
+            ResourceKey::WalletBalance {
+                chain: Chain::Base,
+                owner: Address::repeat_byte(0x22),
+                asset: usdc_base,
+            },
+        );
+        let mut expected_res = CanonicalWriter::new("test/res");
+        expected_res
+            .write_u8(0)
+            .write_u64(Chain::Base.chain_id().0)
+            .write_address(Address::repeat_byte(0x22))
+            .write_str(&usdc_base.to_string());
+        assert_eq!(actual_res.finalize(), expected_res.finalize());
+
+        let mut actual_ent = CanonicalWriter::new("test/ent");
+        write_entitlement(
+            &mut actual_ent,
+            EntitlementEffect::Acquire {
+                custody_root: root,
+                asset: usdc_base,
+                standard: ReceiptStandard::Erc20Fungible,
+            },
+        );
+        write_entitlement(
+            &mut actual_ent,
+            EntitlementEffect::Dispose {
+                custody_root: root,
+                asset: native_eth,
+            },
+        );
+        write_entitlement(
+            &mut actual_ent,
+            EntitlementEffect::DebtDelta {
+                protocol: ProtocolId::AaveV3,
+                asset: usdc_base,
+                direction: DebtDirection::Increase,
+            },
+        );
+        let mut expected_ent = CanonicalWriter::new("test/ent");
+        expected_ent
+            .write_u8(0)
+            .write_b256(root)
+            .write_str(&usdc_base.to_string())
+            .write_u8(1)
+            .write_u8(1)
+            .write_b256(root)
+            .write_str(&native_eth.to_string())
+            .write_u8(2)
+            .write_str(ProtocolId::AaveV3.tag())
+            .write_str(&usdc_base.to_string())
+            .write_u8(0);
+        assert_eq!(actual_ent.finalize(), expected_ent.finalize());
     }
 }

@@ -1,7 +1,7 @@
 //! Pinned [`SnapshotHeader`] and concrete [`RpcError`] taxonomy for `hpm-rpc`.
 
 use alloy_eips::{BlockId, RpcBlockHash};
-use alloy_primitives::B256;
+use alloy_primitives::{B256, U256};
 use alloy_rpc_types_eth::TransactionReceipt;
 use bytes::Bytes;
 use hpm_domain::{BlockRef, Chain, DiagCode, UnavailableReason};
@@ -51,6 +51,135 @@ impl SnapshotHeader {
             block_hash: self.block_hash,
             require_canonical: Some(true),
         })
+    }
+}
+
+/// Execution gas and rollup data pricing observed for a pinned block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedGasQuote {
+    /// Network whose gas is priced.
+    pub chain: Chain,
+    /// Height of the observed block.
+    pub block_number: u64,
+    /// Hash of the observed block.
+    pub block_hash: B256,
+    /// Block base fee in wei per gas.
+    pub base_fee_wei: u128,
+    /// Node's priority fee recommendation, or a reward sampled at the pinned block.
+    pub priority_fee_wei: u128,
+    /// Sum of the base fee and priority fee in wei per gas, saturating at `u128::MAX`.
+    pub effective_gas_price_wei: u128,
+    /// Rollup-specific data availability fee inputs.
+    pub da_model: RollupDaModel,
+}
+
+/// Data availability fee inputs for each supported chain family.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of supported DA pricing models"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollupDaModel {
+    /// Ethereum Mainnet charges execution gas directly.
+    None,
+    /// Ecotone or Fjord data pricing on Base and Optimism.
+    OpStack {
+        /// L1 origin's execution base fee.
+        l1_base_fee_wei: u128,
+        /// L1 origin's blob base fee.
+        blob_base_fee_wei: u128,
+        /// Calldata price scalar, scaled by `1e6`.
+        base_fee_scalar: u32,
+        /// Blob price scalar, scaled by `1e6`.
+        blob_fee_scalar: u32,
+        /// Whether the block uses Fjord's compression model.
+        is_fjord: bool,
+        /// Operator fee scalar at the block, or zero before support.
+        operator_fee_scalar: u32,
+        /// Flat operator fee in wei, or zero before support.
+        operator_fee_constant: u64,
+    },
+    /// Arbitrum Nitro data pricing.
+    ArbitrumNitro {
+        /// `ArbOS`'s L1 base fee estimate.
+        l1_base_fee_estimate_wei: u128,
+        /// Wei per L1 calldata byte, already inclusive of the L1 gas per byte.
+        per_l1_calldata_byte_wei: u128,
+        /// Total L2 base fee including congestion, queried from `ArbGasInfo`.
+        l2_base_fee_wei: u128,
+        /// Brotli quality used by the pinned `ArbOS` block.
+        brotli_level: u8,
+        /// Whether the pinned `ArbOS` block charges EIP-1559 tips on sequenced transactions.
+        collects_tips: bool,
+    },
+}
+
+impl RollupDaModel {
+    /// Estimates the L1 DA fee for a serialized signed transaction envelope.
+    ///
+    /// OP Stack uses exact Fjord `FastLZ` length or Ecotone zero/non-zero calldata weights.
+    /// Arbitrum prices the Brotli-compressed typed envelope, including its transaction overhead.
+    /// To quote an unsigned OP Stack transaction with the oracle's signature allowance, use
+    /// [`crate::ErpcClient::estimate_op_stack_l1_fee_pinned`].
+    #[must_use]
+    pub fn estimate_l1_da_fee_wei(&self, tx_bytes: &[u8]) -> u128 {
+        match self {
+            Self::OpStack { is_fjord: true, .. } => {
+                self.estimate_l1_da_fee_for_bytes(crate::fees::fastlz_size(tx_bytes))
+            }
+            Self::OpStack { .. } => {
+                let calldata_gas = tx_bytes
+                    .iter()
+                    .map(|&byte| if byte == 0 { 4 } else { 16 })
+                    .sum();
+                self.op_stack_l1_fee(calldata_gas, 16_000_000)
+            }
+            Self::ArbitrumNitro { brotli_level, .. } => self.estimate_l1_da_fee_for_bytes(
+                crate::fees::nitro_brotli_size(tx_bytes, *brotli_level),
+            ),
+            Self::None => 0,
+        }
+    }
+
+    /// Estimates the L1 DA fee for a byte count that includes the transaction envelope.
+    ///
+    /// Pass the `FastLZ` compressed length for Fjord, raw length for Ecotone (all bytes are
+    /// priced at the non-zero rate), or expected compressed size for Arbitrum Nitro.
+    #[must_use]
+    pub fn estimate_l1_da_fee_for_bytes(&self, compressed_or_raw_len: usize) -> u128 {
+        let bytes = u128::try_from(compressed_or_raw_len).unwrap_or(u128::MAX);
+        match self {
+            Self::None => 0,
+            Self::OpStack { is_fjord: true, .. } => {
+                let estimated_size_scaled = bytes
+                    .saturating_mul(836_500)
+                    .saturating_sub(42_585_600)
+                    .max(100_000_000);
+                self.op_stack_l1_fee(estimated_size_scaled, 1_000_000_000_000)
+            }
+            Self::OpStack { .. } => self.op_stack_l1_fee(bytes.saturating_mul(16), 16_000_000),
+            Self::ArbitrumNitro {
+                per_l1_calldata_byte_wei,
+                ..
+            } => per_l1_calldata_byte_wei.saturating_mul(bytes),
+        }
+    }
+
+    fn op_stack_l1_fee(&self, size: u128, divisor: u64) -> u128 {
+        let Self::OpStack {
+            l1_base_fee_wei,
+            blob_base_fee_wei,
+            base_fee_scalar,
+            blob_fee_scalar,
+            ..
+        } = *self
+        else {
+            return 0;
+        };
+        let price = U256::from(l1_base_fee_wei) * U256::from(16 * u64::from(base_fee_scalar))
+            + U256::from(blob_base_fee_wei) * U256::from(blob_fee_scalar);
+        let fee = price.saturating_mul(U256::from(size)) / U256::from(divisor);
+        u128::try_from(fee).unwrap_or(u128::MAX)
     }
 }
 
@@ -216,7 +345,10 @@ impl RpcError {
                 "payload too large",
                 "entity too large",
                 "request too large",
+                "message too large",
+                "max message size",
                 "response size exceeded",
+                "exceeds max response size",
                 "response too large",
                 "query returned more than",
                 "too many results",
@@ -247,6 +379,7 @@ impl RpcError {
                 "gas required exceeds allowance",
                 "execution aborted",
                 "gas limit",
+                "gas cap",
                 "timed out",
                 "timeout",
                 "deadline exceeded",

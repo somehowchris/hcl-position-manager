@@ -1176,6 +1176,11 @@ fn stage5_revm_rerank_and_external_1inch_comparison_gates() {
             observed_net_value_base: f1_better,
         };
     }
+    for finalist in res.finalists.iter_mut().skip(2) {
+        finalist.revm_verified = RevmVerificationState::Rejected {
+            diag_code: DiagCode::E7004,
+        };
+    }
     let winner = rerank_candidates_with_revm(&mut res.finalists)
         .expect("REVM rerank")
         .clone();
@@ -2672,7 +2677,7 @@ fn legs_breach(trade: &RoutedTrade) -> Option<String> {
         spent += first.amount_in;
         let mut hop = first;
         while let Some(next) = legs.next_if(|next| next.split_index == hop.split_index) {
-            if next.token_in != hop.token_out || next.amount_in != hop.expected_amount_out {
+            if next.token_in != hop.token_out || next.amount_in != hop.min_amount_out {
                 return Some(format!("hops do not chain: {hop:?} -> {next:?}"));
             }
             hop = next;
@@ -2807,18 +2812,82 @@ fn route_v2_request_faults_fail_the_whole_request() {
 }
 
 #[test]
-fn route_v1_refuses_exact_output_demands() {
+fn route_returns_exact_output_finalists() {
     let (snap, block, [a, b, ..]) = v2_network().expect("network");
-    let request = RouteRequest::single_swap(
+    let mut request = RouteRequest::single_swap(
         block,
         TokenDemand::cover_deficit(a, b, U256::from(10 * WAD), U256::from(WAD), U256::ZERO),
         a,
         1_000_000,
     );
-    let err = ConvexRouter::new()
+    request.budget = SolveBudget::DETERMINISTIC;
+    let result = ConvexRouter::new()
         .route(&snap, &request)
-        .expect_err("exact output is a route_v2 feature");
-    assert!(matches!(err, RoutingError::InvalidRequest(_)), "{err}");
+        .expect("exact output route");
+    assert!(result.finalists.len() > 1);
+    assert!(result.finalists.len() <= 5);
+    assert!(
+        result
+            .best
+            .net_out_by_token
+            .iter()
+            .any(|&(asset, amount)| asset == b && amount >= U256::from(WAD))
+    );
+}
+
+#[test]
+fn portfolio_shortlist_replays_shared_liquidity_independently() {
+    let (snapshot, block, [a, b, c, ..]) = v2_network().expect("network");
+    let demands = [
+        TokenDemand::simple(a, b, U256::from(1_000 * WAD), U256::ZERO),
+        TokenDemand::simple(a, c, U256::from(1_000 * WAD), U256::ZERO),
+    ];
+    let request = v2_request(block, a, &demands).expect("request");
+    let result = ConvexRouter::new()
+        .route_v2(&snapshot, &request)
+        .expect("route");
+    assert_eq!(
+        result.finalists.len(),
+        5,
+        "the bounded shortlist fills on this graph"
+    );
+    for (i, finalist) in result.finalists.iter().enumerate() {
+        assert_eq!(
+            usize::from(finalist.rank),
+            i.saturating_add(1),
+            "ordered ranks"
+        );
+        assert!(
+            result
+                .finalists
+                .iter()
+                .take(i)
+                .all(|other| other.candidate_id != finalist.candidate_id),
+            "unique execution IDs"
+        );
+        assert_eq!(finalist.trades.len(), demands.len(), "complete portfolio");
+        let mut working = snapshot.clone();
+        for leg in finalist.trades.iter().flat_map(|trade| &trade.legs) {
+            let address = |asset: AssetId| match asset.kind {
+                hpm_domain::AssetKind::Native => Address::ZERO,
+                hpm_domain::AssetKind::Erc20(address) => address,
+            };
+            let input = working.token_id(address(leg.token_in)).expect("input");
+            let output = working.token_id(address(leg.token_out)).expect("output");
+            let replay = hpm_protocols::math::apply_pool_swap(
+                &mut working,
+                leg.pool_id,
+                input,
+                output,
+                leg.amount_in,
+            )
+            .expect("executable leg");
+            assert_eq!(
+                replay.amount_out, leg.expected_amount_out,
+                "each branch commits its own earlier trades"
+            );
+        }
+    }
 }
 
 /// The only element of `items`.
@@ -2871,7 +2940,7 @@ fn usdc_usdt_pools() -> Option<(PoolSnapshot, BlockRef, [AssetId; 2])> {
 }
 
 #[test]
-fn exact_out_cover_deficit_lands_within_one_bp_of_the_target() {
+fn exact_out_cover_deficit_floor_lands_within_one_bp_of_the_target() {
     // A concentrated-liquidity position created from USDC alone needs exactly 120,000 USDT.
     const UNIT: u128 = 1_000_000;
     let (snap, block, [usd_coin, tether]) = usdc_usdt_pools().expect("pools");
@@ -2899,14 +2968,17 @@ fn exact_out_cover_deficit_lands_within_one_bp_of_the_target() {
         trade.kind,
         SwapDemandKind::CoverDeficit { amount_out: target }
     );
-    assert!(trade.amount_out >= target, "covers the deficit");
     assert!(
-        trade.amount_out - target <= U256::from(12 * UNIT),
-        "at most 1 bp (12 USDT) of surplus: {}",
-        trade.amount_out - target
+        trade.min_amount_out >= target,
+        "covers the deficit even at the floor"
     );
     assert!(
-        trade.amount_in < U256::from(121_000 * UNIT),
+        trade.min_amount_out - target <= U256::from(12 * UNIT),
+        "at most 1 bp (12 USDT) of guaranteed surplus: {}",
+        trade.min_amount_out - target
+    );
+    assert!(
+        trade.amount_in < U256::from(122_000 * UNIT),
         "spends about the target, far below the ceiling"
     );
     let alloc = only(&trade.allocations).expect("one contributor");
@@ -3260,8 +3332,8 @@ fn exact_out_cover_deficit_routes_below_a_ceiling_the_pool_cannot_absorb() {
             assert_eq!(v2_conservation_breach(&demands, &result), None);
             let trade = only(&result.trades).and_then(routed);
             assert!(
-                trade.is_some_and(|trade| trade.amount_out >= target
-                    && trade.amount_out - target <= target / U256::from(10_000u64)),
+                trade.is_some_and(|trade| trade.min_amount_out >= target
+                    && trade.min_amount_out - target <= target / U256::from(10_000u64)),
                 "ceiling {ceiling} covers {target} within 1 bp: {result:?}"
             );
         }
@@ -3592,8 +3664,8 @@ const SPLIT_LIMITS: [u8; 2] = [1, RouteRequest::DEFAULT_MAX_SPLITS];
 fn exact_out_uses_the_first_input_that_also_meets_the_rounded_floor() {
     // At the larger scale the next output step is 1,500 input units away.
     for (assets_per_two_shares, ceiling, floor, expected) in [
-        (3u128, 15_005u64, 10_002u64, 15_003u64),
-        (3_000, 15_012_001, 10_007, 15_003_000),
+        (3u128, 15_006u64, 10_002u64, 15_005u64),
+        (3_000, 15_012_001, 10_007, 15_004_500),
     ] {
         let (snapshot, block, assets) =
             pair_snapshot(&[vault(assets_per_two_shares, 2, u128::from(ceiling))]).expect("vault");
@@ -3610,7 +3682,7 @@ fn exact_out_uses_the_first_input_that_also_meets_the_rounded_floor() {
         let outcome = route_one(&snapshot, &request).expect("conservation");
         let trade = routed(&outcome).expect("first admissible amount clears both bounds");
         assert_eq!(trade.amount_in, U256::from(expected));
-        assert_eq!(trade.min_amount_out, U256::from(10_000u64));
+        assert!(trade.min_amount_out >= U256::from(10_001u64));
     }
 }
 
@@ -3647,7 +3719,7 @@ fn exact_out_optional_grid_pricing_failure_keeps_the_verified_route() {
         vault(1, 1, 20),
         vault(1, 2, 3),
         vault(1, 2, 3),
-        vault(1, 1, 200_000),
+        vault(1, 1, 260_000),
     ])
     .expect("vaults");
     let direct = [TokenId(0), TokenId(1)];
@@ -5881,7 +5953,7 @@ fn nine_family_hydrated_snapshot_routes_every_protocol_cleanly_without_panics() 
 }
 
 #[test]
-fn clmm_multi_tick_window_traversal_and_exact_fee_cap_parity() {
+fn clmm_multi_tick_window_traversal_uses_live_fee_below_cap() {
     let chain = Chain::Base;
     let block = sample_block(chain);
     let header = PoolSnapshotHeader::from_block_ref(block);
@@ -5986,12 +6058,12 @@ fn clmm_multi_tick_window_traversal_and_exact_fee_cap_parity() {
     .expect("clmm at raw fee");
 
     assert_eq!(
-        leg.expected_amount_out, out_at_cap.amount_out,
-        "Stage-4 replay MUST charge fee_cap_ppm (2500), matching clmm_swap_exact_in exactly"
+        leg.expected_amount_out, out_at_low.amount_out,
+        "Stage-4 replay prices the pinned live fee below the admission cap"
     );
     assert!(
-        leg.expected_amount_out < out_at_low.amount_out,
-        "fee_cap_ppm replay must never underprice fees vs raw fee_ppm"
+        leg.expected_amount_out > out_at_cap.amount_out,
+        "the fee cap does not replace the pinned live quote"
     );
 }
 

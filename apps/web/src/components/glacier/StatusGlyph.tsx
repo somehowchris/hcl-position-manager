@@ -271,19 +271,19 @@ export function StatusBadge({
   readonly className?: string;
 }) {
   const toneStyles: Record<typeof tone, string> = {
-    neutral: "bg-well text-ink-2 border-line-hair",
-    signal: "bg-signal-wash text-signal-ink border-signal-ink",
-    lagoon: "bg-lagoon-wash text-lagoon-ink border-lagoon-ink",
-    saffron: "bg-saffron-wash text-saffron-ink border-saffron-ink",
-    ember: "bg-ember-wash text-ember-ink border-ember-ink",
-    garnet: "bg-garnet-wash text-garnet-ink border-garnet-ink",
-    lilac: "bg-lilac-wash text-lilac-ink border-lilac-ink",
+    neutral: "bg-well text-ink-2",
+    signal: "bg-signal-wash text-signal-ink",
+    lagoon: "bg-lagoon-wash text-lagoon-ink",
+    saffron: "bg-saffron-wash text-saffron-ink",
+    ember: "bg-ember-wash text-ember-ink",
+    garnet: "bg-garnet-wash text-garnet-ink",
+    lilac: "bg-lilac-wash text-lilac-ink",
   };
 
   return (
     <span
       data-slot="status-badge"
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 type-caption font-medium ${toneStyles[tone]} ${className}`.trim()}
+      className={`inline-flex items-center gap-1.5 rounded-md border border-transparent forced-colors:border-current px-2 py-0.5 type-caption font-medium ${toneStyles[tone]} ${className}`.trim()}
     >
       <StatusGlyph state={state} decorative />
       <span>{label}</span>

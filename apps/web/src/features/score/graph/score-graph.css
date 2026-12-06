@@ -1,0 +1,524 @@
+/* Live Solved Dependency Graph stylesheet — 100% canonical OKLCH tokens, flat Swiss schematic. */
+
+.score-graph-section {
+  grid-area: graph;
+  min-inline-size: 0;
+  border-block-start: 1px solid var(--rule);
+  padding-block: .85rem .9rem;
+}
+
+.score-graph-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem 1rem;
+  padding-block-end: .6rem;
+}
+
+.score-graph-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .35rem .75rem;
+  min-inline-size: 0;
+}
+
+.score-graph-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .2rem .7rem;
+  color: var(--ink-2);
+}
+
+.score-graph-meta-item {
+  white-space: nowrap;
+}
+
+.score-graph-mode-tag {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.score-graph-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35rem .75rem;
+}
+
+.score-graph-mode-switch,
+.score-graph-camera {
+  display: inline-flex;
+  align-items: center;
+  gap: .2rem;
+}
+
+.score-graph-cam-btn {
+  min-block-size: 2rem;
+  min-inline-size: 2rem;
+  padding-inline: .45rem;
+}
+
+.score-graph-zoom-readout {
+  min-inline-size: 2.75rem;
+  text-align: center;
+  color: var(--ink-2);
+}
+
+.score-graph-stale-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .4rem .85rem;
+  padding: .45rem .7rem;
+  margin-block-end: .55rem;
+  border: 0;
+  border-block: 1px solid var(--saffron-mark);
+  background: var(--saffron-wash);
+  color: var(--saffron-ink);
+}
+
+.score-graph-stale-text {
+  display: inline-flex;
+  align-items: center;
+  gap: .45rem;
+  min-inline-size: 0;
+}
+
+.score-graph-jump-btn {
+  color: var(--saffron-ink);
+  min-block-size: 2rem;
+  padding-inline: .6rem;
+}
+
+.score-graph-empty {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  padding: 1rem 0;
+  color: var(--ink-2);
+  border-block-start: 1px solid var(--rule);
+}
+
+.score-graph-stage {
+  position: relative;
+  inline-size: 100%;
+  min-block-size: 14.75rem;
+  max-block-size: 26rem;
+  overflow: clip;
+  isolation: isolate;
+  user-select: none;
+  border: 0;
+  border-block: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
+  cursor: grab;
+}
+
+.score-graph-stage[data-dragging="true"] {
+  cursor: grabbing;
+}
+
+.score-graph-stage:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+.score-graph-stage[data-stale-graph="true"],
+.score-graph-list-wrap[data-stale-graph="true"] {
+  opacity: 0.62;
+}
+
+.score-graph-world {
+  position: relative;
+  transform-origin: 0 0;
+}
+
+.score-graph-lane {
+  position: absolute;
+  inset-inline-start: 0;
+  border-block-end: 1px solid var(--rule);
+  pointer-events: none;
+}
+
+.score-graph-lane[data-parity="even"] {
+  background-color: var(--lane-tint-a);
+}
+
+.score-graph-lane[data-parity="odd"] {
+  background-color: var(--lane-tint-b);
+}
+
+.score-graph-lane-label {
+  position: absolute;
+  inset-block-start: .6rem;
+  inset-inline-start: .65rem;
+  max-inline-size: 6.5rem;
+  color: var(--ink-2);
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.score-graph-wave-col {
+  position: absolute;
+  inset-block-start: 0;
+  border-inline-start: 1px solid var(--rule);
+  pointer-events: none;
+}
+
+.score-graph-wave-label {
+  position: absolute;
+  inset-block-start: .45rem;
+  inset-inline-start: .55rem;
+  color: var(--ink-3);
+}
+
+.score-graph-svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.score-graph-bundle {
+  color: var(--line-control);
+}
+
+.score-graph-bundle[data-selected="true"] {
+  color: var(--glacier);
+}
+
+.score-graph-bundle-caption {
+  fill: currentColor;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.score-graph-edge {
+  --score-edge-color: var(--ink-2);
+  color: var(--score-edge-color);
+}
+
+.score-graph-edge[data-edge-kind="position_parent"],
+.score-graph-edge[data-edge-kind="guard"] {
+  --score-edge-color: var(--lagoon-ink);
+}
+
+.score-graph-edge[data-edge-kind="async_bridge"] {
+  --score-edge-color: var(--glacier);
+}
+
+.score-graph-edge[data-edge-kind="order"] {
+  --score-edge-color: var(--ink-3);
+}
+
+.score-graph-edge[data-relation="inbound"],
+.score-graph-edge[data-relation="outbound"] {
+  --score-edge-color: var(--glacier);
+}
+
+.score-graph-edge-path {
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.score-graph-edge[data-relation="inbound"] .score-graph-edge-path,
+.score-graph-edge[data-relation="outbound"] .score-graph-edge-path {
+  stroke-width: 2.25;
+}
+
+.score-graph-edge[data-edge-kind="position_parent"] .score-graph-edge-path {
+  stroke-dasharray: 8 4;
+}
+
+.score-graph-edge[data-edge-kind="async_bridge"] .score-graph-edge-path {
+  stroke-dasharray: 5 4;
+}
+
+.score-graph-edge[data-edge-kind="order"] .score-graph-edge-path {
+  stroke-dasharray: 2 4;
+}
+
+.score-graph-edge[data-edge-kind="guard"] .score-graph-edge-path {
+  stroke-dasharray: 6 3 2 3;
+}
+
+.score-graph-edge-label {
+  fill: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.score-graph-boundary {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  padding: .18rem .45rem;
+  border: 1px solid var(--glacier);
+  border-radius: 0;
+  background-color: var(--signal-wash);
+  color: var(--ink);
+  pointer-events: none;
+  z-index: 4;
+}
+
+.score-graph-boundary-text {
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+/* Flat crisp Swiss rectangular node: full-perimeter hairline border, zero rounded-box side bars. */
+.score-graph-node {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: .15rem;
+  padding: .42rem .55rem;
+  text-align: start;
+  border: 1px solid var(--rule);
+  border-radius: 0;
+  background-color: var(--sheet);
+  color: var(--ink);
+  cursor: pointer;
+  z-index: 3;
+  transition-property: border-color, background-color;
+  transition-duration: 120ms;
+  transition-timing-function: var(--ease-enter);
+}
+
+.score-graph-node[data-category="position"] {
+  border-color: var(--lagoon-mark);
+  background-color: color-mix(in oklch, var(--lagoon-wash) 45%, var(--sheet));
+}
+
+.score-graph-node[data-category="bridge"] {
+  border-style: dashed;
+  border-color: var(--glacier);
+}
+
+.score-graph-node[data-category="assert"] {
+  border-color: var(--lagoon-ink);
+}
+
+.score-graph-node[data-diag="error"] {
+  border-color: var(--ember-ink);
+  background-color: var(--ember-wash);
+}
+
+.score-graph-node[data-diag="warning"] {
+  border-color: var(--saffron-mark);
+  background-color: var(--saffron-wash);
+}
+
+.score-graph-node[data-relation="inbound"],
+.score-graph-node[data-relation="outbound"] {
+  border-color: var(--line-control);
+}
+
+.score-graph-node:hover,
+.score-graph-node:focus-visible,
+.score-graph-node[data-relation="selected"] {
+  border-color: var(--glacier);
+}
+
+.score-graph-node[data-relation="selected"] {
+  border-width: 1.5px;
+  background-color: var(--viz-selection);
+}
+
+.score-graph-node:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.score-graph-node-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .3rem;
+  inline-size: 100%;
+}
+
+.score-graph-node-kind,
+.score-graph-node-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  min-inline-size: 0;
+}
+
+.score-graph-cat-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 .28rem;
+  background-color: var(--well);
+  color: var(--ink-2);
+  font-size: 0.6875rem;
+  line-height: 1.35;
+}
+
+.score-graph-line-tag {
+  color: var(--ink-3);
+  font-size: 0.6875rem;
+}
+
+.score-graph-diag-pill {
+  padding: 0 .3rem;
+  font-size: 0.6875rem;
+  line-height: 1.35;
+}
+
+.score-graph-diag-pill-error {
+  background-color: var(--ember-wash);
+  color: var(--ember-ink);
+}
+
+.score-graph-diag-pill-warn {
+  background-color: var(--saffron-wash);
+  color: var(--saffron-ink);
+}
+
+.score-graph-node-label {
+  display: block;
+  inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.score-graph-node-sub {
+  display: block;
+  inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-2);
+}
+
+/* Compact Accessible List View (default on < 48rem mobile phones) */
+.score-graph-list-wrap {
+  border-block: 1px solid var(--rule);
+}
+
+.score-graph-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.score-graph-list-btn {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .35rem .75rem;
+  inline-size: 100%;
+  min-block-size: 2.75rem;
+  padding: .45rem .35rem;
+  background: transparent;
+  color: var(--ink);
+  text-align: start;
+  cursor: pointer;
+  transition-property: background-color;
+  transition-duration: 120ms;
+  transition-timing-function: var(--ease-enter);
+}
+
+.score-graph-list-btn:hover {
+  background-color: color-mix(in oklch, var(--well) 55%, transparent);
+}
+
+.score-graph-list-btn[data-relation="selected"] {
+  background-color: var(--viz-selection);
+}
+
+.score-graph-list-main,
+.score-graph-list-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35rem;
+  min-inline-size: 0;
+}
+
+.score-graph-list-btn .score-graph-node-label,
+.score-graph-list-btn .score-graph-node-sub {
+  display: inline;
+  inline-size: auto;
+  max-inline-size: 100%;
+}
+
+.score-graph-list-meta {
+  color: var(--ink-2);
+}
+
+/* Legend strip */
+.score-graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem 1rem;
+  padding-block-start: .55rem;
+  color: var(--ink-2);
+}
+
+.score-graph-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+}
+
+.score-graph-legend-parent,
+.score-graph-legend-guard {
+  color: var(--lagoon-ink);
+}
+
+.score-graph-legend-bridge {
+  color: var(--glacier);
+}
+
+.score-graph-legend-hint {
+  margin-inline-start: auto;
+  color: var(--ink-3);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .score-graph-node,
+  .score-graph-list-btn {
+    transition-duration: 0ms;
+  }
+}
+
+@media (forced-colors: active) {
+  .score-graph-stage,
+  .score-graph-node,
+  .score-graph-boundary,
+  .score-graph-stale-banner {
+    background: Canvas;
+    color: CanvasText;
+    border-color: ButtonBorder;
+  }
+
+  .score-graph-node[data-relation="selected"] {
+    border: 2px solid Highlight;
+  }
+
+  .score-graph-edge {
+    color: CanvasText;
+  }
+
+  .score-graph-edge[data-relation="inbound"],
+  .score-graph-edge[data-relation="outbound"] {
+    color: Highlight;
+  }
+}

@@ -324,111 +324,667 @@ const fn sub_u256_borrow(a: U256Limbs, b: U256Limbs) -> (U256Limbs, bool) {
     ([d0, d1, d2, d3], b3a || b3b)
 }
 
-/// Shifts a 4-limb 256-bit integer left by 1 bit, inserting `carry_in` at bit 0 and returning
-/// `(shifted, carry_out)`.
+/// Splits a `u128` into little-endian `(lo, hi)` `u64` limbs without `as` casts or panics.
 #[inline]
-const fn shl1_u256(a: U256Limbs, carry_in: u64) -> (U256Limbs, bool) {
-    let c0 = a[0] >> 63;
-    let c1 = a[1] >> 63;
-    let c2 = a[2] >> 63;
-    let c3 = a[3] >> 63;
+const fn split_u128(v: u128) -> (u64, u64) {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = v.to_le_bytes();
     (
-        [
-            (a[0] << 1) | carry_in,
-            (a[1] << 1) | c0,
-            (a[2] << 1) | c1,
-            (a[3] << 1) | c2,
-        ],
-        c3 != 0,
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
     )
 }
 
-/// Shifts a 4-limb 256-bit integer right by 1 bit.
+/// Combines little-endian `(lo, hi)` `u64` limbs into a `u128`.
 #[inline]
-const fn shr1_u256(a: U256Limbs) -> U256Limbs {
+fn u128_from_limbs(lo: u64, hi: u64) -> u128 {
+    u128::from(lo) | (u128::from(hi) << 64)
+}
+
+/// Computes `acc + a * b + carry` returning `(lo, hi)` without overflow.
+///
+/// Maximum value is `(2^64 - 1)^2 + 2*(2^64 - 1) = 2^128 - 1 = u128::MAX`.
+#[inline]
+fn mul_add_carry(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let wide = u128::from(a)
+        .wrapping_mul(u128::from(b))
+        .wrapping_add(u128::from(acc))
+        .wrapping_add(u128::from(carry));
+    split_u128(wide)
+}
+
+/// Adds `a + b + carry` (where `carry in {0, 1}`), returning `(sum, carry_out in {0, 1})`.
+#[inline]
+const fn adc_u64(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let (s1, c1) = a.overflowing_add(b);
+    let (s2, c2) = s1.overflowing_add(carry);
+    (s2, if c1 || c2 { 1 } else { 0 })
+}
+
+/// Counts trailing zero bits in a 4-limb 256-bit integer (`0..=256`).
+#[inline]
+const fn trailing_zeros_u256(a: U256Limbs) -> u32 {
+    if a[0] != 0 {
+        a[0].trailing_zeros()
+    } else if a[1] != 0 {
+        64u32.wrapping_add(a[1].trailing_zeros())
+    } else if a[2] != 0 {
+        128u32.wrapping_add(a[2].trailing_zeros())
+    } else if a[3] != 0 {
+        192u32.wrapping_add(a[3].trailing_zeros())
+    } else {
+        256
+    }
+}
+
+/// Returns `true` iff `a` is an exact power of two (`2^k` for `0 <= k < 256`).
+#[inline]
+const fn is_power_of_two_u256(a: U256Limbs) -> bool {
+    a[0].count_ones()
+        .wrapping_add(a[1].count_ones())
+        .wrapping_add(a[2].count_ones())
+        .wrapping_add(a[3].count_ones())
+        == 1
+}
+
+/// Shifts a 4-limb 256-bit integer right by `shift` bits (`0..=256`).
+#[inline]
+const fn shr_u256(a: U256Limbs, shift: u32) -> U256Limbs {
+    if shift == 0 {
+        return a;
+    }
+    if shift >= 256 {
+        return [0, 0, 0, 0];
+    }
+    let [a0, a1, a2, a3] = a;
+    let word_shift = shift >> 6;
+    let bit_shift = shift & 63;
+    let shifted_words = match word_shift {
+        0 => [a0, a1, a2, a3],
+        1 => [a1, a2, a3, 0],
+        2 => [a2, a3, 0, 0],
+        _ => [a3, 0, 0, 0],
+    };
+    if bit_shift == 0 {
+        return shifted_words;
+    }
+    let [w0, w1, w2, w3] = shifted_words;
+    let inv = 64u32.wrapping_sub(bit_shift);
     [
-        (a[0] >> 1) | (a[1] << 63),
-        (a[1] >> 1) | (a[2] << 63),
-        (a[2] >> 1) | (a[3] << 63),
-        a[3] >> 1,
+        w0.wrapping_shr(bit_shift) | w1.wrapping_shl(inv),
+        w1.wrapping_shr(bit_shift) | w2.wrapping_shl(inv),
+        w2.wrapping_shr(bit_shift) | w3.wrapping_shl(inv),
+        w3.wrapping_shr(bit_shift),
     ]
 }
 
-/// Exact 4-limb x 4-limb -> 8-limb little-endian schoolbook product.
+/// Shifts a 4-limb 256-bit integer left by `shift` bits (`0..=256`).
 #[inline]
-fn mul_u256_wide(lhs: U256Limbs, rhs: U256Limbs) -> [u64; 8] {
-    let mut out = [0u64; 8];
-    let mut idx_a = 0usize;
-    while idx_a < 4 {
-        let limb_a = match lhs.get(idx_a) {
-            Some(&val) => u128::from(val),
-            None => 0,
-        };
-        let mut carry = 0u128;
-        let mut idx_b = 0usize;
-        while idx_b < 4 {
-            let limb_b = match rhs.get(idx_b) {
-                Some(&val) => u128::from(val),
-                None => 0,
-            };
-            let out_idx = idx_a.wrapping_add(idx_b);
-            let existing = match out.get(out_idx) {
-                Some(&val) => u128::from(val),
-                None => 0,
-            };
-            let sum = limb_a
-                .wrapping_mul(limb_b)
-                .wrapping_add(existing)
-                .wrapping_add(carry);
-            if let Some(slot) = out.get_mut(out_idx) {
-                *slot = u64::try_from(sum & 0xFFFF_FFFF_FFFF_FFFF).unwrap_or(0);
-            }
-            carry = sum >> 64;
-            idx_b = idx_b.wrapping_add(1);
-        }
-        let carry_idx = idx_a.wrapping_add(4);
-        if let Some(slot) = out.get_mut(carry_idx) {
-            *slot = u64::try_from(carry).unwrap_or(0);
-        }
-        idx_a = idx_a.wrapping_add(1);
+const fn shl_u256(a: U256Limbs, shift: u32) -> U256Limbs {
+    if shift == 0 {
+        return a;
     }
-    out
+    if shift >= 256 {
+        return [0, 0, 0, 0];
+    }
+    let [a0, a1, a2, a3] = a;
+    let word_shift = shift >> 6;
+    let bit_shift = shift & 63;
+    let shifted_words = match word_shift {
+        0 => [a0, a1, a2, a3],
+        1 => [0, a0, a1, a2],
+        2 => [0, 0, a0, a1],
+        _ => [0, 0, 0, a0],
+    };
+    if bit_shift == 0 {
+        return shifted_words;
+    }
+    let [w0, w1, w2, w3] = shifted_words;
+    let inv = 64u32.wrapping_sub(bit_shift);
+    [
+        w0.wrapping_shl(bit_shift),
+        w1.wrapping_shl(bit_shift) | w0.wrapping_shr(inv),
+        w2.wrapping_shl(bit_shift) | w1.wrapping_shr(inv),
+        w3.wrapping_shl(bit_shift) | w2.wrapping_shr(inv),
+    ]
 }
 
-/// Exact 256-bit restoring binary division `(hi * 2^256 + lo) / denom` assuming `hi < denom`.
+/// Exact unrolled 4-limb x 4-limb -> 8-limb little-endian schoolbook product.
+#[inline]
+fn mul_u256_wide(lhs: U256Limbs, rhs: U256Limbs) -> [u64; 8] {
+    let [a0, a1, a2, a3] = lhs;
+    let [b0, b1, b2, b3] = rhs;
+
+    let (r0, c) = split_u128(u128::from(a0).wrapping_mul(u128::from(b0)));
+    let (r1, c) = mul_add_carry(0, a0, b1, c);
+    let (r2, c) = mul_add_carry(0, a0, b2, c);
+    let (r3, r4) = mul_add_carry(0, a0, b3, c);
+
+    let (r1, c) = mul_add_carry(r1, a1, b0, 0);
+    let (r2, c) = mul_add_carry(r2, a1, b1, c);
+    let (r3, c) = mul_add_carry(r3, a1, b2, c);
+    let (r4, r5) = mul_add_carry(r4, a1, b3, c);
+
+    let (r2, c) = mul_add_carry(r2, a2, b0, 0);
+    let (r3, c) = mul_add_carry(r3, a2, b1, c);
+    let (r4, c) = mul_add_carry(r4, a2, b2, c);
+    let (r5, r6) = mul_add_carry(r5, a2, b3, c);
+
+    let (r3, c) = mul_add_carry(r3, a3, b0, 0);
+    let (r4, c) = mul_add_carry(r4, a3, b1, c);
+    let (r5, c) = mul_add_carry(r5, a3, b2, c);
+    let (r6, r7) = mul_add_carry(r6, a3, b3, c);
+
+    [r0, r1, r2, r3, r4, r5, r6, r7]
+}
+
+/// Divides a 512-bit product by `2^shift` (`0 <= shift < 256`) assuming `prod_hi < 2^shift`,
+/// returning `(quotient, has_nonzero_remainder)`.
+#[inline]
+const fn div_u512_by_pow2(prod: [u64; 8], shift: u32) -> (U256Limbs, bool) {
+    let [p0, p1, p2, p3, p4, p5, p6, p7] = prod;
+    let word_shift = shift >> 6;
+    let bit_shift = shift & 63;
+
+    let (w0, w1, w2, w3, w4, low_words_or) = match word_shift {
+        0 => (p0, p1, p2, p3, p4, 0u64),
+        1 => (p1, p2, p3, p4, p5, p0),
+        2 => (p2, p3, p4, p5, p6, p0 | p1),
+        _ => (p3, p4, p5, p6, p7, p0 | p1 | p2),
+    };
+
+    if bit_shift == 0 {
+        return ([w0, w1, w2, w3], low_words_or != 0);
+    }
+
+    let inv = 64u32.wrapping_sub(bit_shift);
+    let quot = [
+        w0.wrapping_shr(bit_shift) | w1.wrapping_shl(inv),
+        w1.wrapping_shr(bit_shift) | w2.wrapping_shl(inv),
+        w2.wrapping_shr(bit_shift) | w3.wrapping_shl(inv),
+        w3.wrapping_shr(bit_shift) | w4.wrapping_shl(inv),
+    ];
+    let has_rem = (low_words_or | w0.wrapping_shl(inv)) != 0;
+    (quot, has_rem)
+}
+
+/// Exact unrolled 4-limb x 1-limb -> 5-limb product `(lo, hi0)` (4 muls instead of 16).
+#[inline]
+fn mul_u256_by_u64_wide(lhs: U256Limbs, rhs0: u64) -> (U256Limbs, u64) {
+    let [a0, a1, a2, a3] = lhs;
+    let (r0, c) = split_u128(u128::from(a0).wrapping_mul(u128::from(rhs0)));
+    let (r1, c) = mul_add_carry(0, a1, rhs0, c);
+    let (r2, c) = mul_add_carry(0, a2, rhs0, c);
+    let (r3, hi0) = mul_add_carry(0, a3, rhs0, c);
+    ([r0, r1, r2, r3], hi0)
+}
+
+/// Computes the Möller & Granlund (2011) normalized 2-by-1 reciprocal
+/// `v = floor((2^128 - 1) / d) - 2^64` for a normalized divisor `d >= 2^63`.
+#[inline]
+fn reciprocal_2by1(d: u64) -> u64 {
+    let num = u128_from_limbs(u64::MAX, !d);
+    let (v, _) = split_u128(num.checked_div(u128::from(d)).unwrap_or(0));
+    v
+}
+
+/// Möller & Granlund (2011) Algorithm 4 exact 2-by-1 limb division `(u1 * 2^64 + u0) / d`
+/// assuming `d >= 2^63`, `u1 < d`, and `v = reciprocal_2by1(d)`.
+#[inline]
+fn udiv_2by1_norm(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    let prod = u128::from(v)
+        .wrapping_mul(u128::from(u1))
+        .wrapping_add(u128_from_limbs(u0, u1));
+    let (q0, q1_init) = split_u128(prod);
+    let mut q1 = q1_init.wrapping_add(1);
+    let mut r = u0.wrapping_sub(q1.wrapping_mul(d));
+    if r > q0 {
+        q1 = q1.wrapping_sub(1);
+        r = r.wrapping_add(d);
+    }
+    if r >= d {
+        q1 = q1.wrapping_add(1);
+        r = r.wrapping_sub(d);
+    }
+    (q1, r)
+}
+
+/// Unrolled 5-limb-by-1-limb division `(hi0 * 2^256 + lo) / d0` assuming `d0 > 0` and `hi0 < d0`.
+///
+/// Skipping leading zero limbs lets 3-limb values (e.g. `192-bit * bps / 10_000`) execute only
+/// three divisions without paying a reciprocal setup call.
+#[inline]
+fn div_u512_by_u64(hi0: u64, lo: U256Limbs, d0: u64) -> (U256Limbs, u64) {
+    let [l0, l1, l2, l3] = lo;
+    if d0.is_power_of_two() {
+        let shift = d0.trailing_zeros();
+        if shift == 0 {
+            return (lo, 0);
+        }
+        let inv = 64u32.wrapping_sub(shift);
+        let quot = [
+            l0.wrapping_shr(shift) | l1.wrapping_shl(inv),
+            l1.wrapping_shr(shift) | l2.wrapping_shl(inv),
+            l2.wrapping_shr(shift) | l3.wrapping_shl(inv),
+            l3.wrapping_shr(shift) | hi0.wrapping_shl(inv),
+        ];
+        let rem = l0 & d0.wrapping_sub(1);
+        return (quot, rem);
+    }
+
+    let den = u128::from(d0);
+    let (q3, rem) = if hi0 == 0 {
+        if l3 == 0 {
+            (0u64, 0u128)
+        } else {
+            let q = l3.checked_div(d0).unwrap_or(0);
+            (q, u128::from(l3.wrapping_sub(q.wrapping_mul(d0))))
+        }
+    } else {
+        let cur = u128_from_limbs(l3, hi0);
+        let q = cur.checked_div(den).unwrap_or(0);
+        let r = cur.wrapping_sub(q.wrapping_mul(den));
+        let (q64, _) = split_u128(q);
+        (q64, r)
+    };
+
+    let cur2 = (rem << 64) | u128::from(l2);
+    let q2_128 = cur2.checked_div(den).unwrap_or(0);
+    let rem2 = cur2.wrapping_sub(q2_128.wrapping_mul(den));
+    let (q2, _) = split_u128(q2_128);
+
+    let cur1 = (rem2 << 64) | u128::from(l1);
+    let q1_128 = cur1.checked_div(den).unwrap_or(0);
+    let rem1 = cur1.wrapping_sub(q1_128.wrapping_mul(den));
+    let (q1, _) = split_u128(q1_128);
+
+    let cur0 = (rem1 << 64) | u128::from(l0);
+    let q0_128 = cur0.checked_div(den).unwrap_or(0);
+    let rem0 = cur0.wrapping_sub(q0_128.wrapping_mul(den));
+    let (q0, _) = split_u128(q0_128);
+    let (rem_out, _) = split_u128(rem0);
+
+    ([q0, q1, q2, q3], rem_out)
+}
+
+/// Knuth Algorithm D step D3: estimates base-`2^64` quotient digit `qhat` from top dividend limbs
+/// `(u_hi, u_mid, u_lo)` and normalized top divisor limbs `(v_top >= 2^63, v_next)` with
+/// `u_hi <= v_top` and precomputed `v_recip = reciprocal_2by1(v_top)`.
+/// Guarantees `q_true <= qhat <= q_true + 1`.
+#[inline]
+fn knuth_estimate_q(
+    u_hi: u64,
+    u_mid: u64,
+    u_lo: u64,
+    v_top: u64,
+    v_next: u64,
+    v_recip: u64,
+) -> u64 {
+    const BASE: u128 = 1u128 << 64;
+    let (mut qhat, mut rhat) = if u_hi == v_top {
+        (
+            u128::from(u64::MAX),
+            u128::from(u_mid).wrapping_add(u128::from(v_top)),
+        )
+    } else {
+        let (q, r) = udiv_2by1_norm(u_hi, u_mid, v_top, v_recip);
+        (u128::from(q), u128::from(r))
+    };
+
+    let v_next_128 = u128::from(v_next);
+    let v_top_128 = u128::from(v_top);
+    let u_lo_128 = u128::from(u_lo);
+    while rhat < BASE && qhat.wrapping_mul(v_next_128) > (rhat << 64) | u_lo_128 {
+        qhat = qhat.wrapping_sub(1);
+        rhat = rhat.wrapping_add(v_top_128);
+    }
+    let (q64, _) = split_u128(qhat);
+    q64
+}
+
+/// Computes `u_limb - (q * v_limb + borrow)`, returning `(diff, next_borrow)`.
+#[inline]
+fn mul_sub_limb(u_limb: u64, v_limb: u64, quot: u64, borrow: u64) -> (u64, u64) {
+    let prod = u128::from(quot)
+        .wrapping_mul(u128::from(v_limb))
+        .wrapping_add(u128::from(borrow));
+    let (p_lo, p_hi) = split_u128(prod);
+    let (diff, sub_borrow) = u_limb.overflowing_sub(p_lo);
+    (diff, p_hi.wrapping_add(u64::from(sub_borrow)))
+}
+
+/// Single Knuth Algorithm D base-`2^64` quotient digit step for a 2-limb normalized divisor.
+#[inline]
+fn knuth_step_n2(num: [u64; 3], div: [u64; 2], v_recip: u64) -> (u64, [u64; 2]) {
+    let [u0, u1, u2] = num;
+    let [v0, v1] = div;
+    let mut quot = knuth_estimate_q(u2, u1, u0, v1, v0, v_recip);
+    if quot == 0 {
+        return (0, [u0, u1]);
+    }
+    let (r0, borrow) = mul_sub_limb(u0, v0, quot, 0);
+    let (r1, borrow) = mul_sub_limb(u1, v1, quot, borrow);
+    let (_, underflow) = u2.overflowing_sub(borrow);
+    if underflow {
+        quot = quot.wrapping_sub(1);
+        let (r0, carry) = adc_u64(r0, v0, 0);
+        let (r1, _) = adc_u64(r1, v1, carry);
+        return (quot, [r0, r1]);
+    }
+    (quot, [r0, r1])
+}
+
+/// Single Knuth Algorithm D base-`2^64` quotient digit step for a 3-limb normalized divisor.
+#[inline]
+fn knuth_step_n3(num: [u64; 4], div: [u64; 3], v_recip: u64) -> (u64, [u64; 3]) {
+    let [u0, u1, u2, u3] = num;
+    let [v0, v1, v2] = div;
+    let mut quot = knuth_estimate_q(u3, u2, u1, v2, v1, v_recip);
+    if quot == 0 {
+        return (0, [u0, u1, u2]);
+    }
+    let (r0, borrow) = mul_sub_limb(u0, v0, quot, 0);
+    let (r1, borrow) = mul_sub_limb(u1, v1, quot, borrow);
+    let (r2, borrow) = mul_sub_limb(u2, v2, quot, borrow);
+    let (_, underflow) = u3.overflowing_sub(borrow);
+    if underflow {
+        quot = quot.wrapping_sub(1);
+        let (r0, carry) = adc_u64(r0, v0, 0);
+        let (r1, carry) = adc_u64(r1, v1, carry);
+        let (r2, _) = adc_u64(r2, v2, carry);
+        return (quot, [r0, r1, r2]);
+    }
+    (quot, [r0, r1, r2])
+}
+
+/// Single Knuth Algorithm D base-`2^64` quotient digit step for a 4-limb normalized divisor.
+#[inline]
+fn knuth_step_n4(num: [u64; 5], div: [u64; 4], v_recip: u64) -> (u64, [u64; 4]) {
+    let [u0, u1, u2, u3, u4] = num;
+    let [v0, v1, v2, v3] = div;
+    let mut quot = knuth_estimate_q(u4, u3, u2, v3, v2, v_recip);
+    if quot == 0 {
+        return (0, [u0, u1, u2, u3]);
+    }
+    let (r0, borrow) = mul_sub_limb(u0, v0, quot, 0);
+    let (r1, borrow) = mul_sub_limb(u1, v1, quot, borrow);
+    let (r2, borrow) = mul_sub_limb(u2, v2, quot, borrow);
+    let (r3, borrow) = mul_sub_limb(u3, v3, quot, borrow);
+    let (_, underflow) = u4.overflowing_sub(borrow);
+    if underflow {
+        quot = quot.wrapping_sub(1);
+        let (r0, carry) = adc_u64(r0, v0, 0);
+        let (r1, carry) = adc_u64(r1, v1, carry);
+        let (r2, carry) = adc_u64(r2, v2, carry);
+        let (r3, _) = adc_u64(r3, v3, carry);
+        return (quot, [r0, r1, r2, r3]);
+    }
+    (quot, [r0, r1, r2, r3])
+}
+
+/// Base-`2^64` Knuth Algorithm D for 2-limb divisors (`denom[1] != 0`, `denom[2..4] == 0`,
+/// `hi < denom`).
+#[inline]
+fn div_u512_by_u256_n2(hi: U256Limbs, lo: U256Limbs, denom: U256Limbs) -> (U256Limbs, U256Limbs) {
+    let [l0, l1, l2, l3] = lo;
+    let [h0, h1, _, _] = hi;
+    let [d0, d1, _, _] = denom;
+
+    let shift = d1.leading_zeros();
+    let (v, [u0, u1, u2, u3, u4, u5]) = if shift == 0 {
+        ([d0, d1], [l0, l1, l2, l3, h0, h1])
+    } else {
+        let inv = 64u32.wrapping_sub(shift);
+        (
+            [
+                d0.wrapping_shl(shift),
+                d1.wrapping_shl(shift) | d0.wrapping_shr(inv),
+            ],
+            [
+                l0.wrapping_shl(shift),
+                l1.wrapping_shl(shift) | l0.wrapping_shr(inv),
+                l2.wrapping_shl(shift) | l1.wrapping_shr(inv),
+                l3.wrapping_shl(shift) | l2.wrapping_shr(inv),
+                h0.wrapping_shl(shift) | l3.wrapping_shr(inv),
+                h1.wrapping_shl(shift) | h0.wrapping_shr(inv),
+            ],
+        )
+    };
+    let v_recip = reciprocal_2by1(v[1]);
+
+    let (q3, [r0, r1]) = knuth_step_n2([u3, u4, u5], v, v_recip);
+    let (q2, [r0, r1]) = knuth_step_n2([u2, r0, r1], v, v_recip);
+    let (q1, [r0, r1]) = knuth_step_n2([u1, r0, r1], v, v_recip);
+    let (q0, [r0, r1]) = knuth_step_n2([u0, r0, r1], v, v_recip);
+
+    let rem = if shift == 0 {
+        [r0, r1, 0, 0]
+    } else {
+        let inv = 64u32.wrapping_sub(shift);
+        [
+            r0.wrapping_shr(shift) | r1.wrapping_shl(inv),
+            r1.wrapping_shr(shift),
+            0,
+            0,
+        ]
+    };
+    ([q0, q1, q2, q3], rem)
+}
+
+/// Base-`2^64` Knuth Algorithm D for 3-limb divisors (`denom[2] != 0`, `denom[3] == 0`,
+/// `hi < denom`).
+#[inline]
+fn div_u512_by_u256_n3(hi: U256Limbs, lo: U256Limbs, denom: U256Limbs) -> (U256Limbs, U256Limbs) {
+    let [l0, l1, l2, l3] = lo;
+    let [h0, h1, h2, _] = hi;
+    let [d0, d1, d2, _] = denom;
+
+    let shift = d2.leading_zeros();
+    let (v, [u0, u1, u2, u3, u4, u5, u6]) = if shift == 0 {
+        ([d0, d1, d2], [l0, l1, l2, l3, h0, h1, h2])
+    } else {
+        let inv = 64u32.wrapping_sub(shift);
+        (
+            [
+                d0.wrapping_shl(shift),
+                d1.wrapping_shl(shift) | d0.wrapping_shr(inv),
+                d2.wrapping_shl(shift) | d1.wrapping_shr(inv),
+            ],
+            [
+                l0.wrapping_shl(shift),
+                l1.wrapping_shl(shift) | l0.wrapping_shr(inv),
+                l2.wrapping_shl(shift) | l1.wrapping_shr(inv),
+                l3.wrapping_shl(shift) | l2.wrapping_shr(inv),
+                h0.wrapping_shl(shift) | l3.wrapping_shr(inv),
+                h1.wrapping_shl(shift) | h0.wrapping_shr(inv),
+                h2.wrapping_shl(shift) | h1.wrapping_shr(inv),
+            ],
+        )
+    };
+    let v_recip = reciprocal_2by1(v[2]);
+
+    let (q3, [r0, r1, r2]) = knuth_step_n3([u3, u4, u5, u6], v, v_recip);
+    let (q2, [r0, r1, r2]) = knuth_step_n3([u2, r0, r1, r2], v, v_recip);
+    let (q1, [r0, r1, r2]) = knuth_step_n3([u1, r0, r1, r2], v, v_recip);
+    let (q0, [r0, r1, r2]) = knuth_step_n3([u0, r0, r1, r2], v, v_recip);
+
+    let rem = if shift == 0 {
+        [r0, r1, r2, 0]
+    } else {
+        let inv = 64u32.wrapping_sub(shift);
+        [
+            r0.wrapping_shr(shift) | r1.wrapping_shl(inv),
+            r1.wrapping_shr(shift) | r2.wrapping_shl(inv),
+            r2.wrapping_shr(shift),
+            0,
+        ]
+    };
+    ([q0, q1, q2, q3], rem)
+}
+
+/// Base-`2^64` Knuth Algorithm D for 4-limb divisors (`denom[3] != 0`, `hi < denom`).
+#[inline]
+fn div_u512_by_u256_n4(hi: U256Limbs, lo: U256Limbs, denom: U256Limbs) -> (U256Limbs, U256Limbs) {
+    let [l0, l1, l2, l3] = lo;
+    let [h0, h1, h2, h3] = hi;
+    let [d0, d1, d2, d3] = denom;
+
+    let shift = d3.leading_zeros();
+    let (v, [u0, u1, u2, u3, u4, u5, u6, u7]) = if shift == 0 {
+        ([d0, d1, d2, d3], [l0, l1, l2, l3, h0, h1, h2, h3])
+    } else {
+        let inv = 64u32.wrapping_sub(shift);
+        (
+            [
+                d0.wrapping_shl(shift),
+                d1.wrapping_shl(shift) | d0.wrapping_shr(inv),
+                d2.wrapping_shl(shift) | d1.wrapping_shr(inv),
+                d3.wrapping_shl(shift) | d2.wrapping_shr(inv),
+            ],
+            [
+                l0.wrapping_shl(shift),
+                l1.wrapping_shl(shift) | l0.wrapping_shr(inv),
+                l2.wrapping_shl(shift) | l1.wrapping_shr(inv),
+                l3.wrapping_shl(shift) | l2.wrapping_shr(inv),
+                h0.wrapping_shl(shift) | l3.wrapping_shr(inv),
+                h1.wrapping_shl(shift) | h0.wrapping_shr(inv),
+                h2.wrapping_shl(shift) | h1.wrapping_shr(inv),
+                h3.wrapping_shl(shift) | h2.wrapping_shr(inv),
+            ],
+        )
+    };
+    let v_recip = reciprocal_2by1(v[3]);
+
+    let (q3, [r0, r1, r2, r3]) = knuth_step_n4([u3, u4, u5, u6, u7], v, v_recip);
+    let (q2, [r0, r1, r2, r3]) = knuth_step_n4([u2, r0, r1, r2, r3], v, v_recip);
+    let (q1, [r0, r1, r2, r3]) = knuth_step_n4([u1, r0, r1, r2, r3], v, v_recip);
+    let (q0, [r0, r1, r2, r3]) = knuth_step_n4([u0, r0, r1, r2, r3], v, v_recip);
+
+    let rem = if shift == 0 {
+        [r0, r1, r2, r3]
+    } else {
+        let inv = 64u32.wrapping_sub(shift);
+        [
+            r0.wrapping_shr(shift) | r1.wrapping_shl(inv),
+            r1.wrapping_shr(shift) | r2.wrapping_shl(inv),
+            r2.wrapping_shr(shift) | r3.wrapping_shl(inv),
+            r3.wrapping_shr(shift),
+        ]
+    };
+    ([q0, q1, q2, q3], rem)
+}
+
+/// Exact base-`2^64` Knuth Algorithm D division `(hi * 2^256 + lo) / denom` assuming `denom > 0`
+/// and `hi < denom`.
 fn div_u512_by_u256_general(
     hi: U256Limbs,
     lo: U256Limbs,
     denom: U256Limbs,
 ) -> (U256Limbs, U256Limbs) {
-    let mut rem = hi;
-    let mut quot = [0u64; 4];
-    let mut limb_rev = 4usize;
-    while limb_rev > 0 {
-        limb_rev = limb_rev.wrapping_sub(1);
-        let lo_limb = match lo.get(limb_rev) {
-            Some(&val) => val,
-            None => 0,
+    if denom[3] != 0 {
+        div_u512_by_u256_n4(hi, lo, denom)
+    } else if denom[2] != 0 {
+        div_u512_by_u256_n3(hi, lo, denom)
+    } else if denom[1] != 0 {
+        div_u512_by_u256_n2(hi, lo, denom)
+    } else {
+        let (quot, rem0) = div_u512_by_u64(hi[0], lo, denom[0]);
+        (quot, [rem0, 0, 0, 0])
+    }
+}
+
+/// Fast path for [`checked_mul_div_u256`] when all three operands fit in `u128` (`d128 > 0`).
+#[inline]
+fn checked_mul_div_u256_u128_fast(
+    a128: u128,
+    b128: u128,
+    d128: u128,
+    rounding: Rounding,
+) -> Result<U256Limbs, KernelMathError> {
+    let (hi, lo) = mul_u128_wide(a128, b128);
+
+    // Power-of-two u128 divisor (e.g. Q64, Q96): pure bit shifts, zero divisions.
+    if d128.is_power_of_two() {
+        let shift = d128.trailing_zeros();
+        if shift == 0 {
+            let (q0, q1) = split_u128(lo);
+            let (q2, q3) = split_u128(hi);
+            return Ok([q0, q1, q2, q3]);
+        }
+        let inv = 128u32.wrapping_sub(shift);
+        let q_lo = lo.wrapping_shr(shift) | hi.wrapping_shl(inv);
+        let q_hi = hi.wrapping_shr(shift);
+        let has_rem = lo.wrapping_shl(inv) != 0;
+        let (q0, q1) = split_u128(q_lo);
+        let (q2, q3) = split_u128(q_hi);
+        let quot = [q0, q1, q2, q3];
+        return match rounding {
+            Rounding::Down => Ok(quot),
+            Rounding::Up => {
+                if has_rem {
+                    checked_inc_u256_strict(quot).ok_or(KernelMathError::Overflow)
+                } else {
+                    Ok(quot)
+                }
+            }
         };
-        let mut q_limb = 0u64;
-        let mut bit = 64u32;
-        while bit > 0 {
-            bit = bit.wrapping_sub(1);
-            let next_bit = (lo_limb.wrapping_shr(bit)) & 1;
-            let (shifted, overflow) = shl1_u256(rem, next_bit);
-            if overflow || cmp_u256(shifted, denom) != core::cmp::Ordering::Less {
-                let (diff, _) = sub_u256_borrow(shifted, denom);
-                rem = diff;
-                q_limb |= 1u64.wrapping_shl(bit);
+    }
+
+    if hi < d128 {
+        let (quot, rem) = div_u256_by_u128_unchecked_bounds(hi, lo, d128);
+        return match rounding {
+            Rounding::Down => {
+                let (lo64, hi64) = split_u128(quot);
+                Ok([lo64, hi64, 0, 0])
+            }
+            Rounding::Up => {
+                if rem == 0 {
+                    let (lo64, hi64) = split_u128(quot);
+                    Ok([lo64, hi64, 0, 0])
+                } else if let Some(rounded) = quot.checked_add(1) {
+                    let (lo64, hi64) = split_u128(rounded);
+                    Ok([lo64, hi64, 0, 0])
+                } else {
+                    // quot == u128::MAX && rem != 0 => exact ceiling is 2^128, which fits in U256!
+                    Ok([0, 0, 1, 0])
+                }
+            }
+        };
+    }
+
+    // Quotient >= 2^128: exact 2-step u128 division reusing the (hi, lo) wide product.
+    let q_hi = hi.checked_div(d128).unwrap_or(0);
+    let rem1 = hi.wrapping_sub(q_hi.wrapping_mul(d128));
+    let (q_lo, rem0) = div_u256_by_u128_unchecked_bounds(rem1, lo, d128);
+    let (q0, q1) = split_u128(q_lo);
+    let (q2, q3) = split_u128(q_hi);
+    let quot = [q0, q1, q2, q3];
+    match rounding {
+        Rounding::Down => Ok(quot),
+        Rounding::Up => {
+            if rem0 == 0 {
+                Ok(quot)
             } else {
-                rem = shifted;
+                checked_inc_u256_strict(quot).ok_or(KernelMathError::Overflow)
             }
         }
-        if let Some(slot) = quot.get_mut(limb_rev) {
-            *slot = q_limb;
-        }
     }
-    (quot, rem)
 }
 
 /// Exact checked `a * b / d` over 4-limb 256-bit unsigned integers (`U256Limbs`) using an exact
@@ -448,69 +1004,35 @@ pub fn checked_mul_div_u256(
         return Err(KernelMathError::DivisionByZero);
     }
 
-    // Fast path 1: all operands fit in u128.
+    // Fast path 1: all operands fit in u128 (incl. Q64/Q96 power-of-two shift path).
     if (lhs[2] | lhs[3] | rhs[2] | rhs[3] | denom[2] | denom[3]) == 0 {
-        let a128 = u128::from(lhs[0]) | (u128::from(lhs[1]) << 64);
-        let b128 = u128::from(rhs[0]) | (u128::from(rhs[1]) << 64);
-        let d128 = u128::from(denom[0]) | (u128::from(denom[1]) << 64);
-        let (hi, lo) = mul_u128_wide(a128, b128);
-        if hi < d128 {
-            let (quot, rem) = div_u256_by_u128_unchecked_bounds(hi, lo, d128);
-            return match rounding {
-                Rounding::Down => {
-                    let lo64 = u64::try_from(quot & 0xFFFF_FFFF_FFFF_FFFF).unwrap_or(0);
-                    let hi64 = u64::try_from(quot >> 64).unwrap_or(0);
-                    Ok([lo64, hi64, 0, 0])
-                }
-                Rounding::Up => {
-                    if rem == 0 {
-                        let lo64 = u64::try_from(quot & 0xFFFF_FFFF_FFFF_FFFF).unwrap_or(0);
-                        let hi64 = u64::try_from(quot >> 64).unwrap_or(0);
-                        Ok([lo64, hi64, 0, 0])
-                    } else if let Some(rounded) = quot.checked_add(1) {
-                        let lo64 = u64::try_from(rounded & 0xFFFF_FFFF_FFFF_FFFF).unwrap_or(0);
-                        let hi64 = u64::try_from(rounded >> 64).unwrap_or(0);
-                        Ok([lo64, hi64, 0, 0])
-                    } else {
-                        // quot == u128::MAX && rem != 0 => exact ceiling is 2^128, which fits in U256!
-                        Ok([0, 0, 1, 0])
-                    }
-                }
-            };
-        }
+        return checked_mul_div_u256_u128_fast(
+            u128_from_limbs(lhs[0], lhs[1]),
+            u128_from_limbs(rhs[0], rhs[1]),
+            u128_from_limbs(denom[0], denom[1]),
+            rounding,
+        );
     }
 
-    let prod = mul_u256_wide(lhs, rhs);
-    let hi = [prod[4], prod[5], prod[6], prod[7]];
-    let lo = [prod[0], prod[1], prod[2], prod[3]];
-
-    if cmp_u256(hi, denom) != core::cmp::Ordering::Less {
-        return Err(KernelMathError::Overflow);
-    }
-
-    // Fast path 2: single-limb divisor (common for BPS = 10_000, small denominators).
+    // Fast path 2: single-limb divisor (common for WAD = 1e18, BPS = 10_000, Q64).
+    // Uses 4x1 multiply whenever either multiplicand fits in 1 limb (4 muls instead of 16).
     if (denom[1] | denom[2] | denom[3]) == 0 {
-        let den_u128 = u128::from(denom[0]);
-        let mut rem = u128::from(hi[0]);
-        let mut quot = [0u64; 4];
-        let mut limb_idx = 4usize;
-        while limb_idx > 0 {
-            limb_idx = limb_idx.wrapping_sub(1);
-            let lo_limb = match lo.get(limb_idx) {
-                Some(&val) => u128::from(val),
-                None => 0,
-            };
-            let cur = (rem << 64) | lo_limb;
-            let q_limb = cur
-                .checked_div(den_u128)
-                .ok_or(KernelMathError::DivisionByZero)?;
-            rem = cur
-                .checked_rem(den_u128)
-                .ok_or(KernelMathError::DivisionByZero)?;
-            if let Some(slot) = quot.get_mut(limb_idx) {
-                *slot = u64::try_from(q_limb).map_err(|_| KernelMathError::Overflow)?;
+        let d0 = denom[0];
+        let (lo, hi0) = if (rhs[1] | rhs[2] | rhs[3]) == 0 {
+            mul_u256_by_u64_wide(lhs, rhs[0])
+        } else if (lhs[1] | lhs[2] | lhs[3]) == 0 {
+            mul_u256_by_u64_wide(rhs, lhs[0])
+        } else {
+            let prod = mul_u256_wide(lhs, rhs);
+            if (prod[5] | prod[6] | prod[7]) != 0 {
+                return Err(KernelMathError::Overflow);
             }
+            ([prod[0], prod[1], prod[2], prod[3]], prod[4])
+        };
+        if hi0 >= d0 {
+            return Err(KernelMathError::Overflow);
         }
+        let (quot, rem) = div_u512_by_u64(hi0, lo, d0);
         return match rounding {
             Rounding::Down => Ok(quot),
             Rounding::Up => {
@@ -523,6 +1045,31 @@ pub fn checked_mul_div_u256(
         };
     }
 
+    let prod = mul_u256_wide(lhs, rhs);
+    let hi = [prod[4], prod[5], prod[6], prod[7]];
+    let lo = [prod[0], prod[1], prod[2], prod[3]];
+
+    if cmp_u256(hi, denom) != core::cmp::Ordering::Less {
+        return Err(KernelMathError::Overflow);
+    }
+
+    // Fast path 3: multi-limb exact power-of-two divisor (e.g. Q96, Q128 = 2^128).
+    if is_power_of_two_u256(denom) {
+        let shift = trailing_zeros_u256(denom);
+        let (quot, has_rem) = div_u512_by_pow2(prod, shift);
+        return match rounding {
+            Rounding::Down => Ok(quot),
+            Rounding::Up => {
+                if has_rem {
+                    checked_inc_u256_strict(quot).ok_or(KernelMathError::Overflow)
+                } else {
+                    Ok(quot)
+                }
+            }
+        };
+    }
+
+    // Fast path 4 (2-limb divisor, e.g. sqrtPriceX96 / 1e36) & general 3/4-limb Knuth Algorithm D.
     let (quot, rem) = div_u512_by_u256_general(hi, lo, denom);
     match rounding {
         Rounding::Down => Ok(quot),
@@ -623,7 +1170,8 @@ pub fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     a
 }
 
-/// Exact greatest common divisor over 4-limb 256-bit integers (binary Stein's algorithm).
+/// Exact greatest common divisor over 4-limb 256-bit integers (multi-bit Stein's algorithm with
+/// fast `u128` Euclidean handoff).
 ///
 /// Used by `hpm-domain::Ratio` to normalize `(num, den)` so `Eq`, `Hash`, and `Ord` are
 /// mathematically consistent.
@@ -636,49 +1184,245 @@ pub fn gcd_u256(mut a: U256Limbs, mut b: U256Limbs) -> U256Limbs {
         return a;
     }
 
-    // Count common powers of two.
-    let mut shift: u32 = 0;
-    while ((a[0] | b[0]) & 1) == 0 {
-        a = shr1_u256(a);
-        b = shr1_u256(b);
-        shift = shift.wrapping_add(1);
+    if (a[2] | a[3] | b[2] | b[3]) == 0 {
+        let g = gcd_u128(u128_from_limbs(a[0], a[1]), u128_from_limbs(b[0], b[1]));
+        let (lo, hi) = split_u128(g);
+        return [lo, hi, 0, 0];
     }
 
-    // Make `a` odd.
-    while (a[0] & 1) == 0 {
-        a = shr1_u256(a);
-    }
+    let tz_a = trailing_zeros_u256(a);
+    let tz_b = trailing_zeros_u256(b);
+    let common_shift = if tz_a < tz_b { tz_a } else { tz_b };
 
-    while !is_zero_u256(b) {
-        while (b[0] & 1) == 0 {
-            b = shr1_u256(b);
+    a = shr_u256(a, tz_a);
+    b = shr_u256(b, tz_b);
+
+    loop {
+        if (a[2] | a[3] | b[2] | b[3]) == 0 {
+            let g = gcd_u128(u128_from_limbs(a[0], a[1]), u128_from_limbs(b[0], b[1]));
+            let (lo, hi) = split_u128(g);
+            return shl_u256([lo, hi, 0, 0], common_shift);
         }
         if cmp_u256(a, b) == core::cmp::Ordering::Greater {
             core::mem::swap(&mut a, &mut b);
         }
         let (diff, _) = sub_u256_borrow(b, a);
-        b = diff;
+        if is_zero_u256(diff) {
+            return shl_u256(a, common_shift);
+        }
+        b = shr_u256(diff, trailing_zeros_u256(diff));
     }
-
-    // Restore common factor of 2^shift.
-    let mut k = 0u32;
-    while k < shift {
-        let (shifted, _) = shl1_u256(a, 0);
-        a = shifted;
-        k = k.wrapping_add(1);
-    }
-    a
 }
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::{ProptestConfig, any, prop_oneof, proptest};
+    use proptest::prelude::{ProptestConfig, Strategy, any, prop_assert_eq, prop_oneof, proptest};
 
     use super::{
-        BPS_DENOMINATOR, KernelMathError, Rounding, apply_bps_u64, apply_bps_u128, apply_bps_u256,
-        checked_mul_div_u64, checked_mul_div_u128, checked_mul_div_u256, cmp_u256, gcd_u128,
-        gcd_u256, mul_div_ceil_u64, mul_div_ceil_u128, mul_div_floor_u64, mul_div_floor_u128,
+        BPS_DENOMINATOR, KernelMathError, Rounding, U256Limbs, apply_bps_u64, apply_bps_u128,
+        apply_bps_u256, checked_inc_u256_strict, checked_mul_div_u64, checked_mul_div_u128,
+        checked_mul_div_u256, cmp_u256, div_u512_by_u256_general, gcd_u128, gcd_u256, is_zero_u256,
+        mul_div_ceil_u64, mul_div_ceil_u128, mul_div_floor_u64, mul_div_floor_u128, mul_u256_wide,
+        sub_u256_borrow,
     };
+
+    /// Reference bit-by-bit 1-bit shift left for differential testing.
+    const fn shl1_u256_ref(a: U256Limbs, carry_in: u64) -> (U256Limbs, bool) {
+        let c0 = a[0] >> 63;
+        let c1 = a[1] >> 63;
+        let c2 = a[2] >> 63;
+        let c3 = a[3] >> 63;
+        (
+            [
+                (a[0] << 1) | carry_in,
+                (a[1] << 1) | c0,
+                (a[2] << 1) | c1,
+                (a[3] << 1) | c2,
+            ],
+            c3 != 0,
+        )
+    }
+
+    /// Reference bit-by-bit 1-bit shift right for differential testing.
+    const fn shr1_u256_ref(a: U256Limbs) -> U256Limbs {
+        [
+            (a[0] >> 1) | (a[1] << 63),
+            (a[1] >> 1) | (a[2] << 63),
+            (a[2] >> 1) | (a[3] << 63),
+            a[3] >> 1,
+        ]
+    }
+
+    /// Reference 4x4 schoolbook multiply for differential testing.
+    fn mul_u256_wide_ref(lhs: U256Limbs, rhs: U256Limbs) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        let mut idx_a = 0usize;
+        while idx_a < 4 {
+            let limb_a = lhs.get(idx_a).copied().map_or(0, u128::from);
+            let mut carry = 0u128;
+            let mut idx_b = 0usize;
+            while idx_b < 4 {
+                let limb_b = rhs.get(idx_b).copied().map_or(0, u128::from);
+                let out_idx = idx_a.wrapping_add(idx_b);
+                let existing = out.get(out_idx).copied().map_or(0, u128::from);
+                let sum = limb_a
+                    .wrapping_mul(limb_b)
+                    .wrapping_add(existing)
+                    .wrapping_add(carry);
+                if let Some(slot) = out.get_mut(out_idx) {
+                    *slot = u64::try_from(sum & 0xFFFF_FFFF_FFFF_FFFF).unwrap_or(0);
+                }
+                carry = sum >> 64;
+                idx_b = idx_b.wrapping_add(1);
+            }
+            if let Some(slot) = out.get_mut(idx_a.wrapping_add(4)) {
+                *slot = u64::try_from(carry).unwrap_or(0);
+            }
+            idx_a = idx_a.wrapping_add(1);
+        }
+        out
+    }
+
+    /// Reference bit-by-bit restoring binary division `(hi * 2^256 + lo) / denom` (`hi < denom`).
+    fn div_u512_by_u256_restoring_ref(
+        hi: U256Limbs,
+        lo: U256Limbs,
+        denom: U256Limbs,
+    ) -> (U256Limbs, U256Limbs) {
+        let mut rem = hi;
+        let mut quot = [0u64; 4];
+        let mut limb_rev = 4usize;
+        while limb_rev > 0 {
+            limb_rev = limb_rev.wrapping_sub(1);
+            let lo_limb = lo.get(limb_rev).copied().unwrap_or(0);
+            let mut q_limb = 0u64;
+            let mut bit = 64u32;
+            while bit > 0 {
+                bit = bit.wrapping_sub(1);
+                let next_bit = (lo_limb.wrapping_shr(bit)) & 1;
+                let (shifted, overflow) = shl1_u256_ref(rem, next_bit);
+                if overflow || cmp_u256(shifted, denom) != core::cmp::Ordering::Less {
+                    let (diff, _) = sub_u256_borrow(shifted, denom);
+                    rem = diff;
+                    q_limb |= 1u64.wrapping_shl(bit);
+                } else {
+                    rem = shifted;
+                }
+            }
+            if let Some(slot) = quot.get_mut(limb_rev) {
+                *slot = q_limb;
+            }
+        }
+        (quot, rem)
+    }
+
+    /// Reference checked `mul_div` over `U256Limbs` using the restoring binary divider.
+    fn checked_mul_div_u256_ref(
+        lhs: U256Limbs,
+        rhs: U256Limbs,
+        denom: U256Limbs,
+        rounding: Rounding,
+    ) -> Result<U256Limbs, KernelMathError> {
+        if is_zero_u256(denom) {
+            return Err(KernelMathError::DivisionByZero);
+        }
+        let prod = mul_u256_wide_ref(lhs, rhs);
+        let hi = [prod[4], prod[5], prod[6], prod[7]];
+        let lo = [prod[0], prod[1], prod[2], prod[3]];
+        if cmp_u256(hi, denom) != core::cmp::Ordering::Less {
+            return Err(KernelMathError::Overflow);
+        }
+        let (quot, rem) = div_u512_by_u256_restoring_ref(hi, lo, denom);
+        match rounding {
+            Rounding::Down => Ok(quot),
+            Rounding::Up => {
+                if is_zero_u256(rem) {
+                    Ok(quot)
+                } else {
+                    checked_inc_u256_strict(quot).ok_or(KernelMathError::Overflow)
+                }
+            }
+        }
+    }
+
+    /// Reference 1-bit-at-a-time binary Stein GCD for differential testing.
+    fn gcd_u256_ref(mut a: U256Limbs, mut b: U256Limbs) -> U256Limbs {
+        if is_zero_u256(a) {
+            return b;
+        }
+        if is_zero_u256(b) {
+            return a;
+        }
+        let mut shift: u32 = 0;
+        while ((a[0] | b[0]) & 1) == 0 {
+            a = shr1_u256_ref(a);
+            b = shr1_u256_ref(b);
+            shift = shift.wrapping_add(1);
+        }
+        while (a[0] & 1) == 0 {
+            a = shr1_u256_ref(a);
+        }
+        while !is_zero_u256(b) {
+            while (b[0] & 1) == 0 {
+                b = shr1_u256_ref(b);
+            }
+            if cmp_u256(a, b) == core::cmp::Ordering::Greater {
+                core::mem::swap(&mut a, &mut b);
+            }
+            let (diff, _) = sub_u256_borrow(b, a);
+            b = diff;
+        }
+        let mut k = 0u32;
+        while k < shift {
+            let (shifted, _) = shl1_u256_ref(a, 0);
+            a = shifted;
+            k = k.wrapping_add(1);
+        }
+        a
+    }
+
+    fn u256_limb_strategy() -> impl Strategy<Value = U256Limbs> {
+        let interesting_limb = prop_oneof![
+            any::<u64>(),
+            proptest::prelude::Just(0u64),
+            proptest::prelude::Just(1u64),
+            proptest::prelude::Just(u64::MAX),
+            proptest::prelude::Just(u64::MAX - 1),
+            proptest::prelude::Just(1u64 << 63),
+            proptest::prelude::Just((1u64 << 63) - 1),
+        ];
+        prop_oneof![
+            // Full 4-limb
+            (
+                interesting_limb.clone(),
+                interesting_limb.clone(),
+                interesting_limb.clone(),
+                interesting_limb.clone(),
+            )
+                .prop_map(<[u64; 4]>::from),
+            // 3-limb
+            (
+                interesting_limb.clone(),
+                interesting_limb.clone(),
+                interesting_limb.clone(),
+            )
+                .prop_map(|(l0, l1, l2)| [l0, l1, l2, 0]),
+            // 2-limb (e.g. sqrtPriceX96, 1e36)
+            (interesting_limb.clone(), interesting_limb.clone())
+                .prop_map(|(l0, l1)| [l0, l1, 0, 0]),
+            // 1-limb (e.g. WAD, BPS)
+            interesting_limb.prop_map(|l0| [l0, 0, 0, 0]),
+            // Power of two (2^0..2^255)
+            (0u32..256u32).prop_map(|bit| {
+                let mut limbs = [0u64; 4];
+                let idx = usize::try_from(bit >> 6).unwrap_or(0);
+                if let Some(slot) = limbs.get_mut(idx) {
+                    *slot = 1u64.wrapping_shl(bit & 63);
+                }
+                limbs
+            }),
+        ]
+    }
 
     #[test]
     fn def_ls_01_u64_ceiling_overflow_boundary() {
@@ -938,6 +1682,295 @@ mod tests {
                     assert_ne!(d, 0, "d >= 1 cannot divide by zero");
                 }
             }
+        }
+
+        #[test]
+        fn prop_mul_u256_wide_matches_reference(
+            lhs in u256_limb_strategy(),
+            rhs in u256_limb_strategy(),
+        ) {
+            prop_assert_eq!(
+                mul_u256_wide(lhs, rhs),
+                mul_u256_wide_ref(lhs, rhs),
+                "unrolled 4x4 schoolbook multiply must match reference bit-for-bit"
+            );
+        }
+
+        #[test]
+        fn prop_div_u512_by_u256_knuth_matches_restoring_reference(
+            lo in u256_limb_strategy(),
+            raw_hi in u256_limb_strategy(),
+            raw_denom in u256_limb_strategy(),
+        ) {
+            let denom = if is_zero_u256(raw_denom) {
+                [1, 0, 0, 0]
+            } else {
+                raw_denom
+            };
+            // Ensure precondition hi < denom deterministically across all active limb widths.
+            let hi = if cmp_u256(raw_hi, denom) == core::cmp::Ordering::Less {
+                raw_hi
+            } else {
+                let (_, rem) = div_u512_by_u256_restoring_ref([0; 4], raw_hi, denom);
+                rem
+            };
+            let actual = div_u512_by_u256_general(hi, lo, denom);
+            let expected = div_u512_by_u256_restoring_ref(hi, lo, denom);
+            prop_assert_eq!(
+                actual,
+                expected,
+                "Knuth Algorithm D must match bit-by-bit restoring division bit-for-bit"
+            );
+        }
+
+        #[test]
+        fn prop_checked_mul_div_u256_matches_restoring_reference(
+            lhs in u256_limb_strategy(),
+            rhs in u256_limb_strategy(),
+            denom in u256_limb_strategy(),
+        ) {
+            prop_assert_eq!(
+                checked_mul_div_u256(lhs, rhs, denom, Rounding::Down),
+                checked_mul_div_u256_ref(lhs, rhs, denom, Rounding::Down),
+                "checked_mul_div_u256 Down must match reference across all fast paths"
+            );
+            prop_assert_eq!(
+                checked_mul_div_u256(lhs, rhs, denom, Rounding::Up),
+                checked_mul_div_u256_ref(lhs, rhs, denom, Rounding::Up),
+                "checked_mul_div_u256 Up must match reference across all fast paths"
+            );
+        }
+
+        #[test]
+        fn prop_gcd_u256_matches_bit_stein_reference(
+            a in u256_limb_strategy(),
+            b in u256_limb_strategy(),
+        ) {
+            prop_assert_eq!(
+                gcd_u256(a, b),
+                gcd_u256_ref(a, b),
+                "multi-bit Stein + u128 handoff gcd_u256 must match reference bit-for-bit"
+            );
+        }
+    }
+
+    #[test]
+    fn knuth_add_back_corner_cases() {
+        // Classic Knuth Algorithm D add-back vectors (qhat == q_true + 1) across n = 3 and n = 4,
+        // both already normalized (shift = 0) and shifted right by 1..63 bits!
+        let base_vectors: [(U256Limbs, U256Limbs, U256Limbs); 10] = [
+            // n = 3 exact add-back: v = [MAX, 0, 2^63, 0], hi = [MAX-2, 2^63, 2^63-1, 0], lo = [0; 4]
+            (
+                [u64::MAX - 2, 1u64 << 63, (1u64 << 63) - 1, 0],
+                [0, 0, 0, 0],
+                [u64::MAX, 0, 1u64 << 63, 0],
+            ),
+            // n = 4 exact add-back: v = [MAX, MAX, 0, 2^63]
+            (
+                [u64::MAX - 1, u64::MAX - 2, 1u64 << 63, (1u64 << 63) - 1],
+                [0, 0, 0, 0],
+                [u64::MAX, u64::MAX, 0, 1u64 << 63],
+            ),
+            // n = 4 high-second-limb corner: v = [0, 0, MAX, 2^63], u_hi == v_top
+            (
+                [0, 0, u64::MAX - 1, 1u64 << 63],
+                [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+                [0, 0, u64::MAX, 1u64 << 63],
+            ),
+            // n = 4 v = [MAX, 0, MAX, 2^63], u_hi == v_top and add-back pressure
+            (
+                [u64::MAX - 1, 0, u64::MAX, 1u64 << 63],
+                [0, u64::MAX, 0, u64::MAX],
+                [u64::MAX, 0, u64::MAX, 1u64 << 63],
+            ),
+            // n = 4 unnormalized shift = 63: v = [MAX, 0, 0, 1]
+            (
+                [u64::MAX, u64::MAX, u64::MAX, 0],
+                [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+                [u64::MAX, 0, 0, 1],
+            ),
+            // n = 3 unnormalized shift = 63: v = [MAX, 0, 1, 0]
+            (
+                [u64::MAX, u64::MAX, 0, 0],
+                [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+                [u64::MAX, 0, 1, 0],
+            ),
+            // n = 2 sqrtPriceX96 / 1e36-like unnormalized divisor
+            (
+                [0xFFFF_FFFF_FFFF_FFFE, 0x0000_0001_0000_0000, 0, 0],
+                [u64::MAX, 0, u64::MAX, u64::MAX],
+                [u64::MAX, 0x0000_0001_0000_0000, 0, 0],
+            ),
+            // n = 2 normalized max quotient ([u64::MAX; 4])
+            (
+                [u64::MAX - 1, 1u64 << 63, 0, 0],
+                [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+                [u64::MAX, 1u64 << 63, 0, 0],
+            ),
+            // n = 4 max quotient with remainder == denom - 1
+            (
+                [u64::MAX - 1, u64::MAX, u64::MAX, u64::MAX],
+                [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+                [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+            ),
+            // n = 1 single-limb divisor max quotient
+            (
+                [u64::MAX - 1, 0, 0, 0],
+                [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+                [u64::MAX, 0, 0, 0],
+            ),
+        ];
+
+        for &(hi, lo, denom) in &base_vectors {
+            let actual = div_u512_by_u256_general(hi, lo, denom);
+            let expected = div_u512_by_u256_restoring_ref(hi, lo, denom);
+            assert_eq!(
+                actual, expected,
+                "Knuth D must match restoring reference on corner vector ({hi:?}, {lo:?}, {denom:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn power_of_two_and_gcd_corner_cases() {
+        // Power-of-two denominators: 2^0, 2^1, Q64, Q96, 2^127, Q128, 2^192, 2^255.
+        let pow2_shifts = [0u32, 1, 31, 63, 64, 96, 127, 128, 160, 192, 254, 255];
+        let sample_operands: [U256Limbs; 6] = [
+            [0, 0, 0, 0],
+            [1, 0, 0, 0],
+            [u64::MAX, u64::MAX, 0, 0],
+            [0x1234_5678_9ABC_DEF0, 0xFEDC_BA98_7654_3210, 0x0001_0002, 0],
+            [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+            [1, 0, 0, 1u64 << 63],
+        ];
+        for shift in pow2_shifts {
+            let mut denom = [0u64; 4];
+            let limb_idx = usize::try_from(shift >> 6).unwrap_or(0);
+            if let Some(slot) = denom.get_mut(limb_idx) {
+                *slot = 1u64.wrapping_shl(shift & 63);
+            }
+            for &lhs in &sample_operands {
+                for &rhs in &sample_operands {
+                    assert_eq!(
+                        checked_mul_div_u256(lhs, rhs, denom, Rounding::Down),
+                        checked_mul_div_u256_ref(lhs, rhs, denom, Rounding::Down),
+                        "pow2 shift={shift} Down must match reference for ({lhs:?}, {rhs:?})"
+                    );
+                    assert_eq!(
+                        checked_mul_div_u256(lhs, rhs, denom, Rounding::Up),
+                        checked_mul_div_u256_ref(lhs, rhs, denom, Rounding::Up),
+                        "pow2 shift={shift} Up must match reference for ({lhs:?}, {rhs:?})"
+                    );
+                }
+            }
+        }
+
+        // Ceiling overflow boundary on U256::MAX with non-zero remainder vs zero remainder!
+        let max_u256 = [u64::MAX; 4];
+        let pow2_255 = [0, 0, 0, 1u64 << 63];
+        assert_eq!(
+            checked_mul_div_u256(max_u256, pow2_255, pow2_255, Rounding::Down),
+            Ok(max_u256),
+            "exact U256::MAX * 2^255 / 2^255 Down == U256::MAX"
+        );
+        assert_eq!(
+            checked_mul_div_u256(max_u256, pow2_255, pow2_255, Rounding::Up),
+            Ok(max_u256),
+            "exact U256::MAX * 2^255 / 2^255 Up == U256::MAX (zero rem)"
+        );
+        // lhs * 6 = 5 * (2^256 - 1) + 3 => floor == U256::MAX, ceil overflows U256.
+        let ceil_ovf_lhs = [
+            0x5555_5555_5555_5555u64,
+            0x5555_5555_5555_5555u64,
+            0x5555_5555_5555_5555u64,
+            0xD555_5555_5555_5555u64,
+        ];
+        assert_eq!(
+            checked_mul_div_u256(ceil_ovf_lhs, [6, 0, 0, 0], [5, 0, 0, 0], Rounding::Down),
+            Ok(max_u256),
+            "DEF-LS-01 U256 floor == U256::MAX"
+        );
+        assert_eq!(
+            checked_mul_div_u256(ceil_ovf_lhs, [6, 0, 0, 0], [5, 0, 0, 0], Rounding::Up),
+            Err(KernelMathError::Overflow),
+            "DEF-LS-01 U256 ceil overflows when floor == U256::MAX and rem > 0"
+        );
+        assert_eq!(
+            gcd_u256([0, 0, 0, 1u64 << 63], [0, 0, 0, 1u64 << 63]),
+            [0, 0, 0, 1u64 << 63],
+            "gcd(2^255, 2^255) == 2^255"
+        );
+        assert_eq!(
+            gcd_u256([1, 0, 0, 1u64 << 63], [1, 0, 0, 1u64 << 63]),
+            [1, 0, 0, 1u64 << 63],
+            "gcd(x, x) == x for odd 256-bit x"
+        );
+        assert_eq!(
+            gcd_u256(max_u256, [0, 0, 0, 1u64 << 63]),
+            [1, 0, 0, 0],
+            "gcd(2^256 - 1, 2^255) == 1"
+        );
+    }
+
+    #[test]
+    fn moller_granlund_udiv_2by1_norm_matches_exact_u128_division() {
+        let edge_ds = [
+            1u64 << 63,
+            (1u64 << 63) | 1,
+            (1u64 << 63) | 0xFFFF_FFFF,
+            0xC000_0000_0000_0000,
+            0xAAAA_AAAA_AAAA_AAAA,
+            u64::MAX - 2,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for &den in &edge_ds {
+            let recip = super::reciprocal_2by1(den);
+            let edge_u1s = [
+                0u64,
+                1,
+                den / 2,
+                den.saturating_sub(2),
+                den.saturating_sub(1),
+            ];
+            let edge_u0s = [0u64, 1, den.saturating_sub(1), den, u64::MAX - 1, u64::MAX];
+            for &u1 in &edge_u1s {
+                for &u0 in &edge_u0s {
+                    let (quot, rem) = super::udiv_2by1_norm(u1, u0, den, recip);
+                    let full = super::u128_from_limbs(u0, u1);
+                    let expected_q = full / u128::from(den);
+                    let expected_r = full % u128::from(den);
+                    assert_eq!(
+                        u128::from(quot),
+                        expected_q,
+                        "q mismatch for ({u1:#x}, {u0:#x}) / {den:#x}"
+                    );
+                    assert_eq!(
+                        u128::from(rem),
+                        expected_r,
+                        "r mismatch for ({u1:#x}, {u0:#x}) / {den:#x}"
+                    );
+                }
+            }
+        }
+
+        // Deterministic xorshift64 sweep over 50_000 normalized triples.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..50_000 {
+            let den = next() | (1u64 << 63);
+            let u1 = next() % den;
+            let u0 = next();
+            let recip = super::reciprocal_2by1(den);
+            let (quot, rem) = super::udiv_2by1_norm(u1, u0, den, recip);
+            let full = super::u128_from_limbs(u0, u1);
+            assert_eq!(u128::from(quot), full / u128::from(den));
+            assert_eq!(u128::from(rem), full % u128::from(den));
         }
     }
 }

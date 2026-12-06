@@ -1,0 +1,37 @@
+# HPM ONNX Inference Sidecar Zero-Network-Egress Reference Policy (SPEC-14 / ADR-001)
+# Denies all IP ingress and egress; communication occurs exclusively over a pod-local
+# emptyDir Unix domain socket (/run/hpm/onnx-sidecar.sock, mode 0600, UID 65532).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hpm-onnx-sidecar-zero-egress
+  namespace: hpm
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: hpm-onnx-sidecar
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
+---
+# Reference Container Spec Snippet (co-located pod sidecar sharing /run/hpm emptyDir):
+#   securityContext:
+#     runAsUser: 65532
+#     runAsGroup: 65532
+#     runAsNonRoot: true
+#     readOnlyRootFilesystem: true
+#     allowPrivilegeEscalation: false
+#     capabilities:
+#       drop: ["ALL"]
+#     seccompProfile:
+#       type: Localhost
+#       localhostProfile: profiles/hpm-onnx-sidecar-seccomp.json
+#   resources:
+#     requests:
+#       cpu: "500m"
+#       memory: "256Mi"
+#     limits:
+#       cpu: "2"
+#       memory: "512Mi"

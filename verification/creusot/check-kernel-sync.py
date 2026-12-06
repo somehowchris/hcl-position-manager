@@ -117,6 +117,18 @@ EXPECTED_PUBLIC_FUNCTIONS: dict[str, tuple[str, str]] = {
     "fee_drag_within_bps": ("policy_math.rs", "kernel_d_policy_math.rs"),
     "min_economic_amount": ("policy_math.rs", "kernel_d_policy_math.rs"),
     "compound_threshold_met": ("policy_math.rs", "kernel_d_policy_math.rs"),
+    # Kernel E (protection_math — SPEC-14 §3.3)
+    "default_safety_mult_bps": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "wei_to_base_units_ceil_u128": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "base_units_to_wei_floor_u128": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "expected_loss_saved_floor_u128": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "reentry_buffer_ceil_u128": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "meets_economic_margin_i1_u128": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "meets_cost_ceiling_i2_u128": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "max_bribe_ceiling_i3_u128": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "evaluate_protection_trigger_u128": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "select_optimal_bid_tier_u128": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "griefing_budget_exceeded_u128": ("protection_math.rs", "kernel_e_protection_math.rs"),
 }
 
 EXPECTED_INTERNAL_FUNCTIONS: dict[str, tuple[str, str]] = {
@@ -129,6 +141,10 @@ EXPECTED_INTERNAL_FUNCTIONS: dict[str, tuple[str, str]] = {
     "contains_zero_u128": ("policy_math.rs", "kernel_d_policy_math.rs"),
     "le_u256_pair": ("policy_math.rs", "kernel_d_policy_math.rs"),
     "add_u128_wide": ("policy_math.rs", "kernel_d_policy_math.rs"),
+    "u256_pair_gt": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "u256_pair_le": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "u128_add_wide": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "checked_sum_fixed_costs_u128": ("protection_math.rs", "kernel_e_protection_math.rs"),
 }
 
 # The slice-iterating functions where production uses `for` and Creusot uses indexed `while`.
@@ -142,6 +158,7 @@ SLICE_LOOP_FUNCTIONS: set[str] = {
     "verify_flow_rewrite",
     "verify_topo_order",
     "contains_zero_u128",
+    "select_optimal_bid_tier_u128",
 }
 
 EXPECTED_ENUMS: dict[str, tuple[str, str]] = {
@@ -154,12 +171,19 @@ EXPECTED_ENUMS: dict[str, tuple[str, str]] = {
     "GateFreshness": ("schedule_and_approval.rs", "kernel_c_schedule_approval.rs"),
     "ExactAllocationCheck": ("policy_math.rs", "kernel_d_policy_math.rs"),
     "TimeGate": ("policy_math.rs", "kernel_d_policy_math.rs"),
+    "ConfirmationTier": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "CatastrophicOverride": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "SuppressReason": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "ProtectionDecisionU128": ("protection_math.rs", "kernel_e_protection_math.rs"),
 }
 
 EXPECTED_STRUCTS: dict[str, tuple[str, str]] = {
     "FlatTreeNode": ("allocation_and_rewrites.rs", "kernel_b_allocation_nav.rs"),
     "NettingResult": ("allocation_and_rewrites.rs", "kernel_b_allocation_nav.rs"),
     "RewriteProofInput": ("allocation_and_rewrites.rs", "kernel_b_allocation_nav.rs"),
+    "ProtectionCostInputsU128": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "BidTierCandidateU128": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "SelectedBidTierU128": ("protection_math.rs", "kernel_e_protection_math.rs"),
 }
 
 
@@ -196,6 +220,17 @@ EXPECTED_CONTRACT_DIGESTS: dict[str, str] = {
     "fee_drag_within_bps": "3cf210ab61e9b6b2",
     "min_economic_amount": "7a3bec1c4e531984",
     "compound_threshold_met": "33543d28a6040e90",
+    "default_safety_mult_bps": "bdeb05e9afde7a6a",
+    "wei_to_base_units_ceil_u128": "95c5287eebf72fae",
+    "base_units_to_wei_floor_u128": "e181b5212cb9d07f",
+    "expected_loss_saved_floor_u128": "bf64bbd408ab25a1",
+    "reentry_buffer_ceil_u128": "1a1a62d70250cf91",
+    "meets_economic_margin_i1_u128": "a7a9e75f8810aadd",
+    "meets_cost_ceiling_i2_u128": "7300fffcce795d3f",
+    "max_bribe_ceiling_i3_u128": "f214edaaa9691592",
+    "evaluate_protection_trigger_u128": "aef2e891b287fb93",
+    "select_optimal_bid_tier_u128": "83b07b558fb9cdb6",
+    "griefing_budget_exceeded_u128": "2236e0794b7cb880",
     "mul_u128_wide": "19dc6584f20a3194",
     "div_u256_by_u128_unchecked_bounds": "7c59b355053d4acb",
     "div_step_knuth": "9df36b1f7e03ffb8",
@@ -205,6 +240,10 @@ EXPECTED_CONTRACT_DIGESTS: dict[str, str] = {
     "contains_zero_u128": "bfb0865287ed02d7",
     "le_u256_pair": "dc16b0420fc13fd2",
     "add_u128_wide": "efb70dc48d737233",
+    "u256_pair_gt": "80ba2cb0b66ea32a",
+    "u256_pair_le": "dc16b0420fc13fd2",
+    "u128_add_wide": "efb70dc48d737233",
+    "checked_sum_fixed_costs_u128": "baaa83721bc5fa90",
 }
 EXPECTED_LOGIC_DIGESTS: dict[str, str] = {
     "kernel_a_fixed_point_guards.rs::pow2_63": "9bf2f6911fafe227",
@@ -222,6 +261,14 @@ EXPECTED_LOGIC_DIGESTS: dict[str, str] = {
     "kernel_d_policy_math.rs::sum_seq": "f2cca13592002483",
     "kernel_d_policy_math.rs::all_positive": "762f823efd4997f8",
     "kernel_d_policy_math.rs::is_floor_share": "81a225c0155626e8",
+    "kernel_e_protection_math.rs::fixed_cost_sum": "2b515178d04bbd99",
+    "kernel_e_protection_math.rs::delta_loss_spec": "e26a591edb06b046",
+    "kernel_e_protection_math.rs::i1_holds_spec": "183cf408e4c2e2dd",
+    "kernel_e_protection_math.rs::i2_std_spec": "b1f81abf11ba3eaf",
+    "kernel_e_protection_math.rs::i2_cat_active_spec": "fa3c73914d879ca2",
+    "kernel_e_protection_math.rs::i2_holds_spec": "5d33711b7979c819",
+    "kernel_e_protection_math.rs::inputs_bps_ok": "f2c0d89763f295fc",
+    "kernel_e_protection_math.rs::tier_feasible_spec": "da0ab1345aab9aea",
 }
 
 
@@ -859,6 +906,10 @@ STD_NAMES: frozenset[str] = frozenset(
 )
 EXPECTED_CONSTS: dict[str, tuple[str, str]] = {
     "BPS_DENOMINATOR": ("fixed_point.rs", "kernel_a_fixed_point_guards.rs"),
+    "BPS_SQUARED_DENOMINATOR": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "TIER0_DEFAULT_SAFETY_MULT_BPS": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "TIER1_DEFAULT_SAFETY_MULT_BPS": ("protection_math.rs", "kernel_e_protection_math.rs"),
+    "TIER2_DEFAULT_SAFETY_MULT_BPS": ("protection_math.rs", "kernel_e_protection_math.rs"),
 }
 # The only glob import a file may carry; a crate-internal glob could supply a stub silently.
 ALLOWED_GLOB_IMPORTS: frozenset[str] = frozenset({"creusot_contracts::prelude"})
@@ -2374,6 +2425,49 @@ def run_mutation_self_test() -> int:
             prod["compound_threshold_met"].body,
             mutate("compound_threshold_met", "checked_mul(factor_hi)", "checked_mul(carry_hi)"),
         ),
+        # Kernel E (`SPEC-14 §3.3` protection_math): catch rounding, strict (I1)/(I2)/(I3), and selector drift.
+        (
+            "protection_cost_conversion_rounds_down",
+            "wei_to_base_units_ceil_u128",
+            prod["wei_to_base_units_ceil_u128"].body,
+            mutate("wei_to_base_units_ceil_u128", "Rounding::Up", "Rounding::Down"),
+        ),
+        (
+            "protection_els_rounds_up",
+            "expected_loss_saved_floor_u128",
+            prod["expected_loss_saved_floor_u128"].body,
+            mutate("expected_loss_saved_floor_u128", "Rounding::Down", "Rounding::Up"),
+        ),
+        (
+            "protection_i1_allows_tie",
+            "meets_economic_margin_i1_u128",
+            prod["meets_economic_margin_i1_u128"].body,
+            mutate("meets_economic_margin_i1_u128", "u256_pair_gt(lhs, rhs)", "u256_pair_le(rhs, lhs)"),
+        ),
+        (
+            "protection_i2_catastrophic_allows_equal_cost_loss",
+            "meets_cost_ceiling_i2_u128",
+            prod["meets_cost_ceiling_i2_u128"].body,
+            mutate("meets_cost_ceiling_i2_u128", "c_total_base < delta_loss_base", "c_total_base <= delta_loss_base"),
+        ),
+        (
+            "protection_i3_drops_strict_minus_one",
+            "max_bribe_ceiling_i3_u128",
+            prod["max_bribe_ceiling_i3_u128"].body,
+            mutate("max_bribe_ceiling_i3_u128", "ceil_i1.saturating_sub(1)", "ceil_i1"),
+        ),
+        (
+            "protection_bid_selector_picks_more_expensive_tier",
+            "select_optimal_bid_tier_u128",
+            prod["select_optimal_bid_tier_u128"].body,
+            mutate("select_optimal_bid_tier_u128", "tier.c_bribe_base < prev.c_bribe_base", "tier.c_bribe_base > prev.c_bribe_base"),
+        ),
+        (
+            "protection_griefing_budget_drops_overflow_carry",
+            "griefing_budget_exceeded_u128",
+            prod["griefing_budget_exceeded_u128"].body,
+            mutate("griefing_budget_exceeded_u128", "if carry != 0 {\n        return Ok(true);\n    }", "if carry != 0 {\n        return Ok(false);\n    }"),
+        ),
     ]
 
     failures = 0
@@ -2459,12 +2553,23 @@ def collect_errors(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[l
     def read_creusot(name: str) -> str:
         return cre_src[name]
 
-    # 2. Check BPS_DENOMINATOR parity
+    # 2. Check BPS_DENOMINATOR & Kernel E constant parity
     prod_fp = strip_comments(read_prod("fixed_point.rs"))
     cre_a = strip_comments(read_creusot("kernel_a_fixed_point_guards.rs"))
     const_re = re.compile(r"pub\s+const\s+BPS_DENOMINATOR\s*:\s*u32\s*=\s*10_000\s*;")
     if not const_re.search(prod_fp) or not const_re.search(cre_a):
         errors.append("BPS_DENOMINATOR constant mismatch between fixed_point.rs and kernel_a")
+
+    prod_pm = strip_comments(read_prod("protection_math.rs"))
+    cre_e = strip_comments(read_creusot("kernel_e_protection_math.rs"))
+    for const_name, pat in (
+        ("BPS_SQUARED_DENOMINATOR", r"pub\s+const\s+BPS_SQUARED_DENOMINATOR\s*:\s*u128\s*=\s*100_000_000\s*;"),
+        ("TIER0_DEFAULT_SAFETY_MULT_BPS", r"pub\s+const\s+TIER0_DEFAULT_SAFETY_MULT_BPS\s*:\s*u32\s*=\s*30_000\s*;"),
+        ("TIER1_DEFAULT_SAFETY_MULT_BPS", r"pub\s+const\s+TIER1_DEFAULT_SAFETY_MULT_BPS\s*:\s*u32\s*=\s*15_000\s*;"),
+        ("TIER2_DEFAULT_SAFETY_MULT_BPS", r"pub\s+const\s+TIER2_DEFAULT_SAFETY_MULT_BPS\s*:\s*u32\s*=\s*11_500\s*;"),
+    ):
+        if not re.search(pat, prod_pm) or not re.search(pat, cre_e):
+            errors.append(f"{const_name} constant mismatch between protection_math.rs and kernel_e")
 
     # 3. Check every public + internal function for signature, contract, AND exact token body parity
     all_expected = {**EXPECTED_PUBLIC_FUNCTIONS, **EXPECTED_INTERNAL_FUNCTIONS}

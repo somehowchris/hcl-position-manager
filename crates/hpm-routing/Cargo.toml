@@ -30,19 +30,21 @@ hpm-pool-state.workspace = true
 hpm-protocols.workspace = true
 roaring.workspace = true
 serde.workspace = true
-smallvec.workspace = true
+smallvec = { workspace = true, features = ["const_generics"] }
 thiserror.workspace = true
 
 [dev-dependencies]
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
 bytes.workspace = true
 criterion.workspace = true
+evm2.workspace = true
 hex.workspace = true
 hpm-execution-ir.workspace = true
 hpm-registry.workspace = true
 hpm-rpc.workspace = true
 hpm-sim.workspace = true
 proptest.workspace = true
-revm.workspace = true
 serde_json.workspace = true
 
 [lints]

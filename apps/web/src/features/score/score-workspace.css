@@ -33,12 +33,13 @@
 }
 
 .score-sheet {
-  --score-inset: clamp(.75rem, 2.05cqi, 1.4rem);
-  background: var(--sheet);
-  border: 1.25px solid color-mix(in oklch, var(--glacier) 24%, var(--rule));
-  border-radius: .625rem;
-  box-shadow: var(--shadow-card);
-  overflow: clip;
+  --score-inset: 0px;
+  background: transparent;
+  border: 0;
+  border-block-end: 1px solid var(--rule);
+  border-radius: 0;
+  box-shadow: none;
+  overflow: visible;
 }
 
 .score-toolbar {
@@ -47,8 +48,8 @@
   align-items: center;
   justify-content: space-between;
   gap: .4rem .9rem;
-  padding: .5rem var(--score-inset);
-  background: color-mix(in oklch, var(--well) 46%, var(--sheet));
+  padding: 0 0 .7rem;
+  background: transparent;
   border-block-end: 1px solid var(--rule);
 }
 
@@ -56,8 +57,13 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: .4rem;
+  gap: .5rem;
   min-inline-size: 0;
+}
+
+.score-actions.operate-glass-tray {
+  border: 0;
+  padding: 0;
 }
 
 .score-actions .score-action {
@@ -109,7 +115,7 @@
 
 .score-layout {
   display: grid;
-  grid-template-areas: 'source' 'results' 'catalog';
+  grid-template-areas: 'source' 'results' 'graph' 'catalog';
   align-items: start;
   min-inline-size: 0;
 }
@@ -119,51 +125,23 @@
   min-inline-size: 0;
 }
 
-/* Velvet Dusk-Plum editor header bar directly crowning the CodeMirror HCL editor. */
+/* Flat hairline editor header bar directly above the CodeMirror HCL editor. */
 .score-source-header {
-  min-block-size: 2.85rem;
+  min-block-size: 2.75rem;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: .35rem .75rem;
-  padding: .45rem var(--score-inset);
+  padding: .5rem 0;
+  background: transparent;
+  color: var(--ink);
   border-block-end: 1px solid var(--rule);
-}
-
-@media (forced-colors: none) {
-  .score-source-header {
-    --ink: var(--field-ink);
-    --ink-2: var(--field-ink-2);
-    --ink-3: var(--field-ink-3);
-    --rule: var(--field-rule);
-    --well: var(--field-wash);
-    background: linear-gradient(
-      145deg,
-      color-mix(in oklch, var(--glacier) 74%, var(--glacier-field)),
-      var(--glacier-field)
-    );
-    color: var(--field-ink);
-    border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 30%, var(--field-rule));
-  }
-
-  [data-scheme="dark"] .score-source-header {
-    background: linear-gradient(
-      145deg,
-      color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
-      var(--glacier-field)
-    );
-  }
-
-  .score-source-header kbd {
-    background: color-mix(in oklch, var(--on-glacier) 12%, transparent);
-    border-color: color-mix(in oklch, var(--on-glacier) 28%, transparent);
-    color: var(--field-ink);
-  }
 }
 
 .score-source-label {
   color: var(--ink);
+  font-weight: 500;
 }
 
 .score-shortcut-hints {
@@ -172,7 +150,7 @@
 
 .score-reset-btn {
   min-block-size: 2rem;
-  padding: .2rem .65rem;
+  padding: .2rem .55rem;
 }
 
 .score-workbench .score-source .glacier-cm-host {
@@ -257,24 +235,24 @@
   gap: .35rem;
   min-block-size: 1.75rem;
   padding-inline: .45rem;
-  border-radius: .375rem;
-  border: 1px solid var(--rule);
+  border-radius: .25rem;
+  border: 0;
   background: var(--well);
   color: var(--ink);
-  transition: background-color 120ms var(--ease-enter), border-color 120ms var(--ease-enter);
+  transition: background-color 120ms var(--ease-enter);
 }
 
 .score-diag-jump:hover {
   background: var(--viz-selection);
-  border-color: var(--glacier);
 }
 
 .score-pipeline {
-  margin-block: .65rem .2rem;
-  padding: .6rem .75rem;
-  border: 1px solid var(--rule);
-  border-radius: .375rem;
-  background: color-mix(in oklch, var(--well) 52%, var(--sheet));
+  margin-block: .65rem .25rem;
+  padding: .65rem 0;
+  border: 0;
+  border-block: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: .45rem .75rem;
@@ -327,11 +305,12 @@
 .score-catalog-search {
   inline-size: 100%;
   min-block-size: 2.75rem;
-  border: 1px solid var(--line-control);
-  border-radius: .375rem;
-  background: var(--sheet);
+  border: 0;
+  border-block-end: 1px solid var(--line-control);
+  border-radius: 0;
+  background: transparent;
   color: var(--ink);
-  padding: .35rem .65rem;
+  padding: .35rem 0;
 }
 
 .score-catalog-search::placeholder {
@@ -366,38 +345,241 @@
 }
 
 @container (min-width: 52rem) {
-  /* Row 1 (`1fr`) absorbs height cleanly so a collapsed Protocol Modules drawer leaves ZERO dead void. */
+  /* Row 1 (`1fr`) absorbs height cleanly; full-width Live Dependency Graph sits directly below. */
   .score-layout {
     grid-template-columns: minmax(0, 1fr) minmax(20rem, .47fr);
-    grid-template-rows: 1fr auto;
-    grid-template-areas: 'source results' 'source catalog';
+    grid-template-rows: 1fr auto auto;
+    grid-template-areas:
+      'source results'
+      'source catalog'
+      'graph graph';
     align-items: stretch;
   }
 
   .score-source {
     align-self: stretch;
     border-inline-end: 1px solid var(--rule);
+    padding-inline-end: 1.5rem;
   }
 
   .score-workbench .score-source .glacier-cm-host {
-    block-size: clamp(23rem, 52svh, 31rem);
+    block-size: clamp(21rem, 44svh, 28rem);
   }
 
   .score-results {
     border-block-start: 0;
+    padding: .75rem 0 1rem 1.5rem;
+  }
+
+  .score-catalog {
+    padding-inline-start: 1.5rem;
   }
 
   .score-result-panel {
-    max-block-size: 22rem;
+    max-block-size: 18rem;
     overflow-y: auto;
+  }
+}
+
+/* External module go-to-definition quiet hairline strip */
+.score-external-def-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .35rem .75rem;
+  padding: .35rem 0;
+  border-block-start: 1px solid var(--rule);
+  color: var(--ink-2);
+}
+
+/* CodeMirror 6 LSP Popovers, Diagnostic Tooltips, Hover Cards & Go-to-Definition Flash (100% OKLCH) */
+.score-source .cm-editor .cm-tooltip-autocomplete ul li[aria-selected] {
+  background-color: var(--viz-selection);
+  color: var(--ink);
+}
+
+.cm-hpm-diag {
+  display: flex;
+  flex-direction: column;
+  gap: .25rem;
+  color: var(--ink);
+}
+
+.cm-hpm-diag-head {
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+}
+
+.cm-hpm-diag-glyph-error {
+  color: var(--ember-ink);
+}
+
+.cm-hpm-diag-glyph-warning {
+  color: var(--saffron-ink);
+}
+
+.cm-hpm-diag-glyph-info {
+  color: var(--ink-2);
+}
+
+.cm-hpm-diag-code {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.cm-hpm-diag-error .cm-hpm-diag-code {
+  color: var(--ember-ink);
+}
+
+.cm-hpm-diag-warning .cm-hpm-diag-code {
+  color: var(--saffron-ink);
+}
+
+.cm-hpm-diag-msg {
+  font-size: 0.8125rem;
+  line-height: 1.35;
+  color: var(--ink);
+}
+
+.cm-hpm-diag-help {
+  font-size: 0.75rem;
+  line-height: 1.35;
+  color: var(--ink-2);
+}
+
+.cm-hpm-kind-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 2.35rem;
+  padding: 0 .3rem;
+  border-radius: .2rem;
+  background-color: var(--well);
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  line-height: 1.45;
+  letter-spacing: 0.02em;
+}
+
+.cm-hpm-hover {
+  display: flex;
+  flex-direction: column;
+  gap: .35rem;
+  padding: .6rem .75rem;
+  max-inline-size: 24rem;
+  color: var(--ink);
+}
+
+.cm-hpm-hover-head {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+}
+
+.cm-hpm-hover-title {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.cm-hpm-hover-sig {
+  display: block;
+  padding: .25rem .45rem;
+  background-color: var(--well);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.cm-hpm-hover-summary {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: var(--ink-2);
+}
+
+.cm-hpm-hover-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: .2rem .75rem;
+  margin: 0;
+  padding-block-start: .35rem;
+  border-block-start: 1px solid var(--rule);
+  font-size: 0.75rem;
+}
+
+.cm-hpm-hover-facts dt {
+  color: var(--ink-3);
+}
+
+.cm-hpm-hover-facts dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+@keyframes cm-def-flash-pulse {
+  from {
+    background-color: var(--viz-selection);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+
+.cm-def-flash {
+  background-color: var(--viz-selection);
+  animation: cm-def-flash-pulse 900ms var(--ease-exit) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cm-def-flash {
+    animation: none;
   }
 }
 
 @media (forced-colors: active) {
   .score-sheet,
-  .score-source-header {
+  .score-source-header,
+  .cm-tooltip,
+  .cm-completionInfo {
     background: Canvas;
     color: CanvasText;
     border-color: ButtonBorder;
+  }
+
+  .cm-tooltip-autocomplete ul li[aria-selected] {
+    background: Highlight;
+    color: HighlightText;
+  }
+
+  .cm-diagnosticAction {
+    background: ButtonFace;
+    color: ButtonText;
+    border: 1px solid ButtonBorder;
+  }
+
+  .cm-lint-marker-error,
+  .cm-lint-marker-warning,
+  .cm-lint-marker-info {
+    background-color: CanvasText;
+    forced-color-adjust: none;
+  }
+
+  .cm-lintRange-error,
+  .cm-lintRange-warning,
+  .cm-lintRange-info {
+    text-decoration-color: CanvasText;
+    background-color: transparent;
   }
 }

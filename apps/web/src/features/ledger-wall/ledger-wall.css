@@ -26,7 +26,7 @@
 }
 
 .portfolio-ledger-head {
-  background: color-mix(in oklch, var(--glacier) 10%, var(--well));
+  background: var(--paper);
 }
 
 .portfolio-ledger-sort-btn {
@@ -135,7 +135,7 @@
   align-items: end;
   gap: clamp(.85rem, 1.8vw, 1.65rem);
   min-inline-size: 0;
-  padding: .55rem .95rem;
+  padding: 0;
 }
 
 .fleet-overview-values dt,
@@ -184,46 +184,52 @@
 .fleet-analysis {
   display: grid;
   grid-template-columns: minmax(0, 1.72fr) minmax(0, 1fr);
-  align-items: stretch;
-  gap: clamp(.9rem, 2vw, 1.5rem);
+  align-items: start;
+  gap: clamp(1.25rem, 2.5vw, 2.25rem);
 }
 
-/* Boxy architectural cards for Gap Map, Exception Queue, and Virtualized Fleet Ledger. */
+/* Flat open canvas layout: unboxed scatter plot, hairline-divided exception queue, full-bleed ledger. */
 .fleet-gap-field,
 .fleet-exceptions,
 .fleet-ledger-section {
   min-inline-size: 0;
-  border: 1.25px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
-  border-radius: .625rem;
-  background: var(--sheet);
-  box-shadow: var(--shadow-card);
-  overflow: hidden;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
 }
 
 .fleet-exceptions {
-  border-color: color-mix(in oklch, var(--garnet-ink) 26%, var(--rule));
+  border-inline-start: 1px solid var(--rule);
+  padding-inline-start: clamp(1rem, 2vw, 1.75rem);
+}
+
+.fleet-ledger-section {
+  border-block-start: 1px solid var(--rule);
+  padding-block-start: 1.25rem;
 }
 
 .fleet-card-head,
-.fleet-exceptions-head,
-.fleet-ledger-toolbar {
-  padding: .55rem 1.05rem;
+.fleet-exceptions-head {
+  padding: 0 0 .5rem;
   border-block-end: 1px solid var(--rule);
-  background: color-mix(in oklch, var(--well) 44%, var(--sheet));
+  background: transparent;
 }
 
-.fleet-exceptions-head {
-  padding-block-end: .45rem;
-  background: color-mix(in oklch, var(--garnet-wash) 46%, var(--sheet));
+.fleet-ledger-toolbar {
+  padding: 0 0 .85rem;
+  border-block-end: 0;
+  background: transparent;
 }
 
 .fleet-card-body,
 .fleet-exceptions-body {
-  padding: .55rem 1.05rem .65rem;
+  padding: .65rem 0 0;
 }
 
 .fleet-exceptions-body {
-  padding-block: .3rem .5rem;
+  padding-block: .25rem 0;
 }
 
 .fleet-plate-heading {
@@ -261,12 +267,12 @@
   align-items: center;
   column-gap: clamp(.75rem, 2vw, 1.5rem);
   row-gap: .25rem;
-  margin-block-start: .45rem;
-  padding: .35rem .75rem;
-  border: 1px solid var(--rule);
-  border-inline-start: 3px solid var(--glacier);
-  border-radius: .375rem;
-  background: color-mix(in oklch, var(--well) 52%, var(--sheet));
+  margin-block-start: .6rem;
+  padding: .55rem 0;
+  border: 0;
+  border-block: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
   font-size: .8125rem;
 }
 
@@ -316,11 +322,12 @@
   color: var(--ink-2);
 }
 
-/* Crisp Lonser rectangular controls & command filter chips. */
+/* Flat minimal bottom-ruled inputs & borderless tonal quick-filter chips. */
 .fleet-control {
-  border-radius: .375rem;
-  border: 1px solid var(--line-control);
-  background: var(--sheet);
+  border-radius: 0;
+  border: 0;
+  border-block-end: 1px solid var(--line-control);
+  background: transparent;
 }
 
 .fleet-quick-chip {
@@ -328,25 +335,24 @@
   align-items: center;
   gap: .25rem;
   min-block-size: 1.85rem;
-  padding-inline: .65rem;
+  padding-inline: .55rem;
   padding-block: .2rem;
-  border-radius: .375rem;
-  border: 1px solid var(--rule);
-  background: var(--sheet);
+  border-radius: .25rem;
+  border: 0;
+  background: var(--well);
   color: var(--ink-2);
   font-family: var(--font-mono);
   font-size: .75rem;
-  transition: background-color 120ms var(--ease-enter), border-color 120ms var(--ease-enter), color 120ms var(--ease-enter);
+  transition: background-color 120ms var(--ease-enter), color 120ms var(--ease-enter);
 }
 
 .fleet-quick-chip:hover {
-  background: var(--well);
+  background: color-mix(in oklch, var(--ink) 9%, var(--well));
   color: var(--ink);
 }
 
 .fleet-quick-chip[aria-pressed="true"] {
   background: var(--viz-selection);
-  border-color: var(--glacier);
   color: var(--ink);
   font-weight: 500;
 }
@@ -361,6 +367,13 @@
 @media (width < 58rem) {
   .fleet-analysis {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .fleet-exceptions {
+    border-inline-start: 0;
+    padding-inline-start: 0;
+    border-block-start: 1px solid var(--rule);
+    padding-block-start: 1.25rem;
   }
 }
 

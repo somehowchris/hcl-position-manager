@@ -91,6 +91,7 @@ const SYNTH_GUARD: Address = address!("0x5c84d2a93f17e6b084a29c51d7f30e68b421a9c
 const SYNTH_ROGUE_SPENDER: Address = address!("0x8b4e91c7d20a5f63e184c9b2d07a3f56e91c48a2");
 // Chain-accurate Base token/protocol addresses
 const USDC_BASE: Address = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+const USDT_BASE: Address = address!("0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2");
 const WETH_BASE: Address = address!("0x4200000000000000000000000000000000000006");
 const WSTETH_BASE: Address = address!("0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452");
 const BEEFY_CLM_VAULT: Address = address!("0x1C7877051af66a0BC519f1245Eb1FaCFdB2F2A41");
@@ -100,15 +101,35 @@ const AAVE_A_WETH: Address = address!("0xD4a0e0b9149BCee3C920d2E00b5dE09138fd8bb
 // Chain-accurate Ethereum Mainnet token addresses
 const WETH_MAINNET: Address = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
 const USDC_MAINNET: Address = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+const USDT_MAINNET: Address = address!("0xdAC17F958D2ee523a2206206994597C13D831ec7");
 const WSTETH_MAINNET: Address = address!("0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0");
+const WBTC_MAINNET: Address = address!("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599");
 // Chain-accurate Optimism token addresses
 const WETH_OP: Address = address!("0x4200000000000000000000000000000000000006");
 const USDC_OP: Address = address!("0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85");
+const USDT_OP: Address = address!("0x94b008aA00579c1307B0EF2c499aD98a8ce58e58");
 const VELO_OP: Address = address!("0x9560e827aF36c94D2Ac33a39bCE1Fe78631088Db");
+const WBTC_OP: Address = address!("0x68f180fcCe6836688e9084f035309E29Bf0A2095");
 // Chain-accurate Arbitrum One token addresses
 const WETH_ARB: Address = address!("0x82aF49447D8a07e3bd95BD0d56f35241523fBab1");
 const USDC_ARB: Address = address!("0xaf88d065e77c8cC2239327C5EDb3A432268e5831");
+const USDT_ARB: Address = address!("0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9");
 const WSTETH_ARB: Address = address!("0x5979D7b546E38E414F7E9822514be443A4800529");
+const WBTC_ARB: Address = address!("0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f");
+
+/// Scales a synthetic 6-decimal USDC mark value into a realistic raw receipt quantity
+/// matching the declared receipt asset's true decimals (zero floats, zero `as` casts).
+fn synthetic_receipt_quantity_raw(receipt_addr: Address, mark_usdc: u64) -> String {
+    match receipt_addr {
+        // 6-decimal USD stablecoins: exact 1:1 USD value in 6-decimal base units.
+        USDC_MAINNET | USDC_BASE | USDC_OP | USDC_ARB | USDT_MAINNET | USDT_BASE | USDT_OP
+        | USDT_ARB => format!("{mark_usdc}"),
+        // 8-decimal WBTC at $100,000/BTC: mark_usdc (1e6/USD) * 1e8 / (100_000 * 1e6) = mark_usdc / 1_000.
+        WBTC_MAINNET | WBTC_OP | WBTC_ARB => format!("{}", mark_usdc / 1_000),
+        // 18-decimal ETH / wstETH / PT / vault share receipts (~$3,333/unit).
+        _ => format!("{}", u128::from(mark_usdc) * 300_000_000u128),
+    }
+}
 
 #[derive(Serialize)]
 struct FixtureManifestEntry {
@@ -680,6 +701,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                 kind: FlowNodeKind::Deposit,
                 chain: Chain::EthereumMainnet,
                 position_id: Some(PositionId::new("eth_funding_root").map_err(|e| format!("{e}"))?),
+                pool_id: None,
                 wave: 0,
                 bundle_id: Some(1),
                 stage: Stage::Transaction,
@@ -694,6 +716,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                     amount_raw: String::from("12500000000000000000"),
                     display: String::from("12.500000 WETH"),
                 }],
+                min_amount_out: None,
                 source_span: None,
             },
             FlowNode {
@@ -702,6 +725,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                 kind: FlowNodeKind::ConvexSwap,
                 chain: Chain::EthereumMainnet,
                 position_id: None,
+                pool_id: None,
                 wave: 0,
                 bundle_id: Some(1),
                 stage: Stage::Transaction,
@@ -716,6 +740,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                     amount_raw: String::from("12500000000000000000"),
                     display: String::from("12.500000 WETH"),
                 }],
+                min_amount_out: None,
                 source_span: None,
             },
             FlowNode {
@@ -724,6 +749,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                 kind: FlowNodeKind::Bridge,
                 chain: Chain::EthereumMainnet,
                 position_id: None,
+                pool_id: None,
                 wave: 0,
                 bundle_id: Some(1),
                 stage: Stage::Transaction,
@@ -738,6 +764,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                     amount_raw: String::from("12498100000000000000"),
                     display: String::from("12.498100 WETH"),
                 }],
+                min_amount_out: None,
                 source_span: None,
             },
             FlowNode {
@@ -746,6 +773,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                 kind: FlowNodeKind::Claim,
                 chain: Chain::Base,
                 position_id: Some(PositionId::new("base_aero_gauge").map_err(|e| format!("{e}"))?),
+                pool_id: None,
                 wave: b2_wave,
                 bundle_id: Some(2),
                 stage: Stage::Transaction,
@@ -756,6 +784,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                     amount_raw: String::from("148200000000000000000"),
                     display: String::from("148.200000 AERO"),
                 }],
+                min_amount_out: None,
                 source_span: None,
             },
             FlowNode {
@@ -766,6 +795,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                 position_id: Some(
                     PositionId::new("eth_stack.beefy_clm").map_err(|e| format!("{e}"))?,
                 ),
+                pool_id: None,
                 wave: 1,
                 bundle_id: Some(3),
                 stage: Stage::Transaction,
@@ -780,6 +810,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                     amount_raw: String::from("11428100000000000000"),
                     display: String::from("11.428100 mooAeroCLM"),
                 }],
+                min_amount_out: None,
                 source_span: None,
             },
             FlowNode {
@@ -790,6 +821,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                 position_id: Some(
                     PositionId::new("eth_stack.pendle_pt").map_err(|e| format!("{e}"))?,
                 ),
+                pool_id: None,
                 wave: 1,
                 bundle_id: Some(3),
                 stage: Stage::Transaction,
@@ -804,6 +836,7 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                     amount_raw: String::from("11428100000000000000"),
                     display: String::from("11.428100 PT-aBasWstETH"),
                 }],
+                min_amount_out: None,
                 source_span: None,
             },
             FlowNode {
@@ -812,12 +845,14 @@ fn build_fixture_02_rail_map_fc07() -> Result<serde_json::Value, String> {
                 kind: FlowNodeKind::Assert,
                 chain: Chain::Base,
                 position_id: None,
+                pool_id: None,
                 wave: 1,
                 bundle_id: Some(3),
                 stage: Stage::Transaction,
                 state: NodeStateDto::Ready,
                 token_in: Vec::new(),
                 token_out: Vec::new(),
+                min_amount_out: None,
                 source_span: None,
             },
         ];
@@ -1643,7 +1678,7 @@ fn build_fixture_04_ledger_wall_520() -> Result<serde_json::Value, String> {
             layer_kind: String::from(layer_kind),
             is_look_through_only: false,
             receipt_asset: AssetId::erc20(chain, receipt_addr),
-            receipt_quantity_raw: format!("{}", u128::from(mark_usdc) * 300_000_000u128),
+            receipt_quantity_raw: synthetic_receipt_quantity_raw(receipt_addr, mark_usdc),
             base_currency: base_usdc,
             principal_base: signed_usdc(&format!("{principal_usdc}"), &display_principal),
             accrued_yield_base: signed_usdc(
@@ -2939,6 +2974,79 @@ mod tests {
         assert!(!csv.contains("2026-08-29"));
     }
 
+    fn verify_fleet_receipt_quantities(positions: &[serde_json::Value]) {
+        let usdc_assets = [
+            format!(
+                "{}",
+                super::AssetId::erc20(super::Chain::EthereumMainnet, super::USDC_MAINNET)
+            ),
+            format!(
+                "{}",
+                super::AssetId::erc20(super::Chain::Base, super::USDC_BASE)
+            ),
+            format!(
+                "{}",
+                super::AssetId::erc20(super::Chain::Optimism, super::USDC_OP)
+            ),
+            format!(
+                "{}",
+                super::AssetId::erc20(super::Chain::ArbitrumOne, super::USDC_ARB)
+            ),
+        ];
+        assert_eq!(
+            super::synthetic_receipt_quantity_raw(super::USDC_OP, 7_938_260_000),
+            "7938260000"
+        );
+        assert_eq!(
+            super::synthetic_receipt_quantity_raw(super::WBTC_MAINNET, 7_938_260_000),
+            "7938260"
+        );
+        assert_eq!(
+            super::synthetic_receipt_quantity_raw(super::WETH_MAINNET, 7_938_260_000),
+            "2381478000000000000"
+        );
+        let mut saw_fleet_0021 = false;
+        for pos in positions {
+            let pos_id = pos
+                .get("position_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let receipt_asset = pos
+                .get("receipt_asset")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let receipt_qty_raw = pos
+                .get("receipt_quantity_raw")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let mark_raw_str = pos
+                .pointer("/dual_valuation/onchain_mark_base")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("1");
+            let mark_raw: u128 = mark_raw_str.parse().unwrap_or(1);
+            if usdc_assets.iter().any(|a| a == receipt_asset) {
+                assert_eq!(
+                    receipt_qty_raw, mark_raw_str,
+                    "6-decimal USDC fleet row {pos_id} must use 1:1 6-decimal raw quantity"
+                );
+            } else {
+                assert_eq!(
+                    receipt_qty_raw,
+                    format!("{}", mark_raw.saturating_mul(300_000_000u128)),
+                    "18-decimal fleet row {pos_id} must match 18-decimal synthetic scaling"
+                );
+            }
+            if pos_id == "fleet_0021_optimism_beefy_v7" {
+                saw_fleet_0021 = true;
+                assert_eq!(receipt_qty_raw, "7938260000");
+            }
+        }
+        assert!(
+            saw_fleet_0021,
+            "expected fleet_0021_optimism_beefy_v7 in fleet fixture"
+        );
+    }
+
     fn verify_fleet_fixture_invariants(root: &std::path::Path) {
         let fleet_text =
             std::fs::read_to_string(root.join("fixtures/ui/04-ledger-wall-fleet-500.json"))
@@ -2955,6 +3063,7 @@ mod tests {
             .and_then(serde_json::Value::as_array)
             .expect("fleet positions array");
         assert_eq!(positions.len(), 520);
+        verify_fleet_receipt_quantities(positions);
         let mut distinct_yield_ratios = std::collections::BTreeSet::new();
         for pos in positions {
             let chain = pos

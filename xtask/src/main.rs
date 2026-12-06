@@ -6,6 +6,8 @@
 //!   SDKs anywhere, and canonical crate DAG invariants (`hpm-kernel -> ∅`, `hpm-routing` RPC-free).
 //! - `verify-contracts`: verifies TOML/JSON manifest parity, EIP-55 addresses, and
 //!   ABI SHA-256 hashes + `JsonAbi` parsing on disk.
+//! - `verify-models`: verifies `models/manifest.toml` schema invariants, SHA-256 digests of every
+//!   pinned ONNX model/golden-vector/calibration fixture, and 100% disk parity under `models/`.
 //! - `verify-protocols`: verifies 100% disk/manifest parity, SHA-256 pins, acyclic dependency DAG,
 //!   and zero-error `hpm-hcl` compilation of every declarative `.hcl` module under `protocols/`.
 //! - `alloc-budget`: AST (`syn`) telemetry gate (`BL-112` / `ADR-024`) counting non-test
@@ -43,6 +45,7 @@ mod pin_protocols;
 mod scratch;
 mod signer_isolation;
 mod verify_contracts;
+mod verify_models;
 mod verify_protocols;
 
 use std::env;
@@ -72,7 +75,7 @@ fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
         eprintln!(
-            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|check-heldout|check-base-rev|base-watch|verify-contracts|verify-protocols|protocols|alloc-budget|emit-ui-fixtures|docs>"
+            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|check-heldout|check-base-rev|base-watch|verify-contracts|verify-models|verify-protocols|protocols|alloc-budget|emit-ui-fixtures|docs>"
         );
         return ExitCode::FAILURE;
     };
@@ -108,6 +111,11 @@ fn main() -> ExitCode {
             .map(|summary| {
                 println!("{summary}");
             }),
+        "verify-models" => reject_extra_args("verify-models", &rest)
+            .and_then(|()| verify_models::run(&root))
+            .map(|summary| {
+                println!("{summary}");
+            }),
         "verify-protocols" => reject_extra_args("verify-protocols", &rest)
             .and_then(|()| verify_protocols::run(&root))
             .map(|summary| {
@@ -129,7 +137,7 @@ fn main() -> ExitCode {
         }),
         other => {
             eprintln!(
-                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, check-heldout, check-base-rev, base-watch, verify-contracts, verify-protocols, protocols, alloc-budget, emit-ui-fixtures, docs"
+                "unknown xtask command '{other}'; expected one of: no-dyn, check-signer-isolation, check-heldout, check-base-rev, base-watch, verify-contracts, verify-models, verify-protocols, protocols, alloc-budget, emit-ui-fixtures, docs"
             );
             return ExitCode::FAILURE;
         }

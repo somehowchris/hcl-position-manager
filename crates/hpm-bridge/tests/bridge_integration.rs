@@ -4,8 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use alloy_consensus::{SignableTransaction, TxEip1559};
 use alloy_primitives::{
@@ -16,20 +18,21 @@ use bytes::Bytes;
 use hpm_bridge::{
     ACROSS_V3_SPOKEPOOL_BASE, ACROSS_V3_SPOKEPOOL_ETH, ApprovePostAsyncRequest,
     ArrivalCheckOutcome, ArrivalProtocolProbe, ArrivalScanWindow, ArrivalVerificationRequest,
-    ArrivalVerifier, BridgeAdapter, BridgeBuildParams, BridgeError, BridgeLatencyClass, BridgeMask,
-    BridgeProtocol, BridgeQuoteRequest, CCTP_V2_MESSAGE_TRANSMITTER, CCTP_V2_TOKEN_MESSENGER,
-    CURRENT_SAGA_SCHEMA_VERSION, CctpRelayMode, CctpTransferSpeed, ConfirmationPolicy,
-    CreateSagaRequest, CrossChainSagaStore, HyperlaneCorridorContracts,
-    L2_TO_L2_CROSS_DOMAIN_MESSENGER_PREDEPLOY, OP_L2_CROSS_DOMAIN_MESSENGER_PREDEPLOY,
-    OP_L2_STANDARD_BRIDGE_PREDEPLOY, OP_STACK_SEVEN_DAY_CHALLENGE_SECS, PreAsyncDecision,
-    PreAsyncEligibilityChecks, PreconditionStatus, RELAY_ROUTER, RefundCheckOutcome,
-    RefundSemantics, RefundVerificationRequest, ReservationCasOutcome, STARGATE_V2_USDC_BASE,
+    ArrivalVerifier, BatchClaimVerificationError, BridgeAdapter, BridgeBuildParams, BridgeError,
+    BridgeLatencyClass, BridgeMask, BridgeProtocol, BridgeQuoteRequest,
+    CCTP_V2_MESSAGE_TRANSMITTER, CCTP_V2_TOKEN_MESSENGER, CURRENT_SAGA_SCHEMA_VERSION,
+    CctpRelayMode, CctpTransferSpeed, ConfirmationPolicy, CreateSagaRequest, CrossChainSagaStore,
+    HyperlaneCorridorContracts, L2_TO_L2_CROSS_DOMAIN_MESSENGER_PREDEPLOY,
+    OP_L2_CROSS_DOMAIN_MESSENGER_PREDEPLOY, OP_L2_STANDARD_BRIDGE_PREDEPLOY,
+    OP_STACK_SEVEN_DAY_CHALLENGE_SECS, PreAsyncDecision, PreAsyncEligibilityChecks,
+    PreconditionStatus, RELAY_ROUTER, RefundCheckOutcome, RefundSemantics,
+    RefundVerificationRequest, ReservationCasOutcome, STARGATE_V2_USDC_BASE,
     SUPERCHAIN_TOKEN_BRIDGE_PREDEPLOY, SagaState, SourceBridgeCorrelationId, SourceBroadcastRecord,
-    StargateTransportMode, VerifiedArrival, VerifiedSourceConfirmation, canonical_wrapped_native,
-    ccip_chain_selector, cctp_domain, compute_relay_erc20_v3_data_hash,
-    encode_cctp_v2_receive_message, encode_cctp_v2_used_nonces, encode_erc20_transfer,
-    evaluate_pre_async_admission, hyperlane_domain, layerzero_eid, net_chain_local_bridge_demand,
-    select_best_bridge_quote, validate_arrival_request_against_saga,
+    StargateTransportMode, SubmissionClaimVerificationQuery, VerifiedArrival,
+    VerifiedSourceConfirmation, canonical_wrapped_native, ccip_chain_selector, cctp_domain,
+    compute_relay_erc20_v3_data_hash, encode_cctp_v2_receive_message, encode_cctp_v2_used_nonces,
+    encode_erc20_transfer, evaluate_pre_async_admission, hyperlane_domain, layerzero_eid,
+    net_chain_local_bridge_demand, select_best_bridge_quote, validate_arrival_request_against_saga,
 };
 use hpm_domain::{
     AssetId, AssetKind, AsyncExecutionStrategy, BlockRef, BorrowAuthority, BoundaryId, Bps, Chain,
@@ -47,12 +50,15 @@ use hpm_sim::{
     SimulationBlockMode, SimulationRequest, Simulator, TrackedBalanceQuery, WitnessMissPolicy,
 };
 use proptest::prelude::*;
-use redb::{Database as RedbDatabase, ReadableTable, TableDefinition};
+use redb::{
+    Database as RedbDatabase, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    TableDefinition,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Barrier, Mutex as AsyncMutex};
 use url::Url;
 
 const USDC_ETH: Address = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
@@ -7554,4 +7560,1170 @@ async fn w7_cctp_nonzero_nonce_requires_canonical_deposit_for_burn_and_body_pari
         conf.source_bridge_id(),
         SourceBridgeCorrelationId::CctpMessageNonce(nonce)
     );
+}
+
+// ============================================================================
+// #16, #80, #36: Relay Inverted Scan, Concurrent CCIP Scans, Secondary Indexes
+// ============================================================================
+
+fn parse_hex_u64(raw: Option<&Value>) -> u64 {
+    raw.and_then(Value::as_str)
+        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(0)
+}
+
+fn filter_strict_mock_logs(logs: &[Value], params: &[Value]) -> Vec<Value> {
+    let filter = params.first().cloned().unwrap_or_else(|| json!({}));
+    let from_blk = parse_hex_u64(filter.get("fromBlock"));
+    let to_blk = filter
+        .get("toBlock")
+        .map_or(u64::MAX, |v| parse_hex_u64(Some(v)));
+    let topic_filters = filter.get("topics").and_then(Value::as_array);
+    filter_mock_logs(logs, params)
+        .into_iter()
+        .filter(|log| {
+            let blk = parse_hex_u64(log.get("blockNumber"));
+            if blk < from_blk || blk > to_blk {
+                return false;
+            }
+            let Some(tfilters) = topic_filters else {
+                return true;
+            };
+            let log_topics = log
+                .get("topics")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            tfilters.iter().enumerate().all(|(idx, tf)| {
+                if tf.is_null() {
+                    return true;
+                }
+                let Some(actual) = log_topics.get(idx).and_then(Value::as_str) else {
+                    return false;
+                };
+                if let Some(one) = tf.as_str() {
+                    return actual.eq_ignore_ascii_case(one);
+                }
+                tf.as_array().is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .any(|cand| actual.eq_ignore_ascii_case(cand))
+                })
+            })
+        })
+        .collect()
+}
+
+struct CountingLogRpcState {
+    inner: MockBridgeRpcState,
+    get_logs_calls: Vec<(String, u64, u64)>,
+}
+
+async fn spawn_counting_log_mock_rpc(
+    state: Arc<AsyncMutex<CountingLogRpcState>>,
+) -> Result<Url, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind failed: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr failed: {e}"))?;
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65_536];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+                let id = parsed.get("id").cloned().unwrap_or_else(|| json!(1));
+                let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                let params = parsed
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+
+                let resp = if method == "eth_getLogs" {
+                    let mut guard = st.lock().await;
+                    let filter = params.first().cloned().unwrap_or_else(|| json!({}));
+                    let addr_str = filter
+                        .get("address")
+                        .and_then(|v| {
+                            v.as_str().map(str::to_ascii_lowercase).or_else(|| {
+                                v.as_array()
+                                    .and_then(|a| a.first())
+                                    .and_then(Value::as_str)
+                                    .map(str::to_ascii_lowercase)
+                            })
+                        })
+                        .unwrap_or_default();
+                    let from_b = parse_hex_u64(filter.get("fromBlock"));
+                    let to_b = parse_hex_u64(filter.get("toBlock"));
+                    guard.get_logs_calls.push((addr_str, from_b, to_b));
+                    let filtered = filter_strict_mock_logs(&guard.inner.logs, &params);
+                    json!({ "jsonrpc": "2.0", "id": id, "result": filtered })
+                } else {
+                    let inner_snapshot = {
+                        let g = st.lock().await;
+                        MockBridgeRpcState {
+                            finalized_number: g.inner.finalized_number,
+                            safe_number: g.inner.safe_number,
+                            block_hashes: g.inner.block_hashes.clone(),
+                            logs: Vec::new(),
+                            eth_call_responses: g.inner.eth_call_responses.clone(),
+                            receipts: g.inner.receipts.clone(),
+                        }
+                    };
+                    let tmp = AsyncMutex::new(inner_snapshot);
+                    handle_bridge_rpc_call(method, &params, &id, &tmp).await
+                };
+                let payload = resp.to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+    Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).map_err(|e| e.to_string())
+}
+
+fn build_p8_16_initial_state(
+    blk_base: u64,
+    delivered: U256,
+) -> Result<CountingLogRpcState, String> {
+    let mut inner = finalized_mock_state(blk_base + 20, B256::repeat_byte(0x99), delivered);
+    for offset in 0u64..=20u64 {
+        let tag = u8::try_from(offset).unwrap_or(0).wrapping_add(0x10);
+        inner
+            .block_hashes
+            .insert(blk_base + offset, B256::repeat_byte(tag));
+    }
+    // Seed 30 unrelated Relay router logs across 15 blocks + unrelated ERC-20 transfer.
+    for offset in 0u64..15u64 {
+        let blk = blk_base + offset;
+        let blk_hash = inner
+            .block_hashes
+            .get(&blk)
+            .copied()
+            .ok_or_else(|| "missing seeded hash".to_owned())?;
+        for i in 0u64..2u64 {
+            let tag = u8::try_from(offset * 2 + i).unwrap_or(0).wrapping_add(0x40);
+            inner.logs.push(relay_solver_v2_erc20_log(
+                USDC_BASE,
+                Address::repeat_byte(0x77),
+                B256::repeat_byte(tag),
+                delivered,
+                blk_hash,
+                blk,
+                B256::repeat_byte(tag),
+                i,
+            ));
+        }
+    }
+    let blk1_hash = inner
+        .block_hashes
+        .get(&(blk_base + 1))
+        .copied()
+        .ok_or_else(|| "missing blk+1 hash".to_owned())?;
+    inner.logs.push(erc20_transfer_log(
+        Address::repeat_byte(0x88),
+        TEST_RECIPIENT,
+        delivered,
+        blk1_hash,
+        blk_base + 1,
+        B256::repeat_byte(0xEE),
+        0,
+    ));
+    Ok(CountingLogRpcState {
+        inner,
+        get_logs_calls: Vec::new(),
+    })
+}
+
+fn append_p8_16_candidate_transfers(
+    g: &mut CountingLogRpcState,
+    blk_base: u64,
+    delivered: U256,
+    req_other: B256,
+    req_target: B256,
+    req_later: B256,
+) -> Result<(), String> {
+    let blk3 = blk_base + 3;
+    let hash3 = g
+        .inner
+        .block_hashes
+        .get(&blk3)
+        .copied()
+        .ok_or_else(|| "missing hash3".to_owned())?;
+    let blk7 = blk_base + 7;
+    let hash7 = g
+        .inner
+        .block_hashes
+        .get(&blk7)
+        .copied()
+        .ok_or_else(|| "missing hash7".to_owned())?;
+    let (tx_a, tx_b, tx_c) = (
+        B256::repeat_byte(0xC1),
+        B256::repeat_byte(0xC2),
+        B256::repeat_byte(0xC3),
+    );
+    g.inner.logs.extend([
+        erc20_transfer_log(
+            RELAY_ROUTER,
+            TEST_RECIPIENT,
+            delivered,
+            hash3,
+            blk3,
+            tx_a,
+            10,
+        ),
+        relay_solver_v2_erc20_log(
+            USDC_BASE,
+            TEST_RECIPIENT,
+            req_other,
+            delivered,
+            hash3,
+            blk3,
+            tx_a,
+            11,
+        ),
+        erc20_transfer_log(
+            RELAY_ROUTER,
+            TEST_RECIPIENT,
+            delivered,
+            hash3,
+            blk3,
+            tx_b,
+            12,
+        ),
+        relay_solver_v3_erc20_log(
+            USDC_BASE,
+            TEST_RECIPIENT,
+            req_target,
+            delivered,
+            hash3,
+            blk3,
+            tx_b,
+            13,
+        ),
+        erc20_transfer_log(
+            RELAY_ROUTER,
+            TEST_RECIPIENT,
+            delivered,
+            hash7,
+            blk7,
+            tx_c,
+            20,
+        ),
+        relay_solver_v2_erc20_log(
+            USDC_BASE,
+            TEST_RECIPIENT,
+            req_later,
+            delivered,
+            hash7,
+            blk7,
+            tx_c,
+            21,
+        ),
+    ]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn p8_16_relay_erc20_inverts_scan_to_one_rpc_when_no_transfer_and_dedups_candidate_blocks() {
+    let blk_base = 4_000u64;
+    let delivered = U256::from(2_000_000u64);
+    let (req_target, req_other, req_later) = (
+        B256::repeat_byte(0xA1),
+        B256::repeat_byte(0xA2),
+        B256::repeat_byte(0xA3),
+    );
+
+    let initial_state = build_p8_16_initial_state(blk_base, delivered).expect("init state");
+    let state = Arc::new(AsyncMutex::new(initial_state));
+    let url = spawn_counting_log_mock_rpc(Arc::clone(&state))
+        .await
+        .expect("spawn counting rpc");
+    let erpc = build_bridge_erpc(Chain::Base, url).expect("erpc");
+    let verifier = ArrivalVerifier::new(&erpc);
+    let window = ArrivalScanWindow {
+        from_block: blk_base,
+        to_block: blk_base + 20,
+        policy: ConfirmationPolicy::Finalized,
+    };
+    let (probe_target, _) = relay_test_requests(delivered, req_target);
+    let (probe_later, _) = relay_test_requests(delivered, req_later);
+
+    // 1. ZERO matching ERC-20 transfers across 20 blocks with 30 router logs -> strictly 1 eth_getLogs call!
+    assert_eq!(
+        verifier
+            .verify_arrival(&probe_target, &window)
+            .await
+            .expect("pending"),
+        ArrivalCheckOutcome::Pending
+    );
+    {
+        let calls = &state.lock().await.get_logs_calls;
+        assert_eq!(
+            calls.len(),
+            1,
+            "inverted Relay ERC-20 scan must fire strictly 1 eth_getLogs RPC when no transfer matches"
+        );
+        let first = calls.first().expect("one call");
+        assert_eq!(first.0, format!("{USDC_BASE:#x}").to_ascii_lowercase());
+        assert_eq!((first.1, first.2), (blk_base, blk_base + 20));
+    }
+
+    // 2. Two transfers in same block (blk_base + 3) + one in (blk_base + 7):
+    //    matching req_target fires strictly 2 eth_getLogs calls (1 token + 1 deduplicated router block).
+    {
+        let mut g = state.lock().await;
+        g.get_logs_calls.clear();
+        append_p8_16_candidate_transfers(
+            &mut g, blk_base, delivered, req_other, req_target, req_later,
+        )
+        .expect("append candidate transfers");
+    }
+    assert!(matches!(
+        verifier
+            .verify_arrival(&probe_target, &window)
+            .await
+            .expect("target finalized"),
+        ArrivalCheckOutcome::Finalized(ref arr) if arr.delivered_amount() == delivered
+    ));
+    {
+        let calls = &state.lock().await.get_logs_calls;
+        assert_eq!(
+            calls.len(),
+            2,
+            "two transfers in same block must deduplicate to strictly 1 token scan + 1 router block scan"
+        );
+        let second = calls.get(1).expect("router call");
+        assert_eq!(second.0, format!("{RELAY_ROUTER:#x}").to_ascii_lowercase());
+        assert_eq!((second.1, second.2), (blk_base + 3, blk_base + 3));
+    }
+
+    // 3. Matching req_later in blk_base + 7 scans token window once + deduplicated blk3 + blk7 (3 calls total).
+    state.lock().await.get_logs_calls.clear();
+    assert!(matches!(
+        verifier
+            .verify_arrival(&probe_later, &window)
+            .await
+            .expect("later finalized"),
+        ArrivalCheckOutcome::Finalized(ref arr) if arr.delivered_amount() == delivered
+    ));
+    assert_eq!(
+        state.lock().await.get_logs_calls.len(),
+        3,
+        "matching transfer in second candidate block scans strictly 1 token + 2 unique router blocks"
+    );
+}
+
+async fn spawn_ccip_barrier_mock_rpc(
+    state: Arc<AsyncMutex<MockBridgeRpcState>>,
+    max_in_flight: Arc<AtomicUsize>,
+    v15_topic: String,
+    v16_topic: String,
+) -> Result<Url, String> {
+    let barrier = Arc::new(Barrier::new(2));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind failed: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("addr failed: {e}"))?
+        .port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let (st, bar, cur, mx) = (
+                Arc::clone(&state),
+                Arc::clone(&barrier),
+                Arc::clone(&in_flight),
+                Arc::clone(&max_in_flight),
+            );
+            let (t15, t16) = (v15_topic.clone(), v16_topic.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65_536];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+                let id = parsed.get("id").cloned().unwrap_or_else(|| json!(1));
+                let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                let params = parsed
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+
+                let is_ccip_version_scan = method == "eth_getLogs"
+                    && params
+                        .first()
+                        .and_then(|f| f.get("topics"))
+                        .and_then(Value::as_array)
+                        .and_then(|t| t.first())
+                        .and_then(Value::as_str)
+                        .is_some_and(|t0| {
+                            t0.eq_ignore_ascii_case(&t15) || t0.eq_ignore_ascii_case(&t16)
+                        });
+
+                let resp = if is_ccip_version_scan {
+                    let active = cur.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                    let _ = mx.fetch_max(active, Ordering::SeqCst);
+                    let waited = tokio::time::timeout(Duration::from_secs(3), bar.wait()).await;
+                    let _ = cur.fetch_sub(1, Ordering::SeqCst);
+                    if waited.is_err() {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "CCIP v1.5 and v1.6 scans were NOT concurrent" }
+                        })
+                    } else {
+                        let logs = filter_strict_mock_logs(&st.lock().await.logs, &params);
+                        json!({ "jsonrpc": "2.0", "id": id, "result": logs })
+                    }
+                } else {
+                    handle_bridge_rpc_call(method, &params, &id, &st).await
+                };
+                let payload = resp.to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+    Url::parse(&format!("http://127.0.0.1:{port}/")).map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn p8_80_ccip_v15_and_v16_log_scans_execute_concurrently() {
+    let (blk_num, blk_hash, tx_hash, msg_id) = (
+        5_100u64,
+        B256::repeat_byte(0x5B),
+        B256::repeat_byte(0x5C),
+        B256::repeat_byte(0x5D),
+    );
+    let off_ramp = address!("8888888888888888888888888888888888888888");
+    let delivered = U256::from(7_500_000u64);
+
+    let ccip_v16 = ccip_v16_ev::ExecutionStateChanged {
+        sourceChainSelector: ccip_chain_selector(Chain::EthereumMainnet),
+        sequenceNumber: 42,
+        messageId: msg_id,
+        messageHash: B256::repeat_byte(0x5E),
+        state: 2,
+        returnData: AlloyBytes::new(),
+        gasUsed: U256::from(150_000u64),
+    }
+    .encode_log_data();
+
+    let mut base_state = finalized_mock_state(blk_num, blk_hash, delivered);
+    base_state.logs.extend([
+        erc20_transfer_log(
+            off_ramp,
+            TEST_RECIPIENT,
+            delivered,
+            blk_hash,
+            blk_num,
+            tx_hash,
+            2,
+        ),
+        make_rpc_log(
+            off_ramp,
+            ccip_v16.topics(),
+            ccip_v16.data.as_ref(),
+            blk_hash,
+            blk_num,
+            tx_hash,
+            3,
+        ),
+    ]);
+
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let url = spawn_ccip_barrier_mock_rpc(
+        Arc::new(AsyncMutex::new(base_state)),
+        Arc::clone(&max_in_flight),
+        format!("{:#x}", hpm_bridge::ccip_execution_state_changed_topic()),
+        format!(
+            "{:#x}",
+            hpm_bridge::ccip_v16_execution_state_changed_topic()
+        ),
+    )
+    .await
+    .expect("spawn barrier rpc");
+    let erpc = build_bridge_erpc(Chain::Base, url).expect("erpc");
+    let verifier = ArrivalVerifier::new(&erpc);
+    let req = ArrivalVerificationRequest {
+        src_chain: Chain::EthereumMainnet,
+        dst_chain: Chain::Base,
+        dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+        recipient: TEST_RECIPIENT,
+        min_amount_out: delivered,
+        probe: ArrivalProtocolProbe::ChainlinkCcip {
+            off_ramp,
+            message_id: msg_id,
+        },
+    };
+    let window = ArrivalScanWindow {
+        from_block: blk_num,
+        to_block: blk_num + 5,
+        policy: ConfirmationPolicy::Finalized,
+    };
+
+    let outcome = verifier
+        .verify_arrival(&req, &window)
+        .await
+        .expect("concurrent CCIP v1.5 + v1.6 barrier passed");
+    assert!(matches!(
+        outcome,
+        ArrivalCheckOutcome::Finalized(ref arr) if arr.delivered_amount() == delivered
+    ));
+    assert_eq!(
+        max_in_flight.load(Ordering::SeqCst),
+        2,
+        "CCIP v1.5 and v1.6 eth_getLogs calls must be simultaneously in flight"
+    );
+}
+
+fn seed_terminal_source_failed_saga(
+    store: &CrossChainSagaStore,
+    idx: u32,
+    boundary_id: BoundaryId,
+) -> Result<B256, String> {
+    let mut id_bytes = [0u8; 32];
+    id_bytes
+        .get_mut(0..4)
+        .ok_or_else(|| "slice".to_owned())?
+        .copy_from_slice(&idx.to_be_bytes());
+    if let Some(last) = id_bytes.get_mut(31) {
+        *last = 0xAA;
+    }
+    let saga_id = B256::from(id_bytes);
+    let _ = store
+        .create_saga(CreateSagaRequest {
+            saga_id,
+            boundary_id,
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender: TEST_SENDER,
+            recipient: TEST_RECIPIENT,
+            expected_src_emitter: ACROSS_V3_SPOKEPOOL_ETH,
+            expected_dst_asset: AssetId::erc20(Chain::Base, USDC_BASE),
+            expected_dst_emitter: ACROSS_V3_SPOKEPOOL_BASE,
+            expected_source_bridge_id: None,
+            amount_in: U256::from(10_000_000u64),
+            min_amount_out: U256::from(9_900_000u64),
+            fill_deadline_unix_secs: 2_000,
+            sla_timeout_unix_secs: 2_500,
+            now_unix_secs: 1_000,
+        })
+        .map_err(|e| e.to_string())?;
+    let _ = store
+        .record_source_broadcasted(
+            saga_id,
+            SourceBroadcastRecord {
+                source_exec_id: ExecutionId(saga_id),
+                source_nonce_lease_digest: saga_id,
+                source_tx_hash: saga_id,
+                approval_expires_at_unix_secs: 2_000,
+                now_unix_secs: 1_010,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let _ = store
+        .record_source_failed(saga_id, "historical source tx reverted", 1_020)
+        .map_err(|e| e.to_string())?;
+    Ok(saga_id)
+}
+
+async fn assert_saga_manual_relay_and_reserve_index_sync(
+    rpc: &SagaTestRpc,
+    store: &CrossChainSagaStore,
+) -> Result<B256, String> {
+    let saga_id = rpc
+        .create_and_confirm_saga(
+            store,
+            10,
+            BridgeProtocol::AcrossV3,
+            AsyncExecutionStrategy::ParallelPreAsync,
+        )
+        .await?;
+    assert_eq!(
+        store.list_active_sagas().map_err(|e| e.to_string())?.len(),
+        1,
+        "newly confirmed saga must appear in active_sagas_index"
+    );
+    store.verify_store_invariants().map_err(|e| e.to_string())?;
+
+    let _ = store
+        .record_needs_manual_relay(saga_id, "temporary relayer stall", 1_050)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        store.list_active_sagas().map_err(|e| e.to_string())?.len(),
+        0,
+        "NeedsManualRelay must leave active_sagas_index"
+    );
+    store.verify_store_invariants().map_err(|e| e.to_string())?;
+
+    let arrival = rpc
+        .mint_arrival(
+            default_corr_for(BridgeProtocol::AcrossV3, 10),
+            63_900_000,
+            B256::repeat_byte(0xD1),
+            B256::repeat_byte(0xD2),
+            0,
+            U256::from(9_950_000u64),
+            ArrivalTestFinality::Finalized,
+        )
+        .await?;
+    assert!(
+        matches!(
+            store
+                .finalize_and_reserve_credit(saga_id, &arrival, 1_100)
+                .map_err(|e| e.to_string())?,
+            ReservationCasOutcome::Reserved(_)
+        ),
+        "NeedsManualRelay saga must reserve credit on finalized arrival"
+    );
+    assert_eq!(
+        store.list_active_sagas().map_err(|e| e.to_string())?.len(),
+        1,
+        "NeedsManualRelay -> CreditReserved must re-insert into active_sagas_index"
+    );
+    store.verify_store_invariants().map_err(|e| e.to_string())?;
+    Ok(saga_id)
+}
+
+async fn assert_saga_hold_reapprove_and_settle_index_sync(
+    rpc: &SagaTestRpc,
+    store: &CrossChainSagaStore,
+    saga_id: B256,
+) -> Result<(), String> {
+    let spend = U256::from(9_900_000u64);
+    let wave = mint_bridge_wave_bundle(TEST_RECIPIENT, spend, 10, 1)?;
+    let exec_id = wave.attestation.execution_id();
+    let _ = store
+        .approve_post_async(ApprovePostAsyncRequest {
+            saga_id,
+            post_exec_id: exec_id,
+            spend_amt: spend,
+            expires_at_unix_secs: 1_500,
+            now_unix_secs: 1_110,
+        })
+        .map_err(|e| e.to_string())?;
+    let _ = store
+        .verify_live_post_async_boundary(BoundaryId(10), exec_id, spend, 1_115)
+        .map_err(|e| e.to_string())?;
+
+    let _ = store
+        .enter_recoverable_custody_hold(saga_id, "hold before re-approve", 1_120)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        store.list_active_sagas().map_err(|e| e.to_string())?.len(),
+        0,
+        "RecoverableCustodyHold must leave active_sagas_index"
+    );
+    assert!(
+        store
+            .verify_live_post_async_boundary(BoundaryId(10), exec_id, spend, 1_125)
+            .is_err(),
+        "held saga must not be returned by boundary index"
+    );
+    store.verify_store_invariants().map_err(|e| e.to_string())?;
+
+    let _ = store
+        .approve_post_async(ApprovePostAsyncRequest {
+            saga_id,
+            post_exec_id: exec_id,
+            spend_amt: spend,
+            expires_at_unix_secs: 1_600,
+            now_unix_secs: 1_130,
+        })
+        .map_err(|e| e.to_string())?;
+    let claim = store
+        .acquire_submission_claim(BoundaryId(10), &wave.attestation, 1_135)
+        .map_err(|e| e.to_string())?;
+    rpc.register_dest_receipt(
+        wave.tx_hash,
+        63_900_010,
+        B256::repeat_byte(0xD3),
+        wave.sender,
+        ReceiptStatusHex::Succeeded,
+    )
+    .await;
+    store
+        .bind_submission_claim_envelopes(&claim, &wave.bundle, &wave.signed_raw_txs, 1_140)
+        .map_err(|e| e.to_string())?;
+    let settled = store
+        .verify_and_commit_post_async_settled(saga_id, claim.claim_id(), &rpc.erpc, 1_150)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        settled.state,
+        SagaState::Settled,
+        "post-async settlement must transition saga to Settled"
+    );
+    assert_eq!(
+        store.list_active_sagas().map_err(|e| e.to_string())?.len(),
+        0,
+        "Settled saga must be evicted from active_sagas_index"
+    );
+    store.verify_store_invariants().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+struct RawIndexSnapshot {
+    sagas_len: u64,
+    active_len: u64,
+    by_boundary_len: u64,
+    index_version: Option<u64>,
+    indexed_count: Option<u64>,
+}
+
+fn read_raw_index_snapshot_and_wipe_for_backfill(
+    db_path: &Path,
+) -> Result<RawIndexSnapshot, String> {
+    const BY_BOUNDARY_TBL: TableDefinition<'_, (u32, [u8; 32]), u8> =
+        TableDefinition::new("saga_by_boundary");
+    const ACTIVE_TBL: TableDefinition<'_, &[u8; 32], ()> =
+        TableDefinition::new("active_sagas_index");
+    const META_TBL: TableDefinition<'_, &str, u64> = TableDefinition::new("saga_meta");
+    const SAGAS_TBL: TableDefinition<'_, &[u8; 32], &[u8]> = TableDefinition::new("bridge_sagas");
+
+    let db = RedbDatabase::open(db_path).map_err(|e| e.to_string())?;
+    let rtxn = db.begin_read().map_err(|e| e.to_string())?;
+    let sagas_len = rtxn
+        .open_table(SAGAS_TBL)
+        .map_err(|e| e.to_string())?
+        .len()
+        .map_err(|e| e.to_string())?;
+    let active_len = rtxn
+        .open_table(ACTIVE_TBL)
+        .map_err(|e| e.to_string())?
+        .len()
+        .map_err(|e| e.to_string())?;
+    let by_boundary_len = rtxn
+        .open_table(BY_BOUNDARY_TBL)
+        .map_err(|e| e.to_string())?
+        .len()
+        .map_err(|e| e.to_string())?;
+    let meta = rtxn.open_table(META_TBL).map_err(|e| e.to_string())?;
+    let index_version = meta
+        .get("secondary_index_version")
+        .map_err(|e| e.to_string())?
+        .map(|v| v.value());
+    let indexed_count = meta
+        .get("indexed_saga_count")
+        .map_err(|e| e.to_string())?
+        .map(|v| v.value());
+    drop(meta);
+    drop(rtxn);
+
+    let wtxn = db.begin_write().map_err(|e| e.to_string())?;
+    let _ = wtxn
+        .delete_table(BY_BOUNDARY_TBL)
+        .map_err(|e| e.to_string())?;
+    let _ = wtxn.delete_table(ACTIVE_TBL).map_err(|e| e.to_string())?;
+    let _ = wtxn.delete_table(META_TBL).map_err(|e| e.to_string())?;
+    wtxn.commit().map_err(|e| e.to_string())?;
+    Ok(RawIndexSnapshot {
+        sagas_len,
+        active_len,
+        by_boundary_len,
+        index_version,
+        indexed_count,
+    })
+}
+
+async fn assert_batch_claim_verification(
+    rpc: &SagaTestRpc,
+    store: &CrossChainSagaStore,
+    wave_42: &MintedBridgeWaveBundle,
+    live_42: B256,
+    claim_42_id: B256,
+    spend: U256,
+) -> Result<(), String> {
+    let exec_42 = wave_42.attestation.execution_id();
+    assert_eq!(
+        store
+            .verify_active_submission_claims_batch(&[], exec_42, 1_135)
+            .map_err(|e| e.to_string())?
+            .len(),
+        0,
+        "empty batch succeeds with zero records"
+    );
+    let live_43 = setup_m2_approved_saga(rpc, store, 43, 63_910_005, exec_42, spend).await?;
+    let claim_43 = store
+        .acquire_submission_claim(BoundaryId(43), &wave_42.attestation, 1_132)
+        .map_err(|e| e.to_string())?;
+
+    let q_42 = SubmissionClaimVerificationQuery {
+        claim_id: claim_42_id,
+        saga_id: live_42,
+        expected_boundary: BoundaryId(42),
+    };
+    let q_43 = SubmissionClaimVerificationQuery {
+        claim_id: claim_43.claim_id(),
+        saga_id: live_43,
+        expected_boundary: BoundaryId(43),
+    };
+    let batch_ok = store
+        .verify_active_submission_claims_batch(&[q_42, q_43], exec_42, 1_135)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        batch_ok.len(),
+        2,
+        "both boundary claims verified in one snapshot"
+    );
+    assert_eq!(
+        batch_ok.first().map(|c| (c.boundary_id, c.saga_id)),
+        Some((BoundaryId(42), live_42)),
+        "batch order preserves first boundary"
+    );
+    assert_eq!(
+        batch_ok.get(1).map(|c| (c.boundary_id, c.saga_id)),
+        Some((BoundaryId(43), live_43)),
+        "batch order preserves second boundary"
+    );
+
+    let bad_q_43 = SubmissionClaimVerificationQuery {
+        claim_id: B256::repeat_byte(0xFF),
+        saga_id: live_43,
+        expected_boundary: BoundaryId(43),
+    };
+    let batch_err: BatchClaimVerificationError =
+        match store.verify_active_submission_claims_batch(&[q_42, bad_q_43], exec_42, 1_135) {
+            Ok(_) => return Err("forged second claim must fail".to_owned()),
+            Err(err) => err,
+        };
+    assert_eq!(
+        batch_err.boundary_id,
+        BoundaryId(43),
+        "batch error reports exact failing boundary_id"
+    );
+    assert!(
+        matches!(*batch_err.error, BridgeError::ApprovalInvalid { .. }),
+        "forged claim returns ApprovalInvalid"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn p8_36_saga_secondary_indexes_lifecycle_backfill_120_terminal_and_batch_claims() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("p8_36_indexes.redb");
+    let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
+    let store = CrossChainSagaStore::open(&db_path).expect("open store");
+
+    // 1. Lifecycle index sync (NeedsManualRelay -> CreditReserved -> Hold -> Re-Approve -> Settled).
+    let lifecycle_id = assert_saga_manual_relay_and_reserve_index_sync(&rpc, &store)
+        .await
+        .expect("manual relay + reserve");
+    assert_saga_hold_reapprove_and_settle_index_sync(&rpc, &store, lifecycle_id)
+        .await
+        .expect("hold + reapprove + settle");
+
+    // 2. Seed 120 historical terminal sagas (60 sharing BoundaryId(42), 60 on distinct boundaries)
+    //    + 1 live PostAsyncApproved saga on BoundaryId(42).
+    for idx in 1u32..=60u32 {
+        let _ = seed_terminal_source_failed_saga(&store, idx, BoundaryId(42))
+            .expect("same-boundary terminal");
+    }
+    for idx in 61u32..=120u32 {
+        let _ = seed_terminal_source_failed_saga(&store, idx, BoundaryId(100 + idx))
+            .expect("distinct-boundary terminal");
+    }
+
+    let spend = U256::from(9_900_000u64);
+    let wave_42 = mint_bridge_wave_bundle(TEST_RECIPIENT, spend, 42, 10).expect("wave 42");
+    let exec_42 = wave_42.attestation.execution_id();
+    let live_42 = setup_m2_approved_saga(&rpc, &store, 42, 63_910_000, exec_42, spend)
+        .await
+        .expect("setup approved 42");
+
+    let active = store.list_active_sagas().expect("list active");
+    assert_eq!(active.len(), 1, "only 1 non-terminal saga among 122 total");
+    assert_eq!(active.first().map(|s| s.saga_id), Some(live_42));
+    assert_eq!(
+        store
+            .verify_live_post_async_boundary(BoundaryId(42), exec_42, spend, 1_120)
+            .expect("verify_live_post_async_boundary")
+            .saga_id,
+        live_42
+    );
+    let claim_42 = store
+        .acquire_submission_claim(BoundaryId(42), &wave_42.attestation, 1_125)
+        .expect("acquire_submission_claim");
+    assert_eq!(claim_42.saga_id(), live_42);
+    store.verify_store_invariants().expect("invariants pass");
+
+    // 3. Verify raw secondary index cardinality == 1, wipe indexes to simulate legacy DB,
+    //    test one-time backfill on open(), then test O(1) read-only reopen.
+    drop(store);
+    let raw = read_raw_index_snapshot_and_wipe_for_backfill(&db_path).expect("raw audit & wipe");
+    assert_eq!(
+        (
+            raw.sagas_len,
+            raw.active_len,
+            raw.by_boundary_len,
+            raw.index_version,
+            raw.indexed_count
+        ),
+        (122, 1, 1, Some(1), Some(122)),
+        "secondary indexes must hold strictly the 1 active saga out of 122 total rows"
+    );
+
+    let backfilled = CrossChainSagaStore::open(&db_path).expect("reopen backfill");
+    backfilled
+        .verify_store_invariants()
+        .expect("backfilled invariants pass");
+    assert_eq!(backfilled.list_active_sagas().expect("active").len(), 1);
+    assert_eq!(
+        backfilled
+            .verify_live_post_async_boundary(BoundaryId(42), exec_42, spend, 1_130)
+            .expect("boundary after backfill")
+            .saga_id,
+        live_42
+    );
+    drop(backfilled);
+
+    let reopened_ro = CrossChainSagaStore::open(&db_path).expect("O(1) reopen");
+    reopened_ro
+        .verify_store_invariants()
+        .expect("reopened invariants pass");
+
+    // 4. Batched single-snapshot claim verification (`verify_active_submission_claims_batch`).
+    assert_batch_claim_verification(
+        &rpc,
+        &reopened_ro,
+        &wave_42,
+        live_42,
+        claim_42.claim_id(),
+        spend,
+    )
+    .await
+    .expect("batch claim verification");
+}
+
+fn simulate_pre_index_manual_relay_to_credit_reserved(
+    db_path: &Path,
+    saga_id: B256,
+) -> Result<(), String> {
+    use hpm_bridge::{ReceiptReservationRecord, SagaRecord};
+
+    const SAGAS_TBL: TableDefinition<'_, &[u8; 32], &[u8]> = TableDefinition::new("bridge_sagas");
+    const RECEIPT_RES_TBL: TableDefinition<'_, &[u8; 32], &[u8]> =
+        TableDefinition::new("receipt_res");
+    const BY_BOUNDARY_TBL: TableDefinition<'_, (u32, [u8; 32]), u8> =
+        TableDefinition::new("saga_by_boundary");
+    const ACTIVE_TBL: TableDefinition<'_, &[u8; 32], ()> =
+        TableDefinition::new("active_sagas_index");
+    const META_TBL: TableDefinition<'_, &str, u64> = TableDefinition::new("saga_meta");
+
+    let receipt_key = B256::repeat_byte(0xC7);
+    let dst_block_hash = B256::repeat_byte(0xD7);
+    let dst_block_number = 63_910_077u64;
+    let delivered = U256::from(9_950_000u64);
+
+    let db = RedbDatabase::open(db_path).map_err(|e| e.to_string())?;
+    let wtxn = db.begin_write().map_err(|e| e.to_string())?;
+    {
+        let mut sagas = wtxn.open_table(SAGAS_TBL).map_err(|e| e.to_string())?;
+        let mut receipts = wtxn
+            .open_table(RECEIPT_RES_TBL)
+            .map_err(|e| e.to_string())?;
+        let active = wtxn.open_table(ACTIVE_TBL).map_err(|e| e.to_string())?;
+        let by_boundary = wtxn
+            .open_table(BY_BOUNDARY_TBL)
+            .map_err(|e| e.to_string())?;
+        let meta = wtxn.open_table(META_TBL).map_err(|e| e.to_string())?;
+
+        if sagas.len().map_err(|e| e.to_string())? != 1 {
+            return Err("bridge_sagas must hold 1 saga before rollback write".to_owned());
+        }
+        if active.len().map_err(|e| e.to_string())? != 0 {
+            return Err("active_sagas_index must be empty for NeedsManualRelay saga".to_owned());
+        }
+        if by_boundary.len().map_err(|e| e.to_string())? != 0 {
+            return Err("saga_by_boundary must be empty for NeedsManualRelay saga".to_owned());
+        }
+        if meta
+            .get("secondary_index_version")
+            .map_err(|e| e.to_string())?
+            .map(|v| v.value())
+            != Some(1)
+        {
+            return Err("secondary_index_version must stay 1 across rollback".to_owned());
+        }
+        if meta
+            .get("indexed_saga_count")
+            .map_err(|e| e.to_string())?
+            .map(|v| v.value())
+            != Some(1)
+        {
+            return Err("indexed_saga_count must stay 1 across rollback".to_owned());
+        }
+
+        let raw_saga = sagas
+            .get(&saga_id.0)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "saga row missing before rollback write".to_owned())?
+            .value()
+            .to_vec();
+        let mut saga: SagaRecord = serde_json::from_slice(&raw_saga).map_err(|e| e.to_string())?;
+        if saga.state != SagaState::NeedsManualRelay {
+            return Err("saga must be in NeedsManualRelay before pre-index transition".to_owned());
+        }
+
+        let res_rec = ReceiptReservationRecord {
+            receipt_key,
+            owner_saga_id: saga_id,
+            claim_count: 1,
+            protocol: BridgeProtocol::AcrossV3,
+            dst_block_hash,
+            dst_block_number,
+            verified_delivered_amount: delivered,
+            reserved_at_unix_secs: 1_100,
+        };
+        let res_bytes = serde_json::to_vec(&res_rec).map_err(|e| e.to_string())?;
+        let _ = receipts
+            .insert(&receipt_key.0, res_bytes.as_slice())
+            .map_err(|e| e.to_string())?;
+
+        saga.state = SagaState::CreditReserved;
+        saga.reserved_receipt_key = Some(receipt_key);
+        saga.reserve_count = 1;
+        saga.verified_delivered_amount = delivered;
+        saga.dst_block_hash = Some(dst_block_hash);
+        saga.dst_block_number = Some(dst_block_number);
+        saga.updated_at_unix_secs = 1_100;
+        let updated_bytes = serde_json::to_vec(&saga).map_err(|e| e.to_string())?;
+        let _ = sagas
+            .insert(&saga_id.0, updated_bytes.as_slice())
+            .map_err(|e| e.to_string())?;
+        if sagas.len().map_err(|e| e.to_string())? != 1 {
+            return Err("primary row count must stay unchanged".to_owned());
+        }
+    }
+    wtxn.commit().map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn saga_reopen_detects_pre_index_writer_state_transition_with_unchanged_row_count() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("c1_07_rollback_drift.redb");
+    let rpc = SagaTestRpc::spawn().await.expect("spawn RPC");
+
+    // 1. Upgrade #1: indexed writer creates a saga and moves it to `NeedsManualRelay`, evicting
+    //    it from `active_sagas_index` and `saga_by_boundary`.
+    let saga_id = {
+        let store = CrossChainSagaStore::open(&db_path).expect("open indexed store");
+        let id = rpc
+            .create_and_confirm_saga(
+                &store,
+                77,
+                BridgeProtocol::AcrossV3,
+                AsyncExecutionStrategy::ParallelPreAsync,
+            )
+            .await
+            .expect("create and confirm saga");
+        let _ = store
+            .record_needs_manual_relay(id, "temporary relayer stall", 1_050)
+            .expect("record NeedsManualRelay");
+        assert!(
+            store.list_active_sagas().expect("active sagas").is_empty(),
+            "NeedsManualRelay saga must be absent from active_sagas_index"
+        );
+        store
+            .verify_store_invariants()
+            .expect("initial indexed invariants");
+        id
+    };
+
+    // 2. Rollback: simulate a pre-index writer transitioning `NeedsManualRelay` -> `CreditReserved`
+    //    in `bridge_sagas` + `receipt_res` WITHOUT changing row count and WITHOUT touching
+    //    `active_sagas_index`, `saga_by_boundary`, or `saga_meta`.
+    simulate_pre_index_manual_relay_to_credit_reserved(&db_path, saga_id)
+        .expect("simulate pre-index state transition");
+
+    // 3. Upgrade #2: reopening MUST detect the primary content fingerprint drift and rebuild
+    //    both secondary indexes so the `CreditReserved` saga is active and indexed by boundary.
+    let reopened = CrossChainSagaStore::open(&db_path).expect("reopen after rollback drift");
+    reopened
+        .verify_store_invariants()
+        .expect("re-indexed store must pass full invariants");
+    let active_after = reopened.list_active_sagas().expect("list active sagas");
+    assert_eq!(
+        active_after.len(),
+        1,
+        "re-indexed active_sagas_index must contain the CreditReserved saga"
+    );
+    assert_eq!(
+        active_after.first().map(|s| s.saga_id),
+        Some(saga_id),
+        "active_sagas_index must point to the migrated saga"
+    );
+    assert_eq!(
+        active_after.first().map(|s| s.state),
+        Some(SagaState::CreditReserved),
+        "re-indexed active saga must report CreditReserved state"
+    );
+
+    // Approving post-async and verifying via boundary index proves `saga_by_boundary` was rebuilt too.
+    let spend = U256::from(9_900_000u64);
+    let wave = mint_bridge_wave_bundle(TEST_RECIPIENT, spend, 77, 1).expect("mint wave");
+    let exec_id = wave.attestation.execution_id();
+    let _ = reopened
+        .approve_post_async(ApprovePostAsyncRequest {
+            saga_id,
+            post_exec_id: exec_id,
+            spend_amt: spend,
+            expires_at_unix_secs: 1_500,
+            now_unix_secs: 1_110,
+        })
+        .expect("approve post-async after re-index");
+    assert_eq!(
+        reopened
+            .verify_live_post_async_boundary(BoundaryId(77), exec_id, spend, 1_120)
+            .expect("boundary index lookup after re-index")
+            .saga_id,
+        saga_id,
+        "rebuilt saga_by_boundary index must match the approved saga"
+    );
+    reopened
+        .verify_store_invariants()
+        .expect("invariants pass after post-async approval");
+    drop(reopened);
+
+    // Subsequent reopen remains consistent on the read-only fast path.
+    let reopened_again = CrossChainSagaStore::open(&db_path).expect("clean second reopen");
+    reopened_again
+        .verify_store_invariants()
+        .expect("second reopen invariants pass");
 }

@@ -6,10 +6,15 @@
 
 use std::collections::BTreeSet;
 
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256};
 use bytes::Bytes;
-use hpm_domain::{AtomicBundle, BoundaryId, CanonicalWriter, ExecutionId, SimulationCertificate};
-use hpm_execution_ir::{LoweredBundle, LoweredPayload};
+use hpm_domain::{
+    AtomicBundle, BoundaryId, CanonicalWriter, ExecutionId, ExecutionTarget, MakinaDialect,
+    SimulationCertificate,
+};
+use hpm_execution_ir::{
+    LoweredBundle, LoweredPayload, MakinaCaliberDispatch, MakinaCaliberEntrypoint, SealedCodePin,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{LoweringError, LoweringWarning};
@@ -106,8 +111,7 @@ pub fn compute_policy_proof_hash(
             pin.write_canonical(&mut w);
         }
     } else {
-        let mut pin_refs: Vec<&hpm_execution_ir::SealedCodePin> =
-            bundle.sealed_code_pins.iter().collect();
+        let mut pin_refs: Vec<&SealedCodePin> = bundle.sealed_code_pins.iter().collect();
         pin_refs.sort_unstable();
         for pin in pin_refs {
             pin.write_canonical(&mut w);
@@ -169,6 +173,366 @@ pub fn compute_approval_digest(
     w.finalize()
 }
 
+/// Computes `(execution_id, calldata_hash, policy_proof_hash)` in a single pass.
+///
+/// Updates all canonical BLAKE3 writers in one traversal of `bundle.transactions`,
+/// `bundle.sealed_code_pins`, and `bundle.payload`, preserving exact bit-for-bit parity with
+/// [`LoweredBundle::compute_execution_id`], [`LoweredBundle::calldata_hash`], and
+/// [`compute_policy_proof_hash`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass canonical BLAKE3 commitment updating execution, payload, tx, and policy writers together"
+)]
+#[must_use]
+pub fn compute_seal_digests(
+    bundle: &LoweredBundle,
+    required_boundaries: &[BoundaryId],
+) -> (ExecutionId, B256, B256) {
+    let mut exec_w = CanonicalWriter::new("hpm.dev/v1/execution-artifact");
+    exec_w
+        .write_u32(bundle.bundle_id)
+        .write_b256(bundle.program_id.0)
+        .write_u16(bundle.wave)
+        .write_u64(bundle.chain.chain_id().0);
+
+    match bundle.target {
+        ExecutionTarget::Weiroll => {
+            exec_w.write_u8(0);
+        }
+        ExecutionTarget::Makina { dialect } => {
+            exec_w.write_u8(1).write_u8(makina_dialect_tag(dialect));
+        }
+        ExecutionTarget::Multicall3 => {
+            exec_w.write_u8(2);
+        }
+        ExecutionTarget::RawCalldata => {
+            exec_w.write_u8(3);
+        }
+    }
+
+    exec_w
+        .write_address(bundle.sender)
+        .write_address(bundle.executor)
+        .write_address(bundle.target_address)
+        .write_u256(bundle.native_value)
+        .write_u64(bundle.nonce)
+        .write_u128(bundle.max_fee_per_gas)
+        .write_u128(bundle.max_priority_fee_per_gas)
+        .write_u64(bundle.gas_limit)
+        .write_u64(bundle.block_ref.chain.chain_id().0)
+        .write_u64(bundle.block_ref.number)
+        .write_b256(bundle.block_ref.hash)
+        .write_b256(bundle.block_ref.parent_hash)
+        .write_b256(bundle.block_ref.state_root)
+        .write_u64(bundle.block_ref.timestamp)
+        .write_b256(bundle.mandate_hash)
+        .write_u64(bundle.expires_at_unix_secs);
+
+    let codehashes_len = u32::try_from(bundle.verified_codehashes.len()).unwrap_or(u32::MAX);
+    exec_w.write_u32(codehashes_len);
+    for (&addr, &hash) in &bundle.verified_codehashes {
+        exec_w.write_address(addr).write_b256(hash);
+    }
+
+    let impl_hashes_len = u32::try_from(bundle.verified_impl_codehashes.len()).unwrap_or(u32::MAX);
+    exec_w.write_u32(impl_hashes_len);
+    for (&addr, &hash) in &bundle.verified_impl_codehashes {
+        exec_w.write_address(addr).write_b256(hash);
+    }
+
+    // Single pass over `bundle.transactions` updating both `exec_w` and `tx_w`.
+    let mut tx_w = CanonicalWriter::new("hpm.dev/v1/sealed-tx-envelopes");
+    let tx_len = u32::try_from(bundle.transactions.len()).unwrap_or(u32::MAX);
+    tx_w.write_u64(bundle.chain.chain_id().0)
+        .write_address(bundle.sender)
+        .write_u32(tx_len);
+    exec_w.write_u32(tx_len);
+    for tx in &bundle.transactions {
+        tx.write_canonical(&mut exec_w);
+        tx.write_canonical(&mut tx_w);
+    }
+    let transactions_digest = tx_w.finalize();
+
+    // Commit sorted & deduplicated `bundle.required_boundaries` into `exec_w`.
+    if bundle
+        .required_boundaries
+        .windows(2)
+        .all(|pair| matches!(pair, [a, b] if a < b))
+    {
+        exec_w.write_u32(u32::try_from(bundle.required_boundaries.len()).unwrap_or(u32::MAX));
+        for &bid in &bundle.required_boundaries {
+            exec_w.write_u32(bid.0);
+        }
+    } else {
+        let mut boundaries = Vec::with_capacity(bundle.required_boundaries.len());
+        boundaries.extend_from_slice(&bundle.required_boundaries);
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        exec_w.write_u32(u32::try_from(boundaries.len()).unwrap_or(u32::MAX));
+        for &bid in &boundaries {
+            exec_w.write_u32(bid.0);
+        }
+    }
+
+    let mut policy_w = CanonicalWriter::new("hpm.dev/v1/lowering-policy-proof");
+    policy_w
+        .write_b256(bundle.mandate_hash)
+        .write_u64(bundle.expires_at_unix_secs)
+        .write_u32(u32::try_from(required_boundaries.len()).unwrap_or(u32::MAX));
+    for boundary in required_boundaries {
+        policy_w.write_u32(boundary.0);
+    }
+    policy_w.write_b256(transactions_digest);
+
+    policy_w.write_u32(codehashes_len);
+    for (&addr, &hash) in &bundle.verified_codehashes {
+        policy_w.write_address(addr).write_b256(hash);
+    }
+    policy_w.write_u32(impl_hashes_len);
+    for (&addr, &hash) in &bundle.verified_impl_codehashes {
+        policy_w.write_address(addr).write_b256(hash);
+    }
+
+    // Single sortedness check + single pass over `bundle.sealed_code_pins` for both writers.
+    let pins_len = u32::try_from(bundle.sealed_code_pins.len()).unwrap_or(u32::MAX);
+    exec_w.write_u32(pins_len);
+    policy_w.write_u32(pins_len);
+    if bundle
+        .sealed_code_pins
+        .windows(2)
+        .all(|pair| matches!(pair, [a, b] if a <= b))
+    {
+        for pin in &bundle.sealed_code_pins {
+            pin.write_canonical(&mut exec_w);
+            pin.write_canonical(&mut policy_w);
+        }
+    } else {
+        let mut pin_refs: Vec<&SealedCodePin> = bundle.sealed_code_pins.iter().collect();
+        pin_refs.sort_unstable();
+        for pin in pin_refs {
+            pin.write_canonical(&mut exec_w);
+            pin.write_canonical(&mut policy_w);
+        }
+    }
+
+    // Single match over `bundle.postcondition_commitment` for both writers.
+    match &bundle.postcondition_commitment {
+        None => {
+            exec_w.write_u8(0);
+            policy_w.write_u8(0);
+        }
+        Some(pc) => {
+            exec_w.write_u8(1);
+            policy_w.write_u8(1);
+            pc.write_canonical(&mut exec_w);
+            pc.write_canonical(&mut policy_w);
+        }
+    }
+
+    // Single pass over `bundle.payload` updating `exec_w`, `calldata_w`, and `policy_w`.
+    let mut calldata_w = CanonicalWriter::new("hpm.dev/v1/lowered-payload");
+    write_payload_all(&bundle.payload, &mut exec_w, &mut calldata_w, &mut policy_w);
+
+    (
+        ExecutionId(exec_w.finalize()),
+        calldata_w.finalize(),
+        policy_w.finalize(),
+    )
+}
+
+const fn makina_dialect_tag(dialect: MakinaDialect) -> u8 {
+    match dialect {
+        MakinaDialect::MediciV1 => 0,
+        MakinaDialect::MakinaCoreV2 => 1,
+        MakinaDialect::MakinaX => 2,
+    }
+}
+
+fn write_payload_all(
+    payload: &LoweredPayload,
+    exec_w: &mut CanonicalWriter,
+    calldata_w: &mut CanonicalWriter,
+    policy_w: &mut CanonicalWriter,
+) {
+    match payload {
+        LoweredPayload::Weiroll { commands, state } => {
+            exec_w.write_u8(0);
+            calldata_w.write_u8(0);
+            write_weiroll_body_dual(exec_w, calldata_w, commands, state);
+            policy_w.write_u8(0);
+        }
+        LoweredPayload::Makina {
+            dialect,
+            commands,
+            state,
+            checked_bitmap,
+            merkle_leaf,
+            merkle_proof,
+            expected_root,
+            dispatch,
+        } => {
+            let dialect_tag = makina_dialect_tag(*dialect);
+            exec_w.write_u8(1).write_u8(dialect_tag);
+            calldata_w.write_u8(1).write_u8(dialect_tag);
+            write_weiroll_body_dual(exec_w, calldata_w, commands, state);
+            let proof_len = u32::try_from(merkle_proof.len()).unwrap_or(u32::MAX);
+            exec_w
+                .write_u128(*checked_bitmap)
+                .write_b256(*merkle_leaf)
+                .write_b256(*expected_root)
+                .write_u32(proof_len);
+            calldata_w
+                .write_u128(*checked_bitmap)
+                .write_b256(*merkle_leaf)
+                .write_b256(*expected_root)
+                .write_u32(proof_len);
+            policy_w
+                .write_u8(1)
+                .write_u128(*checked_bitmap)
+                .write_b256(*merkle_leaf)
+                .write_b256(*expected_root)
+                .write_u32(proof_len);
+            for &node in merkle_proof {
+                exec_w.write_b256(node);
+                calldata_w.write_b256(node);
+                policy_w.write_b256(node);
+            }
+            if let Some(dispatch) = dispatch {
+                exec_w.write_u8(1);
+                calldata_w.write_u8(1);
+                write_makina_dispatch_dual(exec_w, calldata_w, dispatch);
+            }
+        }
+        LoweredPayload::Multicall3 { calls } => {
+            let len = u32::try_from(calls.len()).unwrap_or(u32::MAX);
+            exec_w.write_u8(2).write_u32(len);
+            calldata_w.write_u8(2).write_u32(len);
+            for call in calls {
+                let allow = u8::from(call.allow_failure);
+                exec_w
+                    .write_address(call.target)
+                    .write_u8(allow)
+                    .write_u256(call.value)
+                    .write_bytes(&call.call_data);
+                calldata_w
+                    .write_address(call.target)
+                    .write_u8(allow)
+                    .write_u256(call.value)
+                    .write_bytes(&call.call_data);
+            }
+            policy_w.write_u8(0);
+        }
+        LoweredPayload::RawCalldata { txs } => {
+            let len = u32::try_from(txs.len()).unwrap_or(u32::MAX);
+            exec_w.write_u8(3).write_u32(len);
+            calldata_w.write_u8(3).write_u32(len);
+            for tx in txs {
+                exec_w
+                    .write_address(tx.to)
+                    .write_u256(tx.value)
+                    .write_bytes(&tx.call_data);
+                calldata_w
+                    .write_address(tx.to)
+                    .write_u256(tx.value)
+                    .write_bytes(&tx.call_data);
+            }
+            policy_w.write_u8(0);
+        }
+    }
+}
+
+fn write_addresses_dual(w1: &mut CanonicalWriter, w2: &mut CanonicalWriter, addresses: &[Address]) {
+    let len = u32::try_from(addresses.len()).unwrap_or(u32::MAX);
+    w1.write_u32(len);
+    w2.write_u32(len);
+    for &address in addresses {
+        w1.write_address(address);
+        w2.write_address(address);
+    }
+}
+
+fn write_weiroll_body_dual(
+    w1: &mut CanonicalWriter,
+    w2: &mut CanonicalWriter,
+    commands: &[B256],
+    state: &[Bytes],
+) {
+    let cmd_len = u32::try_from(commands.len()).unwrap_or(u32::MAX);
+    w1.write_u32(cmd_len);
+    w2.write_u32(cmd_len);
+    for &cmd in commands {
+        w1.write_b256(cmd);
+        w2.write_b256(cmd);
+    }
+    let state_len = u32::try_from(state.len()).unwrap_or(u32::MAX);
+    w1.write_u32(state_len);
+    w2.write_u32(state_len);
+    for slot in state {
+        w1.write_bytes(slot);
+        w2.write_bytes(slot);
+    }
+}
+
+fn write_makina_dispatch_dual(
+    w1: &mut CanonicalWriter,
+    w2: &mut CanonicalWriter,
+    dispatch: &MakinaCaliberDispatch,
+) {
+    let is_debt = u8::from(dispatch.is_debt);
+    w1.write_u256(dispatch.position_id)
+        .write_u8(is_debt)
+        .write_u256(dispatch.group_id);
+    w2.write_u256(dispatch.position_id)
+        .write_u8(is_debt)
+        .write_u256(dispatch.group_id);
+    write_addresses_dual(w1, w2, &dispatch.affected_tokens);
+    write_addresses_dual(w1, w2, &dispatch.position_tokens);
+    let instruction_type = dispatch.entrypoint.instruction_type();
+    w1.write_u8(instruction_type);
+    w2.write_u8(instruction_type);
+    match &dispatch.entrypoint {
+        MakinaCaliberEntrypoint::ManagePosition { paired_accounting } => {
+            if let Some(accounting) = paired_accounting {
+                w1.write_u8(1).write_u256(accounting.group_id);
+                w2.write_u8(1).write_u256(accounting.group_id);
+                write_addresses_dual(w1, w2, &accounting.affected_tokens);
+                write_addresses_dual(w1, w2, &accounting.position_tokens);
+                write_weiroll_body_dual(w1, w2, &accounting.commands, &accounting.state);
+                let proof_len = u32::try_from(accounting.merkle_proof.len()).unwrap_or(u32::MAX);
+                w1.write_u128(accounting.state_bitmap).write_u32(proof_len);
+                w2.write_u128(accounting.state_bitmap).write_u32(proof_len);
+                for &node in &accounting.merkle_proof {
+                    w1.write_b256(node);
+                    w2.write_b256(node);
+                }
+            } else {
+                w1.write_u8(0);
+                w2.write_u8(0);
+            }
+        }
+        MakinaCaliberEntrypoint::AccountForPosition => {}
+        MakinaCaliberEntrypoint::Harvest { swap_orders } => {
+            let orders_len = u32::try_from(swap_orders.len()).unwrap_or(u32::MAX);
+            w1.write_u32(orders_len);
+            w2.write_u32(orders_len);
+            for order in swap_orders {
+                w1.write_u16(order.swapper_id)
+                    .write_bytes(&order.data)
+                    .write_address(order.input_token)
+                    .write_address(order.output_token)
+                    .write_u256(order.input_amount)
+                    .write_u256(order.min_output_amount);
+                w2.write_u16(order.swapper_id)
+                    .write_bytes(&order.data)
+                    .write_address(order.input_token)
+                    .write_address(order.output_token)
+                    .write_u256(order.input_amount)
+                    .write_u256(order.min_output_amount);
+            }
+        }
+    }
+}
+
 /// Seals a concrete [`LoweredBundle`] with its canonical BLAKE3 [`ExecutionId`], `calldata_hash`,
 /// `policy_proof_hash`, and `approval_digest` (committing `encoded_envelope` bytes and required
 /// receipt boundaries).
@@ -179,13 +543,19 @@ pub fn seal_lowered_bundle(
     encoded_envelope: Bytes,
     warnings: Vec<LoweringWarning>,
 ) -> SealedBundle {
-    required_boundaries.extend(bundle.required_boundaries.iter().copied());
+    if !bundle.required_boundaries.is_empty() {
+        required_boundaries.extend(bundle.required_boundaries.iter().copied());
+    }
     required_boundaries.sort_unstable();
     required_boundaries.dedup();
-    bundle.required_boundaries.clone_from(&required_boundaries);
-    let execution_id = bundle.compute_execution_id();
-    let calldata_hash = bundle.calldata_hash();
-    let policy_proof_hash = compute_policy_proof_hash(&bundle, &required_boundaries);
+    if bundle.required_boundaries != required_boundaries {
+        bundle.required_boundaries.clear();
+        bundle
+            .required_boundaries
+            .extend_from_slice(&required_boundaries);
+    }
+    let (execution_id, calldata_hash, policy_proof_hash) =
+        compute_seal_digests(&bundle, &required_boundaries);
     let approval_digest = compute_approval_digest(
         execution_id,
         calldata_hash,
@@ -261,7 +631,14 @@ pub fn verify_sealed_bundle_for_broadcast(
     receipt_status: &BroadcastReceiptStatus,
 ) -> Result<(), LoweringError> {
     sealed.bundle.validate_sealed_invariants()?;
-    verify_execution_id_byte_identity(&sealed.bundle, approved)?;
+    let (candidate_id, recomputed_calldata_hash, recomputed_policy) =
+        compute_seal_digests(&sealed.bundle, &sealed.required_boundaries);
+    if candidate_id != approved {
+        return Err(LoweringError::ExecutionIdMismatch {
+            approved,
+            candidate: candidate_id,
+        });
+    }
 
     if sealed.execution_id != approved {
         return Err(LoweringError::ExecutionIdMismatch {
@@ -276,7 +653,7 @@ pub fn verify_sealed_bundle_for_broadcast(
     ) {
         return Err(LoweringError::ExecutionIdMismatch {
             approved,
-            candidate: sealed.bundle.compute_execution_id(),
+            candidate: candidate_id,
         });
     }
 
@@ -289,23 +666,21 @@ pub fn verify_sealed_bundle_for_broadcast(
     {
         return Err(LoweringError::ExecutionIdMismatch {
             approved,
-            candidate: sealed.bundle.compute_execution_id(),
+            candidate: candidate_id,
         });
     }
 
-    let recomputed_calldata_hash = sealed.bundle.calldata_hash();
     if recomputed_calldata_hash != sealed.calldata_hash {
         return Err(LoweringError::ExecutionIdMismatch {
             approved,
-            candidate: sealed.bundle.compute_execution_id(),
+            candidate: candidate_id,
         });
     }
 
-    let recomputed_policy = compute_policy_proof_hash(&sealed.bundle, &sealed.required_boundaries);
     if recomputed_policy != sealed.policy_proof_hash {
         return Err(LoweringError::ExecutionIdMismatch {
             approved,
-            candidate: sealed.bundle.compute_execution_id(),
+            candidate: candidate_id,
         });
     }
 
@@ -320,7 +695,7 @@ pub fn verify_sealed_bundle_for_broadcast(
     if recomputed_approval != sealed.approval_digest || recomputed_approval != approved_digest {
         return Err(LoweringError::ExecutionIdMismatch {
             approved,
-            candidate: sealed.bundle.compute_execution_id(),
+            candidate: candidate_id,
         });
     }
 
@@ -638,6 +1013,267 @@ pub mod v2 {
             GuardSection::BalanceDelta => 6,
             GuardSection::SnapshotMaxSpend => 7,
             GuardSection::SnapshotBalanceDelta => 8,
+        }
+    }
+}
+
+#[cfg(test)]
+mod single_pass_parity_tests {
+    use std::collections::BTreeMap;
+
+    use alloy_primitives::{Address, B256, U256};
+    use bytes::Bytes;
+    use hpm_domain::{BlockRef, BoundaryId, Chain, ExecutionTarget, MakinaDialect, ProgramId};
+    use hpm_execution_ir::{
+        LoweredBundle, LoweredPayload, MakinaAccountingDispatch, MakinaCaliberDispatch,
+        MakinaCaliberEntrypoint, MakinaDispatchSwapOrder, Multicall3Call, PostConditionCommitment,
+        RawCallTx, SealedCodePin, SealedProxyExpectation, SealedTxEnvelope,
+    };
+
+    use super::{compute_policy_proof_hash, compute_seal_digests};
+
+    fn make_bundle(target: ExecutionTarget, payload: LoweredPayload) -> LoweredBundle {
+        let mut verified_codehashes = BTreeMap::new();
+        verified_codehashes.insert(Address::repeat_byte(0x11), B256::repeat_byte(0xaa));
+        verified_codehashes.insert(Address::repeat_byte(0x22), B256::repeat_byte(0xbb));
+        let mut verified_impl_codehashes = BTreeMap::new();
+        verified_impl_codehashes.insert(Address::repeat_byte(0x33), B256::repeat_byte(0xcc));
+
+        LoweredBundle {
+            bundle_id: 7,
+            program_id: ProgramId(B256::repeat_byte(0x42)),
+            wave: 1,
+            chain: Chain::EthereumMainnet,
+            target,
+            sender: Address::repeat_byte(0x01),
+            executor: Address::repeat_byte(0x02),
+            target_address: Address::repeat_byte(0x03),
+            native_value: U256::from(12345u64),
+            nonce: 9,
+            max_fee_per_gas: 30_000_000_000,
+            max_priority_fee_per_gas: 2_000_000_000,
+            gas_limit: 500_000,
+            block_ref: BlockRef {
+                chain: Chain::EthereumMainnet,
+                number: 22_000_000,
+                hash: B256::repeat_byte(0x10),
+                parent_hash: B256::repeat_byte(0x20),
+                state_root: B256::repeat_byte(0x30),
+                timestamp: 1_795_000_000,
+            },
+            verified_codehashes,
+            verified_impl_codehashes,
+            mandate_hash: B256::repeat_byte(0x77),
+            expires_at_unix_secs: 1_795_000_999,
+            transactions: vec![SealedTxEnvelope {
+                to: Address::repeat_byte(0x03),
+                value: U256::from(12345u64),
+                nonce: 9,
+                data: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03]),
+            }],
+            // Deliberately unsorted with duplicates to cover fallback sorting path.
+            required_boundaries: vec![BoundaryId(5), BoundaryId(2), BoundaryId(5), BoundaryId(1)],
+            // Deliberately unsorted code pins to cover fallback sorting path.
+            sealed_code_pins: vec![
+                SealedCodePin {
+                    address: Address::repeat_byte(0x22),
+                    expected_runtime_codehash: B256::repeat_byte(0xbb),
+                    invoked_selectors: vec![[0xaa, 0xbb, 0xcc, 0xdd]],
+                    proxy: SealedProxyExpectation::None,
+                },
+                SealedCodePin {
+                    address: Address::repeat_byte(0x11),
+                    expected_runtime_codehash: B256::repeat_byte(0xaa),
+                    invoked_selectors: vec![[0x09, 0x5e, 0xa7, 0xb3]],
+                    proxy: SealedProxyExpectation::None,
+                },
+            ],
+            postcondition_commitment: Some(PostConditionCommitment {
+                guard_address: Address::repeat_byte(0x88),
+                mandatory_guard_call_index: 2,
+                checks_digest: B256::repeat_byte(0x99),
+                min_output_check_count: 2,
+                health_check_count: 1,
+                codehash_pin_count: 1,
+            }),
+            payload,
+        }
+    }
+
+    fn sample_makina_payloads() -> Vec<(ExecutionTarget, LoweredPayload)> {
+        vec![
+            (
+                ExecutionTarget::Makina {
+                    dialect: MakinaDialect::MediciV1,
+                },
+                LoweredPayload::Makina {
+                    dialect: MakinaDialect::MediciV1,
+                    commands: vec![B256::repeat_byte(0x33)],
+                    state: vec![Bytes::from_static(&[3u8; 32])],
+                    checked_bitmap: 1u128 << 127,
+                    merkle_leaf: B256::repeat_byte(0x44),
+                    merkle_proof: vec![B256::repeat_byte(0x55), B256::repeat_byte(0x66)],
+                    expected_root: B256::repeat_byte(0x77),
+                    dispatch: None,
+                },
+            ),
+            (
+                ExecutionTarget::Makina {
+                    dialect: MakinaDialect::MakinaCoreV2,
+                },
+                LoweredPayload::Makina {
+                    dialect: MakinaDialect::MakinaCoreV2,
+                    commands: vec![B256::repeat_byte(0x12)],
+                    state: vec![Bytes::from_static(&[4u8; 64])],
+                    checked_bitmap: 0x8000_0000_0000_0000_0000_0000_0000_0000u128,
+                    merkle_leaf: B256::repeat_byte(0x13),
+                    merkle_proof: vec![B256::repeat_byte(0x14)],
+                    expected_root: B256::repeat_byte(0x15),
+                    dispatch: Some(Box::new(MakinaCaliberDispatch {
+                        position_id: U256::from(1u64),
+                        is_debt: true,
+                        group_id: U256::from(2u64),
+                        affected_tokens: vec![Address::repeat_byte(0xa1)],
+                        position_tokens: vec![Address::repeat_byte(0xa2)],
+                        entrypoint: MakinaCaliberEntrypoint::ManagePosition {
+                            paired_accounting: Some(Box::new(MakinaAccountingDispatch {
+                                group_id: U256::from(3u64),
+                                affected_tokens: vec![Address::repeat_byte(0xa3)],
+                                position_tokens: vec![Address::repeat_byte(0xa4)],
+                                commands: vec![B256::repeat_byte(0xa5)],
+                                state: vec![Bytes::from_static(&[9u8; 32])],
+                                state_bitmap: 1u128 << 127,
+                                merkle_proof: vec![B256::repeat_byte(0xa6)],
+                            })),
+                        },
+                    })),
+                },
+            ),
+            (
+                ExecutionTarget::Makina {
+                    dialect: MakinaDialect::MakinaX,
+                },
+                LoweredPayload::Makina {
+                    dialect: MakinaDialect::MakinaX,
+                    commands: vec![B256::repeat_byte(0x21)],
+                    state: vec![Bytes::from_static(&[5u8; 32])],
+                    checked_bitmap: 1u128 << 127,
+                    merkle_leaf: B256::repeat_byte(0x22),
+                    merkle_proof: vec![B256::repeat_byte(0x23)],
+                    expected_root: B256::repeat_byte(0x24),
+                    dispatch: Some(Box::new(MakinaCaliberDispatch {
+                        position_id: U256::from(9u64),
+                        is_debt: false,
+                        group_id: U256::from(10u64),
+                        affected_tokens: vec![],
+                        position_tokens: vec![Address::repeat_byte(0xb1)],
+                        entrypoint: MakinaCaliberEntrypoint::Harvest {
+                            swap_orders: vec![MakinaDispatchSwapOrder {
+                                swapper_id: 4,
+                                data: Bytes::from_static(&[0xaa, 0xbb, 0xcc]),
+                                input_token: Address::repeat_byte(0xb2),
+                                output_token: Address::repeat_byte(0xb3),
+                                input_amount: U256::from(1000u64),
+                                min_output_amount: U256::from(900u64),
+                            }],
+                        },
+                    })),
+                },
+            ),
+        ]
+    }
+
+    fn sample_payloads() -> Vec<(ExecutionTarget, LoweredPayload)> {
+        let mut payloads = vec![
+            (
+                ExecutionTarget::Weiroll,
+                LoweredPayload::Weiroll {
+                    commands: vec![B256::repeat_byte(0x11), B256::repeat_byte(0x22)],
+                    state: vec![
+                        Bytes::from_static(&[1u8; 32]),
+                        Bytes::from_static(&[2u8; 13]),
+                    ],
+                },
+            ),
+            (
+                ExecutionTarget::Multicall3,
+                LoweredPayload::Multicall3 {
+                    calls: vec![
+                        Multicall3Call {
+                            target: Address::repeat_byte(0xc1),
+                            allow_failure: false,
+                            value: U256::ZERO,
+                            call_data: Bytes::from_static(&[0x01, 0x02, 0x03, 0x04]),
+                        },
+                        Multicall3Call {
+                            target: Address::repeat_byte(0xc2),
+                            allow_failure: true,
+                            value: U256::from(77u64),
+                            call_data: Bytes::from_static(&[0x05, 0x06]),
+                        },
+                    ],
+                },
+            ),
+            (
+                ExecutionTarget::RawCalldata,
+                LoweredPayload::RawCalldata {
+                    txs: vec![RawCallTx {
+                        to: Address::repeat_byte(0xd1),
+                        value: U256::from(12345u64),
+                        call_data: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+                    }],
+                },
+            ),
+        ];
+        payloads.extend(sample_makina_payloads());
+        payloads
+    }
+
+    #[test]
+    fn compute_seal_digests_matches_individual_digests_across_all_payloads() {
+        let boundary_arg = [BoundaryId(1), BoundaryId(2), BoundaryId(5)];
+        for (target, payload) in sample_payloads() {
+            let mut bundle = make_bundle(target, payload);
+            let (exec_id, calldata_hash, policy_hash) =
+                compute_seal_digests(&bundle, &boundary_arg);
+            assert_eq!(
+                exec_id,
+                bundle.compute_execution_id(),
+                "single-pass ExecutionId must match LoweredBundle::compute_execution_id for {target:?}"
+            );
+            assert_eq!(
+                calldata_hash,
+                bundle.calldata_hash(),
+                "single-pass calldata_hash must match LoweredBundle::calldata_hash for {target:?}"
+            );
+            assert_eq!(
+                policy_hash,
+                compute_policy_proof_hash(&bundle, &boundary_arg),
+                "single-pass policy_proof_hash must match compute_policy_proof_hash for {target:?}"
+            );
+
+            // Also verify sorted fast path and `postcondition_commitment = None`.
+            bundle.required_boundaries.sort_unstable();
+            bundle.required_boundaries.dedup();
+            bundle.sealed_code_pins.sort();
+            bundle.postcondition_commitment = None;
+            let (exec_id2, calldata_hash2, policy_hash2) =
+                compute_seal_digests(&bundle, &boundary_arg);
+            assert_eq!(
+                exec_id2,
+                bundle.compute_execution_id(),
+                "sorted fast-path ExecutionId must match for {target:?}"
+            );
+            assert_eq!(
+                calldata_hash2,
+                bundle.calldata_hash(),
+                "sorted fast-path calldata_hash must match for {target:?}"
+            );
+            assert_eq!(
+                policy_hash2,
+                compute_policy_proof_hash(&bundle, &boundary_arg),
+                "sorted fast-path policy_proof_hash must match for {target:?}"
+            );
         }
     }
 }

@@ -1,0 +1,2913 @@
+//! Ethereum Mainnet L1 dual Reth Execution Extensions (`hpm-indexer` + `hpm-sentinel`)
+//! (`SPEC-14`, `SPEC-15`, `ADR-030`).
+//!
+//! Wires:
+//! - Strict Ethereum Mainnet (`chain_id = 1`) chain-spec validation before installing `ExEx`es
+//!   (`W2-09`).
+//! - Real `ExExNotification::{ChainCommitted, ChainReorged, ChainReverted}` per-block
+//!   [`CommittedBlockTransition`] extraction (headers, EIP-2718 txs, receipt logs, and REVM
+//!   per-block `BundleState` / `reverts` decomposition -> `BundleDiffView`) paired with
+//!   parent-block (`parent_hash`) pre-state MDBX readers for Channel-3 replay (`W2-05(a)`).
+//! - Fresh-directory non-genesis pool bootstrap via verified `--hpm.seed-snapshot <PATH>` `.rkyv`
+//!   loading and/or live MDBX pool hydration (`W2-05(b)`).
+//! - Live Ethereum L1 P2P mempool listener (`ctx.pool().new_transactions_listener()`) driving
+//!   admitted candidates through [`SentinelEngine::evaluate_candidate_tx`] BEFORE canonical commit
+//!   queue flush, plus live `lane_id = 0` [`ProtocolRiskSignal`] escalation and
+//!   `priority_resync_required()` recovery (`W2-01`).
+//! - Authenticated `SO_PEERCRED` + SHA-256 model-pinned ONNX sidecar client configuration
+//!   (`W2-08`).
+//! - Startup checkpoint resume via `ctx.notifications.set_with_head(ExExHead)`.
+//! - Lock-free in-process `watch`/`scc` [`SnapshotPublisher`] sharing with late-subscriber
+//!   retention (`W2-02`) + bidirectional `SentinelWatchlistSync` <-> `WatchlistAck` /
+//!   `ProtocolRiskSignal` bus.
+//! - Fail-closed block-hash-pinned MDBX snapshots (`W2-03`) and strict post-`fsync`
+//!   `ExExEvent::FinishedHeight` emission from `outcome.finished_block_to_emit` (never advancing
+//!   on `ChainReverted`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use alloy_consensus::transaction::SignerRecoverable;
+use alloy_consensus::{BlockHeader, Transaction, TxReceipt};
+use alloy_eips::BlockNumHash;
+use alloy_eips::eip2718::{Decodable2718, Encodable2718};
+use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, address};
+use clap::Args;
+use futures_util::TryStreamExt;
+use hpm_domain::{BlockRef, CanonicalWriter, Chain, SwapWireAbi};
+use hpm_exex_core::{
+    AccountDiff, AccountTransitionKind, BundleConditioningMode, BundleDiffView,
+    CanonicalBlockFrame, CanonicalStateReader, ChainFeedEvent, CommittedBlockTransition,
+    CommittedReceiptLog, DeployedCodeDiff, DiscoveredEntityKind, DiscoveryTrustTier, DualLaneItem,
+    ExExCheckpoint, GuardianConfirmationTier, GuardianCustodyTier, IndexerIpcEvent, OverlayPin,
+    ProtocolRiskSignal, RawCommittedTx, SentinelWatchlistSync, StateOverlayStack, StorageSlotDiff,
+    TxExecutionStatus,
+};
+use hpm_exex_indexer::discovery::SAFETY_FLAGS_ALL_CLEAN;
+use hpm_exex_indexer::{
+    DEFAULT_EXEX_UNDO_DEPTH, DEFAULT_WATCHLIST_CHANNEL_CAPACITY, DiscoveredEntityRecord,
+    DiscoveredPoolParams, ExExIndexerConfig, ExExIndexerEngine, ExExUndoWal,
+    IndexerSubscriberReceiver, InitialLiquidity, PoolSnapshotMutator, SnapshotPublisher,
+    decode_univ2_slot8, decode_univ3_slot0, find_pool_by_address,
+};
+use hpm_exex_sentinel::{
+    ActionLadderConfig, AdminMutationFlags, AntiGriefingConfig, AntiGriefingFlags, BidTierSpec,
+    CandidateEvalContext, CandidateEvalOutcome, CandidateTxSummary, ChainEventOutcome,
+    ChainFeeEnvironment, CounterfactualTxInput, DEFAULT_GUARDIAN_INTENT_TTL_SECS,
+    DEFAULT_SIM_QUEUE_CAPACITY, EIP1967_ADMIN_SLOT, EIP1967_BEACON_SLOT,
+    EIP1967_IMPLEMENTATION_SLOT, ExitRecipientTarget, FiredTrigger, FrontrunPreservation,
+    GuardianDispatchTransport, HotExitCacheKey, HotExitPlan, IndexerEventOutcome, NativePriceQuote,
+    OnnxAssistConfig, OnnxAssistMode, OnnxClientConfig, OnnxInferenceBackend, OnnxRolloutStage,
+    OnnxSidecarClient, PinnedOnnxModelManifest, PositionStateProbe, ProtectEconomics,
+    ProtectPolicySpec, ProtectScope, ProtectTriggers, ProxyOrAdminMutationRule, SentinelEngine,
+    SentinelStateStore, SimCandidate, Tier0UnsignedWebhookPayload, TriggerIntentBuildParams,
+    WatchlistRegistry, parse_protect_policies_hcl, select_unwind_pct_bps,
+};
+use hpm_kernel::ConfirmationTier;
+use hpm_pool_state::{
+    AddressBytes, B256Bytes, PoolBitmaps, PoolGraphCsr, PoolKindTag, PoolSnapshot,
+    PoolSnapshotHeader, ReversibleBlockDelta,
+};
+use hpm_sim::{
+    BaseL1FeeConfig, ChainSimulator, Evm2ReplaySession, MAINNET_CANCUN_TIMESTAMP, SimStateRead,
+    SimulationBlockMode,
+};
+use reth_chainspec::{ChainSpec, ChainSpecProvider, EthChainSpec};
+use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
+use reth_execution_types::Chain as RethChain;
+use reth_exex::{ExExContext, ExExEvent, ExExNotification, ExExNotificationsStream};
+use reth_exex_types::ExExHead;
+use reth_node_api::{FullNodeComponents, NodeTypes};
+use reth_provider::{HeaderProvider, StateProviderFactory};
+use reth_transaction_pool::{PoolTransaction, TransactionPool, ValidPoolTransaction};
+use revm::database::states::reverts::AccountInfoRevert;
+use revm::database::states::{
+    AccountRevert, AccountStatus, BundleAccount, BundleState, RevertToSlot,
+};
+use revm::state::AccountInfo;
+use smallvec::SmallVec;
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
+use tracing::{debug, info, warn};
+
+use crate::mdbx_bridge::pin_canonical_mdbx_reader;
+
+/// Canonical Reth `ExEx` registration identifier for `ExEx` #2 (Discovery & Indexer).
+pub const INDEXER_EXEX_ID: &str = "hpm-indexer";
+
+/// Canonical Reth `ExEx` registration identifier for `ExEx` #1 (Live Protection Sentinel).
+pub const SENTINEL_EXEX_ID: &str = "hpm-sentinel";
+
+/// Default capacity for the observable [`SentinelHostOutcome`] broadcast bus.
+const DEFAULT_SENTINEL_OUTCOME_CAPACITY: usize = 2_048;
+
+/// Canonical BLAKE3 domain separator for `ProtocolRiskSignal` trigger evidence digests.
+const RISK_SIGNAL_EVIDENCE_DOMAIN: &str = "hpm.dev/v2.1/mainnet-host-risk-signal-evidence";
+
+/// Canonical Ethereum Mainnet `USDC` token address (`6` decimals).
+const MAINNET_USDC: Address = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+/// Canonical Ethereum Mainnet `WETH` token address (`18` decimals).
+const MAINNET_WETH: Address = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+/// Canonical Ethereum Mainnet `USDT` token address (`6` decimals).
+const MAINNET_USDT: Address = address!("dAC17F958D2ee523a2206206994597C13D831ec7");
+
+/// Canonical Ethereum Mainnet Uniswap v2 `USDC/WETH` pair.
+const MAINNET_UNIV2_USDC_WETH: Address = address!("B4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc");
+/// Canonical Ethereum Mainnet Uniswap v2 `WETH/USDT` pair.
+const MAINNET_UNIV2_WETH_USDT: Address = address!("0d4a11d5EEaaC28EC3F61d100daF4d40471f1852");
+/// Canonical Ethereum Mainnet Uniswap v3 `USDC/WETH` (`500` ppm, tick spacing `10`).
+const MAINNET_UNIV3_USDC_WETH_500: Address = address!("88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640");
+/// Canonical Ethereum Mainnet Uniswap v3 `USDC/WETH` (`3_000` ppm, tick spacing `60`).
+const MAINNET_UNIV3_USDC_WETH_3000: Address = address!("8ad599c3A0ff1De082011EFDDc58f1908eb6e6D8");
+
+/// Default conservative `ETH/USDC` quote (`$3,000` USDC(6) per `1 ETH`) used when a monitored
+/// position omits an explicit quote override.
+const DEFAULT_MAINNET_ETH_PRICE_USDC6: u64 = 3_000_000_000;
+
+/// Default future re-entry gas limit for protection cost optimization.
+const DEFAULT_REENTRY_GAS_LIMIT: u64 = 300_000;
+
+/// Default Ethereum Mainnet EIP-1559 competitive priority-fee bid tiers (`1 / 2 / 5 gwei`).
+const DEFAULT_MAINNET_BID_TIERS: [BidTierSpec; 3] = [
+    BidTierSpec {
+        label: "p50",
+        priority_fee_per_gas_wei: 1_000_000_000,
+        p_incl_bps: 8_000,
+    },
+    BidTierSpec {
+        label: "p75",
+        priority_fee_per_gas_wei: 2_000_000_000,
+        p_incl_bps: 9_200,
+    },
+    BidTierSpec {
+        label: "p90",
+        priority_fee_per_gas_wei: 5_000_000_000,
+        p_incl_bps: 9_800,
+    },
+];
+
+/// Validates that a numeric chain ID matches Ethereum Mainnet (`1`) (`W2-09`).
+///
+/// # Errors
+///
+/// Fails closed if `chain_id != Chain::EthereumMainnet.chain_id().0`.
+pub fn validate_mainnet_chain_id(chain_id: u64) -> eyre::Result<()> {
+    let expected = Chain::EthereumMainnet.chain_id().0;
+    if chain_id != expected {
+        eyre::bail!(
+            "hpm-reth-mainnet is strictly bound to Ethereum Mainnet (chain_id = {expected}); \
+             refusing to run on chain_id = {chain_id}"
+        );
+    }
+    Ok(())
+}
+
+/// Validates that a Reth [`ChainSpec`] targets Ethereum Mainnet (`chain_id = 1`) (`W2-09`).
+///
+/// # Errors
+///
+/// Fails closed if `chain_spec.chain.id() != Chain::EthereumMainnet.chain_id().0`.
+pub fn validate_mainnet_chain_spec(chain_spec: &ChainSpec) -> eyre::Result<()> {
+    validate_mainnet_chain_id(chain_spec.chain.id())
+}
+
+/// CLI extension arguments attached to `reth_ethereum_cli::Cli` for HPM `ExEx` configuration.
+#[derive(Clone, Debug, Args)]
+pub struct MainnetHostArgs {
+    /// Directory storing durable `redb` undo WALs, Sentinel state, and crash-atomic `.rkyv`
+    /// snapshots.
+    #[arg(
+        long = "hpm.data-dir",
+        env = "HPM_RETH_MAINNET_DATA_DIR",
+        default_value = "./hpm-reth-mainnet-data"
+    )]
+    pub data_dir: PathBuf,
+
+    /// Optional HCL schema 2.1 `policy "protect"` file path. When omitted, the sentinel runs in
+    /// safe zero-custody `Tier0UnsignedWebhook` observation mode.
+    #[arg(long = "hpm.policy-file", env = "HPM_PROTECT_POLICY_FILE")]
+    pub policy_file: Option<PathBuf>,
+
+    /// Optional Unix domain socket path for the isolated `hpm-onnx-sidecar` (`HPMX`).
+    #[arg(long = "hpm.onnx-socket", env = "HPM_ONNX_SIDECAR_SOCKET")]
+    pub onnx_socket: Option<PathBuf>,
+
+    /// Optional ONNX `models/manifest.toml` path pinning Tier-A and Tier-B SHA-256 digests and
+    /// rollout stages (`W2-08`). When omitted while `--hpm.onnx-socket` is set, compile-time
+    /// pinned digests (`PINNED_TIER_A_MODEL_SHA256` / `PINNED_TIER_B_MODEL_SHA256`) and
+    /// `PeerUidAllowlist::same_effective_uid()` are enforced.
+    #[arg(long = "hpm.models-manifest", env = "HPM_ONNX_MODELS_MANIFEST")]
+    pub models_manifest: Option<PathBuf>,
+
+    /// Optional pre-existing verified `.rkyv` [`PoolSnapshot`] path used to bootstrap a fresh
+    /// HPM data directory on an already-synced non-genesis Reth node (`W2-05(b)`).
+    #[arg(long = "hpm.seed-snapshot", env = "HPM_SEED_SNAPSHOT_PATH")]
+    pub seed_snapshot: Option<PathBuf>,
+
+    /// Explicit opt-in allowing a fresh HPM data directory to checkpoint an empty pool snapshot
+    /// at a non-genesis head when neither `--hpm.seed-snapshot` nor live MDBX pools are present.
+    /// Defaults to `false` (fail closed, `W2-05(b)`).
+    #[arg(long = "hpm.allow-empty-bootstrap", default_value_t = false)]
+    pub allow_empty_bootstrap: bool,
+
+    /// Rolling reversible undo window in blocks for `ExEx` #2 (`DEFAULT_EXEX_UNDO_DEPTH = 256`).
+    #[arg(
+        long = "hpm.max-undo-depth",
+        env = "HPM_EXEX_MAX_UNDO_DEPTH",
+        default_value_t = DEFAULT_EXEX_UNDO_DEPTH
+    )]
+    pub max_undo_depth: u64,
+
+    /// Disable selective Channel-3 `evm2` deep-call replay inside `ExEx` #2 (enabled by default).
+    #[arg(long = "hpm.disable-ch3-replay", default_value_t = false)]
+    pub disable_ch3_replay: bool,
+}
+
+impl Default for MainnetHostArgs {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::from("./hpm-reth-mainnet-data"),
+            policy_file: None,
+            onnx_socket: None,
+            models_manifest: None,
+            seed_snapshot: None,
+            allow_empty_bootstrap: false,
+            max_undo_depth: DEFAULT_EXEX_UNDO_DEPTH,
+            disable_ch3_replay: false,
+        }
+    }
+}
+
+/// Static seed descriptor for hydrating an existing Ethereum Mainnet AMM pool directly from local
+/// Reth MDBX state during fresh-directory cold bootstrap (`W2-05(b)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootstrapPoolSpec {
+    /// Deployed AMM pool contract address.
+    pub address: Address,
+    /// Pool family partition (`UniV2`, `UniV3`, `AeroV2`, `AeroCl`).
+    pub pool_kind: PoolKindTag,
+    /// Ordered constituent ERC-20 token addresses `[token0, token1]`.
+    pub tokens: [Address; 2],
+    /// Protocol swap wire ABI tag.
+    pub wire_abi: SwapWireAbi,
+    /// Optional swap fee in parts-per-million (`None` hydrates live via `fee()`).
+    pub fee_ppm: Option<u32>,
+    /// Optional CLMM tick spacing (`None` hydrates live via `tickSpacing()`).
+    pub tick_spacing: Option<i32>,
+    /// Optional token 0 ERC-20 decimals (`None` hydrates live via `decimals()`).
+    pub token0_decimals: Option<u8>,
+    /// Optional token 1 ERC-20 decimals (`None` hydrates live via `decimals()`).
+    pub token1_decimals: Option<u8>,
+}
+
+/// Returns canonical public Ethereum Mainnet flagship Uniswap v2/v3 pool descriptors used for
+/// live MDBX bootstrap on already-synced nodes when no `--hpm.seed-snapshot` is supplied
+/// (`W2-05(b)`).
+#[must_use]
+pub fn canonical_mainnet_bootstrap_pools() -> Vec<BootstrapPoolSpec> {
+    vec![
+        BootstrapPoolSpec {
+            address: MAINNET_UNIV2_USDC_WETH,
+            pool_kind: PoolKindTag::UniV2,
+            tokens: [MAINNET_USDC, MAINNET_WETH],
+            wire_abi: SwapWireAbi::UniV2,
+            fee_ppm: Some(3_000),
+            tick_spacing: None,
+            token0_decimals: Some(6),
+            token1_decimals: Some(18),
+        },
+        BootstrapPoolSpec {
+            address: MAINNET_UNIV2_WETH_USDT,
+            pool_kind: PoolKindTag::UniV2,
+            tokens: [MAINNET_WETH, MAINNET_USDT],
+            wire_abi: SwapWireAbi::UniV2,
+            fee_ppm: Some(3_000),
+            tick_spacing: None,
+            token0_decimals: Some(18),
+            token1_decimals: Some(6),
+        },
+        BootstrapPoolSpec {
+            address: MAINNET_UNIV3_USDC_WETH_500,
+            pool_kind: PoolKindTag::UniV3,
+            tokens: [MAINNET_USDC, MAINNET_WETH],
+            wire_abi: SwapWireAbi::UniV3Router02,
+            fee_ppm: Some(500),
+            tick_spacing: Some(10),
+            token0_decimals: Some(6),
+            token1_decimals: Some(18),
+        },
+        BootstrapPoolSpec {
+            address: MAINNET_UNIV3_USDC_WETH_3000,
+            pool_kind: PoolKindTag::UniV3,
+            tokens: [MAINNET_USDC, MAINNET_WETH],
+            wire_abi: SwapWireAbi::UniV3Router02,
+            fee_ppm: Some(3_000),
+            tick_spacing: Some(60),
+            token0_decimals: Some(6),
+            token1_decimals: Some(18),
+        },
+    ]
+}
+
+/// Active Ethereum Mainnet position descriptor monitored by `"hpm-sentinel"` for Stage-1
+/// prefiltering, Stage-2 counterfactual `evm2` simulation, and `ProtocolRiskSignal` escalation
+/// (`W2-01`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitoredPositionSpec {
+    /// Deterministic 32-byte monitored position key.
+    pub position_key: B256,
+    /// Position holder custody address (`recipient == holder`).
+    pub holder: Address,
+    /// Position state probes evaluated pre- and post-tx inside Stage-2 `evm2`.
+    pub probes: Vec<PositionStateProbe>,
+    /// Watched AMM pool addresses registered on [`WatchlistRegistry`].
+    pub watched_pools: Vec<Address>,
+    /// Watched protocol, vault, lending market, or proxy/beacon/diamond addresses.
+    pub watched_protocols_and_proxies: Vec<Address>,
+    /// Watched price oracle feeds.
+    pub watched_oracles: Vec<Address>,
+    /// Watched ERC-20 tokens.
+    pub watched_tokens: Vec<Address>,
+    /// Pre-computed unsigned [`HotExitPlan`]s (templates with `pinned_block_hash == B256::ZERO`
+    /// automatically re-anchor to the active canonical pin on block advance).
+    pub hot_exit_plans: Vec<HotExitPlan>,
+    /// Exact rational native ETH price quote in `base_currency` smallest units.
+    pub native_price: NativePriceQuote,
+    /// Conservative forgone yield over horizon in `base_currency` smallest units.
+    pub forgone_yield_base: U256,
+    /// Estimated future re-entry gas limit.
+    pub reentry_gas_limit: u64,
+    /// Deterministic baseline threat materialization probability (`0..=10_000` bps).
+    pub base_p_material_bps: u16,
+    /// Candidate Ethereum Mainnet EIP-1559 priority-fee bid tiers.
+    pub bid_tiers: Vec<BidTierSpec>,
+    /// Optional custom `HpmPostConditionGuardV2` address (`None` uses canonical CREATE2 address).
+    pub guard_v2_address: Option<Address>,
+}
+
+impl MonitoredPositionSpec {
+    /// Creates a monitored position descriptor with conservative Ethereum Mainnet economic defaults.
+    #[must_use]
+    pub fn new(position_key: B256, holder: Address) -> Self {
+        Self {
+            position_key,
+            holder,
+            probes: Vec::new(),
+            watched_pools: Vec::new(),
+            watched_protocols_and_proxies: Vec::new(),
+            watched_oracles: Vec::new(),
+            watched_tokens: Vec::new(),
+            hot_exit_plans: Vec::new(),
+            native_price: NativePriceQuote::per_eth(U256::from(DEFAULT_MAINNET_ETH_PRICE_USDC6)),
+            forgone_yield_base: U256::ZERO,
+            reentry_gas_limit: DEFAULT_REENTRY_GAS_LIMIT,
+            base_p_material_bps: 10_000,
+            bid_tiers: DEFAULT_MAINNET_BID_TIERS.to_vec(),
+            guard_v2_address: None,
+        }
+    }
+
+    /// Returns `true` iff `target` matches any address watched or probed by this position.
+    #[must_use]
+    pub fn matches_target(&self, target: Address) -> bool {
+        if self.holder == target
+            || self.watched_pools.contains(&target)
+            || self.watched_protocols_and_proxies.contains(&target)
+            || self.watched_oracles.contains(&target)
+            || self.watched_tokens.contains(&target)
+        {
+            return true;
+        }
+        self.probes
+            .iter()
+            .any(|probe| probe_mentions_target(probe, target))
+    }
+}
+
+/// Observable alert, intent, or resync outcome produced by the live `"hpm-sentinel"` `ExEx`
+/// pipeline (`W2-01`).
+#[derive(Clone, Debug)]
+pub enum SentinelHostOutcome {
+    /// An admitted mempool candidate completed live [`SentinelEngine::evaluate_candidate_tx`]
+    /// evaluation.
+    CandidateEvaluated {
+        /// Monitored position key evaluated.
+        position_key: B256,
+        /// Candidate transaction hash.
+        tx_hash: B256,
+        /// Complete typed Sentinel evaluation outcome.
+        outcome: Box<CandidateEvalOutcome>,
+    },
+    /// A `lane_id = 0` [`ProtocolRiskSignal`] from `"hpm-indexer"` fired a deterministic trigger
+    /// and was escalated by Sentinel.
+    RiskSignalEscalated {
+        /// Monitored position key escalated.
+        position_key: B256,
+        /// Originating risk signal from `"hpm-indexer"`.
+        signal: Box<ProtocolRiskSignal>,
+        /// Deterministic fired trigger matching active policy rules.
+        fired_trigger: Box<FiredTrigger>,
+        /// Zero-custody unsigned Tier-0 alert payload emitted when dispatch is not suspended.
+        tier0_payload: Option<Box<Tier0UnsignedWebhookPayload>>,
+    },
+    /// `lane_id = 0` priority overflow set `priority_resync_required()`, triggering a mandatory
+    /// watchlist and canonical snapshot resync.
+    PriorityResyncPerformed {
+        /// Cumulative missed priority frame count reported by `DualLaneReceiver`.
+        missed_priority_count: u64,
+        /// Latest canonical block height resynchronized from [`SnapshotPublisher`], if available.
+        synced_block_number: Option<u64>,
+    },
+}
+
+/// Concrete runtime configuration shared by the Ethereum Mainnet `hpm-indexer` and `hpm-sentinel`
+/// `ExEx` tasks.
+#[derive(Clone, Debug)]
+pub struct MainnetExExConfig {
+    /// Root data directory holding `redb` checkpoints, undo WALs, and `.rkyv` snapshots.
+    pub data_dir: PathBuf,
+    /// Active declarative `policy "protect"` specification for `hpm-sentinel`.
+    pub protect_policy: ProtectPolicySpec,
+    /// Optional ONNX sidecar Unix domain socket path (`Disabled` when `None`).
+    pub onnx_socket: Option<PathBuf>,
+    /// Optional ONNX `models/manifest.toml` path overriding compile-time pinned digests (`W2-08`).
+    pub models_manifest: Option<PathBuf>,
+    /// Optional pre-existing verified `.rkyv` [`PoolSnapshot`] path for fresh non-genesis
+    /// bootstrap (`W2-05(b)`).
+    pub seed_snapshot: Option<PathBuf>,
+    /// Explicit opt-in permitting an empty bootstrap snapshot at non-genesis head (default `false`).
+    pub allow_empty_bootstrap: bool,
+    /// Optional explicit Ethereum Mainnet pools to hydrate from live MDBX on cold non-genesis start.
+    pub bootstrap_pools: Vec<BootstrapPoolSpec>,
+    /// Active monitored positions wired into `"hpm-sentinel"`'s watchlist, probes, and hot-exit
+    /// cache (`W2-01`).
+    pub monitored_positions: Vec<MonitoredPositionSpec>,
+    /// Rolling reversible undo WAL window in blocks.
+    pub max_undo_depth: u64,
+    /// Whether Channel-3 selective `evm2` replay is enabled in `ExEx` #2.
+    pub enable_channel3_replay: bool,
+}
+
+impl MainnetExExConfig {
+    /// Constructs a production configuration from parsed [`MainnetHostArgs`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `--hpm.policy-file` cannot be read or contains invalid HCL.
+    pub fn from_args(args: &MainnetHostArgs) -> eyre::Result<Self> {
+        let protect_policy = match &args.policy_file {
+            Some(path) => load_protect_policy_file(path)?,
+            None => default_mainnet_protect_policy(),
+        };
+        Ok(Self {
+            data_dir: args.data_dir.clone(),
+            protect_policy,
+            onnx_socket: args.onnx_socket.clone(),
+            models_manifest: args.models_manifest.clone(),
+            seed_snapshot: args.seed_snapshot.clone(),
+            allow_empty_bootstrap: args.allow_empty_bootstrap,
+            bootstrap_pools: Vec::new(),
+            monitored_positions: Vec::new(),
+            max_undo_depth: args.max_undo_depth,
+            enable_channel3_replay: !args.disable_ch3_replay,
+        })
+    }
+
+    /// Creates a self-contained configuration rooted at `data_dir` using the default safe
+    /// zero-custody `Tier0UnsignedWebhook` protection policy.
+    #[must_use]
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            protect_policy: default_mainnet_protect_policy(),
+            onnx_socket: None,
+            models_manifest: None,
+            seed_snapshot: None,
+            allow_empty_bootstrap: false,
+            bootstrap_pools: Vec::new(),
+            monitored_positions: Vec::new(),
+            max_undo_depth: DEFAULT_EXEX_UNDO_DEPTH,
+            enable_channel3_replay: true,
+        }
+    }
+
+    /// Path to `sentinel_state.redb` (`Durability::Immediate` checkpoint + Layer-4 ledger).
+    #[must_use]
+    pub fn sentinel_db_path(&self) -> PathBuf {
+        self.data_dir.join(format!(
+            "sentinel-state-{}.redb",
+            Chain::EthereumMainnet.chain_id().0
+        ))
+    }
+}
+
+/// Builds a validated, peer-authenticated, SHA-256-pinned [`OnnxClientConfig`] and
+/// [`PinnedOnnxModelManifest`] from [`MainnetExExConfig`] (`W2-08`).
+///
+/// Returns `Ok(None)` when `config.onnx_socket` is `None`. When `config.onnx_socket` is `Some`,
+/// enforces `SO_PEERCRED` (`PeerUidAllowlist::same_effective_uid()`) and non-zero Tier-A / Tier-B
+/// SHA-256 digests loaded either from `config.models_manifest` (`OnnxClientConfig::from_manifest_file`)
+/// or from the compile-time pinned manifest (`OnnxClientConfig::with_default_socket()`).
+///
+/// # Errors
+///
+/// Fails closed if `models_manifest` cannot be read/parsed, if effective UID resolution fails, or
+/// if `OnnxClientConfig::validate` rejects missing/zero digests or missing UID allowlists.
+pub fn build_mainnet_onnx_client_config(
+    config: &MainnetExExConfig,
+) -> eyre::Result<Option<(OnnxClientConfig, PinnedOnnxModelManifest)>> {
+    let Some(socket_path) = &config.onnx_socket else {
+        return Ok(None);
+    };
+
+    if let Some(manifest_path) = &config.models_manifest {
+        let (cfg, manifest) =
+            OnnxClientConfig::from_manifest_file(socket_path.clone(), manifest_path)?;
+        return Ok(Some((cfg, manifest)));
+    }
+
+    let mut cfg = OnnxClientConfig::with_default_socket()?;
+    cfg.socket_path.clone_from(socket_path);
+    cfg.validate()?;
+    Ok(Some((cfg, PinnedOnnxModelManifest::canonical_default())))
+}
+
+/// In-process lock-free coordination bus pairing `"hpm-indexer"` and `"hpm-sentinel"` inside the
+/// same Reth process (`SPEC-14 §2.4`, `SPEC-15 §5.3`, `ADR-030`).
+///
+/// Shares [`SnapshotPublisher`] (`scc::HashMap` + `tokio::sync::watch` + dual-lane
+/// `IndexerSubscriberReceiver`) zero-copy across both `ExEx` tasks, retains published handles for
+/// late subscribers even when `"hpm-indexer"` starts before `"hpm-sentinel"` (`W2-02`), carries
+/// reverse [`SentinelWatchlistSync`] control updates back into `"hpm-indexer"`, and broadcasts
+/// observable [`SentinelHostOutcome`]s (`W2-01`).
+#[derive(Clone, Debug)]
+pub struct SharedMainnetExExBus {
+    publisher_tx: Arc<watch::Sender<Option<Arc<SnapshotPublisher>>>>,
+    _publisher_keepalive_rx: watch::Receiver<Option<Arc<SnapshotPublisher>>>,
+    watchlist_tx: mpsc::Sender<SentinelWatchlistSync>,
+    watchlist_rx: Arc<Mutex<Option<mpsc::Receiver<SentinelWatchlistSync>>>>,
+    sentinel_outcomes_tx: broadcast::Sender<SentinelHostOutcome>,
+}
+
+impl Default for SharedMainnetExExBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedMainnetExExBus {
+    /// Creates a new in-process `ExEx` coordination bus.
+    #[must_use]
+    pub fn new() -> Self {
+        let (publisher_tx, publisher_keepalive_rx) = watch::channel(None);
+        let (watchlist_tx, watchlist_rx) = mpsc::channel(DEFAULT_WATCHLIST_CHANNEL_CAPACITY);
+        let (sentinel_outcomes_tx, _) = broadcast::channel(DEFAULT_SENTINEL_OUTCOME_CAPACITY);
+        Self {
+            publisher_tx: Arc::new(publisher_tx),
+            _publisher_keepalive_rx: publisher_keepalive_rx,
+            watchlist_tx,
+            watchlist_rx: Arc::new(Mutex::new(Some(watchlist_rx))),
+            sentinel_outcomes_tx,
+        }
+    }
+
+    /// Publishes `"hpm-indexer"`'s live [`SnapshotPublisher`] handle to co-hosted consumers.
+    ///
+    /// Uses `send_replace` alongside an internal keepalive receiver so late subscribers calling
+    /// [`Self::subscribe_publisher`] after startup always observe the published handle (`W2-02`).
+    pub fn publish_indexer(&self, publisher: Arc<SnapshotPublisher>) {
+        let _ = self.publisher_tx.send_replace(Some(publisher));
+    }
+
+    /// Returns a `watch` receiver observing `"hpm-indexer"`'s published [`SnapshotPublisher`].
+    #[must_use]
+    pub fn subscribe_publisher(&self) -> watch::Receiver<Option<Arc<SnapshotPublisher>>> {
+        self.publisher_tx.subscribe()
+    }
+
+    /// Returns the currently published [`SnapshotPublisher`], if `"hpm-indexer"` has published it.
+    #[must_use]
+    pub fn latest_publisher(&self) -> Option<Arc<SnapshotPublisher>> {
+        self.publisher_tx.borrow().clone()
+    }
+
+    /// Returns a sender for pushing [`SentinelWatchlistSync`] updates to `"hpm-indexer"`.
+    #[must_use]
+    pub fn watchlist_sender(&self) -> mpsc::Sender<SentinelWatchlistSync> {
+        self.watchlist_tx.clone()
+    }
+
+    /// Claims the single-consumer receiver for incoming [`SentinelWatchlistSync`] frames inside
+    /// `"hpm-indexer"`.
+    pub async fn take_watchlist_receiver(&self) -> Option<mpsc::Receiver<SentinelWatchlistSync>> {
+        let mut guard = self.watchlist_rx.lock().await;
+        guard.take()
+    }
+
+    /// Emits an observable [`SentinelHostOutcome`] to any subscribed monitors or tests (`W2-01`).
+    pub fn emit_sentinel_outcome(&self, outcome: SentinelHostOutcome) {
+        let _ = self.sentinel_outcomes_tx.send(outcome);
+    }
+
+    /// Subscribes to live [`SentinelHostOutcome`] events emitted by `"hpm-sentinel"` (`W2-01`).
+    #[must_use]
+    pub fn subscribe_sentinel_outcomes(&self) -> broadcast::Receiver<SentinelHostOutcome> {
+        self.sentinel_outcomes_tx.subscribe()
+    }
+}
+
+/// Loads the first `policy "protect"` declaration from an HCL file on disk.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read, contains invalid HCL, or declares zero protect
+/// policies.
+pub fn load_protect_policy_file(path: &Path) -> eyre::Result<ProtectPolicySpec> {
+    let source = std::fs::read_to_string(path)?;
+    let mut specs = parse_protect_policies_hcl(&source)?;
+    let Some(first) = specs.drain(..).next() else {
+        eyre::bail!(
+            "HCL policy file {} declared no `policy \"protect\"` blocks",
+            path.display()
+        );
+    };
+    Ok(first)
+}
+
+/// Builds the default fail-safe zero-custody (`Tier0UnsignedWebhook`) Ethereum Mainnet protection
+/// policy used when no custom HCL policy file is provided.
+#[must_use]
+pub fn default_mainnet_protect_policy() -> ProtectPolicySpec {
+    ProtectPolicySpec {
+        label: "ethereum_mainnet_default_shield".to_owned(),
+        version: "1.0.0".to_owned(),
+        risk_mandate_ref: "risk_mandate.default".to_owned(),
+        scope: ProtectScope {
+            positions: vec!["position.default_monitor".to_owned()],
+            base_currency: "asset.usdc_ethereum".to_owned(),
+            exit_sink_asset: "asset.usdc_ethereum".to_owned(),
+            exit_recipient: ExitRecipientTarget::Holder,
+        },
+        triggers: ProtectTriggers {
+            pool_reserve_drain: None,
+            price_depeg: None,
+            lp_range_cliff: None,
+            lending_health: None,
+            vault_share_drop: None,
+            oracle_shock: None,
+            proxy_or_admin_mutation: Some(ProxyOrAdminMutationRule {
+                flags: AdminMutationFlags::ALL,
+            }),
+        },
+        economics: ProtectEconomics::default(),
+        anti_griefing: AntiGriefingConfig {
+            cooldown_secs: 600,
+            hysteresis_reenter_margin_bps: 50,
+            max_protection_cost_bps_per_24h: 300,
+            flags: AntiGriefingFlags::ALL,
+        },
+        onnx_assist: OnnxAssistConfig {
+            mode: OnnxAssistMode::Disabled,
+            tier_a_escalate_bps: 6_500,
+            tier_b_alert_bps: 7_500,
+            p_material_floor_bps: 2_500,
+            p_material_ceil_bps: 9_500,
+            max_uncertainty_bps: 2_500,
+        },
+        custody_tier: GuardianCustodyTier::Tier0UnsignedWebhook,
+        allowed_sentinel_module: None,
+        action_ladder: ActionLadderConfig {
+            tier0_unconfirmed_default_pct_bps: 5_000,
+            tier0_severe_full_exit_loss_bps: 500,
+            tier1_and_tier2_pct_bps: 10_000,
+        },
+    }
+}
+
+/// Constructs an invariant-valid empty [`PoolSnapshot`] v8 anchored at `anchor`.
+///
+/// # Errors
+///
+/// Returns an error if empty CSR construction unexpectedly fails.
+pub fn empty_pool_snapshot(anchor: BlockRef) -> eyre::Result<PoolSnapshot> {
+    let header = PoolSnapshotHeader::from_block_ref(anchor);
+    let csr = PoolGraphCsr::build(0, &[], Vec::new())?;
+    let bitmaps = PoolBitmaps::from_csr(&csr);
+    Ok(PoolSnapshot::new(header, Vec::new(), csr, bitmaps))
+}
+
+/// Loads and validates a pre-existing `.rkyv` [`PoolSnapshot`] seed file (`--hpm.seed-snapshot`)
+/// before bootstrapping a fresh Ethereum Mainnet HPM data directory (`W2-05(b)`).
+///
+/// Validates `rkyv` bytecheck integrity, Ethereum Mainnet chain parity (`chain_id = 1`),
+/// [`PoolSnapshot::validate_invariants`], and canonical block-anchor compatibility against
+/// `head_ref` and `provider`.
+///
+/// # Errors
+///
+/// Fails closed if the file cannot be read, fails `rkyv`/invariant validation, targets a non-mainnet
+/// chain, is ahead of `head_ref`, or diverges from the node's canonical header hash/state root.
+pub fn load_verified_seed_snapshot<P>(
+    path: &Path,
+    head_ref: BlockRef,
+    provider: &P,
+) -> eyre::Result<PoolSnapshot>
+where
+    P: HeaderProvider,
+{
+    let aligned = PoolSnapshot::read_aligned_file(path)?;
+    let snapshot = PoolSnapshot::from_rkyv_bytes(aligned.as_slice())?;
+    validate_mainnet_chain_id(snapshot.header.chain_id)?;
+    snapshot.validate_invariants()?;
+
+    let snap_num = snapshot.header.block_number;
+    let snap_hash = snapshot.header.block_hash.to_b256();
+    let snap_root = snapshot.header.state_root.to_b256();
+
+    if snap_num > head_ref.number {
+        eyre::bail!(
+            "seed snapshot {} is anchored at future block {snap_num} ahead of node head {}",
+            path.display(),
+            head_ref.number
+        );
+    }
+
+    if snap_num == head_ref.number {
+        if snap_hash != head_ref.hash {
+            eyre::bail!(
+                "seed snapshot {} block hash {snap_hash} != node head hash {} at block {snap_num}",
+                path.display(),
+                head_ref.hash
+            );
+        }
+        if head_ref.state_root != B256::ZERO
+            && snap_root != B256::ZERO
+            && snap_root != head_ref.state_root
+        {
+            eyre::bail!(
+                "seed snapshot {} state root {snap_root} != node head state root {} at block {snap_num}",
+                path.display(),
+                head_ref.state_root
+            );
+        }
+    } else if let Ok(Some(hdr)) = provider.sealed_header_by_hash(snap_hash) {
+        if hdr.number() != snap_num {
+            eyre::bail!(
+                "seed snapshot {} header height {snap_num} != provider header height {} for hash {snap_hash}",
+                path.display(),
+                hdr.number()
+            );
+        }
+    } else if let Ok(Some(hdr_by_num)) = provider.sealed_header(snap_num)
+        && hdr_by_num.hash() != snap_hash
+    {
+        eyre::bail!(
+            "seed snapshot {} block hash {snap_hash} != canonical header hash {} at block {snap_num}",
+            path.display(),
+            hdr_by_num.hash()
+        );
+    }
+
+    info!(
+        target: "hpm::reth_mainnet::bootstrap",
+        seed_path = %path.display(),
+        block_number = snap_num,
+        block_hash = %snap_hash,
+        pool_count = snapshot.csr.num_pools,
+        active_pools = snapshot.bitmaps.active_pools.len(),
+        "loaded and verified seed PoolSnapshot for fresh indexer bootstrap"
+    );
+    Ok(snapshot)
+}
+
+/// Hydrates existing Ethereum Mainnet AMM pools (`specs`) directly from a pinned live Reth MDBX
+/// [`CanonicalStateReader`] at `head_ref`, populating live reserves/CLMM `slot0`/liquidity and
+/// validating [`PoolSnapshot`] v8 invariants (`W2-05(b)`).
+///
+/// Returns `(hydrated_snapshot, newly_hydrated_pool_count)`.
+///
+/// # Errors
+///
+/// Returns an error if snapshot construction, pool admission, reserve/CLMM materialization, or
+/// invariant validation fails.
+pub fn bootstrap_pool_snapshot_from_mdbx(
+    head_ref: BlockRef,
+    excess_blob_gas: Option<u64>,
+    reader: &CanonicalStateReader,
+    specs: &[BootstrapPoolSpec],
+) -> eyre::Result<(PoolSnapshot, usize)> {
+    let mut snapshot = empty_pool_snapshot(head_ref)?;
+    let hydrated =
+        hydrate_specs_into_snapshot(&mut snapshot, head_ref, excess_blob_gas, reader, specs)?;
+    Ok((snapshot, hydrated))
+}
+
+fn hydrate_specs_into_snapshot(
+    snapshot: &mut PoolSnapshot,
+    head_ref: BlockRef,
+    excess_blob_gas: Option<u64>,
+    reader: &CanonicalStateReader,
+    specs: &[BootstrapPoolSpec],
+) -> eyre::Result<usize> {
+    if specs.is_empty() {
+        return Ok(0);
+    }
+
+    let mut maybe_session = if head_ref.timestamp >= MAINNET_CANCUN_TIMESTAMP {
+        let pin = OverlayPin::from_block_ref(head_ref, 0, B256::ZERO, 0);
+        let sim_header = pin.to_snapshot_header(excess_blob_gas.or(Some(0)));
+        ChainSimulator::for_header(
+            sim_header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::ZERO,
+            BaseL1FeeConfig::zero(head_ref.number),
+        )
+        .ok()
+        .map(|sim| Evm2ReplaySession::new(sim, reader))
+    } else {
+        None
+    };
+
+    let mut hydrated_count: usize = 0;
+    let mut scratch_delta = ReversibleBlockDelta {
+        block_number: head_ref.number,
+        block_hash: B256Bytes::from(head_ref.hash),
+        parent_hash: B256Bytes::from(head_ref.parent_hash),
+        uni_v2_deltas: Vec::new(),
+        clmm_deltas: Vec::new(),
+    };
+    let mut scratch_touched = Vec::new();
+
+    for spec in specs {
+        if hydrate_single_bootstrap_pool(
+            snapshot,
+            head_ref,
+            reader,
+            maybe_session.as_mut(),
+            spec,
+            &mut scratch_delta,
+            &mut scratch_touched,
+        )? {
+            hydrated_count = hydrated_count.saturating_add(1);
+        }
+    }
+
+    snapshot.validate_invariants()?;
+    Ok(hydrated_count)
+}
+
+fn hydrate_single_bootstrap_pool(
+    snapshot: &mut PoolSnapshot,
+    head_ref: BlockRef,
+    reader: &CanonicalStateReader,
+    maybe_session: Option<&mut Evm2ReplaySession<'_, CanonicalStateReader>>,
+    spec: &BootstrapPoolSpec,
+    scratch_delta: &mut ReversibleBlockDelta,
+    scratch_touched: &mut Vec<u32>,
+) -> eyre::Result<bool> {
+    let Some(acct) = reader.basic_account(spec.address)? else {
+        debug!(
+            target: "hpm::reth_mainnet::bootstrap",
+            pool = %spec.address,
+            block_number = head_ref.number,
+            "bootstrap pool not deployed at head block; skipping"
+        );
+        return Ok(false);
+    };
+    if acct.code_hash == KECCAK256_EMPTY || acct.code_hash.is_zero() {
+        return Ok(false);
+    }
+    // Reject EIP-7702 delegated EOAs (`0xef0100`) masquerading as pools (`E3034`).
+    if let Ok(code) = reader.code_by_hash(acct.code_hash)
+        && code.original_byte_slice().starts_with(&[0xef, 0x01, 0x00])
+    {
+        warn!(
+            target: "hpm::reth_mainnet::bootstrap",
+            pool = %spec.address,
+            "skipping EIP-7702 delegated account during MDBX pool bootstrap"
+        );
+        return Ok(false);
+    }
+
+    let mut record = build_bootstrap_discovery_record(head_ref, acct.code_hash, spec);
+    if let Some(session) = maybe_session {
+        PoolSnapshotMutator::hydrate_discovered_pool_params(snapshot, &mut record, session);
+    }
+
+    match spec.pool_kind {
+        PoolKindTag::UniV2 => {
+            let slot8 = reader.storage_at(spec.address, U256::from(8u64))?;
+            let decoded = decode_univ2_slot8(slot8);
+            let init_liq = if decoded.reserve0 > 0 && decoded.reserve1 > 0 {
+                InitialLiquidity::NonZero
+            } else {
+                InitialLiquidity::Empty
+            };
+            if PoolSnapshotMutator::admit_discovered_amm_pool(snapshot, &record, None, init_liq)?
+                .is_some()
+                && let Some((_, row_idx, _)) = find_pool_by_address(snapshot, spec.address)
+            {
+                PoolSnapshotMutator::apply_univ2_reserves(
+                    snapshot,
+                    row_idx,
+                    decoded.reserve0,
+                    decoded.reserve1,
+                    scratch_delta,
+                    scratch_touched,
+                )?;
+                return Ok(true);
+            }
+        }
+        PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+            let slot0_word = reader.storage_at(spec.address, U256::ZERO)?;
+            let decoded = decode_univ3_slot0(slot0_word);
+            let liq_word = reader.storage_at(spec.address, U256::from(4u64))?;
+            let liquidity = u128::try_from(liq_word & U256::from(u128::MAX)).unwrap_or(0);
+            let init_liq = if liquidity > 0 && !decoded.sqrt_price_x96.is_zero() {
+                InitialLiquidity::NonZero
+            } else {
+                InitialLiquidity::Empty
+            };
+            if PoolSnapshotMutator::admit_discovered_amm_pool(snapshot, &record, None, init_liq)?
+                .is_some()
+                && let Some((_, row_idx, _)) = find_pool_by_address(snapshot, spec.address)
+            {
+                let sqrt_price = if decoded.sqrt_price_x96.is_zero() {
+                    U256::from(1u128 << 96)
+                } else {
+                    decoded.sqrt_price_x96
+                };
+                PoolSnapshotMutator::apply_clmm_state(
+                    snapshot,
+                    spec.pool_kind,
+                    row_idx,
+                    sqrt_price,
+                    decoded.tick,
+                    liquidity,
+                    scratch_delta,
+                    scratch_touched,
+                )?;
+                return Ok(true);
+            }
+        }
+        _ => {
+            debug!(
+                target: "hpm::reth_mainnet::bootstrap",
+                pool = %spec.address,
+                kind = ?spec.pool_kind,
+                "skipping unsupported pool kind during live MDBX bootstrap"
+            );
+        }
+    }
+
+    Ok(false)
+}
+
+fn build_bootstrap_discovery_record(
+    head_ref: BlockRef,
+    code_hash: B256,
+    spec: &BootstrapPoolSpec,
+) -> DiscoveredEntityRecord {
+    DiscoveredEntityRecord {
+        chain_id: Chain::EthereumMainnet.chain_id().0,
+        block_number: head_ref.number,
+        block_hash: B256Bytes::from(head_ref.hash),
+        tx_hash: B256Bytes::default(),
+        codehash: B256Bytes::from(code_hash),
+        impl_address: None,
+        impl_codehash: None,
+        safety_flags: SAFETY_FLAGS_ALL_CLEAN,
+        entity: DiscoveredEntityKind::AmmPool {
+            address: AddressBytes::from(spec.address),
+            singleton_pool_id: None,
+            pool_kind_tag: spec.pool_kind as u8,
+            wire_abi: spec.wire_abi as u8,
+            tokens: vec![
+                AddressBytes::from(spec.tokens[0]),
+                AddressBytes::from(spec.tokens[1]),
+            ],
+            trust_tier: DiscoveryTrustTier::ManifestPinned,
+        },
+        pool_params: DiscoveredPoolParams {
+            fee_ppm: spec.fee_ppm,
+            tick_spacing: spec.tick_spacing,
+            is_stable: None,
+            token0_decimals: spec.token0_decimals,
+            token1_decimals: spec.token1_decimals,
+            factory_address: None,
+        },
+    }
+}
+
+/// Converts a durable [`ExExCheckpoint`] into a Reth [`ExExHead`] for startup catch-up/revert
+/// alignment via `ExExNotificationsStream::set_with_head`.
+#[must_use]
+pub const fn checkpoint_to_exex_head(checkpoint: &ExExCheckpoint) -> ExExHead {
+    ExExHead::new(BlockNumHash::new(
+        checkpoint.block_number,
+        checkpoint.block_hash.to_b256(),
+    ))
+}
+
+/// Maps REVM's [`AccountStatus`] and pre-/post-block [`AccountInfo`] presence to HPM's Reth-free
+/// [`AccountTransitionKind`].
+///
+/// Returns `None` for read-only loaded accounts that experienced no state transition.
+#[must_use]
+pub const fn map_account_status(
+    status: AccountStatus,
+    original_info: Option<&AccountInfo>,
+    next_info: Option<&AccountInfo>,
+) -> Option<AccountTransitionKind> {
+    match status {
+        AccountStatus::LoadedNotExisting
+        | AccountStatus::Loaded
+        | AccountStatus::LoadedEmptyEIP161 => None,
+        AccountStatus::Changed | AccountStatus::InMemoryChange => {
+            if original_info.is_none() && next_info.is_some() {
+                Some(AccountTransitionKind::Created)
+            } else {
+                Some(AccountTransitionKind::Changed)
+            }
+        }
+        AccountStatus::Destroyed => Some(AccountTransitionKind::Destroyed),
+        AccountStatus::DestroyedChanged => Some(AccountTransitionKind::DestroyedChanged),
+        AccountStatus::DestroyedAgain => Some(AccountTransitionKind::DestroyedAgain),
+    }
+}
+
+/// Extracts Reth's consolidated [`BundleState`] account, storage, and bytecode diffs into
+/// [`BundleDiffView`] (Channel 2) with deterministic ordering.
+#[must_use]
+pub fn extract_bundle_state_diffs(first_block: u64, bundle: &BundleState) -> BundleDiffView {
+    let mut account_diffs = Vec::with_capacity(bundle.state.len());
+    let mut storage_diffs = Vec::new();
+
+    for (&address, bundle_acct) in &bundle.state {
+        if let Some(status) = map_account_status(
+            bundle_acct.status,
+            bundle_acct.original_info.as_ref(),
+            bundle_acct.info.as_ref(),
+        ) {
+            let (prev_nonce, prev_balance, prev_codehash) =
+                account_info_fields(bundle_acct.original_info.as_ref());
+            let (next_nonce, next_balance, next_codehash) =
+                account_info_fields(bundle_acct.info.as_ref());
+            account_diffs.push(AccountDiff {
+                address,
+                status,
+                prev_nonce,
+                next_nonce,
+                prev_balance,
+                next_balance,
+                prev_codehash,
+                next_codehash,
+            });
+        }
+
+        for (&slot, slot_change) in &bundle_acct.storage {
+            if slot_change.previous_or_original_value != slot_change.present_value {
+                storage_diffs.push(StorageSlotDiff {
+                    address,
+                    slot,
+                    prev_value: slot_change.previous_or_original_value,
+                    next_value: slot_change.present_value,
+                });
+            }
+        }
+    }
+
+    let mut deployed_codes = Vec::with_capacity(bundle.contracts.len());
+    for (&codehash, bytecode) in &bundle.contracts {
+        deployed_codes.push(DeployedCodeDiff {
+            codehash,
+            bytecode: bytecode.original_bytes(),
+        });
+    }
+
+    account_diffs.sort_by_key(|a| a.address);
+    storage_diffs.sort_by_key(|s| (s.address, s.slot));
+    deployed_codes.sort_by_key(|c| c.codehash);
+
+    BundleDiffView {
+        first_block,
+        account_diffs,
+        storage_diffs,
+        deployed_codes,
+        receipt_logs: Vec::new(),
+    }
+}
+
+fn account_info_fields(info: Option<&AccountInfo>) -> (u64, U256, B256) {
+    match info {
+        Some(acc) => (acc.nonce, acc.balance, acc.code_hash),
+        None => (0, U256::ZERO, KECCAK256_EMPTY),
+    }
+}
+
+fn extract_per_block_receipt_logs(
+    chain: &RethChain<EthPrimitives>,
+) -> Vec<Vec<CommittedReceiptLog>> {
+    let mut per_block = Vec::with_capacity(chain.len());
+
+    for (block, receipts) in chain.blocks_and_receipts() {
+        let block_number = block.number();
+        let mut block_log_index: u32 = 0;
+        let mut logs = Vec::new();
+
+        for (tx_idx, (tx, receipt)) in block
+            .body()
+            .transactions
+            .iter()
+            .zip(receipts.iter())
+            .enumerate()
+        {
+            let tx_index = u32::try_from(tx_idx).unwrap_or(u32::MAX);
+            let tx_hash = *tx.tx_hash();
+
+            for log in receipt.logs() {
+                let mut topics: SmallVec<[B256; 4]> = SmallVec::new();
+                for &topic in log.topics() {
+                    topics.push(topic);
+                }
+                logs.push(CommittedReceiptLog {
+                    block_number,
+                    tx_index,
+                    tx_hash,
+                    log_index: block_log_index,
+                    address: log.address,
+                    topics,
+                    data: Bytes::clone(&log.data.data),
+                });
+                block_log_index = block_log_index.saturating_add(1);
+            }
+        }
+
+        per_block.push(logs);
+    }
+
+    per_block
+}
+
+/// Extracts both Channel-2 [`BundleState`] transitions and Channel-1 committed receipt logs from
+/// a Reth Ethereum [`RethChain<EthPrimitives>`].
+#[must_use]
+pub fn extract_chain_bundle_diff(chain: &RethChain<EthPrimitives>) -> BundleDiffView {
+    let outcome = chain.execution_outcome();
+    let mut diff = extract_bundle_state_diffs(outcome.first_block, &outcome.bundle);
+    for mut logs in extract_per_block_receipt_logs(chain) {
+        diff.receipt_logs.append(&mut logs);
+    }
+    diff
+}
+
+/// Extracts exact per-block [`CommittedBlockTransition`]s from a Reth Ethereum
+/// [`RethChain<EthPrimitives>`], decomposing multi-block [`BundleState`] transitions via REVM's
+/// per-block `reverts` so every intermediate block receives its exact pre/post account, storage,
+/// deployed-code, and receipt-log diff (`W2-05(a)`, `D1-03`).
+///
+/// # Errors
+///
+/// Fails closed if a multi-block chain contains non-empty aggregate state diffs without matching
+/// per-block `bundle.reverts` entries.
+pub fn extract_committed_transitions(
+    chain: &RethChain<EthPrimitives>,
+) -> eyre::Result<Vec<CommittedBlockTransition>> {
+    let frames = extract_block_frames(chain);
+    if frames.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut logs_by_block = extract_per_block_receipt_logs(chain);
+    if frames.len() == 1 {
+        let outcome = chain.execution_outcome();
+        let mut diff = extract_bundle_state_diffs(outcome.first_block, &outcome.bundle);
+        diff.receipt_logs = logs_by_block.into_iter().next().unwrap_or_default();
+        let Some(frame) = frames.into_iter().next() else {
+            return Ok(Vec::new());
+        };
+        return Ok(vec![CommittedBlockTransition {
+            frame,
+            diff: Arc::new(diff),
+        }]);
+    }
+
+    let outcome = chain.execution_outcome();
+    let bundle = &outcome.bundle;
+
+    if bundle.state.is_empty() && bundle.contracts.is_empty() {
+        let mut transitions = Vec::with_capacity(frames.len());
+        let mut logs_iter = logs_by_block.into_iter();
+        for frame in frames {
+            let block_number = frame.header.number;
+            let diff = BundleDiffView {
+                first_block: block_number,
+                receipt_logs: logs_iter.next().unwrap_or_default(),
+                ..BundleDiffView::default()
+            };
+            transitions.push(CommittedBlockTransition {
+                frame,
+                diff: Arc::new(diff),
+            });
+        }
+        return Ok(transitions);
+    }
+
+    if bundle.reverts.len() != frames.len() {
+        eyre::bail!(
+            "refusing multi-block transition extraction ({} blocks) with non-empty aggregate \
+             BundleState but bundle.reverts.len() == {} (expected exact per-block reverts)",
+            frames.len(),
+            bundle.reverts.len()
+        );
+    }
+
+    let mut working = bundle.clone();
+    let mut diffs_rev: Vec<BundleDiffView> = Vec::with_capacity(frames.len());
+
+    for idx in (0..frames.len()).rev() {
+        let Some(frame) = frames.get(idx) else {
+            eyre::bail!("missing block frame at index {idx} during transition decomposition");
+        };
+        let Some(block_reverts) = working.reverts.pop() else {
+            eyre::bail!(
+                "missing REVM reverts entry for block {}",
+                frame.header.number
+            );
+        };
+        let mut diff = extract_single_block_diff_from_revert(
+            frame.header.number,
+            &mut working,
+            bundle,
+            block_reverts,
+        );
+        if let Some(logs) = logs_by_block.get_mut(idx) {
+            diff.receipt_logs = core::mem::take(logs);
+        }
+        diffs_rev.push(diff);
+    }
+
+    diffs_rev.reverse();
+    let mut transitions = Vec::with_capacity(frames.len());
+    for (frame, diff) in frames.into_iter().zip(diffs_rev) {
+        transitions.push(CommittedBlockTransition {
+            frame,
+            diff: Arc::new(diff),
+        });
+    }
+    Ok(transitions)
+}
+
+fn extract_single_block_diff_from_revert(
+    block_number: u64,
+    working: &mut BundleState,
+    full_bundle: &BundleState,
+    block_reverts: Vec<(Address, AccountRevert)>,
+) -> BundleDiffView {
+    let mut account_diffs = Vec::with_capacity(block_reverts.len());
+    let mut storage_diffs = Vec::new();
+    let mut deployed_codes_map: BTreeMap<B256, Bytes> = BTreeMap::new();
+
+    for (address, acct_revert) in block_reverts {
+        let post_acct = working.state.get(&address);
+        let post_info = post_acct.and_then(|a| a.info.clone());
+        let post_status = post_acct.map(|a| a.status);
+
+        let pre_info = match &acct_revert.account {
+            AccountInfoRevert::DoNothing => post_info.clone(),
+            AccountInfoRevert::DeleteIt => None,
+            AccountInfoRevert::RevertTo(info) => Some(info.clone()),
+        };
+
+        let mut addr_had_storage_diff = false;
+        for (&slot, &rev_slot) in &acct_revert.storage {
+            let prev_value = match rev_slot {
+                RevertToSlot::Some(v) => v,
+                RevertToSlot::Destroyed => U256::ZERO,
+            };
+            let next_value = post_acct
+                .and_then(|a| a.storage.get(&slot).map(|s| s.present_value))
+                .unwrap_or(U256::ZERO);
+            if prev_value != next_value {
+                storage_diffs.push(StorageSlotDiff {
+                    address,
+                    slot,
+                    prev_value,
+                    next_value,
+                });
+                addr_had_storage_diff = true;
+            }
+        }
+
+        if let Some(pa) = post_acct
+            && (matches!(acct_revert.account, AccountInfoRevert::DeleteIt)
+                || acct_revert.wipe_storage)
+        {
+            for (&slot, slot_val) in &pa.storage {
+                if !acct_revert.storage.contains_key(&slot) && !slot_val.present_value.is_zero() {
+                    storage_diffs.push(StorageSlotDiff {
+                        address,
+                        slot,
+                        prev_value: U256::ZERO,
+                        next_value: slot_val.present_value,
+                    });
+                    addr_had_storage_diff = true;
+                }
+            }
+        }
+
+        let storage_presence = if addr_had_storage_diff {
+            StorageDeltaPresence::Present
+        } else {
+            StorageDeltaPresence::Absent
+        };
+        let status_opt = classify_reverted_block_account_transition(
+            &acct_revert,
+            post_status,
+            pre_info.as_ref(),
+            post_info.as_ref(),
+            storage_presence,
+        );
+        if let Some(status) = status_opt {
+            let (prev_nonce, prev_balance, prev_codehash) = account_info_fields(pre_info.as_ref());
+            let (next_nonce, next_balance, next_codehash) = account_info_fields(post_info.as_ref());
+            account_diffs.push(AccountDiff {
+                address,
+                status,
+                prev_nonce,
+                next_nonce,
+                prev_balance,
+                next_balance,
+                prev_codehash,
+                next_codehash,
+            });
+            if next_codehash != KECCAK256_EMPTY
+                && !next_codehash.is_zero()
+                && next_codehash != prev_codehash
+                && let Some(bytecode) = full_bundle.contracts.get(&next_codehash)
+            {
+                deployed_codes_map.insert(next_codehash, bytecode.original_bytes());
+            }
+        }
+
+        apply_account_revert_in_place(working, address, acct_revert);
+    }
+
+    account_diffs.sort_by_key(|a| a.address);
+    storage_diffs.sort_by_key(|s| (s.address, s.slot));
+    let deployed_codes = deployed_codes_map
+        .into_iter()
+        .map(|(codehash, bytecode)| DeployedCodeDiff { codehash, bytecode })
+        .collect();
+
+    BundleDiffView {
+        first_block: block_number,
+        account_diffs,
+        storage_diffs,
+        deployed_codes,
+        receipt_logs: Vec::new(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StorageDeltaPresence {
+    Absent,
+    Present,
+}
+
+fn classify_reverted_block_account_transition(
+    acct_revert: &AccountRevert,
+    post_status: Option<AccountStatus>,
+    pre_info: Option<&AccountInfo>,
+    post_info: Option<&AccountInfo>,
+    storage_presence: StorageDeltaPresence,
+) -> Option<AccountTransitionKind> {
+    if acct_revert.wipe_storage {
+        return if post_info.is_none() {
+            if acct_revert.previous_status == AccountStatus::Destroyed {
+                Some(AccountTransitionKind::DestroyedAgain)
+            } else {
+                Some(AccountTransitionKind::Destroyed)
+            }
+        } else {
+            Some(AccountTransitionKind::DestroyedChanged)
+        };
+    }
+
+    match post_status {
+        Some(AccountStatus::Destroyed) => return Some(AccountTransitionKind::Destroyed),
+        Some(AccountStatus::DestroyedAgain) => return Some(AccountTransitionKind::DestroyedAgain),
+        Some(AccountStatus::DestroyedChanged) => {
+            return Some(AccountTransitionKind::DestroyedChanged);
+        }
+        _ => {}
+    }
+
+    if pre_info.is_none() && post_info.is_some() {
+        Some(AccountTransitionKind::Created)
+    } else if pre_info.is_some() && post_info.is_none() {
+        Some(AccountTransitionKind::Destroyed)
+    } else if pre_info != post_info
+        || (storage_presence == StorageDeltaPresence::Present && post_info.is_some())
+    {
+        Some(AccountTransitionKind::Changed)
+    } else {
+        None
+    }
+}
+
+fn apply_account_revert_in_place(
+    working: &mut BundleState,
+    address: Address,
+    acct_revert: AccountRevert,
+) {
+    match working.state.entry(address) {
+        revm::primitives::hash_map::Entry::Occupied(mut entry) => {
+            let account = entry.get_mut();
+            if account.revert(acct_revert) {
+                entry.remove();
+            }
+        }
+        revm::primitives::hash_map::Entry::Vacant(entry) => {
+            let mut account = BundleAccount::new(
+                None,
+                None,
+                revm::primitives::HashMap::default(),
+                AccountStatus::LoadedNotExisting,
+            );
+            if !account.revert(acct_revert) {
+                entry.insert(account);
+            }
+        }
+    }
+}
+
+/// Extracts ordered [`CanonicalBlockFrame`]s from a Reth Ethereum [`RethChain<EthPrimitives>`].
+#[must_use]
+pub fn extract_block_frames(chain: &RethChain<EthPrimitives>) -> Vec<CanonicalBlockFrame> {
+    let mut frames = Vec::with_capacity(chain.len());
+
+    for (block, receipts) in chain.blocks_and_receipts() {
+        let header = block.header();
+        let block_ref = BlockRef {
+            chain: Chain::EthereumMainnet,
+            number: header.number(),
+            hash: block.hash(),
+            parent_hash: header.parent_hash(),
+            state_root: header.state_root(),
+            timestamp: header.timestamp(),
+        };
+
+        let mut prev_cumulative_gas: u64 = 0;
+        let mut transactions = Vec::with_capacity(block.body().transactions.len());
+
+        for (tx_idx, ((tx, &sender), receipt)) in block
+            .body()
+            .transactions
+            .iter()
+            .zip(block.senders().iter())
+            .zip(receipts.iter())
+            .enumerate()
+        {
+            let cumulative = receipt.cumulative_gas_used();
+            let gas_used = cumulative.saturating_sub(prev_cumulative_gas);
+            prev_cumulative_gas = cumulative;
+
+            let raw_eip2718 = Bytes::from(tx.encoded_2718());
+            let status_code = if receipt.status() {
+                TxExecutionStatus::Succeeded
+            } else {
+                TxExecutionStatus::Reverted
+            };
+
+            transactions.push(RawCommittedTx {
+                tx_index: u32::try_from(tx_idx).unwrap_or(u32::MAX),
+                tx_hash: *tx.tx_hash(),
+                sender,
+                to: tx.to(),
+                raw_eip2718,
+                status_code,
+                gas_used,
+            });
+        }
+
+        frames.push(CanonicalBlockFrame {
+            header: block_ref,
+            base_fee_per_gas: header.base_fee_per_gas().map_or(0, u128::from),
+            excess_blob_gas: header.excess_blob_gas(),
+            prevrandao: header.mix_hash().unwrap_or(B256::ZERO),
+            timestamp_ms: None,
+            transactions,
+        });
+    }
+
+    frames
+}
+
+/// Extracts ascending [`BlockRef`] metadata for every block in a Reth [`RethChain<EthPrimitives>`].
+#[must_use]
+pub fn extract_block_refs(chain: &RethChain<EthPrimitives>) -> Vec<BlockRef> {
+    chain
+        .blocks_iter()
+        .map(|block| {
+            let header = block.header();
+            BlockRef {
+                chain: Chain::EthereumMainnet,
+                number: header.number(),
+                hash: block.hash(),
+                parent_hash: header.parent_hash(),
+                state_root: header.state_root(),
+                timestamp: header.timestamp(),
+            }
+        })
+        .collect()
+}
+
+/// Translates a real Reth [`ExExNotification<EthPrimitives>`] into HPM's Reth-free
+/// [`ChainFeedEvent`].
+///
+/// When handling [`ExExNotification::ChainReverted`], `lookup_reverted_to` is invoked with
+/// `(parent_number, parent_hash)` so callers backed by a Reth [`HeaderProvider`] can supply the
+/// exact ancestor `parent_hash`, `state_root`, and `timestamp`.
+#[must_use]
+pub fn translate_notification_with_lookup<F>(
+    notification: &ExExNotification<EthPrimitives>,
+    lookup_reverted_to: F,
+) -> ChainFeedEvent
+where
+    F: FnOnce(u64, B256) -> Option<BlockRef>,
+{
+    match notification {
+        ExExNotification::ChainCommitted { new } => ChainFeedEvent::CanonicalCommitted {
+            chain: Chain::EthereumMainnet,
+            blocks: extract_block_frames(new),
+            diff: Arc::new(extract_chain_bundle_diff(new)),
+        },
+        ExExNotification::ChainReorged { old, new } => ChainFeedEvent::CanonicalReorged {
+            chain: Chain::EthereumMainnet,
+            reverted_blocks: extract_block_refs(old),
+            committed_blocks: extract_block_frames(new),
+            new_diff: Arc::new(extract_chain_bundle_diff(new)),
+        },
+        ExExNotification::ChainReverted { old } => {
+            let first = old.first();
+            let reverted_number = first.number().saturating_sub(1);
+            let reverted_hash = first.parent_hash();
+            let reverted_to =
+                lookup_reverted_to(reverted_number, reverted_hash).unwrap_or(BlockRef {
+                    chain: Chain::EthereumMainnet,
+                    number: reverted_number,
+                    hash: reverted_hash,
+                    parent_hash: B256::ZERO,
+                    state_root: B256::ZERO,
+                    timestamp: first.timestamp().saturating_sub(12),
+                });
+            ChainFeedEvent::CanonicalReverted {
+                chain: Chain::EthereumMainnet,
+                reverted_blocks: extract_block_refs(old),
+                reverted_to,
+            }
+        }
+    }
+}
+
+/// Translates a Reth [`ExExNotification<EthPrimitives>`] using a [`HeaderProvider`] to resolve
+/// exact reverted ancestor metadata.
+#[must_use]
+pub fn translate_notification<P>(
+    notification: &ExExNotification<EthPrimitives>,
+    provider: &P,
+) -> ChainFeedEvent
+where
+    P: HeaderProvider,
+{
+    translate_notification_with_lookup(notification, |reverted_number, reverted_hash| {
+        provider
+            .sealed_header_by_hash(reverted_hash)
+            .ok()
+            .flatten()
+            .map(|hdr| BlockRef {
+                chain: Chain::EthereumMainnet,
+                number: reverted_number,
+                hash: reverted_hash,
+                parent_hash: hdr.parent_hash(),
+                state_root: hdr.state_root(),
+                timestamp: hdr.timestamp(),
+            })
+    })
+}
+
+/// Translates an Ethereum L1 P2P transaction pool notification (`ValidPoolTransaction`) into
+/// [`ChainFeedEvent::PendingMempoolTx`].
+#[must_use]
+pub fn translate_pool_transaction<T>(
+    tx: &ValidPoolTransaction<T>,
+    seen_at_unix_ms: u64,
+) -> ChainFeedEvent
+where
+    T: PoolTransaction,
+    T::Consensus: Encodable2718,
+{
+    let raw_eip2718 = Bytes::from(tx.transaction.clone_into_consensus().encoded_2718());
+    ChainFeedEvent::PendingMempoolTx {
+        chain: Chain::EthereumMainnet,
+        tx_hash: *tx.hash(),
+        raw_eip2718,
+        seen_at_unix_ms,
+        from: tx.sender(),
+        to: tx.to(),
+        nonce: tx.nonce(),
+        max_fee_per_gas: tx.max_fee_per_gas(),
+        max_priority_fee_per_gas: tx.priority_fee_or_price(),
+        gas_limit: tx.gas_limit(),
+    }
+}
+
+/// Resolves the target post-state canonical `(block_number, block_hash)` pinned by `"hpm-sentinel"`
+/// for counterfactual next-block simulation after `notification`.
+#[must_use]
+pub fn notification_state_pin(notification: &ExExNotification<EthPrimitives>) -> (u64, B256) {
+    match notification {
+        ExExNotification::ChainCommitted { new } | ExExNotification::ChainReorged { new, .. } => {
+            let tip = new.tip();
+            (tip.number(), tip.hash())
+        }
+        ExExNotification::ChainReverted { old } => {
+            let first = old.first();
+            (first.number().saturating_sub(1), first.parent_hash())
+        }
+    }
+}
+
+/// Resolves the canonical **pre-state** `(parent_block_number, parent_block_hash)` required by
+/// `"hpm-indexer"` for selective Channel-3 `evm2` replay and multi-block overlay layering
+/// (`W2-05(a)`).
+///
+/// For both `ChainCommitted` and `ChainReorged`, the pre-state before executing `new` is the
+/// parent block of `new.first()` — NEVER the post-state tip of `new`!
+#[must_use]
+pub fn notification_pre_state_pin(notification: &ExExNotification<EthPrimitives>) -> (u64, B256) {
+    match notification {
+        ExExNotification::ChainCommitted { new } | ExExNotification::ChainReorged { new, .. } => {
+            let first = new.first();
+            (first.number().saturating_sub(1), first.parent_hash())
+        }
+        ExExNotification::ChainReverted { old } => {
+            let first = old.first();
+            (first.number().saturating_sub(1), first.parent_hash())
+        }
+    }
+}
+
+fn resolve_head_block_ref<P>(
+    provider: &P,
+    head: BlockNumHash,
+) -> (BlockRef, u128, B256, Option<u64>)
+where
+    P: HeaderProvider,
+{
+    if let Ok(Some(hdr)) = provider.sealed_header_by_hash(head.hash) {
+        let block_ref = BlockRef {
+            chain: Chain::EthereumMainnet,
+            number: head.number,
+            hash: head.hash,
+            parent_hash: hdr.parent_hash(),
+            state_root: hdr.state_root(),
+            timestamp: hdr.timestamp(),
+        };
+        let base_fee = hdr.base_fee_per_gas().map_or(0, u128::from);
+        let prevrandao = hdr.mix_hash().unwrap_or(B256::ZERO);
+        return (block_ref, base_fee, prevrandao, hdr.excess_blob_gas());
+    }
+
+    (
+        BlockRef {
+            chain: Chain::EthereumMainnet,
+            number: head.number,
+            hash: head.hash,
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: current_unix_secs(),
+        },
+        0,
+        B256::ZERO,
+        None,
+    )
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn has_persisted_indexer_checkpoint(wal_path: &Path) -> eyre::Result<bool> {
+    if !wal_path.exists() {
+        return Ok(false);
+    }
+    let wal = ExExUndoWal::open(wal_path)?;
+    Ok(wal.load_checkpoint(Chain::EthereumMainnet)?.is_some())
+}
+
+fn resolve_initial_indexer_pools<P>(
+    provider: &P,
+    config: &MainnetExExConfig,
+    idx_cfg: &ExExIndexerConfig,
+    head_ref: BlockRef,
+    excess_blob_gas: Option<u64>,
+) -> eyre::Result<PoolSnapshot>
+where
+    P: HeaderProvider + StateProviderFactory,
+{
+    if has_persisted_indexer_checkpoint(&idx_cfg.wal_path)? {
+        // Warm restart: ExExIndexerEngine::open recovers pools & subsystems from redb + .rkyv.
+        return empty_pool_snapshot(head_ref);
+    }
+
+    if let Some(seed_path) = &config.seed_snapshot {
+        let mut snap = load_verified_seed_snapshot(seed_path, head_ref, provider)?;
+        if !config.bootstrap_pools.is_empty()
+            && let Ok(reader) = pin_canonical_mdbx_reader(
+                provider,
+                Chain::EthereumMainnet,
+                snap.header.block_number,
+                snap.header.block_hash.to_b256(),
+            )
+        {
+            let snap_ref = BlockRef {
+                chain: Chain::EthereumMainnet,
+                number: snap.header.block_number,
+                hash: snap.header.block_hash.to_b256(),
+                parent_hash: snap.header.parent_hash.to_b256(),
+                state_root: snap.header.state_root.to_b256(),
+                timestamp: snap.header.timestamp,
+            };
+            let _ = hydrate_specs_into_snapshot(
+                &mut snap,
+                snap_ref,
+                excess_blob_gas,
+                &reader,
+                &config.bootstrap_pools,
+            )?;
+        }
+        if head_ref.number > 0 && snap.csr.num_pools == 0 && !config.allow_empty_bootstrap {
+            eyre::bail!(
+                "seed snapshot {} contains zero pools at non-genesis block {}; refusing to \
+                 checkpoint an empty market",
+                seed_path.display(),
+                head_ref.number
+            );
+        }
+        return Ok(snap);
+    }
+
+    if head_ref.number == 0 {
+        if !config.bootstrap_pools.is_empty()
+            && let Ok(reader) = pin_canonical_mdbx_reader(
+                provider,
+                Chain::EthereumMainnet,
+                head_ref.number,
+                head_ref.hash,
+            )
+        {
+            let (snap, _) = bootstrap_pool_snapshot_from_mdbx(
+                head_ref,
+                excess_blob_gas,
+                &reader,
+                &config.bootstrap_pools,
+            )?;
+            return Ok(snap);
+        }
+        return empty_pool_snapshot(head_ref);
+    }
+
+    // Cold start on a non-genesis already-synced node: hydrate existing pools from live MDBX
+    // before committing the initial checkpoint, failing closed if zero pools can be hydrated.
+    let head_reader = pin_canonical_mdbx_reader(
+        provider,
+        Chain::EthereumMainnet,
+        head_ref.number,
+        head_ref.hash,
+    )?;
+    let default_specs;
+    let specs = if config.bootstrap_pools.is_empty() {
+        default_specs = canonical_mainnet_bootstrap_pools();
+        default_specs.as_slice()
+    } else {
+        config.bootstrap_pools.as_slice()
+    };
+    let (snap, hydrated_count) =
+        bootstrap_pool_snapshot_from_mdbx(head_ref, excess_blob_gas, &head_reader, specs)?;
+
+    if hydrated_count == 0 && !config.allow_empty_bootstrap {
+        eyre::bail!(
+            "refusing to silently checkpoint an empty PoolSnapshot on fresh HPM data directory \
+             at non-genesis block {} ({}); provide --hpm.seed-snapshot <PATH> or ensure \
+             configured Ethereum Mainnet pools exist in local MDBX state (or pass \
+             --hpm.allow-empty-bootstrap for synthetic testing)",
+            head_ref.number,
+            head_ref.hash
+        );
+    }
+
+    info!(
+        target: "hpm::reth_mainnet::bootstrap",
+        block_number = head_ref.number,
+        block_hash = %head_ref.hash,
+        hydrated_pools = hydrated_count,
+        active_pools = snap.bitmaps.active_pools.len(),
+        "bootstrapped initial PoolSnapshot from live Reth MDBX state"
+    );
+    Ok(snap)
+}
+
+/// Runs the Ethereum Mainnet `ExEx` #2 (`"hpm-indexer"`) task inside Reth's `ExExManager`.
+///
+/// Guarantees:
+/// - Validates Ethereum Mainnet (`chain_id = 1`) before touching storage (`W2-09`).
+/// - Bootstraps existing pools via `--hpm.seed-snapshot` or live MDBX hydration on cold non-genesis
+///   startup instead of silently writing an empty market checkpoint (`W2-05(b)`).
+/// - Opens or resumes `ExExIndexerEngine` from durable `redb` checkpoint (`Durability::Immediate`).
+/// - Calls `ctx.notifications.set_with_head(ExExHead)` so Reth replays missed reverts/commits.
+/// - Publishes `Arc<SnapshotPublisher>` onto `bus` with late-subscriber retention (`W2-02`).
+/// - Pins the **parent pre-state** zero-`dyn` `MdbxSnapshotHandle` per canonical notification and
+///   drives exact per-block [`CommittedBlockTransition`]s into `process_committed_transitions` /
+///   `process_reorg_transitions` (`W2-05(a)`).
+/// - Emits `ExExEvent::FinishedHeight` strictly post-`fsync` from `outcome.finished_block_to_emit`
+///   and NEVER on `ChainReverted`.
+///
+/// # Errors
+///
+/// Returns an error on chain-ID mismatch, bootstrap validation, storage, WAL, or continuity
+/// failure.
+pub async fn run_indexer_exex<Node>(
+    mut ctx: ExExContext<Node>,
+    config: MainnetExExConfig,
+    bus: SharedMainnetExExBus,
+) -> eyre::Result<()>
+where
+    Node: FullNodeComponents<Types: NodeTypes<Primitives = EthPrimitives>>,
+{
+    validate_mainnet_chain_id(ctx.config.chain.chain().id())?;
+    validate_mainnet_chain_id(ctx.provider().chain_spec().chain().id())?;
+
+    std::fs::create_dir_all(&config.data_dir)?;
+    let (head_ref, _, _, excess_blob_gas) = resolve_head_block_ref(ctx.provider(), ctx.head);
+
+    let mut idx_cfg = ExExIndexerConfig::new(Chain::EthereumMainnet, &config.data_dir);
+    idx_cfg.max_undo_depth = config.max_undo_depth;
+    idx_cfg.enable_channel3_replay = config.enable_channel3_replay;
+
+    let initial_pools = resolve_initial_indexer_pools(
+        ctx.provider(),
+        &config,
+        &idx_cfg,
+        head_ref,
+        excess_blob_gas,
+    )?;
+
+    let mut engine = ExExIndexerEngine::open(idx_cfg, initial_pools, None)?;
+    let startup_head = checkpoint_to_exex_head(engine.checkpoint());
+    ctx.notifications.set_with_head(startup_head);
+    bus.publish_indexer(Arc::clone(engine.publisher()));
+
+    info!(
+        target: "hpm::reth_mainnet::indexer",
+        block_number = startup_head.block.number,
+        block_hash = %startup_head.block.hash,
+        pool_count = engine.working_pools().csr.num_pools,
+        "hpm-indexer ExEx started and aligned to ExExCheckpoint"
+    );
+
+    let mut watchlist_rx = bus.take_watchlist_receiver().await;
+
+    loop {
+        tokio::select! {
+            biased;
+            maybe_sync = async {
+                match watchlist_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(sync) = maybe_sync {
+                    apply_indexer_watchlist_sync(&mut engine, &sync);
+                } else {
+                    watchlist_rx = None;
+                }
+            }
+            maybe_notif = ctx.notifications.try_next() => {
+                let Some(notification) = maybe_notif? else {
+                    break;
+                };
+                process_indexer_notification(&ctx, &mut engine, &notification)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn apply_indexer_watchlist_sync(engine: &mut ExExIndexerEngine, sync: &SentinelWatchlistSync) {
+    match engine.apply_watchlist_sync(sync) {
+        Ok(ack) => {
+            debug!(
+                target: "hpm::reth_mainnet::indexer",
+                revision = ack.revision,
+                "applied in-process SentinelWatchlistSync and broadcast WatchlistAck"
+            );
+        }
+        Err(err) => {
+            warn!(
+                target: "hpm::reth_mainnet::indexer",
+                error = %err,
+                "rejected SentinelWatchlistSync"
+            );
+        }
+    }
+}
+
+fn process_indexer_notification<Node>(
+    ctx: &ExExContext<Node>,
+    engine: &mut ExExIndexerEngine,
+    notification: &ExExNotification<EthPrimitives>,
+) -> eyre::Result<()>
+where
+    Node: FullNodeComponents<Types: NodeTypes<Primitives = EthPrimitives>>,
+{
+    let is_reverted = matches!(notification, ExExNotification::ChainReverted { .. });
+    let (pre_num, pre_hash) = notification_pre_state_pin(notification);
+    match pin_canonical_mdbx_reader(ctx.provider(), Chain::EthereumMainnet, pre_num, pre_hash) {
+        Ok(reader) => engine.set_state_reader(Some(reader)),
+        Err(err) => {
+            warn!(
+                target: "hpm::reth_mainnet::indexer",
+                parent_block_number = pre_num,
+                parent_block_hash = %pre_hash,
+                error = %err,
+                "unable to pin pre-state MDBX reader for notification; proceeding with diff-only view"
+            );
+            engine.set_state_reader(None);
+        }
+    }
+
+    let step_result = match notification {
+        ExExNotification::ChainCommitted { new } => {
+            let transitions = extract_committed_transitions(new)?;
+            engine.process_committed_transitions(&transitions)
+        }
+        ExExNotification::ChainReorged { old, new } => {
+            let reverted_blocks = extract_block_refs(old);
+            let transitions = extract_committed_transitions(new)?;
+            engine.process_reorg_transitions(&reverted_blocks, &transitions)
+        }
+        ExExNotification::ChainReverted { .. } => {
+            let feed_event = translate_notification(notification, ctx.provider());
+            engine.process_event(feed_event)
+        }
+    };
+
+    // Release the MDBX read transaction promptly between notifications.
+    engine.set_state_reader(None);
+    let outcome = step_result?;
+
+    // Strict post-fsync FinishedHeight barrier from exact durable block pair:
+    // NEVER advance on ChainReverted!
+    if !is_reverted && let Some((finished_num, finished_hash)) = outcome.finished_block_to_emit {
+        let finished = BlockNumHash::new(finished_num, finished_hash);
+        ctx.events.send(ExExEvent::FinishedHeight(finished))?;
+    }
+
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct PendingTxMeta {
+    from: Address,
+    to: Option<Address>,
+    input: Bytes,
+    gas_limit: u64,
+    access_list_addresses: Vec<Address>,
+    access_list_slots: Vec<(Address, B256)>,
+    is_eip7702_delegated: bool,
+}
+
+impl PendingTxMeta {
+    fn from_pool_tx<T>(tx: &ValidPoolTransaction<T>) -> Self
+    where
+        T: PoolTransaction,
+    {
+        let mut access_list_addresses = Vec::new();
+        let mut access_list_slots = Vec::new();
+        if let Some(list) = tx.transaction.access_list() {
+            for item in &list.0 {
+                access_list_addresses.push(item.address);
+                for &slot in &item.storage_keys {
+                    access_list_slots.push((item.address, slot));
+                }
+            }
+        }
+        let is_eip7702_delegated = tx
+            .transaction
+            .authorization_list()
+            .is_some_and(|auths| !auths.is_empty());
+        Self {
+            from: tx.sender(),
+            to: tx.to(),
+            input: Bytes::copy_from_slice(tx.transaction.input()),
+            gas_limit: tx.gas_limit(),
+            access_list_addresses,
+            access_list_slots,
+            is_eip7702_delegated,
+        }
+    }
+
+    fn decode_from_candidate(candidate: &SimCandidate) -> Option<Self> {
+        let mut slice = candidate.raw_eip2718.as_ref();
+        let signed = TransactionSigned::decode_2718(&mut slice).ok()?;
+        let from = candidate
+            .sender_override
+            .or_else(|| signed.recover_signer().ok())
+            .unwrap_or(Address::ZERO);
+        let mut access_list_addresses = Vec::new();
+        let mut access_list_slots = Vec::new();
+        if let Some(list) = signed.access_list() {
+            for item in &list.0 {
+                access_list_addresses.push(item.address);
+                for &slot in &item.storage_keys {
+                    access_list_slots.push((item.address, slot));
+                }
+            }
+        }
+        let is_eip7702_delegated = signed
+            .authorization_list()
+            .is_some_and(|auths| !auths.is_empty());
+        Some(Self {
+            from,
+            to: signed.to(),
+            input: Bytes::copy_from_slice(signed.input()),
+            gas_limit: signed.gas_limit(),
+            access_list_addresses,
+            access_list_slots,
+            is_eip7702_delegated,
+        })
+    }
+}
+
+fn derive_default_monitored_positions(policy: &ProtectPolicySpec) -> Vec<MonitoredPositionSpec> {
+    if policy.scope.positions.is_empty() {
+        let mut w = CanonicalWriter::new("hpm.dev/v2.1/mainnet-default-position");
+        w.write_bytes(policy.label.as_bytes());
+        return vec![MonitoredPositionSpec::new(w.finalize(), Address::ZERO)];
+    }
+
+    policy
+        .scope
+        .positions
+        .iter()
+        .map(|label| {
+            let mut w = CanonicalWriter::new("hpm.dev/v2.1/mainnet-policy-position");
+            w.write_bytes(policy.label.as_bytes())
+                .write_bytes(label.as_bytes());
+            MonitoredPositionSpec::new(w.finalize(), Address::ZERO)
+        })
+        .collect()
+}
+
+fn populate_watchlist_from_positions(
+    watchlist: &mut WatchlistRegistry,
+    positions: &[MonitoredPositionSpec],
+) {
+    for pos in positions {
+        if !pos.holder.is_zero() {
+            watchlist.watch_custody_account(pos.holder);
+        }
+        for &pool in &pos.watched_pools {
+            watchlist.watch_pool(pool);
+        }
+        for &proto in &pos.watched_protocols_and_proxies {
+            watchlist.watch_protocol_or_proxy(proto);
+        }
+        for &oracle in &pos.watched_oracles {
+            watchlist.watch_oracle(oracle);
+        }
+        for &token in &pos.watched_tokens {
+            watchlist.watch_token(token);
+        }
+        for probe in &pos.probes {
+            register_probe_watchlist_entries(watchlist, probe);
+        }
+    }
+}
+
+fn register_probe_watchlist_entries(watchlist: &mut WatchlistRegistry, probe: &PositionStateProbe) {
+    match probe {
+        PositionStateProbe::PoolTokenBalance { pool, token, .. } => {
+            watchlist.watch_pool(*pool);
+            watchlist.watch_token(*token);
+        }
+        PositionStateProbe::VaultShareRate { vault, .. } => {
+            watchlist.watch_protocol_or_proxy(*vault);
+        }
+        PositionStateProbe::ProxyAndCodehash { target } => {
+            watchlist.watch_protocol_or_proxy(*target);
+            watchlist.watch_storage_slot(*target, EIP1967_IMPLEMENTATION_SLOT);
+            watchlist.watch_storage_slot(*target, EIP1967_ADMIN_SLOT);
+            watchlist.watch_storage_slot(*target, EIP1967_BEACON_SLOT);
+        }
+        PositionStateProbe::SpotTwapDepeg { pool, .. }
+        | PositionStateProbe::LpRange { pool, .. } => {
+            watchlist.watch_pool(*pool);
+        }
+        PositionStateProbe::LendingHealth { pool, account, .. } => {
+            watchlist.watch_protocol_or_proxy(*pool);
+            if !account.is_zero() {
+                watchlist.watch_custody_account(*account);
+            }
+        }
+        PositionStateProbe::OracleFeed { oracle, .. } => {
+            watchlist.watch_oracle(*oracle);
+        }
+        _ => {}
+    }
+}
+
+fn probe_mentions_target(probe: &PositionStateProbe, target: Address) -> bool {
+    match probe {
+        PositionStateProbe::PoolTokenBalance { pool, token, .. } => {
+            *pool == target || *token == target
+        }
+        PositionStateProbe::VaultShareRate { vault, .. } => *vault == target,
+        PositionStateProbe::ProxyAndCodehash { target: proxy } => *proxy == target,
+        PositionStateProbe::SpotTwapDepeg { pool, .. }
+        | PositionStateProbe::LpRange { pool, .. } => *pool == target,
+        PositionStateProbe::LendingHealth { pool, account, .. } => {
+            *pool == target || *account == target
+        }
+        PositionStateProbe::OracleFeed { oracle, .. } => *oracle == target,
+        _ => false,
+    }
+}
+
+fn refresh_position_hot_exit_plans(
+    engine: &mut SentinelEngine,
+    positions: &[MonitoredPositionSpec],
+) {
+    let pin = engine.overlay_pin();
+    let custody_tier = engine.policy().custody_tier;
+
+    for pos in positions {
+        for template in &pos.hot_exit_plans {
+            let mut plan = template.clone();
+            if plan.pinned_block_hash.is_zero() {
+                plan.pinned_block_number = pin.canonical_block_number;
+                plan.pinned_block_hash = pin.canonical_block_hash;
+            }
+            plan.custody_tier = custody_tier;
+            let _ = plan.refresh_digest();
+            if let Err(err) = engine.upsert_hot_exit_plan(plan) {
+                warn!(
+                    target: "hpm::reth_mainnet::sentinel",
+                    position_key = %pos.position_key,
+                    error = %err,
+                    "failed to upsert hot exit plan into Sentinel HotExitCache"
+                );
+            }
+        }
+    }
+}
+
+fn init_mainnet_sentinel<Node>(
+    ctx: &mut ExExContext<Node>,
+    config: &MainnetExExConfig,
+) -> eyre::Result<(SentinelEngine, ExExHead, Vec<MonitoredPositionSpec>)>
+where
+    Node: FullNodeComponents<Types: NodeTypes<Primitives = EthPrimitives>>,
+{
+    std::fs::create_dir_all(&config.data_dir)?;
+    let state_store = SentinelStateStore::open(config.sentinel_db_path())?;
+    let persisted_ckpt = state_store.load_checkpoint(Chain::EthereumMainnet.chain_id().0)?;
+
+    let (initial_pin, startup_head) = if let Some(ckpt) = persisted_ckpt {
+        let head = checkpoint_to_exex_head(&ckpt);
+        let (block_ref, base_fee, prevrandao, _) =
+            resolve_head_block_ref(ctx.provider(), head.block);
+        let pin = OverlayPin::from_block_ref(block_ref, base_fee, prevrandao, ckpt.reorg_epoch);
+        (pin, head)
+    } else {
+        let (block_ref, base_fee, prevrandao, _) = resolve_head_block_ref(ctx.provider(), ctx.head);
+        let pin = OverlayPin::from_block_ref(block_ref, base_fee, prevrandao, 0);
+        (pin, ExExHead::new(ctx.head))
+    };
+
+    ctx.notifications.set_with_head(startup_head);
+
+    // W2-03: Strict fail-closed historical/canonical MDBX state pin (NEVER substitute latest()).
+    let initial_reader = pin_canonical_mdbx_reader(
+        ctx.provider(),
+        Chain::EthereumMainnet,
+        initial_pin.canonical_block_number,
+        initial_pin.canonical_block_hash,
+    )?;
+    let overlay = StateOverlayStack::new(initial_pin, initial_reader);
+
+    // W2-08: Enforce SO_PEERCRED + pinned Tier-A / Tier-B SHA-256 digests when ONNX is enabled.
+    let (onnx_backend, rollout_stage) = match build_mainnet_onnx_client_config(config)? {
+        Some((onnx_cfg, manifest)) => (
+            OnnxInferenceBackend::UdsSidecar(Box::new(OnnxSidecarClient::new(onnx_cfg))),
+            manifest.effective_rollout_stage(),
+        ),
+        None => (OnnxInferenceBackend::Disabled, OnnxRolloutStage::Shadow),
+    };
+
+    let active_positions = if config.monitored_positions.is_empty() {
+        derive_default_monitored_positions(&config.protect_policy)
+    } else {
+        config.monitored_positions.clone()
+    };
+
+    let mut watchlist = WatchlistRegistry::new(Chain::EthereumMainnet);
+    populate_watchlist_from_positions(&mut watchlist, &active_positions);
+
+    let mut engine = SentinelEngine::new(
+        overlay,
+        state_store,
+        config.protect_policy.clone(),
+        watchlist,
+        onnx_backend,
+        GuardianDispatchTransport::Tier0UnsignedOnly,
+    )?;
+    engine.set_onnx_rollout_stage(rollout_stage);
+
+    for pos in &active_positions {
+        for probe in &pos.probes {
+            if let PositionStateProbe::ProxyAndCodehash { target } = probe {
+                engine.register_proxy_address(*target);
+            }
+        }
+    }
+    refresh_position_hot_exit_plans(&mut engine, &active_positions);
+
+    Ok((engine, startup_head, active_positions))
+}
+
+async fn drain_admitted_mempool_candidates<Node>(
+    ctx: &ExExContext<Node>,
+    engine: &mut SentinelEngine,
+    positions: &[MonitoredPositionSpec],
+    pending_meta: &mut HashMap<B256, PendingTxMeta>,
+    bus: &SharedMainnetExExBus,
+) where
+    Node: FullNodeComponents<Types: NodeTypes<Primitives = EthPrimitives>>,
+{
+    let mut evaluated: usize = 0;
+    while evaluated < DEFAULT_SIM_QUEUE_CAPACITY {
+        let Some(candidate) = engine.pop_next_sim_candidate() else {
+            break;
+        };
+        evaluated = evaluated.saturating_add(1);
+        evaluate_single_sim_candidate(ctx, engine, positions, pending_meta, candidate, bus).await;
+    }
+}
+
+fn build_candidate_chain_simulator(pin: OverlayPin, tx_hash: B256) -> Option<ChainSimulator> {
+    let sim_header = pin.to_snapshot_header(None);
+    let mode = SimulationBlockMode::HypotheticalChildBlock {
+        next_block_number: pin.canonical_block_number.saturating_add(1),
+        next_timestamp: pin.effective_timestamp.saturating_add(12),
+        next_base_fee: None,
+    };
+    match ChainSimulator::for_header(
+        sim_header,
+        mode,
+        Address::ZERO,
+        BaseL1FeeConfig::zero(pin.canonical_block_number),
+    ) {
+        Ok(sim) => Some(sim.with_prevrandao(pin.prevrandao)),
+        Err(err) => {
+            warn!(
+                target: "hpm::reth_mainnet::sentinel",
+                tx_hash = %tx_hash,
+                block_number = pin.canonical_block_number,
+                timestamp = pin.effective_timestamp,
+                error = %err,
+                "cannot construct Ethereum Mainnet ChainSimulator at active overlay pin"
+            );
+            None
+        }
+    }
+}
+
+async fn evaluate_single_sim_candidate<Node>(
+    ctx: &ExExContext<Node>,
+    engine: &mut SentinelEngine,
+    positions: &[MonitoredPositionSpec],
+    pending_meta: &mut HashMap<B256, PendingTxMeta>,
+    candidate: SimCandidate,
+    bus: &SharedMainnetExExBus,
+) where
+    Node: FullNodeComponents<Types: NodeTypes<Primitives = EthPrimitives>>,
+{
+    let tx_hash = candidate.tx_hash;
+    let Some(meta) = pending_meta
+        .remove(&tx_hash)
+        .or_else(|| PendingTxMeta::decode_from_candidate(&candidate))
+    else {
+        warn!(
+            target: "hpm::reth_mainnet::sentinel",
+            tx_hash = %tx_hash,
+            "unable to decode metadata for admitted mempool candidate; skipping evaluation"
+        );
+        return;
+    };
+
+    let pin = engine.overlay_pin();
+    let Some(chain_sim) = build_candidate_chain_simulator(pin, tx_hash) else {
+        return;
+    };
+
+    let target_code_len = resolve_unwatched_target_code_len(ctx, engine, pin, meta.to);
+    let target_age_blocks =
+        if candidate.priority == hpm_exex_sentinel::SimPriority::OnnxTierAEscalated {
+            0
+        } else {
+            u64::MAX
+        };
+    let fee_env = ChainFeeEnvironment::EthereumMainnet {
+        base_fee_wei: pin.effective_base_fee_wei,
+    };
+    let now_unix_secs = current_unix_secs().max(pin.effective_timestamp);
+    let tx_input = CounterfactualTxInput::RawEip2718 {
+        tx_hash,
+        raw_eip2718: Bytes::clone(&candidate.raw_eip2718),
+        sender_override: candidate.sender_override.or(Some(meta.from)),
+    };
+
+    for pos in positions {
+        let eval_ctx = CandidateEvalContext {
+            position_key: pos.position_key,
+            holder: pos.holder,
+            confirmation_tier: ConfirmationTier::Tier0UnconfirmedMempool,
+            now_unix_secs,
+            tx_summary: CandidateTxSummary {
+                tx_hash,
+                from: meta.from,
+                to: meta.to,
+                input: meta.input.as_ref(),
+                gas_limit: meta.gas_limit,
+                access_list_addresses: &meta.access_list_addresses,
+                access_list_slots: &meta.access_list_slots,
+                target_code_len,
+                target_age_blocks,
+                is_eip7702_delegated: meta.is_eip7702_delegated,
+            },
+            raw_calldata: meta.input.as_ref(),
+            target_code: &[],
+            tx_input: tx_input.clone(),
+            chain_sim: chain_sim.clone(),
+            probes: &pos.probes,
+            fee_env: &fee_env,
+            native_price: pos.native_price,
+            forgone_yield_base: pos.forgone_yield_base,
+            reentry_gas_limit: pos.reentry_gas_limit,
+            base_p_material_bps: pos.base_p_material_bps,
+            bid_tiers: &pos.bid_tiers,
+            frontrun_preservation: FrontrunPreservation::DoesNotPreserve,
+            standalone_credibility: None,
+            guard_v2_address: pos.guard_v2_address,
+        };
+
+        match engine.evaluate_candidate_tx(&eval_ctx).await {
+            Ok(outcome) => {
+                log_candidate_eval_outcome(pos.position_key, tx_hash, &outcome);
+                bus.emit_sentinel_outcome(SentinelHostOutcome::CandidateEvaluated {
+                    position_key: pos.position_key,
+                    tx_hash,
+                    outcome: Box::new(outcome),
+                });
+            }
+            Err(err) => {
+                warn!(
+                    target: "hpm::reth_mainnet::sentinel",
+                    position_key = %pos.position_key,
+                    tx_hash = %tx_hash,
+                    error = %err,
+                    "SentinelEngine::evaluate_candidate_tx returned error for candidate mempool tx"
+                );
+            }
+        }
+    }
+}
+
+fn resolve_unwatched_target_code_len<Node>(
+    ctx: &ExExContext<Node>,
+    engine: &SentinelEngine,
+    pin: OverlayPin,
+    to: Option<Address>,
+) -> usize
+where
+    Node: FullNodeComponents<Types: NodeTypes<Primitives = EthPrimitives>>,
+{
+    let Some(target) = to else {
+        return 0;
+    };
+    if engine.watchlist().is_watched_address(target) {
+        return 0;
+    }
+    ctx.provider()
+        .state_by_block_hash(pin.canonical_block_hash)
+        .ok()
+        .and_then(|state| state.account_code(&target).ok().flatten())
+        .map_or(0, |code| code.len())
+}
+
+fn log_candidate_eval_outcome(position_key: B256, tx_hash: B256, outcome: &CandidateEvalOutcome) {
+    match outcome {
+        CandidateEvalOutcome::DispatchedTier0Webhook { payload, .. } => {
+            warn!(
+                target: "hpm::reth_mainnet::sentinel",
+                position_key = %position_key,
+                tx_hash = %tx_hash,
+                intent_seq = payload.intent_seq,
+                unwind_pct_bps = payload.unwind_pct_bps,
+                exit_plan_digest = %payload.exit_plan_digest,
+                "dispatched Tier-0 unsigned protection webhook for mempool threat"
+            );
+        }
+        CandidateEvalOutcome::DispatchedGuardianIntent { intent, ack, .. } => {
+            warn!(
+                target: "hpm::reth_mainnet::sentinel",
+                position_key = %position_key,
+                tx_hash = %tx_hash,
+                intent_seq = intent.intent_seq,
+                guardian_status = ?ack.status,
+                "dispatched authenticated guardian protection intent for mempool threat"
+            );
+        }
+        CandidateEvalOutcome::SuppressedAlertOnly {
+            reason, sim_result, ..
+        } => {
+            warn!(
+                target: "hpm::reth_mainnet::sentinel",
+                position_key = %position_key,
+                tx_hash = %tx_hash,
+                fired_triggers = sim_result.fired_triggers.len(),
+                suppress_reason = ?reason,
+                "mempool threat fired triggers (suppressed to AlertOnly)"
+            );
+        }
+        CandidateEvalOutcome::NoTriggerFired { .. }
+        | CandidateEvalOutcome::SkippedByPrefilter
+        | CandidateEvalOutcome::SkippedByTierA { .. }
+        | CandidateEvalOutcome::SuspendedForReorgResync => {
+            debug!(
+                target: "hpm::reth_mainnet::sentinel",
+                position_key = %position_key,
+                tx_hash = %tx_hash,
+                outcome = ?outcome,
+                "evaluated candidate mempool tx without dispatch"
+            );
+        }
+    }
+}
+
+const fn fired_trigger_target(trigger: &FiredTrigger) -> Address {
+    match trigger {
+        FiredTrigger::PoolReserveDrain { pool, .. }
+        | FiredTrigger::PriceDepegBps { pool, .. }
+        | FiredTrigger::LpRangeCliff { pool, .. }
+        | FiredTrigger::LendingHealthFactor { pool, .. } => *pool,
+        FiredTrigger::VaultSharePriceDrop { vault, .. } => *vault,
+        FiredTrigger::OracleShock { oracle, .. } => *oracle,
+        FiredTrigger::ProxyOrAdminMutation { target, .. } => *target,
+    }
+}
+
+fn compute_risk_signal_evidence_digest(
+    signal: &ProtocolRiskSignal,
+    trigger: &FiredTrigger,
+) -> B256 {
+    let mut w = CanonicalWriter::new(RISK_SIGNAL_EVIDENCE_DOMAIN);
+    w.write_u64(signal.chain_id)
+        .write_u64(signal.block_number)
+        .write_b256(signal.block_hash.to_b256())
+        .write_b256(signal.tx_hash.to_b256())
+        .write_u32(signal.tx_index)
+        .write_u8(signal.severity as u8)
+        .write_u8(trigger.class() as u8)
+        .write_address(fired_trigger_target(trigger));
+    w.finalize()
+}
+
+fn handle_indexer_priority_resync(
+    rx: &IndexerSubscriberReceiver,
+    engine: &mut SentinelEngine,
+    active_publisher: Option<&Arc<SnapshotPublisher>>,
+    watchlist_tx: &mpsc::Sender<SentinelWatchlistSync>,
+    bus: &SharedMainnetExExBus,
+) {
+    if !rx.take_priority_resync_required() {
+        return;
+    }
+
+    let missed = rx.missed_priority_count();
+    let _ = watchlist_tx.try_send(engine.build_watchlist_sync());
+
+    let mut synced_block_number = None;
+    if let Some(pub_ref) = active_publisher
+        && let Some(latest_snap) = pub_ref.latest_for_chain(Chain::EthereumMainnet)
+    {
+        synced_block_number = Some(latest_snap.header.block_number);
+        if let Err(err) = engine.on_indexer_event(IndexerIpcEvent::SnapshotPublished(
+            latest_snap.header.clone(),
+        )) {
+            warn!(
+                target: "hpm::reth_mainnet::sentinel",
+                error = %err,
+                "failed to apply latest snapshot header during lane_id = 0 priority resync"
+            );
+        }
+    }
+
+    warn!(
+        target: "hpm::reth_mainnet::sentinel",
+        missed_priority_count = missed,
+        synced_block_number = ?synced_block_number,
+        "lane_id = 0 overflow detected; completed Sentinel watchlist & snapshot resync"
+    );
+    bus.emit_sentinel_outcome(SentinelHostOutcome::PriorityResyncPerformed {
+        missed_priority_count: missed,
+        synced_block_number,
+    });
+}
+
+fn handle_sentinel_indexer_event(
+    engine: &mut SentinelEngine,
+    positions: &[MonitoredPositionSpec],
+    event: IndexerIpcEvent,
+    bus: &SharedMainnetExExBus,
+    risk_alert_seq: &mut u64,
+) {
+    let maybe_signal = match &event {
+        IndexerIpcEvent::ProtocolRiskSignal(sig) => Some(sig.clone()),
+        _ => None,
+    };
+
+    match engine.on_indexer_event(event) {
+        Ok(IndexerEventOutcome::RiskSignalEvaluated {
+            fired_trigger: Some(fired_trigger),
+        }) => {
+            if let Some(signal) = maybe_signal.as_ref() {
+                escalate_fired_risk_signal(
+                    engine,
+                    positions,
+                    signal,
+                    fired_trigger.as_ref(),
+                    bus,
+                    risk_alert_seq,
+                );
+            }
+        }
+        Ok(IndexerEventOutcome::SnapshotSynced {
+            pin_matched,
+            dispatch_active,
+        }) => {
+            debug!(
+                target: "hpm::reth_mainnet::sentinel",
+                pin_matched,
+                dispatch_active,
+                "processed IndexerIpcEvent::SnapshotPublished"
+            );
+        }
+        Ok(IndexerEventOutcome::ReorgSuspended { reverted_to_block }) => {
+            warn!(
+                target: "hpm::reth_mainnet::sentinel",
+                reverted_to_block,
+                "automated dispatch suspended awaiting post-reorg SnapshotPublished alignment"
+            );
+        }
+        Ok(IndexerEventOutcome::WatchlistAcknowledged {
+            revision,
+            fully_synced,
+        }) => {
+            debug!(
+                target: "hpm::reth_mainnet::sentinel",
+                revision,
+                fully_synced,
+                "reconciled IndexerIpcEvent::WatchlistAck"
+            );
+        }
+        Ok(
+            IndexerEventOutcome::BlockDeltaApplied { .. }
+            | IndexerEventOutcome::DiscoveryAcknowledged
+            | IndexerEventOutcome::RiskSignalEvaluated {
+                fired_trigger: None,
+            },
+        ) => {}
+        Err(err) => {
+            warn!(
+                target: "hpm::reth_mainnet::sentinel",
+                error = %err,
+                "failed to process IndexerIpcEvent in hpm-sentinel"
+            );
+        }
+    }
+}
+
+fn escalate_fired_risk_signal(
+    engine: &mut SentinelEngine,
+    positions: &[MonitoredPositionSpec],
+    signal: &ProtocolRiskSignal,
+    fired_trigger: &FiredTrigger,
+    bus: &SharedMainnetExExBus,
+    risk_alert_seq: &mut u64,
+) {
+    let target = fired_trigger_target(fired_trigger);
+    let matched: Vec<&MonitoredPositionSpec> = positions
+        .iter()
+        .filter(|pos| pos.matches_target(target))
+        .collect();
+    let targets: Vec<&MonitoredPositionSpec> = if matched.is_empty() {
+        positions.iter().collect()
+    } else {
+        matched
+    };
+
+    let pin = engine.overlay_pin();
+    let suspended = engine.is_suspended_for_reorg_sync();
+    let now_unix_secs = current_unix_secs().max(pin.effective_timestamp);
+    let trigger_evidence_blake3 = compute_risk_signal_evidence_digest(signal, fired_trigger);
+    let unwind_pct_bps = select_unwind_pct_bps(
+        &engine.policy().action_ladder,
+        ConfirmationTier::Tier2CanonicalBlock,
+        10_000,
+        std::slice::from_ref(fired_trigger),
+    );
+
+    for pos in targets {
+        let tier0_payload = if suspended {
+            None
+        } else {
+            *risk_alert_seq = risk_alert_seq.saturating_add(1);
+            let plan_key = HotExitCacheKey::new(pos.position_key, unwind_pct_bps);
+            let (exit_plan_digest, expected_gas_units) = engine
+                .hot_exit_cache_mut()
+                .lookup_fresh(plan_key, pin.canonical_block_hash)
+                .map_or((B256::ZERO, 300_000), |p| {
+                    (p.plan_digest, p.expected_gas_units)
+                });
+            let max_priority = pos
+                .bid_tiers
+                .last()
+                .map_or(2_000_000_000u128, |t| t.priority_fee_per_gas_wei);
+            let c_bribe_max_wei = max_priority.saturating_mul(u128::from(expected_gas_units));
+            let build_params = TriggerIntentBuildParams {
+                intent_seq: *risk_alert_seq,
+                overlay_pin: pin,
+                policy_id: engine.policy_id(),
+                holder: pos.holder,
+                position_key: pos.position_key,
+                confirmation_tier: GuardianConfirmationTier::Tier2CanonicalBlock,
+                custody_tier: engine.policy().custody_tier,
+                trigger_evidence_blake3,
+                threat_tx_hash: Some(signal.tx_hash.to_b256()),
+                exit_plan_digest,
+                unwind_pct_bps,
+                c_bribe_max_wei,
+                bundle_conditioning: BundleConditioningMode::L1PrivateStandaloneCredible,
+                replacement_uuid: None,
+                now_unix_secs,
+            };
+            Some(Box::new(Tier0UnsignedWebhookPayload::from_params(
+                &engine.policy().label,
+                &build_params,
+                DEFAULT_GUARDIAN_INTENT_TTL_SECS,
+            )))
+        };
+
+        warn!(
+            target: "hpm::reth_mainnet::sentinel",
+            position_key = %pos.position_key,
+            signal_block = signal.block_number,
+            signal_tx = %signal.tx_hash.to_b256(),
+            trigger_class = ?fired_trigger.class(),
+            suspended,
+            emitted_tier0 = tier0_payload.is_some(),
+            "escalated confirmed lane_id = 0 ProtocolRiskSignal through Sentinel response pipeline"
+        );
+        bus.emit_sentinel_outcome(SentinelHostOutcome::RiskSignalEscalated {
+            position_key: pos.position_key,
+            signal: Box::new(signal.clone()),
+            fired_trigger: Box::new(fired_trigger.clone()),
+            tier0_payload,
+        });
+    }
+}
+
+async fn process_sentinel_notification<Node>(
+    ctx: &ExExContext<Node>,
+    engine: &mut SentinelEngine,
+    positions: &[MonitoredPositionSpec],
+    pending_meta: &mut HashMap<B256, PendingTxMeta>,
+    notification: &ExExNotification<EthPrimitives>,
+    bus: &SharedMainnetExExBus,
+) -> eyre::Result<()>
+where
+    Node: FullNodeComponents<Types: NodeTypes<Primitives = EthPrimitives>>,
+{
+    // W2-01: Drain any queued admitted mempool candidates BEFORE canonical commit clears sim_queue.
+    if !engine.sim_queue().is_empty() {
+        drain_admitted_mempool_candidates(ctx, engine, positions, pending_meta, bus).await;
+    }
+
+    let (pin_num, pin_hash) = notification_state_pin(notification);
+    // W2-03: Strictly fail closed if requested canonical/historical MDBX state is unavailable!
+    let next_reader =
+        pin_canonical_mdbx_reader(ctx.provider(), Chain::EthereumMainnet, pin_num, pin_hash)?;
+    let feed_event = translate_notification(notification, ctx.provider());
+    let outcome = engine
+        .on_chain_event(feed_event, Some(next_reader), None, current_unix_secs())
+        .await?;
+
+    pending_meta.clear();
+    refresh_position_hot_exit_plans(engine, positions);
+
+    // Strict post-fsync FinishedHeight emission: NEVER advance on CanonicalReverted!
+    match outcome {
+        ChainEventOutcome::CanonicalCommitted {
+            finished_height, ..
+        } => {
+            ctx.events
+                .send(ExExEvent::FinishedHeight(BlockNumHash::new(
+                    finished_height.block_number,
+                    finished_height.block_hash,
+                )))?;
+        }
+        ChainEventOutcome::CanonicalReorged {
+            finished_height: Some(token),
+            ..
+        } => {
+            ctx.events
+                .send(ExExEvent::FinishedHeight(BlockNumHash::new(
+                    token.block_number,
+                    token.block_hash,
+                )))?;
+        }
+        ChainEventOutcome::CanonicalReorged {
+            finished_height: None,
+            ..
+        }
+        | ChainEventOutcome::CanonicalReverted { .. }
+        | ChainEventOutcome::PreconfProcessed { .. }
+        | ChainEventOutcome::PendingMempoolScreened { .. } => {}
+    }
+
+    Ok(())
+}
+
+/// Runs the Ethereum Mainnet `ExEx` #1 (`"hpm-sentinel"`) task inside Reth's `ExExManager`.
+///
+/// Guarantees:
+/// - Validates Ethereum Mainnet (`chain_id = 1`) before touching storage (`W2-09`).
+/// - Opens `SentinelStateStore` (`Durability::Immediate`) and resumes from persisted
+///   `ExExCheckpoint` via `ctx.notifications.set_with_head(ExExHead)`.
+/// - Pins block-hash-locked MDBX snapshots fail-closed (`W2-03`) and enforces `SO_PEERCRED` +
+///   pinned Tier-A / Tier-B SHA-256 ONNX digests when ONNX is enabled (`W2-08`).
+/// - Subscribes in-process to `"hpm-indexer"`'s `SnapshotPublisher` (`watch` + `scc::HashMap` +
+///   dual-lane `IndexerSubscriberReceiver`, surviving indexer-first startup via `W2-02`) and
+///   transmits initial `SentinelWatchlistSync`.
+/// - Streams live Ethereum L1 P2P mempool transactions via
+///   `ctx.pool().new_transactions_listener()` -> `ChainFeedEvent::PendingMempoolTx` ->
+///   [`SentinelEngine::evaluate_candidate_tx`] BEFORE canonical commits clear the queue (`W2-01`).
+/// - Escalates fired `lane_id = 0` `ProtocolRiskSignal`s and handles `priority_resync_required()`
+///   overflow recovery (`W2-01`).
+/// - Emits `ExExEvent::FinishedHeight` strictly after `SentinelStateStore::save_checkpoint`
+///   (`FinishedHeightToken`) and NEVER on `ChainReverted`.
+///
+/// # Errors
+///
+/// Returns an error on chain-ID mismatch, MDBX pin failure, ONNX manifest validation failure,
+/// storage, WAL, or continuity failure.
+pub async fn run_sentinel_exex<Node>(
+    mut ctx: ExExContext<Node>,
+    config: MainnetExExConfig,
+    bus: SharedMainnetExExBus,
+) -> eyre::Result<()>
+where
+    Node: FullNodeComponents<Types: NodeTypes<Primitives = EthPrimitives>>,
+    <<Node::Pool as TransactionPool>::Transaction as PoolTransaction>::Consensus: Encodable2718,
+{
+    validate_mainnet_chain_id(ctx.config.chain.chain().id())?;
+    validate_mainnet_chain_id(ctx.provider().chain_spec().chain().id())?;
+
+    let (mut engine, startup_head, active_positions) = init_mainnet_sentinel(&mut ctx, &config)?;
+
+    // Push initial watchlist sync to co-hosted hpm-indexer.
+    let watchlist_tx = bus.watchlist_sender();
+    let _ = watchlist_tx.try_send(engine.build_watchlist_sync());
+
+    let mut publisher_rx = bus.subscribe_publisher();
+    let mut active_publisher: Option<Arc<SnapshotPublisher>> =
+        publisher_rx.borrow_and_update().clone();
+    let mut indexer_event_rx = active_publisher
+        .as_ref()
+        .map(|pub_ref| pub_ref.subscribe_events().1);
+
+    let mut pending_tx_rx = ctx.pool().new_transactions_listener();
+    let mut pending_meta: HashMap<B256, PendingTxMeta> = HashMap::new();
+    let mut risk_alert_seq: u64 = 0;
+
+    info!(
+        target: "hpm::reth_mainnet::sentinel",
+        block_number = startup_head.block.number,
+        block_hash = %startup_head.block.hash,
+        monitored_positions = active_positions.len(),
+        "hpm-sentinel ExEx started with live L1 mempool evaluation pipeline"
+    );
+
+    loop {
+        tokio::select! {
+            biased;
+            Ok(()) = publisher_rx.changed(), if active_publisher.is_none() => {
+                if let Some(pub_ref) = publisher_rx.borrow_and_update().clone() {
+                    let (_sub_id, rx) = pub_ref.subscribe_events();
+                    indexer_event_rx = Some(rx);
+                    active_publisher = Some(pub_ref);
+                    let _ = watchlist_tx.try_send(engine.build_watchlist_sync());
+                }
+            }
+            maybe_item = async {
+                match indexer_event_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(rx) = indexer_event_rx.as_ref() {
+                    handle_indexer_priority_resync(
+                        rx,
+                        &mut engine,
+                        active_publisher.as_ref(),
+                        &watchlist_tx,
+                        &bus,
+                    );
+                }
+                if let Some(item) = maybe_item {
+                    let event = match item {
+                        DualLaneItem::Priority(ev) | DualLaneItem::Bulk(ev) => ev,
+                    };
+                    handle_sentinel_indexer_event(
+                        &mut engine,
+                        &active_positions,
+                        event.as_ref().clone(),
+                        &bus,
+                        &mut risk_alert_seq,
+                    );
+                } else {
+                    indexer_event_rx = None;
+                }
+            }
+            maybe_notif = ctx.notifications.try_next() => {
+                let Some(notification) = maybe_notif? else {
+                    break;
+                };
+                process_sentinel_notification(
+                    &ctx,
+                    &mut engine,
+                    &active_positions,
+                    &mut pending_meta,
+                    &notification,
+                    &bus,
+                )
+                .await?;
+            }
+            maybe_tx = pending_tx_rx.recv() => {
+                if let Some(new_tx) = maybe_tx {
+                    let valid_tx = new_tx.transaction.as_ref();
+                    let tx_hash = *valid_tx.hash();
+                    pending_meta.insert(tx_hash, PendingTxMeta::from_pool_tx(valid_tx));
+                    let pending_event = translate_pool_transaction(valid_tx, current_unix_ms());
+                    let _ = engine
+                        .on_chain_event(pending_event, None, None, current_unix_secs())
+                        .await?;
+                    drain_admitted_mempool_candidates(
+                        &ctx,
+                        &mut engine,
+                        &active_positions,
+                        &mut pending_meta,
+                        &bus,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

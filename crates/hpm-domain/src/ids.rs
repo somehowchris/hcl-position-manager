@@ -1,11 +1,12 @@
 //! Canonical identifiers, string interning, strict EIP-55 `AssetId`, and Top-50 `ProtocolId`.
 
 use alloc_or_std::BTreeMap;
+use core::cell::RefCell;
 use core::fmt;
 use std::collections as alloc_or_std;
 
 use alloy_primitives::{Address, B256};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 use smallvec::SmallVec;
 
 use crate::chain::Chain;
@@ -375,27 +376,155 @@ impl AssetId {
     }
 }
 
-impl fmt::Display for AssetId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.kind {
-            AssetKind::Native => write!(f, "{}:native", self.chain.chain_id().0),
-            AssetKind::Erc20(addr) => {
-                write!(f, "{}:{}", self.chain.chain_id().0, addr.to_checksum(None))
+type Eip55CacheSlot = Option<(Address, [u8; 42])>;
+type Eip55CacheTable = [Eip55CacheSlot; 64];
+
+thread_local! {
+    static EIP55_CACHE: RefCell<Eip55CacheTable> = const { RefCell::new([None; 64]) };
+}
+
+/// Formats `addr` as EIP-55 checksummed ASCII (`0x` + 40 hex chars) using a 64-slot
+/// thread-local direct-mapped cache with zero heap allocation.
+#[inline]
+fn format_address_eip55_cached(addr: Address) -> [u8; 42] {
+    let [
+        b0,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        b10,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        b19,
+    ] = addr.0.0;
+    let slot_idx = usize::from(b0 ^ b10 ^ b19) & 63;
+
+    EIP55_CACHE.with(|cache| {
+        if let Ok(mut entries) = cache.try_borrow_mut() {
+            if let Some(Some((cached_addr, formatted))) = entries.get(slot_idx)
+                && *cached_addr == addr
+            {
+                return *formatted;
+            }
+            let mut buf = [0u8; 42];
+            let _ = addr.to_checksum_raw(&mut buf, None);
+            if let Some(slot) = entries.get_mut(slot_idx) {
+                *slot = Some((addr, buf));
+            }
+            return buf;
+        }
+        let mut buf = [0u8; 42];
+        let _ = addr.to_checksum_raw(&mut buf, None);
+        buf
+    })
+}
+
+/// Writes decimal ASCII digits of `n` into the start of `buf`, returning bytes written (`1..=20`).
+#[inline]
+fn write_u64_decimal(buf: &mut [u8; 64], mut n: u64) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut start = tmp.len();
+    loop {
+        start = start.wrapping_sub(1);
+        let digit = u8::try_from(n.checked_rem(10).unwrap_or(0)).unwrap_or(0);
+        if let Some(slot) = tmp.get_mut(start) {
+            *slot = b'0'.wrapping_add(digit);
+        }
+        n = n.checked_div(10).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+    }
+    let len = tmp.len().wrapping_sub(start);
+    if let (Some(src), Some(dst)) = (tmp.get(start..), buf.get_mut(..len)) {
+        dst.copy_from_slice(src);
+    }
+    len
+}
+
+/// Formats `asset` into a stack `[u8; 64]` buffer (`<decimal_chain_id>:native` or
+/// `<decimal_chain_id>:<EIP-55 0xAddress>`), returning `(buf, len)` with `len <= 63`.
+#[inline]
+pub(crate) fn format_asset_id_bytes(asset: AssetId) -> ([u8; 64], usize) {
+    let mut buf = [0u8; 64];
+    let mut pos = write_u64_decimal(&mut buf, asset.chain.chain_id().0);
+    if let Some(slot) = buf.get_mut(pos) {
+        *slot = b':';
+        pos = pos.wrapping_add(1);
+    }
+    match asset.kind {
+        AssetKind::Native => {
+            let native = b"native";
+            let end = pos.wrapping_add(native.len());
+            if let Some(dst) = buf.get_mut(pos..end) {
+                dst.copy_from_slice(native);
+                pos = end;
             }
         }
+        AssetKind::Erc20(addr) => {
+            let formatted = format_address_eip55_cached(addr);
+            let end = pos.wrapping_add(formatted.len());
+            if let Some(dst) = buf.get_mut(pos..end) {
+                dst.copy_from_slice(&formatted);
+                pos = end;
+            }
+        }
+    }
+    (buf, pos)
+}
+
+impl fmt::Display for AssetId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (buf, len) = format_asset_id_bytes(*self);
+        let slice = buf.get(..len).ok_or(fmt::Error)?;
+        let text = core::str::from_utf8(slice).map_err(|_| fmt::Error)?;
+        f.write_str(text)
     }
 }
 
 impl Serialize for AssetId {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
+        let (buf, len) = format_asset_id_bytes(*self);
+        let slice = buf
+            .get(..len)
+            .ok_or_else(|| ser::Error::custom("AssetId formatted length exceeded buffer"))?;
+        let text = core::str::from_utf8(slice)
+            .map_err(|_| ser::Error::custom("AssetId formatted bytes were not valid UTF-8"))?;
+        serializer.serialize_str(text)
     }
 }
 
 impl<'de> Deserialize<'de> for AssetId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(de::Error::custom)
+        struct AssetIdVisitor;
+
+        impl de::Visitor<'_> for AssetIdVisitor {
+            type Value = AssetId;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(
+                    "a canonical AssetId string (`<chain_id>:native` or `<chain_id>:<EIP-55 address>`)",
+                )
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                AssetId::parse(v).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(AssetIdVisitor)
     }
 }
 
@@ -426,137 +555,511 @@ pub enum ReceiptStandard {
     BridgeIntent,
 }
 
-/// Closed protocol identifier covering the Top-50 `DeFi` catalog (`SPEC-05`) and infrastructure
-/// primitives in `contracts/manifest.toml`.
+/// Closed protocol identifier covering the Top-50 `DeFi` catalog (`SPEC-05`), all 29 verified
+/// AMM/DEX protocols, and infrastructure primitives in `contracts/manifest.toml`.
 #[expect(
     clippy::exhaustive_enums,
-    reason = "closed Top-50 protocol registry ontology for static enum dispatch"
+    reason = "closed protocol registry ontology for static enum dispatch"
 )]
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ProtocolId {
     /// Wrapped Ether (WETH9 / OP Stack predeploy).
-    Weth,
+    Weth = 0,
     /// Aerodrome v2 volatile/stable AMM + gauges (Base).
-    AerodromeV2,
-    /// Aerodrome Slipstream concentrated liquidity (Base).
-    AerodromeSlipstream,
+    AerodromeV2 = 1,
+    /// Aerodrome Slipstream concentrated liquidity v1/v2 (Base).
+    AerodromeSlipstream = 2,
     /// Velodrome v2 AMM + gauges (Optimism).
-    VelodromeV2,
+    VelodromeV2 = 3,
     /// Velodrome Slipstream concentrated liquidity (Optimism).
-    VelodromeSlipstream,
+    VelodromeSlipstream = 4,
     /// Aave v2 lending pool (Mainnet).
-    AaveV2,
+    AaveV2 = 5,
     /// Aave v3 lending pools.
-    AaveV3,
+    AaveV3 = 6,
     /// Aave v4 Liquidity Hub + Spoke architecture.
-    AaveV4,
+    AaveV4 = 7,
     /// Moonwell core Comptroller + mTokens (Base).
-    MoonwellCore,
+    MoonwellCore = 8,
     /// Moonwell curated `MetaMorpho` vaults (Base).
-    MoonwellMetaMorpho,
+    MoonwellMetaMorpho = 9,
     /// Beefy Vault v7 auto-compounders.
-    BeefyV7,
+    BeefyV7 = 10,
     /// Beefy Cowcentrated CLM ERC-20 wrappers.
-    BeefyClm,
+    BeefyClm = 11,
     /// Pendle v3/v4 yield tokenization (Router Diamond, Market, SY, PT, YT).
-    PendleV4,
+    PendleV4 = 12,
     /// Spectra v2 yield tokenization.
-    SpectraV2,
+    SpectraV2 = 13,
     /// Makina Machine / Caliber / Depositor / Redeemer / `SecurityModule`.
-    Makina,
+    Makina = 14,
     /// Uniswap v2.
-    UniswapV2,
+    UniswapV2 = 15,
     /// Uniswap v3.
-    UniswapV3,
+    UniswapV3 = 16,
     /// Uniswap v4 singleton `PoolManager` + hooks.
-    UniswapV4,
+    UniswapV4 = 17,
     /// Morpho Blue isolated lending.
-    MorphoBlue,
+    MorphoBlue = 18,
     /// `MetaMorpho` ERC-4626 lending vaults.
-    MetaMorpho,
+    MetaMorpho = 19,
     /// Curve StableSwap-NG.
-    CurveStableSwapNg,
-    /// Curve `CryptoSwap` (Two/TriCrypto-NG).
-    CurveCryptoSwap,
+    CurveStableSwapNg = 20,
+    /// Curve `CryptoSwap` (v2 / TwoCrypto-NG / TriCrypto-NG).
+    CurveCryptoSwap = 21,
     /// Balancer v2 weighted/stable vaults.
-    BalancerV2,
+    BalancerV2 = 22,
     /// Balancer v3 singleton vault.
-    BalancerV3,
+    BalancerV3 = 23,
     /// Lido stETH / wstETH liquid staking.
-    Lido,
+    Lido = 24,
     /// Spark (`SparkLend` / sUSDS / sDAI).
-    Spark,
+    Spark = 25,
     /// Compound v3 Comet.
-    CompoundV3,
-    /// Fluid (Instadapp lending & DEX).
-    Fluid,
+    CompoundV3 = 26,
+    /// Fluid (Instadapp lending & DEX umbrella).
+    Fluid = 27,
     /// Euler v2 (EVK + EVC).
-    EulerV2,
+    EulerV2 = 28,
     /// Sky / Maker (USDS / sUSDS).
-    Sky,
+    Sky = 29,
     /// Ethena (`USDe` / sUSDe).
-    Ethena,
+    Ethena = 30,
     /// Ether.fi (eETH / weETH).
-    EtherFi,
+    EtherFi = 31,
     /// Rocket Pool (rETH).
-    RocketPool,
+    RocketPool = 32,
     /// Coinbase Wrapped (cbETH / cbBTC).
-    CoinbaseWrapped,
+    CoinbaseWrapped = 33,
     /// Usual (USD0 / USD0++).
-    Usual,
+    Usual = 34,
     /// Lombard (LBTC).
-    Lombard,
+    Lombard = 35,
     /// Convex Finance.
-    Convex,
+    Convex = 36,
     /// Aura Finance.
-    Aura,
+    Aura = 37,
     /// Yearn v3 vaults.
-    YearnV3,
+    YearnV3 = 38,
     /// Frax (sfrxETH / Fraxlend / sFRAX).
-    Frax,
+    Frax = 39,
     /// Silo Finance isolated lending.
-    Silo,
+    Silo = 40,
     /// Gearbox v3 credit accounts.
-    Gearbox,
+    Gearbox = 41,
     /// Maverick v2 AMM.
-    MaverickV2,
+    MaverickV2 = 42,
     /// `PancakeSwap` v3.
-    PancakeSwapV3,
-    /// `SushiSwap` v2/v3.
-    SushiSwap,
+    PancakeSwapV3 = 43,
+    /// `SushiSwap` umbrella (legacy v2/v3 tag).
+    SushiSwap = 44,
     /// Seamless Protocol (Base).
-    Seamless,
+    Seamless = 45,
     /// Extra Finance.
-    ExtraFinance,
+    ExtraFinance = 46,
     /// Curve `LlamaLend` (crvUSD).
-    CurveLlamaLend,
-    /// Gyroscope E-CLP.
-    Gyroscope,
+    CurveLlamaLend = 47,
+    /// Gyroscope 2-CLP / 3-CLP / E-CLP.
+    Gyroscope = 48,
     /// Across v3 intent bridge.
-    AcrossV3,
+    AcrossV3 = 49,
     /// Circle CCTP v2 burn/mint USDC bridge.
-    CctpV2,
+    CctpV2 = 50,
     /// Stargate v2 OFT bridge.
-    StargateV2,
+    StargateV2 = 51,
     /// Chainlink CCIP messaging/token bridge.
-    ChainlinkCcip,
+    ChainlinkCcip = 52,
     /// Everclear clearing bridge.
-    Everclear,
+    Everclear = 53,
     /// Relay solver bridge.
-    Relay,
+    Relay = 54,
     /// Hyperlane messaging bridge.
-    Hyperlane,
+    Hyperlane = 55,
     /// OP `SuperchainERC20` bridge.
-    SuperchainErc20,
+    SuperchainErc20 = 56,
     /// Native OP Stack L1/L2 `StandardBridge`.
-    OpStackNativeBridge,
+    OpStackNativeBridge = 57,
     /// Canonical Multicall3 execution batcher.
-    Multicall3,
+    Multicall3 = 58,
     /// Canonical Permit2 allowance router.
-    Permit2,
+    Permit2 = 59,
+    /// Aero.xyz unified `MetaDEX` (`MetaRouter` + V2 + CL + dynamic fee hook).
+    AeroMetaDex = 60,
+    /// Curve v1 plain / lending / meta `StableSwap` pools (`A_PRECISION = 1` or `100`).
+    CurveStableV1 = 61,
+    /// `CoW` AMM function-maximizing 0-fee weighted pools.
+    CowAmm = 62,
+    /// `SushiSwap` v2 constant-product AMM.
+    SushiSwapV2 = 63,
+    /// `SushiSwap` v3 concentrated liquidity AMM.
+    SushiSwapV3 = 64,
+    /// Sushi Trident constant-product / stable AMM.
+    SushiTrident = 65,
+    /// `PancakeSwap` v2 constant-product AMM.
+    PancakeSwapV2 = 66,
+    /// `PancakeSwap` `StableSwap` AMM.
+    PancakeSwapStable = 67,
+    /// `PancakeSwap` Infinity singleton CL / Bin AMM.
+    PancakeSwapInfinity = 68,
+    /// Maverick v1 discrete-bin AMM.
+    MaverickV1 = 69,
+    /// Fluid DEX smart-collateral / smart-debt shifted constant-product AMM.
+    FluidDex = 70,
+    /// Trader Joe / LFJ Liquidity Book v2.0–v2.2 discrete-bin AMM.
+    TraderJoeLb = 71,
+    /// `KyberSwap` Classic DMM amplified constant-product AMM.
+    KyberSwapClassic = 72,
+    /// `KyberSwap` Elastic concentrated liquidity AMM.
+    KyberSwapElastic = 73,
+    /// Ambient / `CrocSwap` singleton DEX.
+    Ambient = 74,
+    /// Camelot v2 asymmetric-fee constant-product AMM.
+    CamelotV2 = 75,
+    /// Camelot v3 Algebra dynamic-fee CLMM.
+    CamelotV3 = 76,
+    /// Ramses v1 / v2 Solidly volatile & stable AMM.
+    RamsesV1 = 77,
+    /// Ramses v2 / v3 concentrated liquidity AMM.
+    RamsesCl = 78,
+    /// `AlienBase` v2 constant-product AMM (Base).
+    AlienBaseV2 = 79,
+    /// `AlienBase` v3 concentrated liquidity AMM (Base).
+    AlienBaseV3 = 80,
+    /// `BaseSwap` v2 constant-product AMM (Base).
+    BaseSwapV2 = 81,
+    /// `BaseSwap` v3 concentrated liquidity AMM (Base).
+    BaseSwapV3 = 82,
+    /// `SwapBased` v2 constant-product / Solidly AMM (Base).
+    SwapBasedV2 = 83,
+    /// `SwapBased` v3 Algebra CLMM (Base).
+    SwapBasedV3 = 84,
+    /// DODO v1/v2 DVM/DPP/DSP proactive market maker.
+    Dodo = 85,
+    /// Fraxswap TWAMM constant-product AMM.
+    Fraxswap = 86,
+    /// Bancor v3 virtual-reserve AMM.
+    BancorV3 = 87,
+    /// Bancor Carbon `DeFi` asymmetric range AMM.
+    CarbonDefi = 88,
+    /// `WOOFi` sPMM v2.1 oracle-guided proactive market maker.
+    WooFi = 89,
+    /// Ekubo singleton Q128.128 concentrated liquidity AMM.
+    Ekubo = 90,
+    /// `SmarDex` fictitious-reserve constant-product AMM.
+    SmarDex = 91,
+    /// Equalizer Solidly v2 AMM.
+    Equalizer = 92,
 }
 
 impl ProtocolId {
+    /// Total number of closed [`ProtocolId`] variants (`<= 128` for [`ProtocolIdMask`]).
+    pub const COUNT: usize = 93;
+
+    /// All [`ProtocolId`] variants in dense discriminant order (`0..COUNT`).
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Weth,
+        Self::AerodromeV2,
+        Self::AerodromeSlipstream,
+        Self::VelodromeV2,
+        Self::VelodromeSlipstream,
+        Self::AaveV2,
+        Self::AaveV3,
+        Self::AaveV4,
+        Self::MoonwellCore,
+        Self::MoonwellMetaMorpho,
+        Self::BeefyV7,
+        Self::BeefyClm,
+        Self::PendleV4,
+        Self::SpectraV2,
+        Self::Makina,
+        Self::UniswapV2,
+        Self::UniswapV3,
+        Self::UniswapV4,
+        Self::MorphoBlue,
+        Self::MetaMorpho,
+        Self::CurveStableSwapNg,
+        Self::CurveCryptoSwap,
+        Self::BalancerV2,
+        Self::BalancerV3,
+        Self::Lido,
+        Self::Spark,
+        Self::CompoundV3,
+        Self::Fluid,
+        Self::EulerV2,
+        Self::Sky,
+        Self::Ethena,
+        Self::EtherFi,
+        Self::RocketPool,
+        Self::CoinbaseWrapped,
+        Self::Usual,
+        Self::Lombard,
+        Self::Convex,
+        Self::Aura,
+        Self::YearnV3,
+        Self::Frax,
+        Self::Silo,
+        Self::Gearbox,
+        Self::MaverickV2,
+        Self::PancakeSwapV3,
+        Self::SushiSwap,
+        Self::Seamless,
+        Self::ExtraFinance,
+        Self::CurveLlamaLend,
+        Self::Gyroscope,
+        Self::AcrossV3,
+        Self::CctpV2,
+        Self::StargateV2,
+        Self::ChainlinkCcip,
+        Self::Everclear,
+        Self::Relay,
+        Self::Hyperlane,
+        Self::SuperchainErc20,
+        Self::OpStackNativeBridge,
+        Self::Multicall3,
+        Self::Permit2,
+        Self::AeroMetaDex,
+        Self::CurveStableV1,
+        Self::CowAmm,
+        Self::SushiSwapV2,
+        Self::SushiSwapV3,
+        Self::SushiTrident,
+        Self::PancakeSwapV2,
+        Self::PancakeSwapStable,
+        Self::PancakeSwapInfinity,
+        Self::MaverickV1,
+        Self::FluidDex,
+        Self::TraderJoeLb,
+        Self::KyberSwapClassic,
+        Self::KyberSwapElastic,
+        Self::Ambient,
+        Self::CamelotV2,
+        Self::CamelotV3,
+        Self::RamsesV1,
+        Self::RamsesCl,
+        Self::AlienBaseV2,
+        Self::AlienBaseV3,
+        Self::BaseSwapV2,
+        Self::BaseSwapV3,
+        Self::SwapBasedV2,
+        Self::SwapBasedV3,
+        Self::Dodo,
+        Self::Fraxswap,
+        Self::BancorV3,
+        Self::CarbonDefi,
+        Self::WooFi,
+        Self::Ekubo,
+        Self::SmarDex,
+        Self::Equalizer,
+    ];
+
+    /// Compact `u8` discriminant matching `#[repr(u8)]` without `as` casts.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Weth => 0,
+            Self::AerodromeV2 => 1,
+            Self::AerodromeSlipstream => 2,
+            Self::VelodromeV2 => 3,
+            Self::VelodromeSlipstream => 4,
+            Self::AaveV2 => 5,
+            Self::AaveV3 => 6,
+            Self::AaveV4 => 7,
+            Self::MoonwellCore => 8,
+            Self::MoonwellMetaMorpho => 9,
+            Self::BeefyV7 => 10,
+            Self::BeefyClm => 11,
+            Self::PendleV4 => 12,
+            Self::SpectraV2 => 13,
+            Self::Makina => 14,
+            Self::UniswapV2 => 15,
+            Self::UniswapV3 => 16,
+            Self::UniswapV4 => 17,
+            Self::MorphoBlue => 18,
+            Self::MetaMorpho => 19,
+            Self::CurveStableSwapNg => 20,
+            Self::CurveCryptoSwap => 21,
+            Self::BalancerV2 => 22,
+            Self::BalancerV3 => 23,
+            Self::Lido => 24,
+            Self::Spark => 25,
+            Self::CompoundV3 => 26,
+            Self::Fluid => 27,
+            Self::EulerV2 => 28,
+            Self::Sky => 29,
+            Self::Ethena => 30,
+            Self::EtherFi => 31,
+            Self::RocketPool => 32,
+            Self::CoinbaseWrapped => 33,
+            Self::Usual => 34,
+            Self::Lombard => 35,
+            Self::Convex => 36,
+            Self::Aura => 37,
+            Self::YearnV3 => 38,
+            Self::Frax => 39,
+            Self::Silo => 40,
+            Self::Gearbox => 41,
+            Self::MaverickV2 => 42,
+            Self::PancakeSwapV3 => 43,
+            Self::SushiSwap => 44,
+            Self::Seamless => 45,
+            Self::ExtraFinance => 46,
+            Self::CurveLlamaLend => 47,
+            Self::Gyroscope => 48,
+            Self::AcrossV3 => 49,
+            Self::CctpV2 => 50,
+            Self::StargateV2 => 51,
+            Self::ChainlinkCcip => 52,
+            Self::Everclear => 53,
+            Self::Relay => 54,
+            Self::Hyperlane => 55,
+            Self::SuperchainErc20 => 56,
+            Self::OpStackNativeBridge => 57,
+            Self::Multicall3 => 58,
+            Self::Permit2 => 59,
+            Self::AeroMetaDex => 60,
+            Self::CurveStableV1 => 61,
+            Self::CowAmm => 62,
+            Self::SushiSwapV2 => 63,
+            Self::SushiSwapV3 => 64,
+            Self::SushiTrident => 65,
+            Self::PancakeSwapV2 => 66,
+            Self::PancakeSwapStable => 67,
+            Self::PancakeSwapInfinity => 68,
+            Self::MaverickV1 => 69,
+            Self::FluidDex => 70,
+            Self::TraderJoeLb => 71,
+            Self::KyberSwapClassic => 72,
+            Self::KyberSwapElastic => 73,
+            Self::Ambient => 74,
+            Self::CamelotV2 => 75,
+            Self::CamelotV3 => 76,
+            Self::RamsesV1 => 77,
+            Self::RamsesCl => 78,
+            Self::AlienBaseV2 => 79,
+            Self::AlienBaseV3 => 80,
+            Self::BaseSwapV2 => 81,
+            Self::BaseSwapV3 => 82,
+            Self::SwapBasedV2 => 83,
+            Self::SwapBasedV3 => 84,
+            Self::Dodo => 85,
+            Self::Fraxswap => 86,
+            Self::BancorV3 => 87,
+            Self::CarbonDefi => 88,
+            Self::WooFi => 89,
+            Self::Ekubo => 90,
+            Self::SmarDex => 91,
+            Self::Equalizer => 92,
+        }
+    }
+
+    /// Decodes a compact `u8` discriminant produced by [`Self::as_u8`].
+    #[must_use]
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Weth),
+            1 => Some(Self::AerodromeV2),
+            2 => Some(Self::AerodromeSlipstream),
+            3 => Some(Self::VelodromeV2),
+            4 => Some(Self::VelodromeSlipstream),
+            5 => Some(Self::AaveV2),
+            6 => Some(Self::AaveV3),
+            7 => Some(Self::AaveV4),
+            8 => Some(Self::MoonwellCore),
+            9 => Some(Self::MoonwellMetaMorpho),
+            10 => Some(Self::BeefyV7),
+            11 => Some(Self::BeefyClm),
+            12 => Some(Self::PendleV4),
+            13 => Some(Self::SpectraV2),
+            14 => Some(Self::Makina),
+            15 => Some(Self::UniswapV2),
+            16 => Some(Self::UniswapV3),
+            17 => Some(Self::UniswapV4),
+            18 => Some(Self::MorphoBlue),
+            19 => Some(Self::MetaMorpho),
+            20 => Some(Self::CurveStableSwapNg),
+            21 => Some(Self::CurveCryptoSwap),
+            22 => Some(Self::BalancerV2),
+            23 => Some(Self::BalancerV3),
+            24 => Some(Self::Lido),
+            25 => Some(Self::Spark),
+            26 => Some(Self::CompoundV3),
+            27 => Some(Self::Fluid),
+            28 => Some(Self::EulerV2),
+            29 => Some(Self::Sky),
+            30 => Some(Self::Ethena),
+            31 => Some(Self::EtherFi),
+            32 => Some(Self::RocketPool),
+            33 => Some(Self::CoinbaseWrapped),
+            34 => Some(Self::Usual),
+            35 => Some(Self::Lombard),
+            36 => Some(Self::Convex),
+            37 => Some(Self::Aura),
+            38 => Some(Self::YearnV3),
+            39 => Some(Self::Frax),
+            40 => Some(Self::Silo),
+            41 => Some(Self::Gearbox),
+            42 => Some(Self::MaverickV2),
+            43 => Some(Self::PancakeSwapV3),
+            44 => Some(Self::SushiSwap),
+            45 => Some(Self::Seamless),
+            46 => Some(Self::ExtraFinance),
+            47 => Some(Self::CurveLlamaLend),
+            48 => Some(Self::Gyroscope),
+            49 => Some(Self::AcrossV3),
+            50 => Some(Self::CctpV2),
+            51 => Some(Self::StargateV2),
+            52 => Some(Self::ChainlinkCcip),
+            53 => Some(Self::Everclear),
+            54 => Some(Self::Relay),
+            55 => Some(Self::Hyperlane),
+            56 => Some(Self::SuperchainErc20),
+            57 => Some(Self::OpStackNativeBridge),
+            58 => Some(Self::Multicall3),
+            59 => Some(Self::Permit2),
+            60 => Some(Self::AeroMetaDex),
+            61 => Some(Self::CurveStableV1),
+            62 => Some(Self::CowAmm),
+            63 => Some(Self::SushiSwapV2),
+            64 => Some(Self::SushiSwapV3),
+            65 => Some(Self::SushiTrident),
+            66 => Some(Self::PancakeSwapV2),
+            67 => Some(Self::PancakeSwapStable),
+            68 => Some(Self::PancakeSwapInfinity),
+            69 => Some(Self::MaverickV1),
+            70 => Some(Self::FluidDex),
+            71 => Some(Self::TraderJoeLb),
+            72 => Some(Self::KyberSwapClassic),
+            73 => Some(Self::KyberSwapElastic),
+            74 => Some(Self::Ambient),
+            75 => Some(Self::CamelotV2),
+            76 => Some(Self::CamelotV3),
+            77 => Some(Self::RamsesV1),
+            78 => Some(Self::RamsesCl),
+            79 => Some(Self::AlienBaseV2),
+            80 => Some(Self::AlienBaseV3),
+            81 => Some(Self::BaseSwapV2),
+            82 => Some(Self::BaseSwapV3),
+            83 => Some(Self::SwapBasedV2),
+            84 => Some(Self::SwapBasedV3),
+            85 => Some(Self::Dodo),
+            86 => Some(Self::Fraxswap),
+            87 => Some(Self::BancorV3),
+            88 => Some(Self::CarbonDefi),
+            89 => Some(Self::WooFi),
+            90 => Some(Self::Ekubo),
+            91 => Some(Self::SmarDex),
+            92 => Some(Self::Equalizer),
+            _ => None,
+        }
+    }
+
+    /// Alias for [`Self::tag`]: canonical snake-case wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.tag()
+    }
+
     /// Stable wire and canonical-hash tag independent of Rust enum declaration order.
     #[must_use]
     pub const fn tag(self) -> &'static str {
@@ -621,6 +1124,39 @@ impl ProtocolId {
             Self::OpStackNativeBridge => "op_stack_native_bridge",
             Self::Multicall3 => "multicall3",
             Self::Permit2 => "permit2",
+            Self::AeroMetaDex => "aero_metadex",
+            Self::CurveStableV1 => "curve_stable_v1",
+            Self::CowAmm => "cow_amm",
+            Self::SushiSwapV2 => "sushiswap_v2",
+            Self::SushiSwapV3 => "sushiswap_v3",
+            Self::SushiTrident => "sushi_trident",
+            Self::PancakeSwapV2 => "pancakeswap_v2",
+            Self::PancakeSwapStable => "pancakeswap_stable",
+            Self::PancakeSwapInfinity => "pancakeswap_infinity",
+            Self::MaverickV1 => "maverick_v1",
+            Self::FluidDex => "fluid_dex",
+            Self::TraderJoeLb => "trader_joe_lb",
+            Self::KyberSwapClassic => "kyberswap_classic",
+            Self::KyberSwapElastic => "kyberswap_elastic",
+            Self::Ambient => "ambient",
+            Self::CamelotV2 => "camelot_v2",
+            Self::CamelotV3 => "camelot_v3",
+            Self::RamsesV1 => "ramses_v1",
+            Self::RamsesCl => "ramses_cl",
+            Self::AlienBaseV2 => "alienbase_v2",
+            Self::AlienBaseV3 => "alienbase_v3",
+            Self::BaseSwapV2 => "baseswap_v2",
+            Self::BaseSwapV3 => "baseswap_v3",
+            Self::SwapBasedV2 => "swapbased_v2",
+            Self::SwapBasedV3 => "swapbased_v3",
+            Self::Dodo => "dodo",
+            Self::Fraxswap => "fraxswap",
+            Self::BancorV3 => "bancor_v3",
+            Self::CarbonDefi => "carbon_defi",
+            Self::WooFi => "woofi",
+            Self::Ekubo => "ekubo",
+            Self::SmarDex => "smardex",
+            Self::Equalizer => "equalizer",
         }
     }
 
@@ -691,8 +1227,49 @@ impl ProtocolId {
             "op_stack_native_bridge" => Ok(Self::OpStackNativeBridge),
             "multicall3" => Ok(Self::Multicall3),
             "permit2" => Ok(Self::Permit2),
+            "aero_metadex" => Ok(Self::AeroMetaDex),
+            "curve_stable_v1" => Ok(Self::CurveStableV1),
+            "cow_amm" => Ok(Self::CowAmm),
+            "sushiswap_v2" => Ok(Self::SushiSwapV2),
+            "sushiswap_v3" => Ok(Self::SushiSwapV3),
+            "sushi_trident" => Ok(Self::SushiTrident),
+            "pancakeswap_v2" => Ok(Self::PancakeSwapV2),
+            "pancakeswap_stable" => Ok(Self::PancakeSwapStable),
+            "pancakeswap_infinity" => Ok(Self::PancakeSwapInfinity),
+            "maverick_v1" => Ok(Self::MaverickV1),
+            "fluid_dex" => Ok(Self::FluidDex),
+            "trader_joe_lb" => Ok(Self::TraderJoeLb),
+            "kyberswap_classic" => Ok(Self::KyberSwapClassic),
+            "kyberswap_elastic" => Ok(Self::KyberSwapElastic),
+            "ambient" => Ok(Self::Ambient),
+            "camelot_v2" => Ok(Self::CamelotV2),
+            "camelot_v3" => Ok(Self::CamelotV3),
+            "ramses_v1" => Ok(Self::RamsesV1),
+            "ramses_cl" => Ok(Self::RamsesCl),
+            "alienbase_v2" => Ok(Self::AlienBaseV2),
+            "alienbase_v3" => Ok(Self::AlienBaseV3),
+            "baseswap_v2" => Ok(Self::BaseSwapV2),
+            "baseswap_v3" => Ok(Self::BaseSwapV3),
+            "swapbased_v2" => Ok(Self::SwapBasedV2),
+            "swapbased_v3" => Ok(Self::SwapBasedV3),
+            "dodo" => Ok(Self::Dodo),
+            "fraxswap" => Ok(Self::Fraxswap),
+            "bancor_v3" => Ok(Self::BancorV3),
+            "carbon_defi" => Ok(Self::CarbonDefi),
+            "woofi" => Ok(Self::WooFi),
+            "ekubo" => Ok(Self::Ekubo),
+            "smardex" => Ok(Self::SmarDex),
+            "equalizer" => Ok(Self::Equalizer),
             other => Err(DomainError::UnknownProtocol(other.to_owned())),
         }
+    }
+}
+
+impl core::str::FromStr for ProtocolId {
+    type Err = DomainError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_tag(s)
     }
 }
 
@@ -712,6 +1289,450 @@ impl<'de> Deserialize<'de> for ProtocolId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
         Self::from_tag(&raw).map_err(de::Error::custom)
+    }
+}
+
+/// Protocol release / curve generation discriminator orthogonal to [`ProtocolId`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed protocol release/generation ontology for static venue dispatch"
+)]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolVersion {
+    /// Protocol v1 release.
+    V1 = 0,
+    /// Protocol v2 release.
+    V2 = 1,
+    /// Protocol v2.1 release (e.g., Liquidity Book v2.1, `WOOFi` sPMM v2.1).
+    V2_1 = 2,
+    /// Protocol v2.2 release (e.g., Liquidity Book v2.2).
+    V2_2 = 3,
+    /// Protocol v3 release.
+    V3 = 4,
+    /// Protocol v4 release.
+    V4 = 5,
+    /// Next-generation curve release (Curve StableSwap-NG / TwoCrypto-NG / TriCrypto-NG).
+    Ng = 6,
+    /// Solidly Slipstream CLMM v1.
+    Slipstream = 7,
+    /// Solidly Slipstream CLMM v2.
+    SlipstreamV2 = 8,
+    /// Aero.xyz unified `MetaDEX` release.
+    MetaDex = 9,
+    /// `PancakeSwap` Infinity singleton release.
+    Infinity = 10,
+    /// Sushi Trident release.
+    Trident = 11,
+    /// Algebra v1.9 / Integral dynamic-fee CLMM release.
+    Algebra = 12,
+    /// Synthetic proactive market maker (`WOOFi` sPMM).
+    Spmm = 13,
+    /// Classic DMM / constant-product release (`KyberSwap` Classic).
+    Classic = 14,
+    /// Elastic CLMM release (`KyberSwap` Elastic).
+    Elastic = 15,
+    /// Time-weighted average market maker (`Fraxswap` TWAMM).
+    Twamm = 16,
+    /// ERC-4626 buffered / boosted vault release (Balancer v3 boosted pools).
+    Boosted = 17,
+}
+
+impl ProtocolVersion {
+    /// Total number of [`ProtocolVersion`] variants.
+    pub const COUNT: usize = 18;
+
+    /// All [`ProtocolVersion`] variants in dense discriminant order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::V1,
+        Self::V2,
+        Self::V2_1,
+        Self::V2_2,
+        Self::V3,
+        Self::V4,
+        Self::Ng,
+        Self::Slipstream,
+        Self::SlipstreamV2,
+        Self::MetaDex,
+        Self::Infinity,
+        Self::Trident,
+        Self::Algebra,
+        Self::Spmm,
+        Self::Classic,
+        Self::Elastic,
+        Self::Twamm,
+        Self::Boosted,
+    ];
+
+    /// Compact `u8` discriminant matching `#[repr(u8)]`.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::V1 => 0,
+            Self::V2 => 1,
+            Self::V2_1 => 2,
+            Self::V2_2 => 3,
+            Self::V3 => 4,
+            Self::V4 => 5,
+            Self::Ng => 6,
+            Self::Slipstream => 7,
+            Self::SlipstreamV2 => 8,
+            Self::MetaDex => 9,
+            Self::Infinity => 10,
+            Self::Trident => 11,
+            Self::Algebra => 12,
+            Self::Spmm => 13,
+            Self::Classic => 14,
+            Self::Elastic => 15,
+            Self::Twamm => 16,
+            Self::Boosted => 17,
+        }
+    }
+
+    /// Decodes a compact `u8` discriminant produced by [`Self::as_u8`].
+    #[must_use]
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::V1),
+            1 => Some(Self::V2),
+            2 => Some(Self::V2_1),
+            3 => Some(Self::V2_2),
+            4 => Some(Self::V3),
+            5 => Some(Self::V4),
+            6 => Some(Self::Ng),
+            7 => Some(Self::Slipstream),
+            8 => Some(Self::SlipstreamV2),
+            9 => Some(Self::MetaDex),
+            10 => Some(Self::Infinity),
+            11 => Some(Self::Trident),
+            12 => Some(Self::Algebra),
+            13 => Some(Self::Spmm),
+            14 => Some(Self::Classic),
+            15 => Some(Self::Elastic),
+            16 => Some(Self::Twamm),
+            17 => Some(Self::Boosted),
+            _ => None,
+        }
+    }
+
+    /// Canonical snake-case wire string matching serde serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+            Self::V2_1 => "v2_1",
+            Self::V2_2 => "v2_2",
+            Self::V3 => "v3",
+            Self::V4 => "v4",
+            Self::Ng => "ng",
+            Self::Slipstream => "slipstream",
+            Self::SlipstreamV2 => "slipstream_v2",
+            Self::MetaDex => "meta_dex",
+            Self::Infinity => "infinity",
+            Self::Trident => "trident",
+            Self::Algebra => "algebra",
+            Self::Spmm => "spmm",
+            Self::Classic => "classic",
+            Self::Elastic => "elastic",
+            Self::Twamm => "twamm",
+            Self::Boosted => "boosted",
+        }
+    }
+}
+
+impl fmt::Display for ProtocolVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Concrete on-chain swap calldata wire ABI family mapping `PoolVenueMeta` deterministically to
+/// execution lowering encoders without brand-guessing.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed on-chain swap calldata wire ABI taxonomy"
+)]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwapWireAbi {
+    /// Uniswap v2 `Router02` (`swapExactTokensForTokens`).
+    UniV2 = 0,
+    /// Solidly / Aerodrome / Velodrome v2 router (`Route[]`).
+    SolidlyV2 = 1,
+    /// Uniswap v3 `SwapRouter02` (`exactInputSingle` without `deadline`).
+    UniV3Router02 = 2,
+    /// Uniswap v3 `SwapRouter` v1 (`exactInputSingle` with `deadline`).
+    UniV3RouterV1 = 3,
+    /// Solidly Slipstream CLMM router (`tickSpacing` field).
+    SlipstreamCl = 4,
+    /// Aero.xyz `MetaRouter` command-byte execution.
+    AeroMetaRouter = 5,
+    /// Algebra v1.9 / Integral `SwapRouter` (`exactInputSingle` without fee tier).
+    AlgebraV3 = 6,
+    /// Uniswap v4 singleton `PoolManager` / `UniversalRouter`.
+    UniV4Singleton = 7,
+    /// `PancakeSwap` Infinity singleton `CLPoolManager`.
+    PancakeInfinity = 8,
+    /// Curve v1 `exchange(int128 i, int128 j, uint256 dx, uint256 min_dy)`.
+    CurveV1Int128 = 9,
+    /// Curve `CryptoSwap` v2 `exchange(uint256 i, uint256 j, uint256 dx, uint256 min_dy)`.
+    CurveV2Uint256 = 10,
+    /// Curve StableSwap-NG `exchange(int128,int128,uint256,uint256,address)`.
+    CurveNgReceiver = 11,
+    /// Curve `MetaPool` / Lending `exchange_underlying(int128 i, int128 j, ...)`.
+    CurveUnderlying = 12,
+    /// Balancer v2 `Vault.swap(SingleSwap, FundManagement, limit, deadline)`.
+    BalancerV2Vault = 13,
+    /// Balancer v3 `Router.swapSingleTokenExactIn(...)` (Permit2).
+    BalancerV3Router = 14,
+    /// Trader Joe / LFJ `LBRouter` v2.1 / v2.2.
+    LiquidityBook = 15,
+    /// Maverick v2 `Router` / pool direct swap.
+    MaverickV2 = 16,
+    /// Instadapp Fluid DEX `swapIn(...)`.
+    FluidDex = 17,
+    /// Ambient / `CrocSwap` singleton `CrocSwapDex.swap(...)`.
+    AmbientCroc = 18,
+    /// Ekubo singleton `Core` flash-accounting swap.
+    EkuboCore = 19,
+    /// DODO v1/v2 `DODOV2Proxy` external swap.
+    DodoProxy = 20,
+    /// `WOOFi` `WooRouterV2.swap(...)`.
+    WooFiRouter = 21,
+    /// Direct shifted-CP router (`SmarDex`, `KyberSwap` DMM, Bancor v3, Carbon `DeFi`).
+    ShiftedDirect = 22,
+    /// Pendle v4 `PendleRouterV4` Diamond swap.
+    PendleV4 = 23,
+    /// ERC-4626 vault `deposit` / `redeem` / LST linear wrap.
+    Erc4626Vault = 24,
+    /// Convex `Booster` / `CrvDepositor` wrapper edge.
+    ConvexBooster = 25,
+    /// `CoW` AMM direct pool swap (`BCoWPool`).
+    CowAmmPool = 26,
+    /// `PancakeSwap` Infinity singleton `BinPoolManager`.
+    PancakeInfinityBin = 27,
+    /// Curve TwoCrypto-NG / TriCrypto-NG `exchange(uint256,uint256,uint256,uint256,address)`.
+    CurveCryptoReceiver = 28,
+}
+
+impl SwapWireAbi {
+    /// Total number of [`SwapWireAbi`] variants.
+    pub const COUNT: usize = 29;
+
+    /// All [`SwapWireAbi`] variants in dense discriminant order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::UniV2,
+        Self::SolidlyV2,
+        Self::UniV3Router02,
+        Self::UniV3RouterV1,
+        Self::SlipstreamCl,
+        Self::AeroMetaRouter,
+        Self::AlgebraV3,
+        Self::UniV4Singleton,
+        Self::PancakeInfinity,
+        Self::CurveV1Int128,
+        Self::CurveV2Uint256,
+        Self::CurveNgReceiver,
+        Self::CurveUnderlying,
+        Self::BalancerV2Vault,
+        Self::BalancerV3Router,
+        Self::LiquidityBook,
+        Self::MaverickV2,
+        Self::FluidDex,
+        Self::AmbientCroc,
+        Self::EkuboCore,
+        Self::DodoProxy,
+        Self::WooFiRouter,
+        Self::ShiftedDirect,
+        Self::PendleV4,
+        Self::Erc4626Vault,
+        Self::ConvexBooster,
+        Self::CowAmmPool,
+        Self::PancakeInfinityBin,
+        Self::CurveCryptoReceiver,
+    ];
+
+    /// Compact `u8` discriminant matching `#[repr(u8)]`.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::UniV2 => 0,
+            Self::SolidlyV2 => 1,
+            Self::UniV3Router02 => 2,
+            Self::UniV3RouterV1 => 3,
+            Self::SlipstreamCl => 4,
+            Self::AeroMetaRouter => 5,
+            Self::AlgebraV3 => 6,
+            Self::UniV4Singleton => 7,
+            Self::PancakeInfinity => 8,
+            Self::CurveV1Int128 => 9,
+            Self::CurveV2Uint256 => 10,
+            Self::CurveNgReceiver => 11,
+            Self::CurveUnderlying => 12,
+            Self::BalancerV2Vault => 13,
+            Self::BalancerV3Router => 14,
+            Self::LiquidityBook => 15,
+            Self::MaverickV2 => 16,
+            Self::FluidDex => 17,
+            Self::AmbientCroc => 18,
+            Self::EkuboCore => 19,
+            Self::DodoProxy => 20,
+            Self::WooFiRouter => 21,
+            Self::ShiftedDirect => 22,
+            Self::PendleV4 => 23,
+            Self::Erc4626Vault => 24,
+            Self::ConvexBooster => 25,
+            Self::CowAmmPool => 26,
+            Self::PancakeInfinityBin => 27,
+            Self::CurveCryptoReceiver => 28,
+        }
+    }
+
+    /// Decodes a compact `u8` discriminant produced by [`Self::as_u8`].
+    #[must_use]
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::UniV2),
+            1 => Some(Self::SolidlyV2),
+            2 => Some(Self::UniV3Router02),
+            3 => Some(Self::UniV3RouterV1),
+            4 => Some(Self::SlipstreamCl),
+            5 => Some(Self::AeroMetaRouter),
+            6 => Some(Self::AlgebraV3),
+            7 => Some(Self::UniV4Singleton),
+            8 => Some(Self::PancakeInfinity),
+            9 => Some(Self::CurveV1Int128),
+            10 => Some(Self::CurveV2Uint256),
+            11 => Some(Self::CurveNgReceiver),
+            12 => Some(Self::CurveUnderlying),
+            13 => Some(Self::BalancerV2Vault),
+            14 => Some(Self::BalancerV3Router),
+            15 => Some(Self::LiquidityBook),
+            16 => Some(Self::MaverickV2),
+            17 => Some(Self::FluidDex),
+            18 => Some(Self::AmbientCroc),
+            19 => Some(Self::EkuboCore),
+            20 => Some(Self::DodoProxy),
+            21 => Some(Self::WooFiRouter),
+            22 => Some(Self::ShiftedDirect),
+            23 => Some(Self::PendleV4),
+            24 => Some(Self::Erc4626Vault),
+            25 => Some(Self::ConvexBooster),
+            26 => Some(Self::CowAmmPool),
+            27 => Some(Self::PancakeInfinityBin),
+            28 => Some(Self::CurveCryptoReceiver),
+            _ => None,
+        }
+    }
+
+    /// Canonical snake-case wire string matching serde serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UniV2 => "uni_v2",
+            Self::SolidlyV2 => "solidly_v2",
+            Self::UniV3Router02 => "uni_v3_router02",
+            Self::UniV3RouterV1 => "uni_v3_router_v1",
+            Self::SlipstreamCl => "slipstream_cl",
+            Self::AeroMetaRouter => "aero_meta_router",
+            Self::AlgebraV3 => "algebra_v3",
+            Self::UniV4Singleton => "uni_v4_singleton",
+            Self::PancakeInfinity => "pancake_infinity",
+            Self::CurveV1Int128 => "curve_v1_int128",
+            Self::CurveV2Uint256 => "curve_v2_uint256",
+            Self::CurveNgReceiver => "curve_ng_receiver",
+            Self::CurveUnderlying => "curve_underlying",
+            Self::BalancerV2Vault => "balancer_v2_vault",
+            Self::BalancerV3Router => "balancer_v3_router",
+            Self::LiquidityBook => "liquidity_book",
+            Self::MaverickV2 => "maverick_v2",
+            Self::FluidDex => "fluid_dex",
+            Self::AmbientCroc => "ambient_croc",
+            Self::EkuboCore => "ekubo_core",
+            Self::DodoProxy => "dodo_proxy",
+            Self::WooFiRouter => "woo_fi_router",
+            Self::ShiftedDirect => "shifted_direct",
+            Self::PendleV4 => "pendle_v4",
+            Self::Erc4626Vault => "erc4626_vault",
+            Self::ConvexBooster => "convex_booster",
+            Self::CowAmmPool => "cow_amm_pool",
+            Self::PancakeInfinityBin => "pancake_infinity_bin",
+            Self::CurveCryptoReceiver => "curve_crypto_receiver",
+        }
+    }
+}
+
+impl fmt::Display for SwapWireAbi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Compact 128-bit `Copy` bitset over [`ProtocolId`] for O(1) protocol-level filtering.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct ProtocolIdMask(pub u128);
+
+impl ProtocolIdMask {
+    /// Empty bitset matching no protocols.
+    pub const NONE: Self = Self(0);
+
+    /// Wraps a raw 128-bit mask.
+    #[must_use]
+    pub const fn new(bits: u128) -> Self {
+        Self(bits)
+    }
+
+    /// Raw 128-bit mask value.
+    #[must_use]
+    pub const fn bits(self) -> u128 {
+        self.0
+    }
+
+    /// Single-protocol bitset for `protocol`.
+    #[must_use]
+    pub const fn from_protocol(protocol: ProtocolId) -> Self {
+        let shift = u32::from_be_bytes([0, 0, 0, protocol.as_u8()]);
+        match 1u128.checked_shl(shift) {
+            Some(bit) => Self(bit),
+            None => Self::NONE,
+        }
+    }
+
+    /// Returns `true` iff `protocol`'s bit is set in this mask.
+    #[must_use]
+    pub const fn contains(self, protocol: ProtocolId) -> bool {
+        let bit = Self::from_protocol(protocol).0;
+        bit != 0 && (self.0 & bit) == bit
+    }
+
+    /// Bitwise union of `self` and `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Convenience helper returning `self.union(Self::from_protocol(protocol))`.
+    #[must_use]
+    pub const fn with(self, protocol: ProtocolId) -> Self {
+        self.union(Self::from_protocol(protocol))
+    }
+
+    /// Bitwise intersection of `self` and `other`.
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// Returns `true` iff no bits are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
     }
 }
 
@@ -832,6 +1853,9 @@ pub enum ProtocolArchetype {
     NativeRollupBridge,
     /// `HpmPostConditionGuard`, the first-party inclusion-time post-condition guard (design §11.5).
     PostConditionGuard,
+    /// `HpmPostConditionGuardV2`, the additive CREATE2 successor adding stateless inclusion-time
+    /// preconditions alongside all v1 post-condition and snapshot checks (`SPEC-14 §3.5`, `ADR-030`).
+    PostConditionGuardV2,
     /// Deterministic `CREATE2` deployment proxy (`0x4e59…956C`), the guard's factory.
     DeterministicDeployer,
     /// Vote-escrow staking: the ERC-721 collection whose tokens lock a governance token for
@@ -858,7 +1882,9 @@ pub enum ProtocolArchetype {
 
 #[cfg(test)]
 mod tests {
-    use super::ProtocolArchetype;
+    use std::collections::BTreeSet;
+
+    use super::{ProtocolArchetype, ProtocolId, ProtocolIdMask, ProtocolVersion, SwapWireAbi};
 
     /// The manifest spells an archetype by its variant name (`archetype = "SmartAccount"`), and
     /// the registry parses it through serde: every pin kind of design §5.11 round-trips.
@@ -866,6 +1892,10 @@ mod tests {
     fn pin_archetypes_round_trip_by_their_manifest_names() {
         let named = [
             (ProtocolArchetype::PostConditionGuard, "PostConditionGuard"),
+            (
+                ProtocolArchetype::PostConditionGuardV2,
+                "PostConditionGuardV2",
+            ),
             (
                 ProtocolArchetype::DeterministicDeployer,
                 "DeterministicDeployer",
@@ -894,5 +1924,160 @@ mod tests {
     fn an_unknown_archetype_name_is_refused() {
         assert!(serde_json::from_str::<ProtocolArchetype>("\"SafeSingleton\"").is_err());
         assert!(serde_json::from_str::<ProtocolArchetype>("\"smart_account\"").is_err());
+    }
+
+    #[test]
+    fn protocol_id_all_variants_round_trip_u8_str_serde_and_mask() {
+        let mut tags = BTreeSet::new();
+        let mut union_all = ProtocolIdMask::NONE;
+        assert!(union_all.is_empty());
+
+        for (idx, proto) in ProtocolId::ALL.into_iter().enumerate() {
+            let expected_u8 = u8::try_from(idx).unwrap();
+            assert_eq!(proto.as_u8(), expected_u8, "dense u8 for {proto:?}");
+            assert_eq!(ProtocolId::from_u8(expected_u8), Some(proto));
+            assert_eq!(proto.as_str(), proto.tag());
+            assert!(tags.insert(proto.tag()), "duplicate tag {}", proto.tag());
+            assert_eq!(ProtocolId::from_tag(proto.tag()), Ok(proto));
+            assert_eq!(proto.to_string().parse::<ProtocolId>(), Ok(proto));
+
+            let json = serde_json::to_string(&proto).unwrap();
+            assert_eq!(json, format!("\"{}\"", proto.tag()));
+            let decoded: ProtocolId = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, proto);
+
+            let single = ProtocolIdMask::from_protocol(proto);
+            assert!(!single.is_empty());
+            assert!(single.contains(proto));
+            assert!(!union_all.contains(proto));
+            union_all = union_all.union(single);
+            assert!(union_all.contains(proto));
+        }
+        assert_eq!(tags.len(), ProtocolId::COUNT);
+        assert_eq!(
+            ProtocolId::from_u8(u8::try_from(ProtocolId::COUNT).unwrap()),
+            None
+        );
+        assert_eq!(ProtocolId::from_u8(u8::MAX), None);
+        assert!(ProtocolId::from_tag("unknown_amm_xyz").is_err());
+
+        // Intersection and `with` work cleanly across high-index variants (>= 64).
+        let pair = ProtocolIdMask::NONE
+            .with(ProtocolId::UniswapV2)
+            .with(ProtocolId::SmarDex)
+            .with(ProtocolId::Equalizer);
+        assert!(pair.contains(ProtocolId::UniswapV2));
+        assert!(pair.contains(ProtocolId::SmarDex));
+        assert!(pair.contains(ProtocolId::Equalizer));
+        assert!(!pair.contains(ProtocolId::Ekubo));
+        assert_eq!(
+            pair.intersection(ProtocolIdMask::from_protocol(ProtocolId::SmarDex)),
+            ProtocolIdMask::from_protocol(ProtocolId::SmarDex)
+        );
+    }
+
+    #[test]
+    fn protocol_version_and_swap_wire_abi_round_trip() {
+        let mut versions = BTreeSet::new();
+        for (idx, ver) in ProtocolVersion::ALL.into_iter().enumerate() {
+            let expected = u8::try_from(idx).unwrap();
+            assert_eq!(ver.as_u8(), expected);
+            assert_eq!(ProtocolVersion::from_u8(expected), Some(ver));
+            assert!(versions.insert(ver.as_str()));
+            let json = serde_json::to_string(&ver).unwrap();
+            assert_eq!(
+                json,
+                format!("\"{}\"", ver.as_str()),
+                "ProtocolVersion::{ver:?} as_str must match serde"
+            );
+            let parsed: ProtocolVersion = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, ver);
+        }
+        assert_eq!(
+            ProtocolVersion::from_u8(u8::try_from(ProtocolVersion::COUNT).unwrap()),
+            None
+        );
+
+        let mut abis = BTreeSet::new();
+        for (idx, abi) in SwapWireAbi::ALL.into_iter().enumerate() {
+            let expected = u8::try_from(idx).unwrap();
+            assert_eq!(abi.as_u8(), expected);
+            assert_eq!(SwapWireAbi::from_u8(expected), Some(abi));
+            assert!(abis.insert(abi.as_str()));
+            let json = serde_json::to_string(&abi).unwrap();
+            assert_eq!(
+                json,
+                format!("\"{}\"", abi.as_str()),
+                "SwapWireAbi::{abi:?} as_str must match serde"
+            );
+            let parsed: SwapWireAbi = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, abi);
+        }
+        assert_eq!(
+            SwapWireAbi::from_u8(u8::try_from(SwapWireAbi::COUNT).unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn asset_id_cached_eip55_display_serialize_and_zero_copy_deserialize() {
+        use alloy_primitives::Address;
+
+        use super::AssetId;
+        use crate::Chain;
+
+        let addr_a =
+            Address::parse_checksummed("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", None).unwrap();
+        let addr_b =
+            Address::parse_checksummed("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045", None).unwrap();
+        // Construct an address colliding in the 64-slot direct-mapped cache with addr_a
+        // (same b0 ^ b10 ^ b19 mod 64, different byte 1).
+        let mut raw_collide = addr_a.0.0;
+        raw_collide[1] ^= 0x55;
+        let addr_collide = Address::from(raw_collide);
+
+        let samples = [
+            AssetId::native(Chain::EthereumMainnet),
+            AssetId::native(Chain::Base),
+            AssetId::erc20(Chain::Base, addr_a),
+            AssetId::erc20(Chain::Base, addr_a), // cache hit
+            AssetId::erc20(Chain::EthereumMainnet, addr_b),
+            AssetId::erc20(Chain::Optimism, addr_collide), // evicts addr_a slot
+            AssetId::erc20(Chain::Base, addr_a),           // re-populates addr_a slot cleanly
+        ];
+
+        for asset in samples {
+            let expected = match asset.kind {
+                super::AssetKind::Native => format!("{}:native", asset.chain.chain_id().0),
+                super::AssetKind::Erc20(a) => {
+                    format!("{}:{}", asset.chain.chain_id().0, a.to_checksum(None))
+                }
+            };
+            assert_eq!(
+                asset.to_string(),
+                expected,
+                "Display for AssetId must match EIP-55 reference"
+            );
+            let json = serde_json::to_string(&asset).unwrap();
+            assert_eq!(
+                json,
+                format!("\"{expected}\""),
+                "Serialize for AssetId must match EIP-55 JSON string"
+            );
+            // Borrowed &str deserialization path
+            let parsed_str: AssetId = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed_str, asset, "from_str round-trip must match");
+            // Owned String deserialization path via serde_json::Value
+            let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let parsed_val: AssetId = serde_json::from_value(val).unwrap();
+            assert_eq!(parsed_val, asset, "from_value round-trip must match");
+        }
+
+        // Invalid checksum casing must still fail closed on deserialization.
+        let bad_lower = "\"8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\"";
+        assert!(
+            serde_json::from_str::<AssetId>(bad_lower).is_err(),
+            "non-checksummed lowercase address must be rejected"
+        );
     }
 }

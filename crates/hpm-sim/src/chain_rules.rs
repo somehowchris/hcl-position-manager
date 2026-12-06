@@ -1,39 +1,61 @@
-//! Explicit Ethereum Mainnet & Base Mainnet chain rules, hardfork resolution, and fee accounting
-//! (`FC-08`, `SPEC-03 §2.2`).
+//! Ethereum Mainnet, OP Stack / Base, and Arbitrum One chain rules, hardfork resolution,
+//! schedule certification (`SIM-01`), and fee accounting (`FC-08`, `SPEC-03 §2.2`).
 //!
-//! Uses closed enum dispatch ([`ChainSimulator`]) with ZERO `dyn` trait objects and NEVER silently
-//! simulates Base or unsupported chains under Ethereum Mainnet rules.
+//! All public types in this module are engine-neutral (zero `revm`, `evm2`, `alloy-evm`, or
+//! `base-common-evm` types leak into the public API). Crate-private helpers construct exact
+//! `evm2 1.0.0` `BlockEnv` and `ExecutionConfig` values with `Version::memory_limit` and
+//! chain-specific transaction gas caps enforced.
 
+use core::fmt;
 use std::sync::Arc;
 
-use alloy_consensus::{Header, SignableTransaction, TxEip1559};
+use alloy_consensus::transaction::Recovered;
+use alloy_consensus::{SignableTransaction, TxEip1559, TxLegacy};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_eips::eip2930::AccessList;
+#[cfg(test)]
 use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA;
 use alloy_eips::eip7840::BlobParams;
-use alloy_evm::eth::spec::EthSpec;
-use alloy_evm::{EvmEnv, spec_by_timestamp_and_block_number};
-use alloy_hardforks::{EthereumHardforks, ForkCondition};
-use alloy_primitives::{
-    Address, B256, Bytes as AlloyBytes, Signature, TxKind, U256, address, b256,
+use alloy_hardforks::ethereum::mainnet::{
+    MAINNET_BPO1_TIMESTAMP as ALLOY_MAINNET_BPO1_TIMESTAMP,
+    MAINNET_BPO2_TIMESTAMP as ALLOY_MAINNET_BPO2_TIMESTAMP,
+    MAINNET_CANCUN_TIMESTAMP as ALLOY_MAINNET_CANCUN_TIMESTAMP,
+    MAINNET_OSAKA_TIMESTAMP as ALLOY_MAINNET_OSAKA_TIMESTAMP,
+    MAINNET_PRAGUE_TIMESTAMP as ALLOY_MAINNET_PRAGUE_TIMESTAMP,
 };
-use base_common_chains::{BaseUpgradeExt, ChainConfig, ChainUpgrades, Upgrades};
-use base_common_evm::{BaseEvmFactory, BaseSpecId, BaseTransaction, BaseUpgrade, L1BlockInfo};
+use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, address, b256};
+use base_common_genesis::{BaseUpgrade, UpgradeConfig};
+use base_common_l1_fees::L1FeeParams;
+use evm2::env::{BlockEnv as Evm2BlockEnv, BlockEnvExt as Evm2BlockEnvExt};
+use evm2::ethereum::TxEnvelope;
+use evm2::{BaseEvmTypes, SpecId};
+#[cfg(test)]
+use evm2::{ExecutionConfig, Version};
 use hpm_domain::Chain;
-use hpm_rpc::SnapshotHeader;
-use revm::context::{BlockEnv, CfgEnv, TxEnv};
-use revm::context_interface::block::BlobExcessGasAndPrice;
-use revm::primitives::hardfork::SpecId;
+use hpm_rpc::{RollupDaModel, SnapshotHeader};
 
 use crate::error::SimError;
+use crate::op_base_evm::{OpBaseBlockEnvExt, OpBaseEvmTypes, OpBaseSpecId};
 
+/// Default per-frame simulation memory cap enforced by `evm2::Version::memory_limit` (64 MiB).
+pub const DEFAULT_SIM_MEMORY_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Arbitrum One per-transaction and block gas limit cap (`32_000_000`).
+pub const ARBITRUM_TX_GAS_LIMIT_CAP: u64 = 32_000_000;
+
+/// Ethereum Mainnet Cancun activation timestamp (`2024-03-13T13:55:35Z`).
+pub const MAINNET_CANCUN_TIMESTAMP: u64 = ALLOY_MAINNET_CANCUN_TIMESTAMP;
+/// Ethereum Mainnet Prague activation timestamp (`2025-05-07T10:05:11Z`).
+pub const MAINNET_PRAGUE_TIMESTAMP: u64 = ALLOY_MAINNET_PRAGUE_TIMESTAMP;
 /// Ethereum Mainnet Osaka activation timestamp (`2025-12-03T21:49:11Z`).
-pub const MAINNET_OSAKA_TIMESTAMP: u64 = 1_764_798_551;
+pub const MAINNET_OSAKA_TIMESTAMP: u64 = ALLOY_MAINNET_OSAKA_TIMESTAMP;
 /// Ethereum Mainnet BPO1 activation timestamp (`2025-12-09T14:21:11Z`).
-pub const MAINNET_BPO1_TIMESTAMP: u64 = 1_765_290_071;
+pub const MAINNET_BPO1_TIMESTAMP: u64 = ALLOY_MAINNET_BPO1_TIMESTAMP;
 /// Ethereum Mainnet BPO2 activation timestamp (`2026-01-07T01:01:11Z`).
-pub const MAINNET_BPO2_TIMESTAMP: u64 = 1_767_747_671;
+pub const MAINNET_BPO2_TIMESTAMP: u64 = ALLOY_MAINNET_BPO2_TIMESTAMP;
 
+/// Base Mainnet Fjord activation timestamp (`2024-07-10T16:00:01Z`), oldest supported Base fork.
+pub const BASE_FJORD_TIMESTAMP: u64 = 1_720_627_201;
 /// Base Mainnet Jovian activation timestamp (`2025-12-02T16:00:01Z`).
 pub const BASE_JOVIAN_TIMESTAMP: u64 = 1_764_691_201;
 /// Base Mainnet Azul activation timestamp (`2026-05-28T18:00:00Z`).
@@ -55,11 +77,470 @@ pub const BASE_L1_FEE_VAULT: Address = address!("0x42000000000000000000000000000
 /// Base `OperatorFeeVault` predeploy collecting Jovian operator fees (`0x420000000000000000000000000000000000001b`).
 pub const BASE_OPERATOR_FEE_VAULT: Address = address!("0x420000000000000000000000000000000000001b");
 
-/// Jovian operator fee multiplier (`gas_used * operatorFeeScalar * 100 + operatorFeeConstant`).
-const JOVIAN_OPERATOR_FEE_MULTIPLIER: u128 = 100;
+/// Engine-neutral Ethereum hardfork specification identifier owned by `hpm-sim`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum EvmSpecId {
+    /// Frontier.
+    Frontier,
+    /// Homestead.
+    Homestead,
+    /// Tangerine Whistle.
+    Tangerine,
+    /// Spurious Dragon.
+    SpuriousDragon,
+    /// Byzantium.
+    Byzantium,
+    /// Petersburg / Constantinople.
+    Petersburg,
+    /// Istanbul.
+    Istanbul,
+    /// Berlin.
+    Berlin,
+    /// London.
+    London,
+    /// Paris / The Merge.
+    Merge,
+    /// Shanghai.
+    Shanghai,
+    /// Cancun (EIP-4844, EIP-1153, EIP-6780).
+    Cancun,
+    /// Prague / Pectra (EIP-7702, EIP-2537, EIP-7623).
+    Prague,
+    /// Osaka / Fusaka (EIP-7823, EIP-7825, EIP-7951).
+    Osaka,
+    /// Amsterdam / Glamsterdam.
+    Amsterdam,
+}
 
-/// Minimum supported Ethereum Mainnet timestamp (Cancun `2024-03-13T13:55:35Z`).
-const MIN_MAINNET_TIMESTAMP: u64 = 1_710_338_135;
+impl EvmSpecId {
+    #[inline]
+    const fn order(self) -> u8 {
+        match self {
+            Self::Frontier => 0,
+            Self::Homestead => 1,
+            Self::Tangerine => 2,
+            Self::SpuriousDragon => 3,
+            Self::Byzantium => 4,
+            Self::Petersburg => 5,
+            Self::Istanbul => 6,
+            Self::Berlin => 7,
+            Self::London => 8,
+            Self::Merge => 9,
+            Self::Shanghai => 10,
+            Self::Cancun => 11,
+            Self::Prague => 12,
+            Self::Osaka => 13,
+            Self::Amsterdam => 14,
+        }
+    }
+
+    /// Returns `true` iff `other` is active at or before `self`.
+    #[must_use]
+    #[inline]
+    pub const fn enables(self, other: Self) -> bool {
+        self.order() >= other.order()
+    }
+
+    #[inline]
+    pub(crate) const fn to_evm2(self) -> SpecId {
+        match self {
+            Self::Frontier => SpecId::FRONTIER,
+            Self::Homestead => SpecId::HOMESTEAD,
+            Self::Tangerine => SpecId::TANGERINE,
+            Self::SpuriousDragon => SpecId::SPURIOUS_DRAGON,
+            Self::Byzantium => SpecId::BYZANTIUM,
+            Self::Petersburg => SpecId::PETERSBURG,
+            Self::Istanbul => SpecId::ISTANBUL,
+            Self::Berlin => SpecId::BERLIN,
+            Self::London => SpecId::LONDON,
+            Self::Merge => SpecId::MERGE,
+            Self::Shanghai => SpecId::SHANGHAI,
+            Self::Cancun => SpecId::CANCUN,
+            Self::Prague => SpecId::PRAGUE,
+            Self::Osaka => SpecId::OSAKA,
+            Self::Amsterdam => SpecId::AMSTERDAM,
+        }
+    }
+}
+
+impl fmt::Display for EvmSpecId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Frontier => "Frontier",
+            Self::Homestead => "Homestead",
+            Self::Tangerine => "Tangerine",
+            Self::SpuriousDragon => "SpuriousDragon",
+            Self::Byzantium => "Byzantium",
+            Self::Petersburg => "Petersburg",
+            Self::Istanbul => "Istanbul",
+            Self::Berlin => "Berlin",
+            Self::London => "London",
+            Self::Merge => "Merge",
+            Self::Shanghai => "Shanghai",
+            Self::Cancun => "Cancun",
+            Self::Prague => "Prague",
+            Self::Osaka => "Osaka",
+            Self::Amsterdam => "Amsterdam",
+        };
+        f.write_str(name)
+    }
+}
+
+/// Engine-neutral Base / OP Stack network upgrade identifier owned by `hpm-sim`.
+///
+/// Mirrors `base_common_genesis::BaseUpgrade` in chronological activation order without exposing
+/// external execution-engine types in `hpm-sim`'s public API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum BaseUpgradeId {
+    /// Bedrock (execution-only, genesis).
+    Bedrock,
+    /// Regolith.
+    Regolith,
+    /// Canyon.
+    Canyon,
+    /// Delta (contract-backed config upgrade, not on execution ladder).
+    Delta,
+    /// Ecotone.
+    Ecotone,
+    /// Fjord (`FastLZ` L1 DA pricing, RIP-7212 P256VERIFY).
+    Fjord,
+    /// Granite (BN254 pairing input cap 112,687 B).
+    Granite,
+    /// Holocene.
+    Holocene,
+    /// Pectra blob schedule (contract-backed config upgrade, not on execution ladder).
+    PectraBlobSchedule,
+    /// Isthmus (Prague + operator fee + BLS12-381 caps).
+    Isthmus,
+    /// Jovian (reduced BN254/BLS caps + Jovian operator fee + DA footprint scalar).
+    Jovian,
+    /// Azul (Osaka + EIP-7825 16.77M tx gas cap + Osaka MODEXP/P256VERIFY).
+    Azul,
+    /// Beryl (Base B20 factory, policy registry, activation registry, dynamic B20 tokens).
+    Beryl,
+    /// Cobalt (2D nonce manager + tx context precompiles).
+    Cobalt,
+    /// Denim (B20 asset, stablecoin, and policy V3 logic).
+    Denim,
+    /// Everest (future upgrade — refused fail-closed until pinned and explicitly allowed).
+    Everest,
+    /// Zenith (experimental future upgrade — refused fail-closed).
+    Zenith,
+}
+
+impl BaseUpgradeId {
+    /// All known Base upgrades in chronological order.
+    pub const VARIANTS: [Self; 17] = [
+        Self::Bedrock,
+        Self::Regolith,
+        Self::Canyon,
+        Self::Delta,
+        Self::Ecotone,
+        Self::Fjord,
+        Self::Granite,
+        Self::Holocene,
+        Self::PectraBlobSchedule,
+        Self::Isthmus,
+        Self::Jovian,
+        Self::Azul,
+        Self::Beryl,
+        Self::Cobalt,
+        Self::Denim,
+        Self::Everest,
+        Self::Zenith,
+    ];
+
+    /// Execution-ladder upgrades in chronological order (matching
+    /// `base_common_genesis::BaseUpgrade::EXECUTION_VARIANTS`).
+    pub const EXECUTION_VARIANTS: [Self; 14] = [
+        Self::Bedrock,
+        Self::Regolith,
+        Self::Canyon,
+        Self::Ecotone,
+        Self::Fjord,
+        Self::Granite,
+        Self::Holocene,
+        Self::Isthmus,
+        Self::Jovian,
+        Self::Azul,
+        Self::Beryl,
+        Self::Cobalt,
+        Self::Denim,
+        Self::Everest,
+    ];
+
+    /// Contract-backed upgrades in L1 `ProtocolVersions::getSchedule()` order (matching
+    /// `base_common_genesis::BaseUpgrade::CONTRACT_VARIANTS`).
+    pub const CONTRACT_VARIANTS: [Self; 15] = [
+        Self::Regolith,
+        Self::Canyon,
+        Self::Delta,
+        Self::Ecotone,
+        Self::Fjord,
+        Self::Granite,
+        Self::Holocene,
+        Self::PectraBlobSchedule,
+        Self::Isthmus,
+        Self::Jovian,
+        Self::Azul,
+        Self::Beryl,
+        Self::Cobalt,
+        Self::Denim,
+        Self::Everest,
+    ];
+
+    /// Numeric chronological index (`0..17`).
+    #[must_use]
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Bedrock => 0,
+            Self::Regolith => 1,
+            Self::Canyon => 2,
+            Self::Delta => 3,
+            Self::Ecotone => 4,
+            Self::Fjord => 5,
+            Self::Granite => 6,
+            Self::Holocene => 7,
+            Self::PectraBlobSchedule => 8,
+            Self::Isthmus => 9,
+            Self::Jovian => 10,
+            Self::Azul => 11,
+            Self::Beryl => 12,
+            Self::Cobalt => 13,
+            Self::Denim => 14,
+            Self::Everest => 15,
+            Self::Zenith => 16,
+        }
+    }
+
+    /// Returns `true` iff `target` is active at or before `self`.
+    #[must_use]
+    #[inline]
+    pub const fn is_enabled_in(self, target: Self) -> bool {
+        self.index() >= target.index()
+    }
+
+    /// Returns `true` iff this upgrade changes EVM execution and sits on the execution fork ladder.
+    #[must_use]
+    #[inline]
+    pub const fn is_execution(self) -> bool {
+        !matches!(self, Self::Delta | Self::PectraBlobSchedule | Self::Zenith)
+    }
+
+    /// Returns `true` iff this upgrade has a slot in L1 `ProtocolVersions::getSchedule()`.
+    #[must_use]
+    #[inline]
+    pub const fn is_contract_backed(self) -> bool {
+        !matches!(self, Self::Bedrock | Self::Zenith)
+    }
+
+    /// Maps this Base upgrade to its underlying Ethereum [`EvmSpecId`].
+    #[must_use]
+    #[inline]
+    pub const fn into_eth_spec(self) -> EvmSpecId {
+        match self {
+            Self::Bedrock | Self::Regolith => EvmSpecId::Merge,
+            Self::Canyon | Self::Delta => EvmSpecId::Shanghai,
+            Self::Ecotone
+            | Self::Fjord
+            | Self::Granite
+            | Self::Holocene
+            | Self::PectraBlobSchedule => EvmSpecId::Cancun,
+            Self::Isthmus | Self::Jovian => EvmSpecId::Prague,
+            Self::Azul
+            | Self::Beryl
+            | Self::Cobalt
+            | Self::Denim
+            | Self::Everest
+            | Self::Zenith => EvmSpecId::Osaka,
+        }
+    }
+
+    /// Canonical upgrade name.
+    #[must_use]
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Bedrock => "Bedrock",
+            Self::Regolith => "Regolith",
+            Self::Canyon => "Canyon",
+            Self::Delta => "Delta",
+            Self::Ecotone => "Ecotone",
+            Self::Fjord => "Fjord",
+            Self::Granite => "Granite",
+            Self::Holocene => "Holocene",
+            Self::PectraBlobSchedule => "PectraBlobSchedule",
+            Self::Isthmus => "Isthmus",
+            Self::Jovian => "Jovian",
+            Self::Azul => "Azul",
+            Self::Beryl => "Beryl",
+            Self::Cobalt => "Cobalt",
+            Self::Denim => "Denim",
+            Self::Everest => "Everest",
+            Self::Zenith => "Zenith",
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn to_base_upgrade(self) -> BaseUpgrade {
+        match self {
+            Self::Bedrock => BaseUpgrade::Bedrock,
+            Self::Regolith => BaseUpgrade::Regolith,
+            Self::Canyon => BaseUpgrade::Canyon,
+            Self::Delta => BaseUpgrade::Delta,
+            Self::Ecotone => BaseUpgrade::Ecotone,
+            Self::Fjord => BaseUpgrade::Fjord,
+            Self::Granite => BaseUpgrade::Granite,
+            Self::Holocene => BaseUpgrade::Holocene,
+            Self::PectraBlobSchedule => BaseUpgrade::PectraBlobSchedule,
+            Self::Isthmus => BaseUpgrade::Isthmus,
+            Self::Jovian => BaseUpgrade::Jovian,
+            Self::Azul => BaseUpgrade::Azul,
+            Self::Beryl => BaseUpgrade::Beryl,
+            Self::Cobalt => BaseUpgrade::Cobalt,
+            Self::Denim => BaseUpgrade::Denim,
+            Self::Everest => BaseUpgrade::Everest,
+            Self::Zenith => BaseUpgrade::Zenith,
+        }
+    }
+}
+
+impl fmt::Display for BaseUpgradeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Engine-neutral OP Stack / Base `L1Block` fee parameters owned by `hpm-sim`.
+///
+/// Mirrors the exact storage layout of the `L1Block` predeploy
+/// (`0x4200000000000000000000000000000000000015`) and delegates all fee math to engine-neutral
+/// `base_common_l1_fees::L1FeeParams`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BaseL1BlockInfo {
+    /// L2 block number these parameters belong to (`None` if unpinned).
+    pub l2_block: Option<u64>,
+    /// L1 origin block base fee in wei (slot `1`).
+    pub l1_base_fee: U256,
+    /// Pre-Ecotone L1 fee overhead (`None` once Ecotone is active unless `empty_ecotone_scalars`).
+    pub l1_fee_overhead: Option<U256>,
+    /// L1 base fee scalar (slot `6` pre-Ecotone; slot `3` bytes `16..20` Ecotone+).
+    pub l1_base_fee_scalar: U256,
+    /// L1 blob base fee (slot `7`, Ecotone+).
+    pub l1_blob_base_fee: Option<U256>,
+    /// L1 blob base fee scalar (slot `3` bytes `20..24`, Ecotone+).
+    pub l1_blob_base_fee_scalar: Option<U256>,
+    /// Operator fee scalar (slot `8` bytes `20..24`, Isthmus+).
+    pub operator_fee_scalar: Option<U256>,
+    /// Operator fee constant (slot `8` bytes `24..32`, Isthmus+).
+    pub operator_fee_constant: Option<U256>,
+    /// Jovian DA-footprint gas scalar (slot `8` bytes `18..20`, Jovian+).
+    pub da_footprint_gas_scalar: Option<u16>,
+    /// `true` iff Ecotone is active but scalars have not yet been populated (falls back to Bedrock).
+    pub empty_ecotone_scalars: bool,
+}
+
+impl BaseL1BlockInfo {
+    /// Byte offset of 4-byte big-endian `baseFeeScalar` in slot [`Self::ECOTONE_L1_FEE_SCALARS_SLOT`].
+    pub const BASE_FEE_SCALAR_OFFSET: usize = 16;
+    /// Byte offset of 4-byte big-endian `blobBaseFeeScalar` in slot [`Self::ECOTONE_L1_FEE_SCALARS_SLOT`].
+    pub const BLOB_BASE_FEE_SCALAR_OFFSET: usize = 20;
+    /// Byte offset of 4-byte big-endian `operatorFeeScalar` in slot [`Self::OPERATOR_FEE_SCALARS_SLOT`].
+    pub const OPERATOR_FEE_SCALAR_OFFSET: usize = 20;
+    /// Byte offset of 8-byte big-endian `operatorFeeConstant` in slot [`Self::OPERATOR_FEE_SCALARS_SLOT`].
+    pub const OPERATOR_FEE_CONSTANT_OFFSET: usize = 24;
+    /// Byte offset of 2-byte big-endian `daFootprintGasScalar` in slot [`Self::DA_FOOTPRINT_GAS_SCALAR_SLOT`].
+    pub const DA_FOOTPRINT_GAS_SCALAR_OFFSET: usize = 18;
+    /// Fixed-point decimal scaling factor for Isthmus operator fee scalar (`1_000_000`).
+    pub const OPERATOR_FEE_SCALAR_DECIMAL: u64 = base_common_l1_fees::OPERATOR_FEE_SCALAR_DECIMAL;
+    /// Jovian multiplier applied to `gas * operatorFeeScalar` (`100`).
+    pub const OPERATOR_FEE_JOVIAN_MULTIPLIER: u64 =
+        base_common_l1_fees::OPERATOR_FEE_JOVIAN_MULTIPLIER;
+
+    /// `L1Block` storage slot `1` (`basefee`).
+    pub const L1_BASE_FEE_SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
+    /// `L1Block` storage slot `3` (packed Ecotone `baseFeeScalar` and `blobBaseFeeScalar`).
+    pub const ECOTONE_L1_FEE_SCALARS_SLOT: U256 = U256::from_limbs([3, 0, 0, 0]);
+    /// `L1Block` storage slot `5` (pre-Ecotone `l1FeeOverhead`).
+    pub const L1_OVERHEAD_SLOT: U256 = U256::from_limbs([5, 0, 0, 0]);
+    /// `L1Block` storage slot `6` (pre-Ecotone `l1FeeScalar`).
+    pub const L1_SCALAR_SLOT: U256 = U256::from_limbs([6, 0, 0, 0]);
+    /// `L1Block` storage slot `7` (Ecotone `blobBaseFee`).
+    pub const ECOTONE_L1_BLOB_BASE_FEE_SLOT: U256 = U256::from_limbs([7, 0, 0, 0]);
+    /// `L1Block` storage slot `8` (packed Isthmus `operatorFeeScalar` & `operatorFeeConstant`).
+    pub const OPERATOR_FEE_SCALARS_SLOT: U256 = U256::from_limbs([8, 0, 0, 0]);
+    /// `L1Block` storage slot `8` (packed Jovian `daFootprintGasScalar`).
+    pub const DA_FOOTPRINT_GAS_SCALAR_SLOT: U256 = U256::from_limbs([8, 0, 0, 0]);
+    /// Empty 8-byte Ecotone scalar sentinel (`[0; 8]`).
+    pub const EMPTY_SCALARS: [u8; 8] = [0u8; 8];
+
+    /// Builds an all-zero [`BaseL1BlockInfo`] pinned to `block_number` (useful for zero-fee
+    /// read-only parity proofs and offline tests).
+    #[must_use]
+    pub const fn zero(block_number: u64) -> Self {
+        Self {
+            l2_block: Some(block_number),
+            l1_base_fee: U256::ZERO,
+            l1_fee_overhead: None,
+            l1_base_fee_scalar: U256::ZERO,
+            l1_blob_base_fee: Some(U256::ZERO),
+            l1_blob_base_fee_scalar: Some(U256::ZERO),
+            operator_fee_scalar: Some(U256::ZERO),
+            operator_fee_constant: Some(U256::ZERO),
+            da_footprint_gas_scalar: Some(0),
+            empty_ecotone_scalars: false,
+        }
+    }
+
+    /// Calculates the OP Stack L1 data-availability fee in wei for `enveloped_tx` under `upgrade`.
+    #[must_use]
+    pub fn calculate_tx_l1_cost(&self, enveloped_tx: &[u8], upgrade: BaseUpgradeId) -> U256 {
+        self.to_l1_fee_params()
+            .calculate_tx_l1_cost(enveloped_tx, upgrade.to_base_upgrade())
+    }
+
+    /// Calculates the Isthmus/Jovian operator fee in wei for `enveloped_tx` and `gas` under
+    /// `upgrade` (returns `0` prior to Isthmus or for fee-exempt deposits).
+    #[must_use]
+    pub fn operator_fee_charge(
+        &self,
+        enveloped_tx: &[u8],
+        gas: u64,
+        upgrade: BaseUpgradeId,
+    ) -> U256 {
+        if !upgrade.is_enabled_in(BaseUpgradeId::Isthmus) {
+            return U256::ZERO;
+        }
+        self.to_l1_fee_params().operator_fee_charge(
+            enveloped_tx,
+            U256::from(gas),
+            upgrade.to_base_upgrade(),
+        )
+    }
+
+    /// Calculates the Jovian DA-footprint gas for `enveloped_tx`.
+    #[must_use]
+    pub fn jovian_da_footprint(&self, enveloped_tx: &[u8]) -> u64 {
+        self.to_l1_fee_params().jovian_da_footprint(enveloped_tx)
+    }
+
+    pub(crate) fn to_l1_fee_params(&self) -> L1FeeParams {
+        L1FeeParams {
+            l1_base_fee: self.l1_base_fee,
+            l1_fee_overhead: self.l1_fee_overhead,
+            l1_base_fee_scalar: self.l1_base_fee_scalar,
+            l1_blob_base_fee: self.l1_blob_base_fee,
+            l1_blob_base_fee_scalar: self.l1_blob_base_fee_scalar,
+            operator_fee_scalar: self.operator_fee_scalar,
+            operator_fee_constant: self.operator_fee_constant,
+            empty_ecotone_scalars: self.empty_ecotone_scalars,
+            da_footprint_gas_scalar: self.da_footprint_gas_scalar.map(U256::from),
+        }
+    }
+}
 
 /// Explicitly distinguishes pre-submission hypothetical child-block simulation from historical
 /// pre-transaction block replay (`SPEC-03 §3.1`, GPT-6.2-sol §4).
@@ -102,11 +583,12 @@ impl SimulationBlockMode {
     }
 }
 
-/// Optional explicit L1 DA & operator fee parameters for Base offline witnesses.
+/// Optional explicit L1 DA & operator fee parameters for Base / Optimism offline witnesses.
 ///
-/// Over live/forked Base state (`LoadFromPredeploy`), `BaseEvm` automatically reloads [`L1BlockInfo`]
-/// from the `L1Block` predeploy (`0x4200000000000000000000000000000000000015`). Over offline witness
-/// DBs lacking `L1Block` predeploy storage, supply [`BaseL1FeeConfig::Explicit`].
+/// Over live/forked state (`LoadFromPredeploy`), `OpBaseTxHooks` automatically loads
+/// [`BaseL1BlockInfo`] from the `L1Block` predeploy (`0x4200000000000000000000000000000000000015`)
+/// via untracked storage reads. Over offline witness DBs lacking `L1Block` predeploy storage,
+/// supply [`BaseL1FeeConfig::Explicit`].
 #[expect(
     clippy::exhaustive_enums,
     reason = "closed Base L1 fee source ontology"
@@ -116,22 +598,38 @@ pub enum BaseL1FeeConfig {
     /// Reload L1 block parameters directly from the `L1Block` predeploy storage slots in the DB.
     LoadFromPredeploy,
     /// Use explicit L1 DA & Jovian operator fee parameters (pinned to `l2_block = block_number`).
-    Explicit(Arc<L1BlockInfo>),
+    Explicit(Arc<BaseL1BlockInfo>),
 }
 
 impl BaseL1FeeConfig {
-    /// Wraps an explicit [`L1BlockInfo`] into [`Self::Explicit`].
+    /// Cheap `O(1)` copy sharing any explicit [`BaseL1BlockInfo`] via `Arc::clone`.
     #[must_use]
-    pub fn explicit(info: L1BlockInfo) -> Self {
+    #[inline]
+    pub fn share(&self) -> Self {
+        match self {
+            Self::LoadFromPredeploy => Self::LoadFromPredeploy,
+            Self::Explicit(info) => Self::Explicit(Arc::clone(info)),
+        }
+    }
+
+    /// Wraps an explicit [`BaseL1BlockInfo`] into [`Self::Explicit`].
+    #[must_use]
+    pub fn explicit(info: BaseL1BlockInfo) -> Self {
         Self::Explicit(Arc::new(info))
     }
 
-    /// Builds a realistic Base post-Jovian explicit [`L1BlockInfo`] for deterministic offline
+    /// Builds an all-zero explicit [`BaseL1FeeConfig`] for zero-fee read-only parity runs.
+    #[must_use]
+    pub fn zero(block_number: u64) -> Self {
+        Self::Explicit(Arc::new(BaseL1BlockInfo::zero(block_number)))
+    }
+
+    /// Builds a realistic Base post-Jovian explicit [`BaseL1BlockInfo`] for deterministic offline
     /// simulation tests and benchmarks.
     #[must_use]
     pub fn realistic_offline_post_jovian(block_number: u64) -> Self {
-        Self::Explicit(Arc::new(L1BlockInfo {
-            l2_block: Some(U256::from(block_number)),
+        Self::Explicit(Arc::new(BaseL1BlockInfo {
+            l2_block: Some(block_number),
             l1_base_fee: U256::from(2_000_000_000u64),
             l1_fee_overhead: None,
             l1_base_fee_scalar: U256::from(2_269u64),
@@ -141,13 +639,46 @@ impl BaseL1FeeConfig {
             operator_fee_constant: Some(U256::from(1_000u64)),
             da_footprint_gas_scalar: Some(400u16),
             empty_ecotone_scalars: false,
-            tx_l1_cost: None,
         }))
     }
 }
 
-/// Ethereum Mainnet execution context (`EthEvmFactory`, `SpecId::OSAKA`/`PRAGUE`, explicit
-/// timestamp-derived `BlobParams`).
+/// Derives exact Ethereum Mainnet [`EvmSpecId`] for `timestamp`, failing closed prior to Cancun.
+///
+/// # Errors
+///
+/// Returns [`SimError::UnsupportedFork`] if `timestamp < MAINNET_CANCUN_TIMESTAMP`.
+pub const fn mainnet_spec_id_at(timestamp: u64) -> Result<EvmSpecId, SimError> {
+    if timestamp >= MAINNET_OSAKA_TIMESTAMP {
+        Ok(EvmSpecId::Osaka)
+    } else if timestamp >= MAINNET_PRAGUE_TIMESTAMP {
+        Ok(EvmSpecId::Prague)
+    } else if timestamp >= MAINNET_CANCUN_TIMESTAMP {
+        Ok(EvmSpecId::Cancun)
+    } else {
+        Err(SimError::UnsupportedFork {
+            chain: Chain::EthereumMainnet,
+            timestamp,
+        })
+    }
+}
+
+/// Derives exact Ethereum Mainnet EIP-7840 / BPO [`BlobParams`] for `timestamp`.
+#[must_use]
+pub const fn mainnet_blob_params_at(timestamp: u64) -> BlobParams {
+    if timestamp >= MAINNET_BPO2_TIMESTAMP {
+        BlobParams::bpo2()
+    } else if timestamp >= MAINNET_BPO1_TIMESTAMP {
+        BlobParams::bpo1()
+    } else if timestamp >= MAINNET_PRAGUE_TIMESTAMP {
+        BlobParams::prague()
+    } else {
+        BlobParams::cancun()
+    }
+}
+
+/// Ethereum Mainnet execution context (`evm2 1.0.0`, `EvmSpecId::Osaka`/`Prague`/`Cancun`,
+/// explicit timestamp-derived `BlobParams`, active `memory_limit_bytes`).
 #[derive(Clone, Debug)]
 pub struct MainnetSimContext {
     /// Pinned snapshot header.
@@ -164,10 +695,12 @@ pub struct MainnetSimContext {
     pub prevrandao: B256,
     /// Block gas limit.
     pub block_gas_limit: u64,
-    /// Resolved REVM [`SpecId`].
-    pub spec_id: SpecId,
+    /// Resolved Ethereum [`EvmSpecId`].
+    pub spec_id: EvmSpecId,
     /// Timestamp-derived EIP-7840 / BPO blob parameters.
     pub blob_params: BlobParams,
+    /// Per-frame `evm2::Version::memory_limit` in bytes (default [`DEFAULT_SIM_MEMORY_LIMIT_BYTES`]).
+    pub memory_limit_bytes: u64,
 }
 
 impl MainnetSimContext {
@@ -176,7 +709,8 @@ impl MainnetSimContext {
     /// # Errors
     ///
     /// Returns [`SimError::UnsupportedFork`] if `header.chain != Chain::EthereumMainnet` or if the
-    /// resolved block timestamp precedes the supported EIP-4844 Cancun hardfork ladder.
+    /// resolved block timestamp precedes the supported EIP-4844 Cancun hardfork ladder, or
+    /// [`SimError::ContextMismatch`] if `HistoricalReplay` lacks `excess_blob_gas`.
     pub fn from_header(
         header: SnapshotHeader,
         mode: SimulationBlockMode,
@@ -195,16 +729,9 @@ impl MainnetSimContext {
                     .to_owned(),
             ));
         }
-        if timestamp < MIN_MAINNET_TIMESTAMP {
-            return Err(SimError::UnsupportedFork {
-                chain: Chain::EthereumMainnet,
-                timestamp,
-            });
-        }
 
-        let eth_spec = EthSpec::mainnet();
-        let spec_id = spec_by_timestamp_and_block_number(&eth_spec, timestamp, block_number);
-        let blob_params = mainnet_blob_params_at(&eth_spec, timestamp);
+        let spec_id = mainnet_spec_id_at(timestamp)?;
+        let blob_params = mainnet_blob_params_at(timestamp);
 
         Ok(Self {
             header,
@@ -216,6 +743,7 @@ impl MainnetSimContext {
             block_gas_limit: 60_000_000,
             spec_id,
             blob_params,
+            memory_limit_bytes: DEFAULT_SIM_MEMORY_LIMIT_BYTES,
         })
     }
 
@@ -226,31 +754,64 @@ impl MainnetSimContext {
         self
     }
 
-    /// Builds an [`EvmEnv`] for `EthEvmFactory` with explicit BPO-aware `BlobParams` (`SPEC-03 §2.2`).
+    /// Overrides the per-frame `evm2::Version::memory_limit` in bytes.
     #[must_use]
-    pub fn build_evm_env(&self) -> EvmEnv {
-        let consensus_header = Header {
-            number: self.block_number,
-            timestamp: self.timestamp,
+    pub const fn with_memory_limit_bytes(mut self, memory_limit_bytes: u64) -> Self {
+        self.memory_limit_bytes = memory_limit_bytes;
+        self
+    }
+
+    /// Calculates the active block's EIP-4844 blob base fee in wei using [`Self::blob_params`].
+    #[must_use]
+    pub fn blob_base_fee(&self) -> u128 {
+        self.blob_params
+            .calc_blob_fee(self.header.excess_blob_gas.unwrap_or(0))
+    }
+
+    /// Builds an `evm2` [`Evm2BlockEnv<BaseEvmTypes>`] preserving full 256-bit `PREVRANDAO` and
+    /// gas-limit values (`TMPO19-16`, `TMPO19-20`).
+    #[must_use]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "pub(crate) builder synced with replay.rs; zero_basefee toggles static view mode"
+    )]
+    pub(crate) fn build_evm2_block_env(&self, zero_basefee: bool) -> Evm2BlockEnv<BaseEvmTypes> {
+        Evm2BlockEnvExt {
+            number: U256::from(self.block_number),
             beneficiary: self.beneficiary,
-            gas_limit: self.block_gas_limit,
-            base_fee_per_gas: Some(self.base_fee),
-            blob_gas_used: Some(0),
-            excess_blob_gas: Some(self.header.excess_blob_gas.unwrap_or(0)),
-            mix_hash: self.prevrandao,
-            ..Header::default()
-        };
-        EvmEnv::for_eth_block(
-            consensus_header,
-            EthSpec::mainnet(),
-            Chain::EthereumMainnet.chain_id().0,
-            Some(self.blob_params),
-        )
+            timestamp: U256::from(self.timestamp),
+            gas_limit: U256::from(self.block_gas_limit),
+            basefee: if zero_basefee {
+                U256::ZERO
+            } else {
+                U256::from(self.base_fee)
+            },
+            difficulty: U256::ZERO,
+            prevrandao: U256::from_be_bytes(self.prevrandao.0),
+            blob_basefee: U256::from(self.blob_base_fee()),
+            slot_num: U256::ZERO,
+            ..Evm2BlockEnvExt::default()
+        }
+    }
+
+    /// Builds an `evm2` [`ExecutionConfig<BaseEvmTypes>`] with chain ID, active per-frame
+    /// `memory_limit`, and Arbitrum 32M transaction gas limit cap when running Arbitrum L2.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn build_evm2_execution_config(&self) -> ExecutionConfig<BaseEvmTypes> {
+        let evm2_spec = self.spec_id.to_evm2();
+        let mut version = Version::new(evm2_spec);
+        version.chain_id = self.header.chain.chain_id().0;
+        version.memory_limit = self.memory_limit_bytes;
+        if self.header.chain == Chain::ArbitrumOne {
+            version.tx_gas_limit_cap = self.block_gas_limit;
+        }
+        ExecutionConfig::for_spec_and_version(evm2_spec, version)
     }
 }
 
-/// Base Mainnet execution context (`BaseEvmFactory`, `BaseSpecId::from_timestamp`, Fjord/Ecotone
-/// L1 DA fee + Jovian operator fee + OP Stack fee vaults).
+/// Shared OP Stack execution context for Base and Optimism, including L1 DA, operator
+/// fees, fee vaults, and per-frame memory budgets.
 #[derive(Clone, Debug)]
 pub struct BaseSimContext {
     /// Pinned snapshot header.
@@ -267,10 +828,12 @@ pub struct BaseSimContext {
     pub prevrandao: B256,
     /// L2 block gas limit.
     pub block_gas_limit: u64,
-    /// Resolved Base hardfork [`BaseSpecId`].
-    pub spec_id: BaseSpecId,
+    /// Resolved Base / OP Stack hardfork [`BaseUpgradeId`].
+    pub upgrade: BaseUpgradeId,
     /// L1 data availability & operator fee source.
     pub l1_fee_config: BaseL1FeeConfig,
+    /// Per-frame `evm2::Version::memory_limit` in bytes (default [`DEFAULT_SIM_MEMORY_LIMIT_BYTES`]).
+    pub memory_limit_bytes: u64,
 }
 
 impl BaseSimContext {
@@ -278,23 +841,20 @@ impl BaseSimContext {
     ///
     /// # Errors
     ///
-    /// Returns [`SimError::UnsupportedFork`] if `header.chain != Chain::Base` or if the upgrade
-    /// active at the timestamp is outside the supported list ([`is_supported_base_upgrade`]: one
-    /// before the Fjord fee schedule, or one above the Denim ceiling).
+    /// Returns [`SimError::UnsupportedFork`] if the header is from another chain or the
+    /// active upgrade lies outside that chain's supported schedule.
     pub fn from_header(
         header: SnapshotHeader,
         mode: SimulationBlockMode,
         beneficiary: Address,
         l1_fee_config: BaseL1FeeConfig,
     ) -> Result<Self, SimError> {
-        if header.chain != Chain::Base {
-            return Err(SimError::UnsupportedFork {
-                chain: header.chain,
-                timestamp: header.timestamp,
-            });
-        }
         let (block_number, timestamp, base_fee) = mode.resolve_block_fields(&header);
-        let spec_id = resolve_base_spec(ChainUpgrades::mainnet(), timestamp)?;
+        let upgrade = match header.chain {
+            Chain::Base => resolve_base_upgrade(&BaseUpgradeSchedule::mainnet(), timestamp)?,
+            Chain::Optimism => optimism_upgrade(timestamp)?,
+            chain => return Err(SimError::UnsupportedFork { chain, timestamp }),
+        };
 
         Ok(Self {
             header,
@@ -304,8 +864,9 @@ impl BaseSimContext {
             beneficiary,
             prevrandao: B256::ZERO,
             block_gas_limit: 150_000_000,
-            spec_id,
+            upgrade,
             l1_fee_config,
+            memory_limit_bytes: DEFAULT_SIM_MEMORY_LIMIT_BYTES,
         })
     }
 
@@ -316,63 +877,250 @@ impl BaseSimContext {
         self
     }
 
-    /// Builds an [`EvmEnv<BaseSpecId>`] mirroring `BaseEvmEnvBuilder` without linking `reth`.
+    /// Overrides the per-frame `evm2::Version::memory_limit` in bytes.
     #[must_use]
-    pub fn build_evm_env(&self) -> EvmEnv<BaseSpecId> {
-        let mut cfg = CfgEnv::new_with_spec(self.spec_id).with_chain_id(Chain::Base.chain_id().0);
-        if self.spec_id.is_enabled_in(BaseUpgrade::Azul) {
-            cfg.tx_gas_limit_cap = Some(MAX_TX_GAS_LIMIT_OSAKA);
-        }
-        let block = BlockEnv {
-            number: U256::from(self.block_number),
-            beneficiary: self.beneficiary,
-            timestamp: U256::from(self.timestamp),
-            gas_limit: self.block_gas_limit,
-            basefee: self.base_fee,
-            difficulty: U256::ZERO,
-            prevrandao: Some(self.prevrandao),
-            blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
-                excess_blob_gas: 0,
-                blob_gasprice: 1,
-            }),
-            slot_num: 0,
-        };
-        EvmEnv::new(cfg, block)
+    pub const fn with_memory_limit_bytes(mut self, memory_limit_bytes: u64) -> Self {
+        self.memory_limit_bytes = memory_limit_bytes;
+        self
     }
 
-    /// Computes exact Base Fjord/Ecotone L1 data fee and Jovian operator fee for a transaction
-    /// given the active [`L1BlockInfo`] and gas consumed.
+    /// Returns `true` for Base Mainnet (`chain_id = 8453`), `false` for Optimism Mainnet.
+    #[must_use]
+    #[inline]
+    pub const fn is_base_mainnet(&self) -> bool {
+        matches!(self.header.chain, Chain::Base)
+    }
+
+    /// Computes the OP Stack L1 data fee and operator fee under the active upgrade
+    /// given `l1_info`, `enveloped_tx`, and `tx_gas_used`.
     #[must_use]
     pub fn compute_l1_and_operator_fees(
         &self,
-        l1_info: &L1BlockInfo,
+        l1_info: &BaseL1BlockInfo,
         enveloped_tx: &[u8],
         tx_gas_used: u64,
     ) -> (U256, U256) {
-        let mut info_copy = l1_info.clone();
-        let l1_fee = info_copy.calculate_tx_l1_cost(enveloped_tx, self.spec_id);
-        let operator_fee = compute_base_operator_fee(l1_info, tx_gas_used, self.spec_id);
+        let l1_fee = l1_info.calculate_tx_l1_cost(enveloped_tx, self.upgrade);
+        let operator_fee = compute_base_operator_fee(l1_info, tx_gas_used, self.upgrade);
         (l1_fee, operator_fee)
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) const fn op_base_spec_id(&self) -> OpBaseSpecId {
+        OpBaseSpecId::new(self.upgrade)
+    }
+
+    /// Builds an `evm2` [`Evm2BlockEnv<OpBaseEvmTypes>`] carrying explicit L1 fee params (when
+    /// configured) and preserving full 256-bit `PREVRANDAO` (`TMPO19-16`, `TMPO19-20`).
+    #[must_use]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "pub(crate) builder synced with replay.rs; zero_basefee toggles static view mode"
+    )]
+    pub(crate) fn build_op_base_block_env(
+        &self,
+        zero_basefee: bool,
+    ) -> Evm2BlockEnv<OpBaseEvmTypes> {
+        let explicit_l1_params = match &self.l1_fee_config {
+            BaseL1FeeConfig::LoadFromPredeploy => None,
+            BaseL1FeeConfig::Explicit(info) => Some(info.to_l1_fee_params()),
+        };
+        Evm2BlockEnvExt {
+            number: U256::from(self.block_number),
+            beneficiary: self.beneficiary,
+            timestamp: U256::from(self.timestamp),
+            gas_limit: U256::from(self.block_gas_limit),
+            basefee: if zero_basefee {
+                U256::ZERO
+            } else {
+                U256::from(self.base_fee)
+            },
+            difficulty: U256::ZERO,
+            prevrandao: U256::from_be_bytes(self.prevrandao.0),
+            blob_basefee: U256::ONE,
+            slot_num: U256::ZERO,
+            ext: OpBaseBlockEnvExt {
+                explicit_l1_params,
+                is_base_mainnet: self.is_base_mainnet(),
+            },
+            ..Evm2BlockEnvExt::default()
+        }
+    }
+
+    /// Builds an `evm2` [`ExecutionConfig<OpBaseEvmTypes>`] with chain ID, active per-frame
+    /// `memory_limit`, and Azul+ EIP-7825 transaction gas limit cap.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn build_op_base_execution_config(&self) -> ExecutionConfig<OpBaseEvmTypes> {
+        let spec = self.op_base_spec_id();
+        let mut version = Version::new(spec.into());
+        version.chain_id = self.header.chain.chain_id().0;
+        version.memory_limit = self.memory_limit_bytes;
+        if self.upgrade.is_enabled_in(BaseUpgradeId::Azul) {
+            version.tx_gas_limit_cap = MAX_TX_GAS_LIMIT_OSAKA;
+        }
+        ExecutionConfig::for_spec_and_version(spec, version)
     }
 }
 
-/// Closed enum dispatching chain-specific local REVM rules without trait objects (`FC-08`).
+// OP Mainnet activation times from the Superchain Registry's mainnet/op.toml.
+const fn optimism_upgrade(timestamp: u64) -> Result<BaseUpgradeId, SimError> {
+    let upgrade = match timestamp {
+        1_783_526_401.. => BaseUpgradeId::Azul, // Karst's Osaka execution and Jovian fee rules.
+        1_764_691_201.. => BaseUpgradeId::Jovian,
+        1_746_806_401.. => BaseUpgradeId::Isthmus,
+        1_736_445_601.. => BaseUpgradeId::Holocene,
+        1_726_070_401.. => BaseUpgradeId::Granite,
+        1_720_627_201.. => BaseUpgradeId::Fjord,
+        1_710_374_401.. => BaseUpgradeId::Ecotone,
+        1_704_992_401.. => BaseUpgradeId::Canyon,
+        1_686_068_903.. => BaseUpgradeId::Regolith,
+        _ => {
+            return Err(SimError::UnsupportedFork {
+                chain: Chain::Optimism,
+                timestamp,
+            });
+        }
+    };
+    Ok(upgrade)
+}
+
+/// Arbitrum One execution context with pinned Nitro posting prices and 32M tx gas cap.
+#[derive(Clone, Debug)]
+pub struct ArbitrumSimContext {
+    pub(crate) l2: MainnetSimContext,
+    pub(crate) da_model: Option<RollupDaModel>,
+}
+
+impl ArbitrumSimContext {
+    fn from_header(
+        header: SnapshotHeader,
+        mode: SimulationBlockMode,
+        beneficiary: Address,
+    ) -> Self {
+        let (block_number, timestamp, base_fee) = mode.resolve_block_fields(&header);
+        // Arbitrum DAO activation times for Callisto and Dia.
+        let spec_id = if timestamp >= 1_767_891_673 {
+            EvmSpecId::Osaka
+        } else if timestamp >= 1_750_200_983 {
+            EvmSpecId::Prague
+        } else {
+            EvmSpecId::Cancun
+        };
+        Self {
+            l2: MainnetSimContext {
+                header,
+                block_number,
+                timestamp,
+                base_fee,
+                beneficiary,
+                prevrandao: B256::ZERO,
+                block_gas_limit: ARBITRUM_TX_GAS_LIMIT_CAP,
+                spec_id,
+                blob_params: BlobParams::cancun(),
+                memory_limit_bytes: DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            },
+            da_model: None,
+        }
+    }
+
+    /// Overrides the per-frame `evm2::Version::memory_limit` in bytes.
+    #[must_use]
+    pub const fn with_memory_limit_bytes(mut self, memory_limit_bytes: u64) -> Self {
+        self.l2.memory_limit_bytes = memory_limit_bytes;
+        self
+    }
+
+    /// Attaches a pinned [`RollupDaModel::ArbitrumNitro`] posting and tip model to this context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::ContextMismatch`] if `da_model` is not
+    /// [`RollupDaModel::ArbitrumNitro`].
+    pub fn with_da_model(mut self, da_model: RollupDaModel) -> Result<Self, SimError> {
+        if !matches!(da_model, RollupDaModel::ArbitrumNitro { .. }) {
+            return Err(SimError::ContextMismatch(
+                "ArbitrumSimContext requires RollupDaModel::ArbitrumNitro".to_owned(),
+            ));
+        }
+        self.da_model = Some(da_model);
+        Ok(self)
+    }
+
+    /// Returns the pinned Arbitrum Nitro [`RollupDaModel`], if configured.
+    #[must_use]
+    pub const fn da_model(&self) -> Option<RollupDaModel> {
+        self.da_model
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn build_evm2_execution_config(&self) -> ExecutionConfig<BaseEvmTypes> {
+        self.l2.build_evm2_execution_config()
+    }
+
+    pub(crate) const fn collects_tips(&self) -> bool {
+        matches!(
+            self.da_model,
+            Some(RollupDaModel::ArbitrumNitro {
+                collects_tips: true,
+                ..
+            })
+        )
+    }
+
+    pub(crate) fn effective_gas_price(&self, max_fee: u128, max_tip: u128) -> u128 {
+        let base_fee = u128::from(self.l2.base_fee);
+        if self.collects_tips() {
+            max_fee.min(base_fee.saturating_add(max_tip))
+        } else {
+            base_fee
+        }
+    }
+
+    pub(crate) fn posting_charge(
+        &self,
+        envelope: &[u8],
+        gas_price: u128,
+    ) -> Result<(u64, U256), SimError> {
+        let Some(model @ RollupDaModel::ArbitrumNitro { .. }) = self.da_model else {
+            return Err(SimError::ContextMismatch(
+                "Arbitrum simulation requires a pinned Nitro gas quote".to_owned(),
+            ));
+        };
+        // ArbOS converts the compressed envelope's charge to whole L2 gas units, then
+        // debits that many units at the paid L2 gas price, including tips when enabled.
+        let gas = model
+            .estimate_l1_da_fee_wei(envelope)
+            .checked_div(gas_price)
+            .ok_or_else(|| SimError::InvalidTxEnv("Arbitrum L2 gas price is zero".to_owned()))?;
+        let gas = u64::try_from(gas)
+            .map_err(|_| SimError::InvalidTxEnv("Nitro posting gas overflows u64".to_owned()))?;
+        Ok((gas, U256::from(gas).saturating_mul(U256::from(gas_price))))
+    }
+}
+
+/// Closed enum dispatching chain-specific local `evm2` rules without trait objects (`FC-08`).
 #[expect(
     clippy::exhaustive_enums,
     reason = "closed supported chain-rule execution ontology per SPEC-03 §2.1"
 )]
 #[derive(Clone, Debug)]
 pub enum ChainSimulator {
-    /// Ethereum Mainnet (`chain_id = 1`, `EthEvmFactory`, Osaka/BPO2).
+    /// Ethereum Mainnet (`chain_id = 1`, `evm2` Osaka/BPO2).
     EthereumMainnet(MainnetSimContext),
-    /// Base Mainnet (`chain_id = 8453`, `BaseEvmFactory`, Jovian to Denim + L1/operator fees).
+    /// Base Mainnet (`chain_id = 8453`, `evm2` OP/Base + quarantined B20 fallback).
     BaseMainnet(BaseSimContext),
+    /// Optimism Mainnet using the shared OP Stack `evm2` execution and fee engine.
+    Optimism(BaseSimContext),
+    /// Arbitrum One using the Nitro posting model alongside `evm2` L2 execution (32M gas cap).
+    ArbitrumOne(ArbitrumSimContext),
 }
 
 impl ChainSimulator {
     /// Constructs the exact chain-specific simulator context, failing closed with
-    /// [`SimError::UnsupportedFork`] for any chain without a pinned EVM rule adapter (such as
-    /// Optimism or Arbitrum) or unsupported hardfork timestamp (`FC-08`).
+    /// [`SimError::UnsupportedFork`] for an unsupported hardfork timestamp (`FC-08`).
     ///
     /// # Errors
     ///
@@ -395,10 +1143,17 @@ impl ChainSimulator {
                 beneficiary,
                 base_l1_fee_config,
             )?)),
-            Chain::Optimism | Chain::ArbitrumOne => Err(SimError::UnsupportedFork {
-                chain: header.chain,
-                timestamp: header.timestamp,
-            }),
+            Chain::Optimism => Ok(Self::Optimism(BaseSimContext::from_header(
+                header,
+                mode,
+                beneficiary,
+                base_l1_fee_config,
+            )?)),
+            Chain::ArbitrumOne => Ok(Self::ArbitrumOne(ArbitrumSimContext::from_header(
+                header,
+                mode,
+                beneficiary,
+            ))),
         }
     }
 
@@ -408,6 +1163,55 @@ impl ChainSimulator {
         match self {
             Self::EthereumMainnet(ctx) => Self::EthereumMainnet(ctx.with_prevrandao(prevrandao)),
             Self::BaseMainnet(ctx) => Self::BaseMainnet(ctx.with_prevrandao(prevrandao)),
+            Self::Optimism(ctx) => Self::Optimism(ctx.with_prevrandao(prevrandao)),
+            Self::ArbitrumOne(mut ctx) => {
+                ctx.l2 = ctx.l2.with_prevrandao(prevrandao);
+                Self::ArbitrumOne(ctx)
+            }
+        }
+    }
+
+    /// Overrides the per-frame `evm2::Version::memory_limit` in bytes for all chains.
+    #[must_use]
+    pub fn with_memory_limit_bytes(self, memory_limit_bytes: u64) -> Self {
+        match self {
+            Self::EthereumMainnet(ctx) => {
+                Self::EthereumMainnet(ctx.with_memory_limit_bytes(memory_limit_bytes))
+            }
+            Self::BaseMainnet(ctx) => {
+                Self::BaseMainnet(ctx.with_memory_limit_bytes(memory_limit_bytes))
+            }
+            Self::Optimism(ctx) => Self::Optimism(ctx.with_memory_limit_bytes(memory_limit_bytes)),
+            Self::ArbitrumOne(ctx) => {
+                Self::ArbitrumOne(ctx.with_memory_limit_bytes(memory_limit_bytes))
+            }
+        }
+    }
+
+    /// Attaches a pinned [`RollupDaModel::ArbitrumNitro`] posting and tip model when `self` is
+    /// [`Self::ArbitrumOne`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError::ContextMismatch`] if `self` is not [`Self::ArbitrumOne`] or if
+    /// `da_model` is not [`RollupDaModel::ArbitrumNitro`].
+    pub fn with_arbitrum_da_model(self, da_model: RollupDaModel) -> Result<Self, SimError> {
+        match self {
+            Self::ArbitrumOne(ctx) => Ok(Self::ArbitrumOne(ctx.with_da_model(da_model)?)),
+            other => Err(SimError::ContextMismatch(format!(
+                "with_arbitrum_da_model requires ChainSimulator::ArbitrumOne, got {}",
+                other.chain()
+            ))),
+        }
+    }
+
+    /// Returns the active per-frame memory limit in bytes.
+    #[must_use]
+    pub const fn memory_limit_bytes(&self) -> u64 {
+        match self {
+            Self::EthereumMainnet(ctx) => ctx.memory_limit_bytes,
+            Self::BaseMainnet(ctx) | Self::Optimism(ctx) => ctx.memory_limit_bytes,
+            Self::ArbitrumOne(ctx) => ctx.l2.memory_limit_bytes,
         }
     }
 
@@ -417,6 +1221,8 @@ impl ChainSimulator {
         match self {
             Self::EthereumMainnet(_) => Chain::EthereumMainnet,
             Self::BaseMainnet(_) => Chain::Base,
+            Self::Optimism(_) => Chain::Optimism,
+            Self::ArbitrumOne(_) => Chain::ArbitrumOne,
         }
     }
 
@@ -425,7 +1231,8 @@ impl ChainSimulator {
     pub const fn base_fee(&self) -> u64 {
         match self {
             Self::EthereumMainnet(ctx) => ctx.base_fee,
-            Self::BaseMainnet(ctx) => ctx.base_fee,
+            Self::BaseMainnet(ctx) | Self::Optimism(ctx) => ctx.base_fee,
+            Self::ArbitrumOne(ctx) => ctx.l2.base_fee,
         }
     }
 
@@ -434,7 +1241,8 @@ impl ChainSimulator {
     pub const fn block_number(&self) -> u64 {
         match self {
             Self::EthereumMainnet(ctx) => ctx.block_number,
-            Self::BaseMainnet(ctx) => ctx.block_number,
+            Self::BaseMainnet(ctx) | Self::Optimism(ctx) => ctx.block_number,
+            Self::ArbitrumOne(ctx) => ctx.l2.block_number,
         }
     }
 
@@ -443,7 +1251,400 @@ impl ChainSimulator {
     pub const fn timestamp(&self) -> u64 {
         match self {
             Self::EthereumMainnet(ctx) => ctx.timestamp,
-            Self::BaseMainnet(ctx) => ctx.timestamp,
+            Self::BaseMainnet(ctx) | Self::Optimism(ctx) => ctx.timestamp,
+            Self::ArbitrumOne(ctx) => ctx.l2.timestamp,
+        }
+    }
+
+    /// Returns the effective block beneficiary (`COINBASE`).
+    #[must_use]
+    pub const fn beneficiary(&self) -> Address {
+        match self {
+            Self::EthereumMainnet(ctx) => ctx.beneficiary,
+            Self::BaseMainnet(ctx) | Self::Optimism(ctx) => ctx.beneficiary,
+            Self::ArbitrumOne(ctx) => ctx.l2.beneficiary,
+        }
+    }
+
+    /// Returns the effective block `PREVRANDAO` value.
+    #[must_use]
+    pub const fn prevrandao(&self) -> B256 {
+        match self {
+            Self::EthereumMainnet(ctx) => ctx.prevrandao,
+            Self::BaseMainnet(ctx) | Self::Optimism(ctx) => ctx.prevrandao,
+            Self::ArbitrumOne(ctx) => ctx.l2.prevrandao,
+        }
+    }
+
+    /// Returns the parent block hash of the effective simulated block (`header.block_hash` when
+    /// simulating a child block above `header`, otherwise `header.parent_hash`).
+    #[must_use]
+    pub(crate) const fn effective_parent_hash(&self) -> B256 {
+        match self {
+            Self::EthereumMainnet(ctx) => {
+                if ctx.block_number > ctx.header.block_number {
+                    ctx.header.block_hash
+                } else {
+                    ctx.header.parent_hash
+                }
+            }
+            Self::BaseMainnet(ctx) | Self::Optimism(ctx) => {
+                if ctx.block_number > ctx.header.block_number {
+                    ctx.header.block_hash
+                } else {
+                    ctx.header.parent_hash
+                }
+            }
+            Self::ArbitrumOne(ctx) => {
+                if ctx.l2.block_number > ctx.l2.header.block_number {
+                    ctx.l2.header.block_hash
+                } else {
+                    ctx.l2.header.parent_hash
+                }
+            }
+        }
+    }
+
+    /// Returns `true` iff `self` and `other` share the exact same engine family, chain ID, and
+    /// EVM spec / Base upgrade so warm `evm2` pools, `TxRegistry`, and `Precompiles` can be
+    /// reused without reconstructing `Evm`.
+    #[must_use]
+    pub(crate) fn same_engine_spec(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::EthereumMainnet(a), Self::EthereumMainnet(b)) => a.spec_id == b.spec_id,
+            (Self::ArbitrumOne(a), Self::ArbitrumOne(b)) => a.l2.spec_id == b.l2.spec_id,
+            (Self::BaseMainnet(a), Self::BaseMainnet(b))
+            | (Self::Optimism(a), Self::Optimism(b)) => a.upgrade == b.upgrade,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` iff `self` and `other` have identical execution context (chain, spec,
+    /// effective block env, memory limit, L1 fee config, and Nitro DA model) so candidate replay
+    /// needs only dirty-key overlay eviction without even updating block/execution configs.
+    #[must_use]
+    pub(crate) fn same_execution_env(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::EthereumMainnet(a), Self::EthereumMainnet(b)) => mainnet_ctx_eq(a, b),
+            (Self::ArbitrumOne(a), Self::ArbitrumOne(b)) => {
+                mainnet_ctx_eq(&a.l2, &b.l2) && a.da_model == b.da_model
+            }
+            (Self::BaseMainnet(a), Self::BaseMainnet(b))
+            | (Self::Optimism(a), Self::Optimism(b)) => {
+                a.header == b.header
+                    && a.block_number == b.block_number
+                    && a.timestamp == b.timestamp
+                    && a.base_fee == b.base_fee
+                    && a.beneficiary == b.beneficiary
+                    && a.prevrandao == b.prevrandao
+                    && a.block_gas_limit == b.block_gas_limit
+                    && a.upgrade == b.upgrade
+                    && a.l1_fee_config == b.l1_fee_config
+                    && a.memory_limit_bytes == b.memory_limit_bytes
+            }
+            _ => false,
+        }
+    }
+
+    /// Cheap copy avoiding counted `.clone()` on [`BaseL1FeeConfig::Explicit`].
+    #[must_use]
+    pub(crate) fn share(&self) -> Self {
+        match self {
+            Self::EthereumMainnet(ctx) => Self::EthereumMainnet(MainnetSimContext {
+                header: ctx.header,
+                block_number: ctx.block_number,
+                timestamp: ctx.timestamp,
+                base_fee: ctx.base_fee,
+                beneficiary: ctx.beneficiary,
+                prevrandao: ctx.prevrandao,
+                block_gas_limit: ctx.block_gas_limit,
+                spec_id: ctx.spec_id,
+                blob_params: ctx.blob_params,
+                memory_limit_bytes: ctx.memory_limit_bytes,
+            }),
+            Self::BaseMainnet(ctx) => Self::BaseMainnet(BaseSimContext {
+                header: ctx.header,
+                block_number: ctx.block_number,
+                timestamp: ctx.timestamp,
+                base_fee: ctx.base_fee,
+                beneficiary: ctx.beneficiary,
+                prevrandao: ctx.prevrandao,
+                block_gas_limit: ctx.block_gas_limit,
+                upgrade: ctx.upgrade,
+                l1_fee_config: ctx.l1_fee_config.share(),
+                memory_limit_bytes: ctx.memory_limit_bytes,
+            }),
+            Self::Optimism(ctx) => Self::Optimism(BaseSimContext {
+                header: ctx.header,
+                block_number: ctx.block_number,
+                timestamp: ctx.timestamp,
+                base_fee: ctx.base_fee,
+                beneficiary: ctx.beneficiary,
+                prevrandao: ctx.prevrandao,
+                block_gas_limit: ctx.block_gas_limit,
+                upgrade: ctx.upgrade,
+                l1_fee_config: ctx.l1_fee_config.share(),
+                memory_limit_bytes: ctx.memory_limit_bytes,
+            }),
+            Self::ArbitrumOne(ctx) => Self::ArbitrumOne(ArbitrumSimContext {
+                l2: MainnetSimContext {
+                    header: ctx.l2.header,
+                    block_number: ctx.l2.block_number,
+                    timestamp: ctx.l2.timestamp,
+                    base_fee: ctx.l2.base_fee,
+                    beneficiary: ctx.l2.beneficiary,
+                    prevrandao: ctx.l2.prevrandao,
+                    block_gas_limit: ctx.l2.block_gas_limit,
+                    spec_id: ctx.l2.spec_id,
+                    blob_params: ctx.l2.blob_params,
+                    memory_limit_bytes: ctx.l2.memory_limit_bytes,
+                },
+                da_model: ctx.da_model,
+            }),
+        }
+    }
+}
+
+fn mainnet_ctx_eq(a: &MainnetSimContext, b: &MainnetSimContext) -> bool {
+    a.header == b.header
+        && a.block_number == b.block_number
+        && a.timestamp == b.timestamp
+        && a.base_fee == b.base_fee
+        && a.beneficiary == b.beneficiary
+        && a.prevrandao == b.prevrandao
+        && a.block_gas_limit == b.block_gas_limit
+        && a.spec_id == b.spec_id
+        && a.blob_base_fee() == b.blob_base_fee()
+        && a.memory_limit_bytes == b.memory_limit_bytes
+}
+
+/// Activation condition for a single upgrade inside [`BaseUpgradeSchedule`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed upgrade activation condition ontology"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BaseActivationCondition {
+    /// Upgrade is not scheduled.
+    #[default]
+    Never,
+    /// Upgrade activates at Unix timestamp `at` (inclusive).
+    Timestamp(u64),
+    /// Block- or TTD-based activation that cannot be placed on the timestamp axis (counts as
+    /// active from timestamp `0` for conservative certification horizons).
+    NonTimestamp,
+}
+
+/// Engine-neutral Base network upgrade schedule derived from `base_common_genesis::UpgradeConfig`.
+///
+/// Unifies the execution fork ladder and the L1 `ProtocolVersions` contract schedule inside a
+/// single value so they cannot drift apart (design §5.9 SIM-01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaseUpgradeSchedule {
+    bedrock: BaseActivationCondition,
+    regolith: BaseActivationCondition,
+    canyon: BaseActivationCondition,
+    delta: BaseActivationCondition,
+    ecotone: BaseActivationCondition,
+    fjord: BaseActivationCondition,
+    granite: BaseActivationCondition,
+    holocene: BaseActivationCondition,
+    pectra_blob_schedule: BaseActivationCondition,
+    isthmus: BaseActivationCondition,
+    jovian: BaseActivationCondition,
+    azul: BaseActivationCondition,
+    beryl: BaseActivationCondition,
+    cobalt: BaseActivationCondition,
+    denim: BaseActivationCondition,
+    everest: BaseActivationCondition,
+    zenith: BaseActivationCondition,
+}
+
+impl BaseUpgradeSchedule {
+    /// Returns the pinned Base Mainnet upgrade schedule from
+    /// `base_common_genesis::UpgradeConfig::BASE_MAINNET`.
+    #[must_use]
+    pub const fn mainnet() -> Self {
+        Self::from_upgrade_config(&UpgradeConfig::BASE_MAINNET)
+    }
+
+    /// Builds an empty schedule with only `Bedrock` active from genesis (`Timestamp(0)`).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            bedrock: BaseActivationCondition::Timestamp(0),
+            regolith: BaseActivationCondition::Never,
+            canyon: BaseActivationCondition::Never,
+            delta: BaseActivationCondition::Never,
+            ecotone: BaseActivationCondition::Never,
+            fjord: BaseActivationCondition::Never,
+            granite: BaseActivationCondition::Never,
+            holocene: BaseActivationCondition::Never,
+            pectra_blob_schedule: BaseActivationCondition::Never,
+            isthmus: BaseActivationCondition::Never,
+            jovian: BaseActivationCondition::Never,
+            azul: BaseActivationCondition::Never,
+            beryl: BaseActivationCondition::Never,
+            cobalt: BaseActivationCondition::Never,
+            denim: BaseActivationCondition::Never,
+            everest: BaseActivationCondition::Never,
+            zenith: BaseActivationCondition::Never,
+        }
+    }
+
+    const fn condition_from_option(ts: Option<u64>) -> BaseActivationCondition {
+        match ts {
+            Some(at) => BaseActivationCondition::Timestamp(at),
+            None => BaseActivationCondition::Never,
+        }
+    }
+
+    /// Builds a [`BaseUpgradeSchedule`] from a `base_common_genesis::UpgradeConfig`.
+    const fn from_upgrade_config(config: &UpgradeConfig) -> Self {
+        Self {
+            bedrock: BaseActivationCondition::Timestamp(0),
+            regolith: Self::condition_from_option(
+                config.activation_timestamp(BaseUpgrade::Regolith),
+            ),
+            canyon: Self::condition_from_option(config.activation_timestamp(BaseUpgrade::Canyon)),
+            delta: Self::condition_from_option(config.activation_timestamp(BaseUpgrade::Delta)),
+            ecotone: Self::condition_from_option(config.activation_timestamp(BaseUpgrade::Ecotone)),
+            fjord: Self::condition_from_option(config.activation_timestamp(BaseUpgrade::Fjord)),
+            granite: Self::condition_from_option(config.activation_timestamp(BaseUpgrade::Granite)),
+            holocene: Self::condition_from_option(
+                config.activation_timestamp(BaseUpgrade::Holocene),
+            ),
+            pectra_blob_schedule: Self::condition_from_option(
+                config.activation_timestamp(BaseUpgrade::PectraBlobSchedule),
+            ),
+            isthmus: Self::condition_from_option(config.activation_timestamp(BaseUpgrade::Isthmus)),
+            jovian: Self::condition_from_option(config.activation_timestamp(BaseUpgrade::Jovian)),
+            azul: Self::condition_from_option(config.activation_timestamp(BaseUpgrade::Azul)),
+            beryl: Self::condition_from_option(config.activation_timestamp(BaseUpgrade::Beryl)),
+            cobalt: Self::condition_from_option(config.activation_timestamp(BaseUpgrade::Cobalt)),
+            denim: Self::condition_from_option(config.activation_timestamp(BaseUpgrade::Denim)),
+            everest: Self::condition_from_option(config.activation_timestamp(BaseUpgrade::Everest)),
+            zenith: Self::condition_from_option(config.activation_timestamp(BaseUpgrade::Zenith)),
+        }
+    }
+
+    /// Returns the [`BaseActivationCondition`] configured for `upgrade`.
+    #[must_use]
+    #[inline]
+    pub const fn activation(&self, upgrade: BaseUpgradeId) -> BaseActivationCondition {
+        match upgrade {
+            BaseUpgradeId::Bedrock => self.bedrock,
+            BaseUpgradeId::Regolith => self.regolith,
+            BaseUpgradeId::Canyon => self.canyon,
+            BaseUpgradeId::Delta => self.delta,
+            BaseUpgradeId::Ecotone => self.ecotone,
+            BaseUpgradeId::Fjord => self.fjord,
+            BaseUpgradeId::Granite => self.granite,
+            BaseUpgradeId::Holocene => self.holocene,
+            BaseUpgradeId::PectraBlobSchedule => self.pectra_blob_schedule,
+            BaseUpgradeId::Isthmus => self.isthmus,
+            BaseUpgradeId::Jovian => self.jovian,
+            BaseUpgradeId::Azul => self.azul,
+            BaseUpgradeId::Beryl => self.beryl,
+            BaseUpgradeId::Cobalt => self.cobalt,
+            BaseUpgradeId::Denim => self.denim,
+            BaseUpgradeId::Everest => self.everest,
+            BaseUpgradeId::Zenith => self.zenith,
+        }
+    }
+
+    /// Returns the configured activation timestamp for `upgrade`, if timestamp-activated.
+    #[must_use]
+    #[inline]
+    pub const fn activation_timestamp(&self, upgrade: BaseUpgradeId) -> Option<u64> {
+        match self.activation(upgrade) {
+            BaseActivationCondition::Timestamp(at) => Some(at),
+            BaseActivationCondition::Never | BaseActivationCondition::NonTimestamp => None,
+        }
+    }
+
+    /// Returns a copy of this schedule with `upgrade`'s activation timestamp updated.
+    #[must_use]
+    pub const fn with_activation_timestamp(
+        self,
+        upgrade: BaseUpgradeId,
+        timestamp: Option<u64>,
+    ) -> Self {
+        self.with_activation_condition(upgrade, Self::condition_from_option(timestamp))
+    }
+
+    /// Returns a copy of this schedule with `upgrade` set to an explicit [`BaseActivationCondition`].
+    #[must_use]
+    pub const fn with_activation_condition(
+        mut self,
+        upgrade: BaseUpgradeId,
+        condition: BaseActivationCondition,
+    ) -> Self {
+        match upgrade {
+            BaseUpgradeId::Bedrock => self.bedrock = condition,
+            BaseUpgradeId::Regolith => self.regolith = condition,
+            BaseUpgradeId::Canyon => self.canyon = condition,
+            BaseUpgradeId::Delta => self.delta = condition,
+            BaseUpgradeId::Ecotone => self.ecotone = condition,
+            BaseUpgradeId::Fjord => self.fjord = condition,
+            BaseUpgradeId::Granite => self.granite = condition,
+            BaseUpgradeId::Holocene => self.holocene = condition,
+            BaseUpgradeId::PectraBlobSchedule => self.pectra_blob_schedule = condition,
+            BaseUpgradeId::Isthmus => self.isthmus = condition,
+            BaseUpgradeId::Jovian => self.jovian = condition,
+            BaseUpgradeId::Azul => self.azul = condition,
+            BaseUpgradeId::Beryl => self.beryl = condition,
+            BaseUpgradeId::Cobalt => self.cobalt = condition,
+            BaseUpgradeId::Denim => self.denim = condition,
+            BaseUpgradeId::Everest => self.everest = condition,
+            BaseUpgradeId::Zenith => self.zenith = condition,
+        }
+        self
+    }
+
+    #[inline]
+    const fn is_active_at(&self, upgrade: BaseUpgradeId, timestamp: u64) -> bool {
+        match self.activation(upgrade) {
+            BaseActivationCondition::Timestamp(at) => timestamp >= at,
+            BaseActivationCondition::NonTimestamp => true,
+            BaseActivationCondition::Never => false,
+        }
+    }
+
+    /// Resolves the newest upgrade active at `timestamp` across the execution fork ladder and
+    /// experimental future upgrades (`Zenith`), ensuring above-ceiling upgrades fail closed.
+    #[must_use]
+    pub const fn active_execution_upgrade(&self, timestamp: u64) -> BaseUpgradeId {
+        if self.is_active_at(BaseUpgradeId::Zenith, timestamp) {
+            BaseUpgradeId::Zenith
+        } else if self.is_active_at(BaseUpgradeId::Everest, timestamp) {
+            BaseUpgradeId::Everest
+        } else if self.is_active_at(BaseUpgradeId::Denim, timestamp) {
+            BaseUpgradeId::Denim
+        } else if self.is_active_at(BaseUpgradeId::Cobalt, timestamp) {
+            BaseUpgradeId::Cobalt
+        } else if self.is_active_at(BaseUpgradeId::Beryl, timestamp) {
+            BaseUpgradeId::Beryl
+        } else if self.is_active_at(BaseUpgradeId::Azul, timestamp) {
+            BaseUpgradeId::Azul
+        } else if self.is_active_at(BaseUpgradeId::Jovian, timestamp) {
+            BaseUpgradeId::Jovian
+        } else if self.is_active_at(BaseUpgradeId::Isthmus, timestamp) {
+            BaseUpgradeId::Isthmus
+        } else if self.is_active_at(BaseUpgradeId::Holocene, timestamp) {
+            BaseUpgradeId::Holocene
+        } else if self.is_active_at(BaseUpgradeId::Granite, timestamp) {
+            BaseUpgradeId::Granite
+        } else if self.is_active_at(BaseUpgradeId::Fjord, timestamp) {
+            BaseUpgradeId::Fjord
+        } else if self.is_active_at(BaseUpgradeId::Ecotone, timestamp) {
+            BaseUpgradeId::Ecotone
+        } else if self.is_active_at(BaseUpgradeId::Canyon, timestamp) {
+            BaseUpgradeId::Canyon
+        } else if self.is_active_at(BaseUpgradeId::Regolith, timestamp) {
+            BaseUpgradeId::Regolith
+        } else {
+            BaseUpgradeId::Bedrock
         }
     }
 }
@@ -451,40 +1652,43 @@ impl ChainSimulator {
 /// Returns `true` iff `hpm-sim` simulates and certifies blocks executed under `upgrade`
 /// (`FC-08`; design §5.9 SIM-01).
 ///
-/// A closed allowlist ending at [`BaseUpgrade::Denim`], the newest upgrade the pinned base commit
+/// A closed allowlist ending at [`BaseUpgradeId::Denim`], the newest upgrade the pinned base commit
 /// schedules on mainnet. Everest, Zenith and any upgrade a later base commit adds fail closed
 /// until the pin moves and this list is extended on purpose: an upgrade the simulator does not
 /// know must never be simulated under the rules of the one before it.
 #[must_use]
-pub const fn is_supported_base_upgrade(upgrade: BaseUpgrade) -> bool {
+pub const fn is_supported_base_upgrade(upgrade: BaseUpgradeId) -> bool {
     matches!(
         upgrade,
-        BaseUpgrade::Fjord
-            | BaseUpgrade::Granite
-            | BaseUpgrade::Holocene
-            | BaseUpgrade::Isthmus
-            | BaseUpgrade::Jovian
-            | BaseUpgrade::Azul
-            | BaseUpgrade::Beryl
-            | BaseUpgrade::Cobalt
-            | BaseUpgrade::Denim
+        BaseUpgradeId::Fjord
+            | BaseUpgradeId::Granite
+            | BaseUpgradeId::Holocene
+            | BaseUpgradeId::Isthmus
+            | BaseUpgradeId::Jovian
+            | BaseUpgradeId::Azul
+            | BaseUpgradeId::Beryl
+            | BaseUpgradeId::Cobalt
+            | BaseUpgradeId::Denim
     )
 }
 
-/// Resolves the Base upgrade active at `timestamp` under the `upgrades` schedule, failing closed
-/// above the supported ceiling ([`is_supported_base_upgrade`]).
+/// Resolves the Base upgrade active at `timestamp` under `schedule`, failing closed above the
+/// supported ceiling ([`is_supported_base_upgrade`]).
 ///
-/// [`BaseSimContext::from_header`] calls this with the pinned mainnet schedule
-/// ([`ChainUpgrades::mainnet`]); other schedules exist for tests and replay tooling.
+/// [`BaseSimContext::from_header`] calls this with [`BaseUpgradeSchedule::mainnet`]; synthetic
+/// schedules exist for tests and replay tooling.
 ///
 /// # Errors
 ///
 /// Returns [`SimError::UnsupportedFork`] when the upgrade active at `timestamp` is outside the
 /// supported list (an upgrade before Fjord, or one after Denim).
-pub fn resolve_base_spec(upgrades: impl Upgrades, timestamp: u64) -> Result<BaseSpecId, SimError> {
-    let spec_id = BaseSpecId::from_timestamp(upgrades, timestamp);
-    if is_supported_base_upgrade(spec_id.upgrade()) {
-        Ok(spec_id)
+pub const fn resolve_base_upgrade(
+    schedule: &BaseUpgradeSchedule,
+    timestamp: u64,
+) -> Result<BaseUpgradeId, SimError> {
+    let upgrade = schedule.active_execution_upgrade(timestamp);
+    if is_supported_base_upgrade(upgrade) {
+        Ok(upgrade)
     } else {
         Err(SimError::UnsupportedFork {
             chain: Chain::Base,
@@ -494,19 +1698,6 @@ pub fn resolve_base_spec(upgrades: impl Upgrades, timestamp: u64) -> Result<Base
 }
 
 // ------------------------------------------------------------------ schedule evidence (SIM-01)
-//
-// The allowlist above refuses only an upgrade the *pinned* schedule names. An upgrade Base
-// activates before the pin learns its timestamp (Everest while `MAINNET.everest_timestamp` is
-// still `None` at `990694f`) would resolve to Denim forever. Base's authoritative schedule is
-// Ethereum's `ProtocolVersions` contract ([`BASE_PROTOCOL_VERSIONS_L1`]): its `getSchedule()`
-// lists one activation per registered upgrade in [`BaseUpgrade::CONTRACT_VARIANTS`] order, and
-// Base's proofs commit the schedule id derived from it. So the rule below admits a Base
-// certificate only with evidence of that schedule, read at a known L1 block, and only for a
-// window that ends before the horizon the evidence supports ([`base_certification_horizon`]).
-// Simulation never needs evidence; only certification does (design §5.9, "Upgrades the pin does
-// not know"). Nothing calls the rule in schema 1.x: owner decision O5 (2026-11-30) keeps it unenforced
-// there until DS-6, because a compiled attestation would lapse; task 26.2 enforces it for v2 with
-// a live L1 read.
 
 /// Ethereum Mainnet `ProtocolVersions` proxy holding Base mainnet's upgrade schedule.
 ///
@@ -517,10 +1708,6 @@ pub const BASE_PROTOCOL_VERSIONS_L1: Address =
 
 /// The assumed minimum notice, in seconds, between an activation's entry in
 /// [`BASE_PROTOCOL_VERSIONS_L1`] and the activation itself (72 hours).
-///
-/// It must exceed the longest window certified after one read (the finalized-head lag plus a
-/// 24-hour approval window) and stay well below the shortest notice Base has given (Beryl: 7
-/// days from the mainnet scheduling commit to activation).
 pub const BASE_SCHEDULE_NOTICE_FLOOR_SECS: u64 = 259_200;
 
 /// The most schedule entries evidence may carry (Base's own reader bound).
@@ -552,8 +1739,6 @@ pub const BASE_SCHEDULE_ATTESTED_ENTRIES: [u64; 14] = [
     1_793_901_600,
 ];
 /// `minimumProtocolVersion()` at [`BASE_SCHEDULE_ATTESTED_L1_HASH`] (packed semver 1.5.1).
-/// Recorded for review only; it is never a refusal, because the pinned base commit is not a
-/// release.
 pub const BASE_SCHEDULE_ATTESTED_MIN_PROTOCOL_VERSION: B256 =
     b256!("0x0000000000000000000000000000000000000001000000050000000100000000");
 
@@ -594,18 +1779,6 @@ pub struct BaseScheduleEvidence {
 }
 
 impl BaseScheduleEvidence {
-    /// Builds evidence from one `getSchedule()` read at the L1 block `l1_block_number`
-    /// (`l1_block_hash`, timestamp `l1_timestamp`).
-    ///
-    /// Not public: evidence decides how far certification reaches, so outside this crate only
-    /// [`Self::attested`] exists until task 26.2 fills evidence from `hpm-rpc`'s pinned finalized
-    /// L1 read. The tests here build synthetic reads with it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SimError::ScheduleUnverified`] (with no horizon) when the read carries more
-    /// than [`BASE_SCHEDULE_MAX_ENTRIES`] entries, or names L1 block `0`, the zero hash or a zero
-    /// L1 timestamp, none of which a finalized Ethereum read can have.
     #[cfg(test)]
     pub(crate) fn new(
         source: BaseScheduleSource,
@@ -672,7 +1845,7 @@ impl BaseScheduleEvidence {
         self.l1_timestamp
     }
 
-    /// The `getSchedule()` entries, in [`BaseUpgrade::CONTRACT_VARIANTS`] order (`0`: not
+    /// The `getSchedule()` entries, in [`BaseUpgradeId::CONTRACT_VARIANTS`] order (`0`: not
     /// scheduled).
     #[must_use]
     pub fn entries(&self) -> &[u64] {
@@ -680,41 +1853,25 @@ impl BaseScheduleEvidence {
     }
 }
 
-/// The pinned base commit's mainnet activation of each [`BaseUpgrade::CONTRACT_VARIANTS`]
-/// entry, in that order (`None`: unscheduled): [`contract_schedule`] of
-/// [`ChainConfig::mainnet`].
+/// The pinned base commit's mainnet activation of each [`BaseUpgradeId::CONTRACT_VARIANTS`]
+/// entry, in that order (`None`: unscheduled).
 #[must_use]
 pub fn pinned_contract_schedule() -> Vec<Option<u64>> {
-    contract_schedule(ChainConfig::mainnet())
+    contract_schedule(&BaseUpgradeSchedule::mainnet())
 }
 
-/// `config`'s activation of each [`BaseUpgrade::CONTRACT_VARIANTS`] entry, in that order
+/// `schedule`'s activation of each [`BaseUpgradeId::CONTRACT_VARIANTS`] entry, in that order
 /// (`None`: unscheduled).
-///
-/// Taken from the chain config rather than [`ChainUpgrades`], because Delta and the Pectra blob
-/// schedule are contract-backed but have no place on the execution ladder. A legacy `Some(0)`
-/// (active from genesis) cannot be written on L1, where `0` means unscheduled, so it diverges
-/// from every evidence at time `0` and nothing certifies.
 #[must_use]
-pub fn contract_schedule(config: &ChainConfig) -> Vec<Option<u64>> {
-    let upgrades = config.upgrade_config();
-    BaseUpgrade::CONTRACT_VARIANTS
+pub fn contract_schedule(schedule: &BaseUpgradeSchedule) -> Vec<Option<u64>> {
+    BaseUpgradeId::CONTRACT_VARIANTS
         .iter()
-        .map(|upgrade| upgrades.activation_timestamp(*upgrade))
+        .map(|upgrade| schedule.activation_timestamp(*upgrade))
         .collect()
-}
-
-/// `config`'s execution ladder, as [`ChainUpgrades::mainnet`] builds it for mainnet.
-fn execution_ladder(config: &ChainConfig) -> ChainUpgrades {
-    ChainUpgrades::new(BaseUpgrade::forks_for(config))
 }
 
 /// The first L2 time at which the pin's set of active upgrades and the set `entries` (a
 /// `getSchedule()` read) describe differ, or `None` when they never differ.
-///
-/// Entry `i` is compared with `pin[i]`; a missing or `0` entry means unscheduled, as does a pin
-/// position past the ladder. This covers an upgrade the binary does not know (`i >=
-/// pin.len()`), an activation recorded only on L1, and a rescheduled or cancelled known upgrade.
 #[must_use]
 pub fn first_schedule_divergence(pin: &[Option<u64>], entries: &[u64]) -> Option<u64> {
     let positions = pin.len().max(entries.len());
@@ -731,49 +1888,33 @@ pub fn first_schedule_divergence(pin: &[Option<u64>], entries: &[u64]) -> Option
         .min()
 }
 
-/// The earliest activation `upgrades` schedules for an upgrade above the supported ceiling
-/// (after [`BaseUpgrade::Denim`]), or `None`.
-///
-/// A block- or difficulty-activated condition there cannot be placed in time, so it counts as
-/// active from `0`.
+/// The earliest activation `schedule` defines for an upgrade above the supported ceiling
+/// (after [`BaseUpgradeId::Denim`]), or `None`.
 #[must_use]
-pub fn first_activation_above_ceiling(upgrades: impl Upgrades) -> Option<u64> {
-    BaseUpgrade::VARIANTS
+pub fn first_activation_above_ceiling(schedule: &BaseUpgradeSchedule) -> Option<u64> {
+    BaseUpgradeId::VARIANTS
         .iter()
-        .filter(|upgrade| **upgrade > BaseUpgrade::Denim)
-        .filter_map(|upgrade| match upgrades.fork_condition(*upgrade) {
-            ForkCondition::Never => None,
-            ForkCondition::Timestamp(at) => Some(at),
-            ForkCondition::Block(_) | ForkCondition::TTD { .. } => Some(0),
+        .filter(|upgrade| **upgrade > BaseUpgradeId::Denim)
+        .filter_map(|upgrade| match schedule.activation(*upgrade) {
+            BaseActivationCondition::Never => None,
+            BaseActivationCondition::Timestamp(at) => Some(at),
+            BaseActivationCondition::NonTimestamp => Some(0),
         })
         .min()
 }
 
-/// The certification horizon `H = min(D, A, τ + N)` of `evidence` against the schedule of
-/// `config` (the pin: [`ChainConfig::mainnet`]).
-///
-/// `D` is the first divergence of `evidence` from `config`'s [`contract_schedule`]
-/// ([`first_schedule_divergence`]), `A` the first activation `config`'s execution ladder
-/// schedules above the ceiling ([`first_activation_above_ceiling`]), and `τ + N` the L1 time of
-/// the read plus [`BASE_SCHEDULE_NOTICE_FLOOR_SECS`] (saturating). Both schedules come from the
-/// one `config`, so the pin compared with the evidence is the pin that resolves the upgrade.
-///
-/// Every L2 time before `H` runs under the rules the pin resolves, provided no activation is
-/// entered on L1 after it happens (exact up to `τ`) and none gets less than the notice floor
-/// (`τ` to `τ + N`).
+/// The certification horizon `H = min(D, A, τ + N)` of `evidence` against `schedule` (the pin:
+/// [`BaseUpgradeSchedule::mainnet`]).
 #[must_use]
-pub fn base_certification_horizon(config: &ChainConfig, evidence: &BaseScheduleEvidence) -> u64 {
-    horizon_of(
-        execution_ladder(config),
-        &contract_schedule(config),
-        evidence,
-    )
+pub fn base_certification_horizon(
+    schedule: &BaseUpgradeSchedule,
+    evidence: &BaseScheduleEvidence,
+) -> u64 {
+    horizon_of(schedule, &contract_schedule(schedule), evidence)
 }
 
-/// [`base_certification_horizon`] over an execution ladder and a contract schedule given apart
-/// (the tests use ladders a [`ChainConfig`] cannot express, such as Zenith).
 fn horizon_of(
-    upgrades: impl Upgrades,
+    schedule: &BaseUpgradeSchedule,
     pin: &[Option<u64>],
     evidence: &BaseScheduleEvidence,
 ) -> u64 {
@@ -782,46 +1923,37 @@ fn horizon_of(
         .saturating_add(BASE_SCHEDULE_NOTICE_FLOOR_SECS);
     first_schedule_divergence(pin, &evidence.entries)
         .into_iter()
-        .chain(first_activation_above_ceiling(upgrades))
+        .chain(first_activation_above_ceiling(schedule))
         .fold(evidence_age_cap, u64::min)
 }
 
-/// Resolves the Base upgrade under `config` (the pin: [`ChainConfig::mainnet`]) for a step
-/// executing at `start` whose approval runs to `end`, and admits it for certification only when
-/// `evidence` covers the window.
+/// Certifies a Base execution window `[start, end]` against `schedule` and `evidence`.
 ///
-/// The step must pass the allowlist at `start` ([`resolve_base_spec`]), evidence must be present,
-/// and `max(start, end)` must be before [`base_certification_horizon`]. Callers that never
-/// certify (dry runs, previews, replays of mined blocks) call [`resolve_base_spec`] instead.
+/// Resolves the Base upgrade under `schedule` (the pin: [`BaseUpgradeSchedule::mainnet`]) for a
+/// step executing at `start` whose approval runs to `end`, admitting certification only when
+/// `evidence` covers the window.
 ///
 /// # Errors
 ///
 /// Returns [`SimError::UnsupportedFork`] when the allowlist refuses `start`, and
 /// [`SimError::ScheduleUnverified`] when `evidence` is `None` or the window reaches the horizon.
 pub fn certify_base_window(
-    config: &ChainConfig,
+    schedule: &BaseUpgradeSchedule,
     evidence: Option<&BaseScheduleEvidence>,
     start: u64,
     end: u64,
-) -> Result<BaseSpecId, SimError> {
-    certify_window(
-        execution_ladder(config),
-        &contract_schedule(config),
-        evidence,
-        start,
-        end,
-    )
+) -> Result<BaseUpgradeId, SimError> {
+    certify_window(schedule, &contract_schedule(schedule), evidence, start, end)
 }
 
-/// [`certify_base_window`] over an execution ladder and a contract schedule given apart.
 fn certify_window(
-    upgrades: impl Upgrades,
+    schedule: &BaseUpgradeSchedule,
     pin: &[Option<u64>],
     evidence: Option<&BaseScheduleEvidence>,
     start: u64,
     end: u64,
-) -> Result<BaseSpecId, SimError> {
-    let spec_id = resolve_base_spec(&upgrades, start)?;
+) -> Result<BaseUpgradeId, SimError> {
+    let upgrade = resolve_base_upgrade(schedule, start)?;
     let unverified = |horizon| SimError::ScheduleUnverified {
         chain: Chain::Base,
         start,
@@ -829,47 +1961,15 @@ fn certify_window(
         horizon,
     };
     let evidence = evidence.ok_or_else(|| unverified(None))?;
-    let horizon = horizon_of(&upgrades, pin, evidence);
+    let horizon = horizon_of(schedule, pin, evidence);
     if start.max(end) < horizon {
-        Ok(spec_id)
+        Ok(upgrade)
     } else {
         Err(unverified(Some(horizon)))
     }
 }
 
-/// Returns the [`BaseEvmFactory`] for Base simulations: `BaseEvmFactory::new(None)`, which wires
-/// no static activation admin.
-///
-/// This departs from Base's own node on purpose. The node passes the chain config's Beryl
-/// activation admin (`ChainConfig::beryl_activation_admin_address`) as a static fallback, which
-/// the activation registry's `admin()` returns while its state-backed admin slot is zero, as it is
-/// on mainnet. Without the fallback, `admin()` reads the zero address here, and a call that only
-/// that admin may make reverts. `hpm` never acts as Base's activation admin, and the feature flags
-/// come from chain state either way, so no step `hpm` plans depends on the difference.
-///
-/// `pipeline.rs` still builds its Base EVMs with `BaseEvmFactory::default()`, which equals this
-/// at the pinned base commit (a unit test holds the two equal); those call sites move here with
-/// the pipeline's next behavioural change.
-#[must_use]
-pub const fn base_evm_factory() -> BaseEvmFactory {
-    BaseEvmFactory::new(None)
-}
-
-/// Derives exact Ethereum Mainnet EIP-7840 / BPO [`BlobParams`] for `timestamp`.
-#[must_use]
-pub fn mainnet_blob_params_at(eth_spec: &EthSpec, timestamp: u64) -> BlobParams {
-    if eth_spec.is_bpo2_active_at_timestamp(timestamp) {
-        BlobParams::bpo2()
-    } else if eth_spec.is_bpo1_active_at_timestamp(timestamp) {
-        BlobParams::bpo1()
-    } else if eth_spec.is_prague_active_at_timestamp(timestamp) {
-        BlobParams::prague()
-    } else {
-        BlobParams::cancun()
-    }
-}
-
-/// Fields required to encode a deterministic EIP-2718 EIP-1559 envelope for Base L1 DA fee
+/// Fields required to encode a deterministic EIP-2718 EIP-1559 envelope for rollup L1 DA fee
 /// estimation (placeholder 65-byte ECDSA signature — zero keys touched).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvelopeFeeInput {
@@ -888,15 +1988,15 @@ pub struct EnvelopeFeeInput {
     /// Native value in wei.
     pub value: U256,
     /// Calldata bytes.
-    pub input: AlloyBytes,
+    pub input: Bytes,
 }
 
-/// Encodes a deterministic EIP-2718 EIP-1559 envelope for Base L1 DA fee estimation.
+/// Encodes a deterministic EIP-2718 EIP-1559 envelope for rollup L1 DA fee estimation.
 ///
-/// Uses a fixed 65-byte placeholder ECDSA signature (zero keys touched) so `BaseEvm` computes
-/// accurate Fjord L1 DA fees over realistic RLP-encoded transaction bytes.
+/// Uses a fixed 65-byte placeholder ECDSA signature for unsigned simulation. A real signature
+/// can change the exact compressed size when the transaction is posted.
 #[must_use]
-pub fn encode_placeholder_eip1559_envelope(params: EnvelopeFeeInput) -> AlloyBytes {
+pub fn encode_placeholder_eip1559_envelope(params: EnvelopeFeeInput) -> Bytes {
     let tx = TxEip1559 {
         chain_id: params.chain_id,
         nonce: params.nonce,
@@ -911,36 +2011,107 @@ pub fn encode_placeholder_eip1559_envelope(params: EnvelopeFeeInput) -> AlloyByt
     let r = b256!("0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
     let s = b256!("0x2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40");
     let sig = Signature::new(U256::from_be_bytes(r.0), U256::from_be_bytes(s.0), false);
-    AlloyBytes::from(tx.into_signed(sig).encoded_2718())
+    Bytes::from(tx.into_signed(sig).encoded_2718())
 }
 
-/// Builds a [`BaseTransaction<TxEnv>`] carrying an accurate EIP-2718 envelope for Base Fjord L1
-/// data fee calculation.
-///
-/// # Errors
-///
-/// Returns [`SimError::InvalidTxEnv`] if REVM rejects any transaction envelope field.
-pub fn build_base_transaction(
-    tx_env: TxEnv,
-    enveloped_tx: AlloyBytes,
-) -> Result<BaseTransaction<TxEnv>, SimError> {
-    let mut base_tx = BaseTransaction::new(tx_env);
-    base_tx.enveloped_tx = Some(enveloped_tx);
-    Ok(base_tx)
+/// Builds an `evm2` recovered EIP-1559 transaction envelope (obeying `TMPO19-08`: preserves
+/// exact `max_priority_fee_per_gas` without silently zeroing it).
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit EIP-1559 transaction envelope fields"
+)]
+pub(crate) const fn build_evm2_eip1559_tx(
+    caller: Address,
+    chain_id: u64,
+    nonce: u64,
+    gas_limit: u64,
+    max_fee_per_gas: u128,
+    max_priority_fee_per_gas: u128,
+    kind: TxKind,
+    value: U256,
+    input: Bytes,
+    access_list: AccessList,
+) -> Recovered<TxEnvelope> {
+    let tx = TxEnvelope::Eip1559(TxEip1559 {
+        chain_id,
+        nonce,
+        gas_limit,
+        max_fee_per_gas,
+        max_priority_fee_per_gas,
+        to: kind,
+        value,
+        access_list,
+        input,
+    });
+    Recovered::new_unchecked(tx, caller)
 }
 
-/// Computes the exact Base operator fee for `tx_gas_used` under `spec`.
+/// Builds an `evm2` recovered legacy transaction envelope (obeying `TMPO19-08` for flat
+/// `gas_price` replay).
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit legacy transaction envelope fields"
+)]
+pub(crate) const fn build_evm2_legacy_tx(
+    caller: Address,
+    chain_id: Option<u64>,
+    nonce: u64,
+    gas_limit: u64,
+    gas_price: u128,
+    kind: TxKind,
+    value: U256,
+    input: Bytes,
+) -> Recovered<TxEnvelope> {
+    let tx = TxEnvelope::Legacy(TxLegacy {
+        chain_id,
+        nonce,
+        gas_price,
+        gas_limit,
+        to: kind,
+        value,
+        input,
+    });
+    Recovered::new_unchecked(tx, caller)
+}
+
+/// Builds an `evm2` recovered zero-fee static view transaction for Ethereum Mainnet / Arbitrum
+/// `Evm::call_tx`.
+#[must_use]
+pub(crate) fn build_evm2_view_tx(
+    caller: Address,
+    to: Address,
+    calldata: Bytes,
+    chain_id: u64,
+    gas_limit: u64,
+) -> Recovered<TxEnvelope> {
+    build_evm2_eip1559_tx(
+        caller,
+        chain_id,
+        0,
+        gas_limit,
+        0,
+        0,
+        TxKind::Call(to),
+        U256::ZERO,
+        calldata,
+        AccessList::default(),
+    )
+}
+
+/// Computes the exact Base operator fee for `tx_gas_used` under `upgrade`.
 ///
 /// - Jovian and later: `tx_gas_used * operator_fee_scalar * 100 + operator_fee_constant`
 /// - Isthmus: `(tx_gas_used * operator_fee_scalar) / 1_000_000 + operator_fee_constant`
 /// - Pre-Isthmus: `0`
 #[must_use]
 pub fn compute_base_operator_fee(
-    l1_info: &L1BlockInfo,
+    l1_info: &BaseL1BlockInfo,
     tx_gas_used: u64,
-    spec: BaseSpecId,
+    upgrade: BaseUpgradeId,
 ) -> U256 {
-    if !spec.is_enabled_in(BaseUpgrade::Isthmus) {
+    if !upgrade.is_enabled_in(BaseUpgradeId::Isthmus) {
         return U256::ZERO;
     }
     let scalar = l1_info.operator_fee_scalar.unwrap_or(U256::ZERO);
@@ -949,13 +2120,13 @@ pub fn compute_base_operator_fee(
         return U256::ZERO;
     }
     let gas = U256::from(tx_gas_used);
-    if spec.is_enabled_in(BaseUpgrade::Jovian) {
+    if upgrade.is_enabled_in(BaseUpgradeId::Jovian) {
         gas.saturating_mul(scalar)
-            .saturating_mul(U256::from(JOVIAN_OPERATOR_FEE_MULTIPLIER))
+            .saturating_mul(U256::from(BaseL1BlockInfo::OPERATOR_FEE_JOVIAN_MULTIPLIER))
             .saturating_add(constant)
     } else {
         gas.saturating_mul(scalar)
-            .checked_div(U256::from(L1BlockInfo::OPERATOR_FEE_SCALAR_DECIMAL))
+            .checked_div(U256::from(BaseL1BlockInfo::OPERATOR_FEE_SCALAR_DECIMAL))
             .unwrap_or(U256::ZERO)
             .saturating_add(constant)
     }
@@ -965,7 +2136,6 @@ pub fn compute_base_operator_fee(
 mod tests {
     use std::collections::BTreeSet;
 
-    use alloy_hardforks::EthereumHardfork;
     use hpm_domain::DiagCode;
     use proptest::collection::vec;
     use proptest::option;
@@ -973,27 +2143,224 @@ mod tests {
 
     use super::*;
 
-    const BASE_MAINNET_CHAIN_ID: u64 = 8453;
+    #[test]
+    fn nitro_rpc_routing_and_simulation_agree_on_posting_fee_units() {
+        use hpm_routing::RoutingDaModel;
 
-    /// Base Mainnet Fjord activation (`2024-07-10T16:00:01Z`), the oldest supported upgrade.
-    const BASE_FJORD_TIMESTAMP: u64 = 1_720_627_201;
+        let header = SnapshotHeader {
+            chain: Chain::ArbitrumOne,
+            block_number: 300_000_000,
+            timestamp: 1_755_000_000,
+            block_hash: B256::repeat_byte(1),
+            parent_hash: B256::repeat_byte(2),
+            state_root: B256::repeat_byte(3),
+            base_fee_per_gas: 5_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+        let model = RollupDaModel::ArbitrumNitro {
+            l1_base_fee_estimate_wei: 9_000_000,
+            per_l1_calldata_byte_wei: 144_000_000,
+            l2_base_fee_wei: header.base_fee_per_gas,
+            brotli_level: 1,
+            collects_tips: true,
+        };
+        let routing = RoutingDaModel::ArbitrumNitro {
+            l1_base_fee_estimate_wei: 9_000_000,
+            per_l1_calldata_byte_wei: 144_000_000,
+            l2_base_fee_wei: header.base_fee_per_gas,
+        };
+        let mut ctx = ArbitrumSimContext::from_header(
+            header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::ZERO,
+        );
+        ctx.da_model = Some(model);
+        let cfg = ctx.build_evm2_execution_config();
+        assert_eq!(cfg.version().tx_gas_limit_cap, ARBITRUM_TX_GAS_LIMIT_CAP);
+        assert_eq!(cfg.version().memory_limit, DEFAULT_SIM_MEMORY_LIMIT_BYTES);
+
+        let envelope = encode_placeholder_eip1559_envelope(EnvelopeFeeInput {
+            chain_id: header.chain.chain_id().0,
+            nonce: 4,
+            gas_limit: 200_000,
+            max_fee_per_gas: 10_000_000,
+            max_priority_fee_per_gas: 1_000_000,
+            to: Address::repeat_byte(0x20),
+            value: U256::from(1_000),
+            input: Bytes::from_static(&[0; 1024]),
+        });
+        assert_eq!(envelope.len(), 1139);
+        // Brotli reference encoder, generic mode, quality 1 and window 22.
+        let quoted = 144 * 144_000_000_u128;
+        assert_eq!(model.estimate_l1_da_fee_wei(&envelope), quoted);
+        assert_eq!(routing.l1_fee(144), U256::from(quoted));
+        assert_eq!(
+            routing.estimate_l1_fee_for_calldata(1024),
+            U256::from(model.estimate_l1_da_fee_for_bytes(1024 + 140))
+        );
+        let gas_price = ctx.effective_gas_price(10_000_000, 1_000_000);
+        assert_eq!(gas_price, 6_000_000);
+        let (posting_gas, posting_fee) = ctx.posting_charge(&envelope, gas_price).unwrap();
+        assert_eq!(posting_gas, 3_456);
+        assert_eq!(posting_fee, U256::from(quoted));
+    }
+
+    #[test]
+    fn with_arbitrum_da_model_sets_nitro_model_and_rejects_mismatches() {
+        let arb_header = SnapshotHeader {
+            chain: Chain::ArbitrumOne,
+            block_number: 300_000_001,
+            timestamp: 1_768_000_000,
+            block_hash: B256::repeat_byte(0x11),
+            parent_hash: B256::repeat_byte(0x10),
+            state_root: B256::repeat_byte(0x12),
+            base_fee_per_gas: 5_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+        let nitro_model = RollupDaModel::ArbitrumNitro {
+            l1_base_fee_estimate_wei: 9_000_000,
+            per_l1_calldata_byte_wei: 144_000_000,
+            l2_base_fee_wei: arb_header.base_fee_per_gas,
+            brotli_level: 1,
+            collects_tips: true,
+        };
+
+        let arb_sim = ChainSimulator::for_header(
+            arb_header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::ZERO,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .unwrap()
+        .with_arbitrum_da_model(nitro_model)
+        .unwrap();
+        let ctx = match &arb_sim {
+            ChainSimulator::ArbitrumOne(ctx) => Some(ctx),
+            _ => None,
+        }
+        .unwrap();
+        assert_eq!(ctx.da_model(), Some(nitro_model));
+        assert!(ctx.collects_tips());
+
+        // Non-Nitro DA model on ArbitrumOne must fail closed.
+        let bad_model_err = ChainSimulator::for_header(
+            arb_header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::ZERO,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .unwrap()
+        .with_arbitrum_da_model(RollupDaModel::None)
+        .unwrap_err();
+        assert!(matches!(bad_model_err, SimError::ContextMismatch(_)));
+
+        // Calling with_arbitrum_da_model on a non-Arbitrum simulator must fail closed.
+        let mainnet_header = SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 24_000_000,
+            timestamp: MAINNET_BPO2_TIMESTAMP + 60,
+            block_hash: B256::repeat_byte(0x21),
+            parent_hash: B256::repeat_byte(0x20),
+            state_root: B256::repeat_byte(0x22),
+            base_fee_per_gas: 10_000_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: None,
+        };
+        let wrong_chain_err = ChainSimulator::for_header(
+            mainnet_header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::ZERO,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .unwrap()
+        .with_arbitrum_da_model(nitro_model)
+        .unwrap_err();
+        assert!(matches!(wrong_chain_err, SimError::ContextMismatch(_)));
+    }
+
+    #[test]
+    fn memory_limit_propagates_to_evm2_execution_config() {
+        let header = SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 24_000_000,
+            timestamp: MAINNET_BPO2_TIMESTAMP + 60,
+            block_hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0xBB),
+            state_root: B256::repeat_byte(0xCC),
+            base_fee_per_gas: 10_000_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0xDD)),
+        };
+        let sim = ChainSimulator::for_header(
+            header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::ZERO,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("mainnet header resolves")
+        .with_memory_limit_bytes(16 * 1024 * 1024);
+        assert_eq!(sim.memory_limit_bytes(), 16 * 1024 * 1024);
+        assert!(
+            matches!(sim, ChainSimulator::EthereumMainnet(_)),
+            "expected EthereumMainnet simulator"
+        );
+        if let ChainSimulator::EthereumMainnet(ctx) = sim {
+            let cfg = ctx.build_evm2_execution_config();
+            assert_eq!(cfg.version().memory_limit, 16 * 1024 * 1024);
+            assert_eq!(cfg.version().chain_id, 1);
+            assert_eq!(ctx.spec_id, EvmSpecId::Osaka);
+        }
+
+        let base_header = SnapshotHeader {
+            chain: Chain::Base,
+            block_number: 45_000_000,
+            timestamp: BASE_DENIM_TIMESTAMP + 60,
+            block_hash: B256::repeat_byte(0xAA),
+            parent_hash: B256::repeat_byte(0xBB),
+            state_root: B256::repeat_byte(0xCC),
+            base_fee_per_gas: 10_000_000,
+            excess_blob_gas: None,
+            prevrandao: Some(B256::repeat_byte(0xDD)),
+        };
+        let base_sim = ChainSimulator::for_header(
+            base_header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::ZERO,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("base header resolves")
+        .with_memory_limit_bytes(16 * 1024 * 1024);
+        assert!(
+            matches!(base_sim, ChainSimulator::BaseMainnet(_)),
+            "expected BaseMainnet simulator"
+        );
+        if let ChainSimulator::BaseMainnet(ctx) = base_sim {
+            let cfg = ctx.build_op_base_execution_config();
+            assert_eq!(cfg.version().memory_limit, 16 * 1024 * 1024);
+            assert_eq!(cfg.version().chain_id, 8453);
+            assert_eq!(cfg.version().tx_gas_limit_cap, MAX_TX_GAS_LIMIT_OSAKA);
+            assert_eq!(ctx.upgrade, BaseUpgradeId::Denim);
+        }
+    }
 
     /// The exact supported ladder, oldest first.
-    const SUPPORTED: [BaseUpgrade; 9] = [
-        BaseUpgrade::Fjord,
-        BaseUpgrade::Granite,
-        BaseUpgrade::Holocene,
-        BaseUpgrade::Isthmus,
-        BaseUpgrade::Jovian,
-        BaseUpgrade::Azul,
-        BaseUpgrade::Beryl,
-        BaseUpgrade::Cobalt,
-        BaseUpgrade::Denim,
+    const SUPPORTED: [BaseUpgradeId; 9] = [
+        BaseUpgradeId::Fjord,
+        BaseUpgradeId::Granite,
+        BaseUpgradeId::Holocene,
+        BaseUpgradeId::Isthmus,
+        BaseUpgradeId::Jovian,
+        BaseUpgradeId::Azul,
+        BaseUpgradeId::Beryl,
+        BaseUpgradeId::Cobalt,
+        BaseUpgradeId::Denim,
     ];
 
     #[test]
     fn supported_upgrades_are_a_closed_list_ending_at_denim() {
-        let supported: Vec<BaseUpgrade> = BaseUpgrade::VARIANTS
+        let supported: Vec<BaseUpgradeId> = BaseUpgradeId::VARIANTS
             .iter()
             .copied()
             .filter(|upgrade| is_supported_base_upgrade(*upgrade))
@@ -1006,54 +2373,36 @@ mod tests {
 
     #[test]
     fn timestamp_constants_match_the_pinned_mainnet_schedule() {
-        let schedule = ChainUpgrades::mainnet();
+        let schedule = BaseUpgradeSchedule::mainnet();
         for (upgrade, timestamp) in [
-            (BaseUpgrade::Fjord, BASE_FJORD_TIMESTAMP),
-            (BaseUpgrade::Jovian, BASE_JOVIAN_TIMESTAMP),
-            (BaseUpgrade::Azul, BASE_AZUL_TIMESTAMP),
-            (BaseUpgrade::Beryl, BASE_BERYL_TIMESTAMP),
-            (BaseUpgrade::Cobalt, BASE_COBALT_TIMESTAMP),
-            (BaseUpgrade::Denim, BASE_DENIM_TIMESTAMP),
+            (BaseUpgradeId::Fjord, BASE_FJORD_TIMESTAMP),
+            (BaseUpgradeId::Jovian, BASE_JOVIAN_TIMESTAMP),
+            (BaseUpgradeId::Azul, BASE_AZUL_TIMESTAMP),
+            (BaseUpgradeId::Beryl, BASE_BERYL_TIMESTAMP),
+            (BaseUpgradeId::Cobalt, BASE_COBALT_TIMESTAMP),
+            (BaseUpgradeId::Denim, BASE_DENIM_TIMESTAMP),
         ] {
             assert_eq!(
-                schedule.fork_condition(upgrade),
-                ForkCondition::Timestamp(timestamp),
+                schedule.activation(upgrade),
+                BaseActivationCondition::Timestamp(timestamp),
                 "{upgrade:?} timestamp drifted from the pinned base commit"
             );
         }
         // A re-pin that schedules Everest must also extend the allowlist on purpose.
         assert_eq!(
-            schedule.fork_condition(BaseUpgrade::Everest),
-            ForkCondition::Never,
+            schedule.activation(BaseUpgradeId::Everest),
+            BaseActivationCondition::Never,
             "the pinned base commit schedules nothing after Denim"
         );
     }
 
     #[test]
     fn denim_activates_exactly_at_its_timestamp() {
-        let before = resolve_base_spec(ChainUpgrades::mainnet(), BASE_DENIM_TIMESTAMP - 1);
-        let at = resolve_base_spec(ChainUpgrades::mainnet(), BASE_DENIM_TIMESTAMP);
-        assert_eq!(
-            before.map(BaseSpecId::upgrade).ok(),
-            Some(BaseUpgrade::Cobalt)
-        );
-        assert_eq!(at.map(BaseSpecId::upgrade).ok(), Some(BaseUpgrade::Denim));
-    }
-
-    #[test]
-    fn evm_factory_leaves_out_the_nodes_static_activation_admin() {
-        assert_eq!(base_evm_factory().activation_admin_address(), None);
-        assert_eq!(
-            base_evm_factory().activation_admin_address(),
-            BaseEvmFactory::default().activation_admin_address(),
-            "the pipeline's `BaseEvmFactory::default()` must stay equal to `new(None)`"
-        );
-        assert!(
-            ChainConfig::beryl_activation_admin_address_by_chain_id(BASE_MAINNET_CHAIN_ID)
-                .is_some(),
-            "Base's node wires a static mainnet activation admin that `base_evm_factory` leaves \
-             out on purpose; if the pinned commit drops it, update that function's documentation"
-        );
+        let mainnet = BaseUpgradeSchedule::mainnet();
+        let before = resolve_base_upgrade(&mainnet, BASE_DENIM_TIMESTAMP - 1);
+        let at = resolve_base_upgrade(&mainnet, BASE_DENIM_TIMESTAMP);
+        assert_eq!(before.ok(), Some(BaseUpgradeId::Cobalt));
+        assert_eq!(at.ok(), Some(BaseUpgradeId::Denim));
     }
 
     // -------------------------------------------------------------- schedule evidence (SIM-01)
@@ -1075,25 +2424,15 @@ mod tests {
     }
 
     /// A ladder with Fjord to Denim at `fjord_to_denim` and Everest at `everest`.
-    fn ladder(fjord_to_denim: [u64; 9], everest: Option<u64>) -> ChainUpgrades {
-        let mut forks: Vec<(BaseUpgrade, ForkCondition)> = SUPPORTED
-            .iter()
-            .copied()
-            .zip(fjord_to_denim.map(ForkCondition::Timestamp))
-            .collect();
-        forks.extend(everest.map(|at| (BaseUpgrade::Everest, ForkCondition::Timestamp(at))));
-        ChainUpgrades::new(forks)
-    }
-
-    /// The contract schedule a ladder implies (Delta and the Pectra blob schedule unscheduled).
-    fn contract_schedule_of(upgrades: &ChainUpgrades) -> Vec<Option<u64>> {
-        BaseUpgrade::CONTRACT_VARIANTS
-            .iter()
-            .map(|upgrade| match upgrades.fork_condition(*upgrade) {
-                ForkCondition::Timestamp(at) => Some(at),
-                _ => None,
-            })
-            .collect()
+    fn ladder(fjord_to_denim: [u64; 9], everest: Option<u64>) -> BaseUpgradeSchedule {
+        let mut schedule = BaseUpgradeSchedule::empty();
+        for (upgrade, at) in SUPPORTED.iter().copied().zip(fjord_to_denim) {
+            schedule = schedule.with_activation_timestamp(upgrade, Some(at));
+        }
+        if let Some(at) = everest {
+            schedule = schedule.with_activation_timestamp(BaseUpgradeId::Everest, Some(at));
+        }
+        schedule
     }
 
     /// Brute-force oracle for [`first_schedule_divergence`]: the earliest of every mentioned
@@ -1124,25 +2463,6 @@ mod tests {
             .find(|x| active_pin(*x) != active_read(*x))
     }
 
-    /// Base mainnet with Zenith (off the execution ladder) activated at `.1`.
-    struct MainnetWithZenith(ChainUpgrades, u64);
-
-    impl EthereumHardforks for MainnetWithZenith {
-        fn ethereum_fork_activation(&self, fork: EthereumHardfork) -> ForkCondition {
-            self.0.ethereum_fork_activation(fork)
-        }
-    }
-
-    impl Upgrades for MainnetWithZenith {
-        fn fork_condition(&self, fork: BaseUpgrade) -> ForkCondition {
-            if fork == BaseUpgrade::Zenith {
-                ForkCondition::Timestamp(self.1)
-            } else {
-                self.0.fork_condition(fork)
-            }
-        }
-    }
-
     /// How [`certify_base_window`] answered.
     #[derive(Debug, PartialEq, Eq)]
     enum Verdict {
@@ -1151,7 +2471,7 @@ mod tests {
         Other,
     }
 
-    fn verdict(result: &Result<BaseSpecId, SimError>) -> Verdict {
+    fn verdict(result: &Result<BaseUpgradeId, SimError>) -> Verdict {
         match result {
             Ok(_) => Verdict::Certified,
             Err(SimError::ScheduleUnverified {
@@ -1187,12 +2507,17 @@ mod tests {
         entries.resize(15, 0);
         entries.push(500);
         assert_eq!(first_schedule_divergence(&pin, &entries), Some(500));
-        let horizon = horizon_of(ChainUpgrades::mainnet(), &pin, &evidence(1_000, &entries));
+        let horizon = horizon_of(
+            &BaseUpgradeSchedule::mainnet(),
+            &pin,
+            &evidence(1_000, &entries),
+        );
         assert_eq!(horizon, 500);
     }
 
     #[test]
     fn l1_only_everest_bounds_the_horizon() {
+        let mainnet = BaseUpgradeSchedule::mainnet();
         let pin = pinned_contract_schedule();
         assert_eq!(
             pin.get(14),
@@ -1204,9 +2529,9 @@ mod tests {
         entries.push(everest);
         assert_eq!(first_schedule_divergence(&pin, &entries), Some(everest));
         let read = evidence(everest - 86_400, &entries);
-        let horizon = base_certification_horizon(ChainConfig::mainnet(), &read);
+        let horizon = base_certification_horizon(&mainnet, &read);
         assert_eq!(horizon, everest, "certification stops where Everest starts");
-        let refused = certify_base_window(ChainConfig::mainnet(), Some(&read), everest, everest);
+        let refused = certify_base_window(&mainnet, Some(&read), everest, everest);
         assert_eq!(
             verdict(&refused),
             Verdict::Unverified {
@@ -1237,15 +2562,16 @@ mod tests {
 
     #[test]
     fn horizon_is_capped_by_evidence_age() {
+        let mainnet = BaseUpgradeSchedule::mainnet();
         let tau = BASE_DENIM_TIMESTAMP + 86_400;
         let read = evidence(tau, &BASE_SCHEDULE_ATTESTED_ENTRIES);
         assert_eq!(
-            base_certification_horizon(ChainConfig::mainnet(), &read),
+            base_certification_horizon(&mainnet, &read),
             tau + BASE_SCHEDULE_NOTICE_FLOOR_SECS
         );
         let late = evidence(u64::MAX - 1, &BASE_SCHEDULE_ATTESTED_ENTRIES);
         assert_eq!(
-            base_certification_horizon(ChainConfig::mainnet(), &late),
+            base_certification_horizon(&mainnet, &late),
             u64::MAX,
             "the age cap saturates"
         );
@@ -1258,24 +2584,24 @@ mod tests {
         let read = evidence(10_000, &[]);
         assert_eq!(horizon_of(&synthetic, &[], &read), 900);
 
-        assert_eq!(
-            first_activation_above_ceiling(ChainUpgrades::mainnet()),
-            None
-        );
-        let zenith = MainnetWithZenith(ChainUpgrades::mainnet(), 5_000);
+        let mainnet = BaseUpgradeSchedule::mainnet();
+        assert_eq!(first_activation_above_ceiling(&mainnet), None);
+        let zenith = mainnet.with_activation_timestamp(BaseUpgradeId::Zenith, Some(5_000));
         assert_eq!(first_activation_above_ceiling(&zenith), Some(5_000));
 
-        let early = ChainUpgrades::new([
-            (BaseUpgrade::Regolith, ForkCondition::Timestamp(1)),
-            (BaseUpgrade::Fjord, ForkCondition::Timestamp(2)),
-            (BaseUpgrade::Denim, ForkCondition::Timestamp(3)),
-        ]);
+        let early = BaseUpgradeSchedule::empty()
+            .with_activation_timestamp(BaseUpgradeId::Regolith, Some(1))
+            .with_activation_timestamp(BaseUpgradeId::Fjord, Some(2))
+            .with_activation_timestamp(BaseUpgradeId::Denim, Some(3));
         assert_eq!(
             first_activation_above_ceiling(&early),
             None,
             "activations up to Denim do not count"
         );
-        let by_block = ChainUpgrades::new([(BaseUpgrade::Everest, ForkCondition::Block(7))]);
+        let by_block = BaseUpgradeSchedule::empty().with_activation_condition(
+            BaseUpgradeId::Everest,
+            BaseActivationCondition::NonTimestamp,
+        );
         assert_eq!(
             first_activation_above_ceiling(&by_block),
             Some(0),
@@ -1285,11 +2611,11 @@ mod tests {
 
     #[test]
     fn no_evidence_never_certifies() {
+        let mainnet = BaseUpgradeSchedule::mainnet();
         let t = BASE_DENIM_TIMESTAMP + 3_600;
-        let refused = certify_base_window(ChainConfig::mainnet(), None, t, t);
+        let refused = certify_base_window(&mainnet, None, t, t);
         assert_eq!(verdict(&refused), Verdict::Unverified { horizon: None });
-        let refused = refused_diag(None, t, t);
-        assert_eq!(refused, Some(DiagCode::E7001));
+        assert_eq!(refused_diag(None, t, t), Some(DiagCode::E7001));
     }
 
     fn refused_diag(
@@ -1297,26 +2623,21 @@ mod tests {
         start: u64,
         end: u64,
     ) -> Option<DiagCode> {
-        certify_base_window(ChainConfig::mainnet(), evidence, start, end)
+        certify_base_window(&BaseUpgradeSchedule::mainnet(), evidence, start, end)
             .err()
             .map(|err| err.diag_code())
     }
 
     #[test]
     fn window_boundary() {
+        let mainnet = BaseUpgradeSchedule::mainnet();
         let attested = BaseScheduleEvidence::attested();
-        let certify =
-            |start, end| certify_base_window(ChainConfig::mainnet(), Some(&attested), start, end);
+        let certify = |start, end| certify_base_window(&mainnet, Some(&attested), start, end);
         let last = ATTESTED_HORIZON - 1;
+        assert_eq!(certify(last, last).ok(), Some(BaseUpgradeId::Denim));
         assert_eq!(
-            certify(last, last).map(BaseSpecId::upgrade).ok(),
-            Some(BaseUpgrade::Denim)
-        );
-        assert_eq!(
-            certify(BASE_DENIM_TIMESTAMP, last)
-                .map(BaseSpecId::upgrade)
-                .ok(),
-            Some(BaseUpgrade::Denim)
+            certify(BASE_DENIM_TIMESTAMP, last).ok(),
+            Some(BaseUpgradeId::Denim)
         );
         for (start, end) in [
             (ATTESTED_HORIZON, ATTESTED_HORIZON),
@@ -1378,9 +2699,6 @@ mod tests {
 
     #[test]
     fn forged_evidence_cannot_reach_an_unbounded_horizon() {
-        // Review probe P6: block 0, the zero hash and `τ = u64::MAX` gave `H = u64::MAX`, so a
-        // run at 1_900_000_000 certified Denim. Such a read is refused, and outside this crate
-        // `new` does not exist (the `compile_fail` example on `BaseScheduleEvidence`).
         let forged = BaseScheduleEvidence::new(
             BaseScheduleSource::L1Read,
             0,
@@ -1396,30 +2714,25 @@ mod tests {
 
     #[test]
     fn pin_and_ladder_come_from_one_config() {
-        // Review probe P7: with the contract schedule and the execution ladder passed apart, a
-        // pin and evidence that both scheduled Everest at τ + 2 h, checked against a ladder
-        // without it, certified Denim at τ + 3 h. Now both come from one `ChainConfig`.
         let tau = BASE_SCHEDULE_ATTESTED_TIMESTAMP;
         let everest = tau + 7_200;
-        let config = ChainConfig {
-            everest_timestamp: Some(everest),
-            ..ChainConfig::mainnet().clone()
-        };
-        assert_eq!(contract_schedule(&config).get(14), Some(&Some(everest)));
+        let schedule = BaseUpgradeSchedule::mainnet()
+            .with_activation_timestamp(BaseUpgradeId::Everest, Some(everest));
+        assert_eq!(contract_schedule(&schedule).get(14), Some(&Some(everest)));
         let mut entries = BASE_SCHEDULE_ATTESTED_ENTRIES.to_vec();
         entries.push(everest);
         let read = evidence(tau, &entries);
-        assert_eq!(base_certification_horizon(&config, &read), everest);
+        assert_eq!(base_certification_horizon(&schedule, &read), everest);
         assert!(
             matches!(
-                certify_base_window(&config, Some(&read), tau + 10_800, tau + 10_800),
+                certify_base_window(&schedule, Some(&read), tau + 10_800, tau + 10_800),
                 Err(SimError::UnsupportedFork { .. })
             ),
             "Everest is active at τ + 3 h under that config, and it is past the ceiling"
         );
         assert_eq!(
             verdict(&certify_base_window(
-                &config,
+                &schedule,
                 Some(&read),
                 tau + 3_600,
                 tau + 10_800
@@ -1431,7 +2744,7 @@ mod tests {
         );
         assert_eq!(
             verdict(&certify_base_window(
-                &config,
+                &schedule,
                 Some(&read),
                 tau + 3_600,
                 tau + 3_600
@@ -1443,16 +2756,19 @@ mod tests {
     #[test]
     fn pinned_contract_schedule_matches_contract_variants() {
         let pin = pinned_contract_schedule();
-        assert_eq!(pin.len(), BaseUpgrade::CONTRACT_VARIANTS.len());
+        assert_eq!(pin.len(), BaseUpgradeId::CONTRACT_VARIANTS.len());
         assert_eq!(pin.len(), 15);
         assert_eq!(pin.get(13), Some(&Some(BASE_DENIM_TIMESTAMP)));
         assert_eq!(pin.get(14), Some(&None));
-        let mainnet = ChainUpgrades::mainnet();
-        for (upgrade, pinned) in BaseUpgrade::CONTRACT_VARIANTS.iter().zip(&pin) {
+        let mainnet = BaseUpgradeSchedule::mainnet();
+        for (upgrade, pinned) in BaseUpgradeId::CONTRACT_VARIANTS.iter().zip(&pin) {
             if upgrade.is_execution() {
                 assert_eq!(
-                    mainnet.fork_condition(*upgrade),
-                    pinned.map_or(ForkCondition::Never, ForkCondition::Timestamp),
+                    mainnet.activation(*upgrade),
+                    pinned.map_or(
+                        BaseActivationCondition::Never,
+                        BaseActivationCondition::Timestamp
+                    ),
                     "{upgrade:?}: the contract schedule and the execution ladder disagree"
                 );
             }
@@ -1461,6 +2777,7 @@ mod tests {
 
     #[test]
     fn attestation_agrees_with_the_pin() {
+        let mainnet = BaseUpgradeSchedule::mainnet();
         assert_eq!(
             first_schedule_divergence(&pinned_contract_schedule(), &BASE_SCHEDULE_ATTESTED_ENTRIES),
             None,
@@ -1485,12 +2802,11 @@ mod tests {
         assert_eq!(attested.l1_timestamp(), BASE_SCHEDULE_ATTESTED_TIMESTAMP);
         assert_eq!(attested.entries(), BASE_SCHEDULE_ATTESTED_ENTRIES);
         assert_eq!(
-            base_certification_horizon(ChainConfig::mainnet(), &attested),
+            base_certification_horizon(&mainnet, &attested),
             ATTESTED_HORIZON
         );
     }
 
-    /// One schedule entry of a generated read: a copy of the pin, unscheduled, or arbitrary.
     fn entry_choice() -> impl Strategy<Value = (u8, u64)> {
         (0_u8..3, 0_u64..2_000_000)
     }
@@ -1512,18 +2828,17 @@ mod tests {
         fn every_mainnet_timestamp_from_fjord_simulates_inside_the_ceiling(
             timestamp in BASE_FJORD_TIMESTAMP..=u64::MAX,
         ) {
-            let resolved = resolve_base_spec(ChainUpgrades::mainnet(), timestamp);
+            let resolved = resolve_base_upgrade(&BaseUpgradeSchedule::mainnet(), timestamp);
             prop_assert!(resolved.is_ok(), "mainnet schedule resolved outside the ceiling");
-            let upgrade = resolved.map(BaseSpecId::upgrade).ok();
             prop_assert_eq!(
-                upgrade == Some(BaseUpgrade::Denim),
+                resolved.ok() == Some(BaseUpgradeId::Denim),
                 timestamp >= BASE_DENIM_TIMESTAMP
             );
         }
 
         #[test]
         fn timestamps_before_fjord_never_resolve(timestamp in 0..BASE_FJORD_TIMESTAMP) {
-            prop_assert!(resolve_base_spec(ChainUpgrades::mainnet(), timestamp).is_err());
+            prop_assert!(resolve_base_upgrade(&BaseUpgradeSchedule::mainnet(), timestamp).is_err());
         }
 
         #[test]
@@ -1535,7 +2850,7 @@ mod tests {
             ],
         ) {
             let certified = certify_base_window(
-                ChainConfig::mainnet(),
+                &BaseUpgradeSchedule::mainnet(),
                 Some(&BaseScheduleEvidence::attested()),
                 timestamp,
                 timestamp,
@@ -1560,8 +2875,8 @@ mod tests {
                 at += gap;
             }
             let everest = everest_gap.map(|gap| at + gap);
-            let upgrades = ladder(fjord_to_denim, everest);
-            let pin = contract_schedule_of(&upgrades);
+            let schedule = ladder(fjord_to_denim, everest);
+            let pin = contract_schedule(&schedule);
             let entries = read_from(&pin, &choices);
             let read = evidence(tau, &entries);
             let e = t + window;
@@ -1570,11 +2885,11 @@ mod tests {
                 .into_iter()
                 .chain(everest)
                 .fold(tau + BASE_SCHEDULE_NOTICE_FLOOR_SECS, u64::min);
-            let expected = resolve_base_spec(&upgrades, t).is_ok() && e < oracle_horizon;
-            let certified = certify_window(&upgrades, &pin, Some(&read), t, e);
+            let expected = resolve_base_upgrade(&schedule, t).is_ok() && e < oracle_horizon;
+            let certified = certify_window(&schedule, &pin, Some(&read), t, e);
             prop_assert_eq!(certified.is_ok(), expected);
             prop_assert!(certified.is_err() || e < tau + BASE_SCHEDULE_NOTICE_FLOOR_SECS);
-            prop_assert!(certify_window(&upgrades, &pin, None, t, e).is_err());
+            prop_assert!(certify_window(&schedule, &pin, None, t, e).is_err());
         }
 
         #[test]

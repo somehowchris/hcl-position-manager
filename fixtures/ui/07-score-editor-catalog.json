@@ -765,6 +765,17 @@
       {
         "abi_path": "abis/standards/DeterministicDeploymentProxy.json",
         "address": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
+        "chain_id": 42161,
+        "codehash": "0x2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989",
+        "id": "deterministic_deployment_proxy_arb",
+        "protocol": "deterministic-deployment-proxy",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1"
+      },
+      {
+        "abi_path": "abis/standards/DeterministicDeploymentProxy.json",
+        "address": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
         "chain_id": 8453,
         "codehash": "0x2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989",
         "id": "deterministic_deployment_proxy_base",
@@ -779,6 +790,17 @@
         "chain_id": 1,
         "codehash": "0x2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989",
         "id": "deterministic_deployment_proxy_eth",
+        "protocol": "deterministic-deployment-proxy",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "1"
+      },
+      {
+        "abi_path": "abis/standards/DeterministicDeploymentProxy.json",
+        "address": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
+        "chain_id": 10,
+        "codehash": "0x2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989",
+        "id": "deterministic_deployment_proxy_op",
         "protocol": "deterministic-deployment-proxy",
         "proxy_kind": "None",
         "tier": 1,
@@ -838,6 +860,50 @@
         "proxy_kind": "None",
         "tier": 1,
         "version": "1"
+      },
+      {
+        "abi_path": "abis/hpm/HpmPostConditionGuardV2.json",
+        "address": "0xfbdDE09c03A02449384592A24C4E40D1DAB99698",
+        "chain_id": 42161,
+        "codehash": "0x21aac58892de87a30297c16112d4c94e3fc9cdffaf2987765fabdb4e066e5fd4",
+        "id": "hpm_post_condition_guard_v2_arb",
+        "protocol": "hpm",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "2"
+      },
+      {
+        "abi_path": "abis/hpm/HpmPostConditionGuardV2.json",
+        "address": "0xfbdDE09c03A02449384592A24C4E40D1DAB99698",
+        "chain_id": 8453,
+        "codehash": "0x21aac58892de87a30297c16112d4c94e3fc9cdffaf2987765fabdb4e066e5fd4",
+        "id": "hpm_post_condition_guard_v2_base",
+        "protocol": "hpm",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "2"
+      },
+      {
+        "abi_path": "abis/hpm/HpmPostConditionGuardV2.json",
+        "address": "0xfbdDE09c03A02449384592A24C4E40D1DAB99698",
+        "chain_id": 1,
+        "codehash": "0x21aac58892de87a30297c16112d4c94e3fc9cdffaf2987765fabdb4e066e5fd4",
+        "id": "hpm_post_condition_guard_v2_eth",
+        "protocol": "hpm",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "2"
+      },
+      {
+        "abi_path": "abis/hpm/HpmPostConditionGuardV2.json",
+        "address": "0xfbdDE09c03A02449384592A24C4E40D1DAB99698",
+        "chain_id": 10,
+        "codehash": "0x21aac58892de87a30297c16112d4c94e3fc9cdffaf2987765fabdb4e066e5fd4",
+        "id": "hpm_post_condition_guard_v2_op",
+        "protocol": "hpm",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "2"
       },
       {
         "abi_path": "abis/base/L1Block.json",
@@ -2291,7 +2357,7 @@
         "to_path": "protocols/archetypes/erc20_wrap.hcl"
       }
     ],
-    "manifest_contracts_count": 191,
+    "manifest_contracts_count": 197,
     "module_count": 40,
     "modules": [
       {

@@ -37,12 +37,15 @@ use alloy_primitives::{Address, U256};
 use hpm_domain::{AccountStack, AssetId, AssetKind};
 use hpm_execution_ir::model::{
     AbiScalar, AbiShape, ApprovalSpec, ArgPath, ArgStep, BalanceCheckSpec, BoundCall, BoundKind,
-    BoundSource, CodeIdentity, DeclaredBound, EnforcementMode, RateKind, SimOnlyReason, StepBound,
-    YieldClass, YieldClassMap,
+    BoundSource, CodeIdentity, DeclaredBound, EnforcementMode, GuardCheckRef, GuardSection,
+    RateKind, SimOnlyReason, StepBound, YieldClass, YieldClassMap,
 };
 
 use crate::approval_allowance;
-use crate::guard::DecodedGuardDetails;
+use crate::guard::{
+    DecodedGuardDetails, SnapshotBalanceDeltaCheck, SnapshotMaxSpendCheck,
+    SnapshotPostConditionBundle,
+};
 use crate::v2::{Layering, RoundLoweringError};
 
 /// Why a bound has no inclusion-time enforcement point on the holder (`E7100`).
@@ -174,7 +177,29 @@ pub(crate) fn assign_eoa(
         classes,
         round_deadline,
     }
-    .assign()
+    .assign(None)
+}
+
+pub(crate) fn assign_atomic(
+    holder: Address,
+    call: &BoundCall,
+    abi_shape: Option<&AbiShape>,
+    classes: &YieldClassMap,
+    round_deadline: u64,
+) -> Result<(Vec<StepBound>, SnapshotPostConditionBundle), RoundLoweringError> {
+    let mut guard = SnapshotPostConditionBundle {
+        deadline: U256::from(round_deadline),
+        ..SnapshotPostConditionBundle::default()
+    };
+    let bounds = EoaStep {
+        holder,
+        call,
+        abi_shape,
+        classes,
+        round_deadline,
+    }
+    .assign(Some(&mut guard))?;
+    Ok((bounds, guard))
 }
 
 /// Maps a router balance check to `NativeCheck` (§6.1 "Min received, market"; §6.2 command
@@ -426,6 +451,13 @@ fn refuse(call: u16, bound: BoundKind, reason: Unenforceable) -> RoundLoweringEr
     }
 }
 
+const fn guard_token(asset: AssetId) -> Address {
+    match asset.kind {
+        AssetKind::Native => Address::ZERO,
+        AssetKind::Erc20(token) => token,
+    }
+}
+
 /// One step of a sequential holder, being assigned.
 struct EoaStep<'a> {
     holder: Address,
@@ -437,7 +469,10 @@ struct EoaStep<'a> {
 
 impl EoaStep<'_> {
     /// The step's bounds with their modes, in the order [`assign_enforcement`] documents.
-    fn assign(&self) -> Result<Vec<StepBound>, RoundLoweringError> {
+    fn assign(
+        &self,
+        mut guard: Option<&mut SnapshotPostConditionBundle>,
+    ) -> Result<Vec<StepBound>, RoundLoweringError> {
         if !self.call.pins.iter().any(|(at, _)| *at == self.call.target) {
             return Err(RoundLoweringError::UnpinnedTarget {
                 call: self.call.index,
@@ -454,7 +489,7 @@ impl EoaStep<'_> {
         );
         for declared in &self.call.bounds {
             let mode = self
-                .declared_mode(declared, pricing)
+                .declared_mode_with_guard(declared, pricing, guard.as_deref_mut())
                 .map_err(|reason| refuse(self.call.index, declared.kind.clone(), reason))?;
             if let Some(mode) = mode {
                 bounds.push(StepBound {
@@ -463,12 +498,27 @@ impl EoaStep<'_> {
                 });
             }
         }
-        self.refuse_native_value()?;
+        let atomic = guard.is_some();
+        if let Some(guard) = guard {
+            let native = AssetId::native(self.call.chain);
+            if !self.call.value.is_zero()
+                && !bounds.iter().any(|bound| matches!(bound.bound, BoundKind::MaxSpent { asset, .. } if asset == native))
+            {
+                let bound = BoundKind::MaxSpent { asset: native, amount: self.call.value };
+                let mode = self.guard_spend(guard, native, self.call.value)
+                    .map_err(|reason| refuse(self.call.index, BoundKind::MaxSpent {
+                        asset: native, amount: self.call.value,
+                    }, reason))?;
+                bounds.push(StepBound { bound, mode });
+            }
+        } else {
+            self.refuse_native_value()?;
+        }
         if !bounds
             .iter()
             .any(|b| matches!(b.bound, BoundKind::Deadline { .. }))
         {
-            bounds.push(self.engine_deadline(pricing)?);
+            bounds.push(self.engine_deadline(if atomic { Pricing::Other } else { pricing })?);
         }
         for (address, pin) in &self.call.pins {
             self.refuse_conflicting_pin(*address, pin)?;
@@ -484,6 +534,87 @@ impl EoaStep<'_> {
         }
         self.require_minimums(&bounds)?;
         Ok(bounds)
+    }
+
+    fn declared_mode_with_guard(
+        &self,
+        declared: &DeclaredBound,
+        pricing: Pricing,
+        guard: Option<&mut SnapshotPostConditionBundle>,
+    ) -> Result<Option<EnforcementMode>, Unenforceable> {
+        let Some(guard) = guard else {
+            return self.declared_mode(declared, pricing);
+        };
+        match (&declared.kind, &declared.by) {
+            (BoundKind::MaxSpent { asset, amount }, BoundSource::None) => {
+                self.guard_spend(guard, *asset, *amount).map(Some)
+            }
+            (BoundKind::MaxSpent { asset, amount }, BoundSource::TxValue)
+                if asset.kind == AssetKind::Native && *amount == self.call.value =>
+            {
+                self.guard_spend(guard, *asset, *amount).map(Some)
+            }
+            (
+                BoundKind::MinReceived {
+                    asset,
+                    amount,
+                    class,
+                },
+                BoundSource::None,
+            ) if *class != YieldClass::Discovered => {
+                self.guard_receive(guard, *asset, *amount).map(Some)
+            }
+            (BoundKind::Deadline { .. }, BoundSource::None) => {
+                self.declared_mode(declared, Pricing::Other)
+            }
+            _ => self.declared_mode(declared, pricing),
+        }
+    }
+
+    fn guard_spend(
+        &self,
+        guard: &mut SnapshotPostConditionBundle,
+        asset: AssetId,
+        amount: U256,
+    ) -> Result<EnforcementMode, Unenforceable> {
+        if amount == U256::MAX || (asset.kind == AssetKind::Native && amount < self.call.value) {
+            return Err(Unenforceable::Vacuous);
+        }
+        let index = u16::try_from(guard.snapshotMaxSpends.len())
+            .map_err(|_| Unenforceable::SourceMismatch)?;
+        guard.snapshotMaxSpends.push(SnapshotMaxSpendCheck {
+            token: guard_token(asset),
+            account: self.holder,
+            maxSpend: amount,
+        });
+        Ok(self.guard_mode(GuardSection::SnapshotMaxSpend, index))
+    }
+
+    fn guard_receive(
+        &self,
+        guard: &mut SnapshotPostConditionBundle,
+        asset: AssetId,
+        amount: U256,
+    ) -> Result<EnforcementMode, Unenforceable> {
+        if amount.is_zero() {
+            return Err(Unenforceable::Vacuous);
+        }
+        let index = u16::try_from(guard.snapshotBalanceDeltas.len())
+            .map_err(|_| Unenforceable::SourceMismatch)?;
+        guard.snapshotBalanceDeltas.push(SnapshotBalanceDeltaCheck {
+            token: guard_token(asset),
+            account: self.holder,
+            minIncrease: amount,
+            maxDecrease: U256::ZERO,
+        });
+        Ok(self.guard_mode(GuardSection::SnapshotBalanceDelta, index))
+    }
+
+    const fn guard_mode(&self, section: GuardSection, index: u16) -> EnforcementMode {
+        EnforcementMode::BatchGuard {
+            guard_call: self.call.index,
+            check: GuardCheckRef { section, index },
+        }
     }
 
     /// The mode of one declared bound; `None` for a discovered minimum, which has none.

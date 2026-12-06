@@ -25,7 +25,7 @@ use hpm_execution_ir::{AccessMode, ResourceKey};
 
 use crate::dag::{FlowDagArena, FlowGraphEdge, FlowNodePayload, ReachabilityScratch};
 use crate::error::FlowGraphError;
-use crate::passes::{FlowPlannerConfig, OptimizationAccumulator};
+use crate::passes::{FlowPlannerConfig, OptimizationAccumulator, TopologyChange};
 
 /// Runs Pass 4 (Race & Health-Factor Serialization) and verifies the resulting DAG via
 /// [`FlowDagArena::topo_order_verified`] (which invokes [`hpm_kernel::verify_topo_order`]).
@@ -39,17 +39,51 @@ pub fn run_pass4_serialization(
     config: &FlowPlannerConfig,
     acc: &mut OptimizationAccumulator,
 ) -> Result<Vec<GraphIdx>, FlowGraphError> {
+    let mut cached_topo = None;
+    run_pass4_serialization_with_topo(arena, config, acc, &mut cached_topo)?;
+    cached_topo.map_or_else(|| arena.topo_order_verified(), Ok)
+}
+
+/// Runs Pass 4 while reusing and maintaining `cached_topo` across sub-passes whenever zero new
+/// ordering edges are added.
+pub(crate) fn run_pass4_serialization_with_topo(
+    arena: &mut FlowDagArena,
+    config: &FlowPlannerConfig,
+    acc: &mut OptimizationAccumulator,
+    cached_topo: &mut Option<Vec<GraphIdx>>,
+) -> Result<(), FlowGraphError> {
     enforce_wallet_balance_reservations(arena, config, acc)?;
     let mut out_adj = arena.build_out_adjacency();
+    let mut in_adj = arena.build_in_adjacency();
     let mut scratch = ReachabilityScratch::with_nodes(arena.node_count());
-    serialize_lending_health_order(arena, &mut out_adj, &mut scratch, acc)?;
-    serialize_approvals_before_consumers(arena, &mut out_adj, &mut scratch)?;
-    // Recompute verified topological ranks AFTER lending & approval edges, then chain EVERY
-    // exclusive write lane in topological-rank order so no two exclusive writers stay incomparable!
-    let topo = arena.topo_order_verified()?;
-    serialize_conflicting_resource_writes(arena, &topo, &mut out_adj, &mut scratch)?;
+    let lending_changed =
+        serialize_lending_health_order(arena, &mut out_adj, &mut in_adj, &mut scratch, acc)?;
+    let approvals_changed =
+        serialize_approvals_before_consumers(arena, &mut out_adj, &mut in_adj, &mut scratch)?;
+    if lending_changed == TopologyChange::Mutated || approvals_changed == TopologyChange::Mutated {
+        *cached_topo = None;
+    }
+    // Recompute verified topological ranks ONLY if lending/approval edges mutated the DAG (or no
+    // prior verified topo order was supplied), then chain EVERY exclusive write lane in
+    // topological-rank order so no two exclusive writers stay incomparable!
+    let topo = match cached_topo.take() {
+        Some(t) => t,
+        None => arena.topo_order_verified()?,
+    };
+    let writes_changed = serialize_conflicting_resource_writes(
+        arena,
+        &topo,
+        &mut out_adj,
+        &mut in_adj,
+        &mut scratch,
+    )?;
     arena.deduplicate_edges();
-    arena.topo_order_verified()
+    if writes_changed == TopologyChange::Mutated {
+        *cached_topo = Some(arena.topo_order_verified()?);
+    } else {
+        *cached_topo = Some(topo);
+    }
+    Ok(())
 }
 
 /// 4A. Ensures total reserved parallel spends for `(chain, owner, asset)` do not overflow `u128`
@@ -228,10 +262,12 @@ fn collect_lending_risk_buckets(
 fn serialize_lending_health_order(
     arena: &mut FlowDagArena,
     out_adj: &mut [smallvec::SmallVec<[usize; 4]>],
+    in_adj: &mut [smallvec::SmallVec<[usize; 4]>],
     scratch: &mut ReachabilityScratch,
     acc: &mut OptimizationAccumulator,
-) -> Result<(), FlowGraphError> {
+) -> Result<TopologyChange, FlowGraphError> {
     let (improvers, mut reducers) = collect_lending_risk_buckets(arena);
+    let mut mutated = TopologyChange::Unchanged;
 
     for (key, mut imp_nodes) in improvers {
         let Some(mut red_nodes) = reducers.remove(&key) else {
@@ -242,15 +278,22 @@ fn serialize_lending_health_order(
         red_nodes.sort_unstable();
         red_nodes.dedup();
         for &imp in &imp_nodes {
+            let Ok(imp_i) = usize::try_from(imp.0) else {
+                continue;
+            };
+            // Single-source backward & forward reachability per `imp` (skips backward BFS in O(1)
+            // when `in_adj[imp_i]` is empty), with incremental forward extension as edges are added.
+            scratch.mark_reachable_aux(in_adj, imp_i);
+            scratch.mark_reachable(out_adj, imp_i);
+
             for &red in &red_nodes {
                 if imp == red {
                     continue;
                 }
-                let (Ok(imp_i), Ok(red_i)) = (usize::try_from(imp.0), usize::try_from(red.0))
-                else {
+                let Ok(red_i) = usize::try_from(red.0) else {
                     continue;
                 };
-                if scratch.has_path(out_adj, red_i, imp_i) {
+                if scratch.is_aux_marked(red_i) {
                     let mut err_diag = Diagnostic::new(
                         DiagCode::E5001,
                         format!(
@@ -262,7 +305,7 @@ fn serialize_lending_health_order(
                     acc.diagnostics.push(err_diag);
                     continue;
                 }
-                if !scratch.has_path(out_adj, imp_i, red_i) {
+                if !scratch.is_marked(red_i) {
                     arena.push_edge(FlowGraphEdge {
                         from: imp,
                         to: red,
@@ -274,12 +317,17 @@ fn serialize_lending_health_order(
                     if let Some(list) = out_adj.get_mut(imp_i) {
                         list.push(red_i);
                     }
+                    if let Some(list) = in_adj.get_mut(red_i) {
+                        list.push(imp_i);
+                    }
+                    scratch.extend_reachable(out_adj, red_i);
+                    mutated = TopologyChange::Mutated;
                 }
             }
         }
     }
 
-    Ok(())
+    Ok(mutated)
 }
 
 /// 4C. Orders ERC-20 `Approve` nodes strictly BEFORE any consumer (`Deposit`, `Swap`, `Repay`,
@@ -287,8 +335,9 @@ fn serialize_lending_health_order(
 fn serialize_approvals_before_consumers(
     arena: &mut FlowDagArena,
     out_adj: &mut [smallvec::SmallVec<[usize; 4]>],
+    in_adj: &mut [smallvec::SmallVec<[usize; 4]>],
     scratch: &mut ReachabilityScratch,
-) -> Result<(), FlowGraphError> {
+) -> Result<TopologyChange, FlowGraphError> {
     type AllowKey = (u16, Chain, Address, Address, Address);
     let mut approvals: BTreeMap<AllowKey, Vec<GraphIdx>> = BTreeMap::new();
     let mut consumers: BTreeMap<AllowKey, Vec<GraphIdx>> = BTreeMap::new();
@@ -316,6 +365,8 @@ fn serialize_approvals_before_consumers(
         }
     }
 
+    let mut mutated = TopologyChange::Unchanged;
+
     for (key, mut app_list) in approvals {
         let Some(mut cons_list) = consumers.remove(&key) else {
             continue;
@@ -323,17 +374,20 @@ fn serialize_approvals_before_consumers(
         app_list.sort_unstable();
         cons_list.sort_unstable();
         for &app in &app_list {
+            let Ok(app_i) = usize::try_from(app.0) else {
+                continue;
+            };
+            scratch.mark_reachable_aux(in_adj, app_i);
+            scratch.mark_reachable(out_adj, app_i);
+
             for &cons in &cons_list {
                 if app == cons {
                     continue;
                 }
-                let (Ok(app_i), Ok(cons_i)) = (usize::try_from(app.0), usize::try_from(cons.0))
-                else {
+                let Ok(cons_i) = usize::try_from(cons.0) else {
                     continue;
                 };
-                if !scratch.has_path(out_adj, cons_i, app_i)
-                    && !scratch.has_path(out_adj, app_i, cons_i)
-                {
+                if !scratch.is_aux_marked(cons_i) && !scratch.is_marked(cons_i) {
                     arena.push_edge(FlowGraphEdge {
                         from: app,
                         to: cons,
@@ -345,12 +399,17 @@ fn serialize_approvals_before_consumers(
                     if let Some(list) = out_adj.get_mut(app_i) {
                         list.push(cons_i);
                     }
+                    if let Some(list) = in_adj.get_mut(cons_i) {
+                        list.push(app_i);
+                    }
+                    scratch.extend_reachable(out_adj, cons_i);
+                    mutated = TopologyChange::Mutated;
                 }
             }
         }
     }
 
-    Ok(())
+    Ok(mutated)
 }
 
 /// 4D. Totally orders every exclusive write lane (`Allowance`, `NonceDomain`, `ClmmTokenId`,
@@ -362,8 +421,9 @@ fn serialize_conflicting_resource_writes(
     arena: &mut FlowDagArena,
     topo: &[GraphIdx],
     out_adj: &mut [smallvec::SmallVec<[usize; 4]>],
+    in_adj: &mut [smallvec::SmallVec<[usize; 4]>],
     scratch: &mut ReachabilityScratch,
-) -> Result<(), FlowGraphError> {
+) -> Result<TopologyChange, FlowGraphError> {
     let mut topo_rank = vec![usize::MAX; arena.node_count()];
     for (rank, &idx) in topo.iter().enumerate() {
         if let Ok(i) = usize::try_from(idx.0)
@@ -397,6 +457,8 @@ fn serialize_conflicting_resource_writes(
         }
     }
 
+    let mut mutated = TopologyChange::Unchanged;
+
     for (_key, mut list) in writers {
         if list.len() < 2 {
             continue;
@@ -413,8 +475,8 @@ fn serialize_conflicting_resource_writes(
         for pair in list.windows(2) {
             if let [prev, next] = *pair
                 && let (Ok(prev_i), Ok(next_i)) = (usize::try_from(prev.0), usize::try_from(next.0))
-                && !scratch.has_path(out_adj, prev_i, next_i)
-                && !scratch.has_path(out_adj, next_i, prev_i)
+                && !scratch.has_path_bidir(out_adj, in_adj, prev_i, next_i)
+                && !scratch.has_path_bidir(out_adj, in_adj, next_i, prev_i)
             {
                 arena.push_edge(FlowGraphEdge {
                     from: prev,
@@ -427,11 +489,15 @@ fn serialize_conflicting_resource_writes(
                 if let Some(nbrs) = out_adj.get_mut(prev_i) {
                     nbrs.push(next_i);
                 }
+                if let Some(preds) = in_adj.get_mut(next_i) {
+                    preds.push(prev_i);
+                }
+                mutated = TopologyChange::Mutated;
             }
         }
     }
 
-    Ok(())
+    Ok(mutated)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

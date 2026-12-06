@@ -1,38 +1,292 @@
 //! Steps 2 and 4: native balances, ERC-20 balances and allowances, and lending health read
-//! through static view calls on a state overlay.
+//! through warm `evm2` static view calls (`Evm::call_tx`) on a layered state overlay.
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_evm::{EthEvmFactory, Evm, EvmFactory};
-use alloy_primitives::{Address, B256, Bytes as AlloyBytes, TxKind, U256};
+use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::SolCall;
-use base_common_evm::BaseEvmFactory;
-use hpm_domain::Chain;
 use hpm_execution_ir::LoweredBundle;
 use hpm_kernel::BPS_DENOMINATOR;
-use revm::context::TxEnv;
-use revm::context::result::{ExecutionResult, Output};
-use revm::database::CacheDB;
-use revm::state::{AccountInfo, Bytecode};
-use revm::{Database, DatabaseRef};
 
 use super::request::{
     ProtocolHealthProbe, SimulationRequest, TrackedAllowanceQuery, TrackedBalanceQuery,
 };
 use super::{allowanceCall, balanceOfCall, getAccountLiquidityCall, getUserAccountDataCall};
-use crate::chain_rules::{
-    BaseL1FeeConfig, ChainSimulator, EnvelopeFeeInput, build_base_transaction,
-    encode_placeholder_eip1559_envelope,
-};
-use crate::db::SimBackendDb;
+use crate::chain_rules::ChainSimulator;
+use crate::db::{ShardedMap, SimBackendDb, SimStateRead};
 use crate::error::SimError;
 use crate::guards::{HealthCheckStage, HealthReading};
+use crate::replay::{Evm2ReplaySession, ViewOnlyEvmSession};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct L0ViewEnvKey {
+    block_hash: B256,
+    block_number: u64,
+    timestamp: u64,
+    chain_id: u64,
+    beneficiary: Address,
+    prevrandao: B256,
+}
+
+impl L0ViewEnvKey {
+    #[inline]
+    const fn from_chain_sim(block_hash: B256, chain_sim: &ChainSimulator) -> Self {
+        Self {
+            block_hash,
+            block_number: chain_sim.block_number(),
+            timestamp: chain_sim.timestamp(),
+            chain_id: chain_sim.chain().chain_id().0,
+            beneficiary: chain_sim.beneficiary(),
+            prevrandao: chain_sim.prevrandao(),
+        }
+    }
+}
+
+/// Thread-safe batch-scoped cache of immutable `L0` pre-execution observations (`native ETH`,
+/// `ERC-20 balanceOf`, and `ERC-20 allowance`) shared across parallel finalists on one pinned
+/// block (`FC-08`).
+#[derive(Default)]
+pub(super) struct L0ObservationCache {
+    native_eth: ShardedMap<(B256, Address), U256>,
+    erc20_balance: ShardedMap<(L0ViewEnvKey, TrackedBalanceQuery), U256>,
+    erc20_allowance: ShardedMap<(L0ViewEnvKey, TrackedAllowanceQuery), U256>,
+}
+
+impl L0ObservationCache {
+    #[must_use]
+    pub(super) fn new() -> Self {
+        Self {
+            native_eth: ShardedMap::new(),
+            erc20_balance: ShardedMap::new(),
+            erc20_allowance: ShardedMap::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get_native_eth(&self, block_hash: B256, account: Address) -> Option<U256> {
+        self.native_eth.get_with(&(block_hash, account), |v| *v)
+    }
+
+    #[inline]
+    pub(super) fn insert_native_eth(&self, block_hash: B256, account: Address, balance: U256) {
+        self.native_eth.insert((block_hash, account), balance);
+    }
+
+    #[inline]
+    fn get_erc20_balance(&self, env: L0ViewEnvKey, query: TrackedBalanceQuery) -> Option<U256> {
+        self.erc20_balance.get_with(&(env, query), |v| *v)
+    }
+
+    #[inline]
+    fn insert_erc20_balance(&self, env: L0ViewEnvKey, query: TrackedBalanceQuery, balance: U256) {
+        self.erc20_balance.insert((env, query), balance);
+    }
+
+    #[inline]
+    fn get_erc20_allowance(&self, env: L0ViewEnvKey, query: TrackedAllowanceQuery) -> Option<U256> {
+        self.erc20_allowance.get_with(&(env, query), |v| *v)
+    }
+
+    #[inline]
+    fn insert_erc20_allowance(
+        &self,
+        env: L0ViewEnvKey,
+        query: TrackedAllowanceQuery,
+        allowance: U256,
+    ) {
+        self.erc20_allowance.insert((env, query), allowance);
+    }
+}
+
+/// Encodes `fn(address)` calldata (`4B selector || 12B zero pad || 20B address`) on the stack with
+/// zero heap allocation.
+#[inline]
+pub(super) const fn encode_single_address_calldata(selector: [u8; 4], addr: Address) -> [u8; 36] {
+    let [s0, s1, s2, s3] = selector;
+    let [
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        a8,
+        a9,
+        a10,
+        a11,
+        a12,
+        a13,
+        a14,
+        a15,
+        a16,
+        a17,
+        a18,
+        a19,
+    ] = addr.into_array();
+    [
+        s0, s1, s2, s3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9,
+        a10, a11, a12, a13, a14, a15, a16, a17, a18, a19,
+    ]
+}
+
+/// Encodes `balanceOf(address)` calldata on the stack (36 bytes, zero heap allocation).
+#[inline]
+pub(super) const fn encode_balance_of_calldata(account: Address) -> [u8; 36] {
+    encode_single_address_calldata(balanceOfCall::SELECTOR, account)
+}
+
+/// Encodes `allowance(address,address)` calldata on the stack (68 bytes, zero heap allocation).
+#[inline]
+pub(super) const fn encode_allowance_calldata(owner: Address, spender: Address) -> [u8; 68] {
+    let [s0, s1, s2, s3] = allowanceCall::SELECTOR;
+    let [
+        o0,
+        o1,
+        o2,
+        o3,
+        o4,
+        o5,
+        o6,
+        o7,
+        o8,
+        o9,
+        o10,
+        o11,
+        o12,
+        o13,
+        o14,
+        o15,
+        o16,
+        o17,
+        o18,
+        o19,
+    ] = owner.into_array();
+    let [
+        p0,
+        p1,
+        p2,
+        p3,
+        p4,
+        p5,
+        p6,
+        p7,
+        p8,
+        p9,
+        p10,
+        p11,
+        p12,
+        p13,
+        p14,
+        p15,
+        p16,
+        p17,
+        p18,
+        p19,
+    ] = spender.into_array();
+    [
+        s0, s1, s2, s3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9,
+        o10, o11, o12, o13, o14, o15, o16, o17, o18, o19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, p0,
+        p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17, p18, p19,
+    ]
+}
+
+/// Lazily initialized single-engine warm [`ViewOnlyEvmSession`] over the immutable pre-execution
+/// backend state (`L0`), constructed ONLY when post-execution reconciliation needs an uncached
+/// pre-state view (`balanceOf` / `allowance`).
+///
+/// Allocates strictly ONE `view_evm` engine (zero unused `tx_evm` / 32 KiB `StackBacking`) and
+/// stays warm across candidates on the same worker thread.
+pub(super) struct LazyPreViewSession<'a> {
+    backend: &'a SimBackendDb,
+    session: Option<ViewOnlyEvmSession<'a, SimBackendDb>>,
+}
+
+impl<'a> LazyPreViewSession<'a> {
+    pub(super) const fn new(backend: &'a SimBackendDb) -> Self {
+        Self {
+            backend,
+            session: None,
+        }
+    }
+
+    pub(super) const fn backend(&self) -> &'a SimBackendDb {
+        self.backend
+    }
+
+    fn view_session_mut(
+        &mut self,
+        chain_sim: &ChainSimulator,
+    ) -> &mut ViewOnlyEvmSession<'a, SimBackendDb> {
+        match &mut self.session {
+            Some(sess) => {
+                sess.ensure_chain_sim(chain_sim);
+                sess
+            }
+            slot @ None => slot.insert(ViewOnlyEvmSession::new(chain_sim.share(), self.backend)),
+        }
+    }
+
+    pub(super) fn observe_pre_erc20_balance(
+        &mut self,
+        chain_sim: &ChainSimulator,
+        block_hash: B256,
+        query: TrackedBalanceQuery,
+        l0_cache: Option<&L0ObservationCache>,
+    ) -> Result<U256, SimError> {
+        let env = L0ViewEnvKey::from_chain_sim(block_hash, chain_sim);
+        if let Some(cache) = l0_cache
+            && let Some(cached) = cache.get_erc20_balance(env, query)
+        {
+            return Ok(cached);
+        }
+        let calldata = encode_balance_of_calldata(query.account);
+        let out = self
+            .view_session_mut(chain_sim)
+            .static_view_bytes(query.token, &calldata)?;
+        let val = decode_u256_word(&out)?;
+        if let Some(cache) = l0_cache {
+            cache.insert_erc20_balance(env, query, val);
+        }
+        Ok(val)
+    }
+
+    pub(super) fn observe_pre_erc20_allowance(
+        &mut self,
+        chain_sim: &ChainSimulator,
+        block_hash: B256,
+        query: TrackedAllowanceQuery,
+        l0_cache: Option<&L0ObservationCache>,
+    ) -> Result<U256, SimError> {
+        let env = L0ViewEnvKey::from_chain_sim(block_hash, chain_sim);
+        if let Some(cache) = l0_cache
+            && let Some(cached) = cache.get_erc20_allowance(env, query)
+        {
+            return Ok(cached);
+        }
+        let calldata = encode_allowance_calldata(query.owner, query.spender);
+        let out = self
+            .view_session_mut(chain_sim)
+            .static_view_bytes(query.token, &calldata)?;
+        let val = decode_u256_word(&out)?;
+        if let Some(cache) = l0_cache {
+            cache.insert_erc20_allowance(env, query, val);
+        }
+        Ok(val)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper discovering untracked custody ERC-20 balances with optional batch L0 cache"
+)]
 pub(super) fn discover_custody_erc20_balances(
-    chain_sim: &ChainSimulator,
-    pre_overlay: &CacheDB<SimBackendDb>,
-    post_overlay: &CacheDB<SimBackendDb>,
+    pre_views: &mut LazyPreViewSession<'_>,
+    post_session: &mut Evm2ReplaySession<'_, SimBackendDb>,
+    block_hash: B256,
+    l0_cache: Option<&L0ObservationCache>,
     custody_accounts: &BTreeSet<Address>,
     committed_transfers: &[crate::decode::DecodedErc20Transfer],
     pre_erc20: &mut BTreeMap<TrackedBalanceQuery, U256>,
@@ -69,9 +323,10 @@ pub(super) fn discover_custody_erc20_balances(
     // invalid data on any custody `(account, token)` touched by a committed `Transfer` log.
     let mut failures = Vec::new();
     for q in discovered {
-        let calldata = balanceOfCall { account: q.account }.abi_encode();
-        let pre_q = static_view_u256(chain_sim, pre_overlay, q.token, &calldata);
-        let post_q = static_view_u256(chain_sim, post_overlay, q.token, &calldata);
+        let calldata = encode_balance_of_calldata(q.account);
+        let pre_q =
+            pre_views.observe_pre_erc20_balance(post_session.chain_sim(), block_hash, q, l0_cache);
+        let post_q = static_view_u256(post_session, q.token, &calldata);
         match (pre_q, post_q) {
             (Ok(pre_v), Ok(post_v)) => {
                 pre_erc20.insert(q, pre_v);
@@ -99,118 +354,47 @@ pub(super) struct ObservedStates {
     pub(super) post: ObservedState,
 }
 
-pub(super) fn observe_state_snapshot(
-    chain_sim: &ChainSimulator,
-    overlay: &CacheDB<SimBackendDb>,
+pub(super) fn observe_pre_state_snapshot(
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     tracked_accounts: &BTreeSet<Address>,
     req: &SimulationRequest<'_>,
+    l0_cache: Option<&L0ObservationCache>,
 ) -> Result<ObservedState, SimError> {
+    let block_hash = req.header.block_hash;
+    let env = L0ViewEnvKey::from_chain_sim(block_hash, session.chain_sim());
+    let eth = observe_eth_balances_cached(
+        &session.state_view(),
+        tracked_accounts,
+        block_hash,
+        l0_cache,
+    )?;
+    let erc20 = observe_erc20_balances_cached(session, &req.tracked_balances, env, l0_cache)?;
+    let allowances =
+        observe_erc20_allowances_cached(session, &req.tracked_allowances, env, l0_cache)?;
     Ok(ObservedState {
-        eth: observe_eth_balances(overlay, tracked_accounts)?,
-        erc20: observe_erc20_balances(chain_sim, overlay, &req.tracked_balances)?,
-        allowances: observe_erc20_allowances(chain_sim, overlay, &req.tracked_allowances)?,
+        eth,
+        erc20,
+        allowances,
     })
 }
 
-/// Zero-clone read-only view wrapper borrowing `&CacheDB<SimBackendDb>` while supplying an
-/// ephemeral funded `view_caller` EOA for `eth_call` observations (eliminates cloning the entire
-/// overlay hash map on every `balanceOf` / `allowance` / proxy / health view!).
-#[derive(Debug)]
-struct ViewCallerOverlay<'a> {
-    inner: &'a CacheDB<SimBackendDb>,
-    caller: Address,
-    caller_info: AccountInfo,
-}
-
-impl Database for ViewCallerOverlay<'_> {
-    type Error = SimError;
-
-    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        if address == self.caller {
-            return Ok(Some(self.caller_info.clone()));
-        }
-        self.inner.basic_ref(address)
-    }
-
-    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-        self.inner.code_by_hash_ref(code_hash)
-    }
-
-    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
-        self.inner.storage_ref(address, index)
-    }
-
-    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-        self.inner.block_hash_ref(number)
-    }
-}
-
-fn static_view_call(
-    chain_sim: &ChainSimulator,
-    overlay: &CacheDB<SimBackendDb>,
-    target: Address,
-    calldata: &[u8],
-) -> Result<AlloyBytes, SimError> {
-    let view_caller = Address::repeat_byte(0xFE);
-    let view_db = ViewCallerOverlay {
-        inner: overlay,
-        caller: view_caller,
-        caller_info: AccountInfo::from_balance(U256::from(10_000_000_000_000_000_000u128)),
-    };
-
-    let tx = TxEnv::builder()
-        .caller(view_caller)
-        .kind(TxKind::Call(target))
-        .data(AlloyBytes::copy_from_slice(calldata))
-        .value(U256::ZERO)
-        .gas_limit(2_000_000)
-        .gas_price(u128::from(chain_sim.base_fee()))
-        .max_fee_per_gas(u128::from(chain_sim.base_fee()).saturating_add(1))
-        .gas_priority_fee(Some(0))
-        .nonce(0)
-        .chain_id(Some(chain_sim.chain().chain_id().0))
-        .build()
-        .map_err(|e| SimError::InvalidTxEnv(format!("view tx build failed: {e:?}")))?;
-
-    match chain_sim {
-        ChainSimulator::EthereumMainnet(ctx) => {
-            let mut env = ctx.build_evm_env();
-            env.block_env.basefee = 0;
-            let mut evm = EthEvmFactory::default().create_evm(view_db, env);
-            let res = evm
-                .transact(tx)
-                .map_err(|e| SimError::EvmExecutionError(format!("view call failed: {e}")))?;
-            extract_output_bytes(res.result)
-        }
-        ChainSimulator::BaseMainnet(ctx) => {
-            let mut env = ctx.build_evm_env();
-            env.block_env.basefee = 0;
-            let mut evm = BaseEvmFactory::default().create_evm(view_db, env);
-            if let BaseL1FeeConfig::Explicit(ref l1_info) = ctx.l1_fee_config {
-                evm.ctx_mut().chain = l1_info.as_ref().clone();
-            }
-            let envelope = encode_placeholder_eip1559_envelope(EnvelopeFeeInput {
-                chain_id: Chain::Base.chain_id().0,
-                nonce: 0,
-                gas_limit: 2_000_000,
-                max_fee_per_gas: u128::from(ctx.base_fee).saturating_add(1),
-                max_priority_fee_per_gas: 0,
-                to: target,
-                value: U256::ZERO,
-                input: AlloyBytes::copy_from_slice(calldata),
-            });
-            let base_tx = build_base_transaction(tx, envelope)?;
-            let res = evm
-                .transact(base_tx)
-                .map_err(|e| SimError::EvmExecutionError(format!("base view call failed: {e}")))?;
-            extract_output_bytes(res.result)
-        }
-    }
+pub(super) fn observe_state_snapshot(
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
+    tracked_accounts: &BTreeSet<Address>,
+    req: &SimulationRequest<'_>,
+) -> Result<ObservedState, SimError> {
+    let eth = observe_eth_balances(&session.state_view(), tracked_accounts)?;
+    let erc20 = observe_erc20_balances(session, &req.tracked_balances)?;
+    let allowances = observe_erc20_allowances(session, &req.tracked_allowances)?;
+    Ok(ObservedState {
+        eth,
+        erc20,
+        allowances,
+    })
 }
 
 pub(super) fn run_protocol_health_probes(
-    chain_sim: &ChainSimulator,
-    post_overlay: &CacheDB<SimBackendDb>,
+    post_session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     probes: &[ProtocolHealthProbe],
     readings: &mut Vec<HealthReading>,
     failures: &mut Vec<(String, String)>,
@@ -222,14 +406,17 @@ pub(super) fn run_protocol_health_probes(
                 pool,
                 account,
             } => {
-                let calldata = getUserAccountDataCall { user: *account }.abi_encode();
-                match static_view_call(chain_sim, post_overlay, *pool, &calldata).and_then(|raw| {
-                    getUserAccountDataCall::abi_decode_returns(&raw).map_err(|e| {
-                        SimError::EvmExecutionError(format!(
-                            "failed decoding Aave v3 getUserAccountData: {e}"
-                        ))
-                    })
-                }) {
+                let calldata =
+                    encode_single_address_calldata(getUserAccountDataCall::SELECTOR, *account);
+                match post_session
+                    .static_view_bytes(*pool, &calldata)
+                    .and_then(|raw| {
+                        getUserAccountDataCall::abi_decode_returns(&raw).map_err(|e| {
+                            SimError::EvmExecutionError(format!(
+                                "failed decoding Aave v3 getUserAccountData: {e}"
+                            ))
+                        })
+                    }) {
                     Ok(ret) => {
                         let collat = u128::try_from(ret.totalCollateralBase).ok();
                         let debt = u128::try_from(ret.totalDebtBase).ok();
@@ -267,16 +454,17 @@ pub(super) fn run_protocol_health_probes(
                 comptroller,
                 account,
             } => {
-                let calldata = getAccountLiquidityCall { account: *account }.abi_encode();
-                match static_view_call(chain_sim, post_overlay, *comptroller, &calldata).and_then(
-                    |raw| {
+                let calldata =
+                    encode_single_address_calldata(getAccountLiquidityCall::SELECTOR, *account);
+                match post_session
+                    .static_view_bytes(*comptroller, &calldata)
+                    .and_then(|raw| {
                         getAccountLiquidityCall::abi_decode_returns(&raw).map_err(|e| {
                             SimError::EvmExecutionError(format!(
                                 "failed decoding Compound v2 getAccountLiquidity: {e}"
                             ))
                         })
-                    },
-                ) {
+                    }) {
                     Ok(ret) => {
                         if !ret.error.is_zero() {
                             failures.push((
@@ -305,48 +493,33 @@ pub(super) fn run_protocol_health_probes(
     }
 }
 
-fn extract_output_bytes<H: core::fmt::Debug>(
-    result: ExecutionResult<H>,
-) -> Result<AlloyBytes, SimError> {
-    match result {
-        ExecutionResult::Success {
-            output: Output::Call(bytes) | Output::Create(bytes, _),
-            ..
-        } => Ok(bytes),
-        ExecutionResult::Revert { output, .. } => Err(SimError::EvmExecutionError(format!(
-            "view call reverted: 0x{}",
-            hex::encode(output)
-        ))),
-        ExecutionResult::Halt { reason, .. } => Err(SimError::EvmExecutionError(format!(
-            "view call halted: {reason:?}"
-        ))),
-    }
-}
-
 pub(super) fn static_view_address(
-    chain_sim: &ChainSimulator,
-    overlay: &CacheDB<SimBackendDb>,
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     target: Address,
     calldata: &[u8],
 ) -> Result<Address, SimError> {
-    let out = static_view_call(chain_sim, overlay, target, calldata)?;
+    let out = session.static_view_bytes(target, calldata)?;
     let slice = out
         .get(12..32)
         .ok_or_else(|| SimError::EvmExecutionError("view call returned < 32 bytes".to_owned()))?;
     Ok(Address::from_slice(slice))
 }
 
-pub(super) fn static_view_u256(
-    chain_sim: &ChainSimulator,
-    overlay: &CacheDB<SimBackendDb>,
-    target: Address,
-    calldata: &[u8],
-) -> Result<U256, SimError> {
-    let out = static_view_call(chain_sim, overlay, target, calldata)?;
+#[inline]
+fn decode_u256_word(out: &[u8]) -> Result<U256, SimError> {
     let slice = out
         .get(0..32)
         .ok_or_else(|| SimError::EvmExecutionError("view call returned < 32 bytes".to_owned()))?;
     Ok(U256::from_be_slice(slice))
+}
+
+pub(super) fn static_view_u256(
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
+    target: Address,
+    calldata: &[u8],
+) -> Result<U256, SimError> {
+    let out = session.static_view_bytes(target, calldata)?;
+    decode_u256_word(&out)
 }
 
 pub(super) fn collect_managed_custody_accounts(
@@ -363,10 +536,11 @@ pub(super) fn collect_managed_custody_accounts(
 }
 
 pub(super) fn collect_tracked_accounts(
+    managed_custody: &BTreeSet<Address>,
     bundle: &LoweredBundle,
     req: &SimulationRequest<'_>,
 ) -> BTreeSet<Address> {
-    let mut set = collect_managed_custody_accounts(bundle, req);
+    let mut set: BTreeSet<Address> = managed_custody.iter().copied().collect();
     set.insert(bundle.target_address);
     for &addr in &req.allowed_recipients {
         set.insert(addr);
@@ -377,48 +551,295 @@ pub(super) fn collect_tracked_accounts(
     set
 }
 
-fn observe_eth_balances(
-    overlay: &CacheDB<SimBackendDb>,
+fn observe_eth_balances<D: SimStateRead>(
+    state: &D,
     accounts: &BTreeSet<Address>,
 ) -> Result<BTreeMap<Address, U256>, SimError> {
     let mut out = BTreeMap::new();
     for &addr in accounts {
-        let bal = overlay
-            .basic_ref(addr)?
+        let bal = state
+            .basic_account(addr)?
             .map_or(U256::ZERO, |info| info.balance);
         out.insert(addr, bal);
     }
     Ok(out)
 }
 
-fn observe_erc20_balances(
-    chain_sim: &ChainSimulator,
-    overlay: &CacheDB<SimBackendDb>,
+fn observe_eth_balances_cached<D: SimStateRead>(
+    state: &D,
+    accounts: &BTreeSet<Address>,
+    block_hash: B256,
+    l0_cache: Option<&L0ObservationCache>,
+) -> Result<BTreeMap<Address, U256>, SimError> {
+    let mut out = BTreeMap::new();
+    for &addr in accounts {
+        let bal = if let Some(cache) = l0_cache
+            && let Some(cached) = cache.get_native_eth(block_hash, addr)
+        {
+            cached
+        } else {
+            let fetched = state
+                .basic_account(addr)?
+                .map_or(U256::ZERO, |info| info.balance);
+            if let Some(cache) = l0_cache {
+                cache.insert_native_eth(block_hash, addr, fetched);
+            }
+            fetched
+        };
+        out.insert(addr, bal);
+    }
+    Ok(out)
+}
+
+pub(super) fn observe_erc20_balances(
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     queries: &[TrackedBalanceQuery],
 ) -> Result<BTreeMap<TrackedBalanceQuery, U256>, SimError> {
     let mut out = BTreeMap::new();
     for &q in queries {
-        let calldata = balanceOfCall { account: q.account }.abi_encode();
-        let bal = static_view_u256(chain_sim, overlay, q.token, &calldata)?;
+        let calldata = encode_balance_of_calldata(q.account);
+        let bal = static_view_u256(session, q.token, &calldata)?;
+        out.insert(q, bal);
+    }
+    Ok(out)
+}
+
+fn observe_erc20_balances_cached(
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
+    queries: &[TrackedBalanceQuery],
+    env: L0ViewEnvKey,
+    l0_cache: Option<&L0ObservationCache>,
+) -> Result<BTreeMap<TrackedBalanceQuery, U256>, SimError> {
+    let mut out = BTreeMap::new();
+    for &q in queries {
+        let bal = if let Some(cache) = l0_cache
+            && let Some(cached) = cache.get_erc20_balance(env, q)
+        {
+            cached
+        } else {
+            let calldata = encode_balance_of_calldata(q.account);
+            let fetched = static_view_u256(session, q.token, &calldata)?;
+            if let Some(cache) = l0_cache {
+                cache.insert_erc20_balance(env, q, fetched);
+            }
+            fetched
+        };
         out.insert(q, bal);
     }
     Ok(out)
 }
 
 fn observe_erc20_allowances(
-    chain_sim: &ChainSimulator,
-    overlay: &CacheDB<SimBackendDb>,
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
     queries: &[TrackedAllowanceQuery],
 ) -> Result<BTreeMap<TrackedAllowanceQuery, U256>, SimError> {
     let mut out = BTreeMap::new();
     for &q in queries {
-        let calldata = allowanceCall {
-            owner: q.owner,
-            spender: q.spender,
-        }
-        .abi_encode();
-        let allow = static_view_u256(chain_sim, overlay, q.token, &calldata)?;
+        let calldata = encode_allowance_calldata(q.owner, q.spender);
+        let allow = static_view_u256(session, q.token, &calldata)?;
         out.insert(q, allow);
     }
     Ok(out)
+}
+
+fn observe_erc20_allowances_cached(
+    session: &mut Evm2ReplaySession<'_, SimBackendDb>,
+    queries: &[TrackedAllowanceQuery],
+    env: L0ViewEnvKey,
+    l0_cache: Option<&L0ObservationCache>,
+) -> Result<BTreeMap<TrackedAllowanceQuery, U256>, SimError> {
+    let mut out = BTreeMap::new();
+    for &q in queries {
+        let allow = if let Some(cache) = l0_cache
+            && let Some(cached) = cache.get_erc20_allowance(env, q)
+        {
+            cached
+        } else {
+            let calldata = encode_allowance_calldata(q.owner, q.spender);
+            let fetched = static_view_u256(session, q.token, &calldata)?;
+            if let Some(cache) = l0_cache {
+                cache.insert_erc20_allowance(env, q, fetched);
+            }
+            fetched
+        };
+        out.insert(q, allow);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::address;
+
+    #[test]
+    fn stack_calldata_encoders_match_alloy_sol_encode() {
+        let acct = address!("0x1234567890abcdef1234567890abcdef12345678");
+        let spender = address!("0xfedcba0987654321fedcba0987654321fedcba09");
+        assert_eq!(
+            encode_balance_of_calldata(acct).as_slice(),
+            balanceOfCall { account: acct }.abi_encode().as_slice()
+        );
+        assert_eq!(
+            encode_allowance_calldata(acct, spender).as_slice(),
+            allowanceCall {
+                owner: acct,
+                spender,
+            }
+            .abi_encode()
+            .as_slice()
+        );
+        assert_eq!(
+            encode_single_address_calldata(getUserAccountDataCall::SELECTOR, acct).as_slice(),
+            getUserAccountDataCall { user: acct }
+                .abi_encode()
+                .as_slice()
+        );
+        assert_eq!(
+            encode_single_address_calldata(getAccountLiquidityCall::SELECTOR, acct).as_slice(),
+            getAccountLiquidityCall { account: acct }
+                .abi_encode()
+                .as_slice()
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "regression test verifies both COINBASE and PREVRANDAO isolation across balanceOf and allowance caches"
+    )]
+    fn l0_observation_cache_binds_beneficiary_and_prevrandao_for_balance_and_allowance() {
+        use crate::chain_rules::{BaseL1FeeConfig, MAINNET_BPO2_TIMESTAMP, SimulationBlockMode};
+        use crate::db::{OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+        use alloy_primitives::b256;
+        use hpm_domain::Chain;
+        use hpm_rpc::SnapshotHeader;
+
+        let hdr = SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number: 24_000_000,
+            block_hash: b256!("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            parent_hash: b256!(
+                "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ),
+            state_root: b256!("0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+            timestamp: MAINNET_BPO2_TIMESTAMP + 60,
+            base_fee_per_gas: 10,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(b256!(
+                "0x1111111111111111111111111111111111111111111111111111111111111111"
+            )),
+        };
+
+        let token_coinbase = address!("0x3000000000000000000000000000000000000001");
+        let token_randao = address!("0x3000000000000000000000000000000000000002");
+        let holder = address!("0x4000000000000000000000000000000000000001");
+        let spender = address!("0x4000000000000000000000000000000000000002");
+        let coinbase_a = address!("0x00000000000000000000000000000000000000aa");
+        let coinbase_b = address!("0x00000000000000000000000000000000000000bb");
+        let randao_a = B256::from(U256::from(0x1111u64));
+        let randao_b = B256::from(U256::from(0x2222u64));
+
+        // COINBASE; PUSH1 0; MSTORE; PUSH1 32; PUSH1 0; RETURN
+        let coinbase_code = [0x41u8, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        // PREVRANDAO; PUSH1 0; MSTORE; PUSH1 32; PUSH1 0; RETURN
+        let randao_code = [0x44u8, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        snap.insert_contract(token_coinbase, &coinbase_code, U256::ZERO, 1);
+        snap.insert_contract(token_randao, &randao_code, U256::ZERO, 1);
+        let backend = SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+
+        let sim_a = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            coinbase_a,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("sim_a")
+        .with_prevrandao(randao_a);
+        let sim_b = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            coinbase_b,
+            BaseL1FeeConfig::LoadFromPredeploy,
+        )
+        .expect("sim_b")
+        .with_prevrandao(randao_b);
+
+        let cache = L0ObservationCache::new();
+        let mut views = LazyPreViewSession::new(&backend);
+
+        let bal_q_cb = TrackedBalanceQuery {
+            account: holder,
+            token: token_coinbase,
+        };
+        let allow_q_cb = TrackedAllowanceQuery {
+            owner: holder,
+            token: token_coinbase,
+            spender,
+        };
+        let bal_q_rd = TrackedBalanceQuery {
+            account: holder,
+            token: token_randao,
+        };
+        let allow_q_rd = TrackedAllowanceQuery {
+            owner: holder,
+            token: token_randao,
+            spender,
+        };
+
+        assert_eq!(
+            views
+                .observe_pre_erc20_balance(&sim_a, hdr.block_hash, bal_q_cb, Some(&cache))
+                .expect("bal cb a"),
+            U256::from(0xaa_u64)
+        );
+        assert_eq!(
+            views
+                .observe_pre_erc20_balance(&sim_b, hdr.block_hash, bal_q_cb, Some(&cache))
+                .expect("bal cb b"),
+            U256::from(0xbb_u64)
+        );
+        assert_eq!(
+            views
+                .observe_pre_erc20_allowance(&sim_a, hdr.block_hash, allow_q_cb, Some(&cache))
+                .expect("allow cb a"),
+            U256::from(0xaa_u64)
+        );
+        assert_eq!(
+            views
+                .observe_pre_erc20_allowance(&sim_b, hdr.block_hash, allow_q_cb, Some(&cache))
+                .expect("allow cb b"),
+            U256::from(0xbb_u64)
+        );
+
+        assert_eq!(
+            views
+                .observe_pre_erc20_balance(&sim_a, hdr.block_hash, bal_q_rd, Some(&cache))
+                .expect("bal rd a"),
+            U256::from(0x1111u64)
+        );
+        assert_eq!(
+            views
+                .observe_pre_erc20_balance(&sim_b, hdr.block_hash, bal_q_rd, Some(&cache))
+                .expect("bal rd b"),
+            U256::from(0x2222u64)
+        );
+        assert_eq!(
+            views
+                .observe_pre_erc20_allowance(&sim_a, hdr.block_hash, allow_q_rd, Some(&cache))
+                .expect("allow rd a"),
+            U256::from(0x1111u64)
+        );
+        assert_eq!(
+            views
+                .observe_pre_erc20_allowance(&sim_b, hdr.block_hash, allow_q_rd, Some(&cache))
+                .expect("allow rd b"),
+            U256::from(0x2222u64)
+        );
+    }
 }

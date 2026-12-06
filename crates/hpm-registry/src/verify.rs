@@ -2,6 +2,10 @@
 //! tokens), CREATE2 `SELFDESTRUCT` scanner (`E3033`), and EIP-7702 delegated EOA detector
 //! (`E3034`).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, b256, keccak256};
 use hpm_domain::{DiagCode, MetamorphicPolicy};
 use serde::{Deserialize, Serialize};
@@ -353,19 +357,57 @@ pub fn extract_eip7702_delegate(runtime_bytecode: &[u8]) -> Option<Address> {
     Some(Address::from_slice(addr_bytes))
 }
 
-/// Scans EVM runtime bytecode for executable `SELFDESTRUCT` (`0xFF`) opcodes.
+const SELFDESTRUCT_CACHE_SLOTS: usize = 128;
+const SELFDESTRUCT_CACHE_MASK: u8 = 0x7f;
+
+#[derive(Clone, Copy)]
+enum SelfDestructCacheState {
+    Empty,
+    Clean,
+    HasSelfDestruct,
+}
+
+#[derive(Clone, Copy)]
+struct SelfDestructCacheEntry {
+    hash: B256,
+    state: SelfDestructCacheState,
+}
+
+impl SelfDestructCacheEntry {
+    const EMPTY: Self = Self {
+        hash: B256::ZERO,
+        state: SelfDestructCacheState::Empty,
+    };
+}
+
+thread_local! {
+    static SELFDESTRUCT_CACHE: RefCell<[SelfDestructCacheEntry; SELFDESTRUCT_CACHE_SLOTS]> =
+        const { RefCell::new([SelfDestructCacheEntry::EMPTY; SELFDESTRUCT_CACHE_SLOTS]) };
+}
+
+/// Scans EVM runtime bytecode for executable `SELFDESTRUCT` (`0xFF`) opcodes in a single linear
+/// disassembly pass.
 ///
 /// Skips `PUSH1`..`PUSH32` (`0x60..=0x7f`) immediate bytes and validated trailing Solidity CBOR
-/// metadata to avoid false positives on constants or metadata hashes while catching real
-/// metamorphic `SELFDESTRUCT` traps (`E3033`).
+/// metadata (when aligned at a halting/jumping terminator `STOP`/`JUMP`/`RETURN`/`REVERT`/`INVALID`)
+/// to avoid false positives on constants or metadata hashes while catching real metamorphic
+/// `SELFDESTRUCT` traps (`E3033`).
 #[must_use]
 pub fn scan_evm_bytecode_for_selfdestruct(runtime_bytecode: &[u8]) -> bool {
-    let executable = strip_solidity_cbor_metadata(runtime_bytecode);
+    let candidate_meta_start = candidate_solidity_cbor_metadata_start(runtime_bytecode);
     let mut pc: usize = 0;
-    while let Some(&opcode) = executable.get(pc) {
+    let mut last_opcode: Option<u8> = None;
+    while let Some(&opcode) = runtime_bytecode.get(pc) {
+        if let Some(meta_start) = candidate_meta_start
+            && pc == meta_start
+            && matches!(last_opcode, Some(0x00 | 0x56 | 0xf3 | 0xfd | 0xfe))
+        {
+            return false;
+        }
         if opcode == 0xFF {
             return true;
         }
+        last_opcode = Some(opcode);
         let step: usize = if (0x60..=0x7F).contains(&opcode) {
             // PUSH1 (0x60) skips 1 byte -> advance by 1 + 1 = 2; PUSH32 (0x7f) advances by 33.
             usize::from(opcode.wrapping_sub(0x60)).saturating_add(2)
@@ -377,51 +419,78 @@ pub fn scan_evm_bytecode_for_selfdestruct(runtime_bytecode: &[u8]) -> bool {
     false
 }
 
-fn strip_solidity_cbor_metadata(runtime_bytecode: &[u8]) -> &[u8] {
-    let Some(meta_end) = runtime_bytecode.len().checked_sub(2) else {
-        return runtime_bytecode;
+/// Scans EVM runtime bytecode for executable `SELFDESTRUCT` (`0xFF`) opcodes, memoizing results
+/// by `code_hash` in a bounded thread-local direct-mapped cache.
+///
+/// Callers that already hold `keccak256(runtime_bytecode)` (for example from a bytecode cache or
+/// EVM account record) should prefer this function to avoid re-disassembling immutable bytecode on
+/// repeat verifications. A zero `code_hash` bypasses the cache.
+#[must_use]
+pub fn scan_evm_bytecode_for_selfdestruct_with_hash(
+    runtime_bytecode: &[u8],
+    code_hash: B256,
+) -> bool {
+    if runtime_bytecode.is_empty() {
+        return false;
+    }
+    if code_hash.is_zero() {
+        return scan_evm_bytecode_for_selfdestruct(runtime_bytecode);
+    }
+    let slot_idx =
+        usize::from(code_hash.as_slice().first().copied().unwrap_or(0) & SELFDESTRUCT_CACHE_MASK);
+    if let Some(cached) = SELFDESTRUCT_CACHE.with(|cache| {
+        let guard = cache.try_borrow().ok()?;
+        let entry = guard.get(slot_idx)?;
+        if entry.hash == code_hash {
+            match entry.state {
+                SelfDestructCacheState::Empty => None,
+                SelfDestructCacheState::Clean => Some(false),
+                SelfDestructCacheState::HasSelfDestruct => Some(true),
+            }
+        } else {
+            None
+        }
+    }) {
+        return cached;
+    }
+
+    let found = scan_evm_bytecode_for_selfdestruct(runtime_bytecode);
+    let state = if found {
+        SelfDestructCacheState::HasSelfDestruct
+    } else {
+        SelfDestructCacheState::Clean
     };
-    let Some([hi, lo]) = runtime_bytecode.get(meta_end..) else {
-        return runtime_bytecode;
+    SELFDESTRUCT_CACHE.with(|cache| {
+        if let Ok(mut guard) = cache.try_borrow_mut()
+            && let Some(entry) = guard.get_mut(slot_idx)
+        {
+            *entry = SelfDestructCacheEntry {
+                hash: code_hash,
+                state,
+            };
+        }
+    });
+    found
+}
+
+fn candidate_solidity_cbor_metadata_start(runtime_bytecode: &[u8]) -> Option<usize> {
+    let meta_end = runtime_bytecode.len().checked_sub(2)?;
+    let [hi, lo] = runtime_bytecode.get(meta_end..)? else {
+        return None;
     };
     let meta_len = usize::from(u16::from_be_bytes([*hi, *lo]));
     if meta_len < 4 {
-        return runtime_bytecode;
+        return None;
     }
-    let Some(meta_start) = meta_end.checked_sub(meta_len) else {
-        return runtime_bytecode;
-    };
+    let meta_start = meta_end.checked_sub(meta_len)?;
     if meta_start == 0 {
-        return runtime_bytecode;
+        return None;
     }
-    let Some(meta) = runtime_bytecode.get(meta_start..meta_end) else {
-        return runtime_bytecode;
-    };
+    let meta = runtime_bytecode.get(meta_start..meta_end)?;
     if !is_valid_solidity_cbor_metadata(meta) {
-        return runtime_bytecode;
+        return None;
     }
-    let Some(code_prefix) = runtime_bytecode.get(..meta_start) else {
-        return runtime_bytecode;
-    };
-    if !ends_aligned_at_terminator(code_prefix) {
-        return runtime_bytecode;
-    }
-    code_prefix
-}
-
-fn ends_aligned_at_terminator(prefix: &[u8]) -> bool {
-    let mut pc: usize = 0;
-    let mut last_opcode: Option<u8> = None;
-    while let Some(&opcode) = prefix.get(pc) {
-        last_opcode = Some(opcode);
-        let step: usize = if (0x60..=0x7F).contains(&opcode) {
-            usize::from(opcode.wrapping_sub(0x60)).saturating_add(2)
-        } else {
-            1
-        };
-        pc = pc.saturating_add(step);
-    }
-    pc == prefix.len() && matches!(last_opcode, Some(0x00 | 0x56 | 0xf3 | 0xfd | 0xfe))
+    Some(meta_start)
 }
 
 fn read_cbor_head(bytes: &[u8], pos: &mut usize) -> Option<(u8, usize)> {
@@ -590,12 +659,13 @@ pub fn verify_beacon_runtime_bytecode(
             ),
         });
     }
-    check_metamorphic(
+    let actual_hash = keccak256(beacon_runtime_bytecode);
+    check_metamorphic_with_hash(
         observed_beacon_address,
         beacon_runtime_bytecode,
+        actual_hash,
         metamorphic_policy,
     )?;
-    let actual_hash = keccak256(beacon_runtime_bytecode);
     if actual_hash != expected_beacon_codehash {
         return Err(RegistryError::VerificationFailed {
             code: DiagCode::E3032,
@@ -612,6 +682,9 @@ pub fn verify_beacon_runtime_bytecode(
 /// delegation guard (`E3034`), all 6 live proxy verification modes and the native-precompile mode
 /// (`E3031`/`E3032`).
 ///
+/// Computes `keccak256(obs.runtime_bytecode)` once and delegates to
+/// [`verify_live_contract_with_hash`].
+///
 /// # Errors
 ///
 /// Returns [`RegistryError::VerificationFailed`] with exact canonical [`DiagCode`] (`E3031`,
@@ -619,6 +692,41 @@ pub fn verify_beacon_runtime_bytecode(
 pub fn verify_live_contract(
     mode: &ProxyVerificationMode,
     obs: &LiveContractObservation<'_>,
+    metamorphic_policy: MetamorphicPolicy,
+    proxy_policy: MutableProxyPolicy,
+) -> Result<LiveVerificationReceipt, RegistryError> {
+    if obs.runtime_bytecode.is_empty() {
+        return Err(RegistryError::VerificationFailed {
+            code: DiagCode::E3031,
+            address: obs.address,
+            detail: "contract runtime bytecode is empty".to_owned(),
+        });
+    }
+    let observed_codehash = keccak256(obs.runtime_bytecode);
+    verify_live_contract_with_hash(
+        mode,
+        obs,
+        observed_codehash,
+        metamorphic_policy,
+        proxy_policy,
+    )
+}
+
+/// Verifies live runtime bytecode using a caller-supplied precomputed `observed_codehash`.
+///
+/// Avoids recomputing `keccak256(obs.runtime_bytecode)` and reuses the `code_hash`-keyed
+/// `SELFDESTRUCT` scan cache. Callers MUST supply the true `keccak256` hash of
+/// `obs.runtime_bytecode` (for example from a verified EVM bytecode record); callers without a
+/// precomputed hash should call [`verify_live_contract`].
+///
+/// # Errors
+///
+/// Returns [`RegistryError::VerificationFailed`] with exact canonical [`DiagCode`] (`E3031`,
+/// `E3032`, `E3033`, or `E3034`) on any fail-closed guard violation.
+pub fn verify_live_contract_with_hash(
+    mode: &ProxyVerificationMode,
+    obs: &LiveContractObservation<'_>,
+    observed_codehash: B256,
     metamorphic_policy: MetamorphicPolicy,
     proxy_policy: MutableProxyPolicy,
 ) -> Result<LiveVerificationReceipt, RegistryError> {
@@ -653,10 +761,15 @@ pub fn verify_live_contract(
     }
 
     // Guard 2 (E3033): CREATE2 metamorphic SELFDESTRUCT check on proxy/contract bytecode.
-    check_metamorphic(obs.address, obs.runtime_bytecode, metamorphic_policy)?;
+    check_metamorphic_with_hash(
+        obs.address,
+        obs.runtime_bytecode,
+        observed_codehash,
+        metamorphic_policy,
+    )?;
 
     // Guard 3 (E3031): Direct runtime bytecode hash pin check.
-    let actual_codehash = keccak256(obs.runtime_bytecode);
+    let actual_codehash = observed_codehash;
     if actual_codehash != obs.expected_codehash {
         return Err(RegistryError::VerificationFailed {
             code: DiagCode::E3031,
@@ -669,6 +782,16 @@ pub fn verify_live_contract(
     }
 
     // Guard 4 (E3032): Mode-specific proxy/implementation/facet verification.
+    verify_mode_dispatch(mode, obs, actual_codehash, metamorphic_policy, proxy_policy)
+}
+
+fn verify_mode_dispatch(
+    mode: &ProxyVerificationMode,
+    obs: &LiveContractObservation<'_>,
+    actual_codehash: B256,
+    metamorphic_policy: MetamorphicPolicy,
+    proxy_policy: MutableProxyPolicy,
+) -> Result<LiveVerificationReceipt, RegistryError> {
     match mode {
         ProxyVerificationMode::None => Ok(LiveVerificationReceipt {
             address: obs.address,
@@ -901,8 +1024,8 @@ fn verify_eip7702(
             ),
         });
     }
-    check_metamorphic(delegate, impl_bytes, metamorphic_policy)?;
     let actual_hash = keccak256(impl_bytes);
+    check_metamorphic_with_hash(delegate, impl_bytes, actual_hash, metamorphic_policy)?;
     if actual_hash != *expected_delegate_codehash {
         return Err(RegistryError::VerificationFailed {
             code: DiagCode::E3034,
@@ -978,8 +1101,8 @@ fn verify_eip1167_clone(
         });
     }
     reject_eip7702_impl(parsed_target, impl_bytes, "EIP-1167 clone target")?;
-    check_metamorphic(parsed_target, impl_bytes, metamorphic_policy)?;
     let impl_hash = keccak256(impl_bytes);
+    check_metamorphic_with_hash(parsed_target, impl_bytes, impl_hash, metamorphic_policy)?;
     let drifted = impl_hash != expected_impl_codehash;
     if drifted && proxy_policy == MutableProxyPolicy::PinImplementationStrict {
         return Err(RegistryError::VerificationFailed {
@@ -1000,29 +1123,33 @@ fn verify_eip1167_clone(
     })
 }
 
-fn reject_contradictory_diamond_facets(
-    obs: &LiveContractObservation<'_>,
-) -> Result<(), RegistryError> {
-    for (idx, first) in obs.diamond_facets.iter().enumerate() {
-        if let Some(rest) = obs.diamond_facets.get(idx.saturating_add(1)..) {
-            for other in rest {
-                if first.selector == other.selector
-                    && (first.facet_address != other.facet_address
-                        || first.facet_runtime_bytecode != other.facet_runtime_bytecode)
-                {
+fn index_diamond_facets<'a>(
+    obs: &LiveContractObservation<'a>,
+) -> Result<HashMap<[u8; 4], (&'a ObservedDiamondFacet, B256)>, RegistryError> {
+    let mut by_selector: HashMap<[u8; 4], (&'a ObservedDiamondFacet, B256)> =
+        HashMap::with_capacity(obs.diamond_facets.len());
+    for facet in obs.diamond_facets {
+        let code_hash = keccak256(&facet.facet_runtime_bytecode);
+        match by_selector.entry(facet.selector) {
+            Entry::Vacant(slot) => {
+                slot.insert((facet, code_hash));
+            }
+            Entry::Occupied(existing) => {
+                let &(first, first_hash) = existing.get();
+                if first.facet_address != facet.facet_address || first_hash != code_hash {
                     return Err(RegistryError::VerificationFailed {
                         code: DiagCode::E3032,
                         address: obs.address,
                         detail: format!(
                             "contradictory observed Diamond facets for selector 0x{}",
-                            hex::encode(first.selector)
+                            hex::encode(facet.selector)
                         ),
                     });
                 }
             }
         }
     }
-    Ok(())
+    Ok(by_selector)
 }
 
 fn verify_diamond_facets(
@@ -1040,7 +1167,7 @@ fn verify_diamond_facets(
                 .to_owned(),
         });
     }
-    reject_contradictory_diamond_facets(obs)?;
+    let facets_by_selector = index_diamond_facets(obs)?;
 
     let mut any_drifted = false;
     let mut verified_facets = Vec::with_capacity(selector_facets.len());
@@ -1057,17 +1184,16 @@ fn verify_diamond_facets(
                 ),
             });
         }
-        let observed = obs
-            .diamond_facets
-            .iter()
-            .find(|f| f.selector == pin.selector)
-            .ok_or_else(|| RegistryError::VerificationFailed {
-                code: DiagCode::E3032,
-                address: obs.address,
-                detail: format!(
-                    "missing observed Diamond facet for selector 0x{}",
-                    hex::encode(pin.selector)
-                ),
+        let &(observed, observed_hash) =
+            facets_by_selector.get(&pin.selector).ok_or_else(|| {
+                RegistryError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address: obs.address,
+                    detail: format!(
+                        "missing observed Diamond facet for selector 0x{}",
+                        hex::encode(pin.selector)
+                    ),
+                }
             })?;
         if observed.facet_address.is_zero() {
             return Err(RegistryError::VerificationFailed {
@@ -1095,12 +1221,12 @@ fn verify_diamond_facets(
             &observed.facet_runtime_bytecode,
             "Diamond facet",
         )?;
-        check_metamorphic(
+        check_metamorphic_with_hash(
             observed.facet_address,
             &observed.facet_runtime_bytecode,
+            observed_hash,
             metamorphic_policy,
         )?;
-        let observed_hash = keccak256(&observed.facet_runtime_bytecode);
         let facet_changed = observed.facet_address != pin.expected_facet_address
             || observed_hash != pin.expected_facet_codehash;
         if facet_changed {
@@ -1150,13 +1276,14 @@ fn reject_eip7702_impl(
     Ok(())
 }
 
-fn check_metamorphic(
+fn check_metamorphic_with_hash(
     address: Address,
     bytecode: &[u8],
+    code_hash: B256,
     policy: MetamorphicPolicy,
 ) -> Result<(), RegistryError> {
     if policy == MetamorphicPolicy::RejectSelfDestruct
-        && scan_evm_bytecode_for_selfdestruct(bytecode)
+        && scan_evm_bytecode_for_selfdestruct_with_hash(bytecode, code_hash)
     {
         return Err(RegistryError::VerificationFailed {
             code: DiagCode::E3033,
@@ -1213,8 +1340,8 @@ fn verify_single_impl(
         });
     }
     reject_eip7702_impl(impl_addr, impl_bytes, "proxy implementation")?;
-    check_metamorphic(impl_addr, impl_bytes, metamorphic_policy)?;
     let actual_impl_hash = keccak256(impl_bytes);
+    check_metamorphic_with_hash(impl_addr, impl_bytes, actual_impl_hash, metamorphic_policy)?;
     let drifted = actual_impl_hash != expected_impl_codehash;
     if drifted && proxy_policy == MutableProxyPolicy::PinImplementationStrict {
         return Err(RegistryError::VerificationFailed {
@@ -1501,7 +1628,8 @@ mod tests {
             status: crate::manifest::DeploymentStatus::Deployed,
             deployment: None,
             first_block: None,
-            abi: alloy_json_abi::JsonAbi::default(),
+            abi: std::sync::Arc::new(alloy_json_abi::JsonAbi::default()),
+            abi_index: std::sync::Arc::new(crate::registry::AbiSelectorIndex::default()),
         }
     }
 
@@ -1570,5 +1698,240 @@ mod tests {
             .ok(),
             Some(B20)
         );
+    }
+
+    fn sample_cbor_with_ff() -> Vec<u8> {
+        let mut cbor = Vec::new();
+        cbor.push(0xa2); // map(2)
+        cbor.push(0x64); // tstr(4) "ipfs"
+        cbor.extend_from_slice(b"ipfs");
+        cbor.extend_from_slice(&[0x58, 0x22]); // bstr(34)
+        cbor.extend_from_slice(&[0x12, 0x20]);
+        cbor.extend_from_slice(&[0xab, 0xcd, 0xff, 0x11]);
+        cbor.extend_from_slice(&[0x42; 28]);
+        cbor.push(0x64); // tstr(4) "solc"
+        cbor.extend_from_slice(b"solc");
+        cbor.extend_from_slice(&[0x43, 0x00, 0x08, 0x1c]);
+        let len = u16::try_from(cbor.len()).expect("cbor fits u16");
+        cbor.extend_from_slice(&len.to_be_bytes());
+        cbor
+    }
+
+    #[test]
+    fn single_pass_selfdestruct_scanner_covers_all_terminators_and_push_crossings() {
+        let cbor_suffix = sample_cbor_with_ff();
+
+        // All 5 valid Solidity terminators before valid CBOR metadata suppress metadata 0xFF.
+        for term in [0x00_u8, 0x56, 0xf3, 0xfd, 0xfe] {
+            let mut code = vec![0x60, 0x80, 0x60, 0x40, 0x52, term];
+            code.extend_from_slice(&cbor_suffix);
+            assert!(
+                !scan_evm_bytecode_for_selfdestruct(&code),
+                "terminator 0x{term:02x} before CBOR metadata must strip metadata"
+            );
+        }
+
+        // Non-terminator opcodes before CBOR metadata must NOT strip metadata.
+        for non_term in [0x01_u8, 0x5b, 0x50] {
+            let mut code = vec![0x60, 0x00, non_term];
+            code.extend_from_slice(&cbor_suffix);
+            assert!(
+                scan_evm_bytecode_for_selfdestruct(&code),
+                "non-terminator 0x{non_term:02x} before CBOR metadata must scan metadata"
+            );
+        }
+
+        // PUSH2 crossing meta_start is unaligned -> must NOT strip metadata and must find 0xFF.
+        let mut misaligned = vec![0x60, 0x00, 0x61, 0x00]; // PUSH2 consumes 1 byte of cbor_suffix
+        misaligned.extend_from_slice(&cbor_suffix);
+        assert!(
+            scan_evm_bytecode_for_selfdestruct(&misaligned),
+            "PUSH immediate crossing meta_start must remain unaligned"
+        );
+
+        // Executable 0xFF right before valid CBOR metadata is detected immediately.
+        let mut ff_before_meta = vec![0x60, 0x00, 0xff];
+        ff_before_meta.extend_from_slice(&cbor_suffix);
+        assert!(
+            scan_evm_bytecode_for_selfdestruct(&ff_before_meta),
+            "0xFF immediately before CBOR metadata must be detected"
+        );
+
+        assert!(!scan_evm_bytecode_for_selfdestruct(&[]));
+    }
+
+    #[test]
+    fn selfdestruct_hash_cache_hits_and_zero_hash_bypasses() {
+        let clean = [0x60_u8, 0xff, 0x00];
+        let bad = [0x60_u8, 0x00, 0xff];
+        let clean_hash = keccak256(clean);
+        let bad_hash = keccak256(bad);
+
+        assert!(!scan_evm_bytecode_for_selfdestruct_with_hash(
+            &clean, clean_hash
+        ));
+        assert!(!scan_evm_bytecode_for_selfdestruct_with_hash(
+            &clean, clean_hash
+        ));
+        assert!(scan_evm_bytecode_for_selfdestruct_with_hash(&bad, bad_hash));
+        assert!(scan_evm_bytecode_for_selfdestruct_with_hash(&bad, bad_hash));
+
+        // Zero code_hash always bypasses cache and never poisons subsequent scans.
+        assert!(!scan_evm_bytecode_for_selfdestruct_with_hash(
+            &clean,
+            B256::ZERO
+        ));
+        assert!(scan_evm_bytecode_for_selfdestruct_with_hash(
+            &bad,
+            B256::ZERO
+        ));
+        assert!(!scan_evm_bytecode_for_selfdestruct_with_hash(
+            &[],
+            clean_hash
+        ));
+    }
+
+    #[test]
+    fn verify_live_contract_with_hash_matches_verify_live_contract() {
+        let target = address!("1000000000000000000000000000000000000001");
+        let benign = [0x60_u8, 0x80, 0x60, 0x40, 0x52, 0x00];
+        let benign_hash = keccak256(benign);
+        let obs = observation(target, &benign, benign_hash);
+
+        let r1 = verify_live_contract(
+            &ProxyVerificationMode::None,
+            &obs,
+            MetamorphicPolicy::RejectSelfDestruct,
+            MutableProxyPolicy::PinImplementationStrict,
+        )
+        .expect("verify_live_contract ok");
+        let r2 = verify_live_contract_with_hash(
+            &ProxyVerificationMode::None,
+            &obs,
+            benign_hash,
+            MetamorphicPolicy::RejectSelfDestruct,
+            MutableProxyPolicy::PinImplementationStrict,
+        )
+        .expect("verify_live_contract_with_hash ok");
+        assert_eq!(r1, r2);
+
+        // Wrong hash fails closed with E3031.
+        let mismatch = verify_live_contract_with_hash(
+            &ProxyVerificationMode::None,
+            &obs,
+            B256::repeat_byte(0x11),
+            MetamorphicPolicy::RejectSelfDestruct,
+            MutableProxyPolicy::PinImplementationStrict,
+        );
+        assert!(refused_with(&mismatch, DiagCode::E3031));
+
+        // Metamorphic bytecode fails closed with E3033 before E3031.
+        let bad = [0x60_u8, 0x00, 0xff];
+        let bad_obs = observation(target, &bad, benign_hash);
+        let meta_err = verify_live_contract_with_hash(
+            &ProxyVerificationMode::None,
+            &bad_obs,
+            keccak256(bad),
+            MetamorphicPolicy::RejectSelfDestruct,
+            MutableProxyPolicy::PinImplementationStrict,
+        );
+        assert!(refused_with(&meta_err, DiagCode::E3033));
+    }
+
+    #[test]
+    fn diamond_facet_verification_handles_multi_facet_duplicates_and_contradictions() {
+        let target = address!("1000000000000000000000000000000000000001");
+        let facet_a = address!("2000000000000000000000000000000000000002");
+        let facet_b = address!("3000000000000000000000000000000000000003");
+        let proxy_code = [0x60_u8, 0x80, 0x60, 0x40, 0x52, 0x00];
+        let code_a = [0x60_u8, 0x01, 0x00];
+        let code_b = [0x60_u8, 0x02, 0x00];
+        let sel_a = [0x11, 0x22, 0x33, 0x44];
+        let sel_b = [0x55, 0x66, 0x77, 0x88];
+        let sel_unpinned = [0x99, 0xaa, 0xbb, 0xcc];
+
+        let mode = ProxyVerificationMode::Eip2535Diamond {
+            selector_facets: vec![
+                DiamondFacetPin {
+                    selector: sel_b,
+                    expected_facet_address: facet_b,
+                    expected_facet_codehash: keccak256(code_b),
+                },
+                DiamondFacetPin {
+                    selector: sel_a,
+                    expected_facet_address: facet_a,
+                    expected_facet_codehash: keccak256(code_a),
+                },
+            ],
+        };
+
+        // Identical duplicate observation for sel_a is accepted; verified_facets preserves pin order.
+        let facets_with_identical_dup = [
+            ObservedDiamondFacet {
+                selector: sel_a,
+                facet_address: facet_a,
+                facet_runtime_bytecode: code_a.to_vec(),
+            },
+            ObservedDiamondFacet {
+                selector: sel_b,
+                facet_address: facet_b,
+                facet_runtime_bytecode: code_b.to_vec(),
+            },
+            ObservedDiamondFacet {
+                selector: sel_a,
+                facet_address: facet_a,
+                facet_runtime_bytecode: code_a.to_vec(),
+            },
+        ];
+        let mut obs = observation(target, &proxy_code, keccak256(proxy_code));
+        obs.diamond_facets = &facets_with_identical_dup;
+        let receipt = verify_live_contract(
+            &mode,
+            &obs,
+            MetamorphicPolicy::RejectSelfDestruct,
+            MutableProxyPolicy::PinImplementationStrict,
+        )
+        .expect("identical duplicate diamond facet should pass");
+        assert_eq!(receipt.verified_facets.len(), 2);
+        assert_eq!(
+            receipt.verified_facets.first().map(|f| f.selector),
+            Some(sel_b)
+        );
+        assert_eq!(
+            receipt.verified_facets.get(1).map(|f| f.selector),
+            Some(sel_a)
+        );
+
+        // Contradictory bytecode on an unpinned selector still fails closed with E3032.
+        let contradictory_facets = [
+            ObservedDiamondFacet {
+                selector: sel_a,
+                facet_address: facet_a,
+                facet_runtime_bytecode: code_a.to_vec(),
+            },
+            ObservedDiamondFacet {
+                selector: sel_b,
+                facet_address: facet_b,
+                facet_runtime_bytecode: code_b.to_vec(),
+            },
+            ObservedDiamondFacet {
+                selector: sel_unpinned,
+                facet_address: facet_a,
+                facet_runtime_bytecode: code_a.to_vec(),
+            },
+            ObservedDiamondFacet {
+                selector: sel_unpinned,
+                facet_address: facet_a,
+                facet_runtime_bytecode: code_b.to_vec(),
+            },
+        ];
+        obs.diamond_facets = &contradictory_facets;
+        let err = verify_live_contract(
+            &mode,
+            &obs,
+            MetamorphicPolicy::RejectSelfDestruct,
+            MutableProxyPolicy::PinImplementationStrict,
+        );
+        assert!(refused_with(&err, DiagCode::E3032));
     }
 }

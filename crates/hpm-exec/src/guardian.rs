@@ -1,0 +1,8615 @@
+//! Isolated `hpm-exec` Guardian Daemon, Custody-Tier Enforcement, Independent `evm2`
+//! Re-Verification, and Multi-Chain Inclusion Rails (`SPEC-14 §3.6–§3.8`, `ADR-029`, `ADR-030`,
+//! `INV-CLI-06`).
+//!
+//! This module implements the process-isolated execution guardian that receives short-lived
+//! (`expires_at <= now + 12s`), monotonically sequenced, RFC-2104 HMAC-SHA256-authenticated
+//! [`ProtectionTriggerIntent`] and [`ProtectionIntentCancel`] frames over a `0600` +
+//! `SO_PEERCRED`-verified Unix domain socket (`/run/hpm/sentinel-exec.sock`).
+//!
+//! Security & custody guarantees:
+//! - **Zero blind trust in Sentinel:** Every accepted trigger intent is matched against a
+//!   guardian-local [`RegisteredExitPlan`] by `(policy_id, exit_plan_digest)`, checked against
+//!   the active [`GuardianCustodyPolicy`], independently re-simulated on local pinned state via
+//!   [`Evm2ReplaySession`], and passed through [`crate::gate::verify_executable_gate`] before
+//!   durably committing to [`ExecutionJournal`] (`redb` `Durability::Immediate`).
+//! - **Durable anti-replay across restarts:** Monotonic `last_accepted_seq` and active L1 builder
+//!   `replacementUuid` records are persisted inside the same `redb` database with
+//!   `Durability::Immediate` so process restarts never permit replaying an already-accepted intent.
+//! - **Custody-tier enforcement (`ADR-030 §3`):**
+//!   - Tier 0 ([`GuardianCustodyPolicy::UnsignedOnly`], default): emits unsigned
+//!     [`SealedExecutable`] + [`SimulationCertificate`] JSON without touching any signer.
+//!   - Tier 1 ([`GuardianCustodyPolicy::MakinaCaliberLeaf`]): recomputes exact `MediciV1` /
+//!     `MakinaCoreV2` / `MakinaX` Merkle leaves and paired accounting leaves and verifies their
+//!     proofs against the active Caliber Merkle root (`E5015` on mismatch).
+//!   - Tier 2 Safe Path A ([`GuardianCustodyPolicy::SafePreSignedPathA`]): verifies owner
+//!     pre-signed EIP-712 `SafeTx` signatures, `recipient == safe`, `HpmPostConditionGuardV2`
+//!     precondition + post-condition, `deadline`, and zero enabled Safe modules/guards (`E7106`
+//!     unchanged).
+//!   - Tier 2 Safe Path B ([`GuardianCustodyPolicy::SafePinnedModulePathB`]): targeted `ADR-029`
+//!     `E7106` carve-out enforcing all four `ADR-030` invariants fail-closed with `E7106`.
+//!   - Tier 2 EOA ([`GuardianCustodyPolicy::EoaNativeArgOnly`]): enforces protocol-native
+//!     `NativeArg` bounds and fails closed with `E7100` on any exit lacking `NativeArg` bounds.
+//! - **Multi-chain inclusion rails ([`GuardianBroadcaster`]):** Ethereum Mainnet multi-builder
+//!   PBS (`eth_sendBundle` / `mev_sendBundle`, `canRevert: false`, `T_threat` omitted from
+//!   `revertingTxHashes`/`droppingTxHashes`, `eth_cancelBundle` on `ProtectionIntentCancel`) and
+//!   direct L2 sequencer `eth_sendRawTransaction` (Base, Optimism, Arbitrum One PGA / FCFS).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::future::Future;
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
+
+use alloy_consensus::TxEip1559;
+use alloy_eips::eip2930::AccessList;
+use alloy_primitives::{
+    Address, B256, Bytes as AlloyBytes, KECCAK256_EMPTY, Keccak256, Signature, TxKind, U256,
+    address, b256, eip191_hash_message, keccak256,
+};
+use alloy_sol_types::{SolCall, sol};
+use bytes::Bytes;
+use hpm_domain::merkle::verify_merkle_proof;
+use hpm_domain::{
+    BlockRef, CanonicalWriter, Chain, DiagCode, ExecutableId, MakinaDialect, RunId, SafePin,
+    SimulationCertificate,
+};
+use hpm_execution_ir::guard_artifact::{
+    CANONICAL_HPM_POST_CONDITION_GUARD_V2_CODEHASH, HPM_POST_CONDITION_GUARD_V2_ADDRESS,
+};
+use hpm_execution_ir::model::{
+    ArgPath, ArgStep, BoundKind, EnforcementMode, Envelope, FeeCeiling, GateCertificate,
+    GuardSection, MultiSendCall, PlanApproval, SafeExecutable, SafeTx, SealedExecutable,
+    SimOnlyReason, StepBound, WriteCanonical, YieldClass,
+};
+use hpm_execution_ir::{
+    MakinaAccountingDispatch, MakinaCaliberDispatch, MakinaCaliberEntrypoint, SealedCodePin,
+    SealedProxyExpectation,
+};
+use hpm_exex_core::{
+    BundleConditioningMode, ExExCoreError, GUARDIAN_LANE_INTENT_ACK, GUARDIAN_LANE_INTENT_CANCEL,
+    GUARDIAN_LANE_TRIGGER_INTENT, GuardianCustodyTier, GuardianIntentStatus, HPMX_FLAG_ERROR,
+    HPMX_FLAG_RESPONSE, HpmxAlignedBuf, MAX_GUARDIAN_FRAME_BYTES, MIN_GUARDIAN_HMAC_KEY_LEN,
+    OverlayPin, ProtectionIntentAck, ProtectionIntentCancel, ProtectionTriggerIntent,
+    SecureUdsListener, deserialize_rkyv_payload, read_hpmx_frame_into, rkyv_to_aligned_bytes,
+    write_hpmx_frame_vectored,
+};
+use hpm_pool_state::B256Bytes;
+use hpm_registry::{
+    COMPOUND_UNITROLLER_IMPL_SLOT, COMPTROLLER_IMPL_SELECTOR, ContractRegistry,
+    EIP1967_BEACON_SLOT, EIP1967_IMPLEMENTATION_SLOT, EIP7702_DESIGNATOR_PREFIX,
+    FACET_ADDRESS_SELECTOR, IMPLEMENTATION_SELECTOR, ProxyKind, RegistryError,
+    eip7702_designator_codehash, extract_eip1167_clone_target, is_empty_or_zero_codehash,
+    verify_eip7702_designator_bytes,
+};
+use hpm_rpc::{ErpcClient, RollupDaModel, SnapshotHeader};
+use hpm_sim::{
+    BASE_DENIM_TIMESTAMP, BaseL1FeeConfig, ChainSimulator, CoWStateDelta,
+    DEFAULT_SIM_MEMORY_LIMIT_BYTES, ErpcForkDb, Evm2ReplaySession, MAINNET_BPO2_TIMESTAMP,
+    OfflineWitnessDb, ReplayOptions, ReplayTxOutcome, ReplayTxRequest, SimAccountInfo, SimBytecode,
+    SimError, SimStateRead, SimulationBlockMode,
+};
+use redb::{Durability, ReadableDatabase, ReadableTable, TableDefinition, TableError};
+use serde::{Deserialize, Serialize};
+use tokio::net::UnixStream;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+use url::Url;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::broadcaster::BroadcastClock;
+use crate::error::ExecError;
+use crate::gate::{PendingPbsRetryPolicy, verify_executable_gate_with_pbs_policy};
+use crate::journal::{
+    ExecutableReservation, ExecutionJournal, PbsBundleConditioning, SubmissionRail, TxJournalState,
+    executable_row, min_replacement_fee_bump,
+};
+use crate::signer::{
+    CANCEL_GAS_LIMIT, ExecutionSigner, SignedEnvelope, TxFees, eoa_tx, sign_eoa_executable,
+    sign_eoa_tx_to_raw_rlp,
+};
+
+/// Maximum Weiroll/Makina state slot count permitted by `Caliber.sol` / `WeirollComponent.sol`.
+const MAKINA_MAX_STATE_SLOTS: usize = 127;
+
+/// Default maximum internal EVM call frames allowed during guardian re-simulation.
+const GUARDIAN_MAX_CALL_FRAMES: usize = 4_096;
+
+/// Maximum concurrent in-flight HTTP requests when fanning out L1 PBS bundle submissions or
+/// cancellations across builders (`#29`).
+const MAX_CONCURRENT_BUILDER_REQUESTS: usize = 16;
+
+/// Legacy key under [`GUARDIAN_SEQ_TABLE`] storing a pre-v2 global `last_accepted_seq` floor.
+const LAST_ACCEPTED_SEQ_KEY: &str = "last_accepted_seq";
+
+/// Legacy `redb` table storing a single global `last_accepted_seq` (read-only backwards-compat
+/// migration floor for [`GUARDIAN_CHAIN_SEQ_TABLE`], `C2-03`).
+const GUARDIAN_SEQ_TABLE: TableDefinition<'_, &str, u64> =
+    TableDefinition::new("guardian_seq_state");
+
+/// `redb` table persisting monotonic `last_accepted_seq` independently per `chain_id`
+/// (`Durability::Immediate`, `C2-03`).
+const GUARDIAN_CHAIN_SEQ_TABLE: TableDefinition<'_, u64, u64> =
+    TableDefinition::new("guardian_chain_seq_state");
+
+/// `redb` table persisting active L1 builder `replacementUuid` records (`Durability::Immediate`).
+const GUARDIAN_BUNDLES_TABLE: TableDefinition<'_, &[u8; 16], &[u8]> =
+    TableDefinition::new("guardian_active_bundles");
+
+/// `redb` secondary index mapping `[chain_id_be(8) || pinned_block_hash(32) || uuid(16)]` -> `()`
+/// for `O(log N + K_block)` active bundle cancellation lookups (`#36`).
+const GUARDIAN_BUNDLES_BY_BLOCK_TABLE: TableDefinition<'_, &[u8; 56], ()> =
+    TableDefinition::new("guardian_active_bundles_by_block");
+
+/// `redb` table persisting active L2 exit transactions keyed by
+/// `[chain_id_be(8) || pinned_block_hash(32) || executable_id(32)]` -> JSON [`ActiveL2ExitRecord`]
+/// (`Durability::Immediate`, `C2-14`).
+const GUARDIAN_L2_EXITS_TABLE: TableDefinition<'_, &[u8; 72], &[u8]> =
+    TableDefinition::new("guardian_active_l2_exits");
+
+/// `redb` table persisting minimum observed `reorg_epoch` per `chain_id` (`Durability::Immediate`,
+/// `C2-02`).
+const GUARDIAN_REORG_EPOCH_TABLE: TableDefinition<'_, u64, u64> =
+    TableDefinition::new("guardian_reorg_epoch_state");
+
+/// Hoisted Safe v1.4.1 EIP-712 `EIP712Domain(uint256 chainId,address verifyingContract)` typehash.
+const SAFE_DOMAIN_SEPARATOR_TYPEHASH: B256 =
+    b256!("47e79534a245952e8b16893a336b85a3d9ea9fa8c573f3d803afb92a79469218");
+
+/// Hoisted Safe v1.4.1 EIP-712 `SafeTx(...)` typehash.
+const SAFE_TX_TYPEHASH: B256 =
+    b256!("bb8310d486368db6bd6f849402fdd73ad53d316b5a4b2644ad6efe0f941286d8");
+
+/// Gnosis Safe transaction guard storage slot (`keccak256("guard_manager.guard.address")`, `C2-08`).
+const SAFE_GUARD_STORAGE_SLOT: B256 =
+    b256!("4a204f620c8c5ccdca3fd54d003badd85ba500436a431f0cbda4f558c93c34c8");
+
+/// Gnosis Safe `ModuleManager` sentinel linked-list head address (`address(0x1)`, `C2-08`).
+const SAFE_SENTINEL_MODULES: Address = address!("0x0000000000000000000000000000000000000001");
+
+/// Gnosis Safe `ExecutionSuccess(bytes32,uint256)` log topic0 (`C2-19`).
+const SAFE_EXECUTION_SUCCESS_TOPIC: B256 =
+    b256!("442e715f626346e8c54381002da614f62bee8d27386535b2521ec8540898556e");
+
+/// Maximum Gnosis Safe module linked-list hops before failing closed (`C2-08`).
+const MAX_SAFE_MODULE_LIST_HOPS: usize = 64;
+
+/// Domain tag matching `hpm-lowering::seal::v2::EOA_EXECUTABLE_DOMAIN` byte-for-byte (`C2-04`).
+const EOA_EXECUTABLE_DOMAIN: &str = "hpm.dev/v2/executable/eoa";
+/// Domain tag matching `hpm-lowering::seal::v2::SAFE_EXECUTABLE_DOMAIN` byte-for-byte (`C2-04`).
+const SAFE_EXECUTABLE_DOMAIN: &str = "hpm.dev/v2/executable/safe";
+/// Domain tag matching `hpm-lowering::seal::v2::APPROVAL_DOMAIN` byte-for-byte (`C2-04`).
+const APPROVAL_DOMAIN: &str = "hpm.dev/v2/approval";
+/// Domain tag matching `hpm-exex-sentinel::HotExitPlan::compute_digest` byte-for-byte (`C2-04`).
+const HOT_EXIT_PLAN_DIGEST_DOMAIN: &str = "hpm.dev/v2.1/hot-exit-plan";
+/// Domain tag for canonical standalone [`RegisteredExitPlan`] digests (`C2-04`).
+const GUARDIAN_EXIT_PLAN_DIGEST_DOMAIN: &str = "hpm.guardian.exit_plan.v1";
+
+sol! {
+    /// `MediciV1` Caliber executor entrypoint (`C2-05`).
+    function executeAndReturnData11818653(
+        bytes32[] commands,
+        bytes[] state,
+        uint128 bitmap,
+        bytes32[] proof
+    ) external returns (bool, bytes);
+
+    /// `MakinaCoreV2` / `MakinaX` instruction struct matching `Caliber.json` 1:1 (`C2-05`).
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct GuardianCaliberInstruction {
+        uint256 positionId;
+        bool isDebt;
+        uint256 groupId;
+        uint8 instructionType;
+        address[] affectedTokens;
+        address[] positionTokens;
+        bytes32[] commands;
+        bytes[] state;
+        uint128 stateBitmap;
+        bytes32[] merkleProof;
+    }
+
+    /// `MakinaCoreV2` / `MakinaX` harvest swap order struct (`C2-05`).
+    #[derive(Debug, PartialEq, Eq)]
+    struct GuardianCaliberSwapOrder {
+        uint16 swapperId;
+        bytes data;
+        address inputToken;
+        address outputToken;
+        uint256 inputAmount;
+        uint256 minOutputAmount;
+    }
+
+    /// `Caliber.managePosition(Instruction, Instruction)` (`C2-05`).
+    function managePosition(
+        GuardianCaliberInstruction mgmtInstruction,
+        GuardianCaliberInstruction acctInstruction
+    ) external returns (uint256, int256);
+
+    /// `Caliber.accountForPosition(Instruction)` (`C2-05`).
+    function accountForPosition(GuardianCaliberInstruction instruction) external returns (uint256, int256);
+
+    /// `Caliber.harvest(Instruction, SwapOrder[])` (`C2-05`).
+    function harvest(
+        GuardianCaliberInstruction instruction,
+        GuardianCaliberSwapOrder[] swapOrders
+    ) external;
+
+    /// Gnosis Safe `execTransaction(...)` (`0x6a761202`, `C2-05`, `C2-19`).
+    function execTransaction(
+        address to,
+        uint256 value,
+        bytes data,
+        uint8 operation,
+        uint256 safeTxGas,
+        uint256 baseGas,
+        uint256 gasPrice,
+        address gasToken,
+        address refundReceiver,
+        bytes signatures
+    ) external payable returns (bool success);
+
+    /// Gnosis Safe `MultiSendCallOnly.multiSend(bytes)` (`0x8d80ff0a`, `C2-05`, `C2-19`).
+    function multiSend(bytes transactions) external payable;
+
+    /// Gnosis Safe `ModuleManager.getModulesPaginated(address,uint256)` (`0xcc2f8452`, `C2-08`).
+    function getModulesPaginated(address start, uint256 pageSize)
+        external
+        view
+        returns (address[] array, address next);
+
+    /// Gnosis Safe `OwnerManager.getThreshold()` (`0xe75235b8`, `C2-19`).
+    function getThreshold() external view returns (uint256);
+
+    /// Gnosis Safe `Safe.nonce()` (`0xaffed0e0`, `C2-19`).
+    function nonce() external view returns (uint256);
+
+    /// Canonical Safe Sentinel Exit Module inner call descriptor (`C2-05`).
+    #[derive(Debug, PartialEq, Eq)]
+    struct SafeModuleExitCall {
+        address to;
+        uint256 value;
+        bytes data;
+    }
+
+    /// Canonical Safe Sentinel Exit Module outer entrypoint (`C2-05`).
+    function executeProtectionExit(address safe, SafeModuleExitCall[] calls) external payable;
+}
+
+/// Allowlisted `HpmPostConditionGuardV2` precondition selectors (`contracts/src/HpmPostConditionGuardV2.sol`).
+pub const GUARD_V2_PRECONDITION_SELECTORS: [[u8; 4]; 7] = [
+    [0x3b, 0xc9, 0x96, 0xc5], // assertCodehashChanged
+    [0x75, 0xe8, 0xfc, 0xc4], // assertErc20BalanceAtMost
+    [0xd9, 0x0d, 0x90, 0xdc], // assertErc4626ShareRateAtMost
+    [0xa4, 0x39, 0xa4, 0x50], // assertStaticCallUintLe
+    [0xda, 0x52, 0x71, 0xc5], // assertStaticCallUintGe
+    [0xfa, 0x7e, 0x7f, 0x1c], // assertStaticCallIntAbsDiffGe
+    [0xf0, 0x4f, 0x06, 0xa7], // assertPreconditions
+];
+
+/// Allowlisted `HpmPostConditionGuardV2` post-condition selectors inherited from V1 & V2.
+pub const GUARD_V2_POSTCONDITION_SELECTORS: [[u8; 4]; 11] = [
+    [0x2c, 0x30, 0x8f, 0x15], // assertSnapshotPostConditions
+    [0xb6, 0x51, 0x4d, 0x56], // assertPostConditions
+    [0x10, 0xd5, 0x54, 0x42], // assertSnapshotMaxSpends
+    [0x8c, 0x65, 0xeb, 0x82], // assertSnapshotBalanceDeltas
+    [0x37, 0x08, 0x6f, 0xaf], // assertMaxSpends
+    [0x29, 0x36, 0x4b, 0x22], // assertBalanceDeltas
+    [0x81, 0x04, 0x7e, 0xb4], // assertBalanceFloors
+    [0x12, 0x1d, 0x8c, 0x02], // assertZeroAllowances
+    [0x04, 0x7a, 0xae, 0x35], // assertCodehashes
+    [0x73, 0xfd, 0x0f, 0xbc], // assertLendingInvariants
+    [0xf2, 0xa0, 0xd4, 0x27], // assertDeadline
+];
+
+/// `HpmPostConditionGuardV2::snapshotBalances(address,address[])` selector (`0x0ed2a9bc`).
+pub const GUARD_V2_SNAPSHOT_BALANCES_SELECTOR: [u8; 4] = [0x0e, 0xd2, 0xa9, 0xbc];
+
+// ============================================================================
+// Error Taxonomy
+// ============================================================================
+
+/// Typed fail-closed error taxonomy for the isolated `hpm-exec` guardian daemon.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum GuardianError {
+    /// UDS peer credential, HMAC key, or HMAC verification failure (`E9130`).
+    #[error("guardian IPC authentication failed: {0}")]
+    IpcAuth(String),
+    /// Intent expired or exceeded the hard `+12s` TTL bound (`E9130`).
+    #[error("guardian intent TTL check failed: {0}")]
+    IntentExpired(String),
+    /// Non-monotonic or zero `intent_seq` replay attempt (`E9130`).
+    #[error("guardian intent replay rejected: {0}")]
+    IntentReplay(String),
+    /// Malformed `HPMX` frame or `rkyv` bytecheck failure (`E9007`).
+    #[error("guardian IPC framing error: {0}")]
+    IpcFraming(String),
+    /// Trigger intent referenced an unregistered `(policy_id, exit_plan_digest)` (`E9110`).
+    #[error(
+        "no guardian exit plan registered for policy_id={policy_id} exit_plan_digest={exit_plan_digest}"
+    )]
+    PlanNotRegistered {
+        /// Policy digest from the intent.
+        policy_id: B256,
+        /// Exit plan digest from the intent.
+        exit_plan_digest: B256,
+    },
+    /// Trigger intent fields disagreed with the registered guardian exit plan (`E9130`).
+    #[error("guardian intent coherence mismatch: {0}")]
+    IntentMismatch(String),
+    /// Requested custody tier disagreed with the guardian daemon's configured tier (`E9100`).
+    #[error("guardian custody tier mismatch: configured={configured:?}, requested={requested:?}")]
+    CustodyTierMismatch {
+        /// Active custody tier enforced by the guardian daemon.
+        configured: GuardianCustodyTier,
+        /// Custody tier named inside the incoming intent.
+        requested: GuardianCustodyTier,
+    },
+    /// Makina Caliber Merkle leaf or paired accounting verification failed (`E5015`).
+    #[error("Makina Caliber Merkle leaf verification failed: {0}")]
+    MakinaLeafInvalid(String),
+    /// Pre-signed EIP-712 `SafeTx` hash or owner signature threshold verification failed (`E8106`).
+    #[error("Safe pre-signed transaction verification failed: {0}")]
+    SafeSignatureInvalid(String),
+    /// Safe module/guard invariant violation or disabled/unpinned Path B carve-out (`E7106`).
+    #[error("Safe module/guard policy violation: {0}")]
+    SafeModuleOrGuardPolicy(String),
+    /// EOA exit lacked mandatory protocol-native `NativeArg` bounds (`E7100`).
+    #[error("EOA exit lacks mandatory protocol-native NativeArg bounds: {0}")]
+    EoaNativeArgRequired(String),
+    /// EOA sender carries an unpinned EIP-7702 delegation designator (`E7107`).
+    #[error("EOA carries unpinned EIP-7702 delegation designator: {0}")]
+    Eip7702Unpinned(String),
+    /// Independent local `evm2` re-simulation reverted, halted, or flagged unsafe frames (`E7001`).
+    #[error("independent local evm2 re-simulation failed: {detail}")]
+    IndependentSimFailed {
+        /// Diagnostic failure detail.
+        detail: String,
+    },
+    /// Offered priority fee or EIP-1559 fee cap breached `c_bribe_max_wei` or approval ceiling
+    /// (`E8104`).
+    #[error("guardian fee ceiling breached: {0}")]
+    FeeCapExceeded(String),
+    /// Custody-enabled tier lacked a configured [`ExecutionSigner`] (`E8010`).
+    #[error("guardian custody signer required: {0}")]
+    MissingSigner(String),
+    /// Ethereum L1 PBS builder submission or cancellation failed (`E6002`).
+    #[error("Ethereum L1 builder RPC failed at {endpoint}: {detail}")]
+    BuilderBroadcastFailed {
+        /// Builder endpoint URL string.
+        endpoint: String,
+        /// Failure detail.
+        detail: String,
+    },
+    /// L2 sequencer or direct RPC `eth_sendRawTransaction` failed (`E6002`).
+    #[error("sequencer broadcast failed on {chain}: {detail}")]
+    SequencerBroadcastFailed {
+        /// Target chain.
+        chain: Chain,
+        /// Failure detail.
+        detail: String,
+    },
+    /// Durable `redb` guardian table error (`E8020`).
+    #[error("guardian durable storage error: {0}")]
+    Storage(String),
+    /// Filesystem or transport I/O error (`E8001`).
+    #[error("guardian I/O error: {0}")]
+    Io(String),
+    /// Underlying `hpm-exec` signing, gate, or journal error.
+    #[error("execution error: {0}")]
+    Exec(#[from] ExecError),
+    /// Underlying `hpm-sim` replay or database error.
+    #[error("simulation error: {0}")]
+    Sim(#[from] SimError),
+    /// Underlying `hpm-registry` manifest verification error.
+    #[error("contract registry error: {0}")]
+    Registry(#[from] RegistryError),
+    /// Underlying `hpm-exex-core` IPC or wire error.
+    #[error("ExEx core error: {0}")]
+    ExEx(#[from] ExExCoreError),
+}
+
+impl GuardianError {
+    /// Maps this error to its canonical HPM [`DiagCode`].
+    #[must_use]
+    pub const fn diag_code(&self) -> DiagCode {
+        match self {
+            Self::IpcAuth(_)
+            | Self::IntentExpired(_)
+            | Self::IntentReplay(_)
+            | Self::IntentMismatch(_) => DiagCode::E9130,
+            Self::IpcFraming(_) => DiagCode::E9007,
+            Self::PlanNotRegistered { .. } => DiagCode::E9110,
+            Self::CustodyTierMismatch { .. } => DiagCode::E9100,
+            Self::MakinaLeafInvalid(_) => DiagCode::E5015,
+            Self::SafeSignatureInvalid(_) => DiagCode::E8106,
+            Self::SafeModuleOrGuardPolicy(_) => DiagCode::E7106,
+            Self::EoaNativeArgRequired(_) => DiagCode::E7100,
+            Self::Eip7702Unpinned(_) => DiagCode::E7107,
+            Self::IndependentSimFailed { .. } => DiagCode::E7001,
+            Self::FeeCapExceeded(_) => DiagCode::E8104,
+            Self::MissingSigner(_) => DiagCode::E8010,
+            Self::BuilderBroadcastFailed { .. } | Self::SequencerBroadcastFailed { .. } => {
+                DiagCode::E6002
+            }
+            Self::Storage(_) => DiagCode::E8020,
+            Self::Io(_) => DiagCode::E8001,
+            Self::Exec(err) => err.diag_code(),
+            Self::Sim(err) => err.diag_code(),
+            Self::Registry(RegistryError::VerificationFailed { code, .. }) => *code,
+            Self::Registry(_) => DiagCode::E3031,
+            Self::ExEx(err) => err.diag_code(),
+        }
+    }
+
+    /// Maps this error into the wire [`GuardianIntentStatus`] returned in [`ProtectionIntentAck`].
+    #[must_use]
+    pub const fn ack_status(&self) -> GuardianIntentStatus {
+        match self {
+            Self::IpcAuth(_) => GuardianIntentStatus::RejectedAuth,
+            Self::IntentExpired(_) => GuardianIntentStatus::RejectedExpired,
+            Self::IntentReplay(_) => GuardianIntentStatus::RejectedReplay,
+            Self::ExEx(ExExCoreError::PeerUnauthorized { .. }) => {
+                GuardianIntentStatus::RejectedAuth
+            }
+            Self::Sim(SimError::ReorgDetected { .. }) => GuardianIntentStatus::RejectedReorged,
+            _ => GuardianIntentStatus::RejectedGateFailed,
+        }
+    }
+}
+
+/// Converts a [`DiagCode`] into its numeric 4-digit wire code (e.g. `DiagCode::E9130 -> 9130`).
+#[must_use]
+pub fn diag_code_to_u16(code: DiagCode) -> Option<u16> {
+    code.as_str().get(1..)?.parse::<u16>().ok()
+}
+
+// ============================================================================
+// Zeroizing Session HMAC Key Custody
+// ============================================================================
+
+/// Zeroizing session-scoped RFC-2104 HMAC-SHA256 shared secret for `/run/hpm/sentinel-exec.sock`.
+///
+/// Strictly omits `Clone`, `Copy`, `Serialize`, and `Deserialize`, redacts `Debug`/`Display`,
+/// and enforces `>= 32` bytes (`MIN_GUARDIAN_HMAC_KEY_LEN`) plus `0600`/`0400` file permissions.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct GuardianHmacKey {
+    bytes: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for GuardianHmacKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GuardianHmacKey(<REDACTED>)")
+    }
+}
+
+impl fmt::Display for GuardianHmacKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<REDACTED>")
+    }
+}
+
+impl GuardianHmacKey {
+    /// Moves secret bytes out of `raw` into a zeroizing container and immediately scrubs `raw`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::IpcAuth`] (`E9130`) if `raw` is shorter than
+    /// [`MIN_GUARDIAN_HMAC_KEY_LEN`] (32 bytes).
+    pub fn from_zeroized_bytes(raw: &mut Vec<u8>) -> Result<Self, GuardianError> {
+        let taken = core::mem::take(raw);
+        let mut owned = Zeroizing::new(taken);
+        if owned.len() < MIN_GUARDIAN_HMAC_KEY_LEN {
+            let observed_len = owned.len();
+            owned.zeroize();
+            return Err(GuardianError::IpcAuth(format!(
+                "guardian HMAC key length {observed_len} < minimum {MIN_GUARDIAN_HMAC_KEY_LEN} bytes"
+            )));
+        }
+        Ok(Self { bytes: owned })
+    }
+
+    /// Loads an HMAC shared secret from a `0600` (or `0400`) non-symlink keyfile on disk.
+    ///
+    /// Accepts either raw binary bytes (`>= 32` bytes) or a hex-encoded key string (optional `0x`
+    /// prefix, `>= 64` hex characters, trimmed of trailing newlines).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::IpcAuth`] (`E9130`) if `path` is a symlink, has group/other
+    /// permissions set, cannot be read, or contains fewer than 32 secret bytes.
+    pub fn from_secret_file(path: impl AsRef<Path>) -> Result<Self, GuardianError> {
+        let path = path.as_ref();
+        let meta = fs::symlink_metadata(path).map_err(|err| {
+            GuardianError::IpcAuth(format!(
+                "failed reading metadata for HMAC keyfile {}: {err}",
+                path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(GuardianError::IpcAuth(format!(
+                "refusing to read guardian HMAC keyfile through symlink {}",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 || (mode & 0o400) == 0 {
+                return Err(GuardianError::IpcAuth(format!(
+                    "guardian HMAC keyfile {} must have owner-only permissions (0600 or 0400), observed 0{mode:o}",
+                    path.display()
+                )));
+            }
+        }
+
+        let raw_read = fs::read(path).map_err(|err| {
+            GuardianError::IpcAuth(format!(
+                "failed reading guardian HMAC keyfile {}: {err}",
+                path.display()
+            ))
+        })?;
+        let mut file_buf = Zeroizing::new(raw_read);
+        let decoded = decode_hmac_key_material(file_buf.as_slice())?;
+        file_buf.zeroize();
+        let mut key_vec = decoded;
+        Self::from_zeroized_bytes(&mut key_vec)
+    }
+
+    /// Borrows the raw HMAC secret slice strictly for authentication calls.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+fn decode_hmac_key_material(raw: &[u8]) -> Result<Vec<u8>, GuardianError> {
+    if let Ok(text) = core::str::from_utf8(raw) {
+        let trimmed = text.trim();
+        let stripped = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        if stripped.len() >= MIN_GUARDIAN_HMAC_KEY_LEN.saturating_mul(2)
+            && stripped.len().is_multiple_of(2)
+            && stripped.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(bytes) = hex::decode(stripped)
+        {
+            return Ok(bytes);
+        }
+    }
+    if raw.len() < MIN_GUARDIAN_HMAC_KEY_LEN {
+        return Err(GuardianError::IpcAuth(format!(
+            "guardian HMAC keyfile contains {} bytes < minimum {MIN_GUARDIAN_HMAC_KEY_LEN} bytes",
+            raw.len()
+        )));
+    }
+    Ok(raw.to_vec())
+}
+
+// ============================================================================
+// Durable Anti-Replay & Active L1 Bundle Tracking (`redb`)
+// ============================================================================
+
+/// Persisted write-ahead record for an active Ethereum L1 builder bundle supporting crash-safe
+/// per-builder `replacementUuid` cancellation across guardian daemon restarts (`C2-12`, `C2-13`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveBundleRecord {
+    /// Builder `replacementUuid` bytes.
+    pub replacement_uuid: [u8; 16],
+    /// Target chain.
+    pub chain: Chain,
+    /// Canonical pinned block hash at which the bundle was simulated.
+    pub pinned_block_hash: B256,
+    /// Submitted exit transaction hash.
+    pub tx_hash: B256,
+    /// Sealed executable identifier.
+    pub executable_id: ExecutableId,
+    /// Originating monotonic `intent_seq`.
+    pub intent_seq: u64,
+    /// Exact set of builder endpoint URLs that may hold this bundle and have not yet acknowledged
+    /// `eth_cancelBundle` or explicit rejection (`C2-12`, `C2-13`).
+    #[serde(default)]
+    pub outstanding_builders: Vec<String>,
+}
+
+/// Persisted write-ahead record for an active L2 exit transaction (Base, Optimism, Arbitrum One)
+/// supporting same-nonce zero-value self-transfer replacement on reorg cancellation (`C2-14`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveL2ExitRecord {
+    /// Target L2 chain (`Base`, `Optimism`, or `ArbitrumOne`).
+    pub chain: Chain,
+    /// Canonical pinned block hash at which the exit was simulated.
+    pub pinned_block_hash: B256,
+    /// Sealed executable identifier (journal row key).
+    pub executable_id: ExecutableId,
+    /// Sender EOA address holding the active nonce lease.
+    pub sender: Address,
+    /// Leased transaction nonce to replace on cancellation.
+    pub nonce: u64,
+    /// Submitted exit transaction hash.
+    pub tx_hash: B256,
+    /// Current attempt's `maxFeePerGas` in wei.
+    pub max_fee_per_gas: u128,
+    /// Current attempt's `maxPriorityFeePerGas` in wei.
+    pub max_priority_fee_per_gas: u128,
+    /// Approved cancel fee ceiling from `PlanApproval::cancel_fee_ceilings`.
+    pub cancel_fee_ceiling: FeeCeiling,
+    /// Originating monotonic `intent_seq`.
+    pub intent_seq: u64,
+}
+
+const fn encode_bundle_block_key(chain: Chain, block_hash: B256, uuid: [u8; 16]) -> [u8; 56] {
+    let mut key = [0u8; 56];
+    let (chain_slice, rest) = key.split_at_mut(8);
+    let (block_slice, uuid_slice) = rest.split_at_mut(32);
+    chain_slice.copy_from_slice(&chain.chain_id().0.to_be_bytes());
+    block_slice.copy_from_slice(&block_hash.0);
+    uuid_slice.copy_from_slice(&uuid);
+    key
+}
+
+fn decode_bundle_uuid_from_block_key(key: &[u8; 56]) -> [u8; 16] {
+    let mut uuid = [0u8; 16];
+    if let Some(tail) = key.get(40..56) {
+        uuid.copy_from_slice(tail);
+    }
+    uuid
+}
+
+const fn encode_l2_exit_key(
+    chain: Chain,
+    block_hash: B256,
+    executable_id: ExecutableId,
+) -> [u8; 72] {
+    let mut key = [0u8; 72];
+    let (chain_slice, rest) = key.split_at_mut(8);
+    let (block_slice, exe_slice) = rest.split_at_mut(32);
+    chain_slice.copy_from_slice(&chain.chain_id().0.to_be_bytes());
+    block_slice.copy_from_slice(&block_hash.0);
+    exe_slice.copy_from_slice(&executable_id.0.0);
+    key
+}
+
+#[derive(Debug, Default)]
+struct GuardianPersistedState {
+    per_chain_seq: BTreeMap<u64, u64>,
+    legacy_global_floor: Option<u64>,
+    min_reorg_epoch_by_chain: BTreeMap<u64, u64>,
+}
+
+enum GuardianTableProbe {
+    Ready(GuardianPersistedState),
+    NeedsInit,
+}
+
+fn try_read_guardian_state_fast(
+    journal: &ExecutionJournal,
+) -> Result<GuardianTableProbe, GuardianError> {
+    let read_txn = journal
+        .database()
+        .begin_read()
+        .map_err(|e| GuardianError::Storage(format!("begin_read failed: {e}")))?;
+    let legacy_seq_table = match read_txn.open_table(GUARDIAN_SEQ_TABLE) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(GuardianTableProbe::NeedsInit),
+        Err(e) => {
+            return Err(GuardianError::Storage(format!(
+                "open guardian_seq_state failed: {e}"
+            )));
+        }
+    };
+    let chain_seq_table = match read_txn.open_table(GUARDIAN_CHAIN_SEQ_TABLE) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(GuardianTableProbe::NeedsInit),
+        Err(e) => {
+            return Err(GuardianError::Storage(format!(
+                "open guardian_chain_seq_state failed: {e}"
+            )));
+        }
+    };
+    let reorg_epoch_table = match read_txn.open_table(GUARDIAN_REORG_EPOCH_TABLE) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(GuardianTableProbe::NeedsInit),
+        Err(e) => {
+            return Err(GuardianError::Storage(format!(
+                "open guardian_reorg_epoch_state failed: {e}"
+            )));
+        }
+    };
+    for check in [
+        read_txn.open_table(GUARDIAN_BUNDLES_TABLE).map(drop),
+        read_txn
+            .open_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE)
+            .map(drop),
+        read_txn.open_table(GUARDIAN_L2_EXITS_TABLE).map(drop),
+    ] {
+        match check {
+            Ok(()) => {}
+            Err(TableError::TableDoesNotExist(_)) => return Ok(GuardianTableProbe::NeedsInit),
+            Err(e) => {
+                return Err(GuardianError::Storage(format!(
+                    "open guardian table failed: {e}"
+                )));
+            }
+        }
+    }
+    let legacy_global_floor = legacy_seq_table
+        .get(LAST_ACCEPTED_SEQ_KEY)
+        .map_err(|e| GuardianError::Storage(format!("read legacy last_accepted_seq failed: {e}")))?
+        .map(|guard| guard.value());
+    let mut per_chain_seq = BTreeMap::new();
+    for row in chain_seq_table
+        .iter()
+        .map_err(|e| GuardianError::Storage(format!("iterate guardian_chain_seq_state: {e}")))?
+    {
+        let (k, v) =
+            row.map_err(|e| GuardianError::Storage(format!("read guardian_chain_seq_state: {e}")))?;
+        per_chain_seq.insert(k.value(), v.value());
+    }
+    let mut min_reorg_epoch_by_chain = BTreeMap::new();
+    for row in reorg_epoch_table
+        .iter()
+        .map_err(|e| GuardianError::Storage(format!("iterate guardian_reorg_epoch_state: {e}")))?
+    {
+        let (k, v) = row
+            .map_err(|e| GuardianError::Storage(format!("read guardian_reorg_epoch_state: {e}")))?;
+        min_reorg_epoch_by_chain.insert(k.value(), v.value());
+    }
+    Ok(GuardianTableProbe::Ready(GuardianPersistedState {
+        per_chain_seq,
+        legacy_global_floor,
+        min_reorg_epoch_by_chain,
+    }))
+}
+
+fn init_guardian_tables(
+    journal: &ExecutionJournal,
+) -> Result<GuardianPersistedState, GuardianError> {
+    if let GuardianTableProbe::Ready(state) = try_read_guardian_state_fast(journal)? {
+        return Ok(state);
+    }
+    let db = journal.database();
+    let mut write_txn = db
+        .begin_write()
+        .map_err(|e| GuardianError::Storage(format!("begin_write failed: {e}")))?;
+    write_txn
+        .set_durability(Durability::Immediate)
+        .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
+    let persisted = {
+        let legacy_seq_table = write_txn
+            .open_table(GUARDIAN_SEQ_TABLE)
+            .map_err(|e| GuardianError::Storage(format!("open guardian_seq_state failed: {e}")))?;
+        let chain_seq_table = write_txn
+            .open_table(GUARDIAN_CHAIN_SEQ_TABLE)
+            .map_err(|e| {
+                GuardianError::Storage(format!("open guardian_chain_seq_state failed: {e}"))
+            })?;
+        let reorg_epoch_table = write_txn
+            .open_table(GUARDIAN_REORG_EPOCH_TABLE)
+            .map_err(|e| {
+                GuardianError::Storage(format!("open guardian_reorg_epoch_state failed: {e}"))
+            })?;
+        let bundles = write_txn.open_table(GUARDIAN_BUNDLES_TABLE).map_err(|e| {
+            GuardianError::Storage(format!("open guardian_active_bundles failed: {e}"))
+        })?;
+        let mut by_block = write_txn
+            .open_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE)
+            .map_err(|e| {
+                GuardianError::Storage(format!("open guardian_active_bundles_by_block failed: {e}"))
+            })?;
+        let _l2_exits = write_txn.open_table(GUARDIAN_L2_EXITS_TABLE).map_err(|e| {
+            GuardianError::Storage(format!("open guardian_active_l2_exits failed: {e}"))
+        })?;
+        // One-time backfill of secondary block index for any pre-existing active bundles.
+        for row in bundles
+            .iter()
+            .map_err(|e| GuardianError::Storage(format!("iterate active bundles failed: {e}")))?
+        {
+            let (_k, v) =
+                row.map_err(|e| GuardianError::Storage(format!("read active bundle failed: {e}")))?;
+            let rec: ActiveBundleRecord = serde_json::from_slice(v.value()).map_err(|e| {
+                GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
+            })?;
+            let idx_key =
+                encode_bundle_block_key(rec.chain, rec.pinned_block_hash, rec.replacement_uuid);
+            let _ = by_block.insert(&idx_key, ()).map_err(|e| {
+                GuardianError::Storage(format!("backfill active bundle block index failed: {e}"))
+            })?;
+        }
+        let legacy_global_floor = legacy_seq_table
+            .get(LAST_ACCEPTED_SEQ_KEY)
+            .map_err(|e| GuardianError::Storage(format!("read last_accepted_seq failed: {e}")))?
+            .map(|guard| guard.value());
+        let mut per_chain_seq = BTreeMap::new();
+        for row in chain_seq_table
+            .iter()
+            .map_err(|e| GuardianError::Storage(format!("iterate guardian_chain_seq_state: {e}")))?
+        {
+            let (k, v) = row.map_err(|e| {
+                GuardianError::Storage(format!("read guardian_chain_seq_state: {e}"))
+            })?;
+            per_chain_seq.insert(k.value(), v.value());
+        }
+        let mut min_reorg_epoch_by_chain = BTreeMap::new();
+        for row in reorg_epoch_table.iter().map_err(|e| {
+            GuardianError::Storage(format!("iterate guardian_reorg_epoch_state: {e}"))
+        })? {
+            let (k, v) = row.map_err(|e| {
+                GuardianError::Storage(format!("read guardian_reorg_epoch_state: {e}"))
+            })?;
+            min_reorg_epoch_by_chain.insert(k.value(), v.value());
+        }
+        GuardianPersistedState {
+            per_chain_seq,
+            legacy_global_floor,
+            min_reorg_epoch_by_chain,
+        }
+    };
+    write_txn
+        .commit()
+        .map_err(|e| GuardianError::Storage(format!("guardian table init commit failed: {e}")))?;
+    Ok(persisted)
+}
+
+fn persist_last_accepted_seq(
+    journal: &ExecutionJournal,
+    chain_id: u64,
+    intent_seq: u64,
+) -> Result<(), GuardianError> {
+    let db = journal.database();
+    let mut write_txn = db
+        .begin_write()
+        .map_err(|e| GuardianError::Storage(format!("begin_write failed: {e}")))?;
+    write_txn
+        .set_durability(Durability::Immediate)
+        .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
+    {
+        let mut chain_seq_table = write_txn
+            .open_table(GUARDIAN_CHAIN_SEQ_TABLE)
+            .map_err(|e| {
+                GuardianError::Storage(format!("open guardian_chain_seq_state failed: {e}"))
+            })?;
+        let legacy_seq_table = write_txn
+            .open_table(GUARDIAN_SEQ_TABLE)
+            .map_err(|e| GuardianError::Storage(format!("open guardian_seq_state failed: {e}")))?;
+        let prev = match chain_seq_table
+            .get(chain_id)
+            .map_err(|e| GuardianError::Storage(format!("read per-chain seq failed: {e}")))?
+        {
+            Some(guard) => Some(guard.value()),
+            None => legacy_seq_table
+                .get(LAST_ACCEPTED_SEQ_KEY)
+                .map_err(|e| GuardianError::Storage(format!("read legacy seq failed: {e}")))?
+                .map(|guard| guard.value()),
+        };
+        if let Some(prev_val) = prev
+            && intent_seq <= prev_val
+        {
+            return Err(GuardianError::IntentReplay(format!(
+                "persisted last_accepted_seq {prev_val} for chain_id={chain_id} >= incoming intent_seq {intent_seq}"
+            )));
+        }
+        let _ = chain_seq_table
+            .insert(chain_id, intent_seq)
+            .map_err(|e| GuardianError::Storage(format!("write per-chain seq failed: {e}")))?;
+    }
+    write_txn
+        .commit()
+        .map_err(|e| GuardianError::Storage(format!("commit per-chain seq failed: {e}")))?;
+    Ok(())
+}
+
+fn persist_min_reorg_epoch(
+    journal: &ExecutionJournal,
+    chain_id: u64,
+    reorg_epoch: u64,
+) -> Result<(), GuardianError> {
+    let db = journal.database();
+    let mut write_txn = db
+        .begin_write()
+        .map_err(|e| GuardianError::Storage(format!("begin_write failed: {e}")))?;
+    write_txn
+        .set_durability(Durability::Immediate)
+        .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
+    {
+        let mut table = write_txn
+            .open_table(GUARDIAN_REORG_EPOCH_TABLE)
+            .map_err(|e| {
+                GuardianError::Storage(format!("open guardian_reorg_epoch_state failed: {e}"))
+            })?;
+        let current = table
+            .get(chain_id)
+            .map_err(|e| GuardianError::Storage(format!("read reorg_epoch failed: {e}")))?
+            .map_or(0, |g| g.value());
+        if reorg_epoch > current {
+            let _ = table
+                .insert(chain_id, reorg_epoch)
+                .map_err(|e| GuardianError::Storage(format!("write reorg_epoch failed: {e}")))?;
+        }
+    }
+    write_txn
+        .commit()
+        .map_err(|e| GuardianError::Storage(format!("commit reorg_epoch failed: {e}")))?;
+    Ok(())
+}
+
+fn persist_active_bundle(
+    journal: &ExecutionJournal,
+    record: &ActiveBundleRecord,
+) -> Result<(), GuardianError> {
+    let encoded = serde_json::to_vec(record)
+        .map_err(|e| GuardianError::Storage(format!("serialize ActiveBundleRecord failed: {e}")))?;
+    let db = journal.database();
+    let mut write_txn = db
+        .begin_write()
+        .map_err(|e| GuardianError::Storage(format!("begin_write failed: {e}")))?;
+    write_txn
+        .set_durability(Durability::Immediate)
+        .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
+    {
+        let mut table = write_txn.open_table(GUARDIAN_BUNDLES_TABLE).map_err(|e| {
+            GuardianError::Storage(format!("open guardian_active_bundles failed: {e}"))
+        })?;
+        let mut by_block = write_txn
+            .open_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE)
+            .map_err(|e| {
+                GuardianError::Storage(format!("open guardian_active_bundles_by_block failed: {e}"))
+            })?;
+        let old_idx_key = {
+            if let Some(existing) = table
+                .get(&record.replacement_uuid)
+                .map_err(|e| GuardianError::Storage(format!("read active bundle failed: {e}")))?
+            {
+                let prev: ActiveBundleRecord =
+                    serde_json::from_slice(existing.value()).map_err(|e| {
+                        GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
+                    })?;
+                if prev.chain != record.chain || prev.pinned_block_hash != record.pinned_block_hash
+                {
+                    Some(encode_bundle_block_key(
+                        prev.chain,
+                        prev.pinned_block_hash,
+                        prev.replacement_uuid,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(stale_key) = old_idx_key {
+            let _ = by_block.remove(&stale_key).map_err(|e| {
+                GuardianError::Storage(format!("remove stale active bundle index failed: {e}"))
+            })?;
+        }
+        let _ = table
+            .insert(&record.replacement_uuid, encoded.as_slice())
+            .map_err(|e| GuardianError::Storage(format!("insert active bundle failed: {e}")))?;
+        let new_idx_key = encode_bundle_block_key(
+            record.chain,
+            record.pinned_block_hash,
+            record.replacement_uuid,
+        );
+        let _ = by_block.insert(&new_idx_key, ()).map_err(|e| {
+            GuardianError::Storage(format!("insert active bundle block index failed: {e}"))
+        })?;
+    }
+    write_txn
+        .commit()
+        .map_err(|e| GuardianError::Storage(format!("commit active bundle failed: {e}")))?;
+    Ok(())
+}
+
+fn load_active_bundle_record(
+    journal: &ExecutionJournal,
+    uuid: &[u8; 16],
+) -> Result<Option<ActiveBundleRecord>, GuardianError> {
+    let read_txn = journal
+        .database()
+        .begin_read()
+        .map_err(|e| GuardianError::Storage(format!("begin_read failed: {e}")))?;
+    let table = read_txn
+        .open_table(GUARDIAN_BUNDLES_TABLE)
+        .map_err(|e| GuardianError::Storage(format!("open guardian_active_bundles failed: {e}")))?;
+    let Some(guard) = table
+        .get(uuid)
+        .map_err(|e| GuardianError::Storage(format!("read active bundle failed: {e}")))?
+    else {
+        return Ok(None);
+    };
+    let rec: ActiveBundleRecord = serde_json::from_slice(guard.value())
+        .map_err(|e| GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}")))?;
+    Ok(Some(rec))
+}
+
+fn collect_active_bundles_for_block(
+    journal: &ExecutionJournal,
+    chain: Chain,
+    orphaned_block_hash: B256,
+) -> Result<Vec<[u8; 16]>, GuardianError> {
+    let read_txn = journal
+        .database()
+        .begin_read()
+        .map_err(|e| GuardianError::Storage(format!("begin_read failed: {e}")))?;
+    let by_block = read_txn
+        .open_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE)
+        .map_err(|e| {
+            GuardianError::Storage(format!("open guardian_active_bundles_by_block failed: {e}"))
+        })?;
+    let start_key = encode_bundle_block_key(chain, orphaned_block_hash, [0x00u8; 16]);
+    let end_key = encode_bundle_block_key(chain, orphaned_block_hash, [0xffu8; 16]);
+    let mut matching = Vec::new();
+    let iter = by_block.range(&start_key..=&end_key).map_err(|e| {
+        GuardianError::Storage(format!("range active bundles by block failed: {e}"))
+    })?;
+    for entry in iter {
+        let (k, _unit) = entry.map_err(|e| {
+            GuardianError::Storage(format!("read active bundle index entry failed: {e}"))
+        })?;
+        matching.push(decode_bundle_uuid_from_block_key(k.value()));
+    }
+    Ok(matching)
+}
+
+fn update_active_bundle_builders(
+    journal: &ExecutionJournal,
+    uuid: &[u8; 16],
+    chain: Chain,
+    orphaned_block_hash: B256,
+    intent_seq: u64,
+    remaining_builders: Vec<String>,
+) -> Result<(), GuardianError> {
+    if remaining_builders.is_empty() {
+        return remove_active_bundles(journal, &[*uuid]);
+    }
+    let existing = load_active_bundle_record(journal, uuid)?;
+    let updated = match existing {
+        Some(mut rec) => {
+            rec.outstanding_builders = remaining_builders;
+            rec
+        }
+        None => ActiveBundleRecord {
+            replacement_uuid: *uuid,
+            chain,
+            pinned_block_hash: orphaned_block_hash,
+            tx_hash: B256::ZERO,
+            executable_id: ExecutableId(B256::ZERO),
+            intent_seq,
+            outstanding_builders: remaining_builders,
+        },
+    };
+    persist_active_bundle(journal, &updated)
+}
+
+fn remove_active_bundles(
+    journal: &ExecutionJournal,
+    uuids: &[[u8; 16]],
+) -> Result<(), GuardianError> {
+    if uuids.is_empty() {
+        return Ok(());
+    }
+    let db = journal.database();
+    let mut write_txn = db
+        .begin_write()
+        .map_err(|e| GuardianError::Storage(format!("begin_write failed: {e}")))?;
+    write_txn
+        .set_durability(Durability::Immediate)
+        .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
+    {
+        let mut table = write_txn.open_table(GUARDIAN_BUNDLES_TABLE).map_err(|e| {
+            GuardianError::Storage(format!("open guardian_active_bundles failed: {e}"))
+        })?;
+        let mut by_block = write_txn
+            .open_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE)
+            .map_err(|e| {
+                GuardianError::Storage(format!("open guardian_active_bundles_by_block failed: {e}"))
+            })?;
+        for uuid in uuids {
+            if let Some(removed) = table
+                .remove(uuid)
+                .map_err(|e| GuardianError::Storage(format!("remove active bundle failed: {e}")))?
+            {
+                let rec: ActiveBundleRecord =
+                    serde_json::from_slice(removed.value()).map_err(|e| {
+                        GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
+                    })?;
+                let idx_key =
+                    encode_bundle_block_key(rec.chain, rec.pinned_block_hash, rec.replacement_uuid);
+                let _ = by_block.remove(&idx_key).map_err(|e| {
+                    GuardianError::Storage(format!("remove active bundle block index failed: {e}"))
+                })?;
+            }
+        }
+    }
+    write_txn
+        .commit()
+        .map_err(|e| GuardianError::Storage(format!("commit active bundle removal failed: {e}")))?;
+    Ok(())
+}
+
+fn persist_active_l2_exit(
+    journal: &ExecutionJournal,
+    record: &ActiveL2ExitRecord,
+) -> Result<(), GuardianError> {
+    let encoded = serde_json::to_vec(record)
+        .map_err(|e| GuardianError::Storage(format!("serialize ActiveL2ExitRecord failed: {e}")))?;
+    let key = encode_l2_exit_key(record.chain, record.pinned_block_hash, record.executable_id);
+    let db = journal.database();
+    let mut write_txn = db
+        .begin_write()
+        .map_err(|e| GuardianError::Storage(format!("begin_write failed: {e}")))?;
+    write_txn
+        .set_durability(Durability::Immediate)
+        .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
+    {
+        let mut table = write_txn.open_table(GUARDIAN_L2_EXITS_TABLE).map_err(|e| {
+            GuardianError::Storage(format!("open guardian_active_l2_exits failed: {e}"))
+        })?;
+        let _ = table
+            .insert(&key, encoded.as_slice())
+            .map_err(|e| GuardianError::Storage(format!("insert active l2 exit failed: {e}")))?;
+    }
+    write_txn
+        .commit()
+        .map_err(|e| GuardianError::Storage(format!("commit active l2 exit failed: {e}")))?;
+    Ok(())
+}
+
+fn collect_active_l2_exits_for_block(
+    journal: &ExecutionJournal,
+    chain: Chain,
+    orphaned_block_hash: B256,
+) -> Result<Vec<ActiveL2ExitRecord>, GuardianError> {
+    let read_txn = journal
+        .database()
+        .begin_read()
+        .map_err(|e| GuardianError::Storage(format!("begin_read failed: {e}")))?;
+    let table = read_txn.open_table(GUARDIAN_L2_EXITS_TABLE).map_err(|e| {
+        GuardianError::Storage(format!("open guardian_active_l2_exits failed: {e}"))
+    })?;
+    let start_key = encode_l2_exit_key(chain, orphaned_block_hash, ExecutableId(B256::ZERO));
+    let end_key = encode_l2_exit_key(
+        chain,
+        orphaned_block_hash,
+        ExecutableId(B256::repeat_byte(0xff)),
+    );
+    let mut records = Vec::new();
+    for entry in table
+        .range(&start_key..=&end_key)
+        .map_err(|e| GuardianError::Storage(format!("range active l2 exits failed: {e}")))?
+    {
+        let (_k, v) = entry
+            .map_err(|e| GuardianError::Storage(format!("read active l2 exit failed: {e}")))?;
+        let rec: ActiveL2ExitRecord = serde_json::from_slice(v.value()).map_err(|e| {
+            GuardianError::Storage(format!("decode ActiveL2ExitRecord failed: {e}"))
+        })?;
+        records.push(rec);
+    }
+    Ok(records)
+}
+
+fn remove_active_l2_exit(
+    journal: &ExecutionJournal,
+    chain: Chain,
+    pinned_block_hash: B256,
+    executable_id: ExecutableId,
+) -> Result<(), GuardianError> {
+    let key = encode_l2_exit_key(chain, pinned_block_hash, executable_id);
+    let db = journal.database();
+    let mut write_txn = db
+        .begin_write()
+        .map_err(|e| GuardianError::Storage(format!("begin_write failed: {e}")))?;
+    write_txn
+        .set_durability(Durability::Immediate)
+        .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
+    {
+        let mut table = write_txn.open_table(GUARDIAN_L2_EXITS_TABLE).map_err(|e| {
+            GuardianError::Storage(format!("open guardian_active_l2_exits failed: {e}"))
+        })?;
+        let _ = table
+            .remove(&key)
+            .map_err(|e| GuardianError::Storage(format!("remove active l2 exit failed: {e}")))?;
+    }
+    write_txn.commit().map_err(|e| {
+        GuardianError::Storage(format!("commit active l2 exit removal failed: {e}"))
+    })?;
+    Ok(())
+}
+
+// ============================================================================
+// Overlay-Pin-Bound Replay State Abstraction (Zero-`dyn`, `FC-08`, `C2-02`)
+// ============================================================================
+
+/// Static-dispatch replay-state provider strictly bound to each requested [`OverlayPin`]
+/// (zero `dyn`, zero stale-state reuse; `FC-08`, `C2-02`).
+pub trait GuardianReplayState: Send + Sync {
+    /// Concrete [`SimStateRead`] snapshot bound to the verified [`OverlayPin`].
+    type BoundDb<'a>: SimStateRead
+    where
+        Self: 'a;
+
+    /// Verifies that this backend serves the exact requested [`OverlayPin`] (`chain`,
+    /// `canonical_block_number`, `canonical_block_hash`, `canonical_parent_hash`,
+    /// `canonical_state_root`, `preconf_index`, and `reorg_epoch`) and returns a pinned
+    /// [`SimStateRead`] handle for that exact state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::Sim`] (`SimError::ReorgDetected` or `SimError::ContextMismatch`)
+    /// if the backend is unpinned, disagrees with `pin`, or cannot verify canonicality.
+    fn resolve_for_pin<'a>(&'a self, pin: &OverlayPin) -> Result<Self::BoundDb<'a>, GuardianError>;
+}
+
+fn verify_snapshot_header_matches_overlay_pin(
+    hdr: &SnapshotHeader,
+    pin: &OverlayPin,
+    context: &'static str,
+) -> Result<(), GuardianError> {
+    if pin.preconf_index.is_some() {
+        return Err(GuardianError::Sim(SimError::ContextMismatch(format!(
+            "{context} serves canonical layer-0 state only and cannot replay preconfirmation subblock {:?}",
+            pin.preconf_index
+        ))));
+    }
+    if hdr.chain != pin.chain {
+        return Err(GuardianError::Sim(SimError::ContextMismatch(format!(
+            "{context} pinned chain {} != requested pin chain {}",
+            hdr.chain, pin.chain
+        ))));
+    }
+    if hdr.block_hash != pin.canonical_block_hash {
+        return Err(GuardianError::Sim(SimError::ReorgDetected {
+            expected: pin.canonical_block_hash,
+            observed: hdr.block_hash,
+        }));
+    }
+    if hdr.block_number != pin.canonical_block_number
+        || hdr.parent_hash != pin.canonical_parent_hash
+        || hdr.state_root != pin.canonical_state_root
+    {
+        return Err(GuardianError::Sim(SimError::ContextMismatch(format!(
+            "{context} pinned header (block #{}, parent {}, state_root {}) != requested pin (block #{}, parent {}, state_root {})",
+            hdr.block_number,
+            hdr.parent_hash,
+            hdr.state_root,
+            pin.canonical_block_number,
+            pin.canonical_parent_hash,
+            pin.canonical_state_root
+        ))));
+    }
+    Ok(())
+}
+
+fn verify_exact_overlay_pin_match(
+    bound: &OverlayPin,
+    requested: &OverlayPin,
+) -> Result<(), GuardianError> {
+    if bound.chain != requested.chain {
+        return Err(GuardianError::Sim(SimError::ContextMismatch(format!(
+            "replay DB bound chain {} != requested {}",
+            bound.chain, requested.chain
+        ))));
+    }
+    if bound.canonical_block_hash != requested.canonical_block_hash {
+        return Err(GuardianError::Sim(SimError::ReorgDetected {
+            expected: requested.canonical_block_hash,
+            observed: bound.canonical_block_hash,
+        }));
+    }
+    if bound.reorg_epoch != requested.reorg_epoch {
+        return Err(GuardianError::Sim(SimError::ReorgDetected {
+            expected: requested.canonical_block_hash,
+            observed: bound.canonical_block_hash,
+        }));
+    }
+    if bound.canonical_block_number != requested.canonical_block_number
+        || bound.canonical_parent_hash != requested.canonical_parent_hash
+        || bound.canonical_state_root != requested.canonical_state_root
+        || bound.preconf_index != requested.preconf_index
+    {
+        return Err(GuardianError::Sim(SimError::ContextMismatch(format!(
+            "replay DB pin (block #{}, parent {}, state_root {}, subblock {:?}) != requested pin (block #{}, parent {}, state_root {}, subblock {:?})",
+            bound.canonical_block_number,
+            bound.canonical_parent_hash,
+            bound.canonical_state_root,
+            bound.preconf_index,
+            requested.canonical_block_number,
+            requested.canonical_parent_hash,
+            requested.canonical_state_root,
+            requested.preconf_index
+        ))));
+    }
+    Ok(())
+}
+
+/// Wrapper binding any [`SimStateRead`] explicitly to an exact [`OverlayPin`] (including
+/// `preconf_index` and `reorg_epoch`) so mismatched pins fail closed (`C2-02`).
+#[derive(Debug)]
+pub struct PinnedReplayDb<S: SimStateRead> {
+    pin: OverlayPin,
+    db: S,
+}
+
+impl<S: SimStateRead> PinnedReplayDb<S> {
+    /// Binds `db` strictly to `pin`.
+    #[must_use]
+    pub const fn new(pin: OverlayPin, db: S) -> Self {
+        Self { pin, db }
+    }
+
+    /// Returns the exact [`OverlayPin`] this replay DB represents.
+    #[must_use]
+    pub const fn pin(&self) -> &OverlayPin {
+        &self.pin
+    }
+
+    /// Borrows the underlying [`SimStateRead`] database.
+    #[must_use]
+    pub const fn inner(&self) -> &S {
+        &self.db
+    }
+}
+
+impl<S: SimStateRead + Send + Sync> GuardianReplayState for PinnedReplayDb<S> {
+    type BoundDb<'a>
+        = &'a S
+    where
+        Self: 'a;
+
+    fn resolve_for_pin<'a>(&'a self, pin: &OverlayPin) -> Result<Self::BoundDb<'a>, GuardianError> {
+        verify_exact_overlay_pin_match(&self.pin, pin)?;
+        Ok(&self.db)
+    }
+}
+
+/// Multi-pin replay-state registry mapping exact [`OverlayPin`]s to pinned [`SimStateRead`]
+/// snapshots (zero `dyn`, useful for multi-chain or multi-block deterministic replay; `C2-02`).
+#[derive(Debug)]
+pub struct MultiPinReplayDb<S: SimStateRead> {
+    entries: Vec<(OverlayPin, S)>,
+}
+
+impl<S: SimStateRead> Default for MultiPinReplayDb<S> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<S: SimStateRead> MultiPinReplayDb<S> {
+    /// Creates an empty multi-pin replay DB map.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Registers a pinned state snapshot for `pin`.
+    pub fn insert(&mut self, pin: OverlayPin, db: S) {
+        self.entries.push((pin, db));
+    }
+}
+
+impl<S: SimStateRead + Send + Sync> GuardianReplayState for MultiPinReplayDb<S> {
+    type BoundDb<'a>
+        = &'a S
+    where
+        Self: 'a;
+
+    fn resolve_for_pin<'a>(&'a self, pin: &OverlayPin) -> Result<Self::BoundDb<'a>, GuardianError> {
+        for (bound_pin, db) in &self.entries {
+            if verify_exact_overlay_pin_match(bound_pin, pin).is_ok() {
+                return Ok(db);
+            }
+        }
+        Err(GuardianError::Sim(SimError::ContextMismatch(format!(
+            "no pinned replay DB registered for {} block #{} hash {} state_root {} subblock {:?} epoch {}",
+            pin.chain,
+            pin.canonical_block_number,
+            pin.canonical_block_hash,
+            pin.canonical_state_root,
+            pin.preconf_index,
+            pin.reorg_epoch
+        ))))
+    }
+}
+
+impl GuardianReplayState for OfflineWitnessDb {
+    type BoundDb<'a> = &'a Self;
+
+    fn resolve_for_pin<'a>(&'a self, pin: &OverlayPin) -> Result<Self::BoundDb<'a>, GuardianError> {
+        let Some(hdr) = self.snapshot().pinned_header.as_ref() else {
+            return Err(GuardianError::Sim(SimError::ContextMismatch(
+                "FC-08: unpinned OfflineWitnessDb cannot certify a guardian replay; pin with OfflineWitnessSnapshot::pinned_to(header) or PinnedReplayDb::new(pin, db)"
+                    .to_owned(),
+            )));
+        };
+        verify_snapshot_header_matches_overlay_pin(hdr, pin, "OfflineWitnessDb")?;
+        Ok(self)
+    }
+}
+
+impl GuardianReplayState for ErpcForkDb {
+    type BoundDb<'a> = &'a Self;
+
+    fn resolve_for_pin<'a>(&'a self, pin: &OverlayPin) -> Result<Self::BoundDb<'a>, GuardianError> {
+        if self.has_nonce_overrides() {
+            return Err(GuardianError::Sim(SimError::ContextMismatch(
+                "FC-08: ErpcForkDb with caller known_nonces overrides cannot certify guardian replay"
+                    .to_owned(),
+            )));
+        }
+        verify_snapshot_header_matches_overlay_pin(self.header(), pin, "ErpcForkDb")?;
+        self.verify_header_canonical()?;
+        Ok(self)
+    }
+}
+
+/// Live EIP-1898 block-hash-pinned eRPC replay state provider that constructs and verifies a fresh
+/// [`ErpcForkDb`] per requested canonical [`OverlayPin`] (`C2-01`, `C2-02`).
+#[derive(Debug)]
+pub struct ErpcReplayStateProvider {
+    client: Arc<ErpcClient>,
+}
+
+impl ErpcReplayStateProvider {
+    /// Creates an EIP-1898 replay provider backed by `client`.
+    #[must_use]
+    pub const fn new(client: Arc<ErpcClient>) -> Self {
+        Self { client }
+    }
+
+    /// Borrows the underlying [`ErpcClient`].
+    #[must_use]
+    pub fn client(&self) -> &ErpcClient {
+        &self.client
+    }
+}
+
+impl GuardianReplayState for ErpcReplayStateProvider {
+    type BoundDb<'a> = ErpcForkDb;
+
+    fn resolve_for_pin<'a>(&'a self, pin: &OverlayPin) -> Result<Self::BoundDb<'a>, GuardianError> {
+        if pin.preconf_index.is_some() {
+            return Err(GuardianError::Sim(SimError::ContextMismatch(format!(
+                "ErpcReplayStateProvider resolves canonical EIP-1898 block state only and cannot replay preconfirmation subblock {:?}",
+                pin.preconf_index
+            ))));
+        }
+        let header = overlay_pin_to_snapshot_header(pin);
+        let fork_db = ErpcForkDb::new(Arc::clone(&self.client), header, BTreeMap::new())?;
+        fork_db.verify_header_canonical()?;
+        Ok(fork_db)
+    }
+}
+
+/// Concrete bound database handle yielded by [`GuardianReplayBackend`] (zero `dyn`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed replay backend handle matching GuardianReplayBackend variants"
+)]
+#[derive(Debug)]
+pub enum GuardianBoundReplayDb<'a> {
+    /// Fresh EIP-1898 block-hash-pinned live eRPC fork database.
+    Erpc(ErpcForkDb),
+    /// Borrowed explicitly pinned offline witness database.
+    Witness(&'a OfflineWitnessDb),
+}
+
+impl SimStateRead for GuardianBoundReplayDb<'_> {
+    fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
+        match self {
+            Self::Erpc(db) => db.basic_account(address),
+            Self::Witness(db) => db.basic_account(address),
+        }
+    }
+
+    fn code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError> {
+        match self {
+            Self::Erpc(db) => db.code_by_hash(code_hash),
+            Self::Witness(db) => db.code_by_hash(code_hash),
+        }
+    }
+
+    fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
+        match self {
+            Self::Erpc(db) => db.storage_at(address, slot),
+            Self::Witness(db) => db.storage_at(address, slot),
+        }
+    }
+
+    fn block_hash(&self, number: u64) -> Result<B256, SimError> {
+        match self {
+            Self::Erpc(db) => db.block_hash(number),
+            Self::Witness(db) => db.block_hash(number),
+        }
+    }
+}
+
+/// Closed zero-`dyn` replay state backend used by the `hpm-guardian` binary (`C2-01`, `C2-02`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed replay state backend ontology for hpm-guardian"
+)]
+#[derive(Debug)]
+pub enum GuardianReplayBackend {
+    /// Live EIP-1898 block-hash-pinned eRPC replay provider.
+    ErpcPinned(ErpcReplayStateProvider),
+    /// Explicitly pinned offline witness database.
+    PinnedWitness(Box<PinnedReplayDb<OfflineWitnessDb>>),
+}
+
+impl GuardianReplayState for GuardianReplayBackend {
+    type BoundDb<'a> = GuardianBoundReplayDb<'a>;
+
+    fn resolve_for_pin<'a>(&'a self, pin: &OverlayPin) -> Result<Self::BoundDb<'a>, GuardianError> {
+        match self {
+            Self::ErpcPinned(provider) => {
+                Ok(GuardianBoundReplayDb::Erpc(provider.resolve_for_pin(pin)?))
+            }
+            Self::PinnedWitness(pinned) => Ok(GuardianBoundReplayDb::Witness(
+                pinned.as_ref().resolve_for_pin(pin)?,
+            )),
+        }
+    }
+}
+
+const fn overlay_pin_to_snapshot_header(pin: &OverlayPin) -> SnapshotHeader {
+    SnapshotHeader {
+        chain: pin.chain,
+        block_number: pin.canonical_block_number,
+        timestamp: pin.effective_timestamp,
+        block_hash: pin.canonical_block_hash,
+        parent_hash: pin.canonical_parent_hash,
+        state_root: pin.canonical_state_root,
+        base_fee_per_gas: pin.effective_base_fee_wei,
+        excess_blob_gas: if matches!(pin.chain, Chain::EthereumMainnet) {
+            Some(0)
+        } else {
+            None
+        },
+        prevrandao: Some(pin.prevrandao),
+    }
+}
+
+// ============================================================================
+// Custody Tier Configurations, Artifacts & Verifiers (`ADR-030 §3`)
+// ============================================================================
+
+/// Tier 0 unsigned JSON payload emitted by [`GuardianCustodyPolicy::UnsignedOnly`] without
+/// touching any signer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsignedProtectionPayload {
+    /// Monotonic authenticated `intent_seq`.
+    pub intent_seq: u64,
+    /// Target chain.
+    pub chain: Chain,
+    /// Authorizing policy digest.
+    pub policy_id: B256,
+    /// Holder account address.
+    pub holder: Address,
+    /// Pre-committed exit plan digest.
+    pub exit_plan_digest: B256,
+    /// Unsigned sealed executable ready for external approval/signing.
+    pub executable: SealedExecutable,
+    /// Simulation certificate bound to the exit plan.
+    pub simulation_certificate: SimulationCertificate,
+    /// Fresh gate certificate produced by the guardian's independent local `evm2` replay.
+    pub gate_certificate: GateCertificate,
+}
+
+/// Zero-clone serialization mirror of [`UnsignedProtectionPayload`].
+#[derive(Serialize)]
+struct UnsignedProtectionPayloadRef<'a> {
+    intent_seq: u64,
+    chain: Chain,
+    policy_id: B256,
+    holder: Address,
+    exit_plan_digest: B256,
+    executable: &'a SealedExecutable,
+    simulation_certificate: &'a SimulationCertificate,
+    gate_certificate: GateCertificate,
+}
+
+/// Output record captured when Tier 0 exports an unsigned payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsignedProtectionExport {
+    /// Originating monotonic `intent_seq`.
+    pub intent_seq: u64,
+    /// Target chain.
+    pub chain: Chain,
+    /// Exit plan digest.
+    pub exit_plan_digest: B256,
+    /// Canonical JSON encoding of [`UnsignedProtectionPayload`].
+    pub payload_json: String,
+    /// Optional path written on disk when an `output_dir` is configured.
+    pub written_path: Option<PathBuf>,
+}
+
+/// Tier 1 Makina Caliber Merkle-leaf guard configuration (`ADR-030 §3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MakinaLeafGuardConfig {
+    /// Pinned Makina `Caliber` or `MakinaXModule` contract address.
+    pub caliber_address: Address,
+    /// Active on-chain Merkle root committed in the Caliber verifier.
+    pub active_merkle_root: B256,
+    /// Makina verifier dialect (`MediciV1`, `MakinaCoreV2`, or `MakinaX`).
+    pub dialect: MakinaDialect,
+    /// Expected holder / vault address.
+    pub expected_holder: Address,
+    /// When `true`, `ManagePosition` exits MUST carry a verified paired accounting leaf under
+    /// [`Self::active_merkle_root`].
+    pub require_paired_accounting: bool,
+    /// Optional explicit allowlist of `position_id` values (empty allows any leaf in the tree).
+    pub allowed_position_ids: BTreeSet<U256>,
+}
+
+/// Pre-committed Makina Caliber leaf & Merkle proof artifact verified by Tier 1 custody.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MakinaCaliberLeafArtifact {
+    /// Target verifier dialect.
+    pub dialect: MakinaDialect,
+    /// Target Caliber / `MakinaXModule` contract address.
+    pub caliber_address: Address,
+    /// Weiroll command words committed in the Merkle leaf.
+    pub commands: Vec<B256>,
+    /// Initial Weiroll state slots committed in the Merkle leaf.
+    pub state: Vec<Bytes>,
+    /// MSB-first `uint128` checked-slot bitmap.
+    pub checked_bitmap: u128,
+    /// Sorted-pair Merkle proof siblings in leaf-to-root order.
+    pub merkle_proof: Vec<B256>,
+    /// Caliber v2 / `MakinaX` instruction metadata and optional paired accounting instruction.
+    pub dispatch: Option<MakinaCaliberDispatch>,
+}
+
+/// One Safe owner's pre-signed ECDSA signature over `safe_tx_hash` (Path A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafeOwnerSignature {
+    /// Expected Safe owner address (must appear in [`SafePin::owners`]).
+    pub owner: Address,
+    /// ECDSA signature over the canonical EIP-712 Safe v1.4.1 `safeTxHash`.
+    pub signature: Signature,
+}
+
+/// Tier 2 Safe Path A configuration (owner-pre-signed `SafeTx`, zero Safe modules, `E7106`
+/// unchanged).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SafePreSignedConfig {
+    /// Expected Gnosis Safe address (`recipient == expected_safe`).
+    pub expected_safe: Address,
+    /// Expected `HpmPostConditionGuardV2` address (defaults to
+    /// [`HPM_POST_CONDITION_GUARD_V2_ADDRESS`]).
+    pub required_guard_v2_address: Address,
+}
+
+impl SafePreSignedConfig {
+    /// Creates a Safe Path A configuration pinned to `expected_safe` and canonical
+    /// [`HPM_POST_CONDITION_GUARD_V2_ADDRESS`].
+    #[must_use]
+    pub const fn new(expected_safe: Address) -> Self {
+        Self {
+            expected_safe,
+            required_guard_v2_address: HPM_POST_CONDITION_GUARD_V2_ADDRESS,
+        }
+    }
+}
+
+/// Pre-signed EIP-712 Safe transaction artifact held exclusively inside `hpm-exec` (Path A).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafePreSignedArtifact {
+    /// Pinned Safe executable (includes `safe`, `tx`, `safe_tx_hash`, and `inner` calls).
+    pub safe_executable: SafeExecutable,
+    /// Owner ECDSA signatures sorted strictly ascending by owner address.
+    pub owner_signatures: Vec<SafeOwnerSignature>,
+    /// Hard exit deadline in Unix seconds.
+    pub deadline: u64,
+    /// Sealed step bounds committing `BoundKind::Recipient` and `BoundKind::Deadline`.
+    pub bounds: Vec<StepBound>,
+}
+
+/// Tier 2 Safe Path B configuration — targeted `ADR-029` `E7106` carve-out (`ADR-030 §3`).
+///
+/// Disabled by default (`enabled: false`). Enforces ALL 4 binding `ADR-030` invariants
+/// fail-closed with [`DiagCode::E7106`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafePinnedModuleConfig {
+    /// Invariant (i): explicit opt-in switch (MUST default to `false`!).
+    pub enabled: bool,
+    /// Expected Gnosis Safe address (`recipient == safe_address`).
+    pub safe_address: Address,
+    /// Invariant (ii): sole permitted Safe Sentinel Exit Module address (must be pinned in
+    /// `ContractRegistry`).
+    pub allowed_module_address: Address,
+    /// Invariant (ii): expected runtime bytecode `keccak256` pinned in `ContractRegistry` and
+    /// verified live on-chain.
+    pub allowed_module_codehash: B256,
+    /// Invariant (ii): expected proxy implementation runtime bytecode `keccak256` when the pinned
+    /// module is a proxy.
+    pub allowed_module_impl_codehash: Option<B256>,
+    /// Invariant (iii): explicit least-privilege `(target, selector)` allowlist for inner actions.
+    pub allowed_targets_and_selectors: BTreeSet<(Address, [u8; 4])>,
+    /// Invariant (iii): mandatory `HpmPostConditionGuardV2` contract address.
+    pub required_guard_v2_address: Address,
+    /// When `true` (default), verifies live runtime bytecode at `required_guard_v2_address`
+    /// matches [`CANONICAL_HPM_POST_CONDITION_GUARD_V2_CODEHASH`].
+    pub verify_guard_v2_live_codehash: bool,
+}
+
+impl SafePinnedModuleConfig {
+    /// Creates a **disabled-by-default** (`enabled: false`) Safe Path B configuration.
+    #[must_use]
+    pub const fn disabled(
+        safe_address: Address,
+        allowed_module_address: Address,
+        allowed_module_codehash: B256,
+    ) -> Self {
+        Self {
+            enabled: false,
+            safe_address,
+            allowed_module_address,
+            allowed_module_codehash,
+            allowed_module_impl_codehash: None,
+            allowed_targets_and_selectors: BTreeSet::new(),
+            required_guard_v2_address: HPM_POST_CONDITION_GUARD_V2_ADDRESS,
+            verify_guard_v2_live_codehash: true,
+        }
+    }
+}
+
+/// Safe Path B module exit payload inspected against all four `ADR-030` invariants.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafeModuleExitArtifact {
+    /// Observed pinned Safe configuration (`modules`, `tx_guard`, `owners`, `threshold`).
+    pub safe: SafePin,
+    /// Target Safe Sentinel Exit Module address invoked by the outer EOA transaction.
+    pub module_address: Address,
+    /// Ordered inner calls executed by the Safe module (must open with `GuardV2` precondition,
+    /// execute only allowlisted `(target, selector)` calls, and close with `GuardV2` post-condition).
+    pub inner_calls: Vec<MultiSendCall>,
+    /// Declared bounds committing `BoundKind::Recipient == safe.address`.
+    pub bounds: Vec<StepBound>,
+}
+
+/// Active custody policy enforced by [`GuardianDaemon`] (`ADR-030 §3`, defaults to Tier 0).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 5-mode ADR-030 custody-tier policy ontology"
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuardianCustodyPolicy {
+    /// Tier 0 default: emits unsigned `SealedExecutable` + `SimulationCertificate` JSON payload
+    /// without touching any signer.
+    UnsignedOnly {
+        /// Optional directory where unsigned JSON exports are written atomically.
+        output_dir: Option<PathBuf>,
+    },
+    /// Tier 1: Makina Caliber pre-committed Merkle leaf + paired accounting verification.
+    MakinaCaliberLeaf(MakinaLeafGuardConfig),
+    /// Tier 2 Safe Path A: rolling owner-pre-signed EIP-712 `SafeTx` (zero modules, `E7106`
+    /// unchanged).
+    SafePreSignedPathA(SafePreSignedConfig),
+    /// Tier 2 Safe Path B: explicitly opted-in, manifest-codehash-pinned Safe Sentinel Exit
+    /// Module (`ADR-030` targeted `E7106` carve-out).
+    SafePinnedModulePathB(SafePinnedModuleConfig),
+    /// Tier 2 EOA: strictly enforces protocol-native `NativeArg` bounds (`E7100` fail-closed
+    /// otherwise).
+    EoaNativeArgOnly,
+}
+
+impl Default for GuardianCustodyPolicy {
+    fn default() -> Self {
+        Self::UnsignedOnly { output_dir: None }
+    }
+}
+
+impl GuardianCustodyPolicy {
+    /// Returns the wire [`GuardianCustodyTier`] corresponding to this policy.
+    #[must_use]
+    pub const fn wire_tier(&self) -> GuardianCustodyTier {
+        match self {
+            Self::UnsignedOnly { .. } => GuardianCustodyTier::Tier0UnsignedWebhook,
+            Self::MakinaCaliberLeaf(_) => GuardianCustodyTier::Tier1MakinaLeaf,
+            Self::SafePreSignedPathA(_) => GuardianCustodyTier::Tier2SafePresigned,
+            Self::SafePinnedModulePathB(_) => GuardianCustodyTier::Tier2SafeModule,
+            Self::EoaNativeArgOnly => GuardianCustodyTier::Tier2EoaGuardian,
+        }
+    }
+}
+
+/// Custody-tier-specific verification artifact attached to a [`RegisteredExitPlan`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed custody artifact ontology matching GuardianCustodyPolicy 1:1"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CustodyExitArtifact {
+    /// Tier 0 unsigned export (no signing credentials or delegation artifact).
+    Unsigned,
+    /// Tier 1 Makina Caliber Merkle leaf proof & optional paired accounting leaf.
+    MakinaLeaf(MakinaCaliberLeafArtifact),
+    /// Tier 2 Safe Path A owner-pre-signed EIP-712 `SafeTx`.
+    SafePreSigned(Box<SafePreSignedArtifact>),
+    /// Tier 2 Safe Path B pinned module exit call bundle.
+    SafePinnedModule(SafeModuleExitArtifact),
+    /// Tier 2 EOA exit verified purely via `outer_executable.bounds` (`NativeArg` required).
+    EoaNativeArg,
+}
+
+mod serde_custody_tier {
+    use hpm_exex_core::GuardianCustodyTier;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde(with) serialize hook requires &GuardianCustodyTier"
+    )]
+    pub(super) fn serialize<S>(tier: &GuardianCustodyTier, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_u8(tier.as_u8())
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<GuardianCustodyTier, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = u8::deserialize(deserializer)?;
+        match raw {
+            0 => Ok(GuardianCustodyTier::Tier0UnsignedWebhook),
+            1 => Ok(GuardianCustodyTier::Tier1MakinaLeaf),
+            2 => Ok(GuardianCustodyTier::Tier2SafePresigned),
+            3 => Ok(GuardianCustodyTier::Tier2SafeModule),
+            4 => Ok(GuardianCustodyTier::Tier2EoaGuardian),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid GuardianCustodyTier discriminant {other}"
+            ))),
+        }
+    }
+}
+
+/// Precondition call fields committed in `hpm-exex-sentinel`'s `HotExitPlan::compute_digest`
+/// (`C2-04`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotExitPreconditionCommitment {
+    /// Target guard/precondition contract address.
+    pub target: Address,
+    /// Optional 4-byte selector committed in the Sentinel precondition call.
+    pub selector: Option<[u8; 4]>,
+    /// Optional raw calldata override bytes.
+    pub raw_calldata_override: Option<Bytes>,
+    /// Dynamic tail argument payloads in order.
+    #[serde(default)]
+    pub dynamic_tail_args: Vec<Bytes>,
+}
+
+/// Single step committed in `hpm-exex-sentinel`'s `HotExitPlan::compute_digest` (`C2-04`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotExitStepCommitment {
+    /// Target contract address.
+    pub target: Address,
+    /// Whether the step is a static read-only check.
+    pub is_static: bool,
+    /// Native ETH value forwarded in wei.
+    pub native_value: U256,
+    /// Exact ABI-encoded calldata bytes.
+    pub calldata: Bytes,
+}
+
+/// Authenticated Sentinel `HotExitPlan` commitment (`C2-04`).
+///
+/// Enables `GuardianDaemon::register_exit_plan` to recompute and verify the exact
+/// `"hpm.dev/v2.1/hot-exit-plan"` digest and bind it to `outer_executable`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotExitPlanCommitment {
+    /// Position key committed by Sentinel (`ProtectionTriggerIntent::position_key`).
+    pub position_key: B256,
+    /// Unwind percentage in basis points (`ProtectionTriggerIntent::unwind_pct_bps`).
+    pub unwind_pct_bps: u16,
+    /// Active custody tier committed in the hot exit plan.
+    #[serde(with = "serde_custody_tier")]
+    pub custody_tier: GuardianCustodyTier,
+    /// Pinned block height matching `plan_block.number`.
+    pub pinned_block_number: u64,
+    /// Pinned block hash matching `plan_block.hash`.
+    pub pinned_block_hash: B256,
+    /// Snapshot generation counter.
+    pub snapshot_generation: u64,
+    /// Exit sink token address.
+    pub exit_sink_asset: Address,
+    /// Expected total gas units.
+    pub expected_gas_units: u64,
+    /// Estimated slippage in base asset units.
+    pub estimated_slippage_base: U256,
+    /// Expected net output in base asset units.
+    pub expected_net_output_base: U256,
+    /// Minimum acceptable output in base asset units.
+    pub min_amount_out_base: U256,
+    /// Whether the Sentinel hot plan declares native argument bounds.
+    pub has_native_arg_bounds: bool,
+    /// Optional `GuardV2` precondition commitment.
+    pub precondition_call: Option<HotExitPreconditionCommitment>,
+    /// Ordered concrete exit steps verified 1:1 against `outer_executable`.
+    pub steps: Vec<HotExitStepCommitment>,
+}
+
+impl HotExitPlanCommitment {
+    /// Recomputes the exact `"hpm.dev/v2.1/hot-exit-plan"` digest matching
+    /// `hpm-exex-sentinel::HotExitPlan::compute_digest` byte-for-byte (`C2-04`).
+    #[must_use]
+    pub fn compute_digest(&self, chain: Chain, holder: Address) -> B256 {
+        let mut w = CanonicalWriter::new(HOT_EXIT_PLAN_DIGEST_DOMAIN);
+        w.write_b256(self.position_key)
+            .write_u16(self.unwind_pct_bps)
+            .write_u64(chain.chain_id().0)
+            .write_address(holder)
+            .write_u8(self.custody_tier.as_u8())
+            .write_u64(self.pinned_block_number)
+            .write_b256(self.pinned_block_hash)
+            .write_u64(self.snapshot_generation)
+            .write_address(self.exit_sink_asset)
+            .write_u64(self.expected_gas_units)
+            .write_u256(self.estimated_slippage_base)
+            .write_u256(self.expected_net_output_base)
+            .write_u256(self.min_amount_out_base)
+            .write_u8(u8::from(self.has_native_arg_bounds));
+
+        if let Some(precond) = &self.precondition_call {
+            w.write_u8(1)
+                .write_address(precond.target)
+                .write_bytes(precond.selector.as_ref().map_or(&[][..], |s| s.as_slice()));
+            if let Some(raw) = &precond.raw_calldata_override {
+                w.write_bytes(raw.as_ref());
+            }
+            w.write_len(precond.dynamic_tail_args.len());
+            for tail in &precond.dynamic_tail_args {
+                w.write_bytes(tail.as_ref());
+            }
+        } else {
+            w.write_u8(0);
+        }
+
+        w.write_len(self.steps.len());
+        for step in &self.steps {
+            w.write_address(step.target)
+                .write_u8(u8::from(step.is_static))
+                .write_u256(step.native_value)
+                .write_bytes(step.calldata.as_ref());
+        }
+
+        w.finalize()
+    }
+}
+
+/// Pre-authorized exit plan registered inside the isolated guardian daemon and referenced by
+/// `(policy_id, exit_plan_digest)` from [`ProtectionTriggerIntent`].
+///
+/// Because Sentinel NEVER sends arbitrary calldata over IPC, the guardian executes ONLY
+/// pre-registered plans whose cryptographic digest and approval commitments authenticate cleanly
+/// via [`validate_registered_exit_plan`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredExitPlan {
+    /// Authorizing `policy "protect"` digest.
+    pub policy_id: B256,
+    /// Pre-committed exit plan digest matching `ProtectionTriggerIntent::exit_plan_digest`.
+    pub exit_plan_digest: B256,
+    /// Holder custody account address.
+    pub holder: Address,
+    /// Target chain.
+    pub chain: Chain,
+    /// Pinned plan block reference used when constructing [`GateCertificate`].
+    pub plan_block: BlockRef,
+    /// Concrete outer executable signed/submitted (or exported unsigned in Tier 0).
+    pub outer_executable: SealedExecutable,
+    /// Plan approval sealing executable ID, gas ceiling, fee ceilings, cancel ceilings, and expiry.
+    pub approval: PlanApproval,
+    /// Baseline simulation certificate emitted alongside [`SealedExecutable`] in Tier 0 exports.
+    pub base_simulation_certificate: SimulationCertificate,
+    /// Custody-tier verification artifact.
+    pub custody_artifact: CustodyExitArtifact,
+    /// Default EIP-1559 gas limit (`<= outer_executable.gas_ceiling`).
+    pub default_gas_limit: u64,
+    /// Default EIP-1559 `maxFeePerGas` in wei (clamped to approval ceiling & base fee).
+    pub default_max_fee_per_gas: u128,
+    /// Default EIP-1559 `maxPriorityFeePerGas` in wei (clamped to `c_bribe_max_wei / gas_limit`).
+    pub default_max_priority_fee_per_gas: u128,
+    /// Optional Sentinel `HotExitPlan` commitment when `exit_plan_digest` was produced by
+    /// `hpm-exex-sentinel::HotExitPlan::compute_digest` (`C2-04`). When `None`, `exit_plan_digest`
+    /// MUST equal [`compute_registered_exit_plan_digest`].
+    #[serde(default)]
+    pub hot_exit_commitment: Option<HotExitPlanCommitment>,
+}
+
+// ============================================================================
+// Canonical Plan & Approval Authentication (`C2-04`)
+// ============================================================================
+
+/// Recomputes the canonical sealed [`ExecutableId`] matching `hpm-lowering::seal::v2`
+/// byte-for-byte (`C2-04`).
+#[must_use]
+pub fn compute_sealed_executable_id(
+    executable: &SealedExecutable,
+    plan_block: &BlockRef,
+) -> ExecutableId {
+    let mut w = match &executable.envelope {
+        Envelope::Eoa(tx) => {
+            let mut w = CanonicalWriter::new(EOA_EXECUTABLE_DOMAIN);
+            executable.chain.write_canonical(&mut w);
+            w.write_address(tx.from)
+                .write_u64(tx.nonce)
+                .write_address(tx.to)
+                .write_u256(tx.value)
+                .write_bytes(&tx.data);
+            w
+        }
+        Envelope::Safe(safe) => {
+            let mut w = CanonicalWriter::new(SAFE_EXECUTABLE_DOMAIN);
+            executable.chain.write_canonical(&mut w);
+            safe.safe.write_canonical(&mut w);
+            w.write_address(safe.submitter);
+            match &safe.tx {
+                SafeTx::Batch { multisend, data } => {
+                    w.write_u8(0).write_address(*multisend).write_bytes(data);
+                }
+                SafeTx::Rejection => {
+                    w.write_u8(1);
+                }
+            }
+            w.write_b256(safe.safe_tx_hash);
+            w.write_len(safe.inner.len());
+            for call in &safe.inner {
+                w.write_address(call.to)
+                    .write_u256(call.value)
+                    .write_bytes(&call.data);
+            }
+            w
+        }
+    };
+    w.write_u64(plan_block.number)
+        .write_b256(plan_block.hash)
+        .write_u64(executable.deadline);
+    w.write_len(executable.bounds.len());
+    for bound in &executable.bounds {
+        write_step_bound_canonical(&mut w, bound);
+    }
+    w.write_len(executable.code_pins.len());
+    for pin in &executable.code_pins {
+        pin.write_canonical(&mut w);
+    }
+    ExecutableId(w.finalize())
+}
+
+/// Recomputes the canonical [`PlanApproval::digest`] ([`RunId`]) matching `hpm-lowering::seal::v2`
+/// byte-for-byte (`C2-04`).
+#[must_use]
+pub fn compute_plan_approval_digest(approval: &PlanApproval) -> RunId {
+    let mut w = CanonicalWriter::new(APPROVAL_DOMAIN);
+    w.write_b256(approval.intent_id.0);
+    w.write_len(approval.executables.len());
+    for executable in &approval.executables {
+        w.write_b256(executable.id.0);
+    }
+    write_fee_ceilings_canonical(&mut w, &approval.fee_ceilings);
+    w.write_len(approval.executables.len());
+    for executable in &approval.executables {
+        w.write_u64(executable.gas_ceiling);
+    }
+    write_fee_ceilings_canonical(&mut w, &approval.cancel_fee_ceilings);
+    w.write_u64(approval.expires_at_unix);
+    RunId(w.finalize())
+}
+
+/// Computes the canonical standalone guardian exit-plan digest (`C2-04`).
+///
+/// Binds policy, chain, holder, plan block, sealed executable, approval, simulation certificate,
+/// custody artifact, and gas/fee defaults under `"hpm.guardian.exit_plan.v1"`.
+#[must_use]
+pub fn compute_registered_exit_plan_digest(plan: &RegisteredExitPlan) -> B256 {
+    let mut w = CanonicalWriter::new(GUARDIAN_EXIT_PLAN_DIGEST_DOMAIN);
+    w.write_b256(plan.policy_id)
+        .write_u64(plan.chain.chain_id().0)
+        .write_address(plan.holder);
+    write_block_ref_canonical(&mut w, &plan.plan_block);
+    let computed_exe_id = compute_sealed_executable_id(&plan.outer_executable, &plan.plan_block);
+    let computed_approval = compute_plan_approval_digest(&plan.approval);
+    w.write_b256(computed_exe_id.0)
+        .write_u16(plan.outer_executable.step)
+        .write_u64(plan.outer_executable.gas_ceiling)
+        .write_b256(computed_approval.0)
+        .write_b256(plan.base_simulation_certificate.approval_digest)
+        .write_u64(plan.base_simulation_certificate.block_ref.number)
+        .write_b256(plan.base_simulation_certificate.block_ref.hash);
+    write_custody_artifact_canonical(&mut w, &plan.custody_artifact);
+    w.write_u64(plan.default_gas_limit)
+        .write_u128(plan.default_max_fee_per_gas)
+        .write_u128(plan.default_max_priority_fee_per_gas);
+    w.finalize()
+}
+
+/// Authenticates every cryptographic commitment inside `plan` before admitting it to
+/// [`GuardianDaemon`] (`C2-04`).
+///
+/// Verifies:
+/// 1. Non-zero `policy_id`, `exit_plan_digest`, `holder`, and consistent `chain`.
+/// 2. `default_gas_limit` in `1..=outer_executable.gas_ceiling` and presence of chain fee ceiling.
+/// 3. `outer_executable.id == compute_sealed_executable_id(&plan.outer_executable, &plan.plan_block)`.
+/// 4. `approval.executables[outer_executable.step]` matches `outer_executable.id` and `gas_ceiling`.
+/// 5. `approval.digest == compute_plan_approval_digest(&plan.approval)`.
+/// 6. `base_simulation_certificate.approval_digest == approval.digest`.
+/// 7. `exit_plan_digest` matches either `hot_exit_commitment.compute_digest(chain, holder)` (with
+///    1:1 step verification against `outer_executable`) or [`compute_registered_exit_plan_digest`].
+///
+/// # Errors
+///
+/// Returns [`GuardianError::IntentMismatch`] (`E9130`) on any invalid or tampered commitment.
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential commitment checks authenticating every field of RegisteredExitPlan"
+)]
+pub fn validate_registered_exit_plan(plan: &RegisteredExitPlan) -> Result<(), GuardianError> {
+    if plan.policy_id.is_zero() {
+        return Err(GuardianError::IntentMismatch(
+            "registered exit plan policy_id must be non-zero".to_owned(),
+        ));
+    }
+    if plan.exit_plan_digest.is_zero() {
+        return Err(GuardianError::IntentMismatch(
+            "registered exit plan exit_plan_digest must be non-zero".to_owned(),
+        ));
+    }
+    if plan.holder.is_zero() {
+        return Err(GuardianError::IntentMismatch(
+            "registered exit plan holder must be non-zero".to_owned(),
+        ));
+    }
+    if plan.plan_block.chain != plan.chain {
+        return Err(GuardianError::IntentMismatch(format!(
+            "plan_block chain {} != plan chain {}",
+            plan.plan_block.chain, plan.chain
+        )));
+    }
+    if plan.outer_executable.chain != plan.chain {
+        return Err(GuardianError::IntentMismatch(format!(
+            "outer_executable chain {} != plan chain {}",
+            plan.outer_executable.chain, plan.chain
+        )));
+    }
+    if plan.default_gas_limit == 0 || plan.default_gas_limit > plan.outer_executable.gas_ceiling {
+        return Err(GuardianError::IntentMismatch(format!(
+            "default_gas_limit {} must be within 1..={}",
+            plan.default_gas_limit, plan.outer_executable.gas_ceiling
+        )));
+    }
+    if !plan.approval.fee_ceilings.contains_key(&plan.chain) {
+        return Err(GuardianError::IntentMismatch(format!(
+            "PlanApproval is missing fee ceiling for {}",
+            plan.chain
+        )));
+    }
+
+    let expected_exe_id = compute_sealed_executable_id(&plan.outer_executable, &plan.plan_block);
+    if plan.outer_executable.id != expected_exe_id {
+        return Err(GuardianError::IntentMismatch(format!(
+            "outer_executable.id {} != canonical digest {expected_exe_id}",
+            plan.outer_executable.id
+        )));
+    }
+
+    let step_idx = usize::from(plan.outer_executable.step);
+    let Some(approved_exe) = plan.approval.executables.get(step_idx) else {
+        return Err(GuardianError::IntentMismatch(format!(
+            "outer_executable.step {step_idx} out of bounds for PlanApproval.executables (len={})",
+            plan.approval.executables.len()
+        )));
+    };
+    if approved_exe.id != plan.outer_executable.id {
+        return Err(GuardianError::IntentMismatch(format!(
+            "PlanApproval.executables[{step_idx}].id {} != outer_executable.id {}",
+            approved_exe.id, plan.outer_executable.id
+        )));
+    }
+    if approved_exe.gas_ceiling != plan.outer_executable.gas_ceiling {
+        return Err(GuardianError::IntentMismatch(format!(
+            "PlanApproval.executables[{step_idx}].gas_ceiling {} != outer_executable.gas_ceiling {}",
+            approved_exe.gas_ceiling, plan.outer_executable.gas_ceiling
+        )));
+    }
+
+    let expected_approval_digest = compute_plan_approval_digest(&plan.approval);
+    if plan.approval.digest != expected_approval_digest {
+        return Err(GuardianError::IntentMismatch(format!(
+            "PlanApproval.digest {} != canonical digest {expected_approval_digest}",
+            plan.approval.digest
+        )));
+    }
+    if plan.base_simulation_certificate.approval_digest != plan.approval.digest.0 {
+        return Err(GuardianError::IntentMismatch(format!(
+            "base_simulation_certificate.approval_digest {} != PlanApproval.digest {}",
+            plan.base_simulation_certificate.approval_digest, plan.approval.digest
+        )));
+    }
+
+    if let Some(commitment) = &plan.hot_exit_commitment {
+        let computed = commitment.compute_digest(plan.chain, plan.holder);
+        if computed != plan.exit_plan_digest {
+            return Err(GuardianError::IntentMismatch(format!(
+                "exit_plan_digest {} != HotExitPlanCommitment digest {computed}",
+                plan.exit_plan_digest
+            )));
+        }
+        if commitment.pinned_block_number != plan.plan_block.number
+            || commitment.pinned_block_hash != plan.plan_block.hash
+        {
+            return Err(GuardianError::IntentMismatch(format!(
+                "HotExitPlanCommitment block ({}, {}) != plan_block ({}, {})",
+                commitment.pinned_block_number,
+                commitment.pinned_block_hash,
+                plan.plan_block.number,
+                plan.plan_block.hash
+            )));
+        }
+        verify_hot_exit_steps_match_executable(commitment, &plan.outer_executable)?;
+    } else {
+        let computed = compute_registered_exit_plan_digest(plan);
+        if computed != plan.exit_plan_digest {
+            return Err(GuardianError::IntentMismatch(format!(
+                "exit_plan_digest {} != canonical registered plan digest {computed}",
+                plan.exit_plan_digest
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_hot_exit_steps_match_executable(
+    commitment: &HotExitPlanCommitment,
+    exe: &SealedExecutable,
+) -> Result<(), GuardianError> {
+    if commitment.steps.is_empty() {
+        return Err(GuardianError::IntentMismatch(
+            "HotExitPlanCommitment must bind at least one execution step".to_owned(),
+        ));
+    }
+    match &exe.envelope {
+        Envelope::Eoa(tx) => {
+            if commitment.steps.len() != 1 {
+                return Err(GuardianError::IntentMismatch(format!(
+                    "EOA HotExitPlanCommitment must have exactly 1 step, found {}",
+                    commitment.steps.len()
+                )));
+            }
+            let Some(step) = commitment.steps.first() else {
+                return Err(GuardianError::IntentMismatch(
+                    "HotExitPlanCommitment missing step 0".to_owned(),
+                ));
+            };
+            if step.is_static
+                || step.target != tx.to
+                || step.native_value != tx.value
+                || step.calldata.as_ref() != tx.data.as_ref()
+            {
+                return Err(GuardianError::IntentMismatch(
+                    "HotExitPlanCommitment step 0 does not match EOA outer_executable (to, value, data)"
+                        .to_owned(),
+                ));
+            }
+        }
+        Envelope::Safe(safe_exec) => {
+            if commitment.steps.len() != safe_exec.inner.len() {
+                return Err(GuardianError::IntentMismatch(format!(
+                    "Safe HotExitPlanCommitment steps ({}) != Safe inner calls ({})",
+                    commitment.steps.len(),
+                    safe_exec.inner.len()
+                )));
+            }
+            for (idx, (step, inner)) in commitment
+                .steps
+                .iter()
+                .zip(safe_exec.inner.iter())
+                .enumerate()
+            {
+                if step.is_static
+                    || step.target != inner.to
+                    || step.native_value != inner.value
+                    || step.calldata.as_ref() != inner.data.as_ref()
+                {
+                    return Err(GuardianError::IntentMismatch(format!(
+                        "Safe HotExitPlanCommitment step {idx} does not match inner call"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_block_ref_canonical(w: &mut CanonicalWriter, block: &BlockRef) {
+    block.chain.write_canonical(w);
+    w.write_u64(block.number)
+        .write_b256(block.hash)
+        .write_b256(block.parent_hash)
+        .write_b256(block.state_root)
+        .write_u64(block.timestamp);
+}
+
+fn write_fee_ceilings_canonical(w: &mut CanonicalWriter, ceilings: &BTreeMap<Chain, FeeCeiling>) {
+    w.write_len(ceilings.len());
+    for (chain, ceiling) in Chain::ALL
+        .iter()
+        .filter_map(|chain| ceilings.get(chain).map(|ceiling| (chain, ceiling)))
+    {
+        chain.write_canonical(w);
+        w.write_u128(ceiling.max_fee_per_gas)
+            .write_u128(ceiling.max_priority_fee_per_gas);
+    }
+}
+
+fn write_step_bound_canonical(w: &mut CanonicalWriter, step_bound: &StepBound) {
+    match &step_bound.bound {
+        BoundKind::MaxSpent { asset, amount } => {
+            w.write_u8(0);
+            asset.write_canonical(w);
+            w.write_u256(*amount);
+        }
+        BoundKind::MinReceived {
+            asset,
+            amount,
+            class,
+        } => {
+            w.write_u8(1);
+            asset.write_canonical(w);
+            let class_tag = match class {
+                YieldClass::Market => 0u8,
+                YieldClass::ProtocolRate => 1u8,
+                YieldClass::Discovered => 2u8,
+            };
+            w.write_u256(*amount).write_u8(class_tag);
+        }
+        BoundKind::Deadline { unix } => {
+            w.write_u8(2).write_u64(*unix);
+        }
+        BoundKind::Recipient { address } => {
+            w.write_u8(3).write_address(*address);
+        }
+        BoundKind::CodeIdentity { address, pin } => {
+            w.write_u8(4).write_address(*address);
+            pin.write_canonical(w);
+        }
+    }
+    match &step_bound.mode {
+        EnforcementMode::BatchGuard { guard_call, check } => {
+            let section_tag = match check.section {
+                GuardSection::Deadline => 0u8,
+                GuardSection::Codehash => 1u8,
+                GuardSection::Beacon => 2u8,
+                GuardSection::BalanceFloor => 3u8,
+                GuardSection::ZeroAllowance => 4u8,
+                GuardSection::MaxSpend => 5u8,
+                GuardSection::BalanceDelta => 6u8,
+                GuardSection::SnapshotMaxSpend => 7u8,
+                GuardSection::SnapshotBalanceDelta => 8u8,
+            };
+            w.write_u8(0)
+                .write_u16(*guard_call)
+                .write_u8(section_tag)
+                .write_u16(check.index);
+        }
+        EnforcementMode::NativeArg { call, path } => {
+            w.write_u8(1).write_u16(*call).write_str(path.as_str());
+        }
+        EnforcementMode::NativeCheck { call, command } => {
+            w.write_u8(2).write_u16(*call).write_u16(*command);
+        }
+        EnforcementMode::Allowance { approval_call } => {
+            w.write_u8(3).write_u16(*approval_call);
+        }
+        EnforcementMode::SimulationGateOnly(reason) => {
+            let reason_tag = match reason {
+                SimOnlyReason::CodeIdentityOnEoa => 0u8,
+                SimOnlyReason::ProxyImplementationSlot => 1u8,
+                SimOnlyReason::NativePrecompile => 2u8,
+                SimOnlyReason::NonTokenReceipt => 3u8,
+                SimOnlyReason::ProtocolRateOnEoa => 4u8,
+                SimOnlyReason::NoDeadlineArg => 5u8,
+            };
+            w.write_u8(4).write_u8(reason_tag);
+        }
+    }
+}
+
+fn write_custody_artifact_canonical(w: &mut CanonicalWriter, artifact: &CustodyExitArtifact) {
+    match artifact {
+        CustodyExitArtifact::Unsigned => {
+            w.write_u8(0);
+        }
+        CustodyExitArtifact::MakinaLeaf(leaf) => {
+            let dialect_tag = match leaf.dialect {
+                MakinaDialect::MediciV1 => 0u8,
+                MakinaDialect::MakinaCoreV2 => 1u8,
+                MakinaDialect::MakinaX => 2u8,
+            };
+            w.write_u8(1)
+                .write_u8(dialect_tag)
+                .write_address(leaf.caliber_address)
+                .write_u128(leaf.checked_bitmap);
+            w.write_len(leaf.commands.len());
+            for cmd in &leaf.commands {
+                w.write_b256(*cmd);
+            }
+            w.write_len(leaf.state.len());
+            for slot in &leaf.state {
+                w.write_bytes(slot.as_ref());
+            }
+            w.write_len(leaf.merkle_proof.len());
+            for node in &leaf.merkle_proof {
+                w.write_b256(*node);
+            }
+            if let Ok(encoded) = encode_makina_caliber_calldata(leaf) {
+                w.write_u8(1).write_bytes(encoded.as_ref());
+            } else {
+                w.write_u8(0);
+            }
+        }
+        CustodyExitArtifact::SafePreSigned(presigned) => {
+            w.write_u8(2);
+            presigned.safe_executable.safe.write_canonical(w);
+            w.write_address(presigned.safe_executable.submitter)
+                .write_b256(presigned.safe_executable.safe_tx_hash)
+                .write_u64(presigned.deadline);
+            w.write_len(presigned.owner_signatures.len());
+            for sig in &presigned.owner_signatures {
+                w.write_address(sig.owner)
+                    .write_bytes(&sig.signature.as_bytes());
+            }
+            w.write_len(presigned.bounds.len());
+            for bound in &presigned.bounds {
+                write_step_bound_canonical(w, bound);
+            }
+        }
+        CustodyExitArtifact::SafePinnedModule(module) => {
+            w.write_u8(3);
+            module.safe.write_canonical(w);
+            w.write_address(module.module_address);
+            w.write_len(module.inner_calls.len());
+            for call in &module.inner_calls {
+                w.write_address(call.to)
+                    .write_u256(call.value)
+                    .write_bytes(call.data.as_ref());
+            }
+            w.write_len(module.bounds.len());
+            for bound in &module.bounds {
+                write_step_bound_canonical(w, bound);
+            }
+        }
+        CustodyExitArtifact::EoaNativeArg => {
+            w.write_u8(4);
+        }
+    }
+}
+
+// ============================================================================
+// Canonical Exact Outer Calldata Encoders (`C2-05`)
+// ============================================================================
+
+fn copy_slice<T: Copy>(slice: &[T]) -> Vec<T> {
+    slice.to_vec()
+}
+
+/// Encodes the exact outer Caliber transaction calldata corresponding to a verified
+/// [`MakinaCaliberLeafArtifact`] (`C2-05`).
+///
+/// # Errors
+///
+/// Returns [`GuardianError::MakinaLeafInvalid`] (`E5015`) if a `MakinaCoreV2` / `MakinaX` artifact
+/// lacks [`MakinaCaliberDispatch`] metadata.
+pub fn encode_makina_caliber_calldata(
+    artifact: &MakinaCaliberLeafArtifact,
+) -> Result<AlloyBytes, GuardianError> {
+    let commands: Vec<B256> = copy_slice(&artifact.commands);
+    let state: Vec<AlloyBytes> = artifact
+        .state
+        .iter()
+        .map(|slot| AlloyBytes::from(Bytes::clone(slot)))
+        .collect();
+    let merkle_proof: Vec<B256> = copy_slice(&artifact.merkle_proof);
+
+    match artifact.dialect {
+        MakinaDialect::MediciV1 => {
+            let call = executeAndReturnData11818653Call {
+                commands,
+                state,
+                bitmap: artifact.checked_bitmap,
+                proof: merkle_proof,
+            };
+            Ok(AlloyBytes::from(call.abi_encode()))
+        }
+        MakinaDialect::MakinaCoreV2 | MakinaDialect::MakinaX => {
+            let Some(dispatch) = artifact.dispatch.as_ref() else {
+                return Err(GuardianError::MakinaLeafInvalid(
+                    "MakinaCoreV2/MakinaX artifact requires MakinaCaliberDispatch metadata"
+                        .to_owned(),
+                ));
+            };
+            let primary = GuardianCaliberInstruction {
+                positionId: dispatch.position_id,
+                isDebt: dispatch.is_debt,
+                groupId: dispatch.group_id,
+                instructionType: dispatch.entrypoint.instruction_type(),
+                affectedTokens: copy_slice(&dispatch.affected_tokens),
+                positionTokens: copy_slice(&dispatch.position_tokens),
+                commands,
+                state,
+                stateBitmap: artifact.checked_bitmap,
+                merkleProof: merkle_proof,
+            };
+            let encoded = match &dispatch.entrypoint {
+                MakinaCaliberEntrypoint::ManagePosition { paired_accounting } => {
+                    let acct = paired_accounting.as_deref().map_or_else(
+                        GuardianCaliberInstruction::default,
+                        |paired| GuardianCaliberInstruction {
+                            positionId: dispatch.position_id,
+                            isDebt: dispatch.is_debt,
+                            groupId: paired.group_id,
+                            instructionType: MakinaCaliberEntrypoint::AccountForPosition
+                                .instruction_type(),
+                            affectedTokens: copy_slice(&paired.affected_tokens),
+                            positionTokens: copy_slice(&paired.position_tokens),
+                            commands: copy_slice(&paired.commands),
+                            state: paired
+                                .state
+                                .iter()
+                                .map(|slot| AlloyBytes::from(Bytes::clone(slot)))
+                                .collect(),
+                            stateBitmap: paired.state_bitmap,
+                            merkleProof: copy_slice(&paired.merkle_proof),
+                        },
+                    );
+                    managePositionCall {
+                        mgmtInstruction: primary,
+                        acctInstruction: acct,
+                    }
+                    .abi_encode()
+                }
+                MakinaCaliberEntrypoint::AccountForPosition => accountForPositionCall {
+                    instruction: primary,
+                }
+                .abi_encode(),
+                MakinaCaliberEntrypoint::Harvest { swap_orders } => {
+                    let orders: Vec<GuardianCaliberSwapOrder> = swap_orders
+                        .iter()
+                        .map(|order| GuardianCaliberSwapOrder {
+                            swapperId: order.swapper_id,
+                            data: AlloyBytes::from(Bytes::clone(&order.data)),
+                            inputToken: order.input_token,
+                            outputToken: order.output_token,
+                            inputAmount: order.input_amount,
+                            minOutputAmount: order.min_output_amount,
+                        })
+                        .collect();
+                    harvestCall {
+                        instruction: primary,
+                        swapOrders: orders,
+                    }
+                    .abi_encode()
+                }
+            };
+            Ok(AlloyBytes::from(encoded))
+        }
+    }
+}
+
+/// Encodes ordered [`MultiSendCall`] entries into canonical Gnosis Safe `MultiSendCallOnly`
+/// `multiSend(bytes)` calldata (`0x8d80ff0a`, `C2-05`, `C2-19`).
+#[must_use]
+pub fn encode_safe_multisend_calldata(calls: &[MultiSendCall]) -> AlloyBytes {
+    let mut total_packed: usize = 0;
+    for call in calls {
+        total_packed = total_packed
+            .saturating_add(85)
+            .saturating_add(call.data.len());
+    }
+    let mut packed = Vec::with_capacity(total_packed);
+    for call in calls {
+        // MultiSendCallOnly strictly encodes operation = 0 (CALL).
+        packed.push(0u8);
+        packed.extend_from_slice(call.to.as_slice());
+        packed.extend_from_slice(&call.value.to_be_bytes::<32>());
+        packed.extend_from_slice(&U256::from(call.data.len()).to_be_bytes::<32>());
+        packed.extend_from_slice(call.data.as_ref());
+    }
+    AlloyBytes::from(
+        multiSendCall {
+            transactions: AlloyBytes::from(packed),
+        }
+        .abi_encode(),
+    )
+}
+
+/// Encodes the exact Gnosis Safe `execTransaction(...)` calldata (`0x6a761202`) for a verified
+/// Path A [`SafePreSignedArtifact`] (`C2-05`).
+///
+/// # Errors
+///
+/// Returns [`GuardianError::SafeModuleOrGuardPolicy`] (`E7106`) if `artifact.safe_executable.tx`
+/// is [`SafeTx::Rejection`] (`C2-18`).
+pub fn encode_safe_exec_transaction_calldata(
+    artifact: &SafePreSignedArtifact,
+) -> Result<AlloyBytes, GuardianError> {
+    let (to, data, operation): (Address, AlloyBytes, u8) = match &artifact.safe_executable.tx {
+        SafeTx::Batch { multisend, data } => {
+            (*multisend, AlloyBytes::from(Bytes::clone(&data.0)), 1)
+        }
+        SafeTx::Rejection => {
+            return Err(GuardianError::SafeModuleOrGuardPolicy(
+                "Safe Path A prohibits SafeTx::Rejection nonce-burn transactions as protection exits (E7106)"
+                    .to_owned(),
+            ));
+        }
+    };
+    let mut packed_sigs = Vec::with_capacity(artifact.owner_signatures.len().saturating_mul(65));
+    for entry in &artifact.owner_signatures {
+        packed_sigs.extend_from_slice(&entry.signature.r().to_be_bytes::<32>());
+        packed_sigs.extend_from_slice(&entry.signature.s().to_be_bytes::<32>());
+        packed_sigs.push(if entry.signature.v() { 28u8 } else { 27u8 });
+    }
+    let encoded = execTransactionCall {
+        to,
+        value: U256::ZERO,
+        data,
+        operation,
+        safeTxGas: U256::ZERO,
+        baseGas: U256::ZERO,
+        gasPrice: U256::ZERO,
+        gasToken: Address::ZERO,
+        refundReceiver: Address::ZERO,
+        signatures: AlloyBytes::from(packed_sigs),
+    }
+    .abi_encode();
+    Ok(AlloyBytes::from(encoded))
+}
+
+/// Encodes the exact outer Safe Sentinel Exit Module `executeProtectionExit(address,(address,uint256,bytes)[])`
+/// calldata matching `artifact` (`C2-05`).
+#[must_use]
+pub fn encode_safe_module_exit_calldata(artifact: &SafeModuleExitArtifact) -> AlloyBytes {
+    let calls: Vec<SafeModuleExitCall> = artifact
+        .inner_calls
+        .iter()
+        .map(|call| SafeModuleExitCall {
+            to: call.to,
+            value: call.value,
+            data: AlloyBytes::from(Bytes::clone(&call.data.0)),
+        })
+        .collect();
+    AlloyBytes::from(
+        executeProtectionExitCall {
+            safe: artifact.safe.address,
+            calls,
+        }
+        .abi_encode(),
+    )
+}
+
+// ============================================================================
+// Pure Custody-Tier Verification Functions
+// ============================================================================
+
+/// Returns `true` iff `selector` is an allowlisted `HpmPostConditionGuardV2` precondition
+/// function selector.
+#[must_use]
+pub fn is_guard_v2_precondition_selector(selector: [u8; 4]) -> bool {
+    GUARD_V2_PRECONDITION_SELECTORS.contains(&selector)
+}
+
+/// Returns `true` iff `selector` is an allowlisted `HpmPostConditionGuardV2` post-condition
+/// function selector.
+#[must_use]
+pub fn is_guard_v2_postcondition_selector(selector: [u8; 4]) -> bool {
+    GUARD_V2_POSTCONDITION_SELECTORS.contains(&selector)
+}
+
+fn call_selector(data: &[u8]) -> Option<[u8; 4]> {
+    let head = data.get(..4)?;
+    head.try_into().ok()
+}
+
+/// Computes the canonical EIP-712 Safe v1.4.1 `safeTxHash` matching `hpm-lowering` byte-for-byte
+/// using zero-allocation streaming `Keccak256` (`#18`, `#91`).
+#[must_use]
+pub fn compute_safe_eip712_tx_hash(chain: Chain, safe: &SafePin, tx: &SafeTx) -> B256 {
+    let mut domain_hasher = Keccak256::new();
+    domain_hasher.update(SAFE_DOMAIN_SEPARATOR_TYPEHASH.as_slice());
+    domain_hasher.update([0u8; 24]);
+    domain_hasher.update(chain.chain_id().0.to_be_bytes());
+    domain_hasher.update([0u8; 12]);
+    domain_hasher.update(safe.address.as_slice());
+    let domain = domain_hasher.finalize();
+
+    let (to, data, operation): (Address, &[u8], u8) = match tx {
+        SafeTx::Batch { multisend, data } => (*multisend, data.as_ref(), 1),
+        SafeTx::Rejection => (safe.address, &[], 0),
+    };
+    let data_hash = keccak256(data);
+    let mut struct_hasher = Keccak256::new();
+    struct_hasher.update(SAFE_TX_TYPEHASH.as_slice());
+    struct_hasher.update([0u8; 12]);
+    struct_hasher.update(to.as_slice());
+    struct_hasher.update([0u8; 32]); // value = 0
+    struct_hasher.update(data_hash.as_slice());
+    struct_hasher.update([0u8; 31]);
+    struct_hasher.update([operation]);
+    struct_hasher.update([0u8; 32]); // safeTxGas = 0
+    struct_hasher.update([0u8; 32]); // baseGas = 0
+    struct_hasher.update([0u8; 32]); // gasPrice = 0
+    struct_hasher.update([0u8; 32]); // gasToken = Address::ZERO
+    struct_hasher.update([0u8; 32]); // refundReceiver = Address::ZERO
+    struct_hasher.update(safe.nonce.to_be_bytes::<32>());
+    let struct_hash = struct_hasher.finalize();
+
+    let mut digest_hasher = Keccak256::new();
+    digest_hasher.update([0x19u8, 0x01u8]);
+    digest_hasher.update(domain.as_slice());
+    digest_hasher.update(struct_hash.as_slice());
+    digest_hasher.finalize()
+}
+
+fn compute_makina_commands_hash(commands: &[B256]) -> B256 {
+    let mut hasher = Keccak256::new();
+    for cmd in commands {
+        hasher.update(cmd.as_slice());
+    }
+    hasher.finalize()
+}
+
+fn compute_packed_address_hash(tokens: &[Address]) -> B256 {
+    let mut hasher = Keccak256::new();
+    for token in tokens {
+        hasher.update([0u8; 12]);
+        hasher.update(token.as_slice());
+    }
+    hasher.finalize()
+}
+
+fn compute_medici_state_hash(state: &[Bytes], checked_bitmap: u128) -> Result<B256, GuardianError> {
+    if state.len() > MAKINA_MAX_STATE_SLOTS {
+        return Err(GuardianError::MakinaLeafInvalid(format!(
+            "Makina state slot count {} exceeds {MAKINA_MAX_STATE_SLOTS}",
+            state.len()
+        )));
+    }
+    if checked_bitmap == 0 {
+        return Ok(B256::ZERO);
+    }
+    let mut hasher = Keccak256::new();
+    for (idx, slot) in state.iter().enumerate() {
+        let idx_u32 = u32::try_from(idx).map_err(|_| {
+            GuardianError::MakinaLeafInvalid("Makina state slot index overflow".to_owned())
+        })?;
+        let shift = 127u32.checked_sub(idx_u32).ok_or_else(|| {
+            GuardianError::MakinaLeafInvalid("Makina state slot index >= 127".to_owned())
+        })?;
+        if (checked_bitmap & (1u128 << shift)) != 0 {
+            hasher.update(slot.as_ref());
+        }
+    }
+    Ok(hasher.finalize())
+}
+
+fn compute_caliber_state_hash(
+    state: &[Bytes],
+    checked_bitmap: u128,
+) -> Result<B256, GuardianError> {
+    if state.len() > MAKINA_MAX_STATE_SLOTS {
+        return Err(GuardianError::MakinaLeafInvalid(format!(
+            "Makina state slot count {} exceeds {MAKINA_MAX_STATE_SLOTS}",
+            state.len()
+        )));
+    }
+    if checked_bitmap == 0 {
+        return Ok(B256::ZERO);
+    }
+    let mut hasher = Keccak256::new();
+    for (idx, slot) in state.iter().enumerate() {
+        let idx_u32 = u32::try_from(idx).map_err(|_| {
+            GuardianError::MakinaLeafInvalid("Makina state slot index overflow".to_owned())
+        })?;
+        let shift = 127u32.checked_sub(idx_u32).ok_or_else(|| {
+            GuardianError::MakinaLeafInvalid("Makina state slot index >= 127".to_owned())
+        })?;
+        if (checked_bitmap & (1u128 << shift)) != 0 {
+            let slot_hash = keccak256(slot);
+            hasher.update(slot_hash.as_slice());
+        }
+    }
+    Ok(hasher.finalize())
+}
+
+/// Computes the exact `MediciV1` single-hashed Merkle leaf (`Caliber` v1).
+///
+/// # Errors
+///
+/// Returns [`GuardianError::MakinaLeafInvalid`] (`E5015`) if `state.len() > 127`.
+pub fn compute_guardian_medici_v1_leaf(
+    commands: &[B256],
+    state: &[Bytes],
+    checked_bitmap: u128,
+) -> Result<B256, GuardianError> {
+    let commands_hash = compute_makina_commands_hash(commands);
+    let state_hash = compute_medici_state_hash(state, checked_bitmap)?;
+    let mut preimage = [0u8; 96];
+    if let Some(dst) = preimage.get_mut(0..32) {
+        dst.copy_from_slice(commands_hash.as_slice());
+    }
+    if let Some(dst) = preimage.get_mut(32..64) {
+        dst.copy_from_slice(state_hash.as_slice());
+    }
+    if let Some(dst) = preimage.get_mut(80..96) {
+        dst.copy_from_slice(&checked_bitmap.to_be_bytes());
+    }
+    Ok(keccak256(preimage))
+}
+
+/// Asset vs debt side selector for Makina Caliber v2 / `MakinaX` leaf hashing.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed Makina Caliber asset vs debt position side ontology"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MakinaPositionSide {
+    /// Positive collateral/LP/vault asset position (`isDebt = false`).
+    Asset,
+    /// Borrowed debt liability position (`isDebt = true`).
+    Debt,
+}
+
+impl MakinaPositionSide {
+    /// Returns `true` iff this side represents a debt liability position.
+    #[must_use]
+    pub const fn is_debt(self) -> bool {
+        matches!(self, Self::Debt)
+    }
+}
+
+/// Computes the exact `MakinaCoreV2` (`Caliber.sol:878-895`) / `MakinaX`
+/// (`WeirollComponent.sol:260-285`) `OpenZeppelin` double-hashed Merkle leaf.
+///
+/// # Errors
+///
+/// Returns [`GuardianError::MakinaLeafInvalid`] (`E5015`) if `state.len() > 127`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors all fields of ICaliber.Instruction cleanly"
+)]
+pub fn compute_guardian_caliber_v2_leaf(
+    position_id: U256,
+    side: MakinaPositionSide,
+    group_id: U256,
+    instruction_type: u8,
+    affected_tokens: &[Address],
+    position_tokens: &[Address],
+    commands: &[B256],
+    state: &[Bytes],
+    checked_bitmap: u128,
+) -> Result<B256, GuardianError> {
+    let commands_hash = compute_makina_commands_hash(commands);
+    let state_hash = compute_caliber_state_hash(state, checked_bitmap)?;
+    let affected_tokens_hash = compute_packed_address_hash(affected_tokens);
+    let position_tokens_hash = compute_packed_address_hash(position_tokens);
+
+    // Stream the exact 9-word static ABI encoding (`Caliber.sol:878-895` /
+    // `WeirollComponent.sol:260-285`) with zero heap allocations (`#18`, `#91`).
+    let mut hasher = Keccak256::new();
+    hasher.update(commands_hash.as_slice());
+    hasher.update(state_hash.as_slice());
+    hasher.update([0u8; 16]);
+    hasher.update(checked_bitmap.to_be_bytes());
+    hasher.update(position_id.to_be_bytes::<32>());
+    hasher.update([0u8; 31]);
+    hasher.update([u8::from(matches!(side, MakinaPositionSide::Debt))]);
+    hasher.update(group_id.to_be_bytes::<32>());
+    hasher.update(affected_tokens_hash.as_slice());
+    hasher.update(position_tokens_hash.as_slice());
+    hasher.update([0u8; 31]);
+    hasher.update([instruction_type]);
+    let inner_hash = hasher.finalize();
+    Ok(keccak256(inner_hash.as_slice()))
+}
+
+/// Verifies a Tier 1 Makina Caliber Merkle leaf artifact, its paired accounting instruction, AND
+/// byte-exact outer transaction calldata & value against `config` (`ADR-030 §3`, `C2-05`).
+///
+/// # Errors
+///
+/// Returns [`GuardianError::MakinaLeafInvalid`] (`E5015`) if the Caliber address/dialect
+/// disagrees, outer calldata or native value does not match the verified leaf instruction, the
+/// Merkle proof does not reconstruct `config.active_merkle_root`, or required paired accounting
+/// fails verification.
+pub fn verify_makina_caliber_leaf(
+    config: &MakinaLeafGuardConfig,
+    artifact: &MakinaCaliberLeafArtifact,
+    outer_executable: &SealedExecutable,
+) -> Result<B256, GuardianError> {
+    if config.active_merkle_root.is_zero() {
+        return Err(GuardianError::MakinaLeafInvalid(
+            "active Makina Caliber Merkle root must be non-zero".to_owned(),
+        ));
+    }
+    if artifact.caliber_address != config.caliber_address {
+        return Err(GuardianError::MakinaLeafInvalid(format!(
+            "artifact caliber {} != configured {}",
+            artifact.caliber_address, config.caliber_address
+        )));
+    }
+    if artifact.dialect != config.dialect {
+        return Err(GuardianError::MakinaLeafInvalid(format!(
+            "artifact dialect {:?} != configured {:?}",
+            artifact.dialect, config.dialect
+        )));
+    }
+    if artifact.commands.is_empty() {
+        return Err(GuardianError::MakinaLeafInvalid(
+            "Makina Caliber instruction commands must be non-empty".to_owned(),
+        ));
+    }
+    let outer_tx = eoa_tx(outer_executable)?;
+    if outer_tx.to != config.caliber_address {
+        return Err(GuardianError::MakinaLeafInvalid(format!(
+            "outer transaction target {} != pinned Caliber {}",
+            outer_tx.to, config.caliber_address
+        )));
+    }
+    // `C2-05`: Caliber executor entrypoints are non-payable and MUST carry the exact ABI-encoded
+    // calldata matching the verified Merkle leaf artifact.
+    if !outer_tx.value.is_zero() {
+        return Err(GuardianError::MakinaLeafInvalid(format!(
+            "Makina Caliber outer transaction value {} must be 0",
+            outer_tx.value
+        )));
+    }
+    let expected_calldata = encode_makina_caliber_calldata(artifact)?;
+    if outer_tx.data != expected_calldata {
+        return Err(GuardianError::MakinaLeafInvalid(
+            "outer transaction calldata does not match verified Makina Caliber Merkle leaf ABI encoding"
+                .to_owned(),
+        ));
+    }
+
+    let primary_leaf = match artifact.dialect {
+        MakinaDialect::MediciV1 => compute_guardian_medici_v1_leaf(
+            &artifact.commands,
+            &artifact.state,
+            artifact.checked_bitmap,
+        )?,
+        MakinaDialect::MakinaCoreV2 | MakinaDialect::MakinaX => {
+            let Some(dispatch) = artifact.dispatch.as_ref() else {
+                return Err(GuardianError::MakinaLeafInvalid(
+                    "MakinaCoreV2/MakinaX artifact requires MakinaCaliberDispatch metadata"
+                        .to_owned(),
+                ));
+            };
+            if !config.allowed_position_ids.is_empty()
+                && !config.allowed_position_ids.contains(&dispatch.position_id)
+            {
+                return Err(GuardianError::MakinaLeafInvalid(format!(
+                    "Makina position_id {} is not in guardian allowlist",
+                    dispatch.position_id
+                )));
+            }
+            let side = if dispatch.is_debt {
+                MakinaPositionSide::Debt
+            } else {
+                MakinaPositionSide::Asset
+            };
+            let leaf = compute_guardian_caliber_v2_leaf(
+                dispatch.position_id,
+                side,
+                dispatch.group_id,
+                dispatch.entrypoint.instruction_type(),
+                &dispatch.affected_tokens,
+                &dispatch.position_tokens,
+                &artifact.commands,
+                &artifact.state,
+                artifact.checked_bitmap,
+            )?;
+
+            if let MakinaCaliberEntrypoint::ManagePosition { paired_accounting } =
+                &dispatch.entrypoint
+            {
+                verify_makina_paired_accounting(config, dispatch, paired_accounting.as_deref())?;
+            }
+            leaf
+        }
+    };
+
+    if !verify_merkle_proof(
+        primary_leaf,
+        &artifact.merkle_proof,
+        config.active_merkle_root,
+    ) {
+        return Err(GuardianError::MakinaLeafInvalid(format!(
+            "primary Makina leaf {primary_leaf} failed Merkle proof verification against root {}",
+            config.active_merkle_root
+        )));
+    }
+
+    Ok(primary_leaf)
+}
+
+fn verify_makina_paired_accounting(
+    config: &MakinaLeafGuardConfig,
+    dispatch: &MakinaCaliberDispatch,
+    paired_accounting: Option<&MakinaAccountingDispatch>,
+) -> Result<(), GuardianError> {
+    let Some(acct) = paired_accounting else {
+        if config.require_paired_accounting {
+            return Err(GuardianError::MakinaLeafInvalid(
+                "ManagePosition exit requires paired accounting instruction under active Merkle root"
+                    .to_owned(),
+            ));
+        }
+        return Ok(());
+    };
+    if acct.commands.is_empty() {
+        return Err(GuardianError::MakinaLeafInvalid(
+            "paired Makina accounting instruction commands must be non-empty".to_owned(),
+        ));
+    }
+    if !acct.state.is_empty() && acct.state_bitmap == 0 {
+        return Err(GuardianError::MakinaLeafInvalid(
+            "paired Makina accounting instruction has unchecked state slots (bitmap == 0)"
+                .to_owned(),
+        ));
+    }
+    let side = if dispatch.is_debt {
+        MakinaPositionSide::Debt
+    } else {
+        MakinaPositionSide::Asset
+    };
+    let acct_leaf = compute_guardian_caliber_v2_leaf(
+        dispatch.position_id,
+        side,
+        acct.group_id,
+        MakinaCaliberEntrypoint::AccountForPosition.instruction_type(),
+        &acct.affected_tokens,
+        &acct.position_tokens,
+        &acct.commands,
+        &acct.state,
+        acct.state_bitmap,
+    )?;
+    if !verify_merkle_proof(acct_leaf, &acct.merkle_proof, config.active_merkle_root) {
+        return Err(GuardianError::MakinaLeafInvalid(format!(
+            "paired Makina accounting leaf {acct_leaf} failed Merkle proof verification against root {}",
+            config.active_merkle_root
+        )));
+    }
+    Ok(())
+}
+
+fn address_from_storage_word(word: U256, context: &str) -> Result<Address, GuardianError> {
+    let raw: [u8; 32] = word.to_be_bytes();
+    let Some(high) = raw.get(0..12) else {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "invalid 32-byte word while decoding {context} (E7106)"
+        )));
+    };
+    if high.iter().any(|&b| b != 0) {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "non-canonical upper bits in storage word for {context} (E7106)"
+        )));
+    }
+    let Some(low) = raw.get(12..32) else {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "invalid address slice while decoding {context} (E7106)"
+        )));
+    };
+    Ok(Address::from_slice(low))
+}
+
+fn safe_modules_mapping_slot(cursor: Address) -> U256 {
+    let mut preimage = [0u8; 64];
+    if let Some(dst) = preimage.get_mut(12..32) {
+        dst.copy_from_slice(cursor.as_slice());
+    }
+    if let Some(dst) = preimage.get_mut(63) {
+        *dst = 1u8; // Gnosis Safe ModuleManager `modules` mapping slot = 1
+    }
+    U256::from_be_bytes(keccak256(preimage).0)
+}
+
+fn read_live_safe_modules_and_guard<S: SimStateRead>(
+    live_state: &S,
+    chain: Chain,
+    safe_address: Address,
+) -> Result<(BTreeSet<Address>, Address), GuardianError> {
+    // Confirm the Safe contract itself has deployed runtime code on the pinned replay state.
+    let _ = read_live_runtime_codehash(live_state, safe_address)?;
+
+    // Read live Gnosis Safe transaction guard from `keccak256("guard_manager.guard.address")`.
+    let guard_word = live_state
+        .storage_at(safe_address, U256::from_be_bytes(SAFE_GUARD_STORAGE_SLOT.0))
+        .map_err(|err| {
+            GuardianError::SafeModuleOrGuardPolicy(format!(
+                "failed reading live Safe tx_guard storage slot for {safe_address}: {err} (E7106)"
+            ))
+        })?;
+    let live_tx_guard = address_from_storage_word(guard_word, "Safe tx_guard")?;
+
+    // Walk Gnosis Safe `ModuleManager.modules` linked list from `SENTINEL_MODULES (0x1)`.
+    let mut live_modules = BTreeSet::new();
+    let mut cursor = SAFE_SENTINEL_MODULES;
+    let mut terminated = false;
+    for _ in 0..MAX_SAFE_MODULE_LIST_HOPS {
+        let slot = safe_modules_mapping_slot(cursor);
+        let word = live_state.storage_at(safe_address, slot).map_err(|err| {
+            GuardianError::SafeModuleOrGuardPolicy(format!(
+                "failed reading live Safe modules slot for {safe_address} (cursor {cursor}): {err} (E7106)"
+            ))
+        })?;
+        let next = address_from_storage_word(word, "Safe module linked-list pointer")?;
+        if next.is_zero() || next == SAFE_SENTINEL_MODULES {
+            terminated = true;
+            break;
+        }
+        if !live_modules.insert(next) {
+            return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                "cycle detected in live Safe modules linked list for {safe_address} at {next} (E7106)"
+            )));
+        }
+        cursor = next;
+    }
+    if !terminated {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "live Safe modules list for {safe_address} exceeded {MAX_SAFE_MODULE_LIST_HOPS} entries (E7106)"
+        )));
+    }
+
+    // Cross-check `getModulesPaginated(SENTINEL, 16)` whenever the Safe contract responds with
+    // non-empty ABI return data.
+    if let Ok(sim) = build_view_chain_simulator_for_chain(chain) {
+        let call_bytes = getModulesPaginatedCall {
+            start: SAFE_SENTINEL_MODULES,
+            pageSize: U256::from(16u64),
+        }
+        .abi_encode();
+        let mut session = Evm2ReplaySession::new(sim, live_state);
+        if let Ok(output) = session.static_view_bytes(safe_address, &call_bytes)
+            && !output.is_empty()
+        {
+            let decoded = getModulesPaginatedCall::abi_decode_returns(&output).map_err(|err| {
+                GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "Safe {safe_address} getModulesPaginated returned invalid ABI data: {err} (E7106)"
+                ))
+            })?;
+            if !decoded.next.is_zero() && decoded.next != SAFE_SENTINEL_MODULES {
+                return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "Safe {safe_address} has more than one page of live enabled modules (E7106)"
+                )));
+            }
+            let view_modules: BTreeSet<Address> = decoded.array.into_iter().collect();
+            if view_modules != live_modules {
+                return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "Safe {safe_address} live getModulesPaginated {view_modules:?} disagrees with storage module list {live_modules:?} (E7106)"
+                )));
+            }
+        }
+    }
+
+    Ok((live_modules, live_tx_guard))
+}
+
+fn verify_live_guard_v2_codehash<S: SimStateRead>(
+    live_state: &S,
+    guard_v2_address: Address,
+) -> Result<(), GuardianError> {
+    let guard_live_hash = read_live_runtime_codehash(live_state, guard_v2_address)?;
+    if guard_live_hash != CANONICAL_HPM_POST_CONDITION_GUARD_V2_CODEHASH {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "HpmPostConditionGuardV2 at {guard_v2_address} live codehash {guard_live_hash} != canonical {CANONICAL_HPM_POST_CONDITION_GUARD_V2_CODEHASH} (E7106)"
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies a Tier 2 Safe Path A owner-pre-signed EIP-712 `SafeTx` (`ADR-030 §3`).
+///
+/// Validates against live pinned replay state (`C2-05`, `C2-08`, `C2-09`, `C2-18`); zero Safe
+/// modules are permitted, preserving `ADR-029` `E7106` unchanged.
+///
+/// # Errors
+///
+/// Returns:
+/// - [`GuardianError::SafeModuleOrGuardPolicy`] (`E7106`) if `SafeTx::Rejection` is used, if any
+///   static OR live Safe module or transaction guard is enabled, if `safe.address != config.expected_safe`,
+///   if outer calldata or value mismatches `execTransaction(...)`, if `recipient != safe`, if
+///   `HpmPostConditionGuardV2` precondition/post-condition calls are missing, or if `GuardV2` is
+///   not deployed with its canonical runtime codehash in `live_state`.
+/// - [`GuardianError::SafeSignatureInvalid`] (`E8106`) if `safe_tx_hash` mismatches, threshold is
+///   unmet, owner signatures are unsorted/duplicated/non-owners, or ECDSA recovery fails.
+/// - [`GuardianError::IntentExpired`] (`E9130`) if `artifact.deadline <= now_unix_secs`.
+pub fn verify_safe_presigned_path_a<S: SimStateRead>(
+    config: &SafePreSignedConfig,
+    chain: Chain,
+    live_state: &S,
+    artifact: &SafePreSignedArtifact,
+    outer_executable: &SealedExecutable,
+    now_unix_secs: u64,
+) -> Result<B256, GuardianError> {
+    let safe = &artifact.safe_executable.safe;
+    if safe.address != config.expected_safe {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe Path A address {} != expected {}",
+            safe.address, config.expected_safe
+        )));
+    }
+    if !safe.modules.is_empty() {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe Path A prohibits enabled Safe modules (found {} modules; ADR-029 E7106)",
+            safe.modules.len()
+        )));
+    }
+    if !safe.tx_guard.is_zero() {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe Path A prohibits unpinned Safe tx_guard {} (ADR-029 E7106)",
+            safe.tx_guard
+        )));
+    }
+    // `C2-18`: SafeTx::Rejection nonce-burn transactions are NEVER valid protection exits.
+    let SafeTx::Batch {
+        data: multisend_data,
+        ..
+    } = &artifact.safe_executable.tx
+    else {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(
+            "Safe Path A rejects SafeTx::Rejection nonce-burn transactions as protection exits (E7106)"
+                .to_owned(),
+        ));
+    };
+    if artifact.deadline <= now_unix_secs {
+        return Err(GuardianError::IntentExpired(format!(
+            "Safe Path A pre-signed exit deadline {} <= now {now_unix_secs}",
+            artifact.deadline
+        )));
+    }
+
+    // `C2-08`: Read LIVE enabled Safe modules and transaction guard from bound replay state.
+    let (live_modules, live_tx_guard) =
+        read_live_safe_modules_and_guard(live_state, chain, safe.address)?;
+    if !live_modules.is_empty() {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe Path A prohibits live enabled Safe modules {live_modules:?} in replay state (ADR-029 E7106)"
+        )));
+    }
+    if !live_tx_guard.is_zero() {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe Path A prohibits live Safe tx_guard {live_tx_guard} in replay state (ADR-029 E7106)"
+        )));
+    }
+
+    let outer_tx = eoa_tx(outer_executable)?;
+    if outer_tx.to != safe.address {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe Path A outer submitter target {} != Safe {}",
+            outer_tx.to, safe.address
+        )));
+    }
+    // `C2-05`: Outer transaction MUST carry value == 0 and exact ABI-encoded `execTransaction(...)`
+    // matching the verified `SafeTx` and sorted owner signatures.
+    if !outer_tx.value.is_zero() {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe Path A outer transaction value {} must be 0 (E7106)",
+            outer_tx.value
+        )));
+    }
+    let expected_multisend = encode_safe_multisend_calldata(&artifact.safe_executable.inner);
+    if *multisend_data != expected_multisend {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(
+            "Safe Path A SafeTx::Batch MultiSend calldata does not match inner calls (E7106)"
+                .to_owned(),
+        ));
+    }
+    let expected_outer_data = encode_safe_exec_transaction_calldata(artifact)?;
+    if outer_tx.data != expected_outer_data {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(
+            "Safe Path A outer transaction calldata does not match execTransaction(...) encoding of verified SafeTx (E7106)"
+                .to_owned(),
+        ));
+    }
+
+    // Recompute canonical EIP-712 Safe v1.4.1 safeTxHash and validate owner signatures.
+    let expected_hash = compute_safe_eip712_tx_hash(chain, safe, &artifact.safe_executable.tx);
+    if expected_hash != artifact.safe_executable.safe_tx_hash {
+        return Err(GuardianError::SafeSignatureInvalid(format!(
+            "SafeTx EIP-712 hash mismatch: expected {expected_hash}, artifact claims {}",
+            artifact.safe_executable.safe_tx_hash
+        )));
+    }
+    verify_safe_owner_signatures(safe, expected_hash, &artifact.owner_signatures)?;
+
+    // Verify recipient == safe and deadline bound.
+    verify_safe_recipient_bounds(&artifact.bounds, safe.address)?;
+    let has_deadline = artifact.bounds.iter().any(|b| match b.bound {
+        BoundKind::Deadline { unix } => unix == artifact.deadline && unix > now_unix_secs,
+        _ => false,
+    });
+    if !has_deadline {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(
+            "Safe Path A exit is missing an active matching BoundKind::Deadline".to_owned(),
+        ));
+    }
+
+    // Verify opening GuardV2 precondition + closing post-condition calls AND `C2-09` canonical
+    // deployed `HpmPostConditionGuardV2` runtime bytecode in bound replay state.
+    verify_guard_v2_envelope_calls(
+        &artifact.safe_executable.inner,
+        config.required_guard_v2_address,
+        "Safe Path A",
+    )?;
+    verify_live_guard_v2_codehash(live_state, config.required_guard_v2_address)?;
+
+    Ok(expected_hash)
+}
+
+fn verify_safe_owner_signatures(
+    safe: &SafePin,
+    expected_hash: B256,
+    owner_signatures: &[SafeOwnerSignature],
+) -> Result<(), GuardianError> {
+    if safe.threshold == 0 {
+        return Err(GuardianError::SafeSignatureInvalid(
+            "Safe threshold must be >= 1".to_owned(),
+        ));
+    }
+    let required_sigs = usize::from(safe.threshold);
+    if owner_signatures.len() < required_sigs {
+        return Err(GuardianError::SafeSignatureInvalid(format!(
+            "SafeTx owner signatures {} < threshold {required_sigs}",
+            owner_signatures.len()
+        )));
+    }
+    let mut prev_owner: Option<Address> = None;
+    for sig_entry in owner_signatures {
+        if let Some(prev) = prev_owner
+            && sig_entry.owner <= prev
+        {
+            return Err(GuardianError::SafeSignatureInvalid(
+                "SafeTx owner signatures must be unique and sorted strictly ascending by owner address"
+                    .to_owned(),
+            ));
+        }
+        if !safe.owners.contains_key(&sig_entry.owner) {
+            return Err(GuardianError::SafeSignatureInvalid(format!(
+                "signer {} is not a pinned Safe owner",
+                sig_entry.owner
+            )));
+        }
+        let recovered = sig_entry
+            .signature
+            .recover_address_from_prehash(&expected_hash)
+            .map_err(|_| {
+                GuardianError::SafeSignatureInvalid(format!(
+                    "invalid ECDSA SafeTx signature for owner {}",
+                    sig_entry.owner
+                ))
+            })?;
+        if recovered != sig_entry.owner {
+            return Err(GuardianError::SafeSignatureInvalid(format!(
+                "SafeTx signature recovered {recovered}, expected owner {}",
+                sig_entry.owner
+            )));
+        }
+        prev_owner = Some(sig_entry.owner);
+    }
+    Ok(())
+}
+
+fn verify_safe_recipient_bounds(
+    bounds: &[StepBound],
+    safe_address: Address,
+) -> Result<(), GuardianError> {
+    let mut seen_recipient = false;
+    for step_bound in bounds {
+        if let BoundKind::Recipient { address } = step_bound.bound {
+            seen_recipient = true;
+            if address != safe_address {
+                return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "Safe exit recipient {address} != Safe address {safe_address}"
+                )));
+            }
+        }
+    }
+    if !seen_recipient {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(
+            "Safe exit must explicitly bind BoundKind::Recipient == safe".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_guard_v2_envelope_calls(
+    inner_calls: &[MultiSendCall],
+    guard_v2_address: Address,
+    context: &'static str,
+) -> Result<(), GuardianError> {
+    let Some(first) = inner_calls.first() else {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "{context} batch must not be empty"
+        )));
+    };
+    let Some(last) = inner_calls.last() else {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "{context} batch must not be empty"
+        )));
+    };
+    if inner_calls.len() < 3 {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "{context} batch requires opening GuardV2 precondition, >=1 action call, and closing GuardV2 post-condition"
+        )));
+    }
+    let Some(first_sel) = call_selector(first.data.as_ref()) else {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "{context} opening GuardV2 precondition call lacks 4-byte selector"
+        )));
+    };
+    if first.to != guard_v2_address || !is_guard_v2_precondition_selector(first_sel) {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "{context} must open with HpmPostConditionGuardV2 ({guard_v2_address}) precondition call"
+        )));
+    }
+    let Some(last_sel) = call_selector(last.data.as_ref()) else {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "{context} closing GuardV2 post-condition call lacks 4-byte selector"
+        )));
+    };
+    if last.to != guard_v2_address || !is_guard_v2_postcondition_selector(last_sel) {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "{context} must close with HpmPostConditionGuardV2 ({guard_v2_address}) post-condition call"
+        )));
+    }
+    Ok(())
+}
+
+fn build_view_chain_simulator_for_chain(chain: Chain) -> Result<ChainSimulator, GuardianError> {
+    let timestamp = match chain {
+        Chain::Base => BASE_DENIM_TIMESTAMP,
+        Chain::EthereumMainnet | Chain::Optimism | Chain::ArbitrumOne => MAINNET_BPO2_TIMESTAMP,
+    };
+    let header = SnapshotHeader {
+        chain,
+        block_number: 1,
+        timestamp,
+        block_hash: B256::repeat_byte(0x01),
+        parent_hash: B256::ZERO,
+        state_root: B256::repeat_byte(0x02),
+        base_fee_per_gas: 1_000_000_000,
+        excess_blob_gas: matches!(chain, Chain::EthereumMainnet).then_some(0),
+        prevrandao: Some(B256::repeat_byte(0x03)),
+    };
+    let sim = ChainSimulator::for_header(
+        header,
+        SimulationBlockMode::HistoricalReplay,
+        Address::ZERO,
+        BaseL1FeeConfig::LoadFromPredeploy,
+    )?;
+    if chain == Chain::ArbitrumOne {
+        let nitro_view_model = RollupDaModel::ArbitrumNitro {
+            l1_base_fee_estimate_wei: 1_000_000_000,
+            per_l1_calldata_byte_wei: 16_000_000_000,
+            l2_base_fee_wei: 1_000_000_000,
+            brotli_level: 1,
+            collects_tips: false,
+        };
+        Ok(sim.with_arbitrum_da_model(nitro_view_model)?)
+    } else {
+        Ok(sim)
+    }
+}
+
+fn static_call_returns_address<S: SimStateRead>(
+    live_state: &S,
+    chain: Chain,
+    target: Address,
+    calldata: &[u8],
+    context: &str,
+) -> Result<Address, GuardianError> {
+    let view_sim = build_view_chain_simulator_for_chain(chain)?;
+    let mut session = Evm2ReplaySession::new(view_sim, live_state);
+    let output = session.static_view_bytes(target, calldata).map_err(|err| {
+        GuardianError::SafeModuleOrGuardPolicy(format!(
+            "static view call failed for {context} on {target}: {err} (E7106)"
+        ))
+    })?;
+    if output.len() != 32 {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "static view call for {context} on {target} returned {} bytes (expected 32; E7106)",
+            output.len()
+        )));
+    }
+    let word = U256::from_be_slice(output.as_ref());
+    address_from_storage_word(word, context)
+}
+
+/// Verifies a Tier 2 Safe Path B pinned-module exit against ALL FOUR binding `ADR-030`
+/// invariants (`C2-05`, `C2-08`, `C2-22`), failing closed with [`DiagCode::E7106`] on any
+/// violation:
+///
+/// 1. Explicitly enabled in config/mandate (`config.enabled == true`; disabled by default).
+/// 2. Module address + runtime `codehash` + proxy impl/beacon pins in [`ContractRegistry`]
+///    (`contracts/manifest.toml`) AND verified live against `live_state` according to `proxy_kind`.
+/// 3. Least-privilege scope: exact outer calldata & value match `executeProtectionExit(safe, calls)`,
+///    every non-guard inner call's `(target, selector)` is allowlisted, `recipient == safe`, and
+///    mandatory opening `HpmPostConditionGuardV2` precondition + closing post-condition calls are
+///    present.
+/// 4. Live Safe storage/view enabled-module set equals `{allowed_module_address}` and live
+///    `tx_guard == 0` (every other Safe module or unpinned tx guard fails closed with `E7106`).
+///
+/// # Errors
+///
+/// Returns [`GuardianError::SafeModuleOrGuardPolicy`] (`E7106`) on any invariant breach.
+pub fn verify_safe_pinned_module_path_b<S: SimStateRead>(
+    config: &SafePinnedModuleConfig,
+    chain: Chain,
+    registry: &ContractRegistry,
+    live_state: &S,
+    artifact: &SafeModuleExitArtifact,
+    outer_executable: &SealedExecutable,
+) -> Result<(), GuardianError> {
+    // Invariant (i): explicit opt-in required (disabled by default!).
+    if !config.enabled {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(
+            "Safe Path B module carve-out is disabled by default; explicit opt-in required (ADR-030 E7106)"
+                .to_owned(),
+        ));
+    }
+    if config.allowed_module_address.is_zero()
+        || is_empty_or_zero_codehash(config.allowed_module_codehash)
+    {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(
+            "Safe Path B module address and pinned runtime codehash must be non-zero (E7106)"
+                .to_owned(),
+        ));
+    }
+
+    // Invariant (iv): zero other Safe modules and zero unpinned tx_guard (both static pin AND
+    // live replay state `C2-08`).
+    if artifact.safe.address != config.safe_address {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe Path B safe {} != configured {} (E7106)",
+            artifact.safe.address, config.safe_address
+        )));
+    }
+    if !artifact.safe.tx_guard.is_zero() {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe Path B prohibits unpinned Safe tx_guard {} (E7106)",
+            artifact.safe.tx_guard
+        )));
+    }
+    if artifact.module_address != config.allowed_module_address {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe module {} is not the pinned Path B module {} (E7106)",
+            artifact.module_address, config.allowed_module_address
+        )));
+    }
+    if artifact.safe.modules.len() != 1
+        || !artifact
+            .safe
+            .modules
+            .contains(&config.allowed_module_address)
+    {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe enabled modules {:?} violate Path B sole-pinned-module invariant (expected only {}; E7106)",
+            artifact.safe.modules, config.allowed_module_address
+        )));
+    }
+
+    let (live_modules, live_tx_guard) =
+        read_live_safe_modules_and_guard(live_state, chain, artifact.safe.address)?;
+    if !live_tx_guard.is_zero() {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe Path B prohibits live Safe tx_guard {live_tx_guard} in replay state (E7106)"
+        )));
+    }
+    if live_modules.len() != 1 || !live_modules.contains(&config.allowed_module_address) {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "live Safe enabled modules {live_modules:?} violate Path B sole-pinned-module invariant (expected only {}; E7106)",
+            config.allowed_module_address
+        )));
+    }
+
+    let outer_tx = eoa_tx(outer_executable)?;
+    if outer_tx.to != config.allowed_module_address {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe Path B outer transaction target {} != pinned module {} (E7106)",
+            outer_tx.to, config.allowed_module_address
+        )));
+    }
+    // `C2-05`: Outer transaction calldata & value MUST match the verified inner calls exactly.
+    let mut expected_total_value = U256::ZERO;
+    for call in &artifact.inner_calls {
+        expected_total_value = expected_total_value
+            .checked_add(call.value)
+            .ok_or_else(|| {
+                GuardianError::SafeModuleOrGuardPolicy(
+                    "Safe Path B inner call native value sum overflow (E7106)".to_owned(),
+                )
+            })?;
+    }
+    if outer_tx.value != expected_total_value {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe Path B outer transaction value {} != sum of inner call values {expected_total_value} (E7106)",
+            outer_tx.value
+        )));
+    }
+    let expected_outer_data = encode_safe_module_exit_calldata(artifact);
+    if outer_tx.data != expected_outer_data {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(
+            "Safe Path B outer transaction calldata does not match executeProtectionExit(safe, inner_calls) (E7106)"
+                .to_owned(),
+        ));
+    }
+
+    // Invariant (ii): manifest pin in ContractRegistry + live runtime & proxy-kind-aware impl
+    // verification (`C2-22`).
+    verify_safe_module_manifest_and_live_code(config, chain, registry, live_state)?;
+
+    // Invariant (iii): least-privilege scope (GuardV2 precondition + allowlisted (target, selector)
+    // + recipient == safe + GuardV2 post-condition).
+    verify_safe_module_inner_scope(config, artifact)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive proxy-kind dispatch (None/Eip1967/Eip1967Beacon/Eip1167Clone) for Safe Path B"
+)]
+fn verify_safe_module_manifest_and_live_code<S: SimStateRead>(
+    config: &SafePinnedModuleConfig,
+    chain: Chain,
+    registry: &ContractRegistry,
+    live_state: &S,
+) -> Result<(), GuardianError> {
+    let Some(manifest_entry) =
+        registry.get_by_address(chain.chain_id(), config.allowed_module_address)
+    else {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe module {} on {chain} is not pinned in ContractRegistry manifest (E7106)",
+            config.allowed_module_address
+        )));
+    };
+    if is_empty_or_zero_codehash(manifest_entry.codehash)
+        || manifest_entry.codehash != config.allowed_module_codehash
+    {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe module {} manifest codehash {} != configured {} (E7106)",
+            config.allowed_module_address, manifest_entry.codehash, config.allowed_module_codehash
+        )));
+    }
+
+    let (observed_module_hash, observed_module_code) =
+        read_live_runtime_codehash_and_bytes(live_state, config.allowed_module_address)?;
+    if observed_module_hash != manifest_entry.codehash {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "Safe module {} live codehash {observed_module_hash} drifted from manifest pin {} (E7106)",
+            config.allowed_module_address, manifest_entry.codehash
+        )));
+    }
+
+    // `C2-22`: Resolve proxy implementation strictly according to `manifest_entry.proxy_kind`.
+    match manifest_entry.proxy_kind {
+        ProxyKind::None => {
+            if config.allowed_module_impl_codehash.is_some() {
+                return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "non-proxy Safe module {} forbids allowed_module_impl_codehash override (E7106)",
+                    config.allowed_module_address
+                )));
+            }
+        }
+        ProxyKind::Eip1967 => {
+            let (manifest_impl_hash, _) = require_proxy_impl_codehash_pins(config, manifest_entry)?;
+            let impl_slot_val = live_state
+                .storage_at(
+                    config.allowed_module_address,
+                    U256::from_be_bytes(EIP1967_IMPLEMENTATION_SLOT.0),
+                )
+                .map_err(|err| {
+                    GuardianError::SafeModuleOrGuardPolicy(format!(
+                        "failed reading EIP-1967 implementation slot for Safe module {}: {err} (E7106)",
+                        config.allowed_module_address
+                    ))
+                })?;
+            let impl_addr =
+                address_from_storage_word(impl_slot_val, "Safe module EIP-1967 implementation")?;
+            verify_resolved_module_impl(
+                live_state,
+                config.allowed_module_address,
+                manifest_entry.implementation,
+                impl_addr,
+                manifest_impl_hash,
+            )?;
+        }
+        ProxyKind::Eip1967Beacon => {
+            let (manifest_impl_hash, _) = require_proxy_impl_codehash_pins(config, manifest_entry)?;
+            let Some(expected_beacon_addr) = manifest_entry.beacon_address else {
+                return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "EIP-1967 beacon Safe module {} is missing beacon_address in ContractRegistry (E7106)",
+                    config.allowed_module_address
+                )));
+            };
+            let Some(expected_beacon_hash) = manifest_entry.beacon_codehash else {
+                return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "EIP-1967 beacon Safe module {} is missing beacon_codehash in ContractRegistry (E7106)",
+                    config.allowed_module_address
+                )));
+            };
+            if expected_beacon_addr.is_zero() || is_empty_or_zero_codehash(expected_beacon_hash) {
+                return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "EIP-1967 beacon Safe module {} has zero beacon_address or beacon_codehash pin (E7106)",
+                    config.allowed_module_address
+                )));
+            }
+            let beacon_slot_val = live_state
+                .storage_at(
+                    config.allowed_module_address,
+                    U256::from_be_bytes(EIP1967_BEACON_SLOT.0),
+                )
+                .map_err(|err| {
+                    GuardianError::SafeModuleOrGuardPolicy(format!(
+                        "failed reading EIP-1967 beacon slot for Safe module {}: {err} (E7106)",
+                        config.allowed_module_address
+                    ))
+                })?;
+            let live_beacon_addr =
+                address_from_storage_word(beacon_slot_val, "Safe module EIP-1967 beacon")?;
+            if live_beacon_addr != expected_beacon_addr {
+                return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "beacon Safe module {} live beacon {live_beacon_addr} != pinned beacon {expected_beacon_addr} (E7106)",
+                    config.allowed_module_address
+                )));
+            }
+            let live_beacon_hash = read_live_runtime_codehash(live_state, live_beacon_addr)?;
+            if live_beacon_hash != expected_beacon_hash {
+                return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "beacon Safe module {} live beacon {live_beacon_addr} codehash {live_beacon_hash} != pinned {expected_beacon_hash} (E7106)",
+                    config.allowed_module_address
+                )));
+            }
+            let impl_addr = static_call_returns_address(
+                live_state,
+                chain,
+                live_beacon_addr,
+                &IMPLEMENTATION_SELECTOR,
+                "EIP-1967 beacon implementation()",
+            )?;
+            verify_resolved_module_impl(
+                live_state,
+                config.allowed_module_address,
+                manifest_entry.implementation,
+                impl_addr,
+                manifest_impl_hash,
+            )?;
+        }
+        ProxyKind::Eip1167Clone => {
+            let (manifest_impl_hash, _) = require_proxy_impl_codehash_pins(config, manifest_entry)?;
+            let Some(impl_addr) =
+                extract_eip1167_clone_target(observed_module_code.original_byte_slice())
+            else {
+                return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "EIP-1167 clone Safe module {} bytecode is not a valid 45-byte minimal proxy (E7106)",
+                    config.allowed_module_address
+                )));
+            };
+            verify_resolved_module_impl(
+                live_state,
+                config.allowed_module_address,
+                manifest_entry.implementation,
+                impl_addr,
+                manifest_impl_hash,
+            )?;
+        }
+        other_kind => {
+            return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                "Safe Path B module {} uses unsupported proxy_kind {other_kind:?} (E7106)",
+                config.allowed_module_address
+            )));
+        }
+    }
+
+    if config.verify_guard_v2_live_codehash {
+        verify_live_guard_v2_codehash(live_state, config.required_guard_v2_address)?;
+    }
+    Ok(())
+}
+
+fn require_proxy_impl_codehash_pins(
+    config: &SafePinnedModuleConfig,
+    manifest_entry: &hpm_registry::VerifiedContract,
+) -> Result<(B256, B256), GuardianError> {
+    let Some(manifest_impl_hash) = manifest_entry.implementation_codehash else {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "proxy Safe module {} is missing implementation_codehash in ContractRegistry (E7106)",
+            config.allowed_module_address
+        )));
+    };
+    let Some(config_impl_hash) = config.allowed_module_impl_codehash else {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "proxy Safe module {} requires allowed_module_impl_codehash in Path B config (E7106)",
+            config.allowed_module_address
+        )));
+    };
+    if is_empty_or_zero_codehash(manifest_impl_hash) || manifest_impl_hash != config_impl_hash {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "proxy Safe module {} impl codehash pin mismatch: manifest={manifest_impl_hash}, config={config_impl_hash} (E7106)",
+            config.allowed_module_address
+        )));
+    }
+    Ok((manifest_impl_hash, config_impl_hash))
+}
+
+fn verify_resolved_module_impl<S: SimStateRead>(
+    live_state: &S,
+    module_address: Address,
+    expected_impl_addr: Option<Address>,
+    live_impl_addr: Address,
+    expected_impl_hash: B256,
+) -> Result<(), GuardianError> {
+    if live_impl_addr.is_zero() {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "proxy Safe module {module_address} resolved zero live implementation address (E7106)"
+        )));
+    }
+    if let Some(pinned_addr) = expected_impl_addr
+        && live_impl_addr != pinned_addr
+    {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "proxy Safe module {module_address} live implementation {live_impl_addr} != pinned {pinned_addr} (E7106)"
+        )));
+    }
+    let live_impl_hash = read_live_runtime_codehash(live_state, live_impl_addr)?;
+    if live_impl_hash != expected_impl_hash {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "proxy Safe module {module_address} live implementation {live_impl_addr} codehash {live_impl_hash} != pinned {expected_impl_hash} (E7106)"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_safe_module_inner_scope(
+    config: &SafePinnedModuleConfig,
+    artifact: &SafeModuleExitArtifact,
+) -> Result<(), GuardianError> {
+    verify_safe_recipient_bounds(&artifact.bounds, artifact.safe.address)?;
+    verify_guard_v2_envelope_calls(
+        &artifact.inner_calls,
+        config.required_guard_v2_address,
+        "Safe Path B",
+    )?;
+    if config.allowed_targets_and_selectors.is_empty() {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(
+            "Safe Path B allowed_targets_and_selectors allowlist must be non-empty (E7106)"
+                .to_owned(),
+        ));
+    }
+    let middle_end = artifact.inner_calls.len().saturating_sub(1);
+    let middle_calls = artifact.inner_calls.get(1..middle_end).unwrap_or(&[]);
+    let mut non_guard_action_count: usize = 0;
+    for call in middle_calls {
+        let Some(sel) = call_selector(call.data.as_ref()) else {
+            return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                "Safe Path B inner call to {} lacks 4-byte function selector (E7106)",
+                call.to
+            )));
+        };
+        if call.to == config.required_guard_v2_address {
+            if sel != GUARD_V2_SNAPSHOT_BALANCES_SELECTOR
+                && !is_guard_v2_precondition_selector(sel)
+                && !is_guard_v2_postcondition_selector(sel)
+            {
+                return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                    "Safe Path B inner GuardV2 call uses unallowlisted selector 0x{} (E7106)",
+                    hex::encode(sel)
+                )));
+            }
+            continue;
+        }
+        if !config
+            .allowed_targets_and_selectors
+            .contains(&(call.to, sel))
+        {
+            return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+                "Safe Path B inner call ({}, 0x{}) is outside least-privilege allowlist (E7106)",
+                call.to,
+                hex::encode(sel)
+            )));
+        }
+        non_guard_action_count = non_guard_action_count.saturating_add(1);
+    }
+    if non_guard_action_count == 0 {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(
+            "Safe Path B exit must contain at least one allowlisted protocol exit call (E7106)"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_live_runtime_codehash_and_bytes<S: SimStateRead>(
+    live_state: &S,
+    address: Address,
+) -> Result<(B256, SimBytecode), GuardianError> {
+    let account = live_state
+        .basic_account(address)
+        .map_err(|err| {
+            GuardianError::SafeModuleOrGuardPolicy(format!(
+                "failed reading live account {address}: {err} (E7106)"
+            ))
+        })?
+        .ok_or_else(|| {
+            GuardianError::SafeModuleOrGuardPolicy(format!(
+                "contract {address} has no deployed account in live pinned state (E7106)"
+            ))
+        })?;
+    let code_hash = account.normalized_code_hash();
+    if is_empty_or_zero_codehash(code_hash) {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "contract {address} has empty runtime code in live pinned state (E7106)"
+        )));
+    }
+    let bytecode = live_state.code_by_hash(code_hash).map_err(|err| {
+        GuardianError::SafeModuleOrGuardPolicy(format!(
+            "failed reading live bytecode for {address} (codehash {code_hash}): {err} (E7106)"
+        ))
+    })?;
+    let raw_bytes = bytecode.original_byte_slice();
+    if raw_bytes.is_empty() {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "contract {address} resolved empty runtime bytecode (E7106)"
+        )));
+    }
+    let computed = keccak256(raw_bytes);
+    if computed != code_hash {
+        return Err(GuardianError::SafeModuleOrGuardPolicy(format!(
+            "contract {address} live bytecode keccak {computed} != account code_hash {code_hash} (E7106)"
+        )));
+    }
+    Ok((computed, bytecode))
+}
+
+fn read_live_runtime_codehash<S: SimStateRead>(
+    live_state: &S,
+    address: Address,
+) -> Result<B256, GuardianError> {
+    let (hash, _) = read_live_runtime_codehash_and_bytes(live_state, address)?;
+    Ok(hash)
+}
+
+// ============================================================================
+// Sealed Code-Pin & EIP-7702 Delegate Revalidation (`C2-07`)
+// ============================================================================
+
+fn verify_sealed_code_pins<S: SimStateRead>(
+    live_state: &S,
+    chain: Chain,
+    exe: &SealedExecutable,
+) -> Result<(), GuardianError> {
+    for pin in &exe.code_pins {
+        verify_single_sealed_code_pin(live_state, chain, pin)?;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive verification of all 8 SealedProxyExpectation variants against live replay state"
+)]
+fn verify_single_sealed_code_pin<S: SimStateRead>(
+    live_state: &S,
+    chain: Chain,
+    pin: &SealedCodePin,
+) -> Result<(), GuardianError> {
+    if pin.address.is_zero() || is_empty_or_zero_codehash(pin.expected_runtime_codehash) {
+        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+            code: DiagCode::E3031,
+            address: pin.address,
+            detail: "sealed code pin has zero address or empty expected_runtime_codehash"
+                .to_owned(),
+        }));
+    }
+    let Some(account) = live_state.basic_account(pin.address)? else {
+        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+            code: DiagCode::E3031,
+            address: pin.address,
+            detail: "sealed code pin target has no deployed account in bound replay state"
+                .to_owned(),
+        }));
+    };
+    let live_code_hash = account.normalized_code_hash();
+    if is_empty_or_zero_codehash(live_code_hash) {
+        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+            code: DiagCode::E3031,
+            address: pin.address,
+            detail: "sealed code pin target has empty runtime code in bound replay state"
+                .to_owned(),
+        }));
+    }
+    let live_bytecode = live_state.code_by_hash(live_code_hash)?;
+    let raw_bytes = live_bytecode.original_byte_slice();
+    let computed_hash = keccak256(raw_bytes);
+    if computed_hash != live_code_hash || computed_hash != pin.expected_runtime_codehash {
+        if matches!(
+            pin.proxy,
+            SealedProxyExpectation::Eip7702DelegatedEoa { .. }
+        ) {
+            return Err(GuardianError::Eip7702Unpinned(format!(
+                "EIP-7702 account {} live designator codehash {computed_hash} != sealed {} (E7107)",
+                pin.address, pin.expected_runtime_codehash
+            )));
+        }
+        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+            code: DiagCode::E3031,
+            address: pin.address,
+            detail: format!(
+                "sealed runtime codehash drifted: live={computed_hash}, expected={}",
+                pin.expected_runtime_codehash
+            ),
+        }));
+    }
+
+    match &pin.proxy {
+        SealedProxyExpectation::None => Ok(()),
+        SealedProxyExpectation::Eip1967 {
+            expected_impl_address,
+            expected_impl_codehash,
+        } => {
+            let word = live_state.storage_at(
+                pin.address,
+                U256::from_be_bytes(EIP1967_IMPLEMENTATION_SLOT.0),
+            )?;
+            let impl_addr = address_from_storage_word(word, "EIP-1967 implementation")?;
+            verify_sealed_impl_target(
+                live_state,
+                pin.address,
+                *expected_impl_address,
+                impl_addr,
+                *expected_impl_codehash,
+            )
+        }
+        SealedProxyExpectation::Eip1967Beacon {
+            expected_beacon_address,
+            expected_beacon_codehash,
+            expected_impl_address,
+            expected_impl_codehash,
+        } => {
+            let Some(exp_beacon) = *expected_beacon_address else {
+                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address: pin.address,
+                    detail: "EIP-1967 beacon pin is missing expected_beacon_address".to_owned(),
+                }));
+            };
+            let word =
+                live_state.storage_at(pin.address, U256::from_be_bytes(EIP1967_BEACON_SLOT.0))?;
+            let live_beacon = address_from_storage_word(word, "EIP-1967 beacon")?;
+            if live_beacon != exp_beacon {
+                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address: pin.address,
+                    detail: format!(
+                        "EIP-1967 beacon drifted: live={live_beacon}, expected={exp_beacon}"
+                    ),
+                }));
+            }
+            if let Some(exp_beacon_hash) = *expected_beacon_codehash {
+                let live_beacon_hash = read_live_runtime_codehash(live_state, live_beacon)
+                    .map_err(|err| RegistryError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: live_beacon,
+                        detail: err.to_string(),
+                    })?;
+                if live_beacon_hash != exp_beacon_hash {
+                    return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                        code: DiagCode::E3032,
+                        address: live_beacon,
+                        detail: format!(
+                            "EIP-1967 beacon codehash drifted: live={live_beacon_hash}, expected={exp_beacon_hash}"
+                        ),
+                    }));
+                }
+            }
+            let impl_addr = static_call_returns_address(
+                live_state,
+                chain,
+                live_beacon,
+                &IMPLEMENTATION_SELECTOR,
+                "EIP-1967 beacon implementation()",
+            )
+            .map_err(|err| RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: live_beacon,
+                detail: err.to_string(),
+            })?;
+            verify_sealed_impl_target(
+                live_state,
+                pin.address,
+                *expected_impl_address,
+                impl_addr,
+                *expected_impl_codehash,
+            )
+        }
+        SealedProxyExpectation::Eip1167Clone {
+            expected_impl_address,
+            expected_impl_codehash,
+        } => {
+            let Some(impl_addr) = extract_eip1167_clone_target(raw_bytes) else {
+                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address: pin.address,
+                    detail: "EIP-1167 clone bytecode invalid in bound replay state".to_owned(),
+                }));
+            };
+            verify_sealed_impl_target(
+                live_state,
+                pin.address,
+                *expected_impl_address,
+                impl_addr,
+                *expected_impl_codehash,
+            )
+        }
+        SealedProxyExpectation::Eip2535Diamond { selector_facets } => {
+            for facet_pin in selector_facets {
+                let mut calldata = [0u8; 36];
+                if let Some(dst) = calldata.get_mut(0..4) {
+                    dst.copy_from_slice(&FACET_ADDRESS_SELECTOR);
+                }
+                if let Some(dst) = calldata.get_mut(4..8) {
+                    dst.copy_from_slice(&facet_pin.selector);
+                }
+                let live_facet = static_call_returns_address(
+                    live_state,
+                    chain,
+                    pin.address,
+                    &calldata,
+                    "EIP-2535 facetAddress(bytes4)",
+                )
+                .map_err(|err| RegistryError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address: pin.address,
+                    detail: err.to_string(),
+                })?;
+                verify_sealed_impl_target(
+                    live_state,
+                    pin.address,
+                    Some(facet_pin.expected_facet_address),
+                    live_facet,
+                    facet_pin.expected_facet_codehash,
+                )?;
+            }
+            Ok(())
+        }
+        SealedProxyExpectation::CompoundMTokenDelegator {
+            expected_impl_address,
+            expected_impl_codehash,
+        } => {
+            let impl_addr = static_call_returns_address(
+                live_state,
+                chain,
+                pin.address,
+                &IMPLEMENTATION_SELECTOR,
+                "Compound MErc20Delegator implementation()",
+            )
+            .map_err(|err| RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: pin.address,
+                detail: err.to_string(),
+            })?;
+            verify_sealed_impl_target(
+                live_state,
+                pin.address,
+                *expected_impl_address,
+                impl_addr,
+                *expected_impl_codehash,
+            )
+        }
+        SealedProxyExpectation::CompoundUnitroller {
+            expected_impl_address,
+            expected_impl_codehash,
+        } => {
+            let slot_word = live_state.storage_at(
+                pin.address,
+                U256::from_be_bytes(COMPOUND_UNITROLLER_IMPL_SLOT.0),
+            )?;
+            let slot_impl =
+                address_from_storage_word(slot_word, "Compound Unitroller slot 2 impl")?;
+            let view_impl = static_call_returns_address(
+                live_state,
+                chain,
+                pin.address,
+                &COMPTROLLER_IMPL_SELECTOR,
+                "Compound Unitroller comptrollerImplementation()",
+            )
+            .map_err(|err| RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: pin.address,
+                detail: err.to_string(),
+            })?;
+            if slot_impl != view_impl {
+                return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+                    code: DiagCode::E3032,
+                    address: pin.address,
+                    detail: format!(
+                        "Unitroller slot 2 ({slot_impl}) disagrees with comptrollerImplementation() ({view_impl})"
+                    ),
+                }));
+            }
+            verify_sealed_impl_target(
+                live_state,
+                pin.address,
+                *expected_impl_address,
+                view_impl,
+                *expected_impl_codehash,
+            )
+        }
+        SealedProxyExpectation::Eip7702DelegatedEoa {
+            expected_delegate_address,
+            expected_delegate_codehash,
+        } => verify_eip7702_designator_and_delegate_runtime(
+            live_state,
+            pin.address,
+            raw_bytes,
+            *expected_delegate_address,
+            *expected_delegate_codehash,
+        ),
+    }
+}
+
+fn verify_sealed_impl_target<S: SimStateRead>(
+    live_state: &S,
+    proxy_address: Address,
+    expected_impl_address: Option<Address>,
+    live_impl_address: Address,
+    expected_impl_codehash: B256,
+) -> Result<(), GuardianError> {
+    if live_impl_address.is_zero() || is_empty_or_zero_codehash(expected_impl_codehash) {
+        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: proxy_address,
+            detail: "proxy resolved zero live implementation or empty expected impl codehash"
+                .to_owned(),
+        }));
+    }
+    if let Some(exp_addr) = expected_impl_address
+        && live_impl_address != exp_addr
+    {
+        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: proxy_address,
+            detail: format!(
+                "proxy implementation address drifted: live={live_impl_address}, expected={exp_addr}"
+            ),
+        }));
+    }
+    let live_impl_hash =
+        read_live_runtime_codehash(live_state, live_impl_address).map_err(|err| {
+            RegistryError::VerificationFailed {
+                code: DiagCode::E3032,
+                address: live_impl_address,
+                detail: err.to_string(),
+            }
+        })?;
+    if live_impl_hash != expected_impl_codehash {
+        return Err(GuardianError::Registry(RegistryError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: live_impl_address,
+            detail: format!(
+                "proxy implementation codehash drifted: live={live_impl_hash}, expected={expected_impl_codehash}"
+            ),
+        }));
+    }
+    Ok(())
+}
+
+fn verify_eip7702_designator_and_delegate_runtime<S: SimStateRead>(
+    live_state: &S,
+    eoa_address: Address,
+    designator_bytes: &[u8],
+    expected_delegate_address: Address,
+    expected_delegate_codehash: B256,
+) -> Result<(), GuardianError> {
+    if is_empty_or_zero_codehash(expected_delegate_codehash) {
+        return Err(GuardianError::Eip7702Unpinned(format!(
+            "EIP-7702 EOA {eoa_address} sealed pin has empty expected_delegate_codehash (E7107)"
+        )));
+    }
+    let verified_designator_hash =
+        verify_eip7702_designator_bytes(eoa_address, designator_bytes, expected_delegate_address)
+            .map_err(|err| GuardianError::Eip7702Unpinned(format!("{err} (E7107)")))?;
+    let expected_designator_hash = eip7702_designator_codehash(expected_delegate_address);
+    if verified_designator_hash != expected_designator_hash {
+        return Err(GuardianError::Eip7702Unpinned(format!(
+            "EIP-7702 EOA {eoa_address} designator hash mismatch (E7107)"
+        )));
+    }
+    // `C2-07`: Also verify the LIVE runtime bytecode of the resolved delegate contract itself!
+    let live_delegate_hash =
+        read_live_runtime_codehash(live_state, expected_delegate_address).map_err(|err| {
+            GuardianError::Eip7702Unpinned(format!(
+                "EIP-7702 delegate {expected_delegate_address} for EOA {eoa_address} failed live code check: {err} (E7107)"
+            ))
+        })?;
+    if live_delegate_hash != expected_delegate_codehash {
+        return Err(GuardianError::Eip7702Unpinned(format!(
+            "EIP-7702 delegate {expected_delegate_address} for EOA {eoa_address} runtime codehash {live_delegate_hash} != pinned {expected_delegate_codehash} (E7107)"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_sender_not_unpinned_eip7702<S: SimStateRead>(
+    live_state: &S,
+    sender: Address,
+    exe: &SealedExecutable,
+) -> Result<(), GuardianError> {
+    let Some(acc) = live_state.basic_account(sender)? else {
+        return Ok(());
+    };
+    let code_hash = acc.normalized_code_hash();
+    if code_hash == KECCAK256_EMPTY {
+        return Ok(());
+    }
+    let code = live_state.code_by_hash(code_hash)?;
+    let raw = code.original_byte_slice();
+    if raw.starts_with(&EIP7702_DESIGNATOR_PREFIX) {
+        let Some(matched_pin) = exe.code_pins.iter().find(|pin| {
+            pin.address == sender
+                && pin.expected_runtime_codehash == code_hash
+                && matches!(
+                    pin.proxy,
+                    SealedProxyExpectation::Eip7702DelegatedEoa { .. }
+                )
+        }) else {
+            return Err(GuardianError::Eip7702Unpinned(format!(
+                "sender EOA {sender} carries unpinned EIP-7702 delegation codehash {code_hash} (E7107)"
+            )));
+        };
+        if let SealedProxyExpectation::Eip7702DelegatedEoa {
+            expected_delegate_address,
+            expected_delegate_codehash,
+        } = matched_pin.proxy
+        {
+            verify_eip7702_designator_and_delegate_runtime(
+                live_state,
+                sender,
+                raw,
+                expected_delegate_address,
+                expected_delegate_codehash,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Tier 2 EOA Protocol-Native Calldata Argument Verifier (`C2-06`)
+// ============================================================================
+
+fn read_abi_word(args_bytes: &[u8], byte_offset: usize) -> Result<&[u8; 32], GuardianError> {
+    let end = byte_offset.checked_add(32).ok_or_else(|| {
+        GuardianError::EoaNativeArgRequired("ABI word offset overflow (E7100)".to_owned())
+    })?;
+    let slice = args_bytes.get(byte_offset..end).ok_or_else(|| {
+        GuardianError::EoaNativeArgRequired(format!(
+            "EOA calldata length {} too short for ABI word at byte offset {byte_offset} (E7100)",
+            args_bytes.len().saturating_add(4)
+        ))
+    })?;
+    slice.try_into().map_err(|_| {
+        GuardianError::EoaNativeArgRequired("ABI word slice length != 32 (E7100)".to_owned())
+    })
+}
+
+fn known_selector_native_arg_offset(
+    selector: [u8; 4],
+    args_bytes: &[u8],
+    path: &str,
+) -> Result<Option<usize>, GuardianError> {
+    // Uniswap V3 SwapRouter `exactInputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))`
+    // Static 8-word inline tuple (256 bytes after 4-byte selector).
+    const EXACT_INPUT_SINGLE: [u8; 4] = [0x41, 0x4b, 0xf3, 0x89];
+    // Uniswap V3 SwapRouter `exactInput((bytes,address,uint256,uint256,uint256))`
+    // Dynamic tuple pointed to by word 0.
+    const EXACT_INPUT: [u8; 4] = [0xc0, 0x4b, 0x8d, 0x59];
+    // Uniswap V2 / Aerodrome `swapExactTokensForTokens(uint256,uint256,address[],address,uint256)`
+    const SWAP_EXACT_TOKENS_FOR_TOKENS: [u8; 4] = [0x38, 0xed, 0x17, 0x39];
+    // Uniswap V2 `swapExactTokensForETH(uint256,uint256,address[],address,uint256)`
+    const SWAP_EXACT_TOKENS_FOR_ETH: [u8; 4] = [0x18, 0xcb, 0xaf, 0xe5];
+    // Uniswap V2 `removeLiquidity(address,address,uint256,uint256,uint256,address,uint256)`
+    const REMOVE_LIQUIDITY: [u8; 4] = [0xba, 0xa2, 0xab, 0xde];
+    // Uniswap V2 `removeLiquidityETH(address,uint256,uint256,uint256,address,uint256)`
+    const REMOVE_LIQUIDITY_ETH: [u8; 4] = [0x02, 0x75, 0x1c, 0xec];
+
+    match selector {
+        EXACT_INPUT_SINGLE => {
+            let word_idx: Option<usize> = match path {
+                "params.tokenIn" | "tokenIn" => Some(0),
+                "params.tokenOut" | "tokenOut" => Some(1),
+                "params.fee" | "fee" => Some(2),
+                "params.recipient" | "recipient" => Some(3),
+                "params.deadline" | "deadline" => Some(4),
+                "params.amountIn" | "amountIn" => Some(5),
+                "params.amountOutMinimum" | "amountOutMinimum" | "minAmountOut" => Some(6),
+                "params.sqrtPriceLimitX96" | "sqrtPriceLimitX96" => Some(7),
+                _ => None,
+            };
+            Ok(word_idx.and_then(|idx| idx.checked_mul(32)))
+        }
+        EXACT_INPUT => {
+            let inner_idx: Option<usize> = match path {
+                "params.recipient" | "recipient" => Some(1),
+                "params.deadline" | "deadline" => Some(2),
+                "params.amountIn" | "amountIn" => Some(3),
+                "params.amountOutMinimum" | "amountOutMinimum" | "minAmountOut" => Some(4),
+                _ => None,
+            };
+            let Some(idx) = inner_idx else {
+                return Ok(None);
+            };
+            let head_word = read_abi_word(args_bytes, 0)?;
+            let base = usize::try_from(U256::from_be_slice(head_word)).map_err(|_| {
+                GuardianError::EoaNativeArgRequired(
+                    "dynamic tuple offset overflow in exactInput calldata (E7100)".to_owned(),
+                )
+            })?;
+            if !base.is_multiple_of(32) {
+                return Err(GuardianError::EoaNativeArgRequired(
+                    "non-aligned dynamic tuple offset in exactInput calldata (E7100)".to_owned(),
+                ));
+            }
+            let rel = idx.checked_mul(32).ok_or_else(|| {
+                GuardianError::EoaNativeArgRequired("ABI field offset overflow (E7100)".to_owned())
+            })?;
+            let abs = base.checked_add(rel).ok_or_else(|| {
+                GuardianError::EoaNativeArgRequired("ABI offset overflow (E7100)".to_owned())
+            })?;
+            Ok(Some(abs))
+        }
+        SWAP_EXACT_TOKENS_FOR_TOKENS | SWAP_EXACT_TOKENS_FOR_ETH => {
+            let word_idx: Option<usize> = match path {
+                "amountIn" => Some(0),
+                "amountOutMin" | "minAmountOut" | "amountOutMinimum" => Some(1),
+                "to" | "recipient" => Some(3),
+                "deadline" => Some(4),
+                _ => None,
+            };
+            Ok(word_idx.and_then(|idx| idx.checked_mul(32)))
+        }
+        REMOVE_LIQUIDITY => {
+            let word_idx: Option<usize> = match path {
+                "liquidity" => Some(2),
+                "amountAMin" => Some(3),
+                "amountBMin" => Some(4),
+                "to" | "recipient" => Some(5),
+                "deadline" => Some(6),
+                _ => None,
+            };
+            Ok(word_idx.and_then(|idx| idx.checked_mul(32)))
+        }
+        REMOVE_LIQUIDITY_ETH => {
+            let word_idx: Option<usize> = match path {
+                "liquidity" => Some(1),
+                "amountTokenMin" => Some(2),
+                "amountETHMin" => Some(3),
+                "to" | "recipient" => Some(4),
+                "deadline" => Some(5),
+                _ => None,
+            };
+            Ok(word_idx.and_then(|idx| idx.checked_mul(32)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn resolve_native_arg_word<'a>(
+    selector: [u8; 4],
+    args_bytes: &'a [u8],
+    path: &ArgPath,
+) -> Result<&'a [u8; 32], GuardianError> {
+    let mut indices: Vec<usize> = Vec::new();
+    for step in path.steps() {
+        if let ArgStep::Index(idx) = step {
+            let idx_usize = usize::try_from(idx).map_err(|_| {
+                GuardianError::EoaNativeArgRequired(format!(
+                    "NativeArg index {idx} in path `{path}` overflows usize (E7100)"
+                ))
+            })?;
+            indices.push(idx_usize);
+        }
+    }
+
+    match indices.as_slice() {
+        [word_idx] => {
+            let offset = word_idx.checked_mul(32).ok_or_else(|| {
+                GuardianError::EoaNativeArgRequired(format!(
+                    "NativeArg word offset overflow for `{path}` (E7100)"
+                ))
+            })?;
+            read_abi_word(args_bytes, offset)
+        }
+        [head_word_idx, inner_word_idx] => {
+            let head_offset = head_word_idx.checked_mul(32).ok_or_else(|| {
+                GuardianError::EoaNativeArgRequired(format!(
+                    "NativeArg dynamic head offset overflow for `{path}` (E7100)"
+                ))
+            })?;
+            let head_word = read_abi_word(args_bytes, head_offset)?;
+            let base = usize::try_from(U256::from_be_slice(head_word)).map_err(|_| {
+                GuardianError::EoaNativeArgRequired(format!(
+                    "NativeArg dynamic pointer overflow for `{path}` (E7100)"
+                ))
+            })?;
+            if !base.is_multiple_of(32) {
+                return Err(GuardianError::EoaNativeArgRequired(format!(
+                    "NativeArg dynamic pointer {base} for `{path}` is not 32-byte aligned (E7100)"
+                )));
+            }
+            let rel = inner_word_idx.checked_mul(32).ok_or_else(|| {
+                GuardianError::EoaNativeArgRequired(format!(
+                    "NativeArg inner field offset overflow for `{path}` (E7100)"
+                ))
+            })?;
+            let abs = base.checked_add(rel).ok_or_else(|| {
+                GuardianError::EoaNativeArgRequired(format!(
+                    "NativeArg combined offset overflow for `{path}` (E7100)"
+                ))
+            })?;
+            read_abi_word(args_bytes, abs)
+        }
+        [] => known_selector_native_arg_offset(selector, args_bytes, path.as_str())?.map_or_else(
+            || {
+                Err(GuardianError::EoaNativeArgRequired(format!(
+                    "cannot verify NativeArg path `{path}` against selector 0x{} without explicit ABI word index or known protocol ABI layout (E7100)",
+                    hex::encode(selector)
+                )))
+            },
+            |offset| read_abi_word(args_bytes, offset),
+        ),
+        _ => Err(GuardianError::EoaNativeArgRequired(format!(
+            "unsupported multi-level NativeArg index path `{path}` (E7100)"
+        ))),
+    }
+}
+
+/// Verifies a Tier 2 EOA exit against protocol-native `NativeArg` bounds (`C2-06`).
+///
+/// Decodes `outer_tx.data` (`ADR-029 §3`, `ADR-030 §3`), failing closed with [`DiagCode::E7100`]
+/// on any exit lacking verified calldata bounds.
+///
+/// Requires ALL THREE protocol-native bounds (`MinReceived`, `Recipient`, and `Deadline`) encoded
+/// directly in `outer_tx.data` (or `msg.sender` matching `outer_tx.from == expected_holder` for
+/// protocols that pay `msg.sender` directly), rejecting selector-only or mismatched calldata.
+///
+/// # Errors
+///
+/// Returns [`GuardianError::EoaNativeArgRequired`] (`E7100`) if the executable is not an EOA
+/// transaction from `expected_holder`, has selector-only or unaligned calldata, lacks a verified
+/// non-zero `MinReceived`, `Recipient`, or `Deadline` bound in `outer_tx.data`, or encodes a
+/// mismatched recipient, lowered `min_out`, or mismatched deadline.
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates EOA envelope, alignment, and all three mandatory calldata NativeArg bounds"
+)]
+pub fn verify_eoa_native_arg_only(
+    exe: &SealedExecutable,
+    expected_holder: Address,
+    now_unix_secs: u64,
+) -> Result<(), GuardianError> {
+    let tx = match &exe.envelope {
+        Envelope::Eoa(tx) => tx,
+        Envelope::Safe(_) => {
+            return Err(GuardianError::EoaNativeArgRequired(
+                "EoaNativeArgOnly tier requires an EOA executable envelope (E7100)".to_owned(),
+            ));
+        }
+    };
+    if tx.from != expected_holder {
+        return Err(GuardianError::EoaNativeArgRequired(format!(
+            "EOA executable sender {} != expected holder {expected_holder} (E7100)",
+            tx.from
+        )));
+    }
+    if exe.deadline <= now_unix_secs {
+        return Err(GuardianError::IntentExpired(format!(
+            "EOA executable deadline {} <= now {now_unix_secs}",
+            exe.deadline
+        )));
+    }
+
+    // `C2-06`: Reject selector-only or non-ABI-aligned calldata before inspecting bounds.
+    let raw_data = tx.data.as_ref();
+    let Some(selector) = call_selector(raw_data) else {
+        return Err(GuardianError::EoaNativeArgRequired(
+            "EOA calldata is shorter than 4-byte function selector (E7100)".to_owned(),
+        ));
+    };
+    let args_bytes = raw_data.get(4..).unwrap_or(&[]);
+    if args_bytes.len() < 32 || !args_bytes.len().is_multiple_of(32) {
+        return Err(GuardianError::EoaNativeArgRequired(format!(
+            "EOA calldata length {} cannot carry ABI-encoded NativeArg parameters (E7100)",
+            raw_data.len()
+        )));
+    }
+
+    let mut has_native_min_received = false;
+    let mut has_native_recipient = false;
+    let mut has_native_deadline = false;
+
+    for step_bound in &exe.bounds {
+        match &step_bound.bound {
+            BoundKind::MinReceived { amount, .. } => {
+                let EnforcementMode::NativeArg { call, path } = &step_bound.mode else {
+                    return Err(GuardianError::EoaNativeArgRequired(format!(
+                        "EOA MinReceived bound enforced via {:?} instead of protocol-native NativeArg (E7100)",
+                        step_bound.mode
+                    )));
+                };
+                if *call != 0 {
+                    return Err(GuardianError::EoaNativeArgRequired(format!(
+                        "EOA NativeArg MinReceived references call {call} != 0 (E7100)"
+                    )));
+                }
+                if amount.is_zero() {
+                    return Err(GuardianError::EoaNativeArgRequired(
+                        "EOA NativeArg MinReceived bound must be strictly > 0 (non-vacuous; E7100)"
+                            .to_owned(),
+                    ));
+                }
+                let word = resolve_native_arg_word(selector, args_bytes, path)?;
+                let encoded_min_out = U256::from_be_slice(word);
+                if encoded_min_out < *amount {
+                    return Err(GuardianError::EoaNativeArgRequired(format!(
+                        "EOA calldata NativeArg `{path}` min_amount_out {encoded_min_out} < declared MinReceived {amount} (E7100)"
+                    )));
+                }
+                has_native_min_received = true;
+            }
+            BoundKind::MaxSpent { amount, .. } => match &step_bound.mode {
+                EnforcementMode::NativeArg { call, path } => {
+                    if *call != 0 {
+                        return Err(GuardianError::EoaNativeArgRequired(format!(
+                            "EOA NativeArg MaxSpent references call {call} != 0 (E7100)"
+                        )));
+                    }
+                    let word = resolve_native_arg_word(selector, args_bytes, path)?;
+                    let encoded_spend = U256::from_be_slice(word);
+                    if encoded_spend > *amount {
+                        return Err(GuardianError::EoaNativeArgRequired(format!(
+                            "EOA calldata NativeArg `{path}` spend {encoded_spend} > declared MaxSpent {amount} (E7100)"
+                        )));
+                    }
+                }
+                EnforcementMode::Allowance { .. } => {}
+                other => {
+                    return Err(GuardianError::EoaNativeArgRequired(format!(
+                        "EOA MaxSpent bound enforced via {other:?} instead of NativeArg/Allowance (E7100)"
+                    )));
+                }
+            },
+            BoundKind::Recipient { address } => {
+                let EnforcementMode::NativeArg { call, path } = &step_bound.mode else {
+                    return Err(GuardianError::EoaNativeArgRequired(format!(
+                        "EOA Recipient bound enforced via {:?} instead of NativeArg (E7100)",
+                        step_bound.mode
+                    )));
+                };
+                if *call != 0 {
+                    return Err(GuardianError::EoaNativeArgRequired(format!(
+                        "EOA NativeArg Recipient references call {call} != 0 (E7100)"
+                    )));
+                }
+                if *address != expected_holder {
+                    return Err(GuardianError::EoaNativeArgRequired(format!(
+                        "EOA NativeArg Recipient {address} != holder {expected_holder} (E7100)"
+                    )));
+                }
+                if path.as_str() == "msg.sender" {
+                    if tx.from != *address {
+                        return Err(GuardianError::EoaNativeArgRequired(format!(
+                            "EOA msg.sender recipient {address} != tx.from {} (E7100)",
+                            tx.from
+                        )));
+                    }
+                } else {
+                    let word = resolve_native_arg_word(selector, args_bytes, path)?;
+                    let Some(high) = word.get(0..12) else {
+                        return Err(GuardianError::EoaNativeArgRequired(
+                            "invalid ABI address word slice (E7100)".to_owned(),
+                        ));
+                    };
+                    if high.iter().any(|&b| b != 0) {
+                        return Err(GuardianError::EoaNativeArgRequired(format!(
+                            "EOA calldata NativeArg `{path}` recipient has non-zero upper 12 bytes (E7100)"
+                        )));
+                    }
+                    let Some(low) = word.get(12..32) else {
+                        return Err(GuardianError::EoaNativeArgRequired(
+                            "invalid ABI address low 20 bytes (E7100)".to_owned(),
+                        ));
+                    };
+                    let encoded_recipient = Address::from_slice(low);
+                    if encoded_recipient != *address {
+                        return Err(GuardianError::EoaNativeArgRequired(format!(
+                            "EOA calldata NativeArg `{path}` recipient {encoded_recipient} != declared {address} (E7100)"
+                        )));
+                    }
+                }
+                has_native_recipient = true;
+            }
+            BoundKind::Deadline { unix } => {
+                let EnforcementMode::NativeArg { call, path } = &step_bound.mode else {
+                    return Err(GuardianError::EoaNativeArgRequired(format!(
+                        "EOA Deadline bound enforced via {:?} instead of NativeArg (E7100)",
+                        step_bound.mode
+                    )));
+                };
+                if *call != 0 {
+                    return Err(GuardianError::EoaNativeArgRequired(format!(
+                        "EOA NativeArg Deadline references call {call} != 0 (E7100)"
+                    )));
+                }
+                if *unix != exe.deadline || *unix <= now_unix_secs {
+                    return Err(GuardianError::EoaNativeArgRequired(format!(
+                        "EOA NativeArg Deadline {unix} invalid or disagrees with sealed deadline {} (E7100)",
+                        exe.deadline
+                    )));
+                }
+                let word = resolve_native_arg_word(selector, args_bytes, path)?;
+                let encoded_deadline = u64::try_from(U256::from_be_slice(word)).map_err(|_| {
+                    GuardianError::EoaNativeArgRequired(format!(
+                        "EOA calldata NativeArg `{path}` deadline exceeds u64::MAX (E7100)"
+                    ))
+                })?;
+                if encoded_deadline != *unix {
+                    return Err(GuardianError::EoaNativeArgRequired(format!(
+                        "EOA calldata NativeArg `{path}` deadline {encoded_deadline} != declared {unix} (E7100)"
+                    )));
+                }
+                has_native_deadline = true;
+            }
+            BoundKind::CodeIdentity { .. } => {}
+        }
+    }
+
+    if !has_native_min_received {
+        return Err(GuardianError::EoaNativeArgRequired(
+            "EOA exit has no protocol-native NativeArg MinReceived bound (e.g. ERC-4626 without minAssetsOut; E7100)"
+                .to_owned(),
+        ));
+    }
+    if !has_native_recipient {
+        return Err(GuardianError::EoaNativeArgRequired(
+            "EOA exit has no protocol-native NativeArg Recipient bound pinning holder (E7100)"
+                .to_owned(),
+        ));
+    }
+    if !has_native_deadline {
+        return Err(GuardianError::EoaNativeArgRequired(
+            "EOA exit has no protocol-native NativeArg Deadline bound verified in calldata (E7100)"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Multi-Chain Submission Rails (`GuardianBroadcaster`)
+// ============================================================================
+
+/// Ethereum Mainnet PBS builder JSON-RPC submission format.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-format Ethereum L1 PBS builder RPC ontology"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum L1BuilderMethod {
+    /// Standard Flashbots / Beaver / Titan `eth_sendBundle` (plus `eth_cancelBundle`).
+    #[default]
+    EthSendBundle,
+    /// MEV-Share `mev_sendBundle` v0.1 (`body: [{ tx, canRevert: false }]`).
+    MevSendBundle,
+}
+
+/// Arbitrum One sequencer tip policy separating 125 ms Priority Gas Auction from FCFS fallback.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-mode Arbitrum One sequencer tip ontology"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ArbitrumTipMode {
+    /// Arbitrum 125 ms Priority Gas Auction (honors priority fee capped by `c_bribe_max_wei`).
+    #[default]
+    PriorityGasAuction,
+    /// First-Come-First-Served fallback enforcing zero priority tip (`0` wei).
+    FcfsZeroTip,
+}
+
+/// Configuration for [`GuardianBroadcaster`] covering Ethereum L1 PBS builders and L2 sequencer
+/// RPCs (Base, Optimism, Arbitrum One).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardianBroadcasterConfig {
+    /// Ethereum Mainnet PBS builder/relay JSON-RPC endpoints.
+    pub ethereum_builders: Vec<Url>,
+    /// JSON-RPC method used on Ethereum Mainnet PBS builders.
+    pub ethereum_bundle_method: L1BuilderMethod,
+    /// Direct local/sequencer JSON-RPC endpoints per chain (`eth_sendRawTransaction`).
+    pub sequencer_rpcs: BTreeMap<Chain, Url>,
+    /// Arbitrum One sequencer tip mode (`PriorityGasAuction` vs `FcfsZeroTip` fallback).
+    pub arbitrum_tip_mode: ArbitrumTipMode,
+    /// HTTP connect timeout in milliseconds (default `3_000`).
+    pub connect_timeout_ms: u64,
+    /// HTTP request timeout in milliseconds (default `8_000`).
+    pub request_timeout_ms: u64,
+}
+
+impl Default for GuardianBroadcasterConfig {
+    fn default() -> Self {
+        Self {
+            ethereum_builders: Vec::new(),
+            ethereum_bundle_method: L1BuilderMethod::EthSendBundle,
+            sequencer_rpcs: BTreeMap::new(),
+            arbitrum_tip_mode: ArbitrumTipMode::PriorityGasAuction,
+            connect_timeout_ms: 3_000,
+            request_timeout_ms: 8_000,
+        }
+    }
+}
+
+/// Result of broadcasting an exit over an L1 PBS builder or L2 sequencer inclusion rail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardianBroadcastOutcome {
+    /// Canonical transaction hash of the submitted exit transaction.
+    pub tx_hash: B256,
+    /// Number of endpoints that accepted the submission.
+    pub accepted_endpoints: usize,
+    /// Optional RFC-4122 builder `replacementUuid` string (Ethereum Mainnet bundles).
+    pub replacement_uuid: Option<String>,
+}
+
+/// Target builder set for one `eth_cancelBundle` UUID (`C2-13`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleCancelTarget {
+    /// RFC-4122 `replacementUuid` bytes.
+    pub replacement_uuid: [u8; 16],
+    /// Exact outstanding builder endpoints that must acknowledge cancellation.
+    pub builders: Vec<Url>,
+}
+
+/// Per-UUID builder acknowledgement breakdown from [`GuardianBroadcaster::cancel_l1_bundle_targets`]
+/// (`C2-13`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleCancelResult {
+    /// RFC-4122 `replacementUuid` bytes.
+    pub replacement_uuid: [u8; 16],
+    /// Builder URLs that explicitly acknowledged `eth_cancelBundle`.
+    pub acknowledged_builders: Vec<String>,
+    /// Builder URLs that failed or timed out `(endpoint, detail)` and MUST remain persisted.
+    pub failed_builders: Vec<(String, String)>,
+}
+
+/// Internal per-builder classification for `C2-12` / `C2-13` WAL reconciliation.
+struct L1BundleSubmitReport {
+    tx_hash: B256,
+    accepted_builders: Vec<String>,
+    ambiguous_builders: Vec<String>,
+    last_error: Option<(String, String)>,
+    replacement_uuid: Option<String>,
+}
+
+enum RpcPostError {
+    ExplicitRejection(String),
+    Ambiguous(String),
+}
+
+impl RpcPostError {
+    fn into_detail(self) -> String {
+        match self {
+            Self::ExplicitRejection(msg) | Self::Ambiguous(msg) => msg,
+        }
+    }
+}
+
+/// Hardened multi-chain inclusion-rail broadcaster for the isolated `hpm-exec` guardian daemon.
+///
+/// Uses a redirect-disabled, proxy-disabled `reqwest::Client` (strict RPC/builder data plane) and
+/// enforces `canRevert: false` + strict omission of `T_threat` from `revertingTxHashes` /
+/// `droppingTxHashes` on Ethereum Mainnet PBS bundles.
+#[derive(Debug)]
+pub struct GuardianBroadcaster {
+    client: reqwest::Client,
+    config: GuardianBroadcasterConfig,
+    flashbots_signer: Option<ExecutionSigner>,
+}
+
+impl GuardianBroadcaster {
+    /// Constructs a hardened [`GuardianBroadcaster`] from `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::Io`] if the HTTP client cannot be constructed.
+    pub fn new(config: GuardianBroadcasterConfig) -> Result<Self, GuardianError> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(config.connect_timeout_ms.max(100)))
+            .timeout(Duration::from_millis(config.request_timeout_ms.max(250)))
+            .build()
+            .map_err(|err| {
+                GuardianError::Io(format!("failed constructing hardened HTTP client: {err}"))
+            })?;
+        Ok(Self {
+            client,
+            config,
+            flashbots_signer: None,
+        })
+    }
+
+    /// Attaches an optional Flashbots reputation/authentication [`ExecutionSigner`] used to sign
+    /// `X-Flashbots-Signature` ONCE per pre-serialized L1 PBS bundle request body (`#29`).
+    #[must_use]
+    pub fn with_flashbots_signer(mut self, signer: ExecutionSigner) -> Self {
+        self.flashbots_signer = Some(signer);
+        self
+    }
+
+    /// Borrows the active broadcaster configuration.
+    #[must_use]
+    pub const fn config(&self) -> &GuardianBroadcasterConfig {
+        &self.config
+    }
+
+    /// Formats a 16-byte UUID into canonical lowercase RFC-4122 hyphenated form.
+    #[must_use]
+    pub fn format_replacement_uuid(uuid: [u8; 16]) -> String {
+        let h = hex::encode(uuid);
+        let p1 = h.get(0..8).unwrap_or("");
+        let p2 = h.get(8..12).unwrap_or("");
+        let p3 = h.get(12..16).unwrap_or("");
+        let p4 = h.get(16..20).unwrap_or("");
+        let p5 = h.get(20..32).unwrap_or("");
+        format!("{p1}-{p2}-{p3}-{p4}-{p5}")
+    }
+
+    /// Builds the exact Ethereum L1 PBS JSON-RPC request body (`eth_sendBundle` or
+    /// `mev_sendBundle`) with `canRevert: false` and `T_threat` strictly omitted from
+    /// `revertingTxHashes` and `droppingTxHashes`.
+    #[must_use]
+    pub fn build_l1_bundle_rpc_body(
+        method: L1BuilderMethod,
+        ordered_raw_txs: &[&[u8]],
+        target_block_number: u64,
+        replacement_uuid: Option<[u8; 16]>,
+    ) -> serde_json::Value {
+        let hex_txs: Vec<String> = ordered_raw_txs
+            .iter()
+            .map(|raw| format!("0x{}", hex::encode(raw)))
+            .collect();
+        let block_hex = format!("0x{target_block_number:x}");
+        let uuid_str = replacement_uuid.map(Self::format_replacement_uuid);
+
+        match method {
+            L1BuilderMethod::EthSendBundle => {
+                let mut param = serde_json::Map::new();
+                param.insert("txs".to_owned(), serde_json::Value::from(hex_txs));
+                param.insert(
+                    "blockNumber".to_owned(),
+                    serde_json::Value::String(block_hex),
+                );
+                param.insert(
+                    "revertingTxHashes".to_owned(),
+                    serde_json::Value::Array(Vec::new()),
+                );
+                param.insert(
+                    "droppingTxHashes".to_owned(),
+                    serde_json::Value::Array(Vec::new()),
+                );
+                param.insert("canRevert".to_owned(), serde_json::Value::Bool(false));
+                if let Some(uuid) = uuid_str {
+                    param.insert(
+                        "replacementUuid".to_owned(),
+                        serde_json::Value::String(uuid),
+                    );
+                }
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1u64,
+                    "method": "eth_sendBundle",
+                    "params": [serde_json::Value::Object(param)]
+                })
+            }
+            L1BuilderMethod::MevSendBundle => {
+                let body_entries: Vec<serde_json::Value> = hex_txs
+                    .into_iter()
+                    .map(|tx_hex| {
+                        serde_json::json!({
+                            "tx": tx_hex,
+                            "canRevert": false
+                        })
+                    })
+                    .collect();
+                let mut param = serde_json::Map::new();
+                param.insert(
+                    "version".to_owned(),
+                    serde_json::Value::String("v0.1".to_owned()),
+                );
+                param.insert(
+                    "inclusion".to_owned(),
+                    serde_json::json!({
+                        "block": block_hex,
+                        "maxBlock": format!("0x{:x}", target_block_number.saturating_add(1)),
+                    }),
+                );
+                param.insert("body".to_owned(), serde_json::Value::Array(body_entries));
+                if let Some(uuid) = uuid_str {
+                    param.insert(
+                        "replacementUuid".to_owned(),
+                        serde_json::Value::String(uuid),
+                    );
+                }
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1u64,
+                    "method": "mev_sendBundle",
+                    "params": [serde_json::Value::Object(param)]
+                })
+            }
+        }
+    }
+
+    /// Submits an Ethereum Mainnet PBS bundle to every configured builder URL.
+    ///
+    /// Succeeds when at least one configured builder accepts the bundle cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::BuilderBroadcastFailed`] (`E6002`) if no Ethereum builder URL is
+    /// configured, if atomic conditioning lacks `threat_raw_eip2718`, or if every builder rejects
+    /// or fails.
+    pub async fn submit_l1_bundle(
+        &self,
+        conditioning: BundleConditioningMode,
+        exit_signed: &SignedEnvelope,
+        threat_raw_eip2718: Option<&[u8]>,
+        target_block_number: u64,
+        replacement_uuid: Option<[u8; 16]>,
+    ) -> Result<GuardianBroadcastOutcome, GuardianError> {
+        let report = self
+            .submit_l1_bundle_detailed(
+                conditioning,
+                exit_signed.tx_hash(),
+                exit_signed.raw_eip2718().as_ref(),
+                threat_raw_eip2718,
+                target_block_number,
+                replacement_uuid,
+            )
+            .await?;
+        if report.accepted_builders.is_empty() {
+            let (endpoint, detail) = report
+                .last_error
+                .unwrap_or_else(|| ("<unknown>".to_owned(), "all builders failed".to_owned()));
+            return Err(GuardianError::BuilderBroadcastFailed { endpoint, detail });
+        }
+        Ok(GuardianBroadcastOutcome {
+            tx_hash: report.tx_hash,
+            accepted_endpoints: report.accepted_builders.len(),
+            replacement_uuid: report.replacement_uuid,
+        })
+    }
+
+    async fn submit_l1_bundle_detailed(
+        &self,
+        conditioning: BundleConditioningMode,
+        exit_tx_hash: B256,
+        exit_raw: &[u8],
+        threat_raw_eip2718: Option<&[u8]>,
+        target_block_number: u64,
+        replacement_uuid: Option<[u8; 16]>,
+    ) -> Result<L1BundleSubmitReport, GuardianError> {
+        if self.config.ethereum_builders.is_empty() {
+            return Err(GuardianError::BuilderBroadcastFailed {
+                endpoint: "<none>".to_owned(),
+                detail: "no Ethereum L1 PBS builder URLs configured".to_owned(),
+            });
+        }
+        let ordered_txs: Vec<&[u8]> = match conditioning {
+            BundleConditioningMode::L1AtomicBackrun => {
+                let Some(threat) = threat_raw_eip2718 else {
+                    return Err(GuardianError::BuilderBroadcastFailed {
+                        endpoint: "<pre-flight>".to_owned(),
+                        detail: "L1AtomicBackrun requires raw T_threat EIP-2718 bytes".to_owned(),
+                    });
+                };
+                vec![threat, exit_raw]
+            }
+            BundleConditioningMode::L1AtomicFrontrunIfPreserving => {
+                let Some(threat) = threat_raw_eip2718 else {
+                    return Err(GuardianError::BuilderBroadcastFailed {
+                        endpoint: "<pre-flight>".to_owned(),
+                        detail: "L1AtomicFrontrunIfPreserving requires raw T_threat EIP-2718 bytes"
+                            .to_owned(),
+                    });
+                };
+                vec![exit_raw, threat]
+            }
+            BundleConditioningMode::L1PrivateStandaloneCredible
+            | BundleConditioningMode::L2SequencerPga => vec![exit_raw],
+        };
+
+        let body = Self::build_l1_bundle_rpc_body(
+            self.config.ethereum_bundle_method,
+            &ordered_txs,
+            target_block_number,
+            replacement_uuid,
+        );
+        let body_bytes = Self::serialize_json_rpc_body(&body).map_err(|detail| {
+            GuardianError::BuilderBroadcastFailed {
+                endpoint: "<pre-flight>".to_owned(),
+                detail,
+            }
+        })?;
+        let flashbots_sig = self.compute_flashbots_signature(body_bytes.as_ref())?;
+
+        // Fan out across all configured L1 builders concurrently using the shared pre-serialized
+        // `Bytes` payload and single Flashbots signature (`#29`).
+        let mut tasks = Vec::with_capacity(self.config.ethereum_builders.len());
+        for builder_url in &self.config.ethereum_builders {
+            tasks.push(self.post_json_rpc_bytes(
+                builder_url,
+                Bytes::clone(&body_bytes),
+                flashbots_sig.as_deref(),
+            ));
+        }
+        let outcomes = join_all_bounded(tasks, MAX_CONCURRENT_BUILDER_REQUESTS).await;
+
+        let mut accepted_builders = Vec::new();
+        let mut ambiguous_builders = Vec::new();
+        let mut last_error: Option<(String, String)> = None;
+        for (builder_url, outcome) in self.config.ethereum_builders.iter().zip(outcomes) {
+            match outcome {
+                Ok(_result) => {
+                    accepted_builders.push(builder_url.as_str().to_owned());
+                }
+                Err(RpcPostError::ExplicitRejection(detail)) => {
+                    tracing::warn!(
+                        endpoint = %builder_url,
+                        error = %detail,
+                        "Ethereum L1 builder explicitly rejected bundle submission"
+                    );
+                    last_error = Some((builder_url.as_str().to_owned(), detail));
+                }
+                Err(RpcPostError::Ambiguous(detail)) => {
+                    tracing::warn!(
+                        endpoint = %builder_url,
+                        error = %detail,
+                        "Ethereum L1 builder submission failed ambiguously; retaining builder for cancellation"
+                    );
+                    ambiguous_builders.push(builder_url.as_str().to_owned());
+                    last_error = Some((builder_url.as_str().to_owned(), detail));
+                }
+            }
+        }
+
+        Ok(L1BundleSubmitReport {
+            tx_hash: exit_tx_hash,
+            accepted_builders,
+            ambiguous_builders,
+            last_error,
+            replacement_uuid: replacement_uuid.map(Self::format_replacement_uuid),
+        })
+    }
+
+    /// Cancels each `(replacement_uuid, builders)` target concurrently via `eth_cancelBundle`,
+    /// reporting exact per-builder acknowledgements and failures (`C2-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::BuilderBroadcastFailed`] (`E6002`) if any target has an empty
+    /// builder list or if JSON-RPC serialization / Flashbots auth signing fails.
+    pub async fn cancel_l1_bundle_targets(
+        &self,
+        targets: &[BundleCancelTarget],
+    ) -> Result<Vec<BundleCancelResult>, GuardianError> {
+        let refs: Vec<([u8; 16], &[Url])> = targets
+            .iter()
+            .map(|target| (target.replacement_uuid, target.builders.as_slice()))
+            .collect();
+        self.cancel_l1_bundle_refs(&refs).await
+    }
+
+    async fn cancel_l1_bundle_refs(
+        &self,
+        targets: &[([u8; 16], &[Url])],
+    ) -> Result<Vec<BundleCancelResult>, GuardianError> {
+        struct PreparedCancelRequest<'a> {
+            uuid: [u8; 16],
+            uuid_str: String,
+            body_bytes: Bytes,
+            flashbots_sig: Option<String>,
+            builders: &'a [Url],
+        }
+
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Fail closed if any UUID lacks target builder endpoints (`C2-13`).
+        for (uuid, builders) in targets {
+            if builders.is_empty() {
+                return Err(GuardianError::BuilderBroadcastFailed {
+                    endpoint: "<none>".to_owned(),
+                    detail: format!(
+                        "cannot cancel L1 bundle {}: no Ethereum L1 builder URLs configured",
+                        Self::format_replacement_uuid(*uuid)
+                    ),
+                });
+            }
+        }
+
+        // Pre-serialize each UUID's JSON-RPC request body and optional Flashbots signature ONCE.
+        let mut prepared: Vec<PreparedCancelRequest<'_>> = Vec::with_capacity(targets.len());
+        let mut total_calls: usize = 0;
+        for &(uuid, builders) in targets {
+            let uuid_str = Self::format_replacement_uuid(uuid);
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1u64,
+                "method": "eth_cancelBundle",
+                "params": [{ "replacementUuid": uuid_str }]
+            });
+            let body_bytes = Self::serialize_json_rpc_body(&body).map_err(|detail| {
+                GuardianError::BuilderBroadcastFailed {
+                    endpoint: "<pre-flight>".to_owned(),
+                    detail,
+                }
+            })?;
+            let flashbots_sig = self.compute_flashbots_signature(body_bytes.as_ref())?;
+            total_calls = total_calls.saturating_add(builders.len());
+            prepared.push(PreparedCancelRequest {
+                uuid,
+                uuid_str,
+                body_bytes,
+                flashbots_sig,
+                builders,
+            });
+        }
+
+        let mut tasks = Vec::with_capacity(total_calls);
+        for req in &prepared {
+            for builder_url in req.builders {
+                tasks.push(self.post_json_rpc_bytes(
+                    builder_url,
+                    Bytes::clone(&req.body_bytes),
+                    req.flashbots_sig.as_deref(),
+                ));
+            }
+        }
+        let outcomes = join_all_bounded(tasks, MAX_CONCURRENT_BUILDER_REQUESTS).await;
+
+        let mut results = Vec::with_capacity(prepared.len());
+        let mut outcomes_iter = outcomes.into_iter();
+        for req in &prepared {
+            let mut acknowledged_builders = Vec::new();
+            let mut failed_builders = Vec::new();
+            for builder_url in req.builders {
+                let outcome = outcomes_iter.next().unwrap_or_else(|| {
+                    Err(RpcPostError::Ambiguous(
+                        "missing builder cancel response".to_owned(),
+                    ))
+                });
+                match outcome {
+                    Ok(_) => {
+                        acknowledged_builders.push(builder_url.as_str().to_owned());
+                    }
+                    Err(err) => {
+                        let detail = err.into_detail();
+                        tracing::warn!(
+                            endpoint = %builder_url,
+                            replacement_uuid = %req.uuid_str,
+                            error = %detail,
+                            "Ethereum L1 builder eth_cancelBundle failed"
+                        );
+                        failed_builders.push((builder_url.as_str().to_owned(), detail));
+                    }
+                }
+            }
+            results.push(BundleCancelResult {
+                replacement_uuid: req.uuid,
+                acknowledged_builders,
+                failed_builders,
+            });
+        }
+        Ok(results)
+    }
+
+    /// Cancels one or more active Ethereum Mainnet PBS bundles via `eth_cancelBundle` across
+    /// every configured builder URL concurrently (`#29`, `C2-13`).
+    ///
+    /// Fails closed if `uuids` is non-empty and no Ethereum builders are configured, or if ANY
+    /// configured builder fails to acknowledge ANY UUID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::BuilderBroadcastFailed`] (`E6002`) if no builders are configured
+    /// or if any builder fails to acknowledge cancellation.
+    pub async fn cancel_l1_bundles(&self, uuids: &[[u8; 16]]) -> Result<usize, GuardianError> {
+        if uuids.is_empty() {
+            return Ok(0);
+        }
+        let builders = self.config.ethereum_builders.as_slice();
+        let refs: Vec<([u8; 16], &[Url])> = uuids.iter().map(|&uuid| (uuid, builders)).collect();
+        let results = self.cancel_l1_bundle_refs(&refs).await?;
+        for res in &results {
+            if let Some((endpoint, detail)) = res.failed_builders.first() {
+                return Err(GuardianError::BuilderBroadcastFailed {
+                    endpoint: endpoint.to_owned(),
+                    detail: format!(
+                        "incomplete cancellation for {}: {detail}",
+                        Self::format_replacement_uuid(res.replacement_uuid)
+                    ),
+                });
+            }
+        }
+        Ok(results.len())
+    }
+
+    /// Submits a signed EIP-2718 raw transaction directly via `eth_sendRawTransaction` to the
+    /// configured local/sequencer RPC URL for `chain` (Base, Optimism, Arbitrum One) and verifies
+    /// the returned transaction hash matches `signed.tx_hash()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::SequencerBroadcastFailed`] (`E6002`) if no RPC URL is configured
+    /// for `chain`, if the RPC returns an error, or if the returned hash disagrees with
+    /// `signed.tx_hash()`.
+    pub async fn submit_l2_raw_tx(
+        &self,
+        chain: Chain,
+        signed: &SignedEnvelope,
+    ) -> Result<GuardianBroadcastOutcome, GuardianError> {
+        self.submit_l2_raw_bytes(chain, signed.tx_hash(), signed.raw_eip2718().as_ref())
+            .await
+    }
+
+    /// Submits raw EIP-2718 signed transaction bytes via `eth_sendRawTransaction` to the
+    /// configured sequencer RPC for `chain`, verifying the returned hash equals
+    /// `expected_tx_hash` (`C2-14`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::SequencerBroadcastFailed`] (`E6002`) on missing RPC, transport or
+    /// JSON-RPC error, or returned hash mismatch.
+    pub async fn submit_l2_raw_bytes(
+        &self,
+        chain: Chain,
+        expected_tx_hash: B256,
+        raw_eip2718: &[u8],
+    ) -> Result<GuardianBroadcastOutcome, GuardianError> {
+        let Some(rpc_url) = self.config.sequencer_rpcs.get(&chain) else {
+            return Err(GuardianError::SequencerBroadcastFailed {
+                chain,
+                detail: format!("no sequencer/local RPC URL configured for {chain}"),
+            });
+        };
+        let raw_hex = format!("0x{}", hex::encode(raw_eip2718));
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1u64,
+            "method": "eth_sendRawTransaction",
+            "params": [raw_hex]
+        });
+        let body_bytes = Self::serialize_json_rpc_body(&body)
+            .map_err(|detail| GuardianError::SequencerBroadcastFailed { chain, detail })?;
+        let result = self
+            .post_json_rpc_bytes(rpc_url, body_bytes, None)
+            .await
+            .map_err(|err| GuardianError::SequencerBroadcastFailed {
+                chain,
+                detail: err.into_detail(),
+            })?;
+        let returned_str =
+            result
+                .as_str()
+                .ok_or_else(|| GuardianError::SequencerBroadcastFailed {
+                    chain,
+                    detail: format!("eth_sendRawTransaction returned non-string result: {result}"),
+                })?;
+        let returned_hash: B256 =
+            returned_str
+                .parse()
+                .map_err(|err| GuardianError::SequencerBroadcastFailed {
+                    chain,
+                    detail: format!("eth_sendRawTransaction returned invalid tx hash: {err}"),
+                })?;
+        if returned_hash != expected_tx_hash {
+            return Err(GuardianError::SequencerBroadcastFailed {
+                chain,
+                detail: format!(
+                    "eth_sendRawTransaction returned hash {returned_hash}, expected {expected_tx_hash}"
+                ),
+            });
+        }
+        Ok(GuardianBroadcastOutcome {
+            tx_hash: expected_tx_hash,
+            accepted_endpoints: 1,
+            replacement_uuid: None,
+        })
+    }
+
+    fn serialize_json_rpc_body(body: &serde_json::Value) -> Result<Bytes, String> {
+        serde_json::to_vec(body)
+            .map(Bytes::from)
+            .map_err(|err| format!("failed serializing JSON-RPC body: {err}"))
+    }
+
+    fn compute_flashbots_signature(
+        &self,
+        body_bytes: &[u8],
+    ) -> Result<Option<String>, GuardianError> {
+        let Some(signer) = self.flashbots_signer.as_ref() else {
+            return Ok(None);
+        };
+        let body_hash_hex = format!("0x{}", hex::encode(keccak256(body_bytes)));
+        let eip191_digest = eip191_hash_message(body_hash_hex.as_bytes());
+        let sig = signer.sign_prehash(&eip191_digest).map_err(|err| {
+            GuardianError::BuilderBroadcastFailed {
+                endpoint: "<flashbots-auth>".to_owned(),
+                detail: format!("failed signing X-Flashbots-Signature: {err}"),
+            }
+        })?;
+        Ok(Some(format!(
+            "{}:0x{}",
+            signer.address(),
+            hex::encode(sig.as_bytes())
+        )))
+    }
+
+    async fn post_json_rpc_bytes(
+        &self,
+        url: &Url,
+        body_bytes: Bytes,
+        flashbots_signature: Option<&str>,
+    ) -> Result<serde_json::Value, RpcPostError> {
+        let mut req = self
+            .client
+            .post(url.as_str())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_bytes);
+        if let Some(sig) = flashbots_signature {
+            req = req.header("X-Flashbots-Signature", sig);
+        }
+        let response = req
+            .send()
+            .await
+            .map_err(|err| RpcPostError::Ambiguous(format!("HTTP transport error: {err}")))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|err| RpcPostError::Ambiguous(format!("failed reading HTTP body: {err}")))?;
+        if !status.is_success() {
+            let msg = format!("HTTP {status}: {text}");
+            return if status.is_client_error() {
+                Err(RpcPostError::ExplicitRejection(msg))
+            } else {
+                Err(RpcPostError::Ambiguous(msg))
+            };
+        }
+        let mut parsed: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|err| RpcPostError::Ambiguous(format!("invalid JSON-RPC response: {err}")))?;
+        if let Some(rpc_err) = parsed.get("error")
+            && !rpc_err.is_null()
+        {
+            return Err(RpcPostError::ExplicitRejection(format!(
+                "JSON-RPC error: {rpc_err}"
+            )));
+        }
+        parsed
+            .as_object_mut()
+            .and_then(|obj| obj.remove("result"))
+            .ok_or_else(|| {
+                RpcPostError::Ambiguous("JSON-RPC response missing result field".to_owned())
+            })
+    }
+}
+
+/// Zero-dependency, zero-`dyn`, zero-`unsafe`, zero-clone bounded concurrent fan-out helper that
+/// preserves exact input order of results (`#29`).
+async fn join_all_bounded<F, T>(tasks: Vec<F>, max_in_flight: usize) -> Vec<T>
+where
+    F: Future<Output = T>,
+{
+    let limit = max_in_flight.max(1);
+    let mut pending_iter = tasks.into_iter().enumerate();
+    let mut in_flight: Vec<(usize, Pin<Box<F>>)> = Vec::new();
+    let mut completed: Vec<(usize, T)> = Vec::new();
+
+    std::future::poll_fn(|cx| {
+        while in_flight.len() < limit {
+            let Some((idx, fut)) = pending_iter.next() else {
+                break;
+            };
+            in_flight.push((idx, Box::pin(fut)));
+        }
+
+        let mut pos: usize = 0;
+        while pos < in_flight.len() {
+            let poll_res = in_flight
+                .get_mut(pos)
+                .map(|(_idx, fut)| fut.as_mut().poll(cx));
+            match poll_res {
+                Some(Poll::Ready(val)) => {
+                    let (orig_idx, _fut) = in_flight.swap_remove(pos);
+                    completed.push((orig_idx, val));
+                    if in_flight.len() < limit
+                        && let Some((next_idx, next_fut)) = pending_iter.next()
+                    {
+                        in_flight.push((next_idx, Box::pin(next_fut)));
+                    }
+                }
+                Some(Poll::Pending) => {
+                    pos = pos.saturating_add(1);
+                }
+                None => break,
+            }
+        }
+
+        if in_flight.is_empty() {
+            let mut out = std::mem::take(&mut completed);
+            out.sort_unstable_by_key(|(idx, _)| *idx);
+            Poll::Ready(out.into_iter().map(|(_, val)| val).collect())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+// ============================================================================
+// Guardian Daemon Engine & Authenticated UDS Server
+// ============================================================================
+
+/// Runtime configuration for [`GuardianDaemon`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardianDaemonConfig {
+    /// Maximum internal call frames permitted during independent `evm2` re-simulation.
+    pub max_call_frames: usize,
+    /// Per-frame `evm2` memory limit in bytes (default 64 MiB).
+    pub memory_limit_bytes: u64,
+    /// Optional explicit OP Stack / Base L1 DA fee override for offline witness testing (`None`
+    /// loads live predeploy storage).
+    pub base_l1_fee_override: Option<BaseL1FeeConfig>,
+    /// Optional pinned Arbitrum Nitro L1 DA gas model required for independent Arbitrum One
+    /// `evm2` re-simulation (`None` fails closed on Arbitrum).
+    pub arbitrum_da_model: Option<RollupDaModel>,
+}
+
+impl Default for GuardianDaemonConfig {
+    fn default() -> Self {
+        Self {
+            max_call_frames: GUARDIAN_MAX_CALL_FRAMES,
+            memory_limit_bytes: DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            base_l1_fee_override: None,
+            arbitrum_da_model: None,
+        }
+    }
+}
+
+/// Encapsulated single-pass HMAC & per-chain monotonic sequence tracker (`#73`, `C2-03`).
+///
+/// [`VerifiedSeqToken`] can ONLY be minted inside this private module after RFC-2104
+/// HMAC-SHA256, per-`chain_id` monotonic `intent_seq`, and bounded `+12s` TTL verification
+/// succeed, and is consumed by [`GuardianSeqTracker::advance_verified_seq`] strictly AFTER the
+/// durable `redb` commit succeeds.
+mod seq_guard {
+    use std::collections::BTreeMap;
+
+    use hpm_exex_core::{
+        ProtectionIntentCancel, ProtectionTriggerIntent, verify_intent_cancel,
+        verify_trigger_intent,
+    };
+
+    use super::{GuardianError, classify_guardian_auth_error};
+
+    /// Private linear capability proof for an already HMAC-authenticated per-chain `intent_seq`.
+    #[derive(Debug)]
+    pub(super) struct VerifiedSeqToken {
+        chain_id: u64,
+        seq: u64,
+    }
+
+    impl VerifiedSeqToken {
+        pub(super) const fn chain_id(&self) -> u64 {
+            self.chain_id
+        }
+
+        pub(super) const fn seq(&self) -> u64 {
+            self.seq
+        }
+    }
+
+    /// Independent per-chain monotonic intent sequence tracker for [`super::GuardianDaemon`]
+    /// (`C2-03`), preserving any legacy global sequence floor read from pre-v2 databases.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(super) struct GuardianSeqTracker {
+        per_chain_last_seq: BTreeMap<u64, u64>,
+        legacy_global_floor: Option<u64>,
+    }
+
+    impl GuardianSeqTracker {
+        pub(super) const fn new(
+            per_chain_last_seq: BTreeMap<u64, u64>,
+            legacy_global_floor: Option<u64>,
+        ) -> Self {
+            Self {
+                per_chain_last_seq,
+                legacy_global_floor,
+            }
+        }
+
+        pub(super) fn last_accepted_seq_for_chain(&self, chain_id: u64) -> Option<u64> {
+            self.per_chain_last_seq
+                .get(&chain_id)
+                .copied()
+                .or(self.legacy_global_floor)
+        }
+
+        pub(super) fn last_accepted_seq(&self) -> Option<u64> {
+            let max_chain = self.per_chain_last_seq.values().copied().max();
+            match (max_chain, self.legacy_global_floor) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, b) => b,
+            }
+        }
+
+        pub(super) fn verify_trigger_intent(
+            &self,
+            key: &[u8],
+            intent: &ProtectionTriggerIntent,
+            now_unix_secs: u64,
+        ) -> Result<VerifiedSeqToken, GuardianError> {
+            let last_for_chain = self.last_accepted_seq_for_chain(intent.chain_id);
+            verify_trigger_intent(key, intent, now_unix_secs, last_for_chain)
+                .map_err(classify_guardian_auth_error)?;
+            Ok(VerifiedSeqToken {
+                chain_id: intent.chain_id,
+                seq: intent.intent_seq,
+            })
+        }
+
+        pub(super) fn verify_cancel_intent(
+            &self,
+            key: &[u8],
+            cancel: &ProtectionIntentCancel,
+            now_unix_secs: u64,
+        ) -> Result<VerifiedSeqToken, GuardianError> {
+            let last_for_chain = self.last_accepted_seq_for_chain(cancel.chain_id);
+            verify_intent_cancel(key, cancel, now_unix_secs, last_for_chain)
+                .map_err(classify_guardian_auth_error)?;
+            Ok(VerifiedSeqToken {
+                chain_id: cancel.chain_id,
+                seq: cancel.intent_seq,
+            })
+        }
+
+        #[expect(
+            clippy::needless_pass_by_value,
+            reason = "consumes the linear VerifiedSeqToken capability so a verified seq cannot be re-applied"
+        )]
+        pub(super) fn advance_verified_seq(
+            &mut self,
+            token: VerifiedSeqToken,
+        ) -> Result<(), GuardianError> {
+            let VerifiedSeqToken {
+                chain_id,
+                seq: next_seq,
+            } = token;
+            if let Some(prev) = self.last_accepted_seq_for_chain(chain_id)
+                && next_seq <= prev
+            {
+                return Err(GuardianError::IntentReplay(format!(
+                    "in-memory last_accepted_seq {prev} for chain_id={chain_id} >= verified intent_seq {next_seq}"
+                )));
+            }
+            self.per_chain_last_seq.insert(chain_id, next_seq);
+            Ok(())
+        }
+    }
+}
+
+/// Wire flag disposition for outbound `ProtectionIntentAck` frames (zero `bool` parameters).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AckDisposition {
+    Ok,
+    Error,
+}
+
+impl AckDisposition {
+    const fn wire_flags(self) -> u8 {
+        match self {
+            Self::Ok => HPMX_FLAG_RESPONSE,
+            Self::Error => HPMX_FLAG_RESPONSE | HPMX_FLAG_ERROR,
+        }
+    }
+}
+
+struct GuardianConnRequest {
+    lane_id: u8,
+    payload: HpmxAlignedBuf,
+    reply_tx: oneshot::Sender<GuardianConnReply>,
+}
+
+struct GuardianConnReply {
+    ack: ProtectionIntentAck,
+    disposition: AckDisposition,
+    buf: HpmxAlignedBuf,
+}
+
+fn share_broadcast_clock(clock: &BroadcastClock) -> BroadcastClock {
+    match clock {
+        BroadcastClock::SystemWallClock => BroadcastClock::SystemWallClock,
+        BroadcastClock::Deterministic(atom) => BroadcastClock::Deterministic(Arc::clone(atom)),
+    }
+}
+
+const fn map_bundle_conditioning_to_journal(mode: BundleConditioningMode) -> PbsBundleConditioning {
+    match mode {
+        BundleConditioningMode::L1AtomicBackrun => PbsBundleConditioning::AtomicBackrun,
+        BundleConditioningMode::L1AtomicFrontrunIfPreserving => {
+            PbsBundleConditioning::AtomicFrontrunIfPreserving
+        }
+        BundleConditioningMode::L1PrivateStandaloneCredible
+        | BundleConditioningMode::L2SequencerPga => {
+            PbsBundleConditioning::PrivateStandaloneCredible
+        }
+    }
+}
+
+const fn map_journal_conditioning_to_wire(mode: PbsBundleConditioning) -> BundleConditioningMode {
+    match mode {
+        PbsBundleConditioning::AtomicBackrun => BundleConditioningMode::L1AtomicBackrun,
+        PbsBundleConditioning::AtomicFrontrunIfPreserving => {
+            BundleConditioningMode::L1AtomicFrontrunIfPreserving
+        }
+        PbsBundleConditioning::PrivateStandaloneCredible => {
+            BundleConditioningMode::L1PrivateStandaloneCredible
+        }
+    }
+}
+
+struct PreparedBroadcastTask {
+    journal: Arc<ExecutionJournal>,
+    broadcaster: Arc<GuardianBroadcaster>,
+    clock: BroadcastClock,
+    intent_seq: u64,
+    chain_id: u64,
+    plan_chain: Chain,
+    executable_id: ExecutableId,
+    pinned_block_hash: B256,
+    signed: SignedEnvelope,
+    conditioning: BundleConditioningMode,
+    threat_raw_eip2718: Option<Bytes>,
+    target_block: u64,
+    replacement_uuid: Option<[u8; 16]>,
+    intent_expires_at_unix: u64,
+    executable_deadline: u64,
+}
+
+struct PreparedL2Replacement {
+    record: ActiveL2ExitRecord,
+    cancel_tx_hash: B256,
+    cancel_raw_eip2718: Bytes,
+    cancel_max_fee_per_gas: u128,
+    cancel_max_priority_fee_per_gas: u128,
+}
+
+enum PreparedCancelTask {
+    L1Bundles {
+        journal: Arc<ExecutionJournal>,
+        broadcaster: Arc<GuardianBroadcaster>,
+        intent_seq: u64,
+        chain_id: u64,
+        chain: Chain,
+        orphaned_block_hash: B256,
+        reorg_epoch: u64,
+        targets: Vec<BundleCancelTarget>,
+    },
+    L2Replacements {
+        journal: Arc<ExecutionJournal>,
+        broadcaster: Arc<GuardianBroadcaster>,
+        clock: BroadcastClock,
+        intent_seq: u64,
+        chain_id: u64,
+        chain: Chain,
+        reorg_epoch: u64,
+        replacements: Vec<PreparedL2Replacement>,
+    },
+}
+
+enum PreparedFrameAction {
+    Immediate(ProtectionIntentAck, AckDisposition),
+    DeferredBroadcast(Box<PreparedBroadcastTask>),
+    DeferredCancel(PreparedCancelTask),
+}
+
+fn ack_from_trigger_result(
+    intent_seq: u64,
+    chain_id: u64,
+    res: Result<ProtectionIntentAck, GuardianError>,
+) -> (ProtectionIntentAck, AckDisposition) {
+    let ack = match res {
+        Ok(ack) => ack,
+        Err(err) => ProtectionIntentAck {
+            intent_seq,
+            chain_id,
+            status: err.ack_status(),
+            diag_code: diag_code_to_u16(err.diag_code()),
+            tx_hash: None,
+            detail: err.to_string(),
+        },
+    };
+    let disposition = if matches!(
+        ack.status,
+        GuardianIntentStatus::Accepted | GuardianIntentStatus::Submitted
+    ) {
+        AckDisposition::Ok
+    } else {
+        AckDisposition::Error
+    };
+    (ack, disposition)
+}
+
+fn ack_from_cancel_result(
+    intent_seq: u64,
+    chain_id: u64,
+    res: Result<ProtectionIntentAck, GuardianError>,
+) -> (ProtectionIntentAck, AckDisposition) {
+    let ack = match res {
+        Ok(ack) => ack,
+        Err(err) => ProtectionIntentAck {
+            intent_seq,
+            chain_id,
+            status: err.ack_status(),
+            diag_code: diag_code_to_u16(err.diag_code()),
+            tx_hash: None,
+            detail: err.to_string(),
+        },
+    };
+    let disposition = if ack.status == GuardianIntentStatus::Cancelled {
+        AckDisposition::Ok
+    } else {
+        AckDisposition::Error
+    };
+    (ack, disposition)
+}
+
+async fn execute_prepared_broadcast(
+    task: PreparedBroadcastTask,
+) -> Result<ProtectionIntentAck, GuardianError> {
+    // `C2-15`: Recheck deadline IMMEDIATELY before issuing any network HTTP request so an intent
+    // that expired during signing, evm2 replay, or queue scheduling is NEVER broadcast.
+    let send_now = task.clock.now_unix_secs()?;
+    if send_now > task.intent_expires_at_unix || send_now >= task.executable_deadline {
+        if let Some(uuid) = task.replacement_uuid {
+            let _ = remove_active_bundles(&task.journal, &[uuid]);
+        }
+        if task.plan_chain != Chain::EthereumMainnet {
+            let _ = remove_active_l2_exit(
+                &task.journal,
+                task.plan_chain,
+                task.pinned_block_hash,
+                task.executable_id,
+            );
+        }
+        return Err(GuardianError::IntentExpired(format!(
+            "intent expired immediately before network broadcast (now={send_now}, intent_expires_at={}, exe_deadline={})",
+            task.intent_expires_at_unix, task.executable_deadline
+        )));
+    }
+
+    let broadcast_outcome = match task.plan_chain {
+        Chain::EthereumMainnet => {
+            let report = task
+                .broadcaster
+                .submit_l1_bundle_detailed(
+                    task.conditioning,
+                    task.signed.tx_hash(),
+                    task.signed.raw_eip2718().as_ref(),
+                    task.threat_raw_eip2718.as_deref(),
+                    task.target_block,
+                    task.replacement_uuid,
+                )
+                .await?;
+
+            // `C2-12` & `C2-13`: Retain ONLY builders that accepted OR failed ambiguously; remove
+            // builders that returned an explicit application-level rejection. Never resurrect a
+            // record already removed by a concurrent cancellation if all builders rejected.
+            if let Some(uuid) = task.replacement_uuid {
+                let mut outstanding = Vec::with_capacity(
+                    report
+                        .accepted_builders
+                        .len()
+                        .saturating_add(report.ambiguous_builders.len()),
+                );
+                for url in &report.accepted_builders {
+                    outstanding.push(url.to_owned());
+                }
+                for url in &report.ambiguous_builders {
+                    outstanding.push(url.to_owned());
+                }
+                if outstanding.is_empty() {
+                    remove_active_bundles(&task.journal, &[uuid])?;
+                } else if load_active_bundle_record(&task.journal, &uuid)?.is_some() {
+                    update_active_bundle_builders(
+                        &task.journal,
+                        &uuid,
+                        task.plan_chain,
+                        task.pinned_block_hash,
+                        task.intent_seq,
+                        outstanding,
+                    )?;
+                }
+            }
+
+            if report.accepted_builders.is_empty() {
+                let (endpoint, detail) = report
+                    .last_error
+                    .unwrap_or_else(|| ("<unknown>".to_owned(), "all builders failed".to_owned()));
+                return Err(GuardianError::BuilderBroadcastFailed { endpoint, detail });
+            }
+
+            GuardianBroadcastOutcome {
+                tx_hash: report.tx_hash,
+                accepted_endpoints: report.accepted_builders.len(),
+                replacement_uuid: report.replacement_uuid,
+            }
+        }
+        Chain::Base | Chain::Optimism | Chain::ArbitrumOne => {
+            task.broadcaster
+                .submit_l2_raw_tx(task.plan_chain, &task.signed)
+                .await?
+        }
+    };
+
+    let mark_now = task.clock.now_unix_secs().unwrap_or(send_now);
+    let (execution_id, tx_index) = executable_row(task.executable_id);
+    let _ = task.journal.mark_broadcasted(
+        execution_id,
+        tx_index,
+        broadcast_outcome.tx_hash,
+        mark_now,
+    )?;
+
+    Ok(ProtectionIntentAck {
+        intent_seq: task.intent_seq,
+        chain_id: task.chain_id,
+        status: GuardianIntentStatus::Submitted,
+        diag_code: None,
+        tx_hash: Some(B256Bytes::from(broadcast_outcome.tx_hash)),
+        detail: format!(
+            "submitted via {} endpoint(s)",
+            broadcast_outcome.accepted_endpoints
+        ),
+    })
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles L1 multi-builder cancellation reconciliation and L2 same-nonce replacement"
+)]
+async fn execute_prepared_cancel(
+    task: PreparedCancelTask,
+) -> Result<ProtectionIntentAck, GuardianError> {
+    match task {
+        PreparedCancelTask::L1Bundles {
+            journal,
+            broadcaster,
+            intent_seq,
+            chain_id,
+            chain,
+            orphaned_block_hash,
+            reorg_epoch,
+            targets,
+        } => {
+            if targets.is_empty() {
+                return Ok(ProtectionIntentAck {
+                    intent_seq,
+                    chain_id,
+                    status: GuardianIntentStatus::Cancelled,
+                    diag_code: None,
+                    tx_hash: None,
+                    detail: format!(
+                        "cancelled 0 active L1 builder bundle(s) for reorg epoch {reorg_epoch}"
+                    ),
+                });
+            }
+            let results = broadcaster.cancel_l1_bundle_targets(&targets).await?;
+            let mut fully_cancelled: usize = 0;
+            let mut first_failure: Option<(String, String)> = None;
+
+            // `C2-13`: Remove ONLY builders that acknowledged cancellation; retain any failing
+            // builder(s) durably in `redb` and fail closed until EVERY builder acknowledges.
+            for res in results {
+                if res.failed_builders.is_empty() {
+                    remove_active_bundles(&journal, &[res.replacement_uuid])?;
+                    fully_cancelled = fully_cancelled.saturating_add(1);
+                } else {
+                    let remaining_urls: Vec<String> = res
+                        .failed_builders
+                        .iter()
+                        .map(|(endpoint, _)| endpoint.to_owned())
+                        .collect();
+                    if first_failure.is_none()
+                        && let Some((endpoint, detail)) = res.failed_builders.first()
+                    {
+                        first_failure = Some((
+                            endpoint.to_owned(),
+                            format!(
+                                "incomplete cancellation for {}: {} builder(s) still unacknowledged ({detail})",
+                                GuardianBroadcaster::format_replacement_uuid(res.replacement_uuid),
+                                res.failed_builders.len()
+                            ),
+                        ));
+                    }
+                    update_active_bundle_builders(
+                        &journal,
+                        &res.replacement_uuid,
+                        chain,
+                        orphaned_block_hash,
+                        intent_seq,
+                        remaining_urls,
+                    )?;
+                }
+            }
+
+            if let Some((endpoint, detail)) = first_failure {
+                return Err(GuardianError::BuilderBroadcastFailed { endpoint, detail });
+            }
+
+            Ok(ProtectionIntentAck {
+                intent_seq,
+                chain_id,
+                status: GuardianIntentStatus::Cancelled,
+                diag_code: None,
+                tx_hash: None,
+                detail: format!(
+                    "cancelled {fully_cancelled} active L1 builder bundle(s) for reorg epoch {reorg_epoch}"
+                ),
+            })
+        }
+        PreparedCancelTask::L2Replacements {
+            journal,
+            broadcaster,
+            clock,
+            intent_seq,
+            chain_id,
+            chain,
+            reorg_epoch,
+            replacements,
+        } => {
+            // `C2-14`: Submit every same-nonce zero-value self-transfer replacement tx BEFORE
+            // marking journal `Replaced` and acknowledging `Cancelled`.
+            let mut replaced_count: usize = 0;
+            let mut last_tx_hash: Option<B256> = None;
+            for item in replacements {
+                let outcome = broadcaster
+                    .submit_l2_raw_bytes(
+                        chain,
+                        item.cancel_tx_hash,
+                        item.cancel_raw_eip2718.as_ref(),
+                    )
+                    .await?;
+                let now_unix = clock.now_unix_secs()?;
+                let (exec_id, tx_idx) = executable_row(item.record.executable_id);
+                let _ = journal.mark_replaced(
+                    exec_id,
+                    tx_idx,
+                    outcome.tx_hash,
+                    item.cancel_max_fee_per_gas,
+                    item.cancel_max_priority_fee_per_gas,
+                    now_unix,
+                )?;
+                remove_active_l2_exit(
+                    &journal,
+                    item.record.chain,
+                    item.record.pinned_block_hash,
+                    item.record.executable_id,
+                )?;
+                last_tx_hash = Some(outcome.tx_hash);
+                replaced_count = replaced_count.saturating_add(1);
+            }
+
+            Ok(ProtectionIntentAck {
+                intent_seq,
+                chain_id,
+                status: GuardianIntentStatus::Cancelled,
+                diag_code: None,
+                tx_hash: last_tx_hash.map(B256Bytes::from),
+                detail: format!(
+                    "replaced {replaced_count} active {chain} exit transaction(s) for reorg epoch {reorg_epoch}"
+                ),
+            })
+        }
+    }
+}
+
+async fn wait_for_shutdown_signal(shutdown_rx: &mut watch::Receiver<bool>) {
+    while !*shutdown_rx.borrow() {
+        if shutdown_rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn write_ack_frame_vectored(
+    stream: &mut UnixStream,
+    ack: &ProtectionIntentAck,
+    disposition: AckDisposition,
+) -> Result<(), ExExCoreError> {
+    let encoded = rkyv_to_aligned_bytes(ack)?;
+    write_hpmx_frame_vectored(
+        stream,
+        GUARDIAN_LANE_INTENT_ACK,
+        disposition.wire_flags(),
+        encoded.as_slice(),
+        MAX_GUARDIAN_FRAME_BYTES,
+    )
+    .await
+}
+
+async fn serve_peer_io(
+    mut stream: UnixStream,
+    req_tx: Arc<mpsc::Sender<GuardianConnRequest>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut scratch = HpmxAlignedBuf::new();
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let read_res = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+            res = read_hpmx_frame_into(&mut stream, &mut scratch, MAX_GUARDIAN_FRAME_BYTES) => res,
+        };
+        let header = match read_res {
+            Ok(header) => header,
+            Err(ExExCoreError::PeerClosed) => return,
+            Err(err) => {
+                let ack = ProtectionIntentAck {
+                    intent_seq: 0,
+                    chain_id: 0,
+                    status: GuardianIntentStatus::RejectedGateFailed,
+                    diag_code: diag_code_to_u16(err.diag_code()),
+                    tx_hash: None,
+                    detail: err.to_string(),
+                };
+                let _ = write_ack_frame_vectored(&mut stream, &ack, AckDisposition::Error).await;
+                return;
+            }
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let payload = std::mem::replace(&mut scratch, HpmxAlignedBuf::new());
+        let req = GuardianConnRequest {
+            lane_id: header.lane_id,
+            payload,
+            reply_tx,
+        };
+        let send_ok = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return;
+                }
+                false
+            }
+            res = req_tx.send(req) => res.is_ok(),
+        };
+        if !send_ok {
+            return;
+        }
+
+        let reply = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return;
+                }
+                return;
+            }
+            res = reply_rx => match res {
+                Ok(reply) => reply,
+                Err(_) => return,
+            },
+        };
+        // Reclaim the 16-byte-aligned scratch buffer for zero-alloc reuse on the next frame.
+        scratch = reply.buf;
+
+        if let Err(err) = write_ack_frame_vectored(&mut stream, &reply.ack, reply.disposition).await
+        {
+            tracing::warn!(error = %err, "guardian UDS peer ack write failed");
+            return;
+        }
+    }
+}
+
+/// Isolated `hpm-exec` protection guardian daemon.
+///
+/// Enforces UDS `SO_PEERCRED`, HMAC-SHA256, `+12s` TTL, durable per-chain `redb` anti-replay,
+/// authenticated exit-plan registration, overlay-pin-bound replay state, custody-tier invariants,
+/// sealed code-pin revalidation, independent local `evm2` re-simulation,
+/// `verify_executable_gate_with_pbs_policy`, Journal-Before-Broadcast, and crash-safe WAL.
+pub struct GuardianDaemon<S: GuardianReplayState> {
+    config: GuardianDaemonConfig,
+    hmac_key: GuardianHmacKey,
+    journal: Arc<ExecutionJournal>,
+    seq_tracker: seq_guard::GuardianSeqTracker,
+    min_reorg_epoch_by_chain: BTreeMap<u64, u64>,
+    policy: GuardianCustodyPolicy,
+    signer: Option<ExecutionSigner>,
+    registry: Option<ContractRegistry>,
+    state_db: S,
+    broadcaster: Arc<GuardianBroadcaster>,
+    plans: BTreeMap<(B256, B256), RegisteredExitPlan>,
+    threat_txs: BTreeMap<B256, Bytes>,
+    clock: BroadcastClock,
+    last_unsigned_export: Option<UnsignedProtectionExport>,
+}
+
+impl<S: GuardianReplayState> fmt::Debug for GuardianDaemon<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuardianDaemon")
+            .field("policy_tier", &self.policy.wire_tier())
+            .field("last_accepted_seq", &self.seq_tracker.last_accepted_seq())
+            .field("has_signer", &self.signer.is_some())
+            .field("has_registry", &self.registry.is_some())
+            .field("registered_plans", &self.plans.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: GuardianReplayState> GuardianDaemon<S> {
+    /// Initializes a new [`GuardianDaemon`], loading per-chain monotonic `last_accepted_seq` and
+    /// `min_reorg_epoch` state from `journal`'s `redb` database so restarts never allow replay or
+    /// stale pre-reorg pins (`C2-02`, `C2-03`).
+    ///
+    /// Attach an [`ExecutionSigner`] via [`Self::with_signer`] for Tier 1 / Tier 2 custody, and
+    /// a [`ContractRegistry`] via [`Self::with_registry`] for Safe Path B manifest verification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::Storage`] if `redb` tables cannot be initialized or read.
+    pub fn new(
+        config: GuardianDaemonConfig,
+        hmac_key: GuardianHmacKey,
+        journal: ExecutionJournal,
+        policy: GuardianCustodyPolicy,
+        state_db: S,
+        broadcaster: GuardianBroadcaster,
+    ) -> Result<Self, GuardianError> {
+        let persisted = init_guardian_tables(&journal)?;
+        Ok(Self {
+            config,
+            hmac_key,
+            journal: Arc::new(journal),
+            seq_tracker: seq_guard::GuardianSeqTracker::new(
+                persisted.per_chain_seq,
+                persisted.legacy_global_floor,
+            ),
+            min_reorg_epoch_by_chain: persisted.min_reorg_epoch_by_chain,
+            policy,
+            signer: None,
+            registry: None,
+            state_db,
+            broadcaster: Arc::new(broadcaster),
+            plans: BTreeMap::new(),
+            threat_txs: BTreeMap::new(),
+            clock: BroadcastClock::SystemWallClock,
+            last_unsigned_export: None,
+        })
+    }
+
+    /// Attaches an isolated [`ExecutionSigner`] (`ZeroizeOnDrop` custody) for Tier 1 / Tier 2.
+    #[must_use]
+    pub fn with_signer(mut self, signer: ExecutionSigner) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    /// Attaches a verified [`ContractRegistry`] required by Safe Path B manifest verification.
+    #[must_use]
+    pub fn with_registry(mut self, registry: ContractRegistry) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
+    /// Overrides the wall clock (for deterministic testing only).
+    #[must_use]
+    pub fn with_clock(mut self, clock: BroadcastClock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Authenticates and registers a guardian-local pre-authorized exit plan indexed by
+    /// `(plan.policy_id, plan.exit_plan_digest)` (`C2-04`).
+    ///
+    /// Recomputes and verifies `outer_executable.id`, `approval.digest`, `approval.executables`,
+    /// `base_simulation_certificate.approval_digest`, and `exit_plan_digest`, and rejects
+    /// conflicting replacements under an already-registered `(policy_id, exit_plan_digest)` key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::IntentMismatch`] (`E9130`) if any cryptographic commitment fails
+    /// verification or if a different plan is already registered under the same key.
+    pub fn register_exit_plan(&mut self, plan: RegisteredExitPlan) -> Result<(), GuardianError> {
+        validate_registered_exit_plan(&plan)?;
+        let key = (plan.policy_id, plan.exit_plan_digest);
+        if let Some(existing) = self.plans.get(&key) {
+            if *existing == plan {
+                return Ok(());
+            }
+            return Err(GuardianError::IntentMismatch(format!(
+                "conflicting exit plan replacement rejected for policy_id={} exit_plan_digest={}",
+                plan.policy_id, plan.exit_plan_digest
+            )));
+        }
+        self.plans.insert(key, plan);
+        Ok(())
+    }
+
+    /// Returns the number of authenticated exit plans currently registered in this daemon.
+    #[must_use]
+    pub fn registered_plan_count(&self) -> usize {
+        self.plans.len()
+    }
+
+    /// Registers raw EIP-2718 bytes for a threat transaction hash `tx_hash` used in Ethereum L1
+    /// atomic backrun / frontrun bundle assembly and sequential `evm2` replay (`C2-10`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::IntentMismatch`] if `keccak256(&raw_eip2718) != tx_hash`.
+    pub fn register_threat_tx_bytes(
+        &mut self,
+        tx_hash: B256,
+        raw_eip2718: Bytes,
+    ) -> Result<(), GuardianError> {
+        let computed = keccak256(raw_eip2718.as_ref());
+        if computed != tx_hash {
+            return Err(GuardianError::IntentMismatch(format!(
+                "raw threat tx keccak {computed} != expected threat_tx_hash {tx_hash}"
+            )));
+        }
+        self.threat_txs.insert(tx_hash, raw_eip2718);
+        Ok(())
+    }
+
+    /// Returns the highest durably persisted `intent_seq` accepted across all chains.
+    #[must_use]
+    pub fn last_accepted_seq(&self) -> Option<u64> {
+        self.seq_tracker.last_accepted_seq()
+    }
+
+    /// Returns the highest durably persisted `intent_seq` accepted for `chain_id` (`C2-03`).
+    #[must_use]
+    pub fn last_accepted_seq_for_chain(&self, chain_id: u64) -> Option<u64> {
+        self.seq_tracker.last_accepted_seq_for_chain(chain_id)
+    }
+
+    /// Returns the most recent Tier 0 unsigned export payload, if any.
+    #[must_use]
+    pub const fn last_unsigned_export(&self) -> Option<&UnsignedProtectionExport> {
+        self.last_unsigned_export.as_ref()
+    }
+
+    /// Borrows the underlying durable [`ExecutionJournal`].
+    #[must_use]
+    pub fn journal(&self) -> &ExecutionJournal {
+        self.journal.as_ref()
+    }
+
+    /// Borrows the active [`GuardianCustodyPolicy`].
+    #[must_use]
+    pub const fn policy(&self) -> &GuardianCustodyPolicy {
+        &self.policy
+    }
+
+    /// Resumes an unbroadcasted `ReservedPendingBroadcast` Ethereum L1 private PBS bundle entry
+    /// strictly over the private PBS builder rail (NEVER public RPC; `C2-11`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::Exec`] if the journal row does not exist or is not an
+    /// unbroadcasted private PBS reservation, [`GuardianError::IntentExpired`] if the original
+    /// intent deadline has elapsed, or [`GuardianError::BuilderBroadcastFailed`] if submission
+    /// fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "rehydrates private PBS bundle reservation, rechecks deadline, and broadcasts strictly to builders"
+    )]
+    pub async fn resume_pending_pbs_bundle(
+        &self,
+        executable_id: ExecutableId,
+    ) -> Result<GuardianBroadcastOutcome, GuardianError> {
+        let (execution_id, tx_index) = executable_row(executable_id);
+        let Some(entry) = self.journal.load_entry(execution_id, tx_index)? else {
+            return Err(GuardianError::Storage(format!(
+                "no journal reservation found for executable_id={executable_id}"
+            )));
+        };
+        if entry.state != TxJournalState::ReservedPendingBroadcast {
+            return Err(GuardianError::Storage(format!(
+                "journal entry for executable_id={executable_id} is not ReservedPendingBroadcast (state={:?})",
+                entry.state
+            )));
+        }
+        let SubmissionRail::PrivatePbsBundle {
+            conditioning,
+            threat_tx_raw,
+            target_block,
+            replacement_uuid,
+            intent_expires_at_unix,
+        } = &entry.submission_rail
+        else {
+            return Err(GuardianError::IntentMismatch(format!(
+                "journal entry for executable_id={executable_id} is not a PrivatePbsBundle reservation"
+            )));
+        };
+        let now_unix = self.clock.now_unix_secs()?;
+        if now_unix > *intent_expires_at_unix {
+            return Err(GuardianError::IntentExpired(format!(
+                "pending PBS bundle expired before resume (now={now_unix}, expires_at={intent_expires_at_unix})"
+            )));
+        }
+        let raw_eip2718 = entry.raw_eip2718.as_slice();
+        if raw_eip2718.is_empty() {
+            return Err(GuardianError::Storage(format!(
+                "pending PBS journal entry for executable_id={executable_id} is missing raw_eip2718 bytes"
+            )));
+        }
+        if keccak256(raw_eip2718) != entry.raw_tx_digest {
+            return Err(GuardianError::Storage(format!(
+                "pending PBS journal entry raw_eip2718 hash mismatch for executable_id={executable_id}"
+            )));
+        }
+        if self.broadcaster.config().ethereum_builders.is_empty() {
+            return Err(GuardianError::BuilderBroadcastFailed {
+                endpoint: "<none>".to_owned(),
+                detail: "no Ethereum L1 PBS builder URLs configured for PBS resume".to_owned(),
+            });
+        }
+        if let Some(uuid) = *replacement_uuid {
+            let outstanding: Vec<String> = self
+                .broadcaster
+                .config()
+                .ethereum_builders
+                .iter()
+                .map(|url| url.as_str().to_owned())
+                .collect();
+            let existing = load_active_bundle_record(&self.journal, &uuid)?;
+            let (pinned_block_hash, intent_seq) = existing.map_or((B256::ZERO, 0), |rec| {
+                (rec.pinned_block_hash, rec.intent_seq)
+            });
+            persist_active_bundle(
+                &self.journal,
+                &ActiveBundleRecord {
+                    replacement_uuid: uuid,
+                    chain: entry.chain,
+                    pinned_block_hash,
+                    tx_hash: entry.raw_tx_digest,
+                    executable_id,
+                    intent_seq,
+                    outstanding_builders: outstanding,
+                },
+            )?;
+        }
+
+        let report = self
+            .broadcaster
+            .submit_l1_bundle_detailed(
+                map_journal_conditioning_to_wire(*conditioning),
+                entry.raw_tx_digest,
+                raw_eip2718,
+                threat_tx_raw.as_deref(),
+                *target_block,
+                *replacement_uuid,
+            )
+            .await?;
+
+        if let Some(uuid) = *replacement_uuid {
+            let mut outstanding = Vec::with_capacity(
+                report
+                    .accepted_builders
+                    .len()
+                    .saturating_add(report.ambiguous_builders.len()),
+            );
+            for url in &report.accepted_builders {
+                outstanding.push(url.to_owned());
+            }
+            for url in &report.ambiguous_builders {
+                outstanding.push(url.to_owned());
+            }
+            if outstanding.is_empty() {
+                remove_active_bundles(&self.journal, &[uuid])?;
+            } else if load_active_bundle_record(&self.journal, &uuid)?.is_some() {
+                update_active_bundle_builders(
+                    &self.journal,
+                    &uuid,
+                    entry.chain,
+                    B256::ZERO,
+                    0,
+                    outstanding,
+                )?;
+            }
+        }
+
+        if report.accepted_builders.is_empty() {
+            let (endpoint, detail) = report
+                .last_error
+                .unwrap_or_else(|| ("<unknown>".to_owned(), "all builders failed".to_owned()));
+            return Err(GuardianError::BuilderBroadcastFailed { endpoint, detail });
+        }
+
+        let mark_now = self.clock.now_unix_secs().unwrap_or(now_unix);
+        let _ = self
+            .journal
+            .mark_broadcasted(execution_id, tx_index, report.tx_hash, mark_now)?;
+
+        Ok(GuardianBroadcastOutcome {
+            tx_hash: report.tx_hash,
+            accepted_endpoints: report.accepted_builders.len(),
+            replacement_uuid: report.replacement_uuid,
+        })
+    }
+
+    /// Runs the authenticated UDS accept loop until `shutdown_rx` signals `true` (`C2-23`).
+    ///
+    /// Accepted peers perform socket I/O in spawned reader tasks, state validation / signing /
+    /// replay / WAL persistence execute quickly and serially on `&mut self`, and slow builder or
+    /// sequencer HTTP requests execute concurrently inside `io_tasks` so a stalled builder NEVER
+    /// starves new UDS accepts, concurrent `ProtectionIntentCancel` messages, or `shutdown_rx`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::Io`] or [`GuardianError::ExEx`] on unrecoverable listener accept
+    /// errors.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "event loop multiplexing UDS accepts, fast state prep, concurrent builder I/O, and shutdown"
+    )]
+    pub async fn run_until_shutdown(
+        &mut self,
+        listener: &SecureUdsListener,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> Result<(), GuardianError> {
+        let (req_tx, mut req_rx) = mpsc::channel::<GuardianConnRequest>(64);
+        let req_tx = Arc::new(req_tx);
+        let (local_shutdown_tx, _) = watch::channel(false);
+        let mut peer_tasks: JoinSet<()> = JoinSet::new();
+        let mut io_tasks: JoinSet<()> = JoinSet::new();
+
+        loop {
+            if *shutdown_rx.borrow() {
+                let _ = local_shutdown_tx.send(true);
+                io_tasks.shutdown().await;
+                peer_tasks.shutdown().await;
+                return Ok(());
+            }
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        let _ = local_shutdown_tx.send(true);
+                        io_tasks.shutdown().await;
+                        peer_tasks.shutdown().await;
+                        return Ok(());
+                    }
+                }
+                Some(req) = req_rx.recv() => {
+                    match self.prepare_hpmx_frame(req.lane_id, &req.payload) {
+                        PreparedFrameAction::Immediate(ack, disposition) => {
+                            let _ = req.reply_tx.send(GuardianConnReply {
+                                ack,
+                                disposition,
+                                buf: req.payload,
+                            });
+                        }
+                        PreparedFrameAction::DeferredBroadcast(task) => {
+                            let intent_seq = task.intent_seq;
+                            let chain_id = task.chain_id;
+                            let reply_tx = req.reply_tx;
+                            let buf = req.payload;
+                            let mut task_shutdown = local_shutdown_tx.subscribe();
+                            io_tasks.spawn(async move {
+                                let res = tokio::select! {
+                                    biased;
+                                    () = wait_for_shutdown_signal(&mut task_shutdown) => return,
+                                    res = execute_prepared_broadcast(*task) => res,
+                                };
+                                let (ack, disposition) =
+                                    ack_from_trigger_result(intent_seq, chain_id, res);
+                                let _ = reply_tx.send(GuardianConnReply {
+                                    ack,
+                                    disposition,
+                                    buf,
+                                });
+                            });
+                        }
+                        PreparedFrameAction::DeferredCancel(task) => {
+                            let (intent_seq, chain_id) = match &task {
+                                PreparedCancelTask::L1Bundles {
+                                    intent_seq,
+                                    chain_id,
+                                    ..
+                                }
+                                | PreparedCancelTask::L2Replacements {
+                                    intent_seq,
+                                    chain_id,
+                                    ..
+                                } => (*intent_seq, *chain_id),
+                            };
+                            let reply_tx = req.reply_tx;
+                            let buf = req.payload;
+                            let mut task_shutdown = local_shutdown_tx.subscribe();
+                            io_tasks.spawn(async move {
+                                let res = tokio::select! {
+                                    biased;
+                                    () = wait_for_shutdown_signal(&mut task_shutdown) => return,
+                                    res = execute_prepared_cancel(task) => res,
+                                };
+                                let (ack, disposition) =
+                                    ack_from_cancel_result(intent_seq, chain_id, res);
+                                let _ = reply_tx.send(GuardianConnReply {
+                                    ack,
+                                    disposition,
+                                    buf,
+                                });
+                            });
+                        }
+                    }
+                }
+                Some(_) = io_tasks.join_next(), if !io_tasks.is_empty() => {}
+                Some(_) = peer_tasks.join_next(), if !peer_tasks.is_empty() => {}
+                res = listener.accept_verified() => {
+                    match res {
+                        Ok((stream, peer)) => {
+                            tracing::debug!(
+                                peer_uid = peer.uid,
+                                peer_gid = peer.gid,
+                                peer_pid = ?peer.pid,
+                                "accepted verified UDS peer on guardian socket"
+                            );
+                            peer_tasks.spawn(serve_peer_io(
+                                stream,
+                                Arc::clone(&req_tx),
+                                local_shutdown_tx.subscribe(),
+                            ));
+                        }
+                        Err(ExExCoreError::PeerUnauthorized { peer_uid, peer_gid }) => {
+                            tracing::warn!(
+                                peer_uid,
+                                peer_gid,
+                                "[E9130] dropped unauthorized UDS peer"
+                            );
+                        }
+                        Err(err) => {
+                            let _ = local_shutdown_tx.send(true);
+                            io_tasks.shutdown().await;
+                            peer_tasks.shutdown().await;
+                            return Err(GuardianError::ExEx(err));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Serves all `HPMX` frames on one already `SO_PEERCRED`-verified [`UnixStream`] until clean
+    /// EOF using a reusable 16-byte-aligned scratch buffer and vectored writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::ExEx`] on unrecoverable socket write errors.
+    pub async fn serve_connection(&mut self, stream: &mut UnixStream) -> Result<(), GuardianError> {
+        let mut scratch = HpmxAlignedBuf::new();
+        loop {
+            let header =
+                match read_hpmx_frame_into(stream, &mut scratch, MAX_GUARDIAN_FRAME_BYTES).await {
+                    Ok(header) => header,
+                    Err(ExExCoreError::PeerClosed) => return Ok(()),
+                    Err(err) => {
+                        let ack = ProtectionIntentAck {
+                            intent_seq: 0,
+                            chain_id: 0,
+                            status: GuardianIntentStatus::RejectedGateFailed,
+                            diag_code: diag_code_to_u16(err.diag_code()),
+                            tx_hash: None,
+                            detail: err.to_string(),
+                        };
+                        let _ = write_ack_frame_vectored(stream, &ack, AckDisposition::Error).await;
+                        return Ok(());
+                    }
+                };
+
+            let (ack, disposition) = match self.prepare_hpmx_frame(header.lane_id, &scratch) {
+                PreparedFrameAction::Immediate(ack, disposition) => (ack, disposition),
+                PreparedFrameAction::DeferredBroadcast(task) => {
+                    let intent_seq = task.intent_seq;
+                    let chain_id = task.chain_id;
+                    let res = execute_prepared_broadcast(*task).await;
+                    ack_from_trigger_result(intent_seq, chain_id, res)
+                }
+                PreparedFrameAction::DeferredCancel(task) => {
+                    let (intent_seq, chain_id) = match &task {
+                        PreparedCancelTask::L1Bundles {
+                            intent_seq,
+                            chain_id,
+                            ..
+                        }
+                        | PreparedCancelTask::L2Replacements {
+                            intent_seq,
+                            chain_id,
+                            ..
+                        } => (*intent_seq, *chain_id),
+                    };
+                    let res = execute_prepared_cancel(task).await;
+                    ack_from_cancel_result(intent_seq, chain_id, res)
+                }
+            };
+            write_ack_frame_vectored(stream, &ack, disposition).await?;
+        }
+    }
+
+    fn prepare_hpmx_frame(&mut self, lane_id: u8, payload: &HpmxAlignedBuf) -> PreparedFrameAction {
+        match lane_id {
+            GUARDIAN_LANE_TRIGGER_INTENT => {
+                match deserialize_rkyv_payload::<ProtectionTriggerIntent>(payload) {
+                    Ok(intent) => match self.prepare_trigger_intent(&intent) {
+                        Ok(PreparedTriggerAction::ImmediateAck(ack)) => {
+                            let (ack, disp) = ack_from_trigger_result(
+                                intent.intent_seq,
+                                intent.chain_id,
+                                Ok(ack),
+                            );
+                            PreparedFrameAction::Immediate(ack, disp)
+                        }
+                        Ok(PreparedTriggerAction::NetworkBroadcast(task)) => {
+                            PreparedFrameAction::DeferredBroadcast(task)
+                        }
+                        Err(err) => {
+                            let (ack, disp) = ack_from_trigger_result(
+                                intent.intent_seq,
+                                intent.chain_id,
+                                Err(err),
+                            );
+                            PreparedFrameAction::Immediate(ack, disp)
+                        }
+                    },
+                    Err(err) => PreparedFrameAction::Immediate(
+                        ProtectionIntentAck {
+                            intent_seq: 0,
+                            chain_id: 0,
+                            status: GuardianIntentStatus::RejectedGateFailed,
+                            diag_code: diag_code_to_u16(err.diag_code()),
+                            tx_hash: None,
+                            detail: format!("malformed ProtectionTriggerIntent: {err}"),
+                        },
+                        AckDisposition::Error,
+                    ),
+                }
+            }
+            GUARDIAN_LANE_INTENT_CANCEL => {
+                match deserialize_rkyv_payload::<ProtectionIntentCancel>(payload) {
+                    Ok(cancel) => match self.prepare_intent_cancel(&cancel) {
+                        Ok(task) => PreparedFrameAction::DeferredCancel(task),
+                        Err(err) => {
+                            let (ack, disp) = ack_from_cancel_result(
+                                cancel.intent_seq,
+                                cancel.chain_id,
+                                Err(err),
+                            );
+                            PreparedFrameAction::Immediate(ack, disp)
+                        }
+                    },
+                    Err(err) => PreparedFrameAction::Immediate(
+                        ProtectionIntentAck {
+                            intent_seq: 0,
+                            chain_id: 0,
+                            status: GuardianIntentStatus::RejectedGateFailed,
+                            diag_code: diag_code_to_u16(err.diag_code()),
+                            tx_hash: None,
+                            detail: format!("malformed ProtectionIntentCancel: {err}"),
+                        },
+                        AckDisposition::Error,
+                    ),
+                }
+            }
+            other_lane => PreparedFrameAction::Immediate(
+                ProtectionIntentAck {
+                    intent_seq: 0,
+                    chain_id: 0,
+                    status: GuardianIntentStatus::RejectedGateFailed,
+                    diag_code: diag_code_to_u16(DiagCode::E9007),
+                    tx_hash: None,
+                    detail: format!("unsupported guardian HPMX lane_id {other_lane}"),
+                },
+                AckDisposition::Error,
+            ),
+        }
+    }
+
+    /// Processes one [`ProtectionTriggerIntent`] end-to-end and returns a structured
+    /// [`ProtectionIntentAck`].
+    pub async fn handle_trigger_intent(
+        &mut self,
+        intent: &ProtectionTriggerIntent,
+    ) -> ProtectionIntentAck {
+        let res = match self.prepare_trigger_intent(intent) {
+            Ok(PreparedTriggerAction::ImmediateAck(ack)) => Ok(ack),
+            Ok(PreparedTriggerAction::NetworkBroadcast(task)) => {
+                execute_prepared_broadcast(*task).await
+            }
+            Err(err) => Err(err),
+        };
+        ack_from_trigger_result(intent.intent_seq, intent.chain_id, res).0
+    }
+
+    /// Processes one [`ProtectionIntentCancel`] end-to-end and returns a structured
+    /// [`ProtectionIntentAck`].
+    pub async fn handle_intent_cancel(
+        &mut self,
+        cancel: &ProtectionIntentCancel,
+    ) -> ProtectionIntentAck {
+        let res = match self.prepare_intent_cancel(cancel) {
+            Ok(task) => execute_prepared_cancel(task).await,
+            Err(err) => Err(err),
+        };
+        ack_from_cancel_result(cancel.intent_seq, cancel.chain_id, res).0
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "ordered fail-closed trigger authentication, custody checks, replay, signing, gate, and WAL"
+    )]
+    fn prepare_trigger_intent(
+        &mut self,
+        intent: &ProtectionTriggerIntent,
+    ) -> Result<PreparedTriggerAction, GuardianError> {
+        let now_unix_secs = self.clock.now_unix_secs()?;
+
+        // 1. Authenticate HMAC-SHA256, per-chain monotonic intent_seq, and +12s TTL (`C2-03`).
+        let verified_seq = self.seq_tracker.verify_trigger_intent(
+            self.hmac_key.as_bytes(),
+            intent,
+            now_unix_secs,
+        )?;
+        persist_last_accepted_seq(&self.journal, verified_seq.chain_id(), verified_seq.seq())?;
+        self.seq_tracker.advance_verified_seq(verified_seq)?;
+
+        // 2. Resolve registered exit plan strictly by (policy_id, exit_plan_digest).
+        let policy_id = intent.policy_id.to_b256();
+        let exit_plan_digest = intent.exit_plan_digest.to_b256();
+        let pin = OverlayPin::try_from(intent.overlay_pin)?;
+        if let Some(&min_epoch) = self.min_reorg_epoch_by_chain.get(&intent.chain_id)
+            && pin.reorg_epoch < min_epoch
+        {
+            return Err(GuardianError::Sim(SimError::ReorgDetected {
+                expected: pin.canonical_block_hash,
+                observed: B256::ZERO,
+            }));
+        }
+
+        let Some(plan) = self.plans.get(&(policy_id, exit_plan_digest)) else {
+            return Err(GuardianError::PlanNotRegistered {
+                policy_id,
+                exit_plan_digest,
+            });
+        };
+
+        let intent_holder = intent.holder.to_address();
+        if plan.holder != intent_holder {
+            return Err(GuardianError::IntentMismatch(format!(
+                "intent holder {intent_holder} != registered plan holder {}",
+                plan.holder
+            )));
+        }
+        if plan.chain != pin.chain {
+            return Err(GuardianError::IntentMismatch(format!(
+                "intent chain {} != registered plan chain {}",
+                pin.chain, plan.chain
+            )));
+        }
+        let configured_tier = self.policy.wire_tier();
+        if intent.custody_tier != configured_tier {
+            return Err(GuardianError::CustodyTierMismatch {
+                configured: configured_tier,
+                requested: intent.custody_tier,
+            });
+        }
+        if let Some(commitment) = &plan.hot_exit_commitment {
+            let intent_pos = intent.position_key.to_b256();
+            if commitment.position_key != intent_pos
+                || commitment.unwind_pct_bps != intent.unwind_pct_bps
+                || commitment.custody_tier != intent.custody_tier
+            {
+                return Err(GuardianError::IntentMismatch(format!(
+                    "intent (position_key={intent_pos}, unwind_pct_bps={}, tier={:?}) disagrees with authenticated HotExitPlanCommitment",
+                    intent.unwind_pct_bps, intent.custody_tier
+                )));
+            }
+        }
+
+        // 3. `C2-02`: Bind the replay database strictly to the requested OverlayPin!
+        let bound_db = self.state_db.resolve_for_pin(&pin)?;
+
+        // 4. Enforce custody-tier invariants against live bound state (`C2-05..C2-09`, `C2-18`,
+        // `C2-20`, `C2-22`) BEFORE touching any signer or RPC.
+        self.verify_custody_policy_for_plan(plan, &bound_db, now_unix_secs)?;
+
+        // 5. `C2-07`: Revalidate ALL sealed `code_pins` against the bound replay state.
+        verify_sealed_code_pins(&bound_db, plan.chain, &plan.outer_executable)?;
+
+        // 6. Tier 0 fast-path: independent unsigned evm2 replay + JSON export (ZERO signer touch!).
+        if matches!(self.policy, GuardianCustodyPolicy::UnsignedOnly { .. }) {
+            let outcome = self.simulate_unsigned_executable(&bound_db, &pin, plan)?;
+            let gate_cert = build_gate_certificate(plan, &pin, None, &outcome);
+            let payload_ref = UnsignedProtectionPayloadRef {
+                intent_seq: intent.intent_seq,
+                chain: plan.chain,
+                policy_id,
+                holder: plan.holder,
+                exit_plan_digest,
+                executable: &plan.outer_executable,
+                simulation_certificate: &plan.base_simulation_certificate,
+                gate_certificate: gate_cert,
+            };
+            let payload_json = serde_json::to_string_pretty(&payload_ref).map_err(|err| {
+                GuardianError::Io(format!("failed serializing Tier 0 unsigned payload: {err}"))
+            })?;
+            let output_dir = match &self.policy {
+                GuardianCustodyPolicy::UnsignedOnly { output_dir } => output_dir.as_deref(),
+                _ => None,
+            };
+            let written_path = if let Some(dir) = output_dir {
+                Some(write_unsigned_export_file(
+                    dir,
+                    intent.intent_seq,
+                    exit_plan_digest,
+                    payload_json.as_bytes(),
+                )?)
+            } else {
+                None
+            };
+            let plan_chain = plan.chain;
+            drop(bound_db);
+            self.last_unsigned_export = Some(UnsignedProtectionExport {
+                intent_seq: intent.intent_seq,
+                chain: plan_chain,
+                exit_plan_digest,
+                payload_json,
+                written_path,
+            });
+            return Ok(PreparedTriggerAction::ImmediateAck(ProtectionIntentAck {
+                intent_seq: intent.intent_seq,
+                chain_id: intent.chain_id,
+                status: GuardianIntentStatus::Accepted,
+                diag_code: None,
+                tx_hash: None,
+                detail: "Tier 0 unsigned SealedExecutable + SimulationCertificate exported"
+                    .to_owned(),
+            }));
+        }
+
+        // 7. Custody-enabled Tiers 1 & 2: verify signer & EIP-7702 delegate, resolve threat tx
+        // BEFORE replay/nonce reservation, replay in exact bundle order, recheck clock, gate,
+        // journal with submission rail, and persist crash-safe WAL BEFORE network I/O!
+        let custody_signer = self.signer.as_ref().ok_or_else(|| {
+            GuardianError::MissingSigner(format!(
+                "custody tier {configured_tier:?} requires an ExecutionSigner"
+            ))
+        })?;
+        let outer_tx = eoa_tx(&plan.outer_executable)?;
+        verify_sender_not_unpinned_eip7702(&bound_db, outer_tx.from, &plan.outer_executable)?;
+
+        let fees = compute_bounded_eip1559_fees(
+            plan,
+            intent,
+            self.broadcaster.config().arbitrum_tip_mode,
+        )?;
+        let gas_limit = plan
+            .default_gas_limit
+            .min(plan.outer_executable.gas_ceiling);
+        let signed = sign_eoa_executable(custody_signer, &plan.outer_executable, &fees, gas_limit)?;
+
+        // `C2-10`: Resolve `threat_raw` BEFORE replay and BEFORE `reserve_attempt`!
+        let threat_raw_bytes: Option<Bytes> = if plan.chain == Chain::EthereumMainnet {
+            match intent.bundle_conditioning {
+                BundleConditioningMode::L1AtomicBackrun
+                | BundleConditioningMode::L1AtomicFrontrunIfPreserving => {
+                    let Some(wire_hash) = intent.threat_tx_hash else {
+                        return Err(GuardianError::BuilderBroadcastFailed {
+                            endpoint: "<pre-flight>".to_owned(),
+                            detail: format!(
+                                "{:?} requires threat_tx_hash and raw T_threat EIP-2718 bytes before replay",
+                                intent.bundle_conditioning
+                            ),
+                        });
+                    };
+                    let threat_hash = wire_hash.to_b256();
+                    let Some(raw) = self.threat_txs.get(&threat_hash) else {
+                        return Err(GuardianError::BuilderBroadcastFailed {
+                            endpoint: "<pre-flight>".to_owned(),
+                            detail: format!(
+                                "{:?} missing registered raw EIP-2718 bytes for threat_tx_hash {threat_hash}",
+                                intent.bundle_conditioning
+                            ),
+                        });
+                    };
+                    Some(Bytes::clone(raw))
+                }
+                BundleConditioningMode::L1PrivateStandaloneCredible
+                | BundleConditioningMode::L2SequencerPga => None,
+            }
+        } else {
+            None
+        };
+
+        // Verify broadcast rail configuration exists BEFORE reserving nonce or persisting WAL!
+        match plan.chain {
+            Chain::EthereumMainnet => {
+                if self.broadcaster.config().ethereum_builders.is_empty() {
+                    return Err(GuardianError::BuilderBroadcastFailed {
+                        endpoint: "<none>".to_owned(),
+                        detail: "no Ethereum L1 PBS builder URLs configured".to_owned(),
+                    });
+                }
+            }
+            Chain::Base | Chain::Optimism | Chain::ArbitrumOne => {
+                if !self
+                    .broadcaster
+                    .config()
+                    .sequencer_rpcs
+                    .contains_key(&plan.chain)
+                {
+                    return Err(GuardianError::SequencerBroadcastFailed {
+                        chain: plan.chain,
+                        detail: format!("no sequencer/local RPC URL configured for {}", plan.chain),
+                    });
+                }
+            }
+        }
+
+        // `C2-10` & `C2-16`: Independent local evm2 replay in the EXACT requested L1 bundle order
+        // (or single L2 tx under genuine ChainSimulator::ArbitrumOne / Base / Optimism).
+        let chain_sim = self.build_chain_simulator(&pin)?;
+        let outcome = self.simulate_signed_bundle_or_tx(
+            &bound_db,
+            chain_sim,
+            plan.chain,
+            intent.bundle_conditioning,
+            &signed,
+            threat_raw_bytes.as_deref(),
+        )?;
+
+        // `C2-15`: Recheck clock AFTER signing & evm2 replay before gating & journaling.
+        let gate_now = self.clock.now_unix_secs()?;
+        if gate_now > intent.expires_at_unix_secs || gate_now >= plan.outer_executable.deadline {
+            return Err(GuardianError::IntentExpired(format!(
+                "intent expired during signing/evm2 replay (now={gate_now}, intent_expires_at={}, exe_deadline={})",
+                intent.expires_at_unix_secs, plan.outer_executable.deadline
+            )));
+        }
+
+        let gate_cert = build_gate_certificate(plan, &pin, Some(signed.tx_hash()), &outcome);
+        let pbs_retry_policy = if plan.chain == Chain::EthereumMainnet {
+            PendingPbsRetryPolicy::AllowUnbroadcastedPbs
+        } else {
+            PendingPbsRetryPolicy::Deny
+        };
+        let auth = verify_executable_gate_with_pbs_policy(
+            &plan.approval,
+            &plan.outer_executable,
+            &gate_cert,
+            &self.journal,
+            gate_now,
+            &signed,
+            pbs_retry_policy,
+        )?;
+
+        let target_block = pin.canonical_block_number.saturating_add(1);
+        let submission_rail = if plan.chain == Chain::EthereumMainnet {
+            SubmissionRail::PrivatePbsBundle {
+                conditioning: map_bundle_conditioning_to_journal(intent.bundle_conditioning),
+                threat_tx_raw: threat_raw_bytes.as_ref().map(|b| b.to_vec()),
+                target_block,
+                replacement_uuid: intent.replacement_uuid,
+                intent_expires_at_unix: intent.expires_at_unix_secs,
+            }
+        } else {
+            SubmissionRail::PublicRpc
+        };
+
+        let (exec_id, tx_idx) = executable_row(plan.outer_executable.id);
+        let is_pbs_resume = plan.chain == Chain::EthereumMainnet
+            && self.journal.load_entry(exec_id, tx_idx)?.is_some_and(|e| {
+                e.state == TxJournalState::ReservedPendingBroadcast
+                    && e.submission_rail.is_private_pbs()
+            });
+        let reservation = ExecutableReservation {
+            attempt: auth.attempt(),
+            signed: &signed,
+            now_unix_secs: gate_now,
+            submission_rail,
+        };
+        if is_pbs_resume {
+            self.journal.resume_pending_pbs_attempt(reservation)?;
+        } else {
+            self.journal.reserve_attempt(reservation)?;
+        }
+
+        // `C2-12`, `C2-13`, `C2-14`: Crash-safe WAL persistence BEFORE contacting ANY builder or
+        // sequencer RPC!
+        match plan.chain {
+            Chain::EthereumMainnet => {
+                if let Some(uuid) = intent.replacement_uuid {
+                    let outstanding_builders: Vec<String> = self
+                        .broadcaster
+                        .config()
+                        .ethereum_builders
+                        .iter()
+                        .map(|url| url.as_str().to_owned())
+                        .collect();
+                    persist_active_bundle(
+                        &self.journal,
+                        &ActiveBundleRecord {
+                            replacement_uuid: uuid,
+                            chain: plan.chain,
+                            pinned_block_hash: pin.canonical_block_hash,
+                            tx_hash: signed.tx_hash(),
+                            executable_id: plan.outer_executable.id,
+                            intent_seq: intent.intent_seq,
+                            outstanding_builders,
+                        },
+                    )?;
+                }
+            }
+            Chain::Base | Chain::Optimism | Chain::ArbitrumOne => {
+                let cancel_fee_ceiling = plan
+                    .approval
+                    .cancel_fee_ceilings
+                    .get(&plan.chain)
+                    .or_else(|| plan.approval.fee_ceilings.get(&plan.chain))
+                    .copied()
+                    .ok_or_else(|| {
+                        GuardianError::FeeCapExceeded(format!(
+                            "PlanApproval lacks cancel_fee_ceilings for {}",
+                            plan.chain
+                        ))
+                    })?;
+                persist_active_l2_exit(
+                    &self.journal,
+                    &ActiveL2ExitRecord {
+                        chain: plan.chain,
+                        pinned_block_hash: pin.canonical_block_hash,
+                        executable_id: plan.outer_executable.id,
+                        sender: outer_tx.from,
+                        nonce: outer_tx.nonce,
+                        tx_hash: signed.tx_hash(),
+                        max_fee_per_gas: fees.max_fee_per_gas,
+                        max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+                        cancel_fee_ceiling,
+                        intent_seq: intent.intent_seq,
+                    },
+                )?;
+            }
+        }
+
+        Ok(PreparedTriggerAction::NetworkBroadcast(Box::new(
+            PreparedBroadcastTask {
+                journal: Arc::clone(&self.journal),
+                broadcaster: Arc::clone(&self.broadcaster),
+                clock: share_broadcast_clock(&self.clock),
+                intent_seq: intent.intent_seq,
+                chain_id: intent.chain_id,
+                plan_chain: plan.chain,
+                executable_id: plan.outer_executable.id,
+                pinned_block_hash: pin.canonical_block_hash,
+                signed,
+                conditioning: intent.bundle_conditioning,
+                threat_raw_eip2718: threat_raw_bytes,
+                target_block,
+                replacement_uuid: intent.replacement_uuid,
+                intent_expires_at_unix: intent.expires_at_unix_secs,
+                executable_deadline: plan.outer_executable.deadline,
+            },
+        )))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "prepares authenticated L1 builder cancel targets or L2 same-nonce fee-bumped replacements"
+    )]
+    fn prepare_intent_cancel(
+        &mut self,
+        cancel: &ProtectionIntentCancel,
+    ) -> Result<PreparedCancelTask, GuardianError> {
+        let now_unix_secs = self.clock.now_unix_secs()?;
+
+        let verified_seq = self.seq_tracker.verify_cancel_intent(
+            self.hmac_key.as_bytes(),
+            cancel,
+            now_unix_secs,
+        )?;
+        persist_last_accepted_seq(&self.journal, verified_seq.chain_id(), verified_seq.seq())?;
+        self.seq_tracker.advance_verified_seq(verified_seq)?;
+
+        let chain = Chain::from_chain_id(cancel.chain_id)
+            .map_err(|err| GuardianError::IntentMismatch(err.to_string()))?;
+
+        // Advance durable per-chain minimum reorg epoch so stale pre-reorg trigger pins are
+        // rejected fail-closed (`C2-02`).
+        persist_min_reorg_epoch(&self.journal, cancel.chain_id, cancel.reorg_epoch)?;
+        let current_epoch = self
+            .min_reorg_epoch_by_chain
+            .get(&cancel.chain_id)
+            .copied()
+            .unwrap_or(0);
+        if cancel.reorg_epoch > current_epoch {
+            self.min_reorg_epoch_by_chain
+                .insert(cancel.chain_id, cancel.reorg_epoch);
+        }
+
+        let orphaned_block = cancel.orphaned_block_hash.to_b256();
+        if chain == Chain::EthereumMainnet {
+            let persisted_uuids =
+                collect_active_bundles_for_block(&self.journal, chain, orphaned_block)?;
+            let mut all_uuids: BTreeSet<[u8; 16]> = BTreeSet::new();
+            for &uuid in &cancel.replacement_uuids {
+                all_uuids.insert(uuid);
+            }
+            for uuid in persisted_uuids {
+                all_uuids.insert(uuid);
+            }
+
+            let mut targets = Vec::with_capacity(all_uuids.len());
+            for uuid in all_uuids {
+                let record = load_active_bundle_record(&self.journal, &uuid)?;
+                let builders: Vec<Url> = if let Some(rec) = record
+                    && !rec.outstanding_builders.is_empty()
+                {
+                    let mut parsed = Vec::with_capacity(rec.outstanding_builders.len());
+                    for url_str in &rec.outstanding_builders {
+                        let url = Url::parse(url_str).map_err(|err| {
+                            GuardianError::Storage(format!(
+                                "invalid persisted builder URL `{url_str}` in ActiveBundleRecord: {err}"
+                            ))
+                        })?;
+                        parsed.push(url);
+                    }
+                    parsed
+                } else {
+                    let mut configured =
+                        Vec::with_capacity(self.broadcaster.config().ethereum_builders.len());
+                    for url in &self.broadcaster.config().ethereum_builders {
+                        let parsed = Url::parse(url.as_str()).map_err(|err| {
+                            GuardianError::BuilderBroadcastFailed {
+                                endpoint: url.as_str().to_owned(),
+                                detail: format!("invalid configured builder URL: {err}"),
+                            }
+                        })?;
+                        configured.push(parsed);
+                    }
+                    configured
+                };
+                // `C2-13`: Fail closed if there are active UUIDs to cancel but zero builder URLs.
+                if builders.is_empty() {
+                    return Err(GuardianError::BuilderBroadcastFailed {
+                        endpoint: "<none>".to_owned(),
+                        detail: format!(
+                            "cannot cancel L1 bundle {}: no Ethereum L1 builder URLs configured",
+                            GuardianBroadcaster::format_replacement_uuid(uuid)
+                        ),
+                    });
+                }
+                targets.push(BundleCancelTarget {
+                    replacement_uuid: uuid,
+                    builders,
+                });
+            }
+
+            return Ok(PreparedCancelTask::L1Bundles {
+                journal: Arc::clone(&self.journal),
+                broadcaster: Arc::clone(&self.broadcaster),
+                intent_seq: cancel.intent_seq,
+                chain_id: cancel.chain_id,
+                chain,
+                orphaned_block_hash: orphaned_block,
+                reorg_epoch: cancel.reorg_epoch,
+                targets,
+            });
+        }
+
+        // `C2-14`: L2 reorg cancellation (Base, Optimism, Arbitrum One) — sign a same-nonce
+        // zero-value self-transfer bumped >= 12.5% bounded by `cancel_fee_ceiling` for every
+        // active exit pinned to `orphaned_block`.
+        let active_l2 = collect_active_l2_exits_for_block(&self.journal, chain, orphaned_block)?;
+        let mut replacements = Vec::with_capacity(active_l2.len());
+        if !active_l2.is_empty() {
+            let custody_signer = self.signer.as_ref().ok_or_else(|| {
+                GuardianError::MissingSigner(format!(
+                    "cannot submit same-nonce {chain} cancellation replacement without ExecutionSigner"
+                ))
+            })?;
+            for record in active_l2 {
+                if custody_signer.address() != record.sender {
+                    return Err(GuardianError::MissingSigner(format!(
+                        "signer {} does not match active {chain} exit sender {}",
+                        custody_signer.address(),
+                        record.sender
+                    )));
+                }
+                let bumped_priority = min_replacement_fee_bump(record.max_priority_fee_per_gas)?;
+                let bumped_max_fee =
+                    min_replacement_fee_bump(record.max_fee_per_gas)?.max(bumped_priority);
+                if bumped_max_fee > record.cancel_fee_ceiling.max_fee_per_gas
+                    || bumped_priority > record.cancel_fee_ceiling.max_priority_fee_per_gas
+                {
+                    return Err(GuardianError::FeeCapExceeded(format!(
+                        "{chain} cancellation replacement fee (max_fee={bumped_max_fee}, priority={bumped_priority}) exceeds cancel_fee_ceiling (max_fee={}, priority={})",
+                        record.cancel_fee_ceiling.max_fee_per_gas,
+                        record.cancel_fee_ceiling.max_priority_fee_per_gas
+                    )));
+                }
+                let cancel_tx = TxEip1559 {
+                    chain_id: chain.chain_id().0,
+                    nonce: record.nonce,
+                    gas_limit: CANCEL_GAS_LIMIT,
+                    max_fee_per_gas: bumped_max_fee,
+                    max_priority_fee_per_gas: bumped_priority,
+                    to: TxKind::Call(record.sender),
+                    value: U256::ZERO,
+                    access_list: AccessList::default(),
+                    input: AlloyBytes::new(),
+                };
+                let signed_cancel = sign_eoa_tx_to_raw_rlp(custody_signer, &cancel_tx)?;
+                replacements.push(PreparedL2Replacement {
+                    record,
+                    cancel_tx_hash: signed_cancel.tx_hash,
+                    cancel_raw_eip2718: signed_cancel.raw_eip2718,
+                    cancel_max_fee_per_gas: bumped_max_fee,
+                    cancel_max_priority_fee_per_gas: bumped_priority,
+                });
+            }
+        }
+
+        Ok(PreparedCancelTask::L2Replacements {
+            journal: Arc::clone(&self.journal),
+            broadcaster: Arc::clone(&self.broadcaster),
+            clock: share_broadcast_clock(&self.clock),
+            intent_seq: cancel.intent_seq,
+            chain_id: cancel.chain_id,
+            chain,
+            reorg_epoch: cancel.reorg_epoch,
+            replacements,
+        })
+    }
+
+    fn verify_custody_policy_for_plan<B: SimStateRead>(
+        &self,
+        plan: &RegisteredExitPlan,
+        bound_db: &B,
+        now_unix_secs: u64,
+    ) -> Result<(), GuardianError> {
+        match (&self.policy, &plan.custody_artifact) {
+            (GuardianCustodyPolicy::UnsignedOnly { .. }, _) => Ok(()),
+            (
+                GuardianCustodyPolicy::MakinaCaliberLeaf(cfg),
+                CustodyExitArtifact::MakinaLeaf(artifact),
+            ) => {
+                // `C2-20`: Honor `MakinaLeafGuardConfig.expected_holder` fail-closed.
+                if !cfg.expected_holder.is_zero() && plan.holder != cfg.expected_holder {
+                    return Err(GuardianError::MakinaLeafInvalid(format!(
+                        "plan/intent holder {} != configured Makina expected_holder {}",
+                        plan.holder, cfg.expected_holder
+                    )));
+                }
+                let _ = verify_makina_caliber_leaf(cfg, artifact, &plan.outer_executable)?;
+                Ok(())
+            }
+            (
+                GuardianCustodyPolicy::SafePreSignedPathA(cfg),
+                CustodyExitArtifact::SafePreSigned(artifact),
+            ) => {
+                let _ = verify_safe_presigned_path_a(
+                    cfg,
+                    plan.chain,
+                    bound_db,
+                    artifact,
+                    &plan.outer_executable,
+                    now_unix_secs,
+                )?;
+                Ok(())
+            }
+            (
+                GuardianCustodyPolicy::SafePinnedModulePathB(cfg),
+                CustodyExitArtifact::SafePinnedModule(artifact),
+            ) => {
+                let Some(registry) = self.registry.as_ref() else {
+                    return Err(GuardianError::SafeModuleOrGuardPolicy(
+                        "Safe Path B requires a loaded ContractRegistry to verify manifest module pins (E7106)"
+                            .to_owned(),
+                    ));
+                };
+                verify_safe_pinned_module_path_b(
+                    cfg,
+                    plan.chain,
+                    registry,
+                    bound_db,
+                    artifact,
+                    &plan.outer_executable,
+                )
+            }
+            (GuardianCustodyPolicy::EoaNativeArgOnly, CustodyExitArtifact::EoaNativeArg) => {
+                verify_eoa_native_arg_only(&plan.outer_executable, plan.holder, now_unix_secs)
+            }
+            (GuardianCustodyPolicy::SafePinnedModulePathB(_), _) => {
+                Err(GuardianError::SafeModuleOrGuardPolicy(
+                    "registered exit plan lacks SafeModuleExitArtifact for Path B (E7106)"
+                        .to_owned(),
+                ))
+            }
+            (GuardianCustodyPolicy::EoaNativeArgOnly, _) => {
+                Err(GuardianError::EoaNativeArgRequired(
+                    "registered exit plan lacks EoaNativeArg custody artifact (E7100)".to_owned(),
+                ))
+            }
+            (GuardianCustodyPolicy::MakinaCaliberLeaf(_), _) => {
+                Err(GuardianError::MakinaLeafInvalid(
+                    "registered exit plan lacks MakinaCaliberLeafArtifact (E5015)".to_owned(),
+                ))
+            }
+            (GuardianCustodyPolicy::SafePreSignedPathA(_), _) => {
+                Err(GuardianError::SafeSignatureInvalid(
+                    "registered exit plan lacks SafePreSignedArtifact (E8106)".to_owned(),
+                ))
+            }
+        }
+    }
+
+    /// Builds a chain-accurate [`ChainSimulator`] for `pin`, using genuine
+    /// `ChainSimulator::ArbitrumOne` Nitro execution semantics on Arbitrum (`C2-16`).
+    fn build_chain_simulator(&self, pin: &OverlayPin) -> Result<ChainSimulator, GuardianError> {
+        let header = overlay_pin_to_snapshot_header(pin);
+        let l1_fee_cfg = match &self.config.base_l1_fee_override {
+            Some(BaseL1FeeConfig::Explicit(info)) => BaseL1FeeConfig::Explicit(Arc::clone(info)),
+            Some(BaseL1FeeConfig::LoadFromPredeploy) | None => BaseL1FeeConfig::LoadFromPredeploy,
+        };
+        let sim = ChainSimulator::for_header(
+            header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::ZERO,
+            l1_fee_cfg,
+        )?
+        .with_prevrandao(pin.prevrandao)
+        .with_memory_limit_bytes(self.config.memory_limit_bytes);
+
+        if pin.chain == Chain::ArbitrumOne {
+            let Some(da_model @ RollupDaModel::ArbitrumNitro { .. }) =
+                self.config.arbitrum_da_model
+            else {
+                return Err(GuardianError::Sim(SimError::ContextMismatch(
+                    "Arbitrum simulation requires a pinned Nitro gas quote".to_owned(),
+                )));
+            };
+            return Ok(sim.with_arbitrum_da_model(da_model)?);
+        }
+        Ok(sim)
+    }
+
+    /// Independently replays an L1 bundle in its exact requested transaction order (`C2-10`) or a
+    /// single L2 transaction (`C2-16`) inside one sequential `evm2` session.
+    fn simulate_signed_bundle_or_tx<B: SimStateRead>(
+        &self,
+        bound_db: &B,
+        chain_sim: ChainSimulator,
+        chain: Chain,
+        conditioning: BundleConditioningMode,
+        signed: &SignedEnvelope,
+        threat_raw_eip2718: Option<&[u8]>,
+    ) -> Result<ReplayTxOutcome, GuardianError> {
+        let mut session = Evm2ReplaySession::new(chain_sim, bound_db);
+        let opts = ReplayOptions::full_certification(
+            self.config.max_call_frames,
+            self.config.memory_limit_bytes,
+        );
+        if chain == Chain::EthereumMainnet {
+            match conditioning {
+                BundleConditioningMode::L1AtomicBackrun => {
+                    let Some(threat_raw) = threat_raw_eip2718 else {
+                        return Err(GuardianError::IndependentSimFailed {
+                            detail: "L1AtomicBackrun replay requires raw T_threat bytes".to_owned(),
+                        });
+                    };
+                    let threat_outcome = session
+                        .execute_raw_eip2718_tx(threat_raw, None, opts)
+                        .map_err(|err| GuardianError::IndependentSimFailed {
+                            detail: format!("L1AtomicBackrun threat tx replay failed: {err}"),
+                        })?;
+                    if !threat_outcome.is_success() {
+                        return Err(GuardianError::IndependentSimFailed {
+                            detail: format!(
+                                "L1AtomicBackrun threat tx did not succeed (stop_reason={:?})",
+                                threat_outcome.stop_reason
+                            ),
+                        });
+                    }
+                    let exit_outcome = session.execute_raw_eip2718_tx(
+                        signed.raw_eip2718().as_ref(),
+                        None,
+                        opts,
+                    )?;
+                    validate_replay_outcome(&exit_outcome)?;
+                    return Ok(exit_outcome);
+                }
+                BundleConditioningMode::L1AtomicFrontrunIfPreserving => {
+                    let Some(threat_raw) = threat_raw_eip2718 else {
+                        return Err(GuardianError::IndependentSimFailed {
+                            detail:
+                                "L1AtomicFrontrunIfPreserving replay requires raw T_threat bytes"
+                                    .to_owned(),
+                        });
+                    };
+                    let exit_outcome = session.execute_raw_eip2718_tx(
+                        signed.raw_eip2718().as_ref(),
+                        None,
+                        opts,
+                    )?;
+                    validate_replay_outcome(&exit_outcome)?;
+                    let threat_outcome = session
+                        .execute_raw_eip2718_tx(threat_raw, None, opts)
+                        .map_err(|err| GuardianError::IndependentSimFailed {
+                            detail: format!(
+                                "L1AtomicFrontrunIfPreserving post-exit threat tx failed: {err}"
+                            ),
+                        })?;
+                    if !threat_outcome.is_success() {
+                        return Err(GuardianError::IndependentSimFailed {
+                            detail: format!(
+                                "L1AtomicFrontrunIfPreserving exit broke subsequent threat tx (stop_reason={:?})",
+                                threat_outcome.stop_reason
+                            ),
+                        });
+                    }
+                    return Ok(exit_outcome);
+                }
+                BundleConditioningMode::L1PrivateStandaloneCredible
+                | BundleConditioningMode::L2SequencerPga => {}
+            }
+        }
+        let outcome = session.execute_raw_eip2718_tx(signed.raw_eip2718().as_ref(), None, opts)?;
+        validate_replay_outcome(&outcome)?;
+        Ok(outcome)
+    }
+
+    /// Independently replays an unsigned Tier 0 executable on `bound_db`, routing Safe envelopes
+    /// through the Safe (`execTransaction` or ephemeral `DELEGATECALL` trampoline) with the
+    /// submitter's real nonce so balances & allowances belong to the Safe (`C2-18`, `C2-19`).
+    fn simulate_unsigned_executable<B: SimStateRead>(
+        &self,
+        bound_db: &B,
+        pin: &OverlayPin,
+        plan: &RegisteredExitPlan,
+    ) -> Result<ReplayTxOutcome, GuardianError> {
+        let opts = ReplayOptions::full_certification(
+            self.config.max_call_frames,
+            self.config.memory_limit_bytes,
+        );
+        let gas_limit = plan
+            .default_gas_limit
+            .min(plan.outer_executable.gas_ceiling);
+        let max_fee = plan.default_max_fee_per_gas.max(pin.effective_base_fee_wei);
+        let max_priority = plan.default_max_priority_fee_per_gas;
+
+        match &plan.outer_executable.envelope {
+            Envelope::Eoa(tx) => {
+                let chain_sim = self.build_chain_simulator(pin)?;
+                let mut session = Evm2ReplaySession::new(chain_sim, bound_db);
+                let req = ReplayTxRequest::eip1559_call(
+                    tx.from,
+                    tx.to,
+                    tx.value,
+                    AlloyBytes::from(Bytes::clone(&tx.data.0)),
+                    tx.nonce,
+                    gas_limit,
+                    max_fee,
+                    max_priority,
+                );
+                let outcome = session.execute_tx(&req, opts)?;
+                validate_replay_outcome(&outcome)?;
+                Ok(outcome)
+            }
+            Envelope::Safe(safe_exec) => self.simulate_unsigned_safe_executable(
+                bound_db,
+                pin,
+                safe_exec,
+                gas_limit,
+                max_fee,
+                max_priority,
+                opts,
+            ),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "explicit Safe Tier-0 replay via live execTransaction or ephemeral DELEGATECALL trampoline"
+    )]
+    fn simulate_unsigned_safe_executable<B: SimStateRead>(
+        &self,
+        bound_db: &B,
+        pin: &OverlayPin,
+        safe_exec: &SafeExecutable,
+        gas_limit: u64,
+        max_fee: u128,
+        max_priority: u128,
+        opts: ReplayOptions,
+    ) -> Result<ReplayTxOutcome, GuardianError> {
+        // `C2-18`: Never certify SafeTx::Rejection nonce-burn transactions as protection exits.
+        let SafeTx::Batch {
+            multisend,
+            data: multisend_data,
+        } = &safe_exec.tx
+        else {
+            return Err(GuardianError::SafeModuleOrGuardPolicy(
+                "Tier 0 Safe export rejects SafeTx::Rejection nonce-burn transactions (E7106)"
+                    .to_owned(),
+            ));
+        };
+        let expected_multisend = encode_safe_multisend_calldata(&safe_exec.inner);
+        if *multisend_data != expected_multisend {
+            return Err(GuardianError::SafeModuleOrGuardPolicy(
+                "Tier 0 Safe MultiSend calldata does not match inner calls (E7106)".to_owned(),
+            ));
+        }
+
+        // Verify both Safe and MultiSend contracts are deployed in bound replay state.
+        let safe_account = bound_db
+            .basic_account(safe_exec.safe.address)?
+            .ok_or_else(|| GuardianError::IndependentSimFailed {
+                detail: format!(
+                    "Safe {} has no deployed account in bound replay state",
+                    safe_exec.safe.address
+                ),
+            })?;
+        let _ = read_live_runtime_codehash(bound_db, safe_exec.safe.address)?;
+        let _ = read_live_runtime_codehash(bound_db, *multisend)?;
+
+        // Read the submitter's real nonce from bound replay state (NOT hardcoded 0).
+        let submitter_nonce = bound_db
+            .basic_account(safe_exec.submitter)?
+            .map_or(0, |acc| acc.nonce);
+
+        // Probe whether the deployed Safe implements full Gnosis Safe `getThreshold()` + `nonce()`.
+        let probe_sim = self.build_chain_simulator(pin)?;
+        let mut probe_session = Evm2ReplaySession::new(probe_sim, bound_db);
+        let live_threshold = probe_session
+            .static_view_bytes(safe_exec.safe.address, &getThresholdCall {}.abi_encode())
+            .ok()
+            .filter(|out| out.len() == 32)
+            .and_then(|out| usize::try_from(U256::from_be_slice(out.as_ref())).ok());
+        let live_nonce = probe_session
+            .static_view_bytes(safe_exec.safe.address, &nonceCall {}.abi_encode())
+            .ok()
+            .filter(|out| out.len() == 32)
+            .map(|out| U256::from_be_slice(out.as_ref()));
+
+        if let (Some(threshold), Some(onchain_nonce)) = (live_threshold, live_nonce)
+            && threshold >= 1
+            && onchain_nonce == safe_exec.safe.nonce
+            && safe_exec.safe.owners.len() >= threshold
+        {
+            // Real Gnosis Safe detected: seed `approvedHashes[owner][safe_tx_hash] = 1` (slot 8)
+            // inside an ephemeral CoWStateDelta overlay and replay the real `execTransaction`.
+            let expected_hash =
+                compute_safe_eip712_tx_hash(pin.chain, &safe_exec.safe, &safe_exec.tx);
+            let mut overlay = CoWStateDelta::new();
+            let mut prevalidated_sigs = Vec::with_capacity(threshold.saturating_mul(65));
+            for &owner in safe_exec.safe.owners.keys().take(threshold) {
+                let slot = safe_approved_hash_storage_slot(owner, expected_hash);
+                overlay.insert_storage(safe_exec.safe.address, slot, U256::from(1u64));
+                prevalidated_sigs.extend_from_slice(&[0u8; 12]);
+                prevalidated_sigs.extend_from_slice(owner.as_slice());
+                prevalidated_sigs.extend_from_slice(&[0u8; 32]);
+                prevalidated_sigs.push(1u8); // Safe v=1 pre-validated approvedHash signature
+            }
+            let exec_calldata = execTransactionCall {
+                to: *multisend,
+                value: U256::ZERO,
+                data: AlloyBytes::from(Bytes::clone(&multisend_data.0)),
+                operation: 1u8, // DELEGATECALL
+                safeTxGas: U256::ZERO,
+                baseGas: U256::ZERO,
+                gasPrice: U256::ZERO,
+                gasToken: Address::ZERO,
+                refundReceiver: Address::ZERO,
+                signatures: AlloyBytes::from(prevalidated_sigs),
+            }
+            .abi_encode();
+            let exec_sim = self.build_chain_simulator(pin)?;
+            let mut session =
+                Evm2ReplaySession::new(exec_sim, bound_db).with_initial_overlay(&overlay);
+            let req = ReplayTxRequest::eip1559_call(
+                safe_exec.submitter,
+                safe_exec.safe.address,
+                U256::ZERO,
+                AlloyBytes::from(exec_calldata),
+                submitter_nonce,
+                gas_limit,
+                max_fee,
+                max_priority,
+            );
+            let outcome = session.execute_tx(&req, opts)?;
+            validate_replay_outcome(&outcome)?;
+            let emitted_success = outcome.logs.iter().any(|log| {
+                log.address == safe_exec.safe.address
+                    && log.topics().first() == Some(&SAFE_EXECUTION_SUCCESS_TOPIC)
+            });
+            let returned_true = outcome.output.len() == 32
+                && U256::from_be_slice(outcome.output.as_ref()) == U256::from(1u64);
+            if !emitted_success && !returned_true {
+                return Err(GuardianError::IndependentSimFailed {
+                    detail:
+                        "Safe execTransaction replay did not emit ExecutionSuccess or return true"
+                            .to_owned(),
+                });
+            }
+            return Ok(outcome);
+        }
+
+        // Fallback for minimal/mock Safe deployments in offline witnesses: install an ephemeral
+        // 54-byte `DELEGATECALL(gas, multisend, 0, calldatasize, 0, 0)` trampoline at
+        // `safe.address` in a `CoWStateDelta` (preserving Safe's exact balance, nonce, and storage)
+        // so inner calls execute with `msg.sender == safe.address` on the Safe's balances!
+        let trampoline_bytes = build_safe_delegatecall_trampoline(*multisend);
+        let trampoline_hash = keccak256(trampoline_bytes);
+        let trampoline_code = SimBytecode::from_raw_checked(AlloyBytes::from(trampoline_bytes))?;
+        let mut overlay = CoWStateDelta::new();
+        overlay.insert_account(
+            safe_exec.safe.address,
+            SimAccountInfo::new(
+                safe_account.balance,
+                safe_account.nonce,
+                trampoline_hash,
+                Some(trampoline_code),
+            ),
+        );
+        let trampoline_sim = self.build_chain_simulator(pin)?;
+        let mut session =
+            Evm2ReplaySession::new(trampoline_sim, bound_db).with_initial_overlay(&overlay);
+        let req = ReplayTxRequest::eip1559_call(
+            safe_exec.submitter,
+            safe_exec.safe.address,
+            U256::ZERO,
+            AlloyBytes::from(Bytes::clone(&multisend_data.0)),
+            submitter_nonce,
+            gas_limit,
+            max_fee,
+            max_priority,
+        );
+        let outcome = session.execute_tx(&req, opts)?;
+        validate_replay_outcome(&outcome)?;
+        Ok(outcome)
+    }
+}
+
+enum PreparedTriggerAction {
+    ImmediateAck(ProtectionIntentAck),
+    NetworkBroadcast(Box<PreparedBroadcastTask>),
+}
+
+/// Computes Gnosis Safe v1.3/v1.4 `approvedHashes[owner][safeTxHash]` storage slot (slot 8).
+fn safe_approved_hash_storage_slot(owner: Address, safe_tx_hash: B256) -> U256 {
+    let mut inner_preimage = [0u8; 64];
+    if let Some(dst) = inner_preimage.get_mut(12..32) {
+        dst.copy_from_slice(owner.as_slice());
+    }
+    if let Some(dst) = inner_preimage.get_mut(63) {
+        *dst = 8u8;
+    }
+    let inner_slot = keccak256(inner_preimage);
+
+    let mut outer_preimage = [0u8; 64];
+    if let Some(dst) = outer_preimage.get_mut(0..32) {
+        dst.copy_from_slice(safe_tx_hash.as_slice());
+    }
+    if let Some(dst) = outer_preimage.get_mut(32..64) {
+        dst.copy_from_slice(inner_slot.as_slice());
+    }
+    U256::from_be_bytes(keccak256(outer_preimage).0)
+}
+
+/// Builds a 54-byte EVM trampoline executing `DELEGATECALL(gas, multisend, 0, calldatasize, 0, 0)`
+/// and bubbling up return or revert data (`C2-19`).
+fn build_safe_delegatecall_trampoline(multisend: Address) -> [u8; 54] {
+    let mut code = [0u8; 54];
+    let prefix: [u8; 14] = [
+        0x36, // CALLDATASIZE
+        0x60, 0x00, // PUSH1 0
+        0x60, 0x00, // PUSH1 0
+        0x37, // CALLDATACOPY
+        0x60, 0x00, // PUSH1 0 (retSize)
+        0x60, 0x00, // PUSH1 0 (retOffset)
+        0x36, // CALLDATASIZE (argsSize)
+        0x60, 0x00, // PUSH1 0 (argsOffset)
+        0x73, // PUSH20 <multisend>
+    ];
+    let suffix: [u8; 20] = [
+        0x5a, // GAS
+        0xf4, // DELEGATECALL
+        0x3d, // RETURNDATASIZE
+        0x60, 0x00, // PUSH1 0
+        0x60, 0x00, // PUSH1 0
+        0x3e, // RETURNDATACOPY
+        0x60, 0x31, // PUSH1 0x31 (JUMPDEST offset)
+        0x57, // JUMPI
+        0x3d, // RETURNDATASIZE
+        0x60, 0x00, // PUSH1 0
+        0xfd, // REVERT
+        0x5b, // JUMPDEST (0x31)
+        0x3d, // RETURNDATASIZE
+        0x60, 0x00, // PUSH1 0
+        0xf3, // RETURN
+    ];
+    if let Some(dst) = code.get_mut(0..14) {
+        dst.copy_from_slice(&prefix);
+    }
+    if let Some(dst) = code.get_mut(14..34) {
+        dst.copy_from_slice(multisend.as_slice());
+    }
+    if let Some(dst) = code.get_mut(34..54) {
+        dst.copy_from_slice(&suffix);
+    }
+    code
+}
+
+fn validate_replay_outcome(outcome: &ReplayTxOutcome) -> Result<(), GuardianError> {
+    if !outcome.is_success() {
+        return Err(GuardianError::IndependentSimFailed {
+            detail: format!(
+                "local evm2 replay did not succeed (stop_reason={:?}, gas_used={})",
+                outcome.stop_reason, outcome.gas_used
+            ),
+        });
+    }
+    if !outcome.safe_module_failures.is_empty() {
+        return Err(GuardianError::IndependentSimFailed {
+            detail: format!(
+                "local evm2 replay detected {} Safe ExecutionFromModuleFailure event(s)",
+                outcome.safe_module_failures.len()
+            ),
+        });
+    }
+    if !outcome.erc20_false_returns.is_empty() {
+        return Err(GuardianError::IndependentSimFailed {
+            detail: format!(
+                "local evm2 replay detected {} silent ERC-20 false return(s)",
+                outcome.erc20_false_returns.len()
+            ),
+        });
+    }
+    if !outcome.selfdestructs.is_empty() {
+        return Err(GuardianError::IndependentSimFailed {
+            detail: format!(
+                "local evm2 replay detected {} unexpected SELFDESTRUCT call(s)",
+                outcome.selfdestructs.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn compute_replay_outcome_digest(outcome: &ReplayTxOutcome) -> B256 {
+    let mut w = CanonicalWriter::new("hpm.dev/v1/guardian-replay-outcome");
+    w.write_u8(u8::from(outcome.status))
+        .write_u64(outcome.gas_used)
+        .write_bytes(outcome.output.as_ref())
+        .write_u64(u64::try_from(outcome.logs.len()).unwrap_or(u64::MAX));
+    for log in &outcome.logs {
+        w.write_address(log.address)
+            .write_u64(u64::try_from(log.topics().len()).unwrap_or(u64::MAX));
+        for topic in log.topics() {
+            w.write_b256(*topic);
+        }
+        w.write_bytes(log.data.data.as_ref());
+    }
+    w.finalize()
+}
+
+fn build_gate_certificate(
+    plan: &RegisteredExitPlan,
+    pin: &OverlayPin,
+    signed_tx_hash: Option<B256>,
+    outcome: &ReplayTxOutcome,
+) -> GateCertificate {
+    GateCertificate {
+        executable: plan.outer_executable.id,
+        intent: plan.approval.intent_id,
+        plan_block: plan.plan_block,
+        gate_block: BlockRef {
+            chain: pin.chain,
+            number: pin.canonical_block_number,
+            hash: pin.canonical_block_hash,
+            parent_hash: pin.canonical_parent_hash,
+            state_root: pin.canonical_state_root,
+            timestamp: pin.effective_timestamp,
+        },
+        signed_tx_hash,
+        gas_used: outcome.gas_used,
+        outcome_digest: compute_replay_outcome_digest(outcome),
+    }
+}
+
+/// Computes bounded EIP-1559 fees for a guardian exit transaction.
+///
+/// Strictly honors both `PlanApproval::fee_ceilings` and
+/// `ProtectionTriggerIntent::c_bribe_max_wei`, enforcing zero priority tips on Arbitrum One when
+/// `arbitrum_tip_mode == ArbitrumTipMode::FcfsZeroTip`.
+///
+/// # Errors
+///
+/// Returns [`GuardianError::FeeCapExceeded`] (`E8104`) if the chain lacks a fee ceiling, if
+/// `gas_limit == 0`, or if `base_fee + priority_fee` exceeds the approved `max_fee_per_gas`
+/// ceiling.
+pub fn compute_bounded_eip1559_fees(
+    plan: &RegisteredExitPlan,
+    intent: &ProtectionTriggerIntent,
+    arbitrum_tip_mode: ArbitrumTipMode,
+) -> Result<TxFees, GuardianError> {
+    let Some(ceiling) = plan.approval.fee_ceilings.get(&plan.chain) else {
+        return Err(GuardianError::FeeCapExceeded(format!(
+            "PlanApproval has no fee ceiling for {}",
+            plan.chain
+        )));
+    };
+    let gas_limit = plan
+        .default_gas_limit
+        .min(plan.outer_executable.gas_ceiling);
+    if gas_limit == 0 {
+        return Err(GuardianError::FeeCapExceeded(
+            "exit gas_limit must be > 0".to_owned(),
+        ));
+    }
+
+    let max_tip_from_bribe = intent
+        .c_bribe_max_wei
+        .checked_div(u128::from(gas_limit))
+        .unwrap_or(0);
+    let priority_fee =
+        if plan.chain == Chain::ArbitrumOne && arbitrum_tip_mode == ArbitrumTipMode::FcfsZeroTip {
+            0
+        } else {
+            plan.default_max_priority_fee_per_gas
+                .min(max_tip_from_bribe)
+                .min(ceiling.max_priority_fee_per_gas)
+        };
+
+    let base_fee = intent.overlay_pin.effective_base_fee_wei;
+    let min_max_fee = base_fee.saturating_add(priority_fee);
+    if min_max_fee > ceiling.max_fee_per_gas {
+        return Err(GuardianError::FeeCapExceeded(format!(
+            "required base_fee ({base_fee}) + priority_fee ({priority_fee}) = {min_max_fee} exceeds approval ceiling {}",
+            ceiling.max_fee_per_gas
+        )));
+    }
+
+    let max_fee = plan
+        .default_max_fee_per_gas
+        .max(min_max_fee)
+        .min(ceiling.max_fee_per_gas);
+    let total_bribe = u128::from(gas_limit).saturating_mul(priority_fee);
+    if total_bribe > intent.c_bribe_max_wei {
+        return Err(GuardianError::FeeCapExceeded(format!(
+            "priority fee budget {total_bribe} exceeds intent c_bribe_max_wei {}",
+            intent.c_bribe_max_wei
+        )));
+    }
+
+    Ok(TxFees {
+        max_fee_per_gas: max_fee,
+        max_priority_fee_per_gas: priority_fee,
+    })
+}
+
+fn classify_guardian_auth_error(err: ExExCoreError) -> GuardianError {
+    match err {
+        ExExCoreError::GuardianAuthFailed(msg) => {
+            if msg.contains("replayed")
+                || msg.contains("non-monotonic")
+                || msg.contains("intent_seq must be >= 1")
+            {
+                GuardianError::IntentReplay(msg)
+            } else if msg.contains("expired") || msg.contains("TTL exceeds") {
+                GuardianError::IntentExpired(msg)
+            } else {
+                GuardianError::IpcAuth(msg)
+            }
+        }
+        ExExCoreError::PeerUnauthorized { peer_uid, peer_gid } => GuardianError::IpcAuth(format!(
+            "unauthorized UDS peer uid={peer_uid} gid={peer_gid}"
+        )),
+        other => GuardianError::ExEx(other),
+    }
+}
+
+fn write_unsigned_export_file(
+    dir: &Path,
+    intent_seq: u64,
+    exit_plan_digest: B256,
+    bytes: &[u8],
+) -> Result<PathBuf, GuardianError> {
+    fs::create_dir_all(dir).map_err(|err| {
+        GuardianError::Io(format!(
+            "failed creating unsigned export directory {}: {err}",
+            dir.display()
+        ))
+    })?;
+    let digest_hex = hex::encode(exit_plan_digest.as_slice());
+    let short_digest = digest_hex.get(..16).unwrap_or("plan");
+    let final_path = dir.join(format!(
+        "unsigned-exit-seq-{intent_seq}-{short_digest}.json"
+    ));
+    let tmp_path = dir.join(format!(
+        ".unsigned-exit-seq-{intent_seq}-{short_digest}.tmp"
+    ));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&tmp_path).map_err(|err| {
+        GuardianError::Io(format!(
+            "failed creating temp unsigned export {}: {err}",
+            tmp_path.display()
+        ))
+    })?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|err| {
+            GuardianError::Io(format!(
+                "failed writing unsigned export {}: {err}",
+                tmp_path.display()
+            ))
+        })?;
+    drop(file);
+    fs::rename(&tmp_path, &final_path).map_err(|err| {
+        GuardianError::Io(format!(
+            "failed renaming unsigned export {} -> {}: {err}",
+            tmp_path.display(),
+            final_path.display()
+        ))
+    })?;
+    Ok(final_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use alloy_primitives::{
+        Address, B256, Bytes as AlloyBytes, Signature, U256, address, keccak256,
+    };
+    use alloy_sol_types::{SolValue, sol};
+    use bytes::Bytes;
+    use hpm_domain::{Chain, ExecutableId, SafePin, SafeVersion};
+    use hpm_execution_ir::model::SafeTx;
+    use hpm_exex_core::BundleConditioningMode;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::signer::{LocalPrivateKeySigner, TxFees, sign_eoa_executable};
+
+    sol! {
+        #[derive(Debug, PartialEq, Eq)]
+        struct RefCaliberLeafPreimage {
+            bytes32 commandsHash;
+            bytes32 stateHash;
+            uint128 stateBitmap;
+            uint256 positionId;
+            bool isDebt;
+            uint256 groupId;
+            bytes32 affectedTokensHash;
+            bytes32 positionTokensHash;
+            uint8 instructionType;
+        }
+    }
+
+    #[test]
+    fn streaming_safe_eip712_tx_hash_is_bit_exact() {
+        assert_eq!(
+            SAFE_DOMAIN_SEPARATOR_TYPEHASH,
+            keccak256(b"EIP712Domain(uint256 chainId,address verifyingContract)"),
+            "SAFE_DOMAIN_SEPARATOR_TYPEHASH must match exact EIP-712 type string"
+        );
+        assert_eq!(
+            SAFE_TX_TYPEHASH,
+            keccak256(
+                b"SafeTx(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,uint256 baseGas,uint256 gasPrice,address gasToken,address refundReceiver,uint256 nonce)"
+            ),
+            "SAFE_TX_TYPEHASH must match exact Safe v1.4.1 SafeTx type string"
+        );
+
+        let safe = SafePin {
+            address: address!("0x1111111111111111111111111111111111111111"),
+            version: SafeVersion::V1_4_1,
+            singleton: address!("0x2222222222222222222222222222222222222222"),
+            singleton_codehash: B256::repeat_byte(0x11),
+            proxy_codehash: B256::repeat_byte(0x22),
+            owners: BTreeMap::new(),
+            threshold: 1,
+            tx_guard: Address::ZERO,
+            modules: BTreeSet::new(),
+            fallback_handler: Address::ZERO,
+            nonce: U256::from(42u64),
+        };
+        let multisend = address!("0x3333333333333333333333333333333333333333");
+        let batch_data = AlloyBytes::from_static(&[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]);
+        for tx in [
+            SafeTx::Batch {
+                multisend,
+                data: batch_data,
+            },
+            SafeTx::Rejection,
+        ] {
+            let domain = keccak256(
+                (
+                    SAFE_DOMAIN_SEPARATOR_TYPEHASH,
+                    U256::from(Chain::Base.chain_id().0),
+                    safe.address,
+                )
+                    .abi_encode_params(),
+            );
+            let (to, data, op): (Address, &[u8], u8) = match &tx {
+                SafeTx::Batch { multisend, data } => (*multisend, data.as_ref(), 1),
+                SafeTx::Rejection => (safe.address, &[], 0),
+            };
+            let struct_hash = keccak256(
+                (
+                    SAFE_TX_TYPEHASH,
+                    to,
+                    U256::ZERO,
+                    keccak256(data),
+                    U256::from(op),
+                    U256::ZERO,
+                    U256::ZERO,
+                    U256::ZERO,
+                    Address::ZERO,
+                    Address::ZERO,
+                    safe.nonce,
+                )
+                    .abi_encode_params(),
+            );
+            let mut ref_preimage = Vec::with_capacity(66);
+            ref_preimage.extend_from_slice(&[0x19u8, 0x01u8]);
+            ref_preimage.extend_from_slice(domain.as_slice());
+            ref_preimage.extend_from_slice(struct_hash.as_slice());
+            assert_eq!(
+                compute_safe_eip712_tx_hash(Chain::Base, &safe, &tx),
+                keccak256(&ref_preimage),
+                "streaming Safe EIP-712 hash must match ABI reference byte-for-byte"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_makina_leaf_hashes_are_bit_exact() {
+        let commands = [B256::repeat_byte(0xaa), B256::repeat_byte(0xbb)];
+        let affected = [
+            address!("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            address!("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        ];
+        let pos_tokens = [address!("0xcccccccccccccccccccccccccccccccccccccccc")];
+        let state = [
+            Bytes::from_static(&[1, 2, 3, 4]),
+            Bytes::from_static(&[5, 6, 7]),
+            Bytes::from_static(&[8, 9]),
+        ];
+        let bitmap: u128 = (1u128 << 127) | (1u128 << 125);
+
+        let mut cmd_buf = Vec::new();
+        for c in &commands {
+            cmd_buf.extend_from_slice(c.as_slice());
+        }
+        let mut aff_buf = Vec::new();
+        for t in &affected {
+            aff_buf.extend_from_slice(&[0u8; 12]);
+            aff_buf.extend_from_slice(t.as_slice());
+        }
+        let mut pos_buf = Vec::new();
+        for t in &pos_tokens {
+            pos_buf.extend_from_slice(&[0u8; 12]);
+            pos_buf.extend_from_slice(t.as_slice());
+        }
+        let mut medici_buf = Vec::new();
+        medici_buf.extend_from_slice(state.first().expect("s0"));
+        medici_buf.extend_from_slice(state.get(2).expect("s2"));
+        assert_eq!(
+            compute_medici_state_hash(&state, bitmap).expect("medici"),
+            keccak256(&medici_buf),
+            "streaming medici state hash must match reference"
+        );
+
+        let mut cal_buf = Vec::new();
+        cal_buf.extend_from_slice(keccak256(state.first().expect("s0")).as_slice());
+        cal_buf.extend_from_slice(keccak256(state.get(2).expect("s2")).as_slice());
+        let ref_inner = RefCaliberLeafPreimage {
+            commandsHash: keccak256(&cmd_buf),
+            stateHash: keccak256(&cal_buf),
+            stateBitmap: bitmap,
+            positionId: U256::from(77u64),
+            isDebt: true,
+            groupId: U256::from(9u64),
+            affectedTokensHash: keccak256(&aff_buf),
+            positionTokensHash: keccak256(&pos_buf),
+            instructionType: 3,
+        }
+        .abi_encode_params();
+        let ref_leaf = keccak256(keccak256(&ref_inner).abi_encode());
+
+        let streaming_leaf = compute_guardian_caliber_v2_leaf(
+            U256::from(77u64),
+            MakinaPositionSide::Debt,
+            U256::from(9u64),
+            3,
+            &affected,
+            &pos_tokens,
+            &commands,
+            &state,
+            bitmap,
+        )
+        .expect("streaming leaf");
+        assert_eq!(
+            streaming_leaf, ref_leaf,
+            "streaming Caliber v2 leaf must match ABI SolValue reference byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn active_bundle_block_index_supports_range_lookup_update_remove_and_backfill() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("bundles.redb");
+        let journal = ExecutionJournal::open(&db_path).expect("open journal");
+        let _ = init_guardian_tables(&journal).expect("init tables");
+
+        let blk_a = B256::repeat_byte(0xaa);
+        let blk_b = B256::repeat_byte(0xbb);
+        let uuid1 = [0x01u8; 16];
+        let uuid2 = [0x02u8; 16];
+        let uuid3 = [0x03u8; 16];
+        let mk = |uuid: [u8; 16], chain: Chain, blk: B256, seq: u64| ActiveBundleRecord {
+            replacement_uuid: uuid,
+            chain,
+            pinned_block_hash: blk,
+            tx_hash: B256::repeat_byte(u8::try_from(seq).unwrap_or(1)),
+            executable_id: ExecutableId(B256::repeat_byte(u8::try_from(seq).unwrap_or(1))),
+            intent_seq: seq,
+            outstanding_builders: vec!["http://127.0.0.1:8545/".to_owned()],
+        };
+        persist_active_bundle(&journal, &mk(uuid1, Chain::EthereumMainnet, blk_a, 1))
+            .expect("persist 1");
+        persist_active_bundle(&journal, &mk(uuid2, Chain::EthereumMainnet, blk_a, 2))
+            .expect("persist 2");
+        persist_active_bundle(&journal, &mk(uuid3, Chain::EthereumMainnet, blk_b, 3))
+            .expect("persist 3");
+
+        let got_a = collect_active_bundles_for_block(&journal, Chain::EthereumMainnet, blk_a)
+            .expect("collect a");
+        assert_eq!(got_a, vec![uuid1, uuid2], "block A returns exact two UUIDs");
+        let got_b = collect_active_bundles_for_block(&journal, Chain::EthereumMainnet, blk_b)
+            .expect("collect b");
+        assert_eq!(got_b, vec![uuid3], "block B returns exact one UUID");
+        assert!(
+            collect_active_bundles_for_block(&journal, Chain::Base, blk_a)
+                .expect("collect wrong chain")
+                .is_empty(),
+            "different chain must not match"
+        );
+
+        // Moving uuid2 to blk_b removes its stale blk_a index entry.
+        persist_active_bundle(&journal, &mk(uuid2, Chain::EthereumMainnet, blk_b, 4))
+            .expect("move uuid2");
+        assert_eq!(
+            collect_active_bundles_for_block(&journal, Chain::EthereumMainnet, blk_a)
+                .expect("collect a after move"),
+            vec![uuid1],
+            "stale index key cleaned on overwrite"
+        );
+        assert_eq!(
+            collect_active_bundles_for_block(&journal, Chain::EthereumMainnet, blk_b)
+                .expect("collect b after move"),
+            vec![uuid2, uuid3],
+            "new block B has both uuid2 and uuid3"
+        );
+
+        // Removing uuid1 cleans both primary and secondary tables.
+        remove_active_bundles(&journal, &[uuid1]).expect("remove uuid1");
+        assert!(
+            collect_active_bundles_for_block(&journal, Chain::EthereumMainnet, blk_a)
+                .expect("collect a empty")
+                .is_empty(),
+            "removed bundle gone from index"
+        );
+
+        // Delete secondary index to simulate an upgrade from a pre-index database, then init.
+        {
+            let write = journal.database().begin_write().expect("write");
+            let _ = write.delete_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE);
+            write.commit().expect("commit");
+        }
+        let _ = init_guardian_tables(&journal).expect("backfill index");
+        assert_eq!(
+            collect_active_bundles_for_block(&journal, Chain::EthereumMainnet, blk_b)
+                .expect("collect b after backfill"),
+            vec![uuid2, uuid3],
+            "one-time backfill restores all secondary index entries"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockBuilderBehavior {
+        Accept,
+        Reject,
+    }
+
+    async fn spawn_delayed_builder(
+        delay_ms: u64,
+        behavior: MockBuilderBehavior,
+    ) -> (Url, Arc<tokio::sync::Mutex<Vec<(String, String)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let cap_clone = Arc::clone(&captured);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = Arc::clone(&cap_clone);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65_536];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let raw =
+                        String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).into_owned();
+                    let (headers, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+                    let sig_hdr = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("x-flashbots-signature")
+                                .then(|| v.trim().to_owned())
+                        })
+                        .unwrap_or_default();
+                    cap.lock().await.push((sig_hdr, body.to_owned()));
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    let resp_body = match behavior {
+                        MockBuilderBehavior::Reject => {
+                            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rejected"}}"#
+                        }
+                        MockBuilderBehavior::Accept => {
+                            r#"{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0x1234"}}"#
+                        }
+                    };
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+        (
+            Url::parse(&format!("http://{addr}")).expect("url"),
+            captured,
+        )
+    }
+
+    #[tokio::test]
+    async fn concurrent_l1_bundle_submit_and_cancel_fan_out_in_parallel_with_single_flashbots_sig()
+    {
+        let (url_a, cap_a) = spawn_delayed_builder(180, MockBuilderBehavior::Accept).await;
+        let (url_b, cap_b) = spawn_delayed_builder(180, MockBuilderBehavior::Accept).await;
+        let (url_c, cap_c) = spawn_delayed_builder(180, MockBuilderBehavior::Accept).await;
+
+        let auth_signer = LocalPrivateKeySigner::random_ephemeral().expect("auth signer");
+        let auth_addr = auth_signer.address();
+        let broadcaster = GuardianBroadcaster::new(GuardianBroadcasterConfig {
+            ethereum_builders: vec![url_a, url_b, url_c],
+            ethereum_bundle_method: L1BuilderMethod::EthSendBundle,
+            ..GuardianBroadcasterConfig::default()
+        })
+        .expect("broadcaster")
+        .with_flashbots_signer(ExecutionSigner::LocalPrivateKey(auth_signer));
+
+        let tx_signer =
+            ExecutionSigner::LocalPrivateKey(LocalPrivateKeySigner::random_ephemeral().expect("k"));
+        let exe = crate::signer::tests::eoa_executable(tx_signer.address(), 0, 1);
+        let signed = sign_eoa_executable(
+            &tx_signer,
+            &exe,
+            &TxFees {
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 1_000_000,
+            },
+            90_000,
+        )
+        .expect("sign");
+
+        let uuid = [0x42u8; 16];
+        let t0 = Instant::now();
+        let outcome = broadcaster
+            .submit_l1_bundle(
+                BundleConditioningMode::L1PrivateStandaloneCredible,
+                &signed,
+                None,
+                25_000_500,
+                Some(uuid),
+            )
+            .await
+            .expect("concurrent submit");
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(outcome.accepted_endpoints, 3, "all 3 builders accepted");
+        assert!(
+            elapsed_ms < 450,
+            "3x180ms builders must fan out concurrently (<450ms), took {elapsed_ms}ms"
+        );
+
+        // All 3 builders received the exact same pre-serialized body AND identical valid
+        // `X-Flashbots-Signature` header!
+        let a_reqs = cap_a.lock().await;
+        let b_reqs = cap_b.lock().await;
+        let c_reqs = cap_c.lock().await;
+        let (sig_a, body_a) = a_reqs.first().expect("req a");
+        let (sig_b, body_b) = b_reqs.first().expect("req b");
+        let (sig_c, body_c) = c_reqs.first().expect("req c");
+        assert_eq!(body_a, body_b, "identical pre-serialized JSON body A==B");
+        assert_eq!(body_b, body_c, "identical pre-serialized JSON body B==C");
+        assert_eq!(sig_a, sig_b, "identical Flashbots signature A==B");
+        assert_eq!(sig_b, sig_c, "identical Flashbots signature B==C");
+        let (hdr_addr, hdr_sig_hex) = sig_a.split_once(':').expect("addr:sig");
+        assert_eq!(
+            hdr_addr.parse::<Address>().expect("addr"),
+            auth_addr,
+            "Flashbots signature address matches auth signer"
+        );
+        let sig_bytes =
+            hex::decode(hdr_sig_hex.strip_prefix("0x").unwrap_or(hdr_sig_hex)).expect("sig hex");
+        let parsed_sig = Signature::try_from(sig_bytes.as_slice()).expect("65B sig");
+        let body_hash_hex = format!("0x{}", hex::encode(keccak256(body_a.as_bytes())));
+        let eip191 = eip191_hash_message(body_hash_hex.as_bytes());
+        assert_eq!(
+            parsed_sig
+                .recover_address_from_prehash(&eip191)
+                .expect("recover"),
+            auth_addr,
+            "X-Flashbots-Signature recovers auth signer over exact serialized HTTP body"
+        );
+        drop(a_reqs);
+        drop(b_reqs);
+        drop(c_reqs);
+
+        // Concurrent cancellation across 2 UUIDs x 3 builders = 6 calls in ~180ms (NOT 1080ms!).
+        let t1 = Instant::now();
+        let cancelled = broadcaster
+            .cancel_l1_bundles(&[uuid, [0x43u8; 16]])
+            .await
+            .expect("concurrent cancel");
+        let cancel_ms = t1.elapsed().as_millis();
+        assert_eq!(cancelled, 2, "both UUIDs cancelled");
+        assert!(
+            cancel_ms < 500,
+            "2x3x180ms cancels must fan out concurrently (<500ms), took {cancel_ms}ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_l1_bundle_all_reject_fails_closed_deterministically() {
+        let tx_signer =
+            ExecutionSigner::LocalPrivateKey(LocalPrivateKeySigner::random_ephemeral().expect("k"));
+        let exe = crate::signer::tests::eoa_executable(tx_signer.address(), 0, 2);
+        let signed = sign_eoa_executable(
+            &tx_signer,
+            &exe,
+            &TxFees {
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 1_000_000,
+            },
+            90_000,
+        )
+        .expect("sign");
+
+        let (rej_a, _cap_ra) = spawn_delayed_builder(10, MockBuilderBehavior::Reject).await;
+        let (rej_b, _cap_rb) = spawn_delayed_builder(10, MockBuilderBehavior::Reject).await;
+        let rej_b_str = rej_b.as_str().to_owned();
+        let failing = GuardianBroadcaster::new(GuardianBroadcasterConfig {
+            ethereum_builders: vec![rej_a, rej_b],
+            ethereum_bundle_method: L1BuilderMethod::EthSendBundle,
+            ..GuardianBroadcasterConfig::default()
+        })
+        .expect("failing broadcaster");
+        let err = failing
+            .submit_l1_bundle(
+                BundleConditioningMode::L1PrivateStandaloneCredible,
+                &signed,
+                None,
+                25_000_501,
+                Some([0x44u8; 16]),
+            )
+            .await
+            .expect_err("all builders rejecting must fail closed");
+        assert!(
+            matches!(
+                err,
+                GuardianError::BuilderBroadcastFailed { ref endpoint, .. } if *endpoint == rej_b_str
+            ),
+            "deterministic aggregation must report final builder endpoint {rej_b_str}, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn join_all_bounded_enforces_concurrency_limit_and_preserves_input_order() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let futs: Vec<_> = (0usize..10)
+            .map(|idx| {
+                let active_ref = Arc::clone(&active);
+                let max_ref = Arc::clone(&max_seen);
+                async move {
+                    let cur = active_ref.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                    max_ref.fetch_max(cur, Ordering::SeqCst);
+                    let delay = u64::try_from(10usize.saturating_sub(idx)).unwrap_or(1);
+                    tokio::time::sleep(Duration::from_millis(delay.saturating_mul(5))).await;
+                    active_ref.fetch_sub(1, Ordering::SeqCst);
+                    idx.saturating_mul(10)
+                }
+            })
+            .collect();
+        let out = join_all_bounded(futs, 3).await;
+        assert_eq!(
+            out,
+            vec![0, 10, 20, 30, 40, 50, 60, 70, 80, 90],
+            "results must match exact input order regardless of completion order"
+        );
+        assert!(
+            max_seen.load(Ordering::SeqCst) <= 3,
+            "concurrency must stay <= max_in_flight (3)"
+        );
+    }
+}

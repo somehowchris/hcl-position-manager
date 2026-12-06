@@ -10,7 +10,7 @@ use hpm_indexer::{
     BytecodeCheckPolicy, DEFAULT_ACTIVE_TICK_WINDOW_WORDS, DEFAULT_MAX_POOLS_PER_FACTORY,
     DeltaSyncConfig, DeltaSyncEngine, HydrationConfig, HydrationRequest, HydrationStrictness,
     IndexerError, IndexerStore, PoolDiscoveryConfig, TickHydrationMode, discover_chain_pools,
-    hydrate_pool_snapshot_with,
+    hydrate_pool_snapshot_with_store,
 };
 use serde::Serialize;
 
@@ -79,7 +79,7 @@ struct IndexReport {
 /// `--from-block` was supplied), advances it incrementally via [`DeltaSyncEngine`] with L1/L2
 /// parent-hash reorg recovery. Otherwise performs full strictly RPC-only factory-driven pool
 /// discovery across `contracts/manifest.toml` followed by 9-family
-/// [`HydrationStrictness::FailClosed`] hydration with [`TickHydrationMode::HydrateActiveWindow`].
+/// [`HydrationStrictness::FailClosed`] hydration with [`TickHydrationMode::HeaderOnly`].
 ///
 /// # Errors
 ///
@@ -230,7 +230,7 @@ pub async fn run(
 
     let mut cfg = HydrationConfig::new(chain);
     cfg.bytecode_policy = BytecodeCheckPolicy::VerifyNonEmptyAndPinned;
-    cfg.tick_mode = TickHydrationMode::HydrateActiveWindow;
+    cfg.tick_mode = TickHydrationMode::HeaderOnly;
 
     let request = HydrationRequest {
         config: cfg,
@@ -240,7 +240,14 @@ pub async fn run(
         fee_caps: &discovery.fee_caps,
         registry: Some(regs.contracts.as_ref()),
     };
-    let hydration = hydrate_pool_snapshot_with(erpc.as_ref(), &header, &request).await?;
+    let hydration = hydrate_pool_snapshot_with_store(
+        erpc.as_ref(),
+        &header,
+        &request,
+        Some(&store),
+        Some(&discovery.venue_meta),
+    )
+    .await?;
     let hydrated_pools = usize::try_from(hydration.snapshot.csr.num_pools).unwrap_or(0);
     let tokens_indexed = hydration.snapshot.tokens.len();
     let rejected_pools = hydration.rejected_pools.len();
@@ -610,6 +617,7 @@ mod tests {
             clmm_deltas: Vec::new(),
         };
         let aux = ReversibleAuxiliaryDelta {
+            extended_pool_deltas: Vec::new(),
             block_number: stale_block,
             block_hash: B256Bytes::from(stale_hash),
             aero_v2_deltas: Vec::new(),

@@ -7,6 +7,9 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::{Future, poll_fn};
+use std::pin::pin;
+use std::task::Poll;
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256, address};
@@ -1537,8 +1540,11 @@ impl<'a> ArrivalVerifier<'a> {
         scan_v16.topics[1] = Some(vec![B256::from(U256::from(expected_src_selector))]);
         scan_v16.topics[3] = Some(vec![message_id]);
 
-        let mut combined = self.erpc.get_logs_adaptive(&scan_v15).await?;
-        let v16_logs = self.erpc.get_logs_adaptive(&scan_v16).await?;
+        let (mut combined, v16_logs) = try_join2(
+            self.erpc.get_logs_adaptive(&scan_v15),
+            self.erpc.get_logs_adaptive(&scan_v16),
+        )
+        .await?;
         combined.extend(v16_logs);
         Ok(combined)
     }
@@ -1612,21 +1618,30 @@ impl<'a> ArrivalVerifier<'a> {
                 detail: Cow::Borrowed("Relay arrival verification requires non-zero request_id"),
             });
         }
-        // R3-M2: Strictly decode Relay Router `SolverCallExecuted` (v2 exact 100-byte
-        // `transfer(recipient, amount) || request_id` or 32-byte native `request_id`; v3 exact
-        // Keccak-256 `dataHash`) AND attribute ERC-20 `Transfer(dst_router, recipient, amount)`
-        // strictly within THIS specific call's log window `(prev_solver_idx, solver_idx)` with
-        // single-use transfer log index tracking (rejecting cross-call reuse and non-reverting
-        // ERC-20 `transfer -> false` calls that emitted no `Transfer` inside their own window!).
+        match req.dst_asset.kind {
+            AssetKind::Native => {
+                self.scan_relay_native_fill(req, window, dst_router, request_id)
+                    .await
+            }
+            AssetKind::Erc20(expected_tok) => {
+                self.scan_relay_erc20_fill(req, window, dst_router, expected_tok, request_id)
+                    .await
+            }
+        }
+    }
+
+    async fn scan_relay_native_fill(
+        &self,
+        req: &ArrivalVerificationRequest,
+        window: &ArrivalScanWindow,
+        dst_router: Address,
+        request_id: B256,
+    ) -> Result<FillScanResult, BridgeError> {
         let mut scan = LogScanRequest::new(req.dst_chain, window.from_block, window.to_block);
         scan.addresses.push(dst_router);
         scan.topics[0] = Some(relay_solver_call_executed_topics().to_vec());
 
         let router_logs = self.erpc.get_logs_adaptive(&scan).await?;
-        let tx_solver_windows = collect_sorted_solver_indices_by_tx(&router_logs, dst_router);
-        let mut consumed_transfers_by_tx: BTreeMap<(B256, B256, u64), BTreeSet<u64>> =
-            BTreeMap::new();
-
         for log in &router_logs {
             if log.removed || log.address() != dst_router {
                 continue;
@@ -1634,48 +1649,14 @@ impl<'a> ArrivalVerifier<'a> {
             let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
                 continue;
             };
-            let delivered_amount = match req.dst_asset.kind {
-                AssetKind::Native => {
-                    let Some((to, amt)) = decode_relay_native_solver_call(
-                        log.topics(),
-                        log.data().data.as_ref(),
-                        request_id,
-                    ) else {
-                        continue;
-                    };
-                    if to != req.recipient {
-                        continue;
-                    }
-                    amt
-                }
-                AssetKind::Erc20(expected_tok) => {
-                    let window_key = (tx_hash, block_hash, block_number);
-                    let prev_solver_idx = tx_solver_windows
-                        .get(&window_key)
-                        .and_then(|sorted| previous_solver_log_index(sorted, log_index));
-                    let consumed = consumed_transfers_by_tx.entry(window_key).or_default();
-                    let Some((amt, matched_xfer_idx)) = self
-                        .match_relay_erc20_solver_log(
-                            req,
-                            dst_router,
-                            expected_tok,
-                            request_id,
-                            block_hash,
-                            block_number,
-                            tx_hash,
-                            prev_solver_idx,
-                            log_index,
-                            consumed,
-                            log,
-                        )
-                        .await?
-                    else {
-                        continue;
-                    };
-                    let _ = consumed.insert(matched_xfer_idx);
-                    amt
-                }
+            let Some((to, delivered_amount)) =
+                decode_relay_native_solver_call(log.topics(), log.data().data.as_ref(), request_id)
+            else {
+                continue;
             };
+            if to != req.recipient {
+                continue;
+            }
             let receipt_key = SourceBridgeCorrelationId::RelayRequestId(request_id)
                 .canonical_receipt_key(req.src_chain, req.dst_chain);
             return Ok(FillScanResult::Found(CandidateFill {
@@ -1690,101 +1671,119 @@ impl<'a> ArrivalVerifier<'a> {
         Ok(FillScanResult::Pending)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "strict Relay ERC-20 v2/v3 per-call window fulfillment matcher binding token, recipient, amount, request_id, block_hash, and transfer log index"
-    )]
-    async fn match_relay_erc20_solver_log(
+    async fn scan_relay_erc20_fill(
         &self,
         req: &ArrivalVerificationRequest,
+        window: &ArrivalScanWindow,
         dst_router: Address,
         expected_tok: Address,
         request_id: B256,
-        block_hash: B256,
-        block_number: u64,
-        tx_hash: B256,
-        prev_solver_idx: Option<u64>,
-        solver_idx: u64,
-        consumed_transfers: &BTreeSet<u64>,
-        solver_log: &Log,
-    ) -> Result<Option<(U256, u64)>, BridgeError> {
-        let mut xfer_scan = LogScanRequest::new(req.dst_chain, block_number, block_number);
+    ) -> Result<FillScanResult, BridgeError> {
+        // #16 + R3-M2: Invert the Relay ERC-20 arrival scan to eliminate N+1 `eth_getLogs` storms.
+        // Issue ONE strictly filtered `Transfer(dst_router, recipient, _)` query across
+        // `[window.from_block, window.to_block]`. When zero matching transfers exist, return
+        // `Pending` immediately (0 router scans, 1 RPC call total). Otherwise, query `dst_router`
+        // strictly for the deduplicated candidate block(s) and enforce the exact V2/V3
+        // `(prev_solver_idx, solver_idx)` windowing, single-use transfer tracking, and FC-08
+        // block-hash binding.
+        let mut xfer_scan = LogScanRequest::new(req.dst_chain, window.from_block, window.to_block);
         xfer_scan.addresses.push(expected_tok);
         xfer_scan.topics[0] = Some(vec![erc20_transfer_topic()]);
         xfer_scan.topics[1] = Some(vec![dst_router.into_word()]);
         xfer_scan.topics[2] = Some(vec![req.recipient.into_word()]);
 
-        if let Some(v2) =
-            decode_relay_erc20_solver_call_v2(solver_log.topics(), solver_log.data().data.as_ref())
-        {
-            if v2.token != expected_tok
-                || v2.recipient != req.recipient
-                || v2.request_id != request_id
-            {
-                return Ok(None);
+        let xfer_logs = self.erpc.get_logs_adaptive(&xfer_scan).await?;
+        let mut xfers_by_tx: BTreeMap<(u64, B256, B256), Vec<&Log>> = BTreeMap::new();
+        let mut candidate_blocks: BTreeSet<u64> = BTreeSet::new();
+        for xl in &xfer_logs {
+            if xl.removed || xl.address() != expected_tok {
+                continue;
             }
-            let xfer_logs = self.erpc.get_logs_adaptive(&xfer_scan).await?;
-            for xl in &xfer_logs {
-                let Some(xfer_idx) = relay_window_matching_transfer_index(
-                    xl,
+            let Some((block_hash, block_number, tx_hash, _)) = extract_log_meta(xl) else {
+                continue;
+            };
+            if block_hash.is_zero()
+                || block_number < window.from_block
+                || block_number > window.to_block
+            {
+                continue;
+            }
+            if !decode_erc20_transfer(BridgeProtocol::Relay, xl.topics(), xl.data().data.as_ref())
+                .is_ok_and(|(from, to, _)| from == dst_router && to == req.recipient)
+            {
+                continue;
+            }
+            let _ = candidate_blocks.insert(block_number);
+            xfers_by_tx
+                .entry((block_number, block_hash, tx_hash))
+                .or_default()
+                .push(xl);
+        }
+
+        if candidate_blocks.is_empty() {
+            return Ok(FillScanResult::Pending);
+        }
+
+        let mut consumed_transfers_by_tx: BTreeMap<(B256, B256, u64), BTreeSet<u64>> =
+            BTreeMap::new();
+        for block_number in candidate_blocks {
+            let mut router_scan = LogScanRequest::new(req.dst_chain, block_number, block_number);
+            router_scan.addresses.push(dst_router);
+            router_scan.topics[0] = Some(relay_solver_call_executed_topics().to_vec());
+
+            let router_logs = self.erpc.get_logs_adaptive(&router_scan).await?;
+            let tx_solver_windows = collect_sorted_solver_indices_by_tx(&router_logs, dst_router);
+
+            for log in &router_logs {
+                if log.removed || log.address() != dst_router {
+                    continue;
+                }
+                let Some((block_hash, log_block_number, tx_hash, log_index)) =
+                    extract_log_meta(log)
+                else {
+                    continue;
+                };
+                if log_block_number != block_number || block_hash.is_zero() {
+                    continue;
+                }
+                let Some(tx_xfers) = xfers_by_tx.get(&(block_number, block_hash, tx_hash)) else {
+                    continue;
+                };
+                let window_key = (tx_hash, block_hash, block_number);
+                let prev_solver_idx = tx_solver_windows
+                    .get(&window_key)
+                    .and_then(|sorted| previous_solver_log_index(sorted, log_index));
+                let consumed = consumed_transfers_by_tx.entry(window_key).or_default();
+                let Some((delivered_amount, matched_xfer_idx)) = match_relay_erc20_solver_log(
+                    req,
+                    dst_router,
                     expected_tok,
-                    tx_hash,
+                    request_id,
                     block_hash,
                     block_number,
+                    tx_hash,
                     prev_solver_idx,
-                    solver_idx,
-                    consumed_transfers,
+                    log_index,
+                    consumed,
+                    tx_xfers,
+                    log,
                 ) else {
                     continue;
                 };
-                if decode_erc20_transfer(
-                    BridgeProtocol::Relay,
-                    xl.topics(),
-                    xl.data().data.as_ref(),
-                )
-                .is_ok_and(|(from, to, amt)| {
-                    from == dst_router && to == req.recipient && amt == v2.amount
-                }) {
-                    return Ok(Some((v2.amount, xfer_idx)));
-                }
-            }
-            return Ok(None);
-        }
-
-        // V3 path: verify exact Keccak-256 `dataHash == keccak256(transfer(recipient, amt) || request_id)`
-        // strictly against an unconsumed `Transfer(dst_router, recipient, amt)` in the SAME block
-        // (`block_hash`, `block_number`) inside `(prev_solver_idx, solver_idx)`.
-        let xfer_logs = self.erpc.get_logs_adaptive(&xfer_scan).await?;
-        for xl in &xfer_logs {
-            let Some(xfer_idx) = relay_window_matching_transfer_index(
-                xl,
-                expected_tok,
-                tx_hash,
-                block_hash,
-                block_number,
-                prev_solver_idx,
-                solver_idx,
-                consumed_transfers,
-            ) else {
-                continue;
-            };
-            if let Ok((from, to, amt)) =
-                decode_erc20_transfer(BridgeProtocol::Relay, xl.topics(), xl.data().data.as_ref())
-                && from == dst_router
-                && to == req.recipient
-                && verify_relay_erc20_solver_call_v3(
-                    solver_log.topics(),
-                    solver_log.data().data.as_ref(),
-                    expected_tok,
-                    req.recipient,
-                    amt,
-                    request_id,
-                )
-            {
-                return Ok(Some((amt, xfer_idx)));
+                let _ = consumed.insert(matched_xfer_idx);
+                let receipt_key = SourceBridgeCorrelationId::RelayRequestId(request_id)
+                    .canonical_receipt_key(req.src_chain, req.dst_chain);
+                return Ok(FillScanResult::Found(CandidateFill {
+                    receipt_key,
+                    tx_hash,
+                    log_index,
+                    block_hash,
+                    block_number,
+                    delivered_amount,
+                }));
             }
         }
-        Ok(None)
+        Ok(FillScanResult::Pending)
     }
 
     async fn scan_hyperlane_fill(
@@ -2577,6 +2576,135 @@ fn resolve_legacy_dst_asset(saga: &SagaRecord, fallback: AssetId) -> Result<Asse
         return Ok(saga.expected_dst_asset);
     }
     Ok(fallback)
+}
+
+/// Concurrently polls two fallible futures to completion without requiring `tokio` as a
+/// non-dev dependency, returning the first error immediately (`#80`).
+async fn try_join2<T, U, E>(
+    fut_a: impl Future<Output = Result<T, E>> + Send,
+    fut_b: impl Future<Output = Result<U, E>> + Send,
+) -> Result<(T, U), E>
+where
+    T: Send,
+    U: Send,
+    E: Send,
+{
+    let mut fut_a = pin!(fut_a);
+    let mut fut_b = pin!(fut_b);
+    let mut out_a: Option<T> = None;
+    let mut out_b: Option<U> = None;
+
+    poll_fn(|cx| {
+        if out_a.is_none()
+            && let Poll::Ready(res) = fut_a.as_mut().poll(cx)
+        {
+            match res {
+                Ok(val) => out_a = Some(val),
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+        }
+        if out_b.is_none()
+            && let Poll::Ready(res) = fut_b.as_mut().poll(cx)
+        {
+            match res {
+                Ok(val) => out_b = Some(val),
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+        }
+        match (out_a.take(), out_b.take()) {
+            (Some(a), Some(b)) => Poll::Ready(Ok((a, b))),
+            (a, b) => {
+                out_a = a;
+                out_b = b;
+                Poll::Pending
+            }
+        }
+    })
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "strict Relay ERC-20 v2/v3 per-call window fulfillment matcher binding token, recipient, amount, request_id, block_hash, and transfer log index"
+)]
+fn match_relay_erc20_solver_log(
+    req: &ArrivalVerificationRequest,
+    dst_router: Address,
+    expected_tok: Address,
+    request_id: B256,
+    block_hash: B256,
+    block_number: u64,
+    tx_hash: B256,
+    prev_solver_idx: Option<u64>,
+    solver_idx: u64,
+    consumed_transfers: &BTreeSet<u64>,
+    tx_xfer_logs: &[&Log],
+    solver_log: &Log,
+) -> Option<(U256, u64)> {
+    if let Some(v2) =
+        decode_relay_erc20_solver_call_v2(solver_log.topics(), solver_log.data().data.as_ref())
+    {
+        if v2.token != expected_tok || v2.recipient != req.recipient || v2.request_id != request_id
+        {
+            return None;
+        }
+        for &xl in tx_xfer_logs {
+            let Some(xfer_idx) = relay_window_matching_transfer_index(
+                xl,
+                expected_tok,
+                tx_hash,
+                block_hash,
+                block_number,
+                prev_solver_idx,
+                solver_idx,
+                consumed_transfers,
+            ) else {
+                continue;
+            };
+            if decode_erc20_transfer(BridgeProtocol::Relay, xl.topics(), xl.data().data.as_ref())
+                .is_ok_and(|(from, to, amt)| {
+                    from == dst_router && to == req.recipient && amt == v2.amount
+                })
+            {
+                return Some((v2.amount, xfer_idx));
+            }
+        }
+        return None;
+    }
+
+    // V3 path: verify exact Keccak-256 `dataHash == keccak256(transfer(recipient, amt) || request_id)`
+    // strictly against an unconsumed `Transfer(dst_router, recipient, amt)` in the SAME block
+    // (`block_hash`, `block_number`) inside `(prev_solver_idx, solver_idx)`.
+    for &xl in tx_xfer_logs {
+        let Some(xfer_idx) = relay_window_matching_transfer_index(
+            xl,
+            expected_tok,
+            tx_hash,
+            block_hash,
+            block_number,
+            prev_solver_idx,
+            solver_idx,
+            consumed_transfers,
+        ) else {
+            continue;
+        };
+        if let Ok((from, to, amt)) =
+            decode_erc20_transfer(BridgeProtocol::Relay, xl.topics(), xl.data().data.as_ref())
+            && from == dst_router
+            && to == req.recipient
+            && verify_relay_erc20_solver_call_v3(
+                solver_log.topics(),
+                solver_log.data().data.as_ref(),
+                expected_tok,
+                req.recipient,
+                amt,
+                request_id,
+            )
+        {
+            return Some((amt, xfer_idx));
+        }
+    }
+    None
 }
 
 fn collect_sorted_solver_indices_by_tx(

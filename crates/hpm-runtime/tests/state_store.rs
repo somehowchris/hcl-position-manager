@@ -597,6 +597,7 @@ fn state_store_creates_five_tables_and_schema_version_one() {
     let mut expected: Vec<String> = Table::ALL
         .iter()
         .map(|table| table.name().to_owned())
+        .chain(Table::INDEX_NAMES.iter().map(|name| (*name).to_owned()))
         .collect();
     expected.sort();
     assert_eq!(names, expected);
@@ -3414,4 +3415,291 @@ fn state_store_every_prefix_of_the_write_order_recovers() {
             }
         }
     }
+}
+
+fn strip_secondary_indexes(path: &std::path::Path) {
+    const IDX_ACTIVE_RUNS: TableDefinition<'_, &[u8; 52], ()> =
+        TableDefinition::new("idx_active_runs");
+    const IDX_HOLDER_RUNS: TableDefinition<'_, &[u8; 60], ()> =
+        TableDefinition::new("idx_holder_runs");
+    const IDX_HOLDER_PENDING: TableDefinition<'_, &[u8; 60], ()> =
+        TableDefinition::new("idx_holder_pending");
+    const IDX_INFLIGHT_PENDING: TableDefinition<'_, &[u8; 60], &[u8; 32]> =
+        TableDefinition::new("idx_inflight_pending");
+    const IDX_LANDED_PENDING: TableDefinition<'_, &[u8; 72], u64> =
+        TableDefinition::new("idx_landed_pending");
+    const IDX_HOLDER_EARMARKS: TableDefinition<'_, &[u8; 76], ()> =
+        TableDefinition::new("idx_holder_earmarks");
+    const IDX_ACTIVE_EARMARKS: TableDefinition<'_, &[u8; 76], ()> =
+        TableDefinition::new("idx_active_earmarks");
+    const IDX_RESERVED_EARMARKS: TableDefinition<'_, &[u8; 80], ()> =
+        TableDefinition::new("idx_reserved_earmarks");
+
+    let db = redb::Database::open(path).expect("raw open");
+    let txn = db.begin_write().expect("raw write");
+    txn.open_table(RAW_META)
+        .expect("meta")
+        .remove("index_version")
+        .expect("remove index_version");
+    assert!(
+        txn.delete_table(IDX_ACTIVE_RUNS)
+            .expect("delete active runs idx"),
+        "idx_active_runs must exist before legacy strip"
+    );
+    assert!(
+        txn.delete_table(IDX_HOLDER_RUNS)
+            .expect("delete holder runs idx"),
+        "idx_holder_runs must exist before legacy strip"
+    );
+    assert!(
+        txn.delete_table(IDX_HOLDER_PENDING)
+            .expect("delete holder pending idx"),
+        "idx_holder_pending must exist before legacy strip"
+    );
+    assert!(
+        txn.delete_table(IDX_INFLIGHT_PENDING)
+            .expect("delete inflight pending idx"),
+        "idx_inflight_pending must exist before legacy strip"
+    );
+    assert!(
+        txn.delete_table(IDX_LANDED_PENDING)
+            .expect("delete landed pending idx"),
+        "idx_landed_pending must exist before legacy strip"
+    );
+    assert!(
+        txn.delete_table(IDX_HOLDER_EARMARKS)
+            .expect("delete holder earmarks idx"),
+        "idx_holder_earmarks must exist before legacy strip"
+    );
+    assert!(
+        txn.delete_table(IDX_ACTIVE_EARMARKS)
+            .expect("delete active earmarks idx"),
+        "idx_active_earmarks must exist before legacy strip"
+    );
+    assert!(
+        txn.delete_table(IDX_RESERVED_EARMARKS)
+            .expect("delete reserved earmarks idx"),
+        "idx_reserved_earmarks must exist before legacy strip"
+    );
+    txn.commit().expect("commit legacy strip");
+}
+
+fn seed_multi_holder_history(
+    fixture: &Fixture,
+    finished_run: &ApplyRun,
+    active_run: &ApplyRun,
+    other_run: &ApplyRun,
+    settled_key: EarmarkKey,
+    active_key: EarmarkKey,
+    other_key: EarmarkKey,
+) {
+    let store = fixture.open();
+    store.begin_run(finished_run).expect("begin finished run");
+    let fin_block = step_number(0);
+    let fin_outcome = SettleOutcome {
+        earmarks: vec![earmark(settled_key, "compound", fin_block, 1_000)],
+        ..outcome(fin_block)
+    };
+    land(
+        &store,
+        finished_run,
+        0,
+        PendingKind::Harvest {
+            resources: vec![position("vault")],
+        },
+        &fin_outcome,
+    );
+    store
+        .advance_run(finished_run.run, 1, RunState::Finished)
+        .expect("finish first run");
+
+    store.begin_run(active_run).expect("begin active run");
+    store
+        .reserve_earmarks(active_run.run, &[(settled_key, 400)])
+        .expect("reserve settled earmark");
+    let step0_block = step_number(1);
+    let step0_outcome = SettleOutcome {
+        earmarks: vec![earmark(active_key, "compound", step0_block, 500)],
+        ..outcome(step0_block)
+    };
+    land(
+        &store,
+        active_run,
+        0,
+        PendingKind::Harvest {
+            resources: vec![position("vault")],
+        },
+        &step0_outcome,
+    );
+    store
+        .advance_run(active_run.run, 1, RunState::Active)
+        .expect("advance to step 1");
+    store
+        .write_pending(&pending(
+            active_run,
+            1,
+            PendingKind::Update {
+                resource: position("vault"),
+            },
+            written(active_run.run, 1),
+        ))
+        .expect("write inflight step 1");
+
+    store.begin_run(other_run).expect("begin other holder run");
+    let other_block = step_number(2);
+    let other_outcome = SettleOutcome {
+        earmarks: vec![earmark(other_key, "compound", other_block, 250)],
+        ..outcome(other_block)
+    };
+    land(
+        &store,
+        other_run,
+        0,
+        PendingKind::Harvest {
+            resources: vec![position("other")],
+        },
+        &other_outcome,
+    );
+    store
+        .advance_run(other_run.run, 1, RunState::Finished)
+        .expect("finish other run");
+}
+
+#[test]
+fn state_store_backfills_secondary_indexes_when_opening_legacy_v1_db() {
+    let fixture = Fixture::new();
+    let finished_run = apply_run(run_id(0x71), HOLDER, 1);
+    let active_run = apply_run(run_id(0x72), HOLDER, 2);
+    let other_run = apply_run(run_id(0x73), OTHER_HOLDER, 1);
+
+    let settled_key = earmark_key_of(finished_run.run, 0, 1, 0);
+    let active_key = earmark_key_of(active_run.run, 0, 2, 0);
+    let other_key = earmark_key_of(other_run.run, 0, 3, 0);
+
+    seed_multi_holder_history(
+        &fixture,
+        &finished_run,
+        &active_run,
+        &other_run,
+        settled_key,
+        active_key,
+        other_key,
+    );
+    strip_secondary_indexes(&fixture.path);
+
+    // Reopening must backfill every secondary index atomically and serve exact queries.
+    let store = fixture.open();
+    store
+        .verify_invariants()
+        .expect("backfilled store passes invariants");
+
+    let snap = snapshot(&store);
+    assert_eq!(snap.runs.len(), 2, "HOLDER owns two runs on Base");
+    assert_eq!(snap.pending.len(), 3, "HOLDER owns three pending records");
+    assert_eq!(snap.earmarks.len(), 2, "HOLDER owns two earmarks");
+
+    let other_snap = store
+        .snapshot(Chain::Base, OTHER_HOLDER)
+        .expect("other snapshot");
+    assert_eq!(other_snap.runs.len(), 1, "OTHER_HOLDER owns one run");
+    assert_eq!(other_snap.pending.len(), 1, "OTHER_HOLDER owns one pending");
+    assert_eq!(
+        other_snap.earmarks.len(),
+        1,
+        "OTHER_HOLDER owns one earmark"
+    );
+
+    let conflicting = apply_run(run_id(0x74), HOLDER, 1);
+    assert!(
+        matches!(
+            store.begin_run(&conflicting),
+            Err(StateError::RunActive { holder, active }) if holder == HOLDER && active == active_run.run
+        ),
+        "backfilled active-run index must enforce one open run per holder"
+    );
+    assert!(
+        matches!(
+            store.forget(Chain::Base, HOLDER, &position("vault")),
+            Err(StateError::BindingInFlight { executable, .. })
+                if executable == executable_id(active_run.run, 1)
+        ),
+        "backfilled in-flight index must protect pending binding"
+    );
+    store
+        .release_reservations(active_run.run)
+        .expect("release via backfilled reserved index");
+    assert_eq!(
+        earmark_of(&store, &settled_key).reserved,
+        None,
+        "reservation must be cleared"
+    );
+
+    let unsettled = store.unsettled_sources().expect("unsettled sources");
+    assert!(
+        unsettled.contains(&(Chain::Base, block_hash(step_number(1)), step_number(1))),
+        "landed pending block must appear in unsettled_sources"
+    );
+    store
+        .drop_reorged(Chain::Base, block_hash(step_number(1)))
+        .expect("drop reorged step 0 block");
+    assert!(
+        matches!(
+            pending_state(&store, executable_id(active_run.run, 0)),
+            PendingState::Broadcast { .. }
+        ),
+        "reorged step 0 must return to Broadcast via landed index"
+    );
+    store
+        .verify_invariants()
+        .expect("invariants hold after drop_reorged");
+}
+
+#[test]
+fn state_store_rebuilds_missing_index_table_when_index_version_marker_is_current() {
+    const IDX_ACTIVE_RUNS: TableDefinition<'_, &[u8; 52], ()> =
+        TableDefinition::new("idx_active_runs");
+
+    let fixture = Fixture::new();
+    let active_run = apply_run(run_id(0x81), HOLDER, 1);
+    {
+        let store = fixture.open();
+        store.begin_run(&active_run).expect("begin active run");
+    }
+
+    // Delete ONLY `idx_active_runs` while preserving `meta.index_version` and every other table.
+    {
+        let db = redb::Database::open(&fixture.path).expect("raw open");
+        let txn = db.begin_write().expect("raw write");
+        {
+            let meta = txn.open_table(RAW_META).expect("open meta");
+            assert!(
+                meta.get("index_version")
+                    .expect("read index_version")
+                    .is_some(),
+                "index_version marker must remain intact for this regression test"
+            );
+        }
+        assert!(
+            txn.delete_table(IDX_ACTIVE_RUNS)
+                .expect("delete idx_active_runs"),
+            "idx_active_runs must exist before targeted deletion"
+        );
+        txn.commit().expect("commit targeted index deletion");
+    }
+
+    // Reopening must detect the missing index table BEFORE create_all, backfill it from `runs`,
+    // and continue rejecting a second open run for the same holder.
+    let store = fixture.open();
+    store
+        .verify_invariants()
+        .expect("rebuilt store must satisfy all primary/index invariants");
+    let duplicate = apply_run(run_id(0x82), HOLDER, 1);
+    assert!(
+        matches!(
+            store.begin_run(&duplicate),
+            Err(StateError::RunActive { holder, active })
+                if holder == HOLDER && active == active_run.run
+        ),
+        "rebuilt idx_active_runs must reject a second open run for the same holder"
+    );
 }

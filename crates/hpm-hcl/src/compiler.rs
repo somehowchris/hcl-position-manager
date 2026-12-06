@@ -35,13 +35,13 @@ use crate::contracts::{
 };
 use crate::eval::{
     ActionOutputIndex, ActionOutputSlot, AssetDef, ConstValue, EvalEnv, EvalPayload, EvalScope,
-    SsaEvalSink, TypedValue, asset_mismatch_diag, dep_kind_for_provenance, eval_expr_in_scope,
-    eval_expr_ssa_in_scope, is_descriptor_ref, is_null_const, join_provenance,
+    ScopedKey, SsaEvalSink, TypedValue, asset_mismatch_diag, dep_kind_for_provenance,
+    eval_expr_in_scope, eval_expr_ssa_in_scope, is_descriptor_ref, is_null_const, join_provenance,
     materialize_value_in_graph, parse_decimal_to_u256, parse_raw_u256,
 };
 use crate::parser::{ParseOutput, parse_source};
 use crate::schema::{
-    allowed_attrs_for_block, check_allowed_attributes, check_legacy_string_call,
+    BlockLabel, allowed_attrs_for_block, check_allowed_attributes, check_legacy_string_call,
     default_receipt_standard_for_protocol, parse_chain_slug, parse_checked_address,
     parse_execution_target, parse_protocol_archetype, parse_protocol_slug, parse_receipt_standard,
     parse_yield_component_kind, protocol_requires_fungible_input, report_stray_top_level_attrs,
@@ -110,6 +110,25 @@ pub struct CompileOptions {
     pub contracts_dir: Option<PathBuf>,
     /// Optional in-memory `module.source` -> HCL text registry for deterministic tests & API calls.
     pub modules: BTreeMap<String, String>,
+    /// Optional zero-copy shared virtual module registry (`Arc`-shared across compiles; queried
+    /// as fallback after `modules`).
+    pub shared_virtual_modules: Option<Arc<BTreeMap<String, String>>>,
+}
+
+impl CompileOptions {
+    /// Looks up an in-memory module source by canonical relative `path`, checking `modules` first
+    /// and falling back to `shared_virtual_modules`.
+    #[must_use]
+    pub fn get_module(&self, path: &str) -> Option<&str> {
+        self.modules
+            .get(path)
+            .or_else(|| {
+                self.shared_virtual_modules
+                    .as_ref()
+                    .and_then(|shared| shared.get(path))
+            })
+            .map(String::as_str)
+    }
 }
 
 /// Parsed top-level `workspace` / `portfolio` configuration metadata.
@@ -171,6 +190,8 @@ pub struct CompiledPosition {
     pub receipt_asset: AssetId,
     /// Optional pool/vault contract address.
     pub pool_address: Option<Address>,
+    /// Optional bytes32 pool/market identifier (e.g., Uniswap v4 `PoolId`).
+    pub pool_id: Option<B256>,
     /// Deterministic unique custody root hash for claim-graph anti-double-counting (`FC-09`).
     pub custody_root: B256,
     /// Source declaration span.
@@ -331,10 +352,14 @@ pub struct CompiledProgram {
 }
 
 impl CompiledProgram {
-    /// Looks up the [`CompiledContractCall`] metadata bound to SSA `node_id`.
+    /// Looks up the [`CompiledContractCall`] metadata bound to SSA `node_id` in `O(log C)`.
     #[must_use]
     pub fn contract_call_for_node(&self, node_id: NodeId) -> Option<&CompiledContractCall> {
-        self.contract_calls.iter().find(|c| c.node_id == node_id)
+        let idx = self
+            .contract_calls
+            .binary_search_by_key(&node_id, |c| c.node_id)
+            .ok()?;
+        self.contract_calls.get(idx)
     }
 
     /// Computes the checked sum of constant payable `native_value` across all compiled `call` nodes.
@@ -398,6 +423,16 @@ pub(crate) fn compile_parsed(
     registry: Option<&ContractRegistry>,
     options: &CompileOptions,
 ) -> CompileOutcome {
+    compile_parsed_returning_arena(parsed, registry, options).0
+}
+
+/// Runs the full 6-pass Stage-1 HCL compiler over a parsed schema 1.x file and moves the root
+/// [`AstArena`] back to the caller with zero cloning.
+pub(crate) fn compile_parsed_returning_arena(
+    parsed: ParseOutput,
+    registry: Option<&ContractRegistry>,
+    options: &CompileOptions,
+) -> (CompileOutcome, AstArena) {
     // Pass 1 & 2 (span-preserving parse with multi-block recovery) produced `parsed`.
     let mut diagnostics = parsed.diagnostics;
 
@@ -405,13 +440,15 @@ pub(crate) fn compile_parsed(
     report_stray_top_level_attrs(&parsed.arena, &mut diagnostics);
 
     // Pre-pass: gather assets from root so `use`/`module` parameter expressions can reference `asset.*`.
-    let mut state = CompilerState::new(registry, options);
+    let block_hint = parsed.arena.block_count();
+    let mut state = CompilerState::new(registry, options, block_hint);
     state.collect_assets_in_arena(&parsed.arena, &mut diagnostics);
 
     // Pass 3a.1: Recursive content-addressed module loading (with diamond dedup + exported templates).
     let loaded = load_modules_pass(
         parsed.arena,
         &options.modules,
+        options.shared_virtual_modules.as_deref(),
         options.contracts_dir.as_deref(),
         options.module_resolution,
         &state.env,
@@ -430,6 +467,9 @@ pub(crate) fn compile_parsed(
     // Pass 3a.2: Parameterized template `use` expansion across modules and root.
     let expansion = expand_uses_pass(loaded, &state.env, &mut diagnostics);
     state.template_digests = expansion.module_digests;
+    let expanded_block_hint = expansion.blocks.len();
+    state.positions_ordered.reserve(expanded_block_hint / 4);
+    state.contract_calls.reserve(expanded_block_hint / 4);
 
     // Collect any additional assets introduced by `use` template expansions (skipping the module
     // singleton prefix already collected above).
@@ -457,6 +497,8 @@ pub(crate) fn compile_parsed(
     // Pass 5b: Stage-2 `read` blocks + Stage-3 action blocks + `output` blocks -> SSA IR.
     state.compile_reads_actions_and_outputs(&expansion.arenas, &expansion.blocks, &mut diagnostics);
 
+    let root_arena = expansion.arenas.into_iter().next().unwrap_or_default();
+
     // Pass 6: Verify DAG acyclicity (`topo_order`) & compute deterministic BLAKE3 `ProgramId`.
     if let Err(err) = state.graph.topo_order() {
         diagnostics.push(Diagnostic::new(
@@ -468,10 +510,13 @@ pub(crate) fn compile_parsed(
     diagnostics.sort_canonical();
 
     if diagnostics.has_errors() {
-        return CompileOutcome {
-            program: None,
-            diagnostics,
-        };
+        return (
+            CompileOutcome {
+                program: None,
+                diagnostics,
+            },
+            root_arena,
+        );
     }
 
     let mandate_hash = state.compute_combined_mandate_hash();
@@ -497,10 +542,13 @@ pub(crate) fn compile_parsed(
         diagnostics: diagnostics.clone(),
     };
 
-    CompileOutcome {
-        program: Some(compiled),
-        diagnostics,
-    }
+    (
+        CompileOutcome {
+            program: Some(compiled),
+            diagnostics,
+        },
+        root_arena,
+    )
 }
 
 type SavedBlockScope = (
@@ -551,6 +599,7 @@ struct PositionView {
     receipt_standard: ReceiptStandard,
     receipt_asset: AssetId,
     pool_address: Option<Address>,
+    pool_id: Option<B256>,
     custody_root: B256,
 }
 
@@ -565,6 +614,7 @@ impl CompiledPosition {
             receipt_standard: self.receipt_standard,
             receipt_asset: self.receipt_asset,
             pool_address: self.pool_address,
+            pool_id: self.pool_id,
             custody_root: self.custody_root,
         }
     }
@@ -578,7 +628,12 @@ struct DeferredLocal {
 }
 
 impl<'a> CompilerState<'a> {
-    fn new(registry: Option<&'a ContractRegistry>, options: &'a CompileOptions) -> Self {
+    fn new(
+        registry: Option<&'a ContractRegistry>,
+        options: &'a CompileOptions,
+        block_hint: usize,
+    ) -> Self {
+        let initial_cap = (block_hint / 4).min(256);
         Self {
             registry,
             options,
@@ -594,7 +649,7 @@ impl<'a> CompilerState<'a> {
             mandate_custom_protocols: BTreeMap::new(),
             mandate_spans: BTreeMap::new(),
             positions_by_name: BTreeMap::new(),
-            positions_ordered: Vec::new(),
+            positions_ordered: Vec::with_capacity(initial_cap),
             action_names_seen: BTreeMap::new(),
             graph: ActionGraph::new(),
             template_digests: BTreeMap::new(),
@@ -608,7 +663,7 @@ impl<'a> CompilerState<'a> {
             deferred_read_locals: Vec::new(),
             borrow_cap_const_totals: BTreeMap::new(),
             borrow_cap_sym_totals: BTreeMap::new(),
-            contract_calls: Vec::new(),
+            contract_calls: Vec::with_capacity(initial_cap),
         }
     }
 
@@ -626,6 +681,7 @@ impl<'a> CompilerState<'a> {
             self.active_prefix.as_deref(),
             self.active_module_ns.as_deref(),
         )
+        .with_workspace_owner(self.workspace.default_owner)
     }
 
     fn eval_ssa(
@@ -641,7 +697,8 @@ impl<'a> CompilerState<'a> {
             self.active_overlay.as_deref(),
             self.active_prefix.as_deref(),
             self.active_module_ns.as_deref(),
-        );
+        )
+        .with_workspace_owner(self.workspace.default_owner);
         let mut sink = SsaEvalSink {
             graph: &mut self.graph,
             default_chain,
@@ -680,14 +737,14 @@ impl<'a> CompilerState<'a> {
 
     fn resolve_contract_scoped(&self, raw_alias: &str) -> Option<&CompiledContract> {
         if let Some(p) = self.active_prefix.as_deref() {
-            let key = prefix_name(Some(p), raw_alias);
-            if let Some(c) = self.contracts.get(&key) {
+            let key = ScopedKey::join_underscore(p, raw_alias);
+            if let Some(c) = self.contracts.get(key.as_str()) {
                 return Some(c);
             }
         }
         if let Some(ns) = self.active_module_ns.as_deref() {
-            let key = prefix_name(Some(ns), raw_alias);
-            if let Some(c) = self.contracts.get(&key) {
+            let key = ScopedKey::join_underscore(ns, raw_alias);
+            if let Some(c) = self.contracts.get(key.as_str()) {
                 return Some(c);
             }
         }
@@ -696,8 +753,8 @@ impl<'a> CompilerState<'a> {
 
     fn resolve_position_view_scoped(&self, raw_name: &str) -> Option<PositionView> {
         if let Some(p) = self.active_prefix.as_deref() {
-            let key = prefix_name(Some(p), raw_name);
-            if let Some(&idx) = self.positions_by_name.get(&key) {
+            let key = ScopedKey::join_underscore(p, raw_name);
+            if let Some(&idx) = self.positions_by_name.get(key.as_str()) {
                 return self
                     .positions_ordered
                     .get(idx)
@@ -705,8 +762,8 @@ impl<'a> CompilerState<'a> {
             }
         }
         if let Some(ns) = self.active_module_ns.as_deref() {
-            let key = prefix_name(Some(ns), raw_name);
-            if let Some(&idx) = self.positions_by_name.get(&key) {
+            let key = ScopedKey::join_underscore(ns, raw_name);
+            if let Some(&idx) = self.positions_by_name.get(key.as_str()) {
                 return self
                     .positions_ordered
                     .get(idx)
@@ -731,15 +788,15 @@ impl<'a> CompilerState<'a> {
         raw_alias: &str,
     ) -> Option<(String, &CompiledContract)> {
         if let Some(p) = self.active_prefix.as_deref() {
-            let key = prefix_name(Some(p), raw_alias);
-            if let Some(c) = self.contracts.get(&key) {
-                return Some((key, c));
+            let key = ScopedKey::join_underscore(p, raw_alias);
+            if let Some((k, c)) = self.contracts.get_key_value(key.as_str()) {
+                return Some((String::from(k.as_str()), c));
             }
         }
         if let Some(ns) = self.active_module_ns.as_deref() {
-            let key = prefix_name(Some(ns), raw_alias);
-            if let Some(c) = self.contracts.get(&key) {
-                return Some((key, c));
+            let key = ScopedKey::join_underscore(ns, raw_alias);
+            if let Some((k, c)) = self.contracts.get_key_value(key.as_str()) {
+                return Some((String::from(k.as_str()), c));
             }
         }
         self.contracts
@@ -994,7 +1051,10 @@ impl<'a> CompilerState<'a> {
         check_allowed_attributes(
             arena,
             block,
-            &format!("protocol \"{slug}\""),
+            BlockLabel::Named {
+                kind: "protocol",
+                name: slug,
+            },
             allowed_attrs_for_block(BlockKind::Protocol),
             diagnostics,
         );
@@ -1159,7 +1219,10 @@ impl<'a> CompilerState<'a> {
         check_allowed_attributes(
             arena,
             block,
-            &format!("asset \"{name}\""),
+            BlockLabel::Named {
+                kind: "asset",
+                name: &name,
+            },
             allowed_attrs_for_block(BlockKind::Asset),
             diagnostics,
         );
@@ -1288,7 +1351,7 @@ impl<'a> CompilerState<'a> {
         check_allowed_attributes(
             arena,
             block,
-            &format!("{kw} \"{name}\""),
+            BlockLabel::Named { kind: kw, name },
             allowed_attrs_for_block(block.kind),
             diagnostics,
         );
@@ -1388,7 +1451,10 @@ impl<'a> CompilerState<'a> {
         check_allowed_attributes(
             arena,
             block,
-            &format!("risk_mandate \"{name}\""),
+            BlockLabel::Named {
+                kind: "risk_mandate",
+                name,
+            },
             allowed_attrs_for_block(BlockKind::RiskMandate),
             diagnostics,
         );
@@ -1482,7 +1548,10 @@ impl<'a> CompilerState<'a> {
         check_allowed_attributes(
             arena,
             block,
-            &format!("{kw} \"{name}\""),
+            BlockLabel::Named {
+                kind: kw,
+                name: &name,
+            },
             allowed_attrs_for_block(block.kind),
             diagnostics,
         );
@@ -1759,7 +1828,7 @@ impl<'a> CompilerState<'a> {
         blocks: &[ScheduledBlock],
         diagnostics: &mut DiagnosticEnvelope,
     ) {
-        let mut raw_positions: Vec<RawPosition> = Vec::new();
+        let mut raw_positions: Vec<RawPosition> = Vec::with_capacity(blocks.len() / 4);
         let mut seen: BTreeMap<String, SourceSpan> = BTreeMap::new();
 
         for sb in blocks {
@@ -1797,7 +1866,10 @@ impl<'a> CompilerState<'a> {
         check_allowed_attributes(
             arena,
             block,
-            &format!("position \"{name}\""),
+            BlockLabel::Named {
+                kind: "position",
+                name: &name,
+            },
             allowed_attrs_for_block(BlockKind::Position),
             diagnostics,
         );
@@ -1821,7 +1893,7 @@ impl<'a> CompilerState<'a> {
     }
 
     fn extract_position_fields(
-        &self,
+        &mut self,
         arena: &AstArena,
         block: &BlockNode,
         name: &str,
@@ -1887,6 +1959,14 @@ impl<'a> CompilerState<'a> {
         );
         let pool_address =
             parse_optional_address_attr(arena, block, "pool_address", scope, diagnostics);
+        let pool_id = self.eval_optional_bytes32_attr(
+            arena,
+            block,
+            "pool_id",
+            chain.unwrap_or(Chain::EthereumMainnet),
+            diagnostics,
+        );
+        let scope = self.eval_scope();
         let parent_name = arena.find_attr(block, "parent").and_then(|a| {
             let (raw_parent, sp) = extract_position_ref_name(arena, a.value, scope, diagnostics)?;
             Some((
@@ -1916,6 +1996,7 @@ impl<'a> CompilerState<'a> {
             receipt_standard,
             receipt_asset,
             pool_address,
+            pool_id,
             span: block.span,
         })
     }
@@ -1925,44 +2006,16 @@ impl<'a> CompilerState<'a> {
         raw_positions: &[RawPosition],
         diagnostics: &mut DiagnosticEnvelope,
     ) {
-        let by_name: BTreeMap<&str, usize> = raw_positions
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.name.as_str(), i))
-            .collect();
-
-        // Resolve scoped parent references (`instance_prefix` -> `module_namespace` -> unprefixed).
-        let resolved_parents: Vec<Option<(String, SourceSpan)>> = raw_positions
-            .iter()
-            .map(|pos| {
-                let (raw_parent, inst_pref, mod_ns, sp) = pos.parent_ref.as_ref()?;
-                if let Some(p) = inst_pref.as_deref() {
-                    let cand = prefix_name(Some(p), raw_parent);
-                    if by_name.contains_key(cand.as_str()) {
-                        return Some((cand, *sp));
-                    }
-                }
-                if let Some(ns) = mod_ns.as_deref() {
-                    let cand = prefix_name(Some(ns), raw_parent);
-                    if by_name.contains_key(cand.as_str()) {
-                        return Some((cand, *sp));
-                    }
-                }
-                Some((String::from(raw_parent.as_str()), *sp))
-            })
-            .collect();
+        let resolved_parents = resolve_position_parents(raw_positions);
+        let depths = compute_position_depths(raw_positions, &resolved_parents, diagnostics);
 
         for (idx, pos) in raw_positions.iter().enumerate() {
-            let depth = compute_position_depth(
-                idx,
-                raw_positions,
-                &resolved_parents,
-                &by_name,
-                diagnostics,
-            );
+            let depth = depths.get(idx).copied().unwrap_or(0);
 
-            if let Some(Some((parent_name, parent_ref_span))) = resolved_parents.get(idx)
-                && let Some(&p_idx) = by_name.get(parent_name.as_str())
+            if let Some(&ResolvedPositionParent::Found {
+                idx: p_idx,
+                span: parent_ref_span,
+            }) = resolved_parents.get(idx)
                 && let Some(parent_pos) = raw_positions.get(p_idx)
                 && parent_pos.receipt_standard == ReceiptStandard::Erc721Nft
             {
@@ -1979,7 +2032,7 @@ impl<'a> CompilerState<'a> {
                         proto_label,
                         &parent_pos.name,
                         parent_pos.receipt_standard,
-                        *parent_ref_span,
+                        parent_ref_span,
                         parent_pos.span,
                     ));
                 }
@@ -1995,10 +2048,15 @@ impl<'a> CompilerState<'a> {
                 );
                 continue;
             };
-            let parent = resolved_parents
-                .get(idx)
-                .and_then(|opt| opt.as_ref())
-                .and_then(|(n, _)| PositionId::new(n.as_str()).ok());
+            let parent = match resolved_parents.get(idx) {
+                Some(&ResolvedPositionParent::Found { idx: p_idx, .. }) => raw_positions
+                    .get(p_idx)
+                    .and_then(|p| PositionId::new(p.name.as_str()).ok()),
+                Some(ResolvedPositionParent::Missing { name, .. }) => {
+                    PositionId::new(name.as_str()).ok()
+                }
+                Some(ResolvedPositionParent::None) | None => None,
+            };
             let custody_root =
                 compute_custody_root(&pos.name, pos.chain, pos.owner, pos.receipt_asset);
 
@@ -2016,6 +2074,7 @@ impl<'a> CompilerState<'a> {
                 receipt_standard: pos.receipt_standard,
                 receipt_asset: pos.receipt_asset,
                 pool_address: pos.pool_address,
+                pool_id: pos.pool_id,
                 custody_root,
                 span: pos.span,
             };
@@ -2088,7 +2147,10 @@ impl<'a> CompilerState<'a> {
         check_allowed_attributes(
             arena,
             block,
-            &format!("read \"{name}\""),
+            BlockLabel::Named {
+                kind: "read",
+                name: &name,
+            },
             allowed_attrs_for_block(BlockKind::Read),
             diagnostics,
         );
@@ -2342,7 +2404,10 @@ impl<'a> CompilerState<'a> {
         check_allowed_attributes(
             arena,
             block,
-            &format!("{verb} \"{name}\""),
+            BlockLabel::Named {
+                kind: verb,
+                name: &name,
+            },
             allowed_attrs_for_block(BlockKind::Action(kind)),
             diagnostics,
         );
@@ -2414,7 +2479,7 @@ impl<'a> CompilerState<'a> {
             return;
         };
 
-        let Some(amount_val) = self.eval_swap_amount(
+        let Some((amount_val, amount_mode)) = self.eval_swap_amount(
             arena,
             block,
             ctx.name,
@@ -2441,6 +2506,20 @@ impl<'a> CompilerState<'a> {
         let explicit_slip =
             attr_bps_with_span(arena, block, "max_slippage_bps", scope, diagnostics)
                 .or_else(|| attr_bps_with_span(arena, block, "slippage_bps", scope, diagnostics));
+        let min_amount_out = match self.resolve_swap_min_amount_out(
+            arena,
+            block,
+            ctx.name,
+            chain,
+            asset_out,
+            amount_mode,
+            &amount_val,
+            diagnostics,
+        ) {
+            ParsedSwapMinOut::Absent | ParsedSwapMinOut::Deferred => None,
+            ParsedSwapMinOut::Bound(raw) => Some(raw),
+            ParsedSwapMinOut::Invalid => return,
+        };
         let MandateCheckOutcome::Allowed {
             max_slippage_bps: mandate_cap,
         } = self.enforce_action_mandate(
@@ -2466,22 +2545,7 @@ impl<'a> CompilerState<'a> {
         }
 
         let owner = self.workspace.default_owner.unwrap_or(Address::ZERO);
-        let mut resources = SmallVec::new();
-        resources.push(ResourceAccess {
-            key: ResourceKey::WalletBalance {
-                chain,
-                owner,
-                asset: asset_in,
-            },
-            mode: AccessMode::Write,
-        });
-        resources.push(ResourceAccess {
-            key: ResourceKey::NonceDomain {
-                chain,
-                sender: owner,
-            },
-            mode: AccessMode::Write,
-        });
+        let resources = build_swap_resources(chain, owner, asset_in);
 
         let Some(nid) = self.emit_action_node(
             EmitActionNodeArgs {
@@ -2494,6 +2558,7 @@ impl<'a> CompilerState<'a> {
                     asset_in,
                     asset_out,
                     max_slippage_bps,
+                    min_amount_out,
                 },
                 inputs,
                 effects,
@@ -2527,10 +2592,10 @@ impl<'a> CompilerState<'a> {
         asset_in: AssetId,
         asset_out: AssetId,
         diagnostics: &mut DiagnosticEnvelope,
-    ) -> Option<TypedValue> {
+    ) -> Option<(TypedValue, SwapAmountMode)> {
         let in_attr = arena.find_attr(block, "amount_in");
         let out_attr = arena.find_attr(block, "amount_out");
-        let (amount_attr, expected_asset) = match (in_attr, out_attr) {
+        let (amount_attr, expected_asset, mode) = match (in_attr, out_attr) {
             (Some(_), Some(out_a)) => {
                 diagnostics.push(
                     Diagnostic::new(
@@ -2541,8 +2606,8 @@ impl<'a> CompilerState<'a> {
                 );
                 return None;
             }
-            (Some(a), None) => (a, asset_in),
-            (None, Some(a)) => (a, asset_out),
+            (Some(a), None) => (a, asset_in, SwapAmountMode::ExactIn),
+            (None, Some(a)) => (a, asset_out, SwapAmountMode::ExactOut),
             (None, None) => {
                 diagnostics.push(missing_attr_diag(
                     "amount_in` or `amount_out",
@@ -2556,7 +2621,166 @@ impl<'a> CompilerState<'a> {
         if !check_quantity_asset(&amount_val, expected_asset, block.ident_span, diagnostics) {
             return None;
         }
-        Some(amount_val)
+        Some((amount_val, mode))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resolves swap min_amount_out and verifies consistency with exact amount_out"
+    )]
+    fn resolve_swap_min_amount_out(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        swap_name: &str,
+        chain: Chain,
+        asset_out: AssetId,
+        amount_mode: SwapAmountMode,
+        amount_val: &TypedValue,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> ParsedSwapMinOut {
+        let parsed = self.eval_optional_swap_min_amount_out(
+            arena,
+            block,
+            swap_name,
+            chain,
+            asset_out,
+            diagnostics,
+        );
+        if let ParsedSwapMinOut::Bound(raw) = parsed
+            && !check_swap_exact_out_floor(
+                arena,
+                block,
+                swap_name,
+                amount_mode,
+                amount_val,
+                Some(raw),
+                diagnostics,
+            )
+        {
+            return ParsedSwapMinOut::Invalid;
+        }
+        parsed
+    }
+
+    fn eval_optional_bytes32_attr(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        key: &str,
+        chain: Chain,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<B256> {
+        let attr = arena.find_attr(block, key)?;
+        let val = self.eval_ssa(arena, attr.value, chain, diagnostics)?;
+        if val.stage != Stage::Const {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E4002,
+                    format!("attribute `{key}` must be a Stage-0 constant `bytes32(...)` value"),
+                )
+                .with_span(val.span),
+            );
+            return None;
+        }
+        if val.ty != IrType::Bytes32 {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!("attribute `{key}` must evaluate to a `bytes32(...)` value"),
+                )
+                .with_span(val.span),
+            );
+            return None;
+        }
+        if let Some(ConstValue::Bytes32(word)) = val.as_const() {
+            return Some(*word);
+        }
+        if self.options.mode == CompileMode::Plan {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E4002,
+                    format!(
+                        "attribute `{key}` must resolve to a concrete Stage-0 constant `bytes32(...)` in plan mode"
+                    ),
+                )
+                .with_span(val.span),
+            );
+        }
+        None
+    }
+
+    /// Evaluates an optional Stage-0 `min_amount_out` attribute on a `swap` block, accepting
+    /// type-checked Stage-0 `ParamHole` inputs in `CompileMode::Check` and requiring concrete
+    /// resolution in `CompileMode::Plan`.
+    fn eval_optional_swap_min_amount_out(
+        &mut self,
+        arena: &AstArena,
+        block: &BlockNode,
+        swap_name: &str,
+        chain: Chain,
+        asset_out: AssetId,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> ParsedSwapMinOut {
+        let Some(attr) = arena.find_attr(block, "min_amount_out") else {
+            return ParsedSwapMinOut::Absent;
+        };
+        let Some(val) = self.eval_ssa(arena, attr.value, chain, diagnostics) else {
+            return ParsedSwapMinOut::Invalid;
+        };
+        if val.stage != Stage::Const {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E4002,
+                    format!(
+                        "swap \"{swap_name}\" `min_amount_out` must be a Stage-0 constant `Quantity<{asset_out}>`"
+                    ),
+                )
+                .with_span(val.span),
+            );
+            return ParsedSwapMinOut::Invalid;
+        }
+        match val.ty {
+            IrType::Quantity { asset } if asset == asset_out => {}
+            IrType::Quantity { asset } => {
+                diagnostics.push(asset_mismatch_diag(
+                    asset_out,
+                    asset,
+                    block.ident_span,
+                    val.span,
+                ));
+                return ParsedSwapMinOut::Invalid;
+            }
+            _ => {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagCode::E3004,
+                        format!(
+                            "swap \"{swap_name}\" `min_amount_out` must evaluate to `Quantity<{asset_out}>`, got `{:?}`",
+                            val.ty
+                        ),
+                    )
+                    .with_span(val.span),
+                );
+                return ParsedSwapMinOut::Invalid;
+            }
+        }
+        if let Some(ConstValue::Quantity(qty)) = val.as_const() {
+            return ParsedSwapMinOut::Bound(qty.raw());
+        }
+        if self.options.mode == CompileMode::Check {
+            return ParsedSwapMinOut::Deferred;
+        }
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E4002,
+                format!(
+                    "swap \"{swap_name}\" `min_amount_out` must resolve to a concrete Stage-0 constant `Quantity<{asset_out}>` in plan mode"
+                ),
+            )
+            .with_span(val.span),
+        );
+        ParsedSwapMinOut::Invalid
     }
 
     fn register_swap_outputs(
@@ -2846,6 +3070,7 @@ impl<'a> CompilerState<'a> {
             op: IrOp::Deposit {
                 protocol,
                 target: target_addr,
+                pool_id: pos_opt.and_then(|p| p.pool_id),
             },
             inputs,
             effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
@@ -3240,7 +3465,11 @@ impl<'a> CompilerState<'a> {
                 backend: ctx.backend,
                 batch_id,
                 produced_boundary: None,
-                op: IrOp::Update { protocol, target },
+                op: IrOp::Update {
+                    protocol,
+                    target,
+                    pool_id: pos.pool_id,
+                },
                 inputs: SmallVec::new(),
                 effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
                 custody: Some(CustodyDomain {
@@ -3786,15 +4015,16 @@ impl<'a> CompilerState<'a> {
                 ));
                 return BorrowCapOutcome::Violated;
             }
-            self.borrow_cap_const_totals
-                .insert(cap_key.clone(), new_const);
             if !has_prior_sym {
+                self.borrow_cap_const_totals.insert(cap_key, new_const);
                 return BorrowCapOutcome::Unconstrained;
             }
+            self.borrow_cap_const_totals
+                .insert(cap_key.clone(), new_const);
         }
 
         let Some(guard_vid) =
-            self.emit_borrow_cap_assertion(ctx, &cap_key, prev_const, cap_qty, diagnostics)
+            self.emit_borrow_cap_assertion(ctx, cap_key, prev_const, cap_qty, diagnostics)
         else {
             return BorrowCapOutcome::Violated;
         };
@@ -3804,47 +4034,47 @@ impl<'a> CompilerState<'a> {
     fn emit_borrow_cap_assertion(
         &mut self,
         ctx: &BorrowCapCheckCtx<'_>,
-        cap_key: &(String, AssetId),
+        cap_key: (String, AssetId),
         prev_const: U256,
         cap_qty: Quantity<AssetId>,
         diagnostics: &mut DiagnosticEnvelope,
     ) -> Option<ValueId> {
-        let running_total_vid = if let Some(&prev_sym_vid) = self.borrow_cap_sym_totals.get(cap_key)
-        {
-            self.emit_checked_math_binary_node(
-                EmitCheckedMathBinaryArgs {
-                    label: format!("borrow_cap_sum.{}.{}", ctx.mandate.name, ctx.action_name),
-                    builtin: "add",
-                    lhs: prev_sym_vid,
-                    rhs: ctx.amount_vid,
-                    chain: ctx.chain,
-                    out_ty: IrType::Quantity { asset: ctx.asset },
-                    span: ctx.amount_val.span,
-                },
-                diagnostics,
-            )?
-        } else if prev_const > U256::ZERO && ctx.amount_val.as_const().is_none() {
-            let prev_tv = TypedValue::constant(
-                ConstValue::Quantity(Quantity::new(ctx.asset, prev_const)),
-                IrType::Quantity { asset: ctx.asset },
-                ctx.mandate.span,
-            );
-            let prev_vid = self.materialize_input_value(&prev_tv, ctx.chain, diagnostics)?;
-            self.emit_checked_math_binary_node(
-                EmitCheckedMathBinaryArgs {
-                    label: format!("borrow_cap_sum.{}.{}", ctx.mandate.name, ctx.action_name),
-                    builtin: "add",
-                    lhs: prev_vid,
-                    rhs: ctx.amount_vid,
-                    chain: ctx.chain,
-                    out_ty: IrType::Quantity { asset: ctx.asset },
-                    span: ctx.amount_val.span,
-                },
-                diagnostics,
-            )?
-        } else {
-            ctx.amount_vid
-        };
+        let running_total_vid =
+            if let Some(&prev_sym_vid) = self.borrow_cap_sym_totals.get(&cap_key) {
+                self.emit_checked_math_binary_node(
+                    EmitCheckedMathBinaryArgs {
+                        label: format!("borrow_cap_sum.{}.{}", ctx.mandate.name, ctx.action_name),
+                        builtin: "add",
+                        lhs: prev_sym_vid,
+                        rhs: ctx.amount_vid,
+                        chain: ctx.chain,
+                        out_ty: IrType::Quantity { asset: ctx.asset },
+                        span: ctx.amount_val.span,
+                    },
+                    diagnostics,
+                )?
+            } else if prev_const > U256::ZERO && ctx.amount_val.as_const().is_none() {
+                let prev_tv = TypedValue::constant(
+                    ConstValue::Quantity(Quantity::new(ctx.asset, prev_const)),
+                    IrType::Quantity { asset: ctx.asset },
+                    ctx.mandate.span,
+                );
+                let prev_vid = self.materialize_input_value(&prev_tv, ctx.chain, diagnostics)?;
+                self.emit_checked_math_binary_node(
+                    EmitCheckedMathBinaryArgs {
+                        label: format!("borrow_cap_sum.{}.{}", ctx.mandate.name, ctx.action_name),
+                        builtin: "add",
+                        lhs: prev_vid,
+                        rhs: ctx.amount_vid,
+                        chain: ctx.chain,
+                        out_ty: IrType::Quantity { asset: ctx.asset },
+                        span: ctx.amount_val.span,
+                    },
+                    diagnostics,
+                )?
+            } else {
+                ctx.amount_vid
+            };
 
         let cap_tv = TypedValue::constant(
             ConstValue::Quantity(cap_qty),
@@ -3867,7 +4097,7 @@ impl<'a> CompilerState<'a> {
             diagnostics,
         )?;
         self.borrow_cap_sym_totals
-            .insert(cap_key.clone(), running_total_vid);
+            .insert(cap_key, running_total_vid);
         Some(assert_vid)
     }
 
@@ -4642,7 +4872,10 @@ impl<'a> CompilerState<'a> {
         check_allowed_attributes(
             arena,
             block,
-            &format!("output \"{name}\""),
+            BlockLabel::Named {
+                kind: "output",
+                name: &name,
+            },
             allowed_attrs_for_block(BlockKind::Output),
             diagnostics,
         );
@@ -5509,6 +5742,7 @@ struct RawPosition {
     receipt_standard: ReceiptStandard,
     receipt_asset: AssetId,
     pool_address: Option<Address>,
+    pool_id: Option<B256>,
     span: SourceSpan,
 }
 
@@ -5707,6 +5941,75 @@ fn parse_optional_address_attr(
     }
 }
 
+fn build_swap_resources(
+    chain: Chain,
+    owner: Address,
+    asset_in: AssetId,
+) -> SmallVec<[ResourceAccess; 4]> {
+    let mut resources = SmallVec::new();
+    resources.push(ResourceAccess {
+        key: ResourceKey::WalletBalance {
+            chain,
+            owner,
+            asset: asset_in,
+        },
+        mode: AccessMode::Write,
+    });
+    resources.push(ResourceAccess {
+        key: ResourceKey::NonceDomain {
+            chain,
+            sender: owner,
+        },
+        mode: AccessMode::Write,
+    });
+    resources
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwapAmountMode {
+    ExactIn,
+    ExactOut,
+}
+
+enum ParsedSwapMinOut {
+    Absent,
+    Bound(U256),
+    Deferred,
+    Invalid,
+}
+
+fn check_swap_exact_out_floor(
+    arena: &AstArena,
+    block: &BlockNode,
+    swap_name: &str,
+    amount_mode: SwapAmountMode,
+    amount_val: &TypedValue,
+    min_amount_out: Option<U256>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    if amount_mode == SwapAmountMode::ExactOut
+        && let (Some(ConstValue::Quantity(exact_out)), Some(min_out)) =
+            (amount_val.as_const(), min_amount_out)
+        && min_out > exact_out.raw()
+    {
+        let span = arena
+            .find_attr(block, "min_amount_out")
+            .map_or(block.ident_span, |a| a.span);
+        diagnostics.push(
+            Diagnostic::new(
+                DiagCode::E3004,
+                format!(
+                    "swap \"{swap_name}\" min_amount_out ({min_out}) exceeds exact amount_out ({})",
+                    exact_out.raw()
+                ),
+            )
+            .with_span(span),
+        );
+        return false;
+    }
+    true
+}
+
 fn parse_mandate_chains(
     arena: &AstArena,
     block: &BlockNode,
@@ -5850,7 +6153,7 @@ fn parse_mandate_health(
             check_allowed_attributes(
                 arena,
                 child,
-                "health block",
+                BlockLabel::Plain("health block"),
                 allowed_attrs_for_block(BlockKind::Health),
                 diagnostics,
             );
@@ -6011,62 +6314,227 @@ fn validate_position_chain_alignment(pos: &RawPosition, diagnostics: &mut Diagno
     }
 }
 
-fn compute_position_depth(
-    start_idx: usize,
-    raw_positions: &[RawPosition],
-    resolved_parents: &[Option<(String, SourceSpan)>],
-    by_name: &BTreeMap<&str, usize>,
-    diagnostics: &mut DiagnosticEnvelope,
-) -> u8 {
-    let Some(pos) = raw_positions.get(start_idx) else {
-        return 0;
-    };
-    let mut depth = 0u8;
-    let mut cursor = resolved_parents
-        .get(start_idx)
-        .and_then(|opt| opt.as_ref().map(|(n, _)| n.as_str()));
-    let mut visited: Vec<&str> = vec![pos.name.as_str()];
+enum ResolvedPositionParent {
+    None,
+    Found { idx: usize, span: SourceSpan },
+    Missing { name: String, span: SourceSpan },
+}
 
-    while let Some(p_name) = cursor {
-        if let Some(cycle_idx) = visited.iter().position(|&v| v == p_name) {
-            let mut cycle_path: Vec<&str> = visited.get(cycle_idx..).unwrap_or(&[]).to_vec();
-            cycle_path.push(p_name);
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E2003,
-                    format!(
-                        "position parent cycle detected: {}",
-                        cycle_path.join(" -> ")
-                    ),
-                )
-                .with_span(pos.span),
-            );
-            break;
+/// Resolves scoped parent references (`instance_prefix` -> `module_namespace` -> unprefixed)
+/// once using stack-buffered keys, avoiding per-position heap allocations on valid parents.
+fn resolve_position_parents(raw_positions: &[RawPosition]) -> Vec<ResolvedPositionParent> {
+    let by_name: BTreeMap<&str, usize> = raw_positions
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name.as_str(), i))
+        .collect();
+
+    raw_positions
+        .iter()
+        .map(|pos| {
+            let Some((raw_parent, inst_pref, mod_ns, sp)) = pos.parent_ref.as_ref() else {
+                return ResolvedPositionParent::None;
+            };
+            if let Some(p) = inst_pref.as_deref() {
+                let cand = ScopedKey::join_underscore(p, raw_parent);
+                if let Some(&idx) = by_name.get(cand.as_str()) {
+                    return ResolvedPositionParent::Found { idx, span: *sp };
+                }
+            }
+            if let Some(ns) = mod_ns.as_deref() {
+                let cand = ScopedKey::join_underscore(ns, raw_parent);
+                if let Some(&idx) = by_name.get(cand.as_str()) {
+                    return ResolvedPositionParent::Found { idx, span: *sp };
+                }
+            }
+            if let Some(&idx) = by_name.get(raw_parent.as_str()) {
+                return ResolvedPositionParent::Found { idx, span: *sp };
+            }
+            ResolvedPositionParent::Missing {
+                name: String::from(raw_parent.as_str()),
+                span: *sp,
+            }
+        })
+        .collect()
+}
+
+/// Computes position nesting depths across the entire forest in strict `O(P)` time using
+/// memoized 3-color DFS state and a reusable stack, emitting exact `E2002`/`E2003` diagnostics.
+fn compute_position_depths(
+    raw_positions: &[RawPosition],
+    resolved_parents: &[ResolvedPositionParent],
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Vec<u8> {
+    const UNVISITED: u8 = 0;
+    const VISITING: u8 = 1;
+    const DONE_VALID: u8 = 2;
+    const DONE_MISSING: u8 = 3;
+    const DONE_CYCLE: u8 = 4;
+
+    let n = raw_positions.len();
+    let mut state = vec![UNVISITED; n];
+    let mut depths = vec![0u8; n];
+    let mut missing_owner: Vec<Option<usize>> = vec![None; n];
+    let mut path: Vec<usize> = Vec::with_capacity(n.min(16));
+
+    for start_idx in 0..n {
+        let start_state = state.get(start_idx).copied().unwrap_or(UNVISITED);
+        if start_state == DONE_VALID || start_state == DONE_CYCLE {
+            continue;
         }
-        let Some(&p_idx) = by_name.get(p_name) else {
-            let p_span = resolved_parents
-                .get(start_idx)
-                .and_then(|opt| opt.as_ref().map(|(_, sp)| *sp))
-                .unwrap_or(pos.span);
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagCode::E2002,
-                    format!(
-                        "position \"{}\" references unknown parent position `{p_name}`",
-                        pos.name
-                    ),
-                )
-                .with_span(p_span),
-            );
-            break;
+        if start_state == DONE_MISSING {
+            if let Some(owner_idx) = missing_owner.get(start_idx).copied().flatten() {
+                emit_unknown_parent_diag(
+                    start_idx,
+                    owner_idx,
+                    raw_positions,
+                    resolved_parents,
+                    diagnostics,
+                );
+            }
+            continue;
+        }
+
+        path.clear();
+        let mut cur = start_idx;
+        let (final_state, base_depth, missing_src): (u8, u8, Option<usize>) = loop {
+            if let Some(st) = state.get_mut(cur) {
+                *st = VISITING;
+            }
+            path.push(cur);
+
+            match resolved_parents.get(cur) {
+                Some(ResolvedPositionParent::None) | None => break (DONE_VALID, 0, None),
+                Some(ResolvedPositionParent::Missing { .. }) => {
+                    emit_unknown_parent_diag(
+                        start_idx,
+                        cur,
+                        raw_positions,
+                        resolved_parents,
+                        diagnostics,
+                    );
+                    break (DONE_MISSING, 0, Some(cur));
+                }
+                Some(&ResolvedPositionParent::Found { idx: next, .. }) => {
+                    match state.get(next).copied().unwrap_or(UNVISITED) {
+                        UNVISITED => cur = next,
+                        VISITING => {
+                            emit_position_cycle_diag(
+                                start_idx,
+                                next,
+                                &path,
+                                raw_positions,
+                                diagnostics,
+                            );
+                            break (DONE_CYCLE, 0, None);
+                        }
+                        DONE_VALID => {
+                            let next_depth = depths.get(next).copied().unwrap_or(0);
+                            break (DONE_VALID, next_depth.saturating_add(1), None);
+                        }
+                        DONE_MISSING => {
+                            let owner = missing_owner.get(next).copied().flatten();
+                            if let Some(owner_idx) = owner {
+                                emit_unknown_parent_diag(
+                                    start_idx,
+                                    owner_idx,
+                                    raw_positions,
+                                    resolved_parents,
+                                    diagnostics,
+                                );
+                            }
+                            let next_depth = depths.get(next).copied().unwrap_or(0);
+                            break (DONE_MISSING, next_depth.saturating_add(1), owner);
+                        }
+                        _ => break (DONE_CYCLE, 0, None),
+                    }
+                }
+            }
         };
-        visited.push(p_name);
-        depth = depth.saturating_add(1);
-        cursor = resolved_parents
-            .get(p_idx)
-            .and_then(|opt| opt.as_ref().map(|(n, _)| n.as_str()));
+
+        let mut d = base_depth;
+        for &node_idx in path.iter().rev() {
+            if let Some(st) = state.get_mut(node_idx) {
+                *st = final_state;
+            }
+            if let Some(slot) = depths.get_mut(node_idx) {
+                *slot = d;
+            }
+            if let Some(owner_slot) = missing_owner.get_mut(node_idx) {
+                *owner_slot = missing_src;
+            }
+            d = d.saturating_add(1);
+        }
     }
-    depth
+
+    depths
+}
+
+fn emit_position_cycle_diag(
+    start_idx: usize,
+    cycle_target: usize,
+    path: &[usize],
+    raw_positions: &[RawPosition],
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    let cycle_pos = path.iter().position(|&v| v == cycle_target).unwrap_or(0);
+    let mut cycle_names: Vec<&str> =
+        Vec::with_capacity(path.len().saturating_sub(cycle_pos).saturating_add(1));
+    for &node_idx in path.get(cycle_pos..).unwrap_or(&[]) {
+        if let Some(p) = raw_positions.get(node_idx) {
+            cycle_names.push(p.name.as_str());
+        }
+    }
+    if let Some(p) = raw_positions.get(cycle_target) {
+        cycle_names.push(p.name.as_str());
+    }
+    let span = raw_positions
+        .get(start_idx)
+        .map_or(SourceSpan::new(hpm_domain::FileId(0), 0, 0), |p| p.span);
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E2003,
+            format!(
+                "position parent cycle detected: {}",
+                cycle_names.join(" -> ")
+            ),
+        )
+        .with_span(span),
+    );
+}
+
+fn emit_unknown_parent_diag(
+    start_idx: usize,
+    missing_owner_idx: usize,
+    raw_positions: &[RawPosition],
+    resolved_parents: &[ResolvedPositionParent],
+    diagnostics: &mut DiagnosticEnvelope,
+) {
+    let Some(pos) = raw_positions.get(start_idx) else {
+        return;
+    };
+    let Some(ResolvedPositionParent::Missing { name: p_name, .. }) =
+        resolved_parents.get(missing_owner_idx)
+    else {
+        return;
+    };
+    let p_span = match resolved_parents.get(start_idx) {
+        Some(
+            ResolvedPositionParent::Found { span, .. }
+            | ResolvedPositionParent::Missing { span, .. },
+        ) => *span,
+        Some(ResolvedPositionParent::None) | None => pos.span,
+    };
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E2002,
+            format!(
+                "position \"{}\" references unknown parent position `{p_name}`",
+                pos.name
+            ),
+        )
+        .with_span(p_span),
+    );
 }
 
 fn read_on_tx_diag(read_name: &str, val: &TypedValue) -> Diagnostic {
@@ -6885,7 +7353,7 @@ fn parse_protocol_discovery(
         check_allowed_attributes(
             arena,
             child,
-            "protocol.discovery",
+            BlockLabel::Plain("protocol.discovery"),
             allowed_attrs_for_block(BlockKind::Discovery),
             diagnostics,
         );
@@ -7819,4 +8287,132 @@ fn compute_snapshot_id(name: &str, chain: Chain, target: Address, selector: [u8;
         .write_address(target)
         .write_bytes(&selector);
     SnapshotId(w.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::compile_str;
+
+    #[test]
+    fn shared_virtual_modules_resolves_and_respects_per_call_override() {
+        let mod_hcl = r#"
+asset "shared_usdc" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+"#;
+        let mod_sha = hex::encode(Sha256::digest(mod_hcl.as_bytes()));
+        let root_hcl = format!(
+            r#"
+workspace "shared_mod_test" {{
+  schema_version = "1.0.0"
+}}
+
+module "m" {{
+  source = "protocols/shared/mod.hcl"
+  sha256 = "sha256:{mod_sha}"
+}}
+"#
+        );
+
+        let mut shared = BTreeMap::new();
+        shared.insert(
+            String::from("protocols/shared/mod.hcl"),
+            String::from(mod_hcl),
+        );
+        let opts = CompileOptions {
+            module_resolution: ModuleResolutionPolicy::RegistryOnly,
+            shared_virtual_modules: Some(Arc::new(shared)),
+            ..CompileOptions::default()
+        };
+        let out = compile_str("root.hcl", &root_hcl, None, &opts);
+        assert!(
+            out.program.is_some(),
+            "shared_virtual_modules should resolve module cleanly: {:?}",
+            out.diagnostics
+        );
+    }
+
+    #[test]
+    fn position_forest_linear_depth_checks_chain_cycle_and_missing_parent() {
+        let header = r#"
+workspace "forest_test" {
+  schema_version = "1.0.0"
+}
+asset "eth" {
+  chain    = "base"
+  native   = true
+  decimals = 18
+}
+asset "usdc" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+"#;
+        // 1. Valid chain of depth 5
+        let mut chain_hcl = String::from(header);
+        chain_hcl.push_str(
+            r#"
+position "p0" {
+  chain            = "base"
+  receipt_standard = "native"
+  receipt_asset    = asset.eth
+  base_currency    = asset.usdc
+  layer_kind       = "funding_root"
+}
+"#,
+        );
+        for i in 1..=5usize {
+            let prev = i.saturating_sub(1);
+            let _ = writeln!(
+                &mut chain_hcl,
+                "position \"p{i}\" {{\n  parent = position.p{prev}\n  chain = \"base\"\n  receipt_standard = \"erc20\"\n  receipt_asset = asset.usdc\n  base_currency = asset.usdc\n  layer_kind = \"vault\"\n}}"
+            );
+        }
+        let ok = compile_str("chain.hcl", &chain_hcl, None, &CompileOptions::default());
+        let prog = ok.program.expect("deep valid forest compiles");
+        let depths: Vec<u8> = prog.positions.iter().map(|p| p.layer_depth).collect();
+        assert_eq!(depths, vec![0, 1, 2, 3, 4, 5], "depths must match chain");
+
+        // 2. Cycle -> E2003
+        let cycle_hcl = format!(
+            "{header}\nposition \"a\" {{\n  parent = position.b\n  chain = \"base\"\n  receipt_standard = \"erc20\"\n  receipt_asset = asset.usdc\n  base_currency = asset.usdc\n  layer_kind = \"vault\"\n}}\nposition \"b\" {{\n  parent = position.a\n  chain = \"base\"\n  receipt_standard = \"erc20\"\n  receipt_asset = asset.usdc\n  base_currency = asset.usdc\n  layer_kind = \"vault\"\n}}\n"
+        );
+        let cyc = compile_str("cycle.hcl", &cycle_hcl, None, &CompileOptions::default());
+        assert!(
+            cyc.diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E2003),
+            "position cycle must emit E2003: {:?}",
+            cyc.diagnostics
+        );
+
+        // 3. Missing parent -> E2002
+        let missing_hcl = format!(
+            "{header}\nposition \"orphan\" {{\n  parent = position.ghost\n  chain = \"base\"\n  receipt_standard = \"erc20\"\n  receipt_asset = asset.usdc\n  base_currency = asset.usdc\n  layer_kind = \"vault\"\n}}\n"
+        );
+        let miss = compile_str(
+            "missing.hcl",
+            &missing_hcl,
+            None,
+            &CompileOptions::default(),
+        );
+        assert!(
+            miss.diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E2002),
+            "missing parent must emit E2002: {:?}",
+            miss.diagnostics
+        );
+    }
 }

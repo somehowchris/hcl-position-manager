@@ -17,6 +17,7 @@
     "test:cuj": "playwright test workbench-journey.spec.ts score-continuity.spec.ts rail-interaction.spec.ts history-integrity.spec.ts portfolio-integrity.spec.ts workbench-visual.spec.ts"
   },
   "dependencies": {
+    "@codemirror/autocomplete": "^6.20.4",
     "@codemirror/commands": "^6.8.1",
     "@codemirror/language": "^6.11.0",
     "@codemirror/lint": "^6.8.5",

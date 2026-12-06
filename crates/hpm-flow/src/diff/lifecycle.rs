@@ -103,20 +103,24 @@ pub(super) struct Inputs<'a> {
     /// The managed positions bound to each NFT id, by resource type and chain, in address
     /// order.
     bound_ids: BTreeMap<(&'a ResourceTypeRef, Chain, U256), Vec<&'a ResourceAddress>>,
+    /// Every bound NFT id claimed by any binding (managed or unmanaged) of `(type_ref, chain)`.
+    claimed_ids: BTreeSet<(&'a ResourceTypeRef, Chain, U256)>,
 }
 
 impl<'a> Inputs<'a> {
     /// Indexes the records once for every position.
     pub(super) fn new(specs: &'a ResourceSpecs, records: &'a StateSnapshot) -> Self {
         let mut bound_ids: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut claimed_ids: BTreeSet<(&'a ResourceTypeRef, Chain, U256)> = BTreeSet::new();
         for (address, binding) in &records.bindings {
-            if let (Management::Managed, BindingIdentity::Bound { id }) =
-                (binding.management, binding.identity)
-            {
-                bound_ids
-                    .entry((&binding.type_ref, binding.chain, id))
-                    .or_default()
-                    .push(address);
+            if let BindingIdentity::Bound { id } = binding.identity {
+                claimed_ids.insert((&binding.type_ref, binding.chain, id));
+                if binding.management == Management::Managed {
+                    bound_ids
+                        .entry((&binding.type_ref, binding.chain, id))
+                        .or_default()
+                        .push(address);
+                }
             }
         }
         Self {
@@ -124,6 +128,7 @@ impl<'a> Inputs<'a> {
             records,
             touched: Touched::new(records),
             bound_ids,
+            claimed_ids,
         }
     }
 
@@ -346,7 +351,7 @@ fn create_unbound(
 ) -> Result<Verdict, DiffError> {
     let spec = inputs.spec(&desired.type_ref)?;
     match (
-        new_position(inputs.records, desired, spec, observation)?,
+        new_position(inputs, desired, spec, observation)?,
         spec.identity,
     ) {
         (Some(quantity), _) => Ok(Verdict::Changes(
@@ -365,13 +370,13 @@ fn create_unbound(
 /// found no id that a binding does not claim (DD-40, "only an empty discovery allows
 /// `Create`"). `None` when nothing funds it.
 fn new_position(
-    records: &StateSnapshot,
+    inputs: &Inputs<'_>,
     desired: &DesiredResource,
     spec: &ResourceSpec,
     observation: &ResourceObservation,
 ) -> Result<Option<RequestQuantity>, DiffError> {
     if spec.identity == IdentityKind::Bound {
-        let unbound = unbound_ids(records, desired, spec, observation)?;
+        let unbound = unbound_ids(inputs, desired, spec, observation)?;
         if !unbound.is_empty() {
             return Err(DiffError::ImportRequired(ImportReason::Unbound(unbound)));
         }
@@ -392,7 +397,7 @@ fn new_position(
 /// declares no discovery is never created; a declared discovery that is unavailable or missing
 /// fails closed.
 fn unbound_ids(
-    records: &StateSnapshot,
+    inputs: &Inputs<'_>,
     desired: &DesiredResource,
     spec: &ResourceSpec,
     observation: &ResourceObservation,
@@ -406,19 +411,14 @@ fn unbound_ids(
             return Err(DiffError::Unobserved(Unobserved::Discovery));
         }
     };
-    let claimed: BTreeSet<U256> = records
-        .bindings
-        .values()
-        .filter(|binding| binding.type_ref == desired.type_ref && binding.chain == desired.chain)
-        .filter_map(|binding| match binding.identity {
-            BindingIdentity::Bound { id } => Some(id),
-            BindingIdentity::Derived { .. } => None,
-        })
-        .collect();
     Ok(ids
         .iter()
         .copied()
-        .filter(|id| !claimed.contains(id))
+        .filter(|&id| {
+            !inputs
+                .claimed_ids
+                .contains(&(&desired.type_ref, desired.chain, id))
+        })
         .collect())
 }
 
@@ -438,7 +438,7 @@ fn converge(
         let spec = inputs.spec(&desired.type_ref)?;
         attr::identity_mismatch(desired, spec, observation)?.map_or_else(
             || attr::converge(desired, spec, observation, binding),
-            |attr| replace(inputs.records, desired, spec, observation, attr),
+            |attr| replace(inputs, desired, spec, observation, attr),
         )
     });
     Verdict::Changes(outcome, custody)
@@ -454,7 +454,7 @@ fn converge(
 /// is only destroyed, and a policy leg funds the new one, as in row 3. The create joins the
 /// destroy's round or follows in a later one; that is the intent builder's decision (DD-07).
 fn replace(
-    records: &StateSnapshot,
+    inputs: &Inputs<'_>,
     desired: &DesiredResource,
     spec: &ResourceSpec,
     observation: &ResourceObservation,
@@ -466,7 +466,7 @@ fn replace(
         attr::whole(spec, observation)?,
     );
     let create = match (
-        new_position(records, desired, spec, observation)?,
+        new_position(inputs, desired, spec, observation)?,
         spec.identity,
     ) {
         (Some(quantity), _) => Ok(Some(Change::replace(attr, TransitionKey::Create, quantity))),

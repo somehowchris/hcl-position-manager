@@ -1,0 +1,1491 @@
+//! Closed zero-`dyn` [`CanonicalStateReader`] and 3-layer Copy-on-Write [`StateOverlayStack`]
+//! (`L0` canonical <- `L1` preconf <- `L2` pending mempool) backed directly by `hpm-sim`
+//! (`SPEC-14 §2.2 & §2.4`, `SPEC-15 §5.2`).
+//!
+//! Enforces:
+//! - **Zero first-party `dyn`:** Reth's upstream `Box<dyn StateProvider + Send>` stays confined
+//!   inside isolated `integrations/hpm-reth-*` workspaces behind [`MdbxSnapshotHandle`]'s bounded
+//!   synchronous request/reply channel.
+//! - **`TMPO19-13` / `TMPO19-19`:** Absent accounts are represented as `None` (never
+//!   `Some(empty)`), and deleted accounts shadow lower layers cleanly.
+//! - **`TMPO19-24`:** Cached reads reset atomically on every [`OverlayPin`] advance or reorg.
+//! - **`TMPO19-29`:** Account headers returned from [`SimStateRead::basic_account`] strip inline
+//!   `code` to `None`; runtime bytecode is always loaded through [`SimStateRead::code_by_hash`].
+
+use std::collections::HashMap;
+use std::sync::{Arc, mpsc};
+
+use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
+use hpm_domain::{BlockRef, Chain, DiagCode};
+use hpm_sim::{
+    ChainSimulator, CoWStateDelta, ErpcForkDb, Evm2ReplaySession, LayeredOverlayDb,
+    OfflineWitnessDb, ReplayCommitMode, ReplayOptions, ReplayTxOutcome, SimAccountInfo,
+    SimBytecode, SimError, SimStateRead, derive_subblock_overlay,
+};
+use parking_lot::RwLock;
+
+use crate::error::ExExCoreError;
+use crate::feed::{CanonicalBlockFrame, OverlayPin};
+
+/// Default bounded request queue depth for [`MdbxSnapshotHandle`] and [`NitroStateHandle`].
+pub const DEFAULT_STATE_CHANNEL_CAPACITY: usize = 256;
+
+/// Maximum number of contiguous Optimism 200 ms Flashblocks subblocks per 2-second canonical
+/// block (`index 0..10`, i.e., `0..=9`; `SPEC-14 §2.2`).
+pub const MAX_PRECONF_SUBBLOCK_COUNT: u32 = 10;
+
+/// Request dispatched synchronously from [`MdbxSnapshotHandle`] or [`NitroStateHandle`] to an
+/// isolated state-provider worker (`integrations/hpm-reth-*` MDBX or `crates/hpm-nitro-adapter`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed four-operation SimStateRead channel bridge matching TMPO19-13/19/29"
+)]
+#[derive(Debug)]
+pub enum StateReadRequest {
+    /// Read basic account metadata (`TMPO19-13`/`19`: absent accounts return `Ok(None)`;
+    /// `TMPO19-29`: `code` is stripped to `None`).
+    BasicAccount {
+        /// Target EVM address.
+        address: Address,
+        /// One-shot synchronous reply channel.
+        reply: mpsc::SyncSender<Result<Option<SimAccountInfo>, SimError>>,
+    },
+    /// Read runtime bytecode by keccak256 `code_hash` (`TMPO19-29`).
+    CodeByHash {
+        /// Runtime bytecode keccak256 hash.
+        code_hash: B256,
+        /// One-shot synchronous reply channel.
+        reply: mpsc::SyncSender<Result<SimBytecode, SimError>>,
+    },
+    /// Read persistent storage slot for `(address, slot)`.
+    StorageAt {
+        /// Target contract address.
+        address: Address,
+        /// 256-bit storage slot key.
+        slot: U256,
+        /// One-shot synchronous reply channel.
+        reply: mpsc::SyncSender<Result<U256, SimError>>,
+    },
+    /// Read canonical ancestor block hash for `BLOCKHASH(number)`.
+    BlockHash {
+        /// Historical block number.
+        number: u64,
+        /// One-shot synchronous reply channel.
+        reply: mpsc::SyncSender<Result<B256, SimError>>,
+    },
+}
+
+/// Snapshot-pinned read-through cache honoring `TMPO19-13`/`19`, `TMPO19-24`, and `TMPO19-29`.
+#[derive(Debug, Default)]
+struct PinnedReadCache {
+    accounts: HashMap<Address, Option<SimAccountInfo>>,
+    code_by_hash: HashMap<B256, SimBytecode>,
+    storage: HashMap<(Address, U256), U256>,
+    block_hashes: HashMap<u64, B256>,
+}
+
+impl PinnedReadCache {
+    fn clear(&mut self) {
+        self.accounts.clear();
+        self.code_by_hash.clear();
+        self.storage.clear();
+        self.block_hashes.clear();
+    }
+}
+
+/// Shared interior for channel-backed canonical state handles ([`MdbxSnapshotHandle`] and
+/// [`NitroStateHandle`]).
+#[derive(Debug)]
+struct ChannelStateInner {
+    backend_label: &'static str,
+    chain: Chain,
+    block_number: u64,
+    block_hash: B256,
+    tx: mpsc::SyncSender<StateReadRequest>,
+    cache: RwLock<PinnedReadCache>,
+}
+
+impl ChannelStateInner {
+    fn new(
+        backend_label: &'static str,
+        chain: Chain,
+        block_number: u64,
+        block_hash: B256,
+        tx: mpsc::SyncSender<StateReadRequest>,
+    ) -> Self {
+        Self {
+            backend_label,
+            chain,
+            block_number,
+            block_hash,
+            tx,
+            cache: RwLock::new(PinnedReadCache::default()),
+        }
+    }
+
+    fn disconnected_error(&self, op: &'static str) -> SimError {
+        SimError::RpcUnavailable {
+            chain: self.chain,
+            block_hash: self.block_hash,
+            reason: format!(
+                "{} state worker disconnected during {op} at block {}",
+                self.backend_label, self.block_number
+            ),
+        }
+    }
+
+    fn clear_cache(&self) {
+        self.cache.write().clear();
+    }
+
+    fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
+        {
+            let guard = self.cache.read();
+            if let Some(cached) = guard.accounts.get(&address) {
+                return Ok(cached.as_ref().map(SimAccountInfo::without_code));
+            }
+        }
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StateReadRequest::BasicAccount {
+                address,
+                reply: reply_tx,
+            })
+            .map_err(|_| self.disconnected_error("basic_account"))?;
+        let fetched = reply_rx
+            .recv()
+            .map_err(|_| self.disconnected_error("basic_account"))??;
+
+        let mut extracted_code: Option<(B256, SimBytecode)> = None;
+        let normalized = fetched.map(|info| {
+            let stripped = info.without_code();
+            if let Some(code) = info.code {
+                let hash = stripped.normalized_code_hash();
+                if hash != KECCAK256_EMPTY {
+                    code.seed_hash(hash);
+                    extracted_code = Some((hash, code));
+                }
+            }
+            stripped
+        });
+
+        let result = normalized.as_ref().map(SimAccountInfo::without_code);
+        {
+            let mut guard = self.cache.write();
+            if let Some((hash, code)) = extracted_code {
+                guard.code_by_hash.insert(hash, code);
+            }
+            guard.accounts.insert(address, normalized);
+        }
+        Ok(result)
+    }
+
+    fn code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError> {
+        if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
+            return Ok(SimBytecode::empty());
+        }
+        {
+            let guard = self.cache.read();
+            if let Some(code) = guard.code_by_hash.get(&code_hash) {
+                return Ok(code.share());
+            }
+        }
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StateReadRequest::CodeByHash {
+                code_hash,
+                reply: reply_tx,
+            })
+            .map_err(|_| self.disconnected_error("code_by_hash"))?;
+        let fetched = reply_rx
+            .recv()
+            .map_err(|_| self.disconnected_error("code_by_hash"))??;
+        fetched.seed_hash(code_hash);
+        let shared = fetched.share();
+        self.cache.write().code_by_hash.insert(code_hash, fetched);
+        Ok(shared)
+    }
+
+    fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
+        {
+            let guard = self.cache.read();
+            if let Some(&val) = guard.storage.get(&(address, slot)) {
+                return Ok(val);
+            }
+        }
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StateReadRequest::StorageAt {
+                address,
+                slot,
+                reply: reply_tx,
+            })
+            .map_err(|_| self.disconnected_error("storage_at"))?;
+        let val = reply_rx
+            .recv()
+            .map_err(|_| self.disconnected_error("storage_at"))??;
+        self.cache.write().storage.insert((address, slot), val);
+        Ok(val)
+    }
+
+    fn block_hash(&self, number: u64) -> Result<B256, SimError> {
+        {
+            let guard = self.cache.read();
+            if let Some(&hash) = guard.block_hashes.get(&number) {
+                return Ok(hash);
+            }
+        }
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StateReadRequest::BlockHash {
+                number,
+                reply: reply_tx,
+            })
+            .map_err(|_| self.disconnected_error("block_hash"))?;
+        let hash = reply_rx
+            .recv()
+            .map_err(|_| self.disconnected_error("block_hash"))??;
+        self.cache.write().block_hashes.insert(number, hash);
+        Ok(hash)
+    }
+}
+
+/// Concrete zero-`dyn` handle to a block-hash-pinned Reth local MDBX state snapshot running inside
+/// an isolated `integrations/hpm-reth-*` host worker.
+#[derive(Debug)]
+pub struct MdbxSnapshotHandle {
+    inner: Arc<ChannelStateInner>,
+}
+
+impl MdbxSnapshotHandle {
+    /// Creates a bounded synchronous request/reply channel pair for a Reth MDBX host worker.
+    #[must_use]
+    pub fn channel_pair(
+        chain: Chain,
+        block_number: u64,
+        block_hash: B256,
+        capacity: usize,
+    ) -> (Self, mpsc::Receiver<StateReadRequest>) {
+        let (tx, rx) = mpsc::sync_channel(capacity.max(1));
+        (Self::new(chain, block_number, block_hash, tx), rx)
+    }
+
+    /// Wraps an existing bounded request sender pinned to `(chain, block_number, block_hash)`.
+    #[must_use]
+    pub fn new(
+        chain: Chain,
+        block_number: u64,
+        block_hash: B256,
+        tx: mpsc::SyncSender<StateReadRequest>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(ChannelStateInner::new(
+                "mdbx-local",
+                chain,
+                block_number,
+                block_hash,
+                tx,
+            )),
+        }
+    }
+
+    /// Cheap `O(1)` shared handle (`Arc::clone`).
+    #[must_use]
+    pub fn share(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Returns the pinned network [`Chain`].
+    #[must_use]
+    pub fn chain(&self) -> Chain {
+        self.inner.chain
+    }
+
+    /// Returns the pinned canonical block number.
+    #[must_use]
+    pub fn pinned_block_number(&self) -> u64 {
+        self.inner.block_number
+    }
+
+    /// Returns the pinned canonical block hash.
+    #[must_use]
+    pub fn pinned_block_hash(&self) -> B256 {
+        self.inner.block_hash
+    }
+
+    /// Clears all locally cached reads (`TMPO19-24`).
+    pub fn clear_cache(&self) {
+        self.inner.clear_cache();
+    }
+}
+
+impl Clone for MdbxSnapshotHandle {
+    #[inline]
+    fn clone(&self) -> Self {
+        self.share()
+    }
+}
+
+impl SimStateRead for MdbxSnapshotHandle {
+    fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
+        self.inner.basic_account(address)
+    }
+
+    fn code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError> {
+        self.inner.code_by_hash(code_hash)
+    }
+
+    fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
+        self.inner.storage_at(address, slot)
+    }
+
+    fn block_hash(&self, number: u64) -> Result<B256, SimError> {
+        self.inner.block_hash(number)
+    }
+}
+
+/// Concrete zero-`dyn` handle to a block-hash-pinned local Arbitrum Nitro node IPC/RPC worker
+/// (`crates/hpm-nitro-adapter`).
+#[derive(Debug)]
+pub struct NitroStateHandle {
+    inner: Arc<ChannelStateInner>,
+}
+
+impl NitroStateHandle {
+    /// Creates a bounded synchronous request/reply channel pair for a local Nitro state worker.
+    #[must_use]
+    pub fn channel_pair(
+        chain: Chain,
+        block_number: u64,
+        block_hash: B256,
+        capacity: usize,
+    ) -> (Self, mpsc::Receiver<StateReadRequest>) {
+        let (tx, rx) = mpsc::sync_channel(capacity.max(1));
+        (Self::new(chain, block_number, block_hash, tx), rx)
+    }
+
+    /// Wraps an existing bounded request sender pinned to `(chain, block_number, block_hash)`.
+    #[must_use]
+    pub fn new(
+        chain: Chain,
+        block_number: u64,
+        block_hash: B256,
+        tx: mpsc::SyncSender<StateReadRequest>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(ChannelStateInner::new(
+                "nitro-local-ipc",
+                chain,
+                block_number,
+                block_hash,
+                tx,
+            )),
+        }
+    }
+
+    /// Cheap `O(1)` shared handle (`Arc::clone`).
+    #[must_use]
+    pub fn share(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Returns the pinned network [`Chain`].
+    #[must_use]
+    pub fn chain(&self) -> Chain {
+        self.inner.chain
+    }
+
+    /// Returns the pinned canonical block number.
+    #[must_use]
+    pub fn pinned_block_number(&self) -> u64 {
+        self.inner.block_number
+    }
+
+    /// Returns the pinned canonical block hash.
+    #[must_use]
+    pub fn pinned_block_hash(&self) -> B256 {
+        self.inner.block_hash
+    }
+
+    /// Clears all locally cached reads (`TMPO19-24`).
+    pub fn clear_cache(&self) {
+        self.inner.clear_cache();
+    }
+}
+
+impl Clone for NitroStateHandle {
+    #[inline]
+    fn clone(&self) -> Self {
+        self.share()
+    }
+}
+
+impl SimStateRead for NitroStateHandle {
+    fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
+        self.inner.basic_account(address)
+    }
+
+    fn code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError> {
+        self.inner.code_by_hash(code_hash)
+    }
+
+    fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
+        self.inner.storage_at(address, slot)
+    }
+
+    fn block_hash(&self, number: u64) -> Result<B256, SimError> {
+        self.inner.block_hash(number)
+    }
+}
+
+/// Closed zero-`dyn` Layer-0 canonical state reader backing [`StateOverlayStack`]
+/// (`SPEC-14 §5.2`, `SPEC-15 §5.2`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed four-backend canonical state reader ontology (zero dyn)"
+)]
+#[derive(Debug)]
+pub enum CanonicalStateReader {
+    /// Local zero-network-RPC Reth MDBX state snapshot bridged from `integrations/hpm-reth-*`.
+    MdbxLocal(MdbxSnapshotHandle),
+    /// Local self-hosted Arbitrum Nitro node IPC/RPC reader (`crates/hpm-nitro-adapter`).
+    NitroLocalIpc(NitroStateHandle),
+    /// EIP-1898 block-hash-pinned fallback via `hpm_rpc::ErpcClient` (`SPEC-08`).
+    ErpcPinned(ErpcForkDb),
+    /// Air-gapped deterministic witness for offline tests and replay (`SPEC-03`).
+    InMemoryFixture(OfflineWitnessDb),
+}
+
+impl CanonicalStateReader {
+    /// Flushes any cached reads held by the active canonical backend (`TMPO19-24`).
+    pub fn clear_cache(&self) {
+        match self {
+            Self::MdbxLocal(handle) => handle.clear_cache(),
+            Self::NitroLocalIpc(handle) => handle.clear_cache(),
+            Self::ErpcPinned(fork_db) => fork_db.clear_cache(),
+            Self::InMemoryFixture(_) => {}
+        }
+    }
+}
+
+impl SimStateRead for CanonicalStateReader {
+    fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
+        match self {
+            Self::MdbxLocal(db) => db.basic_account(address),
+            Self::NitroLocalIpc(db) => db.basic_account(address),
+            Self::ErpcPinned(db) => db.basic_account(address),
+            Self::InMemoryFixture(db) => db.basic_account(address),
+        }
+    }
+
+    fn code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError> {
+        match self {
+            Self::MdbxLocal(db) => db.code_by_hash(code_hash),
+            Self::NitroLocalIpc(db) => db.code_by_hash(code_hash),
+            Self::ErpcPinned(db) => db.code_by_hash(code_hash),
+            Self::InMemoryFixture(db) => db.code_by_hash(code_hash),
+        }
+    }
+
+    fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
+        match self {
+            Self::MdbxLocal(db) => db.storage_at(address, slot),
+            Self::NitroLocalIpc(db) => db.storage_at(address, slot),
+            Self::ErpcPinned(db) => db.storage_at(address, slot),
+            Self::InMemoryFixture(db) => db.storage_at(address, slot),
+        }
+    }
+
+    fn block_hash(&self, number: u64) -> Result<B256, SimError> {
+        match self {
+            Self::MdbxLocal(db) => db.block_hash(number),
+            Self::NitroLocalIpc(db) => db.block_hash(number),
+            Self::ErpcPinned(db) => db.block_hash(number),
+            Self::InMemoryFixture(db) => db.block_hash(number),
+        }
+    }
+}
+
+/// Borrowed input describing one Optimism 200 ms Flashblock or Arbitrum Fast Feed subblock delta
+/// for [`StateOverlayStack::apply_preconf_subblock`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreconfSubblock<'a> {
+    /// Canonical Layer-0 parent block hash that this preconfirmation builds upon.
+    pub parent_block_hash: B256,
+    /// Sequencer payload identifier shared across contiguous subblocks `0..10`.
+    pub payload_id: B256,
+    /// Zero-based contiguous subblock index (`0..10`).
+    pub preconf_index: u32,
+    /// Subblock Unix timestamp in milliseconds.
+    pub timestamp_ms: u64,
+    /// Ordered raw EIP-2718 (or OP `0x7e` deposit) transactions in this subblock delta.
+    pub txs_raw_rlp: &'a [Bytes],
+}
+
+/// Structured outcome of [`StateOverlayStack::apply_preconf_subblock`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-outcome preconfirmation subblock ingestion result"
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreconfApplyOutcome {
+    /// Subblock executed cleanly via `derive_subblock_overlay` and advanced Layer 1.
+    Applied {
+        /// Applied subblock index (`0..10`).
+        preconf_index: u32,
+        /// Active payload identifier.
+        payload_id: B256,
+        /// Number of raw transactions executed into Layer 1.
+        tx_count: usize,
+    },
+    /// Parent hash mismatch, payload ID change, out-of-range index, or sequence gap (`W9152`).
+    /// Layer 0 canonical state remains completely intact.
+    Discontinuity {
+        /// Structured warning code ([`DiagCode::W9152`]).
+        code: DiagCode,
+        /// Human-readable discontinuity diagnostic detail.
+        reason: String,
+    },
+}
+
+/// Shared 3-layer Copy-on-Write state overlay stack (`SPEC-14 §2.2 & §5.2`, `SPEC-15 §5.2`), read
+/// zero-clone through [`LayeredOverlayDb`] (`L2 mempool -> L1 preconf -> L0 canonical`).
+#[derive(Debug)]
+pub struct StateOverlayStack {
+    /// Exact `FC-08` execution pin for the current stack head.
+    pub pin: OverlayPin,
+    /// Layer 0: Canonical block-hash-pinned state reader (`hpm_sim::SimStateRead`).
+    pub canonical: CanonicalStateReader,
+    /// Layer 1: Ephemeral subblock overlay derived via [`derive_subblock_overlay`] (Optimism
+    /// 200 ms Flashblocks `index 0..10` or Arbitrum Fast Feed; `None` / pass-through on Base
+    /// post-Denim 200 ms canonical blocks and Ethereum L1).
+    pub preconf: Option<CoWStateDelta>,
+    /// Layer 2: Pending mempool speculative overlay (Ethereum L1 mempool candidates).
+    pub mempool: Option<CoWStateDelta>,
+    active_preconf_payload_id: Option<B256>,
+    pending_tx_hashes: Vec<B256>,
+}
+
+impl StateOverlayStack {
+    /// Creates a new [`StateOverlayStack`] initialized at canonical Layer 0 with empty Layer 1
+    /// and Layer 2 overlays.
+    #[must_use]
+    pub const fn new(pin: OverlayPin, canonical: CanonicalStateReader) -> Self {
+        Self {
+            pin,
+            canonical,
+            preconf: None,
+            mempool: None,
+            active_preconf_payload_id: None,
+            pending_tx_hashes: Vec::new(),
+        }
+    }
+
+    /// Returns the active `FC-08` [`OverlayPin`].
+    #[must_use]
+    pub const fn pin(&self) -> OverlayPin {
+        self.pin
+    }
+
+    /// Returns the current monotonic reorg epoch.
+    #[must_use]
+    pub const fn reorg_epoch(&self) -> u64 {
+        self.pin.reorg_epoch
+    }
+
+    /// Returns the active preconfirmation `payload_id`, if Layer 1 holds subblock state.
+    #[must_use]
+    pub const fn active_preconf_payload_id(&self) -> Option<B256> {
+        self.active_preconf_payload_id
+    }
+
+    /// Returns the pending transaction hashes currently incorporated into Layer 2.
+    #[must_use]
+    pub fn pending_tx_hashes(&self) -> &[B256] {
+        &self.pending_tx_hashes
+    }
+
+    /// Returns a zero-clone [`LayeredOverlayDb`] view resolving `L2 -> L1 -> L0`.
+    #[must_use]
+    pub const fn layered_view(&self) -> LayeredOverlayDb<'_, CanonicalStateReader> {
+        LayeredOverlayDb::with_layers(
+            &self.canonical,
+            self.preconf.as_ref(),
+            self.mempool.as_ref(),
+            None,
+        )
+    }
+
+    /// Returns a zero-clone [`LayeredOverlayDb`] view resolving `active -> L2 -> L1 -> L0`.
+    #[must_use]
+    pub const fn layered_view_with_active<'a>(
+        &'a self,
+        active: &'a CoWStateDelta,
+    ) -> LayeredOverlayDb<'a, CanonicalStateReader> {
+        LayeredOverlayDb::with_layers(
+            &self.canonical,
+            self.preconf.as_ref(),
+            self.mempool.as_ref(),
+            Some(active),
+        )
+    }
+
+    /// Constructs a zero-clone warm [`Evm2ReplaySession`] bound to the active 3-layer
+    /// `L0 -> L1 -> L2` [`LayeredOverlayDb`] stack (`SPEC-14 §2.2`).
+    #[must_use]
+    pub fn replay_session(
+        &self,
+        chain_sim: ChainSimulator,
+    ) -> Evm2ReplaySession<'_, CanonicalStateReader> {
+        Evm2ReplaySession::with_layers(
+            chain_sim,
+            &self.canonical,
+            self.preconf.as_ref(),
+            self.mempool.as_ref(),
+        )
+    }
+
+    /// Atomically advances canonical Layer 0 to `frame` with `new_canonical`, flushes cached
+    /// reads (`TMPO19-24`), clears superseded Layer 1 preconfirmation and Layer 2 mempool
+    /// overlays, and advances [`Self::pin`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::OverlayPinContinuityMismatch`] (`E9003`) if `frame` does not
+    /// continue the active chain, height (`prev + 1`), and `parent_hash == canonical_block_hash`.
+    pub fn commit_canonical_block(
+        &mut self,
+        frame: &CanonicalBlockFrame,
+        new_canonical: CanonicalStateReader,
+    ) -> Result<OverlayPin, ExExCoreError> {
+        let expected_block = self.pin.canonical_block_number.saturating_add(1);
+        if frame.header.chain != self.pin.chain
+            || frame.header.number != expected_block
+            || frame.header.parent_hash != self.pin.canonical_block_hash
+        {
+            return Err(ExExCoreError::OverlayPinContinuityMismatch {
+                chain: self.pin.chain,
+                expected_block,
+                observed_block: frame.header.number,
+                expected_parent: self.pin.canonical_block_hash,
+                observed_parent: frame.header.parent_hash,
+            });
+        }
+
+        // TMPO19-24: flush cached reads across OverlayPin transition.
+        self.canonical.clear_cache();
+        new_canonical.clear_cache();
+
+        let reorg_epoch = self.pin.reorg_epoch;
+        self.canonical = new_canonical;
+        self.preconf = None;
+        self.active_preconf_payload_id = None;
+        self.mempool = None;
+        self.pending_tx_hashes.clear();
+        self.pin = OverlayPin::from_block_frame(frame, reorg_epoch);
+        Ok(self.pin)
+    }
+
+    /// Ingests an Optimism 200 ms Flashblock or Arbitrum Fast Feed subblock delta into Layer 1 via
+    /// [`derive_subblock_overlay`], validating canonical parent hash continuity and contiguous
+    /// `(payload_id, index 0..10)` sequencing (`SPEC-14 §2.2 & §2.4`).
+    ///
+    /// On parent-hash mismatch, out-of-range index (`>= 10`), payload switch mid-block, or
+    /// non-contiguous index gap, returns [`PreconfApplyOutcome::Discontinuity`] carrying
+    /// [`DiagCode::W9152`] (`SentinelPreconfBaseMismatch`) and preserves Layer 0 uncorrupted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Simulation`] if local `evm2` derivation fails on transaction
+    /// execution or missing canonical state witnesses.
+    pub fn apply_preconf_subblock(
+        &mut self,
+        chain_sim: &ChainSimulator,
+        subblock: PreconfSubblock<'_>,
+        memory_limit_bytes: u64,
+    ) -> Result<PreconfApplyOutcome, ExExCoreError> {
+        if subblock.parent_block_hash != self.pin.canonical_block_hash {
+            tracing::warn!(
+                chain = %self.pin.chain,
+                expected_parent = %self.pin.canonical_block_hash,
+                observed_parent = %subblock.parent_block_hash,
+                preconf_index = subblock.preconf_index,
+                "[W9152] preconfirmation subblock parent hash mismatched Layer-0 canonical tip"
+            );
+            return Ok(PreconfApplyOutcome::Discontinuity {
+                code: DiagCode::W9152,
+                reason: format!(
+                    "preconf parent hash {} != Layer-0 canonical block hash {}",
+                    subblock.parent_block_hash, self.pin.canonical_block_hash
+                ),
+            });
+        }
+
+        if subblock.preconf_index >= MAX_PRECONF_SUBBLOCK_COUNT {
+            self.clear_preconf();
+            self.evict_pending_mempool();
+            return Ok(PreconfApplyOutcome::Discontinuity {
+                code: DiagCode::W9152,
+                reason: format!(
+                    "preconf_index {} exceeds max contiguous window 0..{MAX_PRECONF_SUBBLOCK_COUNT}",
+                    subblock.preconf_index
+                ),
+            });
+        }
+
+        if subblock.preconf_index == 0 {
+            let derived = derive_subblock_overlay(
+                chain_sim,
+                &self.canonical,
+                subblock.txs_raw_rlp,
+                memory_limit_bytes,
+            )?;
+            self.preconf = Some(derived);
+            self.active_preconf_payload_id = Some(subblock.payload_id);
+            self.pin.preconf_index = Some(0);
+            self.pin.effective_timestamp_ms = Some(subblock.timestamp_ms);
+            self.pin.effective_timestamp = subblock.timestamp_ms / 1_000;
+            self.evict_pending_mempool();
+            return Ok(PreconfApplyOutcome::Applied {
+                preconf_index: 0,
+                payload_id: subblock.payload_id,
+                tx_count: subblock.txs_raw_rlp.len(),
+            });
+        }
+
+        let expected_index = self.pin.preconf_index.and_then(|idx| idx.checked_add(1));
+        let payload_matches = self.active_preconf_payload_id == Some(subblock.payload_id);
+        if !payload_matches || expected_index != Some(subblock.preconf_index) {
+            let reason = format!(
+                "non-contiguous preconf subblock: expected payload {:?} index {:?}, got payload {} index {}",
+                self.active_preconf_payload_id,
+                expected_index,
+                subblock.payload_id,
+                subblock.preconf_index
+            );
+            tracing::warn!(
+                chain = %self.pin.chain,
+                reason = %reason,
+                "[W9152] invalidating Layer-1 preconf overlay on discontinuity"
+            );
+            self.clear_preconf();
+            self.evict_pending_mempool();
+            return Ok(PreconfApplyOutcome::Discontinuity {
+                code: DiagCode::W9152,
+                reason,
+            });
+        }
+
+        let derived = {
+            let base =
+                LayeredOverlayDb::with_layers(&self.canonical, self.preconf.as_ref(), None, None);
+            derive_subblock_overlay(chain_sim, &base, subblock.txs_raw_rlp, memory_limit_bytes)?
+        };
+        if let Some(existing) = self.preconf.as_mut() {
+            existing.merge_owned(derived);
+        } else {
+            self.preconf = Some(derived);
+        }
+        self.pin.preconf_index = Some(subblock.preconf_index);
+        self.pin.effective_timestamp_ms = Some(subblock.timestamp_ms);
+        self.pin.effective_timestamp = subblock.timestamp_ms / 1_000;
+        self.evict_pending_mempool();
+
+        Ok(PreconfApplyOutcome::Applied {
+            preconf_index: subblock.preconf_index,
+            payload_id: subblock.payload_id,
+            tx_count: subblock.txs_raw_rlp.len(),
+        })
+    }
+
+    /// Executes a pending mempool EIP-2718 transaction against the active 3-layer stack (`L2 -> L1
+    /// -> L0`). When `opts.commit_mode == ReplayCommitMode::Commit`, merges the resulting
+    /// [`CoWStateDelta`] into Layer 2 and records `tx_hash` in [`Self::pending_tx_hashes`]; when
+    /// `ReplayCommitMode::Discard`, runs strictly counterfactually without mutating Layer 2.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Simulation`] on transaction decode, validation, resource budget,
+    /// or canonical state read failures.
+    pub fn apply_pending_tx(
+        &mut self,
+        chain_sim: ChainSimulator,
+        tx_hash: B256,
+        raw_eip2718: &[u8],
+        sender_override: Option<Address>,
+        opts: ReplayOptions,
+    ) -> Result<ReplayTxOutcome, ExExCoreError> {
+        let outcome = {
+            let mut session = self.replay_session(chain_sim);
+            session.execute_raw_eip2718_tx(raw_eip2718, sender_override, opts)?
+        };
+        if matches!(opts.commit_mode, ReplayCommitMode::Commit) {
+            self.mempool
+                .get_or_insert_with(CoWStateDelta::new)
+                .merge(&outcome.state_delta);
+            self.pending_tx_hashes.push(tx_hash);
+        }
+        Ok(outcome)
+    }
+
+    /// Merges an already-computed pending mempool [`CoWStateDelta`] directly into Layer 2 and
+    /// tracks `tx_hash` for eviction on block seal or reorg.
+    pub fn apply_pending_delta(&mut self, tx_hash: B256, delta: CoWStateDelta) {
+        if let Some(existing) = self.mempool.as_mut() {
+            existing.merge_owned(delta);
+        } else {
+            self.mempool = Some(delta);
+        }
+        self.pending_tx_hashes.push(tx_hash);
+    }
+
+    /// Clears Layer 1 preconfirmation overlay state and resets `pin.preconf_index` to `None`.
+    pub fn clear_preconf(&mut self) {
+        self.preconf = None;
+        self.active_preconf_payload_id = None;
+        self.pin.preconf_index = None;
+    }
+
+    /// Evicts Layer 2 speculative pending mempool overlay state and clears tracked pending hashes.
+    pub fn evict_pending_mempool(&mut self) {
+        self.mempool = None;
+        self.pending_tx_hashes.clear();
+    }
+
+    /// Atomically handles a canonical chain reorg or revert (`SPEC-14 §2.4`):
+    /// 1. Validates `reverted_to.chain == self.pin.chain`.
+    /// 2. Flushes cached reads on old and new canonical backends (`TMPO19-24`).
+    /// 3. Discards Layer 1 preconfirmation and Layer 2 pending mempool overlays completely.
+    /// 4. Increments `reorg_epoch` monotonically and resets [`Self::pin`] to `reverted_to`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::OverlayPinContinuityMismatch`] (`E9003`) if `reverted_to.chain`
+    /// differs from the active stack's chain.
+    pub fn handle_reorg(
+        &mut self,
+        reverted_to: BlockRef,
+        effective_base_fee_wei: u128,
+        prevrandao: B256,
+        new_canonical: CanonicalStateReader,
+    ) -> Result<OverlayPin, ExExCoreError> {
+        if reverted_to.chain != self.pin.chain {
+            return Err(ExExCoreError::OverlayPinContinuityMismatch {
+                chain: self.pin.chain,
+                expected_block: self.pin.canonical_block_number,
+                observed_block: reverted_to.number,
+                expected_parent: self.pin.canonical_block_hash,
+                observed_parent: reverted_to.parent_hash,
+            });
+        }
+
+        // TMPO19-24: flush cached reads on both prior and replacement canonical readers.
+        self.canonical.clear_cache();
+        new_canonical.clear_cache();
+
+        let next_epoch = self.pin.reorg_epoch.saturating_add(1);
+        self.canonical = new_canonical;
+        self.preconf = None;
+        self.active_preconf_payload_id = None;
+        self.mempool = None;
+        self.pending_tx_hashes.clear();
+        self.pin =
+            OverlayPin::from_block_ref(reverted_to, effective_base_fee_wei, prevrandao, next_epoch);
+        Ok(self.pin)
+    }
+}
+
+impl SimStateRead for StateOverlayStack {
+    fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
+        self.layered_view().basic_account(address)
+    }
+
+    fn code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError> {
+        self.layered_view().code_by_hash(code_hash)
+    }
+
+    fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
+        self.layered_view().storage_at(address, slot)
+    }
+
+    fn block_hash(&self, number: u64) -> Result<B256, SimError> {
+        self.layered_view().block_hash(number)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use alloy_consensus::transaction::TxEip1559;
+    use alloy_consensus::{EthereumTxEnvelope, Signed, TxEip4844};
+    use alloy_eips::eip2718::Encodable2718;
+    use alloy_primitives::{Signature, TxKind, keccak256};
+    use hpm_sim::{
+        BaseL1FeeConfig, DEFAULT_SIM_MEMORY_LIMIT_BYTES, OfflineWitnessSnapshot,
+        SimulationBlockMode, WitnessMissPolicy,
+    };
+
+    use super::*;
+
+    fn sample_block(chain: Chain, number: u64, hash_byte: u8, parent_byte: u8) -> BlockRef {
+        BlockRef {
+            chain,
+            number,
+            hash: B256::repeat_byte(hash_byte),
+            parent_hash: B256::repeat_byte(parent_byte),
+            state_root: B256::repeat_byte(hash_byte.wrapping_add(0x40)),
+            timestamp: 1_793_901_700u64.saturating_add(number),
+        }
+    }
+
+    fn sample_frame(
+        chain: Chain,
+        number: u64,
+        hash_byte: u8,
+        parent_byte: u8,
+    ) -> CanonicalBlockFrame {
+        CanonicalBlockFrame {
+            header: sample_block(chain, number, hash_byte, parent_byte),
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: None,
+            prevrandao: B256::repeat_byte(0xAA),
+            timestamp_ms: Some(1_793_901_700_000u64.saturating_add(number.saturating_mul(1_000))),
+            transactions: Vec::new(),
+        }
+    }
+
+    fn dummy_signed_eip1559_tx(chain_id: u64, nonce: u64, to: Address, value: U256) -> Bytes {
+        let tx = TxEip1559 {
+            chain_id,
+            nonce,
+            gas_limit: 50_000,
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            to: TxKind::Call(to),
+            value,
+            access_list: alloy_eips::eip2930::AccessList::default(),
+            input: Bytes::new(),
+        };
+        let sig = Signature::new(U256::from(1u64), U256::from(2u64), false);
+        let env: EthereumTxEnvelope<TxEip4844> =
+            EthereumTxEnvelope::Eip1559(Signed::new_unchecked(tx, sig, B256::repeat_byte(0x55)));
+        Bytes::from(env.encoded_2718())
+    }
+
+    #[test]
+    fn three_layer_cow_precedence_and_tmpo19_deletion_shadowing() {
+        let addr_a = Address::repeat_byte(0x11);
+        let addr_deleted = Address::repeat_byte(0x22);
+        let slot_0 = U256::ZERO;
+        let slot_1 = U256::from(1u64);
+
+        let mut base = OfflineWitnessSnapshot::new();
+        base.insert_eoa(addr_a, U256::from(100u64), 1);
+        base.insert_storage(addr_a, slot_0, U256::from(10u64));
+        base.insert_storage(addr_a, slot_1, U256::from(20u64));
+        base.insert_eoa(addr_deleted, U256::from(500u64), 9);
+        base.insert_storage(addr_deleted, slot_0, U256::from(777u64));
+
+        let pin = OverlayPin::from_block_ref(
+            sample_block(Chain::EthereumMainnet, 10, 0x0A, 0x09),
+            1_000_000_000,
+            B256::ZERO,
+            0,
+        );
+        let mut stack = StateOverlayStack::new(
+            pin,
+            CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+                base,
+                WitnessMissPolicy::FailClosed,
+            )),
+        );
+
+        // Layer 1 overrides slot_0 and deletes addr_deleted.
+        let mut l1 = CoWStateDelta::new();
+        l1.insert_account(addr_a, SimAccountInfo::from_balance(U256::from(200u64)));
+        l1.insert_storage(addr_a, slot_0, U256::from(110u64));
+        l1.delete_account(addr_deleted);
+        stack.preconf = Some(l1);
+
+        // Layer 2 overrides balance and slot_0 further on top of Layer 1.
+        let mut l2 = CoWStateDelta::new();
+        l2.insert_account(addr_a, SimAccountInfo::from_balance(U256::from(300u64)));
+        l2.insert_storage(addr_a, slot_0, U256::from(220u64));
+        stack.apply_pending_delta(B256::repeat_byte(0x01), l2);
+
+        // Precedence: L2 -> L1 -> L0.
+        assert_eq!(
+            stack.basic_account(addr_a).unwrap().unwrap().balance,
+            U256::from(300u64)
+        );
+        assert_eq!(
+            stack.storage_at(addr_a, slot_0).unwrap(),
+            U256::from(220u64)
+        );
+        assert_eq!(stack.storage_at(addr_a, slot_1).unwrap(), U256::from(20u64));
+
+        // TMPO19-13/19: deletion in L1 shadows L0 to None and wipes storage to 0.
+        assert_eq!(stack.basic_account(addr_deleted).unwrap(), None);
+        assert_eq!(stack.storage_at(addr_deleted, slot_0).unwrap(), U256::ZERO);
+
+        // Evicting L2 reveals L1.
+        stack.evict_pending_mempool();
+        assert_eq!(stack.pending_tx_hashes().len(), 0);
+        assert_eq!(
+            stack.basic_account(addr_a).unwrap().unwrap().balance,
+            U256::from(200u64)
+        );
+        assert_eq!(
+            stack.storage_at(addr_a, slot_0).unwrap(),
+            U256::from(110u64)
+        );
+
+        // Clearing L1 reveals L0.
+        stack.clear_preconf();
+        assert_eq!(
+            stack.basic_account(addr_a).unwrap().unwrap().balance,
+            U256::from(100u64)
+        );
+        assert_eq!(stack.storage_at(addr_a, slot_0).unwrap(), U256::from(10u64));
+        assert_eq!(
+            stack.basic_account(addr_deleted).unwrap().unwrap().balance,
+            U256::from(500u64)
+        );
+    }
+
+    #[test]
+    fn mdbx_snapshot_handle_round_trip_enforces_tmpo19_13_24_29() {
+        let addr_contract = Address::repeat_byte(0x44);
+        let addr_missing = Address::repeat_byte(0x55);
+        let raw_code =
+            Bytes::from_static(&[0x60, 0x2A, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3]);
+        let code_hash = keccak256(&raw_code);
+        let expected_slot = U256::from(99u64);
+        let expected_bhash = B256::repeat_byte(0x77);
+
+        let (handle, rx) = MdbxSnapshotHandle::channel_pair(
+            Chain::Base,
+            1_000,
+            B256::repeat_byte(0xAA),
+            DEFAULT_STATE_CHANNEL_CAPACITY,
+        );
+
+        let worker = thread::spawn(move || {
+            let mut serve_count = 0usize;
+            while let Ok(req) = rx.recv() {
+                serve_count = serve_count.saturating_add(1);
+                match req {
+                    StateReadRequest::BasicAccount { address, reply } => {
+                        if address == addr_contract {
+                            let code = SimBytecode::from_stored(Bytes::clone(&raw_code));
+                            let _ = reply.send(Ok(Some(SimAccountInfo::new(
+                                U256::from(42u64),
+                                7,
+                                code_hash,
+                                Some(code),
+                            ))));
+                        } else {
+                            let _ = reply.send(Ok(None));
+                        }
+                    }
+                    StateReadRequest::CodeByHash {
+                        code_hash: req_hash,
+                        reply,
+                    } => {
+                        if req_hash == code_hash {
+                            let _ =
+                                reply.send(Ok(SimBytecode::from_stored(Bytes::clone(&raw_code))));
+                        } else {
+                            let _ = reply.send(Err(SimError::MissingWitness {
+                                key: format!("code_hash:{req_hash}"),
+                            }));
+                        }
+                    }
+                    StateReadRequest::StorageAt { reply, .. } => {
+                        let _ = reply.send(Ok(expected_slot));
+                    }
+                    StateReadRequest::BlockHash { reply, .. } => {
+                        let _ = reply.send(Ok(expected_bhash));
+                    }
+                }
+            }
+            serve_count
+        });
+
+        let reader = CanonicalStateReader::MdbxLocal(handle.share());
+
+        // TMPO19-29: basic_account returns code == None even if worker attached inline bytecode.
+        let acct = reader
+            .basic_account(addr_contract)
+            .unwrap()
+            .expect("present");
+        assert_eq!(acct.balance, U256::from(42u64));
+        assert_eq!(acct.nonce, 7);
+        assert!(acct.code.is_none());
+
+        // Code is already warm in cache (or fetched via code_by_hash).
+        let loaded_code = reader.code_by_hash(code_hash).unwrap();
+        assert_eq!(loaded_code.len(), 10);
+        assert!(reader.code_by_hash(KECCAK256_EMPTY).unwrap().is_empty());
+
+        // TMPO19-13/19: missing account returns Ok(None), never Ok(Some(empty)).
+        assert_eq!(reader.basic_account(addr_missing).unwrap(), None);
+        assert_eq!(
+            reader.storage_at(addr_contract, U256::ZERO).unwrap(),
+            expected_slot
+        );
+        assert_eq!(reader.block_hash(999).unwrap(), expected_bhash);
+
+        // Cached second reads do not hit the worker channel.
+        assert_eq!(
+            reader.storage_at(addr_contract, U256::ZERO).unwrap(),
+            expected_slot
+        );
+        // TMPO19-24: clear_cache forces a fresh read on next lookup.
+        reader.clear_cache();
+        assert_eq!(
+            reader.storage_at(addr_contract, U256::ZERO).unwrap(),
+            expected_slot
+        );
+
+        drop(reader);
+        drop(handle);
+        let served = worker.join().expect("worker exited cleanly");
+        assert_eq!(served, 5);
+    }
+
+    fn make_op_test_stack_and_sim() -> (StateOverlayStack, ChainSimulator, B256) {
+        let block_10 = sample_frame(Chain::Optimism, 10, 0x10, 0x09);
+        let pin_10 = OverlayPin::from_block_frame(&block_10, 0);
+        let base_db = OfflineWitnessDb::new(
+            OfflineWitnessSnapshot::new(),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        );
+        let stack = StateOverlayStack::new(pin_10, CanonicalStateReader::InMemoryFixture(base_db));
+        let sim = ChainSimulator::for_header(
+            block_10.to_snapshot_header(),
+            SimulationBlockMode::HypotheticalChildBlock {
+                next_block_number: 11,
+                next_timestamp: block_10.header.timestamp.saturating_add(2),
+                next_base_fee: Some(1_000_000_000),
+            },
+            Address::repeat_byte(0xCC),
+            BaseL1FeeConfig::zero(block_10.header.timestamp),
+        )
+        .expect("construct OP simulator");
+        (stack, sim, pin_10.canonical_block_hash)
+    }
+
+    #[test]
+    fn op_subblock_contiguous_and_parent_mismatch_w9152() {
+        let (mut stack, sim, parent_hash) = make_op_test_stack_and_sim();
+        let payload_a = B256::repeat_byte(0xA1);
+
+        // Wrong parent hash -> W9152 without creating Layer 1.
+        let bad_parent = stack
+            .apply_preconf_subblock(
+                &sim,
+                PreconfSubblock {
+                    parent_block_hash: B256::repeat_byte(0xFF),
+                    payload_id: payload_a,
+                    preconf_index: 0,
+                    timestamp_ms: 1_793_901_710_200,
+                    txs_raw_rlp: &[],
+                },
+                DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            )
+            .expect("apply bad parent");
+        assert!(matches!(
+            bad_parent,
+            PreconfApplyOutcome::Discontinuity {
+                code: DiagCode::W9152,
+                ..
+            }
+        ));
+        assert!(stack.preconf.is_none());
+
+        // Contiguous index 0 then index 1 succeed.
+        for (idx, ts) in [(0u32, 1_793_901_710_200u64), (1, 1_793_901_710_400)] {
+            let applied = stack
+                .apply_preconf_subblock(
+                    &sim,
+                    PreconfSubblock {
+                        parent_block_hash: parent_hash,
+                        payload_id: payload_a,
+                        preconf_index: idx,
+                        timestamp_ms: ts,
+                        txs_raw_rlp: &[],
+                    },
+                    DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+                )
+                .expect("apply contiguous subblock");
+            assert_eq!(
+                applied,
+                PreconfApplyOutcome::Applied {
+                    preconf_index: idx,
+                    payload_id: payload_a,
+                    tx_count: 0,
+                }
+            );
+            assert_eq!(stack.pin().preconf_index, Some(idx));
+        }
+    }
+
+    #[test]
+    fn op_subblock_gap_payload_switch_and_bounds_w9152() {
+        let (mut stack, sim, parent_hash) = make_op_test_stack_and_sim();
+        let (payload_a, payload_b) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB2));
+        let seed_zero = |st: &mut StateOverlayStack| {
+            let _ = st
+                .apply_preconf_subblock(
+                    &sim,
+                    PreconfSubblock {
+                        parent_block_hash: parent_hash,
+                        payload_id: payload_a,
+                        preconf_index: 0,
+                        timestamp_ms: 1_793_901_710_200,
+                        txs_raw_rlp: &[],
+                    },
+                    DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+                )
+                .expect("seed index 0");
+        };
+
+        // Gap (index 2 skipping 1) invalidates Layer 1 cleanly with W9152.
+        seed_zero(&mut stack);
+        let gap = stack
+            .apply_preconf_subblock(
+                &sim,
+                PreconfSubblock {
+                    parent_block_hash: parent_hash,
+                    payload_id: payload_a,
+                    preconf_index: 2,
+                    timestamp_ms: 1_793_901_710_600,
+                    txs_raw_rlp: &[],
+                },
+                DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            )
+            .expect("apply gap");
+        assert!(matches!(
+            gap,
+            PreconfApplyOutcome::Discontinuity {
+                code: DiagCode::W9152,
+                ..
+            }
+        ));
+        assert!(stack.preconf.is_none());
+        assert_eq!(stack.pin().preconf_index, None);
+
+        // Payload ID switch mid-block -> W9152.
+        seed_zero(&mut stack);
+        let switch = stack
+            .apply_preconf_subblock(
+                &sim,
+                PreconfSubblock {
+                    parent_block_hash: parent_hash,
+                    payload_id: payload_b,
+                    preconf_index: 1,
+                    timestamp_ms: 1_793_901_710_400,
+                    txs_raw_rlp: &[],
+                },
+                DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            )
+            .expect("apply switch");
+        assert!(matches!(
+            switch,
+            PreconfApplyOutcome::Discontinuity {
+                code: DiagCode::W9152,
+                ..
+            }
+        ));
+
+        // Out-of-range index >= 10 -> W9152.
+        let oor = stack
+            .apply_preconf_subblock(
+                &sim,
+                PreconfSubblock {
+                    parent_block_hash: parent_hash,
+                    payload_id: payload_a,
+                    preconf_index: MAX_PRECONF_SUBBLOCK_COUNT,
+                    timestamp_ms: 1_793_901_712_000,
+                    txs_raw_rlp: &[],
+                },
+                DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            )
+            .expect("apply oor");
+        assert!(matches!(
+            oor,
+            PreconfApplyOutcome::Discontinuity {
+                code: DiagCode::W9152,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn nitro_handle_disconnect_fails_closed_with_rpc_unavailable() {
+        let (handle, rx) = NitroStateHandle::channel_pair(
+            Chain::ArbitrumOne,
+            400_000_000,
+            B256::repeat_byte(0xAB),
+            4,
+        );
+        assert_eq!(handle.chain(), Chain::ArbitrumOne);
+        assert_eq!(handle.pinned_block_number(), 400_000_000);
+        assert_eq!(handle.pinned_block_hash(), B256::repeat_byte(0xAB));
+        drop(rx);
+
+        let reader = CanonicalStateReader::NitroLocalIpc(handle);
+        let err = reader
+            .basic_account(Address::repeat_byte(0x01))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SimError::RpcUnavailable {
+                chain: Chain::ArbitrumOne,
+                ..
+            }
+        ));
+        assert!(err.is_fatal());
+    }
+
+    #[test]
+    fn canonical_commit_continuity_e9003_and_reorg_flush() {
+        let chain = Chain::Optimism;
+        let block_10 = sample_frame(chain, 10, 0x10, 0x09);
+        let pin_10 = OverlayPin::from_block_frame(&block_10, 0);
+        let empty_reader = || {
+            CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+                OfflineWitnessSnapshot::new(),
+                WitnessMissPolicy::AllowEmptyAccountLookup,
+            ))
+        };
+        let mut stack = StateOverlayStack::new(pin_10, empty_reader());
+
+        // Commit canonical block 11 advances pin and clears L1/L2.
+        let block_11 = sample_frame(chain, 11, 0x11, 0x10);
+        let new_pin = stack
+            .commit_canonical_block(&block_11, empty_reader())
+            .expect("commit block 11");
+        assert_eq!(new_pin.canonical_block_number, 11);
+        assert_eq!(new_pin.reorg_epoch, 0);
+
+        // Continuity mismatch fails closed with E9003.
+        let bad_block_13 = sample_frame(chain, 13, 0x13, 0x12);
+        let cont_err = stack
+            .commit_canonical_block(&bad_block_13, empty_reader())
+            .unwrap_err();
+        assert_eq!(cont_err.diag_code(), DiagCode::E9003);
+
+        // Reorg increments reorg_epoch and flushes L1/L2 cleanly.
+        stack.apply_pending_delta(B256::repeat_byte(0xEE), CoWStateDelta::new());
+        assert_eq!(stack.pending_tx_hashes().len(), 1);
+        let reorg_pin = stack
+            .handle_reorg(
+                sample_block(chain, 9, 0x09, 0x08),
+                1_000_000_000,
+                B256::repeat_byte(0xDD),
+                empty_reader(),
+            )
+            .expect("handle reorg");
+        assert_eq!(reorg_pin.canonical_block_number, 9);
+        assert_eq!(reorg_pin.reorg_epoch, 1);
+        assert!(stack.preconf.is_none());
+        assert!(stack.mempool.is_none());
+        assert_eq!(stack.pending_tx_hashes().len(), 0);
+    }
+
+    #[test]
+    fn replay_session_and_apply_pending_tx_execute_over_layered_overlay() {
+        let sender = Address::repeat_byte(0xA1);
+        let recipient = Address::repeat_byte(0xB2);
+        let mut snap = OfflineWitnessSnapshot::new();
+        snap.insert_eoa(sender, U256::from(10_000_000_000_000_000_000u128), 0);
+        snap.insert_eoa(recipient, U256::ZERO, 0);
+
+        let frame = sample_frame(Chain::EthereumMainnet, 100, 0x10, 0x09);
+        let pin = OverlayPin::from_block_frame(&frame, 0);
+        let mut stack = StateOverlayStack::new(
+            pin,
+            CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+                snap,
+                WitnessMissPolicy::AllowEmptyAccountLookup,
+            )),
+        );
+
+        let sim = ChainSimulator::for_header(
+            frame.to_snapshot_header(),
+            SimulationBlockMode::HypotheticalChildBlock {
+                next_block_number: frame.header.number.saturating_add(1),
+                next_timestamp: frame.header.timestamp.saturating_add(12),
+                next_base_fee: Some(1_000_000_000),
+            },
+            Address::repeat_byte(0xCC),
+            BaseL1FeeConfig::zero(frame.header.timestamp),
+        )
+        .expect("construct mainnet simulator");
+
+        let raw_tx = dummy_signed_eip1559_tx(1, 0, recipient, U256::from(1_000u64));
+        let tx_hash = keccak256(&raw_tx);
+
+        // Counterfactual Discard mode leaves Layer 2 untouched.
+        let discard_out = stack
+            .apply_pending_tx(
+                sim.clone(),
+                tx_hash,
+                raw_tx.as_ref(),
+                Some(sender),
+                ReplayOptions::counterfactual(256, DEFAULT_SIM_MEMORY_LIMIT_BYTES),
+            )
+            .expect("counterfactual replay");
+        assert!(discard_out.is_success());
+        assert!(stack.mempool.is_none());
+        assert_eq!(
+            stack
+                .basic_account(recipient)
+                .expect("read recipient")
+                .expect("recipient present")
+                .balance,
+            U256::ZERO
+        );
+
+        // Commit mode records the transfer in Layer 2 without mutating Layer 0.
+        let commit_out = stack
+            .apply_pending_tx(
+                sim,
+                tx_hash,
+                raw_tx.as_ref(),
+                Some(sender),
+                ReplayOptions::candidate_screening(256, DEFAULT_SIM_MEMORY_LIMIT_BYTES),
+            )
+            .expect("commit replay");
+        assert!(commit_out.is_success());
+        assert_eq!(stack.pending_tx_hashes(), &[tx_hash]);
+        assert_eq!(
+            stack
+                .basic_account(recipient)
+                .expect("read recipient post-commit")
+                .expect("recipient present")
+                .balance,
+            U256::from(1_000u64)
+        );
+        assert_eq!(
+            stack
+                .canonical
+                .basic_account(recipient)
+                .expect("read canonical recipient")
+                .expect("canonical recipient present")
+                .balance,
+            U256::ZERO
+        );
+    }
+}

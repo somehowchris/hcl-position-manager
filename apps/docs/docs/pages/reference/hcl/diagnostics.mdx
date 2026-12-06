@@ -113,6 +113,45 @@ Machine-readable registry: <StaticAssetLink path="/schemas/diagnostics.json">`/s
 | `E8010` | Execution or async-boundary approval rejected or expired. |
 | `E8020` | Nonce lease conflict on sender domain. |
 
+## ExEx Live Protection & Indexing
+
+| Code | Summary |
+| :--- | :--- |
+| `E9001` | ExEx WAL or durable checkpoint is corrupt or unreadable. |
+| `E9002` | Canonical chain reorganization depth exceeded retained ExEx undo history. |
+| `E9003` | Canonical block parent hash or height does not continue the pinned overlay state. |
+| `E9004` | Arbitrum Nitro sequencer feed sequence gap or transport disconnect detected. |
+| `E9005` | ExEx durable FinishedHeight watermark stalled behind the chain tip. |
+| `E9006` | Arbitrum Nitro sequencer feed message failed signature verification. |
+| `E9007` | ExEx local IPC frame failed magic, CRC32C, or rkyv bytecheck validation. |
+| `E9100` | Protection policy weakens or violates the strategy risk mandate. |
+| `E9101` | Protection policy basis-point threshold or safety multiplier is out of bounds. |
+| `E9102` | Protection policy exit recipient is neither the holder nor an allowed mandate recipient. |
+| `E9110` | No valid hot exit route or unwind plan is available for the triggered position. |
+| `E9111` | Unconfirmed threat transaction failed Layer-1 anti-bait credibility verification. |
+| `E9112` | Rolling 24-hour protection cost budget exhausted; automated exits paused. |
+| `E9120` | ONNX inference sidecar returned a protocol or transport error. |
+| `E9121` | ONNX model SHA-256 digest or golden-vector self-test mismatched manifest pin. |
+| `E9122` | ONNX sidecar verdict probabilities are malformed or do not sum to 10,000 bps. |
+| `E9130` | Guardian execution IPC peer credentials, HMAC authentication, or intent sequence check failed. |
+| `W9150` | Protection trigger fired in shadow mode; logged without dispatching execution. |
+| `W9151` | ONNX inference sidecar unavailable or timed out; degraded to deterministic mode. |
+| `W9152` | Preconfirmation subblock parent hash mismatched canonical Layer-0 tip; discarded. |
+| `W9153` | Sentinel watchlist revision is not yet acknowledged by the ExEx indexer. |
+| `W9154` | Sentinel speculative simulation queue saturated; oldest lower-priority candidate dropped. |
+| `W9155` | ONNX verdict uncertainty exceeded threshold; forced to alert-only handling. |
+| `E9201` | Direct storage-slot decoder drifted from local REVM view check; switched to Tier-B fallback. |
+| `E9202` | Required Channel-3 selective REVM deep-call trace failed on a watched target. |
+| `E9203` | Protocol factory creation log payload could not be decoded cleanly. |
+| `E9204` | Required auxiliary undo delta is missing for a committed block in the ExEx journal. |
+| `E9205` | Candidate PoolSnapshot v8 failed pre-publication invariant validation. |
+| `E9206` | Bootstrap snapshot block hash or state root mismatched the local execution node. |
+| `E9207` | Critical bridge pause, ISM change, ARM curse, or disputed root anomaly detected. |
+| `W9250` | Newly deployed contract matched heuristic pool fingerprint and was quarantined from active routing. |
+| `W9251` | Channel-3 selective REVM trace budget exceeded; trimmed lower-priority traces while retaining exact post-block state. |
+| `W9252` | Slow ExEx IPC subscriber lagged on lane 1; intermediate snapshot notifications coalesced. |
+| `W9253` | Local node lacks historical receipts for cold start; fell back to local eRPC bootstrap. |
+
 ## Schema 2.0.0
 
 <StatusPill kind="roadmap" label="Schema 2.0.0, rolling out in DS-1 to DS-4b" />

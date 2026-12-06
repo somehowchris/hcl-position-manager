@@ -66,6 +66,29 @@ jobs:
       - name: Run Atomic Strategies Standalone Example Tests
         run: cargo nextest run --manifest-path examples/atomic-strategies/Cargo.toml --locked
 
+  onnx-sidecar:
+    name: ONNX Inference Sidecar (tract-onnx, Standalone Workspace)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: integrations/hpm-onnx-sidecar
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: integrations/hpm-onnx-sidecar
+      - name: Check Sidecar Rust Formatting
+        run: cargo fmt --check
+      - name: Run Strict Clippy on Sidecar (Zero Warnings)
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Run Sidecar Unit & Live UDS E2E Tests
+        run: cargo test --locked
+      - name: Enforce Strict <2ms UDS Latency Budget (Release)
+        run: cargo test --release --locked --test sidecar_e2e live_uds_tier_a_and_tier_b_latency_under_2ms
+
   workspace-invariants:
     name: Xtask & Dependency Stack Invariants
     runs-on: ubuntu-latest
@@ -83,6 +106,8 @@ jobs:
         run: cargo run --locked -p xtask -- verify-contracts
       - name: Verify Content-Addressed HCL Protocol Modules (ADR-025)
         run: cargo run --locked -p xtask -- verify-protocols
+      - name: Verify Pinned ONNX Sentinel Models & Golden Vectors (SPEC-14)
+        run: cargo run --locked -p xtask -- verify-models
       - name: Verify Protocol Module SHA-256 Pins Are Current (xtask protocols pin --check)
         run: cargo run --locked -p xtask -- protocols pin --check
       - name: Verify the Base EVM Rev Equals base-anvil's BASE_NODE_COMMIT (D4)
@@ -101,17 +126,17 @@ jobs:
             git status --short -- fixtures/ui/ >&2
             exit 1
           fi
-      - name: Assert Zero Duplicate EVM Crates & Zero secp256k1/op-revm
+      - name: Assert Zero Duplicate EVM Crates & Zero secp256k1/op-revm/gmp-mpfr-sys
         run: |
           set -euo pipefail
           if cargo tree -e all --locked --target all --prefix none --format '{p}' \
-            | grep -E '^(secp256k1|op-revm) '; then
-            echo "ERROR: Forbidden crate (secp256k1 or op-revm) found in dependency graph!" >&2
+            | grep -E '^(secp256k1|op-revm|gmp-mpfr-sys) '; then
+            echo "ERROR: Forbidden crate (secp256k1, op-revm, or gmp-mpfr-sys) found in dependency graph!" >&2
             exit 1
           fi
           DUP_EVM="$(cargo tree -d -e normal --locked --depth 0 --prefix none --format '{p}' \
             | sort -u | awk '{print $1}' | uniq -d \
-            | grep -E '^(alloy-primitives|ruint|revm[a-z-]*|alloy-evm)$' || true)"
+            | grep -E '^(alloy-primitives|ruint|revm[a-z-]*|alloy-evm|evm2[a-z-]*)$' || true)"
           if [ -n "${DUP_EVM}" ]; then
             echo "ERROR: Duplicate EVM crate versions detected:" >&2
             echo "${DUP_EVM}" >&2

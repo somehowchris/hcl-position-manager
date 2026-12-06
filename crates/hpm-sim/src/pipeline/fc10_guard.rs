@@ -4,24 +4,21 @@
 
 use std::collections::BTreeSet;
 
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use alloy_sol_types::SolCall;
 use hpm_domain::{AssetId, ProtocolArchetype};
 use hpm_execution_ir::{LoweredBundle, LoweredPayload, PostConditionCommitment};
 use hpm_kernel::{BPS_DENOMINATOR, Rounding, checked_mul_div_u256};
 use hpm_registry::ContractRegistry;
-use revm::DatabaseRef;
-use revm::database::CacheDB;
 
-use super::balanceOfCall;
 use super::execute::extract_selector;
-use super::observe::{ObservedStates, static_view_u256};
+use super::observe::{L0ObservationCache, LazyPreViewSession, ObservedStates};
 use super::report::{EconomicsInput, EffectiveOutcome};
 use super::request::{
     PostConditionEnforcement, ProtocolHealthProbe, SimulationRequest, TrackedBalanceQuery,
 };
 use crate::chain_rules::ChainSimulator;
-use crate::db::SimBackendDb;
+use crate::db::SimStateRead;
 use crate::inspector::{CallFrame, CallFrameKind, HpmInspector};
 
 /// Exact canonical Solidity ABI definitions for `contracts/src/HpmPostConditionGuard.sol:114-286`
@@ -453,40 +450,37 @@ fn collect_valid_preceding_snapshots(
     let Some(preceding) = call_frames.get(..guard_pos) else {
         return valid_snapshots;
     };
-    for (idx, frame) in preceding.iter().enumerate() {
-        if !frame.committed
-            || frame.kind != CallFrameKind::Call
-            || frame.target != guard_address
-            || frame.bytecode_address != guard_address
-            || frame.codehash != trusted_guard_hash
-            || frame.caller != guard_frame.caller
+    // Single O(F) forward pass: `max_mutated_depth` tracks the maximum depth of any committed
+    // non-guard state-changing frame seen strictly earlier in `preceding`. An earlier mutating
+    // frame has `earlier.depth >= frame.depth` iff `max_mutated_depth >= Some(frame.depth)`
+    // (enclosing ancestors at strictly lower depth remain permitted).
+    let mut max_mutated_depth: Option<u32> = None;
+    for frame in preceding {
+        let is_matching_snapshot = frame.committed
+            && frame.kind == CallFrameKind::Call
+            && frame.target == guard_address
+            && frame.bytecode_address == guard_address
+            && frame.codehash == trusted_guard_hash
+            && frame.caller == guard_frame.caller
+            && extract_selector(frame.input.as_ref())
+                == Some(guard_abi::snapshotBalancesCall::SELECTOR);
+        if is_matching_snapshot
+            && let Ok(call) = guard_abi::snapshotBalancesCall::abi_decode(frame.input.as_ref())
         {
-            continue;
-        }
-        if extract_selector(frame.input.as_ref()) != Some(guard_abi::snapshotBalancesCall::SELECTOR)
-        {
-            continue;
-        }
-        let Ok(call) = guard_abi::snapshotBalancesCall::abi_decode(frame.input.as_ref()) else {
-            continue;
-        };
-        // Ensure no committed non-guard state-changing sibling ran before this snapshotBalances
-        // frame (enclosing ancestors at lower depth are permitted). If a caller re-snapshots after
-        // a state mutation, it overwrites the batch-start transient slot, so invalidate that pair!
-        let mutated_before = preceding.get(..idx).into_iter().flatten().any(|earlier| {
-            earlier.committed
-                && earlier.depth >= frame.depth
-                && earlier.target != guard_address
-                && !earlier.kind.is_read_only()
-        });
-        if mutated_before {
-            for token in call.tokens {
-                valid_snapshots.remove(&(token, call.account));
+            let mutated_before = max_mutated_depth.is_some_and(|max_d| max_d >= frame.depth);
+            if mutated_before {
+                for token in call.tokens {
+                    valid_snapshots.remove(&(token, call.account));
+                }
+            } else {
+                for token in call.tokens {
+                    valid_snapshots.insert((token, call.account));
+                }
             }
-            continue;
         }
-        for token in call.tokens {
-            valid_snapshots.insert((token, call.account));
+        if frame.committed && frame.target != guard_address && !frame.kind.is_read_only() {
+            max_mutated_depth =
+                Some(max_mutated_depth.map_or(frame.depth, |prev| prev.max(frame.depth)));
         }
     }
     valid_snapshots
@@ -497,6 +491,7 @@ fn verify_guard_frame_calldata(
     guard_frame: &CallFrame,
     trusted_guard_hash: B256,
     input: &EconomicsInput<'_>,
+    pre_views: &mut LazyPreViewSession<'_>,
     pc: &PostConditionCommitment,
     failures: &mut Vec<String>,
 ) {
@@ -594,16 +589,19 @@ fn verify_guard_frame_calldata(
         &valid_snapshots,
         req,
         input.chain_sim,
-        input.pre_overlay,
+        pre_views,
         input.observed,
+        input.l0_cache,
         failures,
     );
 }
 
 fn lookup_pre_execution_balance(
     chain_sim: &ChainSimulator,
-    pre_overlay: &CacheDB<SimBackendDb>,
+    block_hash: B256,
+    pre_views: &mut LazyPreViewSession<'_>,
     observed: &ObservedStates,
+    l0_cache: Option<&L0ObservationCache>,
     account: Address,
     asset: AssetId,
 ) -> Result<U256, String> {
@@ -612,33 +610,52 @@ fn lookup_pre_execution_balance(
             if let Some(&bal) = observed.pre.eth.get(&account) {
                 return Ok(bal);
             }
-            pre_overlay
-                .basic_ref(account)
+            if let Some(cache) = l0_cache
+                && let Some(cached) = cache.get_native_eth(block_hash, account)
+            {
+                return Ok(cached);
+            }
+            let bal = pre_views
+                .backend()
+                .basic_account(account)
                 .map(|opt| opt.map_or(U256::ZERO, |info| info.balance))
-                .map_err(|e| format!("pre-state native balance lookup failed for {account}: {e}"))
+                .map_err(|e| {
+                    format!("pre-state native balance lookup failed for {account}: {e}")
+                })?;
+            if let Some(cache) = l0_cache {
+                cache.insert_native_eth(block_hash, account, bal);
+            }
+            Ok(bal)
         }
         hpm_domain::AssetKind::Erc20(token) => {
             let query = TrackedBalanceQuery { account, token };
             if let Some(&bal) = observed.pre.erc20.get(&query) {
                 return Ok(bal);
             }
-            let calldata = balanceOfCall { account }.abi_encode();
-            static_view_u256(chain_sim, pre_overlay, token, &calldata).map_err(|e| {
-                format!("pre-state ERC-20 balanceOf failed for ({account}, {token}): {e}")
-            })
+            pre_views
+                .observe_pre_erc20_balance(chain_sim, block_hash, query, l0_cache)
+                .map_err(|e| {
+                    format!("pre-state ERC-20 balanceOf failed for ({account}, {token}): {e}")
+                })
         }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal FC-10 helper reconciling expected outputs and health probes against decoded guard calls"
+)]
 fn verify_guard_coverage(
     decoded: &DecodedGuardCall,
     valid_snapshots: &BTreeSet<(Address, Address)>,
     req: &SimulationRequest<'_>,
     chain_sim: &ChainSimulator,
-    pre_overlay: &CacheDB<SimBackendDb>,
+    pre_views: &mut LazyPreViewSession<'_>,
     observed: &ObservedStates,
+    l0_cache: Option<&L0ObservationCache>,
     failures: &mut Vec<String>,
 ) {
+    let block_hash = req.header.block_hash;
     let slip_num = U256::from(BPS_DENOMINATOR.saturating_sub(req.mandate.max_slippage_bps.raw()));
     let bps_den = U256::from(BPS_DENOMINATOR);
     for exp in &req.expected_outputs {
@@ -652,8 +669,10 @@ fn verify_guard_coverage(
         .map_or(U256::MAX, U256::from_limbs);
         let pre_balance = match lookup_pre_execution_balance(
             chain_sim,
-            pre_overlay,
+            block_hash,
+            pre_views,
             observed,
+            l0_cache,
             exp.recipient,
             exp.asset,
         ) {
@@ -842,7 +861,7 @@ fn resolve_trusted_guard_codehash(
             entry.archetype == ProtocolArchetype::PostConditionGuard
                 && entry.proxy_kind == hpm_registry::ProxyKind::None
                 && !entry.codehash.is_zero()
-                && entry.codehash != revm::primitives::KECCAK_EMPTY
+                && entry.codehash != KECCAK256_EMPTY
         })
         .map_or(CANONICAL_HPM_POST_CONDITION_GUARD_CODEHASH, |entry| {
             entry.codehash
@@ -851,6 +870,7 @@ fn resolve_trusted_guard_codehash(
 
 pub(super) fn verify_mandatory_postcondition_guard(
     input: &EconomicsInput<'_>,
+    pre_views: &mut LazyPreViewSession<'_>,
     outcome: EffectiveOutcome,
 ) -> Vec<String> {
     let bundle = input.bundle;
@@ -918,6 +938,7 @@ pub(super) fn verify_mandatory_postcondition_guard(
     if outcome == EffectiveOutcome::Succeeded {
         verify_executed_guard_frame(
             input,
+            pre_views,
             pc,
             trusted_guard_hash,
             expected_guard_hash,
@@ -930,6 +951,7 @@ pub(super) fn verify_mandatory_postcondition_guard(
 
 fn verify_executed_guard_frame(
     input: &EconomicsInput<'_>,
+    pre_views: &mut LazyPreViewSession<'_>,
     pc: &PostConditionCommitment,
     trusted_guard_hash: B256,
     expected_guard_hash: Option<B256>,
@@ -957,6 +979,7 @@ fn verify_executed_guard_frame(
                     guard_frame,
                     trusted_guard_hash,
                     input,
+                    pre_views,
                     pc,
                     failures,
                 );
@@ -1095,5 +1118,143 @@ source_repo = "test"
                 guard.id
             );
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum TestFrameCommit {
+        Committed,
+        Reverted,
+    }
+
+    fn make_test_frame(
+        depth: u32,
+        kind: crate::inspector::CallFrameKind,
+        caller: Address,
+        target: Address,
+        codehash: B256,
+        input: Vec<u8>,
+        status: TestFrameCommit,
+    ) -> crate::inspector::CallFrame {
+        let committed = matches!(status, TestFrameCommit::Committed);
+        crate::inspector::CallFrame {
+            depth,
+            kind,
+            caller,
+            target,
+            bytecode_address: target,
+            codehash,
+            value: alloy_primitives::U256::ZERO,
+            gas_limit: 100_000,
+            gas_used: 10_000,
+            input: alloy_primitives::Bytes::from(input),
+            output: alloy_primitives::Bytes::new(),
+            succeeded: committed,
+            committed,
+        }
+    }
+
+    #[test]
+    fn linear_preceding_snapshot_invalidation_matches_depth_semantics() {
+        use alloy_sol_types::SolCall;
+
+        use super::{collect_valid_preceding_snapshots, guard_abi};
+        use crate::inspector::CallFrameKind;
+
+        let batcher = address!("0x3000000000000000000000000000000000000003");
+        let account = address!("0x4000000000000000000000000000000000000004");
+        let token_a = address!("0x5000000000000000000000000000000000000005");
+        let token_b = address!("0x6000000000000000000000000000000000000006");
+        let pool = address!("0x7000000000000000000000000000000000000007");
+
+        let snap_a_b = guard_abi::snapshotBalancesCall {
+            account,
+            tokens: vec![token_a, token_b],
+        }
+        .abi_encode();
+        let resnap_b = guard_abi::snapshotBalancesCall {
+            account,
+            tokens: vec![token_b],
+        }
+        .abi_encode();
+
+        let frames = vec![
+            make_test_frame(
+                0,
+                CallFrameKind::Call,
+                account,
+                batcher,
+                LOOKALIKE_HASH,
+                vec![],
+                TestFrameCommit::Committed,
+            ),
+            make_test_frame(
+                1,
+                CallFrameKind::StaticCall,
+                batcher,
+                pool,
+                LOOKALIKE_HASH,
+                vec![],
+                TestFrameCommit::Committed,
+            ),
+            make_test_frame(
+                1,
+                CallFrameKind::Call,
+                batcher,
+                pool,
+                LOOKALIKE_HASH,
+                vec![],
+                TestFrameCommit::Reverted,
+            ),
+            make_test_frame(
+                1,
+                CallFrameKind::Call,
+                batcher,
+                GUARD,
+                GUARD_HASH,
+                snap_a_b,
+                TestFrameCommit::Committed,
+            ),
+            make_test_frame(
+                1,
+                CallFrameKind::Call,
+                batcher,
+                pool,
+                LOOKALIKE_HASH,
+                vec![],
+                TestFrameCommit::Committed,
+            ),
+            make_test_frame(
+                2,
+                CallFrameKind::Call,
+                pool,
+                token_a,
+                LOOKALIKE_HASH,
+                vec![],
+                TestFrameCommit::Committed,
+            ),
+            make_test_frame(
+                1,
+                CallFrameKind::Call,
+                batcher,
+                GUARD,
+                GUARD_HASH,
+                resnap_b,
+                TestFrameCommit::Committed,
+            ),
+            make_test_frame(
+                1,
+                CallFrameKind::Call,
+                batcher,
+                GUARD,
+                GUARD_HASH,
+                vec![],
+                TestFrameCommit::Committed,
+            ),
+        ];
+
+        let guard_frame = frames.get(7).expect("guard frame");
+        let valid = collect_valid_preceding_snapshots(&frames, 7, guard_frame, GUARD, GUARD_HASH);
+        assert!(valid.contains(&(token_a, account)));
+        assert!(!valid.contains(&(token_b, account)));
     }
 }

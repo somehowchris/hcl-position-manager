@@ -1720,6 +1720,9 @@ impl Round {
             calls: &self.calls,
             call_shapes: &self.call_shapes,
             swap_batches: &self.swaps,
+            order: &[],
+            swap_context: None,
+            atomic: None,
             deadline: DEADLINE,
             first_nonce: self.first_nonce,
             mandate_hash: B256::repeat_byte(0x3a),
@@ -2046,7 +2049,7 @@ fn eoa_cancel_is_a_zero_value_self_send_at_the_nonce() {
 }
 
 #[test]
-fn eoa_safe_stacks_and_swap_batches_are_unsupported() {
+fn round_rejects_missing_safe_authorization_and_unordered_swaps() {
     let call = bound_call(
         0,
         DISTRIBUTOR,
@@ -2062,7 +2065,7 @@ fn eoa_safe_stacks_and_swap_batches_are_unsupported() {
         Err(RoundLoweringError::UnsupportedLayering(
             Layering::SafeHolder
         )),
-        "Safe lowering lands with DS-2a"
+        "Safe requires verified batch authorization"
     );
     assert_eq!(
         refused.map_err(|e| e.diag_code()).err(),
@@ -2095,13 +2098,13 @@ fn eoa_safe_stacks_and_swap_batches_are_unsupported() {
     let refused = lower_round(&round.request());
     assert_eq!(
         refused,
-        Err(RoundLoweringError::SwapBatchesReserved),
-        "swap batches land with DS-3"
+        Err(RoundLoweringError::InvalidUnitOrder),
+        "mixed units require explicit binder order"
     );
     assert_eq!(
         refused.map_err(|e| e.diag_code()).err(),
-        Some(DiagCode::E1212),
-        "E1212"
+        Some(DiagCode::E8103),
+        "E8103"
     );
 }
 
@@ -2918,4 +2921,321 @@ fn consumed_under_rejects_u256_overflow_and_unlimited_approvals() {
         Some(Unenforceable::Vacuous),
         "U256::MAX unlimited approval must be unconditionally refused"
     );
+}
+
+mod routed_round {
+    use super::*;
+    use hpm_execution_ir::model::{
+        CommandBatchSpec, CommandField, CommandLayout, LegKind, PoolKindSlug, SwapLegSpec,
+    };
+    use hpm_lowering::swap_batch::selector_of;
+    use hpm_lowering::{AtomicRoundContext, RoundSwapContext, RoundUnit, assertDeadlineCall};
+
+    const GUARD: Address = Address::repeat_byte(0x9a);
+    const MULTISEND: Address = Address::repeat_byte(0x9b);
+
+    sol! {
+        function execute(bytes commands, bytes[] inputs, uint256 deadline);
+        function aggregate3((address,bool,bytes)[] calls);
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "the fixture uses a valid pool-kind literal"
+    )]
+    fn swap_batch(holder: Address) -> SwapBatchSpec {
+        let pool_kind = PoolKindSlug::new("aero_cl").expect("valid test slug");
+        SwapBatchSpec {
+            venue: VenueSpec {
+                name: "metarouter".to_owned(),
+                chain: Chain::Base,
+                pool_kinds: vec![pool_kind.clone()],
+                kind: VenueKind::CommandBatch(CommandBatchSpec {
+                    target: ROUTER,
+                    selector: executeCall::SELECTOR,
+                    forbidden_flags: 0x80,
+                    exact_in: BTreeMap::from([(
+                        pool_kind.clone(),
+                        CommandLayout {
+                            id: 0,
+                            input: "(address[],address,(uint8,uint256),bool,uint256,address)"
+                                .to_owned(),
+                            fields: vec![
+                                CommandField::Pools,
+                                CommandField::TokenIn,
+                                CommandField::AmountSpend,
+                                CommandField::PayerIsUser,
+                                CommandField::MinOut,
+                                CommandField::Recipient,
+                            ],
+                        },
+                    )]),
+                    balance_check: CommandLayout {
+                        id: 14,
+                        input: "(address,address,uint256)".to_owned(),
+                        fields: vec![
+                            CommandField::Asset,
+                            CommandField::Owner,
+                            CommandField::MinBalance,
+                        ],
+                    },
+                    wrap_native: None,
+                }),
+                eligibility: None,
+                twap: None,
+                fee_cap: None,
+            },
+            holder,
+            legs: vec![SwapLegSpec {
+                kind: LegKind::Pool {
+                    pool_kind,
+                    pools: vec![POOL],
+                },
+                token_in: erc20(TOKEN),
+                token_out: erc20(RECEIPT),
+                amount_in: U256::from(30u64),
+                min_out: U256::from(29u64),
+            }],
+            checks: vec![BalanceCheckSpec {
+                asset: erc20(RECEIPT),
+                owner: holder,
+                min_balance: U256::from(35u64),
+            }],
+            deadline: DEADLINE,
+        }
+    }
+
+    const fn pin(address: Address, selectors: Vec<[u8; 4]>) -> SealedCodePin {
+        SealedCodePin {
+            address,
+            expected_runtime_codehash: B256::repeat_byte(0x57),
+            invoked_selectors: selectors,
+            proxy: SealedProxyExpectation::None,
+        }
+    }
+
+    fn ext_pins() -> BTreeMap<Address, CodeIdentity> {
+        BTreeMap::from([(ROUTER, manifest("aero_metarouter_base"))])
+    }
+
+    const fn context<'a>(
+        pins: &'a BTreeMap<Address, CodeIdentity>,
+        pre: &'a BTreeMap<(u16, AssetId), U256>,
+        intents: &'a BTreeMap<u16, Vec<IntentIndex>>,
+    ) -> RoundSwapContext<'a> {
+        RoundSwapContext {
+            code_pins: pins,
+            pre_balances: pre,
+            intents,
+        }
+    }
+
+    fn mixed_round(stack: AccountStack, following_bounds: Vec<DeclaredBound>) -> Round {
+        let mut round = Round::new(
+            vec![
+                approve_call(0, TOKEN, ROUTER, 30, TokenStandard::Erc20),
+                bound_call(
+                    1,
+                    DISTRIBUTOR,
+                    pokeCall {}.abi_encode(),
+                    following_bounds,
+                    observed(),
+                ),
+            ],
+            YieldClassMap::default(),
+        );
+        round.swaps.push(swap_batch(stack.holder()));
+        round.stack = stack;
+        round
+    }
+
+    const ORDER: [RoundUnit; 3] = [
+        RoundUnit::Call(0),
+        RoundUnit::SwapBatch(0),
+        RoundUnit::Call(1),
+    ];
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test assertions verify the sealed outputs"
+    )]
+    fn mixed_eoa_round_follows_binder_order_and_rejects_bad_floor() -> Result<(), RoundLoweringError>
+    {
+        let round = mixed_round(eoa(), Vec::new());
+        let pins = ext_pins();
+        let pre = BTreeMap::from([((0, erc20(RECEIPT)), U256::from(6u64))]);
+        let intents = BTreeMap::from([(0, vec![IntentIndex(100), IntentIndex(101)])]);
+        let req = RoundLoweringRequest {
+            order: &ORDER,
+            swap_context: Some(context(&pins, &pre, &intents)),
+            ..round.request()
+        };
+        let LoweredRound::Eoa(execs) = lower_round(&req)? else {
+            return Err(RoundLoweringError::InvalidUnitOrder);
+        };
+        assert_eq!(
+            execs
+                .iter()
+                .filter_map(eoa_of)
+                .map(|tx| tx.to)
+                .collect::<Vec<_>>(),
+            [TOKEN, ROUTER, DISTRIBUTOR]
+        );
+        let swap = execs.get(1).ok_or(RoundLoweringError::InvalidUnitOrder)?;
+        assert_eq!(swap.intents, [IntentIndex(100), IntentIndex(101)]);
+        assert!(swap.bounds.iter().any(|bound| matches!(
+            bound.mode,
+            EnforcementMode::NativeCheck {
+                call: 1,
+                command: 1
+            }
+        )));
+        let tx = eoa_of(swap).ok_or(RoundLoweringError::InvalidUnitOrder)?;
+        let commands = executeCall::abi_decode_validate(&tx.data)
+            .map_err(|_| RoundLoweringError::InvalidUnitOrder)?;
+        assert_eq!(commands.commands.as_ref(), &[0, 14]);
+        assert_eq!(commands.deadline, U256::from(DEADLINE));
+        assert_eq!(tx.nonce, FIRST_NONCE.saturating_add(1));
+
+        let higher = BTreeMap::from([((0, erc20(RECEIPT)), U256::from(7u64))]);
+        let bad_req = RoundLoweringRequest {
+            swap_context: Some(context(&pins, &higher, &intents)),
+            ..req
+        };
+        assert!(matches!(
+            lower_round(&bad_req),
+            Err(RoundLoweringError::UnenforceableBound {
+                reason: Unenforceable::FloorBelowBound,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test assertions verify the sealed outputs"
+    )]
+    fn mixed_safe_round_checks_non_native_bounds_between_ordered_calls()
+    -> Result<(), RoundLoweringError> {
+        let round = mixed_round(
+            safe(),
+            vec![min_received(
+                REWARD,
+                5,
+                YieldClass::Market,
+                BoundSource::None,
+            )],
+        );
+        let pins = ext_pins();
+        let pre = BTreeMap::from([((0, erc20(RECEIPT)), U256::from(6u64))]);
+        let intents = BTreeMap::from([(0, vec![IntentIndex(100)])]);
+        let guard = pin(
+            GUARD,
+            vec![
+                assertDeadlineCall::SELECTOR,
+                selector_of("snapshotBalances(address,address[])"),
+                selector_of(
+                    "assertSnapshotPostConditions((uint256,(address,bytes32)[],(address,bytes32,bytes4,address,bytes32,bytes32)[],(address,bytes4,bytes32)[],(address,address,uint256)[],(address,address,uint256)[],(address,address,uint256,uint256)[],(address,address,address)[],(address,address,uint256,uint256)[],(address,address,uint256,uint256)[],(address,address,uint256)[]))",
+                ),
+            ],
+        );
+        let multisend = pin(MULTISEND, vec![selector_of("multiSend(bytes)")]);
+        let req = RoundLoweringRequest {
+            order: &ORDER,
+            swap_context: Some(context(&pins, &pre, &intents)),
+            atomic: Some(AtomicRoundContext::Safe {
+                multisend: &multisend,
+                guard: &guard,
+            }),
+            ..round.request()
+        };
+        let LoweredRound::Safe(exec) = lower_round(&req)? else {
+            return Err(RoundLoweringError::InvalidUnitOrder);
+        };
+        let Envelope::Safe(safe) = &exec.envelope else {
+            return Err(RoundLoweringError::InvalidUnitOrder);
+        };
+        assert_eq!(
+            safe.inner.iter().map(|c| c.to).collect::<Vec<_>>(),
+            [TOKEN, ROUTER, GUARD, DISTRIBUTOR, GUARD, GUARD]
+        );
+        assert_ne!(safe.safe_tx_hash, B256::ZERO);
+        assert!(exec.bounds.iter().any(|bound| matches!(
+            bound.mode,
+            EnforcementMode::BatchGuard {
+                guard_call: 4,
+                check: GuardCheckRef {
+                    section: GuardSection::SnapshotBalanceDelta,
+                    ..
+                },
+            }
+        )));
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test assertions verify the sealed outputs"
+    )]
+    fn mixed_private_round_requires_the_observed_holder_context() -> Result<(), RoundLoweringError>
+    {
+        let delegate = STRANGER;
+        let stack = AccountStack::Eoa(EoaAccount {
+            address: HOLDER,
+            code: EoaCode::Delegated7702(delegate),
+        });
+        let round = mixed_round(stack, Vec::new());
+        let pins = ext_pins();
+        let pre = BTreeMap::from([((0, erc20(RECEIPT)), U256::from(6u64))]);
+        let intents = BTreeMap::from([(0, vec![IntentIndex(100)])]);
+        let guard = pin(GUARD, vec![assertDeadlineCall::SELECTOR]);
+        let mut designator = vec![0xef, 0x01, 0x00];
+        designator.extend_from_slice(delegate.as_slice());
+        let mut executor = pin(HOLDER, vec![aggregate3Call::SELECTOR]);
+        executor.expected_runtime_codehash = alloy_primitives::keccak256(designator);
+        executor.proxy = SealedProxyExpectation::Eip7702DelegatedEoa {
+            expected_delegate_address: delegate,
+            expected_delegate_codehash: B256::repeat_byte(0x11),
+        };
+        let req = RoundLoweringRequest {
+            order: &ORDER,
+            swap_context: Some(context(&pins, &pre, &intents)),
+            atomic: Some(AtomicRoundContext::PrivateExecutor {
+                executor: &executor,
+                guard: &guard,
+            }),
+            ..round.request()
+        };
+        let LoweredRound::Eoa(steps) = lower_round(&req)? else {
+            return Err(RoundLoweringError::InvalidUnitOrder);
+        };
+        assert_eq!(steps.len(), 1);
+        let tx = steps
+            .first()
+            .and_then(eoa_of)
+            .ok_or(RoundLoweringError::InvalidUnitOrder)?;
+        assert_eq!((tx.from, tx.to), (HOLDER, HOLDER));
+        let packed = aggregate3Call::abi_decode_validate(&tx.data)
+            .map_err(|_| RoundLoweringError::InvalidUnitOrder)?;
+        assert_eq!(
+            packed.calls.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+            [TOKEN, ROUTER, DISTRIBUTOR, GUARD]
+        );
+
+        let invalid = RoundLoweringRequest {
+            stack: &eoa(),
+            ..req
+        };
+        assert!(matches!(
+            lower_round(&invalid),
+            Err(RoundLoweringError::UnsupportedLayering(
+                Layering::UnauthorizedExecutor
+            ))
+        ));
+        Ok(())
+    }
 }

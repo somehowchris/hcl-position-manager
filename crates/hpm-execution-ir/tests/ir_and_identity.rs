@@ -6,15 +6,16 @@ use std::collections::BTreeMap;
 use alloy_primitives::{B256, U256, address};
 use bytes::Bytes;
 use hpm_domain::{
-    AssetId, Availability, AvailabilityProvenance, BatchId, BlockRef, BoundaryId, Chain,
-    DependencyKind, EffectSet, ExecutionTarget, FileId, MakinaDialect, ProtocolId, ReceiptStandard,
-    SnapshotId, SourceSpan, Stage,
+    AssetId, Availability, AvailabilityProvenance, BatchId, BlockRef, BoundaryId, CanonicalWriter,
+    Chain, DependencyKind, EffectSet, ExecutionTarget, FileId, MakinaDialect, ProtocolId,
+    ReceiptStandard, SnapshotId, SourceSpan, Stage,
 };
 use hpm_execution_ir::{
     AccessMode, ActionGraph, BackendCapFlags, CustodyDomain, EntitlementEffect, IrError, IrNode,
-    IrOp, IrType, LoweredBundle, LoweredPayload, Multicall3Call, NodeId, PostConditionCommitment,
-    ProgramIr, ResourceAccess, ResourceKey, SealedCodePin, SealedDiamondFacetPin,
-    SealedProxyExpectation, SealedTxEnvelope, backend_capabilities,
+    IrOp, IrType, LoweredBundle, LoweredDispatch, LoweredPayload, MakinaAccountingDispatch,
+    MakinaCaliberDispatch, MakinaCaliberEntrypoint, MakinaDispatchSwapOrder, Multicall3Call,
+    NodeId, PostConditionCommitment, ProgramIr, ResourceAccess, ResourceKey, SealedCodePin,
+    SealedDiamondFacetPin, SealedProxyExpectation, SealedTxEnvelope, backend_capabilities,
 };
 use smallvec::smallvec;
 
@@ -22,6 +23,11 @@ use smallvec::smallvec;
 fn backend_capabilities_match_spec_matrix() {
     let weiroll = backend_capabilities(ExecutionTarget::Weiroll);
     assert!(weiroll.flags.contains(BackendCapFlags::ATOMIC_MULTI_CALL));
+    assert!(
+        !weiroll
+            .flags
+            .contains(BackendCapFlags::SUPPORTS_DELEGATECALL)
+    );
     assert!(
         weiroll
             .flags
@@ -85,6 +91,7 @@ fn action_graph_topo_order_and_cycle_rejection() {
                 asset_in: weth,
                 asset_out: wsteth,
                 max_slippage_bps: 15,
+                min_amount_out: None,
             },
             inputs: smallvec![],
             outputs: smallvec![],
@@ -134,6 +141,7 @@ fn action_graph_topo_order_and_cycle_rejection() {
             op: IrOp::Deposit {
                 protocol: ProtocolId::BeefyClm,
                 target: address!("2222222222222222222222222222222222222222"),
+                pool_id: None,
             },
             inputs: smallvec![v0],
             outputs: smallvec![],
@@ -172,6 +180,7 @@ fn action_graph_topo_order_breaks_ties_by_smallest_node_id() {
         op: IrOp::Deposit {
             protocol: ProtocolId::Weth,
             target: address!("4200000000000000000000000000000000000006"),
+            pool_id: None,
         },
         inputs: smallvec![],
         outputs: smallvec![],
@@ -274,6 +283,7 @@ fn program_id_ignores_spans_and_execution_id_catches_single_byte_tampering() {
         op: IrOp::Deposit {
             protocol: ProtocolId::Weth,
             target: address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+            pool_id: None,
         },
         inputs: smallvec![],
         outputs: smallvec![],
@@ -398,6 +408,7 @@ fn program_id_commits_execution_target_batch_id_and_order_independent_provenance
                     op: IrOp::Deposit {
                         protocol: ProtocolId::Weth,
                         target: address!("4200000000000000000000000000000000000006"),
+                        pool_id: None,
                     },
                     inputs: smallvec![],
                     outputs: smallvec![],
@@ -738,4 +749,358 @@ fn sorted_fast_path_matches_unsorted_canonical_execution_id() {
         sorted.compute_execution_id(),
         unsorted.compute_execution_id()
     );
+}
+
+fn single_op_program(op: IrOp) -> Result<ProgramIr, String> {
+    let mut g = ActionGraph::new();
+    g.push_node(IrNode {
+        id: NodeId(0),
+        label: "op".to_owned(),
+        chain: Chain::EthereumMainnet,
+        op,
+        inputs: smallvec![],
+        outputs: smallvec![],
+        stage: Stage::Transaction,
+        availability: Availability::InTx(BatchId(0)),
+        provenance: AvailabilityProvenance::in_tx(BatchId(0)),
+        execution_target: Some(ExecutionTarget::Weiroll),
+        batch_id: Some(BatchId(0)),
+        produced_boundary: None,
+        effects: EffectSet::from_bits(EffectSet::ONCHAIN_WRITE),
+        custody: None,
+        resources: smallvec![],
+        entitlements: smallvec![],
+        source_span: None,
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(ProgramIr::new(g, B256::repeat_byte(0xAA)))
+}
+
+#[test]
+fn pool_id_commits_into_program_id_and_serde() -> Result<(), String> {
+    let target = address!("bD216513d74C8cf14cf4747E6AaA6420FF64ee9e");
+    let pid_a = B256::repeat_byte(0x59);
+    let pid_zero = B256::ZERO;
+
+    let dep_none = single_op_program(IrOp::Deposit {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: None,
+    })?;
+    let dep_a = single_op_program(IrOp::Deposit {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(pid_a),
+    })?;
+    let dep_zero = single_op_program(IrOp::Deposit {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(pid_zero),
+    })?;
+    if dep_none.compute_program_id() == dep_a.compute_program_id()
+        || dep_none.compute_program_id() == dep_zero.compute_program_id()
+        || dep_a.compute_program_id() == dep_zero.compute_program_id()
+    {
+        return Err(String::from(
+            "Deposit pool_id variants must produce distinct ProgramIds",
+        ));
+    }
+
+    let upd_none = single_op_program(IrOp::Update {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: None,
+    })?;
+    let upd_a = single_op_program(IrOp::Update {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(pid_a),
+    })?;
+    let upd_zero = single_op_program(IrOp::Update {
+        protocol: ProtocolId::UniswapV4,
+        target,
+        pool_id: Some(pid_zero),
+    })?;
+    if upd_none.compute_program_id() == upd_a.compute_program_id()
+        || upd_none.compute_program_id() == upd_zero.compute_program_id()
+        || upd_a.compute_program_id() == upd_zero.compute_program_id()
+    {
+        return Err(String::from(
+            "Update pool_id variants must produce distinct ProgramIds",
+        ));
+    }
+
+    let dep_none_op = &dep_none
+        .graph
+        .get_node(NodeId(0))
+        .ok_or_else(|| String::from("missing deposit node"))?
+        .op;
+    let dep_none_json = serde_json::to_string(dep_none_op).map_err(|err| err.to_string())?;
+    if dep_none_json.contains("pool_id") {
+        return Err(format!(
+            "expected None pool_id omitted, got {dep_none_json}"
+        ));
+    }
+    let dep_a_op = &dep_a
+        .graph
+        .get_node(NodeId(0))
+        .ok_or_else(|| String::from("missing deposit node"))?
+        .op;
+    let dep_a_json = serde_json::to_string(dep_a_op).map_err(|err| err.to_string())?;
+    if !dep_a_json.contains("pool_id") {
+        return Err(format!(
+            "expected Some pool_id serialized, got {dep_a_json}"
+        ));
+    }
+    let dep_a_rt: IrOp = serde_json::from_str(&dep_a_json).map_err(|err| err.to_string())?;
+    if &dep_a_rt != dep_a_op {
+        return Err(format!("pool_id serde roundtrip mismatch: {dep_a_rt:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn swap_min_amount_out_commits_into_program_id_and_serde() -> Result<(), String> {
+    let wbtc = AssetId::erc20(
+        Chain::EthereumMainnet,
+        address!("2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"),
+    );
+    let weth = AssetId::erc20(
+        Chain::EthereumMainnet,
+        address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
+    );
+
+    let swap_none = single_op_program(IrOp::Swap {
+        asset_in: wbtc,
+        asset_out: weth,
+        max_slippage_bps: 30,
+        min_amount_out: None,
+    })?;
+    let swap_zero = single_op_program(IrOp::Swap {
+        asset_in: wbtc,
+        asset_out: weth,
+        max_slippage_bps: 30,
+        min_amount_out: Some(U256::ZERO),
+    })?;
+    let swap_five = single_op_program(IrOp::Swap {
+        asset_in: wbtc,
+        asset_out: weth,
+        max_slippage_bps: 30,
+        min_amount_out: Some(U256::from(5_000_000_000_000_000_000u128)),
+    })?;
+    if swap_none.compute_program_id() == swap_zero.compute_program_id()
+        || swap_none.compute_program_id() == swap_five.compute_program_id()
+        || swap_zero.compute_program_id() == swap_five.compute_program_id()
+    {
+        return Err(String::from(
+            "Swap min_amount_out variants must produce distinct ProgramIds",
+        ));
+    }
+
+    let swap_none_op = &swap_none
+        .graph
+        .get_node(NodeId(0))
+        .ok_or_else(|| String::from("missing swap node"))?
+        .op;
+    let swap_none_json = serde_json::to_string(swap_none_op).map_err(|err| err.to_string())?;
+    if swap_none_json.contains("min_amount_out") {
+        return Err(format!(
+            "expected None min_amount_out omitted, got {swap_none_json}"
+        ));
+    }
+    let swap_five_op = &swap_five
+        .graph
+        .get_node(NodeId(0))
+        .ok_or_else(|| String::from("missing swap node"))?
+        .op;
+    let swap_five_json = serde_json::to_string(swap_five_op).map_err(|err| err.to_string())?;
+    if !swap_five_json.contains("min_amount_out") {
+        return Err(format!(
+            "expected Some min_amount_out serialized, got {swap_five_json}"
+        ));
+    }
+    let swap_five_rt: IrOp =
+        serde_json::from_str(&swap_five_json).map_err(|err| err.to_string())?;
+    if &swap_five_rt != swap_five_op {
+        return Err(format!(
+            "min_amount_out serde roundtrip mismatch: {swap_five_rt:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn lowered_payload_exposes_dispatch_for_every_backend() {
+    assert_eq!(
+        LoweredPayload::Weiroll {
+            commands: Vec::new(),
+            state: Vec::new()
+        }
+        .dispatch(),
+        LoweredDispatch::WeirollExecute,
+    );
+    assert_eq!(
+        LoweredPayload::RawCalldata { txs: Vec::new() }.dispatch(),
+        LoweredDispatch::RawCalldata,
+    );
+    let call = |value| Multicall3Call {
+        target: address!("0000000000000000000000000000000000000001"),
+        allow_failure: false,
+        value,
+        call_data: Bytes::new(),
+    };
+    assert_eq!(
+        LoweredPayload::Multicall3 {
+            calls: vec![call(U256::ZERO)]
+        }
+        .dispatch(),
+        LoweredDispatch::Multicall3Aggregate3,
+    );
+    assert_eq!(
+        LoweredPayload::Multicall3 {
+            calls: vec![call(U256::ONE)]
+        }
+        .dispatch(),
+        LoweredDispatch::Multicall3Aggregate3Value,
+    );
+    let medici = LoweredPayload::Makina {
+        dialect: MakinaDialect::MediciV1,
+        commands: vec![B256::ZERO],
+        state: Vec::new(),
+        checked_bitmap: 0,
+        merkle_leaf: B256::ZERO,
+        merkle_proof: Vec::new(),
+        expected_root: B256::ZERO,
+        dispatch: None,
+    };
+    assert_eq!(medici.dispatch(), LoweredDispatch::MediciV1);
+}
+
+#[test]
+fn legacy_makina_payload_keeps_its_wire_format_and_commitment() {
+    let legacy = serde_json::json!({
+        "backend": "makina",
+        "dialect": MakinaDialect::MakinaCoreV2,
+        "commands": [],
+        "state": [],
+        "checked_bitmap": 123,
+        "merkle_leaf": B256::ZERO,
+        "merkle_proof": [B256::repeat_byte(0x44)],
+        "expected_root": B256::repeat_byte(0x55)
+    });
+    let payload: LoweredPayload = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&payload).unwrap(), legacy);
+    assert_eq!(
+        payload.dispatch(),
+        LoweredDispatch::MakinaCaliber {
+            dialect: MakinaDialect::MakinaCoreV2,
+            dispatch: None
+        },
+    );
+    let mut canonical = CanonicalWriter::new("hpm.dev/v1/lowered-payload");
+    canonical
+        .write_u8(1)
+        .write_u8(1)
+        .write_u32(0)
+        .write_u32(0)
+        .write_u128(123)
+        .write_b256(B256::ZERO)
+        .write_b256(B256::repeat_byte(0x55))
+        .write_u32(1)
+        .write_b256(B256::repeat_byte(0x44));
+    assert_eq!(payload.calldata_hash(), canonical.finalize());
+
+    let wide = legacy.to_string().replace(
+        "\"checked_bitmap\":123",
+        &format!("\"checked_bitmap\":{}", u128::MAX),
+    );
+    let wide_payload: LoweredPayload = serde_json::from_str(&wide).unwrap();
+    assert!(matches!(
+        wide_payload,
+        LoweredPayload::Makina {
+            checked_bitmap: u128::MAX,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn caliber_and_makinax_dispatch_round_trip_and_bind_secondary_calldata_arguments() {
+    let token = address!("0000000000000000000000000000000000000001");
+    for dialect in [MakinaDialect::MakinaCoreV2, MakinaDialect::MakinaX] {
+        let make_bundle = |entrypoint| {
+            let mut bundle = sample_sealed_bundle(hpm_domain::ProgramId(B256::repeat_byte(0x11)));
+            bundle.target = ExecutionTarget::Makina { dialect };
+            bundle.payload = LoweredPayload::Makina {
+                dialect,
+                commands: vec![B256::repeat_byte(0x12)],
+                state: vec![Bytes::from_static(b"primary")],
+                checked_bitmap: 1 << 127,
+                merkle_leaf: B256::repeat_byte(0x14),
+                merkle_proof: vec![B256::repeat_byte(0x15)],
+                expected_root: B256::repeat_byte(0x16),
+                dispatch: Some(Box::new(MakinaCaliberDispatch {
+                    position_id: U256::from(11),
+                    is_debt: true,
+                    group_id: U256::from(12),
+                    affected_tokens: vec![token],
+                    position_tokens: vec![token],
+                    entrypoint,
+                })),
+            };
+            bundle
+        };
+
+        let with_accounting = |state| {
+            make_bundle(MakinaCaliberEntrypoint::ManagePosition {
+                paired_accounting: Some(Box::new(MakinaAccountingDispatch {
+                    group_id: U256::from(13),
+                    affected_tokens: vec![token],
+                    position_tokens: vec![],
+                    commands: vec![B256::repeat_byte(0x23)],
+                    state: vec![Bytes::from_static(state)],
+                    state_bitmap: 1 << 127,
+                    merkle_proof: vec![B256::repeat_byte(0x24)],
+                })),
+            })
+        };
+        let harvest = |min_output_amount| {
+            make_bundle(MakinaCaliberEntrypoint::Harvest {
+                swap_orders: vec![MakinaDispatchSwapOrder {
+                    swapper_id: 7,
+                    data: Bytes::from_static(b"swap"),
+                    input_token: token,
+                    output_token: token,
+                    input_amount: U256::from(42),
+                    min_output_amount,
+                }],
+            })
+        };
+        let account = make_bundle(MakinaCaliberEntrypoint::AccountForPosition);
+        for (bundle, instruction_type) in [
+            (with_accounting(b"one"), 0),
+            (account, 1),
+            (harvest(U256::ONE), 2),
+        ] {
+            let restored: LoweredPayload =
+                serde_json::from_str(&serde_json::to_string(&bundle.payload).unwrap()).unwrap();
+            assert_eq!(restored, bundle.payload);
+            let observed = match restored.dispatch() {
+                LoweredDispatch::MakinaCaliber {
+                    dialect,
+                    dispatch: Some(dispatch),
+                } => Some((dialect, dispatch.entrypoint.instruction_type())),
+                _ => None,
+            };
+            assert_eq!(observed, Some((dialect, instruction_type)));
+        }
+        assert_ne!(
+            with_accounting(b"one").compute_execution_id(),
+            with_accounting(b"two").compute_execution_id(),
+        );
+        assert_ne!(
+            harvest(U256::ONE).payload.calldata_hash(),
+            harvest(U256::ZERO).payload.calldata_hash(),
+        );
+    }
 }

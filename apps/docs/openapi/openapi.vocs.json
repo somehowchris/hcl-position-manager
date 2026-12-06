@@ -1487,6 +1487,24 @@
             "description": "Display label.",
             "type": "string"
           },
+          "min_amount_out": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TokenAmountWire",
+                "description": "Optional exact full-width minimum acceptable output floor for a swap leg."
+              }
+            ]
+          },
+          "pool_id": {
+            "description": "Optional protocol-specific 32-byte pool/market identifier (`0x`-prefixed hex, e.g., Uniswap v4 `PoolId`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "position_id": {
             "description": "Optional logical position ID.",
             "type": [
@@ -3090,14 +3108,28 @@
         "description": "Request payload for `POST /v1/simulate`.",
         "properties": {
           "backend": {
-            "description": "Optional explicit lowering backend (`\"multicall3\"`; unsupported backends fail closed!).",
+            "description": "Optional explicit lowering backend.",
             "type": [
               "string",
               "null"
             ]
           },
           "chain": {
-            "description": "Target chain override (`\"mainnet\"` or `\"base\"`, defaults to `\"base\"`).",
+            "description": "Target chain override (`mainnet`, `base`, `optimism`, or `arbitrum`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delta_math": {
+            "description": "Verified subtraction contract for VM swap balance deltas.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "executor": {
+            "description": "Deployed execution contract for atomic backends.",
             "type": [
               "string",
               "null"
@@ -3118,6 +3150,10 @@
             "propertyNames": {
               "type": "string"
             },
+            "type": "object"
+          },
+          "makina_context": {
+            "description": "Makina instruction metadata, active root and Merkle proof.",
             "type": "object"
           },
           "max_drain_bps": {
@@ -4483,7 +4519,7 @@
     },
     "/v1/execute": {
       "post": {
-        "description": "**INV-CLI-06 HARD ENFORCEMENT:**\n- Inspects the raw JSON payload BEFORE deserialization and rejects ANY private key, mnemonic,\n  seed phrase, keystore, or passphrase field with HTTP `400` (`HPM-E5005`).\n- Cryptographically verifies `SimulationCertificate::verify_authenticated_binding(execution_id,\n  approval_digest)` (`FC-01`) and ensures the certificate is NOT expired (`HPM-E7003`).\n- Verifies byte-identity against the server-cached lowered bundle and returns strictly\n  **unsigned EIP-1559 transaction payloads** for offline, hardware wallet, EIP-1193, or CLI\n  `hpm execute` signing!\n\n#### Errors\n\nReturns `ZeroCustodyViolation` (`400`, `HPM-E5005`) if any secret-material key is\npresent, `BadRequest` on malformed JSON, `NotFound` if `execution_id`\nis unknown, or `ApprovalRejected` (`422`, `HPM-E7003`/`HPM-E8010`) on expired or\ntampered certificates.",
+        "description": "**INV-CLI-06 HARD ENFORCEMENT:**\n- Inspects the raw JSON payload BEFORE deserialization via the zero-allocation streaming\n  `scan_json_bytes_for_forbidden_custody_field` scanner (reusing the middleware's\n  `ZeroCustodyVerified` marker when routed through `build_router`, or scanning directly when\n  invoked standalone) and rejects ANY private key, mnemonic, seed phrase, keystore, or\n  passphrase field with HTTP `400` (`HPM-CUSTODY-REJECTED`).\n- Cryptographically verifies `SimulationCertificate::verify_authenticated_binding(execution_id,\n  approval_digest)` (`FC-01`) and ensures the certificate is NOT expired (`HPM-E7003`).\n- Verifies byte-identity against the server-cached lowered bundle and returns strictly\n  **unsigned EIP-1559 transaction payloads** for offline, hardware wallet, EIP-1193, or CLI\n  `hpm execute` signing!\n\n#### Errors\n\nReturns `ZeroCustodyViolation` (`400`, `HPM-CUSTODY-REJECTED`) if any\nsecret-material key is present, `BadRequest` on malformed JSON,\n`NotFound` if `execution_id` is unknown, `ApprovalRejected` (`422`,\n`HPM-E7003`/`HPM-E8010`) on expired or tampered certificates, or `Internal` on\nserialization failure.",
         "operationId": "post_execute",
         "requestBody": {
           "content": {
@@ -4647,7 +4683,7 @@
     },
     "/v1/positions": {
       "get": {
-        "description": "#### Errors\n\nReturns `BadRequest` if the optional `chain` query parameter is unrecognized.",
+        "description": "#### Errors\n\nReturns `BadRequest` if the optional `chain` query parameter is unrecognized, or\n`Internal` if JSON serialization fails.",
         "operationId": "get_positions",
         "parameters": [
           {

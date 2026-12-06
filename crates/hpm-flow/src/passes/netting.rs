@@ -24,11 +24,32 @@ use crate::dag::{
 };
 use crate::error::FlowGraphError;
 use crate::passes::{
-    AvailabilityKey, CustodyKey, FlowPlannerConfig, OptimizationAccumulator, RewriteWitness,
+    AvailabilityKey, CustodyKeyRef, FlowPlannerConfig, OptimizationAccumulator, RewriteWitness,
+    TopologyChange,
 };
 
 /// Estimated EVM gas units saved per netted opposing flow pair (avoids one external DEX swap).
 const GAS_SAVED_PER_NETTED_PAIR: u64 = 95_000;
+
+/// Two-variant switch controlling whether [`validate_rewrite_witness_with_mode`] recomputes the
+/// canonical BLAKE3 digest (external validation) or skips it when the caller computes the digest
+/// once immediately after live verification succeeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DigestVerification {
+    Verify,
+    SkipAlreadyComputed,
+}
+
+/// Minimal `Copy` snapshot of the fields mutated by Pass 2 netting (`apply_residual`), eliminating
+/// full `FlowVertex::clone()` calls during live verification and rollback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ObligationSnapshot {
+    amount: u128,
+    min_child_output: u128,
+    entitlement: EntitlementClass,
+    checkpoint: CheckpointSensitivity,
+    state: NodeStateDto,
+}
 
 /// Validates an already-constructed [`RewriteWitness`] against:
 /// 1. Strict non-degeneracy (`netted_amount > 0`, non-empty before ledgers, exact pre/post balance
@@ -43,6 +64,13 @@ const GAS_SAVED_PER_NETTED_PAIR: u64 = 95_000;
 /// Returns [`FlowGraphError::RewriteWitnessRejected`] on any conservation, floor, non-degeneracy,
 /// checkpoint-evidence, or digest failure.
 pub fn validate_rewrite_witness(witness: &RewriteWitness) -> Result<(), FlowGraphError> {
+    validate_rewrite_witness_with_mode(witness, DigestVerification::Verify)
+}
+
+fn validate_rewrite_witness_with_mode(
+    witness: &RewriteWitness,
+    digest_check: DigestVerification,
+) -> Result<(), FlowGraphError> {
     validate_witness_non_degeneracy(witness)?;
     validate_witness_fc06_evidence(witness)?;
 
@@ -73,12 +101,14 @@ pub fn validate_rewrite_witness(witness: &RewriteWitness) -> Result<(), FlowGrap
         reason: format!("kernel verify_netting_rewrite failed: {err}"),
     })?;
 
-    let expected_digest = witness.compute_digest();
-    if witness.witness_digest != expected_digest {
-        return Err(FlowGraphError::RewriteWitnessRejected {
-            asset: witness.asset,
-            reason: "witness digest mismatch".to_owned(),
-        });
+    if digest_check == DigestVerification::Verify {
+        let expected_digest = witness.compute_digest();
+        if witness.witness_digest != expected_digest {
+            return Err(FlowGraphError::RewriteWitnessRejected {
+                asset: witness.asset,
+                reason: "witness digest mismatch".to_owned(),
+            });
+        }
     }
 
     Ok(())
@@ -98,21 +128,38 @@ pub fn validate_rewrite_witness_against_nodes(
     after_consumer: &FlowVertex,
     witness: &RewriteWitness,
 ) -> Result<(), FlowGraphError> {
-    let (s_before, s_min, s_ent, s_chk) = extract_node_obligation(before_supplier, witness.asset)?;
-    let (c_before, c_min, c_ent, c_chk) = extract_node_obligation(before_consumer, witness.asset)?;
-    let (s_after, _, _, _) = extract_node_obligation(after_supplier, witness.asset)?;
-    let (c_after, _, _, _) = extract_node_obligation(after_consumer, witness.asset)?;
+    let before_s = extract_obligation_snapshot(before_supplier, witness.asset)?;
+    let before_c = extract_obligation_snapshot(before_consumer, witness.asset)?;
+    let after_s = extract_obligation_snapshot(after_supplier, witness.asset)?;
+    let after_c = extract_obligation_snapshot(after_consumer, witness.asset)?;
+    validate_rewrite_witness_against_snapshots(
+        before_s,
+        before_c,
+        after_s,
+        after_c,
+        witness,
+        DigestVerification::Verify,
+    )
+}
 
-    if s_ent != witness.entitlement || c_ent != witness.entitlement {
+fn validate_rewrite_witness_against_snapshots(
+    before_s: ObligationSnapshot,
+    before_c: ObligationSnapshot,
+    after_s: ObligationSnapshot,
+    after_c: ObligationSnapshot,
+    witness: &RewriteWitness,
+    digest_check: DigestVerification,
+) -> Result<(), FlowGraphError> {
+    if before_s.entitlement != witness.entitlement || before_c.entitlement != witness.entitlement {
         return Err(FlowGraphError::RewriteWitnessRejected {
             asset: witness.asset,
             reason: "node entitlement does not match witness entitlement".to_owned(),
         });
     }
-    if s_before != witness.before_supplier_amount
-        || c_before != witness.before_consumer_amount
-        || s_after != witness.after_supplier_amount
-        || c_after != witness.after_consumer_amount
+    if before_s.amount != witness.before_supplier_amount
+        || before_c.amount != witness.before_consumer_amount
+        || after_s.amount != witness.after_supplier_amount
+        || after_c.amount != witness.after_consumer_amount
     {
         return Err(FlowGraphError::RewriteWitnessRejected {
             asset: witness.asset,
@@ -120,14 +167,14 @@ pub fn validate_rewrite_witness_against_nodes(
                 .to_owned(),
         });
     }
-    if witness.child_mins != vec![s_min, c_min] {
+    if witness.child_mins.as_slice() != [before_s.min_child_output, before_c.min_child_output] {
         return Err(FlowGraphError::RewriteWitnessRejected {
             asset: witness.asset,
             reason: "witness child_mins do not match authenticated graph nodes".to_owned(),
         });
     }
-    if extract_checkpoint_evidence(s_chk) != witness.supplier_checkpoint_evidence
-        || extract_checkpoint_evidence(c_chk) != witness.consumer_checkpoint_evidence
+    if extract_checkpoint_evidence(before_s.checkpoint) != witness.supplier_checkpoint_evidence
+        || extract_checkpoint_evidence(before_c.checkpoint) != witness.consumer_checkpoint_evidence
     {
         return Err(FlowGraphError::RewriteWitnessRejected {
             asset: witness.asset,
@@ -136,7 +183,7 @@ pub fn validate_rewrite_witness_against_nodes(
         });
     }
 
-    validate_rewrite_witness(witness)
+    validate_rewrite_witness_with_mode(witness, digest_check)
 }
 
 fn validate_witness_non_degeneracy(witness: &RewriteWitness) -> Result<(), FlowGraphError> {
@@ -413,10 +460,10 @@ fn sum_checked(values: &[u128], asset: AssetId) -> Result<u128, FlowGraphError> 
     Ok(total)
 }
 
-fn extract_node_obligation(
+fn extract_obligation_snapshot(
     vertex: &FlowVertex,
     expected_asset: AssetId,
-) -> Result<(u128, u128, EntitlementClass, CheckpointSensitivity), FlowGraphError> {
+) -> Result<ObligationSnapshot, FlowGraphError> {
     if let FlowNodePayload::TokenObligation {
         asset,
         amount,
@@ -427,7 +474,13 @@ fn extract_node_obligation(
     } = vertex.payload
         && asset == expected_asset
     {
-        Ok((amount, min_child_output, entitlement, checkpoint))
+        Ok(ObligationSnapshot {
+            amount,
+            min_child_output,
+            entitlement,
+            checkpoint,
+            state: vertex.state,
+        })
     } else {
         Err(FlowGraphError::RewriteWitnessRejected {
             asset: expected_asset,
@@ -451,77 +504,109 @@ pub fn run_pass2_netting(
     config: &FlowPlannerConfig,
     acc: &mut OptimizationAccumulator,
 ) -> Result<(), FlowGraphError> {
-    type NettingKey = (
-        Chain,
-        CustodyKey,
-        AssetId,
-        EntitlementClass,
-        AvailabilityKey,
-        u16,
-    );
+    let _ = run_pass2_netting_tracked(arena, config, acc)?;
+    Ok(())
+}
 
-    let mut suppliers: BTreeMap<NettingKey, Vec<GraphIdx>> = BTreeMap::new();
-    let mut consumers: BTreeMap<NettingKey, Vec<GraphIdx>> = BTreeMap::new();
+/// Runs Pass 2 and reports whether any `TokenFlow` netting edges were added to `arena`.
+pub(crate) fn run_pass2_netting_tracked(
+    arena: &mut FlowDagArena,
+    config: &FlowPlannerConfig,
+    acc: &mut OptimizationAccumulator,
+) -> Result<TopologyChange, FlowGraphError> {
+    let buckets: Vec<(BucketContext, Vec<GraphIdx>, Vec<GraphIdx>)> = {
+        type NettingKey<'a> = (
+            Chain,
+            CustodyKeyRef<'a>,
+            AssetId,
+            EntitlementClass,
+            AvailabilityKey,
+            u16,
+        );
 
-    for vertex in arena.vertices() {
-        if !vertex.is_active() || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf {
-            continue;
-        }
-        if let FlowNodePayload::TokenObligation {
-            asset,
-            direction,
-            amount,
-            entitlement,
-            ..
-        } = vertex.payload
-        {
-            if amount == 0 {
+        let mut suppliers: BTreeMap<NettingKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
+        let mut consumers: BTreeMap<NettingKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
+
+        for vertex in arena.vertices() {
+            if !vertex.is_active() || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf {
                 continue;
             }
-            let key = (
-                vertex.chain,
-                CustodyKey::from_vertex(vertex),
+            if let FlowNodePayload::TokenObligation {
                 asset,
+                direction,
+                amount,
                 entitlement,
-                AvailabilityKey::from(vertex.availability),
-                vertex.wave,
-            );
-            match direction {
-                FlowDirection::Supply => suppliers.entry(key).or_default().push(vertex.idx),
-                FlowDirection::Demand => consumers.entry(key).or_default().push(vertex.idx),
+                ..
+            } = vertex.payload
+            {
+                if amount == 0 {
+                    continue;
+                }
+                let key = (
+                    vertex.chain,
+                    CustodyKeyRef::from_vertex(vertex),
+                    asset,
+                    entitlement,
+                    AvailabilityKey::from(vertex.availability),
+                    vertex.wave,
+                );
+                match direction {
+                    FlowDirection::Supply => suppliers.entry(key).or_default().push(vertex.idx),
+                    FlowDirection::Demand => consumers.entry(key).or_default().push(vertex.idx),
+                }
             }
         }
+
+        let mut matched = Vec::new();
+        for (key, mut sup_list) in suppliers {
+            let Some(mut dem_list) = consumers.remove(&key) else {
+                continue;
+            };
+            sup_list.sort_unstable();
+            dem_list.sort_unstable();
+            matched.push((
+                BucketContext {
+                    chain: key.0,
+                    asset: key.2,
+                    entitlement: key.3,
+                },
+                sup_list,
+                dem_list,
+            ));
+        }
+        matched
+    };
+
+    if buckets.is_empty() {
+        return Ok(TopologyChange::Unchanged);
     }
 
     let mut out_adj = arena.build_out_adjacency();
     let mut scratch = ReachabilityScratch::with_nodes(arena.node_count());
+    let mut mutated = TopologyChange::Unchanged;
 
-    for (key, mut sup_list) in suppliers {
-        let Some(mut dem_list) = consumers.remove(&key) else {
-            continue;
-        };
-        sup_list.sort_unstable();
-        dem_list.sort_unstable();
-        net_compatible_bucket(
+    for (ctx, sup_list, dem_list) in buckets {
+        if net_compatible_bucket(
             arena,
             &mut out_adj,
             &mut scratch,
             config,
             acc,
-            key.0,
-            key.2,
-            key.3,
+            ctx,
             &sup_list,
             &dem_list,
-        )?;
+        )? == TopologyChange::Mutated
+        {
+            mutated = TopologyChange::Mutated;
+        }
     }
 
-    Ok(())
+    Ok(mutated)
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal helper threading bucket key components cleanly without allocating wrapper"
+    reason = "internal helper threading bucket context and live scratch buffers cleanly"
 )]
 fn net_compatible_bucket(
     arena: &mut FlowDagArena,
@@ -529,25 +614,66 @@ fn net_compatible_bucket(
     scratch: &mut ReachabilityScratch,
     config: &FlowPlannerConfig,
     acc: &mut OptimizationAccumulator,
-    chain: Chain,
-    asset: AssetId,
-    entitlement: EntitlementClass,
+    ctx: BucketContext,
     sup_list: &[GraphIdx],
     dem_list: &[GraphIdx],
-) -> Result<(), FlowGraphError> {
-    let ctx = BucketContext {
-        chain,
-        asset,
-        entitlement,
-    };
+) -> Result<TopologyChange, FlowGraphError> {
+    let mut dem_remaining: Vec<u128> = dem_list
+        .iter()
+        .map(|&idx| active_obligation_amount(arena, idx))
+        .collect();
+    let mut d_cursor: usize = 0;
+    let mut mutated = TopologyChange::Unchanged;
+
     for &s_idx in sup_list {
-        for &c_idx in dem_list {
-            if s_idx != c_idx {
-                try_net_pair(arena, out_adj, scratch, config, acc, ctx, s_idx, c_idx)?;
+        while dem_remaining.get(d_cursor).copied() == Some(0) {
+            d_cursor = d_cursor.saturating_add(1);
+        }
+        if d_cursor >= dem_list.len() {
+            break;
+        }
+        let mut s_rem = active_obligation_amount(arena, s_idx);
+        if s_rem == 0 {
+            continue;
+        }
+        for j in d_cursor..dem_list.len() {
+            if dem_remaining.get(j).copied().unwrap_or(0) == 0 {
+                continue;
+            }
+            let Some(&c_idx) = dem_list.get(j) else {
+                break;
+            };
+            if s_idx == c_idx {
+                continue;
+            }
+            if let Some(net_res) =
+                try_net_pair(arena, out_adj, scratch, config, acc, ctx, s_idx, c_idx)?
+            {
+                mutated = TopologyChange::Mutated;
+                s_rem = net_res.remaining_supply;
+                if let Some(slot) = dem_remaining.get_mut(j) {
+                    *slot = net_res.remaining_demand;
+                }
+                if s_rem == 0 {
+                    break;
+                }
             }
         }
     }
-    Ok(())
+    Ok(mutated)
+}
+
+fn active_obligation_amount(arena: &FlowDagArena, idx: GraphIdx) -> u128 {
+    let Some(node) = arena.get(idx) else {
+        return 0;
+    };
+    if !node.is_active() {
+        return 0;
+    }
+    match node.payload {
+        FlowNodePayload::TokenObligation { amount, .. } => amount,
+        _ => 0,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -570,15 +696,15 @@ fn try_net_pair(
     ctx: BucketContext,
     s_idx: GraphIdx,
     c_idx: GraphIdx,
-) -> Result<(), FlowGraphError> {
+) -> Result<Option<hpm_kernel::NettingResult>, FlowGraphError> {
     let Some((s_amt, s_min, s_chk, s_pos)) = extract_obligation(arena, s_idx) else {
-        return Ok(());
+        return Ok(None);
     };
     let Some((c_amt, c_min, c_chk, c_pos)) = extract_obligation(arena, c_idx) else {
-        return Ok(());
+        return Ok(None);
     };
     if s_amt == 0 || c_amt == 0 {
-        return Ok(());
+        return Ok(None);
     }
 
     let Some(combined_chk) = check_fc06_compatibility(
@@ -595,22 +721,22 @@ fn try_net_pair(
         &c_pos,
         acc,
     ) else {
-        return Ok(());
+        return Ok(None);
     };
 
     let (Ok(s_i), Ok(c_i)) = (usize::try_from(s_idx.0), usize::try_from(c_idx.0)) else {
-        return Ok(());
+        return Ok(None);
     };
     if scratch.has_path(out_adj, c_i, s_i) {
-        return Ok(());
+        return Ok(None);
     }
 
     let net_res = net_opposing_flows(s_amt, c_amt);
     if net_res.netted == 0 {
-        return Ok(());
+        return Ok(None);
     }
 
-    let witness = build_netting_witness(
+    let mut witness = build_netting_witness(
         ctx,
         s_idx,
         c_idx,
@@ -622,11 +748,12 @@ fn try_net_pair(
         combined_chk,
     );
 
-    // M9: Snapshot live pre-rewrite vertices, apply residuals, and authenticate the witness
+    // M9: Snapshot mutated obligation scalars, apply residuals, and authenticate the witness
     // DIRECTLY against live pre- and post-mutation arena nodes (rolling back on any error!).
     if !apply_and_verify_live_netting(arena, s_idx, c_idx, net_res, &witness) {
-        return Ok(());
+        return Ok(None);
     }
+    witness.witness_digest = witness.compute_digest();
 
     arena.push_edge(FlowGraphEdge {
         from: s_idx,
@@ -675,7 +802,7 @@ fn try_net_pair(
     };
     acc.estimated_slippage_saved_base =
         acc.estimated_slippage_saved_base.saturating_add(saved_base);
-    Ok(())
+    Ok(Some(net_res))
 }
 
 fn apply_and_verify_live_netting(
@@ -685,35 +812,59 @@ fn apply_and_verify_live_netting(
     net_res: hpm_kernel::NettingResult,
     witness: &RewriteWitness,
 ) -> bool {
-    let (Some(before_supplier), Some(before_consumer)) =
-        (arena.get(s_idx).cloned(), arena.get(c_idx).cloned())
-    else {
+    let (Some(before_s), Some(before_c)) = (
+        arena
+            .get(s_idx)
+            .and_then(|v| extract_obligation_snapshot(v, witness.asset).ok()),
+        arena
+            .get(c_idx)
+            .and_then(|v| extract_obligation_snapshot(v, witness.asset).ok()),
+    ) else {
         return false;
     };
 
     apply_residual(arena, s_idx, net_res.remaining_supply, net_res.netted);
     apply_residual(arena, c_idx, net_res.remaining_demand, net_res.netted);
 
-    let live_valid = match (arena.get(s_idx), arena.get(c_idx)) {
-        (Some(after_supplier), Some(after_consumer)) => validate_rewrite_witness_against_nodes(
-            &before_supplier,
-            &before_consumer,
-            after_supplier,
-            after_consumer,
+    let live_valid = match (
+        arena
+            .get(s_idx)
+            .and_then(|v| extract_obligation_snapshot(v, witness.asset).ok()),
+        arena
+            .get(c_idx)
+            .and_then(|v| extract_obligation_snapshot(v, witness.asset).ok()),
+    ) {
+        (Some(after_s), Some(after_c)) => validate_rewrite_witness_against_snapshots(
+            before_s,
+            before_c,
+            after_s,
+            after_c,
             witness,
+            DigestVerification::SkipAlreadyComputed,
         )
         .is_ok(),
         _ => false,
     };
     if !live_valid {
-        if let Some(slot) = arena.get_mut(s_idx) {
-            *slot = before_supplier;
-        }
-        if let Some(slot) = arena.get_mut(c_idx) {
-            *slot = before_consumer;
-        }
+        restore_obligation_snapshot(arena, s_idx, before_s);
+        restore_obligation_snapshot(arena, c_idx, before_c);
     }
     live_valid
+}
+
+fn restore_obligation_snapshot(arena: &mut FlowDagArena, idx: GraphIdx, snap: ObligationSnapshot) {
+    if let Some(node) = arena.get_mut(idx) {
+        if let FlowNodePayload::TokenObligation {
+            amount,
+            min_child_output,
+            ..
+        } = &mut node.payload
+        {
+            *amount = snap.amount;
+            *min_child_output = snap.min_child_output;
+        }
+        node.state = snap.state;
+    }
 }
 
 #[expect(
@@ -735,7 +886,7 @@ fn build_netting_witness(
     let (c_amt, c_min, c_chk) = consumer;
     let realized_supplier = net_res.remaining_supply.saturating_add(net_res.netted);
     let realized_consumer = net_res.remaining_demand.saturating_add(net_res.netted);
-    let mut witness = RewriteWitness {
+    RewriteWitness {
         chain: ctx.chain,
         asset: ctx.asset,
         supplier_node: s_idx,
@@ -767,9 +918,7 @@ fn build_netting_witness(
         supplier_checkpoint_evidence: extract_checkpoint_evidence(s_chk),
         consumer_checkpoint_evidence: extract_checkpoint_evidence(c_chk),
         witness_digest: B256::ZERO,
-    };
-    witness.witness_digest = witness.compute_digest();
-    witness
+    }
 }
 
 #[expect(
@@ -1014,8 +1163,10 @@ fn verify_live_scheduled_checkpoint(
     let (Some(s_v), Some(c_v)) = (arena.get(s_idx), arena.get(c_idx)) else {
         return false;
     };
-    let chk_custody = CustodyKey::from_vertex(chk_v);
-    if chk_custody != CustodyKey::from_vertex(s_v) || chk_custody != CustodyKey::from_vertex(c_v) {
+    let chk_custody = CustodyKeyRef::from_vertex(chk_v);
+    if chk_custody != CustodyKeyRef::from_vertex(s_v)
+        || chk_custody != CustodyKeyRef::from_vertex(c_v)
+    {
         return false;
     }
     let (Ok(s_i), Ok(c_i), Ok(chk_i)) = (

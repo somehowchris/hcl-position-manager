@@ -21,6 +21,7 @@
 pub mod broadcaster;
 pub mod error;
 pub mod gate;
+pub mod guardian;
 pub mod journal;
 pub mod signer;
 
@@ -35,8 +36,8 @@ pub use gate::{
 pub use journal::{
     BackfillLegacyBroadcastRequest, BackfillPendingTxRequest, CURRENT_JOURNAL_SCHEMA_VERSION,
     ExecutionJournal, JournalEntry, LeaseStatus, NonceLease, NonceLeaseRecord,
-    PersistedBoundaryClaimRef, ReceiptExecutionStatus, TxConfirmation, TxJournalState,
-    min_replacement_fee_bump,
+    PbsBundleConditioning, PersistedBoundaryClaimRef, ReceiptExecutionStatus, SubmissionRail,
+    TxConfirmation, TxJournalState, min_replacement_fee_bump,
 };
 pub use signer::{
     Eip1559FeeParams, ExecutionSigner, ExternalWalletMode, KeystorePassphraseSource,
@@ -62,6 +63,30 @@ pub use journal::{AttemptKind, ExecutableRecord, ReceiptLog, SupersededAttempt, 
 pub use signer::{
     CANCEL_GAS_LIMIT, SignedEnvelope, TxFees, cancel_tx, sign_cancel, sign_eoa_executable,
     write_encrypted_keystore,
+};
+
+// Isolated Phase-7 protection guardian daemon & custody-tier enforcement (SPEC-14 §3.6–§3.8,
+// ADR-030 §3).
+pub use guardian::{
+    ActiveBundleRecord, ActiveL2ExitRecord, ArbitrumTipMode, BundleCancelResult,
+    BundleCancelTarget, CustodyExitArtifact, ErpcReplayStateProvider,
+    GUARD_V2_POSTCONDITION_SELECTORS, GUARD_V2_PRECONDITION_SELECTORS,
+    GUARD_V2_SNAPSHOT_BALANCES_SELECTOR, GuardianBoundReplayDb, GuardianBroadcastOutcome,
+    GuardianBroadcaster, GuardianBroadcasterConfig, GuardianCustodyPolicy, GuardianDaemon,
+    GuardianDaemonConfig, GuardianError, GuardianHmacKey, GuardianReplayBackend,
+    GuardianReplayState, HotExitPlanCommitment, HotExitPreconditionCommitment,
+    HotExitStepCommitment, L1BuilderMethod, MakinaCaliberLeafArtifact, MakinaLeafGuardConfig,
+    MakinaPositionSide, MultiPinReplayDb, PinnedReplayDb, RegisteredExitPlan,
+    SafeModuleExitArtifact, SafeOwnerSignature, SafePinnedModuleConfig, SafePreSignedArtifact,
+    SafePreSignedConfig, UnsignedProtectionExport, UnsignedProtectionPayload,
+    compute_bounded_eip1559_fees, compute_guardian_caliber_v2_leaf,
+    compute_guardian_medici_v1_leaf, compute_plan_approval_digest,
+    compute_registered_exit_plan_digest, compute_safe_eip712_tx_hash, compute_sealed_executable_id,
+    diag_code_to_u16, encode_makina_caliber_calldata, encode_safe_exec_transaction_calldata,
+    encode_safe_module_exit_calldata, encode_safe_multisend_calldata,
+    is_guard_v2_postcondition_selector, is_guard_v2_precondition_selector,
+    validate_registered_exit_plan, verify_eoa_native_arg_only, verify_makina_caliber_leaf,
+    verify_safe_pinned_module_path_b, verify_safe_presigned_path_a,
 };
 
 /// Canonical schema version for execution receipts.

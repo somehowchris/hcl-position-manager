@@ -63,39 +63,7 @@ pub(crate) fn lower_raw_calldata(
         }
 
         let call_data = if let Some(raw) = &call.raw_calldata_override {
-            if policy.raw_calldata != RawCalldataPolicy::Allowed {
-                return Err(LoweringError::ForbiddenUnpinnedCommand {
-                    code: DiagCode::E5005,
-                    detail: format!(
-                        "tx #{idx} supplied raw calldata override while RiskMandate raw_calldata policy is Disallowed"
-                    ),
-                });
-            }
-            if let Some(allowed) = &policy.allowed_selectors {
-                let prefix = raw.get(0..4).ok_or_else(|| {
-                    LoweringError::PolicyViolation {
-                        code: DiagCode::E5005,
-                        detail: format!(
-                            "tx #{idx} raw calldata shorter than 4-byte selector under allowed_selectors policy"
-                        ),
-                    }
-                })?;
-                let sel = [
-                    prefix.first().copied().unwrap_or(0),
-                    prefix.get(1).copied().unwrap_or(0),
-                    prefix.get(2).copied().unwrap_or(0),
-                    prefix.get(3).copied().unwrap_or(0),
-                ];
-                if !allowed.contains(&sel) {
-                    return Err(LoweringError::PolicyViolation {
-                        code: DiagCode::E5005,
-                        detail: format!(
-                            "tx #{idx} raw calldata effective selector 0x{} is not in allowed_selectors",
-                            hex::encode(sel)
-                        ),
-                    });
-                }
-            }
+            validate_raw_override(idx, raw, policy)?;
             raw.clone()
         } else if call.selector.is_none() && call.args.is_empty() && !call.native_value.is_zero() {
             // Plain native ETH transfer with empty calldata.
@@ -105,6 +73,10 @@ pub(crate) fn lower_raw_calldata(
                 encode_static_calldata(idx, call, ExecutionTarget::RawCalldata, policy)?;
             encoded
         };
+
+        if crate::approval::unsafe_approval_calldata(call.target, request.sender, &call_data) {
+            return Err(crate::approval::public_multicall3_refusal(idx));
+        }
 
         sum_value = sum_value.checked_add(call.native_value).ok_or_else(|| {
             LoweringError::InvalidCallSpec("native ETH value sum overflow".to_owned())
@@ -129,4 +101,39 @@ pub(crate) fn lower_raw_calldata(
         .map_or_else(Bytes::new, |tx| tx.call_data.clone());
     let payload = LoweredPayload::RawCalldata { txs };
     Ok((payload, first_envelope, Vec::new()))
+}
+
+fn validate_raw_override(
+    idx: usize,
+    raw: &[u8],
+    policy: &LoweringPolicy,
+) -> Result<(), LoweringError> {
+    if policy.raw_calldata != RawCalldataPolicy::Allowed {
+        return Err(LoweringError::ForbiddenUnpinnedCommand {
+            code: DiagCode::E5005,
+            detail: format!(
+                "tx #{idx} supplied raw calldata override while RiskMandate raw_calldata policy is Disallowed"
+            ),
+        });
+    }
+    if let Some(allowed) = &policy.allowed_selectors {
+        let selector = raw.first_chunk::<4>().ok_or_else(|| {
+            LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                detail: format!(
+                    "tx #{idx} raw calldata shorter than 4-byte selector under allowed_selectors policy"
+                ),
+            }
+        })?;
+        if !allowed.contains(selector) {
+            return Err(LoweringError::PolicyViolation {
+                code: DiagCode::E5005,
+                detail: format!(
+                    "tx #{idx} raw calldata effective selector 0x{} is not in allowed_selectors",
+                    hex::encode(selector)
+                ),
+            });
+        }
+    }
+    Ok(())
 }

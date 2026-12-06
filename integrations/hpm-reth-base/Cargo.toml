@@ -1,0 +1,110 @@
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "hpm-reth-base"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Standalone Base Denim (200 ms canonical blocks) Reth ExEx host installing hpm-indexer and hpm-sentinel (SPEC-14, SPEC-15, ADR-030)"
+
+[lib]
+name = "hpm_reth_base"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hpm-reth-base"
+path = "src/main.rs"
+
+[dependencies]
+# === HPM Core Path Dependencies (Strictly ZERO hpm-exec / custody reachability — INV-CLI-06) ===
+hpm-domain = { path = "../../crates/hpm-domain" }
+hpm-exex-core = { path = "../../crates/hpm-exex-core" }
+hpm-exex-indexer = { path = "../../crates/hpm-exex-indexer" }
+hpm-exex-sentinel = { path = "../../crates/hpm-exex-sentinel" }
+hpm-indexer = { path = "../../crates/hpm-indexer" }
+hpm-kernel = { path = "../../crates/hpm-kernel" }
+hpm-pool-state = { path = "../../crates/hpm-pool-state" }
+hpm-rpc = { path = "../../crates/hpm-rpc" }
+hpm-sim = { path = "../../crates/hpm-sim" }
+
+# === Base Node Stack (Pinned exact base/base rev matching xtask check-base-rev D4) ===
+# Zero retired Base Flashblocks crates (post-Denim 200 ms canonical blocks only).
+base-common-chains = { git = "https://github.com/base/base", rev = "990694fce8f1358b71cf0854e871f74e2a3e2cb9", default-features = false }
+base-common-consensus = { git = "https://github.com/base/base", rev = "990694fce8f1358b71cf0854e871f74e2a3e2cb9", default-features = false, features = ["reth"] }
+base-execution-chainspec = { git = "https://github.com/base/base", rev = "990694fce8f1358b71cf0854e871f74e2a3e2cb9" }
+base-node-core = { git = "https://github.com/base/base", rev = "990694fce8f1358b71cf0854e871f74e2a3e2cb9" }
+base-node-runner = { git = "https://github.com/base/base", rev = "990694fce8f1358b71cf0854e871f74e2a3e2cb9" }
+
+# === Base Reth Stack (Exact tag matching base/base@990694f/Cargo.toml -> bbea4dcd4dce78699d8103c5a279fd6cfcc53641) ===
+reth-cli = { git = "https://github.com/base/reth", tag = "base-v2.7.0.2" }
+reth-cli-commands = { git = "https://github.com/base/reth", tag = "base-v2.7.0.2" }
+reth-cli-runner = { git = "https://github.com/base/reth", tag = "base-v2.7.0.2" }
+reth-execution-types = { git = "https://github.com/base/reth", tag = "base-v2.7.0.2" }
+reth-exex = { git = "https://github.com/base/reth", tag = "base-v2.7.0.2" }
+reth-node-api = { git = "https://github.com/base/reth", tag = "base-v2.7.0.2" }
+reth-primitives-traits = { version = "0.8.1", default-features = false }
+reth-storage-api = { git = "https://github.com/base/reth", tag = "base-v2.7.0.2" }
+reth-storage-errors = { git = "https://github.com/base/reth", tag = "base-v2.7.0.2", default-features = false }
+
+# === Alloy & REVM Primitives (Unified with base/base@990694f and root Cargo.toml) ===
+alloy-consensus = { version = "=2.5.0", default-features = false, features = ["std"] }
+alloy-eips = { version = "=2.5.0", default-features = false, features = ["std"] }
+alloy-primitives = { version = "1.7.3", default-features = false, features = ["std"] }
+revm = { version = "=43.0.3", default-features = false, features = ["std"] }
+
+# === Runtime, CLI, Concurrency & Diagnostics ===
+clap = { version = "4.6", features = ["derive", "env"] }
+eyre = "0.6"
+futures = "0.3"
+parking_lot = "0.12"
+smallvec = "1.15"
+thiserror = "2.0"
+tokio = { version = "1.48", default-features = false, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+reth-chain-state = { git = "https://github.com/base/reth", tag = "base-v2.7.0.2" }
+reth-chainspec = { git = "https://github.com/base/reth", tag = "base-v2.7.0.2" }
+reth-trie = { git = "https://github.com/base/reth", tag = "base-v2.7.0.2" }
+tempfile = "3.27"
+tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+arithmetic_side_effects = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+await_holding_lock = "deny"
+dbg_macro = "deny"
+wildcard_imports = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.maxperf]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+incremental = false

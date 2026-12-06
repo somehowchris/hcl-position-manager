@@ -6,7 +6,7 @@ use std::hint::black_box;
 
 use alloy_primitives::{Address, B256, address};
 use bytes::Bytes;
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use hpm_domain::{
     AssetId, AsyncExecutionStrategy, Availability, BatchId, Chain, DependencyKind, ExecutionTarget,
     FlowNodeKind, GraphIdx, NodeStateDto, PositionId, ProtocolId, SnapshotId, Stage,
@@ -43,6 +43,7 @@ fn make_bench_vertex(
         kind,
         chain,
         position_id: pos_id,
+        pool_id: None,
         target: ExecutionTarget::Weiroll,
         sender,
         executor: EXECUTOR,
@@ -71,6 +72,7 @@ fn make_bench_vertex(
         entitlements: smallvec![],
         token_in: smallvec![],
         token_out: smallvec![],
+        min_amount_out: None,
         makina_lock: MakinaLockStatus::Unlocked,
         pre_async_safety: safety,
         payload,
@@ -190,6 +192,7 @@ fn push_position_flow_and_swap(
                 amount_in: 500,
                 expected_out: 495,
                 min_amount_out: 490,
+                exact_min_amount_out: None,
                 max_slippage_bps: 30,
                 isolated_gas_units: 140_000,
             },
@@ -339,6 +342,13 @@ fn bench_flow_plan_250_positions(c: &mut Criterion) {
     group.bench_function("parallel_pre_async_5_passes", |b| {
         b.iter(|| planner_par.plan(black_box(template.clone()), Vec::new()));
     });
+    group.bench_function("parallel_pre_async_5_passes_pure_plan", |b| {
+        b.iter_batched(
+            || template.clone(),
+            |arena| black_box(planner_par.plan(black_box(arena), Vec::new())),
+            BatchSize::LargeInput,
+        );
+    });
 
     let mut cfg_seq = FlowPlannerConfig::new(base_usdc);
     cfg_seq.async_strategy = AsyncExecutionStrategy::SequentialSourceFirst;
@@ -346,6 +356,13 @@ fn bench_flow_plan_250_positions(c: &mut Criterion) {
     let planner_seq = FlowPlanner::new(cfg_seq);
     group.bench_function("sequential_source_first_5_passes", |b| {
         b.iter(|| planner_seq.plan(black_box(template.clone()), Vec::new()));
+    });
+    group.bench_function("sequential_source_first_5_passes_pure_plan", |b| {
+        b.iter_batched(
+            || template.clone(),
+            |arena| black_box(planner_seq.plan(black_box(arena), Vec::new())),
+            BatchSize::LargeInput,
+        );
     });
     group.finish();
 }

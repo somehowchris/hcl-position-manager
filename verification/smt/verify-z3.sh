@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Machine-checked Z3 SMT-LIB2 proof runner for crates/hpm-kernel (SPEC-04 §5 / ACCT-004,
-# openspec/changes/declarative-desired-state/design.md §5.6 Kernel D).
+# openspec/changes/declarative-desired-state/design.md §5.6 Kernel D,
+# docs/specs/14-reth-exex-live-protection-and-onnx.md §3.3 Kernel E).
 #
 # Fail-closed verification, in layers that each add to a file's failures (none returns early):
 #   1. Structure (before z3): each file opens with its only `set-logic`; it uses only
@@ -22,14 +23,15 @@
 #      inside the goal assertion itself is left to layer 2.)
 #   4. Ids and verdicts (z3): `PROOF_IDS` pins the exact proof ids of every `.smt2` file. Each id
 #      must be echoed exactly once; a missing, duplicated or unlisted id fails, and the directory
-#      must hold exactly the listed files. The totals (`EXPECTED_TOTAL=38` positive,
-#      `EXPECTED_NEGATIVE_TOTAL=2` negative) are checked against the manifest. Every verdict is
+#      must hold exactly the listed files. The totals (`EXPECTED_TOTAL=47` positive,
+#      `EXPECTED_NEGATIVE_TOTAL=3` negative) are checked against the manifest. Every verdict is
 #      bound to the label echoed before it: a `VC-*` check MUST return `unsat` and a `NEG-*`
 #      check MUST return `sat` (zero `unknown`, zero errors, zero unlabelled or unanswered checks).
 #   5. Witnesses: every `NEG-*` check MUST print its witness with `get-value`, and the witness is
 #      re-checked in exact integer arithmetic: it binds exactly the expected variables and
 #      exhibits the regression (`NEG-MUT-01`: the ACCT-004 truncated-division drain bypass;
-#      `NEG-D01`: Kernel D's dropped doubled-principal carry).
+#      `NEG-D01`: Kernel D's dropped doubled-principal carry; `NEG-E01`: Kernel E's omitted
+#      strict `- 1` on `C_max_I1` admitting a zero-remainder tie violating `(I1)`).
 #
 # `--self-test` applies mutations to copies of the proof files (a relabelled, duplicated or
 # swapped VC, a dropped or non-violating witness, a weakened VC-D03, a forged verdict, a vacuous
@@ -57,6 +59,7 @@ PROOF_FILES=(
     "kernel_b_allocation_and_nav.smt2"
     "kernel_c_schedule_and_approval.smt2"
     "kernel_d_policy_math.smt2"
+    "kernel_e_protection_math.smt2"
     "negative_mutation_drain_guard.smt2"
 )
 declare -A PROOF_IDS=(
@@ -64,10 +67,11 @@ declare -A PROOF_IDS=(
     [kernel_b_allocation_and_nav.smt2]="VC-B01 VC-B02 VC-B03 VC-B04 VC-B05 VC-B06 VC-B07"
     [kernel_c_schedule_and_approval.smt2]="VC-C01 VC-C02 VC-C03 VC-C04 VC-C05"
     [kernel_d_policy_math.smt2]="VC-D01 VC-D02 VC-D03 VC-D04 VC-D05 VC-D06 VC-D07 VC-D08 VC-D09 VC-D10 VC-D11 NEG-D01"
+    [kernel_e_protection_math.smt2]="VC-E01 VC-E02 VC-E03 VC-E04 VC-E05 VC-E06 VC-E07 VC-E08 VC-E09 NEG-E01"
     [negative_mutation_drain_guard.smt2]="NEG-MUT-01"
 )
-EXPECTED_TOTAL=38
-EXPECTED_NEGATIVE_TOTAL=2
+EXPECTED_TOTAL=47
+EXPECTED_NEGATIVE_TOTAL=3
 
 # Pinned content digests (`--print-digests`): `<file>:PREAMBLE` (every command before the first
 # label) and `<file>:<id>` (a labelled block), sha256 of the s-expressions with comments dropped.
@@ -115,6 +119,17 @@ declare -A PROOF_DIGESTS=(
     ["kernel_d_policy_math.smt2:VC-D10"]="ad5c4eef87e40bdc"
     ["kernel_d_policy_math.smt2:VC-D11"]="f301f163f82e5017"
     ["kernel_d_policy_math.smt2:NEG-D01"]="df780c3212ba070c"
+    ["kernel_e_protection_math.smt2:PREAMBLE"]="1d7e598cef0adc7a"
+    ["kernel_e_protection_math.smt2:VC-E01"]="b35bb983c3477136"
+    ["kernel_e_protection_math.smt2:VC-E02"]="11fbb9d34901da47"
+    ["kernel_e_protection_math.smt2:VC-E03"]="c1d48969898f2e19"
+    ["kernel_e_protection_math.smt2:VC-E04"]="f29876a799c4ef62"
+    ["kernel_e_protection_math.smt2:VC-E05"]="a38b1c56f1b7b43d"
+    ["kernel_e_protection_math.smt2:VC-E06"]="42193e2fc1e314ee"
+    ["kernel_e_protection_math.smt2:VC-E07"]="e33458bd4772267d"
+    ["kernel_e_protection_math.smt2:VC-E08"]="64f33f39d5e63e4e"
+    ["kernel_e_protection_math.smt2:VC-E09"]="5a86792e5f510445"
+    ["kernel_e_protection_math.smt2:NEG-E01"]="124b714cdb22b851"
     ["negative_mutation_drain_guard.smt2:PREAMBLE"]="f2bff959af3b3db4"
     ["negative_mutation_drain_guard.smt2:NEG-MUT-01"]="512ccc7793f10719"
 )
@@ -380,6 +395,7 @@ PY
 WITNESS_PY="$(cat <<'PY'
 import sys
 
+U32_MAX = 2**32 - 1
 U64_MAX = 2**64 - 1
 U128_MAX = 2**128 - 1
 BPS_DENOM = 10_000
@@ -463,8 +479,36 @@ def neg_mut01(w):
     ]
 
 
+def neg_e01(w):
+    delta_loss = w["delta_loss"]
+    p_mat = w["p_mat"]
+    p_incl = w["p_incl"]
+    m_tier = w["m_tier"]
+    c_max_mutated = w["c_max_mutated"]
+    in_domain = (
+        is_int(delta_loss, 1, U128_MAX)
+        and is_int(p_mat, 1, BPS_DENOM)
+        and is_int(p_incl, 1, BPS_DENOM)
+        and is_int(m_tier, BPS_DENOM, U32_MAX)
+        and is_int(c_max_mutated, 1, U128_MAX)
+    )
+    if not in_domain:
+        return [("delta_loss, p_mat, p_incl, m_tier, c_max_mutated are in valid positive ranges", False)]
+    p_val = delta_loss * p_mat * p_incl
+    denom = m_tier * BPS_DENOM
+    mutated_floor = p_val // denom
+    strict_ceiling = (p_val - 1) // denom
+    i1_holds = p_val > c_max_mutated * denom
+    return [
+        ("c_max_mutated == floor(P / D)", c_max_mutated == mutated_floor),
+        ("c_max_mutated exceeds strict C_max_I1 = floor((P - 1) / D)", c_max_mutated > strict_ceiling),
+        ("c_max_mutated ties LHS == RHS and violates strict (I1)", (not i1_holds) and p_val == c_max_mutated * denom),
+    ]
+
+
 SPECS = {
     "NEG-D01": (("accrued", "cost", "principal"), neg_d01),
+    "NEG-E01": (("delta_loss", "p_mat", "p_incl", "m_tier", "c_max_mutated"), neg_e01),
     "NEG-MUT-01": (
         ("pre_base", "post_base", "max_drain_bps", "loss", "exact_lhs", "exact_rhs",
          "truncated_bps", "exact_breach", "mutated_breach"),
@@ -856,6 +900,7 @@ def pop_removed(label):
 A = "kernel_a_fixed_point_and_guards.smt2"
 B = "kernel_b_allocation_and_nav.smt2"
 D = "kernel_d_policy_math.smt2"
+E = "kernel_e_protection_math.smt2"
 N = "negative_mutation_drain_guard.smt2"
 VC_D03_OVERFLOW_REQUIRED = (
     "  (=> (and (> len 0) (<= len max_entries) (not has_zero) (> sum U128_MAX))\n"
@@ -946,6 +991,15 @@ MUTATIONS = {
         B, replace("(define-fun U128_MAX () Int (- POW2_128 1))\n",
                    "(define-fun U128_MAX () Int (- POW2_128 1))\n(assert (< U128_MAX 0))\n"),
         "VC-B07: premises without the goal are unsat"),
+    # Kernel E (protection_math): C_max_I1 minus-one dropped, NEG-E01 non-violating witness, swapped body.
+    "vc_e04_drops_strict_minus_one": (
+        E, in_block("VC-E04", "(define-fun c_max_i1 () Int (sat_sub q_ceil 1))", "(define-fun c_max_i1 () Int q_ceil)"),
+        "'sat' counterexample for 'VC-E04'"),
+    "neg_e01_witness_not_a_violation": (
+        E, replace("(assert (not (i1_holds delta_loss c_max_mutated p_prod m_scaled)))",
+                   "(assert (i1_holds delta_loss c_max_mutated p_prod m_scaled))"),
+        "NEG-E01 does not exhibit the regression"),
+    "vc_e05_body_replaced_by_vc_e04": (E, body_replaced_by("VC-E05", "VC-E04"), "VC-E05 content digest"),
 }
 
 if sys.argv[1] == "list":

@@ -31,8 +31,8 @@ use crate::gate::{
 };
 use crate::journal::{
     AttemptKind, CURRENT_JOURNAL_SCHEMA_VERSION, ExecutableReservation, ExecutionJournal,
-    JournalEntry, ReceiptExecutionStatus, ReceiptLog, SealedTxReservation, TxConfirmation,
-    TxJournalState, check_fee_bump, executable_row,
+    JournalEntry, ReceiptExecutionStatus, ReceiptLog, SealedTxReservation, SubmissionRail,
+    TxConfirmation, TxJournalState, check_fee_bump, executable_row,
 };
 use crate::signer::{
     Eip1559FeeParams, ExecutionSigner, ExternalWalletMode, SignedEip1559Tx, SignedEnvelope, TxFees,
@@ -1409,10 +1409,11 @@ impl Broadcaster {
         }
         let rpc_client = self.tx_client_for(attempt.chain())?;
         let reserve_now = self.within_send_window(attempt, gate_timestamp)?;
-        self.journal.reserve_attempt(&ExecutableReservation {
+        self.journal.reserve_attempt(ExecutableReservation {
             attempt,
             signed,
             now_unix_secs: reserve_now,
+            submission_rail: SubmissionRail::PublicRpc,
         })?;
         let send_now = self.within_send_window(attempt, gate_timestamp)?;
         let (execution_id, tx_index) = executable_row(attempt.executable());
@@ -1870,6 +1871,15 @@ fn validate_resumable_entry(entry: &JournalEntry) -> Result<(), ExecError> {
 }
 
 fn validate_entry_recovery_metadata(entry: &JournalEntry) -> Result<(), ExecError> {
+    if entry.submission_rail.is_private_pbs() {
+        return Err(ExecError::JournalTransitionError {
+            execution_id: entry.execution_id,
+            tx_index: entry.tx_index,
+            detail: Cow::Borrowed(
+                "refusing to broadcast PrivatePbsBundle journal entry over public eth_sendRawTransaction; use guardian PBS resume",
+            ),
+        });
+    }
     if entry.schema_version < CURRENT_JOURNAL_SCHEMA_VERSION
         || entry.bundle_expires_at_unix_secs == 0
         || entry.approval_expires_at_unix_secs == 0

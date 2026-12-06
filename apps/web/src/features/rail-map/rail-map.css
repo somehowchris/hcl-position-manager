@@ -20,22 +20,23 @@
 }
 
 .rail-preview-banner {
-  padding: .65rem 1rem;
-  border: 1px solid var(--saffron-ink);
-  border-radius: .625rem;
+  padding: .6rem .85rem;
+  border: 0;
+  border-block: 1px solid var(--saffron-mark);
+  border-radius: 0;
   background: var(--saffron-wash);
 }
 
-/* Boxy Alpine Sunset Glass selected-step bar with Velvet Dusk-Plum top accent chrome. */
+/* Flat unboxed selected-step header strip directly on the canvas. */
 .rail-selection {
   grid-area: selection;
   min-inline-size: 0;
-  border: 1px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
-  border-radius: .625rem;
-  background: var(--rail-focus-surface);
+  border: 0;
+  border-block-end: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
   color: var(--rail-focus-ink);
-  box-shadow: var(--shadow-card);
-  overflow: hidden;
+  box-shadow: none;
 }
 
 .rail-selection-chrome {
@@ -44,26 +45,14 @@
   align-items: center;
   justify-content: space-between;
   gap: .4rem 1rem;
-  padding: .45rem 1.15rem;
-  background: linear-gradient(
-    135deg,
-    color-mix(in oklch, var(--glacier) 72%, var(--glacier-field)),
-    var(--glacier-field)
-  );
-  color: var(--field-ink);
-  border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 28%, var(--field-rule));
-}
-
-[data-scheme="dark"] .rail-selection-chrome {
-  background: linear-gradient(
-    135deg,
-    color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
-    var(--glacier-field)
-  );
+  padding: 0 0 .25rem;
+  background: transparent;
+  color: var(--ink-2);
+  border: 0;
 }
 
 .rail-selection-meta {
-  color: var(--field-ink-2);
+  color: var(--ink-2);
 }
 
 .rail-selection-body {
@@ -72,7 +61,7 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: .5rem 1.25rem;
-  padding: .75rem 1.15rem;
+  padding: .1rem 0 .85rem;
 }
 
 .rail-selection-title {
@@ -117,11 +106,10 @@
   align-items: center;
   justify-content: space-between;
   column-gap: .4rem;
-  padding: .3rem .55rem .3rem .95rem;
-  border: 1px solid color-mix(in oklch, var(--glacier) 20%, var(--rule));
-  border-block-end: 0;
-  border-radius: .625rem .625rem 0 0;
-  background: color-mix(in oklch, var(--well) 56%, var(--sheet));
+  padding: 0 0 .45rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 .rail-map-help {
@@ -136,10 +124,11 @@
   overflow: clip;
   isolation: isolate;
   user-select: none;
-  border: 1px solid color-mix(in oklch, var(--glacier) 20%, var(--rule));
-  border-radius: 0 0 .625rem .625rem;
-  background: var(--rail-stage);
-  box-shadow: var(--shadow-card);
+  border: 0;
+  border-block: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
 .rail-stage:focus-visible {
@@ -224,8 +213,8 @@
 }
 
 .rail-node {
-  border: 1px solid var(--rail-line);
-  border-radius: .625rem;
+  border: 1px solid var(--rule);
+  border-radius: .375rem;
   background-color: var(--sheet);
   color: var(--ink);
   transition: border-color 120ms var(--ease-enter), background-color 120ms var(--ease-enter);
@@ -250,11 +239,9 @@
 }
 
 .rail-node[data-relation="selected"] {
-  border-width: 2px;
+  border-width: 1.5px;
   background-color: var(--viz-selection);
-  box-shadow:
-    0 0 0 3px color-mix(in oklch, var(--ember-mark) 18%, transparent),
-    var(--shadow-card);
+  box-shadow: none;
 }
 
 .rail-node[data-glow="true"] {
@@ -262,8 +249,8 @@
 }
 
 .rail-boundary {
-  border: 1px solid var(--glacier);
-  border-radius: .375rem;
+  border: 1px solid color-mix(in oklch, var(--glacier) 32%, var(--rule));
+  border-radius: .25rem;
   background-color: var(--signal-wash);
 }
 
@@ -272,15 +259,16 @@
 }
 
 .rail-steps-card {
-  border: 1px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
-  border-radius: .625rem;
-  background: var(--sheet);
-  box-shadow: var(--shadow-card);
-  overflow: hidden;
+  border: 0;
+  border-block-start: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
 }
 
 .rail-steps-head {
-  background: color-mix(in oklch, var(--glacier) 9%, var(--well));
+  background: var(--paper);
 }
 
 .rail-step-row[aria-selected="true"] > td:first-child::before {
@@ -302,18 +290,19 @@
 }
 
 .rail-step-row:not([aria-selected="true"]):hover {
-  background-color: color-mix(in oklch, var(--well) 45%, var(--sheet));
+  background-color: color-mix(in oklch, var(--well) 45%, transparent);
 }
 
-/* Full-width balanced boxy Inspector card with Velvet Dusk-Plum architectural header strip. */
+/* Flat open Inspector section directly on canvas below a hairline rule. */
 .rail-inspector {
   grid-area: inspector;
   min-inline-size: 0;
-  border: 1px solid color-mix(in oklch, var(--glacier) 22%, var(--rule));
-  border-radius: .625rem;
-  background-color: var(--sheet);
-  box-shadow: var(--shadow-card);
-  overflow: hidden;
+  border: 0;
+  border-block-start: 1px solid var(--rule);
+  border-radius: 0;
+  background-color: transparent;
+  box-shadow: none;
+  padding-block-start: 1.25rem;
 }
 
 .rail-inspector-heading {
@@ -322,36 +311,24 @@
   align-items: center;
   justify-content: space-between;
   gap: .75rem 1.25rem;
-  padding: .95rem 1.25rem;
-  background: linear-gradient(
-    145deg,
-    color-mix(in oklch, var(--glacier) 72%, var(--glacier-field)),
-    var(--glacier-field)
-  );
-  color: var(--field-ink);
-  border-block-end: 1px solid color-mix(in oklch, var(--ember-mark) 28%, var(--field-rule));
-}
-
-[data-scheme="dark"] .rail-inspector-heading {
-  background: linear-gradient(
-    145deg,
-    color-mix(in oklch, var(--lilac-wash) 44%, var(--glacier-field)),
-    var(--glacier-field)
-  );
+  padding: 0 0 .9rem;
+  background: transparent;
+  color: var(--ink);
+  border-block-end: 1px solid var(--rule);
 }
 
 .rail-inspector-heading h2 {
-  color: var(--field-ink);
+  color: var(--ink);
 }
 
 .rail-inspector-sub {
-  color: var(--field-ink-2);
+  color: var(--ink-2);
 }
 
 .rail-inspector-body {
   display: grid;
   gap: 1rem;
-  padding: 1.25rem;
+  padding: 1rem 0 0;
   min-inline-size: 0;
 }
 

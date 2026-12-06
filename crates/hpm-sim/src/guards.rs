@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use hpm_domain::{
     AlertSeverity, AnomalyAlert, AnomalyKind, ApprovalDeltaDto, AssetId, DualValuation,
     InefficiencyStatus, RiskMandate,
@@ -17,7 +17,10 @@ use hpm_kernel::{
 
 use crate::decode::DecodedErc20Transfer;
 use crate::error::SimError;
-use crate::inspector::{CallFrame, CallFrameKind, SafeModuleFailure, SelfDestructRecord};
+use crate::inspector::{
+    CallFrame, CallFrameKind, Erc20SilentFalseReturn, HpmInspector, SafeModuleFailure,
+    SelfDestructRecord,
+};
 
 /// Threshold at or above which an ERC-20 allowance is classified as unlimited (`>= U256::MAX / 2`).
 const UNLIMITED_ALLOWANCE_THRESHOLD: U256 = U256::from_limbs([
@@ -83,11 +86,11 @@ pub struct BalanceReconciliationEntry {
     pub actual_net_in: U256,
 }
 
-/// Observed silent sub-call failure inside a `Multicall3` batch (including non-reverting ERC-20
-/// `transfer`/`transferFrom`/`approve` calls returning `false`).
+/// Observed mandatory sub-call failure or a non-reverting ERC-20
+/// `transfer`, `transferFrom` or `approve` call returning `false`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Multicall3SubcallFailure {
-    /// Zero-based index of the failing sub-call inside the `Multicall3` batch.
+    /// Zero-based index of the failing sub-call or committed call frame.
     pub call_index: usize,
     /// Target contract address of the failing sub-call.
     pub target: Address,
@@ -95,6 +98,21 @@ pub struct Multicall3SubcallFailure {
     pub selector: Option<[u8; 4]>,
     /// Human-readable failure description.
     pub reason: String,
+}
+
+impl From<Erc20SilentFalseReturn> for Multicall3SubcallFailure {
+    fn from(silent: Erc20SilentFalseReturn) -> Self {
+        Self {
+            call_index: silent.frame_index,
+            target: silent.token,
+            selector: Some(silent.selector),
+            reason: format!(
+                "ERC-20 call (0x{}) to {} silently returned false",
+                hex::encode(silent.selector),
+                silent.token
+            ),
+        }
+    }
 }
 
 /// Whether the simulation state backend carries an explicitly pinned [`hpm_rpc::SnapshotHeader`]
@@ -191,6 +209,17 @@ pub struct GuardEvalContext<'a> {
 ///
 /// Returns [`SimError::Math`] if checked kernel basis-point math encounters an invalid parameter.
 pub fn evaluate_all_guards(ctx: &GuardEvalContext<'_>) -> Result<Vec<AnomalyAlert>, SimError> {
+    evaluate_all_guards_with_precomputed(ctx, None, None)
+}
+
+/// Evaluates all guards while reusing pre-collected [`Erc20SilentFalseReturn`] records and
+/// numeric `U256` approval allowances from the simulation pipeline to avoid redundant
+/// `call_frames` scans and decimal string round-trips.
+pub(crate) fn evaluate_all_guards_with_precomputed(
+    ctx: &GuardEvalContext<'_>,
+    precomputed_erc20_false: Option<&[Erc20SilentFalseReturn]>,
+    approval_next_values: Option<&[U256]>,
+) -> Result<Vec<AnomalyAlert>, SimError> {
     let mut alerts = Vec::new();
     let mut alert_seq: u32 = 1;
 
@@ -201,8 +230,13 @@ pub fn evaluate_all_guards(ctx: &GuardEvalContext<'_>) -> Result<Vec<AnomalyAler
     check_unpriced_custody_assets(ctx, &mut alerts, &mut alert_seq);
     check_postcondition_enforcement(ctx, &mut alerts, &mut alert_seq);
     check_valuation_spread(ctx, &mut alerts, &mut alert_seq);
-    check_unexpected_approvals(ctx, &mut alerts, &mut alert_seq);
-    check_untrusted_code_and_safe_failures(ctx, &mut alerts, &mut alert_seq);
+    check_unexpected_approvals(ctx, approval_next_values, &mut alerts, &mut alert_seq);
+    check_untrusted_code_and_safe_failures(
+        ctx,
+        precomputed_erc20_false,
+        &mut alerts,
+        &mut alert_seq,
+    );
     check_recipient_mismatch(ctx, &mut alerts, &mut alert_seq);
     check_health_factors(ctx, &mut alerts, &mut alert_seq)?;
     check_hidden_transfer_tax(ctx, &mut alerts, &mut alert_seq)?;
@@ -402,14 +436,18 @@ fn check_valuation_spread(
 
 fn check_unexpected_approvals(
     ctx: &GuardEvalContext<'_>,
+    approval_next_values: Option<&[U256]>,
     alerts: &mut Vec<AnomalyAlert>,
     seq: &mut u32,
 ) {
-    for delta in ctx.approval_deltas {
+    for (idx, delta) in ctx.approval_deltas.iter().enumerate() {
         if !ctx.custody_accounts.contains(&delta.owner) {
             continue;
         }
-        let next_val = U256::from_str_radix(&delta.next_raw, 10).unwrap_or(U256::MAX);
+        let next_val = approval_next_values
+            .and_then(|vals| vals.get(idx))
+            .copied()
+            .unwrap_or_else(|| U256::from_str_radix(&delta.next_raw, 10).unwrap_or(U256::MAX));
         if next_val.is_zero() {
             continue;
         }
@@ -442,6 +480,7 @@ fn check_unexpected_approvals(
 
 fn check_untrusted_code_and_safe_failures(
     ctx: &GuardEvalContext<'_>,
+    precomputed_erc20_false: Option<&[Erc20SilentFalseReturn]>,
     alerts: &mut Vec<AnomalyAlert>,
     seq: &mut u32,
 ) {
@@ -464,7 +503,9 @@ fn check_untrusted_code_and_safe_failures(
     }
 
     // 1b. Silent Multicall3 sub-call failures / non-reverting ERC-20 `false` returns
+    let mut reported_subcall_failures: BTreeSet<(usize, Address)> = BTreeSet::new();
     for failure in ctx.multicall3_failures {
+        reported_subcall_failures.insert((failure.call_index, failure.target));
         alerts.push(AnomalyAlert {
             alert_id: next_id("E7002-MC3-FALSE", seq),
             severity: AlertSeverity::Critical,
@@ -474,6 +515,39 @@ fn check_untrusted_code_and_safe_failures(
                 observed_codehash: B256::ZERO,
             },
             summary: failure.reason.clone(),
+            blocks_approval: true,
+        });
+    }
+
+    // 1b-ii. Committed ERC-20 silent `false` returns directly from `CallFrame`s (defense-in-depth
+    // when `evaluate_all_guards` is invoked outside the Multicall3 return decoder).
+    let erc20_false_slice: std::borrow::Cow<'_, [Erc20SilentFalseReturn]> = precomputed_erc20_false
+        .map_or_else(
+            || {
+                std::borrow::Cow::Owned(HpmInspector::detect_erc20_silent_false_returns(
+                    ctx.call_frames,
+                ))
+            },
+            std::borrow::Cow::Borrowed,
+        );
+    for silent in erc20_false_slice.as_ref() {
+        if reported_subcall_failures.contains(&(silent.frame_index, silent.token)) {
+            continue;
+        }
+        alerts.push(AnomalyAlert {
+            alert_id: next_id("E7002-ERC20-FALSE", seq),
+            severity: AlertSeverity::Critical,
+            kind: AnomalyKind::UntrustedCodeExecution {
+                target: silent.token,
+                call_type: "ERC20_SILENT_FALSE_RETURN".to_owned(),
+                observed_codehash: B256::ZERO,
+            },
+            summary: format!(
+                "committed ERC-20 call (0x{}) from {} to {} silently returned bool(false)",
+                hex::encode(silent.selector),
+                silent.caller,
+                silent.token
+            ),
             blocks_approval: true,
         });
     }
@@ -526,10 +600,10 @@ fn check_call_frame_codehashes(
     // `verified_codehashes` is empty!
     for frame in ctx.call_frames {
         // Plain ETH transfers to EOAs have empty codehash; skip if no bytecode executed.
-        if frame.codehash == B256::ZERO || frame.codehash == revm::primitives::KECCAK_EMPTY {
+        if frame.codehash == B256::ZERO || frame.codehash == KECCAK256_EMPTY {
             continue;
         }
-        // Skip Ethereum precompile range 0x01..=0x13 and OP/Base predeploys if explicitly zero-code.
+        // Skip Ethereum precompile range 0x01..=0x13 and RIP-7212/EIP-7951 P256VERIFY (0x0100).
         if is_standard_evm_precompile(frame.bytecode_address) {
             continue;
         }
@@ -544,8 +618,10 @@ fn check_call_frame_codehashes(
         {
             continue;
         }
-        // For verified EIP-7702 delegated EOAs, REVM sets `bytecode_address = eoa` and
-        // `codehash = keccak256(delegate_runtime_code)`, so validate against the delegate
+        // In `evm2`, calls to verified EIP-7702 delegated EOAs resolve `bytecode_address` to the
+        // delegate implementation address (verified in `verified_codehashes`) while setting
+        // `codehash = keccak256(delegate_runtime_code)`. We also check `verified_eip7702_delegates`
+        // first so frames keying on the delegated EOA address validate against the delegate
         // runtime hash rather than the 23-byte `0xef0100 || delegate` designator hash.
         let expected_hash = ctx
             .verified_eip7702_delegates
@@ -831,7 +907,9 @@ fn check_expected_output_slippage(
 
 fn is_standard_evm_precompile(addr: Address) -> bool {
     let bytes = addr.as_slice();
-    let prefix_zero = bytes.get(0..19).is_some_and(|p| p.iter().all(|&b| b == 0));
-    let last = bytes.get(19).copied().unwrap_or(0);
-    prefix_zero && (1..=0x13).contains(&last)
+    let prefix_18_zero = bytes.get(0..18).is_some_and(|p| p.iter().all(|&b| b == 0));
+    let byte18 = bytes.get(18).copied().unwrap_or(0);
+    let byte19 = bytes.get(19).copied().unwrap_or(0);
+    prefix_18_zero
+        && ((byte18 == 0 && (1..=0x13).contains(&byte19)) || (byte18 == 1 && byte19 == 0))
 }

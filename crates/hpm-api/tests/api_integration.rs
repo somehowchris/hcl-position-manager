@@ -1818,6 +1818,7 @@ async fn live_fork_simulation_with_verified_guard_enables_execute_session_isolat
                     "transactions": [],
                     "uncles": []
                 }),
+                "eth_maxPriorityFeePerGas" => serde_json::json!("0x989680"),
                 "eth_getTransactionCount" => {
                     let addr = req_v["params"][0]
                         .as_str()
@@ -1882,6 +1883,9 @@ async fn live_fork_simulation_with_verified_guard_enables_execute_session_isolat
                     {
                         let out =
                             mock_multicall3_aggregate3_with_calldata(&raw, |_target, inner| {
+                                if let Some(output) = mock_pinned_op_stack_fee(inner) {
+                                    return (true, output);
+                                }
                                 if inner.len() >= 36 && inner[..4] == [0xb3, 0x59, 0x6f, 0x07] {
                                     let token_hex = format!("0x{}", hex::encode(&inner[16..36]));
                                     if token_hex.eq_ignore_ascii_case(&weth_addr_lower) {
@@ -2934,6 +2938,7 @@ async fn per_caller_scoped_session_isolates_plans_executions_reviews_and_sse_eve
                     "transactions": [],
                     "uncles": []
                 }),
+                "eth_maxPriorityFeePerGas" => serde_json::json!("0x989680"),
                 "eth_getTransactionCount" => {
                     let addr = req_v["params"][0]
                         .as_str()
@@ -2992,6 +2997,9 @@ async fn per_caller_scoped_session_isolates_plans_executions_reviews_and_sse_eve
                         && raw[..4] == [0x82, 0xad, 0x56, 0xcb]
                     {
                         let out = mock_multicall3_aggregate3_with_calldata(&raw, |_t, inner| {
+                            if let Some(output) = mock_pinned_op_stack_fee(inner) {
+                                return (true, output);
+                            }
                             if inner.len() >= 36 && inner[..4] == [0xb3, 0x59, 0x6f, 0x07] {
                                 let tok = format!("0x{}", hex::encode(&inner[16..36]));
                                 if tok.eq_ignore_ascii_case(&weth_addr_lower) {
@@ -3233,6 +3241,23 @@ where
         };
         handler(target, sel)
     })
+}
+
+fn mock_pinned_op_stack_fee(calldata: &[u8]) -> Option<[u8; 32]> {
+    let fee = [
+        ("l1BaseFee()", 2_000_000_000_u64),
+        ("blobBaseFee()", 1_000_000),
+        ("baseFeeScalar()", 2_269),
+        ("blobBaseFeeScalar()", 1_055_762),
+        ("isFjord()", 1),
+        ("operatorFeeScalar()", 2),
+        ("operatorFeeConstant()", 1_000),
+    ]
+    .into_iter()
+    .find_map(|(signature, fee)| {
+        (calldata == hpm_lowering::swap_batch::selector_of(signature)).then_some(fee)
+    })?;
+    Some(U256::from(fee).to_be_bytes())
 }
 
 fn mock_multicall3_aggregate3_with_calldata<F>(calldata: &[u8], mut handler: F) -> Vec<u8>
@@ -4753,6 +4778,343 @@ async fn get_positions_filtered_preserves_scoped_liabilities_and_omits_fabricate
     assert_eq!(cg_d.total_liabilities_base, "0");
     assert_eq!(cg_d.net_mark_base, "500");
     assert!(snap_d.total_dual_valuation.joint_realizable_base.is_none());
+}
+
+#[tokio::test]
+async fn cached_compile_options_share_arc_virtual_modules_unfiltered_positions_and_direct_execute_custody()
+ {
+    use std::collections::BTreeMap;
+
+    use axum::extract::State;
+    use axum::response::IntoResponse as _;
+    use bytes::Bytes;
+    use hpm_hcl::CompileMode;
+
+    let state = build_test_state(test_api_config());
+
+    // 1. #41: Cached base CompileOptions & per-request bound CompileOptions MUST share the exact
+    //    same `Arc<BTreeMap<String, String>>` via O(1) `Arc::clone` (zero module copies!).
+    let check_opts = state.base_compile_options(CompileMode::Check);
+    let plan_opts = state.base_compile_options(CompileMode::Plan);
+    let mut bindings = BTreeMap::new();
+    let _ = bindings.insert(String::from("amount"), String::from("1000"));
+    let bound_opts = state.compile_options_with_bindings(CompileMode::Plan, bindings);
+
+    let check_shared = check_opts
+        .shared_virtual_modules
+        .as_ref()
+        .expect("check shared_virtual_modules");
+    let plan_shared = plan_opts
+        .shared_virtual_modules
+        .as_ref()
+        .expect("plan shared_virtual_modules");
+    let bound_shared = bound_opts
+        .shared_virtual_modules
+        .as_ref()
+        .expect("bound shared_virtual_modules");
+    assert!(
+        check_opts.modules.is_empty()
+            && plan_opts.modules.is_empty()
+            && bound_opts.modules.is_empty(),
+        "per-request virtual modules map must remain empty; corpus must live in Arc-shared map"
+    );
+    assert!(
+        Arc::ptr_eq(check_shared, plan_shared),
+        "Check and Plan base CompileOptions must share identical Arc module corpus"
+    );
+    assert!(
+        Arc::ptr_eq(check_shared, bound_shared),
+        "compile_options_with_bindings must share identical Arc module corpus"
+    );
+
+    // 2. #49: Unfiltered GET /v1/positions zero-copy path preserves full snapshot & claim_graph.
+    let base_usdc = default_base_usdc();
+    let mut snapshot = empty_portfolio_snapshot(SYNTH_WALLET, base_usdc, 1_795_876_200_000);
+    snapshot.positions = vec![make_test_position(
+        "base-aave",
+        "base",
+        "aave_v3",
+        "1000",
+        "980",
+    )];
+    snapshot.claim_graph = Some(hpm_api::dto::ClaimGraphSummaryDto {
+        base_currency: format!("{base_usdc}"),
+        held_root_count: 1,
+        excluded_look_through_count: 0,
+        gross_mark_base: String::from("1000"),
+        gross_realizable_base: String::from("980"),
+        total_liabilities_base: String::from("250"),
+        net_mark_base: String::from("750"),
+        net_realizable_base: String::from("730"),
+        capacity_haircut_base: String::from("0"),
+    });
+    let expected_snapshot = snapshot.clone();
+    state.set_portfolio(snapshot);
+
+    let app = build_router(state.share());
+    let unfiltered_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/positions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unfiltered_resp.status(), StatusCode::OK);
+    let actual_snapshot: PortfolioSnapshotDto =
+        serde_json::from_slice(&read_body_bytes(unfiltered_resp).await).unwrap();
+    assert_eq!(actual_snapshot, expected_snapshot);
+
+    // 3. #49: Streaming ZeroCustodyScanner rejects Unicode-escaped keys & array-nested secrets
+    //    through router middleware AND when post_execute is invoked directly without middleware!
+    let json_unicode_escape = |ch: u8| format!("{}u{:04x}", '\\', u32::from(ch));
+    let escaped_underscore = json_unicode_escape(b'_');
+    let escaped_compile_payload = format!(
+        r#"{{"source":"workspace \"x\" {{ schema_version = \"1.0.0\" }}","private{escaped_underscore}key":"0xdead"}}"#
+    );
+    let escaped_direct_payload =
+        format!(r#"{{"nested":[{{"private{escaped_underscore}key":"0xdead"}}]}}"#);
+    for raw_payload in [
+        escaped_compile_payload.as_str(),
+        r#"{"source":"workspace \"x\" { schema_version = \"1.0.0\" }","items":[{"nested":[{"Wallet_Secret":"s"}]}]}"#,
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/compile")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+                    .body(Body::from(raw_payload.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let prob: ProblemDetailsDto = serde_json::from_slice(&read_body_bytes(resp).await).unwrap();
+        assert_eq!(prob.code, "HPM-CUSTODY-REJECTED");
+    }
+
+    // Direct handler call without middleware (`custody_verified = None`) MUST still enforce INV-CLI-06!
+    let mut json_headers = http::HeaderMap::new();
+    let _ = json_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let direct_res = hpm_api::handlers::strategy::post_execute(
+        State(state.share()),
+        json_headers,
+        None,
+        None,
+        None,
+        Bytes::from(escaped_direct_payload),
+    )
+    .await;
+    assert!(
+        direct_res.is_err(),
+        "direct post_execute invocation without middleware must reject forbidden custody field"
+    );
+    let direct_resp = direct_res.unwrap_err().into_response();
+    assert_eq!(direct_resp.status(), StatusCode::BAD_REQUEST);
+    let direct_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(direct_resp).await).unwrap();
+    assert_eq!(direct_prob.code, "HPM-CUSTODY-REJECTED");
+}
+
+#[tokio::test]
+async fn zero_custody_scan_errors_fail_closed_and_execute_enforces_json_media_type() {
+    use axum::extract::State;
+    use axum::response::IntoResponse as _;
+    use bytes::Bytes;
+    use http::HeaderMap;
+
+    let state = build_test_state(test_api_config());
+    let app = build_router(state.share());
+
+    // Build a deeply nested JSON payload exceeding serde_json's recursion limit (128).
+    let mut deeply_nested_obj = String::with_capacity(1400);
+    for _ in 0..160 {
+        deeply_nested_obj.push_str(r#"{"a":"#);
+    }
+    deeply_nested_obj.push_str(r#"{"private_key":"0xdead"}"#);
+    for _ in 0..160 {
+        deeply_nested_obj.push('}');
+    }
+    let deeply_nested_execute = format!(
+        r#"{{"execution_id":"0x{}","approval_digest":"0x{}","unknown_deep":{deeply_nested_obj}}}"#,
+        "11".repeat(32),
+        "22".repeat(32),
+    );
+    let deeply_nested_compile = format!(
+        r#"{{"source":"workspace \"x\" {{ schema_version = \"1.0.0\" }}","extra":{deeply_nested_obj}}}"#
+    );
+
+    // 1. C1-02 (middleware): malformed AND deeply-nested JSON fail closed with 400 Bad Request
+    //    on BOTH /v1/execute and /v1/compile — never minting ZeroCustodyVerified or reaching handler!
+    for (route, body) in [
+        ("/v1/execute", r#"{"execution_id":"unterminated"#),
+        ("/v1/execute", deeply_nested_execute.as_str()),
+        ("/v1/compile", r#"{"source":"unterminated"#),
+        ("/v1/compile", deeply_nested_compile.as_str()),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(route)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "scanner error on {route} must fail closed with 400 Bad Request"
+        );
+        let prob: ProblemDetailsDto = serde_json::from_slice(&read_body_bytes(resp).await).unwrap();
+        assert_eq!(prob.code, "HPM-E1003");
+        assert!(
+            prob.detail.contains("zero-custody JSON scanner"),
+            "rejection on {route} must come from fail-closed custody scanner, got: {}",
+            prob.detail
+        );
+    }
+
+    // 2. C1-02 (direct post_execute): malformed & deeply-nested JSON MUST fail closed in the
+    //    scanner BEFORE serde_json::from_slice::<ExecuteRequest> ever runs.
+    let mut json_headers = HeaderMap::new();
+    let _ = json_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    for body in [
+        r#"{"execution_id":"unterminated"#,
+        deeply_nested_execute.as_str(),
+    ] {
+        let direct_err = hpm_api::handlers::strategy::post_execute(
+            State(state.share()),
+            json_headers.clone(),
+            None,
+            None,
+            None,
+            Bytes::from(body.to_owned()),
+        )
+        .await
+        .expect_err("direct post_execute must reject unparseable/deeply-nested JSON fail-closed");
+        let resp = direct_err.into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let prob: ProblemDetailsDto = serde_json::from_slice(&read_body_bytes(resp).await).unwrap();
+        assert_eq!(prob.code, "HPM-E1003");
+        assert!(
+            prob.detail.contains("zero-custody JSON scanner"),
+            "direct post_execute must reject before typed DTO decoding, got: {}",
+            prob.detail
+        );
+    }
+
+    // 3. C1-03: /v1/execute enforces JSON Content-Type (415 Unsupported Media Type when missing
+    //    or text/plain), accepts standard JSON media types with charset parameters, and preserves
+    //    HPM-CUSTODY-REJECTED precedence on secret fields.
+    let clean_json = r#"{"execution_id":"0x00","approval_digest":"0x00"}"#;
+    let text_plain_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/execute")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+                .body(Body::from(clean_json))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        text_plain_resp.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "POST /v1/execute with Content-Type: text/plain must return 415 Unsupported Media Type"
+    );
+
+    let missing_ct_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/execute")
+                .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+                .body(Body::from(clean_json))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        missing_ct_resp.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "POST /v1/execute without Content-Type must return 415 Unsupported Media Type"
+    );
+
+    // Direct post_execute without Content-Type / with text/plain also returns 415.
+    let direct_missing_ct = hpm_api::handlers::strategy::post_execute(
+        State(state.share()),
+        HeaderMap::new(),
+        None,
+        None,
+        None,
+        Bytes::from_static(clean_json.as_bytes()),
+    )
+    .await
+    .expect_err("direct post_execute without Content-Type must reject with 415");
+    assert_eq!(
+        direct_missing_ct.into_response().status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
+    // Valid JSON media type with charset parameter is accepted past media-type check (fails on
+    // schema fields with 400, NOT 415).
+    let charset_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/execute")
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+                .body(Body::from(clean_json))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        charset_resp.status(),
+        StatusCode::BAD_REQUEST,
+        "application/json; charset=utf-8 must pass media-type validation"
+    );
+
+    // Forbidden custody key sent under text/plain MUST still return 400 HPM-CUSTODY-REJECTED.
+    let secret_text_plain_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/execute")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+                .body(Body::from(r#"{"private_key":"0xdead"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(secret_text_plain_resp.status(), StatusCode::BAD_REQUEST);
+    let secret_prob: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(secret_text_plain_resp).await).unwrap();
+    assert_eq!(secret_prob.code, "HPM-CUSTODY-REJECTED");
 }
 
 // Keep AssetId import used across address checks if needed

@@ -260,10 +260,7 @@ fn shape_of_type(ty: &str, components: &[Param]) -> Result<AbiShape, AbiShapeErr
         DynSolType::FixedBytes(len) => {
             AbiScalar::FixedBytes(u8::try_from(len).map_err(|_| unsupported())?)
         }
-        DynSolType::Function
-        | DynSolType::Array(_)
-        | DynSolType::FixedArray(..)
-        | DynSolType::Tuple(_) => return Err(unsupported()),
+        _ => return Err(unsupported()),
     };
     Ok(AbiShape::Scalar(scalar))
 }

@@ -10,40 +10,65 @@
 //! - Zero `dyn`, zero `unsafe`, zero `f32`/`f64`, zero silent zero-fill on reverted view calls.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::{Address, B256, FixedBytes, Signed, U256, Uint, keccak256};
+use alloy_primitives::{Address, B256, FixedBytes, I256, Signed, U256, Uint, address, keccak256};
 use alloy_sol_types::{SolCall, SolValue};
 use bytes::Bytes;
 use hashbrown::HashMap;
-use hpm_domain::{CanonicalWriter, Chain, DiagCode};
+use hpm_domain::{CanonicalWriter, Chain, DiagCode, ProtocolId, ProtocolVersion, SwapWireAbi};
 use hpm_pool_state::soa::{
     CURVE_FEE_DENOMINATOR, FeeCapViolation, FeeCaps, PPM_DENOMINATOR, WAD_FEE_DENOMINATOR,
     bps_to_ppm, curve_fee_to_ppm_ceil, wad_fee_to_ppm_ceil,
 };
 use hpm_pool_state::{
-    AddressBytes, AeroV2SoA, BalancerSoA, ClmmSoA, CurveNgSoA, CustodyKind, Erc4626EdgeSoA,
-    HookPolicy, PendleLogitSoA, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
-    PoolLocator, PoolSnapshot, PoolSnapshotHeader, RangeU32, SolidlyCurveKind, TickWordCoverage,
-    TokenFlags, TokenId, TokenMeta, U256Bytes, UniV2SoA, UniV4PoolKey, UniV4SoA, VaultPauseState,
+    AddressBytes, AeroV2SoA, B256Bytes, BalancerFlavor, BalancerSoA, BinFlavor, CarbonOrder,
+    ClmmFlavor, ClmmSoA, CurveCryptoSoA, CurveNgSoA, CurveStableFlavor, CustodyKind,
+    DiscreteBinSoA, Erc4626EdgeSoA, FluidDualCurve, GyroFlavor, GyroSoA, HookPolicy, I256Bytes,
+    NO_LINKED_POOL, PancakeInfinityPoolKey, PendleLogitSoA, PmmFlavor, PoolBitmaps, PoolFlags,
+    PoolGraphCsr, PoolId, PoolKindTag, PoolLocator, PoolSnapshot, PoolSnapshotHeader,
+    PoolVenueMeta, ProactivePmmSoA, RangeU32, ShiftedCpSoA, ShiftedFlavor, SolidlyCurveKind,
+    TickWordCoverage, TokenFlags, TokenId, TokenMeta, U256Bytes, UniV2Flavor, UniV2SoA,
+    UniV4PoolKey, UniV4SoA, VaultPauseState, WooFiSecondBase, WrapperMode,
 };
 use hpm_protocols::abi::{
-    erc20 as erc20_abi, erc4626 as erc4626_abi, pendle as pendle_abi, solidly_v2 as solidly_v2_abi,
-    uniswap_v2 as uni_v2_abi, uniswap_v3 as uni_v3_abi, uniswap_v4 as uni_v4_abi,
+    erc20 as erc20_abi, erc4626 as erc4626_abi, pendle as pendle_abi, smardex as smardex_abi,
+    solidly_v2 as solidly_v2_abi, uniswap_v2 as uni_v2_abi, uniswap_v3 as uni_v3_abi,
+    uniswap_v4 as uni_v4_abi,
+};
+use hpm_protocols::amm_registry::{
+    AERO_DYNAMIC_SWAP_FEE_HOOK_BASE, gas_profile_for_wire_abi, venue_by_factory,
+    venues_for_pool_kind,
 };
 use hpm_registry::{
     ContractRegistry, extract_eip7702_delegate, is_empty_or_zero_codehash,
     scan_evm_bytecode_for_selfdestruct,
 };
-use hpm_rpc::{ErpcClient, MulticallFailurePolicy, MulticallRequest, SnapshotHeader};
+use hpm_rpc::{
+    DEFAULT_CODE_BATCH_CONCURRENCY, ErpcClient, MAX_MULTICALL_CONCURRENCY, MulticallFailurePolicy,
+    MulticallRequest, SnapshotHeader,
+};
+use parking_lot::Mutex;
 
+use crate::abi_ext::singleton_ext;
 use crate::abi_ext::{
-    balancer_ext, curve_ng_ext, pendle_ext, slipstream_ext, solidly_v2_ext, univ2_ext, univ3_ext,
+    balancer_ext, convex_ext, curve_crypto_ext, curve_ng_ext, discrete_bin_ext, pendle_ext,
+    pmm_ext, shifted_cp_ext, slipstream_ext, solidly_v2_ext, univ2_ext, univ3_ext,
 };
 use crate::error::IndexerError;
+use crate::store::{IndexerStore, PersistedCodehashRecord};
+
+pub(crate) mod curve;
+pub(crate) mod native;
+pub(crate) mod refresh;
+pub(crate) mod singleton;
+pub use refresh::ExtendedPoolDelta;
+pub(crate) use refresh::refresh_extended_pools;
+pub(crate) use singleton::infinity_pool_key;
+use singleton::{ClmmIdentity, ambient_pool_key, ekubo_pool_key};
 
 /// Uniswap v4 `PoolKey.fee` dynamic-fee flag bit (`0x800000`).
 pub const UNIV4_DYNAMIC_FEE_FLAG: u32 = 0x80_0000;
@@ -51,6 +76,36 @@ pub const UNIV4_DYNAMIC_FEE_FLAG: u32 = 0x80_0000;
 /// Default half-width in `tickBitmap` words hydrated around the active tick for CLMM pools
 /// (`±4` words = `2,304` tick-spacing slots around spot).
 pub const DEFAULT_ACTIVE_TICK_WINDOW_WORDS: u16 = 4;
+
+/// Default half-width in discrete bins hydrated around `active_id` (`±32` bins).
+pub const DEFAULT_ACTIVE_BIN_WINDOW: u16 = 32;
+
+/// Bounded concurrency for `ErpcClient::multicall3_pinned_concurrent` hydration chunks.
+const HYDRATION_MULTICALL_CONCURRENCY: usize = 8;
+
+/// EIP-1167 minimal proxy prefix (`363d3d373d3d3d363d73`, 10 bytes).
+const EIP1167_PREFIX: [u8; 10] = [0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73];
+/// EIP-1167 minimal proxy suffix (`5af43d82803e903d91602b57fd5bf3`, 15 bytes).
+const EIP1167_SUFFIX: [u8; 15] = [
+    0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b, 0xf3,
+];
+
+/// Extracts the 20-byte implementation address if `code` is a canonical 45-byte EIP-1167 minimal
+/// proxy clone (`363d3d373d3d3d363d73<20-byte-impl>5af43d82803e903d91602b57fd5bf3`).
+#[must_use]
+pub fn extract_eip1167_implementation(code: &[u8]) -> Option<Address> {
+    if code.len() != 45 {
+        return None;
+    }
+    if code.get(..10)? != EIP1167_PREFIX || code.get(30..45)? != EIP1167_SUFFIX {
+        return None;
+    }
+    let impl_slice = code.get(10..30)?;
+    let mut raw = [0u8; 20];
+    raw.copy_from_slice(impl_slice);
+    let addr = Address::new(raw);
+    (!addr.is_zero()).then_some(addr)
+}
 
 /// Typed per-pool fee-cap lookup key spanning all 9 `PoolKindTag` families.
 ///
@@ -138,21 +193,32 @@ pub struct TokenSeed {
     pub hub_class: HubTokenClass,
 }
 
-/// Controls whether CLMM initialized tick pages (`tickBitmap` + `ticks` / `getTickInfo`) are
-/// hydrated during live pool snapshotting.
+/// Controls whether CLMM initialized tick pages (`tickBitmap` + `ticks` / `getTickInfo`) and
+/// `DiscreteBin` active bin windows (`±32` bins) are hydrated during live pool snapshotting.
 #[expect(
     clippy::exhaustive_enums,
-    reason = "closed binary tick-page hydration mode avoiding bool config flags"
+    reason = "closed tick/bin page hydration mode ontology avoiding bool config flags"
 )]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TickHydrationMode {
-    /// Hydrate active tick window (`[-tick_window_words ..= +tick_window_words]`) via batched
-    /// `Multicall3` probes.
+    /// Hydrate active tick window (`[-tick_window_words ..= +tick_window_words]`) and active
+    /// discrete bin pages (`±bin_window`) via batched `Multicall3` probes.
     #[default]
     HydrateActiveWindow,
-    /// Hydrate CLMM header state (`slot0`, `liquidity`, `fee`, `tickSpacing`) without fetching
-    /// tick bitmap pages.
+    /// Tier-1 header-only hydration: hydrates compact pool headers across all 14 `PoolKindTag`
+    /// partitions without fetching tick bitmap or discrete bin pages (deferring them to Tier-2
+    /// [`hydrate_candidate_pages`]).
     HeaderOnly,
+    /// Full Tier-1 + Tier-2 upfront hydration of all active CLMM tick pages and discrete bin pages.
+    Full,
+}
+
+impl TickHydrationMode {
+    /// Returns `true` iff Pass-2 tick & discrete-bin pages should be hydrated eagerly.
+    #[must_use]
+    pub const fn hydrates_pages(self) -> bool {
+        !matches!(self, Self::HeaderOnly)
+    }
 }
 
 /// Controls bytecode codehash verification policy during pool hydration.
@@ -275,10 +341,10 @@ impl BalancerVaultBinding {
     }
 }
 
-/// Closed seed enum enumerating all 9 `PoolKindTag` families supported by RPC-only hydration.
+/// Closed seed enum enumerating all 14 `PoolKindTag` families supported by RPC-only hydration.
 #[expect(
     clippy::exhaustive_enums,
-    reason = "closed 9-family pool hydration seed matching hpm_pool_state::PoolKindTag 1:1"
+    reason = "closed 14-family pool hydration seed matching hpm_pool_state::PoolKindTag 1:1"
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PoolSeed {
@@ -361,7 +427,7 @@ pub enum PoolSeed {
         /// Optional pinned runtime bytecode `keccak256` for `state_view`.
         expected_codehash: Option<B256>,
     },
-    /// Curve StableSwap-NG / `CryptoSwap` multi-coin pool.
+    /// Curve `StableSwap`-NG / `CryptoSwap` multi-coin pool.
     CurveNg {
         /// Pool contract address.
         address: Address,
@@ -381,6 +447,13 @@ pub enum PoolSeed {
         tokens: Vec<Address>,
         /// Optional pinned runtime bytecode `keccak256`.
         expected_codehash: Option<B256>,
+    },
+    /// Finalized native `CoW` AMM `BPool`.
+    CowBPool {
+        /// Pool contract address.
+        address: Address,
+        /// Ordered final tokens.
+        tokens: Vec<Address>,
     },
     /// Pendle v3/v4 logit AMM market.
     Pendle {
@@ -414,6 +487,145 @@ pub enum PoolSeed {
         /// Optional pinned runtime bytecode `keccak256`.
         expected_codehash: Option<B256>,
     },
+    /// Curve `CryptoSwap` v2 / TwoCrypto-NG / TriCrypto-NG volatile pool.
+    CurveCrypto {
+        /// Pool contract address.
+        address: Address,
+        /// Ordered coin addresses (`2` or `3`).
+        coins: Vec<Address>,
+        /// Optional pinned runtime bytecode `keccak256`.
+        expected_codehash: Option<B256>,
+    },
+    /// Gyroscope 2-CLP / 3-CLP / E-CLP pool backed by Balancer v2/v3 Vault.
+    GyroElliptic {
+        /// Pool contract address.
+        address: Address,
+        /// Vault binding (`V2` or `V3`).
+        vault_binding: BalancerVaultBinding,
+        /// Gyroscope curve flavor (`Gyro2`, `Gyro3`, or `GyroE`).
+        flavor: GyroFlavor,
+        /// Ordered token addresses (`2` or `3`).
+        tokens: Vec<Address>,
+        /// Optional pinned runtime bytecode `keccak256`.
+        expected_codehash: Option<B256>,
+    },
+    /// Discrete constant-sum bin AMM (Liquidity Book v2.1/v2.2, Maverick v1/v2, Infinity Bin).
+    DiscreteBin {
+        /// Pool contract address (or `BinPoolManager`).
+        address: Address,
+        /// Token 0 (`tokenX` / `tokenA`).
+        token0: Address,
+        /// Token 1 (`tokenY` / `tokenB`).
+        token1: Address,
+        /// Discrete bin flavor.
+        flavor: BinFlavor,
+        /// Bin step in bps (LB) or tick spacing (Maverick).
+        bin_step: u16,
+        /// Optional 32-byte pool key ID (zero for standalone pools).
+        pool_key_id: B256,
+        /// Half-width in bins around `active_id` hydrated in `Full`/`HydrateActiveWindow` mode.
+        bin_window: u16,
+        /// Optional pinned runtime bytecode `keccak256`.
+        expected_codehash: Option<B256>,
+    },
+    /// Proactive / oracle-guided market maker (DODO DVM/DSP, `WOOFi` sPMM v2.1).
+    ProactivePmm {
+        /// Pool or `WooPPV2` contract address.
+        address: Address,
+        /// Base token (token 0).
+        token0: Address,
+        /// Quote token (token 1).
+        token1: Address,
+        /// PMM curve flavor (`Dodo` vs. `WooFiSpmm`).
+        flavor: PmmFlavor,
+        /// Oracle contract address (`WooracleV2` for `WOOFi`, `Address::ZERO` for DODO).
+        oracle: Address,
+        /// Optional pinned runtime bytecode `keccak256`.
+        expected_codehash: Option<B256>,
+    },
+    /// Shifted / virtual-reserve constant product (Fluid DEX, Kyber DMM, `SmarDex`, Bancor, Carbon).
+    ShiftedCp {
+        /// Pool or controller contract address.
+        address: Address,
+        /// Token 0 address.
+        token0: Address,
+        /// Token 1 address.
+        token1: Address,
+        /// Shifted constant-product flavor.
+        flavor: ShiftedFlavor,
+        /// Fallback `0 -> 1` swap fee in ppm.
+        fee_ppm_01: u32,
+        /// Fallback `1 -> 0` swap fee in ppm.
+        fee_ppm_10: u32,
+        /// Optional pinned runtime bytecode `keccak256`.
+        expected_codehash: Option<B256>,
+    },
+    /// Convex Booster wrapper backed by a Curve LP token.
+    ConvexBooster {
+        /// Convex Booster contract.
+        booster: Address,
+        /// Booster pool ID.
+        pid: u32,
+        /// Underlying Curve LP token.
+        lp_token: Address,
+        /// Convex deposit token.
+        deposit_token: Address,
+        /// Verified Curve pool address, or zero if unavailable.
+        underlying_curve_pool: Address,
+    },
+    /// `WooFi` proactive market maker with one or two base tokens.
+    WooFi {
+        /// `WooPPV2` pool contract.
+        address: Address,
+        /// First base token.
+        base: Address,
+        /// Quote token.
+        quote: Address,
+        /// Optional second base token.
+        second_base: Option<Address>,
+        /// `WooracleV2` contract.
+        oracle: Address,
+    },
+    /// Ambient singleton liquidity curve.
+    Ambient {
+        /// `CrocSwapDex` singleton.
+        dex: Address,
+        /// `CrocQuery` lens for this singleton.
+        query: Address,
+        /// Base token.
+        base: Address,
+        /// Quote token.
+        quote: Address,
+        /// Ambient pool index.
+        pool_idx: u128,
+    },
+    /// Ekubo singleton concentrated-liquidity pool.
+    Ekubo {
+        /// Ekubo Core singleton.
+        core: Address,
+        /// First currency.
+        token0: Address,
+        /// Second currency.
+        token1: Address,
+        /// Raw Q0.64 swap fee.
+        fee: u64,
+        /// Native tick spacing.
+        tick_spacing: u32,
+        /// Pool extension contract.
+        extension: Address,
+    },
+    /// `PancakeSwap` Infinity concentrated-liquidity pool.
+    PancakeInfinityCl {
+        /// Native Infinity CL pool key.
+        key: PancakeInfinityPoolKey,
+    },
+    /// `PancakeSwap` Infinity bin pool.
+    PancakeInfinityBin {
+        /// Native Infinity Bin pool key.
+        key: PancakeInfinityPoolKey,
+        /// Half-width in bins around the active bin.
+        bin_window: u16,
+    },
 }
 
 impl PoolSeed {
@@ -423,13 +635,21 @@ impl PoolSeed {
         match self {
             Self::UniV2 { .. } => PoolKindTag::UniV2,
             Self::AeroV2 { .. } => PoolKindTag::AeroV2,
-            Self::UniV3 { .. } => PoolKindTag::UniV3,
+            Self::UniV3 { .. }
+            | Self::Ambient { .. }
+            | Self::Ekubo { .. }
+            | Self::PancakeInfinityCl { .. } => PoolKindTag::UniV3,
             Self::AeroCl { .. } => PoolKindTag::AeroCl,
             Self::UniV4 { .. } => PoolKindTag::UniV4,
             Self::CurveNg { .. } => PoolKindTag::CurveNg,
-            Self::Balancer { .. } => PoolKindTag::Balancer,
+            Self::Balancer { .. } | Self::CowBPool { .. } => PoolKindTag::Balancer,
             Self::Pendle { .. } => PoolKindTag::Pendle,
-            Self::Erc4626 { .. } => PoolKindTag::Erc4626,
+            Self::Erc4626 { .. } | Self::ConvexBooster { .. } => PoolKindTag::Erc4626,
+            Self::CurveCrypto { .. } => PoolKindTag::CurveCrypto,
+            Self::GyroElliptic { .. } => PoolKindTag::GyroElliptic,
+            Self::DiscreteBin { .. } | Self::PancakeInfinityBin { .. } => PoolKindTag::DiscreteBin,
+            Self::ProactivePmm { .. } | Self::WooFi { .. } => PoolKindTag::ProactivePmm,
+            Self::ShiftedCp { .. } => PoolKindTag::ShiftedCp,
         }
     }
 
@@ -437,19 +657,32 @@ impl PoolSeed {
     #[must_use]
     pub const fn verification_address(&self) -> Address {
         match self {
-            Self::UniV2 { address, .. }
+            Self::ConvexBooster { booster, .. } => *booster,
+            Self::Ambient { dex, .. } => *dex,
+            Self::Ekubo { core, .. } => *core,
+            Self::PancakeInfinityCl { key } | Self::PancakeInfinityBin { key, .. } => {
+                key.pool_manager.to_address()
+            }
+            Self::WooFi { address, .. }
+            | Self::UniV2 { address, .. }
             | Self::AeroV2 { address, .. }
             | Self::UniV3 { address, .. }
             | Self::AeroCl { address, .. }
             | Self::CurveNg { address, .. }
-            | Self::Balancer { address, .. } => *address,
+            | Self::Balancer { address, .. }
+            | Self::CowBPool { address, .. }
+            | Self::CurveCrypto { address, .. }
+            | Self::GyroElliptic { address, .. }
+            | Self::DiscreteBin { address, .. }
+            | Self::ProactivePmm { address, .. }
+            | Self::ShiftedCp { address, .. } => *address,
             Self::UniV4 { state_view, .. } => *state_view,
             Self::Pendle { market, .. } => *market,
             Self::Erc4626 { vault, .. } => *vault,
         }
     }
 
-    /// Returns the typed [`PoolFeeCapKey`] uniquely identifying this pool across all 9 families.
+    /// Returns the typed [`PoolFeeCapKey`] uniquely identifying this pool across all 14 families.
     ///
     /// # Errors
     ///
@@ -457,12 +690,65 @@ impl PoolSeed {
     /// exceeds Solidity `uint24`/`int24` bounds.
     pub fn fee_cap_key(&self) -> Result<PoolFeeCapKey, IndexerError> {
         match self {
+            Self::ConvexBooster { booster, pid, .. } => Ok(PoolFeeCapKey::UniV4PoolId(keccak256(
+                (*booster, U256::from(*pid)).abi_encode(),
+            ))),
+            Self::WooFi {
+                address,
+                base,
+                quote,
+                second_base,
+                ..
+            } => Ok(PoolFeeCapKey::UniV4PoolId(keccak256(
+                (*address, *base, *quote, second_base.unwrap_or_default()).abi_encode(),
+            ))),
+            Self::Ambient {
+                base,
+                quote,
+                pool_idx,
+                ..
+            } => Ok(PoolFeeCapKey::UniV4PoolId(ambient_pool_key(
+                *base, *quote, *pool_idx,
+            ))),
+            Self::Ekubo {
+                token0,
+                token1,
+                fee,
+                tick_spacing,
+                extension,
+                ..
+            } => Ok(PoolFeeCapKey::UniV4PoolId(ekubo_pool_key(
+                *token0,
+                *token1,
+                *fee,
+                *tick_spacing,
+                *extension,
+            ))),
+            Self::PancakeInfinityCl { key } | Self::PancakeInfinityBin { key, .. } => {
+                Ok(PoolFeeCapKey::UniV4PoolId(infinity_pool_key(key)?))
+            }
             Self::UniV2 { address, .. }
             | Self::AeroV2 { address, .. }
             | Self::UniV3 { address, .. }
             | Self::AeroCl { address, .. }
             | Self::CurveNg { address, .. }
-            | Self::Balancer { address, .. } => Ok(PoolFeeCapKey::Contract(*address)),
+            | Self::Balancer { address, .. }
+            | Self::CowBPool { address, .. }
+            | Self::CurveCrypto { address, .. }
+            | Self::GyroElliptic { address, .. }
+            | Self::ProactivePmm { address, .. }
+            | Self::ShiftedCp { address, .. } => Ok(PoolFeeCapKey::Contract(*address)),
+            Self::DiscreteBin {
+                address,
+                pool_key_id,
+                ..
+            } => {
+                if pool_key_id.is_zero() {
+                    Ok(PoolFeeCapKey::Contract(*address))
+                } else {
+                    Ok(PoolFeeCapKey::UniV4PoolId(*pool_key_id))
+                }
+            }
             Self::UniV4 { pool_key, .. } => {
                 Ok(PoolFeeCapKey::UniV4PoolId(compute_univ4_pool_id(pool_key)?))
             }
@@ -471,7 +757,7 @@ impl PoolSeed {
         }
     }
 
-    /// Returns the [`HydrationRequest::fee_caps`] lookup address for ALL 9 `PoolKindTag` families.
+    /// Returns the [`HydrationRequest::fee_caps`] lookup address for ALL 14 `PoolKindTag` families.
     ///
     /// Single-contract pools use their own contract address (`address` / `market` / `vault`);
     /// singleton Uniswap v4 pools use the deterministic domain-separated address derived from
@@ -488,6 +774,13 @@ impl PoolSeed {
     #[must_use]
     pub const fn expected_codehash(&self) -> Option<B256> {
         match self {
+            Self::ConvexBooster { .. }
+            | Self::WooFi { .. }
+            | Self::Ambient { .. }
+            | Self::Ekubo { .. }
+            | Self::PancakeInfinityCl { .. }
+            | Self::PancakeInfinityBin { .. }
+            | Self::CowBPool { .. } => None,
             Self::UniV2 {
                 expected_codehash, ..
             }
@@ -514,10 +807,28 @@ impl PoolSeed {
             }
             | Self::Erc4626 {
                 expected_codehash, ..
+            }
+            | Self::CurveCrypto {
+                expected_codehash, ..
+            }
+            | Self::GyroElliptic {
+                expected_codehash, ..
+            }
+            | Self::DiscreteBin {
+                expected_codehash, ..
+            }
+            | Self::ProactivePmm {
+                expected_codehash, ..
+            }
+            | Self::ShiftedCp {
+                expected_codehash, ..
             } => *expected_codehash,
         }
     }
 }
+
+#[cfg(test)]
+mod remediation_tests;
 
 /// Record explaining why a candidate [`PoolSeed`] was excluded during hydration (never silently
 /// zero-filled).
@@ -673,14 +984,35 @@ pub async fn hydrate_pool_snapshot_with_fee_cap_keys(
 /// # Errors
 ///
 /// Returns [`IndexerError`] on invalid inputs, transport failures, or snapshot invariant errors.
-#[expect(
-    clippy::too_many_lines,
-    reason = "orchestrates bytecode verification, fee-cap admission, pass-1/pass-2 Multicall3 hydration, fail-closed CLMM tick eviction, and CSR/SoA snapshot assembly"
-)]
 pub async fn hydrate_pool_snapshot_with(
     client: &ErpcClient,
     header: &SnapshotHeader,
     request: &HydrationRequest<'_>,
+) -> Result<HydrationReport, IndexerError> {
+    hydrate_pool_snapshot_with_store(client, header, request, None, None).await
+}
+
+/// Hydrates `request.pools` with optional [`IndexerStore`] codehash caching and [`PoolVenueMeta`]
+/// overrides.
+///
+/// Uses [`ErpcClient::get_codes_pinned_batch`] with EIP-1167 minimal-proxy clone deduplication and
+/// [`ErpcClient::multicall3_pinned_concurrent`] across all 14 [`PoolKindTag`] partitions,
+/// populating [`PoolSnapshot::venue_meta`] 1:1 with `csr.pool_locator`.
+///
+/// # Errors
+///
+/// Returns [`IndexerError`] on invalid inputs, transport failures, store failures, or snapshot
+/// invariant errors.
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates batched bytecode verification, fee-cap admission, concurrent pass-1/pass-2 Multicall3 hydration, fail-closed tick/bin eviction, and 14-partition CSR/SoA + PoolVenueMeta assembly"
+)]
+pub async fn hydrate_pool_snapshot_with_store(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    request: &HydrationRequest<'_>,
+    store: Option<&IndexerStore>,
+    venue_meta_overrides: Option<&BTreeMap<Address, PoolVenueMeta>>,
 ) -> Result<HydrationReport, IndexerError> {
     let config = &request.config;
     let pools = request.pools;
@@ -708,7 +1040,8 @@ pub async fn hydrate_pool_snapshot_with(
         }
     }
 
-    // 3. Verify live runtime bytecode for every distinct admitted pool target pinned at `header`.
+    // 3. Batch-verify live runtime bytecode for every distinct admitted pool target pinned at
+    //    `header` via `get_codes_pinned_batch` + EIP-1167 dedup + persistent `IndexerStore` cache.
     let admitted_seeds: Vec<&PoolSeed> = admitted.iter().map(|&(seed, _)| seed).collect();
     let verified_codes = verify_pool_bytecodes(
         client,
@@ -717,6 +1050,7 @@ pub async fn hydrate_pool_snapshot_with(
         request.strictness,
         &admitted_seeds,
         request.registry,
+        store,
         &mut rejected_pools,
     )
     .await?;
@@ -740,8 +1074,36 @@ pub async fn hydrate_pool_snapshot_with(
             continue;
         }
         let start = requests.len();
-        append_pass1_calls(seed, request.strictness, &mut requests)?;
+        let meta = resolve_pool_venue_meta(config.chain, seed, venue_meta_overrides);
+        let protocol = meta.map(|meta| meta.protocol_id);
+        let native = native::append_pool_calls(seed, protocol, header.timestamp, &mut requests);
+        if !native {
+            append_pass1_calls(seed, config.chain, request.strictness, &mut requests)?;
+        }
+        if !native
+            && let PoolSeed::Erc4626 {
+                vault,
+                asset,
+                share,
+                ..
+            } = seed
+        {
+            let decimals = |token| {
+                token_map
+                    .get(token)
+                    .and_then(|&id| token_meta_for(&token_metas, id))
+                    .map_or(18, |meta| meta.decimals)
+            };
+            native::append_vault_spread_calls(
+                *vault,
+                decimals(asset),
+                decimals(share),
+                &mut requests,
+            );
+        }
         spans.push(PassOneSpan {
+            meta,
+            native,
             seed,
             admission,
             start,
@@ -749,37 +1111,208 @@ pub async fn hydrate_pool_snapshot_with(
         });
     }
 
-    let pass1_results = client.multicall3_pinned(header, &requests).await?;
+    let pass1_results = client
+        .multicall3_pinned_concurrent(
+            header,
+            &requests,
+            HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
+        )
+        .await?;
 
-    // 5. Decode Pass 1 responses into intermediate hydrated pool records.
+    let (bancor, solidly_fees, curve_metadata, hook_reads) = tokio::try_join!(
+        native::read_bancor_states(
+            client,
+            header,
+            spans
+                .iter()
+                .filter_map(|span| native::bancor_key(span.seed)),
+        ),
+        native::read_solidly_fees(
+            client,
+            header,
+            spans.iter().filter_map(|span| {
+                let PoolSeed::AeroV2 {
+                    address,
+                    curve_kind,
+                    ..
+                } = span.seed
+                else {
+                    return None;
+                };
+                let factory = span.meta?.venue_anchor.to_address();
+                Some((
+                    span.start,
+                    factory,
+                    *address,
+                    *curve_kind == SolidlyCurveKind::Stable,
+                ))
+            }),
+        ),
+        curve::read_curve_metadata(
+            client,
+            header,
+            spans.iter().filter_map(|span| {
+                let PoolSeed::CurveNg { address, .. } = span.seed else {
+                    return None;
+                };
+                Some((
+                    *address,
+                    span.meta.map(|meta| meta.venue_anchor.to_address()),
+                ))
+            }),
+        ),
+        hydrate_balancer_hooks(client, header, &spans, &pass1_results),
+    )?;
+
+    // 5. Decode Pass 1 responses into intermediate hydrated pool records + orthogonal PoolVenueMeta.
     let tables = TokenTables {
         map: &token_map,
         metas: &token_metas,
     };
     let mut hydrated = Vec::with_capacity(spans.len());
+    let mut hydrated_venue_metas = Vec::with_capacity(spans.len());
     for span in spans {
+        if let PoolSeed::ShiftedCp {
+            flavor: ShiftedFlavor::CarbonAsym,
+            token0,
+            token1,
+            ..
+        } = span.seed
+        {
+            let records = pass1_results
+                .get(span.start..span.end)
+                .ok_or(Cow::Borrowed("Carbon Multicall3 response slice truncated"))
+                .and_then(|results| carbon_candidates(results, [*token0, *token1]));
+            match records {
+                Ok(rows) if venue_meta_overrides.is_none() || span.meta.is_some() => {
+                    for results in rows {
+                        match decode_pass1_pool(
+                            span.seed,
+                            &results,
+                            tables,
+                            span.admission,
+                            header.timestamp,
+                        ) {
+                            Ok(record) => {
+                                hydrated.push(record);
+                                hydrated_venue_metas.push(span.meta);
+                            }
+                            Err(error) => rejected_pools.push(error.record(span.seed)),
+                        }
+                    }
+                }
+                Ok(_) => rejected_pools.push(
+                    PassOneFailure::Failed(Cow::Borrowed(
+                        "Carbon has no verified venue provenance",
+                    ))
+                    .record(span.seed),
+                ),
+                Err(reason) => {
+                    rejected_pools.push(PassOneFailure::Failed(reason).record(span.seed));
+                }
+            }
+            continue;
+        }
         let decoded = pass1_results
             .get(span.start..span.end)
             .ok_or(PassOneFailure::Failed(Cow::Borrowed(
                 "Multicall3 response slice truncated",
             )))
             .and_then(|results| {
-                decode_pass1_pool(span.seed, results, tables, span.admission, header.timestamp)
+                let mut record = if let Some(key) = native::bancor_key(span.seed) {
+                    let state = bancor
+                        .get(&key)
+                        .copied()
+                        .ok_or(Cow::Borrowed("unavailable live Bancor PoolCollection"))?;
+                    native::decode_bancor(key, state, tables, span.admission)?
+                } else if span.native {
+                    native::decode_pool(
+                        span.seed,
+                        span.meta.map(|meta| meta.protocol_id),
+                        results,
+                        tables,
+                        span.admission,
+                    )?
+                } else {
+                    decode_pass1_pool(span.seed, results, tables, span.admission, header.timestamp)?
+                };
+                if let Some(meta) = curve_metadata.get(&span.seed.verification_address()) {
+                    curve::apply_curve_metadata(&mut record, meta, tables)?;
+                }
+                if let HydratedPoolData::AeroV2 {
+                    fee_ppm,
+                    fee_cap_ppm,
+                    ..
+                } = &mut record
+                    && span.meta.is_some()
+                {
+                    let live = solidly_fees.get(&span.start).copied();
+                    if let Some(live) = live {
+                        *fee_ppm = live;
+                        *fee_cap_ppm = span.admission.checked_fee_cap_ppm(live)?;
+                    } else if request.strictness == HydrationStrictness::FailClosed {
+                        return Err(Cow::Borrowed("unavailable live Solidly factory fee").into());
+                    }
+                }
+                if let HydratedPoolData::Erc4626 {
+                    mode: WrapperMode::Standard4626,
+                    entry_fee_bps,
+                    exit_fee_bps,
+                    ..
+                } = &mut record
+                {
+                    match native::decode_vault_spreads(results.get(4..).unwrap_or_default()) {
+                        Ok([entry, exit]) => {
+                            *entry_fee_bps = entry;
+                            *exit_fee_bps = exit;
+                            let _ = span
+                                .admission
+                                .checked_fee_cap_ppm(bps_to_ppm(entry.max(exit)))?;
+                        }
+                        Err(reason) if request.strictness == HydrationStrictness::FailClosed => {
+                            return Err(reason.into());
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if let Some((dynamic, fees)) = hook_reads.get(&span.start) {
+                    record.apply_balancer_hook(*dynamic, *fees, span.admission)?;
+                }
+                Ok(record)
             });
         match decoded {
-            Ok(record) => hydrated.push(record),
+            Ok(record) => {
+                let meta = span.meta.map(|meta| record.with_verified_wire(meta));
+                if venue_meta_overrides.is_some() && meta.is_none() {
+                    rejected_pools.push(
+                        PassOneFailure::Failed(Cow::Borrowed(
+                            "pool has no verified executable venue provenance",
+                        ))
+                        .record(span.seed),
+                    );
+                    continue;
+                }
+                hydrated.push(record);
+                hydrated_venue_metas.push(meta);
+            }
             Err(failure) => rejected_pools.push(failure.record(span.seed)),
         }
     }
 
-    // 6. Optional Pass 2: batched CLMM initialized tick-page hydration for UniV3 / AeroCl / UniV4.
-    //    Fail closed per pool on any failed `tickBitmap` or `ticks`/`getTickInfo` read (`M11`),
-    //    a required read (`E6001`).
-    if config.tick_mode == TickHydrationMode::HydrateActiveWindow {
+    // 6. Optional Pass 2: batched CLMM initialized tick-page & DiscreteBin active bin-page
+    //    hydration (skipped in `TickHydrationMode::HeaderOnly`, deferred to Tier-2 lazy cache).
+    if config.tick_mode.hydrates_pages() {
         let mut failed_tick_pools = hydrate_clmm_tick_pages(client, header, &mut hydrated).await?;
+        let failed_bin_pools =
+            hydrate_discrete_bin_pages_checked(client, header, &mut hydrated, false).await?;
+        for (idx, reason) in failed_bin_pools {
+            failed_tick_pools.entry(idx).or_insert(reason);
+        }
         if !failed_tick_pools.is_empty() {
             let mut kept = Vec::with_capacity(hydrated.len());
-            for (idx, record) in hydrated.into_iter().enumerate() {
+            let mut kept_metas = Vec::with_capacity(hydrated_venue_metas.len());
+            for (idx, (record, meta)) in hydrated.into_iter().zip(hydrated_venue_metas).enumerate()
+            {
                 if let Some(reason) = failed_tick_pools.remove(&idx) {
                     let (protocol_tag, address) = record.protocol_and_address();
                     rejected_pools.push(RejectedPoolRecord {
@@ -790,19 +1323,25 @@ pub async fn hydrate_pool_snapshot_with(
                     });
                 } else {
                     kept.push(record);
+                    kept_metas.push(meta);
                 }
             }
             hydrated = kept;
+            hydrated_venue_metas = kept_metas;
         }
     }
 
-    // 7. Assemble CSR + all 9 SoA tables + Roaring bitmaps + validate invariants.
+    // 7. Assemble CSR + all 14 SoA tables + 1:1 PoolVenueMeta + Roaring bitmaps + validate.
     let hydrated_pools = hydrated.len();
     let snapshot = assemble_pool_snapshot(
         header,
         token_metas,
         &hub_tokens,
         hydrated,
+        hydrated_venue_metas
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default(),
         config.min_liquid_tier_e18,
     )?;
 
@@ -817,6 +1356,8 @@ pub async fn hydrate_pool_snapshot_with(
 /// A pool's slot in the pass-1 Multicall3 batch: its seed, its admission and its calls.
 #[derive(Clone, Copy, Debug)]
 struct PassOneSpan<'a> {
+    meta: Option<PoolVenueMeta>,
+    native: bool,
     seed: &'a PoolSeed,
     admission: PoolAdmission,
     /// The first of the pool's calls in the batch.
@@ -906,12 +1447,24 @@ impl PoolAdmission {
                     let _ = admission
                         .checked_fee_cap_ppm(bps_to_ppm((*entry_fee_bps).max(*exit_fee_bps)))?;
                 }
-                PoolSeed::AeroV2 { .. }
+                PoolSeed::ConvexBooster { .. }
+                | PoolSeed::WooFi { .. }
+                | PoolSeed::Ambient { .. }
+                | PoolSeed::Ekubo { .. }
+                | PoolSeed::PancakeInfinityCl { .. }
+                | PoolSeed::PancakeInfinityBin { .. }
+                | PoolSeed::AeroV2 { .. }
                 | PoolSeed::UniV3 { .. }
                 | PoolSeed::AeroCl { .. }
                 | PoolSeed::CurveNg { .. }
                 | PoolSeed::Balancer { .. }
-                | PoolSeed::Pendle { .. } => {}
+                | PoolSeed::CowBPool { .. }
+                | PoolSeed::Pendle { .. }
+                | PoolSeed::CurveCrypto { .. }
+                | PoolSeed::GyroElliptic { .. }
+                | PoolSeed::DiscreteBin { .. }
+                | PoolSeed::ProactivePmm { .. }
+                | PoolSeed::ShiftedCp { .. } => {}
             }
         }
         Ok(admission)
@@ -1374,8 +1927,12 @@ fn all_seed_bytecode_targets_verified(
 }
 
 #[expect(
+    clippy::too_many_arguments,
+    reason = "verifies batched eth_getCode, EIP-1167 clone dedup, persistent IndexerStore codehash cache, SELFDESTRUCT, EIP-7702, and registry/seed parity"
+)]
+#[expect(
     clippy::too_many_lines,
-    reason = "verifies pinned eth_getCode, SELFDESTRUCT, EIP-7702, and registry/seed codehash parity across all primary and UniV4 auxiliary targets"
+    reason = "verifies batched pinned eth_getCode with EIP-1167 implementation deduplication and IndexerStore persistence across all 14 PoolKindTag families"
 )]
 async fn verify_pool_bytecodes(
     client: &ErpcClient,
@@ -1384,6 +1941,7 @@ async fn verify_pool_bytecodes(
     strictness: HydrationStrictness,
     pools: &[&PoolSeed],
     registry: Option<&ContractRegistry>,
+    store: Option<&IndexerStore>,
     rejected: &mut Vec<RejectedPoolRecord>,
 ) -> Result<HashMap<Address, B256>, IndexerError> {
     // Deduplicate addresses while preserving deterministic order.
@@ -1415,6 +1973,82 @@ async fn verify_pool_bytecodes(
         }
     }
 
+    if unique_targets.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let all_addrs: Vec<Address> = unique_targets.keys().copied().collect();
+    let cached_records = if let Some(st) = store {
+        st.get_verified_codehashes_batch(header.chain, &all_addrs)?
+    } else {
+        BTreeMap::new()
+    };
+
+    let uncached_addrs: Vec<Address> = all_addrs
+        .iter()
+        .copied()
+        .filter(|addr| {
+            cached_records.get(addr).is_none_or(|rec| {
+                (rec.safety_flags & PersistedCodehashRecord::SAFETY_VERIFIED_CLEAN) == 0
+            })
+        })
+        .collect();
+
+    // Batched concurrent EIP-1898 `eth_getCode` fetch with once-per-pass canonical check (#800).
+    let fetched_codes = if uncached_addrs.is_empty() {
+        BTreeMap::new()
+    } else {
+        client
+            .get_codes_pinned_batch(header, &uncached_addrs, DEFAULT_CODE_BATCH_CONCURRENCY)
+            .await?
+    };
+
+    // Deduplicate EIP-1167 minimal proxy clone implementations and batch-verify each unique
+    // implementation contract ONCE!
+    let mut proxy_impl_by_target: BTreeMap<Address, Address> = BTreeMap::new();
+    let mut unique_impl_targets: BTreeSet<Address> = BTreeSet::new();
+    for (&addr, code) in &fetched_codes {
+        if let Some(impl_addr) = extract_eip1167_implementation(code) {
+            proxy_impl_by_target.insert(addr, impl_addr);
+            if !fetched_codes.contains_key(&impl_addr)
+                && cached_records.get(&impl_addr).is_none_or(|rec| {
+                    (rec.safety_flags & PersistedCodehashRecord::SAFETY_VERIFIED_CLEAN) == 0
+                })
+            {
+                unique_impl_targets.insert(impl_addr);
+            }
+        }
+    }
+
+    let impl_codes = if unique_impl_targets.is_empty() {
+        BTreeMap::new()
+    } else {
+        let impl_vec: Vec<Address> = unique_impl_targets.into_iter().collect();
+        client
+            .get_codes_pinned_batch(header, &impl_vec, DEFAULT_CODE_BATCH_CONCURRENCY)
+            .await?
+    };
+
+    let mut verified_impls: BTreeMap<Address, B256> = BTreeMap::new();
+    let mut newly_persisted: Vec<(Address, PersistedCodehashRecord)> = Vec::new();
+    for (&impl_addr, code) in &impl_codes {
+        if !code.is_empty()
+            && extract_eip7702_delegate(code).is_none()
+            && !scan_evm_bytecode_for_selfdestruct(code)
+        {
+            let h = keccak256(code);
+            verified_impls.insert(impl_addr, h);
+            newly_persisted.push((
+                impl_addr,
+                PersistedCodehashRecord {
+                    codehash: B256Bytes::from(h),
+                    eip1167_impl: None,
+                    safety_flags: PersistedCodehashRecord::SAFETY_VERIFIED_CLEAN,
+                },
+            ));
+        }
+    }
+
     let mut verified = HashMap::with_capacity(unique_targets.len());
     for (addr, (kind_tag, explicit_hash)) in unique_targets {
         let refuse = |code: Option<DiagCode>, reason: Cow<'static, str>| RejectedPoolRecord {
@@ -1423,30 +2057,76 @@ async fn verify_pool_bytecodes(
             code,
             reason,
         };
-        let code = client.get_code_pinned(header, addr).await?;
-        if code.is_empty() {
-            rejected.push(refuse(
-                None,
-                Cow::Borrowed("empty runtime bytecode at pinned block"),
-            ));
-            continue;
-        }
-        if extract_eip7702_delegate(&code).is_some() {
-            rejected.push(refuse(
-                Some(DiagCode::E3034),
-                Cow::Borrowed("E3034 unexpected EIP-7702 delegated EOA bytecode"),
-            ));
-            continue;
-        }
-        if scan_evm_bytecode_for_selfdestruct(&code) {
-            rejected.push(refuse(
-                Some(DiagCode::E3033),
-                Cow::Borrowed("E3033 metamorphic SELFDESTRUCT opcode in bytecode"),
-            ));
-            continue;
-        }
 
-        let observed_hash = keccak256(&code);
+        let observed_hash = if let Some(rec) = cached_records
+            .get(&addr)
+            .filter(|r| (r.safety_flags & PersistedCodehashRecord::SAFETY_VERIFIED_CLEAN) != 0)
+        {
+            rec.codehash.to_b256()
+        } else {
+            let Some(code) = fetched_codes.get(&addr) else {
+                rejected.push(refuse(
+                    None,
+                    Cow::Borrowed("empty runtime bytecode at pinned block"),
+                ));
+                continue;
+            };
+            if code.is_empty() {
+                rejected.push(refuse(
+                    None,
+                    Cow::Borrowed("empty runtime bytecode at pinned block"),
+                ));
+                continue;
+            }
+            if extract_eip7702_delegate(code).is_some() {
+                rejected.push(refuse(
+                    Some(DiagCode::E3034),
+                    Cow::Borrowed("E3034 unexpected EIP-7702 delegated EOA bytecode"),
+                ));
+                continue;
+            }
+            if scan_evm_bytecode_for_selfdestruct(code) {
+                rejected.push(refuse(
+                    Some(DiagCode::E3033),
+                    Cow::Borrowed("E3033 metamorphic SELFDESTRUCT opcode in bytecode"),
+                ));
+                continue;
+            }
+            if let Some(&impl_addr) = proxy_impl_by_target.get(&addr) {
+                let impl_safe = verified_impls.contains_key(&impl_addr)
+                    || cached_records.get(&impl_addr).is_some_and(|r| {
+                        (r.safety_flags & PersistedCodehashRecord::SAFETY_VERIFIED_CLEAN) != 0
+                    })
+                    || fetched_codes.get(&impl_addr).is_some_and(|ic| {
+                        !ic.is_empty()
+                            && extract_eip7702_delegate(ic).is_none()
+                            && !scan_evm_bytecode_for_selfdestruct(ic)
+                    });
+                if !impl_safe {
+                    rejected.push(refuse(
+                        Some(DiagCode::E3033),
+                        Cow::Borrowed(
+                            "EIP-1167 minimal-proxy implementation failed bytecode safety checks",
+                        ),
+                    ));
+                    continue;
+                }
+            }
+            let h = keccak256(code);
+            newly_persisted.push((
+                addr,
+                PersistedCodehashRecord {
+                    codehash: B256Bytes::from(h),
+                    eip1167_impl: proxy_impl_by_target
+                        .get(&addr)
+                        .copied()
+                        .map(AddressBytes::from),
+                    safety_flags: PersistedCodehashRecord::SAFETY_VERIFIED_CLEAN,
+                },
+            ));
+            h
+        };
+
         let registry_hash = registry
             .and_then(|reg| reg.get_by_address(header.chain.chain_id(), addr))
             .map(|vc| vc.codehash)
@@ -1490,6 +2170,12 @@ async fn verify_pool_bytecodes(
         verified.insert(addr, observed_hash);
     }
 
+    if let Some(st) = store
+        && !newly_persisted.is_empty()
+    {
+        st.upsert_verified_codehashes(header.chain, &newly_persisted)?;
+    }
+
     // Re-check per-seed expected_codehash if two seeds shared an address with distinct expectations.
     for seed in pools {
         let addr = seed.verification_address();
@@ -1513,10 +2199,38 @@ async fn verify_pool_bytecodes(
 
 fn seed_tokens_present(seed: &PoolSeed, token_map: &HashMap<Address, TokenId>) -> bool {
     match seed {
-        PoolSeed::UniV2 { token0, token1, .. }
+        PoolSeed::Ambient { base, quote, .. } => {
+            token_map.contains_key(base) && token_map.contains_key(quote)
+        }
+        PoolSeed::WooFi {
+            base,
+            quote,
+            second_base,
+            ..
+        } => {
+            token_map.contains_key(base)
+                && token_map.contains_key(quote)
+                && second_base.is_none_or(|token| {
+                    token != *base && token != *quote && token_map.contains_key(&token)
+                })
+        }
+        PoolSeed::ConvexBooster {
+            lp_token,
+            deposit_token,
+            ..
+        } => token_map.contains_key(lp_token) && token_map.contains_key(deposit_token),
+        PoolSeed::PancakeInfinityCl { key } | PoolSeed::PancakeInfinityBin { key, .. } => {
+            token_map.contains_key(&key.currency0.to_address())
+                && token_map.contains_key(&key.currency1.to_address())
+        }
+        PoolSeed::Ekubo { token0, token1, .. }
+        | PoolSeed::UniV2 { token0, token1, .. }
         | PoolSeed::AeroV2 { token0, token1, .. }
         | PoolSeed::UniV3 { token0, token1, .. }
-        | PoolSeed::AeroCl { token0, token1, .. } => {
+        | PoolSeed::AeroCl { token0, token1, .. }
+        | PoolSeed::DiscreteBin { token0, token1, .. }
+        | PoolSeed::ProactivePmm { token0, token1, .. }
+        | PoolSeed::ShiftedCp { token0, token1, .. } => {
             token_map.contains_key(token0) && token_map.contains_key(token1)
         }
         PoolSeed::UniV4 { pool_key, .. } => {
@@ -1526,8 +2240,16 @@ fn seed_tokens_present(seed: &PoolSeed, token_map: &HashMap<Address, TokenId>) -
         PoolSeed::CurveNg { coins, .. } => {
             coins.len() >= 2 && coins.iter().all(|c| token_map.contains_key(c))
         }
-        PoolSeed::Balancer { tokens, .. } => {
+        PoolSeed::CurveCrypto { coins, .. } => {
+            (coins.len() == 2 || coins.len() == 3)
+                && coins.iter().all(|c| token_map.contains_key(c))
+        }
+        PoolSeed::Balancer { tokens, .. } | PoolSeed::CowBPool { tokens, .. } => {
             tokens.len() >= 2 && tokens.iter().all(|t| token_map.contains_key(t))
+        }
+        PoolSeed::GyroElliptic { tokens, flavor, .. } => {
+            u32::try_from(tokens.len()).ok() == Some(flavor.expected_token_count())
+                && tokens.iter().all(|t| token_map.contains_key(t))
         }
         PoolSeed::Pendle { sy, pt, .. } => token_map.contains_key(sy) && token_map.contains_key(pt),
         PoolSeed::Erc4626 { asset, share, .. } => {
@@ -1546,14 +2268,36 @@ fn mc_allow(target: Address, data: Vec<u8>) -> MulticallRequest {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "exhaustive Pass 1 Multicall3 request builder across all 9 PoolKindTag families"
+    reason = "exhaustive Pass 1 Multicall3 request builder across all 14 PoolKindTag families"
 )]
 fn append_pass1_calls(
     seed: &PoolSeed,
+    chain: Chain,
     strictness: HydrationStrictness,
     out: &mut Vec<MulticallRequest>,
 ) -> Result<(), IndexerError> {
     match seed {
+        PoolSeed::Ambient { .. }
+        | PoolSeed::Ekubo { .. }
+        | PoolSeed::PancakeInfinityCl { .. }
+        | PoolSeed::PancakeInfinityBin { .. } => singleton::append_calls(seed, out)?,
+        PoolSeed::ConvexBooster {
+            booster,
+            pid,
+            deposit_token,
+            ..
+        } => {
+            append_convex_calls(*booster, *pid, *deposit_token, out);
+        }
+        PoolSeed::WooFi {
+            address,
+            base,
+            quote,
+            second_base,
+            oracle,
+        } => {
+            append_woofi_calls(*address, *oracle, *base, *quote, *second_base, out);
+        }
         PoolSeed::UniV2 { address, .. } => {
             out.push(mc_allow(
                 *address,
@@ -1598,6 +2342,12 @@ fn append_pass1_calls(
                 *address,
                 univ3_ext::tickSpacingCall {}.abi_encode(),
             ));
+            if chain == Chain::Base {
+                out.push(mc_allow(
+                    AERO_DYNAMIC_SWAP_FEE_HOOK_BASE,
+                    solidly_v2_ext::dynamicFeeConfigCall { _pool: *address }.abi_encode(),
+                ));
+            }
         }
         PoolSeed::UniV4 {
             state_view,
@@ -1650,6 +2400,32 @@ fn append_pass1_calls(
                 *address,
                 curve_ng_ext::admin_feeCall {}.abi_encode(),
             ));
+            append_curve_legacy_probes(*address, out);
+            append_curve_signed_balances(*address, coins.len(), out);
+        }
+        PoolSeed::CowBPool { address, tokens } => {
+            out.push(mc_allow(
+                *address,
+                balancer_ext::isFinalizedCall {}.abi_encode(),
+            ));
+            out.push(mc_allow(
+                *address,
+                balancer_ext::getFinalTokensCall {}.abi_encode(),
+            ));
+            out.push(mc_allow(
+                *address,
+                balancer_ext::getSwapFeeCall {}.abi_encode(),
+            ));
+            for &token in tokens {
+                out.push(mc_allow(
+                    *address,
+                    balancer_ext::getBalanceCall { token }.abi_encode(),
+                ));
+                out.push(mc_allow(
+                    *address,
+                    balancer_ext::getNormalizedWeightCall { token }.abi_encode(),
+                ));
+            }
         }
         PoolSeed::Balancer {
             address,
@@ -1699,6 +2475,16 @@ fn append_pass1_calls(
                 *address,
                 balancer_ext::getAmplificationParameterCall {}.abi_encode(),
             ));
+            out.push(mc_allow(
+                *address,
+                balancer_ext::computeCurrentVirtualBalancesCall {}.abi_encode(),
+            ));
+            if let BalancerVaultBinding::V3 { vault } = *vault_binding {
+                out.push(mc_allow(
+                    vault,
+                    balancer_ext::getHooksConfigCall { pool: *address }.abi_encode(),
+                ));
+            }
         }
         PoolSeed::Pendle {
             market, sy, router, ..
@@ -1729,11 +2515,544 @@ fn append_pass1_calls(
                 erc20_abi::balanceOfCall { account: *vault }.abi_encode(),
             ));
         }
+        PoolSeed::CurveCrypto { address, coins, .. } => {
+            for idx in 0..coins.len() {
+                out.push(mc_allow(
+                    *address,
+                    curve_ng_ext::balancesCall { i: U256::from(idx) }.abi_encode(),
+                ));
+            }
+            out.push(mc_allow(*address, curve_ng_ext::ACall {}.abi_encode()));
+            out.push(mc_allow(
+                *address,
+                curve_crypto_ext::gammaCall {}.abi_encode(),
+            ));
+            out.push(mc_allow(*address, curve_crypto_ext::DCall {}.abi_encode()));
+            out.push(mc_allow(
+                *address,
+                curve_crypto_ext::mid_feeCall {}.abi_encode(),
+            ));
+            out.push(mc_allow(
+                *address,
+                curve_crypto_ext::out_feeCall {}.abi_encode(),
+            ));
+            out.push(mc_allow(
+                *address,
+                curve_crypto_ext::fee_gammaCall {}.abi_encode(),
+            ));
+            out.push(mc_allow(
+                *address,
+                curve_crypto_ext::ADMIN_FEECall {}.abi_encode(),
+            ));
+            if coins.len() == 2 {
+                out.push(mc_allow(
+                    *address,
+                    curve_crypto_ext::price_scaleCall {}.abi_encode(),
+                ));
+            } else {
+                for k in 0..coins.len().saturating_sub(1) {
+                    out.push(mc_allow(
+                        *address,
+                        curve_crypto_ext::indexed_price_scale::price_scaleCall { k: U256::from(k) }
+                            .abi_encode(),
+                    ));
+                }
+            }
+            out.push(mc_allow(
+                *address,
+                curve_ng_ext::admin_feeCall {}.abi_encode(),
+            ));
+            out.push(mc_allow(
+                *address,
+                curve_crypto_ext::future_A_gamma_timeCall {}.abi_encode(),
+            ));
+        }
+        PoolSeed::GyroElliptic {
+            address,
+            vault_binding,
+            flavor,
+            ..
+        } => {
+            match *vault_binding {
+                BalancerVaultBinding::V2 { vault, pool_id } => {
+                    out.push(mc_allow(
+                        vault,
+                        balancer_ext::getPoolTokensCall { poolId: pool_id }.abi_encode(),
+                    ));
+                    out.push(mc_allow(
+                        *address,
+                        balancer_ext::getScalingFactorsCall {}.abi_encode(),
+                    ));
+                    out.push(mc_allow(
+                        *address,
+                        balancer_ext::getSwapFeePercentageCall {}.abi_encode(),
+                    ));
+                }
+                BalancerVaultBinding::V3 { vault } => {
+                    out.push(mc_allow(
+                        vault,
+                        balancer_ext::getPoolTokenInfoCall { pool: *address }.abi_encode(),
+                    ));
+                    out.push(mc_allow(
+                        vault,
+                        balancer_ext::getPoolTokenRatesCall { pool: *address }.abi_encode(),
+                    ));
+                    out.push(mc_allow(
+                        vault,
+                        balancer_ext::getStaticSwapFeePercentageCall { pool: *address }
+                            .abi_encode(),
+                    ));
+                }
+            }
+            match flavor {
+                GyroFlavor::Gyro2 => out.push(mc_allow(
+                    *address,
+                    balancer_ext::getSqrtParametersCall {}.abi_encode(),
+                )),
+                GyroFlavor::Gyro3 => out.push(mc_allow(
+                    *address,
+                    balancer_ext::getRoot3AlphaCall {}.abi_encode(),
+                )),
+                GyroFlavor::GyroE => out.push(mc_allow(
+                    *address,
+                    balancer_ext::getECLPParamsCall {}.abi_encode(),
+                )),
+            }
+            if let BalancerVaultBinding::V3 { vault } = *vault_binding {
+                out.push(mc_allow(
+                    vault,
+                    balancer_ext::getHooksConfigCall { pool: *address }.abi_encode(),
+                ));
+            }
+        }
+        PoolSeed::DiscreteBin {
+            address, flavor, ..
+        } => match flavor {
+            BinFlavor::LiquidityBook | BinFlavor::PancakeInfinityBin => {
+                out.push(mc_allow(
+                    *address,
+                    discrete_bin_ext::getActiveIdCall {}.abi_encode(),
+                ));
+                out.push(mc_allow(
+                    *address,
+                    discrete_bin_ext::getBinStepCall {}.abi_encode(),
+                ));
+                out.push(mc_allow(
+                    *address,
+                    discrete_bin_ext::getStaticFeeParametersCall {}.abi_encode(),
+                ));
+                out.push(mc_allow(
+                    *address,
+                    discrete_bin_ext::getVariableFeeParametersCall {}.abi_encode(),
+                ));
+            }
+            BinFlavor::MaverickV1V2 => {
+                out.push(mc_allow(
+                    *address,
+                    discrete_bin_ext::getStateCall {}.abi_encode(),
+                ));
+                out.push(mc_allow(
+                    *address,
+                    discrete_bin_ext::feeCall { tokenAIn: true }.abi_encode(),
+                ));
+                out.push(mc_allow(
+                    *address,
+                    discrete_bin_ext::feeCall { tokenAIn: false }.abi_encode(),
+                ));
+            }
+        },
+        PoolSeed::ProactivePmm {
+            address,
+            token0,
+            token1,
+            flavor,
+            oracle,
+            ..
+        } => match flavor {
+            PmmFlavor::Dodo => {
+                out.push(mc_allow(
+                    *address,
+                    pmm_ext::getPMMStateForCallCall {}.abi_encode(),
+                ));
+                out.push(mc_allow(
+                    *address,
+                    pmm_ext::getUserFeeRateCall {
+                        trader: Address::ZERO,
+                    }
+                    .abi_encode(),
+                ));
+            }
+            PmmFlavor::WooFiSpmm => {
+                append_woofi_calls(*address, *oracle, *token0, *token1, None, out);
+            }
+        },
+        PoolSeed::ShiftedCp {
+            address,
+            token0,
+            token1,
+            flavor,
+            ..
+        } => match flavor {
+            ShiftedFlavor::KyberDmm => {
+                out.push(mc_allow(
+                    *address,
+                    shifted_cp_ext::getTradeInfoCall {}.abi_encode(),
+                ));
+            }
+            ShiftedFlavor::SmardexFictitious => {
+                out.push(mc_allow(
+                    *address,
+                    smardex_abi::getReservesCall {}.abi_encode(),
+                ));
+                out.push(mc_allow(
+                    *address,
+                    smardex_abi::getFictiveReservesCall {}.abi_encode(),
+                ));
+                out.push(mc_allow(
+                    *address,
+                    smardex_abi::getPairFeesCall {}.abi_encode(),
+                ));
+                // The factory can list legacy pairs with fixed rates and the accrued-fees view.
+                out.push(mc_allow(*address, smardex_abi::getFeesCall {}.abi_encode()));
+            }
+            ShiftedFlavor::BancorV3 => {}
+            ShiftedFlavor::FluidDex => {
+                if matches!(
+                    chain,
+                    Chain::EthereumMainnet | Chain::Base | Chain::ArbitrumOne
+                ) {
+                    out.push(mc_allow(
+                        FLUID_DEX_RESERVES_RESOLVER,
+                        shifted_cp_ext::getPoolReservesAdjustedCall { pool: *address }.abi_encode(),
+                    ));
+                    out.push(mc_allow(
+                        *address,
+                        shifted_cp_ext::readFromStorageCall {
+                            slot: B256::from(U256::from(1u8).to_be_bytes::<32>()),
+                        }
+                        .abi_encode(),
+                    ));
+                }
+            }
+            ShiftedFlavor::CarbonAsym => {
+                out.extend([
+                    mc_allow(
+                        *address,
+                        shifted_cp_ext::strategiesByPairCall {
+                            token0: *token0,
+                            token1: *token1,
+                            startIndex: U256::ZERO,
+                            endIndex: U256::from(32),
+                        }
+                        .abi_encode(),
+                    ),
+                    mc_allow(
+                        *address,
+                        shifted_cp_ext::pairTradingFeePPMCall {
+                            token0: *token0,
+                            token1: *token1,
+                        }
+                        .abi_encode(),
+                    ),
+                ]);
+            }
+        },
     }
     Ok(())
 }
 
+async fn hydrate_balancer_hooks(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    spans: &[PassOneSpan<'_>],
+    pass1: &[hpm_rpc::MulticallResult],
+) -> Result<BTreeMap<usize, (bool, Option<(u64, u64)>)>, IndexerError> {
+    let mut hooks = BTreeMap::new();
+    let mut requests = Vec::new();
+    let mut spans_with_hooks = Vec::new();
+    for span in spans {
+        let PoolSeed::Balancer {
+            address,
+            vault_binding: BalancerVaultBinding::V3 { .. },
+            ..
+        } = span.seed
+        else {
+            continue;
+        };
+        let config = pass1
+            .get(span.start + 6)
+            .filter(|result| result.succeeded)
+            .and_then(|result| {
+                balancer_ext::getHooksConfigCall::abi_decode_returns(&result.return_data).ok()
+            });
+        let Some(config) = config else {
+            hooks.insert(span.start, (true, None));
+            continue;
+        };
+        if config.shouldCallBeforeSwap || config.shouldCallAfterSwap {
+            hooks.insert(span.start, (true, None));
+            continue;
+        }
+        hooks.insert(span.start, (config.shouldCallComputeDynamicSwapFee, None));
+        if !config.shouldCallComputeDynamicSwapFee || config.hooksContract.is_zero() {
+            continue;
+        }
+        spans_with_hooks.push(span.start);
+        requests.extend([
+            mc_allow(
+                config.hooksContract,
+                balancer_ext::getMaxSurgeFeePercentageCall { pool: *address }.abi_encode(),
+            ),
+            mc_allow(
+                config.hooksContract,
+                balancer_ext::getSurgeThresholdPercentageCall { pool: *address }.abi_encode(),
+            ),
+        ]);
+    }
+    let responses = client
+        .multicall3_pinned_concurrent(header, &requests, HYDRATION_MULTICALL_CONCURRENCY)
+        .await?;
+    for (start, [fee, threshold]) in spans_with_hooks
+        .into_iter()
+        .zip(responses.as_chunks::<2>().0)
+    {
+        if fee.succeeded
+            && threshold.succeeded
+            && let Ok(fee) =
+                balancer_ext::getMaxSurgeFeePercentageCall::abi_decode_returns(&fee.return_data)
+            && let Ok(threshold) = balancer_ext::getSurgeThresholdPercentageCall::abi_decode_returns(
+                &threshold.return_data,
+            )
+            && let (Ok(fee), Ok(threshold)) = (u64::try_from(fee), u64::try_from(threshold))
+            && let Some((_, fees)) = hooks.get_mut(&start)
+        {
+            *fees = Some((fee, threshold));
+        }
+    }
+    Ok(hooks)
+}
+
+pub(crate) fn append_convex_calls(
+    booster: Address,
+    pid: u32,
+    deposit_token: Address,
+    out: &mut Vec<MulticallRequest>,
+) {
+    out.extend([
+        mc_allow(
+            booster,
+            convex_ext::poolInfoCall {
+                pid: U256::from(pid),
+            }
+            .abi_encode(),
+        ),
+        mc_allow(deposit_token, erc20_abi::totalSupplyCall {}.abi_encode()),
+    ]);
+}
+
+fn decode_convex(
+    booster: Address,
+    pid: u32,
+    lp: Address,
+    deposit: Address,
+    underlying_curve_pool: Address,
+    results: &[hpm_rpc::MulticallResult],
+    tables: TokenTables<'_>,
+) -> Result<HydratedPoolData, PassOneFailure> {
+    let state = decode_convex_state(lp, deposit, results)?;
+    let asset_token = *tables
+        .map
+        .get(&lp)
+        .ok_or(Cow::Borrowed("missing Convex LP token"))?;
+    let share_token = *tables
+        .map
+        .get(&deposit)
+        .ok_or(Cow::Borrowed("missing Convex deposit token"))?;
+    Ok(HydratedPoolData::Erc4626 {
+        vault: booster,
+        asset_token,
+        share_token,
+        total_assets: state,
+        total_supply: state,
+        max_deposit: U256::MAX,
+        max_redeem: state,
+        entry_fee_bps: 0,
+        exit_fee_bps: 0,
+        pause_state: VaultPauseState::Active,
+        mode: WrapperMode::ConvexCurveBooster,
+        booster_pid: pid,
+        underlying_curve_pool,
+        tvl_e18: approx_token_value_e18(state, token_meta_for(tables.metas, asset_token)),
+    })
+}
+
+pub(crate) fn decode_convex_pool_info(raw: &[u8]) -> Option<(Address, Address, bool)> {
+    match raw.len() {
+        160 => convex_ext::sidechain::poolInfoCall::abi_decode_returns_validate(raw)
+            .ok()
+            .map(|info| (info.lptoken, info.crvRewards, info.shutdown)),
+        192 => convex_ext::poolInfoCall::abi_decode_returns_validate(raw)
+            .ok()
+            .map(|info| (info.lptoken, info.token, info.shutdown)),
+        _ => None,
+    }
+}
+
+pub(crate) fn decode_convex_state(
+    lp: Address,
+    deposit: Address,
+    results: &[hpm_rpc::MulticallResult],
+) -> Result<U256, Cow<'static, str>> {
+    let (lptoken, receipt, shutdown) =
+        decode_convex_pool_info(require_ok_bytes(results, 0, "Booster.poolInfo")?)
+            .ok_or(Cow::Borrowed("invalid Convex poolInfo tuple"))?;
+    if shutdown || lptoken != lp || receipt != deposit {
+        return Err(Cow::Borrowed(
+            "Convex pool is shut down or its token identity changed",
+        ));
+    }
+    erc20_abi::totalSupplyCall::abi_decode_returns(
+        require_ok_bytes(results, 1, "Convex deposit token totalSupply")
+            .map_err(|_| Cow::Borrowed("Convex deposit token totalSupply reverted"))?,
+    )
+    .map_err(|e| Cow::Owned(format!("Convex deposit token totalSupply decode: {e}")))
+}
+
+fn append_woofi_calls(
+    pool: Address,
+    oracle: Address,
+    base: Address,
+    quote: Address,
+    second_base: Option<Address>,
+    out: &mut Vec<MulticallRequest>,
+) {
+    out.push(mc_allow(
+        pool,
+        pmm_ext::tokenInfosCall { token: quote }.abi_encode(),
+    ));
+    for base in [Some(base), second_base].into_iter().flatten() {
+        out.extend([
+            mc_allow(pool, pmm_ext::tokenInfosCall { token: base }.abi_encode()),
+            mc_allow(oracle, pmm_ext::stateCall { base }.abi_encode()),
+            mc_allow(oracle, pmm_ext::decimalsCall { base }.abi_encode()),
+        ]);
+    }
+}
+
+fn decode_woofi_base(
+    results: &[hpm_rpc::MulticallResult],
+    start: usize,
+    admission: PoolAdmission,
+) -> Result<WooFiSecondBase, PassOneFailure> {
+    let info = pmm_ext::tokenInfosCall::abi_decode_returns(require_ok_bytes(
+        results,
+        start,
+        "WooPPV2.tokenInfos(base)",
+    )?)
+    .map_err(|e| Cow::Owned(format!("WooPPV2.tokenInfos(base) decode: {e}")))?;
+    let state = pmm_ext::stateCall::abi_decode_returns(require_ok_bytes(
+        results,
+        start + 1,
+        "WooracleV2.state",
+    )?)
+    .map_err(|e| Cow::Owned(format!("WooracleV2.state decode: {e}")))?;
+    let oracle_decimals = pmm_ext::decimalsCall::abi_decode_returns(require_ok_bytes(
+        results,
+        start + 2,
+        "WooracleV2.decimals",
+    )?)
+    .map_err(|e| Cow::Owned(format!("WooracleV2.decimals decode: {e}")))?;
+    let max_gamma_e18 =
+        u64::try_from(info.maxGamma).map_err(|_| Cow::Borrowed("WooPPV2 maxGamma exceeds u64"))?;
+    if !state.woFeasible || state.price == 0 || oracle_decimals > 77 {
+        return Err(PoolRejection::InvalidOnchainParameter("invalid WooFi oracle state").into());
+    }
+    let _ = admission.checked_fee_cap_ppm(u32::from(info.feeRate) * 10)?;
+    Ok(WooFiSecondBase {
+        reserve: U256Bytes::from(U256::from(info.reserve)),
+        oracle_price: U256Bytes::from(U256::from(state.price)),
+        oracle_decimals,
+        fee_rate_e5: info.feeRate,
+        spread_e18: state.spread,
+        coeff_e18: state.coeff,
+        max_gamma_e18,
+        max_notional_swap: U256Bytes::from(U256::from(info.maxNotionalSwap)),
+    })
+}
+
+fn decode_woofi(
+    address: Address,
+    base: Address,
+    quote: Address,
+    second_base: Option<Address>,
+    results: &[hpm_rpc::MulticallResult],
+    tables: TokenTables<'_>,
+    admission: PoolAdmission,
+) -> Result<HydratedPoolData, PassOneFailure> {
+    let quote_info = pmm_ext::tokenInfosCall::abi_decode_returns(require_ok_bytes(
+        results,
+        0,
+        "WooPPV2.tokenInfos(quote)",
+    )?)
+    .map_err(|e| Cow::Owned(format!("WooPPV2.tokenInfos(quote) decode: {e}")))?;
+    let first = decode_woofi_base(results, 1, admission)?;
+    let second = second_base
+        .map(|_| decode_woofi_base(results, 4, admission))
+        .transpose()?;
+    let mut tokens = Vec::with_capacity(2 + usize::from(second.is_some()));
+    for token in [Some(base), Some(quote), second_base].into_iter().flatten() {
+        tokens.push(
+            *tables
+                .map
+                .get(&token)
+                .ok_or(Cow::Borrowed("missing WooFi token"))?,
+        );
+    }
+    let reserve0 = first.reserve.to_u256();
+    let reserve1 = U256::from(quote_info.reserve);
+    let priced_amounts = [
+        Some(reserve0),
+        Some(reserve1),
+        second.map(|base| base.reserve.to_u256()),
+    ];
+    let tvl_e18 = tokens
+        .iter()
+        .zip(priced_amounts.into_iter().flatten())
+        .fold(0u128, |sum, (&id, reserve)| {
+            sum.saturating_add(approx_token_value_e18(
+                reserve,
+                token_meta_for(tables.metas, id),
+            ))
+        });
+    Ok(HydratedPoolData::ProactivePmm {
+        address,
+        flavor: PmmFlavor::WooFiSpmm,
+        tokens,
+        reserve0,
+        reserve1,
+        guide_price_e18: first.oracle_price.to_u256(),
+        k_e18: U256::ZERO,
+        b0: U256::ZERO,
+        q0: U256::ZERO,
+        r_state: 0,
+        lp_fee_e18: u64::from(first.fee_rate_e5) * 10_000_000_000_000,
+        mt_fee_e18: 0,
+        spread_e18: first.spread_e18,
+        coeff_e18: first.coeff_e18,
+        max_gamma_e18: first.max_gamma_e18,
+        oracle_decimals: first.oracle_decimals,
+        fee_rate_e5: first.fee_rate_e5,
+        max_notional_swap: first.max_notional_swap,
+        woofi_second_base: second,
+        tvl_e18,
+    })
+}
+
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "native reserve and rate fields are held inline during hydration"
+)]
 enum HydratedPoolData {
     UniV2 {
         address: Address,
@@ -1741,6 +3060,9 @@ enum HydratedPoolData {
         reserve0: u128,
         reserve1: u128,
         fee_bps: u16,
+        fees: [u32; 2],
+        flavor: UniV2Flavor,
+        curve_supported: bool,
         gas_overhead: u32,
         tvl_e18: u128,
     },
@@ -1758,6 +3080,7 @@ enum HydratedPoolData {
     },
     Clmm {
         tag: PoolKindTag,
+        identity: ClmmIdentity,
         address: Address,
         tokens: [TokenId; 2],
         sqrt_price_x96: U256,
@@ -1783,6 +3106,7 @@ enum HydratedPoolData {
         liquidity: u128,
         fee_ppm: u32,
         fee_cap_ppm: u32,
+        protocol_fees: [u32; 2],
         tick_spacing: i32,
         tick_window_words: u16,
         hydrated_word_bounds: TickWordCoverage,
@@ -1794,6 +3118,13 @@ enum HydratedPoolData {
         tokens: Vec<TokenId>,
         balances: Vec<U256>,
         stored_rates: Vec<U256>,
+        flavor: CurveStableFlavor,
+        legacy: bool,
+        base_pool: Address,
+        base_virtual_price: U256,
+        lp_total_supply: U256,
+        underlying_tokens: Option<Vec<TokenId>>,
+        a_precision: u64,
         initial_a: u64,
         future_a: u64,
         initial_a_time: u64,
@@ -1811,6 +3142,14 @@ enum HydratedPoolData {
         scaling_factors: Vec<U256>,
         swap_fee_wad: u64,
         amplification: u64,
+        amp_precision: u64,
+        flavor: BalancerFlavor,
+        vault_version: u8,
+        v2_pool_id: B256,
+        virtual_balance_0: U256,
+        virtual_balance_1: U256,
+        max_surge_fee_wad: u64,
+        surge_threshold_wad: u64,
         tvl_e18: u128,
     },
     Pendle {
@@ -1839,11 +3178,195 @@ enum HydratedPoolData {
         entry_fee_bps: u16,
         exit_fee_bps: u16,
         pause_state: VaultPauseState,
+        mode: WrapperMode,
+        booster_pid: u32,
+        underlying_curve_pool: Address,
+        tvl_e18: u128,
+    },
+    CurveCrypto {
+        address: Address,
+        tokens: Vec<TokenId>,
+        balances: Vec<U256>,
+        price_scale: Vec<U256>,
+        receiver: bool,
+        precisions: Vec<U256>,
+        a: U256,
+        gamma: U256,
+        d: U256,
+        mid_fee: u64,
+        out_fee: u64,
+        fee_gamma: U256,
+        admin_fee: u64,
+        future_a_gamma_time: u64,
+        tvl_e18: u128,
+    },
+    GyroElliptic {
+        address: Address,
+        flavor: GyroFlavor,
+        tokens: Vec<TokenId>,
+        balances: Vec<U256>,
+        scaling_factors: Vec<U256>,
+        swap_fee_wad: u64,
+        vault_version: u8,
+        v2_pool_id: B256,
+        c: I256,
+        s: I256,
+        alpha: I256,
+        beta: I256,
+        lambda: I256,
+        tau_alpha_x: I256,
+        tau_alpha_y: I256,
+        tau_beta_x: I256,
+        tau_beta_y: I256,
+        u: I256,
+        v: I256,
+        w: I256,
+        z: I256,
+        d_sq: I256,
+        tvl_e18: u128,
+    },
+    DiscreteBin {
+        address: Address,
+        pool_key_id: B256,
+        pancake_infinity_key: Option<PancakeInfinityPoolKey>,
+        flavor: BinFlavor,
+        tokens: [TokenId; 2],
+        active_id: i32,
+        bin_step: u16,
+        base_factor: u16,
+        var_fee_ctl: u32,
+        vol_accum: u32,
+        id_reference: i32,
+        volatility_reference: u32,
+        max_volatility_accumulator: u32,
+        filter_period: u16,
+        decay_period: u16,
+        reduction_factor: u16,
+        time_of_last_update: u64,
+        fee_a_in_ppm: u32,
+        fee_b_in_ppm: u32,
+        protocol_fees: [u32; 2],
+        protocol_share_bps: u16,
+        bin_window: u16,
+        bins: Vec<(i32, u128, u128)>,
+        tvl_e18: u128,
+    },
+    ProactivePmm {
+        address: Address,
+        flavor: PmmFlavor,
+        tokens: Vec<TokenId>,
+        reserve0: U256,
+        reserve1: U256,
+        guide_price_e18: U256,
+        k_e18: U256,
+        b0: U256,
+        q0: U256,
+        r_state: u8,
+        lp_fee_e18: u64,
+        mt_fee_e18: u64,
+        spread_e18: u64,
+        coeff_e18: u64,
+        max_gamma_e18: u64,
+        oracle_decimals: u8,
+        fee_rate_e5: u16,
+        max_notional_swap: U256Bytes,
+        woofi_second_base: Option<WooFiSecondBase>,
+        tvl_e18: u128,
+    },
+    ShiftedCp {
+        address: Address,
+        flavor: ShiftedFlavor,
+        tokens: [TokenId; 2],
+        real_r0: U256,
+        real_r1: U256,
+        virtual_r0: U256,
+        virtual_r1: U256,
+        fee_ppm_01: u32,
+        fee_ppm_10: u32,
+        strategy_id: U256,
+        max_out_0: U256,
+        max_out_1: U256,
+        carbon_orders: Option<[CarbonOrder; 2]>,
+        fluid_curves: Option<FluidDualCurve>,
+        smardex_fictitious: Option<[U256Bytes; 2]>,
         tvl_e18: u128,
     },
 }
 
 impl HydratedPoolData {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "forwards the ABI's dynamic swap fee flag"
+    )]
+    fn apply_balancer_hook(
+        &mut self,
+        dynamic: bool,
+        fees: Option<(u64, u64)>,
+        admission: PoolAdmission,
+    ) -> Result<(), PassOneFailure> {
+        if let Self::Balancer {
+            flavor,
+            swap_fee_wad,
+            max_surge_fee_wad,
+            surge_threshold_wad,
+            ..
+        } = self
+        {
+            if let Some((fee, threshold)) = fees
+                && *flavor == BalancerFlavor::Stable
+                && fee >= *swap_fee_wad
+                && threshold <= WAD_FEE_DENOMINATOR
+            {
+                let ppm = wad_fee_to_ppm_ceil(fee)
+                    .ok_or(Cow::Borrowed("invalid StableSurge maximum fee"))?;
+                let _ = admission.checked_fee_cap_ppm(ppm)?;
+                *flavor = BalancerFlavor::StableSurge;
+                *max_surge_fee_wad = fee;
+                *surge_threshold_wad = threshold;
+            } else if dynamic {
+                return Err(
+                    Cow::Borrowed("unmodeled Balancer V3 swap hook or dynamic swap fee").into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    const fn with_verified_wire(&self, mut meta: PoolVenueMeta) -> PoolVenueMeta {
+        let wire_abi = match self {
+            Self::CurveNg {
+                legacy,
+                underlying_tokens,
+                ..
+            } => {
+                if *legacy
+                    && matches!(
+                        meta.protocol_id,
+                        ProtocolId::CurveStableSwapNg | ProtocolId::CurveStableV1
+                    )
+                {
+                    meta.protocol_id = ProtocolId::CurveStableV1;
+                    meta.version = ProtocolVersion::V1;
+                }
+                if underlying_tokens.is_some() {
+                    SwapWireAbi::CurveUnderlying
+                } else if *legacy {
+                    SwapWireAbi::CurveV1Int128
+                } else {
+                    SwapWireAbi::CurveNgReceiver
+                }
+            }
+            Self::CurveCrypto { receiver: true, .. } => SwapWireAbi::CurveCryptoReceiver,
+            Self::CurveCrypto { .. } => SwapWireAbi::CurveV2Uint256,
+            _ => return meta,
+        };
+        meta.wire_abi = wire_abi;
+        let gas = gas_profile_for_wire_abi(wire_abi);
+        meta.base_gas_units = gas.base_gas_units;
+        meta.per_step_gas_units = gas.per_step_gas_units;
+        meta
+    }
+
     const fn protocol_and_address(&self) -> (PoolKindTag, Address) {
         match self {
             Self::UniV2 { address, .. } => (PoolKindTag::UniV2, *address),
@@ -1854,6 +3377,11 @@ impl HydratedPoolData {
             Self::Balancer { address, .. } => (PoolKindTag::Balancer, *address),
             Self::Pendle { market, .. } => (PoolKindTag::Pendle, *market),
             Self::Erc4626 { vault, .. } => (PoolKindTag::Erc4626, *vault),
+            Self::CurveCrypto { address, .. } => (PoolKindTag::CurveCrypto, *address),
+            Self::GyroElliptic { address, .. } => (PoolKindTag::GyroElliptic, *address),
+            Self::DiscreteBin { address, .. } => (PoolKindTag::DiscreteBin, *address),
+            Self::ProactivePmm { address, .. } => (PoolKindTag::ProactivePmm, *address),
+            Self::ShiftedCp { address, .. } => (PoolKindTag::ShiftedCp, *address),
         }
     }
 }
@@ -1942,6 +3470,39 @@ fn token_meta_for(metas: &[TokenMeta], id: TokenId) -> Option<&TokenMeta> {
     usize::try_from(id.0).ok().and_then(|i| metas.get(i))
 }
 
+fn decode_v4_fees(
+    key: &UniV4PoolKey,
+    slot: &uni_v4_abi::getSlot0Return,
+    admission: PoolAdmission,
+) -> Result<(u32, [u32; 2]), PassOneFailure> {
+    let fee_ppm = slot.lpFee.to::<u32>();
+    let is_dynamic = (key.fee & UNIV4_DYNAMIC_FEE_FLAG) != 0;
+    // Dynamic-fee UniV4 pools carry `0x800000` in `key.fee`: ALWAYS use live
+    // `slot.lpFee` (even when `0`), NEVER fall back to the `0x800000` flag bit!
+    let effective_fee = if is_dynamic {
+        fee_ppm
+    } else if admission.strictness == HydrationStrictness::FailClosed {
+        if fee_ppm != key.fee {
+            return Err(PoolRejection::InvalidOnchainParameter(
+                "UniV4 static-fee slot0.lpFee disagrees with key.fee",
+            )
+            .into());
+        }
+        fee_ppm
+    } else if fee_ppm == 0 {
+        key.fee
+    } else {
+        fee_ppm
+    };
+    let protocol_fees = singleton::unpack_protocol_fees(slot.protocolFee);
+    if protocol_fees.iter().any(|&fee| fee > 1_000) {
+        return Err(Cow::Borrowed("invalid UniV4 protocol fee").into());
+    }
+    let _ = singleton::max_composed_fee(effective_fee, protocol_fees)?;
+    let _ = admission.checked_fee_cap_ppm(effective_fee)?;
+    Ok((effective_fee, protocol_fees))
+}
+
 /// A CLMM pool's `fee()` read, when it succeeded and decoded as a `uint24` (a wider word is no
 /// fee, never a truncated one).
 fn read_clmm_fee(result: Option<&hpm_rpc::MulticallResult>) -> Option<u32> {
@@ -1976,6 +3537,42 @@ fn decode_pass1_pool(
         metas: token_metas,
     } = tables;
     match seed {
+        PoolSeed::Ambient { .. }
+        | PoolSeed::Ekubo { .. }
+        | PoolSeed::PancakeInfinityCl { .. }
+        | PoolSeed::PancakeInfinityBin { .. } => {
+            singleton::decode(seed, results, tables, admission)
+        }
+        PoolSeed::ConvexBooster {
+            booster,
+            pid,
+            lp_token,
+            deposit_token,
+            underlying_curve_pool,
+        } => decode_convex(
+            *booster,
+            *pid,
+            *lp_token,
+            *deposit_token,
+            *underlying_curve_pool,
+            results,
+            tables,
+        ),
+        PoolSeed::WooFi {
+            address,
+            base,
+            quote,
+            second_base,
+            ..
+        } => decode_woofi(
+            *address,
+            *base,
+            *quote,
+            *second_base,
+            results,
+            tables,
+            admission,
+        ),
         PoolSeed::UniV2 {
             address,
             token0,
@@ -2021,6 +3618,9 @@ fn decode_pass1_pool(
                 reserve0: r0,
                 reserve1: r1,
                 fee_bps: *fee_bps,
+                fees: [bps_to_ppm(*fee_bps); 2],
+                flavor: UniV2Flavor::Standard,
+                curve_supported: true,
                 gas_overhead: *gas_overhead,
                 tvl_e18: tvl,
             })
@@ -2129,6 +3729,7 @@ fn decode_pass1_pool(
                 token_meta_for(token_metas, t1),
             );
             Ok(HydratedPoolData::Clmm {
+                identity: ClmmIdentity::default(),
                 tag: PoolKindTag::UniV3,
                 address: *address,
                 tokens: [t0, t1],
@@ -2177,7 +3778,17 @@ fn decode_pass1_pool(
             )?;
             let live_ts =
                 admission.positive_tick_spacing(live_ts, "AeroCL tickSpacing must be > 0")?;
-            let fee_cap_ppm = admission.checked_fee_cap_ppm(live_fee)?;
+            let mut fee_cap_ppm = admission.checked_fee_cap_ppm(live_fee)?;
+            if let Some(dyn_res) = results.get(4).filter(|r| r.succeeded)
+                && let Ok(cfg) = solidly_v2_ext::dynamicFeeConfigCall::abi_decode_returns_validate(
+                    &dyn_res.return_data,
+                )
+            {
+                let hook_cap = cfg._feeCap.to::<u32>();
+                if hook_cap > 0 && hook_cap < PPM_DENOMINATOR {
+                    fee_cap_ppm = fee_cap_ppm.max(hook_cap);
+                }
+            }
             let sqrt_price_x96 = U256::from(s0.sqrtPriceX96);
             let tvl_e18 = approx_clmm_in_range_tvl_e18(
                 liq,
@@ -2186,6 +3797,7 @@ fn decode_pass1_pool(
                 token_meta_for(token_metas, t1),
             );
             Ok(HydratedPoolData::Clmm {
+                identity: ClmmIdentity::default(),
                 tag: PoolKindTag::AeroCl,
                 address: *address,
                 tokens: [t0, t1],
@@ -2232,25 +3844,7 @@ fn decode_pass1_pool(
                 )
                 .into());
             }
-            let fee_ppm = s0.lpFee.to::<u32>();
-            let is_dynamic = (pool_key.fee & UNIV4_DYNAMIC_FEE_FLAG) != 0;
-            // Dynamic-fee UniV4 pools carry `0x800000` in `pool_key.fee`: ALWAYS use live
-            // `s0.lpFee` (even when `0`), NEVER fall back to the `0x800000` flag bit!
-            let effective_fee = if is_dynamic {
-                fee_ppm
-            } else if admission.strictness == HydrationStrictness::FailClosed {
-                if fee_ppm != pool_key.fee {
-                    return Err(PoolRejection::InvalidOnchainParameter(
-                        "UniV4 static-fee slot0.lpFee disagrees with pool_key.fee",
-                    )
-                    .into());
-                }
-                fee_ppm
-            } else if fee_ppm == 0 {
-                pool_key.fee
-            } else {
-                fee_ppm
-            };
+            let (effective_fee, protocol_fees) = decode_v4_fees(pool_key, &s0, admission)?;
             let fee_cap_ppm = admission.checked_fee_cap_ppm(effective_fee)?;
             let tvl_e18 = approx_clmm_in_range_tvl_e18(
                 liq,
@@ -2270,6 +3864,7 @@ fn decode_pass1_pool(
                 liquidity: liq,
                 fee_ppm: effective_fee,
                 fee_cap_ppm,
+                protocol_fees,
                 tick_spacing: live_ts,
                 tick_window_words: *tick_window_words,
                 hydrated_word_bounds: TickWordCoverage::None,
@@ -2279,6 +3874,9 @@ fn decode_pass1_pool(
         }
         PoolSeed::CurveNg { address, coins, .. } => {
             decode_pass1_curve_ng(*address, coins, results, token_map, token_metas, admission)
+        }
+        PoolSeed::CowBPool { address, tokens } => {
+            native::decode_cow_bpool(*address, tokens, results, tables, admission)
         }
         PoolSeed::Balancer {
             address,
@@ -2475,12 +4073,129 @@ fn decode_pass1_pool(
                 entry_fee_bps: *entry_fee_bps,
                 exit_fee_bps: *exit_fee_bps,
                 pause_state: *pause_state,
+                mode: WrapperMode::Standard4626,
+                booster_pid: u32::MAX,
+                underlying_curve_pool: Address::ZERO,
                 tvl_e18: tvl,
             })
+        }
+        PoolSeed::CurveCrypto { address, coins, .. } => {
+            decode_pass1_curve_crypto(*address, coins, results, token_map, token_metas, admission)
+        }
+        PoolSeed::GyroElliptic {
+            address,
+            vault_binding,
+            flavor,
+            tokens,
+            ..
+        } => decode_pass1_gyro(
+            *address,
+            *vault_binding,
+            *flavor,
+            tokens,
+            results,
+            token_map,
+            token_metas,
+            admission,
+        ),
+        PoolSeed::DiscreteBin {
+            address,
+            token0,
+            token1,
+            flavor,
+            bin_step,
+            pool_key_id,
+            bin_window,
+            ..
+        } => decode_pass1_discrete_bin(
+            *address,
+            *token0,
+            *token1,
+            *flavor,
+            *bin_step,
+            *pool_key_id,
+            *bin_window,
+            results,
+            token_map,
+            token_metas,
+            admission,
+        ),
+        PoolSeed::ProactivePmm {
+            address,
+            token0,
+            token1,
+            flavor,
+            ..
+        } => decode_pass1_pmm(
+            *address,
+            *token0,
+            *token1,
+            *flavor,
+            results,
+            token_map,
+            token_metas,
+            admission,
+        ),
+        PoolSeed::ShiftedCp {
+            address,
+            token0,
+            token1,
+            flavor,
+            fee_ppm_01,
+            ..
+        } => decode_pass1_shifted_cp(
+            *address,
+            *token0,
+            *token1,
+            *flavor,
+            *fee_ppm_01,
+            results,
+            token_map,
+            token_metas,
+            admission,
+        ),
+    }
+}
+
+pub(crate) fn append_curve_legacy_probes(address: Address, out: &mut Vec<MulticallRequest>) {
+    out.extend([
+        mc_allow(address, curve_ng_ext::ACall {}.abi_encode()),
+        mc_allow(address, curve_ng_ext::A_preciseCall {}.abi_encode()),
+        mc_allow(address, curve_ng_ext::get_virtual_priceCall {}.abi_encode()),
+        mc_allow(address, curve_crypto_ext::gammaCall {}.abi_encode()),
+    ]);
+}
+
+pub(crate) fn append_curve_signed_balances(
+    address: Address,
+    n: usize,
+    out: &mut Vec<MulticallRequest>,
+) {
+    for index in 0..n {
+        if let Ok(index) = i128::try_from(index) {
+            out.push(mc_allow(
+                address,
+                crate::abi_ext::curve_legacy::balancesCall { index }.abi_encode(),
+            ));
         }
     }
 }
 
+fn legacy_curve_rates(ids: &[TokenId], metas: &[TokenMeta]) -> Result<Vec<U256>, PassOneFailure> {
+    ids.iter()
+        .map(|&id| {
+            let decimals = token_meta_for(metas, id)
+                .and_then(|meta| 36u8.checked_sub(meta.decimals))
+                .ok_or(Cow::Borrowed("unsupported legacy Curve coin decimals"))?;
+            Ok(pow10_u256(decimals))
+        })
+        .collect()
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps legacy and NG Curve ABI requirements together"
+)]
 fn decode_pass1_curve_ng(
     address: Address,
     coins: &[Address],
@@ -2498,7 +4213,8 @@ fn decode_pass1_curve_ng(
         let tid = *token_map
             .get(addr)
             .ok_or(Cow::Borrowed("missing Curve coin token"))?;
-        let raw_bal = require_ok_bytes(results, idx, "CurveNg.balances")?;
+        let raw_bal = require_ok_bytes(results, idx, "Curve.balances(uint256)")
+            .or_else(|_| require_ok_bytes(results, n + 12 + idx, "Curve.balances(int128)"))?;
         let bal = curve_ng_ext::balancesCall::abi_decode_returns(raw_bal)
             .map_err(|e| Cow::Owned(format!("CurveNg.balances decode: {e}")))?;
         tvl = tvl.saturating_add(approx_token_value_e18(
@@ -2509,28 +4225,69 @@ fn decode_pass1_curve_ng(
         balances.push(bal);
     }
 
-    let raw_rates = require_ok_bytes(results, n, "CurveNg.stored_rates")?;
-    let stored_rates = curve_ng_ext::stored_ratesCall::abi_decode_returns(raw_rates)
-        .map_err(|e| Cow::Owned(format!("CurveNg.stored_rates decode: {e}")))?;
-    if stored_rates.len() != n {
-        return Err(Cow::Borrowed("CurveNg.stored_rates length mismatch").into());
-    }
-
     let decode_u64_slot = |offset: usize, name: &'static str| -> Result<u64, Cow<'static, str>> {
-        let idx = n.saturating_add(offset);
-        let raw = require_ok_bytes(results, idx, name)?;
+        let raw = require_ok_bytes(results, n.saturating_add(offset), name)?;
         let val = curve_ng_ext::feeCall::abi_decode_returns(raw)
             .map_err(|e| Cow::Owned(format!("{name} decode: {e}")))?;
         u64::try_from(val).map_err(|_| Cow::Owned(format!("{name} exceeds u64")))
     };
-
-    let initial_a = decode_u64_slot(1, "CurveNg.initial_A")?;
-    let future_a = decode_u64_slot(2, "CurveNg.future_A")?;
-    let initial_a_time = decode_u64_slot(3, "CurveNg.initial_A_time")?;
-    let future_a_time = decode_u64_slot(4, "CurveNg.future_A_time")?;
-    let fee = decode_u64_slot(5, "CurveNg.fee")?;
-    let offpeg_fee_multiplier = decode_u64_slot(6, "CurveNg.offpeg_fee_multiplier")?;
-    let admin_fee = decode_u64_slot(7, "CurveNg.admin_fee")?;
+    let fee = decode_u64_slot(5, "Curve.fee")?;
+    let admin_fee = decode_u64_slot(7, "Curve.admin_fee")?;
+    let (stored_rates, flavor, a_precision, offpeg_fee_multiplier, ramp) = if let Some(result) =
+        results.get(n).filter(|r| r.succeeded)
+    {
+        let rates = curve_ng_ext::stored_ratesCall::abi_decode_returns(&result.return_data)
+            .map_err(|e| Cow::Owned(format!("CurveNg.stored_rates decode: {e}")))?;
+        if rates.len() != n {
+            return Err(Cow::Borrowed("CurveNg.stored_rates length mismatch").into());
+        }
+        (
+            rates,
+            CurveStableFlavor::StableNg,
+            100,
+            decode_u64_slot(6, "CurveNg.offpeg_fee_multiplier")?,
+            [
+                decode_u64_slot(1, "CurveNg.initial_A")?,
+                decode_u64_slot(2, "CurveNg.future_A")?,
+                decode_u64_slot(3, "CurveNg.initial_A_time")?,
+                decode_u64_slot(4, "CurveNg.future_A_time")?,
+            ],
+        )
+    } else {
+        if results.get(n + 11).is_some_and(|result| {
+            result.succeeded
+                && curve_crypto_ext::gammaCall::abi_decode_returns(&result.return_data)
+                    .is_ok_and(|gamma| !gamma.is_zero())
+        }) {
+            return Err(Cow::Borrowed("Curve pool exposes CryptoSwap gamma").into());
+        }
+        let a = decode_u64_slot(8, "CurveV1.A")?;
+        let (scaled_a, precision) = match results.get(n + 9).filter(|r| r.succeeded) {
+            Some(_) => {
+                let precise = decode_u64_slot(9, "CurveV1.A_precise")?;
+                if precise / 100 != a {
+                    return Err(Cow::Borrowed("CurveV1 A_precise is inconsistent with A").into());
+                }
+                (precise, 100)
+            }
+            None => (a, 1),
+        };
+        let virtual_price = curve_ng_ext::get_virtual_priceCall::abi_decode_returns(
+            require_ok_bytes(results, n + 10, "CurveV1.get_virtual_price")?,
+        )
+        .map_err(|e| Cow::Owned(format!("CurveV1.get_virtual_price decode: {e}")))?;
+        if virtual_price.is_zero() {
+            return Err(Cow::Borrowed("CurveV1 virtual price is zero").into());
+        }
+        (
+            legacy_curve_rates(&token_ids, token_metas)?,
+            CurveStableFlavor::V1Plain,
+            precision,
+            0,
+            [scaled_a, scaled_a, 0, 0],
+        )
+    };
+    let [initial_a, future_a, initial_a_time, future_a_time] = ramp;
 
     if admission.strictness == HydrationStrictness::FailClosed {
         if initial_a == 0 || future_a == 0 {
@@ -2564,6 +4321,13 @@ fn decode_pass1_curve_ng(
         tokens: token_ids,
         balances,
         stored_rates,
+        flavor,
+        legacy: flavor == CurveStableFlavor::V1Plain,
+        base_pool: Address::ZERO,
+        base_virtual_price: U256::ZERO,
+        lp_total_supply: U256::ZERO,
+        underlying_tokens: None,
+        a_precision,
         initial_a,
         future_a,
         initial_a_time,
@@ -2580,12 +4344,13 @@ fn decode_pass1_curve_ng(
     reason = "decodes canonical Balancer V2 and V3 vault token balances, scaling factors, and swap fees"
 )]
 fn decode_balancer_balances_and_scaling(
+    address: Address,
     vault_binding: BalancerVaultBinding,
     tokens: &[Address],
     results: &[hpm_rpc::MulticallResult],
 ) -> Result<(Vec<U256>, Vec<U256>, u64), Cow<'static, str>> {
     let n = tokens.len();
-    let (returned_tokens, balances) = match vault_binding {
+    let (mut returned_tokens, mut balances) = match vault_binding {
         BalancerVaultBinding::V2 { .. } => {
             let ret = balancer_ext::getPoolTokensCall::abi_decode_returns(require_ok_bytes(
                 results,
@@ -2615,6 +4380,11 @@ fn decode_balancer_balances_and_scaling(
         }
     };
 
+    let phantom_index = if matches!(vault_binding, BalancerVaultBinding::V2 { .. }) {
+        native::remove_phantom_bpt(address, &mut returned_tokens, &mut balances)?
+    } else {
+        None
+    };
     if returned_tokens.len() != n || balances.len() != n {
         return Err(Cow::Borrowed(
             "Balancer vault token/balance length mismatch",
@@ -2664,8 +4434,9 @@ fn decode_balancer_balances_and_scaling(
         }
         BalancerVaultBinding::V2 { .. } => {
             let raw_sf = require_ok_bytes(results, 2, "BalancerV2.getScalingFactors")?;
-            let s = balancer_ext::getScalingFactorsCall::abi_decode_returns(raw_sf)
+            let mut s = balancer_ext::getScalingFactorsCall::abi_decode_returns(raw_sf)
                 .map_err(|e| Cow::Owned(format!("BalancerV2.getScalingFactors decode: {e}")))?;
+            native::remove_phantom_scale(&mut s, phantom_index, n)?;
             if s.len() != n {
                 return Err(Cow::Borrowed(
                     "BalancerV2.getScalingFactors length mismatch",
@@ -2731,7 +4502,7 @@ fn decode_pass1_balancer(
     }
 
     let (balances, scaling_factors, swap_fee_wad) =
-        decode_balancer_balances_and_scaling(vault_binding, tokens, results)?;
+        decode_balancer_balances_and_scaling(address, vault_binding, tokens, results)?;
 
     let mut weights_ok = false;
     let weights_wad = match results.get(1) {
@@ -2755,7 +4526,7 @@ fn decode_pass1_balancer(
     };
 
     let mut amp_ok = false;
-    let amplification = match results.get(4) {
+    let (amplification, amp_precision) = match results.get(4) {
         Some(r) if r.succeeded => {
             let amp = balancer_ext::getAmplificationParameterCall::abi_decode_returns(
                 r.return_data.as_ref(),
@@ -2764,26 +4535,61 @@ fn decode_pass1_balancer(
             if amp.precision.is_zero() {
                 return Err(Cow::Borrowed("Balancer amplification precision is zero").into());
             }
-            let normalized = amp
-                .value
-                .checked_div(amp.precision)
-                .ok_or(Cow::Borrowed("Balancer amplification division error"))?;
-            let val = u64::try_from(normalized)
-                .map_err(|_| Cow::Borrowed("Balancer amplification exceeds u64"))?;
-            amp_ok = val > 0;
-            val
+            let remainder = amp.value.checked_rem(amp.precision).unwrap_or(U256::ZERO);
+            if remainder.is_zero() {
+                let normalized = amp
+                    .value
+                    .checked_div(amp.precision)
+                    .ok_or(Cow::Borrowed("Balancer amplification division error"))?;
+                let val = u64::try_from(normalized)
+                    .map_err(|_| Cow::Borrowed("Balancer amplification exceeds u64"))?;
+                amp_ok = val > 0;
+                (val, 1u64)
+            } else {
+                let raw_val = u64::try_from(amp.value)
+                    .map_err(|_| Cow::Borrowed("Balancer amplification exceeds u64"))?;
+                let raw_prec = u64::try_from(amp.precision)
+                    .map_err(|_| Cow::Borrowed("Balancer amplification precision exceeds u64"))?;
+                amp_ok = raw_val > 0;
+                (raw_val, raw_prec.max(1))
+            }
         }
-        _ => 0,
+        _ => (0, 1),
     };
 
-    // Fail closed if BOTH `getNormalizedWeights` and `getAmplificationParameter` failed/zeroed:
-    // never silently downgrade a StablePool (or broken pool) to an equal-weight WeightedPool!
-    if !weights_ok && !amp_ok {
+    let (virtual_balance_0, virtual_balance_1, reclamm_ok) = if let Some(vb_res) =
+        results.get(5).filter(|r| r.succeeded)
+        && let Ok(vb) = balancer_ext::computeCurrentVirtualBalancesCall::abi_decode_returns(
+            vb_res.return_data.as_ref(),
+        )
+        && (!vb.currentVirtualBalanceA.is_zero() || !vb.currentVirtualBalanceB.is_zero())
+    {
+        (vb.currentVirtualBalanceA, vb.currentVirtualBalanceB, true)
+    } else {
+        (U256::ZERO, U256::ZERO, false)
+    };
+
+    // Fail closed if ALL of `getNormalizedWeights`, `getAmplificationParameter`, and `ReClamm`
+    // failed/zeroed: never silently downgrade a StablePool (or broken pool) to WeightedPool!
+    if !weights_ok && !amp_ok && !reclamm_ok {
         return Err(Cow::Borrowed(
             "Balancer pool failed both getNormalizedWeights and getAmplificationParameter",
         )
         .into());
     }
+
+    let flavor = if reclamm_ok {
+        BalancerFlavor::ReClamm
+    } else if amp_ok {
+        BalancerFlavor::Stable
+    } else {
+        BalancerFlavor::Weighted
+    };
+
+    let (vault_version, v2_pool_id) = match vault_binding {
+        BalancerVaultBinding::V2 { pool_id, .. } => (2u8, pool_id),
+        BalancerVaultBinding::V3 { .. } => (3u8, B256::ZERO),
+    };
 
     if admission.strictness == HydrationStrictness::FailClosed {
         if weights_ok {
@@ -2832,8 +4638,935 @@ fn decode_pass1_balancer(
         scaling_factors,
         swap_fee_wad,
         amplification,
+        amp_precision,
+        flavor,
+        vault_version,
+        v2_pool_id,
+        virtual_balance_0,
+        virtual_balance_1,
+        max_surge_fee_wad: 0,
+        surge_threshold_wad: 0,
         tvl_e18: tvl,
     })
+}
+
+fn decode_pass1_curve_crypto(
+    address: Address,
+    coins: &[Address],
+    results: &[hpm_rpc::MulticallResult],
+    token_map: &HashMap<Address, TokenId>,
+    token_metas: &[TokenMeta],
+    admission: PoolAdmission,
+) -> Result<HydratedPoolData, PassOneFailure> {
+    let n = coins.len();
+    if n != 2 && n != 3 {
+        return Err(Cow::Borrowed("CurveCrypto pool must have 2 or 3 coins").into());
+    }
+    let mut token_ids = Vec::with_capacity(n);
+    let mut balances = Vec::with_capacity(n);
+    let mut precisions = Vec::with_capacity(n);
+    let mut tvl: u128 = 0;
+
+    for (idx, addr) in coins.iter().enumerate() {
+        let tid = *token_map
+            .get(addr)
+            .ok_or(Cow::Borrowed("missing CurveCrypto coin token"))?;
+        let raw_bal = require_ok_bytes(results, idx, "CurveCrypto.balances")?;
+        let bal = curve_ng_ext::balancesCall::abi_decode_returns(raw_bal)
+            .map_err(|e| Cow::Owned(format!("CurveCrypto.balances decode: {e}")))?;
+        let meta = token_meta_for(token_metas, tid);
+        let decimals = meta.map_or(18u8, |m| m.decimals);
+        precisions.push(pow10_u256(18u8.saturating_sub(decimals)));
+        tvl = tvl.saturating_add(approx_token_value_e18(bal, meta));
+        token_ids.push(tid);
+        balances.push(bal);
+    }
+
+    let decode_u256_slot = |offset: usize, name: &'static str| -> Result<U256, Cow<'static, str>> {
+        let raw = require_ok_bytes(results, n.saturating_add(offset), name)?;
+        curve_ng_ext::ACall::abi_decode_returns(raw)
+            .map_err(|e| Cow::Owned(format!("{name} decode: {e}")))
+    };
+
+    let a = decode_u256_slot(0, "CurveCrypto.A")?;
+    let gamma = decode_u256_slot(1, "CurveCrypto.gamma")?;
+    let d = decode_u256_slot(2, "CurveCrypto.D")?;
+    let mid_fee = u64::try_from(decode_u256_slot(3, "CurveCrypto.mid_fee")?)
+        .map_err(|_| Cow::Borrowed("CurveCrypto mid_fee exceeds u64"))?;
+    let out_fee = u64::try_from(decode_u256_slot(4, "CurveCrypto.out_fee")?)
+        .map_err(|_| Cow::Borrowed("CurveCrypto out_fee exceeds u64"))?;
+    let fee_gamma = decode_u256_slot(5, "CurveCrypto.fee_gamma")?;
+    let future_a_gamma_time =
+        u64::try_from(decode_u256_slot(7 + n, "CurveCrypto.future_A_gamma_time")?)
+            .map_err(|_| Cow::Borrowed("CurveCrypto ramp timestamp exceeds u64"))?;
+    let ng_admin_fee = decode_u256_slot(6, "CurveCrypto.ADMIN_FEE");
+    let receiver = ng_admin_fee.is_ok();
+    let admin_fee =
+        u64::try_from(ng_admin_fee.or_else(|_| decode_u256_slot(6 + n, "CurveCrypto.admin_fee"))?)
+            .map_err(|_| Cow::Borrowed("CurveCrypto admin_fee exceeds u64"))?;
+
+    let mut price_scale = Vec::with_capacity(n);
+    price_scale.push(U256::from(WAD_FEE_DENOMINATOR));
+    if n == 2 {
+        price_scale.push(decode_u256_slot(7, "CurveCrypto.price_scale")?);
+    } else {
+        for k in 0..n.saturating_sub(1) {
+            price_scale.push(decode_u256_slot(
+                7usize.saturating_add(k),
+                "CurveCrypto.price_scale(k)",
+            )?);
+        }
+    }
+
+    if mid_fee >= CURVE_FEE_DENOMINATOR
+        || out_fee >= CURVE_FEE_DENOMINATOR
+        || admin_fee > CURVE_FEE_DENOMINATOR
+    {
+        return Err(PoolRejection::InvalidOnchainParameter(
+            "CurveCrypto fee outside 1e10 denominator",
+        )
+        .into());
+    }
+    if admission.strictness == HydrationStrictness::FailClosed {
+        if a.is_zero() || gamma.is_zero() || price_scale.iter().any(U256::is_zero) {
+            return Err(PoolRejection::InvalidOnchainParameter(
+                "CurveCrypto A, gamma, and price_scale must be > 0",
+            )
+            .into());
+        }
+        let eff_ppm = curve_fee_to_ppm_ceil(mid_fee.max(out_fee), 0).ok_or(
+            PoolRejection::InvalidOnchainParameter("CurveCrypto fee out of valid range"),
+        )?;
+        let _ = admission.checked_fee_cap_ppm(eff_ppm)?;
+    }
+
+    Ok(HydratedPoolData::CurveCrypto {
+        address,
+        tokens: token_ids,
+        balances,
+        price_scale,
+        receiver,
+        precisions,
+        a,
+        gamma,
+        d,
+        mid_fee,
+        out_fee,
+        fee_gamma,
+        admin_fee,
+        future_a_gamma_time,
+        tvl_e18: tvl,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decodes Gyroscope 2-CLP / 3-CLP / E-CLP Vault balances, scaling factors, swap fee, and elliptic curve parameters"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles Balancer V2/V3 Vault bindings and all 3 GyroFlavor parameter layouts cleanly"
+)]
+fn decode_pass1_gyro(
+    address: Address,
+    vault_binding: BalancerVaultBinding,
+    flavor: GyroFlavor,
+    tokens: &[Address],
+    results: &[hpm_rpc::MulticallResult],
+    token_map: &HashMap<Address, TokenId>,
+    token_metas: &[TokenMeta],
+    admission: PoolAdmission,
+) -> Result<HydratedPoolData, PassOneFailure> {
+    let expected_n = usize::try_from(flavor.expected_token_count()).unwrap_or(2);
+    if tokens.len() != expected_n {
+        return Err(Cow::Borrowed("GyroElliptic token count disagrees with GyroFlavor").into());
+    }
+    let mut token_ids = Vec::with_capacity(expected_n);
+    for t in tokens {
+        let tid = *token_map
+            .get(t)
+            .ok_or(Cow::Borrowed("missing GyroElliptic token"))?;
+        token_ids.push(tid);
+    }
+
+    let (vault_version, v2_pool_id, balances, scaling_factors, swap_fee_wad) = match vault_binding {
+        BalancerVaultBinding::V2 { pool_id, .. } => {
+            let raw_pt = require_ok_bytes(results, 0, "GyroV2.Vault.getPoolTokens")?;
+            let pt = balancer_ext::getPoolTokensCall::abi_decode_returns(raw_pt)
+                .map_err(|e| Cow::Owned(format!("GyroV2.getPoolTokens decode: {e}")))?;
+            if pt.tokens.as_slice() != tokens || pt.balances.len() != expected_n {
+                return Err(Cow::Borrowed("GyroV2 Vault tokens mismatch seed").into());
+            }
+            let sf = match results.get(1) {
+                Some(r) if r.succeeded => {
+                    let s = balancer_ext::getScalingFactorsCall::abi_decode_returns(&r.return_data)
+                        .map_err(|e| Cow::Owned(format!("GyroV2.getScalingFactors decode: {e}")))?;
+                    if s.len() == expected_n {
+                        s
+                    } else {
+                        vec![U256::from(WAD_FEE_DENOMINATOR); expected_n]
+                    }
+                }
+                _ => vec![U256::from(WAD_FEE_DENOMINATOR); expected_n],
+            };
+            let raw_fee = require_ok_bytes(results, 2, "GyroV2.getSwapFeePercentage")?;
+            let fee_u256 = balancer_ext::getSwapFeePercentageCall::abi_decode_returns(raw_fee)
+                .map_err(|e| Cow::Owned(format!("GyroV2.getSwapFeePercentage decode: {e}")))?;
+            let fee =
+                u64::try_from(fee_u256).map_err(|_| Cow::Borrowed("Gyro swap fee exceeds u64"))?;
+            (2u8, pool_id, pt.balances, sf, fee)
+        }
+        BalancerVaultBinding::V3 { .. } => {
+            let hooks = balancer_ext::getHooksConfigCall::abi_decode_returns(require_ok_bytes(
+                results,
+                4,
+                "GyroV3.Vault.getHooksConfig",
+            )?)
+            .map_err(|e| Cow::Owned(format!("GyroV3.getHooksConfig decode: {e}")))?;
+            if hooks.shouldCallComputeDynamicSwapFee {
+                return Err(Cow::Borrowed("unmodeled Gyro V3 dynamic swap fee hook").into());
+            }
+            if hooks.shouldCallBeforeSwap || hooks.shouldCallAfterSwap {
+                return Err(Cow::Borrowed("unmodeled Gyro V3 beforeSwap or afterSwap hook").into());
+            }
+            let raw_info = require_ok_bytes(results, 0, "GyroV3.Vault.getPoolTokenInfo")?;
+            let info = balancer_ext::getPoolTokenInfoCall::abi_decode_returns(raw_info)
+                .map_err(|e| Cow::Owned(format!("GyroV3.getPoolTokenInfo decode: {e}")))?;
+            if info.tokens.as_slice() != tokens || info.balancesRaw.len() != expected_n {
+                return Err(Cow::Borrowed("GyroV3 Vault tokens mismatch seed").into());
+            }
+            let sf = match results.get(1) {
+                Some(r) if r.succeeded => {
+                    let rates =
+                        balancer_ext::getPoolTokenRatesCall::abi_decode_returns(&r.return_data)
+                            .map_err(|e| {
+                                Cow::Owned(format!("GyroV3.getPoolTokenRates decode: {e}"))
+                            })?;
+                    if rates.decimalScalingFactors.len() == expected_n {
+                        rates.decimalScalingFactors
+                    } else {
+                        vec![U256::from(WAD_FEE_DENOMINATOR); expected_n]
+                    }
+                }
+                _ => vec![U256::from(WAD_FEE_DENOMINATOR); expected_n],
+            };
+            let raw_fee = require_ok_bytes(results, 2, "GyroV3.Vault.getStaticSwapFeePercentage")?;
+            let fee_u256 = balancer_ext::getStaticSwapFeePercentageCall::abi_decode_returns(
+                raw_fee,
+            )
+            .map_err(|e| Cow::Owned(format!("GyroV3.getStaticSwapFeePercentage decode: {e}")))?;
+            let fee =
+                u64::try_from(fee_u256).map_err(|_| Cow::Borrowed("Gyro swap fee exceeds u64"))?;
+            (3u8, B256::ZERO, info.balancesRaw, sf, fee)
+        }
+    };
+
+    if swap_fee_wad >= WAD_FEE_DENOMINATOR {
+        return Err(PoolRejection::InvalidOnchainParameter(
+            "GyroElliptic swapFeePercentage >= 1e18",
+        )
+        .into());
+    }
+    if admission.strictness == HydrationStrictness::FailClosed {
+        let fee_ppm = wad_fee_to_ppm_ceil(swap_fee_wad).ok_or(
+            PoolRejection::InvalidOnchainParameter("GyroElliptic swapFeePercentage invalid"),
+        )?;
+        let _ = admission.checked_fee_cap_ppm(fee_ppm)?;
+    }
+
+    let raw_params = require_ok_bytes(results, 3, "Gyro.params")?;
+    let mut cos_c = I256::ZERO;
+    let mut sin_s = I256::ZERO;
+    let param_alpha;
+    let mut param_beta = I256::ZERO;
+    let mut param_lambda = I256::ZERO;
+    let mut tau_alpha_x = I256::ZERO;
+    let mut tau_alpha_y = I256::ZERO;
+    let mut tau_beta_x = I256::ZERO;
+    let mut tau_beta_y = I256::ZERO;
+    let mut derived_u = I256::ZERO;
+    let mut derived_v = I256::ZERO;
+    let mut derived_w = I256::ZERO;
+    let mut derived_z = I256::ZERO;
+    let mut derived_d_sq = I256::ZERO;
+
+    match flavor {
+        GyroFlavor::Gyro2 => {
+            let sqrt_params =
+                balancer_ext::getSqrtParametersCall::abi_decode_returns(raw_params)
+                    .map_err(|e| Cow::Owned(format!("Gyro2.getSqrtParameters decode: {e}")))?;
+            param_alpha = I256::try_from(sqrt_params.sqrtAlpha)
+                .map_err(|_| Cow::Borrowed("Gyro2 sqrtAlpha overflow"))?;
+            param_beta = I256::try_from(sqrt_params.sqrtBeta)
+                .map_err(|_| Cow::Borrowed("Gyro2 sqrtBeta overflow"))?;
+        }
+        GyroFlavor::Gyro3 => {
+            let root3 = balancer_ext::getRoot3AlphaCall::abi_decode_returns(raw_params)
+                .map_err(|e| Cow::Owned(format!("Gyro3.getRoot3Alpha decode: {e}")))?;
+            param_alpha =
+                I256::try_from(root3).map_err(|_| Cow::Borrowed("Gyro3 root3Alpha overflow"))?;
+        }
+        GyroFlavor::GyroE => {
+            let eclp = balancer_ext::getECLPParamsCall::abi_decode_returns(raw_params)
+                .map_err(|e| Cow::Owned(format!("GyroE.getECLPParams decode: {e}")))?;
+            cos_c = eclp.params.c;
+            sin_s = eclp.params.s;
+            param_alpha = eclp.params.alpha;
+            param_beta = eclp.params.beta;
+            param_lambda = eclp.params.lambda;
+            tau_alpha_x = eclp.d.tauAlphaX;
+            tau_alpha_y = eclp.d.tauAlphaY;
+            tau_beta_x = eclp.d.tauBetaX;
+            tau_beta_y = eclp.d.tauBetaY;
+            derived_u = eclp.d.u;
+            derived_v = eclp.d.v;
+            derived_w = eclp.d.w;
+            derived_z = eclp.d.z;
+            derived_d_sq = eclp.d.dSq;
+        }
+    }
+
+    let mut tvl: u128 = 0;
+    for (tid, bal) in token_ids.iter().zip(balances.iter()) {
+        tvl = tvl.saturating_add(approx_token_value_e18(
+            *bal,
+            token_meta_for(token_metas, *tid),
+        ));
+    }
+
+    Ok(HydratedPoolData::GyroElliptic {
+        address,
+        flavor,
+        tokens: token_ids,
+        balances,
+        scaling_factors,
+        swap_fee_wad,
+        vault_version,
+        v2_pool_id,
+        c: cos_c,
+        s: sin_s,
+        alpha: param_alpha,
+        beta: param_beta,
+        lambda: param_lambda,
+        tau_alpha_x,
+        tau_alpha_y,
+        tau_beta_x,
+        tau_beta_y,
+        u: derived_u,
+        v: derived_v,
+        w: derived_w,
+        z: derived_z,
+        d_sq: derived_d_sq,
+        tvl_e18: tvl,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decodes Trader Joe / LFJ Liquidity Book or Maverick V2 discrete-bin header state"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "decodes both LiquidityBook and MaverickV1V2 discrete-bin header tuples"
+)]
+fn decode_pass1_discrete_bin(
+    address: Address,
+    token0: Address,
+    token1: Address,
+    flavor: BinFlavor,
+    seed_bin_step: u16,
+    pool_key_id: B256,
+    bin_window: u16,
+    results: &[hpm_rpc::MulticallResult],
+    token_map: &HashMap<Address, TokenId>,
+    token_metas: &[TokenMeta],
+    admission: PoolAdmission,
+) -> Result<HydratedPoolData, PassOneFailure> {
+    let t0 = *token_map
+        .get(&token0)
+        .ok_or(Cow::Borrowed("missing DiscreteBin token0"))?;
+    let t1 = *token_map
+        .get(&token1)
+        .ok_or(Cow::Borrowed("missing DiscreteBin token1"))?;
+
+    match flavor {
+        BinFlavor::PancakeInfinityBin => {
+            Err(Cow::Borrowed("Infinity Bin requires its native pool key").into())
+        }
+        BinFlavor::LiquidityBook => {
+            let active_u24 = discrete_bin_ext::getActiveIdCall::abi_decode_returns(
+                require_ok_bytes(results, 0, "DiscreteBin.getActiveId")?,
+            )
+            .map_err(|e| Cow::Owned(format!("DiscreteBin.getActiveId decode: {e}")))?;
+            let active_id = i32::try_from(active_u24.to::<u32>())
+                .map_err(|_| Cow::Borrowed("DiscreteBin active_id overflow"))?;
+            let bin_step = results
+                .get(1)
+                .filter(|r| r.succeeded)
+                .and_then(|r| {
+                    discrete_bin_ext::getBinStepCall::abi_decode_returns(&r.return_data).ok()
+                })
+                .filter(|&s| s > 0)
+                .unwrap_or(seed_bin_step);
+            if bin_step == 0 {
+                return Err(PoolRejection::InvalidOnchainParameter(
+                    "DiscreteBin bin_step must be > 0",
+                )
+                .into());
+            }
+            let static_fee = discrete_bin_ext::getStaticFeeParametersCall::abi_decode_returns(
+                require_ok_bytes(results, 2, "LBPair.getStaticFeeParameters")?,
+            )
+            .map_err(|e| Cow::Owned(format!("LBPair.getStaticFeeParameters decode: {e}")))?;
+            let variable_fee = discrete_bin_ext::getVariableFeeParametersCall::abi_decode_returns(
+                require_ok_bytes(results, 3, "LBPair.getVariableFeeParameters")?,
+            )
+            .map_err(|e| Cow::Owned(format!("LBPair.getVariableFeeParameters decode: {e}")))?;
+            if static_fee.protocolShare > 10_000 {
+                return Err(Cow::Borrowed("invalid LBPair protocol share").into());
+            }
+            let base_factor = static_fee.baseFactor;
+            let var_fee_ctl = static_fee.variableFeeControl.to::<u32>();
+            let vol_accum = variable_fee.volatilityAccumulator.to::<u32>();
+            let id_reference = i32::try_from(variable_fee.idReference.to::<u32>())
+                .map_err(|_| Cow::Borrowed("LBPair idReference overflow"))?;
+            let volatility_reference = variable_fee.volatilityReference.to::<u32>();
+            let max_volatility_accumulator = static_fee.maxVolatilityAccumulator.to::<u32>();
+
+            // Conservative base fee in ppm: `baseFactor * binStep / 10_000` (LB 1e18 WAD -> ppm).
+            let base_fee_ppm = u32::try_from(
+                u64::from(base_factor)
+                    .saturating_mul(u64::from(bin_step))
+                    .div_ceil(100),
+            )
+            .unwrap_or(3_000)
+            .min(PPM_DENOMINATOR.saturating_sub(1));
+            let checked_cap = admission.checked_fee_cap_ppm(base_fee_ppm)?;
+            let eff_fee = base_fee_ppm.min(checked_cap);
+
+            Ok(HydratedPoolData::DiscreteBin {
+                address,
+                pool_key_id,
+                pancake_infinity_key: None,
+                flavor,
+                tokens: [t0, t1],
+                active_id,
+                bin_step,
+                base_factor,
+                var_fee_ctl,
+                vol_accum,
+                id_reference,
+                volatility_reference,
+                max_volatility_accumulator,
+                filter_period: static_fee.filterPeriod,
+                decay_period: static_fee.decayPeriod,
+                reduction_factor: static_fee.reductionFactor,
+                time_of_last_update: variable_fee.timeOfLastUpdate.to::<u64>(),
+                fee_a_in_ppm: eff_fee,
+                fee_b_in_ppm: eff_fee,
+                protocol_fees: [0; 2],
+                protocol_share_bps: static_fee.protocolShare,
+                bin_window,
+                bins: Vec::new(),
+                tvl_e18: 0,
+            })
+        }
+        BinFlavor::MaverickV1V2 => {
+            let st = discrete_bin_ext::getStateCall::abi_decode_returns(require_ok_bytes(
+                results,
+                0,
+                "MaverickV2.getState",
+            )?)
+            .map_err(|e| Cow::Owned(format!("MaverickV2.getState decode: {e}")))?;
+            let a_in_wad = results
+                .get(1)
+                .filter(|r| r.succeeded)
+                .and_then(|r| discrete_bin_ext::feeCall::abi_decode_returns(&r.return_data).ok())
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(0);
+            let b_in_wad = results
+                .get(2)
+                .filter(|r| r.succeeded)
+                .and_then(|r| discrete_bin_ext::feeCall::abi_decode_returns(&r.return_data).ok())
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(a_in_wad);
+            let a_in_ppm = wad_fee_to_ppm_ceil(a_in_wad).unwrap_or(3_000);
+            let b_in_ppm = wad_fee_to_ppm_ceil(b_in_wad).unwrap_or(a_in_ppm);
+            let _ = admission.checked_fee_cap_ppm(a_in_ppm.max(b_in_ppm))?;
+            let tvl =
+                approx_token_value_e18(U256::from(st.reserveA), token_meta_for(token_metas, t0))
+                    .saturating_add(approx_token_value_e18(
+                        U256::from(st.reserveB),
+                        token_meta_for(token_metas, t1),
+                    ));
+            Ok(HydratedPoolData::DiscreteBin {
+                address,
+                pool_key_id,
+                pancake_infinity_key: None,
+                flavor,
+                tokens: [t0, t1],
+                active_id: st.activeTick,
+                bin_step: seed_bin_step.max(1),
+                base_factor: 0,
+                var_fee_ctl: 0,
+                vol_accum: 0,
+                id_reference: 0,
+                volatility_reference: 0,
+                max_volatility_accumulator: 0,
+                filter_period: 0,
+                decay_period: 0,
+                reduction_factor: 0,
+                time_of_last_update: 0,
+                fee_a_in_ppm: a_in_ppm,
+                fee_b_in_ppm: b_in_ppm,
+                protocol_fees: [0; 2],
+                protocol_share_bps: u16::from(st.protocolFeeRatioD3) * 10,
+                bin_window,
+                bins: Vec::new(),
+                tvl_e18: tvl,
+            })
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decodes DODO v1/v2 PMM state or WOOFi sPMM oracle state into ProactivePmm"
+)]
+fn decode_pass1_pmm(
+    address: Address,
+    token0: Address,
+    token1: Address,
+    flavor: PmmFlavor,
+    results: &[hpm_rpc::MulticallResult],
+    token_map: &HashMap<Address, TokenId>,
+    token_metas: &[TokenMeta],
+    admission: PoolAdmission,
+) -> Result<HydratedPoolData, PassOneFailure> {
+    let t0 = *token_map
+        .get(&token0)
+        .ok_or(Cow::Borrowed("missing ProactivePmm token0"))?;
+    let t1 = *token_map
+        .get(&token1)
+        .ok_or(Cow::Borrowed("missing ProactivePmm token1"))?;
+
+    match flavor {
+        PmmFlavor::Dodo => {
+            let st = native::read::<pmm_ext::getPMMStateForCallCall>(
+                results,
+                0,
+                "DODO.getPMMStateForCall",
+            )?;
+            let fees =
+                native::read::<pmm_ext::getUserFeeRateCall>(results, 1, "DODO.getUserFeeRate")?;
+            let lp_fee = u64::try_from(fees.lpFeeRate)
+                .map_err(|_| Cow::Borrowed("DODO LP fee exceeds u64"))?;
+            let mt_fee = u64::try_from(fees.mtFeeRate)
+                .map_err(|_| Cow::Borrowed("DODO maintainer fee exceeds u64"))?;
+            let total_fee_wad = lp_fee
+                .checked_add(mt_fee)
+                .ok_or(Cow::Borrowed("Dodo fee overflow"))?;
+            let fee_ppm = wad_fee_to_ppm_ceil(total_fee_wad).ok_or(
+                PoolRejection::InvalidOnchainParameter("Dodo total fee >= 1e18"),
+            )?;
+            let _ = admission.checked_fee_cap_ppm(fee_ppm)?;
+            let r_state = u8::try_from(st.R)
+                .ok()
+                .filter(|&r| r <= 2)
+                .ok_or(Cow::Borrowed("invalid DODO reserve state"))?;
+            let tvl = approx_token_value_e18(st.B, token_meta_for(token_metas, t0)).saturating_add(
+                approx_token_value_e18(st.Q, token_meta_for(token_metas, t1)),
+            );
+            Ok(HydratedPoolData::ProactivePmm {
+                address,
+                flavor,
+                tokens: vec![t0, t1],
+                reserve0: st.B,
+                reserve1: st.Q,
+                guide_price_e18: st.i,
+                k_e18: st.K,
+                b0: st.B0,
+                q0: st.Q0,
+                r_state,
+                lp_fee_e18: lp_fee,
+                mt_fee_e18: mt_fee,
+                spread_e18: 0,
+                coeff_e18: 0,
+                max_gamma_e18: 0,
+                oracle_decimals: 0,
+                fee_rate_e5: 0,
+                max_notional_swap: U256Bytes::default(),
+                woofi_second_base: None,
+                tvl_e18: tvl,
+            })
+        }
+        PmmFlavor::WooFiSpmm => decode_woofi(
+            address,
+            token0,
+            token1,
+            None,
+            results,
+            TokenTables {
+                map: token_map,
+                metas: token_metas,
+            },
+            admission,
+        ),
+    }
+}
+
+// Instadapp's published DexReservesResolver deployment on Ethereum, Base and Arbitrum.
+pub(crate) const FLUID_DEX_RESERVES_RESOLVER: Address =
+    address!("05Bd8269A20C472b148246De20E6852091BF16Ff");
+
+pub(crate) fn fluid_token(token: Address) -> Address {
+    if token == address!("EeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE") {
+        Address::ZERO
+    } else {
+        token
+    }
+}
+
+fn decode_fluid_curves(
+    pool: &shifted_cp_ext::FluidPoolReserves,
+    config: U256,
+    decimals: [u8; 2],
+) -> Result<FluidDualCurve, PassOneFailure> {
+    use hpm_protocols::math::shifted_cp::adjust_fluid_t1_reserve;
+    let flags = (config & U256::from(3u8)).to::<u8>();
+    let revenue_cut_percent = ((config >> 19usize) & U256::from(127u8)).to::<u8>();
+    let fee = (config >> 2usize) & U256::from(0x1_ffffu32);
+    if config.bit(255) || flags == 0 || revenue_cut_percent > 100 || fee != pool.fee {
+        return Err(Cow::Borrowed("invalid or paused Fluid DEX configuration").into());
+    }
+    let cap = |available, real: U256, decimals| {
+        adjust_fluid_t1_reserve(available, decimals)
+            .map(|value| U256Bytes::from(value.min(real)))
+            .map_err(|e| Cow::Owned(format!("Fluid swap limit conversion: {e}")))
+    };
+    let (col, debt, limits) = (&pool.collateral, &pool.debt, &pool.limits);
+    if (flags & FluidDualCurve::COLLATERAL_ENABLED != 0
+        && (col.imaginary0.is_zero() || col.imaginary1.is_zero()))
+        || (flags & FluidDualCurve::DEBT_ENABLED != 0
+            && (debt.imaginary0.is_zero() || debt.imaginary1.is_zero()))
+    {
+        return Err(Cow::Borrowed("missing enabled Fluid DEX curve").into());
+    }
+    Ok(FluidDualCurve {
+        col_r0: col.imaginary0.into(),
+        col_r1: col.imaginary1.into(),
+        col_max_out_0: cap(limits.withdrawable0.available, col.real0, decimals[0])?,
+        col_max_out_1: cap(limits.withdrawable1.available, col.real1, decimals[1])?,
+        debt_r0: debt.imaginary0.into(),
+        debt_r1: debt.imaginary1.into(),
+        debt_max_out_0: cap(limits.borrowable0.available, debt.real0, decimals[0])?,
+        debt_max_out_1: cap(limits.borrowable1.available, debt.real1, decimals[1])?,
+        flags,
+        revenue_cut_percent,
+    })
+}
+
+fn carbon_candidates(
+    results: &[hpm_rpc::MulticallResult],
+    [token0, token1]: [Address; 2],
+) -> Result<Vec<[hpm_rpc::MulticallResult; 2]>, Cow<'static, str>> {
+    const MAX_STRATEGIES: usize = 8;
+    let mut strategies = shifted_cp_ext::strategiesByPairCall::abi_decode_returns_validate(
+        require_ok_bytes(results, 0, "Carbon.strategiesByPair")?,
+    )
+    .map_err(|e| Cow::Owned(format!("Carbon strategy page decode: {e}")))?;
+    let fee = require_ok_bytes(results, 1, "Carbon.pairTradingFeePPM")?;
+    strategies.retain(|s| {
+        !s.id.is_zero()
+            && (s.tokens == [token0, token1] || s.tokens == [token1, token0])
+            && s.orders.iter().any(|order| order.y > 0)
+            && s.orders
+                .iter()
+                .all(|order| decode_carbon_order(order).is_ok())
+    });
+    strategies.sort_unstable_by(|a, b| {
+        let inventory =
+            |s: &shifted_cp_ext::CarbonStrategy| s.orders[0].y.saturating_add(s.orders[1].y);
+        inventory(b)
+            .cmp(&inventory(a))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut seen = BTreeSet::new();
+    let rows: Vec<_> = strategies
+        .into_iter()
+        .filter(|s| seen.insert(s.id))
+        .take(MAX_STRATEGIES)
+        .map(|strategy| {
+            [
+                hpm_rpc::MulticallResult {
+                    succeeded: true,
+                    return_data: vec![strategy].abi_encode().into(),
+                },
+                hpm_rpc::MulticallResult {
+                    succeeded: true,
+                    return_data: Bytes::copy_from_slice(fee),
+                },
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        return Err(Cow::Borrowed("Carbon pair has no eligible strategies"));
+    }
+    Ok(rows)
+}
+
+fn decode_carbon_order(order: &shifted_cp_ext::CarbonOrder) -> Result<CarbonOrder, PassOneFailure> {
+    use hpm_protocols::math::shifted_cp::decode_carbon_rate;
+    let decode = |rate| {
+        decode_carbon_rate(rate).map_err(|e| Cow::Owned(format!("invalid Carbon rate: {e}")))
+    };
+    let (a, b) = (decode(order.A)?, decode(order.B)?);
+    if order.z < order.y || (order.y > 0 && a == 0 && b == 0) {
+        return Err(Cow::Borrowed("invalid Carbon order inventory or price").into());
+    }
+    Ok(CarbonOrder {
+        y: order.y,
+        z: order.z,
+        a,
+        b,
+    })
+}
+
+fn shifted_cp_is_liquid(
+    real_r0: U256,
+    real_r1: U256,
+    orders: Option<[CarbonOrder; 2]>,
+    curves: Option<&FluidDualCurve>,
+) -> bool {
+    match (orders, curves) {
+        (Some(orders), _) => orders.iter().any(|order| order.y > 0),
+        (_, Some(curves)) => [
+            (
+                FluidDualCurve::COLLATERAL_ENABLED,
+                curves.col_max_out_0,
+                curves.col_max_out_1,
+            ),
+            (
+                FluidDualCurve::DEBT_ENABLED,
+                curves.debt_max_out_0,
+                curves.debt_max_out_1,
+            ),
+        ]
+        .into_iter()
+        .any(|(flag, cap0, cap1)| {
+            curves.flags & flag != 0 && (!cap0.to_u256().is_zero() || !cap1.to_u256().is_zero())
+        }),
+        _ => !real_r0.is_zero() && !real_r1.is_zero(),
+    }
+}
+
+fn decode_smardex_fee(results: &[hpm_rpc::MulticallResult]) -> Result<u32, PassOneFailure> {
+    if let Some(result) = results.get(2).filter(|result| result.succeeded) {
+        let fees = smardex_abi::getPairFeesCall::abi_decode_returns_validate(&result.return_data)
+            .map_err(|err| Cow::Owned(format!("SmarDex.getPairFees decode: {err}")))?;
+        let total = fees.feesLP.saturating_add(fees.feesPool);
+        return u32::try_from(total)
+            .ok()
+            .filter(|&total| fees.feesLP != 0 && total <= 100_000)
+            .ok_or_else(|| Cow::Borrowed("invalid SmarDex fee numerators").into());
+    }
+
+    smardex_abi::getFeesCall::abi_decode_returns_validate(require_ok_bytes(
+        results,
+        3,
+        "legacy SmarDex.getFees",
+    )?)
+    .map_err(|err| Cow::Owned(format!("legacy SmarDex.getFees decode: {err}")))?;
+    // V1 charges (5 LP + 2 protocol) / 10,000. getFees returns accrued token balances.
+    Ok(700)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "decodes Fluid DEX / Kyber DMM / SmarDex / Bancor V3 / Carbon shifted constant-product state"
+)]
+fn decode_pass1_shifted_cp(
+    address: Address,
+    token0: Address,
+    token1: Address,
+    flavor: ShiftedFlavor,
+    seed_fee_01: u32,
+    results: &[hpm_rpc::MulticallResult],
+    token_map: &HashMap<Address, TokenId>,
+    token_metas: &[TokenMeta],
+    admission: PoolAdmission,
+) -> Result<HydratedPoolData, PassOneFailure> {
+    let t0 = *token_map
+        .get(&token0)
+        .ok_or(Cow::Borrowed("missing ShiftedCp token0"))?;
+    let t1 = *token_map
+        .get(&token1)
+        .ok_or(Cow::Borrowed("missing ShiftedCp token1"))?;
+
+    let mut max_out_0 = U256::ZERO;
+    let mut max_out_1 = U256::ZERO;
+    let mut strategy_id = U256::ZERO;
+    let mut carbon_orders = None;
+    let mut fluid_curves = None;
+    let mut smardex_fictitious = None;
+    let (real_r0, real_r1, virtual_r0, virtual_r1, fee_ppm_01, fee_ppm_10) =
+        match flavor {
+            ShiftedFlavor::KyberDmm => {
+                let ti = shifted_cp_ext::getTradeInfoCall::abi_decode_returns(require_ok_bytes(
+                    results,
+                    0,
+                    "KyberDmm.getTradeInfo",
+                )?)
+                .map_err(|e| Cow::Owned(format!("KyberDmm.getTradeInfo decode: {e}")))?;
+                let r0 = U256::from(ti.reserve0);
+                let r1 = U256::from(ti.reserve1);
+                let v0 = U256::from(ti._vReserve0).saturating_sub(r0);
+                let v1 = U256::from(ti._vReserve1).saturating_sub(r1);
+                let fee_wad = u64::try_from(ti.feeInPrecision).unwrap_or(0);
+                let fee_ppm = wad_fee_to_ppm_ceil(fee_wad).unwrap_or(seed_fee_01);
+                (r0, r1, v0, v1, fee_ppm, fee_ppm)
+            }
+            ShiftedFlavor::SmardexFictitious => {
+                let real = smardex_abi::getReservesCall::abi_decode_returns_validate(
+                    require_ok_bytes(results, 0, "SmarDex.getReserves")?,
+                )
+                .map_err(|e| Cow::Owned(format!("SmarDex.getReserves decode: {e}")))?;
+                let fictitious = smardex_abi::getFictiveReservesCall::abi_decode_returns_validate(
+                    require_ok_bytes(results, 1, "SmarDex.getFictiveReserves")?,
+                )
+                .map_err(|e| Cow::Owned(format!("SmarDex.getFictiveReserves decode: {e}")))?;
+                if fictitious.reserve0.is_zero() || fictitious.reserve1.is_zero() {
+                    return Err(Cow::Borrowed("zero SmarDex fictitious reserve").into());
+                }
+                smardex_fictitious = Some([fictitious.reserve0.into(), fictitious.reserve1.into()]);
+                let fee = decode_smardex_fee(results)?;
+                (
+                    real.reserve0,
+                    real.reserve1,
+                    U256::ZERO,
+                    U256::ZERO,
+                    fee,
+                    fee,
+                )
+            }
+            ShiftedFlavor::BancorV3 => {
+                return Err(Cow::Borrowed("missing native Bancor PoolCollection state").into());
+            }
+            ShiftedFlavor::FluidDex => {
+                let pool = shifted_cp_ext::getPoolReservesAdjustedCall::abi_decode_returns(
+                    require_ok_bytes(
+                        results,
+                        0,
+                        "Fluid DexReservesResolver.getPoolReservesAdjusted",
+                    )?,
+                )
+                .map_err(|e| Cow::Owned(format!("Fluid reserves decode: {e}")))?;
+                if pool.pool != address
+                    || fluid_token(pool.token0) != token0
+                    || fluid_token(pool.token1) != token1
+                {
+                    return Err(
+                        Cow::Borrowed("Fluid resolver pool or token identity mismatch").into(),
+                    );
+                }
+                let d0 = token_meta_for(token_metas, t0)
+                    .ok_or(Cow::Borrowed("missing Fluid token0 decimals"))?
+                    .decimals;
+                let d1 = token_meta_for(token_metas, t1)
+                    .ok_or(Cow::Borrowed("missing Fluid token1 decimals"))?
+                    .decimals;
+                let config = shifted_cp_ext::readFromStorageCall::abi_decode_returns(
+                    require_ok_bytes(results, 1, "Fluid DEX.readFromStorage")?,
+                )
+                .map_err(|e| Cow::Owned(format!("Fluid configuration decode: {e}")))?;
+                let curves = decode_fluid_curves(&pool, config, [d0, d1])?;
+                fluid_curves = Some(curves);
+                let raw = |value, decimals| {
+                    hpm_protocols::math::shifted_cp::normalize_fluid_t1_reserve(value, decimals)
+                        .map_err(|e| Cow::Owned(format!("Fluid inventory conversion: {e}")))
+                };
+                let r0 = raw(pool.collateral.real0.saturating_add(pool.debt.real0), d0)?;
+                let r1 = raw(pool.collateral.real1.saturating_add(pool.debt.real1), d1)?;
+                let fee =
+                    u32::try_from(pool.fee).map_err(|_| Cow::Borrowed("Fluid fee exceeds u32"))?;
+                (r0, r1, U256::ZERO, U256::ZERO, fee, fee)
+            }
+            ShiftedFlavor::CarbonAsym => {
+                let strategies = shifted_cp_ext::strategiesByPairCall::abi_decode_returns(
+                    require_ok_bytes(results, 0, "Carbon.strategiesByPair")?,
+                )
+                .map_err(|e| Cow::Owned(format!("Carbon.strategiesByPair decode: {e}")))?;
+                let fee = shifted_cp_ext::pairTradingFeePPMCall::abi_decode_returns(
+                    require_ok_bytes(results, 1, "Carbon.pairTradingFeePPM")?,
+                )
+                .map_err(|e| Cow::Owned(format!("Carbon pair fee decode: {e}")))?;
+                let strategy = strategies
+                    .into_iter()
+                    .filter(|strategy| {
+                        !strategy.id.is_zero()
+                            && (strategy.tokens == [token0, token1]
+                                || strategy.tokens == [token1, token0])
+                            && strategy.orders.iter().any(|order| order.y > 0)
+                            && strategy
+                                .orders
+                                .iter()
+                                .all(|order| decode_carbon_order(order).is_ok())
+                    })
+                    .min_by_key(|strategy| strategy.id)
+                    .ok_or(Cow::Borrowed(
+                        "Carbon pair has no verified active strategy with a nonzero ID",
+                    ))?;
+                strategy_id = strategy.id;
+                let [order0, order1] = strategy.orders;
+                let (order0, order1) = if strategy.tokens[0] == token0 {
+                    (order0, order1)
+                } else {
+                    (order1, order0)
+                };
+                let r0 = U256::from(order0.y);
+                let r1 = U256::from(order1.y);
+                max_out_0 = r0;
+                max_out_1 = r1;
+                carbon_orders =
+                    Some([decode_carbon_order(&order0)?, decode_carbon_order(&order1)?]);
+                (r0, r1, U256::ZERO, U256::ZERO, fee, fee)
+            }
+        };
+
+    let _ = admission.checked_fee_cap_ppm(fee_ppm_01.max(fee_ppm_10))?;
+    let tvl = approx_token_value_e18(real_r0, token_meta_for(token_metas, t0)).saturating_add(
+        approx_token_value_e18(real_r1, token_meta_for(token_metas, t1)),
+    );
+
+    Ok(HydratedPoolData::ShiftedCp {
+        address,
+        flavor,
+        tokens: [t0, t1],
+        real_r0,
+        real_r1,
+        virtual_r0,
+        virtual_r1,
+        fee_ppm_01,
+        fee_ppm_10,
+        strategy_id,
+        max_out_0,
+        max_out_1,
+        carbon_orders,
+        fluid_curves,
+        smardex_fictitious,
+        tvl_e18: tvl,
+    })
+}
+
+pub(crate) fn is_native_clmm(table: &ClmmSoA, row: usize) -> bool {
+    matches!(
+        table.flavor_at(row),
+        Some(ClmmFlavor::AmbientL | ClmmFlavor::EkuboQ128)
+    ) || table
+        .pancake_infinity_key
+        .get(row)
+        .is_some_and(Option::is_some)
 }
 
 #[expect(
@@ -2854,21 +5587,36 @@ async fn hydrate_clmm_tick_pages(
         hydrated_idx: usize,
         tick_idx: i32,
         tag: PoolKindTag,
+        infinity: bool,
     }
 
     let mut bitmap_reqs = Vec::new();
     let mut bitmap_meta = Vec::new();
+    let mut ekubo_pages = Vec::new();
+    let mut ekubo_indices = Vec::new();
     let mut expected_coverage: BTreeMap<usize, TickWordCoverage> = BTreeMap::new();
 
     for (idx, item) in hydrated.iter().enumerate() {
         match item {
             HydratedPoolData::Clmm {
                 address,
+                identity,
                 tick,
                 tick_spacing,
                 tick_window_words,
                 ..
             } if *tick_window_words > 0 && *tick_spacing > 0 => {
+                if identity.flavor == ClmmFlavor::EkuboQ128 {
+                    ekubo_indices.push(idx);
+                    ekubo_pages.push(singleton::EkuboPageRequest {
+                        core: *address,
+                        id: identity.pool_id,
+                        tick: *tick,
+                        spacing: *tick_spacing,
+                        radius: *tick_window_words,
+                    });
+                    continue;
+                }
                 let center_word = tick_to_word_pos(*tick, *tick_spacing);
                 let half = i32::from(*tick_window_words);
                 let mut min_w = i32::MAX;
@@ -2884,10 +5632,18 @@ async fn hydrate_clmm_tick_pages(
                     max_w = max_w.max(word_i32);
                     bitmap_reqs.push(mc_allow(
                         *address,
-                        univ3_ext::tickBitmapCall {
-                            wordPosition: word_i16,
-                        }
-                        .abi_encode(),
+                        if identity.infinity_key.is_some() {
+                            singleton_ext::getPoolBitmapInfoCall {
+                                id: identity.pool_id,
+                                word: word_i16,
+                            }
+                            .abi_encode()
+                        } else {
+                            univ3_ext::tickBitmapCall {
+                                wordPosition: word_i16,
+                            }
+                            .abi_encode()
+                        },
                     ));
                     bitmap_meta.push(BitmapCallMeta {
                         hydrated_idx: idx,
@@ -2943,11 +5699,33 @@ async fn hydrate_clmm_tick_pages(
     }
 
     let mut failed_pools: BTreeMap<usize, Cow<'static, str>> = BTreeMap::new();
+    let (native_pages, _) = singleton::hydrate_ekubo_pages(client, header, &ekubo_pages).await?;
+    for (idx, result) in ekubo_indices.into_iter().zip(native_pages) {
+        if let Some((coverage, page)) = result {
+            if let Some(HydratedPoolData::Clmm {
+                hydrated_word_bounds,
+                ticks,
+                ..
+            }) = hydrated.get_mut(idx)
+            {
+                *hydrated_word_bounds = coverage;
+                *ticks = page;
+            }
+        } else {
+            failed_pools.insert(idx, Cow::Borrowed("Ekubo native tick page read failed"));
+        }
+    }
     if bitmap_reqs.is_empty() {
         return Ok(failed_pools);
     }
 
-    let bitmap_outputs = client.multicall3_pinned(header, &bitmap_reqs).await?;
+    let bitmap_outputs = client
+        .multicall3_pinned_concurrent(
+            header,
+            &bitmap_reqs,
+            HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
+        )
+        .await?;
     if bitmap_outputs.len() != bitmap_meta.len() {
         return Err(IndexerError::InvalidInput(Cow::Borrowed(
             "Multicall3 tickBitmap response count mismatch",
@@ -2996,15 +5774,30 @@ async fn hydrate_clmm_tick_pages(
                 continue;
             };
             match pool {
-                HydratedPoolData::Clmm { tag, address, .. } => {
+                HydratedPoolData::Clmm {
+                    tag,
+                    address,
+                    identity,
+                    ..
+                } => {
+                    let infinity = identity.infinity_key.is_some();
                     tick_reqs.push(mc_allow(
                         *address,
-                        univ3_ext::ticksCall { tick: tick_i24 }.abi_encode(),
+                        if infinity {
+                            singleton_ext::getPoolTickInfoCall {
+                                id: identity.pool_id,
+                                tick: tick_i24,
+                            }
+                            .abi_encode()
+                        } else {
+                            univ3_ext::ticksCall { tick: tick_i24 }.abi_encode()
+                        },
                     ));
                     tick_meta.push(TickCallMeta {
                         hydrated_idx: meta.hydrated_idx,
                         tick_idx,
                         tag: *tag,
+                        infinity,
                     });
                 }
                 HydratedPoolData::UniV4 {
@@ -3024,6 +5817,7 @@ async fn hydrate_clmm_tick_pages(
                         hydrated_idx: meta.hydrated_idx,
                         tick_idx,
                         tag: PoolKindTag::UniV4,
+                        infinity: false,
                     });
                 }
                 _ => {}
@@ -3032,7 +5826,13 @@ async fn hydrate_clmm_tick_pages(
     }
 
     if !tick_reqs.is_empty() {
-        let tick_outputs = client.multicall3_pinned(header, &tick_reqs).await?;
+        let tick_outputs = client
+            .multicall3_pinned_concurrent(
+                header,
+                &tick_reqs,
+                HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
+            )
+            .await?;
         if tick_outputs.len() != tick_meta.len() {
             return Err(IndexerError::InvalidInput(Cow::Borrowed(
                 "Multicall3 ticks response count mismatch",
@@ -3050,6 +5850,11 @@ async fn hydrate_clmm_tick_pages(
                 continue;
             }
             let tick_liq_opt = match meta.tag {
+                PoolKindTag::UniV3 if meta.infinity => {
+                    singleton_ext::getPoolTickInfoCall::abi_decode_returns(&res.return_data)
+                        .ok()
+                        .map(|t| (t.liquidityNet, t.liquidityGross))
+                }
                 PoolKindTag::UniV3 => {
                     univ3_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
                         .ok()
@@ -3119,6 +5924,207 @@ async fn hydrate_clmm_tick_pages(
     Ok(failed_pools)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
+    reason = "batched Multicall3 discrete-bin page hydration around active_id for LiquidityBook and MaverickV1V2"
+)]
+async fn hydrate_discrete_bin_pages_checked(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    hydrated: &mut [HydratedPoolData],
+    require_complete: bool,
+) -> Result<BTreeMap<usize, Cow<'static, str>>, IndexerError> {
+    struct BinCallMeta {
+        hydrated_idx: usize,
+        bin_id: i32,
+        flavor: BinFlavor,
+    }
+
+    let mut reqs = Vec::new();
+    let mut meta = Vec::new();
+    for (idx, item) in hydrated.iter().enumerate() {
+        let HydratedPoolData::DiscreteBin {
+            address,
+            flavor,
+            active_id,
+            pool_key_id,
+            bin_step,
+            bin_window,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        if *bin_window == 0 {
+            continue;
+        }
+        let half = i32::from(*bin_window);
+        match flavor {
+            BinFlavor::LiquidityBook | BinFlavor::PancakeInfinityBin => {
+                for offset in -half..=half {
+                    let Some(bid) = active_id.checked_add(offset) else {
+                        continue;
+                    };
+                    let Ok(bid_u32) = u32::try_from(bid) else {
+                        continue;
+                    };
+                    let Ok(bid_u24) = Uint::<24, 1>::try_from(bid_u32) else {
+                        continue;
+                    };
+                    reqs.push(mc_allow(
+                        *address,
+                        if *flavor == BinFlavor::PancakeInfinityBin {
+                            singleton_ext::getBinCall {
+                                id: *pool_key_id,
+                                binId: bid_u24,
+                            }
+                            .abi_encode()
+                        } else {
+                            discrete_bin_ext::getBinCall { id: bid_u24 }.abi_encode()
+                        },
+                    ));
+                    meta.push(BinCallMeta {
+                        hydrated_idx: idx,
+                        bin_id: bid,
+                        flavor: *flavor,
+                    });
+                }
+            }
+            BinFlavor::MaverickV1V2 => {
+                let step = i32::from((*bin_step).max(1));
+                for offset in -half..=half {
+                    let Some(delta) = offset.checked_mul(step) else {
+                        continue;
+                    };
+                    let Some(tick_id) = active_id.checked_add(delta) else {
+                        continue;
+                    };
+                    reqs.push(mc_allow(
+                        *address,
+                        discrete_bin_ext::getTickCall { tick: tick_id }.abi_encode(),
+                    ));
+                    meta.push(BinCallMeta {
+                        hydrated_idx: idx,
+                        bin_id: tick_id,
+                        flavor: *flavor,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut failed: BTreeMap<usize, Cow<'static, str>> = BTreeMap::new();
+    if reqs.is_empty() {
+        return Ok(failed);
+    }
+
+    let outputs = client
+        .multicall3_pinned_concurrent(
+            header,
+            &reqs,
+            HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
+        )
+        .await?;
+    if outputs.len() != meta.len() {
+        return Err(IndexerError::InvalidInput(Cow::Borrowed(
+            "Multicall3 discrete-bin response count mismatch",
+        )));
+    }
+
+    for (m, res) in meta.iter().zip(outputs.iter()) {
+        let parsed = if res.succeeded {
+            match m.flavor {
+                BinFlavor::PancakeInfinityBin => {
+                    singleton_ext::getBinCall::abi_decode_returns(res.return_data.as_ref())
+                        .ok()
+                        .map(|b| (b.binReserveX, b.binReserveY))
+                }
+                BinFlavor::LiquidityBook => {
+                    discrete_bin_ext::getBinCall::abi_decode_returns(res.return_data.as_ref())
+                        .ok()
+                        .map(|b| (b.binReserveX, b.binReserveY))
+                }
+                BinFlavor::MaverickV1V2 => {
+                    discrete_bin_ext::getTickCall::abi_decode_returns(res.return_data.as_ref())
+                        .ok()
+                        .map(|t| (t.reserveA, t.reserveB))
+                }
+            }
+        } else {
+            None
+        };
+        let Some((rx, ry)) = parsed else {
+            if require_complete {
+                failed.insert(m.hydrated_idx, Cow::Borrowed("incomplete pinned bin page"));
+            }
+            continue;
+        };
+        if rx == 0 && ry == 0 {
+            continue;
+        }
+        if let Some(HydratedPoolData::DiscreteBin { bins, .. }) = hydrated.get_mut(m.hydrated_idx) {
+            bins.push((m.bin_id, rx, ry));
+        }
+    }
+
+    for item in hydrated.iter_mut() {
+        if let HydratedPoolData::DiscreteBin { bins, .. } = item {
+            bins.sort_unstable_by_key(|&(id, _, _)| id);
+            bins.dedup_by_key(|(id, _, _)| *id);
+        }
+    }
+
+    Ok(failed)
+}
+
+/// Resolves the orthogonal [`PoolVenueMeta`] for `seed` on `chain` using:
+/// 1. Caller-supplied `venue_meta_overrides` (keyed by `fee_cap_address()` or `verification_address()`),
+/// 2. Exact `hpm_protocols::amm_registry::venue_by_factory(chain, anchor)` lookup,
+///
+/// Unidentified seeds have no venue metadata.
+#[must_use]
+pub(crate) fn resolve_pool_venue_meta(
+    chain: Chain,
+    seed: &PoolSeed,
+    overrides: Option<&BTreeMap<Address, PoolVenueMeta>>,
+) -> Option<PoolVenueMeta> {
+    if let Some(map) = overrides {
+        if let Some(cap_addr) = seed.fee_cap_address()
+            && let Some(&meta) = map.get(&cap_addr)
+        {
+            return Some(meta);
+        }
+        if let Some(&meta) = map.get(&seed.verification_address()) {
+            return Some(meta);
+        }
+    }
+
+    let anchor_opt = match seed {
+        PoolSeed::ConvexBooster { booster, .. } => Some(*booster),
+        PoolSeed::Ambient { dex, .. } => Some(*dex),
+        PoolSeed::Ekubo { core, .. } => Some(*core),
+        PoolSeed::UniV4 { pool_manager, .. } => Some(*pool_manager),
+        PoolSeed::PancakeInfinityCl { key } | PoolSeed::PancakeInfinityBin { key, .. } => {
+            Some(key.pool_manager.to_address())
+        }
+        PoolSeed::WooFi { address, .. }
+        | PoolSeed::ProactivePmm { address, .. }
+        | PoolSeed::ShiftedCp { address, .. }
+        | PoolSeed::DiscreteBin { address, .. } => Some(*address),
+        PoolSeed::Erc4626 { vault, .. } => Some(*vault),
+        _ => None,
+    };
+    if let Some(anchor) = anchor_opt
+        && let Some(desc) = venue_by_factory(chain, anchor)
+        && desc.pool_kind == seed.kind_tag()
+    {
+        return Some(desc.to_pool_venue_meta());
+    }
+
+    None
+}
+
 pub(crate) const fn tick_to_word_pos(tick: i32, tick_spacing: i32) -> i32 {
     let compressed = tick.div_euclid(tick_spacing);
     compressed >> 8
@@ -3126,13 +6132,14 @@ pub(crate) const fn tick_to_word_pos(tick: i32, tick_spacing: i32) -> i32 {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "populates all 9 PoolKindTag SoA partitions, CSR hypergraph, and Roaring bitmaps atomically"
+    reason = "populates all 14 PoolKindTag SoA partitions, 1:1 PoolVenueMeta, CSR hypergraph, and Roaring bitmaps atomically"
 )]
 fn assemble_pool_snapshot(
     header: &SnapshotHeader,
     token_metas: Vec<TokenMeta>,
     hub_tokens: &HashMap<TokenId, ()>,
     hydrated: Vec<HydratedPoolData>,
+    mut venue_metas: Vec<PoolVenueMeta>,
     min_liquid_tier_e18: u128,
 ) -> Result<PoolSnapshot, IndexerError> {
     let mut uni_v2 = UniV2SoA::default();
@@ -3140,15 +6147,48 @@ fn assemble_pool_snapshot(
     let mut uni_v3 = ClmmSoA::default();
     let mut aero_cl = ClmmSoA::default();
     let mut uni_v4 = UniV4SoA::default();
+    let mut curve_ids = BTreeMap::new();
+    for (i, record) in hydrated.iter().enumerate() {
+        if let HydratedPoolData::CurveNg {
+            address,
+            tokens,
+            lp_total_supply,
+            ..
+        } = record
+        {
+            let pool_id = u32::try_from(i).map_err(|_| IndexerError::Overflow("Curve pool id"))?;
+            curve_ids.insert(
+                *address,
+                (pool_id, Vec::from(tokens.as_slice()), *lp_total_supply),
+            );
+        }
+    }
     let mut curve_ng = CurveNgSoA::default();
     let mut balancer = BalancerSoA::default();
     let mut pendle = PendleLogitSoA::default();
     let mut erc4626 = Erc4626EdgeSoA::default();
+    let mut curve_crypto = CurveCryptoSoA::default();
+    let mut gyro = GyroSoA::default();
+    let mut discrete_bin = DiscreteBinSoA::default();
+    let mut proactive_pmm = ProactivePmmSoA::default();
+    let mut shifted_cp = ShiftedCpSoA::default();
 
     let mut pool_token_vecs: Vec<Vec<TokenId>> = Vec::with_capacity(hydrated.len());
     let mut locators: Vec<PoolLocator> = Vec::with_capacity(hydrated.len());
     let mut liquid_pids: Vec<u32> = Vec::new();
     let mut hub_pids: Vec<u32> = Vec::new();
+
+    let curve_pool_ids: BTreeMap<Address, u32> = hydrated
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, record)| match record {
+            HydratedPoolData::CurveNg { address, .. }
+            | HydratedPoolData::CurveCrypto { address, .. } => {
+                u32::try_from(idx).ok().map(|idx| (*address, idx))
+            }
+            _ => None,
+        })
+        .collect();
 
     for (idx, item) in hydrated.into_iter().enumerate() {
         let pid_u32 = u32::try_from(idx)
@@ -3162,6 +6202,9 @@ fn assemble_pool_snapshot(
                 reserve0,
                 reserve1,
                 fee_bps,
+                fees,
+                flavor,
+                curve_supported,
                 gas_overhead,
                 tvl_e18,
             } => {
@@ -3172,8 +6215,11 @@ fn assemble_pool_snapshot(
                 uni_v2.reserve0.push(reserve0);
                 uni_v2.reserve1.push(reserve1);
                 uni_v2.fee_bps.push(fee_bps);
+                uni_v2.fee_ppm_01.push(fees[0]);
+                uni_v2.fee_ppm_10.push(fees[1]);
+                uni_v2.flavor.push(flavor);
                 uni_v2.gas_overhead.push(gas_overhead);
-                let active = reserve0 > 0 && reserve1 > 0;
+                let active = curve_supported && reserve0 > 0 && reserve1 > 0;
                 let flags = build_pool_flags(active, true, false);
                 (
                     PoolLocator {
@@ -3224,6 +6270,7 @@ fn assemble_pool_snapshot(
             }
             HydratedPoolData::Clmm {
                 tag,
+                identity,
                 address,
                 tokens,
                 sqrt_price_x96,
@@ -3257,7 +6304,32 @@ fn assemble_pool_snapshot(
                 table.tick_spacing.push(tick_spacing);
                 table.tick_page_range.push(range);
                 table.hydrated_word_bounds.push(hydrated_word_bounds);
-                let active = !sqrt_price_x96.is_zero() && liquidity > 0;
+                table.flavor.push(identity.flavor);
+                table
+                    .fee_otz_ppm
+                    .push(identity.fee_otz_ppm.unwrap_or(fee_ppm));
+                table.protocol_fee_01_ppm.push(identity.protocol_fees[0]);
+                table.protocol_fee_10_ppm.push(identity.protocol_fees[1]);
+                table.protocol_take.push(identity.protocol_take);
+                table.ambient_liq.push(identity.ambient_liq);
+                table
+                    .tick_spacing_ext
+                    .push(u32::try_from(tick_spacing).unwrap_or_default());
+                table.pool_key_id.push(B256Bytes::from(identity.pool_id));
+                table.ambient_pool_idx.push(identity.ambient_pool_idx);
+                table.ambient_query.push(identity.ambient_query.into());
+                table.ekubo_fee_q64.push(identity.ekubo_fee_q64);
+                table
+                    .ekubo_extension
+                    .push(AddressBytes::from(identity.ekubo_extension));
+                table.pancake_infinity_key.push(identity.infinity_key);
+                let funded = !sqrt_price_x96.is_zero()
+                    && (liquidity > 0 || identity.ambient_liq > 0)
+                    && identity.ekubo_extension.is_zero();
+                let active = funded
+                    && (identity.flavor != ClmmFlavor::EkuboQ128
+                        || (identity.ekubo_fee_q64.is_some()
+                            && (tick_spacing == 0 || hydrated_word_bounds.bounds().is_some())));
                 let flags = build_pool_flags(active, true, false);
                 (
                     PoolLocator {
@@ -3267,7 +6339,7 @@ fn assemble_pool_snapshot(
                     },
                     tokens.to_vec(),
                     tvl_e18,
-                    active,
+                    funded,
                 )
             }
             HydratedPoolData::UniV4 {
@@ -3280,6 +6352,7 @@ fn assemble_pool_snapshot(
                 liquidity,
                 fee_ppm,
                 fee_cap_ppm,
+                protocol_fees,
                 tick_spacing,
                 hydrated_word_bounds,
                 ticks,
@@ -3308,6 +6381,10 @@ fn assemble_pool_snapshot(
                 uni_v4.clmm.tick_spacing.push(tick_spacing);
                 uni_v4.clmm.tick_page_range.push(range);
                 uni_v4.clmm.hydrated_word_bounds.push(hydrated_word_bounds);
+                uni_v4.dynamic_lp_fee_ppm.push(fee_ppm);
+                uni_v4.protocol_fee_01_ppm.push(protocol_fees[0]);
+                uni_v4.protocol_fee_10_ppm.push(protocol_fees[1]);
+                uni_v4.fee_cap_ppm.push(fee_cap_ppm);
                 let active = !sqrt_price_x96.is_zero() && liquidity > 0;
                 let hook_safe = hook_policy != HookPolicy::Denied;
                 let flags = build_pool_flags(active, hook_safe, false);
@@ -3327,6 +6404,13 @@ fn assemble_pool_snapshot(
                 tokens,
                 balances,
                 stored_rates,
+                flavor,
+                legacy,
+                base_pool,
+                base_virtual_price,
+                lp_total_supply,
+                underlying_tokens,
+                a_precision,
                 initial_a,
                 future_a,
                 initial_a_time,
@@ -3359,6 +6443,33 @@ fn assemble_pool_snapshot(
                 curve_ng.fee.push(fee);
                 curve_ng.offpeg_fee_multiplier.push(offpeg_fee_multiplier);
                 curve_ng.admin_fee.push(admin_fee);
+                curve_ng.flavor.push(flavor);
+                curve_ng.a_precision.push(a_precision);
+                curve_ng.base_virtual_price.push(base_virtual_price.into());
+                curve_ng.lp_total_supply.push(lp_total_supply.into());
+                let linked = curve_ids.get(&base_pool);
+                curve_ng
+                    .base_pool_id
+                    .push(linked.map_or(NO_LINKED_POOL, |(id, ..)| *id));
+                let underlying = underlying_tokens.filter(|underlying| {
+                    linked.is_some_and(|(_, base_tokens, supply)| {
+                        !supply.is_zero() && underlying.get(1..) == Some(base_tokens.as_slice())
+                    })
+                });
+                if underlying.is_none()
+                    && let Some(meta) = venue_metas.get_mut(idx)
+                    && meta.wire_abi == SwapWireAbi::CurveUnderlying
+                {
+                    meta.wire_abi = if legacy {
+                        SwapWireAbi::CurveV1Int128
+                    } else {
+                        SwapWireAbi::CurveNgReceiver
+                    };
+                    let gas = gas_profile_for_wire_abi(meta.wire_abi);
+                    meta.base_gas_units = gas.base_gas_units;
+                    meta.per_step_gas_units = gas.per_step_gas_units;
+                }
+                let tokens = underlying.unwrap_or(tokens);
                 let flags = build_pool_flags(active, true, false);
                 (
                     PoolLocator {
@@ -3379,6 +6490,14 @@ fn assemble_pool_snapshot(
                 scaling_factors,
                 swap_fee_wad,
                 amplification,
+                amp_precision,
+                flavor,
+                vault_version,
+                v2_pool_id,
+                virtual_balance_0,
+                virtual_balance_1,
+                max_surge_fee_wad,
+                surge_threshold_wad,
                 tvl_e18,
             } => {
                 let row = u32::try_from(balancer.pool_ids.len())
@@ -3402,6 +6521,18 @@ fn assemble_pool_snapshot(
                 }
                 balancer.swap_fee_wad.push(swap_fee_wad);
                 balancer.amplification.push(amplification);
+                balancer.flavor.push(flavor);
+                balancer.vault_version.push(vault_version);
+                balancer.v2_pool_id.push(B256Bytes::from(v2_pool_id));
+                balancer.amp_precision.push(amp_precision);
+                balancer
+                    .virtual_balance_0
+                    .push(U256Bytes::from(virtual_balance_0));
+                balancer
+                    .virtual_balance_1
+                    .push(U256Bytes::from(virtual_balance_1));
+                balancer.max_surge_fee_wad.push(max_surge_fee_wad);
+                balancer.surge_threshold_wad.push(surge_threshold_wad);
                 let flags = build_pool_flags(active, true, false);
                 (
                     PoolLocator {
@@ -3470,6 +6601,9 @@ fn assemble_pool_snapshot(
                 entry_fee_bps,
                 exit_fee_bps,
                 pause_state,
+                mode,
+                booster_pid,
+                underlying_curve_pool,
                 tvl_e18,
             } => {
                 let row = u32::try_from(erc4626.pool_ids.len())
@@ -3485,6 +6619,14 @@ fn assemble_pool_snapshot(
                 erc4626.entry_fee_bps.push(entry_fee_bps);
                 erc4626.exit_fee_bps.push(exit_fee_bps);
                 erc4626.pause_state.push(pause_state);
+                erc4626.mode.push(mode);
+                erc4626.booster_pid.push(booster_pid);
+                erc4626.linked_pool_id.push(
+                    curve_pool_ids
+                        .get(&underlying_curve_pool)
+                        .copied()
+                        .unwrap_or(NO_LINKED_POOL),
+                );
                 let paused = pause_state == VaultPauseState::FullyPaused;
                 let active = !paused && !total_assets.is_zero() && !total_supply.is_zero();
                 let flags = build_pool_flags(active, true, paused);
@@ -3495,6 +6637,317 @@ fn assemble_pool_snapshot(
                         row_index: row,
                     },
                     vec![asset_token, share_token],
+                    tvl_e18,
+                    active,
+                )
+            }
+            HydratedPoolData::CurveCrypto {
+                address,
+                tokens,
+                balances,
+                price_scale,
+                receiver: _,
+                precisions,
+                a,
+                gamma,
+                d,
+                mid_fee,
+                out_fee,
+                fee_gamma,
+                admin_fee,
+                future_a_gamma_time,
+                tvl_e18,
+            } => {
+                let row = u32::try_from(curve_crypto.pool_ids.len())
+                    .map_err(|_| IndexerError::Overflow("curve_crypto row overflow"))?;
+                let start = u32::try_from(curve_crypto.balances.len())
+                    .map_err(|_| IndexerError::Overflow("curve_crypto start overflow"))?;
+                let len = u32::try_from(balances.len())
+                    .map_err(|_| IndexerError::Overflow("curve_crypto len overflow"))?;
+                let count_u8 = u8::try_from(balances.len())
+                    .map_err(|_| IndexerError::Overflow("curve_crypto token_count overflow"))?;
+                let active = balances.iter().all(|b| !b.is_zero());
+                curve_crypto.pool_ids.push(pid);
+                curve_crypto.addresses.push(AddressBytes::from(address));
+                curve_crypto.token_count.push(count_u8);
+                curve_crypto.coin_range.push(RangeU32 { start, len });
+                for bal in balances {
+                    curve_crypto.balances.push(U256Bytes::from(bal));
+                }
+                for ps in price_scale {
+                    curve_crypto.price_scale.push(U256Bytes::from(ps));
+                }
+                for prec in precisions {
+                    curve_crypto.precisions.push(U256Bytes::from(prec));
+                }
+                curve_crypto.a.push(U256Bytes::from(a));
+                curve_crypto.gamma.push(U256Bytes::from(gamma));
+                curve_crypto.d.push(U256Bytes::from(d));
+                curve_crypto.mid_fee.push(mid_fee);
+                curve_crypto.out_fee.push(out_fee);
+                curve_crypto.fee_gamma.push(U256Bytes::from(fee_gamma));
+                curve_crypto.admin_fee.push(admin_fee);
+                curve_crypto.future_a_gamma_time.push(future_a_gamma_time);
+                let flags = build_pool_flags(active, true, false);
+                (
+                    PoolLocator {
+                        protocol_tag: PoolKindTag::CurveCrypto,
+                        flags,
+                        row_index: row,
+                    },
+                    tokens,
+                    tvl_e18,
+                    active,
+                )
+            }
+            HydratedPoolData::GyroElliptic {
+                address,
+                flavor,
+                tokens,
+                balances,
+                scaling_factors,
+                swap_fee_wad,
+                vault_version,
+                v2_pool_id,
+                c,
+                s,
+                alpha,
+                beta,
+                lambda,
+                tau_alpha_x,
+                tau_alpha_y,
+                tau_beta_x,
+                tau_beta_y,
+                u,
+                v,
+                w,
+                z,
+                d_sq,
+                tvl_e18,
+            } => {
+                let row = u32::try_from(gyro.pool_ids.len())
+                    .map_err(|_| IndexerError::Overflow("gyro row overflow"))?;
+                let start = u32::try_from(gyro.balances.len())
+                    .map_err(|_| IndexerError::Overflow("gyro start overflow"))?;
+                let len = u32::try_from(balances.len())
+                    .map_err(|_| IndexerError::Overflow("gyro len overflow"))?;
+                let active = balances.iter().all(|b| !b.is_zero());
+                gyro.pool_ids.push(pid);
+                gyro.addresses.push(AddressBytes::from(address));
+                gyro.flavor.push(flavor);
+                gyro.token_range.push(RangeU32 { start, len });
+                for bal in balances {
+                    gyro.balances.push(U256Bytes::from(bal));
+                }
+                for sf in scaling_factors {
+                    gyro.scaling_factors.push(U256Bytes::from(sf));
+                }
+                gyro.swap_fee_wad.push(swap_fee_wad);
+                gyro.vault_version.push(vault_version);
+                gyro.v2_pool_id.push(B256Bytes::from(v2_pool_id));
+                gyro.c.push(I256Bytes::from(c));
+                gyro.s.push(I256Bytes::from(s));
+                gyro.alpha.push(I256Bytes::from(alpha));
+                gyro.beta.push(I256Bytes::from(beta));
+                gyro.lambda.push(I256Bytes::from(lambda));
+                gyro.tau_alpha_x.push(I256Bytes::from(tau_alpha_x));
+                gyro.tau_alpha_y.push(I256Bytes::from(tau_alpha_y));
+                gyro.tau_beta_x.push(I256Bytes::from(tau_beta_x));
+                gyro.tau_beta_y.push(I256Bytes::from(tau_beta_y));
+                gyro.u.push(I256Bytes::from(u));
+                gyro.v.push(I256Bytes::from(v));
+                gyro.w.push(I256Bytes::from(w));
+                gyro.z.push(I256Bytes::from(z));
+                gyro.d_sq.push(I256Bytes::from(d_sq));
+                let flags = build_pool_flags(active, true, false);
+                (
+                    PoolLocator {
+                        protocol_tag: PoolKindTag::GyroElliptic,
+                        flags,
+                        row_index: row,
+                    },
+                    tokens,
+                    tvl_e18,
+                    active,
+                )
+            }
+            HydratedPoolData::DiscreteBin {
+                address,
+                pool_key_id,
+                pancake_infinity_key,
+                flavor,
+                tokens,
+                active_id,
+                bin_step,
+                base_factor,
+                var_fee_ctl,
+                vol_accum,
+                id_reference,
+                volatility_reference,
+                max_volatility_accumulator,
+                filter_period,
+                decay_period,
+                reduction_factor,
+                time_of_last_update,
+                fee_a_in_ppm,
+                fee_b_in_ppm,
+                protocol_fees,
+                protocol_share_bps,
+                bins,
+                tvl_e18,
+                ..
+            } => {
+                let row = u32::try_from(discrete_bin.pool_ids.len())
+                    .map_err(|_| IndexerError::Overflow("discrete_bin row overflow"))?;
+                let range = discrete_bin
+                    .bins
+                    .push_page(&bins)
+                    .ok_or(IndexerError::Overflow("discrete_bin page store overflow"))?;
+                discrete_bin.pool_ids.push(pid);
+                discrete_bin.addresses.push(AddressBytes::from(address));
+                discrete_bin.pool_key_id.push(B256Bytes::from(pool_key_id));
+                discrete_bin.flavor.push(flavor);
+                discrete_bin.pancake_infinity_key.push(pancake_infinity_key);
+                discrete_bin.active_id.push(active_id);
+                discrete_bin.bin_step.push(bin_step);
+                discrete_bin.base_factor.push(base_factor);
+                discrete_bin.var_fee_ctl.push(var_fee_ctl);
+                discrete_bin.vol_accum.push(vol_accum);
+                discrete_bin.id_reference.push(id_reference);
+                discrete_bin.volatility_reference.push(volatility_reference);
+                discrete_bin
+                    .max_volatility_accumulator
+                    .push(max_volatility_accumulator);
+                discrete_bin.filter_period.push(filter_period);
+                discrete_bin.decay_period.push(decay_period);
+                discrete_bin.reduction_factor.push(reduction_factor);
+                discrete_bin.time_of_last_update.push(time_of_last_update);
+                discrete_bin.fee_a_in_ppm.push(fee_a_in_ppm);
+                discrete_bin.fee_b_in_ppm.push(fee_b_in_ppm);
+                discrete_bin.protocol_fee_01_ppm.push(protocol_fees[0]);
+                discrete_bin.protocol_fee_10_ppm.push(protocol_fees[1]);
+                discrete_bin.protocol_share_bps.push(protocol_share_bps);
+                discrete_bin.bin_page_range.push(range);
+                let active = active_id != 0 || !bins.is_empty();
+                let flags = build_pool_flags(active, true, false);
+                (
+                    PoolLocator {
+                        protocol_tag: PoolKindTag::DiscreteBin,
+                        flags,
+                        row_index: row,
+                    },
+                    tokens.to_vec(),
+                    tvl_e18,
+                    active,
+                )
+            }
+            HydratedPoolData::ProactivePmm {
+                address,
+                flavor,
+                tokens,
+                reserve0,
+                reserve1,
+                guide_price_e18,
+                k_e18,
+                b0,
+                q0,
+                r_state,
+                lp_fee_e18,
+                mt_fee_e18,
+                spread_e18,
+                coeff_e18,
+                max_gamma_e18,
+                oracle_decimals,
+                fee_rate_e5,
+                max_notional_swap,
+                woofi_second_base,
+                tvl_e18,
+            } => {
+                let row = u32::try_from(proactive_pmm.pool_ids.len())
+                    .map_err(|_| IndexerError::Overflow("proactive_pmm row overflow"))?;
+                let active =
+                    !reserve0.is_zero() && !reserve1.is_zero() && !guide_price_e18.is_zero();
+                proactive_pmm.pool_ids.push(pid);
+                proactive_pmm.addresses.push(AddressBytes::from(address));
+                proactive_pmm.flavor.push(flavor);
+                proactive_pmm.reserve0.push(U256Bytes::from(reserve0));
+                proactive_pmm.reserve1.push(U256Bytes::from(reserve1));
+                proactive_pmm
+                    .guide_price_e18
+                    .push(U256Bytes::from(guide_price_e18));
+                proactive_pmm.k_e18.push(U256Bytes::from(k_e18));
+                proactive_pmm.b0.push(U256Bytes::from(b0));
+                proactive_pmm.q0.push(U256Bytes::from(q0));
+                proactive_pmm.r_state.push(r_state);
+                proactive_pmm.lp_fee_e18.push(lp_fee_e18);
+                proactive_pmm.mt_fee_e18.push(mt_fee_e18);
+                proactive_pmm.spread_e18.push(spread_e18);
+                proactive_pmm.coeff_e18.push(coeff_e18);
+                proactive_pmm.max_gamma_e18.push(max_gamma_e18);
+                proactive_pmm.oracle_decimals.push(oracle_decimals);
+                proactive_pmm.fee_rate_e5.push(fee_rate_e5);
+                proactive_pmm.max_notional_swap.push(max_notional_swap);
+                proactive_pmm.woofi_second_base.push(woofi_second_base);
+                let flags = build_pool_flags(active, true, false);
+                (
+                    PoolLocator {
+                        protocol_tag: PoolKindTag::ProactivePmm,
+                        flags,
+                        row_index: row,
+                    },
+                    tokens,
+                    tvl_e18,
+                    active,
+                )
+            }
+            HydratedPoolData::ShiftedCp {
+                address,
+                flavor,
+                tokens,
+                real_r0,
+                real_r1,
+                virtual_r0,
+                virtual_r1,
+                fee_ppm_01,
+                fee_ppm_10,
+                strategy_id,
+                max_out_0,
+                max_out_1,
+                carbon_orders,
+                fluid_curves,
+                smardex_fictitious,
+                tvl_e18,
+            } => {
+                let row = u32::try_from(shifted_cp.pool_ids.len())
+                    .map_err(|_| IndexerError::Overflow("shifted_cp row overflow"))?;
+                let active =
+                    shifted_cp_is_liquid(real_r0, real_r1, carbon_orders, fluid_curves.as_ref());
+                shifted_cp.pool_ids.push(pid);
+                shifted_cp.addresses.push(AddressBytes::from(address));
+                shifted_cp.flavor.push(flavor);
+                shifted_cp.real_r0.push(U256Bytes::from(real_r0));
+                shifted_cp.real_r1.push(U256Bytes::from(real_r1));
+                shifted_cp.virtual_r0.push(U256Bytes::from(virtual_r0));
+                shifted_cp.virtual_r1.push(U256Bytes::from(virtual_r1));
+                shifted_cp.fee_ppm_01.push(fee_ppm_01);
+                shifted_cp.fee_ppm_10.push(fee_ppm_10);
+                shifted_cp.strategy_id.push(strategy_id.as_limbs()[0]);
+                shifted_cp
+                    .carbon_strategy_id
+                    .push(U256Bytes::from(strategy_id));
+                shifted_cp.max_out_0.push(U256Bytes::from(max_out_0));
+                shifted_cp.max_out_1.push(U256Bytes::from(max_out_1));
+                shifted_cp.carbon_orders.push(carbon_orders);
+                shifted_cp.fluid_curves.push(fluid_curves);
+                shifted_cp.smardex_fictitious.push(smardex_fictitious);
+                let flags = build_pool_flags(active, true, false);
+                (
+                    PoolLocator {
+                        protocol_tag: PoolKindTag::ShiftedCp,
+                        flags,
+                        row_index: row,
+                    },
+                    tokens.to_vec(),
                     tvl_e18,
                     active,
                 )
@@ -3526,6 +6979,7 @@ fn assemble_pool_snapshot(
 
     let snap_hdr = PoolSnapshotHeader::from_block_ref(header.to_block_ref());
     let mut snapshot = PoolSnapshot::new(snap_hdr, token_metas, csr, bitmaps);
+    snapshot.set_venue_meta(venue_metas)?;
     snapshot.uni_v2 = uni_v2;
     snapshot.aero_v2 = aero_v2;
     snapshot.uni_v3 = uni_v3;
@@ -3535,8 +6989,981 @@ fn assemble_pool_snapshot(
     snapshot.balancer = balancer;
     snapshot.pendle = pendle;
     snapshot.erc4626 = erc4626;
+    snapshot.curve_crypto = curve_crypto;
+    snapshot.gyro = gyro;
+    snapshot.discrete_bin = discrete_bin;
+    snapshot.proactive_pmm = proactive_pmm;
+    snapshot.shifted_cp = shifted_cp;
     snapshot.validate_invariants()?;
     Ok(snapshot)
+}
+
+/// Canonical address and singleton key of a pool, independent of snapshot row order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CanonicalPoolCacheKey {
+    /// Pool contract or singleton manager address.
+    pub pool_address: Address,
+    /// On-chain pool key hash, or zero for a standalone pool contract.
+    pub pool_key_id: B256,
+}
+
+/// Page shape required by the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PageCoverageKey {
+    /// The partition and its page encoding.
+    pub kind: PoolKindTag,
+    /// Requested half-width in bitmap words or bins.
+    pub window_radius: u16,
+}
+
+type LazyPageKey = (Chain, B256, CanonicalPoolCacheKey, PageCoverageKey);
+
+/// Cached Tier-2 page at a canonical block and coverage.
+#[derive(Debug)]
+enum CachedPoolPage {
+    Clmm {
+        coverage: TickWordCoverage,
+        ticks: Vec<(i32, i128, u128)>,
+    },
+    DiscreteBin {
+        bins: Vec<(i32, u128, u128)>,
+    },
+}
+
+/// Block-hash-pinned Tier-2 lazy page cache for candidate CLMM ticks
+/// and `DiscreteBin` active bin pages (`±32` bins).
+///
+/// Automatically evicts entries belonging to any superseded `block_hash` on chain head advance or
+/// L1/L2 reorg so stale pages can never leak across blocks.
+#[derive(Debug, Default)]
+pub struct LazyPageCache {
+    pages: scc::HashMap<LazyPageKey, CachedPoolPage>,
+    chains: Mutex<BTreeMap<Chain, ChainPageEpoch>>,
+}
+
+#[derive(Debug, Default)]
+struct ChainPageEpoch {
+    block: Option<(u64, B256)>,
+    generation: u64,
+}
+
+struct PageCacheWrite<'a> {
+    cache: &'a LazyPageCache,
+    generation: Option<u64>,
+}
+
+impl PageCacheWrite<'_> {
+    fn insert(&self, key: LazyPageKey, page: CachedPoolPage) {
+        // Hold the same lock as eviction across the generation check and insert.
+        let chains = self.cache.chains.lock();
+        if let Some(state) = chains.get(&key.0)
+            && self.generation == Some(state.generation)
+            && state.block.is_some_and(|(_, hash)| hash == key.1)
+        {
+            let _ = self.cache.pages.upsert_sync(key, page);
+        }
+    }
+}
+
+impl LazyPageCache {
+    /// Creates an empty block-hash-pinned [`LazyPageCache`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the total number of cached pool pages across all chains.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Returns `true` iff the cache holds no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    /// Evicts all cached pages for `(chain, block_hash)` (e.g. upon reorg rollback).
+    pub fn invalidate_block(&self, chain: Chain, block_hash: B256) {
+        let mut chains = self.chains.lock();
+        let state = chains.entry(chain).or_default();
+        if state.block.is_some_and(|(_, hash)| hash == block_hash) {
+            state.block = None;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        self.pages
+            .retain_sync(|&(c, bh, _, _), _| !(c == chain && bh == block_hash));
+    }
+
+    /// Evicts all cached pages on `chain` whose pinned `block_hash != current_block_hash`.
+    pub fn evict_other_blocks(&self, chain: Chain, current_block_hash: B256) {
+        let mut chains = self.chains.lock();
+        let state = chains.entry(chain).or_default();
+        state.generation = state.generation.wrapping_add(1);
+        if state
+            .block
+            .is_some_and(|(_, hash)| hash != current_block_hash)
+        {
+            state.block = None;
+        }
+        self.pages
+            .retain_sync(|&(c, bh, _, _), _| c != chain || bh == current_block_hash);
+    }
+
+    /// Clears all cached pages on `chain`.
+    pub fn clear_chain(&self, chain: Chain) {
+        let mut chains = self.chains.lock();
+        let state = chains.entry(chain).or_default();
+        state.generation = state.generation.wrapping_add(1);
+        state.block = None;
+        self.pages.retain_sync(|&(c, _, _, _), _| c != chain);
+    }
+
+    fn generation(&self, chain: Chain) -> u64 {
+        self.chains
+            .lock()
+            .get(&chain)
+            .map_or(0, |state| state.generation)
+    }
+
+    fn begin_pages(&self, header: &SnapshotHeader, checked_generation: u64) -> PageCacheWrite<'_> {
+        let mut chains = self.chains.lock();
+        let state = chains.entry(header.chain).or_default();
+        let requested = (header.block_number, header.block_hash);
+        let generation = if state.generation != checked_generation
+            || state.block.is_some_and(|(number, _)| number > requested.0)
+        {
+            // A superseded check or historical read may hydrate without moving the cache head.
+            None
+        } else {
+            if state.block != Some(requested) {
+                state.block = Some(requested);
+                state.generation = state.generation.wrapping_add(1);
+                self.pages.retain_sync(|&(chain, hash, _, _), _| {
+                    chain != header.chain || hash == requested.1
+                });
+            }
+            Some(state.generation)
+        };
+        PageCacheWrite {
+            cache: self,
+            generation,
+        }
+    }
+}
+
+/// Telemetry returned by [`hydrate_candidate_pages`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LazyPageHydrationReport {
+    /// Candidate pools satisfied from [`LazyPageCache`] after the canonicality check.
+    pub cache_hits: usize,
+    /// Candidate CLMM pools (`UniV3`/`AeroCl`/`UniV4`) freshly hydrated via RPC.
+    pub hydrated_clmm_pools: usize,
+    /// Candidate `DiscreteBin` pools freshly hydrated via RPC.
+    pub hydrated_bin_pools: usize,
+    /// Number of `Multicall3` passes executed (`0` when every candidate hit cache).
+    pub rpc_multicalls: usize,
+}
+
+struct PendingClmm {
+    key: LazyPageKey,
+    tag: PoolKindTag,
+    row: usize,
+    address: Address,
+    uni_v4_pool_id: Option<B256>,
+    infinity_pool_id: Option<B256>,
+    tick: i32,
+    tick_spacing: i32,
+}
+struct PendingBin {
+    key: LazyPageKey,
+    row: usize,
+    address: Address,
+    flavor: BinFlavor,
+    active_id: i32,
+    bin_step: u16,
+}
+
+/// Tier-2 subgraph-scoped lazy page hydration for candidate CLMM & `DiscreteBin` pools.
+///
+/// Hydrates CLMM `tickBitmap` + initialized `ticks` (`UniV3`/`AeroCl`/`UniV4`) and active
+/// `DiscreteBin` pages (`±bin_window` bins around `active_id`) ONLY for `candidate_pool_ids`
+/// surviving Stage-1 screening. Pages are cached in `cache` pinned strictly to
+/// `(header.chain, header.block_hash, canonical pool identity, coverage)`, automatically evicting entries from superseded
+/// blocks on chain advance or reorg.
+///
+/// # Errors
+///
+/// Returns [`IndexerError`] on header/snapshot mismatch, RPC transport failure, or invariant check
+/// failure.
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates block-hash cache eviction, cache-hit splicing, and batched Tier-2 Multicall3 CLMM + DiscreteBin page hydration"
+)]
+pub async fn hydrate_candidate_pages(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    snapshot: &mut PoolSnapshot,
+    candidate_pool_ids: &[PoolId],
+    cache: &LazyPageCache,
+    tick_window_words: u16,
+    bin_window: u16,
+) -> Result<LazyPageHydrationReport, IndexerError> {
+    if snapshot.header.chain_id != header.chain.chain_id().0
+        || snapshot.header.block_number != header.block_number
+        || snapshot.header.block_hash != B256Bytes::from(header.block_hash)
+        || snapshot.header.parent_hash != B256Bytes::from(header.parent_hash)
+        || snapshot.header.state_root != B256Bytes::from(header.state_root)
+        || snapshot.header.timestamp != header.timestamp
+    {
+        return Err(IndexerError::InvalidInput(Cow::Borrowed(
+            "hydrate_candidate_pages snapshot header does not match pinned SnapshotHeader",
+        )));
+    }
+
+    let checked_generation = cache.generation(header.chain);
+    if let Err(error) = client.verify_header_canonical(header).await {
+        cache.invalidate_block(header.chain, header.block_hash);
+        return Err(error.into());
+    }
+    // Evict stale entries only after confirming the requested block is canonical.
+    let cache_write = cache.begin_pages(header, checked_generation);
+
+    let mut report = LazyPageHydrationReport::default();
+    let mut seen = BTreeSet::new();
+
+    let mut pending_clmm: Vec<PendingClmm> = Vec::new();
+    let mut pending_ekubo = Vec::new();
+    let mut pending_bin: Vec<PendingBin> = Vec::new();
+
+    for &pid in candidate_pool_ids {
+        if !seen.insert(pid) {
+            continue;
+        }
+        let Ok(pid_idx) = usize::try_from(pid.0) else {
+            continue;
+        };
+        let Some(&loc) = snapshot.csr.pool_locator.get(pid_idx) else {
+            continue;
+        };
+        let Ok(row) = usize::try_from(loc.row_index) else {
+            continue;
+        };
+
+        let Some(identity) = canonical_page_pool(snapshot, loc.protocol_tag, row) else {
+            continue;
+        };
+        let cache_key = (
+            header.chain,
+            header.block_hash,
+            identity,
+            PageCoverageKey {
+                kind: loc.protocol_tag,
+                window_radius: if loc.protocol_tag == PoolKindTag::DiscreteBin {
+                    bin_window
+                } else {
+                    tick_window_words
+                },
+            },
+        );
+        match loc.protocol_tag {
+            PoolKindTag::UniV3 | PoolKindTag::AeroCl | PoolKindTag::UniV4 => {
+                if tick_window_words == 0 {
+                    continue;
+                }
+                let table = match loc.protocol_tag {
+                    PoolKindTag::UniV3 => &snapshot.uni_v3,
+                    PoolKindTag::AeroCl => &snapshot.aero_cl,
+                    _ => &snapshot.uni_v4.clmm,
+                };
+                let ekubo = table.flavor_at(row) == Some(ClmmFlavor::EkuboQ128);
+                if table.flavor_at(row) == Some(ClmmFlavor::AmbientL)
+                    || (ekubo && !snapshot.needs_route_pages(pid))
+                {
+                    continue;
+                }
+                let already_hydrated = table
+                    .hydrated_word_bounds
+                    .get(row)
+                    .and_then(|coverage| coverage.bounds())
+                    .zip(table.tick.get(row).zip(table.tick_spacing.get(row)))
+                    .is_some_and(|((first, last), (&tick, &spacing))| {
+                        if spacing <= 0 {
+                            return false;
+                        }
+                        let word = tick_to_word_pos(tick, spacing);
+                        let window = i32::from(tick_window_words);
+                        first <= word.saturating_sub(window) && last >= word.saturating_add(window)
+                    });
+                if already_hydrated {
+                    continue;
+                }
+                let hit = cache.pages.read_sync(&cache_key, |_, v| match v {
+                    CachedPoolPage::Clmm { coverage, ticks } => {
+                        Some((*coverage, ticks.as_slice().to_vec()))
+                    }
+                    CachedPoolPage::DiscreteBin { .. } => None,
+                });
+                if let Some(Some((coverage, ticks))) = hit {
+                    splice_clmm_page_into_snapshot(
+                        snapshot,
+                        loc.protocol_tag,
+                        row,
+                        coverage,
+                        &ticks,
+                    )?;
+                    report.cache_hits = report.cache_hits.saturating_add(1);
+                    continue;
+                }
+                match loc.protocol_tag {
+                    PoolKindTag::UniV3 => {
+                        if let (Some(&addr), Some(&tick), Some(&ts)) = (
+                            snapshot.uni_v3.addresses.get(row),
+                            snapshot.uni_v3.tick.get(row),
+                            snapshot.uni_v3.tick_spacing.get(row),
+                        ) && ts > 0
+                        {
+                            if ekubo {
+                                pending_ekubo.push((
+                                    cache_key,
+                                    row,
+                                    singleton::EkuboPageRequest {
+                                        core: addr.to_address(),
+                                        id: identity.pool_key_id,
+                                        tick,
+                                        spacing: ts,
+                                        radius: tick_window_words,
+                                    },
+                                ));
+                                continue;
+                            }
+                            pending_clmm.push(PendingClmm {
+                                key: cache_key,
+                                tag: PoolKindTag::UniV3,
+                                row,
+                                address: addr.to_address(),
+                                uni_v4_pool_id: None,
+                                infinity_pool_id: table
+                                    .pancake_infinity_key
+                                    .get(row)
+                                    .and_then(Option::as_ref)
+                                    .map(|_| identity.pool_key_id),
+                                tick,
+                                tick_spacing: ts,
+                            });
+                        }
+                    }
+                    PoolKindTag::AeroCl => {
+                        if let (Some(&addr), Some(&tick), Some(&ts)) = (
+                            snapshot.aero_cl.addresses.get(row),
+                            snapshot.aero_cl.tick.get(row),
+                            snapshot.aero_cl.tick_spacing.get(row),
+                        ) && ts > 0
+                        {
+                            pending_clmm.push(PendingClmm {
+                                key: cache_key,
+                                tag: PoolKindTag::AeroCl,
+                                row,
+                                address: addr.to_address(),
+                                uni_v4_pool_id: None,
+                                infinity_pool_id: None,
+                                tick,
+                                tick_spacing: ts,
+                            });
+                        }
+                    }
+                    PoolKindTag::UniV4 => {
+                        if let (Some(&key), Some(&tick), Some(&ts)) = (
+                            snapshot.uni_v4.pool_keys.get(row),
+                            snapshot.uni_v4.clmm.tick.get(row),
+                            snapshot.uni_v4.clmm.tick_spacing.get(row),
+                        ) && ts > 0
+                            && let Ok(v4_pid) = compute_univ4_pool_id(&key)
+                            && let Some(sv) = venues_for_pool_kind(header.chain, PoolKindTag::UniV4)
+                                .filter(|venue| venue.factory_or_vault == identity.pool_address)
+                                .find_map(|v| v.lens_or_quoter)
+                        {
+                            pending_clmm.push(PendingClmm {
+                                key: cache_key,
+                                tag: PoolKindTag::UniV4,
+                                row,
+                                address: sv,
+                                uni_v4_pool_id: Some(v4_pid),
+                                infinity_pool_id: None,
+                                tick,
+                                tick_spacing: ts,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            PoolKindTag::DiscreteBin => {
+                if bin_window == 0 {
+                    continue;
+                }
+                let hit = cache.pages.read_sync(&cache_key, |_, v| match v {
+                    CachedPoolPage::DiscreteBin { bins } => Some(bins.as_slice().to_vec()),
+                    CachedPoolPage::Clmm { .. } => None,
+                });
+                if let Some(Some(bins)) = hit {
+                    splice_bin_page_into_snapshot(snapshot, row, &bins)?;
+                    report.cache_hits = report.cache_hits.saturating_add(1);
+                    continue;
+                }
+                if let (Some(&addr), Some(&flavor), Some(&active_id), Some(&bin_step)) = (
+                    snapshot.discrete_bin.addresses.get(row),
+                    snapshot.discrete_bin.flavor.get(row),
+                    snapshot.discrete_bin.active_id.get(row),
+                    snapshot.discrete_bin.bin_step.get(row),
+                ) {
+                    pending_bin.push(PendingBin {
+                        key: cache_key,
+                        row,
+                        address: addr.to_address(),
+                        flavor,
+                        active_id,
+                        bin_step,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let requests: Vec<_> = pending_ekubo
+        .iter()
+        .map(|&(_, _, request)| request)
+        .collect();
+    if !requests.is_empty() {
+        let (pages, multicalls) = singleton::hydrate_ekubo_pages(client, header, &requests).await?;
+        report.rpc_multicalls = report.rpc_multicalls.saturating_add(multicalls);
+        for ((key, row, _), page) in pending_ekubo.into_iter().zip(pages) {
+            if let Some((coverage, ticks)) = page {
+                splice_clmm_page_into_snapshot(
+                    snapshot,
+                    PoolKindTag::UniV3,
+                    row,
+                    coverage,
+                    &ticks,
+                )?;
+                cache_write.insert(key, CachedPoolPage::Clmm { coverage, ticks });
+                report.hydrated_clmm_pools = report.hydrated_clmm_pools.saturating_add(1);
+            }
+        }
+    }
+    hydrate_lazy_clmm_pages(
+        client,
+        header,
+        snapshot,
+        &cache_write,
+        pending_clmm,
+        tick_window_words,
+        &mut report,
+    )
+    .await?;
+    hydrate_lazy_bin_pages(
+        client,
+        header,
+        snapshot,
+        &cache_write,
+        pending_bin,
+        bin_window,
+        &mut report,
+    )
+    .await?;
+    snapshot.validate_invariants()?;
+    Ok(report)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "hydrates bitmap coverage then initialized CLMM ticks"
+)]
+async fn hydrate_lazy_clmm_pages(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    snapshot: &mut PoolSnapshot,
+    cache_write: &PageCacheWrite<'_>,
+    pending: Vec<PendingClmm>,
+    tick_window_words: u16,
+    report: &mut LazyPageHydrationReport,
+) -> Result<(), IndexerError> {
+    // Hydrate uncached CLMM candidates in 2 batched Multicall3 passes (bitmaps -> ticks).
+    if !pending.is_empty() {
+        let mut bm_reqs = Vec::new();
+        let mut bm_meta: Vec<(usize, i16, i32)> = Vec::new();
+        let mut coverages: Vec<TickWordCoverage> = vec![TickWordCoverage::None; pending.len()];
+        let half = i32::from(tick_window_words);
+
+        for (p_idx, p) in pending.iter().enumerate() {
+            let center = tick_to_word_pos(p.tick, p.tick_spacing);
+            let mut min_w = i32::MAX;
+            let mut max_w = i32::MIN;
+            for offset in -half..=half {
+                let Some(word_i32) = center.checked_add(offset) else {
+                    continue;
+                };
+                let Ok(word_i16) = i16::try_from(word_i32) else {
+                    continue;
+                };
+                min_w = min_w.min(word_i32);
+                max_w = max_w.max(word_i32);
+                if let Some(id) = p.infinity_pool_id {
+                    bm_reqs.push(mc_allow(
+                        p.address,
+                        singleton_ext::getPoolBitmapInfoCall { id, word: word_i16 }.abi_encode(),
+                    ));
+                } else if let Some(v4_pid) = p.uni_v4_pool_id {
+                    bm_reqs.push(mc_allow(
+                        p.address,
+                        uni_v4_abi::getTickBitmapCall {
+                            poolId: v4_pid,
+                            tick: word_i16,
+                        }
+                        .abi_encode(),
+                    ));
+                } else {
+                    bm_reqs.push(mc_allow(
+                        p.address,
+                        univ3_ext::tickBitmapCall {
+                            wordPosition: word_i16,
+                        }
+                        .abi_encode(),
+                    ));
+                }
+                bm_meta.push((p_idx, word_i16, p.tick_spacing));
+            }
+            if min_w <= max_w
+                && let Some(slot) = coverages.get_mut(p_idx)
+            {
+                *slot = TickWordCoverage::inclusive(min_w, max_w);
+            }
+        }
+
+        if !bm_reqs.is_empty() {
+            let bm_out = client
+                .multicall3_pinned_concurrent(
+                    header,
+                    &bm_reqs,
+                    HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
+                )
+                .await?;
+            report.rpc_multicalls = report.rpc_multicalls.saturating_add(1);
+
+            let mut tick_reqs = Vec::new();
+            let mut tick_meta: Vec<(usize, i32)> = Vec::new();
+            let mut pool_failed = vec![false; pending.len()];
+
+            for (&(p_idx, word_pos, tick_spacing), res) in bm_meta.iter().zip(bm_out.iter()) {
+                if !res.succeeded {
+                    if let Some(flag) = pool_failed.get_mut(p_idx) {
+                        *flag = true;
+                    }
+                    continue;
+                }
+                let Ok(word_val) =
+                    univ3_ext::tickBitmapCall::abi_decode_returns(res.return_data.as_ref())
+                else {
+                    if let Some(flag) = pool_failed.get_mut(p_idx) {
+                        *flag = true;
+                    }
+                    continue;
+                };
+                if word_val.is_zero() {
+                    continue;
+                }
+                let Some(p) = pending.get(p_idx) else {
+                    continue;
+                };
+                for bit in 0u16..256u16 {
+                    if !word_val.bit(usize::from(bit)) {
+                        continue;
+                    }
+                    let compressed = i32::from(word_pos)
+                        .saturating_mul(256)
+                        .saturating_add(i32::from(bit));
+                    let Some(tick_idx) = compressed.checked_mul(tick_spacing) else {
+                        continue;
+                    };
+                    let Ok(tick_i24) = Signed::<24, 1>::try_from(tick_idx) else {
+                        continue;
+                    };
+                    if let Some(id) = p.infinity_pool_id {
+                        tick_reqs.push(mc_allow(
+                            p.address,
+                            singleton_ext::getPoolTickInfoCall { id, tick: tick_i24 }.abi_encode(),
+                        ));
+                    } else if let Some(v4_pid) = p.uni_v4_pool_id {
+                        tick_reqs.push(mc_allow(
+                            p.address,
+                            uni_v4_abi::getTickInfoCall {
+                                poolId: v4_pid,
+                                tick: tick_i24,
+                            }
+                            .abi_encode(),
+                        ));
+                    } else {
+                        tick_reqs.push(mc_allow(
+                            p.address,
+                            univ3_ext::ticksCall { tick: tick_i24 }.abi_encode(),
+                        ));
+                    }
+                    tick_meta.push((p_idx, tick_idx));
+                }
+            }
+
+            let mut per_pool_ticks: Vec<Vec<(i32, i128, u128)>> = vec![Vec::new(); pending.len()];
+            if !tick_reqs.is_empty() {
+                let tick_out = client
+                    .multicall3_pinned_concurrent(
+                        header,
+                        &tick_reqs,
+                        HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
+                    )
+                    .await?;
+                report.rpc_multicalls = report.rpc_multicalls.saturating_add(1);
+
+                for (&(p_idx, tick_idx), res) in tick_meta.iter().zip(tick_out.iter()) {
+                    let Some(p) = pending.get(p_idx) else {
+                        continue;
+                    };
+                    if !res.succeeded {
+                        if let Some(flag) = pool_failed.get_mut(p_idx) {
+                            *flag = true;
+                        }
+                        continue;
+                    }
+                    let parsed = match p.tag {
+                        PoolKindTag::UniV3 if p.infinity_pool_id.is_some() => {
+                            singleton_ext::getPoolTickInfoCall::abi_decode_returns(&res.return_data)
+                                .ok()
+                                .map(|t| (t.liquidityNet, t.liquidityGross))
+                        }
+                        PoolKindTag::UniV3 => {
+                            univ3_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
+                                .ok()
+                                .map(|t| (t.liquidityNet, t.liquidityGross))
+                        }
+                        PoolKindTag::AeroCl => {
+                            slipstream_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
+                                .ok()
+                                .map(|t| (t.liquidityNet, t.liquidityGross))
+                                .or_else(|| {
+                                    univ3_ext::ticksCall::abi_decode_returns(
+                                        res.return_data.as_ref(),
+                                    )
+                                    .ok()
+                                    .map(|t| (t.liquidityNet, t.liquidityGross))
+                                })
+                        }
+                        PoolKindTag::UniV4 => uni_v4_abi::getTickInfoCall::abi_decode_returns(
+                            res.return_data.as_ref(),
+                        )
+                        .ok()
+                        .map(|t| (t.liquidityNet, t.liquidityGross)),
+                        _ => None,
+                    };
+                    if let Some((liq_net, liq_gross)) = parsed {
+                        if liq_gross > 0
+                            && let Some(vec_ref) = per_pool_ticks.get_mut(p_idx)
+                        {
+                            vec_ref.push((tick_idx, liq_net, liq_gross));
+                        }
+                    } else if let Some(flag) = pool_failed.get_mut(p_idx) {
+                        *flag = true;
+                    }
+                }
+            }
+
+            for ((p, cov), (mut ticks, failed)) in pending
+                .into_iter()
+                .zip(coverages)
+                .zip(per_pool_ticks.into_iter().zip(pool_failed))
+            {
+                if failed {
+                    continue;
+                }
+                ticks.sort_unstable_by_key(|&(t, _, _)| t);
+                ticks.dedup_by_key(|(t, _, _)| *t);
+                splice_clmm_page_into_snapshot(snapshot, p.tag, p.row, cov, &ticks)?;
+                cache_write.insert(
+                    p.key,
+                    CachedPoolPage::Clmm {
+                        coverage: cov,
+                        ticks,
+                    },
+                );
+                report.hydrated_clmm_pools = report.hydrated_clmm_pools.saturating_add(1);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "batches active-bin pages across three ABI families"
+)]
+async fn hydrate_lazy_bin_pages(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    snapshot: &mut PoolSnapshot,
+    cache_write: &PageCacheWrite<'_>,
+    pending: Vec<PendingBin>,
+    bin_window: u16,
+    report: &mut LazyPageHydrationReport,
+) -> Result<(), IndexerError> {
+    // Hydrate uncached DiscreteBin candidates (`±bin_window` bins around `active_id`).
+    if !pending.is_empty() {
+        let mut bin_reqs = Vec::new();
+        let mut bin_meta: Vec<(usize, i32, BinFlavor)> = Vec::new();
+        let half = i32::from(bin_window);
+        for (b_idx, b) in pending.iter().enumerate() {
+            match b.flavor {
+                BinFlavor::LiquidityBook | BinFlavor::PancakeInfinityBin => {
+                    for offset in -half..=half {
+                        let Some(bid) = b.active_id.checked_add(offset) else {
+                            continue;
+                        };
+                        let Ok(bid_u32) = u32::try_from(bid) else {
+                            continue;
+                        };
+                        let Ok(bid_u24) = Uint::<24, 1>::try_from(bid_u32) else {
+                            continue;
+                        };
+                        bin_reqs.push(mc_allow(
+                            b.address,
+                            if b.flavor == BinFlavor::PancakeInfinityBin {
+                                singleton_ext::getBinCall {
+                                    id: b.key.2.pool_key_id,
+                                    binId: bid_u24,
+                                }
+                                .abi_encode()
+                            } else {
+                                discrete_bin_ext::getBinCall { id: bid_u24 }.abi_encode()
+                            },
+                        ));
+                        bin_meta.push((b_idx, bid, b.flavor));
+                    }
+                }
+                BinFlavor::MaverickV1V2 => {
+                    let step = i32::from(b.bin_step.max(1));
+                    for offset in -half..=half {
+                        let Some(delta) = offset.checked_mul(step) else {
+                            continue;
+                        };
+                        let Some(tid) = b.active_id.checked_add(delta) else {
+                            continue;
+                        };
+                        bin_reqs.push(mc_allow(
+                            b.address,
+                            discrete_bin_ext::getTickCall { tick: tid }.abi_encode(),
+                        ));
+                        bin_meta.push((b_idx, tid, b.flavor));
+                    }
+                }
+            }
+        }
+        if !bin_reqs.is_empty() {
+            let bin_out = client
+                .multicall3_pinned_concurrent(
+                    header,
+                    &bin_reqs,
+                    HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
+                )
+                .await?;
+            report.rpc_multicalls = report.rpc_multicalls.saturating_add(1);
+            let mut per_pool_bins: Vec<Vec<(i32, u128, u128)>> = vec![Vec::new(); pending.len()];
+            let mut failed = BTreeSet::new();
+            for (&(b_idx, bin_id, flavor), res) in bin_meta.iter().zip(bin_out.iter()) {
+                if !res.succeeded {
+                    failed.insert(b_idx);
+                    continue;
+                }
+                let parsed = match flavor {
+                    BinFlavor::PancakeInfinityBin => {
+                        singleton_ext::getBinCall::abi_decode_returns(&res.return_data)
+                            .ok()
+                            .map(|b| (b.binReserveX, b.binReserveY))
+                    }
+                    BinFlavor::LiquidityBook => {
+                        discrete_bin_ext::getBinCall::abi_decode_returns(res.return_data.as_ref())
+                            .ok()
+                            .map(|b| (b.binReserveX, b.binReserveY))
+                    }
+                    BinFlavor::MaverickV1V2 => {
+                        discrete_bin_ext::getTickCall::abi_decode_returns(res.return_data.as_ref())
+                            .ok()
+                            .map(|t| (t.reserveA, t.reserveB))
+                    }
+                };
+                let Some((rx, ry)) = parsed else {
+                    failed.insert(b_idx);
+                    continue;
+                };
+                if (rx > 0 || ry > 0)
+                    && let Some(vec_ref) = per_pool_bins.get_mut(b_idx)
+                {
+                    vec_ref.push((bin_id, rx, ry));
+                }
+            }
+            for (idx, (b, mut bins)) in pending.into_iter().zip(per_pool_bins).enumerate() {
+                if failed.contains(&idx) {
+                    continue;
+                }
+                bins.sort_unstable_by_key(|&(id, _, _)| id);
+                bins.dedup_by_key(|(id, _, _)| *id);
+                splice_bin_page_into_snapshot(snapshot, b.row, &bins)?;
+                cache_write.insert(b.key, CachedPoolPage::DiscreteBin { bins });
+                report.hydrated_bin_pools = report.hydrated_bin_pools.saturating_add(1);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Hydrates candidate pages using the block header carried by a routing snapshot.
+///
+/// # Errors
+///
+/// Returns an error if the chain ID is unsupported or the pinned hydration fails.
+pub async fn hydrate_candidate_pages_for_snapshot(
+    client: &ErpcClient,
+    snapshot: &mut PoolSnapshot,
+    candidate_pool_ids: &[PoolId],
+    cache: &LazyPageCache,
+    tick_window_words: u16,
+    bin_window: u16,
+) -> Result<LazyPageHydrationReport, IndexerError> {
+    let stored = &snapshot.header;
+    let chain = Chain::from_chain_id(stored.chain_id)
+        .map_err(|_| IndexerError::InvalidInput(Cow::Borrowed("unsupported snapshot chain ID")))?;
+    let header = SnapshotHeader {
+        chain,
+        block_number: stored.block_number,
+        block_hash: stored.block_hash.to_b256(),
+        parent_hash: stored.parent_hash.to_b256(),
+        state_root: stored.state_root.to_b256(),
+        timestamp: stored.timestamp,
+        base_fee_per_gas: 0,
+        excess_blob_gas: None,
+        prevrandao: None,
+    };
+    hydrate_candidate_pages(
+        client,
+        &header,
+        snapshot,
+        candidate_pool_ids,
+        cache,
+        tick_window_words,
+        bin_window,
+    )
+    .await
+}
+
+fn canonical_page_pool(
+    snapshot: &PoolSnapshot,
+    kind: PoolKindTag,
+    row: usize,
+) -> Option<CanonicalPoolCacheKey> {
+    let (pool_address, pool_key_id) = match kind {
+        PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+            let table = if kind == PoolKindTag::UniV3 {
+                &snapshot.uni_v3
+            } else {
+                &snapshot.aero_cl
+            };
+            let key = table
+                .pool_key_id
+                .get(row)
+                .map_or(B256::ZERO, |id| id.to_b256());
+            (table.addresses.get(row)?.to_address(), key)
+        }
+        PoolKindTag::UniV4 => (
+            snapshot.uni_v4.clmm.addresses.get(row)?.to_address(),
+            compute_univ4_pool_id(snapshot.uni_v4.pool_keys.get(row)?).ok()?,
+        ),
+        PoolKindTag::DiscreteBin => (
+            snapshot.discrete_bin.addresses.get(row)?.to_address(),
+            snapshot.discrete_bin.pool_key_id.get(row)?.to_b256(),
+        ),
+        _ => return None,
+    };
+    Some(CanonicalPoolCacheKey {
+        pool_address,
+        pool_key_id,
+    })
+}
+
+fn splice_clmm_page_into_snapshot(
+    snapshot: &mut PoolSnapshot,
+    tag: PoolKindTag,
+    row: usize,
+    coverage: TickWordCoverage,
+    ticks: &[(i32, i128, u128)],
+) -> Result<(), IndexerError> {
+    let table = match tag {
+        PoolKindTag::UniV3 => &mut snapshot.uni_v3,
+        PoolKindTag::AeroCl => &mut snapshot.aero_cl,
+        PoolKindTag::UniV4 => &mut snapshot.uni_v4.clmm,
+        _ => return Ok(()),
+    };
+    let range = table
+        .ticks
+        .push_page_with_gross(ticks)
+        .ok_or(IndexerError::Overflow("lazy clmm tick store overflow"))?;
+    if let Some(r_slot) = table.tick_page_range.get_mut(row) {
+        *r_slot = range;
+    }
+    if let Some(cov_slot) = table.hydrated_word_bounds.get_mut(row) {
+        *cov_slot = coverage;
+    }
+    if table.flavor_at(row) == Some(ClmmFlavor::EkuboQ128)
+        && let Some(&pid) = table.pool_ids.get(row)
+    {
+        if coverage.bounds().is_some() && table.ekubo_fee_q64_at(row).is_some() {
+            snapshot.bitmaps.active_pools.insert(pid.0);
+        } else {
+            snapshot.bitmaps.active_pools.remove(pid.0);
+        }
+    }
+    Ok(())
+}
+
+fn splice_bin_page_into_snapshot(
+    snapshot: &mut PoolSnapshot,
+    row: usize,
+    bins: &[(i32, u128, u128)],
+) -> Result<(), IndexerError> {
+    if let Some(existing) = snapshot
+        .discrete_bin
+        .bin_page_range
+        .get(row)
+        .and_then(|&bounds| snapshot.discrete_bin.bins.page(bounds))
+        && existing.0.len() == bins.len()
+        && existing
+            .0
+            .iter()
+            .zip(existing.1)
+            .zip(existing.2)
+            .zip(bins)
+            .all(|(((&id, &x), &y), &bin)| (id, x, y) == bin)
+    {
+        return Ok(());
+    }
+    let range = snapshot
+        .discrete_bin
+        .bins
+        .push_page(bins)
+        .ok_or(IndexerError::Overflow("lazy discrete_bin store overflow"))?;
+    if let Some(r_slot) = snapshot.discrete_bin.bin_page_range.get_mut(row) {
+        *r_slot = range;
+    }
+    Ok(())
 }
 
 #[expect(
@@ -3604,14 +8031,63 @@ mod tests {
     const FAIL_CLOSED: HydrationStrictness = HydrationStrictness::FailClosed;
     const SEED_FALLBACK: HydrationStrictness = HydrationStrictness::SeedFallback;
 
-    const T0: Address = Address::repeat_byte(0x11);
-    const T1: Address = Address::repeat_byte(0x22);
+    pub(super) const T0: Address = Address::repeat_byte(0x11);
+    pub(super) const T1: Address = Address::repeat_byte(0x22);
 
     const fn policy(strictness: HydrationStrictness, fee_cap_ppm: Option<u32>) -> PoolAdmission {
         PoolAdmission {
             strictness,
             fee_cap_ppm,
         }
+    }
+
+    #[test]
+    fn lazy_page_cache_discards_superseded_canonicality_checks_per_chain() {
+        use super::{CachedPoolPage, CanonicalPoolCacheKey, LazyPageCache, PageCoverageKey};
+
+        let cache = LazyPageCache::new();
+        let old = header();
+        let replacement = SnapshotHeader {
+            block_hash: B256::repeat_byte(0x77),
+            ..old
+        };
+        let other = SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            ..old
+        };
+        let key = |header: SnapshotHeader| {
+            (
+                header.chain,
+                header.block_hash,
+                CanonicalPoolCacheKey {
+                    pool_address: Address::ZERO,
+                    pool_key_id: B256::ZERO,
+                },
+                PageCoverageKey {
+                    kind: PoolKindTag::DiscreteBin,
+                    window_radius: 1,
+                },
+            )
+        };
+        let page = || CachedPoolPage::DiscreteBin { bins: Vec::new() };
+        let before_reorg = cache.generation(old.chain);
+        let in_flight = cache.begin_pages(&old, before_reorg);
+        let late_check = cache.generation(old.chain);
+        let other_check = cache.generation(other.chain);
+
+        cache.invalidate_block(old.chain, old.block_hash);
+        let current = cache.begin_pages(&replacement, cache.generation(old.chain));
+        cache.begin_pages(&old, late_check).insert(key(old), page());
+        in_flight.insert(key(old), page());
+        current.insert(key(replacement), page());
+        cache
+            .begin_pages(&other, other_check)
+            .insert(key(other), page());
+
+        assert_ne!(old.chain, other.chain);
+        assert!(!cache.pages.contains_sync(&key(old)));
+        assert!(cache.pages.contains_sync(&key(replacement)));
+        assert!(cache.pages.contains_sync(&key(other)));
     }
 
     fn ok(data: Vec<u8>) -> MulticallResult {
@@ -3755,7 +8231,7 @@ mod tests {
 
     /// Decodes `seed`'s pass-1 `results`; a failure is its record's reason, after checking that
     /// the record carries `E6001`.
-    fn decode(
+    pub(super) fn decode(
         seed: &PoolSeed,
         results: &[MulticallResult],
         admission: PoolAdmission,
@@ -4459,6 +8935,7 @@ mod tests {
         let mut calls = Vec::new();
         super::append_pass1_calls(
             &solidly_seed(Address::repeat_byte(0xA1), SolidlyCurveKind::Stable),
+            Chain::Base,
             FAIL_CLOSED,
             &mut calls,
         )
@@ -4577,6 +9054,30 @@ mod tests {
         fn respond(&self, method: &str, params: &[Value]) -> Option<Value> {
             let first = params.first();
             match method {
+                "eth_getBlockByNumber" => {
+                    let hdr = header();
+                    Some(json!({
+                        "number": format!("{:#x}", hdr.block_number),
+                        "hash": format!("{:#x}", hdr.block_hash),
+                        "parentHash": format!("{:#x}", hdr.parent_hash),
+                        "nonce": "0x0000000000000000",
+                        "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                        "logsBloom": format!("0x{}", "00".repeat(256)),
+                        "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                        "stateRoot": format!("{:#x}", hdr.state_root),
+                        "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                        "miner": "0x0000000000000000000000000000000000000000",
+                        "mixHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+                        "difficulty": "0x0",
+                        "extraData": "0x",
+                        "gasLimit": "0x1c9c380",
+                        "gasUsed": "0x0",
+                        "timestamp": format!("{:#x}", hdr.timestamp),
+                        "baseFeePerGas": format!("{:#x}", hdr.base_fee_per_gas),
+                        "transactions": [],
+                        "uncles": []
+                    }))
+                }
                 "eth_getCode" => {
                     let address = first
                         .and_then(Value::as_str)
@@ -4787,7 +9288,7 @@ mod tests {
         assert_eq!(snap.aero_cl.fee_ppm, vec![500]);
         assert_eq!(snap.aero_cl.fee_cap_ppm, vec![3_000]);
         assert_eq!(snap.aero_cl.tick_spacing, vec![100]);
-        assert_eq!(snap.aero_cl.replay_fee_ppm(0), Some(3_000));
+        assert_eq!(snap.aero_cl.replay_fee_ppm(0), Some(500));
         assert_eq!(snap.aero_v2.curve_kind, vec![SolidlyCurveKind::Stable]);
         assert_eq!(snap.aero_v2.fee_ppm, vec![5_000]);
         assert_eq!(snap.aero_v2.fee_cap_ppm, vec![5_000]);
@@ -5452,6 +9953,24 @@ mod tests {
         let bal_answers = balancer_v3_weighted_results(&[half, half], 3_000_000_000_000_000);
         chain.answer(
             p_bal_vault,
+            balancer_ext::getHooksConfigCall { pool: p_bal }.abi_encode(),
+            (
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                Address::ZERO,
+            )
+                .abi_encode(),
+        );
+        chain.answer(
+            p_bal_vault,
             balancer_ext::getPoolTokenInfoCall { pool: p_bal }.abi_encode(),
             bal_answers.first().unwrap().return_data.to_vec(),
         );
@@ -5493,6 +10012,21 @@ mod tests {
         );
 
         // ERC-4626
+        let mut preview_calls = Vec::new();
+        super::native::append_vault_spread_calls(p_vault, 18, 6, &mut preview_calls);
+        for (index, call) in preview_calls.into_iter().enumerate() {
+            let gross = 100_000_000u64 * if index < 4 { 1 } else { 10 };
+            let result = match index % 4 {
+                1 => gross * 9_995 / 10_000,
+                3 => gross * 9_990 / 10_000,
+                _ => gross,
+            };
+            chain.answer(
+                p_vault,
+                call.call_data.to_vec(),
+                U256::from(result).abi_encode(),
+            );
+        }
         chain.pool(p_vault);
         chain.answer(
             p_vault,

@@ -7,8 +7,8 @@
     {
       "file": "openapi.json",
       "scenario": "OpenAPI 3.1.0 specification generated via utoipa 5",
-      "bytes": 166181,
-      "sha256": "634b7225823cc09a337f4f07762eab21a76bc83f25eda514718d73d62e35b3ee"
+      "bytes": 167652,
+      "sha256": "8f2e44b289b971c4004e6aace44e6097c98e33567a2102ba71c9d95ae1537913"
     },
     {
       "file": "01-review-desk-dual-valuation.json",
@@ -31,8 +31,8 @@
     {
       "file": "04-ledger-wall-fleet-500.json",
       "scenario": "Ledger Wall 520-position multi-chain fleet",
-      "bytes": 1414389,
-      "sha256": "5f99db96fe5c539c0fdf2f4394c9aff8d8e778696464839db0eaf93cb6b5c336"
+      "bytes": 1413126,
+      "sha256": "c1bafc3dcaf3b66b76e120cd8668f42a3fcca6d6fbef0420fdd29dc92881db74"
     },
     {
       "file": "05-historical-analytics-reconcile.json",
@@ -49,20 +49,20 @@
     {
       "file": "07-score-editor-catalog.json",
       "scenario": "Score Editor ADR-025 40-module protocol catalog, 60 protocols, compiled 4-layer strategy & diagnostics",
-      "bytes": 124773,
-      "sha256": "54e26efafe741ba8c30c68b67879cd1d9cdb912d75525bf317afbc5758591b46"
+      "bytes": 127291,
+      "sha256": "60975bcb2679f6be17241c5a1fbe68298a010766be97e321845dd0ed44c4d844"
     },
     {
       "file": "08-empty-onboarding.json",
       "scenario": "Clean empty & onboarding state with verified starter HCL strategy",
       "bytes": 2843,
-      "sha256": "70bd51c7124d931be94fea607ad6bbf9ac66af7b3a5e619b5cf89fb1532026e9"
+      "sha256": "3da843ed7e9ef5fb46cca34e2b8fb82e82b85f171a05a7ff1a49a969a00be880"
     },
     {
       "file": "09-degraded-rpc-quorum.json",
       "scenario": "Degraded RPC/quorum warning, Unpriced/Locked exits & expired SimulationCertificate",
       "bytes": 5370,
-      "sha256": "c0041b1ad376f58df69c09870da73d6da9f3e9dd36e39591ed18a410183f7367"
+      "sha256": "8fc614795f03f4e1ab221432dc9dfff70b39b56f5679e0c82976a00a4fe99996"
     },
     {
       "file": "10-live-sse-transcript.json",
