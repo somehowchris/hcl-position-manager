@@ -1,0 +1,9 @@
+.fin-query { display: grid; gap: 1rem; }
+.fin-query label { display: grid; gap: .375rem; min-width: 0; }
+.fin-fields { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); }
+.fin-query .fin-tools:first-child { margin-bottom: -.75rem; }
+.fin-result { padding-top: 1.5rem; margin-top: 2rem; border-top: var(--edge); }
+.fin-result > [role=status] { padding-block: .75rem; }
+.fin-query .fin-primary { margin-left: auto; }
+.fin-query textarea { overflow-wrap: anywhere; white-space: pre-wrap; }
+.fin-query label:has(textarea) { max-width: 100%; }

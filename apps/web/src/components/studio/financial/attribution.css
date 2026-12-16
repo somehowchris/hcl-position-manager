@@ -1,0 +1,13 @@
+.fin-periods { display: flex; gap: .25rem; margin-block: .75rem 1rem; }
+.fin-pages { margin-top: .75rem; }
+.fin .fin-pages button { padding-inline: .5rem; }
+.fin-periods button > span:last-child { white-space: nowrap; }
+.fin .fin-periods button { flex: 1; padding: .25rem .125rem; font-size: .75rem; border: 1px solid transparent; }
+.fin .fin-periods button[aria-pressed=true] { background: var(--tone-cobalt-bg); color: var(--ink); border-color: var(--brand); }
+.fin-bars { display: grid; height: 10rem; grid-template-rows: 1fr 1fr; }
+.fin-bars > span { display: flex; flex-direction: column; min-height: 0; }
+.fin-bars > span:first-child { flex-direction: column-reverse; border-bottom: var(--edge); }
+.fin-bars i { min-height: 1px; }
+.fin-bars > .fin-break { font-size: 1rem; }
+.fin-preview { display: grid; gap: .5rem; margin-top: 1rem; padding: 1rem; background: var(--tone-slate-bg); }
+.fin-preview code { white-space: pre-wrap; font-size: .8125rem; overflow-wrap: anywhere; }

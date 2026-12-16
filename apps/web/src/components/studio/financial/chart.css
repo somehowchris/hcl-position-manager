@@ -1,0 +1,28 @@
+.fin-legend, .fin-legend > span { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+.fin-legend { column-gap: 1.25rem; }
+.fin-legend i { width: 1.5rem; border-top: 2px dashed var(--ink); }
+.fin-legend span:nth-child(2) i { border-top: 2px solid var(--gain-mark); }
+.fin-timeline { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1fr); }
+.fin-readout { display: flex; flex-wrap: wrap; gap: .75rem 1.5rem; align-items: center; justify-content: space-between; }
+.fin-readout dl { flex: 1; display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 1rem 2rem; }
+.fin .fin-readout dl > div { display: grid; border: none; padding: 0; gap: .25rem; justify-items: end; }
+.fin .fin-readout dd { font-size: 1.25rem; line-height: 1.75rem; }
+.fin-plot { min-width: 0; cursor: crosshair; }
+.fin-plot svg { display: block; max-width: 100%; forced-color-adjust: none; }
+.fin-plot text { fill: var(--ink-2); font: 500 .75rem var(--font-sans); }
+.fin-timeline[data-chart=B] { border: var(--edge); border-radius: var(--studio-radius-well); padding: .875rem; }
+.fin-timeline[data-chart=B] .fin-readout { border-top: var(--seam); padding-top: .875rem; }
+.fin-pin { display: grid; gap: .25rem; margin-block: .75rem; padding: .75rem; background: var(--tone-cobalt-bg); }
+.fin-checkpoints caption { text-align: left; padding-block: 1rem; font-weight: 550; }
+@container (width < 46rem) {
+  .fin-readout { display: grid; grid-template-columns: 1fr; }
+  .fin .fin-readout dl { display: block; }
+  .fin .fin-readout dl > div { display: flex; min-height: 1.75rem; }
+  .fin .fin-readout dd { font-size: 1rem; line-height: 1.5rem; }
+}
+@container (width < 26rem) {
+  .fin-checkpoints tr { display: grid; grid-template-columns: 1fr 1fr; text-align: right; border-bottom: var(--seam); }
+  .fin .fin-checkpoints :is(th, td) { padding: .25rem; border: none; height: auto; }
+  .fin .fin-checkpoints :is(th,td):nth-child(3) { grid-column: 2; }
+  .fin .fin-checkpoints :is(th,td):nth-child(4) { grid-row: 2; grid-column: 1; text-align: left; }
+}
