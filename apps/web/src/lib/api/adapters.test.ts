@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { assetLabelFromId, formatExactDecimalWithGrouping, normalizeRailDag, normalizeAnalyzeResponse, normalizeLatestReviewResponse, normalizePortfolioResponse } from "./adapters";
+import { formatDecimalString } from "../format/amount";
 
 test("normalizeRailDag preserves exact lossless Ex 14 swap min_amount_out without rounding or fabricating tokenOut", () => {
   const dag = normalizeRailDag({
@@ -437,4 +438,67 @@ test("atom-sized quantities retain exact wire digits and reject conflicting deno
   const portfolio = normalizePortfolioResponse({ base_currency: "ETH",
     positions: [{ principal_base: { denom: "USDC", raw_signed: "1000000" } }] });
   assert.equal(portfolio.strataTree[0]?.principalBase, "—");
+});
+
+test("sub-cent native ETH mark/exit/gap/gas preserve non-zero precision and never round to 0.00 or 1.00", () => {
+  const review = normalizeLatestReviewResponse({
+    simulation: {
+      dual_valuation: {
+        base_currency: "1:native",
+        onchain_mark_base: "1000000000000000000",
+        swap_realizable_base: "999000000000000000",
+        mark_outcome: "valued",
+        unwind_outcome: "valued",
+      },
+      report: {
+        gas_breakdown: {
+          total_fee_base_raw: "1000000000000000",
+          execution_fee_wei: "700000000000000",
+          l1_data_fee_wei: "300000000000000",
+          total_native_fee_wei: "1000000000000000",
+        },
+      },
+    },
+  }).review;
+
+  assert.ok(review);
+  assert.equal(review.baseCurrency, "ETH");
+  assert.equal(formatDecimalString(review.onchainMarkBase ?? "0", { locale: "en-US" }), "1.00");
+  assert.equal(formatDecimalString(review.swapRealizableBase ?? "0", { locale: "en-US" }), "0.999");
+  const gap = Number((Number(review.swapRealizableBase) - Number(review.onchainMarkBase)).toFixed(6)).toString();
+  assert.equal(formatDecimalString(gap, { locale: "en-US", signed: true }), "\u22120.001");
+  assert.equal(formatDecimalString(review.gasBreakdown.totalFeeBase, { locale: "en-US" }), "0.001");
+  assert.equal(formatDecimalString(review.gasBreakdown.executionFeeBase, { locale: "en-US" }), "0.0007");
+  assert.equal(formatDecimalString(review.gasBreakdown.l1DataFeeBase, { locale: "en-US" }), "0.0003");
+});
+
+test("portfolio fallback refuses to sum mixed denominations when total_dual_valuation is absent", () => {
+  const portfolio = normalizePortfolioResponse({
+    base_currency: "USDC",
+    positions: [
+      {
+        position_id: "pos-eth",
+        dual_valuation: {
+          base_currency: "1:native",
+          onchain_mark_base: "1000000000000000000",
+          swap_realizable_base: "1000000000000000000",
+          mark_outcome: "valued",
+          unwind_outcome: "valued",
+        },
+      },
+      {
+        position_id: "pos-usdc",
+        dual_valuation: {
+          base_currency: "USDC",
+          onchain_mark_base: "1000000",
+          swap_realizable_base: "1000000",
+          mark_outcome: "valued",
+          unwind_outcome: "valued",
+        },
+      },
+    ],
+  });
+
+  assert.equal(portfolio.valuation.markBase, null);
+  assert.equal(portfolio.valuation.exitBase, null);
 });

@@ -796,8 +796,9 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   const soloExitNum = review.swapRealizableBase !== null ? Number(review.swapRealizableBase) : null;
   const exitNum = activeRealizableBase !== null ? Number(activeRealizableBase) : null;
   const soloBasisLabel = t("review.soloUnwind");
+  const preciseStr = (n: number): string => Number(n.toFixed(6)).toString();
   const soloGapBase = review.onchainMarkBase !== null && soloExitNum !== null
-    ? review.inefficiencyGapBase ?? (soloExitNum - markNum).toFixed(2)
+    ? review.inefficiencyGapBase ?? preciseStr(soloExitNum - markNum)
     : null;
   const soloGapBps = review.onchainMarkBase !== null && soloExitNum !== null
     ? review.inefficiencyGapBps ?? computeCeilBpsFromDecimals(review.onchainMarkBase, review.swapRealizableBase)
@@ -813,7 +814,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     exitNum !== null && review.onchainMarkBase !== null
       ? (unwindMode === "solo" || jointUnavailable) && review.inefficiencyGapBase !== null
         ? review.inefficiencyGapBase
-        : (exitNum - markNum).toFixed(2)
+        : preciseStr(exitNum - markNum)
       : null;
   const activeGapBps: number | null =
     exitNum !== null && markNum > 0
@@ -926,7 +927,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     if (verdict.code === "exit_incomplete") cautionReasons.push(t("review.caution.exitIncomplete"));
     if (review.absoluteValueBase >= RISK_THRESHOLDS.highValueBase) {
       cautionReasons.push(
-        `${t("review.caution.highValue")} (${formatDecimalString(review.absoluteValueBase.toFixed(2), { locale })} ${ccy})`,
+        `${t("review.caution.highValue")} (${formatDecimalString(preciseStr(review.absoluteValueBase), { locale })} ${ccy})`,
       );
     }
   }
@@ -958,30 +959,30 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     label: bridgeLabelFor(step),
     delta: step.deltaBase,
     tone: "cost",
-    value: <Amount value={step.deltaBase.toFixed(2)} signed className="type-body-sm" />,
+    value: <Amount value={preciseStr(step.deltaBase)} signed className="type-body-sm" />,
   }));
   if (review.onchainMarkBase !== null && review.swapRealizableBase !== null) {
     const attributed = markNum + costSteps.reduce((acc, s) => acc + s.deltaBase, 0);
     const residual = Number(review.swapRealizableBase) - attributed;
-    if (Math.abs(residual) >= 0.01) {
+    if (Math.abs(residual) >= 1e-6) {
       waterfallSteps.push({
         id: "residual",
         label: t("review.bridge.residual"),
         delta: residual,
         tone: "residual",
-        value: <Amount value={residual.toFixed(2)} signed className="type-body-sm" />,
+        value: <Amount value={preciseStr(residual)} signed className="type-body-sm" />,
       });
     }
   }
-  if (unwindMode === "joint" && Math.abs(jointDelta) >= 0.01) {
+  if (unwindMode === "joint" && Math.abs(jointDelta) >= 1e-6) {
     waterfallSteps.push({
       id: "joint-netting",
       label: t("review.bridge.jointNetting"),
-      note: `${t("review.bridge.jointNettingNote")} ${formatDecimalString(jointDelta.toFixed(2), { locale, signed: true })} ${ccy}`,
+      note: `${t("review.bridge.jointNettingNote")} ${formatDecimalString(preciseStr(jointDelta), { locale, signed: true })} ${ccy}`,
       delta: jointDelta,
       tone: jointDelta > 0 ? "gain" : "cost",
       testId: "bridge-joint-netting-row",
-      value: <Amount value={jointDelta.toFixed(2)} signed className="type-body-sm" />,
+      value: <Amount value={preciseStr(jointDelta)} signed className="type-body-sm" />,
     });
   }
 
@@ -2508,7 +2509,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                                 onBlur={() => setFocusedSankeyNode(null)}
                                 className="viz-flow-node"
                                 role="img"
-                                aria-label={`${nodeLabel(n.id, n.label)} · ${formatDecimalString(n.exitValue.toFixed(2), { locale })} ${ccy}`}
+                                aria-label={`${nodeLabel(n.id, n.label)} · ${formatDecimalString(preciseStr(n.exitValue), { locale })} ${ccy}`}
                                 tabIndex={0}
                               >
                                 <title>{nodeLabel(n.id, n.label)}</title>
@@ -2567,7 +2568,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                                   fontSize="13"
                                   fontWeight={isLeakage ? "500" : "400"}
                                 >
-                                  {formatDecimalString(n.exitValue.toFixed(2), { locale })} {ccy}
+                                  {formatDecimalString(preciseStr(n.exitValue), { locale })} {ccy}
                                 </text>
                               </g>
                             );

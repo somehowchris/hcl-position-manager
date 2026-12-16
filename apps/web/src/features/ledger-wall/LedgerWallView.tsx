@@ -461,11 +461,11 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
       (a, b) => SEVERITY_RANK[b.riskBand] - SEVERITY_RANK[a.riskBand],
     );
 
-    // Two largest outliers above the cap, stacked cleanly ABOVE their marks inside the 48px sky band.
+    // Keep single top outlier callout on narrow mobile widths (<480px) so labels never collide.
     const outliers = plotted
       .filter((r) => r.gapBps > RISK_THRESHOLDS.spreadCapBps)
       .sort((a, b) => b.gapBps - a.gapBps || b.exitBase - a.exitBase)
-      .slice(0, 2)
+      .slice(0, W < 480 ? 1 : 2)
       .map((r) => ({ row: r, cx: xFor(r.exitBase), cy: yFor(r.gapBps) }));
     const placed: { cx: number; ly: number }[] = [];
     const labels = outliers.map((o) => {
@@ -530,7 +530,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
 
   const { valuation } = result.data;
   const gapDetail = valuation.markBase !== null && valuation.exitBase !== null
-    ? `${formatDecimalString((Number(valuation.exitBase) - Number(valuation.markBase)).toFixed(2), { locale, signed: true })} ${baseCurrency}`
+    ? `${formatDecimalString(Number((Number(valuation.exitBase) - Number(valuation.markBase)).toFixed(6)).toString(), { locale, signed: true })} ${baseCurrency}`
     : t("fleet.fig.gapUnassessed");
   const selectedPlotPoint = gapMap.ordered.find((point) => point.positionId === activeRow?.positionId);
   const pickPlotPoint = (event: React.MouseEvent<SVGSVGElement>) => {

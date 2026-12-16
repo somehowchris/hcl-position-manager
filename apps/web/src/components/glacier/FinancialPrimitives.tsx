@@ -46,7 +46,7 @@ export function Amount({
   value,
   denom,
   signed = false,
-  decimals = 2,
+  decimals,
   compact = false,
   outcome = "valued",
   prefixAtLeast = false,
@@ -104,7 +104,7 @@ export function Amount({
     : formatDecimalString(value, {
         locale,
         signed,
-        minimumFractionDigits: decimals,
+        minimumFractionDigits: decimals ?? 2,
         maximumFractionDigits: decimals,
         compact,
         prefixAtLeast: prefixAtLeast || outcome === "incomplete",

@@ -756,6 +756,9 @@ main:not(.workbench-canvas) .workbench-route-content {
   height: 100%;
   mask-image: linear-gradient(to bottom, currentColor 70%, transparent);
 }
+[data-scheme="dark"] .alpine-horizon svg {
+  mask-image: linear-gradient(to bottom, currentColor 42%, transparent 98%);
+}
 .alpine-horizon::before {
   position: absolute;
   z-index: 1;
@@ -772,6 +775,35 @@ main:not(.workbench-canvas) .workbench-route-content {
   block-size: clamp(8rem, 12.5vw, 12rem);
   margin-block-start: .75rem;
   background: linear-gradient(to bottom, var(--field) 0 40%, var(--canvas) 40% 100%);
+}
+[data-scheme="dark"] .viz-verdict-horizon {
+  background: linear-gradient(to bottom, var(--field) 0 38%, var(--tone-cobalt-bg) 64%, var(--canvas) 100%);
+}
+[data-scheme="dark"] .workbench-route-content {
+  border-block-start: 2px solid var(--field);
+}
+@media (max-width: 639px) {
+  .viz-verdict-content {
+    padding-block: .65rem 0;
+  }
+  .viz-verdict-content > * + * {
+    margin-block-start: .35rem;
+  }
+  .viz-verdict-horizon {
+    block-size: 5rem;
+    margin-block-start: .4rem;
+  }
+  .review-horizon-actions {
+    margin-block-start: .35rem;
+  }
+  .review-horizon-actions .review-horizon-action,
+  .review-horizon-link {
+    min-block-size: 2.5rem;
+    padding-block: .4rem;
+  }
+  .review-constellation-band {
+    padding-block: 0 5.5rem;
+  }
 }
 .viz-verdict[data-layout="panorama"] .review-horizon-action[data-glow="true"] {
   box-shadow: var(--glow-shadow);

@@ -834,7 +834,7 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
   const rawGap = unit.decimal(dv.inefficiency_gap_base);
   const inefficiencyGapBase = rawGap !== null
     ? rawGap === "0" ? "0" : "-" + rawGap.replace(/^[+-]/, "")
-    : onchainMarkBase !== null && swapRealizableBase !== null ? (exitNum - markNum).toFixed(2) : null;
+    : onchainMarkBase !== null && swapRealizableBase !== null ? Number((exitNum - markNum).toFixed(6)).toString() : null;
   const inefficiencyGapBps = nullableNum(dv.inefficiency_gap_bps);
 
   const slippageNum = Math.abs(Number(unit.decimal(fb.slippage_base) ?? "0"));
@@ -1182,43 +1182,72 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
 
   // Gas breakdown (supports BOTH *_base fields AND Rust wei fields proportioned to total_fee_base_raw!)
   const txGasUsed = numVal(gas.tx_gas_used ?? report.gas_used, 0);
+  const gasScaleDecimals = Math.min(unit.decimals ?? 6, 8);
+  const parseDecimalUnits = (decimalText: string, scale: number): bigint => {
+    const clean = decimalText.trim().replace(/^\+/, "");
+    if (!/^\d+(?:\.\d+)?$/.test(clean)) return 0n;
+    const [intPart = "0", fracPart = ""] = clean.split(".");
+    const fracPadded = fracPart.slice(0, scale).padEnd(scale, "0");
+    return BigInt(`${intPart}${fracPadded}`);
+  };
+  const toWeiBigInt = (rawVal: unknown, fallback = 0n): bigint => {
+    if (typeof rawVal === "string" && /^\d+$/.test(rawVal.trim())) return BigInt(rawVal.trim());
+    if (typeof rawVal === "number" && Number.isFinite(rawVal) && rawVal >= 0) {
+      return BigInt(Math.round(rawVal));
+    }
+    return fallback;
+  };
+  const formatScaledUnits = (units: bigint, scale: number): string => {
+    const raw = scaleRawToDecimalString(units.toString(), scale);
+    if (raw === "0") return "0.00";
+    if (!raw.includes(".")) return `${raw}.00`;
+    const [i, f = ""] = raw.split(".");
+    return f.length < 2 ? `${i}.${f.padEnd(2, "0")}` : raw;
+  };
+
   const gasLimit = numVal(gas.gas_limit, Math.max(txGasUsed, 21000));
   const totalFeeStr =
     unit.decimal(gas.total_fee_base_raw ?? gas.total_fee_base) ??
-    (gasFeeNum > 0 ? gasFeeNum.toFixed(2) : "0.00");
-  const totalFeeNum = Number(totalFeeStr) || 0;
+    (gasFeeNum > 0 ? Number(gasFeeNum.toFixed(gasScaleDecimals)).toString() : "0.00");
+  const totalFeeUnits = parseDecimalUnits(totalFeeStr, gasScaleDecimals);
 
   let execFee = unit.decimal(gas.execution_fee_base);
   let l1Fee = unit.decimal(gas.l1_data_fee_base);
   let opFee = unit.decimal(gas.operator_fee_base);
   let blobFee = unit.decimal(gas.blob_fee_base);
 
-  if (execFee === null && l1Fee === null && opFee === null && totalFeeNum > 0) {
-    const execWei = numVal(gas.execution_fee_wei, 0);
-    const l1Wei = numVal(gas.l1_data_fee_wei, 0);
-    const opWei = numVal(gas.operator_fee_wei, 0);
-    const blobWei = numVal(gas.blob_fee_wei, 0);
-    const totalWei = numVal(
+  if (execFee === null && l1Fee === null && opFee === null && totalFeeUnits > 0n) {
+    const execWei = toWeiBigInt(gas.execution_fee_wei, 0n);
+    const l1Wei = toWeiBigInt(gas.l1_data_fee_wei, 0n);
+    const opWei = toWeiBigInt(gas.operator_fee_wei, 0n);
+    const blobWei = toWeiBigInt(gas.blob_fee_wei, 0n);
+    const totalWei = toWeiBigInt(
       gas.total_native_fee_wei,
       execWei + l1Wei + opWei + blobWei,
     );
 
-    if (totalWei > 0) {
-      const execCents = Math.round((execWei / totalWei) * totalFeeNum * 100);
-      const opCents = Math.round((opWei / totalWei) * totalFeeNum * 100);
-      const blobCents = Math.round((blobWei / totalWei) * totalFeeNum * 100);
-      const totalCents = Math.round(totalFeeNum * 100);
-      const l1Cents =
-        l1Wei > 0
-          ? Math.max(0, totalCents - execCents - opCents - blobCents)
-          : 0;
-      const finalExecCents =
-        l1Wei > 0 ? execCents : Math.max(0, totalCents - opCents - blobCents);
+    if (totalWei > 0n) {
+      const mulDivRound = (part: bigint) => (part * totalFeeUnits + totalWei / 2n) / totalWei;
+      const execUnits = mulDivRound(execWei);
+      const opUnits = mulDivRound(opWei);
+      const blobUnits = mulDivRound(blobWei);
+      const l1Units =
+        l1Wei > 0n
+          ? totalFeeUnits > execUnits + opUnits + blobUnits
+            ? totalFeeUnits - execUnits - opUnits - blobUnits
+            : 0n
+          : 0n;
+      const finalExecUnits =
+        l1Wei > 0n
+          ? execUnits
+          : totalFeeUnits > opUnits + blobUnits
+            ? totalFeeUnits - opUnits - blobUnits
+            : 0n;
 
-      execFee = (finalExecCents / 100).toFixed(2);
-      l1Fee = (l1Cents / 100).toFixed(2);
-      opFee = (opCents / 100).toFixed(2);
-      blobFee = (blobCents / 100).toFixed(2);
+      execFee = formatScaledUnits(finalExecUnits, gasScaleDecimals);
+      l1Fee = formatScaledUnits(l1Units, gasScaleDecimals);
+      opFee = formatScaledUnits(opUnits, gasScaleDecimals);
+      blobFee = formatScaledUnits(blobUnits, gasScaleDecimals);
     }
   }
 
@@ -1507,12 +1536,28 @@ function flattenStrataToFleet(nodes: readonly StrataNodeData[]): FleetPositionRo
   return out;
 }
 
+function collectOwnedDenominations(nodes: readonly StrataNodeData[]): Set<string> {
+  const denoms = new Set<string>();
+  const walk = (list: readonly StrataNodeData[]) => {
+    for (const node of list) {
+      if (!node.isLookThroughOnly) denoms.add(node.baseCurrency);
+      walk(node.children);
+    }
+  };
+  walk(nodes);
+  return denoms;
+}
+
 function normalizePortfolioValuation(
   raw: unknown,
   rows: readonly FleetPositionRow[],
   unit: ReturnType<typeof baseUnit>,
+  ownedDenoms: ReadonlySet<string>,
 ): PortfolioValuation {
   const reported = asRec(raw);
+  const mixedDenomination =
+    ownedDenoms.size > 1 ||
+    (ownedDenoms.size === 1 && !ownedDenoms.has(unit.symbol));
   const total = (field: "markBase" | "exitBase", wireKey: string, outcomeKey: string) => {
     if (rows.length === 0 || rows.some((row) => row[field] == null)) return null;
     if (reported) {
@@ -1520,7 +1565,11 @@ function normalizePortfolioValuation(
         ? unit.decimal(reported[wireKey])
         : null;
     }
-    return rows.reduce((sum, row) => sum + (row[field] ?? 0), 0).toFixed(2);
+    if (unit.decimals === null || mixedDenomination) return null;
+    const sum = rows.reduce((acc, row) => acc + (row[field] ?? 0), 0);
+    const scale = Math.min(unit.decimals, 6);
+    const text = Number(sum.toFixed(scale)).toString();
+    return text.includes(".") ? text : `${text}.00`;
   };
   const markBase = total("markBase", "onchain_mark_base", "mark_outcome");
   const exitBase = total("exitBase", "swap_realizable_base", "unwind_outcome");
@@ -1570,7 +1619,12 @@ export function normalizePortfolioResponse(raw: unknown): PortfolioData {
     baseCurrency: unit.symbol,
     completeness: strVal(rec.completeness, "complete"),
     blockRefs,
-    valuation: normalizePortfolioValuation(rec.total_dual_valuation, fleetRows, unit),
+    valuation: normalizePortfolioValuation(
+      rec.total_dual_valuation,
+      fleetRows,
+      unit,
+      collectOwnedDenominations(strataTree),
+    ),
     strataTree,
     fleetRows,
   };

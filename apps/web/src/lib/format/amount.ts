@@ -52,6 +52,13 @@ export interface FormatDecimalOptions {
   prefixAtLeast?: boolean;
 }
 
+function countSignificantFractionDigits(trimmed: string): number {
+  const dotIdx = trimmed.indexOf(".");
+  if (dotIdx < 0) return 0;
+  const frac = trimmed.slice(dotIdx + 1).replace(/0+$/, "");
+  return frac.length;
+}
+
 export function formatDecimalString(
   decimalStr: string,
   options: FormatDecimalOptions,
@@ -60,7 +67,7 @@ export function formatDecimalString(
     locale,
     signed = false,
     minimumFractionDigits = 2,
-    maximumFractionDigits = 2,
+    maximumFractionDigits,
     compact = false,
     prefixAtLeast = false,
   } = options;
@@ -75,15 +82,23 @@ export function formatDecimalString(
   const isZero = numericVal === 0;
   const normalizedZero = isZero ? 0 : numericVal;
 
+  const sigFrac = countSignificantFractionDigits(trimmed);
+  const resolvedMaxFrac =
+    maximumFractionDigits !== undefined
+      ? Math.max(minimumFractionDigits, maximumFractionDigits)
+      : Math.min(6, Math.max(minimumFractionDigits, sigFrac));
+
   const absVal = Math.abs(normalizedZero);
-  if (absVal > 0 && absVal < 0.0001 && maximumFractionDigits <= 4 && !compact) {
+  const smallThreshold = resolvedMaxFrac <= 4 ? 0.0001 : 10 ** -resolvedMaxFrac;
+  if (absVal > 0 && absVal < smallThreshold && !compact) {
     const signPrefix = normalizedZero < 0 ? UNICODE_MINUS : signed ? "+" : "";
-    return `${prefixAtLeast ? "≥ " : ""}${signPrefix}<0.0001`;
+    const thresholdText = resolvedMaxFrac <= 4 ? "<0.0001" : `<0.${"0".repeat(resolvedMaxFrac - 1)}1`;
+    return `${prefixAtLeast ? "≥ " : ""}${signPrefix}${thresholdText}`;
   }
 
   const nf = new Intl.NumberFormat(intlLocaleFor(locale), {
     minimumFractionDigits: compact ? 2 : minimumFractionDigits,
-    maximumFractionDigits: compact ? 2 : maximumFractionDigits,
+    maximumFractionDigits: compact ? 2 : resolvedMaxFrac,
     signDisplay: signed ? "exceptZero" : "negative",
     notation: compact ? "compact" : "standard",
   });
