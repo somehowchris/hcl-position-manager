@@ -1,0 +1,29 @@
+.ex .ex-review { max-width: 48rem; margin: 2rem auto; }
+.ex .ex-workflow { padding: 1rem 0; border-bottom: var(--rule-ex); background: var(--canvas); }
+.ex .ex-trace[data-design=B] .ex-workflow { position: sticky; top: 0; z-index: 1; }
+.ex .ex-trace[data-design=B] :is(button, [tabindex], summary) { scroll-margin-top: 6rem; }
+.ex .ex-trace .ex-split, .ex .ex-compact { margin-top: 1rem; }
+.ex .ex-compact { display: grid; grid-template-columns: 1fr 1fr; align-items: start; gap: 1rem; }
+.ex .ex-compact section { border-top: 2px solid var(--brand); }
+.ex .ex-waterfall li {
+  display: grid; grid-template-columns: 3ch 7rem 6rem minmax(6rem,1fr) 7rem; gap: .75rem; align-items: center;
+  padding: .875rem 0; border-top: var(--rule-ex); font-size: .8125rem;
+}
+.ex .ex-waterfall li > div { display: grid; grid-template-columns: repeat(6,1fr); height: .625rem; background: var(--well); }
+.ex .ex-waterfall li > div span { background: var(--tone-slate-solid); }
+.ex .ex-waterfall li[data-current=true] > div span { background: var(--brand); }
+.ex .ex-waterfall li:nth-child(n+5) > div span { background: var(--well); border: 1px dashed var(--line-control); }
+.ex .ex-waterfall li > span:last-child { text-align: right; }
+@media (width < 72rem) {
+  .ex .ex-waterfall li { grid-template-columns: 3ch 1fr 1fr; gap: .5rem; }
+  .ex .ex-waterfall li > div { grid-column: span 2; }
+}
+@media (width < 48rem) {
+  .ex .ex-compact { grid-template-columns: 1fr; }
+  .ex .ex-workflow .ex-group, .ex [role=tablist] { gap: .375rem; }
+  .ex .ex-workflow .ex-group button, .ex [role=tab] { padding-inline: .5rem; font-size: .8125rem; }
+  .ex .ex-trace[data-design=B] .ex-workflow { position: static; }
+}
+@media (width < 48rem) {
+  .ex .ex-compact > section { order: -1; }
+}
