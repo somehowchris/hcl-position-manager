@@ -151,6 +151,7 @@ test.describe("Financial interactions", () => {
         await expect(chip).toHaveAttribute("aria-expanded", "true");
       } else if (option === "B") {
         await expect(page.locator(".fin-blocks")).toHaveText(address);
+        await expect(page.locator(".fin-recipient")).toContainText("Base · Unsigned preview · Nonce 42");
       } else {
         await expect(page.locator(".fin-full")).toHaveText(address);
         await expect(page.locator(".fin-network")).toContainText("Base · Chain 8453");
@@ -182,8 +183,13 @@ test.describe("Financial interactions", () => {
       const manual = page.getByLabel("Full address for manual copy");
       await expect(manual).toHaveValue(address);
       await expect(page.locator(".fin-full, .fin-blocks, .fin-chip")).toHaveCount(0);
-      await manual.focus();
-      expect(await manual.evaluate((el: HTMLTextAreaElement) => el.value.slice(el.selectionStart, el.selectionEnd))).toBe(address);
+      await expect(manual).toBeFocused();
+      await expect(manual).toHaveJSProperty("readOnly", true);
+      expect(await manual.evaluate((el: HTMLInputElement) => el.value.slice(el.selectionStart!, el.selectionEnd!))).toBe(address);
+      await page.keyboard.press("Shift+Tab");
+      await expect(copy).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(manual).toBeFocused();
       await audit(page, `Checksum-${option}-denied`);
     });
 
@@ -626,4 +632,24 @@ test.describe("Comparison and financial graphics", () => {
       await audit(page, `ProceedsBridge-${option}-forced`);
     });
   }
+});
+
+test("HistoryQuery A fits the recording on phones and the entire address focus ring at 200% zoom", async ({ page }) => {
+  await page.setViewportSize(phone);
+  await open(page, "HistoryQuery", "A");
+  await expect(page.getByRole("button", { name: "Run query" })).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole("region", { name: "Recorded sample" })).toBeInViewport({ ratio: 1 });
+  for (const button of await page.locator(".fin-record button").all()) await expect(button).toBeInViewport({ ratio: 1 });
+  await page.setViewportSize({ width: 720, height: 450 });
+  await open(page, "HistoryQuery", "A");
+  const address = page.getByLabel("Public address");
+  for (let i = 0; i < 5 && !await address.evaluate(node => node.matches(":focus")); i++) await page.keyboard.press("Tab");
+  await expect(address).toBeFocused();
+  await expect(address).toHaveCSS("outline-style", "solid");
+  expect(await address.evaluate(node => {
+    const style = getComputedStyle(node);
+    return node.getBoundingClientRect().bottom + parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+  })).toBeLessThan(430);
+  await expect(address).toBeInViewport({ ratio: 1 });
+  await runStrictAxeAudit(page);
 });

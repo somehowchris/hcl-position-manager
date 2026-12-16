@@ -746,6 +746,20 @@ test("ProtocolCatalog B keeps the pinned import and chain warning accessible wit
   await visit(page, "ProtocolCatalog", "B", "scheme:dark");
   const list = page.getByRole("list", { name: "Catalog results" });
   await expect(list.getByRole("button")).toHaveCount(40);
+  expect((await list.boundingBox())!.height).toBeGreaterThanOrEqual(200);
+  const draft = page.locator(".ex-draft");
+  await expect(draft).toContainText("Draft only — no execution binding");
+  await expect(draft).toContainText("Review locked until compiled & simulated");
+  await expect(draft.locator("strong")).toHaveCSS("font-weight", "650");
+  await expect(button(page, "Insert module")).toHaveAccessibleDescription(/Draft only.*Review locked/);
+  const gap = (await button(page, "Insert module").boundingBox())!.y - (await draft.boundingBox())!.y - (await draft.boundingBox())!.height;
+  expect(gap).toBeGreaterThanOrEqual(0);
+  expect(gap).toBeLessThanOrEqual(16);
+  const longest = list.getByRole("button").filter({ hasText: "archetype_lending_compound" });
+  const identifier = longest.locator(":scope > span").first();
+  await expect(identifier).toHaveCSS("overflow-wrap", "anywhere");
+  expect(await identifier.evaluate(el => el.scrollWidth <= el.clientWidth &&
+    el.getBoundingClientRect().height <= 2 * parseFloat(getComputedStyle(el).lineHeight))).toBe(true);
   await expect(list.locator('[tabindex="0"]')).toHaveCount(1);
   await expect(button(page, "Insert module")).toBeInViewport({ ratio: 1 });
   await expect(page.locator(".ex-snippet pre")).toBeHidden();
@@ -855,4 +869,28 @@ test("Score blocks compilation on unresolved source errors and jumps to diagnost
   await page.locator(".ex-source-status").getByRole("button", { name: /issue/ }).click();
   await expect(page.locator(".ex-problems")).toBeFocused();
   await audit(page, "Score-A-source-error");
+});
+
+test("StepInspector A puts the selected call, target, gas and guards above the phone fold", async ({ page }) => {
+  await page.setViewportSize(studioViewports[0]);
+  await visit(page, "StepInspector", "A");
+  const evidence = page.getByRole("complementary", { name: "Operation evidence" });
+  const steps = page.getByRole("list", { name: "Ordered steps" });
+  const fourth = steps.locator('[data-step="3"]');
+  await expect(fourth).toBeInViewport({ ratio: 1 });
+  expect((await steps.boundingBox())!.height).toBeLessThanOrEqual(56);
+  await expect(evidence.getByRole("heading", { name: "Decoded call" })).toBeInViewport({ ratio: 1 });
+  await expect(evidence.getByText("AcrossV3SpokePool.depositV3", { exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(fourth).toHaveAccessibleName(/04 Claim AERO/);
+  await fourth.click();
+  await expect(evidence).toBeFocused();
+  await expect(evidence).toContainText("Step 04 / 07");
+  for (const value of ["AerodromeCLGauge.getReward", "multicall3", "Gas · whole plan", "HpmPostConditionGuard.verifyAll"]) {
+    await expect(evidence.getByText(value, { exact: true })).toBeInViewport({ ratio: 1 });
+  }
+  await expect(evidence.locator(".ex-call")).toBeInViewport({ ratio: 1 });
+  await expect(evidence.locator(".ex-step-facts")).toContainText("4.82");
+  await audit(page, "StepInspector-A-claim-375");
+  await page.setViewportSize(studioViewports[1]);
+  expect((await evidence.boundingBox())!.width).toBeGreaterThanOrEqual(380);
 });

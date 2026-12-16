@@ -247,30 +247,35 @@ for (const option of options) {
   test("Sliver threshold and exact signs " + option, async ({ page }) => {
     await visit(page, "return-microbar", option);
     const vault = page.locator(".pf-return").filter({ hasText: "Vault yield" });
-    const track = vault.getByRole("img");
+    const track = vault.locator(".pf-track");
     const legend = page.locator(".pf-return-key");
     await expect(legend).toContainText(/Fixed zero.*2 px.*167 bp/);
-    expect((await legend.boundingBox())!.y).toBeLessThan((await page.getByRole("img").first().boundingBox())!.y);
+    expect((await legend.boundingBox())!.y).toBeLessThan((await page.locator(".pf-track").first().boundingBox())!.y);
     await expect(vault.locator(".pf-net-loss")).toHaveText("Net −774 bp");
     await expect(vault.locator(".pf-net-loss")).toHaveCSS("font-weight", "650");
     await expect(track).toHaveCSS("width", "120px");
-    await expect(track).toHaveAccessibleName("Costs −2010 bp, Earned +1070 bp, Incentives +166 bp");
+    await expect(page.locator(".pf-returns").getByRole("img")).toHaveCount(0);
+    await expect(page.locator('.pf-track[aria-hidden=true]')).toHaveCount(5);
+    const tree = await vault.ariaSnapshot();
+    for (const amount of ["−2010 bp", "+1070 bp", "+166 bp"]) expect(tree.split(amount)).toHaveLength(2);
+    if (option === "b") expect(await track.evaluate(node => getComputedStyle(node).backgroundColor ===
+      getComputedStyle(node.parentElement!).backgroundColor)).toBe(true);
     await expect(vault).toContainText("+166 bp");
     await expect(track.locator("[data-part=incentive]")).toHaveCount(0);
-    await expect(page.locator(".pf-return").filter({ hasText: "Staking" }).getByRole("img").locator("[data-part=cost]")).toHaveCount(0);
-    await expect(page.locator(".pf-return").filter({ hasText: "Lending" }).getByRole("img").locator("[data-part=earned]")).toHaveCount(0);
+    await expect(page.locator(".pf-return").filter({ hasText: "Staking" }).locator(".pf-track [data-part=cost]")).toHaveCount(0);
+    await expect(page.locator(".pf-return").filter({ hasText: "Lending" }).locator(".pf-track [data-part=earned]")).toHaveCount(0);
     await page.getByRole("combobox").selectOption("167");
     const box = await track.locator("[data-part=incentive]").boundingBox();
     expect(box!.width).toBeGreaterThanOrEqual(2);
-    await expect(track).toHaveAccessibleName(/\+167 bp/);
-    const idle = page.getByRole("img").last();
+    expect((await vault.ariaSnapshot()).split("+167 bp")).toHaveLength(2);
+    const idle = page.locator(".pf-track").last();
     await expect(idle.locator("i")).toHaveCount(0);
-    await expect(idle).toHaveAccessibleName("Costs 0 bp, Earned 0 bp, Incentives 0 bp");
+    await expect(page.locator(".pf-return").last().locator(".pf-amount bdi")).toHaveText(["0 bp", "0 bp", "0 bp"]);
     expect(await idle.evaluate(el => {
       const tick = getComputedStyle(el, "::before");
       return { width: tick.width, center: parseFloat(tick.left) + parseFloat(tick.width) / 2 };
     })).toEqual({ width: "4px", center: 60 });
-    await expect(page.getByRole("img").nth(3)).toHaveAccessibleName("Costs −1580 bp, Earned +166 bp, Incentives +430 bp");
+    await expect(page.locator(".pf-return").nth(3).locator(".pf-amount bdi")).toHaveText(["−1580 bp", "+166 bp", "+430 bp"]);
     await capture(page, "returns-boundary-167-" + option);
   });
 
@@ -575,4 +580,42 @@ test("Mobile ledger shows measured risk and scatter keeps precise figures", asyn
   await slider.press("End");
   await expect(slider.locator(".pf-pin text")).toHaveText("pos-520");
   await expect(page.getByLabel("Selected point")).toContainText("pos-520");
+});
+
+test("Heartbeat C withdraws nominal telemetry immediately on client disconnect at 599 s", async ({ page, context }) => {
+  for (const viewport of studioViewports) {
+    await page.setViewportSize(viewport);
+    await visit(page, "heartbeat", "c");
+    const panel = page.locator(".pf-heartbeat");
+    await expect(panel).toHaveAttribute("data-elapsed", "599");
+    await expect(panel).toContainText("Nominal");
+    await context.setOffline(true);
+    try {
+      await expect(panel.getByRole("alert")).toHaveText("Client offline — telemetry unverified (last observation may be stale)");
+      await expect(panel).not.toContainText("Nominal");
+      await expect(panel.getByRole("alert")).toBeInViewport({ ratio: 1 });
+    } finally {
+      await context.setOffline(false);
+    }
+    await expect(panel).toContainText("Nominal");
+    await expect(panel.getByRole("alert")).toHaveCount(0);
+  }
+  await page.addInitScript(() => Object.defineProperty(navigator, "onLine", { value: false }));
+  await visit(page, "heartbeat", "c");
+  await expect(page.getByRole("alert")).toContainText("Client offline");
+  await audit(page);
+});
+
+test("Heartbeat C keeps the active threshold still and focused at 720 × 450", async ({ page }) => {
+  await page.setViewportSize({ width: 720, height: 450 });
+  await visit(page, "heartbeat", "c");
+  for (const name of ["600 s", "86,400 s"]) {
+    const button = page.getByRole("button", { name, exact: true });
+    await button.focus();
+    const before = (await button.boundingBox())!.y;
+    await page.keyboard.press("Space");
+    await expect(button).toHaveAttribute("aria-pressed", "true");
+    await visibleFocus(button);
+    expect((await button.boundingBox())!.y).toBe(before);
+  }
 });

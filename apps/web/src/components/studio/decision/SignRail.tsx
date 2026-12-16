@@ -9,16 +9,16 @@ import { LockedStates, notices } from "./LockedStates";
 import { Ledger } from "./Verdict";
 
 function Evidence() {
-  const { lock, advisory, needsDigest } = useReview();
+  const { lock, advisory, needsDigest, option } = useReview();
   if (lock === "Hazard") return <Hazard />;
   return (
     <div className="d-stack">
       <LockedStates rail />
-      {!lock && <Ledger />}
+      {!lock && option !== "A" && <Ledger />}
       {advisory && !lock && <Caution />}
-      {needsDigest && !lock && <DigestConfirm />}
       <Binding />
       {(!lock || lock === "Guards") && <GuardEvidence />}
+      {needsDigest && !lock && <DigestConfirm />}
     </div>
   );
 }
@@ -44,17 +44,20 @@ export function SignRail({ controls }: { controls: ReactNode }) {
   );
   return (
     <div className={"d-rail-host d-rail-" + option}>
-      {/* The first tab stop is the preview. Its own grid row reserves space
-          even when the receipt or large text changes the height of the rail. */}
-      {option !== "B" && rail}
+      {option === "C" && rail}
       <div className="d-scroll">
         <div className="d-page d-stack">
-          <div className="d-between"><h1 className="studio-type-page">Review exit</h1><Pin /></div>
+          {option === "A" && !lock && controls}
+          <div className="d-between d-rail-heading">
+            <div className="d-between"><h1 className="studio-type-page">Review exit</h1><Pin /></div>
+            {option === "A" && !lock && <Ledger />}
+          </div>
           {option === "B" && rail}
           {option === "C" && !lock ? <Ledger /> : <Evidence />}
-          {controls}
+          {(option !== "A" || lock) && controls}
         </div>
       </div>
+      {option === "A" && rail}
       {option === "C" && <dialog className="d-sheet studio-e2" aria-labelledby={title} ref={dialog} onClose={() => setSheetOpen(false)}>
         <div className="d-stack">
           <div className="d-between">

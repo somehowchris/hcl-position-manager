@@ -191,19 +191,35 @@ for (const option of options) {
     const { Safe, EOA, "EIP-712": typed, Passkey } = walletVerification;
     const fields = {
       Safe: [Safe.safe_tx_hash, target, Safe.nonce, Safe.operation_label],
-      EOA: [target, EOA.nonce, EOA.value_display, EOA.method_label],
+      EOA: [target, EOA.nonce, EOA.value_display, EOA.method_label, ...(option === "C" ? [
+        studioFixtures.review.unsigned_tx_preview[0]!.data_hex,
+        "0xd627fd5a2a302699e0da4a53b4c4663f983b65ea21fd350b21024a9b262f0e87",
+      ] : [])],
       "EIP-712": [typed.domain_hash, typed.message_hash],
       Passkey: [Passkey.rp_id, challenge],
     };
     for (const [kind, values] of Object.entries(fields)) {
       await button(page, kind).click();
-      const wallet = page.locator(option === "A" ? ".ho-columns > section:first-child" : option === "B" ? ".ho-check" : ".ho-pair");
+      const wallet = page.locator(option === "A" ? ".ho-columns > section:first-child" : option === "B" ? ".ho-check" : ".ho-field-row[data-active=true] .ho-pair");
+      if (option === "C") {
+        const rows = page.locator(".ho-field-row");
+        await expect(rows).toHaveCount(values.length);
+        if (kind === "Safe") await expect(rows.locator("button")).toHaveText(["safeTxHash", "Target", "Nonce", "Operation"]);
+        if (kind === "EOA") await expect(rows.locator("button")).toHaveText([
+          "Target", "Nonce", "Value", "Method", "Calldata", "EIP-1559 signing hash",
+        ]);
+        for (const [i, value] of values.entries()) {
+          const pair = rows.nth(i).locator("dd");
+          await expect(pair).toHaveText([String(value), String(value)]);
+          for (const cell of await pair.all()) await expect(cell).toBeVisible();
+        }
+      }
       for (const [i, value] of values.entries()) {
         const row = option === "B" ? wallet.nth(i) : wallet;
         await expect(row).toContainText(String(value));
         await expect(row).not.toContainText(signingHandoff.approval_digest);
         if (option === "C") {
-          const heading = await page.locator(".ho-wallet section h2").innerText();
+          const heading = await page.locator(".ho-field-row[data-active=true] button").innerText();
           if (String(value).startsWith("0x")) {
             const codes = wallet.locator("code");
             for (const code of await codes.all()) await fullIdentifier(code, String(value));
@@ -262,7 +278,7 @@ for (const option of options) {
     }
     if (option === "C") {
       await button(page, "Challenge").click();
-      await fullIdentifier(page.locator(".ho-pair code").first(), challenge);
+      await fullIdentifier(page.locator(".ho-field-row[data-active=true] .ho-pair code").first(), challenge);
       await button(page, "Challenge matches").click();
       await button(page, "Relying party ID matches").click();
     }
@@ -504,3 +520,33 @@ if (process.env.STUDIO_CAPTURE_MATRIX === "1") {
     }
   }
 }
+
+test("LinkSAS A keeps the mismatch toggle stationary above both codes and the alert", async ({ page }) => {
+  await page.setViewportSize(desktop);
+  await open(page, "LinkSAS", "A");
+  const panels = page.locator(".ho-devices");
+  expect((await panels.boundingBox())!.width).toBeLessThanOrEqual(520);
+  await expect(panels).toHaveCSS("column-gap", "14px");
+  for (const viewport of [{ width: 720, height: 450 }, mobile]) {
+    await page.setViewportSize(viewport);
+    await page.emulateMedia({ forcedColors: viewport.width === 375 ? "active" : "none" });
+    await open(page, "LinkSAS", "A", "scheme:dark;contrast:more;cvd:plus");
+    const toggle = page.getByLabel("Show different codes");
+    await page.keyboard.press("Tab");
+    await focused(toggle);
+    const top = (await toggle.boundingBox())!.y;
+    expect(top).toBeLessThan((await panels.boundingBox())!.y);
+    for (const checked of [true, false]) {
+      await page.keyboard.press("Space");
+      await expect(toggle).toBeChecked({ checked });
+      await focused(toggle);
+      expect((await toggle.boundingBox())!.y).toBe(top);
+      if (checked) {
+        await expect(page.getByRole("alert")).toBeInViewport({ ratio: 1 });
+        const codes = (await panels.boundingBox())!;
+        expect((await page.getByRole("alert").boundingBox())!.y).toBeGreaterThanOrEqual(codes.y + codes.height);
+        await expect(button(page, "Codes match")).toBeDisabled();
+      }
+    }
+  }
+});

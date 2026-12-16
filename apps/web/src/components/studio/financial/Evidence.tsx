@@ -1,5 +1,5 @@
 import { toChecksumAddress } from "@/lib/evm/eip1559Hash";
-import { useId, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { truncateAddress, formatUtcTimestamp } from "@/lib/format/amount";
 import { Amount, BasisLabel, Inspector, Sheet, Switch } from "./Shared";
 import { block, clean, createStudioSpies, degraded, gas, mark, review, solo, type Candidate } from "./model";
@@ -100,23 +100,29 @@ export function Address({ option }: Candidate) {
   const details = useId();
   const expanded = open || preview;
   const verify = option === "C";
+  const fallback = useRef<HTMLInputElement>(null);
   const manual = feedback === "denied";
+  function selectAddress() {
+    fallback.current?.focus();
+    fallback.current?.select();
+  }
+  useLayoutEffect(() => {
+    if (manual) selectAddress();
+  }, [manual]);
   async function copy() {
     try {
       await (deny ? spies.clipboardDenied(destination) : spies.copy(destination));
       setFeedback("copied");
     } catch {
-      setFeedback("denied");
+      if (manual) selectAddress();
+      else setFeedback("denied");
     }
   }
   return <Sheet title="Destination" compact context={verify ? "Unsigned transaction" : <>Base · Chain {tx.chain_id}</>}>
     <div className="fin-tools"><h2 className="studio-type-title">Transaction recipient</h2><span className="fin-muted">EIP-55 checksum</span></div>
     <div className="fin-stack">
       <div className="fin-address fin-tools">
-        {manual ? <label className="fin-manual">Full address for manual copy
-          <textarea readOnly rows={2} value={destination} spellCheck={false} dir="ltr"
-            onFocus={e => e.currentTarget.select()} onClick={e => e.currentTarget.select()} />
-        </label> : option === "A" ?
+        {manual ? null : option === "A" ?
           <button type="button" className="fin-chip" aria-expanded={expanded}
             onPointerEnter={e => { if (e.pointerType === "mouse") setPreview(true); }}
             onPointerLeave={e => { if (!e.currentTarget.matches(":focus-visible")) setPreview(false); }}
@@ -124,8 +130,15 @@ export function Address({ option }: Candidate) {
             onKeyDown={e => { if (e.key === "Escape") { setOpen(false); setPreview(false); } }}
             onClick={() => { setOpen(!open); setPreview(false); }}>
             {expanded ? <Checksum /> : <span className="studio-type-code">{truncateAddress(destination)}</span>}
-          </button> : <Checksum blocks={option === "B"} />}
-        <button type="button" onClick={copy}>Copy address</button>
+          </button> : option === "B" ? <div className="fin-recipient">
+            <Checksum blocks />
+            <span className="fin-muted">Base · Unsigned preview · Nonce {tx.nonce}</span>
+          </div> : <Checksum />}
+        <button type="button" className="fin-primary" onClick={copy}>Copy address</button>
+        {manual && <label className="fin-manual">Full address for manual copy
+          <input ref={fallback} readOnly value={destination} spellCheck={false} dir="ltr"
+            onFocus={e => e.currentTarget.select()} onClick={e => e.currentTarget.select()} />
+        </label>}
       </div>
       <div role="status">{manual ? "Clipboard denied. Select the full address to copy manually." :
         feedback === "copied" ? "Copy simulated. Clipboard unchanged." : ""}</div>
@@ -143,7 +156,7 @@ export function Address({ option }: Candidate) {
         </dl>
       </>}
     </div>
-    <div className="fin-row fin-note">
+    <div className="fin-row fin-note fin-clipboard">
       <span>Studio clipboard</span>
       <Switch label="Clipboard simulation" values={["Allow", "Deny"]} value={deny ? "Deny" : "Allow"}
         onChange={value => { setDeny(value === "Deny"); setFeedback(null); }} />

@@ -47,10 +47,10 @@ export function HistoryQuery({ option }: Candidate) {
     setNotice("");
   }
   const form = <form className="fin-query" onSubmit={run}>
-    <div className="fin-tools">
+    {option !== "A" && <div className="fin-tools">
       <h2 className="studio-type-title">{guided && "1 · "}Wallet</h2>
       <button type="button" className="fin-link" onClick={() => edit(sample)}>Use sample query</button>
-    </div>
+    </div>}
     <label>Public address
       <textarea rows={2} required value={draft.wallet} placeholder="0x followed by 40 hex digits" autoComplete="off"
         spellCheck={false} onChange={e => edit({ wallet: e.currentTarget.value })}
@@ -77,12 +77,12 @@ export function HistoryQuery({ option }: Candidate) {
       </div>
     </details>
     <div className="fin-tools">
-      <span className="fin-muted">Offline preview · Only the sample query has recorded data.</span>
+      <span className="fin-muted">{option === "A" ? "Offline · Sample data only" : "Offline preview · Only the sample query has recorded data."}</span>
       <button className="fin-primary" type="submit">Run query</button>
     </div>
   </form>;
   return <Sheet title="Wallet history" context={coverage + " · sample"}>
-    <section className="fin-result" aria-label="Result provenance">
+    <section className="fin-result" data-option={option} aria-label="Result provenance">
       <h2 className="studio-type-title">Sample result</h2>
       <div className="fin-tools">
         <strong className="studio-type-figure">{coverage}</strong>
@@ -102,6 +102,7 @@ export function HistoryQuery({ option }: Candidate) {
           <strong>{draft.wallet || "No wallet entered"}</strong>
           <span className="fin-muted">{draft.chain} · {draft.method.replaceAll("_", " ")} · {draft.from.slice(0, 10)} → {draft.to.slice(0, 10)}</span>
         </div>}
+        {option === "A" && open && <button type="button" className="fin-link" onClick={() => edit(sample)}>Use sample query</button>}
         <button type="button" ref={editButton} aria-expanded={open} aria-haspopup={guided ? "dialog" : undefined}
           onClick={() => setOpen(!open)}>{open && !guided ? "Collapse" : "Edit query"}</button>
       </div>

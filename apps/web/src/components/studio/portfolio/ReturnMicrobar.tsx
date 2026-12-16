@@ -19,13 +19,12 @@ const signed = (value: number) => value === 0 ? "0" : (value < 0 ? "−" : "+") 
 function Bar({ sample }: { sample: typeof samples[number] }) {
   const amounts = { ...sample, cost: -sample.cost };
   const net = amounts.cost + sample.earned + sample.incentive;
-  const description = components.map(key => names[key] + " " + signed(amounts[key]) + " bp").join(", ");
   return <div className="pf-return">
     <div>
       <strong>{sample.label}</strong>
       <small className={net < 0 ? "pf-net-loss" : undefined}>Net <bdi dir="ltr">{signed(net)} bp</bdi></small>
     </div>
-    <div className="pf-track" role="img" aria-label={description}>
+    <div className="pf-track" aria-hidden="true">
       {components.filter(key => visible(sample[key])).map(key => {
         const offset = key === "incentive" && visible(sample.earned) ? pixels(sample.earned) : 0;
         return <i key={key} data-part={key} style={{

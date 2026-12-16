@@ -16,3 +16,44 @@
 .fin-query .fin-primary { margin-left: auto; }
 .fin-query textarea { overflow-wrap: anywhere; white-space: pre-wrap; }
 .fin-query label:has(textarea) { max-width: 100%; }
+
+.fin:has(.fin-result[data-option=A]) {
+  padding-block: clamp(.875rem, 3vh, 2rem);
+  .fin-heading { gap: .125rem 1rem; margin-bottom: .75rem; }
+  .fin-result { display: flex; align-items: baseline; flex-wrap: wrap; gap: .375rem 1rem; }
+  .fin-result > .fin-tools { flex: 1 1 auto; margin: 0; }
+  .fin-result > [role=status] { font-size: .8125rem; }
+  .fin-warning { width: 100%; margin: 0; padding: .25rem .75rem; align-items: center; }
+  .fin-query, .fin-editor { gap: .75rem; }
+  .fin-editor, .fin-record { margin-top: .75rem; padding-top: .5rem; }
+  .fin-query textarea { scroll-margin-block: 1.5rem; }
+  .fin-editor > .fin-tools { gap: .5rem; }
+  .fin-editor > .fin-tools h2 { margin-right: auto; }
+  .fin-query > .fin-tools:last-child span { flex-basis: 8rem; }
+  .fin-record .fin-note { padding-top: .5rem; }
+  .fin-ledger > div { min-height: 0; padding-block: .375rem; }
+  @media (width < 40rem) {
+    padding-block: .75rem;
+    font-size: .8125rem;
+    line-height: 1.125rem;
+    .fin-heading h1 { font-size: 1.5rem; line-height: 1.875rem; }
+    .fin-heading { margin-bottom: .5rem; }
+    .fin-heading > .fin-muted { margin-left: 2.875rem; }
+    .fin-paper { padding: .75rem; }
+    .fin-result .studio-type-figure { font-size: 1rem; line-height: 1.25rem; }
+    .fin-result > .fin-tools { flex-basis: 100%; }
+    .fin-editor, .fin-record, .fin-record .fin-note { margin-top: .5rem; padding-top: .375rem; }
+    .fin-query, .fin-editor { gap: .5rem; }
+    .fin-query label { gap: .25rem; }
+    .fin-editor > .fin-tools button { font-size: .8125rem; padding-inline: .5rem; }
+    .fin-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }
+    .fin-window .fin-fields { grid-template-columns: 1fr; }
+    .fin-window summary { padding-block: .5rem; }
+    .fin-window summary span { margin-top: .125rem; }
+    .fin-ledger > div { gap: .125rem .5rem; padding-block: .25rem; }
+    .fin-ledger dd { text-align: start; margin-left: 0; text-wrap: balance; }
+    .fin-warning { padding: .375rem .625rem 0; }
+    .fin-warning summary { display: list-item; padding-block: .5rem; }
+    .fin-record button { font-size: .8125rem; }
+  }
+}

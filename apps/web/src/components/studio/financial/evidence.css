@@ -27,7 +27,20 @@
 .fin-network { border-top: var(--seam); padding-top: 1rem; justify-content: flex-end; gap: 1rem; }
 .fin .fin-network button { padding-inline: .625rem; }
 .fin-manual { display: grid; flex: 1 1 22rem; gap: .5rem; min-width: 0; }
-.fin .fin-manual textarea { overflow-wrap: anywhere; }
+.fin-recipient { font-size: .8125rem; }
+.fin-recipient .fin-blocks { margin-bottom: .5rem; }
+.fin-clipboard { font-size: .8125rem; justify-content: space-between; }
+.fin .fin-clipboard .fin-switch button[aria-pressed=true] {
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--line-control);
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
+.fin .fin-manual input {
+  padding-inline: .25rem;
+  font: 400 clamp(.625rem, 3.7cqi, .875rem)/1.25rem var(--font-mono);
+}
 @container (width >= 36rem) {
   .fin-half:nth-child(2) { padding-left: 0; }
 }

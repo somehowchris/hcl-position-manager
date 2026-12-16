@@ -21,12 +21,13 @@ export function LinkSAS({ option }: Candidate) {
   ] as const;
 
   return (
-    <Desk section="Pairing" width={option === "A" ? "wide" : "medium"} controls={
-      <label className="ho-inline"><input type="checkbox" checked={changed}
-        onChange={event => { setChanged(event.target.checked); setDecision("waiting"); }} />Show different codes</label>
-    }>
+    <Desk section="Pairing">
       <article className="ho-paper ho-stack ho-link" data-option={option}>
-        <div className="ho-kicker">HPM Link / Pairing SAS</div>
+        <div className="ho-between ho-link-tools">
+          <div className="ho-kicker">HPM Link / Pairing SAS</div>
+          <label className="ho-inline"><input type="checkbox" checked={changed}
+            onChange={event => { setChanged(event.target.checked); setDecision("waiting"); }} />Show different codes</label>
+        </div>
         <h1 className="studio-type-page">Compare all six characters</h1>
         <p>Check the short authentication string (SAS) on both screens.</p>
         {option === "C" ? (

@@ -218,12 +218,17 @@ for (const viewport of studioViewports) {
               expect(new Set(shapes).size).toBe(8);
               const selected = page.getByRole("button", { pressed: true });
               await expect(selected).toHaveText("Demo running");
+              const critical = button("Critical anomaly");
+              const tone = await critical.locator("span").evaluate(el => getComputedStyle(el).color);
+              await critical.click();
               if (option === "A") {
-                await expect(selected).toHaveCSS("border-left-width", "7px");
-                await expect(selected.locator("span")).toHaveCSS("font-size", "16px");
-                await expect(selected).not.toHaveCSS("background-color", await button("Critical anomaly").evaluate((el) => getComputedStyle(el).backgroundColor));
+                await expect(page.locator(".fd-tier h2")).toHaveText(["Blocking / Attention", "Active / Verified", "Neutral / Standby"]);
+                await expect(critical.locator("span")).toHaveCSS("color", tone);
+                await expect(critical).toHaveCSS("border-color", tone);
+                await expect(critical).toHaveCSS("border-left-width", "2px");
+                await expect(critical.locator("span")).toHaveCSS("white-space", "nowrap");
+                expect(await critical.evaluate(el => getComputedStyle(el, "::before").borderLeftWidth)).toBe("4px");
               }
-              await button("Critical anomaly").click();
               await expect(selected).toHaveText("Critical anomaly");
               await expect(page.getByText(/Do not sign/)).toBeVisible();
               if (option === "C") {
@@ -378,11 +383,19 @@ for (const viewport of studioViewports) {
               await expect(dialog).toBeHidden();
               await expect(page.getByRole("heading", { name: "Review" })).toBeVisible();
               await expect(page.getByRole("main").getByText(/Export locked/)).toBeVisible();
-              await expect(button(/Commands/)).toBeFocused();
+              await expect(page.getByRole("heading", { name: "Review", exact: true })).toBeFocused();
               await page.keyboard.press("Control+k");
               await search.fill("strategy");
               await page.keyboard.press("Enter");
               await expect(button("Compile")).toBeVisible();
+              const score = page.getByRole("heading", { name: "Score", exact: true });
+              await expect(score).toBeFocused();
+              await page.keyboard.press("Control+k");
+              await search.fill("Score");
+              await page.getByRole("option").click();
+              await expect(score).toBeFocused();
+              await page.keyboard.press("Control+k");
+              await page.keyboard.press("Escape");
               await expect(button(/Commands/)).toBeFocused();
               break;
             }

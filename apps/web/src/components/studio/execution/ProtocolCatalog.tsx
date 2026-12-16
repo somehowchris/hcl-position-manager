@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent } from "react";
+import { useId, useRef, useState, type KeyboardEvent } from "react";
 import type { ProtocolModuleEntry } from "@/lib/api/types";
 import { studioFixtures } from "../../../../stories/studio/shared/studioFixtures";
 import { Flag, type Candidate } from "./Frame";
@@ -24,6 +24,7 @@ function bindings(entry: ProtocolModuleEntry) {
 
 type Props = Candidate & { chain: string; source: string; insert: (snippet: string) => void };
 export function ProtocolCatalog({ option, chain, source, insert }: Props) {
+  const draftId = useId();
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("");
   const [compatible, setCompatible] = useState(false);
@@ -78,7 +79,14 @@ export function ProtocolCatalog({ option, chain, source, insert }: Props) {
         <pre>{snippet}</pre>
       </details>
       {reason && <p>{reason}</p>}
+      {option === "B" && (
+        <div className="ex-draft" id={draftId}>
+          <strong>Draft only — no execution binding</strong>
+          <span>Review locked until compiled &amp; simulated</span>
+        </div>
+      )}
       <button
+        aria-describedby={option === "B" ? draftId : undefined}
         className="ex-primary"
         disabled={!!reason}
         onClick={() => {
@@ -127,7 +135,9 @@ export function ProtocolCatalog({ option, chain, source, insert }: Props) {
                 aria-pressed={m.id === current?.id}
                 onClick={() => setChoice(m.id)}
               >
-                <span>{m.id}</span>
+                <span>{option === "B" ? m.id.split("_").map((part, i) => (
+                  <span key={i}>{i > 0 && <>_<wbr /></>}{part}</span>
+                )) : m.id}</span>
                 {option === "B" && (
                   <>
                     <span>v{m.version}</span>

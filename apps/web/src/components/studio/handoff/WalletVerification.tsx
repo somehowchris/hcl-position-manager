@@ -1,12 +1,12 @@
 import { useState } from "react";
-import { firstTx, fullPrompts, mismatchedPrompt, type Candidate } from "./model";
+import { firstTx, fullPrompts, mismatchedPrompt, transactions, type Candidate } from "./model";
 import { Binding, Desk, Icon, Identifier, Ledger, Plan, PlanIdentifiers, useDecisionFocus } from "./parts";
 
 type Kind = keyof typeof fullPrompts;
 type Prompt = typeof fullPrompts[Kind];
 type Field = readonly [string, string | number];
 
-function fields(wallet: Prompt): Field[] {
+function fields(wallet: Prompt, option: Candidate["option"]): Field[] {
   switch (wallet.wallet_kind) {
     case "Safe": return [
       ["safeTxHash", wallet.safe_tx_hash], ["Target", wallet.target],
@@ -14,6 +14,10 @@ function fields(wallet: Prompt): Field[] {
     ];
     case "EOA": return [
       ["Target", wallet.target], ["Nonce", wallet.nonce], ["Value", wallet.value_display], ["Method", wallet.method_label],
+      ...(option === "C" ? [
+        ["Calldata", firstTx.data_hex],
+        ["EIP-1559 signing hash", wallet.nonce === firstTx.nonce ? firstTx.signingHash : transactions[1].signingHash],
+      ] as const : []),
     ];
     case "EIP-712": return [["Domain hash", wallet.domain_hash], ["Message hash", wallet.message_hash]];
     case "Passkey": return [["Relying party ID", wallet.rp_id], ["Challenge", wallet.challenge]];
@@ -33,8 +37,8 @@ const altered: Record<Kind, Prompt> = {
 };
 
 function Comparison({ option, kind, changed }: Candidate & { kind: Kind; changed: boolean }) {
-  const expected = fields(fullPrompts[kind]);
-  const prompt = fields(changed ? altered[kind] : fullPrompts[kind]);
+  const expected = fields(fullPrompts[kind], option);
+  const prompt = fields(changed ? altered[kind] : fullPrompts[kind], option);
   const difference = prompt.findIndex(([key, value], i) => key !== expected[i]?.[0] || value !== expected[i]?.[1]);
   const [checked, setChecked] = useState<string[]>([]);
   const [step, setStep] = useState(0);
@@ -105,24 +109,24 @@ function Comparison({ option, kind, changed }: Candidate & { kind: Kind; changed
       )}
       {option === "C" && (
         <>
-          <div className="ho-fields" role="group" aria-label="Review fields">
-            {prompt.map(([label], i) => (
-              <button type="button" key={label} disabled={blocked && i !== difference}
-                aria-pressed={index === i} onClick={() => setStep(i)}>
-                {checked.includes(label) && <><Icon name="check" size={16} /><span className="sr-only">Reviewed </span></>}
-                {label}
-              </button>
-            ))}
-          </div>
-          <section className="ho-stack" aria-live="polite">
+          <section className="ho-review" aria-label="Review fields">
             <div className="ho-between">
-              <h2>{summary[0]}</h2>
-              <span className="ho-note">{checked.length} of {prompt.length} reviewed</span>
+              <h2>Compare wallet and plan</h2>
+              <span className="ho-note" aria-live="polite">{checked.length} of {prompt.length} reviewed</span>
             </div>
-            <div className="ho-pair">
-              <h3>What your wallet will show</h3>{promptValue(summary)}
-              <h3>Expected by HPM</h3>{promptValue(expected[index]!)}
-            </div>
+            {prompt.map(([label, value], i) => (
+              <div className="ho-field-row" key={label} data-active={index === i} data-mismatch={i === difference}>
+                <button type="button" disabled={blocked && i !== difference}
+                  aria-pressed={index === i} onClick={() => setStep(i)}>
+                  {checked.includes(label) && <><Icon name="check" size={16} /><span className="sr-only">Reviewed </span></>}
+                  {label}
+                </button>
+                <dl className="ho-pair">
+                  <dt>Wallet</dt><dd>{promptValue([label, value])}</dd>
+                  <dt>HPM</dt><dd>{promptValue(expected[i]!)}</dd>
+                </dl>
+              </div>
+            ))}
           </section>
           <details>
             <summary>HPM plan details</summary>

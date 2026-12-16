@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useId, useRef, useState } from "react";
 import { Action, Block, Icon, Ledger, Lock, Paper, type Option, type Specimen } from "./shared";
 import { DemoScore } from "./DemoScore";
 import "./shell.css";
@@ -23,7 +23,11 @@ const commands: Command[] = [
   { label: "Inspect exit costs", destination: "Review", group: "Plan actions", shortcut: "8", detail: "costs" },
 ];
 
-export function Launcher({ option, go }: { option: Option; go: (destination: Destination, detail?: Command["detail"]) => void }) {
+export function Launcher({ option, go, restoreOnCancel }: {
+  option: Option;
+  go: (destination: Destination, detail?: Command["detail"]) => void;
+  restoreOnCancel?: boolean;
+}) {
   const id = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const [query, setQuery] = useState("");
@@ -43,7 +47,10 @@ export function Launcher({ option, go }: { option: Option; go: (destination: Des
   function open() {
     setCursor(0);
     setQuery("");
-    dialog.current?.showModal();
+    if (dialog.current) {
+      dialog.current.returnValue = "";
+      dialog.current.showModal();
+    }
   }
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
@@ -61,7 +68,7 @@ export function Launcher({ option, go }: { option: Option; go: (destination: Des
 
   function choose(item: Command) {
     setRecent((prev) => [item.destination, ...prev.filter((d) => d !== item.destination)].slice(0, 3));
-    dialog.current?.close();
+    dialog.current?.close("navigate");
     go(item.destination, item.detail);
   }
   return (
@@ -70,8 +77,11 @@ export function Launcher({ option, go }: { option: Option; go: (destination: Des
         <Icon name="search" />Commands <kbd>{shortcutLabel}</kbd>
       </Action>
       <dialog ref={dialog} className={`fd-overlay studio-e2 fd-search${option === "C" ? " fd-sheet" : ""}`}
-        data-option={option} aria-label="Command palette" onClose={() => {
-          if (document.activeElement === document.body) document.getElementById(`${id}-launcher`)?.focus();
+        data-option={option} aria-label="Command palette" onClose={event => {
+          const cancelled = event.currentTarget.returnValue !== "navigate";
+          if (!event.currentTarget.open && (document.activeElement === document.body || (restoreOnCancel && cancelled))) {
+            document.getElementById(`${id}-launcher`)?.focus();
+          }
         }} onKeyDown={(event) => {
           if (option === "C" && event.altKey) {
             const item = results.find((c) => c.shortcut === event.key);
@@ -125,17 +135,20 @@ export function Launcher({ option, go }: { option: Option; go: (destination: Des
 }
 
 export function CommandPalette({ option, sample }: Specimen) {
-  const [location, setLocation] = useState<Destination>("Fleet");
-  const [detail, setDetail] = useState<Command["detail"]>();
-  function go(next: Destination, view?: Command["detail"]) {
-    setLocation(next);
-    setDetail(view);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [route, setRoute] = useState<Pick<Command, "destination" | "detail">>();
+  const { destination: location = "Fleet", detail } = route ?? {};
+  function go(destination: Destination, detail?: Command["detail"]) {
+    setRoute({ destination, detail });
   }
+  useLayoutEffect(() => {
+    if (route) heading.current?.focus();
+  }, [route]);
   return (
-    <Paper context="Workspace" tools={<Launcher option={option} go={go} />}>
+    <Paper context="Workspace" tools={<Launcher option={option} go={go} restoreOnCancel />}>
       <div className="fd-frame fd-command-page fd-stack">
         <div className="fd-split">
-          <h1 className="studio-type-page" aria-live="polite">{location}</h1>
+          <h1 ref={heading} tabIndex={-1} className="studio-type-page">{location}</h1>
           <Block sample={sample} />
         </div>
         {location === "Score" ? <DemoScore sample={sample} review={() => go("Review")} /> : (

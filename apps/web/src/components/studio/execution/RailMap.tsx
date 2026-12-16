@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { scaleRawToDecimalString } from "@/lib/format/amount";
 import { useGlowClaim } from "@/components/glacier/GlowProvider";
 import { Flag, Frame, Icon, num, type Candidate, type Option } from "./Frame";
 import { dependencies, labels, layout, schedules, type Edge, type Operation, type Plan } from "./topology";
@@ -127,7 +128,7 @@ function relation(edges: Edge[], idx: number, upstream: boolean) {
   return (upstream ? "Requires " : "Unlocks ") + names;
 }
 
-function Steps({ nodes, edges, selected, choose, live, option }: Surface) {
+function Steps({ nodes, edges, selected, choose, live, option, compact }: Surface & { compact: boolean }) {
   return (
     <ol aria-label="Ordered steps" className="ex-steps" data-design={option}>
       {nodes.map((n, index) => (
@@ -140,6 +141,7 @@ function Steps({ nodes, edges, selected, choose, live, option }: Surface) {
           )}
           <button
             data-step={n.idx}
+            aria-label={compact ? `${num(n.idx)} ${labels[n.idx]} · ${n.chain} · Wave ${n.wave}` : undefined}
             tabIndex={n.idx === selected ? 0 : -1}
             aria-pressed={selected === n.idx}
             onClick={() => choose(n.idx)}
@@ -176,16 +178,23 @@ function Steps({ nodes, edges, selected, choose, live, option }: Surface) {
 
 // The offline fixture contains a display call, not ABI-encoded calldata.
 // Only expand its flat, named fields and keep unfamiliar calls intact.
-function DecodedCall({ node }: { node: Operation }) {
+function DecodedCall({ node, methodFirst = false }: { node: Operation; methodFirst?: boolean }) {
   const fields = /^([\w.]+)(?:\{(.+)\})?\((.*)\)$/.exec(node.abi_call);
   const amounts = [
     ...node.token_in.map((token) => ({ label: "Input", token })),
     ...node.token_out.map((token) => ({ label: "Expected output", token })),
   ];
+  const method = (
+    <div>
+      <dt>Method</dt>
+      <dd><code>{fields?.[1] ?? (node.abi_call || "Unavailable")}</code></dd>
+    </div>
+  );
   return (
     <section className="ex-call">
       <h3>Decoded call</h3>
       <dl className="ex-ledger">
+        {methodFirst && method}
         {amounts.map(({ label, token }) => (
           <div key={label + token.asset}>
             <dt>{label}</dt>
@@ -194,12 +203,7 @@ function DecodedCall({ node }: { node: Operation }) {
             </dd>
           </div>
         ))}
-        <div>
-          <dt>Method</dt>
-          <dd>
-            <code>{fields?.[1] ?? (node.abi_call || "Unavailable")}</code>
-          </dd>
-        </div>
+        {!methodFirst && method}
         {fields
           ?.slice(2)
           .filter(Boolean)
@@ -220,7 +224,7 @@ function DecodedCall({ node }: { node: Operation }) {
   );
 }
 
-function Evidence({ plan, selected, choose, option }: Selection & Candidate) {
+function Evidence({ plan, selected, choose, option, panel }: Selection & Candidate & { panel?: React.Ref<HTMLElement> }) {
   const node = plan.dag.nodes[selected]!;
   const bundle = plan.dag.atomic_bundles.find((b) => b.bundle_id === node.bundle_id)!;
   const boundary = plan.dag.async_boundaries[0]!;
@@ -231,7 +235,7 @@ function Evidence({ plan, selected, choose, option }: Selection & Candidate) {
       (sim) => sim.bundle_id === bundle.bundle_id && sim.execution_id === bundle.execution_id && sim.passed,
     );
   return (
-    <aside aria-label="Operation evidence" className="ex-paper ex-evidence" data-inspector={option}>
+    <aside ref={panel} tabIndex={option === "A" ? -1 : undefined} aria-label="Operation evidence" className="ex-paper ex-evidence" data-inspector={option}>
       <header className="ex-field">
         <span className="ex-cap">
           Step {num(selected)} / {num(plan.dag.nodes.length - 1)} · {node.chain} · Wave {bundle.wave}
@@ -259,6 +263,17 @@ function Evidence({ plan, selected, choose, option }: Selection & Candidate) {
             ))}
           </div>
         )}
+        {option === "A" && (
+          <dl className="ex-ledger ex-step-facts">
+            <div><dt>Bundle target</dt><dd>{bundle.target}</dd></div>
+            <div>
+              <dt>Gas · whole plan</dt>
+              <dd><bdi dir="ltr">{scaleRawToDecimalString(plan.dual_valuation_preview.friction_breakdown.gas_cost_base, 6)} USDC</bdi></dd>
+            </div>
+            <div><dt>Terminal guards</dt><dd>{plan.dag.nodes.at(-1)?.abi_call.split("(")[0]}</dd></div>
+          </dl>
+        )}
+        {option === "A" && <DecodedCall node={node} methodFirst />}
         <dl className="ex-ledger ex-route-context">
           <div>
             <dt>Requires</dt>
@@ -272,10 +287,10 @@ function Evidence({ plan, selected, choose, option }: Selection & Candidate) {
             <dt>
               Atomic {num(bundle.bundle_id - 1)} · Wave {node.wave}
             </dt>
-            <dd>{node.wave ? "Awaiting settlement and new simulation" : bundle.target}</dd>
+            <dd>{node.wave ? "Awaiting settlement and new simulation" : option === "A" ? node.chain : bundle.target}</dd>
           </div>
         </dl>
-        <DecodedCall node={node} />
+        {option !== "A" && <DecodedCall node={node} />}
         <details>
           <summary>Bridge timing and terminal guards</summary>
           <p>
@@ -406,7 +421,19 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
   const [showSheet, setShowSheet] = useState(family === "StepInspector" && option === "C");
   const canvas = useRef<HTMLDivElement>(null);
   const back = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLElement>(null);
   const inspector = family === "StepInspector" ? option : null;
+  const [compact, setCompact] = useState(() => inspector === "A" && window.matchMedia("(width < 48rem)").matches);
+  useEffect(() => {
+    if (inspector !== "A") return;
+    const mobile = window.matchMedia("(width < 48rem)");
+    const switchToSteps = () => {
+      setCompact(mobile.matches);
+      if (mobile.matches) setDisplay("Steps");
+    };
+    mobile.addEventListener("change", switchToSteps);
+    return () => mobile.removeEventListener("change", switchToSteps);
+  }, [inspector]);
   const nodes = plan.dag.nodes.filter((n) => !chain || n.chain === chain);
   const edges = dependencies(plan);
   function filter(value: string) {
@@ -471,7 +498,15 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
   const surface: Surface = {
     plan,
     selected,
-    choose: setSelected,
+    choose: (idx) => {
+      setSelected(idx);
+      if (compact) {
+        requestAnimationFrame(() => {
+          panel.current?.focus({ preventScroll: true });
+          panel.current?.scrollIntoView({ block: "start" });
+        });
+      }
+    },
     nodes,
     edges,
     zoom,
@@ -528,7 +563,7 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
         </section>
       ) : (
         <>
-          <div onKeyDown={navigate}>
+          <div onKeyDown={navigate} className={inspector === "A" ? "ex-inspector" : undefined}>
             <RailToolbar
               option={family === "RailToolbar" ? option : "A"}
               display={display}
@@ -544,7 +579,7 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
             />
             <div className={inspector === "A" ? "ex-split" : ""}>
               <div ref={canvas}>
-                {display === "Map" ? <MapCanvas {...surface} /> : <Steps {...surface} />}
+                {display === "Map" ? <MapCanvas {...surface} /> : <Steps {...surface} compact={compact} />}
                 <div className="ex-line ex-strip">
                   <div>
                     <span className="ex-cap">
@@ -570,7 +605,7 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
                   )}
                 </div>
               </div>
-              {inspector && inspector !== "C" && <Evidence {...selection} option={inspector} />}
+              {inspector && inspector !== "C" && <Evidence {...selection} option={inspector} panel={panel} />}
             </div>
           </div>
           <div className="ex-line ex-strip">

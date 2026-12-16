@@ -32,7 +32,7 @@
 .pf [data-part=cost] { background: repeating-linear-gradient(135deg, var(--loss-mark) 0 2px, var(--surface) 2px 4px); border-block: 1px solid var(--loss-mark); }
 .pf [data-part=earned] { background: var(--gain-mark); }
 .pf [data-part=incentive] { background: repeating-linear-gradient(90deg, var(--tone-lilac-solid) 0 2px, var(--surface) 2px 4px); border-block: 1px solid var(--tone-lilac-solid); }
-.pf-returns[data-option=B] .pf-track { height: 2.25rem; background: var(--tone-slate-bg); }
+.pf-returns[data-option=B] .pf-track { height: 2.25rem; }
 .pf-returns[data-option=B] .pf-track i:not([data-part=cost]) { top: 1.25rem; }
 .pf-returns[data-option=C] .pf-return { padding-block: .625rem; grid-template-columns: minmax(8rem, 2fr) repeat(3, minmax(5.25rem, 1fr)) 120px; }
 .pf-returns[data-option=C] .pf-track { order: 1; }

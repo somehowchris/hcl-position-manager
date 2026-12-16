@@ -71,18 +71,38 @@
   svg { color: inherit; }
   [data-glow] { border-radius: .3125rem; }
   &[data-option="A"] {
+    .fd-states { grid-template-columns: 1fr; gap: 1rem; }
+    .fd-tier {
+      display: grid;
+      gap: .5rem;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      border-top: var(--fd-rule);
+      padding-top: .75rem;
+      h2 { grid-column: 1 / -1; }
+    }
     button {
-      padding: .625rem;
+      position: relative;
+      padding: .625rem .875rem;
       border: var(--fd-edge);
       background: var(--surface);
-      span { font-size: .875rem; line-height: 1.25rem; flex-wrap: nowrap; }
+      span { font-size: .875rem; line-height: 1.25rem; flex-wrap: nowrap; white-space: nowrap; }
     }
     button[aria-pressed="true"] {
-      background: var(--tone-cobalt-bg);
-      border-color: var(--brand);
-      border-inline-start-width: 7px;
+      border: 2px solid currentColor;
       text-decoration: none;
-      span { font-size: 1rem; font-weight: 650; }
+      span { font-weight: 650; }
+      &::before {
+        position: absolute;
+        content: "";
+        inset: .5rem auto .5rem 0;
+        border-left: 4px solid currentColor;
+      }
+    }
+    @media (width < 42rem) {
+      .fd-tier { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media (width < 16rem) {
+      button span { white-space: normal; }
     }
   }
   &[data-option="B"] .fd-states span {

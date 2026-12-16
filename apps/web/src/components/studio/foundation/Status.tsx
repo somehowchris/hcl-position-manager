@@ -18,6 +18,12 @@ const states = [
   ["final-sealed", "lagoon", "status.finalSealed", "The receipt has been verified."],
 ] as const satisfies readonly [StatusGlyphState, string, MessageKey, string][];
 
+const tiers = [
+  ["Blocking / Attention", ["critical", "failed", "caution"]],
+  ["Active / Verified", ["live", "succeeded", "final-sealed"]],
+  ["Neutral / Standby", ["queued", "simulated"]],
+] as const;
+
 export function Status({ option }: Specimen) {
   const { t, locale } = usePreferences();
   const [index, setIndex] = useState(1);
@@ -32,23 +38,29 @@ export function Status({ option }: Specimen) {
     ? ["awaiting-approval", "slate", "status.awaitingApproval", "Resume the paused simulation to continue."] as const
     : item);
   const current = examples[index]!;
+  const buttons = examples.map(([state, tone, key], i) => (
+    <button key={states[i]![0]} type="button" aria-pressed={i === index} onClick={() => setIndex(i)}
+      style={{ color: `var(--tone-${tone}-fg)` }}>
+      <span className="fd-row studio-type-label" data-glow={state === "live" && execution.isGlowing}
+        style={{
+          borderColor: `var(--tone-${tone}-border)`,
+          background: option === "B" ? `var(--tone-${tone}-bg)` : undefined,
+        }}>
+        <StatusGlyph state={state} decorative />{label(state, key)}
+      </span>
+    </button>
+  ));
   return (
     <Paper context="Activity">
       <div className="fd-frame fd-narrow fd-stack fd-status" data-option={option}>
         <h1 className="studio-type-page">Simulation states</h1>
         <div className="fd-states" role="group" aria-label="Example states">
-          {examples.map(([state, tone, key], i) => (
-            <button key={states[i]![0]} type="button" aria-pressed={i === index} onClick={() => setIndex(i)}>
-              <span className="fd-row studio-type-label" data-glow={state === "live" && execution.isGlowing}
-                style={{
-                  color: option === "A" && i === index ? "var(--ink)" : `var(--tone-${tone}-fg)`,
-                  borderColor: `var(--tone-${tone}-border)`,
-                  background: option === "B" ? `var(--tone-${tone}-bg)` : undefined,
-                }}>
-                <StatusGlyph state={state} decorative />{label(state, key)}
-              </span>
-            </button>
-          ))}
+          {option === "A" ? tiers.map(([title, group]) => (
+            <section key={title} className="fd-tier">
+              <h2 className="studio-type-label fd-muted">{title}</h2>
+              {group.map(name => buttons[states.findIndex(([state]) => state === name)])}
+            </section>
+          )) : buttons}
         </div>
         <div className="fd-copy" aria-live="polite">
           <h2 className="studio-type-section">{label(current[0], current[2])}</h2>

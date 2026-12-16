@@ -32,8 +32,19 @@
 .pf-age span { font-weight: 500; color: var(--ink-2); }
 .pf-incident p { max-width: 48ch; }
 .pf-incident button { margin-top: 1.25rem; }
-.pf-clock { margin-top: 2rem; padding-block: 1rem; border-top: var(--pf-rule); gap: 1rem; }
-.pf-clock p { color: var(--ink-2); font-size: .8125rem; }
+.pf-offline {
+  padding: var(--pf-inset);
+  border-inline-start: 4px solid var(--tone-garnet-border);
+  background: var(--tone-garnet-bg);
+  color: var(--tone-garnet-fg);
+  font-size: 1rem;
+  line-height: 1.5;
+}
+.pf-clock { padding-block: .75rem; border-top: var(--pf-rule); }
+@container portfolio (max-width: 25rem) {
+  .pf-clock .pf-tools { gap: .375rem; }
+  .pf-clock button { padding-inline: .5rem; min-height: 2.75rem; }
+}
 .pf-clock button:disabled { color: var(--ink-3); background: var(--well); cursor: default; box-shadow: none; }
 @media (max-height: 42rem) {
   .pf-heartbeat[data-option=A] { position: static; }

@@ -753,12 +753,13 @@ test("GuardEvidence · call number, floor shortfall and passed checks precede ra
   await audit(page);
 });
 
-test("SignRail · preview first, evidence clearance and compact hazard recovery at short heights", async ({ page }) => {
+test("SignRail · evidence before preview, evidence clearance and compact hazard recovery at short heights", async ({ page }) => {
   await page.clock.setFixedTime(now);
   await page.setViewportSize({ width: 375, height: 568 });
   await open(page, "SignRail", "a", "scheme:dark");
   const rail = page.locator(".d-rail");
   const preview = rail.locator("[data-intent=export]");
+  await page.locator(".d-scroll summary").last().focus();
   await page.keyboard.press("Tab");
   await expect(preview).toBeFocused();
   await expect(rail).toContainText("Unsigned preview ready · 4/4 checks passed");
@@ -778,3 +779,66 @@ test("SignRail · preview first, evidence clearance and compact hazard recovery 
   await capture(page, "SignRail-a-hazard-375-short");
   await audit(page);
 });
+
+for (const [family, option] of [["Verdict", "b"], ["Caution", "b"], ["DigestConfirm", "b"], ["SignRail", "a"]] as const) {
+  test(family + " rejects a seventh hex character and revokes a prior match", async ({ page }) => {
+    await page.clock.setFixedTime(now);
+    await page.setViewportSize(studioViewports[1]);
+    await open(page, family, option);
+    if (family === "Verdict" || family === "SignRail") await scenario(page, "caution");
+    const input = page.getByRole("textbox");
+    const { approval_digest: digest, approval_digest_suffix: expected } = studioFixtures.review.tier_2_caution;
+    await expect(input).toHaveValue("");
+    if (option === "b") {
+      const hash = page.locator(".d-hash");
+      await expect(hash).toHaveText(digest);
+      await expect(hash.locator("mark")).toHaveText(expected);
+      expect(await hash.evaluate(node => new Set([...node.children].map(span => span.getBoundingClientRect().top)).size)).toBe(1);
+      expect((await hash.boundingBox())!.y + (await hash.boundingBox())!.height).toBeLessThan((await input.boundingBox())!.y);
+      await expect(input).toHaveCSS("background-image", "none");
+    }
+    const preview = page.locator("[data-intent=export]");
+    await input.fill(expected);
+    await expect(preview).toBeEnabled();
+    await input.selectText();
+    const cancelled = await input.evaluate((node, text) => {
+      const data = new DataTransfer();
+      data.setData("text/plain", text);
+      return !node.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: data }));
+    }, expected + "9");
+    expect(cancelled).toBe(true);
+    await expect(input).toHaveValue("");
+    await expect(input).toHaveAccessibleDescription("Expected exactly 6 hex characters (received 7). Paste only the last 6 hex characters.");
+    await expect(input).toBeFocused();
+    await locked(page);
+    for (const value of [expected + "9", expected.slice(0, 5) + "z"]) {
+      await input.fill(value);
+      await expect(input).toHaveAttribute("aria-invalid", "true");
+      await expect(input).toHaveValue("");
+      await locked(page);
+    }
+    await input.fill(expected);
+    await expect(preview).toBeEnabled();
+    if (family === "SignRail") {
+      const heading = page.locator(".d-rail-heading h1");
+      const ledger = page.locator(".d-rail-heading .d-ledger");
+      expect((await ledger.boundingBox())!.x).toBeGreaterThan((await heading.boundingBox())!.x);
+      await page.setViewportSize({ width: 720, height: 450 });
+      await page.locator(".d-scroll summary").last().focus();
+      await page.keyboard.press("Tab");
+      await expect(input).toBeFocused();
+      await expect(input).toBeInViewport({ ratio: 1 });
+      await page.keyboard.press("Tab");
+      await expect(preview).toBeFocused();
+      await expect(preview).toBeInViewport({ ratio: 1 });
+      expect((await page.locator(".d-rail").boundingBox())!.height).toBeLessThan(120);
+      await page.setViewportSize(studioViewports[0]);
+      await page.keyboard.press("Shift+Tab");
+      await expect(input).toBeFocused();
+      await input.fill(expected + "9");
+      await expect(page.locator(".d-input")).toBeInViewport({ ratio: 1 });
+      await locked(page);
+    }
+    await audit(page);
+  });
+}

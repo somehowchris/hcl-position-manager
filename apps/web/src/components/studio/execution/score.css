@@ -58,7 +58,21 @@
 .ex .ex-library .ex-choices { grid-template-columns: 1fr; }
 .ex .ex-library .ex-snippet { gap: .625rem; }
 .ex .ex-library pre { font-size: .75rem; }
-.ex .ex-catalog[data-design=B] li button { display: grid; grid-template-columns: 2fr 1fr 2fr; }
+.ex .ex-catalog[data-design=B] li button {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) 1fr minmax(0, 2fr);
+  overflow-wrap: anywhere;
+}
+.ex .ex-draft {
+  display: grid;
+  gap: .125rem;
+  padding: .625rem .75rem;
+  border-inline-start: .25rem solid var(--tone-saffron-border);
+  background: var(--tone-saffron-bg);
+  color: var(--tone-saffron-fg);
+  font-size: .8125rem;
+}
+.ex .ex-draft strong { font-size: .875rem; font-weight: 650; }
 .ex .ex-catalog[data-design=C] { max-width: 52rem; margin-inline: auto; width: 100%; border-top: 2px solid var(--brand); box-shadow: var(--studio-e1); }
 .ex .ex-problems:not([data-design=A]) { border-top: 2px solid var(--brand); }
 .ex .ex-problems[data-design=B] > .ex-stack { display: flex; flex-flow: row wrap; align-items: center; }
@@ -85,7 +99,7 @@
   .ex .ex-library, .ex .ex-choices { grid-template-columns: minmax(0,1fr); }
   .ex .ex-catalog { padding: 1rem; }
   .ex .ex-catalog[data-design=B] li button { grid-template-columns: minmax(0,1fr) auto; }
-  .ex .ex-catalog[data-design=B] li button span:last-child { grid-column: 1/-1; }
+  .ex .ex-catalog[data-design=B] li button > span:last-child { grid-column: 1/-1; }
   .ex .ex-code .cm-line { padding-inline: .5rem; }
 }
 @media (forced-colors:active) {
@@ -104,7 +118,20 @@
   .ex .ex-catalog, .ex .ex-snippet { gap: .5rem; }
   .ex .ex-catalog .ex-choices { gap: .875rem; }
   .ex .ex-catalog .ex-choices ul { max-height: 9rem; }
-  .ex .ex-catalog[data-design=B] .ex-choices ul { max-height: 8.75rem; }
+  .ex .ex-catalog[data-design=B] .ex-choices ul { max-height: 13rem; }
+  .ex:has(.ex-catalog[data-design=B]) {
+    padding-top: .625rem;
+    .ex-header { padding-bottom: .5rem; }
+    .ex-header .ex-line { gap: .375rem; }
+    .ex-header .ex-line:first-child { margin-bottom: .5rem; }
+    .ex-source-status { padding-block: 0; }
+    .ex-score { margin-top: .5rem; }
+    .ex-catalog { padding: .75rem; gap: .375rem; }
+    .ex-snippet { gap: .375rem; }
+    .ex-draft { padding: .375rem .5rem; gap: 0; }
+    .ex-catalog .ex-choices { gap: .625rem; }
+    .ex-catalog .ex-snippet summary { padding-block: .5rem; }
+  }
   .ex .ex-catalog[data-design=B] li button { min-height: 4rem; }
   .ex .ex-catalog .ex-choices button { row-gap: .125rem; }
   .ex .ex-catalog .ex-group { gap: .375rem; }
