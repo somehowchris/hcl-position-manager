@@ -5,6 +5,7 @@ import workbench from "../playwright.config";
 const port = Number(process.env.STORYBOOK_PORT ?? 6171);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid STORYBOOK_PORT");
 const baseURL = `http://127.0.0.1:${port}`;
+const outDir = process.env.STORYBOOK_OUT_DIR || "dist/storybook";
 const artifactDir = process.env.STUDIO_ARTIFACT_DIR ||
   (port === 6171 ? "test-results/storybook/artifacts" : `test-results/storybook-${port}/artifacts`);
 
@@ -19,7 +20,7 @@ export default defineConfig({
     screenshot: "only-on-failure", serviceWorkers: "block",
   },
   webServer: {
-    command: `vite preview --host 127.0.0.1 --port ${port} --strictPort --outDir dist/storybook`,
+    command: `vite preview --host 127.0.0.1 --port ${port} --strictPort --outDir ${outDir}`,
     cwd: path.resolve(__dirname, ".."),
     url: baseURL,
     reuseExistingServer: false,
