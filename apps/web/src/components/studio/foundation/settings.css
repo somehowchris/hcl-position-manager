@@ -1,0 +1,44 @@
+.fd-settings {
+  gap: 2.5rem;
+  .fd-choices {
+    display: grid;
+    gap: 1rem;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+    select { width: 100%; }
+  }
+  .fd-popover {
+    position: fixed;
+    inset: min(14rem, 36vh) max(1rem, (100vw - 62rem) / 2) auto auto;
+    max-height: min(30rem, 60dvh);
+    @supports (top: anchor(bottom)) {
+      top: calc(anchor(bottom) + .75rem);
+      max-height: calc(100dvh - anchor(bottom) - 1.75rem);
+    }
+    &::backdrop { background: transparent; }
+    margin: 0;
+  }
+  .fd-overlay .fd-choices label:last-child { grid-column: 1 / -1; }
+}
+.fd-snapshot {
+  [data-pin] svg { color: inherit; }
+  [data-pin="Stale"] { color: var(--tone-saffron-fg); }
+  [data-pin="Offline"] { color: var(--tone-slate-fg); }
+  [data-pin="Recorded"] { color: var(--tone-lagoon-fg); }
+  .fd-pin { gap: .5rem 1rem; }
+  &[data-option="B"] .fd-pin {
+    flex-direction: column;
+    align-items: start;
+    width: fit-content;
+    border-left: var(--fd-edge);
+    padding-left: .75rem;
+    margin-bottom: .5rem;
+  }
+  &[data-option="C"] .fd-pin { justify-self: start; padding: .5rem; justify-content: start; }
+  .fd-pin-details {
+    background: var(--surface);
+    padding: 1rem;
+    border: var(--fd-rule);
+    dt { color: var(--ink-2); }
+    dd { overflow-wrap: anywhere; }
+  }
+}

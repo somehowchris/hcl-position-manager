@@ -1,0 +1,149 @@
+/* Isolated specimen frame. Field buttons invert locally in both schemes. */
+.fd {
+  min-height: 100dvh;
+  font: 400 .875rem/1.25rem var(--font-sans);
+  color: var(--ink);
+  background: var(--canvas);
+  overflow-wrap: anywhere;
+  --fd-rule: var(--studio-border-width) solid var(--hairline);
+  --fd-edge: var(--studio-border-width) solid var(--line-control);
+  --fd-space: clamp(2rem, 5vw, 4.5rem);
+  --fd-pad: clamp(1rem, 3vw, 1.5rem);
+
+  :is(button, select, summary, input[type="checkbox"], input[type="radio"]) { cursor: pointer; }
+  :is(button, a, input, select, summary, [tabindex]) { scroll-margin: 1rem; }
+  :is(button, select, summary):focus-visible { position: relative; z-index: 1; }
+  :is(button, a, input, select) { min-width: 0; }
+  svg { flex: none; }
+  strong { font-weight: 600; }
+  :is(code, kbd) { font-family: var(--font-mono); }
+  kbd {
+    display: inline-grid;
+    place-items: center;
+    padding: 0 .375rem;
+    min-width: 1.5rem;
+    min-height: 1.5rem;
+    font: 500 .75rem/1.2 var(--font-mono);
+    border: 1px solid currentColor;
+    border-radius: .25rem;
+  }
+  :is(input:not([type]), input[type="text"], select) {
+    color: var(--ink);
+    background: var(--surface);
+    border: var(--fd-edge);
+    border-radius: var(--studio-radius-control);
+    padding: .5rem;
+    min-height: 2.5rem;
+  }
+  button:disabled { cursor: not-allowed; }
+  :is(button, a, summary):hover:not(:disabled) { text-decoration: underline; text-underline-offset: .2em; }
+  bdi { white-space: nowrap; }
+  bdi span { letter-spacing: .01em; }
+}
+
+.fd-row, .fd-split, .fd-brand, .fd-action {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  align-items: center;
+}
+.fd-split { justify-content: space-between; gap: 1rem; }
+.fd-brand { display: inline-flex; font: 650 1.25rem/1 var(--font-sans); letter-spacing: -.05em; color: var(--brand); }
+.studio-field .fd-brand { color: var(--field-ink); }
+.fd-context { border-left: var(--fd-edge); padding-left: 1rem; margin-left: .5rem; color: var(--ink-2); }
+.fd-mast {
+  max-width: 93rem;
+  margin-inline: auto;
+  min-height: 4.5rem;
+  padding: .875rem var(--studio-gutter);
+  gap: .5rem 1rem;
+  border-bottom: var(--fd-rule);
+}
+.fd-frame {
+  width: min(100% - 2 * var(--studio-gutter), 62rem);
+  margin-inline: auto;
+  padding-block: var(--fd-space);
+}
+.fd-narrow { max-width: 44rem; }
+.fd-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem; align-content: start; }
+.fd-copy { display: grid; gap: .5rem; }
+.fd-muted { color: var(--ink-2); }
+.fd-rule { border-top: var(--fd-rule); padding-top: 1rem; }
+.fd-action {
+  display: inline-flex;
+  justify-content: center;
+  min-height: 2.75rem;
+  padding: .375rem 1rem;
+  border-radius: var(--studio-radius-action);
+  border: var(--studio-border-width) solid transparent;
+  &[data-action="primary"] {
+    padding-inline: 1.25rem;
+    background: var(--action);
+    color: var(--on-action);
+  }
+  &[data-action="secondary"] { border-color: var(--line-control); color: var(--action); }
+  &[data-action="quiet"], &[data-action="link"] { padding-inline: .25rem; color: var(--action); }
+  &[data-action="link"] { text-decoration: underline; text-underline-offset: .25em; }
+  &:is([data-action="primary"], [data-action="secondary"]):hover:not(:disabled) {
+    box-shadow: inset 0 0 0 1px currentColor;
+    text-decoration: none;
+  }
+  &:is([data-action="primary"], [data-action="secondary"]):active:not(:disabled) {
+    box-shadow: inset 0 0 0 2px currentColor;
+  }
+  &:disabled { background: var(--well); color: var(--ink-3); border-color: var(--hairline); }
+}
+.fd .studio-field {
+  .fd-muted { color: var(--field-dim); }
+  .fd-action[data-action="primary"] { background: var(--field-ink); color: var(--field); }
+  .fd-action[data-action="secondary"] { color: var(--field-ink); border-color: var(--field-stroke); }
+  .fd-action:is([data-action="link"], [data-action="quiet"]) { color: var(--field-ink); }
+}
+.fd-ledger {
+  > div { min-height: var(--studio-row-height); border-top: var(--fd-rule); gap: .25rem 1rem; padding-block: .375rem; }
+  dd { margin-inline-start: auto; text-align: right; }
+  [data-swatch] { width: .875rem; height: .875rem; }
+  [data-swatch="mark"] { background: radial-gradient(var(--ink-2) 1px, transparent 1px) 0 0 / 4px 4px; }
+  [data-swatch="exit"] { background: var(--gain-mark); }
+  [data-swatch="cost"] { background: repeating-linear-gradient(135deg, var(--loss-mark) 0 2px, transparent 2px 4px); }
+}
+.fd-overlay {
+  color: var(--ink);
+  padding: var(--fd-pad);
+  width: min(26rem, 100% - 2rem);
+  max-height: calc(100dvh - 2rem);
+  margin: auto;
+  border-radius: var(--studio-radius-sheet);
+  overflow: auto;
+  &::backdrop { background: oklch(from var(--ink) l c h / .16); }
+  &.fd-sheet {
+    margin: 0 0 0 auto;
+    height: 100dvh;
+    max-height: 100dvh;
+    max-width: 100%;
+    width: min(28rem, 100%);
+    border-radius: 0;
+  }
+  &[open] { animation: fd-enter var(--studio-motion-enter) var(--studio-ease-enter); }
+}
+@keyframes fd-enter { from { transform: translateY(-.5rem); } }
+@media (pointer: coarse) {
+  .fd :is(button, a, select, summary, input[type="text"]) { min-height: 2.75rem; }
+}
+@media (forced-colors: active) {
+  .fd :is(button, select, input) { border: 2px solid ButtonBorder; }
+  .fd :is([aria-current="page"], [aria-selected="true"], [aria-pressed="true"]) {
+    border-color: Highlight;
+    text-decoration: underline;
+  }
+  .fd [data-swatch] { forced-color-adjust: none; }
+  /* The shared theme maps --action to ButtonFace. A field inversion or a
+     text-only action would otherwise paint its label with the face color. */
+  .fd .fd-action[data-action],
+  .fd .studio-field .fd-action[data-action] {
+    color: ButtonText;
+    background: ButtonFace;
+    border: 2px solid ButtonBorder;
+    &:disabled { color: GrayText; border-color: GrayText; }
+  }
+}
