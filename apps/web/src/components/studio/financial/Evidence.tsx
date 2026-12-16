@@ -1,12 +1,12 @@
 import { toChecksumAddress } from "@/lib/evm/eip1559Hash";
 import { useId, useRef, useState } from "react";
 import { truncateAddress, formatUtcTimestamp } from "@/lib/format/amount";
-import { Amount, Inspector, Sheet, Switch } from "./Shared";
+import { Amount, BasisLabel, Inspector, Sheet, Switch } from "./Shared";
 import { block, clean, createStudioSpies, degraded, gas, mark, review, solo, type Candidate } from "./model";
 import "./evidence.css";
 
 function Observation({ label, outcome, raw }: { label: string; outcome: string; raw: string | null }) {
-  const reason = outcome === "unpriced" ? "Missing price" : outcome === "no_executable_route" ? "Unavailable · no route" : "Unavailable";
+  const reason = outcome === "unpriced" ? "Unpriced · missing price" : outcome === "no_executable_route" ? "Unavailable · no route" : "Unavailable";
   return <div data-outcome={outcome}>
     <dt>{label}</dt>
     <dd>{raw === null ? "— " + reason : <Amount raw={raw} />}</dd>
@@ -33,7 +33,7 @@ export function AmountProvenance({ option }: Candidate) {
   return <Sheet title="Amount evidence" compact>
     <div className="fin-tools">
       <h2 className="studio-type-title">Review · USDC</h2>
-      <span className="fin-muted">Focus a figure and press <kbd>i</kbd> for its source</span>
+      <span className="fin-muted">Tap a figure or focus it and press <kbd>i</kbd> for its source.</span>
     </div>
     {amounts.map(({ label, raw, method }, index) => {
       const open = active === index;
@@ -53,7 +53,7 @@ export function AmountProvenance({ option }: Candidate) {
             aria-haspopup={option === "C" ? undefined : "dialog"}
             aria-controls={open && option === "C" ? id : undefined}
             ref={open ? trigger : undefined} onClick={() => setActive(open ? null : index)}
-            onKeyDown={e => { if (e.key === "i") setActive(index); }}>
+            onKeyDown={e => { if (e.key === "i" && !e.ctrlKey && !e.metaKey && !e.altKey) setActive(index); }}>
             <span className="sr-only">{label} source </span>
             <Amount raw={raw} className={index === 0 ? "studio-type-figure" : "studio-type-title"} />
             {option !== "A" && <span aria-hidden="true">{option === "B" ? "i" : open ? "−" : "+"}</span>}
@@ -61,7 +61,7 @@ export function AmountProvenance({ option }: Candidate) {
         </div>
         {open && (option === "C"
           ? <section className="fin-source" aria-label={label + " source"} id={id}>{source}</section>
-          : <Inspector title={label + " source"} onDismiss={close} anchor={option === "A" ? trigger : undefined}>{source}</Inspector>)}
+          : <Inspector title={label + " source"} onDismiss={close} anchor={trigger}>{source}</Inspector>)}
       </div>;
     })}
     <div className="fin-note"><h2 className="studio-type-title">Unit precision</h2></div>
@@ -81,65 +81,81 @@ export function AmountProvenance({ option }: Candidate) {
 const tx = review.unsigned_tx_preview[0]!;
 const destination = toChecksumAddress(tx.to);
 
+// The group spacing is presentational. Selecting the checksum copies one contiguous value.
+function Checksum({ blocks = false }: { blocks?: boolean }) {
+  return <bdi dir="ltr" className={blocks ? "fin-blocks studio-type-code" : "fin-full studio-type-code"}>
+    {[2, 22].map(start => <span className="fin-half" key={start}>
+      {start === 2 && "0x"}
+      {destination.slice(start, start + 20).match(/.{4}/g)?.map((group, i) => <span key={i}>{group}</span>)}
+    </span>)}
+  </bdi>;
+}
+
 export function Address({ option }: Candidate) {
   const [open, setOpen] = useState(false);
-  const [feedback, setFeedback] = useState("");
+  const [preview, setPreview] = useState(false);
+  const [feedback, setFeedback] = useState<"copied" | "denied" | null>(null);
   const [spies] = useState(createStudioSpies);
   const [deny, setDeny] = useState(false);
-  const full = <bdi dir="ltr" className="fin-full studio-type-code">{destination}</bdi>;
-  const short = truncateAddress(destination);
-  const copy = <button type="button" onClick={async () => {
+  const details = useId();
+  const expanded = open || preview;
+  const verify = option === "C";
+  const manual = feedback === "denied";
+  async function copy() {
     try {
       await (deny ? spies.clipboardDenied(destination) : spies.copy(destination));
-      setFeedback("Copy simulated. Clipboard unchanged.");
+      setFeedback("copied");
     } catch {
-      setFeedback("Clipboard denied. Select the full address to copy manually.");
+      setFeedback("denied");
     }
-  }}>Copy address</button>;
-  const status = <div role="status">{feedback}{feedback && deny && full}</div>;
-  return <Sheet title="Destination" compact context={<>Base · Chain {tx.chain_id}</>}>
+  }
+  return <Sheet title="Destination" compact context={verify ? "Unsigned transaction" : <>Base · Chain {tx.chain_id}</>}>
     <div className="fin-tools"><h2 className="studio-type-title">Transaction recipient</h2><span className="fin-muted">EIP-55 checksum</span></div>
     <div className="fin-stack">
       <div className="fin-address fin-tools">
-        {option === "A" && <button type="button" className="fin-chip" aria-label={destination} aria-expanded={open}
-          onKeyDown={e => { if (e.key === "Escape") setOpen(false); }} onClick={() => setOpen(!open)}>
-          <span className="studio-type-code">{short}</span>{full}
-        </button>}
-        {option === "B" && <bdi dir="ltr" className="fin-blocks studio-type-code" aria-label={destination}>
-          <span>0x</span>{destination.slice(2).match(/.{4}/g)?.map((group, i) => <span key={i}>{group}</span>)}
-        </bdi>}
-        {option === "C"
-          ? <button type="button" aria-haspopup="dialog" onClick={() => setOpen(true)}>
-            <span className="studio-type-code">{short}</span> · Verify address →
-          </button> : copy}
+        {manual ? <label className="fin-manual">Full address for manual copy
+          <textarea readOnly rows={2} value={destination} spellCheck={false} dir="ltr"
+            onFocus={e => e.currentTarget.select()} onClick={e => e.currentTarget.select()} />
+        </label> : option === "A" ?
+          <button type="button" className="fin-chip" aria-expanded={expanded}
+            onPointerEnter={e => { if (e.pointerType === "mouse") setPreview(true); }}
+            onPointerLeave={e => { if (!e.currentTarget.matches(":focus-visible")) setPreview(false); }}
+            onFocus={() => setPreview(true)} onBlur={() => setPreview(false)}
+            onKeyDown={e => { if (e.key === "Escape") { setOpen(false); setPreview(false); } }}
+            onClick={() => { setOpen(!open); setPreview(false); }}>
+            {expanded ? <Checksum /> : <span className="studio-type-code">{truncateAddress(destination)}</span>}
+          </button> : <Checksum blocks={option === "B"} />}
+        <button type="button" onClick={copy}>Copy address</button>
       </div>
-      {option === "C" && open && <Inspector title="Verify recipient" onDismiss={() => { setOpen(false); setFeedback(""); }}>
-        <div className="fin-stack">
-          <p>Compare every character with the intended Base recipient, including capitalization.</p>
-          {full}
-          <dl className="fin-ledger">
-            <div><dt>Network</dt><dd>Base · {tx.chain_id}</dd></div>
-            <div><dt>Transaction nonce</dt><dd>{tx.nonce}</dd></div>
-            <div><dt>Source</dt><dd>Unsigned preview</dd></div>
-          </dl>
-          {copy}{status}
+      <div role="status">{manual ? "Clipboard denied. Select the full address to copy manually." :
+        feedback === "copied" ? "Copy simulated. Clipboard unchanged." : ""}</div>
+      {verify && <>
+        <div className="fin-tools fin-network">
+          <strong>Base · Chain {tx.chain_id}</strong>
+          <button type="button" aria-expanded={open} aria-controls={details} onClick={() => setOpen(!open)}
+            onKeyDown={e => { if (e.key === "Escape") setOpen(false); }}>
+            Verify address <span aria-hidden="true">{open ? "−" : "+"}</span>
+          </button>
         </div>
-      </Inspector>}
-      {option !== "C" && status}
+        <dl id={details} hidden={!open} className="fin-ledger fin-source">
+          <div><dt>Transaction nonce</dt><dd>{tx.nonce}</dd></div>
+          <div><dt>Source</dt><dd>Unsigned preview</dd></div>
+        </dl>
+      </>}
     </div>
     <div className="fin-row fin-note">
       <span>Studio clipboard</span>
       <Switch label="Clipboard simulation" values={["Allow", "Deny"]} value={deny ? "Deny" : "Allow"}
-        onChange={value => { setDeny(value === "Deny"); setFeedback(""); }} />
+        onChange={value => { setDeny(value === "Deny"); setFeedback(null); }} />
     </div>
   </Sheet>;
 }
 
 const figures = [
   ["Accounting mark", mark, "Gross value"],
-  ["Realizable exit", solo, "Certified Solo"],
+  ["Realizable exit", solo, <BasisLabel key="solo" basis="Solo" />],
   ["Exit costs", solo - mark, "All deductions"],
-  ["Gas", -gas, "Included in costs"],
+  ["Gas", -gas, "Included in exit costs"],
 ] as const;
 
 export function FigureStrip({ option }: Candidate) {
@@ -149,7 +165,7 @@ export function FigureStrip({ option }: Candidate) {
     <Switch label="Precision" values={["Summary", "Exact"]} value={precision} onChange={setPrecision} />
   </>}>
     <dl className="fin-figures" data-format={option} data-full={precision === "Exact"}>
-      {figures.map(([label, value, note], index) => <div key={label}>
+      {figures.map(([label, value, note], index) => <div key={label} data-subset={label === "Gas"}>
         <dt>{label}</dt>
         <dd><Amount raw={value} full={precision === "Exact"} className={option === "B" && index < 2 ? "studio-type-figure-xl" : "studio-type-figure"} /></dd>
         <dd className="fin-muted studio-type-label">{note}</dd>

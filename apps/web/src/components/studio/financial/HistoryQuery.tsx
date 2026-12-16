@@ -1,6 +1,6 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { formatUtcTimestamp } from "@/lib/format/amount";
-import { HistoryHeader, Inspector, Sheet, Warning } from "./Shared";
+import { coverage, Inspector, Sheet, Warning } from "./Shared";
 import { analysis, createStudioSpies, type Candidate } from "./model";
 import "./query.css";
 
@@ -19,7 +19,9 @@ const methods = { fifo: "FIFO", weighted_average: "Weighted average", specific_i
 
 export function HistoryQuery({ option }: Candidate) {
   const [draft, setDraft] = useState({ ...sample, wallet: "" });
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(option === "A");
+  const editButton = useRef<HTMLButtonElement>(null);
+  const message = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<"sample" | "edited" | "match" | "missing">("sample");
   const [notice, setNotice] = useState("");
   const [spies] = useState(createStudioSpies);
@@ -36,7 +38,12 @@ export function HistoryQuery({ option }: Candidate) {
       draft.chain === sample.chain && draft.method === sample.method &&
       draft.from === sample.from && draft.to === sample.to;
     setState(matches ? "match" : "missing");
-    setOpen(false);
+    if (matches || option !== "A") {
+      setOpen(false);
+      editButton.current?.focus();
+    } else {
+      message.current?.focus();
+    }
     setNotice("");
   }
   const form = <form className="fin-query" onSubmit={run}>
@@ -60,35 +67,47 @@ export function HistoryQuery({ option }: Candidate) {
       </select></label>
     </div>
     {guided && <h2 className="studio-type-title">3 · Time window</h2>}
-    <div className="fin-fields">
-      <label>From · UTC<input type="datetime-local" required value={draft.from} onChange={e => edit({ from: e.target.value })} /></label>
-      <label>To · UTC<input type="datetime-local" required min={draft.from} value={draft.to} onChange={e => edit({ to: e.target.value })} /></label>
-    </div>
+    <details className="fin-window" onInvalid={e => { e.currentTarget.open = true; }}>
+      <summary>Time window · UTC
+        <span className="studio-type-hash">{draft.from.replace("T", " ")} → {draft.to.replace("T", " ")}</span>
+      </summary>
+      <div className="fin-fields">
+        <label>From · UTC<input type="datetime-local" required value={draft.from} onChange={e => edit({ from: e.target.value })} /></label>
+        <label>To · UTC<input type="datetime-local" required min={draft.from} value={draft.to} onChange={e => edit({ to: e.target.value })} /></label>
+      </div>
+    </details>
     <div className="fin-tools">
       <span className="fin-muted">Offline preview · Only the sample query has recorded data.</span>
       <button className="fin-primary" type="submit">Run query</button>
     </div>
   </form>;
-  return <Sheet title="Wallet history" context="Offline · FIFO sample">
-    {option === "A" ? form : <div className="fin-stack">
+  return <Sheet title="Wallet history" context={coverage + " · sample"}>
+    <section className="fin-result" aria-label="Result provenance">
+      <h2 className="studio-type-title">Sample result</h2>
       <div className="fin-tools">
-        <div className="fin-stack">
+        <strong className="studio-type-figure">{coverage}</strong>
+        <span className="fin-muted">Base · FIFO · Offline</span>
+      </div>
+      <Warning />
+      <div role="status" ref={message} tabIndex={-1}>
+        {resultCurrent && <strong className="fin-seal">✓ Sample query matched</strong>}
+        {state === "sample" && "Run the sample query to preview downloads."}
+        {state === "edited" && "Query edited. Previous result retained. Run the matching query to unlock downloads."}
+        {state === "missing" && "No recording for this query. Downloads locked. Showing the previous sample."}
+      </div>
+    </section>
+    <div className="fin-stack fin-editor">
+      <div className="fin-tools">
+        {option === "A" ? <h2 className="studio-type-section">Query</h2> : <div className="fin-stack">
           <strong>{draft.wallet || "No wallet entered"}</strong>
           <span className="fin-muted">{draft.chain} · {draft.method.replaceAll("_", " ")} · {draft.from.slice(0, 10)} → {draft.to.slice(0, 10)}</span>
-        </div>
-        <button type="button" aria-expanded={open} aria-haspopup={guided ? "dialog" : undefined}
+        </div>}
+        <button type="button" ref={editButton} aria-expanded={open} aria-haspopup={guided ? "dialog" : undefined}
           onClick={() => setOpen(!open)}>{open && !guided ? "Collapse" : "Edit query"}</button>
       </div>
       {open && (guided ? <Inspector title="History query" onDismiss={() => setOpen(false)}>{form}</Inspector> : form)}
-    </div>}
-    <section className="fin-result" aria-label="Result provenance">
-      <HistoryHeader />
-      <div role="status">
-        {resultCurrent && <strong className="fin-seal">✓ Sample query matched</strong>}
-        {state === "sample" && "Sample result · Run the matching query to preview downloads."}
-        {state === "edited" && "Query edited. Previous result retained. Run the matching query to unlock downloads."}
-        {state === "missing" && "No recording for this query. Downloads locked. The previous sample remains below."}
-      </div>
+    </div>
+    <section aria-label="Recorded sample" className="fin-record">
       <dl className="fin-ledger">
         <div><dt>Recorded wallet</dt><dd className="studio-type-hash">{snapshot.address}</dd></div>
         <div><dt>Network and basis</dt><dd>{sample.chain} · {sample.method.toUpperCase()}</dd></div>
@@ -96,7 +115,6 @@ export function HistoryQuery({ option }: Candidate) {
           {formatUtcTimestamp(snapshot.from_unix_secs)} → {formatUtcTimestamp(snapshot.to_unix_secs)}
         </dd></div>
       </dl>
-      <Warning />
       <div className="fin-row fin-note">
         {["CSV", "JSON"].map(format => <button key={format} disabled={!resultCurrent} type="button" onClick={() => {
           if (!resultCurrent) return;

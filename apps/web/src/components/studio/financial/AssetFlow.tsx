@@ -7,13 +7,14 @@ const assets = clean.report.token_deltas.map(t => ({
   symbol: t.display.split(" ")[1]!,
   raw: BigInt(t.delta_raw_signed),
   id: t.asset,
+  chain: t.asset.split(":")[0],
 }));
 
 function Token({ index }: { index: number }) {
   const token = assets[index]!;
   return <div className="fin-token">
-    <strong>{token.symbol}</strong>
-    <Amount raw={token.raw} decimals={18} full signed />
+    <strong>{token.symbol} <span className="fin-chain">Chain {token.chain}</span></strong>
+    <Amount raw={token.raw} decimals={18} full signed groupFraction />
   </div>;
 }
 
@@ -57,12 +58,12 @@ function Sankey() {
 }
 
 function Route({ sent }: { sent: boolean }) {
-  return <div className="fin-path" aria-hidden="true">
-    <span>{sent ? "Wallet" : "Bundle"}</span>
+  return <div className="fin-path" aria-hidden="true" data-direction={sent ? "sent" : "received"}>
+    <span>Wallet</span>
     <svg viewBox="0 0 64 16" width="64" height="16" fill="none" stroke="var(--brand)" strokeWidth="1.5">
       <path d="M0 8 H61 M54 2 L61 8 L54 14" />
     </svg>
-    <span>{sent ? "Bundle" : "Wallet"}</span>
+    <span>Bundle</span>
   </div>;
 }
 
@@ -78,12 +79,13 @@ export function AssetFlow({ option }: Candidate) {
       </div>}
       <table className="fin-asset-table" aria-label="Raw token amounts in whole token units">
         <thead><tr><th>Asset</th>{option === "B" && <th>Transfer</th>}<th>Exact quantity</th></tr></thead>
-        <tbody>{assets.map(({ symbol, raw, id }, i) => <tr key={id}>
+        <tbody>{assets.map(({ symbol, raw, id, chain }, i) => <tr key={id}>
           <th scope="row">{option === "C"
             ? <button type="button" aria-pressed={i === selected} onClick={() => setSelected(i)}>{symbol}</button>
-            : <strong>{symbol}</strong>}</th>
+            : <strong>{symbol}</strong>} <span className="fin-chain">Chain {chain}</span></th>
           {option === "B" && <td><Route sent={raw < 0n} /></td>}
-          <td><span className="fin-muted">{raw < 0n ? "Sent" : "Received"} </span><Amount raw={raw} decimals={18} full signed /></td>
+          <td><span className="fin-muted">{raw < 0n ? "Sent" : "Received"} </span>
+            <Amount raw={raw} decimals={18} full signed groupFraction /></td>
         </tr>)}</tbody>
       </table>
       <dl className="fin-ledger fin-note">

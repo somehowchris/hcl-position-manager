@@ -10,6 +10,16 @@
 .fin-plot { min-width: 0; cursor: crosshair; }
 .fin-plot svg { display: block; max-width: 100%; forced-color-adjust: none; }
 .fin-plot text { fill: var(--ink-2); font: 500 .75rem var(--font-sans); }
+.fin-plot .fin-break-label { fill: var(--tone-saffron-fg); font-weight: 600; }
+.fin-plot .fin-gap-label { fill: var(--ink); font-size: .8125rem; font-weight: 550; }
+.fin-table-disclosure { margin-top: 1rem; border-top: var(--seam); }
+.fin .fin-table-disclosure summary { min-height: 2.75rem; }
+.fin-timeline + .fin-note { margin-top: 1rem; padding-top: .75rem; }
+@media (forced-colors: active) {
+  .fin-legend, .fin-plot { --gain-mark: LinkText; }
+  .fin-legend i { forced-color-adjust: none; }
+  .fin-plot .fin-cursor { stroke: CanvasText; stroke-width: 2; }
+}
 .fin-timeline[data-chart=B] { border: var(--edge); border-radius: var(--studio-radius-well); padding: .875rem; }
 .fin-timeline[data-chart=B] .fin-readout { border-top: var(--seam); padding-top: .875rem; }
 .fin-pin { display: grid; gap: .25rem; margin-block: .75rem; padding: .75rem; background: var(--tone-cobalt-bg); }

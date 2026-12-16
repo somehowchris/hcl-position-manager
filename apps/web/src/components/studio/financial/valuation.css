@@ -6,18 +6,22 @@
 .fin-pair[data-pair=B] { gap: .75rem; }
 .fin-pair[data-pair=B] .fin-value { grid-template-columns: 10rem 1fr 6rem; align-items: center; }
 .fin-pair[data-pair=B] .fin-track { grid-column: 2; grid-row: 1; height: 1rem; }
-.fin-pair[data-pair=C] { grid-template-columns: 1fr 1fr; }
-.fin-pair[data-pair=C] .fin-value { grid-template-columns: auto; }
-.fin-mini { display: grid; grid-column: 1/-1; gap: .25rem; }
-.fin-mini .fin-track { height: .5rem; }
+.fin-pair[data-pair=C] .fin-value { grid-template-columns: 1fr auto; align-items: center; gap: .5rem 1rem; }
+.fin-pair[data-pair=C] .fin-row { justify-content: end; }
+.fin-pair[data-pair=C] .fin-track { height: .625rem; }
+.fin-pair[data-pair=C] .fin-value:first-child bdi { font-size: 1.75rem; line-height: 2.25rem; }
+.fin-comparison .fin-row { justify-content: end; gap: .875rem; }
+.fin .fin-comparison > div:first-child { align-items: center; padding-top: 0; }
+.fin .fin-comparison > div:first-child dt { color: var(--ink); }
 .fin select.fin-position { width: auto; }
 .fin-ruler { position: relative; height: 1px; background: var(--line-control); }
 .fin-ruler > * { position: absolute; top: 50%; transform: translate(-50%, -50%); }
 .fin-ruler i { height: .5rem; border-left: 1px solid var(--line-control); }
-.fin-cap { height: 1.75rem; border-left: 1px dashed var(--ink); }
+.fin-cap { height: 1.75rem; border-left: 1px dashed var(--brand); }
 .fin-ruler [data-dot] { width: 6px; height: 6px; border-radius: 50%; background: var(--ink); forced-color-adjust: none; }
 .fin-ruler [data-dot=zero] { background: var(--surface); border: 1px solid var(--ink); }
 .fin-ruler [data-dot=below] { border-radius: 0; transform: translate(-50%, -50%) rotate(45deg); }
+.fin-scale-row:has(.fin-breach) [data-dot=gap] { outline: 1px solid var(--tone-ember-fg); outline-offset: 2px; }
 .fin-ruler[data-gap=unavailable] { background: var(--hairline); }
 .fin-axis { position: relative; min-height: 3.5rem; }
 .fin-axis > span { position: absolute; transform: translateX(-50%); bottom: .75rem; }
@@ -25,21 +29,32 @@
 .fin-axis > span:last-child { transform: translateX(-100%); }
 .fin-axis > .fin-cap-label { bottom: 2.25rem; color: var(--brand); white-space: nowrap; }
 .fin-solo-ruler { margin: 1.5rem .25rem 2rem; }
-.fin-scales { display: grid; grid-template-columns: 14rem 1fr 9rem; column-gap: 1.25rem; }
+.fin-scales { display: grid; grid-template-columns: minmax(14rem, 17rem) 1fr 9rem; column-gap: 1.25rem; }
 .fin-scales .fin-axis { grid-column: 2; }
 .fin-scale-row { grid-column: 1/-1; display: grid; grid-template-columns: subgrid; align-items: center; min-height: var(--studio-row-height); padding-block: .5rem; }
 .fin-scale-row > div:last-child { text-align: end; }
 .fin-scales[data-scale=B] .fin-cap { height: 2.5rem; }
 .fin-scales[data-scale=C] .fin-scale-row { border-top: var(--seam); }
-@container (width < 44rem) {
+[data-scheme=dark] .fin-cap, [data-contrast=more] .fin-cap { border-left-width: 2px; }
+.fin-position-name { font-weight: 500; text-wrap: balance; }
+.fin-position-name > span { display: block; }
+.fin .fin-breach { font-weight: 700; color: var(--tone-ember-fg); font-size: .875rem; }
+@media (forced-colors: active) {
+  .fin-ruler { forced-color-adjust: none; }
+  .fin-cap { border-color: CanvasText; border-left-width: 2px; }
+}
+@container (width < 48rem) {
   .fin-scales { display: block; }
-  .fin-scale-row { grid-template-columns: 1fr auto; gap: 1rem .5rem; padding: .875rem 0; border-top: var(--seam); }
+  .fin-scale-row { grid-template-columns: 1fr auto; gap: 1.25rem 1rem; padding: .875rem 0; border-top: var(--seam); }
+  .fin-scale-row > div:last-child { max-width: 8rem; }
   .fin-scale-row .fin-ruler { grid-row: 2; grid-column: 1/-1; }
   .fin-scales[data-scale=B] .fin-cap { height: 1.5rem; }
 }
 @container (width < 32rem) {
   .fin-pair[data-pair] { grid-template-columns: 1fr; }
   .fin-pair[data-pair] .fin-value { grid-template-columns: auto; gap: .375rem; }
+  .fin-pair[data-pair=C] .fin-value { grid-template-columns: 1fr; justify-items: end; }
+  .fin-pair[data-pair=C] .fin-track { width: 100%; }
   .fin-pair[data-pair=B] .fin-value { grid-template-columns: 1fr auto; }
   .fin-pair[data-pair=B] .fin-track { grid-column: 1/-1; grid-row: 2; }
   .fin-value .studio-type-figure-xl { font-size: 1.75rem; line-height: 2.25rem; }

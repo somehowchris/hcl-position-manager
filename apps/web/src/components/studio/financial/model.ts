@@ -8,6 +8,9 @@ export type Basis = "Solo" | "Joint";
 export const { review, degraded, fleet } = studioFixtures;
 export const { analysis } = studioFixtures.history;
 export const { series, summary } = analysis.export;
+export const missing = series.find(c => c.onchain_mark_base_raw === null)!;
+export const missingDate = new Date(missing.timestamp_unix_secs * 1000)
+  .toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
 export type Checkpoint = (typeof series)[number];
 export const clean = review.tier_1_clean;
 export const block = clean.certificate.block_ref;

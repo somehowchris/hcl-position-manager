@@ -1,3 +1,9 @@
+.fin-partial { padding: .25rem .5rem; background: var(--tone-saffron-bg); color: var(--tone-saffron-fg); border-radius: var(--studio-radius-control); }
+.fin-contributions .fin-key { width: 1.5rem; height: 1.25rem; }
+.fin .fin-contributions > div { align-items: center; padding-block: .75rem; }
+.fin .fin-contributions dd.fin-residual { flex-basis: 100%; margin: 0; padding-left: 2rem; text-align: start; font-size: .8125rem; font-weight: 400; }
+.fin-residual span { display: block; max-width: 70ch; }
+.fin .fin-contributions dd > bdi { font-size: 1rem; }
 .fin-periods { display: flex; gap: .25rem; margin-block: .75rem 1rem; }
 .fin-pages { margin-top: .75rem; }
 .fin .fin-pages button { padding-inline: .5rem; }

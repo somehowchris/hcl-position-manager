@@ -60,8 +60,15 @@
 .fin-note { padding-top: 1rem; margin-top: 1.5rem; border-top: var(--seam); color: var(--ink-2); }
 .fin-stack { display: grid; gap: 1rem; min-width: 0; }
 .fin-seal, .fin-warning { border-radius: var(--studio-radius-control); }
-.fin-seal { border: var(--studio-border-width) solid var(--tone-lagoon-border); color: var(--tone-lagoon-fg); background: var(--tone-lagoon-bg); padding: .1875rem .5rem; font: 500 .8125rem/1.25rem var(--font-sans); }
-.fin-warning { background: var(--tone-saffron-bg); color: var(--tone-saffron-fg); padding: 1rem; border-inline-start: .25rem solid var(--tone-saffron-border); margin-top: 1rem; }
+.fin-seal, .fin-estimate { display: inline-block; border: var(--studio-border-width) solid var(--tone-lagoon-border); color: var(--tone-lagoon-fg); background: var(--tone-lagoon-bg); padding: .125rem .5rem; font: 550 .8125rem/1.25rem var(--font-sans); white-space: nowrap; }
+.fin-estimate { color: var(--tone-slate-fg); border-color: var(--tone-slate-border); background: var(--tone-slate-bg); border-radius: var(--studio-radius-control); }
+.fin-warning { background: var(--tone-saffron-bg); color: var(--tone-saffron-fg); padding: .5rem .875rem; border-inline-start: .25rem solid var(--tone-saffron-border); margin-block: 1rem; display: flex; gap: 0 1rem; align-items: baseline; justify-content: space-between; flex-wrap: wrap; }
+.fin .fin-warning summary { padding-block: .375rem; color: inherit; font-size: .8125rem; font-weight: 500; }
+@media (pointer: coarse) {
+  .fin summary { min-height: 2.75rem; }
+  .fin .fin-warning summary { padding-block: .75rem; }
+}
+.fin-warning details[open] { width: 100%; }
 .fin .fin-warning p { margin-top: .25rem; }
 .fin-ledger > div { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; padding-block: .625rem; gap: .25rem 1rem; min-height: var(--studio-row-height); }
 .fin-ledger > div + div { border-top: var(--seam); }
@@ -100,7 +107,9 @@
 .fin [data-paint=swap] { background: var(--brand); }
 .fin-key { width: 1rem; height: 1rem; flex: none; }
 @media (forced-colors: active) {
-  .fin button[aria-pressed=true] { outline: 2px solid Highlight; }
+  .fin { --lilac-mark: CanvasText; }
+  .fin .fin-switch button { border-color: ButtonBorder; }
+  .fin button[aria-pressed=true] { forced-color-adjust: none; background: Highlight; color: HighlightText; }
   .fin [data-paint] { border: 1px solid CanvasText; }
 }
 .fin-dimension { position: relative; display: flex; flex-wrap: wrap; justify-content: space-between; border-top: var(--edge); color: var(--ink-2); margin-top: 1rem; padding-top: .5rem; }

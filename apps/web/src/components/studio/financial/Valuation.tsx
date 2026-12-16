@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Amount, BasisPicker, Sheet, Switch } from "./Shared";
+import { Amount, BasisLabel, BasisPicker, Sheet, Switch } from "./Shared";
 import { degraded, exitGapRuler, fleet, joint, mark, percent, review, scaleTicks, solo, valuation,
   type Basis, type Candidate } from "./model";
 import "./valuation.css";
@@ -7,29 +7,30 @@ import "./valuation.css";
 export function DualValuation({ option }: Candidate) {
   const [basis, setBasis] = useState<Basis>("Solo");
   const exit = basis === "Solo" ? solo : joint;
+  const other = basis === "Solo" ? "Joint" : "Solo";
   const rows = [
     { label: "Accounting mark", kind: "mark", raw: mark },
-    { label: basis + " exit", kind: "exit", raw: exit },
+    { label: <BasisLabel basis={basis} />, kind: "exit", raw: exit },
   ];
-  const tracks = rows.map(({ kind, raw }) => <div key={kind} data-track={kind} className="fin-track">
-    <span data-paint={kind} aria-hidden="true" style={{ width: percent(raw, mark) }} />
-  </div>);
   return <Sheet title="Exit valuation" controls={<BasisPicker basis={basis} onChange={setBasis} />}>
     <div data-pair={option} className="fin-pair" aria-live="polite">
-      {rows.map(({ label, raw, kind }, index) => <div className="fin-value" key={kind}>
+      {rows.map(({ label, raw, kind }) => <div className="fin-value" key={kind}>
         <span className="fin-row"><span className="fin-key" data-paint={kind} />{label}</span>
         <Amount raw={raw} className={option === "B" ? "studio-type-title" : "studio-type-figure-xl"} />
-        {option !== "C" && tracks[index]}
+        <div data-track={kind} className="fin-track" aria-hidden="true">
+          <span data-paint={kind} style={{ width: percent(raw, mark) }} />
+        </div>
       </div>)}
-      {option === "C" && <div className="fin-mini">{tracks}</div>}
     </div>
     <div className="fin-dimension studio-type-label"><span>0</span><span>Shared linear scale · USDC</span><Amount raw={mark} /></div>
     <div className="fin-note">
-      <dl className="fin-ledger">
-        <div><dt>{basis} exit less mark</dt><dd><Amount raw={exit - mark} signed /></dd></div>
-        <div><dt>{basis === "Joint" ? "Solo · certified" : "Joint · estimate"}</dt><dd><Amount raw={basis === "Joint" ? solo : joint} /></dd></div>
+      <dl className="fin-ledger fin-comparison">
+        <div><dt className="studio-type-title">{basis} exit less mark</dt>
+          <dd><Amount className="studio-type-figure" raw={exit - mark} signed /></dd></div>
+        <div><dt>Comparison</dt><dd className="fin-row"><BasisLabel basis={other} />
+          <Amount raw={other === "Solo" ? solo : joint} /></dd></div>
       </dl>
-      <p>Only the Solo exit is certified. Joint combines unwinds for comparison.</p>
+      <p className="fin-muted">Joint estimates the proceeds of unwinding positions together.</p>
     </div>
   </Sheet>;
 }
@@ -60,7 +61,8 @@ function Distance({ bp }: { bp: Gap }) {
   if (bp === null) return <>No comparison</>;
   if (bp === "below") return <>&gt;249 bp below cap</>;
   if (bp === cap) return <>At cap</>;
-  return <><Amount raw={BigInt(Math.abs(bp - cap))} decimals={0} /> bp {bp > cap ? "over" : "below"} cap</>;
+  if (bp > cap) return <strong className="fin-breach"><span aria-hidden="true">▲ </span><Amount raw={BigInt(bp - cap)} decimals={0} /> bp over cap</strong>;
+  return <><Amount raw={BigInt(cap - bp)} decimals={0} /> bp below cap</>;
 }
 
 function Ruler({ bp }: { bp: Gap }) {
@@ -105,7 +107,7 @@ export function ExitGap({ option }: Candidate) {
     </> : <div className="fin-scales" data-scale={option}>
       <Axis />
       {rows.map(({ name, bp }) => <div key={name} className="fin-scale-row">
-        <span>{name}</span>
+        <PositionName name={name} />
         <Ruler bp={bp} />
         <div><strong><GapText bp={bp} /></strong>
           {option === "C" && <div className="fin-muted studio-type-label"><Distance bp={bp} /></div>}
@@ -115,4 +117,11 @@ export function ExitGap({ option }: Candidate) {
     <div className="fin-note">Each quarter spans a tenfold increase from 1 to <Amount raw={10000n} decimals={0} /> bp. The dashed tick marks the policy cap.
       {view === "Scale key" && " Scale examples use an open circle for zero and a diamond for a positive gap below 1 bp."}</div>
   </Sheet>;
+}
+
+function PositionName({ name }: { name: string }) {
+  const [label, id] = name.split(/ · (?=pos-)/);
+  return <span className="fin-position-name">{label}
+    {id && <span className="fin-muted studio-type-hash">{id}</span>}
+  </span>;
 }

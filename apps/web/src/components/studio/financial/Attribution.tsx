@@ -47,10 +47,11 @@ const maxSide = periods.reduce((max, period) => {
 }, 0n);
 
 function Ledger({ steps }: { steps: Step[] }) {
-  return <dl className="fin-ledger">
+  return <dl className="fin-ledger fin-contributions">
     {steps.map(({ label, raw, paint }) => <div key={label}>
-      <dt className="fin-row"><span className="fin-key" data-paint={paint} />{label}</dt>
+      <dt className="fin-row"><span className="fin-key" data-paint={paint} />{label}{paint === "price" && " · computed"}</dt>
       <dd><Amount raw={raw} signed /></dd>
+      {paint === "price" && <dd className="fin-muted fin-residual"><span>What remains of P&amp;L after the reported gains and costs. This can include unreported effects.</span></dd>}
     </div>)}
   </dl>;
 }
@@ -125,13 +126,15 @@ function Reconciliation() {
 
 export function Attribution({ option }: Candidate) {
   return <Sheet title="Return attribution" context={<HistoryContext />} controls={<>
-    <span className="studio-type-title">Window P&amp;L · USDC</span>
+    <span className="fin-row studio-type-title">Window P&amp;L · USDC
+      <span className="fin-partial studio-type-label">⚠ {partial.length} partial checkpoint</span>
+    </span>
     <Amount className="studio-type-figure" raw={pnl} signed />
   </>}>
     {option === "A" && <Waterfall steps={[...totals, { label: "Window P&L", raw: pnl, paint: "exit", total: true }]} />}
     {option === "B" && <Periods />}
     {option === "C" && <Ledger steps={totals} />}
-    <div className="fin-note">The price residual is P&amp;L less reported contributions. It includes any unreported effects.</div>
+    {option === "A" && <div className="fin-note">The price residual is P&amp;L less reported contributions. It includes any unreported effects.</div>}
     <Warning />
     <Reconciliation />
   </Sheet>;

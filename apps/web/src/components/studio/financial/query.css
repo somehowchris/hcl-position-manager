@@ -2,8 +2,17 @@
 .fin-query label { display: grid; gap: .375rem; min-width: 0; }
 .fin-fields { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); }
 .fin-query .fin-tools:first-child { margin-bottom: -.75rem; }
-.fin-result { padding-top: 1.5rem; margin-top: 2rem; border-top: var(--edge); }
-.fin-result > [role=status] { padding-block: .75rem; }
+.fin-editor, .fin-record { padding-top: 1rem; margin-top: 1rem; border-top: var(--seam); }
+.fin-result > .fin-tools { margin-top: .25rem; gap: .25rem 1rem; }
+.fin-result > [role=status] { color: var(--ink-2); }
+.fin-window summary span { display: block; color: var(--ink); margin-top: .375rem; text-wrap: balance; }
+.fin-window { border-block: var(--seam); }
+.fin-window .fin-fields { padding-bottom: 1rem; }
+.fin-window summary:hover { text-decoration: none; }
+.fin-query > .fin-tools:last-child span { flex: 1 1 14rem; }
+.fin-record .fin-note { margin-top: .5rem; }
+.fin-record .fin-note button { padding-inline: .625rem; }
+.fin-record [role=status]:empty { display: none; }
 .fin-query .fin-primary { margin-left: auto; }
 .fin-query textarea { overflow-wrap: anywhere; white-space: pre-wrap; }
 .fin-query label:has(textarea) { max-width: 100%; }

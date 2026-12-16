@@ -1,14 +1,19 @@
 import { useId, useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { formatUtcTimestamp } from "@/lib/format/amount";
-import { analysis, block, decimal, series, type Basis } from "./model";
+import { analysis, block, decimal, missingDate, series, type Basis } from "./model";
 import "./financial.css";
 
-export function Amount({ raw, decimals, signed, full, className }: {
-  raw: bigint | string; decimals?: number; signed?: boolean; full?: boolean; className?: string;
+export function Amount({ raw, decimals, signed, full, className, groupFraction }: {
+  raw: bigint | string; decimals?: number; signed?: boolean; full?: boolean; className?: string; groupFraction?: boolean;
 }) {
   const { locale } = usePreferences();
-  return <bdi dir="ltr" data-ui-number className={className}>{decimal(BigInt(raw), locale, decimals, signed, full)}</bdi>;
+  const text = decimal(BigInt(raw), locale, decimals, signed, full);
+  const [whole, fraction] = text.split(".");
+  return <bdi dir="ltr" data-ui-number className={className}>
+    {groupFraction && fraction ? <>{whole}.{fraction.match(/.{1,3}/g)?.map((part, i) =>
+      <span className="fin-triplet" key={i}>{part}</span>)}</> : text}
+  </bdi>;
 }
 
 export function Sheet({ title, context, children, controls, compact }: {
@@ -47,9 +52,15 @@ export function Switch<T extends string>({ label, values, value, onChange }: {
 
 export function BasisPicker({ basis, onChange }: { basis: Basis; onChange: (next: Basis) => void }) {
   return <>
-    <span className="fin-row"><span className="fin-seal">✓ Solo certified</span> USDC</span>
+    <span className="studio-type-title">Exit basis · USDC</span>
     <Switch label="Exit basis" value={basis} values={["Solo", "Joint"]} onChange={onChange} />
   </>;
+}
+
+export function BasisLabel({ basis }: { basis: Basis }) {
+  return basis === "Solo"
+    ? <span className="fin-seal"><span aria-hidden="true">✓ </span>Certified Solo</span>
+    : <span className="fin-estimate">Joint estimate</span>;
 }
 
 export function Inspector({ title, children, onDismiss, anchor }: {
@@ -64,8 +75,12 @@ export function Inspector({ title, children, onDismiss, anchor }: {
     function place() {
       const box = anchor?.current?.getBoundingClientRect();
       if (!box) return;
+      const below = window.innerHeight - box.bottom - 20;
+      const above = box.top - 20;
+      const placeBelow = below >= node.scrollHeight + 4 || below >= above;
+      node.style.maxHeight = Math.max(120, placeBelow ? below : above) + "px";
       const { offsetWidth: width, offsetHeight: height } = node;
-      const top = box.bottom + 8 + height <= window.innerHeight - 12 ? box.bottom + 8 : box.top - height - 8;
+      const top = placeBelow ? box.bottom + 8 : box.top - height - 8;
       node.style.left = Math.max(12, Math.min(box.right - width, window.innerWidth - width - 12)) + "px";
       node.style.top = Math.max(12, Math.min(top, window.innerHeight - height - 12)) + "px";
     }
@@ -97,18 +112,16 @@ export function Inspector({ title, children, onDismiss, anchor }: {
   );
 }
 
-export function HistoryHeader() {
-  const count = series.filter(item => item.onchain_mark_base_raw !== null && item.swap_realizable_base_raw !== null).length;
-  return <div className="fin-tools">
-    <span className="studio-type-title">Priced checkpoints</span>
-    <span className="studio-type-figure">{count}<span className="fin-muted"> / {series.length}</span></span>
-  </div>;
-}
+export const coverage = series.filter(item => item.onchain_mark_base_raw !== null && item.swap_realizable_base_raw !== null).length
+  + " of " + series.length + " priced";
 
 export function Warning() {
   return <aside aria-label="Accounting warning" className="fin-warning">
-    <strong>⚠ Accounting warning</strong>
-    {analysis.lot_accounting_warnings.map(w => <p key={w}>{w}</p>)}
+    <strong><span aria-hidden="true">⚠ </span>{missingDate} · missing oracle price</strong>
+    <details>
+      <summary>Accounting warning details</summary>
+      {analysis.lot_accounting_warnings.map(w => <p key={w}>{w}</p>)}
+    </details>
   </aside>;
 }
 
