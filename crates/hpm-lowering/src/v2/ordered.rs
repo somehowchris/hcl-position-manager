@@ -103,6 +103,27 @@ pub(super) fn lower_ordered(
     if holder.is_zero() || holder == MULTICALL3_ADDRESS {
         return Err(unauthorized());
     }
+    if try_validate_identity_order(req)? {
+        let assigned = assign_ordered_round(req, holder, BTreeMap::new())?;
+        if let Some(atomic) = req.atomic {
+            let mut routed_intents = BTreeMap::new();
+            return lower_atomic(req, assigned, &mut routed_intents, atomic);
+        }
+        if !matches!(req.stack, AccountStack::Eoa(_)) {
+            return Err(RoundLoweringError::UnsupportedLayering(
+                Layering::SafeHolder,
+            ));
+        }
+        let steps = req
+            .calls
+            .iter()
+            .zip(assigned.bounds)
+            .map(|(call, bounds)| {
+                seal_step_with_intents(req, holder, call, bounds, vec![call.intent])
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(LoweredRound::Eoa(steps));
+    }
     let mut staged = prepare_round(req)?;
     let ordered = RoundLoweringRequest {
         calls: &staged.calls,
@@ -132,6 +153,58 @@ pub(super) fn lower_ordered(
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(LoweredRound::Eoa(steps))
+}
+
+/// Fast-path check for identity-ordered call rounds without swap batches: when `req` is already
+/// canonically indexed (`0..n`), all `approval_call` references are in range, and no extra keys
+/// exist in `call_shapes` or `classes`, validates every call shape in place so [`lower_ordered`]
+/// can borrow `req` directly with zero deep clones or re-indexing maps.
+fn try_validate_identity_order(req: &RoundLoweringRequest<'_>) -> Result<bool, RoundLoweringError> {
+    if !req.swap_batches.is_empty() {
+        return Ok(false);
+    }
+    let n = req.calls.len();
+    if req.order.is_empty() {
+        if let Some(last) = n.checked_sub(1) {
+            let _ = index(last)?;
+        }
+    } else {
+        if req.order.len() != n {
+            return Ok(false);
+        }
+        for (pos, &unit) in req.order.iter().enumerate() {
+            let step = index(pos)?;
+            if unit != RoundUnit::Call(step) {
+                return Ok(false);
+            }
+        }
+    }
+    if req.call_shapes.keys().any(|&k| usize::from(k) >= n)
+        || req
+            .classes
+            .by_call
+            .keys()
+            .any(|&(k, _)| usize::from(k) >= n)
+    {
+        return Ok(false);
+    }
+    for (pos, call) in req.calls.iter().enumerate() {
+        let step = index(pos)?;
+        if call.index != step {
+            return Ok(false);
+        }
+        for bound in &call.bounds {
+            if let BoundSource::Allowance { approval_call } = bound.by
+                && usize::from(approval_call) >= n
+            {
+                return Ok(false);
+            }
+        }
+    }
+    for (pos, call) in req.calls.iter().enumerate() {
+        crate::eoa::check_call_shape(req, pos, call)?;
+    }
+    Ok(true)
 }
 
 fn prepare_round(req: &RoundLoweringRequest<'_>) -> Result<PreparedRound, RoundLoweringError> {

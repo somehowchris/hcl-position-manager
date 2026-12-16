@@ -6,8 +6,6 @@
 //! - Basis-point (`bps`) formatting, tabular right-alignment, and `••••` privacy redaction
 //! - Short 6-hex `approval_digest` tail extraction for Dynamic Island / status-bar anti-phishing.
 
-use std::fmt::Write as _;
-
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Locale, PrivacyMode};
@@ -122,12 +120,32 @@ impl AmountFormatSpec<'_> {
 /// floating-point operations.
 #[must_use]
 pub fn format_amount_i128(raw: i128, spec: AmountFormatSpec<'_>) -> FormattedAmount {
-    let raw_signed = format!("{raw}");
+    let mag: u128 = raw.unsigned_abs();
+    let mut raw_buf = [0u8; 40];
+    let raw_digits = format_u128_stack(mag, &mut raw_buf);
+    let mut raw_signed =
+        String::with_capacity(raw_digits.len().saturating_add(usize::from(raw < 0)));
+    if raw < 0 {
+        raw_signed.push('-');
+    }
+    if let Ok(s) = core::str::from_utf8(raw_digits) {
+        raw_signed.push_str(s);
+    }
+
     if spec.privacy == PrivacyMode::Redacted {
         let display = if spec.unit.is_empty() {
             String::from(REDACTED_MASK)
         } else {
-            format!("{REDACTED_MASK} {}", spec.unit)
+            let mut out = String::with_capacity(
+                REDACTED_MASK
+                    .len()
+                    .saturating_add(1)
+                    .saturating_add(spec.unit.len()),
+            );
+            out.push_str(REDACTED_MASK);
+            out.push(' ');
+            out.push_str(spec.unit);
+            out
         };
         return FormattedAmount {
             raw_signed,
@@ -139,31 +157,54 @@ pub fn format_amount_i128(raw: i128, spec: AmountFormatSpec<'_>) -> FormattedAmo
         };
     }
 
-    let mag: u128 = raw.unsigned_abs();
-    let scaled_digits =
-        scale_magnitude(mag, spec.raw_decimals, spec.display_decimals, spec.rounding);
-    let num_sign = if raw == 0 || scaled_digits.bytes().all(|b| b == b'0') {
+    let mut scaled_buf = [0u8; 48];
+    let mut overflow_scaled: Option<String> = None;
+    let scaled_bytes: &[u8] = scale_magnitude_stack(
+        raw_digits,
+        spec.raw_decimals,
+        spec.display_decimals,
+        spec.rounding,
+        &mut scaled_buf,
+        &mut overflow_scaled,
+    );
+    let num_sign = if raw == 0 || scaled_bytes.iter().all(|&b| b == b'0') {
         NumberSign::Zero
     } else if raw < 0 {
         NumberSign::Negative
     } else {
         NumberSign::Positive
     };
-    let formatted_num = format_scaled_digits(
-        &scaled_digits,
+
+    let sep = group_separator(spec.locale);
+    let is_pseudo = spec.locale == Locale::Pseudo;
+    let dec = usize::from(spec.display_decimals);
+    let extra = usize::from(is_pseudo)
+        .saturating_mul(2)
+        .saturating_add(if spec.unit.is_empty() {
+            0
+        } else {
+            1usize.saturating_add(spec.unit.len())
+        })
+        .saturating_add(20);
+    let mut display =
+        String::with_capacity(scaled_bytes.len().saturating_add(dec).saturating_add(extra));
+    if is_pseudo {
+        display.push('[');
+    }
+    write_scaled_digits_into(
+        &mut display,
+        scaled_bytes,
         spec.display_decimals,
-        group_separator(spec.locale),
+        sep,
         num_sign,
         spec.sign,
     );
-
-    let mut display = if spec.unit.is_empty() {
-        formatted_num
-    } else {
-        format!("{formatted_num} {}", spec.unit)
-    };
-    if spec.locale == Locale::Pseudo {
-        display = format!("[{display}]");
+    if !spec.unit.is_empty() {
+        display.push(' ');
+        display.push_str(spec.unit);
+    }
+    if is_pseudo {
+        display.push(']');
     }
 
     FormattedAmount {
@@ -179,8 +220,17 @@ pub fn format_amount_i128(raw: i128, spec: AmountFormatSpec<'_>) -> FormattedAmo
 /// Formats an unsigned 128-bit integer with locale thousands grouping (e.g., block numbers or counts).
 #[must_use]
 pub fn format_grouped_u128(value: u128, locale: Locale) -> String {
-    let digits = format!("{value}");
-    insert_group_separators(&digits, group_separator(locale))
+    let mut buf = [0u8; 40];
+    let digits = format_u128_stack(value, &mut buf);
+    let sep = group_separator(locale);
+    let sep_count = digits.len().saturating_sub(1) / 3;
+    let mut out = String::with_capacity(
+        digits
+            .len()
+            .saturating_add(sep_count.saturating_mul(sep.len_utf8())),
+    );
+    write_grouped_digits(&mut out, digits, sep);
+    out
 }
 
 /// Formats a signed integer basis-point value (e.g. `41` -> `"+41 bps"`, `-1420` -> `"−1,420 bps"`
@@ -188,22 +238,36 @@ pub fn format_grouped_u128(value: u128, locale: Locale) -> String {
 #[must_use]
 pub fn format_bps(bps: i64, locale: Locale, sign: SignDisplay, privacy: PrivacyMode) -> String {
     if privacy == PrivacyMode::Redacted {
-        return format!("{REDACTED_MASK} bps");
+        let mut out = String::with_capacity(REDACTED_MASK.len().saturating_add(4));
+        out.push_str(REDACTED_MASK);
+        out.push_str(" bps");
+        return out;
     }
-    let mag = bps.unsigned_abs();
-    let grouped = insert_group_separators(&format!("{mag}"), group_separator(locale));
-    let out = if bps < 0 {
-        format!("{UNICODE_MINUS}{grouped} bps")
+    let mut buf = [0u8; 40];
+    let digits = format_u128_stack(u128::from(bps.unsigned_abs()), &mut buf);
+    let sep = group_separator(locale);
+    let is_pseudo = locale == Locale::Pseudo;
+    let sep_count = digits.len().saturating_sub(1) / 3;
+    let mut out = String::with_capacity(
+        digits
+            .len()
+            .saturating_add(sep_count.saturating_mul(sep.len_utf8()))
+            .saturating_add(12),
+    );
+    if is_pseudo {
+        out.push('[');
+    }
+    if bps < 0 {
+        out.push(UNICODE_MINUS);
     } else if bps > 0 && sign == SignDisplay::ExplicitPlus {
-        format!("+{grouped} bps")
-    } else {
-        format!("{grouped} bps")
-    };
-    if locale == Locale::Pseudo {
-        format!("[{out}]")
-    } else {
-        out
+        out.push('+');
     }
+    write_grouped_digits(&mut out, digits, sep);
+    out.push_str(" bps");
+    if is_pseudo {
+        out.push(']');
+    }
+    out
 }
 
 /// Formats an unsigned health-factor basis-point value (`10_000` = `1.00`, `21_400` = `2.14`).
@@ -211,8 +275,23 @@ pub fn format_bps(bps: i64, locale: Locale, sign: SignDisplay, privacy: PrivacyM
 pub fn format_health_factor_bps(hf_bps: u32, locale: Locale) -> String {
     let whole = hf_bps / 10_000;
     let frac = (hf_bps % 10_000) / 100;
-    let whole_grouped = insert_group_separators(&format!("{whole}"), group_separator(locale));
-    format!("{whole_grouped}.{frac:02}")
+    let mut buf = [0u8; 40];
+    let digits = format_u128_stack(u128::from(whole), &mut buf);
+    let sep = group_separator(locale);
+    let sep_count = digits.len().saturating_sub(1) / 3;
+    let mut out = String::with_capacity(
+        digits
+            .len()
+            .saturating_add(sep_count.saturating_mul(sep.len_utf8()))
+            .saturating_add(3),
+    );
+    write_grouped_digits(&mut out, digits, sep);
+    out.push('.');
+    let tens = u8::try_from(frac / 10).unwrap_or(0);
+    let ones = u8::try_from(frac % 10).unwrap_or(0);
+    out.push(char::from(b'0'.saturating_add(tens)));
+    out.push(char::from(b'0'.saturating_add(ones)));
+    out
 }
 
 /// Formats a countdown in seconds as `MM:SS` (or `HH:MM:SS` when `>= 3600 s`) with zero floats.
@@ -471,70 +550,100 @@ const fn group_separator(locale: Locale) -> char {
     }
 }
 
-/// Scales `mag` from `10^-raw_decimals` to `10^-display_decimals` using pure base-10 string math
-/// so even `raw_decimals = 36` or `u128::MAX` never overflows intermediate `10^k` multiplications.
-fn scale_magnitude(
-    mag: u128,
+fn format_u128_stack(mut value: u128, buf: &mut [u8; 40]) -> &[u8] {
+    let mut pos = buf.len();
+    loop {
+        let d = u8::try_from(value % 10).unwrap_or(0);
+        value /= 10;
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0'.saturating_add(d);
+        }
+        if value == 0 {
+            break;
+        }
+    }
+    buf.get(pos..).unwrap_or(b"0")
+}
+
+/// Scales decimal ASCII `digits` from `10^-raw_decimals` to `10^-display_decimals` into `stack_buf`
+/// without heap allocation for standard widths (`<= 48` digits), spilling to `overflow` only when
+/// `display_decimals - raw_decimals` pushes the length beyond 48 bytes.
+fn scale_magnitude_stack<'a>(
+    digits: &'a [u8],
     raw_decimals: u8,
     display_decimals: u8,
     rounding: TruncateMode,
-) -> String {
-    let mut digits = format!("{mag}");
+    stack_buf: &'a mut [u8; 48],
+    overflow: &'a mut Option<String>,
+) -> &'a [u8] {
     if display_decimals == raw_decimals {
         return digits;
     }
     if display_decimals > raw_decimals {
         let extra = usize::from(display_decimals.saturating_sub(raw_decimals));
-        digits.reserve(extra);
-        for _ in 0..extra {
-            digits.push('0');
+        let total = digits.len().saturating_add(extra);
+        if let Some(dst) = stack_buf.get_mut(..total) {
+            if let Some(head) = dst.get_mut(..digits.len()) {
+                head.copy_from_slice(digits);
+            }
+            if let Some(tail) = dst.get_mut(digits.len()..) {
+                tail.fill(b'0');
+            }
+            return stack_buf.get(..total).unwrap_or(b"0");
         }
-        return digits;
+        let mut s = String::with_capacity(total);
+        if let Ok(base) = core::str::from_utf8(digits) {
+            s.push_str(base);
+        }
+        for _ in 0..extra {
+            s.push('0');
+        }
+        return overflow.insert(s).as_bytes();
     }
 
     let drop_count = usize::from(raw_decimals.saturating_sub(display_decimals));
     if drop_count > digits.len() {
-        return String::from("0");
+        return b"0";
     }
     if drop_count == digits.len() {
         let round_up = rounding == TruncateMode::HalfAwayFromZero
-            && digits.as_bytes().first().is_some_and(|b| *b >= b'5');
-        return if round_up {
-            String::from("1")
-        } else {
-            String::from("0")
-        };
+            && digits.first().is_some_and(|&b| b >= b'5');
+        return if round_up { b"1" } else { b"0" };
     }
 
     let split_idx = digits.len().saturating_sub(drop_count);
-    let first_dropped = digits.as_bytes().get(split_idx).copied().unwrap_or(b'0');
-    let mut kept = String::from(digits.get(..split_idx).unwrap_or("0"));
-    if rounding == TruncateMode::HalfAwayFromZero && first_dropped >= b'5' {
-        increment_decimal_string(&mut kept);
+    let first_dropped = digits.get(split_idx).copied().unwrap_or(b'0');
+    let kept = digits.get(..split_idx).unwrap_or(b"0");
+    if !(rounding == TruncateMode::HalfAwayFromZero && first_dropped >= b'5') {
+        return kept;
+    }
+
+    // HalfAwayFromZero round-up into stack_buf[1..1+split_idx] leaving slot 0 for carry-out.
+    let end = split_idx.saturating_add(1);
+    if let Some(dst) = stack_buf.get_mut(1..end) {
+        dst.copy_from_slice(kept);
+        let mut carry = true;
+        for byte in dst.iter_mut().rev() {
+            if !carry {
+                break;
+            }
+            if *byte == b'9' {
+                *byte = b'0';
+            } else {
+                *byte = byte.saturating_add(1);
+                carry = false;
+            }
+        }
+        if carry {
+            if let Some(slot0) = stack_buf.first_mut() {
+                *slot0 = b'1';
+            }
+            return stack_buf.get(..end).unwrap_or(b"1");
+        }
+        return stack_buf.get(1..end).unwrap_or(b"0");
     }
     kept
-}
-
-fn increment_decimal_string(digits: &mut String) {
-    let mut bytes = std::mem::take(digits).into_bytes();
-    let mut carry = true;
-    for byte in bytes.iter_mut().rev() {
-        if !carry {
-            break;
-        }
-        if *byte == b'9' {
-            *byte = b'0';
-        } else {
-            *byte = byte.saturating_add(1);
-            carry = false;
-        }
-    }
-    if carry {
-        digits.push('1');
-    }
-    if let Ok(s) = String::from_utf8(bytes) {
-        digits.push_str(&s);
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -544,71 +653,74 @@ enum NumberSign {
     Positive,
 }
 
-fn format_scaled_digits(
-    scaled_digits: &str,
+fn write_scaled_digits_into(
+    out: &mut String,
+    scaled_digits: &[u8],
     display_decimals: u8,
     sep: char,
     num_sign: NumberSign,
     sign: SignDisplay,
-) -> String {
-    let dec = usize::from(display_decimals);
-    let (whole_raw, frac_owned) = if dec == 0 {
-        (scaled_digits, String::new())
-    } else if scaled_digits.len() <= dec {
-        let leading_zeros = dec.saturating_sub(scaled_digits.len());
-        let mut frac = String::with_capacity(dec);
-        for _ in 0..leading_zeros {
-            frac.push('0');
-        }
-        frac.push_str(scaled_digits);
-        ("0", frac)
-    } else {
-        let split = scaled_digits.len().saturating_sub(dec);
-        let whole = scaled_digits.get(..split).unwrap_or("0");
-        let frac = scaled_digits.get(split..).unwrap_or("");
-        (whole, String::from(frac))
-    };
-
-    let whole_trimmed = whole_raw.trim_start_matches('0');
-    let whole_clean = if whole_trimmed.is_empty() {
-        "0"
-    } else {
-        whole_trimmed
-    };
-    let grouped_whole = insert_group_separators(whole_clean, sep);
-
-    let mut out = String::with_capacity(grouped_whole.len().saturating_add(dec).saturating_add(6));
+) {
     match num_sign {
         NumberSign::Negative => out.push(UNICODE_MINUS),
         NumberSign::Positive if sign == SignDisplay::ExplicitPlus => out.push('+'),
         NumberSign::Zero | NumberSign::Positive => {}
     }
-    out.push_str(&grouped_whole);
-    if dec > 0 {
-        let _ = write!(out, ".{frac_owned}");
+
+    let dec = usize::from(display_decimals);
+    if dec == 0 {
+        let trimmed = trim_leading_zero_bytes(scaled_digits);
+        write_grouped_digits(out, trimmed, sep);
+        return;
     }
-    out
+
+    if scaled_digits.len() <= dec {
+        out.push('0');
+        out.push('.');
+        let leading_zeros = dec.saturating_sub(scaled_digits.len());
+        for _ in 0..leading_zeros {
+            out.push('0');
+        }
+        if let Ok(frac_str) = core::str::from_utf8(scaled_digits) {
+            out.push_str(frac_str);
+        }
+        return;
+    }
+
+    let split = scaled_digits.len().saturating_sub(dec);
+    let whole_raw = scaled_digits.get(..split).unwrap_or(b"0");
+    let frac = scaled_digits.get(split..).unwrap_or(b"");
+    write_grouped_digits(out, trim_leading_zero_bytes(whole_raw), sep);
+    out.push('.');
+    if let Ok(frac_str) = core::str::from_utf8(frac) {
+        out.push_str(frac_str);
+    }
 }
 
-fn insert_group_separators(digits: &str, sep: char) -> String {
+fn trim_leading_zero_bytes(digits: &[u8]) -> &[u8] {
+    let first_nonzero = digits.iter().position(|&b| b != b'0');
+    match first_nonzero {
+        Some(idx) => digits.get(idx..).unwrap_or(b"0"),
+        None => b"0",
+    }
+}
+
+fn write_grouped_digits(out: &mut String, digits: &[u8], sep: char) {
     let len = digits.len();
     if len <= 3 {
-        return String::from(digits);
+        if let Ok(s) = core::str::from_utf8(digits) {
+            out.push_str(s);
+        }
+        return;
     }
-    let sep_count = len.saturating_sub(1) / 3;
-    let mut out =
-        String::with_capacity(len.saturating_add(sep_count.saturating_mul(sep.len_utf8())));
     let first_group = len % 3;
-    let mut idx = 0usize;
-    for ch in digits.chars() {
+    for (idx, &b) in digits.iter().enumerate() {
         if idx > 0
             && ((first_group == 0 && idx.is_multiple_of(3))
                 || (first_group > 0 && idx >= first_group && (idx - first_group).is_multiple_of(3)))
         {
             out.push(sep);
         }
-        out.push(ch);
-        idx = idx.saturating_add(1);
+        out.push(char::from(b));
     }
-    out
 }

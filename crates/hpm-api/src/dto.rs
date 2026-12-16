@@ -609,6 +609,25 @@ impl ClaimGraphSummaryDto {
             capacity_haircut_base: format!("{}", nav.capacity_haircut_base),
         }
     }
+
+    /// Converts a lightweight `hpm_accounting::DeduplicatedNavTotals` (zero per-root hashing).
+    #[must_use]
+    pub fn from_accounting_totals(
+        base_currency: hpm_domain::AssetId,
+        nav: &hpm_accounting::DeduplicatedNavTotals,
+    ) -> Self {
+        Self {
+            base_currency: format!("{base_currency}"),
+            held_root_count: nav.held_root_count,
+            excluded_look_through_count: nav.excluded_look_through_count,
+            gross_mark_base: format!("{}", nav.gross_mark_base),
+            gross_realizable_base: format!("{}", nav.gross_realizable_base),
+            total_liabilities_base: format!("{}", nav.deducted_liabilities_base),
+            net_mark_base: format!("{}", nav.net_mark_base),
+            net_realizable_base: format!("{}", nav.net_realizable_base),
+            capacity_haircut_base: format!("{}", nav.capacity_haircut_base),
+        }
+    }
 }
 
 /// Top-level portfolio snapshot response (`GET /v1/positions`).

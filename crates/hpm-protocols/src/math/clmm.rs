@@ -12,6 +12,8 @@ use alloy_primitives::{I256, U256, U512};
 use hpm_kernel::{KernelMathError, Rounding};
 use hpm_pool_state::{ClmmFlavor, TickWordCoverage};
 
+use smallvec::SmallVec;
+
 use crate::error::ProtocolError;
 use crate::math::fixed::{
     PPM_DENOM, Q96, Q128_U512, div_ceil_u256, div_ceil_u512, mul_div, mul_div_down, mul_div_u512,
@@ -590,11 +592,228 @@ pub fn composite_swap_fee_ppm(protocol_ppm: u32, lp_ppm: u32) -> Result<u32, Pro
     Ok(protocol_ppm + lp_ppm - overlap)
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum ClmmFeeSplit {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ClmmFeeSplit {
     None,
     Singleton { protocol_ppm: u32, swap_ppm: u32 },
     Ambient(u8),
+}
+
+#[derive(Clone, Copy)]
+enum StartTickIdx {
+    Compute,
+    Precomputed(Option<usize>),
+}
+
+/// Lazily populated directional target-tick sqrt-ratio cache preserving exact step order
+/// across initialized ticks and empty word boundaries.
+#[derive(Debug, Default)]
+pub(crate) struct DirectionalTickRatioCache {
+    steps: SmallVec<[(i32, U256); 16]>,
+}
+
+impl DirectionalTickRatioCache {
+    #[inline]
+    fn get_or_compute(
+        &mut self,
+        step_idx: usize,
+        target_tick: i32,
+        compute: fn(i32) -> Result<U256, ProtocolError>,
+    ) -> Result<U256, ProtocolError> {
+        if let Some(&(cached_tick, cached_ratio)) = self.steps.get(step_idx)
+            && cached_tick == target_tick
+        {
+            return Ok(cached_ratio);
+        }
+        let ratio = compute(target_tick)?;
+        if step_idx == self.steps.len() {
+            self.steps.push((target_tick, ratio));
+        }
+        Ok(ratio)
+    }
+}
+
+enum TickRatioLookup<'c> {
+    Uncached,
+    Cached(&'c mut DirectionalTickRatioCache),
+}
+
+impl TickRatioLookup<'_> {
+    #[inline]
+    fn ratio_at(
+        &mut self,
+        step_idx: usize,
+        target_tick: i32,
+        compute: fn(i32) -> Result<U256, ProtocolError>,
+    ) -> Result<U256, ProtocolError> {
+        match self {
+            Self::Uncached => compute(target_tick),
+            Self::Cached(cache) => cache.get_or_compute(step_idx, target_tick, compute),
+        }
+    }
+}
+
+/// Prepared immutable Q64.96 CLMM quote context caching initial tick cursor and lazily caching
+/// directional `get_sqrt_ratio_at_tick(target_tick)` values across probes.
+#[derive(Debug)]
+pub(crate) struct PreparedClmmQ96<'a> {
+    pool: ClmmPoolView<'a>,
+    direction: SwapDirection,
+    fee_split: ClmmFeeSplit,
+    initial_next_idx: Option<usize>,
+    ambient_liq: u128,
+    gas_base_override: Option<u64>,
+    ratio_cache: DirectionalTickRatioCache,
+}
+
+impl<'a> PreparedClmmQ96<'a> {
+    pub(crate) fn prepare(
+        pool: ClmmPoolView<'a>,
+        direction: SwapDirection,
+        fee_split: ClmmFeeSplit,
+        ambient_liq: u128,
+        gas_base_override: Option<u64>,
+    ) -> Result<Self, ProtocolError> {
+        if pool.fee_ppm >= 1_000_000 {
+            return Err(ProtocolError::InvalidParameters(
+                "CLMM fee_ppm must be < 1_000_000",
+            ));
+        }
+        if pool.tick_spacing <= 0 {
+            return Err(ProtocolError::InvalidParameters(
+                "CLMM tick_spacing must be > 0",
+            ));
+        }
+        if pool.ticks.len() != pool.liquidity_net.len() {
+            return Err(ProtocolError::InvalidParameters(
+                "CLMM tick page slice lengths disagree",
+            ));
+        }
+        if pool.sqrt_price_x96 < MIN_SQRT_RATIO || pool.sqrt_price_x96 > MAX_SQRT_RATIO {
+            return Err(ProtocolError::InvalidParameters(
+                "CLMM sqrtPriceX96 out of range",
+            ));
+        }
+        if pool.ticks.is_empty() {
+            return Err(ProtocolError::TickWindowExhausted {
+                current_tick: pool.tick,
+                boundary_tick: pool.tick,
+            });
+        }
+        let pos = pool.ticks.partition_point(|&t| t <= pool.tick);
+        let initial_next_idx = match direction {
+            SwapDirection::ZeroForOne => pos.checked_sub(1),
+            SwapDirection::OneForZero => (pos < pool.ticks.len()).then_some(pos),
+        };
+        Ok(Self {
+            pool,
+            direction,
+            fee_split,
+            initial_next_idx,
+            ambient_liq,
+            gas_base_override,
+            ratio_cache: DirectionalTickRatioCache::default(),
+        })
+    }
+
+    pub(crate) fn quote(
+        &mut self,
+        amount_in: U256,
+        post_tick: ComputePostTick,
+    ) -> Result<ClmmSwapQuote, ProtocolError> {
+        let mut q = quote_clmm_with_fee_split_inner(
+            &self.pool,
+            self.direction,
+            amount_in,
+            self.fee_split,
+            post_tick,
+            TickRatioLookup::Cached(&mut self.ratio_cache),
+            StartTickIdx::Precomputed(self.initial_next_idx),
+        )?;
+        if self.ambient_liq > 0 {
+            q.post_state.liquidity = q.post_state.liquidity.saturating_sub(self.ambient_liq);
+        }
+        if let Some(base_gas) = self.gas_base_override {
+            q.estimated_gas = base_gas
+                .saturating_add(u64::from(q.crossed_ticks).saturating_mul(CLMM_PER_TICK_GAS));
+        }
+        Ok(q)
+    }
+}
+
+/// Prepared immutable Ekubo Q128.128 quote context keeping its `get_ekubo_sqrt_ratio_at_tick`
+/// directional target-ratio cache strictly separate from Q64.96 CLMM pools.
+#[derive(Debug)]
+pub(crate) struct PreparedEkuboQ128<'a> {
+    pool: ClmmPoolView<'a>,
+    fee_q64: u64,
+    direction: SwapDirection,
+    window_boundary: i32,
+    initial_next_idx: Option<usize>,
+    ratio_cache: DirectionalTickRatioCache,
+}
+
+impl<'a> PreparedEkuboQ128<'a> {
+    pub(crate) fn prepare(
+        pool: ClmmPoolView<'a>,
+        coverage: Option<TickWordCoverage>,
+        fee_q64: u64,
+        direction: SwapDirection,
+    ) -> Result<Self, ProtocolError> {
+        if pool.ticks.len() != pool.liquidity_net.len() {
+            return Err(ProtocolError::InvalidParameters(
+                "Ekubo tick page slice lengths disagree",
+            ));
+        }
+        if pool.sqrt_price_x96 < MIN_EKUBO_SQRT_RATIO || pool.sqrt_price_x96 > MAX_EKUBO_SQRT_RATIO
+        {
+            return Err(ProtocolError::InvalidParameters(
+                "Ekubo sqrtRatioX128 out of range",
+            ));
+        }
+        if !(0..=MAX_EKUBO_TICK_SPACING).contains(&pool.tick_spacing)
+            || !(MIN_EKUBO_TICK - 1..=MAX_EKUBO_TICK).contains(&pool.tick)
+        {
+            return Err(ProtocolError::InvalidParameters(
+                "invalid Ekubo tick or spacing",
+            ));
+        }
+        let window_boundary = ekubo_window_boundary(
+            &pool,
+            coverage.and_then(TickWordCoverage::bounds),
+            direction,
+        )?;
+        let pos = pool.ticks.partition_point(|&t| t <= pool.tick);
+        let initial_next_idx = match direction {
+            SwapDirection::ZeroForOne => pos.checked_sub(1),
+            SwapDirection::OneForZero => Some(pos),
+        };
+        Ok(Self {
+            pool,
+            fee_q64,
+            direction,
+            window_boundary,
+            initial_next_idx,
+            ratio_cache: DirectionalTickRatioCache::default(),
+        })
+    }
+
+    pub(crate) fn quote(
+        &mut self,
+        amount_in: U256,
+        post_tick: ComputePostTick,
+    ) -> Result<ClmmSwapQuote, ProtocolError> {
+        quote_ekubo_with_coverage_inner(
+            &self.pool,
+            self.window_boundary,
+            self.fee_q64,
+            self.direction,
+            amount_in,
+            post_tick,
+            TickRatioLookup::Cached(&mut self.ratio_cache),
+            StartTickIdx::Precomputed(self.initial_next_idx),
+        )
+    }
 }
 
 impl ClmmFeeSplit {
@@ -619,16 +838,36 @@ impl ClmmFeeSplit {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-loop UniswapV3Pool.sol word-boundary + initialized-tick swap state machine"
-)]
 pub(super) fn quote_clmm_with_fee_split(
     pool: &ClmmPoolView<'_>,
     direction: SwapDirection,
     amount_in: U256,
     fee_split: ClmmFeeSplit,
     post_tick: ComputePostTick,
+) -> Result<ClmmSwapQuote, ProtocolError> {
+    quote_clmm_with_fee_split_inner(
+        pool,
+        direction,
+        amount_in,
+        fee_split,
+        post_tick,
+        TickRatioLookup::Uncached,
+        StartTickIdx::Compute,
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-loop UniswapV3Pool.sol word-boundary + initialized-tick swap state machine"
+)]
+fn quote_clmm_with_fee_split_inner(
+    pool: &ClmmPoolView<'_>,
+    direction: SwapDirection,
+    amount_in: U256,
+    fee_split: ClmmFeeSplit,
+    post_tick: ComputePostTick,
+    mut ratio_lookup: TickRatioLookup<'_>,
+    start_idx: StartTickIdx,
 ) -> Result<ClmmSwapQuote, ProtocolError> {
     if amount_in.is_zero() {
         return Err(ProtocolError::ZeroInputAmount);
@@ -670,23 +909,27 @@ pub(super) fn quote_clmm_with_fee_split(
     let mut crossed_ticks: u16 = 0;
 
     // Locate starting hydrated initialized-tick index in the direction of movement.
-    let mut next_idx: Option<usize> = match direction {
-        SwapDirection::ZeroForOne => {
-            // Largest index with ticks[idx] <= current_tick.
-            let pos = pool.ticks.partition_point(|&t| t <= current_tick);
-            pos.checked_sub(1)
-        }
-        SwapDirection::OneForZero => {
-            // Smallest index with ticks[idx] > current_tick.
-            let pos = pool.ticks.partition_point(|&t| t <= current_tick);
-            if pos < pool.ticks.len() {
-                Some(pos)
-            } else {
-                None
+    let mut next_idx: Option<usize> = match start_idx {
+        StartTickIdx::Precomputed(idx) => idx,
+        StartTickIdx::Compute => match direction {
+            SwapDirection::ZeroForOne => {
+                // Largest index with ticks[idx] <= current_tick.
+                let pos = pool.ticks.partition_point(|&t| t <= current_tick);
+                pos.checked_sub(1)
             }
-        }
+            SwapDirection::OneForZero => {
+                // Smallest index with ticks[idx] > current_tick.
+                let pos = pool.ticks.partition_point(|&t| t <= current_tick);
+                if pos < pool.ticks.len() {
+                    Some(pos)
+                } else {
+                    None
+                }
+            }
+        },
     };
 
+    let mut step_idx: usize = 0;
     while !amount_remaining.is_zero() {
         let Some(idx) = next_idx else {
             let boundary = match direction {
@@ -731,7 +974,8 @@ pub(super) fn quote_clmm_with_fee_split(
             }
         };
 
-        let sqrt_target = get_sqrt_ratio_at_tick(target_tick)?;
+        let sqrt_target = ratio_lookup.ratio_at(step_idx, target_tick, get_sqrt_ratio_at_tick)?;
+        step_idx = step_idx.saturating_add(1);
 
         let sqrt_start = sqrt_price;
         if liquidity > 0 {
@@ -1157,10 +1401,6 @@ pub fn quote_ekubo_exact_in(
     )
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "complete Ekubo V2 tick walk with bitmap and hydrated window guards"
-)]
 pub(super) fn quote_ekubo_with_coverage(
     pool: &ClmmPoolView<'_>,
     coverage: Option<TickWordCoverage>,
@@ -1194,6 +1434,39 @@ pub(super) fn quote_ekubo_with_coverage(
     }
     let window_boundary =
         ekubo_window_boundary(pool, coverage.and_then(TickWordCoverage::bounds), direction)?;
+    quote_ekubo_with_coverage_inner(
+        pool,
+        window_boundary,
+        fee_q64,
+        direction,
+        amount_in,
+        post_tick,
+        TickRatioLookup::Uncached,
+        StartTickIdx::Compute,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "complete Ekubo V2 tick walk with bitmap, hydrated window guards, and optional target-ratio cache"
+)]
+fn quote_ekubo_with_coverage_inner(
+    pool: &ClmmPoolView<'_>,
+    window_boundary: i32,
+    fee_q64: u64,
+    direction: SwapDirection,
+    amount_in: U256,
+    post_tick: ComputePostTick,
+    mut ratio_lookup: TickRatioLookup<'_>,
+    start_idx: StartTickIdx,
+) -> Result<ClmmSwapQuote, ProtocolError> {
+    if amount_in.is_zero() {
+        return Err(ProtocolError::ZeroInputAmount);
+    }
+    if amount_in > U256::from(i128::MAX.unsigned_abs()) {
+        return Err(ProtocolError::Math(KernelMathError::Overflow));
+    }
 
     let q64 = U256::ONE << 64;
     let fee_rate = U256::from(fee_q64);
@@ -1206,16 +1479,22 @@ pub(super) fn quote_ekubo_with_coverage(
     let mut total_fee = U256::ZERO;
     let mut crossed_ticks: u16 = 0;
 
-    let pos = pool.ticks.partition_point(|&t| t <= current_tick);
-    let mut next_idx = match direction {
-        SwapDirection::ZeroForOne => pos.checked_sub(1),
-        SwapDirection::OneForZero => Some(pos),
+    let mut next_idx = match start_idx {
+        StartTickIdx::Precomputed(idx) => idx,
+        StartTickIdx::Compute => {
+            let pos = pool.ticks.partition_point(|&t| t <= current_tick);
+            match direction {
+                SwapDirection::ZeroForOne => pos.checked_sub(1),
+                SwapDirection::OneForZero => Some(pos),
+            }
+        }
     };
     let price_limit = match direction {
         SwapDirection::ZeroForOne => MIN_EKUBO_SQRT_RATIO,
         SwapDirection::OneForZero => MAX_EKUBO_SQRT_RATIO,
     };
 
+    let mut step_idx: usize = 0;
     while !amount_remaining.is_zero() {
         if sqrt_price == price_limit {
             return Err(ProtocolError::TickWindowExhausted {
@@ -1236,7 +1515,9 @@ pub(super) fn quote_ekubo_with_coverage(
             SwapDirection::ZeroForOne => next_tick.max(window_boundary),
             SwapDirection::OneForZero => next_tick.min(window_boundary),
         };
-        let sqrt_target = get_ekubo_sqrt_ratio_at_tick(target_tick)?;
+        let sqrt_target =
+            ratio_lookup.ratio_at(step_idx, target_tick, get_ekubo_sqrt_ratio_at_tick)?;
+        step_idx = step_idx.saturating_add(1);
         if match direction {
             SwapDirection::ZeroForOne => sqrt_target > sqrt_price,
             SwapDirection::OneForZero => sqrt_target < sqrt_price,

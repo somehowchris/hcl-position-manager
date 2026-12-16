@@ -1,6 +1,8 @@
 //! System probes, Prometheus telemetry, and `OpenAPI` 3.1 document endpoints:
 //! `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /openapi.json`.
 
+use std::sync::LazyLock;
+
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -209,6 +211,8 @@ pub async fn metrics(State(state): State<ApiState>) -> Response {
     resp
 }
 
+static CACHED_OPENAPI_JSON: LazyLock<String> = LazyLock::new(build_openapi_json);
+
 /// Complete machine-generated `OpenAPI` 3.1 JSON document (`GET /openapi.json`).
 #[utoipa::path(
     get,
@@ -219,8 +223,7 @@ pub async fn metrics(State(state): State<ApiState>) -> Response {
     )
 )]
 pub async fn openapi_json() -> Response {
-    let body = build_openapi_json();
-    let mut resp = (StatusCode::OK, body).into_response();
+    let mut resp = (StatusCode::OK, CACHED_OPENAPI_JSON.as_str()).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),

@@ -163,27 +163,34 @@ impl EventBus {
         // Allocate `seq`, append to `ring`, and publish on `self.tx` atomically under `self.ring`
         // so concurrent publishers NEVER insert out-of-order seqs into the ring buffer or broadcast
         // `seq = N + 1` ahead of `seq = N` (which caused SSE `ev.seq <= last_sent_seq` drops!).
-        let mut ring = self.ring.lock();
-        let seq = self.next_seq.load(Ordering::Relaxed);
-        let envelope = Arc::new(with_pre_serialized_json(StreamEventEnvelope {
-            schema_version: String::from(SCHEMA_VERSION),
-            seq,
-            event: String::from(event),
-            timestamp_unix_ms,
-            plan_id,
-            run_id,
-            session_key,
-            data,
-            serialized_json: Arc::clone(&EMPTY_SERIALIZED_JSON),
-        }));
-        if ring.len() >= self.capacity {
-            let _ = ring.pop_front();
-        }
-        ring.push_back(Arc::clone(&envelope));
-        let _ = self.tx.send(envelope);
-        self.next_seq
-            .store(seq.saturating_add(1), Ordering::Release);
-        drop(ring);
+        // Evicted envelopes are dropped outside the lock so heavy JSON payload teardown never
+        // stalls concurrent publishers or SSE/WS replay readers.
+        let (seq, evicted) = {
+            let mut ring = self.ring.lock();
+            let seq = self.next_seq.load(Ordering::Relaxed);
+            let envelope = Arc::new(with_pre_serialized_json(StreamEventEnvelope {
+                schema_version: String::from(SCHEMA_VERSION),
+                seq,
+                event: String::from(event),
+                timestamp_unix_ms,
+                plan_id,
+                run_id,
+                session_key,
+                data,
+                serialized_json: Arc::clone(&EMPTY_SERIALIZED_JSON),
+            }));
+            let evicted = if ring.len() >= self.capacity {
+                ring.pop_front()
+            } else {
+                None
+            };
+            ring.push_back(Arc::clone(&envelope));
+            let _ = self.tx.send(envelope);
+            self.next_seq
+                .store(seq.saturating_add(1), Ordering::Release);
+            (seq, evicted)
+        };
+        drop(evicted);
         seq
     }
 

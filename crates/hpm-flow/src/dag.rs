@@ -926,6 +926,9 @@ impl FlowDagArena {
 
     /// Deduplicates identical directed edges in `O(E log E)` preserving canonical first-seen order.
     pub fn deduplicate_edges(&mut self) {
+        if self.edges.len() <= 1 {
+            return;
+        }
         let mut seen = std::collections::BTreeSet::new();
         self.edges.retain(|e| {
             let key = (
@@ -1016,19 +1019,25 @@ impl FlowDagArena {
     /// [`FlowGraphError::TopoVerificationFailed`] if kernel rank validation fails.
     pub fn topo_order_verified(&self) -> Result<Vec<GraphIdx>, FlowGraphError> {
         let n = self.vertices.len();
+        let edge_count = self.edges.len();
         let mut indegree = vec![0u32; n];
-        let mut adj: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); n];
-        let mut edge_pairs: Vec<(u32, u32)> = Vec::with_capacity(self.edges.len());
+        let mut out_offsets = vec![0usize; n.saturating_add(1)];
+        let mut edge_pairs: Vec<(u32, u32)> = Vec::with_capacity(edge_count);
 
         for edge in &self.edges {
             let from_u = usize::try_from(edge.from.0)
                 .map_err(|_| FlowGraphError::InvalidNode(edge.from, n))?;
             let to_u =
                 usize::try_from(edge.to.0).map_err(|_| FlowGraphError::InvalidNode(edge.to, n))?;
-            let neighbors = adj
-                .get_mut(from_u)
+            if from_u >= n {
+                return Err(FlowGraphError::InvalidNode(edge.from, n));
+            }
+            let out_slot = out_offsets
+                .get_mut(from_u.saturating_add(1))
                 .ok_or(FlowGraphError::InvalidNode(edge.from, n))?;
-            neighbors.push(edge.to.0);
+            *out_slot = out_slot
+                .checked_add(1)
+                .ok_or(FlowGraphError::CapacityExceeded)?;
             let deg = indegree
                 .get_mut(to_u)
                 .ok_or(FlowGraphError::InvalidNode(edge.to, n))?;
@@ -1036,8 +1045,25 @@ impl FlowDagArena {
             edge_pairs.push((edge.from.0, edge.to.0));
         }
 
-        for neighbors in &mut adj {
-            neighbors.sort_unstable();
+        let mut running = 0usize;
+        for slot in &mut out_offsets {
+            running = running
+                .checked_add(*slot)
+                .ok_or(FlowGraphError::CapacityExceeded)?;
+            *slot = running;
+        }
+        let mut out_targets = vec![0u32; edge_count];
+        let mut cursor: Vec<usize> = Vec::with_capacity(n);
+        cursor.extend(out_offsets.iter().take(n).copied());
+        for &(from_u32, to_u32) in &edge_pairs {
+            if let Ok(from_u) = usize::try_from(from_u32)
+                && let Some(pos) = cursor.get_mut(from_u)
+            {
+                if let Some(dst) = out_targets.get_mut(*pos) {
+                    *dst = to_u32;
+                }
+                *pos = pos.saturating_add(1);
+            }
         }
 
         let mut ready: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
@@ -1057,7 +1083,11 @@ impl FlowDagArena {
                 *slot = rank;
             }
             order.push(GraphIdx(u));
-            if let Some(neighbors) = adj.get(u_idx) {
+            if let (Some(&start), Some(&end)) = (
+                out_offsets.get(u_idx),
+                out_offsets.get(u_idx.saturating_add(1)),
+            ) && let Some(neighbors) = out_targets.get(start..end)
+            {
                 for &v in neighbors {
                     let v_idx = usize::try_from(v).map_err(|_| FlowGraphError::CapacityExceeded)?;
                     if let Some(deg) = indegree.get_mut(v_idx) {
@@ -1071,6 +1101,17 @@ impl FlowDagArena {
         }
 
         if order.len() != n {
+            let mut adj: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); n];
+            for (u_idx, list) in adj.iter_mut().enumerate() {
+                if let (Some(&start), Some(&end)) = (
+                    out_offsets.get(u_idx),
+                    out_offsets.get(u_idx.saturating_add(1)),
+                ) && let Some(neighbors) = out_targets.get(start..end)
+                {
+                    list.extend_from_slice(neighbors);
+                    list.sort_unstable();
+                }
+            }
             let cycle_path = extract_minimal_cycle(&adj);
             return Err(FlowGraphError::CycleDetected {
                 node_count: n.saturating_sub(order.len()),
@@ -1164,6 +1205,13 @@ impl FlowDagArena {
     /// Independent sibling branches remain [`NodeStateDto::Ready`] (`FLOW-001` scenario).
     /// Returns the number of newly blocked descendant vertices.
     pub fn propagate_branch_failures(&mut self) -> usize {
+        if !self
+            .vertices
+            .iter()
+            .any(|v| v.state == NodeStateDto::Failed)
+        {
+            return 0;
+        }
         let n = self.vertices.len();
         let out_adj = self.build_out_adjacency();
         let mut queue = VecDeque::new();

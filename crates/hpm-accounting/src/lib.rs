@@ -12,7 +12,6 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use blake3 as _;
-use hashbrown as _;
 use hpm_execution_ir as _;
 use hpm_protocols as _;
 use smallvec as _;
@@ -28,7 +27,8 @@ pub mod timeseries;
 
 pub use claim_graph::{
     ClaimAttribution, ClaimGraph, ClaimNodeId, CustodyRootKey, DebtRepaymentMode,
-    DeduplicatedNavSummary, LiabilityClaim, OwnershipClaim, VerifiedRootAttribution,
+    DeduplicatedNavSummary, DeduplicatedNavTotals, LiabilityClaim, OwnershipClaim,
+    ValidatedClaimGraph, VerifiedRootAttribution,
 };
 pub use dual_valuation::{
     DualValuationPolicy, PriceEvidence, UnwindValuationInput, aggregate_held_dual_valuations,

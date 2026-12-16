@@ -518,14 +518,39 @@ async fn handle_ws_command(
             .await
         }
         Ok(WsClientCommand::CheckHcl { path, source }) => {
-            let opts = state.base_compile_options(CompileMode::Check);
-            let outcome = compile_str(
-                path.as_deref().unwrap_or("editor.hcl"),
-                source.as_str(),
-                Some(state.runtime().registry()),
-                opts,
-            );
-            let compiled = CompileResponse::from_outcome(&outcome, source.as_str(), None);
+            let Some(permit) = state.acquire_cpu_permit().await else {
+                return send_ws_json(
+                    sender,
+                    &WsServerMessageRef::Error {
+                        code: "HPM-E8001",
+                        message: "API CPU work queue unavailable",
+                    },
+                )
+                .await;
+            };
+            let worker_state = state.share();
+            let Ok(compiled) = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let opts = worker_state.base_compile_options(CompileMode::Check);
+                let outcome = compile_str(
+                    path.as_deref().unwrap_or("editor.hcl"),
+                    source.as_str(),
+                    Some(worker_state.runtime().registry()),
+                    opts,
+                );
+                CompileResponse::from_outcome(&outcome, source.as_str(), None)
+            })
+            .await
+            else {
+                return send_ws_json(
+                    sender,
+                    &WsServerMessageRef::Error {
+                        code: "HPM-E8001",
+                        message: "live HCL check worker failed",
+                    },
+                )
+                .await;
+            };
             send_ws_json(
                 sender,
                 &WsServerMessageRef::CheckResult { result: &compiled },

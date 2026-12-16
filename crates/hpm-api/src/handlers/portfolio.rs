@@ -54,7 +54,7 @@ use crate::handlers::{
     canonical_usdc_for_chain, extract_trace_id, parse_b256_hex, parse_base_currency,
     parse_evm_address,
 };
-use crate::state::ApiState;
+use crate::state::{ApiState, PortfolioClaimGraph};
 use crate::telemetry::{AuthenticatedSession, TraceContext};
 
 /// Optional query parameters for `GET /v1/positions`.
@@ -131,7 +131,7 @@ pub async fn get_positions(
         return Ok(Json(state.portfolio()).into_response());
     }
 
-    let (current, claim_graph) = state.portfolio_with_claim_graph();
+    let (current, claim_graph) = state.portfolio_with_claim_graph_state();
     let src = current.as_ref();
     let protocol_filter = query.protocol.as_deref();
     let chain_slug = chain_filter.map(hpm_domain::Chain::slug);
@@ -157,7 +157,7 @@ pub async fn get_positions(
         && block_refs.len() == src.block_refs.len()
         && (!src.positions.is_empty() || !source_has_liabilities_or_haircut);
 
-    if claim_graph.is_none() && retained_entire_snapshot {
+    if matches!(claim_graph, PortfolioClaimGraph::Absent) && retained_entire_snapshot {
         return Ok(Json(current).into_response());
     }
 
@@ -173,7 +173,7 @@ pub async fn get_positions(
     let (computed_dual_valuation, filtered_claim_graph) =
         rebuild_filtered_valuation_and_claim_graph(
             src,
-            claim_graph.as_deref(),
+            &claim_graph,
             chain_filter,
             protocol_filter,
             &positions,
@@ -421,43 +421,63 @@ fn build_filtered_dual_valuation(
 
 fn rebuild_filtered_valuation_and_claim_graph(
     src: &PortfolioSnapshotDto,
-    accounting_graph: Option<&hpm_accounting::ClaimGraph>,
+    accounting_graph: &PortfolioClaimGraph,
     chain_filter: Option<hpm_domain::Chain>,
     protocol_filter: Option<&str>,
     positions: &[&PositionNodeDto],
     filtered_block_refs_len: usize,
 ) -> (Option<DualValuationDto>, Option<ClaimGraphSummaryDto>) {
     let acc = accumulate_filtered_totals(positions);
-    if let Some(graph) = accounting_graph {
-        return match graph.compute_scoped_nav(chain_filter, protocol_filter) {
-            Ok(nav) => {
-                let scoped_cg = ClaimGraphSummaryDto::from_accounting(graph.base_currency(), &nav);
-                let full_unchanged = positions.len() == src.positions.len()
-                    && filtered_block_refs_len == src.block_refs.len()
-                    && src
-                        .claim_graph
-                        .as_ref()
-                        .is_some_and(|orig| orig == &scoped_cg);
-                let dv = if full_unchanged {
-                    None
-                } else {
-                    Some(build_filtered_dual_valuation(
-                        src.base_currency.as_str(),
-                        &acc,
-                        Some(nav.deducted_liabilities_base),
-                    ))
-                };
-                (dv, Some(scoped_cg))
-            }
-            Err(_) => (
+    match accounting_graph {
+        PortfolioClaimGraph::Validated(graph) => {
+            return graph
+                .compute_scoped_nav_totals(chain_filter, protocol_filter)
+                .map_or_else(
+                    |_| {
+                        (
+                            Some(build_filtered_dual_valuation(
+                                src.base_currency.as_str(),
+                                &acc,
+                                None,
+                            )),
+                            None,
+                        )
+                    },
+                    |nav| {
+                        let scoped_cg = ClaimGraphSummaryDto::from_accounting_totals(
+                            graph.graph().base_currency(),
+                            &nav,
+                        );
+                        let full_unchanged = positions.len() == src.positions.len()
+                            && filtered_block_refs_len == src.block_refs.len()
+                            && src
+                                .claim_graph
+                                .as_ref()
+                                .is_some_and(|orig| orig == &scoped_cg);
+                        let dv = if full_unchanged {
+                            None
+                        } else {
+                            Some(build_filtered_dual_valuation(
+                                src.base_currency.as_str(),
+                                &acc,
+                                Some(nav.deducted_liabilities_base),
+                            ))
+                        };
+                        (dv, Some(scoped_cg))
+                    },
+                );
+        }
+        PortfolioClaimGraph::Invalid => {
+            return (
                 Some(build_filtered_dual_valuation(
                     src.base_currency.as_str(),
                     &acc,
                     None,
                 )),
                 None,
-            ),
-        };
+            );
+        }
+        PortfolioClaimGraph::Absent => {}
     }
 
     if has_source_liabilities_or_haircut(src) {

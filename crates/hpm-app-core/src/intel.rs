@@ -15,9 +15,9 @@ use hpm_domain::{FileId, SourceFile};
 use hpm_hcl::intel::{
     CompletionItemDto, DiagnosticSeverityDto, DocumentSymbols, HclCompletionsResponse,
     HclHoverResponse, IntelDiagnosticDto, Utf16LineIndex, Utf16Mapper, build_diagnostics,
-    complete_at_cursor, complete_at_cursor_with_arena, complete_at_cursor_with_mapper,
-    extract_ast_fallback_graph_from_arena, hover_at_cursor, hover_at_cursor_with_arena,
-    hover_at_cursor_with_mapper, parse_best_effort,
+    complete_at_cursor, complete_at_cursor_with_arena, cursor_recovery_patch_key,
+    extract_ast_fallback_summary_from_arena, hover_at_cursor, hover_at_cursor_with_arena,
+    recover_parsed_arena,
 };
 use hpm_hcl::{
     AstArena, BLOCK_SCHEMAS, BlockId, BlockKind, CompileMode, CompileOptions, CompiledFile,
@@ -166,6 +166,13 @@ pub struct HclIntelCache {
 }
 
 #[derive(Debug)]
+struct CachedRecoveredDoc {
+    patch_key: Option<(usize, usize)>,
+    arena: Option<AstArena>,
+    syms: DocumentSymbols,
+}
+
+#[derive(Debug)]
 struct CachedHclDoc {
     source_hash: [u8; 32],
     source_len: usize,
@@ -173,6 +180,48 @@ struct CachedHclDoc {
     arena: AstArena,
     line_index: Utf16LineIndex,
     syms: Option<DocumentSymbols>,
+    recovered: Option<CachedRecoveredDoc>,
+}
+
+impl CachedHclDoc {
+    fn ensure_cursor_view(
+        &mut self,
+        source: &str,
+        cursor_byte: usize,
+    ) -> (&AstArena, &DocumentSymbols, &Utf16LineIndex) {
+        if !self.has_syntax_errors {
+            let syms = self
+                .syms
+                .get_or_insert_with(|| DocumentSymbols::from_arena(&self.arena));
+            return (&self.arena, syms, &self.line_index);
+        }
+        let patch_key = cursor_recovery_patch_key(source, cursor_byte);
+        let needs_rebuild = self
+            .recovered
+            .as_ref()
+            .is_none_or(|rec| rec.patch_key != patch_key);
+        if needs_rebuild {
+            let arena_opt = recover_parsed_arena(source, Some(cursor_byte), &self.arena);
+            let syms = arena_opt.as_ref().map_or_else(
+                || DocumentSymbols::from_arena(&self.arena),
+                DocumentSymbols::from_arena,
+            );
+            self.recovered = Some(CachedRecoveredDoc {
+                patch_key,
+                arena: arena_opt,
+                syms,
+            });
+        }
+        if let Some(rec) = self.recovered.as_ref() {
+            let arena = rec.arena.as_ref().unwrap_or(&self.arena);
+            (arena, &rec.syms, &self.line_index)
+        } else {
+            let syms = self
+                .syms
+                .get_or_insert_with(|| DocumentSymbols::from_arena(&self.arena));
+            (&self.arena, syms, &self.line_index)
+        }
+    }
 }
 
 impl HclIntelCache {
@@ -209,22 +258,21 @@ impl HclIntelCache {
             && doc.source_hash == hash
             && doc.source_len == source.len()
         {
-            let mapper = Utf16Mapper::from_index(source, &doc.line_index);
-            if !doc.has_syntax_errors {
-                let syms = doc
-                    .syms
-                    .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
-                return complete_at_cursor_with_arena(
-                    source,
-                    cursor_utf16,
-                    &mapper,
-                    &doc.arena,
-                    syms,
-                    None,
-                    None,
-                );
-            }
-            return complete_at_cursor_with_mapper(source, cursor_utf16, &mapper, None, None);
+            let cursor_byte = {
+                let mapper = Utf16Mapper::from_index(source, &doc.line_index);
+                mapper.utf16_to_byte(cursor_utf16)
+            };
+            let (arena, syms, line_index) = doc.ensure_cursor_view(source, cursor_byte);
+            let mapper = Utf16Mapper::from_index(source, line_index);
+            return complete_at_cursor_with_arena(
+                source,
+                cursor_utf16,
+                &mapper,
+                arena,
+                syms,
+                None,
+                None,
+            );
         }
         complete_at_cursor(source, cursor_utf16, None, None)
     }
@@ -240,22 +288,21 @@ impl HclIntelCache {
             && doc.source_hash == hash
             && doc.source_len == source.len()
         {
-            let mapper = Utf16Mapper::from_index(source, &doc.line_index);
-            if !doc.has_syntax_errors {
-                let syms = doc
-                    .syms
-                    .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
-                return hover_at_cursor_with_arena(
-                    source,
-                    cursor_utf16,
-                    &mapper,
-                    &doc.arena,
-                    syms,
-                    None,
-                    None,
-                );
-            }
-            return hover_at_cursor_with_mapper(source, cursor_utf16, &mapper, None, None);
+            let cursor_byte = {
+                let mapper = Utf16Mapper::from_index(source, &doc.line_index);
+                mapper.utf16_to_byte(cursor_utf16)
+            };
+            let (arena, syms, line_index) = doc.ensure_cursor_view(source, cursor_byte);
+            let mapper = Utf16Mapper::from_index(source, line_index);
+            return hover_at_cursor_with_arena(
+                source,
+                cursor_utf16,
+                &mapper,
+                arena,
+                syms,
+                None,
+                None,
+            );
         }
         hover_at_cursor(source, cursor_utf16, None, None)
     }
@@ -399,7 +446,7 @@ fn analyze_internal(
     let mut error_count = 0usize;
     let mut warning_count = 0usize;
     let diagnostics: Vec<HclDiagnostic> = raw_diags
-        .iter()
+        .into_iter()
         .map(|d| {
             let sev = HclDiagSeverity::from(d.severity);
             match sev {
@@ -407,18 +454,29 @@ fn analyze_internal(
                 HclDiagSeverity::Warning => warning_count = warning_count.saturating_add(1),
                 HclDiagSeverity::Info => {}
             }
-            project_diagnostic(d, sev)
+            project_diagnostic_owned(d, sev)
         })
         .collect();
     let ok = error_count == 0;
 
-    let mut symbols = Vec::new();
-    let recovered_arena = if has_syntax_errors {
-        Some(parse_best_effort(source, None))
+    let clamped_cursor = cursor_utf16.min(mapper.total_utf16());
+    let cursor_byte = mapper.utf16_to_byte(clamped_cursor);
+    let cursor_patch_key = if has_syntax_errors {
+        cursor_recovery_patch_key(source, cursor_byte)
     } else {
         None
     };
-    let outline_arena = recovered_arena.as_ref().unwrap_or(&root_arena);
+
+    // Recover at most once when cursor line is complete (reused for BOTH outline/summary and
+    // cursor completions); when cursor line is incomplete, keep outline/summary parity and cache
+    // the cursor-patched recovery for follow-up completions/hover.
+    let outline_recovered = if has_syntax_errors {
+        recover_parsed_arena(source, None, &root_arena)
+    } else {
+        None
+    };
+    let outline_arena = outline_recovered.as_ref().unwrap_or(&root_arena);
+    let mut symbols = Vec::new();
     collect_symbol_outline(
         outline_arena,
         &outline_arena.top_blocks,
@@ -427,10 +485,10 @@ fn analyze_internal(
         &mut symbols,
     );
 
-    let fallback_graph = extract_ast_fallback_graph_from_arena(outline_arena, &mapper, &raw_diags);
+    let fallback_summary = extract_ast_fallback_summary_from_arena(outline_arena);
     let flow_summary = match outcome.file {
         Some(CompiledFile::V1(program)) => {
-            let mut chains = fallback_graph.summary.chains;
+            let mut chains = fallback_summary.chains;
             if chains.is_empty() {
                 for pos in &program.positions {
                     let slug = String::from(pos.chain.slug());
@@ -443,13 +501,10 @@ fn analyze_internal(
                 mode: String::from("solved"),
                 schema_generation: String::from("v1"),
                 program_id: Some(format!("{}", program.program_id)),
-                node_count: fallback_graph
-                    .summary
-                    .node_count
-                    .max(program.positions.len()),
-                edge_count: fallback_graph.summary.edge_count,
+                node_count: fallback_summary.node_count.max(program.positions.len()),
+                edge_count: fallback_summary.edge_count,
                 position_count: program.positions.len(),
-                action_count: fallback_graph.summary.action_count,
+                action_count: fallback_summary.action_count,
                 chains,
             }
         }
@@ -457,11 +512,11 @@ fn analyze_internal(
             mode: String::from("solved"),
             schema_generation: String::from("v2"),
             program_id: Some(format!("{}", strategy.program_digest)),
-            node_count: fallback_graph.summary.node_count,
-            edge_count: fallback_graph.summary.edge_count,
-            position_count: fallback_graph.summary.position_count,
-            action_count: fallback_graph.summary.action_count,
-            chains: fallback_graph.summary.chains,
+            node_count: fallback_summary.node_count,
+            edge_count: fallback_summary.edge_count,
+            position_count: fallback_summary.position_count,
+            action_count: fallback_summary.action_count,
+            chains: fallback_summary.chains,
         },
         None => {
             let schema_gen = if detect_v2_schema(outline_arena) {
@@ -469,7 +524,7 @@ fn analyze_internal(
             } else {
                 "v1"
             };
-            let mode = if fallback_graph.nodes.is_empty() {
+            let mode = if fallback_summary.node_count == 0 {
                 "empty"
             } else {
                 "ast_fallback"
@@ -478,43 +533,62 @@ fn analyze_internal(
                 mode: String::from(mode),
                 schema_generation: String::from(schema_gen),
                 program_id: None,
-                node_count: fallback_graph.summary.node_count,
-                edge_count: fallback_graph.summary.edge_count,
-                position_count: fallback_graph.summary.position_count,
-                action_count: fallback_graph.summary.action_count,
-                chains: fallback_graph.summary.chains,
+                node_count: fallback_summary.node_count,
+                edge_count: fallback_summary.edge_count,
+                position_count: fallback_summary.position_count,
+                action_count: fallback_summary.action_count,
+                chains: fallback_summary.chains,
             }
         }
     };
 
-    let clamped_cursor = cursor_utf16.min(source.encode_utf16().count());
-    let doc_syms = if has_syntax_errors {
-        None
-    } else {
-        Some(DocumentSymbols::from_arena(&root_arena))
-    };
-    let cursor_completions = doc_syms.as_ref().map_or_else(
-        || complete_at_cursor_with_mapper(source, clamped_cursor, &mapper, None, None),
-        |syms| {
-            complete_at_cursor_with_arena(
-                source,
-                clamped_cursor,
-                &mapper,
-                &root_arena,
+    let (doc_syms, cached_recovered, cursor_completions) = if has_syntax_errors {
+        let comp_arena_opt = if cursor_patch_key.is_none() {
+            outline_recovered
+        } else {
+            recover_parsed_arena(source, Some(cursor_byte), &root_arena)
+        };
+        let comp_arena = comp_arena_opt.as_ref().unwrap_or(&root_arena);
+        let syms = DocumentSymbols::from_arena(comp_arena);
+        let resp = complete_at_cursor_with_arena(
+            source,
+            clamped_cursor,
+            &mapper,
+            comp_arena,
+            &syms,
+            None,
+            None,
+        );
+        (
+            None,
+            Some(CachedRecoveredDoc {
+                patch_key: cursor_patch_key,
+                arena: comp_arena_opt,
                 syms,
-                None,
-                None,
-            )
-        },
-    );
+            }),
+            resp,
+        )
+    } else {
+        let syms = DocumentSymbols::from_arena(&root_arena);
+        let resp = complete_at_cursor_with_arena(
+            source,
+            clamped_cursor,
+            &mapper,
+            &root_arena,
+            &syms,
+            None,
+            None,
+        );
+        (Some(syms), None, resp)
+    };
     let completions = if cursor_completions.items.is_empty() {
         block_keyword_completions()
     } else {
         cursor_completions
             .items
-            .iter()
+            .into_iter()
             .take(32)
-            .map(project_completion)
+            .map(project_completion_owned)
             .collect()
     };
 
@@ -525,6 +599,7 @@ fn analyze_internal(
         arena: root_arena,
         line_index,
         syms: doc_syms,
+        recovered: cached_recovered,
     };
 
     (
@@ -543,23 +618,23 @@ fn analyze_internal(
     )
 }
 
-fn project_diagnostic(d: &IntelDiagnosticDto, severity: HclDiagSeverity) -> HclDiagnostic {
+fn project_diagnostic_owned(d: IntelDiagnosticDto, severity: HclDiagSeverity) -> HclDiagnostic {
     HclDiagnostic {
-        id: String::from(d.id.as_str()),
-        code: String::from(d.code.as_str()),
-        hpm_code: String::from(d.hpm_code.as_str()),
+        id: d.id,
+        code: d.code,
+        hpm_code: d.hpm_code,
         severity,
         line: d.span.line,
         col: d.span.col,
         end_line: d.span.end_line,
         end_col: d.span.end_col,
-        message: String::from(d.message.as_str()),
-        help: d.help.as_deref().map(String::from),
+        message: d.message,
+        help: d.help,
         quick_fix_count: d.quick_fixes.len(),
     }
 }
 
-fn project_completion(item: &CompletionItemDto) -> HclCompletionItem {
+fn project_completion_owned(item: CompletionItemDto) -> HclCompletionItem {
     let kind_str = match item.kind {
         hpm_hcl::intel::CompletionKindDto::Block => "block",
         hpm_hcl::intel::CompletionKindDto::Attribute => "attribute",
@@ -577,10 +652,10 @@ fn project_completion(item: &CompletionItemDto) -> HclCompletionItem {
         hpm_hcl::intel::CompletionKindDto::Action => "action",
     };
     HclCompletionItem {
-        label: String::from(item.label.as_str()),
-        insert_text: String::from(item.insert_text.as_str()),
+        label: item.label,
+        insert_text: item.insert_text,
         kind: String::from(kind_str),
-        detail: String::from(item.detail.as_str()),
+        detail: item.detail,
     }
 }
 
