@@ -1,18 +1,19 @@
-import { useId, useState, type KeyboardEvent } from "react";
+import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { usePlotWidth } from "@/lib/usePlotWidth";
-import { type Candidate, Num, Page, Risk, Ruler, cap, explanation, fleet, label, tag } from "./Portfolio";
+import { type Candidate, Num, Page, Risk, Ruler, cap, explanation, fleet, focusInView, label, tag } from "./Portfolio";
 import "./scatter.css";
 
 const points = fleet.filter(row => row.markBase !== null && row.markBase > 0 && row.gapBps !== null)
   .sort((a, b) => a.markBase! - b.markBase!);
 const exceptions = points.filter(row => row.gapBps! > cap);
-const labels = [exceptions[0], exceptions.at(-1)];
 const initial = points.indexOf(exceptions.at(-1)!);
 
 export function FleetScatter({ option }: Candidate) {
   const [index, setIndex] = useState(initial);
   const { ref, width } = usePlotWidth(600);
   const hint = useId();
+  const activeRow = useRef<HTMLDivElement>(null);
+  const gridNavigation = useRef(false);
   const row = points[index]!;
   const height = option === "C" ? 225 : width < 500 ? 280 : 334;
   const left = 37, right = width - 16, floor = height - 29;
@@ -20,9 +21,36 @@ export function FleetScatter({ option }: Candidate) {
   const y = (gap: number) => floor - gap * (floor - 40) / 320;
   const marks = points.map(p => ({ row: p, x: x(p.markBase!), y: y(p.gapBps!) }));
   const selected = marks[index]!;
+  const pinX = Math.max(left + 38, Math.min(right - 38, selected.x));
+  // Preserve all points in the hit test, slider and table. At chart resolution
+  // group nominal points by screen cell and overlapping alerts by severity.
+  const bins = new Map<string, typeof marks>();
+  const alerts: (typeof marks)[] = [];
+  for (const mark of marks) {
+    if (mark.row.exceptionNote || mark.row.gapBps! > cap) {
+      const neighbor = alerts.find(group => Math.abs(group[0]!.x - mark.x) < 12 &&
+        group[0]!.row.riskBand === mark.row.riskBand && group[0]!.y === mark.y);
+      if (neighbor) neighbor.push(mark);
+      else alerts.push([mark]);
+      continue;
+    }
+    const key = Math.floor(mark.x / 12) + "/" + Math.floor(mark.y / 10);
+    const bin = bins.get(key);
+    if (bin) bin.push(mark);
+    else bins.set(key, [mark]);
+  }
+  const clusters = [...bins.values()];
+  const densest = Math.max(...clusters.map(group => group.length));
+  const nominal = clusters.reduce((sum, group) => sum + group.length, 0);
+  const maxAlerts = Math.max(...alerts.map(group => group.length));
   const tickValues = width < 480 ? [2500, 10000, 50000, 125000] : [2500, 5000, 10000, 25000, 50000, 100000];
   const pageSize = option === "C" ? 11 : 5;
   const start = Math.min(points.length - pageSize, Math.max(0, index - Math.floor(pageSize / 2)));
+  useLayoutEffect(() => {
+    if (!gridNavigation.current) return;
+    focusInView(activeRow.current);
+    gridNavigation.current = false;
+  }, [index]);
   function navigate(event: KeyboardEvent) {
     const dest = {
       ArrowRight: index + 1, ArrowLeft: index - 1, ArrowDown: index + 1, ArrowUp: index - 1,
@@ -30,21 +58,29 @@ export function FleetScatter({ option }: Candidate) {
     }[event.key];
     if (dest === undefined) return;
     event.preventDefault();
-    setIndex(Math.max(0, Math.min(points.length - 1, dest)));
+    const next = Math.max(0, Math.min(points.length - 1, dest));
+    if (next === index) return;
+    gridNavigation.current = event.currentTarget.getAttribute("role") === "grid";
+    setIndex(next);
   }
 
   const chart = <div className="pf-map">
     <div className="pf-between"><strong>Exit gap · bp</strong><small>Mark · USDC, log scale</small></div>
     <div ref={ref} role="slider" tabIndex={0} aria-label="Select Fleet point by mark" aria-describedby={hint}
       aria-valuemin={1} aria-valuemax={points.length} aria-valuenow={index + 1}
-      aria-valuetext={row.label + ", " + row.gapBps + " bp"} onKeyDown={navigate}
+      aria-valuetext={row.label + ", mark " + row.markBase + " USDC, exit " + row.exitBase + " USDC, gap " + row.gapBps + " bp"} onKeyDown={navigate}
       className="pf-plot" onClick={event => {
         const bounds = event.currentTarget.getBoundingClientRect();
-        const distance = (point: typeof selected) =>
-          Math.hypot(point.x - event.clientX + bounds.x, point.y - event.clientY + bounds.y);
-        let closest = 0;
-        marks.forEach((mark, i) => { if (distance(mark) < distance(marks[closest]!)) closest = i; });
-        setIndex(closest);
+        const pointerX = (event.clientX - bounds.x) * width / bounds.width;
+        const pointerY = (event.clientY - bounds.y) * height / bounds.height;
+        const distance = (point: typeof selected) => Math.hypot(point.x - pointerX, point.y - pointerY);
+        // Keep the entire 44px target available for isolated marks, sharing
+        // overlapping space by proximity. The pin always refers to this row.
+        if (!(event.target instanceof Element && event.target.closest(".pf-pin"))) {
+          let closest = 0;
+          marks.forEach((mark, i) => { if (distance(mark) < distance(marks[closest]!)) closest = i; });
+          if (distance(marks[closest]!) <= 22) setIndex(closest);
+        }
         event.currentTarget.focus({ preventScroll: true });
       }}>
       <svg width="100%" height={height} aria-hidden="true">
@@ -55,20 +91,33 @@ export function FleetScatter({ option }: Candidate) {
         {tickValues.map(value => <text key={value} x={x(value)} y={height - 6} textAnchor="middle">{value / 1000}k</text>)}
         <line x1={left} x2={right} y1={y(cap)} y2={y(cap)} stroke="var(--line-control)" strokeDasharray="4 4" />
         <text x={left} y={y(cap) + 15}>Cap {cap}</text>
-        {marks.map(p => <g key={p.row.positionId} transform={"translate(" + p.x + " " + p.y + ")"}>
-          {p.row.gapBps! > cap ? <path d="M0 -5 5 0 0 5 -5 0Z" fill="var(--loss-mark)" /> :
-            p.row.exceptionNote ? <path d="M0 -4 4 3 -4 3Z" fill="var(--tone-saffron-border)" /> :
-            <circle r={option === "A" ? 2.75 : 2} fill="var(--tone-slate-solid)" />}
-        </g>)}
-        {option === "A" && labels.map((p, i) => <g key={p!.positionId}>
-          <path d={"M" + x(p!.markBase!) + " " + (y(p!.gapBps!) - 10) + " v-12"} stroke="var(--brand)" />
-          <text x={x(p!.markBase!)} y={17} textAnchor={i ? "end" : "start"}>{tag(p!)} · {p!.gapBps} bp</text>
-        </g>)}
-        <line x1={selected.x} x2={selected.x} y1={selected.y + 9} y2={floor} stroke="var(--brand)" strokeDasharray="2 3"/>
-        <circle cx={selected.x} cy={selected.y} r="8" stroke="var(--brand)" strokeWidth="2" fill="none" />
+        {clusters.map(group => {
+          const p = group[Math.floor(group.length / 2)]!;
+          return <circle key={p.row.positionId} cx={p.x} cy={p.y} data-count={group.length}
+            r={Math.min(4, 2 + Math.log2(group.length) / 2)} fill="var(--tone-slate-solid)" />;
+        })}
+        {alerts.map(group => {
+          const p = group.includes(selected) ? selected : group[0]!;
+          return <g key={p.row.positionId} transform={"translate(" + p.x + " " + p.y + ")"}>
+            {p.row.gapBps! > cap ? <path d="M0 -5 5 0 0 5 -5 0Z" fill="var(--loss-mark)" /> :
+              <path d="M0 -4 4 3 -4 3Z" fill="var(--tone-saffron-border)" />}
+          </g>;
+        })}
+        <line x1={selected.x} x2={selected.x} y1={selected.y + 10} y2={floor} stroke="var(--brand)" strokeDasharray="2 3"/>
+        <g className="pf-pin">
+          <circle cx={selected.x} cy={selected.y} r="10" stroke="var(--surface)" strokeWidth="5" fill="none" />
+          <circle cx={selected.x} cy={selected.y} r="10" stroke="var(--brand)" strokeWidth="2" fill="none" />
+          {row.riskBand === "nominal" && <circle cx={selected.x} cy={selected.y} r="3" fill="var(--brand)" />}
+          <line x1={selected.x} x2={pinX} y1={selected.y - 10} y2={selected.y - 19} stroke="var(--brand)" />
+          <rect x={pinX - 38} y={selected.y - 40} width="76" height="22" rx="3" fill="var(--field)" stroke="var(--field-ink)" />
+          <text x={pinX} y={selected.y - 25} textAnchor="middle" fill="var(--field-ink)">{tag(row)}</text>
+        </g>
       </svg>
     </div>
-    <div className="pf-between pf-key"><span>○ Within policy</span><span>▲ Review</span><span>◆ Above cap</span></div>
+    <div className="pf-between pf-key">
+      <span>● Nominal {nominal}</span><span>▲ Review {marks.length - nominal - exceptions.length}</span><span>◆ Above cap {exceptions.length}</span>
+    </div>
+    <small>Up to {densest} per dot{maxAlerts > 1 && " · up to " + maxAlerts + " per alert mark"}</small>
     <small id={hint}>Tap a point or use arrow keys to inspect adjacent positions.</small>
   </div>;
 
@@ -92,9 +141,8 @@ export function FleetScatter({ option }: Candidate) {
       </div>
       {points.slice(start, start + pageSize).map((p, i) => <div role="row" key={p.positionId} className="pf-neighbor"
         aria-rowindex={start + i + 2} aria-selected={p === row} tabIndex={p === row ? 0 : -1}
-        onClick={() => setIndex(start + i)} ref={element => {
-          if (element && p === row && element.parentElement?.contains(document.activeElement)) element.focus({ preventScroll: true });
-        }}>
+        ref={p === row ? activeRow : undefined}
+        onClick={() => { gridNavigation.current = p !== row; setIndex(start + i); }}>
         <span role="rowheader">{tag(p)} <span>{label(p)}</span></span>
         <span role="gridcell"><Num value={p.markBase} /></span>
         <span role="gridcell"><Num value={p.exitBase} /></span>

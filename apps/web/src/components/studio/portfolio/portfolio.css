@@ -1,4 +1,6 @@
 .pf {
+  container: portfolio / inline-size;
+  overflow-wrap: anywhere;
   max-width: 93rem;
   margin: auto;
   padding: clamp(1.5rem, 4vw, 3.5rem) var(--studio-gutter);
@@ -28,7 +30,8 @@
   text-transform: uppercase;
 }
 .pf-kicker span, .pf-muted, .pf small, .pf dt { color: var(--ink-2); }
-.pf small { font-size: .75rem; line-height: 1rem; }
+.pf small { font-size: .8125rem; line-height: 1.125rem; }
+.pf :is(button, input, summary, select, .pf-preview) { scroll-margin-block: .5rem; }
 .pf :is(button, input, select, summary) {
   min-height: 2.25rem;
   max-width: 100%;
@@ -106,7 +109,7 @@
 .pf-ruler i, .pf-ruler b { position: absolute; top: 50%; transform: translate(-50%, -50%); }
 .pf-ruler i { border-left: 1px dashed var(--ink); height: 1rem; }
 .pf-ruler b { height: 6px; width: 6px; border-radius: 50%; background: var(--loss-mark); }
-.pf-ruler bdi { width: 3.5rem; text-align: end; }
+.pf-ruler bdi { min-width: 3.5rem; text-align: end; white-space: nowrap; }
 .pf-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -127,12 +130,18 @@
 .pf :is([role=grid], [role=treegrid]) { background: var(--surface); }
 .pf [role=row] { border-bottom: var(--pf-rule); }
 .pf .pf-callout { padding: 1rem var(--pf-inset); border-left: 3px solid currentColor; }
-@media (max-width: 53rem) {
+@container portfolio (max-width: 52rem) {
   .pf-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .pf-strip > div:nth-child(odd) { padding-left: 0; border: 0; }
   .pf-strip > div:nth-child(even) { padding-right: 0; }
 }
-@media (max-width: 23rem) {
+@container portfolio (max-width: 44rem) {
+  .pf-head { margin-bottom: 1rem; gap: .75rem; }
+  .pf-strip { margin-block: 1rem; row-gap: .75rem; }
+  .pf-strip dd { font-size: 1.125rem; }
+  .pf-head .pf-tools { min-width: 0; }
+}
+@container portfolio (max-width: 20rem) {
   .pf-strip dd { font-size: 1rem; }
 }
 @media (pointer: coarse) {

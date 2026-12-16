@@ -18,11 +18,12 @@ const signed = (value: number) => value === 0 ? "0" : (value < 0 ? "−" : "+") 
 
 function Bar({ sample }: { sample: typeof samples[number] }) {
   const amounts = { ...sample, cost: -sample.cost };
+  const net = amounts.cost + sample.earned + sample.incentive;
   const description = components.map(key => names[key] + " " + signed(amounts[key]) + " bp").join(", ");
   return <div className="pf-return">
     <div>
       <strong>{sample.label}</strong>
-      <small>Net <bdi dir="ltr">{signed(amounts.cost + sample.earned + sample.incentive)} bp</bdi></small>
+      <small className={net < 0 ? "pf-net-loss" : undefined}>Net <bdi dir="ltr">{signed(net)} bp</bdi></small>
     </div>
     <div className="pf-track" role="img" aria-label={description}>
       {components.filter(key => visible(sample[key])).map(key => {
@@ -44,6 +45,7 @@ export function ReturnMicrobar({ option }: Candidate) {
     <div className="pf-between pf-return-key">
       <div className="pf-tools">{components.map(key => <span key={key}><i data-part={key} />{names[key]}</span>)}</div>
       <small>Synthetic returns · basis points</small>
+      <p>Fixed zero · ±5,000 bp · Marks under 2 px (below 167 bp) are omitted. Exact values remain in the totals.</p>
     </div>
     <div className="pf-plane pf-returns studio-type-table" data-option={option}>
       {samples.map(sample => <Bar key={sample.label}
@@ -52,7 +54,6 @@ export function ReturnMicrobar({ option }: Candidate) {
         <label>Vault incentive <select value={boundary} onChange={e => setBoundary(Number(e.target.value))}>
           {[0, 166, 167, 400].map(bp => <option key={bp} value={bp}>{bp} bp</option>)}
         </select></label>
-        <span>Fixed zero · ±5,000 bp · Marks under 2 px are omitted.</span>
       </div>
     </div>
   </Page>;

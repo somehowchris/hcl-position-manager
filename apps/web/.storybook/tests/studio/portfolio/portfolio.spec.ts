@@ -1,11 +1,11 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import {
   assertSingleGlowClaimant, assertTabularAlignment, assertZeroExternalTraffic, assertZeroOverflowAndClipping,
   captureStudioMatrix, isolateStudio, runStrictAxeAudit, studioViewports,
 } from "../shared/auditHelpers";
 import { sentinelTriage } from "../../../../stories/studio/shared/studioFixtures";
 
-const out = "/tmp/studio-screenshots/w5-portfolio";
+const out = "/tmp/studio-screenshots-r2/w5-portfolio";
 const families = [
   "fleet-toolbar", "fleet-ledger", "fleet-scatter", "claim-tree",
   "return-microbar", "position-inspector", "sentinel-triage", "heartbeat",
@@ -32,6 +32,29 @@ async function audit(page: Page) {
 
 async function capture(page: Page, name: string, fullPage = true) {
   await page.screenshot({ path: out + "/" + name + ".png", fullPage, animations: "disabled", caret: "hide", scale: "css" });
+}
+
+async function visibleFocus(target: Locator) {
+  await expect(target).toBeFocused();
+  await expect(target).toBeInViewport({ ratio: 1 });
+  await expect(target).toHaveCSS("outline-style", "solid");
+  expect(await target.evaluate(element => {
+    const { top, bottom, left, right } = element.getBoundingClientRect();
+    const css = getComputedStyle(element);
+    const ring = Math.max(0, parseFloat(css.outlineWidth) + parseFloat(css.outlineOffset));
+    const center = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+    return element.matches(":focus-visible") && element.contains(center) &&
+      top >= ring && bottom <= innerHeight - ring && left >= ring && right <= innerWidth - ring;
+  })).toBe(true);
+}
+
+async function textSpacing(page: Page, zoom = false) {
+  await page.addStyleTag({ content: `
+    html { zoom: ${zoom ? 2 : 1}; }
+    * { letter-spacing: .12em !important; word-spacing: .16em !important; line-height: 1.5 !important; }
+    p { margin-bottom: 2em !important; }
+  ` });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 }
 
 test.beforeEach(async ({ page }) => { await isolateStudio(page); });
@@ -80,6 +103,11 @@ for (const option of options) {
     const summary = page.locator(".pf-strip");
     const snapshot = await summary.innerText();
     await expect(summary).toContainText("517 / 520");
+    await expect(page.locator(".pf-head")).toContainText("Stale coverage");
+    if (option === "a") {
+      await expect(page.getByRole("button", { name: "Review 45", exact: true })).toHaveAttribute("aria-pressed", "true");
+      await expect(page.locator(".pf-views")).toContainText("42 quoted");
+    }
     await page.getByText("3 exits excluded", { exact: false }).click();
     if (option === "c") await page.getByRole("button", { name: "Filters" }).click();
     await page.getByRole("button", { name: /No exit|exit:missing/ }).click();
@@ -108,7 +136,7 @@ for (const option of options) {
     const grid = page.getByRole("grid");
     const selected = grid.getByRole("row", { selected: true });
     await expect(grid).toHaveAttribute("aria-rowcount", "521");
-    await expect(selected).toHaveCSS("height", { a: "42px", b: "36px", c: "52px" }[option]);
+    await expect(selected).toHaveCSS("height", { a: "42px", b: "36px", c: "40px" }[option]);
     await assertTabularAlignment(grid.locator('[role="gridcell"]:nth-child(5) bdi'));
     await selected.press("End");
     await expect(selected).toHaveAttribute("aria-rowindex", "521");
@@ -128,6 +156,7 @@ for (const option of options) {
     await selected.press("u");
     await expect(mark).not.toHaveText(before);
     await expect(page.getByRole("status")).toHaveText(/^[1-9]\d* moves pending$/);
+    if (option === "c") await capture(page, "ledger-pending", false);
     await page.clock.runFor(1000);
     await expect(selected).toHaveAttribute("aria-rowindex", "5");
     await expect(selected).toBeFocused();
@@ -138,6 +167,7 @@ for (const option of options) {
     await expect(selected).not.toHaveAttribute("aria-rowindex", "5");
     await expect(selected).toHaveAttribute("data-position", identity!);
     await expect(selected).toBeFocused();
+    await expect(selected).toBeInViewport({ ratio: 1 });
     await expect(page.getByRole("status")).toHaveText("Order current");
     await page.clock.resume();
     await page.getByRole("button", { name: "Low first" }).click();
@@ -173,7 +203,8 @@ for (const option of options) {
     await expect(selected).toContainText("pos-002");
     const diamond = plot.locator("g path").first();
     const box = (await diamond.boundingBox())!;
-    const x = box.x + box.width / 2, y = box.y + box.height / 2;
+    // A tap 20px from the center is outside the glyph, within the 44px target.
+    const x = box.x + box.width / 2, y = box.y + box.height / 2 + 20;
     await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
     await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     await expect(selected).toContainText("pos-001");
@@ -217,6 +248,11 @@ for (const option of options) {
     await visit(page, "return-microbar", option);
     const vault = page.locator(".pf-return").filter({ hasText: "Vault yield" });
     const track = vault.getByRole("img");
+    const legend = page.locator(".pf-return-key");
+    await expect(legend).toContainText(/Fixed zero.*2 px.*167 bp/);
+    expect((await legend.boundingBox())!.y).toBeLessThan((await page.getByRole("img").first().boundingBox())!.y);
+    await expect(vault.locator(".pf-net-loss")).toHaveText("Net −774 bp");
+    await expect(vault.locator(".pf-net-loss")).toHaveCSS("font-weight", "650");
     await expect(track).toHaveCSS("width", "120px");
     await expect(track).toHaveAccessibleName("Costs −2010 bp, Earned +1070 bp, Incentives +166 bp");
     await expect(vault).toContainText("+166 bp");
@@ -227,7 +263,15 @@ for (const option of options) {
     const box = await track.locator("[data-part=incentive]").boundingBox();
     expect(box!.width).toBeGreaterThanOrEqual(2);
     await expect(track).toHaveAccessibleName(/\+167 bp/);
-    await expect(page.getByRole("img").last().locator("i")).toHaveCount(0);
+    const idle = page.getByRole("img").last();
+    await expect(idle.locator("i")).toHaveCount(0);
+    await expect(idle).toHaveAccessibleName("Costs 0 bp, Earned 0 bp, Incentives 0 bp");
+    expect(await idle.evaluate(el => {
+      const tick = getComputedStyle(el, "::before");
+      return { width: tick.width, center: parseFloat(tick.left) + parseFloat(tick.width) / 2 };
+    })).toEqual({ width: "4px", center: 60 });
+    await expect(page.getByRole("img").nth(3)).toHaveAccessibleName("Costs −1580 bp, Earned +166 bp, Incentives +430 bp");
+    await capture(page, "returns-boundary-167-" + option);
   });
 
   test("Position evidence, disclosure and focus return " + option, async ({ page }) => {
@@ -255,6 +299,9 @@ for (const option of options) {
     await page.setViewportSize(studioViewports[0]);
     await visit(page, "sentinel-triage", option, "dark");
     const first = page.locator(".pf-decision");
+    await expect(first.locator("time")).toHaveText("03:14 UTC");
+    await expect(first.locator("time")).toHaveCSS("font-size", "14px");
+    await expect(first.locator(".pf-kicker")).toHaveCSS("font-size", "14px");
     await capture(page, "sentinel-dark-0314-" + option, false);
     for (const incident of Object.values(sentinelTriage)) {
       await page.getByLabel("Demo incident").selectOption(incident.who_must_act);
@@ -263,12 +310,28 @@ for (const option of options) {
       await expect(first.locator("article > *")).toHaveCount(4);
       const action = first.getByRole("button", { name: incident.action });
       await expect(action).toBeInViewport({ ratio: 1 });
+      for (const selector of ["h1", ".pf-response h2", ".pf-incident-state", ".pf-impact"]) {
+        await expect(first.locator(selector)).toBeInViewport({ ratio: 1 });
+      }
+      if (option === "a") {
+        const state = (await first.locator(".pf-incident-state").boundingBox())!;
+        const owner = (await first.locator(".pf-response h2").boundingBox())!;
+        expect(owner.y - state.y - state.height).toBeLessThanOrEqual(10);
+        expect(owner.y).toBeLessThan(300);
+        const summary = (await page.getByText("Incident details", { exact: true }).boundingBox())!;
+        const primary = (await action.boundingBox())!;
+        expect(Math.abs(summary.x - primary.x)).toBeLessThan(1);
+        expect(summary.y - primary.y - primary.height).toBeLessThan(48);
+        await capture(page, "sentinel-dark-" + incident.who_must_act, false);
+      }
       await expect(page.locator(".pf-trace")).not.toBeInViewport();
       await first.getByRole("button", { name: "Hide amount" }).click();
       await expect(first).toContainText("••••");
       const main = page.getByRole("main");
       expect(await main.innerHTML()).not.toMatch(/1,?560/);
       expect(await main.ariaSnapshot()).not.toMatch(/1,?560/);
+      await expect(main.getByText("Amount hidden")).toHaveCount(1);
+      if (option === "a") await capture(page, "masked-" + incident.who_must_act, false);
       await action.click();
       await expect(page.locator(".pf-trace h2")).toHaveText(incident.action);
       await page.getByRole("button", { name: "Acknowledge alert" }).click();
@@ -289,10 +352,13 @@ for (const option of options) {
   });
 
   test("Heartbeat announcements at each escalation " + option, async ({ page }) => {
-    await visit(page, "heartbeat", option);
+    await page.setViewportSize(studioViewports[0]);
+    await visit(page, "heartbeat", option, "dark");
     const status = page.getByRole("status");
     await expect(status).toBeEmpty();
     await expect(page.locator(".pf-heartbeat")).toContainText("Nominal");
+    await expect(page.locator(".pf-age")).toContainText(/599 s.*600 s \(10 min\) threshold · 1 s left/);
+    await expect(page.locator(".pf-observed")).toHaveCSS("font-size", "15px");
     await status.evaluate(node => {
       const observer = new MutationObserver(() => {
         if (node.textContent) node.dataset.emissions = String(Number(node.dataset.emissions ?? 0) + 1);
@@ -305,6 +371,11 @@ for (const option of options) {
       await expect(status).toContainText(severity);
       await expect(status).toContainText("Not being watched");
       await expect(page.locator(".pf-heartbeat h2").first()).toHaveText("Not being watched");
+      await expect(page.locator(".pf-age")).toContainText(label);
+      await expect(page.locator(".pf-age")).toContainText(count === "1" ? "10 minutes" : "24 hours");
+      await expect(page.locator(".pf-heartbeat")).toBeInViewport({ ratio: 1 });
+      if (count === "2" && option === "c") await expect(page.locator(".pf-incident")).toHaveCSS("border-top-width", "8px");
+      await capture(page, "heartbeat-dark-" + option + "-" + count, false);
       await advance.click();
       await expect(status).toHaveAttribute("data-emissions", count);
     }
@@ -320,3 +391,188 @@ for (const option of options) {
     await expect(status).toHaveAttribute("data-emissions", "3");
   });
 }
+
+for (const option of options) {
+  test("Keyboard targets stay visible at 720 × 450 " + option, async ({ page }) => {
+    await page.setViewportSize({ width: 720, height: 450 });
+    for (const family of ["fleet-ledger", "fleet-scatter"] as const) {
+      await visit(page, family, option);
+      await textSpacing(page);
+      const row = page.getByRole("row", { selected: true });
+      if (family === "fleet-scatter") await expect(row).toHaveAttribute("aria-rowindex", "518");
+      await row.focus();
+      // Keyboard events must go to the actual active element, even after a
+      // previous page of rows unmounts. Locator.press would refocus the target.
+      const sequence: [string, string][] = family === "fleet-ledger" ?
+        [["End", "521"], ["ArrowUp", "520"], ["Home", "2"]] :
+        [["Home", "2"], ["ArrowDown", "3"], ["End", "521"], ["ArrowUp", "520"]];
+      for (const [key, index] of sequence) {
+        await page.keyboard.press(key);
+        await expect(row).toHaveAttribute("aria-rowindex", index);
+        await visibleFocus(row);
+        if (key === "End") {
+          await capture(page, family + "-end-" + option, false);
+          if (family === "fleet-ledger") {
+            await page.waitForTimeout(800);
+            await visibleFocus(row);
+          }
+        }
+        if (family === "fleet-scatter") {
+          const id = "pos-" + String(Number(index) - 1).padStart(3, "0");
+          await expect(page.locator(".pf-pin text")).toHaveText(id);
+          await expect(page.getByLabel("Selected point")).toContainText(id);
+          await expect(page.getByRole("slider")).toHaveAttribute("aria-valuenow", String(Number(index) - 1));
+        }
+      }
+      await assertZeroOverflowAndClipping(page, { width: 720 });
+    }
+
+    await visit(page, "fleet-toolbar", option);
+    await textSpacing(page);
+    const more = page.getByRole("button", { name: "Show more" });
+    await more.focus();
+    for (const count of [15, 25, 35, 45]) {
+      await page.keyboard.press("Enter");
+      await expect(page.locator(".pf-preview")).toHaveCount(count);
+      await visibleFocus(count < 45 ? more : page.locator(".pf-preview").nth(35));
+      if (count === 15) await capture(page, "toolbar-more-" + option, false);
+    }
+    await expect(more).toHaveCount(0);
+    await assertZeroOverflowAndClipping(page, { width: 720 });
+  });
+
+  test("Claim exits, maturity and ancestor focus on phones " + option, async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 450 });
+    await visit(page, "claim-tree", option, "dark");
+    const tree = page.getByRole("treegrid");
+    const selected = tree.getByRole("row", { selected: true });
+    await expect(tree.getByRole("columnheader", { name: "Solo exit" })).toBeVisible();
+    await expect(tree.getByRole("columnheader", { name: "Ownership" })).toHaveCount(1);
+    await expect(selected.getByText("Owned")).toBeVisible();
+    await expect(selected.getByText("42,418.40")).toBeVisible();
+    await expect(selected.getByText("Matures in 27 days")).toBeVisible();
+    await expect(page.locator(".pf-strip + .pf-exclusions")).toContainText("exclude all look-through");
+    if (option === "b") {
+      await expect(page.locator(".pf-indent i:last-child")).toHaveCount(3);
+      await expect(page.locator(".pf-indent i").first()).toHaveCSS("border-bottom-style", "solid");
+    }
+    await selected.focus();
+    await page.keyboard.press("Home");
+    for (let depth = 1; depth < 4; depth++) await page.keyboard.press("ArrowRight");
+    await expect(selected).toHaveAttribute("aria-level", "4");
+    await page.keyboard.press("ArrowLeft");
+    await page.keyboard.press("ArrowLeft");
+    await expect(selected).toHaveAttribute("aria-level", "3");
+    await expect(selected).toHaveAttribute("aria-expanded", "false");
+    await visibleFocus(selected);
+    await page.getByRole("button", { name: "Collapse all" }).press("Enter");
+    await expect(selected).toHaveAttribute("aria-level", "1");
+    await visibleFocus(selected);
+    await expect(tree.locator('[tabindex="0"]')).toHaveCount(1);
+    await page.keyboard.press("End");
+    await page.getByRole("button", { name: "Expand all" }).press("Enter");
+    await expect(tree.getByRole("row")).toHaveCount(6);
+  });
+}
+
+test("Forced colors preserve the selected breadcrumb before and during focus", async ({ page }) => {
+  await page.setViewportSize({ width: 720, height: 450 });
+  await page.emulateMedia({ forcedColors: "active" });
+  await visit(page, "claim-tree", "c");
+  const path = page.getByRole("navigation", { name: "Selected branch" });
+  const current = path.locator("[aria-current]");
+  await expect(current).toHaveAccessibleName(/Pendle/);
+  for (const focused of [false, true]) {
+    if (focused) {
+      await page.getByRole("row", { selected: true }).focus();
+      await page.keyboard.press("Shift+Tab");
+      await visibleFocus(current);
+    }
+    const colors = await current.evaluate(button => {
+      const style = getComputedStyle(button);
+      return [style.color, style.backgroundColor, style.forcedColorAdjust];
+    });
+    expect(colors[0]).not.toEqual(colors[1]);
+    expect(colors[2]).toBe("none");
+    await capture(page, focused ? "breadcrumb-forced-focus" : "breadcrumb-forced", false);
+  }
+  await page.keyboard.press("Enter");
+  await visibleFocus(page.getByRole("row", { selected: true }));
+  await audit(page);
+});
+
+for (const zoom of [false, true]) {
+  test("Reflow and inspector controls with text spacing " + (zoom ? "200% CSS zoom" : "720 × 450"), async ({ page }) => {
+    const viewport = zoom ? { width: 1440, height: 900 } : { width: 720, height: 450 };
+    await page.setViewportSize(viewport);
+    for (const [family, option] of [
+      ["fleet-toolbar", "a"], ["fleet-ledger", "c"], ["claim-tree", "b"], ["fleet-scatter", "b"],
+      ["return-microbar", "a"], ["sentinel-triage", "a"], ["heartbeat", "c"], ["position-inspector", "c"],
+    ] as const) {
+      await visit(page, family, option);
+      await textSpacing(page, zoom);
+      await assertZeroOverflowAndClipping(page, viewport);
+      if (zoom) await capture(page, "zoom-" + family, false);
+      if (family === "position-inspector") {
+        const dialog = page.getByRole("dialog");
+        const close = dialog.getByRole("button", { name: /Close/ });
+        const source = dialog.getByText("Source and block");
+        await expect(close).toBeInViewport({ ratio: 1 });
+        await expect(source).toBeInViewport({ ratio: 1 });
+        await source.press("Enter");
+        await visibleFocus(source);
+        await expect(close).toBeInViewport({ ratio: 1 });
+        await expect(dialog.getByText(/54,218,400/)).toBeInViewport({ ratio: 1 });
+      }
+    }
+  });
+}
+
+test("Inspect adjacent and named claims without closing the sheet", async ({ page }) => {
+  await visit(page, "position-inspector", "c");
+  const dialog = page.getByRole("dialog");
+  const compare = dialog.getByRole("navigation", { name: "Compare claims" });
+  await expect(compare.getByRole("button")).toHaveCount(5);
+  await compare.getByRole("button", { name: /Aave/ }).click();
+  await expect(dialog).toHaveAccessibleName(/Aave/);
+  await expect(dialog.locator(".pf-exit")).toContainText("31,290.00");
+  await expect(dialog.locator(".pf-ruler i")).toHaveCSS("border-left-style", "dashed");
+  expect((await dialog.locator(".pf-ruler > span").boundingBox())!.width).toBeGreaterThan(160);
+  await page.setViewportSize(studioViewports[0]);
+  const previous = dialog.getByRole("button", { name: "Previous claim" });
+  await previous.press("Enter");
+  await visibleFocus(previous);
+  await expect(dialog).toHaveAccessibleName(/Pendle/);
+  await dialog.getByRole("button", { name: "Next claim" }).press("Enter");
+  await expect(dialog).toHaveAccessibleName(/Aave/);
+  await capture(page, "inspector-next-claim", false);
+  await page.keyboard.press("Escape");
+  await visibleFocus(page.getByRole("button", { name: /Aave/ }));
+});
+
+test("Mobile ledger shows measured risk and scatter keeps precise figures", async ({ page }) => {
+  await page.setViewportSize(studioViewports[0]);
+  await visit(page, "fleet-ledger", "c", "dark");
+  const critical = page.getByRole("row", { selected: true });
+  await expect(critical.getByText("310 bp / 250 cap")).toBeInViewport({ ratio: 1 });
+  await expect(critical.locator(".pf-risk")).toContainText("critical");
+  await expect(page.getByRole("grid")).not.toContainText("Within exit policy");
+  await expect(critical.locator(".pf-risk-gap")).toHaveCSS("font-size", "13px");
+  await visit(page, "fleet-scatter", "b", "dark");
+  const slider = page.getByRole("slider");
+  const groups = await slider.locator("[data-count]").evaluateAll(nodes => nodes.map(el => Number(el.getAttribute("data-count"))));
+  expect(groups.length).toBeLessThan(150);
+  const total = groups.reduce((a, b) => a + b, 0);
+  await expect(page.locator(".pf-key")).toContainText("Nominal " + total);
+  await expect(page.locator(".pf-map")).toContainText("Up to " + Math.max(...groups) + " per dot");
+  await expect(slider.locator(".pf-pin text")).toHaveText("pos-517");
+  await expect(slider).toHaveAttribute("aria-valuetext", /pos-517.*mark.*exit.*310 bp/);
+  await expect(page.getByLabel("Selected point")).toContainText("138,380.09");
+  await slider.locator(".pf-pin text").click();
+  await expect(slider).toHaveAttribute("aria-valuenow", "517");
+  await slider.press("Home");
+  await expect(slider.locator(".pf-pin text")).toHaveText("pos-001");
+  await slider.press("End");
+  await expect(slider.locator(".pf-pin text")).toHaveText("pos-520");
+  await expect(page.getByLabel("Selected point")).toContainText("pos-520");
+});

@@ -11,6 +11,12 @@ export const fleet = fleetPortfolio.fleetRows;
 export const claims = strataPortfolio.strataTree;
 export const cap = RISK_THRESHOLDS.spreadCapBps;
 
+// A row can be visible in its own scrollport while below the page fold.
+export function focusInView(element: HTMLElement | null) {
+  element?.focus({ preventScroll: true });
+  element?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+}
+
 // Overlay fixture 09 outcomes and a locked route without adding or renaming positions.
 const degraded = studioFixtures.degraded;
 export const partialFleet = fleet.map((row, index): FleetPositionRow => {

@@ -23,8 +23,18 @@
 .pf-inline > :first-child { color: var(--ink-2); font-size: .8125rem; }
 .pf-inline > :nth-child(2) { margin: .25rem 0; }
 .pf-incident { border-top: 3px solid var(--hb-edge); }
+.pf-heartbeat[data-elapsed="86400"] .pf-incident { border-top-width: .5rem; background: var(--hb-bg); }
+.pf-incident .pf-badge { font-size: .875rem; line-height: 1.25rem; }
+.pf-incident .pf-between { color: var(--ink-2); }
+.pf-heartbeat .pf-foot, .pf-observed { font-size: .9375rem; line-height: 1.375rem; }
+.pf-observed time { display: inline-block; }
+.pf-age { display: grid; gap: .125rem; color: var(--ink); }
+.pf-age span { font-weight: 500; color: var(--ink-2); }
 .pf-incident p { max-width: 48ch; }
 .pf-incident button { margin-top: 1.25rem; }
 .pf-clock { margin-top: 2rem; padding-block: 1rem; border-top: var(--pf-rule); gap: 1rem; }
 .pf-clock p { color: var(--ink-2); font-size: .8125rem; }
 .pf-clock button:disabled { color: var(--ink-3); background: var(--well); cursor: default; box-shadow: none; }
+@media (max-height: 42rem) {
+  .pf-heartbeat[data-option=A] { position: static; }
+}

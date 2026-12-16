@@ -1,7 +1,9 @@
 .pf-map, .pf-point { padding: var(--pf-inset); }
 .pf-plot { cursor: crosshair; margin-top: .5rem; }
 .pf-plot svg { display: block; fill: var(--ink-2); font: 500 .75rem var(--font-sans); forced-color-adjust: none; }
-.pf-key { justify-content: flex-start; gap: .875rem; margin-block: .75rem .25rem; font-size: .75rem; }
+.pf-key { justify-content: flex-start; gap: .875rem; margin-block: .75rem .25rem; font-size: .8125rem; }
+.pf-map > small { display: block; }
+.pf-pin { font: 550 .8125rem var(--font-mono); }
 .pf-point { background: var(--raised); border-top: var(--pf-rule); }
 .pf-point h2 { margin-top: .625rem; }
 .pf-point p { color: var(--ink-2); margin-bottom: 1rem; }
@@ -10,7 +12,7 @@
 .pf-neighbor > :first-child { text-align: start; }
 .pf-neighbor > :first-child span { margin-left: 1rem; }
 .pf-neighbor:first-child { background: var(--well); min-height: 2.25rem; }
-@media (min-width: 62rem) {
+@container portfolio (min-width: 60rem) {
   .pf-scatter[data-option=A] .pf-point { display: flex; align-items: center; gap: 1.25rem; }
   .pf-scatter[data-option=A] .pf-point :is(h2, p) { margin: 0; font-size: .875rem; }
   .pf-scatter[data-option=A] .pf-pairs { margin-left: auto; display: flex; gap: 1.5rem; }
@@ -21,7 +23,7 @@
   .pf-scatter[data-option=C] .pf-nearby { border-right: var(--pf-rule); --pf-inset: .875rem; }
   .pf-scatter[data-option=C] .pf-neighbor:not(:first-child) { min-height: 3.125rem; }
 }
-@media (max-width: 50rem), (min-width: 62rem) and (max-width: 75rem) {
+@container portfolio (max-width: 48rem) or ((min-width: 60rem) and (max-width: 73rem)) {
   .pf-neighbor { --pf-inset: .5rem; grid-template-columns: 1fr 1.2fr 1fr; }
   .pf-neighbor > :nth-child(2), .pf-neighbor > :first-child span { display: none; }
 }

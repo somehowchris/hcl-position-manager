@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEve
 import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import type { FleetPositionRow } from "@/lib/api/types";
-import { type Candidate, Num, Page, Risk, Ruler, cap, exitReason, explanation, fleet, label, partialFleet, tag } from "./Portfolio";
+import { type Candidate, Num, Page, Risk, Ruler, cap, exitReason, explanation, fleet, focusInView, label, partialFleet, tag } from "./Portfolio";
 import "./ledger.css";
 
 type Sort = "markBase" | "gapBps" | "exitBase";
@@ -60,7 +60,7 @@ export function FleetLedger({ option }: Candidate) {
   const focusRequested = useRef(false);
   const [touch, setTouch] = useState(() => window.matchMedia("(pointer: coarse)").matches);
   const height = Math.max(touch || density === "calm" ? 48 : 0,
-    option === "C" ? 52 : density === "dense" ? 32 : option === "B" ? 36 : 42);
+    density === "dense" ? 32 : option === "C" ? 40 : option === "B" ? 36 : 42);
 
   const { rows, moves } = useMemo(() => {
     const snapshot = partial ? partialFleet : fleet;
@@ -75,15 +75,19 @@ export function FleetLedger({ option }: Candidate) {
   const index = rows.findIndex(row => row.positionId === selected);
   const active = Math.max(0, index);
   const current = rows[active];
-  const virtual = useVirtualizer({
+  const virtual = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: rows.length,
     getScrollElement: () => scroll.current,
     estimateSize: () => height,
+    // Measure in layout pixels even when the page is magnified with CSS zoom.
+    measureElement: element => element.offsetHeight,
     getItemKey: i => rows[i]!.positionId,
     overscan: 4,
     // Keep the keyboard target mounted while the user scrolls away from it.
     rangeExtractor: range => !rows.length ? [] : [...new Set([...defaultRangeExtractor(range), active])].sort((a, b) => a - b),
   });
+  const items = virtual.getVirtualItems();
+  const selectedItem = items.find(item => item.index === active);
   useEffect(() => {
     const media = window.matchMedia("(pointer: coarse)");
     const sync = () => setTouch(media.matches);
@@ -93,14 +97,16 @@ export function FleetLedger({ option }: Candidate) {
   useLayoutEffect(() => { virtual.measure(); }, [height, virtual]);
   useLayoutEffect(() => {
     if (!current) return;
-    virtual.scrollToIndex(active, { align: "auto" });
-    if (focusRequested.current) {
-      scroll.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
+    // A jump mounts the destination before its neighbors. Remeasuring those
+    // rows (e.g. with text spacing) can shift the focused row after the jump.
+    const target = scroll.current?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (target && (focusRequested.current || target === document.activeElement)) {
+      focusInView(target);
       focusRequested.current = false;
-    }
-  }, [active, current, virtual]);
+    } else virtual.scrollToIndex(active, { align: "auto" });
+  }, [active, current, virtual, selectedItem?.start, selectedItem?.size]);
 
-  function move(event: KeyboardEvent, i: number) {
+  function move(event: KeyboardEvent<HTMLDivElement>, i: number) {
     const dest = { ArrowUp: i - 1, ArrowDown: i + 1, Home: 0, End: rows.length - 1 }[event.key];
     if (event.key === "Escape") inspection.release();
     if (event.key.toLowerCase() === "u" && !event.ctrlKey && !event.metaKey) inspection.quote();
@@ -110,7 +116,7 @@ export function FleetLedger({ option }: Candidate) {
     if (next && next.positionId !== selected) {
       focusRequested.current = true;
       select(next.positionId);
-    } else if (next) virtual.scrollToIndex(dest);
+    } else if (next) focusInView(event.currentTarget);
   }
 
   return <Page section="Fleet" title="Position ledger" actions={<>
@@ -145,7 +151,7 @@ export function FleetLedger({ option }: Candidate) {
           <span role="columnheader">Mark</span>
           <span role="columnheader">Solo exit</span>
           <span role="columnheader">Exit gap</span>
-          <span role="columnheader">Risk</span>
+          <span role="columnheader">Risk<span className="pf-gap-label"> · Gap</span></span>
         </div>
         <div role="rowgroup" ref={scroll} className="pf-scroll"
           style={{ blockSize: "round(down, clamp(17rem, 57dvh, 38rem), " + height + "px)" }}
@@ -154,23 +160,30 @@ export function FleetLedger({ option }: Candidate) {
           onFocus={() => inspection.setFocused(true)}
           onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) inspection.setFocused(false); }}>
           <div role="presentation" style={{ height: virtual.getTotalSize(), position: "relative" }}>
-            {virtual.getVirtualItems().map(item => {
+            {items.map(item => {
               const row = rows[item.index]!;
               return <div role="row" className="pf-line" key={row.positionId} data-position={row.positionId}
                 aria-rowindex={item.index + 2} aria-selected={active === item.index} tabIndex={active === item.index ? 0 : -1}
-                style={{ height, top: item.start }}
+                ref={virtual.measureElement} data-index={item.index} style={{ minHeight: height, top: item.start }}
                 onKeyDown={e => move(e, item.index)} onFocus={() => select(row.positionId)}
                 onClick={e => e.currentTarget.focus()}>
                 <div role="rowheader">
                   <span className="pf-id">{tag(row)}</span>
-                  <span className="pf-name">{label(row)}{option === "C" && <small>{row.protocol.replaceAll("_", " ")}</small>}</span>
+                  <span className="pf-name">{label(row)}</span>
                 </div>
                 <div role="gridcell">{row.chain}</div>
                 <div role="gridcell"><Num value={row.principalBase} /></div>
                 <div role="gridcell"><Num value={row.markBase} reason="Unpriced" /></div>
                 <div role="gridcell"><Num value={row.exitBase} reason={exitReason(row)} /></div>
                 <div role="gridcell"><Ruler gap={row.gapBps} /></div>
-                <div role="gridcell"><Risk row={row} />{option === "C" && <small>{explanation(row)}</small>}</div>
+                <div role="gridcell">
+                  <Risk row={row} />
+                  {option === "C" && <>
+                    {row.riskBand !== "nominal" && <small className="pf-risk-reason">{explanation(row)}</small>}
+                    <small className="pf-risk-gap">{row.gapBps === null ? "— No gap" :
+                      <bdi dir="ltr">{row.gapBps} bp{row.gapBps >= cap && " / " + cap + " cap"}</bdi>}</small>
+                  </>}
+                </div>
               </div>;
             })}
           </div>
@@ -178,7 +191,7 @@ export function FleetLedger({ option }: Candidate) {
       </div>
       {current ? <div className="pf-foot pf-between">
         <strong>{current.label}</strong>
-        <span>{current.chain} · {explanation(current)} · Mark <Num value={current.markBase} reason="Unpriced" /> · Exit <Num value={current.exitBase} reason={exitReason(current)} unit=" USDC" /></span>
+        <span>{current.chain} · {current.protocol.replaceAll("_", " ")} · {explanation(current)} · Mark <Num value={current.markBase} reason="Unpriced" /> · Exit <Num value={current.exitBase} reason={exitReason(current)} unit=" USDC" /></span>
       </div> : <div className="pf-foot">No matching positions. <button onClick={() => setFilter("")}>Clear filter</button></div>}
     </section>
     <p className="pf-ledger-note">USDC · Dashed tick at {cap} bp. Point to a row or focus it to hold order. Press U to replay pos-004 and Esc to release.</p>

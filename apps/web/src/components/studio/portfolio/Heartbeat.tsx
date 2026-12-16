@@ -19,7 +19,10 @@ export function Heartbeat({ option }: Candidate) {
   const level = levels[elapsed];
   const watching = heartbeat.status === "Healthy";
   const state = watching ? "Heartbeat received" : heartbeat.label;
-  const when = <span>Last observation · <time dateTime={lastSeen}>{lastSeen.slice(0, 10)} · {lastSeen.slice(11, 19)} UTC</time></span>;
+  const when = <span className="pf-observed">Last observation · <time dateTime={lastSeen}>{lastSeen.slice(0, 10)} · {lastSeen.slice(11, 19)} UTC</time></span>;
+  const age = <strong className="pf-age">{elapsed.toLocaleString("en-US")} s since observation
+    <span>{watching ? "600 s (10 min) threshold · 1 s left" : elapsed === 600 ? "10 minutes without coverage" : "24 hours without coverage"}</span>
+  </strong>;
   const badge = <span className="pf-badge"><span aria-hidden="true">{level.icon}</span>{level.name}</span>;
   const reconnect = <button aria-expanded={recovery} onClick={() => setRecovery(!recovery)}>
     {recovery ? "Close recovery" : "Restore monitoring"}
@@ -35,13 +38,14 @@ export function Heartbeat({ option }: Candidate) {
         <div className="pf-between"><h2 className="studio-type-title">{state}</h2>{!watching && reconnect}</div>
         <p>{level.note}</p>
       </div> : <div className="pf-incident">
-        <div className="pf-between"><span className="pf-label">Base · Incident monitoring</span>{badge}</div>
-        <h2 className="studio-type-figure">{state}</h2><p>{level.note}</p>
+        <div className="pf-between">{badge}<span>Base · Sentinel</span></div>
+        <h2 className="studio-type-figure">{state}</h2>
+        <p>{level.note}</p>
         {!watching && reconnect}
       </div>}
       <div className="pf-between pf-foot">
         {option !== "B" ? when : <span>Base · Sentinel</span>}
-        <strong>{elapsed.toLocaleString("en-US")} s since observation</strong>
+        {age}
       </div>
       {recovery && <section className="pf-inset pf-plane">
         <h2 className="studio-type-title">Reconnect your node</h2>

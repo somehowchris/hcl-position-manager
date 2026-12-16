@@ -20,6 +20,7 @@ export function SentinelTriage({ option }: Candidate) {
   const [seen, acknowledge] = useState(false);
   const [paused, setPaused] = useState(false);
   const [review, setReview] = useState(false);
+  const details = useRef<HTMLDetailsElement>(null);
   const evidence = useRef<HTMLHeadingElement>(null);
   const top = useRef<HTMLHeadingElement>(null);
   const incident = sentinelTriage[who];
@@ -36,6 +37,7 @@ export function SentinelTriage({ option }: Candidate) {
       <span className="pf-kicker">Sentinel / {incident.chain_label} · Demo</span>
       <time>{time} UTC</time>
     </div>
+    {option === "A" && <h1 ref={top} tabIndex={-1}>{incident.plain_verdict}</h1>}
     <div className={"pf-incident-state" + (protectedExit ? " pf-protected" : "")}>
       <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7">
         {protectedExit ? <><circle cx="10" cy="10" r="8" /><path d="m6 10 3 3 5-6"/></> :
@@ -43,7 +45,7 @@ export function SentinelTriage({ option }: Candidate) {
       </svg>
       {protectedExit ? "Exit confirmed" : "Risk active"}{seen && " · Acknowledged"}
     </div>
-    <h1 ref={top} tabIndex={-1}>{incident.plain_verdict}</h1>
+    {option !== "A" && <h1 ref={top} tabIndex={-1}>{incident.plain_verdict}</h1>}
   </section>;
   const exposure = <section key="exposure" className="pf-exposure">
     <div className="pf-between">
@@ -62,7 +64,7 @@ export function SentinelTriage({ option }: Candidate) {
     <h2>{incident.outcome_label}</h2>
     <p>{help}</p>
   </section>;
-  const order = option === "A" ? [situation, exposure, responsibility] :
+  const order = option === "A" ? [situation, responsibility, exposure] :
     option === "B" ? [exposure, situation, responsibility] : [responsibility, situation, exposure];
 
   return <main className="pf pf-sentinel studio-type-body" data-option={option} data-responsibility={who}>
@@ -71,6 +73,7 @@ export function SentinelTriage({ option }: Candidate) {
         {order}
         <div className="pf-next">
           <button className="pf-action" onClick={() => {
+            if (details.current) details.current.open = true;
             setReview(true);
             requestAnimationFrame(() => {
               evidence.current?.focus({ preventScroll: true });
@@ -80,41 +83,45 @@ export function SentinelTriage({ option }: Candidate) {
         </div>
       </article>
     </div>
-    <section className="pf-trace pf-plane pf-inset">
-      <h2 ref={evidence} tabIndex={-1} className="studio-type-section">{review ? incident.action : "Incident details"}</h2>
-      {review && <p>{detail}</p>}
-      <details>
-        <summary>Trace and model evidence</summary>
-        <dl className="pf-pairs">
-          <div><dt>Observed block</dt><dd>{incident.chain_label} #{formatInteger(incident.block_number, locale)}</dd></div>
-          <div><dt>Replay frame</dt><dd>3 · Reserve drain</dd></div>
-          <div><dt>Model estimate</dt><dd>9,450 bp</dd></div>
-          <div><dt>Loss avoided / cost</dt><dd>1,420 / 48 bp</dd></div>
-        </dl>
-      </details>
-      <div className="pf-management">
-        <button onClick={() => acknowledge(true)}>{seen ? "Acknowledged" : "Acknowledge alert"}</button>
-        <p>{protectedExit ? "The exit is confirmed." : "Risk active. Acknowledging only stops repeat alerts."}</p>
-      </div>
-      <div className="pf-management">
-        <button aria-pressed={paused} onClick={() => setPaused(!paused)}>
-          {paused ? "Resume automation" : "Pause automation"}
-        </button>
-        <p>Applies to future actions for 1 position only. Resumes automatically after 1 hour. Does not cancel sent transactions.</p>
-        {paused && <p role="status">Demo pause until 04:14 UTC.</p>}
-      </div>
-      <label className="pf-scenarios">Demo incident
-        <select value={who} onChange={event => {
-          setWho(event.target.value as WhoMustAct);
-          acknowledge(false);
-          setReview(false);
-          setPaused(false);
-          window.scrollTo(0, 0);
-          top.current?.focus({ preventScroll: true });
-        }}>
-          {Object.values(sentinelTriage).map(state => <option key={state.who_must_act} value={state.who_must_act}>{state.outcome_label}</option>)}
-        </select>
-      </label>
-    </section>
+    <details className="pf-incident-details pf-plane" ref={details}>
+      <summary>Incident details</summary>
+      <section className="pf-trace">
+        <h2 ref={evidence} tabIndex={-1} className="studio-type-section">{review ? incident.action : "Incident response"}</h2>
+        {review && <p>{detail}</p>}
+        <details>
+          <summary>Trace and model evidence</summary>
+          <dl className="pf-pairs">
+            <div><dt>Observed block</dt><dd>{incident.chain_label} #{formatInteger(incident.block_number, locale)}</dd></div>
+            <div><dt>Replay frame</dt><dd>3 · Reserve drain</dd></div>
+            <div><dt>Model estimate</dt><dd>9,450 bp</dd></div>
+            <div><dt>Loss avoided / cost</dt><dd>1,420 / 48 bp</dd></div>
+          </dl>
+        </details>
+        <div className="pf-management">
+          <button onClick={() => acknowledge(true)}>{seen ? "Acknowledged" : "Acknowledge alert"}</button>
+          <p>{protectedExit ? "The exit is confirmed." : "Risk active. Acknowledging only stops repeat alerts."}</p>
+        </div>
+        <div className="pf-management">
+          <button aria-pressed={paused} onClick={() => setPaused(!paused)}>
+            {paused ? "Resume automation" : "Pause automation"}
+          </button>
+          <p>Applies to future actions for 1 position only. Resumes automatically after 1 hour. Does not cancel sent transactions.</p>
+          {paused && <p role="status">Demo pause until 04:14 UTC.</p>}
+        </div>
+      </section>
+    </details>
+    <label className="pf-scenarios">Demo incident
+      <select value={who} onChange={event => {
+        setWho(event.target.value as WhoMustAct);
+        acknowledge(false);
+        setReview(false);
+        if (details.current) details.current.open = false;
+        setPaused(false);
+        window.scrollTo(0, 0);
+        top.current?.focus({ preventScroll: true });
+      }}>
+        {Object.values(sentinelTriage).map(state => <option key={state.who_must_act} value={state.who_must_act}>{state.outcome_label}</option>)}
+      </select>
+    </label>
   </main>;
 }
