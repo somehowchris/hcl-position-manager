@@ -1204,12 +1204,17 @@ impl ThreeChannelExtractor {
             }
 
             // Fast-reject ordinary low storage slots (0..2^192) before comparing against the
-            // 5 keccak256-derived EIP-1967 / Safe / Unitroller slots.
+            // keccak256-derived EIP-1967 / Safe slots. Safe mastercopy (slot 0) and
+            // Compound/Moonwell Unitroller implementation (slot 2) are low slots.
             let slot_high_limb = slot_diff.slot.as_limbs()[3];
             let proxy_kind = if slot_high_limb == 0 {
                 if (addr_flags & WATCH_CUSTODY) != 0 && slot_diff.slot == SAFE_MASTERCOPY_SLOT_U256
                 {
                     Some(ProxySlotMutationKind::SafeMasterCopy)
+                } else if (addr_flags & WATCH_UNITROLLER) != 0
+                    && slot_diff.slot == UNITROLLER_IMPL_SLOT_U256
+                {
+                    Some(ProxySlotMutationKind::CompoundUnitrollerImpl)
                 } else {
                     None
                 }
@@ -1219,10 +1224,6 @@ impl ThreeChannelExtractor {
                 Some(ProxySlotMutationKind::Eip1967Admin)
             } else if slot_diff.slot == EIP1967_BEACON_SLOT_U256 {
                 Some(ProxySlotMutationKind::Eip1967Beacon)
-            } else if (addr_flags & WATCH_UNITROLLER) != 0
-                && slot_diff.slot == UNITROLLER_IMPL_SLOT_U256
-            {
-                Some(ProxySlotMutationKind::CompoundUnitrollerImpl)
             } else if slot_diff.slot == SAFE_GUARD_SLOT_U256 {
                 Some(ProxySlotMutationKind::SafeGuard)
             } else if slot_diff.slot == SAFE_FALLBACK_SLOT_U256 {
@@ -2200,5 +2201,63 @@ mod tests {
             Some(U256::from(0x42u64)),
             "tx 1 must execute tx 0's newly deployed bytecode and write slot 0 = 0x42"
         );
+    }
+
+    #[test]
+    fn compound_unitroller_slot_2_proxy_mutation_fires_risk_signal() {
+        let unitroller = Address::repeat_byte(0x44);
+        let old_impl = Address::repeat_byte(0x11);
+        let new_impl = Address::repeat_byte(0x99);
+        let mut old_word = [0u8; 32];
+        old_word[12..32].copy_from_slice(old_impl.as_slice());
+        let mut new_word = [0u8; 32];
+        new_word[12..32].copy_from_slice(new_impl.as_slice());
+
+        let frame = sample_block_frame(Chain::Base, 25_000_000);
+        let diff = BundleDiffView {
+            first_block: 25_000_000,
+            storage_diffs: vec![StorageSlotDiff {
+                address: unitroller,
+                slot: UNITROLLER_IMPL_SLOT_U256,
+                prev_value: U256::from_be_bytes(old_word),
+                next_value: U256::from_be_bytes(new_word),
+            }],
+            ..BundleDiffView::default()
+        };
+
+        let mut watch = ExtractionWatchSets::for_chain(Chain::Base);
+        watch.watched_unitrollers.insert(unitroller);
+        watch.rebuild_addr_flags();
+
+        let extractor = ThreeChannelExtractor::new(Chain::Base);
+        let res = extractor
+            .extract_block(&frame, &diff, &watch, None)
+            .expect("extract unitroller slot-2 mutation");
+
+        assert_eq!(res.ch2.proxy_slot_mutations.len(), 1);
+        let mutation = res
+            .ch2
+            .proxy_slot_mutations
+            .first()
+            .expect("unitroller proxy mutation");
+        assert_eq!(mutation.address, unitroller);
+        assert_eq!(mutation.kind, ProxySlotMutationKind::CompoundUnitrollerImpl);
+        assert_eq!(mutation.slot, U256::from(2u64));
+        assert_eq!(mutation.old_target, old_impl);
+        assert_eq!(mutation.new_target, new_impl);
+
+        assert_eq!(res.risk_signals.len(), 1);
+        let signal = res.risk_signals.first().expect("risk signal");
+        assert!(matches!(
+            signal.kind,
+            ProtocolRiskKind::ProxyImplementationChanged {
+                contract,
+                old_impl: sig_old,
+                new_impl: sig_new,
+                ..
+            } if contract == AddressBytes::from(unitroller)
+                && sig_old == AddressBytes::from(old_impl)
+                && sig_new == AddressBytes::from(new_impl)
+        ));
     }
 }
