@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Candidate } from "./model";
-import { Desk, Icon } from "./parts";
+import { Desk, Icon, useDecisionFocus } from "./parts";
 
 function Code({ value }: { value: string }) {
   return <bdi dir="ltr" className="ho-code" data-studio-figure="">
@@ -14,6 +14,7 @@ export function LinkSAS({ option }: Candidate) {
   const desktop = "a7f4d9";
   const phone = changed ? "a7f4b9" : desktop;
   const mismatch = desktop !== phone;
+  const { action, reset } = useDecisionFocus(decision !== "waiting");
   const devices = [
     { icon: "desktop", label: "This desktop", code: desktop },
     { icon: "phone", label: "Companion phone", code: phone },
@@ -25,9 +26,9 @@ export function LinkSAS({ option }: Candidate) {
         onChange={event => { setChanged(event.target.checked); setDecision("waiting"); }} />Show different codes</label>
     }>
       <article className="ho-paper ho-stack ho-link" data-option={option}>
-        <div className="ho-kicker">HPM Link / Device pairing</div>
+        <div className="ho-kicker">HPM Link / Pairing SAS</div>
         <h1 className="studio-type-page">Compare all six characters</h1>
-        <p>Check both screens before deciding. The short authentication string (SAS) only pairs devices.</p>
+        <p>Check the short authentication string (SAS) on both screens.</p>
         {option === "C" ? (
           <div className="ho-stack">
             <div className="ho-large-code studio-field"><span>Desktop pairing SAS</span><Code value={desktop} /></div>
@@ -43,18 +44,18 @@ export function LinkSAS({ option }: Candidate) {
             ))}
           </div>
         )}
-        <p className="ho-note">The HPM approval digest binds the plan. The wallet signing hash identifies a transaction. Neither is a pairing code.</p>
+        <p className="ho-note">Pairing only. The HPM approval digest identifies a plan and the wallet signing hash identifies a transaction.</p>
         {decision === "waiting" ? <>
           {mismatch && <div role="alert" className="ho-alert"><Icon name="stop" />Codes differ. Cancel this pairing.</div>}
           <div className="ho-actions">
-            <button type="button" className="ho-primary" disabled={mismatch}
+            <button type="button" className="ho-primary" ref={mismatch ? undefined : action} disabled={mismatch}
               onClick={() => { if (!mismatch) setDecision("match"); }}><Icon name="check" />Codes match</button>
-            <button type="button" onClick={() => setDecision("cancel")}><Icon name="close" />Mismatch — cancel</button>
+            <button type="button" ref={mismatch ? action : undefined} onClick={() => setDecision("cancel")}><Icon name="close" />Mismatch — cancel</button>
           </div>
         </> : (
           <div className="ho-between">
             <strong role="status">{decision === "cancel" ? "Pairing cancelled. No devices linked." : "Match acknowledged in preview. No devices linked."}</strong>
-            <button type="button" onClick={() => setDecision("waiting")}>Reset preview</button>
+            <button type="button" ref={reset} onClick={() => setDecision("waiting")}>Reset preview</button>
           </div>
         )}
       </article>

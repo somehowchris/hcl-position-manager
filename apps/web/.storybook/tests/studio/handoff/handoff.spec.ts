@@ -1,6 +1,6 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import {
-  coSignerBrief, mismatchedPrompt, signGates, signingHandoff, signingIntents, STUDIO_NOW, walletVerification,
+  coSignerBrief, mismatchedPrompt, signGates, signingHandoff, signingIntents, STUDIO_NOW, studioFixtures, walletVerification,
 } from "../../../../stories/studio/shared/studioFixtures";
 import {
   assertSingleGlowClaimant, assertZeroExternalTraffic, assertZeroOverflowAndClipping, captureStudioMatrix,
@@ -13,7 +13,9 @@ const families = [
 const options = ["A", "B", "C"] as const;
 type Family = typeof families[number];
 type Option = typeof options[number];
-const dir = "/tmp/studio-screenshots/w3-handoff";
+const target = "0xcA11bde05977b3631167028862bE2a173976CA11";
+const challenge = "0xa1a1" + "58dc".repeat(14) + "a1a1";
+const dir = "/tmp/studio-screenshots-r2/w3-handoff";
 const [mobile, desktop] = studioViewports;
 const id = (family: Family, option: Option) => `studio-handoff-${family.toLowerCase()}--option-${option.toLowerCase()}`;
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
@@ -32,11 +34,34 @@ async function open(page: Page, family: Family, option: Option, globals = "") {
   await page.evaluate(async () => { await document.fonts.ready; });
 }
 
-async function audit(page: Page, file: string) {
-  await page.screenshot({ path: `${dir}/${file}.png`, animations: "disabled", scale: "css", fullPage: true });
+async function audit(page: Page, file: string, fullPage = true) {
+  await page.screenshot({ path: `${dir}/${file}.png`, animations: "disabled", scale: "css", fullPage });
   await assertZeroOverflowAndClipping(page, page.viewportSize()!);
   await assertSingleGlowClaimant(page);
   await runStrictAxeAudit(page);
+}
+
+async function focused(control: Locator) {
+  await expect(control).toBeFocused();
+  await expect(control).toBeInViewport({ ratio: 1 });
+  await expect(control).toHaveCSS("outline-style", "solid");
+  await expect(control).toHaveCSS("outline-width", "2px");
+}
+
+async function fullIdentifier(code: Locator, value: string) {
+  await expect(code).toBeVisible();
+  await expect(code).toHaveText(value);
+  // Spaces are visual only. Selecting the whole identifier must copy every byte intact.
+  const selected = await code.evaluate(element => {
+    const selection = window.getSelection()!;
+    selection.selectAllChildren(element);
+    const text = selection.toString();
+    selection.removeAllRanges();
+    return text;
+  });
+  expect(selected).toBe(value);
+  expect(await code.locator("span").count()).toBeGreaterThan(1);
+  expect(await code.evaluate(element => element.clientWidth >= element.scrollWidth)).toBe(true);
 }
 
 for (const family of families) {
@@ -58,11 +83,19 @@ for (const family of families) {
         await expect(button(page, "View ledger")).toBeInViewport({ ratio: 1 });
         await expect(button(page, "Close signing handoff")).toBeInViewport({ ratio: 1 });
       }
+      await open(page, family, option, "scheme:dark");
+      await expect(page.locator("html")).toHaveAttribute("data-scheme", "dark");
+      await audit(page, `${family}-${option}-dark-mobile`);
+      await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+      await page.setViewportSize(desktop);
+      await audit(page, `${family}-${option}-dark-desktop`);
+      await page.setViewportSize(mobile);
+      await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
       await open(page, family, option, "scheme:dark;contrast:more;cvd:plus;locale:de-CH");
       await audit(page, `${family}-${option}-contrast`);
       await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
       await page.setViewportSize({ width: 320, height: 568 });
-      await assertZeroOverflowAndClipping(page, { width: 320 });
+      await audit(page, `${family}-${option}-forced-colors`);
     });
   }
 }
@@ -82,7 +115,14 @@ for (const option of options) {
     await page.keyboard.press("Tab");
     await expect(close).toBeFocused();
     await expect(dialog.locator("summary")).toBeInViewport({ ratio: 1 });
+    await expect(dialog.locator(".ho-binding")).toBeHidden();
+    const wallet = dialog.locator(".ho-evidence > section").first();
+    await expect(wallet).toContainText("What your wallet will show");
+    await expect(wallet).not.toContainText(signingHandoff.approval_digest);
+    await fullIdentifier(wallet.locator("code").first(), walletVerification.Safe.safe_tx_hash);
+    await fullIdentifier(wallet.locator("code").last(), target);
     await dialog.locator("summary").click();
+    await fullIdentifier(dialog.locator(".ho-plan code").first(), signingHandoff.execution_id);
     await expect(dialog).toContainText(signingHandoff.approval_digest);
     await dialog.getByRole("heading", { name: "HPM approval digest" }).scrollIntoViewIfNeeded();
     await audit(page, `SigningSheet-${option}-expanded`);
@@ -90,10 +130,20 @@ for (const option of options) {
     for (const text of ["Gas limit", "Calldata", "EIP-1559 signing hash", "0.012 gwei"]) {
       await expect(dialog).toContainText(text);
     }
+    const decoded = dialog.locator(".ho-evidence .ho-ledger");
+    await expect(decoded).toContainText(studioFixtures.review.unsigned_tx_preview[0]!.data_hex);
+    await expect(decoded).toContainText(target);
+    const signingHash = dialog.locator(".ho-signing-hash");
+    await expect(signingHash).toContainText("For EIP-1559 only");
+    await expect(signingHash).toContainText("Safe uses safeTxHash");
+    await signingHash.scrollIntoViewIfNeeded();
     await audit(page, `SigningSheet-${option}-ledger`);
     await button(page, "Show expiry").click();
     await expect(dialog.getByRole("alert")).toContainText(signGates.Expired.recovery_hint);
     await expect(dialog.getByRole("button", { name: /export|copy|download|submit/i })).toHaveCount(0);
+    await ledger.click();
+    await expect(signingHash).toContainText("Expired record");
+    await expect(signingHash).not.toContainText("Compare");
     await page.keyboard.press("Escape");
     const trigger = button(page, "Open signing handoff");
     await expect(trigger).toBeFocused();
@@ -103,16 +153,47 @@ for (const option of options) {
     await expect(trigger).toBeFocused();
   });
 
+  test(`SigningSheet ${option} | persistent controls at 200% zoom and with increased text spacing`, async ({ page }) => {
+    await open(page, "SigningSheet", option);
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.locator(".ho-plan details")).not.toHaveAttribute("open");
+    await fullIdentifier(dialog.locator(".ho-evidence code").first(), walletVerification.Safe.safe_tx_hash);
+    const style = await page.addStyleTag({ content: "html { zoom: 2; }" });
+    for (const mode of ["zoom", "spacing"]) {
+      if (mode === "spacing") {
+        await style.evaluate(el => el.parentNode?.removeChild(el));
+        await page.setViewportSize({ width: 720, height: 450 });
+        await page.addStyleTag({ content: `.handoff * {
+          line-height: 1.5 !important; letter-spacing: .12em !important; word-spacing: .16em !important;
+        } .handoff p { margin-bottom: 2em !important; }` });
+      }
+      for (const name of ["Close signing handoff", "Show expiry", "View ledger"]) {
+        await expect(button(page, name)).toBeInViewport({ ratio: 1 });
+      }
+      await audit(page, `SigningSheet-${option}-${mode}`, false);
+    }
+  });
+
   test(`WalletVerification ${option} | four schemas, separate digest and fail-closed mismatches`, async ({ page }) => {
+    await page.clock.install({ time: new Date(STUDIO_NOW) });
     await open(page, "WalletVerification", option);
+    const reject = button(page, "Reject prompt");
+    const reset = button(page, "Reset review");
+    await reject.focus();
+    await page.keyboard.press("Enter");
+    await page.clock.fastForward(700);
+    await focused(reset);
+    await audit(page, `WalletVerification-${option}-rejected`);
+    await page.keyboard.press("Enter");
+    await focused(reject);
     const mismatch = page.getByLabel("Show mismatched prompt");
     const next = button(page, "Continue review");
     const { Safe, EOA, "EIP-712": typed, Passkey } = walletVerification;
     const fields = {
-      Safe: [Safe.safe_tx_hash, Safe.to_short, Safe.nonce, Safe.operation_label],
-      EOA: [EOA.to_short, EOA.nonce, EOA.value_display, EOA.method_label],
+      Safe: [Safe.safe_tx_hash, target, Safe.nonce, Safe.operation_label],
+      EOA: [target, EOA.nonce, EOA.value_display, EOA.method_label],
       "EIP-712": [typed.domain_hash, typed.message_hash],
-      Passkey: [Passkey.rp_id, Passkey.challenge_short],
+      Passkey: [Passkey.rp_id, challenge],
     };
     for (const [kind, values] of Object.entries(fields)) {
       await button(page, kind).click();
@@ -121,7 +202,26 @@ for (const option of options) {
         const row = option === "B" ? wallet.nth(i) : wallet;
         await expect(row).toContainText(String(value));
         await expect(row).not.toContainText(signingHandoff.approval_digest);
-        if (option === "C" && i < values.length - 1) await button(page, "Next field").click();
+        if (option === "C") {
+          const heading = await page.locator(".ho-wallet section h2").innerText();
+          if (String(value).startsWith("0x")) {
+            const codes = wallet.locator("code");
+            for (const code of await codes.all()) await fullIdentifier(code, String(value));
+            const positions = await codes.evaluateAll(pair => pair.map(code =>
+              [...code.children].map(group => group.getBoundingClientRect().left)));
+            expect(positions).toHaveLength(2);
+            expect(positions[0]).toEqual(positions[1]);
+          }
+          await expect(next).toHaveCount(0);
+          if (heading === "Target" || heading === "Challenge") {
+            await page.setViewportSize(mobile);
+            await audit(page, `WalletVerification-${option}-${kind}-${heading}`);
+            await page.setViewportSize(desktop);
+          }
+          await button(page, `${heading} matches`).click();
+          await expect(page.getByText(`${i + 1} of ${values.length} reviewed`)).toBeVisible();
+          await expect(page.getByRole("button", { name: `Reviewed ${heading}`, exact: true })).toBeVisible();
+        }
         if (option === "B") {
           await expect(next).toBeDisabled();
           await row.getByRole("checkbox").check();
@@ -137,22 +237,39 @@ for (const option of options) {
       await expect(next).toBeDisabled();
       if (kind === "Safe") {
         await expect(alert).toContainText(`Nonce mismatch`);
+        if (option === "C") {
+          await expect(button(page, "Nonce")).toHaveAttribute("aria-pressed", "true");
+          await expect(button(page, "Target")).toBeDisabled();
+          await expect(wallet.locator("code")).toHaveText(["43", "42"]);
+        }
         await expect(alert).toContainText(`Wallet shows ${mismatchedPrompt.presented.nonce}. Expected ${mismatchedPrompt.expected.nonce}.`);
         await page.setViewportSize(mobile);
         await audit(page, `WalletVerification-${option}-mismatch`);
         await page.setViewportSize(desktop);
       }
-      await button(page, "Reject prompt").click();
+      await reject.focus();
+      await page.keyboard.press("Enter");
       await expect(page.getByRole("status")).toContainText("Review stopped");
       await expect(next).toHaveCount(0);
+      await focused(reset);
+      await page.keyboard.press("Enter");
+      await focused(reject);
+      await expect(next).toBeDisabled();
       await mismatch.uncheck();
     }
     if (option === "B") {
       for (const box of await page.locator(".ho-check input").all()) await box.check();
     }
-    if (option === "C") await button(page, "Next field").click();
+    if (option === "C") {
+      await button(page, "Challenge").click();
+      await fullIdentifier(page.locator(".ho-pair code").first(), challenge);
+      await button(page, "Challenge matches").click();
+      await button(page, "Relying party ID matches").click();
+    }
     await next.click();
     await expect(page.getByRole("status")).toContainText("No signature requested.");
+    await expect(button(page, "Reset review")).toBeFocused();
+    await page.locator("summary").click();
     await expect(page.locator(".ho-binding")).toHaveCount(1);
     await assertZeroOverflowAndClipping(page, desktop);
   });
@@ -165,8 +282,15 @@ for (const option of options) {
     const download = button(page, "Download JSON");
     const hash = page.locator(".ho-binding code");
     await expect(hash).toHaveText("0xd627fd5a2a302699e0da4a53b4c4663f983b65ea21fd350b21024a9b262f0e87");
-    await button(page, option === "C" ? "Next transaction" : "Transaction 2").click();
-    await expect(hash).toHaveText("0x123ef2e0cf9776b2ad0316506b7b63151ee2ab5b4caf6a48630cee5525134d73");
+    const first = button(page, "Transaction 1 Nonce 42");
+    const second = button(page, "Transaction 2 Nonce 43");
+    await expect(first).toHaveAttribute("aria-pressed", "true");
+    await expect(second).toBeInViewport();
+    await second.focus();
+    await page.keyboard.press("Enter");
+    await expect(second).toHaveAttribute("aria-pressed", "true");
+    await expect(first).toHaveAttribute("aria-pressed", "false");
+    await fullIdentifier(hash, "0x123ef2e0cf9776b2ad0316506b7b63151ee2ab5b4caf6a48630cee5525134d73");
     if (option !== "A") await page.locator("summary").click();
     const raw = page.locator("article pre").first();
     const json = JSON.parse(await raw.innerText());
@@ -187,6 +311,11 @@ for (const option of options) {
     await expect(download).toBeDisabled();
     await expect(page.locator("article pre")).toHaveCount(0);
     await expect(page.getByRole("alert")).toContainText(signGates.Expired.recovery_hint);
+    await expect(page.locator(".ho-signing-hash")).toContainText("Expired record");
+    await expect(page.locator(".ho-signing-hash")).not.toContainText("Compare");
+    await first.click();
+    await expect(copy).toBeDisabled();
+    await expect(page.locator(".ho-signing-hash")).toContainText("Expired record");
     await audit(page, `UnsignedReceipt-${option}-expired`);
     await button(page, "Reset preview").click();
     await page.getByLabel("Deny clipboard access").uncheck();
@@ -205,6 +334,18 @@ for (const option of options) {
     const scenario = page.getByLabel("Proposal state");
     await expect(status).toHaveAttribute("data-status", "CollectingSignatures");
     await expect(page.getByText("1 of 2", { exact: true })).toBeVisible();
+    await expect(status).toContainText("No broadcast yet.");
+    if (option === "B") {
+      await expect(status.locator(".ho-count")).toHaveText("1 of 2");
+      await expect(page.locator(".ho-owners")).toContainText("Due 11:55 UTC");
+      const size = (el: Locator) => el.evaluate(node => parseFloat(getComputedStyle(node).fontSize));
+      expect(await size(status.locator(".ho-count"))).toBeGreaterThan(await size(page.getByText("Signer ledger")));
+      for (const viewport of [mobile, desktop]) {
+        await page.setViewportSize(viewport);
+        const column = await page.locator(".ho-owners li > span").evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().left));
+        expect(column[0]).toBe(column[1]);
+      }
+    }
     if (option === "C") {
       await page.getByText(/1 review overdue/).click();
       await expect(page.getByText(/Pending · Due/)).toBeVisible();
@@ -212,9 +353,15 @@ for (const option of options) {
     await scenario.selectOption("twoOfTwo");
     await expect(page.getByText("2 of 2", { exact: true })).toBeVisible();
     await expect(status).toHaveAttribute("data-status", "ThresholdMet");
-    await expect(status).toContainText("Ready for submission in Safe. No broadcast yet.");
+    await expect(status).toContainText("Ready for submission in Safe.");
+    await expect(status).toContainText("No broadcast yet.");
     await page.getByText("View Safe proposal").click();
     await audit(page, `SignatureProgress-${option}-threshold`);
+    await scenario.selectOption("confirmed");
+    await expect(status).toHaveAttribute("data-status", "BroadcastConfirmed");
+    await expect(status).toContainText("Confirmed on-chain");
+    await expect(status).not.toContainText("No broadcast yet");
+    await audit(page, `SignatureProgress-${option}-confirmed`);
     for (const state of ["expired", "shelfLifeExpired", "superseded"] as const) {
       await scenario.selectOption(state);
       await expect(status).toHaveAttribute("data-status", signingIntents[state].status);
@@ -225,39 +372,76 @@ for (const option of options) {
 
   test(`CoSignerBrief ${option} | exact Safe evidence and print layout`, async ({ page }) => {
     await open(page, "CoSignerBrief", option);
-    await page.locator("summary").click();
     const brief = page.getByRole("article");
+    if (option === "B") {
+      await expect(page.locator(".ho-mast")).toContainText("Base · Proposal № 42");
+      await expect(brief.locator(".ho-instructions strong")).toContainText("Both Safe owners");
+      await expect(brief.locator(".ho-instructions p")).toContainText("Compare the recipient");
+    }
     for (const value of [
       coSignerBrief.safe_tx_hash, coSignerBrief.domain_hash, coSignerBrief.message_hash, walletVerification.Safe.operation_label,
       "2026-12-17 12:00:00 UTC", "0xcA11bde05977b3631167028862bE2a173976CA11", String(coSignerBrief.fixed_nonce),
     ]) await expect(brief).toContainText(value);
-    await audit(page, `CoSignerBrief-${option}-expanded`);
+    const hashes = [coSignerBrief.safe_tx_hash, target, coSignerBrief.domain_hash, coSignerBrief.message_hash];
+    const codes = brief.locator("code");
+    await expect(codes).toHaveText(hashes);
+    if (option === "B") {
+      for (const size of [mobile, desktop]) {
+        await page.setViewportSize(size);
+        for (const code of await codes.all()) await expect(code).toBeInViewport({ ratio: 1 });
+      }
+    }
+    await page.evaluate(() => window.dispatchEvent(new Event("beforeprint")));
+    for (const code of await codes.all()) await expect(code).toBeVisible();
     await page.emulateMedia({ media: "print" });
     await expect(button(page, "Print brief")).toBeHidden();
-    await expect(page.getByText(coSignerBrief.safe_tx_hash)).toBeVisible();
-    await assertZeroOverflowAndClipping(page, desktop);
+    for (const [i, value] of hashes.entries()) await fullIdentifier(codes.nth(i), value);
+    await audit(page, `CoSignerBrief-${option}-print`);
   });
 
   test(`LinkSAS ${option} | requires an explicit choice and rejects a mismatch`, async ({ page }) => {
+    await page.clock.install({ time: new Date(STUDIO_NOW) });
     await open(page, "LinkSAS", option);
     const match = button(page, "Codes match");
     const cancel = button(page, "Mismatch — cancel");
     await expect(page.getByRole("status")).toHaveCount(0);
     await expect(page.locator(".ho-code")).toHaveText(["a7f 4d9", "a7f 4d9"]);
     await expect(match).toBeEnabled();
-    await cancel.click();
+    if (option === "B") {
+      for (const size of [desktop, mobile]) {
+        await page.setViewportSize(size);
+        const left = await page.locator(".ho-code").evaluateAll(rows => rows.map(row => row.getBoundingClientRect().left));
+        expect(left[0]).toBe(left[1]);
+      }
+    }
+    const reset = button(page, "Reset preview");
+    await cancel.focus();
+    await page.keyboard.press("Enter");
+    await page.clock.fastForward(700);
+    await focused(reset);
     await expect(page.getByRole("status")).toContainText("Pairing cancelled");
     await expect(match).toHaveCount(0);
-    await button(page, "Reset preview").click();
+    await page.keyboard.press("Enter");
+    await focused(match);
     await page.getByLabel("Show different codes").check();
     await expect(match).toBeDisabled();
     await expect(page.locator(".ho-code")).toHaveText(["a7f 4d9", "a7f 4b9"]);
     await audit(page, `LinkSAS-${option}-mismatch`);
-    await cancel.click();
+    await cancel.focus();
+    await page.keyboard.press("Enter");
+    await focused(reset);
     await expect(page.getByRole("status")).toContainText("Pairing cancelled. No devices linked.");
+    await page.keyboard.press("Enter");
+    await focused(cancel);
     await page.getByLabel("Show different codes").uncheck();
-    await match.click();
+    await match.focus();
+    await page.keyboard.press("Enter");
+    await page.clock.fastForward(700);
+    await focused(reset);
     await expect(page.getByRole("status")).toContainText("No devices linked");
+    await audit(page, `LinkSAS-${option}-acknowledged`);
+    await page.keyboard.press("Enter");
+    await focused(match);
   });
 
   test(`Reconciliation ${option} | no repeat submission with unresolved nonce evidence`, async ({ page }) => {
@@ -275,14 +459,19 @@ for (const option of options) {
       await expect(status).toHaveAttribute("data-status", native);
       if (option === "A") await page.locator("summary").click();
       await expect(page.getByText("Reserved nonce")).toBeVisible();
-      await expect(page.getByText(state === "Confirmed" ? "Intent closed" : "Resubmission locked")).toBeVisible();
+      await expect(status.getByText(state === "Confirmed" ? "Intent closed" : "Resubmission locked")).toBeVisible();
+      await expect(status).toContainText("Last observed 12:00 UTC");
+      if (option === "C") {
+        await expect(page.locator(".ho-observation + details[open]")).toContainText("Reserved nonce");
+        await expect(page.getByText("Latest observation")).toBeVisible();
+      }
       await expect(page.locator("article").getByRole("button", { name: /retry|submit|send|export|sign|broadcast|try again/i })).toHaveCount(0);
       await expect(page.locator("article a")).toHaveCount(0);
       if (state === "UnknownRpcOutcome" || state === "Pending") await expect(status).toContainText("Do not submit again.");
-      if (state === "NonceConflict") await expect(page.getByText(signingIntents.nonceConflict.observed_tx_hash)).toBeVisible();
+      if (state === "NonceConflict") await fullIdentifier(page.locator(".ho-ledger code").first(), signingIntents.nonceConflict.observed_tx_hash);
       if (state === "Confirmed") await expect(status).toContainText("Confirmed on-chain");
       await assertZeroOverflowAndClipping(page, mobile);
-      if (state === "UnknownRpcOutcome" || state === "NonceConflict") await audit(page, `Reconciliation-${option}-${state}`);
+      if (state === "UnknownRpcOutcome" || state === "Pending" || state === "NonceConflict") await audit(page, `Reconciliation-${option}-${state}`);
     }
   });
 }

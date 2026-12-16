@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { firstTx, signingIntents, type Candidate } from "./model";
+import { firstTx, signingIntents, STUDIO_NOW, type Candidate } from "./model";
 import { Desk, Icon, Ledger, Scenario, type SymbolName } from "./parts";
 
 const choices = {
@@ -73,6 +73,10 @@ export function Reconciliation({ option }: Candidate) {
       <div>
         <h1 className={option === "A" ? "studio-type-verdict" : "studio-type-page"}>{record.title}</h1>
         <p>{record.action}</p>
+        <div className="ho-lock ho-between">
+          <strong className="ho-inline"><Icon name="lock" size={16} />{confirmed ? "Intent closed" : "Resubmission locked"}</strong>
+          <span>Last observed <time dateTime={STUDIO_NOW}>12:00 UTC</time></span>
+        </div>
       </div>
     </header>
   );
@@ -99,11 +103,12 @@ export function Reconciliation({ option }: Candidate) {
           <details open><summary>Nonce evidence</summary><Evidence record={record} /></details>
         </>}
         {option === "C" && <>
-          <div className="ho-between"><h2>Evidence inspector</h2><span className="ho-note">12:00 UTC</span></div>
+          <section className="ho-observation">
+            <h2 className="studio-type-title">Latest observation</h2>
+            <p>{record.event}</p>
+          </section>
           <details open><summary>Nonce and transaction hash</summary><Evidence record={record} /></details>
-          <details><summary>Latest observation</summary><p>{record.event}</p></details>
         </>}
-        <p className="ho-inline ho-note"><Icon name="lock" size={16} />{confirmed ? "Intent closed" : "Resubmission locked"}</p>
       </article>
     </Desk>
   );

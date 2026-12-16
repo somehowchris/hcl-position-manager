@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
+import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { formatInteger } from "@/lib/format/amount";
@@ -40,15 +40,7 @@ function containFocus(event: KeyboardEvent<HTMLDialogElement>) {
   }
 }
 
-const compactQuery = "(width < 40rem), (height < 48rem)";
-function observeViewport(notify: () => void) {
-  const media = window.matchMedia(compactQuery);
-  media.addEventListener("change", notify);
-  return () => media.removeEventListener("change", notify);
-}
-
 export function SigningSheet({ option }: Candidate) {
-  const compact = useSyncExternalStore(observeViewport, () => window.matchMedia(compactQuery).matches, () => false);
   const { locale } = usePreferences();
   const launcher = useRef<HTMLButtonElement>(null);
   const sheet = useRef<HTMLDialogElement>(null);
@@ -95,14 +87,14 @@ export function SigningSheet({ option }: Candidate) {
                 </div>
                 <div>
                   <h2 className="studio-type-page">{ledger ? "Transaction ledger" : "Review the Base exit"}</h2>
-                  <p className="ho-note">{ledger
+                  <p className="ho-note">{expired ? "Expired record. Dismiss any open wallet prompt." : ledger
                     ? "Unsigned EIP-1559 preview. Use the Safe transaction hash for the Safe prompt."
                     : "Check every field in your external wallet. Reject any difference."}</p>
                 </div>
                 {expired && <Expiry />}
                 {ledger ? (
                   <div className="ho-evidence">
-                    <Decoded tx={firstTx} /><SigningHash tx={firstTx} />
+                    <Decoded tx={firstTx} /><SigningHash tx={firstTx} expired={expired} />
                   </div>
                 ) : (
                   <div className="ho-evidence">
@@ -110,7 +102,7 @@ export function SigningSheet({ option }: Candidate) {
                       <h2>What your wallet will show</h2>
                       <SafeFields />
                     </section>
-                    <Plan compact={compact} />
+                    <Plan />
                   </div>
                 )}
               </div>

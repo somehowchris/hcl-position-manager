@@ -5,14 +5,16 @@ import { Desk, Icon, SafeFields, Scenario, type SymbolName } from "./parts";
 const states = {
   oneOfTwo: "Collecting signatures",
   twoOfTwo: "Threshold met",
+  confirmed: "Broadcast confirmed",
   expired: "Expired",
   shelfLifeExpired: "Co-signing expired",
   superseded: "Superseded",
 };
 type Stage = keyof typeof states;
 const messages: Record<Stage, [SymbolName, string]> = {
-  oneOfTwo: ["wait", "One more owner must sign in Safe. No broadcast yet."],
-  twoOfTwo: ["check", "Ready for submission in Safe. No broadcast yet. On-chain confirmation is still required."],
+  oneOfTwo: ["wait", "One more owner must sign in Safe."],
+  twoOfTwo: ["check", "Ready for submission in Safe. On-chain confirmation is still required."],
+  confirmed: ["confirm", "Confirmed on-chain. The verified receipt matches this Safe proposal."],
   expired: ["stop", "The handoff expired. Dismiss any open prompt and simulate again."],
   shelfLifeExpired: ["clock", "The co-signing deadline passed. Dismiss outstanding prompts and review a new simulation."],
   superseded: ["compare", "A replacement used this nonce. Stop collecting and inspect the replacement in Safe."],
@@ -24,7 +26,9 @@ const participants = [
 
 export function SignatureProgress({ option }: Candidate) {
   const [stage, setStage] = useState<Stage>("oneOfTwo");
-  const intent = signingIntents[stage];
+  const intent = stage === "confirmed"
+    ? { ...signingIntents.twoOfTwo, status: "BroadcastConfirmed" }
+    : signingIntents[stage];
   const inactive = !("signed_count" in intent);
   const signed = inactive ? signingIntents.oneOfTwo.signed_count : intent.signed_count;
   const threshold = signingIntents.oneOfTwo.threshold;
@@ -34,8 +38,12 @@ export function SignatureProgress({ option }: Candidate) {
   }));
   const count = <span className="ho-count">{signed} of {threshold}</span>;
   const verdict = <div className="ho-stack" role="status" data-status={intent.status}>
-    <div className="ho-inline ho-status" data-tone={inactive ? "closed" : stage === "twoOfTwo" ? "met" : "pending"}>
-      <Icon name={symbol} size={22} /><h1>{states[stage]}</h1>
+    <div className="ho-inline ho-status" data-tone={inactive ? "closed" : signed === threshold ? "met" : "pending"}>
+      {option === "B" && count}
+      <div>
+        <h1 className="ho-inline"><Icon name={symbol} size={22} />{states[stage]}</h1>
+        {(stage === "oneOfTwo" || stage === "twoOfTwo") && <strong>No broadcast yet.</strong>}
+      </div>
     </div>
     <p>{message}</p>
   </div>;
@@ -61,12 +69,12 @@ export function SignatureProgress({ option }: Candidate) {
         </>}
         {option === "B" && <>
           {verdict}
-          <div className="ho-between"><h2>Signer ledger</h2><strong>{signed} of {threshold}</strong></div>
+          <h2>Signer ledger</h2>
           <ul className="ho-owners">
             {signers.map(s => <li key={s.name}>
               <div><strong>{s.name}</strong><p className="ho-note">{s.role}</p></div>
               <span className="ho-inline"><Icon name={s.received ? "confirm" : symbol} />{s.status}</span>
-              <code>{s.received ? s.signed : "—"}</code>
+              <code>{s.received ? s.signed : inactive ? "Review ended" : "Due 11:55 UTC"}</code>
             </li>)}
           </ul>
         </>}

@@ -1,22 +1,22 @@
 import { useState } from "react";
-import { firstTx, mismatchedPrompt, signingHandoff, walletVerification, type Candidate, type WalletVerificationView } from "./model";
-import { Binding, Desk, Icon, Identifier, Ledger, Plan } from "./parts";
-import { truncateAddress } from "@/lib/format/amount";
+import { firstTx, fullPrompts, mismatchedPrompt, type Candidate } from "./model";
+import { Binding, Desk, Icon, Identifier, Ledger, Plan, PlanIdentifiers, useDecisionFocus } from "./parts";
 
-type Kind = WalletVerificationView["wallet_kind"];
+type Kind = keyof typeof fullPrompts;
+type Prompt = typeof fullPrompts[Kind];
 type Field = readonly [string, string | number];
 
-function fields(wallet: WalletVerificationView): Field[] {
+function fields(wallet: Prompt): Field[] {
   switch (wallet.wallet_kind) {
     case "Safe": return [
-      ["safeTxHash", wallet.safe_tx_hash], ["Target", wallet.to_short],
+      ["safeTxHash", wallet.safe_tx_hash], ["Target", wallet.target],
       ["Nonce", wallet.nonce], ["Operation", wallet.operation_label],
     ];
     case "EOA": return [
-      ["Target", wallet.to_short], ["Nonce", wallet.nonce], ["Value", wallet.value_display], ["Method", wallet.method_label],
+      ["Target", wallet.target], ["Nonce", wallet.nonce], ["Value", wallet.value_display], ["Method", wallet.method_label],
     ];
     case "EIP-712": return [["Domain hash", wallet.domain_hash], ["Message hash", wallet.message_hash]];
-    case "Passkey": return [["Relying party ID", wallet.rp_id], ["Challenge (abbreviated)", wallet.challenge_short]];
+    case "Passkey": return [["Relying party ID", wallet.rp_id], ["Challenge", wallet.challenge]];
   }
 }
 
@@ -25,25 +25,26 @@ function promptValue([label, value]: Field, ledger = false) {
   return ledger ? value : <Identifier value={value} />;
 }
 
-const altered: Record<Kind, WalletVerificationView> = {
-  Safe: mismatchedPrompt.presented,
-  EOA: { ...walletVerification.EOA, nonce: firstTx.nonce + 1 },
-  "EIP-712": { ...walletVerification["EIP-712"], message_hash: "0x" + "c3".repeat(31) + "c8" },
-  Passkey: { ...walletVerification.Passkey, rp_id: "studio-test.invalid" },
+const altered: Record<Kind, Prompt> = {
+  Safe: { ...fullPrompts.Safe, ...mismatchedPrompt.presented },
+  EOA: { ...fullPrompts.EOA, nonce: firstTx.nonce + 1 },
+  "EIP-712": { ...fullPrompts["EIP-712"], message_hash: "0x" + "c3".repeat(31) + "c8" },
+  Passkey: { ...fullPrompts.Passkey, rp_id: "studio-test.invalid" },
 };
 
 function Comparison({ option, kind, changed }: Candidate & { kind: Kind; changed: boolean }) {
-  const expected = fields(walletVerification[kind]);
-  const prompt = fields(changed ? altered[kind] : walletVerification[kind]);
+  const expected = fields(fullPrompts[kind]);
+  const prompt = fields(changed ? altered[kind] : fullPrompts[kind]);
   const difference = prompt.findIndex(([key, value], i) => key !== expected[i]?.[0] || value !== expected[i]?.[1]);
   const [checked, setChecked] = useState<string[]>([]);
   const [step, setStep] = useState(0);
   const [decision, setDecision] = useState<"review" | "rejected" | "compared">("review");
   const blocked = difference >= 0;
   const index = blocked ? difference : step;
-  const last = index === prompt.length - 1;
-  const needsChecks = option === "B" && checked.length !== prompt.length;
   const summary = prompt[index]!;
+  const { action, reset } = useDecisionFocus(decision !== "review");
+  const needsChecks = option === "B" && checked.length !== prompt.length;
+  const reviewingField = option === "C" && !blocked && checked.length < prompt.length;
   const displayRows = (rows: Field[]) => rows.map((row, i) => [
     i === difference && rows === prompt ? `${row[0]} · Mismatch` : row[0], promptValue(row, true),
   ] as const);
@@ -54,7 +55,7 @@ function Comparison({ option, kind, changed }: Candidate & { kind: Kind; changed
           ? "Review stopped. Dismiss the prompt in your external wallet."
           : "Comparison complete. Preview only. No signature requested."}</p>
         {decision === "compared" && <Plan />}
-        <button type="button" onClick={() => { setDecision("review"); setStep(0); setChecked([]); }}>Reset review</button>
+        <button type="button" ref={reset} onClick={() => { setDecision("review"); setStep(0); setChecked([]); }}>Reset review</button>
       </div>
     );
   }
@@ -65,7 +66,7 @@ function Comparison({ option, kind, changed }: Candidate & { kind: Kind; changed
         <Icon name="stop" size={24} />
         <div>
           <strong>{prompt[difference]![0]} mismatch · Do not sign.</strong>
-          <p>Wallet shows <code>{prompt[difference]![1]}</code>. Expected <code>{expected[difference]![1]}</code>.</p>
+          <p>Wallet shows <Identifier value={prompt[difference]![1]} />. Expected <Identifier value={expected[difference]![1]} />.</p>
         </div>
       </div>}
       {option === "A" && (
@@ -104,31 +105,43 @@ function Comparison({ option, kind, changed }: Candidate & { kind: Kind; changed
       )}
       {option === "C" && (
         <>
-          <div className="ho-identity studio-field ho-between">
-            <span>{kind} · Base · Nonce {firstTx.nonce}</span>
-            <code>Execution {truncateAddress(signingHandoff.execution_id)}</code>
+          <div className="ho-fields" role="group" aria-label="Review fields">
+            {prompt.map(([label], i) => (
+              <button type="button" key={label} disabled={blocked && i !== difference}
+                aria-pressed={index === i} onClick={() => setStep(i)}>
+                {checked.includes(label) && <><Icon name="check" size={16} /><span className="sr-only">Reviewed </span></>}
+                {label}
+              </button>
+            ))}
           </div>
           <section className="ho-stack" aria-live="polite">
-            <div className="ho-kicker">Field {index + 1} / {prompt.length}</div>
-            <h2 className="studio-type-page">{summary[0]}</h2>
+            <div className="ho-between">
+              <h2>{summary[0]}</h2>
+              <span className="ho-note">{checked.length} of {prompt.length} reviewed</span>
+            </div>
             <div className="ho-pair">
               <h3>What your wallet will show</h3>{promptValue(summary)}
               <h3>Expected by HPM</h3>{promptValue(expected[index]!)}
             </div>
           </section>
-          <details><summary>HPM plan details</summary><Binding /></details>
+          <details>
+            <summary>HPM plan details</summary>
+            <PlanIdentifiers />
+          </details>
         </>
       )}
       <div className="ho-actions">
-        <button type="button" onClick={() => setDecision("rejected")}>Reject prompt</button>
-        {option === "C" && !blocked && step > 0 &&
-          <button type="button" onClick={() => setStep(step - 1)}>Previous field</button>}
+        <button type="button" ref={action} onClick={() => setDecision("rejected")}>Reject prompt</button>
         <button type="button" className="ho-primary" disabled={blocked || needsChecks} onClick={() => {
           if (blocked || needsChecks) return;
-          if (option === "C" && !last) setStep(step + 1);
-          else setDecision("compared");
+          if (reviewingField) {
+            const reviewed = checked.includes(summary[0]) ? checked : [...checked, summary[0]];
+            const next = prompt.findIndex(([name]) => !reviewed.includes(name));
+            setChecked(reviewed);
+            if (next >= 0) setStep(next);
+          } else setDecision("compared");
         }}>
-          {option === "C" && !last && !blocked ? "Next field" : "Continue review"} <Icon name="arrow" />
+          {reviewingField ? `${summary[0]} matches` : "Continue review"} <Icon name="arrow" />
         </button>
       </div>
     </>
@@ -139,13 +152,15 @@ export function WalletVerification({ option }: Candidate) {
   const [kind, setKind] = useState<Kind>("Safe");
   const [changed, setChanged] = useState(false);
   return (
-    <Desk section="Wallet verification" width={option === "A" ? "wide" : "medium"}>
-      <article className="ho-paper ho-stack">
-        <h1 className="studio-type-page">Check the wallet prompt</h1>
+    <Desk section="Wallet verification" width={option === "A" ? "wide" : "medium"}
+      context={option === "C" && <span className="ho-context">{kind} · Base {firstTx.chain_id}</span>}>
+      <article className="ho-paper ho-stack ho-wallet" data-option={option}>
+        <h1 className="studio-type-page">Check wallet prompt</h1>
         <p className="ho-note">{option === "B" ? "Tick each field after comparing it with your wallet." : "Compare each field with your external wallet."} Reject any difference.</p>
+        {kind === "Passkey" && <p className="ho-note">Studio example with a synthetic challenge.</p>}
         <div className="ho-between">
           <div className="ho-options" role="group" aria-label="Wallet type">
-            {Object.values(walletVerification).map(({ wallet_kind }) =>
+            {Object.values(fullPrompts).map(({ wallet_kind }) =>
               <button type="button" key={wallet_kind} aria-pressed={wallet_kind === kind}
                 onClick={() => setKind(wallet_kind)}>{wallet_kind}</button>)}
           </div>

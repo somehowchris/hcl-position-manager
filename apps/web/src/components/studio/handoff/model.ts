@@ -5,7 +5,7 @@ import { coSignerBrief, signingHandoff, studioFixtures, walletVerification } fro
 
 export {
   coSignerBrief, createStudioSpies, mismatchedPrompt, signGates, signingHandoff, signingIntents,
-  walletVerification, type WalletVerificationView,
+  walletVerification, STUDIO_NOW, type WalletVerificationView,
 } from "../../../../stories/studio/shared/studioFixtures";
 
 export type Candidate = { option: "A" | "B" | "C" };
@@ -33,3 +33,13 @@ export const firstTx = transaction(preview);
 // The second illustrative call advances the nonce. Never broadcast either preview.
 export const transactions = [firstTx, transaction({ ...preview, tx_index: 1, nonce: preview.nonce + 1 })] as const;
 export type Transaction = typeof firstTx;
+
+// The shared display views supply abbreviations only. These studio prompts carry
+// their own full values so the comparison never relies on a prefix and suffix.
+const passkeyChallenge = "0xa1a1" + "58dc".repeat(14) + "a1a1";
+export const fullPrompts = {
+  Safe: { ...walletVerification.Safe, target: firstTx.to },
+  EOA: { ...walletVerification.EOA, target: firstTx.to },
+  "EIP-712": walletVerification["EIP-712"],
+  Passkey: { ...walletVerification.Passkey, challenge: passkeyChallenge },
+};

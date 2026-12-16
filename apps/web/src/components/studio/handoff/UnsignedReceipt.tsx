@@ -43,10 +43,10 @@ function ReceiptReview({ option, denied, locked, tx, checkExpiry }: Candidate & 
     <div className="ho-stack">
       <div className={option === "A" && !locked ? "ho-columns" : "ho-stack"}>
         <section className="ho-stack">
-          {option === "C" && <SigningHash tx={tx} />}
+          {option === "C" && <SigningHash tx={tx} expired={locked} />}
           {option === "A" && <h2>Decoded values</h2>}
           <Decoded tx={tx} />
-          {option !== "C" && <SigningHash tx={tx} />}
+          {option !== "C" && <SigningHash tx={tx} expired={locked} />}
         </section>
         {!locked && (option === "A" || feedback === "denied"
           ? <section className="ho-stack"><h2>Raw unsigned JSON</h2>{raw}</section>
@@ -106,18 +106,13 @@ export function UnsignedReceipt({ option }: Candidate) {
         </header>
         <p className="ho-note">Synthetic Base calls · Copy and download are simulated.</p>
         {expired && <Expiry />}
-        <div className="ho-between">
-          {option === "C" ? <div className="ho-inline">
-            <button type="button" aria-label="Previous transaction" disabled={index === 0} onClick={() => setIndex(0)}>←</button>
-            <strong>Transaction {index + 1} of 2</strong>
-            <button type="button" aria-label="Next transaction" disabled={index === 1} onClick={() => setIndex(1)}>→</button>
-          </div> : (
-            <div className="ho-options" role="group" aria-label="Transaction">
-              {([0, 1] as const).map(i => <button type="button" key={i}
-                aria-pressed={i === index} onClick={() => setIndex(i)}>Transaction {i + 1}</button>)}
-            </div>
-          )}
-          <strong>Nonce {tx.nonce}</strong>
+        <div className="ho-options ho-transactions" role="group" aria-label="Transaction">
+          {([0, 1] as const).map(i => (
+            <button type="button" key={i} aria-pressed={i === index} onClick={() => setIndex(i)}>
+              <strong>Transaction {i + 1}</strong>
+              <span>Nonce {transactions[i].nonce}</span>
+            </button>
+          ))}
         </div>
         <ReceiptReview option={option} key={`${tx.nonce}-${denied}-${expired}`}
           checkExpiry={checkExpiry} tx={tx} denied={denied} locked={expired} />
