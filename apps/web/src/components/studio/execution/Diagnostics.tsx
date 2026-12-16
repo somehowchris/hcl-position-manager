@@ -22,9 +22,9 @@ export function Diagnostics({ option, source, analysis, go, fix }: Props) {
     : (analysis?.diagnostics ?? []).map((p) => ({ ...p, line: p.span.line, col: p.span.col }));
   const groups = Array.from(new Set(items.map((p) => p.code)));
   return (
-    <section className="ex-problems ex-paper ex-pad ex-stack" data-design={option}>
+    <section tabIndex={-1} className="ex-problems ex-paper ex-pad ex-stack" data-design={option}>
       <div className="ex-line">
-        <h2>{option === "C" ? "Next repair" : "Diagnostics"}</h2>
+        <h2>{items.length && option !== "B" ? "Next repair" : "Diagnostics"}</h2>
         {items.length > 0 && (
           <Flag tone="error">
             {items.length} {items.length === 1 ? "issue" : "issues"}
@@ -36,7 +36,7 @@ export function Diagnostics({ option, source, analysis, go, fix }: Props) {
           <div className="ex-line">
             <strong>{problem.hpm_code}</strong>
             <button onClick={() => go(line, col)}>
-              Line {line} · {col}
+              Line {line} · Column {col}
             </button>
           </div>
           <p>
@@ -58,6 +58,18 @@ export function Diagnostics({ option, source, analysis, go, fix }: Props) {
           >
             Quick fix · Apply checksum
           </button>
+        </div>
+      )}
+      {!original && items[0] && (
+        <div>
+          <button onClick={() => go(items[0]!.line, items[0]!.col)}>
+            {items[0].hpm_code} · Line {items[0].line} · Column {items[0].col}
+          </button>
+          <p>
+            {items[0].code === "E3023"
+              ? "Pendle needs a fungible share. Wrap the ERC-721 position before using it as the parent."
+              : items[0].message}
+          </p>
         </div>
       )}
       {!original && !items.length && (
@@ -86,7 +98,7 @@ export function Diagnostics({ option, source, analysis, go, fix }: Props) {
             ))}
           </div>
         ) : (
-          <details open={!original}>
+          <details>
             <summary>All issues ({items.length})</summary>
             {items.map((p, i) => (
               <button key={i} onClick={() => go(p.line, p.col)}>
@@ -95,18 +107,18 @@ export function Diagnostics({ option, source, analysis, go, fix }: Props) {
             ))}
           </details>
         ))}
-      {original && (
-        <>
-          <Flag tone="caution">An NFT needs a fungible wrapper before Pendle.</Flag>
-          <details>
-            <summary>
-              <Flag tone="block">Approval evidence · Separate example 06</Flag>
-            </summary>
-            <p>Do not sign. {blocked.summary}</p>
-            <p>Remove the unlimited allowance and re-simulate.</p>
-          </details>
-        </>
-      )}
     </section>
+  );
+}
+
+export function ApprovalExample() {
+  return (
+    <details className="ex-example">
+      <summary>
+        <Flag tone="block">Approval evidence · Separate example 06</Flag>
+      </summary>
+      <p>Do not sign. {blocked.summary}</p>
+      <p>Remove the unlimited allowance and re-simulate.</p>
+    </details>
   );
 }

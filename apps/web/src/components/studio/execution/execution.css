@@ -84,3 +84,18 @@
 @media (forced-colors:active) {
   .ex button:is([aria-pressed=true],[aria-selected=true]) { border: 2px solid Highlight; text-decoration: underline; }
 }
+.ex button.ex-link {
+  color: var(--brand); background: transparent; border: 0; padding-inline: .125rem;
+  text-decoration: underline; text-underline-offset: .2em;
+}
+.ex button.ex-link:disabled { color: var(--ink-2); text-decoration: none; }
+@media (width < 40rem) {
+  .ex .ex-header { padding-bottom: .875rem; }
+  .ex .ex-header .ex-line:first-child { gap: .5rem; margin-bottom: .75rem; }
+  .ex .ex-header .ex-line:first-child .ex-cap { font-size: .6875rem; letter-spacing: .025em; }
+  .ex .ex-header .ex-note { margin-left: auto; }
+}
+@media (forced-colors:active) {
+  .ex :focus-visible { outline: 3px solid CanvasText !important; outline-offset: 2px !important; }
+  .ex .ex-primary { border: 2px solid ButtonText; font-weight: 700; }
+}

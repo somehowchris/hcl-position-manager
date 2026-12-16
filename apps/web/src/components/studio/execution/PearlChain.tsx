@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { destinationReorg, studioFixtures } from "../../../../stories/studio/shared/studioFixtures";
 import { Flag, Frame, Icon, num, type Candidate } from "./Frame";
 import "./bridge.css";
@@ -23,7 +23,18 @@ export function PearlChain({ option }: Candidate) {
   const initial = { block: pin, amount: delivered.amount_raw };
   const [record, setRecord] = useState<Settlement>({ state: "Wave1ResimRequired", fill: initial, simulation: initial });
   const [review, setReview] = useState(false);
-  const [rollbacks, setRollbacks] = useState(0);
+  const [superseded, setSuperseded] = useState<number[]>([]);
+  const rollbacks = superseded.length;
+  const next = useRef<HTMLButtonElement>(null);
+  const status = useRef<HTMLDivElement>(null);
+  function advance() {
+    if (pending) setRecord({ state: "DestObservedUnfinalized", block: pin + rollbacks });
+    else if (waiting)
+      setRecord({ state: "SettledReserved", fill: { block: record.block, amount: delivered.amount_raw } });
+    else if (record.state === "SettledReserved")
+      setRecord({ state: "Wave1ResimRequired", fill: record.fill, simulation: { ...record.fill } });
+    else if (eligible) setReview(true);
+  }
   const eligible =
     record.state === "Wave1ResimRequired" &&
     record.fill.block === record.simulation.block &&
@@ -44,7 +55,7 @@ export function PearlChain({ option }: Candidate) {
       ? observed.confirmations
       : observed.required_confirmations;
   const guidance = pending
-    ? "Destination reorg detected. The old simulation and approval are void. Wait for a canonical fill."
+    ? "Destination reorg detected. The old simulation and approval are void. Wait for a canonical Base fill."
     : waiting
       ? "Base has seen the new fill. Wait for the final confirmation."
       : eligible
@@ -72,7 +83,8 @@ export function PearlChain({ option }: Candidate) {
           {confirmations} / {observed.required_confirmations} confirmations
         </span>
       </div>
-      <div role="status" data-state={record.state}>
+      <div role="status" ref={status} data-state={record.state}>
+        {pending && <Flag tone="caution">Wave 1 pending · Destination reorg</Flag>}
         <h2>{title}</h2>
         <p>{guidance}</p>
       </div>
@@ -93,53 +105,16 @@ export function PearlChain({ option }: Candidate) {
         </div>
       </dl>
       <div className="ex-group">
-        {pending && (
-          <button
-            className="ex-primary"
-            onClick={() => setRecord({ state: "DestObservedUnfinalized", block: pin + rollbacks })}
-          >
-            Observe new fill
-          </button>
-        )}
-        {waiting && (
-          <button
-            className="ex-primary"
-            onClick={() =>
-              setRecord({ state: "SettledReserved", fill: { block: record.block, amount: delivered.amount_raw } })
-            }
-          >
-            Confirm finality
-          </button>
-        )}
-        {record.state === "SettledReserved" && (
-          <button
-            className="ex-primary"
-            onClick={() =>
-              setRecord({ state: "Wave1ResimRequired", fill: record.fill, simulation: { ...record.fill } })
-            }
-          >
-            Re-simulate Wave 1
-          </button>
-        )}
-        <button
-          className="ex-primary"
-          disabled={!eligible}
-          onClick={() => {
-            if (eligible) setReview(true);
-          }}
-        >
-          Review Wave 1
+        <button ref={next} className="ex-primary" onClick={advance} aria-expanded={eligible ? review : undefined}>
+          {pending
+            ? "Observe new fill"
+            : waiting
+              ? "Confirm finality"
+              : eligible
+                ? "Review Wave 1"
+                : "Re-simulate Wave 1"}
         </button>
-        <button
-          disabled={pending}
-          onClick={() => {
-            setReview(false);
-            setRollbacks(rollbacks + destinationReorg.reorg_rollback_count);
-            setRecord({ state: destinationReorg.state });
-          }}
-        >
-          Replay destination reorg
-        </button>
+        {!eligible && <button disabled>Review Wave 1</button>}
       </div>
       {eligible && review && (
         <div className="ex-paper ex-pad">
@@ -148,9 +123,42 @@ export function PearlChain({ option }: Candidate) {
             Base block {record.simulation.block} · <bdi dir="ltr">{delivered.display}</bdi> input. Approval has not been
             granted.
           </p>
-          <button onClick={() => setReview(false)}>Close review</button>
+          <button
+            onClick={() => {
+              setReview(false);
+              next.current?.focus();
+            }}
+          >
+            Close review
+          </button>
         </div>
       )}
+      <div className="ex-replay ex-line">
+        <div>
+          <h3>Reorg replay</h3>
+          {rollbacks > 0 && (
+            <details>
+              <summary>Superseded blocks · {rollbacks}</summary>
+              {superseded.map((block) => (
+                <p key={block}>Base block {block} · Fill revoked</p>
+              ))}
+            </details>
+          )}
+        </div>
+        <button
+          disabled={pending}
+          onClick={() => {
+            if (pending) return;
+            setReview(false);
+            setSuperseded([...superseded, waiting ? record.block : record.fill.block]);
+            setRecord({ state: destinationReorg.state });
+            next.current?.focus({ preventScroll: true });
+            requestAnimationFrame(() => status.current?.scrollIntoView({ block: "nearest" }));
+          }}
+        >
+          Replay destination reorg
+        </button>
+      </div>
     </div>
   );
   return (

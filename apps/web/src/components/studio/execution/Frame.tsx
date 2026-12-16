@@ -70,9 +70,7 @@ export function Frame({
           <span className="ex-mark">
             <Icon name={section} />
           </span>
-          <span className="ex-cap">
-            HPM &nbsp; / &nbsp; {{ map: "Execution", bridge: "Settlement", score: "Strategy" }[section]}
-          </span>
+          <span className="ex-cap">HPM / {{ map: "Execution", bridge: "Settlement", score: "Strategy" }[section]}</span>
           <span className="ex-note">Offline preview · Export locked</span>
         </div>
         <div className="ex-line">

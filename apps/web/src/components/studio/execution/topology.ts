@@ -66,14 +66,20 @@ export function layout(size: number, variant: Option, zoom: number, nodes: Opera
       const bypass = a.x - halfWidth - 30;
       return `M${a.x - halfWidth},${a.y} H${bypass} V${b.y} H${left}`;
     }
+    if (vertical && edge.from === 2 && edge.to === 3) {
+      const bypass = right + 30;
+      return `M${right},${a.y} H${bypass} V${b.y} H${b.x + halfWidth}`;
+    }
     if (a.x === b.x) return `M${a.x},${bottom} V${top}`;
     if (columns) {
       const via = Math.round(width * (edge.to === 3 ? 0.315 : 0.685));
+      if (edge.to === 4) return `M${a.x},${bottom} v20 H${via} V${b.y} H${left}`;
       return `M${right},${a.y} H${via} V${b.y} H${left}`;
     }
     if (edge.from === 2) {
       const mid = Math.round((edge.to === 3 ? 194 : 224) * zoom);
-      return `M${a.x},${bottom} V${mid} H${b.x} V${top}`;
+      const output = edge.to === 3 ? a.x - 18 : a.x;
+      return `M${output},${bottom} V${mid} H${b.x} V${top}`;
     }
     const via = Math.round((right + left) / 2);
     return a.y === b.y ? `M${right},${a.y} H${left}` : `M${right},${a.y} H${via} V${b.y} H${left}`;

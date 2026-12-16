@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useRef, useState, type KeyboardEvent } from "react";
 import type { ProtocolModuleEntry } from "@/lib/api/types";
 import { studioFixtures } from "../../../../stories/studio/shared/studioFixtures";
-import type { Candidate } from "./Frame";
+import { Flag, type Candidate } from "./Frame";
 
 const catalog = studioFixtures.score.catalog;
 export const modules: ProtocolModuleEntry[] = catalog.modules.map((m) => ({
@@ -38,6 +38,18 @@ export function ProtocolCatalog({ option, chain, source, insert }: Props) {
       [m.id, m.path, ...m.protocols].join(" ").toLowerCase().includes(query.trim().toLowerCase()),
   );
   const current = shown.find((m) => m.id === choice) ?? shown[0];
+  const list = useRef<HTMLUListElement>(null);
+  function move(event: KeyboardEvent) {
+    const index = shown.indexOf(current!);
+    const next = (
+      { ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: shown.length - 1 } as Record<string, number>
+    )[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    if (!shown[next]) return;
+    setChoice(shown[next].id);
+    list.current?.querySelectorAll("button")[next]?.focus();
+  }
   const snippet = current?.importSnippet;
   const duplicate =
     current && (source.includes(current.path) || source.includes(snippet?.split("{")[0]?.trim() ?? current.path));
@@ -54,15 +66,17 @@ export function ProtocolCatalog({ option, chain, source, insert }: Props) {
       <h3>
         {current.id} · v{current.version}
       </h3>
-      <p>Recorded chains · {bindings(current).join(", ") || "No exact binding"}</p>
-      {option === "A" ? (
-        <details>
-          <summary>Import snippet</summary>
-          <pre>{snippet}</pre>
-        </details>
+      {matches(current) ? (
+        <p>Line 1 · Recorded on {bindings(current).join(", ")}</p>
       ) : (
-        <pre>{snippet}</pre>
+        <Flag tone="caution">Line 1 · No exact binding for {chain}. Verify the chain before planning.</Flag>
       )}
+      <details key={current.id}>
+        <summary>
+          Import snippet · {current.sha256.slice(0, 8)}…{current.sha256.slice(-6)}
+        </summary>
+        <pre>{snippet}</pre>
+      </details>
       {reason && <p>{reason}</p>}
       <button
         className="ex-primary"
@@ -103,11 +117,16 @@ export function ProtocolCatalog({ option, chain, source, insert }: Props) {
         </label>
       </div>
       {!current && <p role="status">No matching modules. Clear the filters or try another name.</p>}
+      {current && <p className="ex-note">↑ ↓ Select module · Home / End jump to first / last</p>}
       <div className="ex-choices">
-        <ul aria-label="Catalog results">
+        <ul aria-label="Catalog results" ref={list} onKeyDown={move}>
           {shown.map((m) => (
             <li key={m.id}>
-              <button aria-pressed={m.id === current?.id} onClick={() => setChoice(m.id)}>
+              <button
+                tabIndex={m.id === current?.id ? 0 : -1}
+                aria-pressed={m.id === current?.id}
+                onClick={() => setChoice(m.id)}
+              >
                 <span>{m.id}</span>
                 {option === "B" && (
                   <>

@@ -25,7 +25,7 @@ function MapCanvas({ option, plan, selected, choose, nodes, edges, zoom, live }:
   const incident = (e: Edge) => e.from === selected || e.to === selected;
   const { isGlowing } = useGlowClaim(port, "live-node", live && shape.centers.has(2));
   return (
-    <div ref={ref} className="ex-pan" role="region" tabIndex={0} aria-label="Execution map">
+    <div ref={ref} className="ex-pan" data-zoomed={zoom > 1} role="region" tabIndex={-1} aria-label="Execution map">
       <div className="ex-map" data-shape={option} style={{ width: shape.width, height: shape.height }}>
         {option === "B" &&
           !shape.vertical &&
@@ -72,7 +72,7 @@ function MapCanvas({ option, plan, selected, choose, nodes, edges, zoom, live }:
             .filter((e) => shape.centers.has(e.from) && shape.centers.has(e.to))
             .map((e) => (
               <path
-                key={e.to}
+                key={e.from + "-" + e.to}
                 data-edge={e.from + "-" + e.to}
                 d={shape.route(e)}
                 stroke={incident(e) ? "var(--brand)" : "var(--line-control)"}
@@ -130,9 +130,20 @@ function relation(edges: Edge[], idx: number, upstream: boolean) {
 function Steps({ nodes, edges, selected, choose, live, option }: Surface) {
   return (
     <ol aria-label="Ordered steps" className="ex-steps" data-design={option}>
-      {nodes.map((n) => (
+      {nodes.map((n, index) => (
         <li key={n.idx}>
-          <button data-step={n.idx} aria-pressed={selected === n.idx} onClick={() => choose(n.idx)}>
+          {option === "B" && nodes[index - 1]?.chain !== n.chain && (
+            <h3 className="ex-step-lane">
+              {n.chain === "base" ? "Base" : "Mainnet"}
+              {n.chain === "base" && n.wave === 0 && " · Parallel claim"}
+            </h3>
+          )}
+          <button
+            data-step={n.idx}
+            tabIndex={n.idx === selected ? 0 : -1}
+            aria-pressed={selected === n.idx}
+            onClick={() => choose(n.idx)}
+          >
             <span className="ex-mono">{num(n.idx)}</span>
             <span>
               <strong>
@@ -143,6 +154,11 @@ function Steps({ nodes, edges, selected, choose, live, option }: Surface) {
               {n.chain} · Wave {n.wave} · Atomic {num(n.bundle_id - 1)}
             </span>
             <span>
+              {edges.some((e) => e.to === n.idx && (e.kind === "async_bridge_arrival" || e.kind === "schedule")) && (
+                <strong className="ex-finality">
+                  <Icon name="pending" /> Base finality required
+                </strong>
+              )}
               {relation(edges, n.idx, true)}
               {option === "C" && (
                 <>
@@ -158,11 +174,62 @@ function Steps({ nodes, edges, selected, choose, live, option }: Surface) {
   );
 }
 
+// The offline fixture contains a display call, not ABI-encoded calldata.
+// Only expand its flat, named fields and keep unfamiliar calls intact.
+function DecodedCall({ node }: { node: Operation }) {
+  const fields = /^([\w.]+)(?:\{(.+)\})?\((.*)\)$/.exec(node.abi_call);
+  const amounts = [
+    ...node.token_in.map((token) => ({ label: "Input", token })),
+    ...node.token_out.map((token) => ({ label: "Expected output", token })),
+  ];
+  return (
+    <section className="ex-call">
+      <h3>Decoded call</h3>
+      <dl className="ex-ledger">
+        {amounts.map(({ label, token }) => (
+          <div key={label + token.asset}>
+            <dt>{label}</dt>
+            <dd>
+              <bdi dir="ltr">{token.display}</bdi>
+            </dd>
+          </div>
+        ))}
+        <div>
+          <dt>Method</dt>
+          <dd>
+            <code>{fields?.[1] ?? (node.abi_call || "Unavailable")}</code>
+          </dd>
+        </div>
+        {fields
+          ?.slice(2)
+          .filter(Boolean)
+          .flatMap((group) => group.split(", "))
+          .map((field) => {
+            const [key, value] = field.split(": ");
+            return (
+              <div key={field}>
+                <dt>{key}</dt>
+                <dd>
+                  <code>{value}</code>
+                </dd>
+              </div>
+            );
+          })}
+      </dl>
+    </section>
+  );
+}
+
 function Evidence({ plan, selected, choose, option }: Selection & Candidate) {
   const node = plan.dag.nodes[selected]!;
   const bundle = plan.dag.atomic_bundles.find((b) => b.bundle_id === node.bundle_id)!;
   const boundary = plan.dag.async_boundaries[0]!;
   const edges = dependencies(plan);
+  const passed =
+    node.wave === 0 &&
+    plan.simulations.some(
+      (sim) => sim.bundle_id === bundle.bundle_id && sim.execution_id === bundle.execution_id && sim.passed,
+    );
   return (
     <aside aria-label="Operation evidence" className="ex-paper ex-evidence" data-inspector={option}>
       <header className="ex-field">
@@ -170,6 +237,14 @@ function Evidence({ plan, selected, choose, option }: Selection & Candidate) {
           Step {num(selected)} / {num(plan.dag.nodes.length - 1)} · {node.chain} · Wave {bundle.wave}
         </span>
         <h2>{node.label.replaceAll("->", "→")}</h2>
+        <div className="ex-group ex-bridge-state">
+          <Flag tone="caution">Bridge pending · Base finality</Flag>
+          {passed && (
+            <span className="ex-group">
+              <Icon name="check" /> Wave 0 preview passed
+            </span>
+          )}
+        </div>
       </header>
       <div className="ex-pad">
         {option === "B" && (
@@ -184,7 +259,7 @@ function Evidence({ plan, selected, choose, option }: Selection & Candidate) {
             ))}
           </div>
         )}
-        <dl className="ex-ledger">
+        <dl className="ex-ledger ex-route-context">
           <div>
             <dt>Requires</dt>
             <dd>{neighbors(edges, selected, true)}</dd>
@@ -195,29 +270,21 @@ function Evidence({ plan, selected, choose, option }: Selection & Candidate) {
           </div>
           <div>
             <dt>
-              Atomic {num(bundle.bundle_id - 1)} · {bundle.target}
+              Atomic {num(bundle.bundle_id - 1)} · Wave {node.wave}
             </dt>
-            <dd>{node.wave ? "Awaiting settlement and new simulation" : "Wave 0 preview passed"}</dd>
-          </div>
-          <div>
-            <dt>Bridge · {boundary.bridge_protocol}</dt>
-            <dd>
-              {boundary.status} · P50 {boundary.expected_arrival_p50_secs}s / P95 {boundary.expected_arrival_p95_secs}s
-            </dd>
-          </div>
-          <div>
-            <dt>Terminal guard checks · planned</dt>
-            <dd>
-              <code>{plan.dag.nodes.at(-1)?.abi_call}</code>
-            </dd>
-          </div>
-          <div>
-            <dt>Decoded call</dt>
-            <dd>
-              <code>{node.abi_call || "Unavailable"}</code>
-            </dd>
+            <dd>{node.wave ? "Awaiting settlement and new simulation" : bundle.target}</dd>
           </div>
         </dl>
+        <DecodedCall node={node} />
+        <details>
+          <summary>Bridge timing and terminal guards</summary>
+          <p>
+            {boundary.bridge_protocol} · {boundary.status} · P50 {boundary.expected_arrival_p50_secs}s / P95{" "}
+            {boundary.expected_arrival_p95_secs}s
+          </p>
+          <p>Planned checks</p>
+          <code>{plan.dag.nodes.at(-1)?.abi_call}</code>
+        </details>
         <details>
           <summary>Calldata and execution ID</summary>
           <p>Raw calldata unavailable. Bundle hash</p>
@@ -239,21 +306,35 @@ type Tools = Candidate & {
   filter: (value: string) => void;
   reset: () => void;
   plan: Plan;
+  selected: number;
+  live: boolean;
 };
 
-export function RailToolbar({ option, display, switchView, zoom, scale, chain, filter, reset, plan }: Tools) {
+export function RailToolbar({
+  option,
+  display,
+  switchView,
+  zoom,
+  scale,
+  chain,
+  filter,
+  reset,
+  plan,
+  selected,
+  live,
+}: Tools) {
   const steps = display === "Steps";
   const controls = (
     <div className="ex-group ex-viewport">
-      <button disabled={steps} onClick={() => scale(1)}>
+      <button onClick={() => scale(1)}>
         <Icon name="fit" />
         Fit
       </button>
-      <button aria-label="Zoom out" disabled={steps || zoom <= 0.9} onClick={() => scale(zoom - 0.1)}>
+      <button aria-label="Zoom out" disabled={zoom <= 0.9} onClick={() => scale(zoom - 0.1)}>
         <Icon name="minus" />
       </button>
       <span className="ex-mono">{Math.round(100 * zoom)}%</span>
-      <button aria-label="Zoom in" disabled={steps || zoom >= 1.5} onClick={() => scale(zoom + 0.1)}>
+      <button aria-label="Zoom in" disabled={zoom >= 1.5} onClick={() => scale(zoom + 0.1)}>
         <Icon name="plus" />
       </button>
       <button aria-label="Reset viewport" onClick={reset}>
@@ -262,7 +343,7 @@ export function RailToolbar({ option, display, switchView, zoom, scale, chain, f
     </div>
   );
   return (
-    <div className="ex-tools" data-tools={option}>
+    <div className="ex-tools" data-tools={option} data-steps={steps}>
       <div className="ex-line ex-strip">
         <div className="ex-group">
           {(["Map", "Steps"] as const).map((mode) => (
@@ -277,22 +358,36 @@ export function RailToolbar({ option, display, switchView, zoom, scale, chain, f
             <option value="base">Base</option>
           </select>
         </div>
-        {option === "B" ? (
+        {!steps && option !== "B" && controls}
+        {steps && <span className="ex-note">Map shows connections</span>}
+      </div>
+      <div className="ex-line ex-schedule">
+        <div className="ex-group">
+          <Flag tone="caution">Wave 1 pending</Flag>
           <strong>
             {plan.wave_count} waves · {plan.dag.atomic_bundles.length} bundles ·{" "}
             {plan.async_strategy === "parallel_pre_async" ? "Parallel" : "Source first"}
           </strong>
-        ) : (
-          controls
-        )}
-        {option === "C" && (
-          <div className="ex-note">
-            <kbd>← →</kbd> Select &nbsp; <kbd>+ −</kbd> Zoom &nbsp; <kbd>F</kbd> Fit &nbsp; <kbd>0</kbd> Reset
-          </div>
-        )}
+        </div>
+        <span role="status">
+          {chain ? (chain === "base" ? "Base only" : "Mainnet only") : "All chains"} · Step {num(selected)} ·{" "}
+          {labels[selected]}
+          {live && " · Across v3 executing on Mainnet"}
+        </span>
+      </div>
+      <div className="ex-line ex-guidance">
+        <p>Wait for finality on Base, then simulate again before approval.</p>
+        <p className="ex-note">
+          <kbd>← →</kbd> Select step
+          {!steps && (
+            <>
+              {" "}
+              &nbsp; <kbd>+ −</kbd> Zoom &nbsp; <kbd>F</kbd> Fit &nbsp; <kbd>0</kbd> Reset
+            </>
+          )}
+        </p>
       </div>
       {option === "B" && !steps && controls}
-      {steps && <p className="ex-note">Choose Map to fit or zoom.</p>}
     </div>
   );
 }
@@ -310,7 +405,7 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
   const [selected, setSelected] = useState(2);
   const [showSheet, setShowSheet] = useState(family === "StepInspector" && option === "C");
   const canvas = useRef<HTMLDivElement>(null);
-  const previous = useRef<HTMLButtonElement>(null);
+  const back = useRef<HTMLButtonElement>(null);
   const inspector = family === "StepInspector" ? option : null;
   const nodes = plan.dag.nodes.filter((n) => !chain || n.chain === chain);
   const edges = dependencies(plan);
@@ -322,12 +417,22 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
   function reveal(idx: number, focus: boolean) {
     const target = canvas.current?.querySelector<HTMLElement>(`[data-step="${idx}"]`);
     if (focus) target?.focus({ preventScroll: true });
-    target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (focus) target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    else if (target) {
+      // Keep the selection visible inside the canvas without scrolling the page past the gate.
+      const pan = target.closest(".ex-pan");
+      if (!pan) return;
+      const bounds = pan.getBoundingClientRect();
+      const node = target.getBoundingClientRect();
+      if (node.left < bounds.left || node.right > bounds.right)
+        pan.scrollLeft += node.left - bounds.left - (bounds.width - node.width) / 2;
+      if (node.top < bounds.top || node.bottom > bounds.bottom)
+        pan.scrollTop += node.top - bounds.top - (bounds.height - node.height) / 2;
+    }
   }
   useEffect(() => {
-    if (showSheet) previous.current?.focus();
-    else if (display === "Map") reveal(selected, false);
-  }, [display, selected, zoom, showSheet]);
+    if (display === "Map" && !showSheet) reveal(selected, false);
+  }, [display, selected, zoom, showSheet, chain]);
   function scale(value: number) {
     setZoom(Math.max(0.9, Math.min(1.5, Math.round(value * 10) / 10)));
     if (value === 1) reveal(selected, false);
@@ -391,6 +496,7 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
         <section aria-label="Selected operation" className="ex-sheet">
           <div className="ex-line ex-strip">
             <button
+              ref={back}
               className="ex-primary"
               onClick={() => {
                 setShowSheet(false);
@@ -401,12 +507,21 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
               Return to Map
             </button>
             <div className="ex-group">
-              <button ref={previous} disabled={selected === 0} onClick={() => selection.choose(selected - 1)}>
-                Previous step
-              </button>
-              <button disabled={selected === plan.dag.nodes.length - 1} onClick={() => selection.choose(selected + 1)}>
-                Next step
-              </button>
+              {[-1, 1].map((offset) => {
+                const adjacent = plan.dag.nodes[selected + offset];
+                const label = offset < 0 ? "Previous step" : "Next step";
+                return (
+                  <button
+                    key={offset}
+                    aria-label={label}
+                    aria-disabled={!adjacent}
+                    onClick={() => adjacent && selection.choose(adjacent.idx)}
+                  >
+                    {label}
+                    {adjacent && ` · ${num(adjacent.idx)} ${labels[adjacent.idx]}`}
+                  </button>
+                );
+              })}
             </div>
           </div>
           <Evidence {...selection} option="C" />
@@ -424,12 +539,14 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
               filter={filter}
               reset={reset}
               plan={plan}
+              selected={selected}
+              live={live}
             />
             <div className={inspector === "A" ? "ex-split" : ""}>
               <div ref={canvas}>
                 {display === "Map" ? <MapCanvas {...surface} /> : <Steps {...surface} />}
                 <div className="ex-line ex-strip">
-                  <div aria-live="polite">
+                  <div>
                     <span className="ex-cap">
                       Step {num(selected)} · {plan.dag.nodes[selected]?.chain}
                     </span>
@@ -439,7 +556,13 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
                     </p>
                   </div>
                   {inspector === "C" ? (
-                    <button className="ex-primary" onClick={() => setShowSheet(true)}>
+                    <button
+                      className="ex-primary"
+                      onClick={() => {
+                        setShowSheet(true);
+                        requestAnimationFrame(() => back.current?.focus());
+                      }}
+                    >
                       Inspect step
                     </button>
                   ) : (
@@ -451,19 +574,12 @@ export function RailMap({ option, family = "RailMap" }: RailProps) {
             </div>
           </div>
           <div className="ex-line ex-strip">
-            <div className="ex-group">
-              <Flag tone="caution">Wave 1 pending</Flag>
-              <span>Wait for finality on Base, then simulate again before approval.</span>
-            </div>
+            <span className="ex-note">Fixture 02 · Across v3 · Mainnet → Base</span>
             <button aria-pressed={live} onClick={() => setLive(!live)}>
               {live ? "Stop execution replay" : "Replay live bridge"}
             </button>
           </div>
-          {live && (
-            <p role="status" className="ex-live">
-              ● Replay · Across v3 executing on Mainnet
-            </p>
-          )}
+          {live && <p className="ex-live">● Replay · Across v3 executing on Mainnet</p>}
           <details>
             <summary>
               Dependencies · {plan.wave_count} waves · {plan.dag.atomic_bundles.length} atomic bundles

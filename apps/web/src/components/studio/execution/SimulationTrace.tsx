@@ -1,15 +1,15 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
-import { Flag, Frame, Icon, num, type Candidate } from "./Frame";
+import { Flag, Frame, num, type Candidate } from "./Frame";
 import { labels, schedules } from "./topology";
-import "./trace.css";
+import { Workflow, Identity, useReviewPreview, steps, type Binding } from "./Workflow";
 
 const plan = schedules.parallel_pre_async;
 const bundles = plan.dag.atomic_bundles.filter((b) => b.wave === 0);
 type Bundle = (typeof bundles)[number];
-const steps = ["Compile", "Plan", "Simulate"] as const;
+const pending = plan.dag.nodes.filter((node) => node.wave === 1).length;
 const tabs = ["Trace", "Economics", "Guards"] as const;
 type Tab = (typeof tabs)[number];
-type Result = { planId: string; executionId: string; passed: boolean; revision: number };
+type Result = Binding & { passed: boolean };
 
 function recorded(bundle: Bundle, revision: number): Result {
   const receipt = plan.simulations.find((s) => s.bundle_id === bundle.bundle_id);
@@ -24,25 +24,6 @@ function matches(receipt: Result | undefined, bundle: Bundle, revision: number) 
     receipt.planId === plan.plan_id &&
     !!receipt.executionId &&
     receipt.executionId === bundle.execution_id
-  );
-}
-
-function Identity({ receipt }: { receipt: Result }) {
-  return (
-    <dl className="ex-ledger">
-      <div>
-        <dt>Plan ID</dt>
-        <dd>
-          <code>{receipt.planId}</code>
-        </dd>
-      </div>
-      <div>
-        <dt>Execution ID</dt>
-        <dd>
-          <code>{receipt.executionId}</code>
-        </dd>
-      </div>
-    </dl>
   );
 }
 
@@ -162,7 +143,7 @@ export function SimulationTrace({ option }: Candidate) {
   const [stage, setStage] = useState(3);
   const [receipt, setReceipt] = useState<Result | undefined>(() => recorded(bundle, 0));
   const [busy, setBusy] = useState(false);
-  const [review, setReview] = useState(false);
+  const { review, setReview, trigger, closeReview } = useReviewPreview();
   const revision = useRef(0);
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(timer.current), []);
@@ -186,21 +167,10 @@ export function SimulationTrace({ option }: Candidate) {
       setBusy(false);
     }, 400);
   }
-  const action = (
-    <button
-      className={ready ? "ex-primary" : ""}
-      disabled={!ready}
-      onClick={() => {
-        if (matches(receipt, bundle, revision.current)) setReview(true);
-      }}
-    >
-      Open in Review <Icon name="next" />
-    </button>
-  );
   const notice = busy
     ? "Simulating…"
     : ready
-      ? "Wave 0 preview passed"
+      ? "Wave 0 preview passed · Plan and execution IDs match"
       : receipt
         ? "Rejected · plan or execution ID mismatch. Simulate again."
         : stage === 0
@@ -208,22 +178,21 @@ export function SimulationTrace({ option }: Candidate) {
           : stage === 1
             ? "Compiled · Plan the two waves."
             : "Plan generated · Simulate the selected bundle.";
+  const first = bundle.node_indices[0]!;
   const workflow = (
-    <div className="ex-workflow ex-line">
-      <div className="ex-group">
-        {steps.map((step, i) => (
-          <button
-            key={step}
-            disabled={i > stage || (i === 2 && busy)}
-            className={stage === i || (i === 2 && !ready && !busy && stage === 3) ? "ex-primary" : ""}
-            onClick={() => run(i)}
-          >
-            {i < stage && (i < 2 || ready) ? <Icon name="check" /> : <span aria-hidden="true">{num(i)}</span>} {step}
-          </button>
-        ))}
-      </div>
-      {(option !== "C" || stage < 2) && action}
-    </div>
+    <Workflow
+      trigger={trigger}
+      stage={stage === 3 && !ready ? 2 : stage}
+      busy={busy}
+      ready={ready}
+      run={run}
+      review={() => {
+        if (matches(receipt, bundle, revision.current)) setReview(true);
+      }}
+    >
+      <Flag tone={busy ? "pending" : ready ? "check" : receipt ? "error" : "caution"}>{notice}</Flag>
+      <p>Wave 1 pending · {pending} steps await a canonical Base fill and fresh simulation.</p>
+    </Workflow>
   );
   return (
     <Frame
@@ -259,16 +228,20 @@ export function SimulationTrace({ option }: Candidate) {
           <Identity receipt={receipt} />
           <p>This replay cannot issue an approval or export. Wave 1 still needs a canonical fill and new simulation.</p>
           <div>
-            <button onClick={() => setReview(false)}>Return to trace</button>
+            <button autoFocus className="ex-primary" onClick={closeReview}>
+              Return to trace
+            </button>
           </div>
         </div>
       ) : (
         <div className="ex-trace" data-design={option}>
           {workflow}
           <div className="ex-line ex-strip">
-            <div role="status">
-              <Flag tone={busy ? "pending" : ready ? "check" : receipt ? "error" : "caution"}>{notice}</Flag>
-            </div>
+            {stage > 1 && (
+              <strong className="ex-first-trace">
+                Trace · {num(first)} {labels[first]} · {bundle.chain} · {ready ? "Preview passed" : "Scheduled"}
+              </strong>
+            )}
             <span>
               Fixture 02 · 2 chains · {plan.wave_count} waves · {plan.dag.atomic_bundles.length} bundles
             </span>
@@ -326,31 +299,40 @@ export function SimulationTrace({ option }: Candidate) {
               </div>
               <section className="ex-stack ex-pad">
                 <h2>Review binding</h2>
-                {receipt && !ready && <p>Rejected receipt · Discard this result and run a new simulation.</p>}
-                {receipt && <Identity receipt={receipt} />}
-                <p>Review needs a matching plan and execution. Wave 1 remains pending.</p>
-                {option === "C" && action}
-                {receipt && (
-                  <details>
-                    <summary>Replay an unrelated result</summary>
-                    <div className="ex-group">
-                      <button
-                        onClick={() => setReceipt({ ...receipt, planId: schedules.sequential_source_first.plan_id })}
-                      >
-                        Different plan
-                      </button>
-                      <button
-                        onClick={() =>
-                          setReceipt({ ...receipt, executionId: bundles.find((b) => b !== bundle)!.execution_id })
-                        }
-                      >
-                        Different execution
-                      </button>
-                    </div>
-                  </details>
+                {receipt ? (
+                  <>
+                    <p>
+                      {ready
+                        ? `Both IDs match Atomic ${bundle.bundle_id} on ${bundle.chain}. Review covers this bundle only.`
+                        : "Rejected receipt · Discard this result and run a new simulation."}
+                    </p>
+                    <details>
+                      <summary>Plan ID and execution ID</summary>
+                      <Identity receipt={receipt} />
+                    </details>
+                  </>
+                ) : (
+                  <p>Simulate to match the plan ID and execution ID for this bundle.</p>
                 )}
               </section>
             </div>
+          )}
+          {receipt && (
+            <details className="ex-faults">
+              <summary>Replay an unrelated result</summary>
+              <div className="ex-group">
+                <button onClick={() => setReceipt({ ...receipt, planId: schedules.sequential_source_first.plan_id })}>
+                  Different plan
+                </button>
+                <button
+                  onClick={() =>
+                    setReceipt({ ...receipt, executionId: bundles.find((b) => b !== bundle)!.execution_id })
+                  }
+                >
+                  Different execution
+                </button>
+              </div>
+            </details>
           )}
         </div>
       )}

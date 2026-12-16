@@ -82,9 +82,15 @@ export class StudioClient extends HclLspWorkerClient {
     return fallback();
   }
 
+  // The editor also starts debounced lint requests. An explicit check is
+  // guarded by the draft revision, independent of the lint request sequence.
+  check(req: HclAnalyzeRequest) {
+    return this.request<HclAnalyzeResponse>("analyze", req, () => analyzeFallback(req, modules));
+  }
+
   override async analyze(req: HclAnalyzeRequest) {
     const version = ++this.version;
-    const result = await this.request<HclAnalyzeResponse>("analyze", req, () => analyzeFallback(req, modules));
+    const result = await this.check(req);
     return version === this.version ? result : null;
   }
   override complete(req: HclCursorRequest) {

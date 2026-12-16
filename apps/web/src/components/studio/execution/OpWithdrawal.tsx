@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   opWithdrawals,
   STUDIO_NOW_MS,
@@ -23,6 +23,7 @@ function stamp(time: number) {
 
 // A recorded external-wallet transcript, with no signing or wallet transport.
 export function OpWithdrawal({ option }: Candidate) {
+  const primary = useRef<HTMLButtonElement>(null);
   const [log, setLog] = useState<Receipt[]>([]);
   const [invalid, setInvalid] = useState(false);
   const [now, setNow] = useState(STUDIO_NOW_MS);
@@ -52,57 +53,51 @@ export function OpWithdrawal({ option }: Candidate) {
     ? "Earliest finalization " + stamp(deadline)
     : rejected
       ? "Root R1 was disputed. A new L1 proof restarts the 7-day window."
-      : "The 7-day challenge starts when a proof is recorded.";
+      : !log.length
+        ? "Load signature 1 from Optimism before proving the withdrawal on Mainnet."
+        : "The 7-day challenge starts when a proof is recorded.";
   const load = (receipt: Receipt) => {
     setLog([...log, receipt]);
     setNow(receipt.recorded);
   };
   const control = (
     <section className="ex-brief ex-stack">
-      {option === "C" && (
-        <div className="ex-date">
-          <span className="ex-cap">Earliest finalization</span>
-          <strong>{done ? "Finalized" : deadline ? stamp(deadline) : rejected ? "Revoked" : "Awaiting proof"}</strong>
-        </div>
-      )}
       <div role="status" data-phase={phase}>
-        <span className="ex-cap">Replay clock · {stamp(now)}</span>
+        {rejected && <Flag tone="caution">Finalization revoked</Flag>}
         <h2>{heading}</h2>
+        <span className="ex-note">Replay clock · {stamp(now)}</span>
         <p>{timing}</p>
       </div>
+      {invalid && <Flag tone="caution">ETH-041 invalidated · Root R1 cannot be finalized</Flag>}
       <div className="ex-group">
-        {done ? (
-          <button
-            onClick={() => {
+        <button
+          ref={primary}
+          className="ex-primary"
+          onClick={() => {
+            if (done) {
               setLog([]);
               setInvalid(false);
               setNow(STUDIO_NOW_MS);
-            }}
-          >
-            Restart replay
-          </button>
-        ) : locked ? (
-          <>
-            <button className="ex-primary" onClick={() => setNow(deadline)}>
-              Advance replay 7 days
-            </button>
-            {!invalid && <button onClick={() => setInvalid(true)}>Replay proof invalidation</button>}
-          </>
-        ) : (
+            } else if (locked) setNow(deadline);
+            else if (!log.length) load(records.initiate);
+            else if (!proof) load(invalid ? records.replace : records.prove);
+            else if (deadline !== null && now >= deadline)
+              load({ phase: "Finalize", recorded: now, reference: "ETH-043", root: proof.root });
+          }}
+        >
+          {done ? "Restart replay" : locked ? "Advance replay 7 days" : `Load ${next} receipt`}
+        </button>
+        {locked && !invalid && (
           <button
-            className="ex-primary"
             onClick={() => {
-              if (!log.length) load(records.initiate);
-              else if (!proof) load(invalid ? records.replace : records.prove);
-              else if (deadline !== null && now >= deadline)
-                load({ phase: "Finalize", recorded: now, reference: "ETH-043", root: proof.root });
+              setInvalid(true);
+              primary.current?.focus();
             }}
           >
-            Load {next} receipt
+            Replay proof invalidation
           </button>
         )}
       </div>
-      {invalid && <Flag tone="caution">ETH-041 invalidated · Root R1 cannot be finalized</Flag>}
     </section>
   );
   function milestone(phaseName: Phase) {
@@ -161,7 +156,7 @@ export function OpWithdrawal({ option }: Candidate) {
         )}
         {option !== "C" && control}
       </div>
-      <details>
+      <details className={option === "C" ? "ex-history" : ""}>
         <summary>External signature history · {log.length} receipts</summary>
         {!log.length && <p>Load a recorded L2 receipt to begin.</p>}
         {log.map((item) => (
