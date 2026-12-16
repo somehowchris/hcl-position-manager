@@ -16,7 +16,6 @@ use core::convert::Infallible;
 use core::fmt;
 use core::hash::{BuildHasher, Hash, Hasher};
 use std::collections::BTreeMap;
-use std::collections::hash_map::RandomState;
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 
@@ -26,7 +25,8 @@ use evm2::evm::{
     AccountChangeRef, AccountInfo as Evm2AccountInfo, DatabaseRef as Evm2DatabaseRef,
     StateChangeSink, StorageChange,
 };
-use hashbrown::HashMap;
+use hashbrown::hash_table::Entry as HashTableEntry;
+use hashbrown::{DefaultHashBuilder, HashMap, HashTable};
 use hpm_rpc::{ErpcClient, PinnedGasQuote, SnapshotHeader};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
@@ -36,11 +36,14 @@ use crate::error::SimError;
 const CACHE_SHARDS: usize = 16;
 const CACHE_SHARD_MASK: u64 = 0x0f;
 
-/// 16-way sharded concurrent hash map backed by independent `parking_lot::RwLock`s so parallel
-/// candidate simulations read and populate shared L0 caches without convoying on a single lock.
+type ShardTable<K, V> = RwLock<HashTable<(K, V)>>;
+
+/// 16-way sharded concurrent hash table backed by independent `parking_lot::RwLock`s and a
+/// single `foldhash` computation per lookup/insert so parallel candidate simulations read and
+/// populate shared L0 caches without convoying or double-hashing.
 pub(crate) struct ShardedMap<K, V> {
-    hasher: RandomState,
-    shards: [RwLock<HashMap<K, V>>; CACHE_SHARDS],
+    hasher: DefaultHashBuilder,
+    shards: [ShardTable<K, V>; CACHE_SHARDS],
 }
 
 impl<K, V> fmt::Debug for ShardedMap<K, V> {
@@ -61,8 +64,8 @@ impl<K, V> ShardedMap<K, V> {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
-            hasher: RandomState::new(),
-            shards: core::array::from_fn(|_| RwLock::new(HashMap::new())),
+            hasher: DefaultHashBuilder::default(),
+            shards: core::array::from_fn(|_| RwLock::new(HashTable::new())),
         }
     }
 
@@ -75,21 +78,32 @@ impl<K, V> ShardedMap<K, V> {
 
 impl<K: Eq + Hash, V> ShardedMap<K, V> {
     #[inline]
-    fn shard_for(&self, key: &K) -> Option<&RwLock<HashMap<K, V>>> {
-        let idx = usize::try_from(self.hasher.hash_one(key) & CACHE_SHARD_MASK).unwrap_or(0);
-        self.shards.get(idx)
+    fn hash_and_shard(&self, key: &K) -> Option<(u64, &ShardTable<K, V>)> {
+        let hash = self.hasher.hash_one(key);
+        // Bits 32..36 are disjoint from both hashbrown's low bucket bits and top 7 H2 tag bits.
+        let idx = usize::try_from((hash >> 32) & CACHE_SHARD_MASK).unwrap_or(0);
+        self.shards.get(idx).map(|shard| (hash, shard))
     }
 
     #[inline]
     pub(crate) fn get_with<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Option<R> {
-        let guard = self.shard_for(key)?.read();
-        guard.get(key).map(f)
+        let (hash, shard) = self.hash_and_shard(key)?;
+        let guard = shard.read();
+        guard.find(hash, |(k, _)| k == key).map(|(_, v)| f(v))
     }
 
     #[inline]
     pub(crate) fn insert(&self, key: K, value: V) {
-        if let Some(shard) = self.shard_for(&key) {
-            shard.write().insert(key, value);
+        if let Some((hash, shard)) = self.hash_and_shard(&key) {
+            let mut guard = shard.write();
+            match guard.entry(hash, |(k, _)| k == &key, |(k, _)| self.hasher.hash_one(k)) {
+                HashTableEntry::Occupied(mut occ) => {
+                    occ.get_mut().1 = value;
+                }
+                HashTableEntry::Vacant(vac) => {
+                    vac.insert((key, value));
+                }
+            }
         }
     }
 }
@@ -97,7 +111,8 @@ impl<K: Eq + Hash, V> ShardedMap<K, V> {
 impl<K: Eq + Hash, V: Copy> ShardedMap<K, V> {
     #[inline]
     pub(crate) fn get_copied(&self, key: &K) -> Option<V> {
-        self.shard_for(key)?.read().get(key).copied()
+        let (hash, shard) = self.hash_and_shard(key)?;
+        shard.read().find(hash, |(k, _)| k == key).map(|(_, v)| *v)
     }
 }
 
@@ -1425,6 +1440,17 @@ impl Clone for OfflineWitnessDb {
 }
 
 impl OfflineWitnessDb {
+    /// Cheap `O(1)` shared handle (`Arc::clone`).
+    #[must_use]
+    #[inline]
+    pub fn share(&self) -> Self {
+        Self {
+            snapshot: Arc::clone(&self.snapshot),
+            index: Arc::clone(&self.index),
+            miss_policy: self.miss_policy,
+        }
+    }
+
     /// Creates an [`OfflineWitnessDb`] wrapping `snapshot` with explicit [`WitnessMissPolicy`].
     #[must_use]
     pub fn new(snapshot: OfflineWitnessSnapshot, miss_policy: WitnessMissPolicy) -> Self {
@@ -1593,7 +1619,9 @@ impl ForkStateCache {
 type FetchedAccount = Option<(SimAccountInfo, Option<SimBytecode>)>;
 
 /// Bounded concurrency ceiling for simultaneous upstream EIP-1898 RPC requests on one bridge.
-const ERPC_BRIDGE_MAX_CONCURRENCY: usize = 16;
+const ERPC_BRIDGE_MAX_CONCURRENCY: usize = 24;
+/// Maximum queued bridge requests waiting for dispatch before applying synchronous backpressure.
+const ERPC_BRIDGE_MAX_PENDING_REQUESTS: usize = 256;
 
 /// Request sent to the dedicated OS-thread Tokio runtime bridging sync DB reads to async
 /// [`ErpcClient`] calls without ever calling `block_on` on a caller's Tokio reactor worker.
@@ -1711,7 +1739,7 @@ fn semaphore_closed_err(header: &SnapshotHeader) -> SimError {
 /// Dedicated background bridge runtime for deadlock-free, bounded-concurrency, request-coalescing
 /// sync-to-async RPC fetches (`SPEC-03 §2.2`, `ADR-001`, `FC-08`).
 struct ErpcDbBridge {
-    tx: tokio_mpsc::UnboundedSender<BridgeRequest>,
+    tx: mpsc::SyncSender<BridgeRequest>,
 }
 
 impl fmt::Debug for ErpcDbBridge {
@@ -1726,7 +1754,7 @@ impl ErpcDbBridge {
         header: SnapshotHeader,
         cache: Arc<ForkStateCache>,
     ) -> Result<Self, SimError> {
-        let (tx, mut rx) = tokio_mpsc::unbounded_channel::<BridgeRequest>();
+        let (tx, rx) = mpsc::sync_channel::<BridgeRequest>(ERPC_BRIDGE_MAX_PENDING_REQUESTS);
         thread::Builder::new()
             .name(format!("hpm-erpc-db-{}", header.chain.chain_id().0))
             .spawn(move || {
@@ -1737,9 +1765,18 @@ impl ErpcDbBridge {
                     return;
                 };
                 rt.block_on(async move {
+                    let (async_tx, mut async_rx) =
+                        tokio_mpsc::channel::<BridgeRequest>(ERPC_BRIDGE_MAX_PENDING_REQUESTS);
+                    let forwarder = tokio::task::spawn_blocking(move || {
+                        while let Ok(req) = rx.recv() {
+                            if async_tx.blocking_send(req).is_err() {
+                                break;
+                            }
+                        }
+                    });
                     let semaphore = Arc::new(Semaphore::new(ERPC_BRIDGE_MAX_CONCURRENCY));
                     let in_flight = Arc::new(InFlightRequests::default());
-                    while let Some(req) = rx.recv().await {
+                    while let Some(req) = async_rx.recv().await {
                         dispatch_bridge_request(
                             req,
                             Arc::clone(&client),
@@ -1749,6 +1786,7 @@ impl ErpcDbBridge {
                             Arc::clone(&in_flight),
                         );
                     }
+                    let _ = forwarder.await;
                 });
             })
             .map_err(|e| {
@@ -1799,6 +1837,10 @@ fn publish_ancestor_block_hashes(
     target_hash
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches all four coalesced EVM DB bridge request variants with uniform semaphore accounting"
+)]
 fn dispatch_bridge_request(
     req: BridgeRequest,
     client: Arc<ErpcClient>,
@@ -1815,7 +1857,14 @@ fn dispatch_bridge_request(
                 })
             }) {
                 tokio::spawn(async move {
-                    let res = if let Ok(_permit) = semaphore.acquire_owned().await {
+                    // Count actual wire HTTP requests: 1 when JSON-RPC batching is active, 3 when
+                    // falling back to three separate pinned RPC calls.
+                    let permits = if client.is_json_rpc_batch_supported(header.chain) {
+                        1u32
+                    } else {
+                        3u32
+                    };
+                    let res = if let Ok(_permit) = semaphore.acquire_many_owned(permits).await {
                         fetch_basic_pinned(&client, &header, address).await
                     } else {
                         Err(semaphore_closed_err(&header))
@@ -1941,29 +1990,14 @@ async fn fetch_basic_pinned(
         block_hash: header.block_hash,
         reason: err.to_string(),
     };
-    // Parallelize all three EIP-1898 block-hash-pinned RPC reads (1 RTT instead of 3).
+    // Fetch all three EIP-1898 block-hash-pinned account fields in ONE JSON-RPC batch roundtrip
+    // (auto-falling back to 3 parallel pinned calls on single-request upstreams/mocks).
     // FC-08 (M13): ALWAYS fetch exact EIP-1898 `eth_getTransactionCount` rather than accepting
     // caller-supplied nonce overrides.
-    let (balance, code_bytes, nonce) = tokio::try_join!(
-        async {
-            client
-                .get_balance_pinned(header, address)
-                .await
-                .map_err(map_rpc_err)
-        },
-        async {
-            client
-                .get_code_pinned(header, address)
-                .await
-                .map_err(map_rpc_err)
-        },
-        async {
-            client
-                .get_transaction_count_pinned(header, address)
-                .await
-                .map_err(map_rpc_err)
-        },
-    )?;
+    let (balance, code_bytes, nonce) = client
+        .get_account_state_pinned(header, address)
+        .await
+        .map_err(map_rpc_err)?;
 
     if !code_bytes.is_empty() {
         let code_hash = keccak256(&code_bytes);
@@ -2087,6 +2121,15 @@ impl Clone for ErpcForkDb {
 }
 
 impl ErpcForkDb {
+    /// Cheap `O(1)` shared handle (`Arc::clone`).
+    #[must_use]
+    #[inline]
+    pub fn share(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
     /// Creates a new EIP-1898 block-hash-pinned [`ErpcForkDb`].
     ///
     /// `known_nonces` optionally records caller-supplied nonce hints (flagged by

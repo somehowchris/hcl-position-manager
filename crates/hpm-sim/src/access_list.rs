@@ -113,13 +113,35 @@ pub enum AccessListMode {
 pub struct HpmAccessListInspector {
     /// Collection mode (`Enabled` vs zero-overhead `Disabled`).
     mode: AccessListMode,
-    /// Addresses excluded from bare-address access-list entries (tx sender, tx recipient/created
-    /// contract, active precompiles, and EIP-7702 authorization authorities).
+    /// Dynamic addresses excluded from bare-address access-list entries (tx sender, tx
+    /// recipient/created contract, caller-supplied exclusions, and EIP-7702 authorization
+    /// authorities).
     excluded: HashSet<Address>,
+    /// Static immutable precompile exclusion slice bound per transaction without hash insertions.
+    static_precompiles: &'static [Address],
+    /// 256-bit first-byte filter over `static_precompiles` for 1-cycle fast rejection on ordinary
+    /// contract addresses.
+    static_precompile_first_bytes: [u64; 4],
     /// O(1) map of touched account addresses to touched storage keys (sorted once on extraction).
     touched_slots: HashMap<Address, HashSet<B256>>,
-    /// Tracks whether base spec precompiles were already added to `excluded`.
+    /// Tracks whether base spec precompiles were already bound to `static_precompiles` or
+    /// `excluded`.
     base_precompiles_excluded: bool,
+}
+
+#[inline]
+fn build_first_byte_mask(addresses: &[Address]) -> [u64; 4] {
+    let mut mask = [0u64; 4];
+    for addr in addresses {
+        if let Some(&first) = addr.as_slice().first() {
+            let word_idx = usize::from(first >> 6);
+            let bit = u32::from(first & 63);
+            if let Some(word) = mask.get_mut(word_idx) {
+                *word |= 1u64 << bit;
+            }
+        }
+    }
+    mask
 }
 
 impl From<AccessList> for HpmAccessListInspector {
@@ -135,6 +157,8 @@ impl HpmAccessListInspector {
         Self {
             mode: AccessListMode::Enabled,
             excluded: HashSet::new(),
+            static_precompiles: &[],
+            static_precompile_first_bytes: [0; 4],
             touched_slots: HashMap::new(),
             base_precompiles_excluded: false,
         }
@@ -147,6 +171,8 @@ impl HpmAccessListInspector {
         Self {
             mode: AccessListMode::Disabled,
             excluded: HashSet::new(),
+            static_precompiles: &[],
+            static_precompile_first_bytes: [0; 4],
             touched_slots: HashMap::new(),
             base_precompiles_excluded: false,
         }
@@ -158,6 +184,8 @@ impl HpmAccessListInspector {
         Self {
             mode,
             excluded: HashSet::new(),
+            static_precompiles: &[],
+            static_precompile_first_bytes: [0; 4],
             touched_slots: HashMap::new(),
             base_precompiles_excluded: false,
         }
@@ -177,6 +205,8 @@ impl HpmAccessListInspector {
         Self {
             mode: AccessListMode::Enabled,
             excluded: HashSet::new(),
+            static_precompiles: &[],
+            static_precompile_first_bytes: [0; 4],
             touched_slots,
             base_precompiles_excluded: false,
         }
@@ -199,33 +229,39 @@ impl HpmAccessListInspector {
     /// reused across sequential transactions while retaining allocated hash-table capacity.
     pub fn reset(&mut self) {
         self.excluded.clear();
+        self.static_precompiles = &[];
+        self.static_precompile_first_bytes = [0; 4];
         self.touched_slots.clear();
         self.base_precompiles_excluded = false;
     }
 
-    /// Resets and configures this inspector in place for one transaction, seeding cached precompile
-    /// exclusions (skipping `record_top_level_exclusions` precompile lookup) and any EIP-7702
-    /// authorization authorities.
+    /// Resets and configures this inspector in place for one transaction, binding cached static
+    /// precompile exclusions in O(1) (zero per-tx precompile hash insertions) and seeding any
+    /// EIP-7702 authorization authorities.
     pub(crate) fn reset_for_tx(
         &mut self,
         mode: AccessListMode,
-        precompile_exclusions: &[Address],
+        precompile_exclusions: &'static [Address],
         extra_exclusions: &[Address],
     ) {
-        self.reset();
+        self.excluded.clear();
+        self.touched_slots.clear();
         self.mode = mode;
         if matches!(mode, AccessListMode::Enabled) {
-            self.excluded.reserve(
-                precompile_exclusions
-                    .len()
-                    .saturating_add(extra_exclusions.len())
-                    .saturating_add(2),
-            );
-            self.excluded.extend(precompile_exclusions.iter().copied());
-            self.excluded.extend(extra_exclusions.iter().copied());
-            if !precompile_exclusions.is_empty() {
-                self.base_precompiles_excluded = true;
+            if !core::ptr::eq(self.static_precompiles, precompile_exclusions) {
+                self.static_precompiles = precompile_exclusions;
+                self.static_precompile_first_bytes = build_first_byte_mask(precompile_exclusions);
             }
+            if !extra_exclusions.is_empty() {
+                self.excluded
+                    .reserve(extra_exclusions.len().saturating_add(2));
+                self.excluded.extend(extra_exclusions.iter().copied());
+            }
+            self.base_precompiles_excluded = !precompile_exclusions.is_empty();
+        } else {
+            self.static_precompiles = &[];
+            self.static_precompile_first_bytes = [0; 4];
+            self.base_precompiles_excluded = false;
         }
     }
 
@@ -316,14 +352,35 @@ impl HpmAccessListInspector {
         self.excluded.insert(message.destination);
         if !self.base_precompiles_excluded {
             let spec = interp.spec();
-            self.excluded
-                .extend(cached_base_precompile_addresses(spec).iter().copied());
+            let precompiles = cached_base_precompile_addresses(spec);
+            self.static_precompiles = precompiles;
+            self.static_precompile_first_bytes = build_first_byte_mask(precompiles);
             self.base_precompiles_excluded = true;
         }
     }
 
+    #[inline]
+    fn is_static_precompile(&self, addr: Address) -> bool {
+        if self.static_precompiles.is_empty() {
+            return false;
+        }
+        if let Some(&first) = addr.as_slice().first() {
+            let word_idx = usize::from(first >> 6);
+            let bit = u32::from(first & 63);
+            if self
+                .static_precompile_first_bytes
+                .get(word_idx)
+                .is_none_or(|&w| (w & (1u64 << bit)) == 0)
+            {
+                return false;
+            }
+        }
+        self.static_precompiles.contains(&addr)
+    }
+
+    #[inline]
     fn touch_address(&mut self, addr: Address) {
-        if !self.excluded.contains(&addr) {
+        if !self.excluded.contains(&addr) && !self.is_static_precompile(addr) {
             self.touched_slots.entry(addr).or_default();
         }
     }

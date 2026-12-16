@@ -57,7 +57,7 @@ pub const DEFAULT_CRITICAL_SELECTORS: [[u8; 4]; 18] = [
 /// false-negative-free membership prefiltering in nanoseconds (`SPEC-14 §3.2`).
 #[derive(Clone, Debug)]
 pub struct BlockedBloomFilter {
-    words: Box<[u64]>,
+    blocks: Box<[[u64; BLOOM_WORDS_PER_BLOCK]]>,
     inserted_count: usize,
 }
 
@@ -72,14 +72,14 @@ impl BlockedBloomFilter {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            words: vec![0u64; BLOOM_TOTAL_WORDS].into_boxed_slice(),
+            blocks: vec![[0u64; BLOOM_WORDS_PER_BLOCK]; BLOOM_NUM_BLOCKS].into_boxed_slice(),
             inserted_count: 0,
         }
     }
 
     /// Clears all bits in place without reallocating.
     pub fn clear(&mut self) {
-        self.words.fill(0);
+        self.blocks.fill([0u64; BLOOM_WORDS_PER_BLOCK]);
         self.inserted_count = 0;
     }
 
@@ -92,8 +92,7 @@ impl BlockedBloomFilter {
     /// Inserts a 20-byte EVM [`Address`] into the blocked Bloom filter.
     #[inline]
     pub fn insert_address(&mut self, addr: Address) {
-        let (h1, h2) = mix_bytes_128(addr.as_slice());
-        self.insert_hashes(h1, h2);
+        self.insert_hash64(mix_address_64(addr));
     }
 
     /// Tests whether a 20-byte EVM [`Address`] may be present (zero false negatives).
@@ -103,22 +102,13 @@ impl BlockedBloomFilter {
         if self.inserted_count == 0 {
             return false;
         }
-        let (h1, h2) = mix_bytes_128(addr.as_slice());
-        self.probe_hashes(h1, h2)
+        self.probe_hash64(mix_address_64(addr))
     }
 
     /// Inserts a `(contract, storage_slot)` pair into the blocked Bloom filter.
     #[inline]
     pub fn insert_storage_slot(&mut self, addr: Address, slot: B256) {
-        let mut buf = [0u8; 52];
-        if let Some(a_dst) = buf.get_mut(..20) {
-            a_dst.copy_from_slice(addr.as_slice());
-        }
-        if let Some(s_dst) = buf.get_mut(20..52) {
-            s_dst.copy_from_slice(slot.as_slice());
-        }
-        let (h1, h2) = mix_bytes_128(&buf);
-        self.insert_hashes(h1, h2);
+        self.insert_hash64(mix_storage_slot_64(addr, slot));
     }
 
     /// Tests whether `(contract, storage_slot)` may be present (zero false negatives).
@@ -128,25 +118,15 @@ impl BlockedBloomFilter {
         if self.inserted_count == 0 {
             return false;
         }
-        let mut buf = [0u8; 52];
-        if let Some(a_dst) = buf.get_mut(..20) {
-            a_dst.copy_from_slice(addr.as_slice());
-        }
-        if let Some(s_dst) = buf.get_mut(20..52) {
-            s_dst.copy_from_slice(slot.as_slice());
-        }
-        let (h1, h2) = mix_bytes_128(&buf);
-        self.probe_hashes(h1, h2)
+        self.probe_hash64(mix_storage_slot_64(addr, slot))
     }
 
     #[inline]
-    fn insert_hashes(&mut self, h1: u64, h2: u64) {
-        let block_idx = usize::try_from(h1 & 1_023).unwrap_or(0);
-        let base_word = block_idx.saturating_mul(BLOOM_WORDS_PER_BLOCK);
-        let end_word = base_word.saturating_add(BLOOM_WORDS_PER_BLOCK);
-        if let Some(block) = self.words.get_mut(base_word..end_word) {
-            for shift in [0u32, 9, 18, 27] {
-                let bit_in_block = usize::try_from((h2 >> shift) & 511).unwrap_or(0);
+    fn insert_hash64(&mut self, h: u64) {
+        let block_idx = usize::try_from(h & 1_023).unwrap_or(0);
+        if let Some(block) = self.blocks.get_mut(block_idx) {
+            for shift in [10u32, 19, 28, 37] {
+                let bit_in_block = usize::try_from((h >> shift) & 511).unwrap_or(0);
                 let word_offset = bit_in_block >> 6;
                 let bit_offset = u32::try_from(bit_in_block & 63).unwrap_or(0);
                 if let Some(word) = block.get_mut(word_offset) {
@@ -158,25 +138,37 @@ impl BlockedBloomFilter {
     }
 
     #[inline]
-    fn probe_hashes(&self, h1: u64, h2: u64) -> bool {
-        let block_idx = usize::try_from(h1 & 1_023).unwrap_or(0);
-        let base_word = block_idx.saturating_mul(BLOOM_WORDS_PER_BLOCK);
-        let end_word = base_word.saturating_add(BLOOM_WORDS_PER_BLOCK);
-        let Some(block) = self.words.get(base_word..end_word) else {
+    fn probe_hash64(&self, h: u64) -> bool {
+        let block_idx = usize::try_from(h & 1_023).unwrap_or(0);
+        let Some(block) = self.blocks.get(block_idx) else {
             return false;
         };
-        for shift in [0u32, 9, 18, 27] {
-            let bit_in_block = usize::try_from((h2 >> shift) & 511).unwrap_or(0);
-            let word_offset = bit_in_block >> 6;
-            let bit_offset = u32::try_from(bit_in_block & 63).unwrap_or(0);
-            let Some(&word) = block.get(word_offset) else {
-                return false;
-            };
-            if (word & (1u64 << bit_offset)) == 0 {
-                return false;
-            }
+        let w0 = block
+            .get(usize::try_from((h >> 16) & 7).unwrap_or(0))
+            .copied()
+            .unwrap_or(0);
+        if (w0 & (1u64 << ((h >> 10) & 63))) == 0 {
+            return false;
         }
-        true
+        let w1 = block
+            .get(usize::try_from((h >> 25) & 7).unwrap_or(0))
+            .copied()
+            .unwrap_or(0);
+        if (w1 & (1u64 << ((h >> 19) & 63))) == 0 {
+            return false;
+        }
+        let w2 = block
+            .get(usize::try_from((h >> 34) & 7).unwrap_or(0))
+            .copied()
+            .unwrap_or(0);
+        if (w2 & (1u64 << ((h >> 28) & 63))) == 0 {
+            return false;
+        }
+        let w3 = block
+            .get(usize::try_from((h >> 43) & 7).unwrap_or(0))
+            .copied()
+            .unwrap_or(0);
+        (w3 & (1u64 << ((h >> 37) & 63))) != 0
     }
 }
 
@@ -189,29 +181,23 @@ const fn splitmix64(mut x: u64) -> u64 {
 }
 
 #[inline]
-fn mix_bytes_128(bytes: &[u8]) -> (u64, u64) {
-    let mut h1: u64 = 0xCBF2_9CE4_8422_2325;
-    let mut h2: u64 = 0x8422_2325_CBF2_9CE4;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let word = u64::from_le_bytes(*chunk);
-        h1 ^= word;
-        h1 = h1.wrapping_mul(0x0000_0100_0000_01B3);
-        h2 = h2.wrapping_add(word);
-        h2 = h2.rotate_left(13).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-    if !remainder.is_empty() {
-        let mut tail = [0u8; 8];
-        if let Some(dst) = tail.get_mut(..remainder.len()) {
-            dst.copy_from_slice(remainder);
-        }
-        let word = u64::from_le_bytes(tail);
-        h1 ^= word ^ u64::try_from(bytes.len()).unwrap_or(0);
-        h1 = h1.wrapping_mul(0x0000_0100_0000_01B3);
-        h2 = h2.wrapping_add(word);
-        h2 = h2.rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-    (splitmix64(h1), splitmix64(h2))
+const fn mix_address_64(addr: Address) -> u64 {
+    let b = addr.0.0;
+    let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let w1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let w2 = u64::from_le_bytes([b[16], b[17], b[18], b[19], 20, 0, 0, 0]);
+    splitmix64(w0 ^ w1.rotate_left(19) ^ w2.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+#[inline]
+const fn mix_storage_slot_64(addr: Address, slot: B256) -> u64 {
+    let base = mix_address_64(addr);
+    let s = slot.0;
+    let s0 = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+    let s1 = u64::from_le_bytes([s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]]);
+    let s2 = u64::from_le_bytes([s[16], s[17], s[18], s[19], s[20], s[21], s[22], s[23]]);
+    let s3 = u64::from_le_bytes([s[24], s[25], s[26], s[27], s[28], s[29], s[30], s[31]]);
+    splitmix64(base ^ s0 ^ s1.rotate_left(17) ^ s2.rotate_left(31) ^ s3.rotate_left(47))
 }
 
 /// Specific reason a transaction passed Stage-1 direct watchlist admission.

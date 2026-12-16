@@ -900,31 +900,56 @@ fn push_unique_addr(list: &mut Vec<Address>, addr: Address) {
     }
 }
 
+/// Maximum concurrent pair-discovery futures polled simultaneously by [`try_join_all_pinned`].
+const MAX_CONCURRENT_PAIR_DISCOVERIES: usize = 8;
+
 async fn try_join_all_pinned<F, T, E>(futures: impl IntoIterator<Item = F>) -> Result<Vec<T>, E>
 where
     F: Future<Output = Result<T, E>>,
 {
-    let mut pending: Vec<Option<Pin<Box<F>>>> =
-        futures.into_iter().map(|fut| Some(Box::pin(fut))).collect();
-    let total = pending.len();
-    let mut results: Vec<Option<T>> = (0..total).map(|_| None).collect();
-    let mut remaining = total;
+    let mut queued = futures.into_iter().enumerate();
+    let (lower_hint, _) = queued.size_hint();
+    let mut active: Vec<(usize, Pin<Box<F>>)> =
+        Vec::with_capacity(MAX_CONCURRENT_PAIR_DISCOVERIES.min(lower_hint.max(1)));
+    let mut results: Vec<Option<T>> = Vec::with_capacity(lower_hint);
+
+    while active.len() < MAX_CONCURRENT_PAIR_DISCOVERIES {
+        let Some((idx, fut)) = queued.next() else {
+            break;
+        };
+        if results.len() <= idx {
+            results.resize_with(idx.saturating_add(1), || None);
+        }
+        active.push((idx, Box::pin(fut)));
+    }
+
     poll_fn(|cx| {
-        for (slot, out) in pending.iter_mut().zip(results.iter_mut()) {
-            let Some(fut) = slot.as_mut() else {
-                continue;
+        let mut cursor = 0;
+        while cursor < active.len() {
+            let poll_res = match active.get_mut(cursor) {
+                Some((_, fut)) => fut.as_mut().poll(cx),
+                None => break,
             };
-            match fut.as_mut().poll(cx) {
-                Poll::Pending => {}
+            match poll_res {
+                Poll::Pending => {
+                    cursor = cursor.saturating_add(1);
+                }
                 Poll::Ready(Ok(value)) => {
-                    *slot = None;
-                    *out = Some(value);
-                    remaining = remaining.saturating_sub(1);
+                    let (idx, _) = active.swap_remove(cursor);
+                    if let Some(slot) = results.get_mut(idx) {
+                        *slot = Some(value);
+                    }
+                    if let Some((next_idx, next_fut)) = queued.next() {
+                        if results.len() <= next_idx {
+                            results.resize_with(next_idx.saturating_add(1), || None);
+                        }
+                        active.push((next_idx, Box::pin(next_fut)));
+                    }
                 }
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
             }
         }
-        if remaining == 0 {
+        if active.is_empty() {
             let collected = results.iter_mut().filter_map(Option::take).collect();
             Poll::Ready(Ok(collected))
         } else {

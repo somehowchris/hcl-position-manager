@@ -29,14 +29,14 @@ use hpm_sim::{
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 
-use crate::bridges::BridgeStateIndexer;
+use crate::bridges::{BridgeStateIndexer, BridgeStateSnapshot};
 use crate::discovery::{InitialLiquidity, UniversalDiscoveryEngine};
 use crate::error::{ExExIndexerError, ExExIndexerWarning};
 use crate::extract::{ExtractionWatchSets, MAX_CH3_TXS_PER_BLOCK, ThreeChannelExtractor};
 use crate::materialize::{
     CROSS_VERIFY_INTERVAL_BLOCKS, PoolSnapshotMutator, SlotDecoderRegistry, build_pool_addr_index,
 };
-use crate::protocols::{ProtocolRiskThresholds, ProtocolStateIndexer};
+use crate::protocols::{ProtocolRiskThresholds, ProtocolStateIndexer, ProtocolStateSnapshot};
 use crate::publisher::{
     PoolValidationState, SnapshotDiskPolicy, SnapshotPublisher, SnapshotPublisherConfig,
 };
@@ -155,6 +155,10 @@ pub struct ExExIndexerEngine {
     working_pools: Arc<PoolSnapshot>,
     spare_pools: Option<Arc<PoolSnapshot>>,
     pending_spare_deltas: Vec<SparePoolCatchupEntry>,
+    working_bridges: Option<(u64, Arc<BridgeStateSnapshot>)>,
+    spare_bridges: Option<(u64, Arc<BridgeStateSnapshot>)>,
+    working_protocols: Option<(u64, Arc<ProtocolStateSnapshot>)>,
+    spare_protocols: Option<(u64, Arc<ProtocolStateSnapshot>)>,
     pool_addr_index: HashMap<AddressBytes, (PoolKindTag, u32, PoolId)>,
     checkpoint: ExExCheckpoint,
     watchlist_revision: u64,
@@ -247,6 +251,10 @@ impl ExExIndexerEngine {
             working_pools,
             spare_pools: None,
             pending_spare_deltas: Vec::new(),
+            working_bridges: None,
+            spare_bridges: None,
+            working_protocols: None,
+            spare_protocols: None,
             pool_addr_index,
             checkpoint,
             watchlist_revision,
@@ -515,7 +523,8 @@ impl ExExIndexerEngine {
         }
 
         let mut prior_overlay: Option<CoWStateDelta> = None;
-        for transition in transitions {
+        let last_idx = transitions.len().saturating_sub(1);
+        for (idx, transition) in transitions.iter().enumerate() {
             if transition.frame.header.chain != self.chain {
                 return Err(ExExIndexerError::OverlayPinContinuityMismatch {
                     chain: self.chain,
@@ -530,12 +539,14 @@ impl ExExIndexerEngine {
                 &transition.diff,
                 prior_overlay.as_ref(),
             )?;
-            // Carry forward this block's committed state diff so subsequent blocks in the same
-            // batch observe the exact intermediate post-state.
-            let block_delta = transition.diff.to_cow_state_delta();
-            match prior_overlay.as_mut() {
-                Some(acc) => acc.merge_owned(block_delta),
-                None => prior_overlay = Some(block_delta),
+            // Carry forward this block's committed state diff ONLY when another block follows in
+            // the same batch (avoids a full CoWStateDelta allocation on every single-block commit).
+            if idx < last_idx {
+                let block_delta = transition.diff.to_cow_state_delta();
+                match prior_overlay.as_mut() {
+                    Some(acc) => acc.merge_owned(block_delta),
+                    None => prior_overlay = Some(block_delta),
+                }
             }
             accumulate_step_outcome(&mut combined, step);
         }
@@ -842,10 +853,9 @@ impl ExExIndexerEngine {
         };
         let mut touched_pool_ids = Vec::new();
 
-        let block_overlay_needed = has_structural_amm_admission
-            || !diff.storage_diffs.is_empty()
-            || !extracted.ch1_signals.is_empty();
-        let mut block_overlay = block_overlay_needed.then(|| diff.to_cow_state_delta());
+        // Defer `diff.to_cow_state_delta()` until structural admission or touched-pool
+        // materialization actually needs post-state reads.
+        let mut block_overlay = has_structural_amm_admission.then(|| diff.to_cow_state_delta());
 
         // Hydrate real venue parameters (fee, tick_spacing, stable flag, token decimals) before
         // admitting newly discovered AMM pools (`D1-12`), and roll back discovery/index fail-closed
@@ -1037,11 +1047,39 @@ impl ExExIndexerEngine {
         } else {
             SnapshotDiskPolicy::OnCadence
         };
+        let block_hash_bytes = B256Bytes::from(frame.header.hash);
+        let bridge_epoch = self.bridges.state_epoch();
+        let next_bridges_arc = match self.spare_bridges.take() {
+            Some((ep, mut spare)) if ep == bridge_epoch => {
+                if let Some(spare_mut) = Arc::get_mut(&mut spare) {
+                    spare_mut.block_number = block_number;
+                    spare_mut.block_hash = block_hash_bytes;
+                    spare
+                } else {
+                    Arc::new(self.bridges.snapshot())
+                }
+            }
+            _ => Arc::new(self.bridges.snapshot()),
+        };
+        let protocol_epoch = self.protocols.state_epoch();
+        let next_protocols_arc = match self.spare_protocols.take() {
+            Some((ep, mut spare)) if ep == protocol_epoch => {
+                if let Some(spare_mut) = Arc::get_mut(&mut spare) {
+                    spare_mut.block_number = block_number;
+                    spare_mut.block_hash = block_hash_bytes;
+                    spare
+                } else {
+                    Arc::new(self.protocols.snapshot())
+                }
+            }
+            _ => Arc::new(self.protocols.snapshot()),
+        };
+
         let staged = match self.publisher.stage_publication_with_delta_digest(
             self.chain,
             Arc::clone(&next_pools_arc),
-            Arc::new(self.bridges.snapshot()),
-            Arc::new(self.protocols.snapshot()),
+            Arc::clone(&next_bridges_arc),
+            Arc::clone(&next_protocols_arc),
             disk_policy,
             PoolValidationState::Validated,
             Some(rolling_delta_digest.as_slice()),
@@ -1178,7 +1216,7 @@ impl ExExIndexerEngine {
             .activate_staged_with_pre_events(staged, &pre_events);
         warnings.extend(pub_outcome.warnings);
 
-        // Swap double-buffered `working_pools` <-> `spare_pools` now that `publisher.activate_staged`
+        // Swap double-buffered `working_*` <-> `spare_*` now that `publisher.activate_staged`
         // dropped its reference to the previous generation.
         let old_working = core::mem::replace(&mut self.working_pools, next_pools_arc);
         if !has_structural_amm_admission && Arc::strong_count(&old_working) == 1 {
@@ -1192,6 +1230,14 @@ impl ExExIndexerEngine {
             self.spare_pools = None;
             self.pending_spare_deltas.clear();
         }
+        let old_bridges = self
+            .working_bridges
+            .replace((bridge_epoch, next_bridges_arc));
+        self.spare_bridges = old_bridges.filter(|(_, arc)| Arc::strong_count(arc) == 1);
+        let old_protocols = self
+            .working_protocols
+            .replace((protocol_epoch, next_protocols_arc));
+        self.spare_protocols = old_protocols.filter(|(_, arc)| Arc::strong_count(arc) == 1);
 
         Ok(IndexerStepOutcome {
             finished_height_to_emit: barrier_opt.map(FinishedHeightBarrier::block_number),
@@ -1329,6 +1375,10 @@ impl ExExIndexerEngine {
         // readers, and broadcast non-droppable EntityReorged on lane_id = 0!
         self.spare_pools = None;
         self.pending_spare_deltas.clear();
+        self.working_bridges = None;
+        self.spare_bridges = None;
+        self.working_protocols = None;
+        self.spare_protocols = None;
         self.working_pools = next_pools_arc;
         self.discovery = next_discovery;
         self.bridges = next_bridges;
@@ -3193,12 +3243,12 @@ mod tests {
             .stage_publication_with_delta_digest(
                 chain,
                 Arc::new(initial.clone()),
-                Arc::new(crate::bridges::BridgeStateSnapshot::empty(
+                Arc::new(BridgeStateSnapshot::empty(
                     chain,
                     100,
                     B256Bytes::from(hash_100),
                 )),
-                Arc::new(crate::protocols::ProtocolStateSnapshot::empty(
+                Arc::new(ProtocolStateSnapshot::empty(
                     chain,
                     100,
                     B256Bytes::from(hash_100),

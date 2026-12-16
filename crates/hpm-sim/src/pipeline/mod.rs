@@ -2,6 +2,7 @@
 //! without re-lowering (`SPEC-03 §3.1`, `FC-01`/`FC-02`/`FC-08`/`FC-10`).
 #![deny(clippy::arithmetic_side_effects)]
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::ops::Range;
 
 mod certificate;
@@ -146,6 +147,57 @@ impl<'a> WorkerSessions<'a> {
     }
 }
 
+/// Process-wide cap on concurrently spawned simulation CPU worker threads across overlapping
+/// `Simulator` batch requests so concurrent route validation and mempool evaluation never
+/// oversubscribe host cores.
+pub(crate) const DEFAULT_SIM_CPU_WORKERS: usize = 8;
+
+static ACTIVE_EXTRA_SIM_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII lease releasing process-wide simulation worker slots on drop.
+struct SimWorkerBudgetLease {
+    leased_extra: usize,
+}
+
+impl SimWorkerBudgetLease {
+    fn acquire_extra(requested_extra: usize, max_total_workers: usize) -> Self {
+        let cap_extra = max_total_workers.saturating_sub(1);
+        if requested_extra == 0 || cap_extra == 0 {
+            return Self { leased_extra: 0 };
+        }
+        let mut current = ACTIVE_EXTRA_SIM_WORKERS.load(Ordering::Acquire);
+        loop {
+            let available = cap_extra.saturating_sub(current);
+            let grant = requested_extra.min(available);
+            if grant == 0 {
+                return Self { leased_extra: 0 };
+            }
+            let next = current.saturating_add(grant);
+            match ACTIVE_EXTRA_SIM_WORKERS.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Self {
+                        leased_extra: grant,
+                    };
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for SimWorkerBudgetLease {
+    fn drop(&mut self) {
+        if self.leased_extra > 0 {
+            ACTIVE_EXTRA_SIM_WORKERS.fetch_sub(self.leased_extra, Ordering::Release);
+        }
+    }
+}
+
 /// 100% local `evm2` simulation engine executing concrete [`LoweredBundle`] bytes over a static-
 /// dispatch [`SimBackendDb`].
 #[derive(Clone, Debug)]
@@ -285,11 +337,13 @@ impl Simulator {
             Option<&Range<usize>>,
         )],
     ) -> usize {
-        let max_workers =
-            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        // Remote `ErpcFork` batches overlap network RTTs across all candidates, whereas small
-        // in-memory `OfflineWitness` batches run faster on a single warm `WorkerSessions`
-        // without paying OS thread creation + cold per-worker `Evm2` jump-table rebuilds.
+        let max_workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(DEFAULT_SIM_CPU_WORKERS);
+        // Remote `ErpcFork` batches overlap network RTTs across candidates up to the process-wide
+        // worker budget, whereas small in-memory `OfflineWitness` batches run faster on a single
+        // warm `WorkerSessions` without paying OS thread creation + cold per-worker `Evm2`
+        // jump-table rebuilds.
         match &self.backend {
             SimBackendDb::ErpcFork(_) => items.len().min(max_workers),
             SimBackendDb::OfflineWitness(_) => {
@@ -345,7 +399,12 @@ impl Simulator {
                 .collect()
         } else {
             let caches = BatchSimCaches::new();
-            let worker_count = self.batch_worker_count(&items);
+            let desired_workers = self.batch_worker_count(&items);
+            let worker_lease = SimWorkerBudgetLease::acquire_extra(
+                desired_workers.saturating_sub(1),
+                DEFAULT_SIM_CPU_WORKERS,
+            );
+            let worker_count = worker_lease.leased_extra.saturating_add(1);
             if worker_count <= 1 {
                 let mut worker = WorkerSessions::new(&self.backend);
                 items
@@ -540,12 +599,21 @@ impl Simulator {
             &concrete_calls,
             replay_opts,
             balance_range.map(|range| (range, req.tracked_balances.as_slice())),
+            &pre.erc20,
         )?;
 
         // Step 4-7: Post-state diffing (including auto-discovery of EVERY custody ERC-20 token
         // touched by committed Transfer logs — M14!), revert/event decoding, scam/drain guards, &
         // cryptographic certificate.
-        let mut post = observe_state_snapshot(session, &tracked_accounts, req)?;
+        let post_range_matches_final_state = executed.top_level_success
+            && balance_range.is_some_and(|range| range.end == concrete_calls.len());
+        let precomputed_post_erc20 = if post_range_matches_final_state {
+            executed.tx_range_balances.as_ref().map(|(_, after)| after)
+        } else {
+            None
+        };
+        let mut post =
+            observe_state_snapshot(session, &tracked_accounts, req, precomputed_post_erc20)?;
         let committed_transfers = extract_erc20_transfers(&executed.committed_logs);
         let balance_of_failures = discover_custody_erc20_balances(
             &mut worker.pre_views,

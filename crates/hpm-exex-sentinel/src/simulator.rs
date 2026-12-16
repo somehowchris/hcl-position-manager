@@ -7,11 +7,13 @@
 //! invariant checks preserved (NEVER stripping
 //! `EIP3607 | BASE_FEE_CHECK | BALANCE_CHECK | BLOCK_GAS_LIMIT_CHECK`).
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::{Arc, Weak};
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, Log, U256, b256};
 use hashbrown::{HashMap, HashSet};
-use hpm_domain::CanonicalWriter;
+use hpm_domain::Chain;
 use hpm_exex_core::{
     CanonicalStateReader, OverlayPin, ProtocolRiskKind, ProtocolRiskSignal, StateOverlayStack,
     TimelockStage,
@@ -20,8 +22,9 @@ use hpm_kernel::BPS_DENOMINATOR;
 use hpm_sim::{
     CallFrame, CallFrameKind, ChainSimulator, CoWStateDelta, DEFAULT_SIM_MEMORY_LIMIT_BYTES,
     Evm2ReplaySession, ReplayCommitMode, ReplayOptions, ReplayTxOutcome, ReplayTxRequest,
-    SimStateRead,
+    SimAccountInfo, SimBytecode, SimError, SimStateRead,
 };
+use smallvec::SmallVec;
 
 use crate::error::{SentinelError, SentinelWarning};
 use crate::policy::{AdminMutationFlags, ProtectTriggers, TriggerClass};
@@ -111,8 +114,6 @@ const TOPIC_APPROVAL: B256 =
 const TOPIC_APPROVAL_FOR_ALL: B256 =
     b256!("17307eab39ab6107e8899845ad3d59bd9653f200f220920489ca2b5937696c31");
 
-/// Domain separator for [`probes_fingerprint`].
-const PROBE_CACHE_FINGERPRINT_DOMAIN: &str = "hpm.dev/v2.1/sentinel-probe-fingerprint";
 /// Maximum cached probe-set entries per session/engine before eviction.
 const MAX_PRE_PROBE_CACHE_ENTRIES: usize = 64;
 
@@ -1473,11 +1474,13 @@ struct CachedPreProbes {
 
 /// Pin-scoped cache of pre-tx probe readings and pre-encoded static-view calldata (`TMPO19-24`).
 ///
-/// Automatically clears all entries whenever [`OverlayPin`] advances or reorgs.
+/// Uses a fast 128-bit non-cryptographic structural fingerprint (`splitmix64`) for in-process
+/// memoization instead of BLAKE3, and automatically clears all entries whenever [`OverlayPin`]
+/// advances or reorgs.
 #[derive(Debug, Default)]
 pub(crate) struct PreProbeCache {
     pinned_overlay: Option<OverlayPin>,
-    entries: HashMap<B256, CachedPreProbes>,
+    entries: HashMap<(u64, u64), CachedPreProbes>,
 }
 
 impl PreProbeCache {
@@ -1491,6 +1494,18 @@ impl PreProbeCache {
             self.entries.clear();
             self.pinned_overlay = Some(pin);
         }
+    }
+
+    fn get_cached(
+        &self,
+        pin: OverlayPin,
+        probes: &[PositionStateProbe],
+    ) -> Option<&CachedPreProbes> {
+        if self.pinned_overlay != Some(pin) {
+            return None;
+        }
+        let fp = probes_fingerprint(probes);
+        self.entries.get(&fp)
     }
 
     fn get_or_capture<B: SimStateRead>(
@@ -1528,16 +1543,153 @@ impl PreProbeCache {
     }
 }
 
-fn probes_fingerprint(probes: &[PositionStateProbe]) -> B256 {
-    let mut w = CanonicalWriter::new(PROBE_CACHE_FINGERPRINT_DOMAIN);
+#[derive(Clone, Copy)]
+struct FastHash128 {
+    h1: u64,
+    h2: u64,
+}
+
+impl FastHash128 {
+    #[inline]
+    const fn new(seed1: u64, seed2: u64) -> Self {
+        Self {
+            h1: seed1,
+            h2: seed2,
+        }
+    }
+
+    #[inline]
+    const fn mix_u64(&mut self, v: u64) -> &mut Self {
+        self.h1 = splitmix64_hash(self.h1 ^ v);
+        self.h2 = splitmix64_hash(self.h2.wrapping_add(v.rotate_left(23)));
+        self
+    }
+
+    #[inline]
+    fn write_u8(&mut self, v: u8) -> &mut Self {
+        self.mix_u64(u64::from(v))
+    }
+
+    #[inline]
+    fn write_u16(&mut self, v: u16) -> &mut Self {
+        self.mix_u64(u64::from(v))
+    }
+
+    #[inline]
+    const fn write_u64(&mut self, v: u64) -> &mut Self {
+        self.mix_u64(v)
+    }
+
+    #[inline]
+    const fn write_address(&mut self, addr: Address) -> &mut Self {
+        let b = addr.0.0;
+        let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let w1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        let w2 = u64::from_le_bytes([b[16], b[17], b[18], b[19], 20, 0, 0, 0]);
+        self.mix_u64(w0);
+        self.mix_u64(w1);
+        self.mix_u64(w2)
+    }
+
+    #[inline]
+    const fn write_u256(&mut self, val: U256) -> &mut Self {
+        let limbs = val.as_limbs();
+        self.mix_u64(limbs[0]);
+        self.mix_u64(limbs[1]);
+        self.mix_u64(limbs[2]);
+        self.mix_u64(limbs[3])
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) -> &mut Self {
+        self.mix_u64(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.mix_u64(u64::from_le_bytes(*chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            if let Some(dst) = tail.get_mut(..rem.len()) {
+                dst.copy_from_slice(rem);
+            }
+            self.mix_u64(u64::from_le_bytes(tail));
+        }
+        self
+    }
+
+    #[inline]
+    const fn finish(self) -> (u64, u64) {
+        (splitmix64_hash(self.h1), splitmix64_hash(self.h2))
+    }
+}
+
+#[inline]
+const fn splitmix64_hash(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn probes_fingerprint(probes: &[PositionStateProbe]) -> (u64, u64) {
+    let mut w = FastHash128::new(0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_7344);
     w.write_u64(u64::try_from(probes.len()).unwrap_or(u64::MAX));
     for probe in probes {
         write_probe_fingerprint(&mut w, probe);
     }
-    w.finalize()
+    w.finish()
 }
 
-fn write_probe_fingerprint(w: &mut CanonicalWriter, probe: &PositionStateProbe) {
+fn tx_input_fingerprint(tx_input: &CounterfactualTxInput) -> (u64, u64) {
+    let mut w = FastHash128::new(0xA409_3822_299F_31D0, 0x082E_FA98_EC4E_6C89);
+    match tx_input {
+        CounterfactualTxInput::RawEip2718 {
+            tx_hash,
+            raw_eip2718,
+            sender_override,
+        } => {
+            w.write_u8(1).write_bytes(tx_hash.as_slice());
+            w.write_bytes(raw_eip2718.as_ref());
+            if let Some(sender) = sender_override {
+                w.write_u8(1).write_address(*sender);
+            } else {
+                w.write_u8(0);
+            }
+        }
+        CounterfactualTxInput::Structured { tx_hash, request } => {
+            w.write_u8(2)
+                .write_bytes(tx_hash.as_slice())
+                .write_address(request.caller);
+            if let Some(to) = request.kind.to() {
+                w.write_u8(1).write_address(*to);
+            } else {
+                w.write_u8(0);
+            }
+            w.write_bytes(request.data.as_ref())
+                .write_u256(request.value)
+                .write_u64(request.gas_limit)
+                .write_u64(request.nonce)
+                .write_u256(U256::from(request.max_fee_per_gas))
+                .write_u256(U256::from(request.max_priority_fee_per_gas))
+                .write_u8(u8::from(request.is_legacy));
+            if let Some(ref env) = request.enveloped_tx {
+                w.write_u8(1).write_bytes(env.as_ref());
+            } else {
+                w.write_u8(0);
+            }
+            w.write_u64(u64::try_from(request.access_list.0.len()).unwrap_or(u64::MAX));
+            for item in &request.access_list.0 {
+                w.write_address(item.address);
+                for slot in &item.storage_keys {
+                    w.write_bytes(slot.as_slice());
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+fn write_probe_fingerprint(w: &mut FastHash128, probe: &PositionStateProbe) {
     match probe {
         PositionStateProbe::PoolTokenBalance {
             pool,
@@ -1571,7 +1723,7 @@ fn write_probe_fingerprint(w: &mut CanonicalWriter, probe: &PositionStateProbe) 
     }
 }
 
-fn write_extended_probe_fingerprint(w: &mut CanonicalWriter, probe: &PositionStateProbe) {
+fn write_extended_probe_fingerprint(w: &mut FastHash128, probe: &PositionStateProbe) {
     match probe {
         PositionStateProbe::SpotTwapDepeg {
             pool,
@@ -1672,6 +1824,7 @@ pub struct CounterfactualSimSession<'a> {
     overlay: &'a StateOverlayStack,
     session: Evm2ReplaySession<'a, CanonicalStateReader>,
     pre_probe_cache: PreProbeCache,
+    overlay_dirty: bool,
 }
 
 impl<'a> CounterfactualSimSession<'a> {
@@ -1683,6 +1836,7 @@ impl<'a> CounterfactualSimSession<'a> {
             overlay,
             session,
             pre_probe_cache: PreProbeCache::default(),
+            overlay_dirty: false,
         }
     }
 
@@ -1690,12 +1844,14 @@ impl<'a> CounterfactualSimSession<'a> {
     /// `cache.contracts` intact whenever the chain family and upgrade spec match (`TMPO19-24`).
     pub fn reset_for_chain_sim(&mut self, chain_sim: ChainSimulator) {
         self.session.reset_for_chain_sim(chain_sim);
+        self.overlay_dirty = false;
     }
 
     /// Clears only dirty candidate overlay keys while keeping warm `evm2` pools and untouched L0
     /// state hot.
     pub fn clear_overlay(&mut self) {
         self.session.clear_overlay();
+        self.overlay_dirty = false;
     }
 
     /// Executes `tx_input` strictly counterfactually against the warm `evm2` session without
@@ -1715,13 +1871,18 @@ impl<'a> CounterfactualSimSession<'a> {
         watched_addresses: &HashSet<Address>,
         cfg: CounterfactualSimConfig,
     ) -> Result<CounterfactualSimResult, SentinelError> {
-        self.session.clear_overlay();
+        if self.overlay_dirty {
+            self.session.clear_overlay();
+            self.overlay_dirty = false;
+        }
         let pin = self.overlay.pin();
         let cached = self
             .pre_probe_cache
             .get_or_capture(pin, &mut self.session, probes)?;
+        self.overlay_dirty = true;
         let res = execute_counterfactual_with_cached_pre(
             self.overlay,
+            pin.effective_timestamp,
             &mut self.session,
             tx_input,
             probes,
@@ -1732,6 +1893,7 @@ impl<'a> CounterfactualSimSession<'a> {
             cfg,
         );
         self.session.clear_overlay();
+        self.overlay_dirty = false;
         res
     }
 
@@ -1754,9 +1916,401 @@ impl<'a> CounterfactualSimSession<'a> {
         self.session.reset_for_chain_sim(perturbed_sim);
         let alt_out = execute_tx_input(&mut self.session, tx_input, opts)?;
         self.session.clear_overlay();
+        self.overlay_dirty = false;
         Ok(base_out.status == alt_out.status
             && base_out.state_delta.storage == alt_out.state_delta.storage
             && base_out.logs.len() == alt_out.logs.len())
+    }
+}
+
+/// Borrowed per-position probe & trigger descriptor passed to
+/// [`OwnedCounterfactualSimSession::simulate_counterfactual_tx_for_positions`].
+#[derive(Clone, Copy, Debug)]
+pub struct PositionProbeBatchItem<'a> {
+    /// Monitored position identifier.
+    pub position_key: B256,
+    /// Pre/post state probes belonging to this position.
+    pub probes: &'a [PositionStateProbe],
+    /// Policy trigger thresholds for this position.
+    pub triggers: &'a ProtectTriggers,
+}
+
+/// Per-position counterfactual probe & trigger evaluation produced from a single shared EVM
+/// transaction execution.
+#[derive(Clone, Debug)]
+pub struct PositionTriggerEval {
+    /// Monitored position identifier.
+    pub position_key: B256,
+    /// Pre- and post-tx deterministic trigger observations.
+    pub observations: TriggerObservations,
+    /// Pre- and post-tx state probes that failed and were preserved as `Unknown`.
+    pub probe_failures: Vec<ProbeReadFailure>,
+    /// Deterministic triggers that fired under this position's policy.
+    pub fired_triggers: Vec<FiredTrigger>,
+    /// Pre-tx realizable portfolio value (`V_pre`).
+    pub v_pre_base: U256,
+    /// Counterfactual unprotected post-tx portfolio value (`V_post,unprotected`).
+    pub v_post_unprotected_base: U256,
+    /// Avoidable loss `sat_sub(v_pre_base, v_post_unprotected_base)`.
+    pub delta_loss_base: U256,
+}
+
+/// Immutable snapshot of manifest-pinned runtime codehashes and watched addresses shared cheaply
+/// across off-reactor simulation workers via `Arc` without per-tx `HashSet` cloning.
+#[derive(Clone, Debug, Default)]
+pub struct SentinelWatchSnapshot {
+    pinned_codehashes: HashSet<B256>,
+    watched_addresses: HashSet<Address>,
+}
+
+impl SentinelWatchSnapshot {
+    /// Builds a new snapshot from exact codehash and watched-address iterators.
+    #[must_use]
+    pub fn from_iters(
+        pinned_codehashes: impl IntoIterator<Item = B256>,
+        watched_addresses: impl IntoIterator<Item = Address>,
+    ) -> Self {
+        Self {
+            pinned_codehashes: pinned_codehashes.into_iter().collect(),
+            watched_addresses: watched_addresses.into_iter().collect(),
+        }
+    }
+
+    /// Returns the manifest-pinned codehash set.
+    #[must_use]
+    pub const fn pinned_codehashes(&self) -> &HashSet<B256> {
+        &self.pinned_codehashes
+    }
+
+    /// Returns the watched address set.
+    #[must_use]
+    pub const fn watched_addresses(&self) -> &HashSet<Address> {
+        &self.watched_addresses
+    }
+}
+
+/// Complete single-execution counterfactual batch across `P` monitored positions (`SPEC-14 §3.4`).
+#[derive(Clone, Debug)]
+pub struct SharedCounterfactualBatch {
+    /// Evaluated candidate transaction hash.
+    pub tx_hash: B256,
+    /// Single counterfactual `evm2` execution outcome shared across all `P` positions.
+    pub outcome: ReplayTxOutcome,
+    /// Single extracted structural/security diff shared across all `P` positions.
+    pub structural: StructuralDiffSignals,
+    /// Per-position probe readings, trigger evaluations, and portfolio deltas in input order.
+    pub positions: Vec<PositionTriggerEval>,
+}
+
+/// Owned `'static` warm counterfactual `evm2 1.0.0` simulation session suitable for dedicated
+/// simulation worker threads (e.g., Reth `ExEx` mempool evaluation off the async reactor).
+#[derive(Debug)]
+pub struct OwnedCounterfactualSimSession {
+    pin: OverlayPin,
+    canonical: Arc<CanonicalStateReader>,
+    session: Evm2ReplaySession<'static, CanonicalStateReader>,
+    pre_probe_cache: PreProbeCache,
+    overlay_dirty: bool,
+}
+
+impl OwnedCounterfactualSimSession {
+    /// Creates a new owned warm [`OwnedCounterfactualSimSession`] pinned to `(pin, canonical, chain_sim)`.
+    #[must_use]
+    pub fn new(
+        pin: OverlayPin,
+        canonical: Arc<CanonicalStateReader>,
+        chain_sim: ChainSimulator,
+    ) -> Self {
+        let session = Evm2ReplaySession::new_owned(chain_sim, Arc::clone(&canonical));
+        Self {
+            pin,
+            canonical,
+            session,
+            pre_probe_cache: PreProbeCache::default(),
+            overlay_dirty: false,
+        }
+    }
+
+    /// Returns the active [`OverlayPin`] bound to this session.
+    #[must_use]
+    pub const fn pin(&self) -> OverlayPin {
+        self.pin
+    }
+
+    /// Resets the underlying `evm2` session to `chain_sim` when staying on the same canonical pin.
+    pub fn reset_for_chain_sim(&mut self, chain_sim: ChainSimulator) {
+        self.session.reset_for_chain_sim(chain_sim);
+        self.overlay_dirty = false;
+    }
+
+    /// Executes `tx_input` **once** against the warm `evm2` session and evaluates all `positions`
+    /// against the single committed post-tx state before resetting dirty overlay keys (`TMPO19-24`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::Simulation`] on `evm2` execution or witness read failure.
+    pub fn simulate_counterfactual_tx_for_positions(
+        &mut self,
+        tx_input: &CounterfactualTxInput,
+        positions: &[PositionProbeBatchItem<'_>],
+        pinned_codehashes: &HashSet<B256>,
+        watched_addresses: &HashSet<Address>,
+        cfg: CounterfactualSimConfig,
+    ) -> Result<SharedCounterfactualBatch, SentinelError> {
+        if self.overlay_dirty {
+            self.session.clear_overlay();
+            self.overlay_dirty = false;
+        }
+        // 1. Warm all positions' pre-tx probe readings BEFORE mutating session state.
+        let pin = self.pin;
+        for pos in positions {
+            let _ = self
+                .pre_probe_cache
+                .get_or_capture(pin, &mut self.session, pos.probes)?;
+        }
+
+        // 2. Execute tx_input ONCE in Commit mode so post-tx state is immediately live in CacheDB.
+        let opts = ReplayOptions::counterfactual(cfg.max_call_frames, cfg.memory_limit_bytes)
+            .with_commit_mode(ReplayCommitMode::Commit);
+        self.overlay_dirty = true;
+        let outcome = match execute_tx_input(&mut self.session, tx_input, opts) {
+            Ok(out) => out,
+            Err(err) => {
+                self.session.clear_overlay();
+                self.overlay_dirty = false;
+                return Err(err);
+            }
+        };
+
+        // 3. Extract structural signals & enrich proxy getters ONCE for the transaction.
+        let mut structural = extract_structural_diff_signals(
+            &outcome,
+            self.canonical.as_ref(),
+            pinned_codehashes,
+            watched_addresses,
+        );
+        if outcome.is_success() {
+            enrich_proxy_getter_selectors(&mut self.session, &mut structural.admin_mutations);
+        }
+
+        // 4. Evaluate each position's post-tx probes & triggers against the live committed state.
+        let effective_timestamp = pin.effective_timestamp;
+        let mut per_pos = Vec::with_capacity(positions.len());
+        let eval_res = (|| -> Result<(), SentinelError> {
+            for pos in positions {
+                let cached_pre = self
+                    .pre_probe_cache
+                    .get_cached(pin, pos.probes)
+                    .ok_or_else(|| {
+                        SentinelError::WalOrCheckpoint(
+                            "pre-probe cache missing warmed batch entry".to_owned(),
+                        )
+                    })?;
+                let mut observations = TriggerObservations::default();
+                let mut probe_failures = Vec::with_capacity(cached_pre.pre_failures.len());
+                probe_failures.extend_from_slice(&cached_pre.pre_failures);
+                let (v_pre_base, v_post_unprotected_base) = if outcome.is_success() {
+                    let (post_readings, post_failures) = capture_probe_readings_with_calldata(
+                        &mut self.session,
+                        pos.probes,
+                        &cached_pre.encoded_calldata,
+                    )?;
+                    probe_failures.extend(post_failures);
+                    reconcile_probe_observations(
+                        pos.probes,
+                        &cached_pre.pre_readings,
+                        &post_readings,
+                        effective_timestamp,
+                        &mut observations,
+                    )
+                } else {
+                    let pre_val = sum_pre_probe_values(pos.probes, &cached_pre.pre_readings);
+                    (pre_val, pre_val)
+                };
+                observations
+                    .admin_mutations
+                    .extend(structural.admin_mutations.iter().copied());
+                let fired_triggers = evaluate_triggers(pos.triggers, &observations);
+                let delta_loss_base = v_pre_base.saturating_sub(v_post_unprotected_base);
+                per_pos.push(PositionTriggerEval {
+                    position_key: pos.position_key,
+                    observations,
+                    probe_failures,
+                    fired_triggers,
+                    v_pre_base,
+                    v_post_unprotected_base,
+                    delta_loss_base,
+                });
+            }
+            Ok(())
+        })();
+
+        self.session.clear_overlay();
+        self.overlay_dirty = false;
+        eval_res?;
+
+        Ok(SharedCounterfactualBatch {
+            tx_hash: tx_input.tx_hash(),
+            outcome,
+            structural,
+            positions: per_pos,
+        })
+    }
+
+    /// Executes `tx_input` **once** against the warm `evm2` session using a shared
+    /// [`SentinelWatchSnapshot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::Simulation`] on `evm2` execution or witness read failure.
+    pub fn simulate_counterfactual_tx_for_positions_with_snapshot(
+        &mut self,
+        tx_input: &CounterfactualTxInput,
+        positions: &[PositionProbeBatchItem<'_>],
+        watch: &SentinelWatchSnapshot,
+        cfg: CounterfactualSimConfig,
+    ) -> Result<SharedCounterfactualBatch, SentinelError> {
+        self.simulate_counterfactual_tx_for_positions(
+            tx_input,
+            positions,
+            watch.pinned_codehashes(),
+            watch.watched_addresses(),
+            cfg,
+        )
+    }
+}
+
+/// Weak-referenced canonical reader kept inside thread-local warm `Evm2ReplaySession` slots so
+/// dropping [`crate::engine::SentinelEngine`] on ANY thread immediately releases strong handles to
+/// MDBX/Nitro worker channels (preventing cross-thread shutdown stalls).
+struct WeakCanonicalReader {
+    weak: Weak<CanonicalStateReader>,
+    chain: Chain,
+    block_hash: B256,
+}
+
+impl WeakCanonicalReader {
+    fn upgrade(&self) -> Result<Arc<CanonicalStateReader>, SimError> {
+        self.weak.upgrade().ok_or_else(|| SimError::RpcUnavailable {
+            chain: self.chain,
+            block_hash: self.block_hash,
+            reason: "sentinel canonical state reader dropped".to_owned(),
+        })
+    }
+}
+
+impl SimStateRead for WeakCanonicalReader {
+    #[inline]
+    fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
+        self.upgrade()?.basic_account(address)
+    }
+
+    #[inline]
+    fn code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError> {
+        self.upgrade()?.code_by_hash(code_hash)
+    }
+
+    #[inline]
+    fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
+        self.upgrade()?.storage_at(address, slot)
+    }
+
+    #[inline]
+    fn block_hash(&self, number: u64) -> Result<B256, SimError> {
+        self.upgrade()?.block_hash(number)
+    }
+}
+
+struct WarmTlsSimSlot {
+    engine_id: u64,
+    pin: OverlayPin,
+    canonical_ptr: usize,
+    session: Evm2ReplaySession<'static, WeakCanonicalReader>,
+    active_tx_key: Option<(B256, (u64, u64))>,
+    overlay_dirty: bool,
+}
+
+thread_local! {
+    static WARM_TLS_SIM_SESSION: RefCell<Option<WarmTlsSimSlot>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn clear_warm_tls_session_for_engine(engine_id: u64) {
+    let _ = WARM_TLS_SIM_SESSION.try_with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && guard
+                .as_ref()
+                .is_some_and(|slot| slot.engine_id == engine_id)
+        {
+            *guard = None;
+        }
+    });
+}
+
+#[derive(Clone, Debug)]
+struct CachedTxExecCore {
+    outcome: ReplayTxOutcome,
+    structural: StructuralDiffSignals,
+}
+
+fn duplicate_exec_core(core: &CachedTxExecCore) -> CachedTxExecCore {
+    core.clone()
+}
+
+#[derive(Debug)]
+struct CachedMultiPositionTx {
+    pin: OverlayPin,
+    chain_sim: ChainSimulator,
+    tx_hash: B256,
+    tx_input_fp: (u64, u64),
+    cfg: CounterfactualSimConfig,
+    watchlist_revision: u64,
+    pinned_codehashes_len: usize,
+    seen_positions: SmallVec<[B256; 16]>,
+    core: CachedTxExecCore,
+}
+
+/// Pin-scoped single-tx multi-position deduplication cache (`SPEC-14 §3.4`).
+///
+/// Reuses the exact `evm2` transaction execution & structural diff when multiple distinct
+/// `position_key`s evaluate the same candidate transaction against the same immutable
+/// `(OverlayPin, ChainSimulator, Watchlist, Config)`. Whenever the SAME `position_key` re-evaluates
+/// the transaction, the cache misses and executes the EVM in full so repeated evaluations of a
+/// position always perform honest fresh execution.
+#[derive(Debug, Default)]
+pub(crate) struct MultiPositionTxCache {
+    entry: Option<CachedMultiPositionTx>,
+}
+
+impl MultiPositionTxCache {
+    pub(crate) fn clear(&mut self) {
+        self.entry = None;
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "checks all execution-pin invariants before reusing a shared transaction outcome across distinct positions"
+    )]
+    fn matches_for_new_position(
+        &self,
+        pin: OverlayPin,
+        chain_sim: &ChainSimulator,
+        tx_hash: B256,
+        tx_input_fp: (u64, u64),
+        cfg: CounterfactualSimConfig,
+        watchlist_revision: u64,
+        pinned_codehashes_len: usize,
+        position_key: B256,
+    ) -> bool {
+        self.entry.as_ref().is_some_and(|cached| {
+            cached.pin == pin
+                && cached.tx_hash == tx_hash
+                && cached.tx_input_fp == tx_input_fp
+                && cached.cfg == cfg
+                && cached.watchlist_revision == watchlist_revision
+                && cached.pinned_codehashes_len == pinned_codehashes_len
+                && cached.chain_sim.same_execution_env(chain_sim)
+                && !cached.seen_positions.contains(&position_key)
+        })
     }
 }
 
@@ -1780,9 +2334,10 @@ fn execute_tx_input<B: SimStateRead>(
     clippy::too_many_arguments,
     reason = "internal counterfactual executor sharing warm session, cached pre-probes, and policy sets"
 )]
-fn execute_counterfactual_with_cached_pre(
-    overlay: &StateOverlayStack,
-    session: &mut Evm2ReplaySession<'_, CanonicalStateReader>,
+fn execute_counterfactual_with_cached_pre<S: SimStateRead, B: SimStateRead>(
+    pre_state: &S,
+    effective_timestamp: u64,
+    session: &mut Evm2ReplaySession<'_, B>,
     tx_input: &CounterfactualTxInput,
     probes: &[PositionStateProbe],
     cached_pre: &CachedPreProbes,
@@ -1791,15 +2346,16 @@ fn execute_counterfactual_with_cached_pre(
     watched_addresses: &HashSet<Address>,
     cfg: CounterfactualSimConfig,
 ) -> Result<CounterfactualSimResult, SentinelError> {
-    let opts = ReplayOptions::counterfactual(cfg.max_call_frames, cfg.memory_limit_bytes);
+    // Execute in Commit mode on the caller-managed clean session so post-tx state is immediately
+    // live in `CacheDB` without a redundant `apply_overlay_delta(&outcome.state_delta)` pass.
+    let opts = ReplayOptions::counterfactual(cfg.max_call_frames, cfg.memory_limit_bytes)
+        .with_commit_mode(ReplayCommitMode::Commit);
     let outcome = execute_tx_input(session, tx_input, opts)?;
 
     let mut observations = TriggerObservations::default();
     let mut probe_failures = Vec::with_capacity(cached_pre.pre_failures.len());
     probe_failures.extend_from_slice(&cached_pre.pre_failures);
-    let effective_timestamp = overlay.pin().effective_timestamp;
     let (v_pre_base, v_post_unprotected_base) = if outcome.is_success() {
-        session.apply_overlay_delta(&outcome.state_delta);
         let (post_readings, post_failures) =
             capture_probe_readings_with_calldata(session, probes, &cached_pre.encoded_calldata)?;
         probe_failures.extend(post_failures);
@@ -1816,7 +2372,7 @@ fn execute_counterfactual_with_cached_pre(
     };
 
     let mut structural =
-        extract_structural_diff_signals(&outcome, overlay, pinned_codehashes, watched_addresses);
+        extract_structural_diff_signals(&outcome, pre_state, pinned_codehashes, watched_addresses);
     if outcome.is_success() {
         enrich_proxy_getter_selectors(session, &mut structural.admin_mutations);
     }
@@ -1842,6 +2398,249 @@ fn execute_counterfactual_with_cached_pre(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "warm thread-local evm2 session + multi-position single-tx deduplication entry point for SentinelEngine"
+)]
+pub(crate) fn simulate_counterfactual_tx_warm_tls(
+    engine_id: u64,
+    overlay: &StateOverlayStack,
+    canonical_arc: &Arc<CanonicalStateReader>,
+    chain_sim: ChainSimulator,
+    position_key: B256,
+    tx_input: &CounterfactualTxInput,
+    probes: &[PositionStateProbe],
+    triggers: &ProtectTriggers,
+    pinned_codehashes: &HashSet<B256>,
+    watched_addresses: &HashSet<Address>,
+    watchlist_revision: u64,
+    cfg: CounterfactualSimConfig,
+    pre_probe_cache: &mut PreProbeCache,
+    multi_pos_tx_cache: &mut MultiPositionTxCache,
+) -> Result<CounterfactualSimResult, SentinelError> {
+    if overlay.preconf.is_some() || overlay.mempool.is_some() {
+        multi_pos_tx_cache.clear();
+        return simulate_counterfactual_tx_with_pre_cache(
+            overlay,
+            chain_sim,
+            tx_input,
+            probes,
+            triggers,
+            pinned_codehashes,
+            watched_addresses,
+            cfg,
+            pre_probe_cache,
+        );
+    }
+
+    let pin = overlay.pin();
+    let tx_hash = tx_input.tx_hash();
+    let tx_input_fp = tx_input_fingerprint(tx_input);
+    let canonical_ptr = Arc::as_ptr(canonical_arc).addr();
+
+    let tls_result = WARM_TLS_SIM_SESSION.try_with(|cell| {
+        let Ok(mut slot_opt) = cell.try_borrow_mut() else {
+            return None;
+        };
+
+        let needs_rebuild = slot_opt.as_ref().is_none_or(|slot| {
+            slot.engine_id != engine_id || slot.pin != pin || slot.canonical_ptr != canonical_ptr
+        });
+        if needs_rebuild {
+            let weak_reader = Arc::new(WeakCanonicalReader {
+                weak: Arc::downgrade(canonical_arc),
+                chain: pin.chain,
+                block_hash: pin.canonical_block_hash,
+            });
+            let session = Evm2ReplaySession::new_owned(chain_sim.share(), weak_reader);
+            *slot_opt = Some(WarmTlsSimSlot {
+                engine_id,
+                pin,
+                canonical_ptr,
+                session,
+                active_tx_key: None,
+                overlay_dirty: false,
+            });
+        }
+
+        let slot = slot_opt.as_mut()?;
+
+        // Multi-position reuse path: same (pin, chain_sim, tx_input, cfg, watchlist) on a NEW
+        // distinct position_key reuses the single EVM execution and structural signals.
+        if multi_pos_tx_cache.matches_for_new_position(
+            pin,
+            &chain_sim,
+            tx_hash,
+            tx_input_fp,
+            cfg,
+            watchlist_revision,
+            pinned_codehashes.len(),
+            position_key,
+        ) && let Some(cached_entry) = multi_pos_tx_cache.entry.as_mut()
+        {
+            cached_entry.seen_positions.push(position_key);
+            let core = duplicate_exec_core(&cached_entry.core);
+            let res = (|| -> Result<CounterfactualSimResult, SentinelError> {
+                let pre_was_cached = pre_probe_cache.get_cached(pin, probes).is_some();
+                if !pre_was_cached {
+                    if slot.overlay_dirty {
+                        slot.session.clear_overlay();
+                        slot.overlay_dirty = false;
+                        slot.active_tx_key = None;
+                    }
+                    let _ = pre_probe_cache.get_or_capture(pin, &mut slot.session, probes)?;
+                }
+                let cached_pre = pre_probe_cache.get_cached(pin, probes).ok_or_else(|| {
+                    SentinelError::WalOrCheckpoint(
+                        "pre-probe cache missing entry on multi-position path".to_owned(),
+                    )
+                })?;
+
+                let mut observations = TriggerObservations::default();
+                let mut probe_failures = Vec::with_capacity(cached_pre.pre_failures.len());
+                probe_failures.extend_from_slice(&cached_pre.pre_failures);
+                let (v_pre_base, v_post_unprotected_base) = if core.outcome.is_success() {
+                    if slot.active_tx_key != Some((tx_hash, tx_input_fp)) {
+                        if slot.overlay_dirty {
+                            slot.session.clear_overlay();
+                        }
+                        slot.session.apply_overlay_delta(&core.outcome.state_delta);
+                        slot.overlay_dirty = true;
+                        slot.active_tx_key = Some((tx_hash, tx_input_fp));
+                    }
+                    let (post_readings, post_failures) = capture_probe_readings_with_calldata(
+                        &mut slot.session,
+                        probes,
+                        &cached_pre.encoded_calldata,
+                    )?;
+                    probe_failures.extend(post_failures);
+                    reconcile_probe_observations(
+                        probes,
+                        &cached_pre.pre_readings,
+                        &post_readings,
+                        pin.effective_timestamp,
+                        &mut observations,
+                    )
+                } else {
+                    let pre_val = sum_pre_probe_values(probes, &cached_pre.pre_readings);
+                    (pre_val, pre_val)
+                };
+
+                observations
+                    .admin_mutations
+                    .extend(core.structural.admin_mutations.iter().copied());
+                let fired_triggers = evaluate_triggers(triggers, &observations);
+                let delta_loss_base = v_pre_base.saturating_sub(v_post_unprotected_base);
+                Ok(CounterfactualSimResult {
+                    tx_hash,
+                    outcome: core.outcome,
+                    structural: core.structural,
+                    observations,
+                    probe_failures,
+                    fired_triggers,
+                    v_pre_base,
+                    v_post_unprotected_base,
+                    delta_loss_base,
+                })
+            })();
+            return Some(res);
+        }
+
+        // Fresh EVM execution path (first position for this tx or repeated evaluation of an
+        // already-seen position_key).
+        multi_pos_tx_cache.clear();
+        slot.active_tx_key = None;
+        if !slot.session.chain_sim().same_execution_env(&chain_sim) {
+            slot.session.reset_for_chain_sim(chain_sim.share());
+            slot.overlay_dirty = false;
+        } else if slot.overlay_dirty {
+            slot.session.clear_overlay();
+            slot.overlay_dirty = false;
+        }
+
+        let res = (|| -> Result<CounterfactualSimResult, SentinelError> {
+            let cached_pre = pre_probe_cache.get_or_capture(pin, &mut slot.session, probes)?;
+            slot.overlay_dirty = true;
+            let sim_res = execute_counterfactual_with_cached_pre(
+                canonical_arc.as_ref(),
+                pin.effective_timestamp,
+                &mut slot.session,
+                tx_input,
+                probes,
+                cached_pre,
+                triggers,
+                pinned_codehashes,
+                watched_addresses,
+                cfg,
+            );
+            match sim_res {
+                Ok(result) => {
+                    if result.outcome.is_success() {
+                        slot.active_tx_key = Some((tx_hash, tx_input_fp));
+                    } else {
+                        slot.session.clear_overlay();
+                        slot.overlay_dirty = false;
+                        slot.active_tx_key = None;
+                    }
+                    let mut seen_positions = SmallVec::new();
+                    seen_positions.push(position_key);
+                    let core = CachedTxExecCore {
+                        outcome: result.outcome,
+                        structural: result.structural,
+                    };
+                    let returned_core = duplicate_exec_core(&core);
+                    multi_pos_tx_cache.entry = Some(CachedMultiPositionTx {
+                        pin,
+                        chain_sim: chain_sim.share(),
+                        tx_hash,
+                        tx_input_fp,
+                        cfg,
+                        watchlist_revision,
+                        pinned_codehashes_len: pinned_codehashes.len(),
+                        seen_positions,
+                        core,
+                    });
+                    Ok(CounterfactualSimResult {
+                        tx_hash: result.tx_hash,
+                        outcome: returned_core.outcome,
+                        structural: returned_core.structural,
+                        observations: result.observations,
+                        probe_failures: result.probe_failures,
+                        fired_triggers: result.fired_triggers,
+                        v_pre_base: result.v_pre_base,
+                        v_post_unprotected_base: result.v_post_unprotected_base,
+                        delta_loss_base: result.delta_loss_base,
+                    })
+                }
+                Err(err) => {
+                    slot.session.clear_overlay();
+                    slot.overlay_dirty = false;
+                    slot.active_tx_key = None;
+                    Err(err)
+                }
+            }
+        })();
+        Some(res)
+    });
+
+    if let Ok(Some(res)) = tls_result {
+        return res;
+    }
+
+    simulate_counterfactual_tx_with_pre_cache(
+        overlay,
+        chain_sim,
+        tx_input,
+        probes,
+        triggers,
+        pinned_codehashes,
+        watched_addresses,
+        cfg,
+        pre_probe_cache,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "internal helper allowing SentinelEngine to reuse pin-scoped pre-probe readings"
 )]
 pub(crate) fn simulate_counterfactual_tx_with_pre_cache(
@@ -1856,9 +2655,11 @@ pub(crate) fn simulate_counterfactual_tx_with_pre_cache(
     pre_probe_cache: &mut PreProbeCache,
 ) -> Result<CounterfactualSimResult, SentinelError> {
     let mut session = overlay.replay_session(chain_sim);
-    let cached = pre_probe_cache.get_or_capture(overlay.pin(), &mut session, probes)?;
+    let pin = overlay.pin();
+    let cached = pre_probe_cache.get_or_capture(pin, &mut session, probes)?;
     execute_counterfactual_with_cached_pre(
         overlay,
+        pin.effective_timestamp,
         &mut session,
         tx_input,
         probes,
@@ -1907,6 +2708,7 @@ pub fn simulate_counterfactual_tx(
     };
     execute_counterfactual_with_cached_pre(
         overlay,
+        overlay.pin().effective_timestamp,
         &mut session,
         tx_input,
         probes,
@@ -2004,6 +2806,88 @@ pub fn probe_coinbase_and_gasprice_bait(
     Ok(true)
 }
 
+struct SmallAddrSet {
+    inline: SmallVec<[Address; 16]>,
+    spill: Option<HashSet<Address>>,
+}
+
+impl SmallAddrSet {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: SmallVec::new(),
+            spill: None,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, addr: Address) {
+        if let Some(set) = self.spill.as_mut() {
+            set.insert(addr);
+            return;
+        }
+        if self.inline.contains(&addr) {
+            return;
+        }
+        if self.inline.len() < 16 {
+            self.inline.push(addr);
+        } else {
+            let mut set = HashSet::with_capacity(32);
+            for existing in self.inline.drain(..) {
+                set.insert(existing);
+            }
+            set.insert(addr);
+            self.spill = Some(set);
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.spill.as_ref().map_or(self.inline.len(), HashSet::len)
+    }
+}
+
+struct SmallAddrCountMap {
+    inline: SmallVec<[(Address, u32); 8]>,
+    spill: Option<HashMap<Address, u32>>,
+}
+
+impl SmallAddrCountMap {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: SmallVec::new(),
+            spill: None,
+        }
+    }
+
+    #[inline]
+    fn increment(&mut self, addr: Address) -> u32 {
+        if let Some(map) = self.spill.as_mut() {
+            let entry = map.entry(addr).or_insert(0);
+            *entry = entry.saturating_add(1);
+            return *entry;
+        }
+        for (existing, count) in &mut self.inline {
+            if *existing == addr {
+                *count = count.saturating_add(1);
+                return *count;
+            }
+        }
+        if self.inline.len() < 8 {
+            self.inline.push((addr, 1));
+        } else {
+            let mut map = HashMap::with_capacity(16);
+            for (k, v) in self.inline.drain(..) {
+                map.insert(k, v);
+            }
+            map.insert(addr, 1);
+            self.spill = Some(map);
+        }
+        1
+    }
+}
+
 /// Extracts deterministic [`StructuralDiffSignals`] from an executed [`ReplayTxOutcome`].
 #[must_use]
 pub fn extract_structural_diff_signals<S: SimStateRead>(
@@ -2020,14 +2904,9 @@ pub fn extract_structural_diff_signals<S: SimStateRead>(
         ..StructuralDiffSignals::default()
     };
 
-    let frame_cap = outcome.call_frames.len();
-    let touched_cap = frame_cap
-        .saturating_mul(2)
-        .saturating_add(outcome.state_delta.accounts.len())
-        .saturating_add(outcome.state_delta.storage.len());
-    let mut unique_contracts: HashSet<Address> = HashSet::with_capacity(touched_cap);
-    let mut target_call_counts: HashMap<Address, u32> = HashMap::with_capacity(frame_cap);
-    let mut swapped_pools: HashSet<Address> = HashSet::new();
+    let mut unique_contracts = SmallAddrSet::new();
+    let mut target_call_counts = SmallAddrCountMap::new();
+    let mut swapped_pools: SmallVec<[Address; 4]> = SmallVec::new();
     let mut saw_flashloan = false;
 
     for frame in &outcome.call_frames {
@@ -2037,10 +2916,9 @@ pub fn extract_structural_diff_signals<S: SimStateRead>(
         unique_contracts.insert(frame.target);
         unique_contracts.insert(frame.bytecode_address);
 
-        let count_entry = target_call_counts.entry(frame.target).or_insert(0);
-        *count_entry = count_entry.saturating_add(1);
-        if *count_entry > sig.max_reentrancy_cycle_depth {
-            sig.max_reentrancy_cycle_depth = *count_entry;
+        let count = target_call_counts.increment(frame.target);
+        if count > sig.max_reentrancy_cycle_depth {
+            sig.max_reentrancy_cycle_depth = count;
         }
 
         match frame.kind {
@@ -2066,8 +2944,8 @@ pub fn extract_structural_diff_signals<S: SimStateRead>(
             if FLASHLOAN_SELECTORS.contains(&sel) {
                 saw_flashloan = true;
             }
-            if SWAP_SELECTORS.contains(&sel) {
-                swapped_pools.insert(frame.target);
+            if SWAP_SELECTORS.contains(&sel) && !swapped_pools.contains(&frame.target) {
+                swapped_pools.push(frame.target);
             }
             if sel == SELECTOR_ERC20_APPROVE
                 && let Some(amount_bytes) = frame.input.get(36..68)
@@ -2133,6 +3011,10 @@ fn collect_selfdestruct_mutations<S: SimStateRead>(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "fast-path small-slot EIP-1967 scan plus account EIP-7702 and codehash drift checks"
+)]
 fn inspect_storage_and_code_deltas<S: SimStateRead>(
     delta: &CoWStateDelta,
     pre_state: &S,
@@ -2162,6 +3044,55 @@ fn inspect_storage_and_code_deltas<S: SimStateRead>(
 
     for (&addr, overlay) in &delta.storage {
         let is_watched = watched_addresses.is_empty() || watched_addresses.contains(&addr);
+        if overlay.slots.len() <= 3 {
+            // Fast scan avoids 3 hash probes when a contract only wrote 1..=3 ordinary slots.
+            for (&slot_u256, &new_val) in &overlay.slots {
+                if slot_u256.as_limbs()[3] == 0 {
+                    continue;
+                }
+                let matched = if slot_u256 == EIP1967_IMPLEMENTATION_SLOT_U256 {
+                    Some((
+                        EIP1967_IMPLEMENTATION_SLOT,
+                        StructuralSignalFlags::EIP1967_IMPL_WRITE,
+                        AdminMutationKind::ProxyImplChanged,
+                    ))
+                } else if slot_u256 == EIP1967_ADMIN_SLOT_U256 {
+                    Some((
+                        EIP1967_ADMIN_SLOT,
+                        StructuralSignalFlags::EIP1967_ADMIN_WRITE,
+                        AdminMutationKind::ProxyImplChanged,
+                    ))
+                } else if slot_u256 == EIP1967_BEACON_SLOT_U256 {
+                    Some((
+                        EIP1967_BEACON_SLOT,
+                        StructuralSignalFlags::EIP1967_BEACON_WRITE,
+                        AdminMutationKind::BeaconImplChanged,
+                    ))
+                } else {
+                    None
+                };
+                if let Some((slot_b256, flag, kind)) = matched {
+                    sig.flags.set(flag);
+                    if is_watched {
+                        let old_val = pre_state.storage_at(addr, slot_u256).unwrap_or(U256::ZERO);
+                        if old_val != new_val {
+                            sig.admin_mutations.push(AdminMutationObservation {
+                                target: addr,
+                                kind,
+                                old_codehash: None,
+                                new_codehash: None,
+                                storage_slot: Some(slot_b256),
+                                selector: None,
+                                old_impl: Some(address_from_u256(old_val)),
+                                new_impl: Some(address_from_u256(new_val)),
+                                impl_getter_selector: None,
+                            });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         for (slot_u256, slot_b256, flag, kind) in eip1967_slots {
             let Some(&new_val) = overlay.slots.get(&slot_u256) else {
                 continue;
@@ -2188,10 +3119,9 @@ fn inspect_storage_and_code_deltas<S: SimStateRead>(
     }
 
     for (&addr, next_opt) in &delta.accounts {
-        let next_hash = next_opt.as_ref().map_or(
-            KECCAK256_EMPTY,
-            hpm_sim::SimAccountInfo::normalized_code_hash,
-        );
+        let next_hash = next_opt
+            .as_ref()
+            .map_or(KECCAK256_EMPTY, SimAccountInfo::normalized_code_hash);
         let is_eip7702 = delta.contracts.get(&next_hash).is_some_and(|code| {
             code.is_eip7702()
                 || code

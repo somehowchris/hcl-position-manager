@@ -23,12 +23,13 @@ use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
 use hpm_domain::Chain;
 use serde::Deserialize;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 
 use crate::fees::{self, GAS_PRICE_ORACLE, getL1FeeCall};
 use crate::guard::{ErpcConfig, build_strict_erpc_http_client_with_timeouts};
 use crate::logs::{
     AdaptiveRangeCursor, DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS, LogScanRequest, is_log_limit_error,
+    is_log_rate_limit_error,
 };
 use crate::multicall::{
     MULTICALL3_ADDRESS, MulticallRequest, MulticallResult, block_context_calls,
@@ -78,10 +79,39 @@ pub const DEFAULT_CODE_BATCH_CONCURRENCY: usize = 24;
 /// Upper bound on concurrent `eth_getCode` misses issued by [`ErpcClient::get_codes_pinned_batch`].
 pub const MAX_CODE_BATCH_CONCURRENCY: usize = 32;
 
+/// Default bounded concurrency for partitioned `Multicall3` sub-batches when the caller uses the
+/// standard [`ErpcClient::multicall3_pinned`] / [`ErpcClient::multicall3_pinned_checked`] APIs.
+const DEFAULT_MULTICALL_CONCURRENCY: usize = 8;
+
 /// Upper bound on concurrent `Multicall3` sub-batches issued by
 /// [`ErpcClient::multicall3_pinned_concurrent`] and
 /// [`ErpcClient::multicall3_pinned_checked_concurrent`].
 pub const MAX_MULTICALL_CONCURRENCY: usize = 16;
+
+/// Bounded concurrent disjoint block-range windows scanned by [`ErpcClient::get_logs_adaptive`]
+/// once the remaining scan span exceeds the single-window ramp-up threshold.
+const LOG_SCAN_WINDOW_CONCURRENCY: usize = 4;
+
+/// Client-wide in-flight RPC concurrency ceiling shared across discovery, hydration, and
+/// simulation so overlapping callers cannot multiply upstream pressure.
+const DEFAULT_MAX_IN_FLIGHT_RPCS: usize = 64;
+
+/// Dedicated client-wide concurrency cap for `eth_getLogs` scans so parallel venue discovery and
+/// wide-range windowing cannot burst past upstream `method:eth_getLogs` rate limits while leaving
+/// `eth_call` / `Multicall3` free to use the full `rpc_semaphore`.
+const DEFAULT_MAX_IN_FLIGHT_LOG_SCANS: usize = 6;
+
+const CHAIN_SLOT_COUNT: usize = 4;
+
+#[inline]
+const fn chain_slot(chain: Chain) -> usize {
+    match chain {
+        Chain::EthereumMainnet => 0,
+        Chain::Base => 1,
+        Chain::Optimism => 2,
+        Chain::ArbitrumOne => 3,
+    }
+}
 
 /// Maximum cached bytecode entries retained per [`ErpcClient`] to bound memory in long-running
 /// daemon processes.
@@ -220,6 +250,9 @@ pub struct ErpcClient {
     max_code_cache_entries: usize,
     code_coalescer: scc::HashMap<CodeCacheKey, Arc<OnceCell<Bytes>>>,
     read_coalescer: scc::HashMap<CoalesceReadKey, Arc<OnceCell<Bytes>>>,
+    rpc_semaphore: Arc<Semaphore>,
+    log_scan_semaphore: Arc<Semaphore>,
+    batch_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     telemetry: ClientTelemetryCounters,
 }
 
@@ -267,8 +300,26 @@ impl ErpcClient {
             max_code_cache_entries: MAX_CODE_CACHE_ENTRIES,
             code_coalescer: scc::HashMap::new(),
             read_coalescer: scc::HashMap::new(),
+            rpc_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_RPCS)),
+            log_scan_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_LOG_SCANS)),
+            batch_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             telemetry: ClientTelemetryCounters::default(),
         })
+    }
+
+    /// Returns `true` while JSON-RPC array batching is enabled for `chain` (auto-disables cleanly
+    /// if the upstream endpoint rejects array batches).
+    #[must_use]
+    pub fn is_json_rpc_batch_supported(&self, chain: Chain) -> bool {
+        self.batch_supported
+            .get(chain_slot(chain))
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn disable_json_rpc_batch(&self, chain: Chain) {
+        if let Some(flag) = self.batch_supported.get(chain_slot(chain)) {
+            flag.store(false, Ordering::Release);
+        }
     }
 
     /// Borrows the validated [`ErpcConfig`].
@@ -295,7 +346,17 @@ impl ErpcClient {
         method: &'static str,
         params: P,
     ) -> Result<R, RpcError> {
-        self.client_for(chain)?
+        let client = self.client_for(chain)?;
+        let _permit = self
+            .rpc_semaphore
+            .acquire()
+            .await
+            .map_err(|e| RpcError::RpcCallFailed {
+                chain,
+                method,
+                detail: format!("rpc concurrency semaphore closed: {e}"),
+            })?;
+        client
             .request(method, params)
             .await
             .map_err(|error| RpcError::RpcCallFailed {
@@ -316,15 +377,9 @@ impl ErpcClient {
         chain: Chain,
         block: BlockNumberOrTag,
     ) -> Result<SnapshotHeader, RpcError> {
-        let client = self.client_for(chain)?;
-        let maybe_block: Option<Block> = client
-            .request("eth_getBlockByNumber", (block, false))
-            .await
-            .map_err(|e| RpcError::RpcCallFailed {
-                chain,
-                method: "eth_getBlockByNumber",
-                detail: e.to_string(),
-            })?;
+        let maybe_block: Option<Block> = self
+            .request(chain, "eth_getBlockByNumber", (block, false))
+            .await?;
         let blk = maybe_block.ok_or_else(|| RpcError::BlockNotFound {
             chain,
             selector: format!("{block:?}"),
@@ -1260,6 +1315,145 @@ impl ErpcClient {
         Ok(count.to::<u64>())
     }
 
+    /// Reads `(balance, code, nonce)` of `address` strictly pinned to `header`'s EIP-1898
+    /// `block_hash` (`requireCanonical: true`) in **one** JSON-RPC batch HTTP roundtrip when the
+    /// upstream supports JSON-RPC array batches, transparently falling back to three concurrent
+    /// pinned RPC calls if the upstream rejects batch requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::UnconfiguredChain`], [`RpcError::ReorgDetected`], or
+    /// [`RpcError::RpcCallFailed`].
+    pub async fn get_account_state_pinned(
+        &self,
+        header: &SnapshotHeader,
+        address: Address,
+    ) -> Result<(U256, Bytes, u64), RpcError> {
+        if self.is_json_rpc_batch_supported(header.chain) {
+            match self.get_account_state_pinned_batched(header, address).await {
+                Ok(state) => return Ok(state),
+                Err(BatchAccountError::BatchUnsupported) => {
+                    self.disable_json_rpc_batch(header.chain);
+                }
+                Err(BatchAccountError::Rpc(err)) => return Err(err),
+            }
+        }
+        let (balance, code, nonce) = tokio::try_join!(
+            self.get_balance_pinned(header, address),
+            self.get_code_pinned_uncached(header, address),
+            self.get_transaction_count_pinned(header, address),
+        )?;
+        Ok((balance, code, nonce))
+    }
+
+    async fn get_account_state_pinned_batched(
+        &self,
+        header: &SnapshotHeader,
+        address: Address,
+    ) -> Result<(U256, Bytes, u64), BatchAccountError> {
+        let chain = header.chain;
+        let client = self.client_for(chain).map_err(BatchAccountError::Rpc)?;
+        let params = (address, header.eip1898_block_id());
+
+        for attempt in 1_u64..=4 {
+            let mut batch = client.new_batch();
+            let bal_waiter = batch
+                .add_call::<_, U256>("eth_getBalance", &params)
+                .map_err(|err| {
+                    BatchAccountError::Rpc(RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getBalance",
+                        detail: err.to_string(),
+                    })
+                })?;
+            let code_waiter = batch
+                .add_call::<_, AlloyBytes>("eth_getCode", &params)
+                .map_err(|err| {
+                    BatchAccountError::Rpc(RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getCode",
+                        detail: err.to_string(),
+                    })
+                })?;
+            let nonce_waiter = batch
+                .add_call::<_, U64>("eth_getTransactionCount", &params)
+                .map_err(|err| {
+                    BatchAccountError::Rpc(RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getTransactionCount",
+                        detail: err.to_string(),
+                    })
+                })?;
+
+            let send_res = {
+                let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+                    BatchAccountError::Rpc(RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getBalance+eth_getCode+eth_getTransactionCount",
+                        detail: format!("rpc concurrency semaphore closed: {e}"),
+                    })
+                })?;
+                batch.send().await
+            };
+            if let Err(err) = send_res {
+                let detail = err.to_string();
+                if is_json_rpc_batch_unsupported_error(&detail) {
+                    return Err(BatchAccountError::BatchUnsupported);
+                }
+                let rpc_err = RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getBalance+eth_getCode+eth_getTransactionCount",
+                    detail,
+                };
+                if attempt <= 3 && rpc_err.can_retry_pinned_read() {
+                    tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
+                    continue;
+                }
+                return Err(BatchAccountError::Rpc(
+                    rpc_err.map_pinned_canonicality(chain, header.block_hash),
+                ));
+            }
+
+            let bal_res = bal_waiter.await.map_err(|err| RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getBalance",
+                detail: err.to_string(),
+            });
+            let code_res = code_waiter.await.map_err(|err| RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getCode",
+                detail: err.to_string(),
+            });
+            let nonce_res = nonce_waiter.await.map_err(|err| RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getTransactionCount",
+                detail: err.to_string(),
+            });
+
+            match (bal_res, code_res, nonce_res) {
+                (Ok(balance), Ok(code), Ok(nonce)) => {
+                    self.telemetry.inc_code_cache_misses();
+                    return Ok((balance, code.0, nonce.to::<u64>()));
+                }
+                (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
+                    if let RpcError::RpcCallFailed { ref detail, .. } = err
+                        && is_json_rpc_batch_unsupported_error(detail)
+                    {
+                        return Err(BatchAccountError::BatchUnsupported);
+                    }
+                    if attempt <= 3 && err.can_retry_pinned_read() {
+                        tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
+                        continue;
+                    }
+                    return Err(BatchAccountError::Rpc(
+                        err.map_pinned_canonicality(chain, header.block_hash),
+                    ));
+                }
+            }
+        }
+        Err(BatchAccountError::BatchUnsupported)
+    }
+
     /// Executes an EIP-1898 block-hash-pinned `eth_call` with async-safe `scc::HashMap` in-flight
     /// coalescing so concurrent identical view calls issue at most ONE RPC request.
     ///
@@ -1360,6 +1554,15 @@ impl ErpcClient {
         let client = self.client_for(chain)?;
         let params = (request, block);
         retry_pinned_read(|| async {
+            let _permit =
+                self.rpc_semaphore
+                    .acquire()
+                    .await
+                    .map_err(|e| RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_call",
+                        detail: format!("rpc concurrency semaphore closed: {e}"),
+                    })?;
             let result: Result<AlloyBytes, _> = client.request("eth_call", &params).await;
             match result {
                 Ok(bytes) => Ok(PinnedCallOutcome::Success(bytes.0)),
@@ -1517,19 +1720,14 @@ impl ErpcClient {
         calls: &[MulticallRequest],
         context: Option<&SnapshotHeader>,
     ) -> Result<Vec<MulticallResult>, RpcError> {
-        if calls.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut all_results = Vec::with_capacity(calls.len());
-        let checks = context.map(block_context_calls);
-        let suffix = checks.as_ref().map_or(&[][..], |probes| probes.as_slice());
-        for batch in partition_with_suffix(calls, suffix) {
-            let mut batch_res = self
-                .execute_multicall_slice(chain, block_id, batch, context, suffix)
-                .await?;
-            all_results.append(&mut batch_res);
-        }
-        Ok(all_results)
+        self.multicall3_at_block_id_concurrent(
+            chain,
+            block_id,
+            calls,
+            context,
+            DEFAULT_MULTICALL_CONCURRENCY,
+        )
+        .await
     }
 
     async fn multicall3_at_block_id_concurrent(
@@ -1559,20 +1757,38 @@ impl ErpcClient {
             return Ok(all_results);
         }
 
-        let mut all_results = Vec::with_capacity(calls.len());
-        // Iterate by `usize` index rather than borrowed slices so the `StreamExt::map` closure
-        // avoids higher-ranked lifetime bounds in `Send` async callers (e.g. Axum handlers).
+        // Unordered bounded completion eliminates head-of-line blocking when an early chunk is
+        // slow or splits, while indexed output slots restore exact deterministic input order.
+        let batch_count = batches.len();
         let batches_ref = batches.as_slice();
-        let mut chunk_stream = stream::iter(0..batches_ref.len())
+        let mut ordered_slots: Vec<Option<Vec<MulticallResult>>> =
+            (0..batch_count).map(|_| None).collect();
+        let mut chunk_stream = stream::iter(0..batch_count)
             .map(|idx| async move {
                 let batch = batches_ref.get(idx).copied().unwrap_or_default();
-                self.execute_multicall_slice(chain, block_id, batch, context, suffix)
-                    .await
+                let res = self
+                    .execute_multicall_slice(chain, block_id, batch, context, suffix)
+                    .await?;
+                Ok::<(usize, Vec<MulticallResult>), RpcError>((idx, res))
             })
-            .buffered(concurrency);
+            .buffer_unordered(concurrency);
 
         while let Some(chunk_res) = chunk_stream.next().await {
-            let mut batch_res = chunk_res?;
+            match chunk_res {
+                Ok((idx, batch_res)) => {
+                    if let Some(slot) = ordered_slots.get_mut(idx) {
+                        *slot = Some(batch_res);
+                    }
+                }
+                Err(err) => {
+                    drop(chunk_stream);
+                    return Err(err);
+                }
+            }
+        }
+
+        let mut all_results = Vec::with_capacity(calls.len());
+        for mut batch_res in ordered_slots.into_iter().flatten() {
             all_results.append(&mut batch_res);
         }
         Ok(all_results)
@@ -1777,6 +1993,44 @@ impl ErpcClient {
         Ok(logs)
     }
 
+    async fn request_eth_logs(&self, chain: Chain, filter: &Filter) -> Result<Vec<Log>, RpcError> {
+        for attempt in 0_u32..4 {
+            let permit =
+                self.log_scan_semaphore
+                    .acquire()
+                    .await
+                    .map_err(|err| RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getLogs",
+                        detail: format!("log scan semaphore closed: {err}"),
+                    })?;
+            let result = self
+                .request::<_, Vec<Log>>(chain, "eth_getLogs", (filter,))
+                .await;
+            drop(permit);
+            match result {
+                Err(RpcError::RpcCallFailed { ref detail, .. })
+                    if is_log_rate_limit_error(detail) && attempt < 3 =>
+                {
+                    let backoff_ms = 200_u64.saturating_mul(1_u64 << attempt);
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                }
+                other => return other,
+            }
+        }
+        let _permit =
+            self.log_scan_semaphore
+                .acquire()
+                .await
+                .map_err(|err| RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getLogs",
+                    detail: format!("log scan semaphore closed: {err}"),
+                })?;
+        self.request::<_, Vec<Log>>(chain, "eth_getLogs", (filter,))
+            .await
+    }
+
     async fn get_logs_with_filter(
         &self,
         chain: Chain,
@@ -1784,15 +2038,121 @@ impl ErpcClient {
         mut cursor: AdaptiveRangeCursor,
     ) -> Result<Vec<Log>, RpcError> {
         let mut logs = Vec::new();
+        // Probe the first window sequentially to learn any upstream chunk soft-cap before fanning
+        // out multi-window concurrent scans.
+        let mut probe_succeeded = false;
         while let Some((from, to)) = cursor.next_window() {
             filter.block_option = FilterBlockOption::Range {
                 from_block: Some(BlockNumberOrTag::Number(from)),
                 to_block: Some(BlockNumberOrTag::Number(to)),
             };
-            match self
-                .request::<_, Vec<Log>>(chain, "eth_getLogs", (&filter,))
-                .await
-            {
+            match self.request_eth_logs(chain, &filter).await {
+                Ok(mut page) => {
+                    logs.append(&mut page);
+                    cursor.on_success(to);
+                    probe_succeeded = true;
+                    break;
+                }
+                Err(RpcError::RpcCallFailed { detail, .. }) if is_log_limit_error(&detail) => {
+                    cursor.on_limit_exceeded(detail)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !probe_succeeded {
+            return Ok(logs);
+        }
+
+        let chunk_size = cursor.current_chunk_size().max(1);
+        let Some((rem_start, _)) = cursor.next_window() else {
+            return Ok(logs);
+        };
+        let to_block = cursor.to_block();
+        let remaining_blocks = to_block.saturating_sub(rem_start).saturating_add(1);
+
+        // For short ranges (<= 4 chunks), keep the sequential AIMD cursor so conservative chunk
+        // growth behaves identically; for wide scans, dispatch bounded disjoint windows via
+        // unordered completion with indexed slots restoring exact block order.
+        if remaining_blocks <= chunk_size.saturating_mul(4) {
+            while let Some((from, to)) = cursor.next_window() {
+                filter.block_option = FilterBlockOption::Range {
+                    from_block: Some(BlockNumberOrTag::Number(from)),
+                    to_block: Some(BlockNumberOrTag::Number(to)),
+                };
+                match self.request_eth_logs(chain, &filter).await {
+                    Ok(mut page) => {
+                        logs.append(&mut page);
+                        cursor.on_success(to);
+                    }
+                    Err(RpcError::RpcCallFailed { detail, .. }) if is_log_limit_error(&detail) => {
+                        cursor.on_limit_exceeded(detail)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            return Ok(logs);
+        }
+
+        let mut windows: Vec<(u64, u64)> = Vec::new();
+        let mut next = rem_start;
+        while next <= to_block {
+            let end = next
+                .saturating_add(chunk_size.saturating_sub(1))
+                .min(to_block);
+            windows.push((next, end));
+            let Some(after) = end.checked_add(1) else {
+                break;
+            };
+            next = after;
+        }
+
+        let filter_template = &filter;
+        let mut ordered_pages: Vec<Option<Vec<Log>>> = (0..windows.len()).map(|_| None).collect();
+        let mut window_stream = stream::iter(windows.into_iter().enumerate())
+            .map(|(idx, (w_from, w_to))| async move {
+                let page = self
+                    .get_logs_window_adaptive(chain, filter_template, w_from, w_to, chunk_size)
+                    .await?;
+                Ok::<(usize, Vec<Log>), RpcError>((idx, page))
+            })
+            .buffer_unordered(LOG_SCAN_WINDOW_CONCURRENCY);
+
+        while let Some(res) = window_stream.next().await {
+            match res {
+                Ok((idx, page)) => {
+                    if let Some(slot) = ordered_pages.get_mut(idx) {
+                        *slot = Some(page);
+                    }
+                }
+                Err(err) => {
+                    drop(window_stream);
+                    return Err(err);
+                }
+            }
+        }
+        for mut page in ordered_pages.into_iter().flatten() {
+            logs.append(&mut page);
+        }
+        Ok(logs)
+    }
+
+    async fn get_logs_window_adaptive(
+        &self,
+        chain: Chain,
+        template: &Filter,
+        from_block: u64,
+        to_block: u64,
+        initial_chunk: u64,
+    ) -> Result<Vec<Log>, RpcError> {
+        let mut cursor = AdaptiveRangeCursor::new(from_block, to_block, initial_chunk)?;
+        let mut filter = copy_filter_criteria(template);
+        let mut logs = Vec::new();
+        while let Some((from, to)) = cursor.next_window() {
+            filter.block_option = FilterBlockOption::Range {
+                from_block: Some(BlockNumberOrTag::Number(from)),
+                to_block: Some(BlockNumberOrTag::Number(to)),
+            };
+            match self.request_eth_logs(chain, &filter).await {
                 Ok(mut page) => {
                     logs.append(&mut page);
                     cursor.on_success(to);
@@ -1915,6 +2275,56 @@ impl ErpcClient {
         };
         Ok(bytes.0)
     }
+}
+
+enum BatchAccountError {
+    BatchUnsupported,
+    Rpc(RpcError),
+}
+
+fn is_json_rpc_batch_unsupported_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    [
+        "expected a sequence",
+        "invalid type: map",
+        "missing response for request with id",
+        "batch",
+        "deserialization",
+        "missing field",
+        "incorrect call context",
+        "invalid request",
+        "-32600",
+        "-32602",
+        "400 bad request",
+        "405 method not allowed",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn copy_filter_criteria(template: &Filter) -> Filter {
+    let mut filter = Filter::new();
+    let addresses: Vec<Address> = template.address.iter().copied().collect();
+    if !addresses.is_empty() {
+        filter = filter.address(addresses);
+    }
+    let t0: Vec<B256> = template.topics[0].iter().copied().collect();
+    if !t0.is_empty() {
+        filter = filter.event_signature(t0);
+    }
+    let t1: Vec<B256> = template.topics[1].iter().copied().collect();
+    if !t1.is_empty() {
+        filter = filter.topic1(t1);
+    }
+    let t2: Vec<B256> = template.topics[2].iter().copied().collect();
+    if !t2.is_empty() {
+        filter = filter.topic2(t2);
+    }
+    let t3: Vec<B256> = template.topics[3].iter().copied().collect();
+    if !t3.is_empty() {
+        filter = filter.topic3(t3);
+    }
+    filter
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

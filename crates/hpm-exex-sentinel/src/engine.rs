@@ -5,6 +5,9 @@
 //! anti-bait defense, `HotExitCache`, zero-float `hpm-kernel::protection_math` cost optimization,
 //! and zero-custody guardian dispatch.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
 use hashbrown::{HashMap, HashSet};
 use hpm_domain::{BlockRef, CanonicalWriter, Chain};
@@ -48,9 +51,12 @@ use crate::policy::{AntiGriefingFlags, OnnxAssistConfig, OnnxAssistMode, Protect
 use crate::prefilter::{CandidateTxSummary, PrefilterDecision, WatchlistRegistry};
 use crate::simulator::{
     CounterfactualSimConfig, CounterfactualSimResult, CounterfactualTxInput, FiredTrigger,
-    PositionStateProbe, PreProbeCache, SimCandidate, SimCandidateQueue, SimPriority,
-    evaluate_risk_signal, simulate_counterfactual_tx_with_pre_cache,
+    MultiPositionTxCache, PositionStateProbe, PreProbeCache, SimCandidate, SimCandidateQueue,
+    SimPriority, clear_warm_tls_session_for_engine, evaluate_risk_signal,
+    simulate_counterfactual_tx_warm_tls,
 };
+
+static NEXT_SENTINEL_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Canonical BLAKE3 domain separator for `ProtectionTriggerIntent::trigger_evidence_blake3`.
 const TRIGGER_EVIDENCE_DIGEST_DOMAIN: &str = "hpm.dev/v2.1/sentinel-trigger-evidence";
@@ -292,8 +298,10 @@ struct PreparedExitMeta {
 /// zero custody).
 #[derive(Debug)]
 pub struct SentinelEngine {
+    engine_id: u64,
     chain: Chain,
     overlay: StateOverlayStack,
+    warm_canonical_arc: Arc<CanonicalStateReader>,
     state_store: SentinelStateStore,
     policy: ProtectPolicySpec,
     policy_id: B256,
@@ -307,16 +315,24 @@ pub struct SentinelEngine {
     guardian_transport: GuardianDispatchTransport,
     tier0_sink: Tier0IntentSink,
     pinned_codehashes: HashSet<B256>,
+    watch_snapshot: Option<(u64, usize, Arc<crate::simulator::SentinelWatchSnapshot>)>,
     fresh_contracts: HashSet<Address>,
     proxy_addresses: HashSet<Address>,
     sim_config: CounterfactualSimConfig,
     pre_probe_cache: PreProbeCache,
+    multi_pos_tx_cache: MultiPositionTxCache,
     tier_a_code_cache: TierACodeCache,
     suspended_until_snapshot_sync: bool,
     last_finished_height: u64,
     wal_generation: u64,
     last_snapshot_file: String,
     warnings: Vec<SentinelWarning>,
+}
+
+impl Drop for SentinelEngine {
+    fn drop(&mut self) {
+        clear_warm_tls_session_for_engine(self.engine_id);
+    }
 }
 
 impl SentinelEngine {
@@ -353,9 +369,14 @@ impl SentinelEngine {
             wal_generation,
         );
 
+        let warm_canonical_arc = Arc::new(overlay.canonical.share());
+        let engine_id = NEXT_SENTINEL_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
+
         Ok(Self {
+            engine_id,
             chain,
             overlay,
+            warm_canonical_arc,
             state_store,
             policy,
             policy_id,
@@ -369,10 +390,12 @@ impl SentinelEngine {
             guardian_transport,
             tier0_sink: Tier0IntentSink::new(),
             pinned_codehashes: HashSet::new(),
+            watch_snapshot: None,
             fresh_contracts: HashSet::new(),
             proxy_addresses: HashSet::new(),
             sim_config: CounterfactualSimConfig::default(),
             pre_probe_cache: PreProbeCache::default(),
+            multi_pos_tx_cache: MultiPositionTxCache::default(),
             tier_a_code_cache: TierACodeCache::new(),
             suspended_until_snapshot_sync: false,
             last_finished_height,
@@ -386,6 +409,51 @@ impl SentinelEngine {
     #[must_use]
     pub const fn overlay_pin(&self) -> OverlayPin {
         self.overlay.pin()
+    }
+
+    /// Returns a shared `Arc<CanonicalStateReader>` for the active canonical pin when no L1/L2
+    /// subblock or mempool overlay is layered on top, enabling off-reactor worker threads to run
+    /// [`crate::simulator::OwnedCounterfactualSimSession`] without borrowing `self`.
+    #[must_use]
+    pub fn shared_canonical_reader(&self) -> Option<Arc<CanonicalStateReader>> {
+        if self.overlay.preconf.is_none() && self.overlay.mempool.is_none() {
+            Some(Arc::clone(&self.warm_canonical_arc))
+        } else {
+            None
+        }
+    }
+
+    /// Returns a cheaply shared `Arc<SentinelWatchSnapshot>` capturing active manifest-pinned
+    /// codehashes and watched addresses, rebuilt only when watchlist revision or pinned codehash
+    /// count changes.
+    #[must_use]
+    pub fn watch_snapshot(&mut self) -> Arc<crate::simulator::SentinelWatchSnapshot> {
+        let rev = self.watchlist.revision();
+        let pinned_len = self.pinned_codehashes.len();
+        if let Some((cached_rev, cached_len, snap)) = self.watch_snapshot.as_ref()
+            && *cached_rev == rev
+            && *cached_len == pinned_len
+        {
+            return Arc::clone(snap);
+        }
+        let snap = Arc::new(crate::simulator::SentinelWatchSnapshot::from_iters(
+            self.pinned_codehashes.iter().copied(),
+            self.watchlist.all_watched_addresses().iter().copied(),
+        ));
+        self.watch_snapshot = Some((rev, pinned_len, Arc::clone(&snap)));
+        snap
+    }
+
+    /// Returns the active set of manifest-pinned runtime codehashes.
+    #[must_use]
+    pub const fn pinned_codehashes(&self) -> &HashSet<B256> {
+        &self.pinned_codehashes
+    }
+
+    /// Returns the active Stage-2 counterfactual simulation resource configuration.
+    #[must_use]
+    pub const fn sim_config(&self) -> CounterfactualSimConfig {
+        self.sim_config
     }
 
     /// Returns a reference to the active [`ProtectPolicySpec`].
@@ -421,6 +489,7 @@ impl SentinelEngine {
     /// Registers a manifest-pinned runtime codehash used by Stage-2 & Tier-B unpinned-delegatecall detection.
     pub fn register_pinned_codehash(&mut self, codehash: B256) {
         self.pinned_codehashes.insert(codehash);
+        self.watch_snapshot = None;
     }
 
     /// Marks an address as a monitored proxy contract for Tier-B frame metadata.
@@ -713,7 +782,9 @@ impl SentinelEngine {
             pin = self.overlay.commit_canonical_block(blk, blk_reader)?;
         }
 
+        self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
         self.pre_probe_cache.clear();
+        self.multi_pos_tx_cache.clear();
         self.sim_queue.clear();
         self.last_finished_height = pin.canonical_block_number;
         self.persist_checkpoint(pin)?;
@@ -782,7 +853,9 @@ impl SentinelEngine {
         let pin = self
             .overlay
             .handle_reorg(new_ref, base_fee, prevrandao, reader)?;
+        self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
         self.pre_probe_cache.clear();
+        self.multi_pos_tx_cache.clear();
         self.hot_exit_cache
             .invalidate_all_on_reorg(pin.canonical_block_number, pin.canonical_block_hash);
 
@@ -835,7 +908,9 @@ impl SentinelEngine {
             old_pin.prevrandao,
             reader,
         )?;
+        self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
         self.pre_probe_cache.clear();
+        self.multi_pos_tx_cache.clear();
         self.hot_exit_cache
             .invalidate_all_on_reorg(pin.canonical_block_number, pin.canonical_block_hash);
 
@@ -869,6 +944,7 @@ impl SentinelEngine {
             self.sim_config.memory_limit_bytes,
         )?;
         self.pre_probe_cache.clear();
+        self.multi_pos_tx_cache.clear();
         let warning = match &outcome {
             PreconfApplyOutcome::Applied { .. } => None,
             PreconfApplyOutcome::Discontinuity { reason, .. } => {
@@ -1020,6 +1096,54 @@ impl SentinelEngine {
         }
     }
 
+    /// Runs Stage-1 Bloom/`RoaringBitmap` prefiltering and optional Tier-A ONNX screening,
+    /// returning `Ok(Some(outcome))` if the candidate terminates early (suspended, skipped by
+    /// prefilter, or skipped by Tier A) or `Ok(None)` when Stage-2 simulation should proceed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError`] if Tier-A ONNX screening encounters a fatal configuration error.
+    pub async fn screen_candidate_stage1(
+        &mut self,
+        eval: &CandidateEvalContext<'_>,
+    ) -> Result<Option<CandidateEvalOutcome>, SentinelError> {
+        if self.suspended_until_snapshot_sync {
+            return Ok(Some(CandidateEvalOutcome::SuspendedForReorgResync));
+        }
+        let mut local_warnings = Vec::new();
+        match self
+            .run_prefilter_and_tier_a(eval, &mut local_warnings)
+            .await?
+        {
+            Stage1GateOutcome::ProceedToStage2 => Ok(None),
+            Stage1GateOutcome::EarlyReturn(early) => Ok(Some(early)),
+        }
+    }
+
+    /// Executes Tier-B ONNX policy, `HotExitCache`, anti-bait verification, exact integer cost
+    /// optimization, and zero-custody dispatch using a precomputed Stage-2
+    /// [`CounterfactualSimResult`] (e.g., from an off-reactor
+    /// [`crate::simulator::OwnedCounterfactualSimSession`] batch evaluation).
+    ///
+    /// # Errors
+    ///
+    /// Returns typed [`SentinelError`] codes on policy, math, WAL, or transport failure.
+    pub async fn evaluate_candidate_tx_with_precomputed_sim(
+        &mut self,
+        eval: &CandidateEvalContext<'_>,
+        sim_result: CounterfactualSimResult,
+    ) -> Result<CandidateEvalOutcome, SentinelError> {
+        if self.suspended_until_snapshot_sync {
+            return Ok(CandidateEvalOutcome::SuspendedForReorgResync);
+        }
+        let mut local_warnings: Vec<SentinelWarning> = Vec::new();
+        if let Some(w) = self.watchlist.check_sync_warning() {
+            local_warnings.push(w);
+        }
+        self.finish_candidate_eval_after_stage2(eval, sim_result, local_warnings)
+            .await
+    }
+
     /// Executes the complete Stage-1 -> Tier-A -> Stage-2 `evm2` -> Tier-B (`INV-SENT-07`) ->
     /// `HotExitCache` + `GuardV2` -> Anti-Bait -> `hpm-kernel::protection_math` -> Zero-Custody
     /// Dispatch pipeline for a candidate transaction (`SPEC-14 §2–§4`).
@@ -1048,17 +1172,32 @@ impl SentinelEngine {
             return Ok(early);
         }
 
-        let sim_result = simulate_counterfactual_tx_with_pre_cache(
+        let sim_result = simulate_counterfactual_tx_warm_tls(
+            self.engine_id,
             &self.overlay,
-            eval.chain_sim.clone(),
+            &self.warm_canonical_arc,
+            eval.chain_sim.share(),
+            eval.position_key,
             &eval.tx_input,
             eval.probes,
             &self.policy.triggers,
             &self.pinned_codehashes,
             self.watchlist.all_watched_addresses(),
+            self.watchlist.revision(),
             self.sim_config,
             &mut self.pre_probe_cache,
+            &mut self.multi_pos_tx_cache,
         )?;
+        self.finish_candidate_eval_after_stage2(eval, sim_result, local_warnings)
+            .await
+    }
+
+    async fn finish_candidate_eval_after_stage2(
+        &mut self,
+        eval: &CandidateEvalContext<'_>,
+        sim_result: CounterfactualSimResult,
+        mut local_warnings: Vec<SentinelWarning>,
+    ) -> Result<CandidateEvalOutcome, SentinelError> {
         if sim_result.fired_triggers.is_empty() {
             return Ok(CandidateEvalOutcome::NoTriggerFired {
                 sim_result: Box::new(sim_result),
@@ -3115,7 +3254,7 @@ policy "protect" "onnx_e2e_shield" {{
                 ChainFeedEvent::CanonicalCommitted {
                     chain: Chain::Base,
                     blocks: vec![frame(h101), frame(h103)],
-                    diff: std::sync::Arc::new(hpm_exex_core::BundleDiffView::default()),
+                    diff: Arc::new(hpm_exex_core::BundleDiffView::default()),
                 },
                 Some(bad_reader),
                 None,
@@ -3132,7 +3271,7 @@ policy "protect" "onnx_e2e_shield" {{
                 ChainFeedEvent::CanonicalCommitted {
                     chain: Chain::Base,
                     blocks: vec![frame(h101), frame(h102), frame(h103)],
-                    diff: std::sync::Arc::new(hpm_exex_core::BundleDiffView::default()),
+                    diff: Arc::new(hpm_exex_core::BundleDiffView::default()),
                 },
                 Some(reader103),
                 None,
@@ -3833,5 +3972,106 @@ policy "protect" "onnx_e2e_shield" {{
         assert_eq!(req_7702.tier_a_meta[6], 5_000); // 2g/4g = 5000 bps
         assert!(req_7702.tier_a_meta[7] > req_1559.tier_a_meta[7]); // nonce 9 > nonce 7
         assert_eq!(req_7702.tier_a_meta[11], 1); // is_eip7702_delegated flag!
+    }
+
+    #[tokio::test]
+    async fn multi_position_warm_tls_and_owned_batch_match_cold_single_execution() {
+        let now_secs = 1_793_901_800;
+        let harness = build_drain_harness(now_secs);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut engine = build_drain_engine(
+            dir.path(),
+            &harness,
+            sample_policy("tier0_unsigned_webhook"),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        );
+
+        let mut position_keys = Vec::with_capacity(10);
+        for i in 1u8..=10 {
+            let key = B256::repeat_byte(i);
+            position_keys.push(key);
+            let mut plan = sample_hot_exit_plan(
+                key,
+                harness.holder,
+                harness.pool,
+                harness.token,
+                harness.header,
+            );
+            plan.custody_tier = engine.policy().custody_tier;
+            engine
+                .upsert_hot_exit_plan(plan)
+                .expect("upsert hot exit plan");
+        }
+        for (idx, &key) in position_keys.iter().enumerate() {
+            let mut eval =
+                build_drain_eval_ctx(&harness, ConfirmationTier::Tier0UnconfirmedMempool);
+            eval.position_key = key;
+            let outcome = engine
+                .evaluate_candidate_tx(&eval)
+                .await
+                .expect("eval position");
+            assert!(
+                matches!(
+                    outcome,
+                    CandidateEvalOutcome::DispatchedTier0Webhook { ref payload, .. }
+                        if payload.unwind_pct_bps == 10_000
+                ),
+                "position {idx} must dispatch Tier0 webhook, got {outcome:?}"
+            );
+        }
+
+        // Re-evaluating position #1 after cooldown MUST re-execute the EVM cleanly and dispatch.
+        let mut repeat_eval =
+            build_drain_eval_ctx(&harness, ConfirmationTier::Tier0UnconfirmedMempool);
+        repeat_eval.position_key = position_keys.first().copied().expect("first key");
+        repeat_eval.now_unix_secs = now_secs.saturating_add(601);
+        let repeat_outcome = engine
+            .evaluate_candidate_tx(&repeat_eval)
+            .await
+            .expect("repeat eval position 1");
+        assert!(
+            matches!(
+                repeat_outcome,
+                CandidateEvalOutcome::DispatchedTier0Webhook { ref payload, .. }
+                    if payload.unwind_pct_bps == 10_000
+            ),
+            "repeat eval must re-execute EVM cleanly, got {repeat_outcome:?}"
+        );
+        assert_eq!(engine.tier0_sink().emitted().len(), 11);
+
+        // Verify OwnedCounterfactualSimSession batch matches exact per-position results.
+        let canonical = engine
+            .shared_canonical_reader()
+            .expect("canonical reader when no L1/L2 overlays");
+        let watch_snapshot = engine.watch_snapshot();
+        let triggers = engine.policy().triggers;
+        let mut owned = crate::simulator::OwnedCounterfactualSimSession::new(
+            engine.overlay_pin(),
+            canonical,
+            repeat_eval.chain_sim.share(),
+        );
+        let items: Vec<crate::simulator::PositionProbeBatchItem<'_>> = position_keys
+            .iter()
+            .map(|&key| crate::simulator::PositionProbeBatchItem {
+                position_key: key,
+                probes: &harness.probes,
+                triggers: &triggers,
+            })
+            .collect();
+        let batch = owned
+            .simulate_counterfactual_tx_for_positions_with_snapshot(
+                &repeat_eval.tx_input,
+                &items,
+                &watch_snapshot,
+                engine.sim_config(),
+            )
+            .expect("owned multi-position batch");
+        assert_eq!(batch.positions.len(), 10);
+        for (pos_eval, &expected_key) in batch.positions.iter().zip(&position_keys) {
+            assert_eq!(pos_eval.position_key, expected_key);
+            assert!(pos_eval.delta_loss_base > U256::ZERO);
+            assert_ne!(pos_eval.fired_triggers.len(), 0);
+        }
     }
 }

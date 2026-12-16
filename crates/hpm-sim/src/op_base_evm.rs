@@ -16,6 +16,7 @@
     reason = "crate-private engine module uses pub(crate) to satisfy workspace unreachable_pub lint"
 )]
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use alloy_consensus::transaction::{Recovered, Transaction};
@@ -33,7 +34,7 @@ use evm2::interpreter::{GasTracker, Message};
 use evm2::precompiles::{
     BLS12_381_G1_MSM, BLS12_381_G2_MSM, BLS12_381_PAIRING, BN254_PAIR_ISTANBUL,
     MovePrecompileError, P256VERIFY, Precompile, PrecompileError, PrecompileHalt, PrecompileId,
-    PrecompileResult, Precompiles, bls12_381, bn254,
+    PrecompileMap, PrecompileResult, Precompiles, bls12_381, bn254,
 };
 use evm2::registry::{HandlerError, HandlerResult, TxRegistry, handler};
 use evm2::{BaseEvmConfigSelector, Evm, EvmFeatures, EvmTypesHost, SpecId};
@@ -682,16 +683,23 @@ pub(crate) fn cached_op_base_precompile_addresses(
     &[]
 }
 
-/// Builds the OP Stack / Base `evm2` transaction registry over L2-supported Ethereum types
-/// (`0`, `1`, `2`, `4`) using [`OpBaseTxHooks`].
-///
-/// EIP-4844 type-3 blob transactions are intentionally omitted: Base and Optimism L2 consensus
-/// envelopes reject blob transactions.
-#[must_use]
-pub(crate) fn op_base_tx_registry(
-    spec: OpBaseSpecId,
+const OP_BASE_TX_REGISTRY_CACHE_LEN: usize = 4;
+
+const fn op_base_tx_registry_bucket(base_spec: SpecId) -> usize {
+    if base_spec.enables(SpecId::PRAGUE) {
+        3
+    } else if base_spec.enables(SpecId::LONDON) {
+        2
+    } else if base_spec.enables(SpecId::BERLIN) {
+        1
+    } else {
+        0
+    }
+}
+
+fn build_op_base_tx_registry(
+    base_spec: SpecId,
 ) -> TxRegistry<OpBaseEvmTypes, TxResult<OpBaseEvmTypes>> {
-    let base_spec: SpecId = spec.into();
     let mut registry = TxRegistry::new().with_handler(
         0,
         OpBaseTx::as_legacy,
@@ -735,6 +743,27 @@ pub(crate) fn op_base_tx_registry(
     registry
 }
 
+/// Builds (or returns a cached `Arc`-shared) OP Stack / Base `evm2` transaction registry over
+/// L2-supported Ethereum types (`0`, `1`, `2`, `4`) using [`OpBaseTxHooks`].
+///
+/// EIP-4844 type-3 blob transactions are intentionally omitted: Base and Optimism L2 consensus
+/// envelopes reject blob transactions.
+#[must_use]
+pub(crate) fn op_base_tx_registry(
+    spec: OpBaseSpecId,
+) -> TxRegistry<OpBaseEvmTypes, TxResult<OpBaseEvmTypes>> {
+    static CACHE: [OnceLock<TxRegistry<OpBaseEvmTypes, TxResult<OpBaseEvmTypes>>>;
+        OP_BASE_TX_REGISTRY_CACHE_LEN] = [const { OnceLock::new() }; OP_BASE_TX_REGISTRY_CACHE_LEN];
+    let base_spec: SpecId = spec.into();
+    let bucket = op_base_tx_registry_bucket(base_spec);
+    if let Some(slot) = CACHE.get(bucket) {
+        return slot
+            .get_or_init(|| build_op_base_tx_registry(base_spec))
+            .clone();
+    }
+    build_op_base_tx_registry(base_spec)
+}
+
 /// Builds a zero-fee static view transaction for `Evm::call_tx` without dummy EIP-1559 signing.
 #[must_use]
 pub(crate) fn build_op_base_view_tx(
@@ -770,8 +799,152 @@ pub(crate) struct OpBasePrecompileProvider {
     is_base_mainnet: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpBaseChainFlavor {
+    Optimism,
+    BaseMainnet,
+}
+
+impl OpBaseChainFlavor {
+    const fn is_base_mainnet(self) -> bool {
+        matches!(self, Self::BaseMainnet)
+    }
+
+    const fn slot_offset(self) -> usize {
+        match self {
+            Self::Optimism => 0,
+            Self::BaseMainnet => 1,
+        }
+    }
+}
+
+fn build_op_base_precompile_map(
+    spec: OpBaseSpecId,
+    flavor: OpBaseChainFlavor,
+) -> PrecompileMap<OpBaseEvmTypes> {
+    let is_base_mainnet = flavor.is_base_mainnet();
+    let upgrade = spec.upgrade();
+    let base_spec: SpecId = spec.into();
+    let mut inner = Precompiles::<OpBaseEvmTypes>::base(base_spec);
+    let map = inner.as_map_mut();
+
+    // Fjord..=Jovian: RIP-7212 secp256r1 P256VERIFY at 3450 gas.
+    // Azul+ inherits SpecId::OSAKA which already installs P256VERIFY_OSAKA (6900 gas) and
+    // MODEXP_OSAKA.
+    if upgrade.is_enabled_in(BaseUpgradeId::Fjord) && !upgrade.is_enabled_in(BaseUpgradeId::Azul) {
+        map.insert(P256VERIFY::<OpBaseEvmTypes>());
+    }
+
+    // Granite..=Isthmus vs Jovian+: BN254 pairing input size caps.
+    let bn254_addr = BN254_PAIR_ISTANBUL::<OpBaseEvmTypes>().address();
+    if upgrade.is_enabled_in(BaseUpgradeId::Jovian) {
+        map.insert(Precompile::new(
+            bn254_addr,
+            PrecompileId::Bn254Pairing,
+            run_bn254_pair_jovian,
+        ));
+    } else if upgrade.is_enabled_in(BaseUpgradeId::Granite) {
+        map.insert(Precompile::new(
+            bn254_addr,
+            PrecompileId::Bn254Pairing,
+            run_bn254_pair_granite,
+        ));
+    }
+
+    // Isthmus vs Jovian+: BLS12-381 G1 MSM, G2 MSM, and pairing input size caps.
+    let g1_msm_addr = BLS12_381_G1_MSM::<OpBaseEvmTypes>().address();
+    let g2_msm_addr = BLS12_381_G2_MSM::<OpBaseEvmTypes>().address();
+    let pairing_addr = BLS12_381_PAIRING::<OpBaseEvmTypes>().address();
+    if upgrade.is_enabled_in(BaseUpgradeId::Jovian) {
+        map.insert(Precompile::new(
+            g1_msm_addr,
+            PrecompileId::Bls12G1Msm,
+            run_bls_g1_msm_jovian,
+        ));
+        map.insert(Precompile::new(
+            g2_msm_addr,
+            PrecompileId::Bls12G2Msm,
+            run_bls_g2_msm_jovian,
+        ));
+        map.insert(Precompile::new(
+            pairing_addr,
+            PrecompileId::Bls12Pairing,
+            run_bls_pairing_jovian,
+        ));
+    } else if upgrade.is_enabled_in(BaseUpgradeId::Isthmus) {
+        map.insert(Precompile::new(
+            g1_msm_addr,
+            PrecompileId::Bls12G1Msm,
+            run_bls_g1_msm_isthmus,
+        ));
+        map.insert(Precompile::new(
+            g2_msm_addr,
+            PrecompileId::Bls12G2Msm,
+            run_bls_g2_msm_isthmus,
+        ));
+        map.insert(Precompile::new(
+            pairing_addr,
+            PrecompileId::Bls12Pairing,
+            run_bls_pairing_isthmus,
+        ));
+    }
+
+    // Base Mainnet >= Beryl: register static native registry/factory addresses so EIP-2929
+    // prewarming matches Base's PrecompilesMap and any call cleanly triggers the quarantined
+    // B20 fallback engine.
+    if is_base_mainnet && upgrade.is_enabled_in(BaseUpgradeId::Beryl) {
+        map.insert(Precompile::new(
+            BASE_B20_FACTORY,
+            PrecompileId::custom("base:b20_factory"),
+            trigger_b20_fallback,
+        ));
+        map.insert(Precompile::new(
+            BASE_ACTIVATION_REGISTRY,
+            PrecompileId::custom("base:activation_registry"),
+            trigger_b20_fallback,
+        ));
+        map.insert(Precompile::new(
+            BASE_POLICY_REGISTRY,
+            PrecompileId::custom("base:policy_registry"),
+            trigger_b20_fallback,
+        ));
+    }
+    if is_base_mainnet && upgrade.is_enabled_in(BaseUpgradeId::Cobalt) {
+        map.insert(Precompile::new(
+            BASE_NONCE_MANAGER,
+            PrecompileId::custom("base:nonce_manager"),
+            trigger_b20_fallback,
+        ));
+        map.insert(Precompile::new(
+            BASE_TX_CONTEXT,
+            PrecompileId::custom("base:tx_context"),
+            trigger_b20_fallback,
+        ));
+    }
+
+    core::mem::take(map)
+}
+
+fn cached_op_base_precompile_map(
+    spec: OpBaseSpecId,
+    flavor: OpBaseChainFlavor,
+) -> Option<&'static PrecompileMap<OpBaseEvmTypes>> {
+    static CACHE: [OnceLock<PrecompileMap<OpBaseEvmTypes>>; OP_BASE_PRECOMPILE_CACHE_LEN] =
+        [const { OnceLock::new() }; OP_BASE_PRECOMPILE_CACHE_LEN];
+    let idx = spec
+        .upgrade()
+        .index()
+        .saturating_mul(2)
+        .saturating_add(flavor.slot_offset());
+    CACHE
+        .get(idx)
+        .map(|slot| slot.get_or_init(|| build_op_base_precompile_map(spec, flavor)))
+}
+
 impl OpBasePrecompileProvider {
-    /// Builds the exact OP Stack / Base precompile table for `(spec, is_base_mainnet)`.
+    /// Builds the exact OP Stack / Base precompile table for `(spec, is_base_mainnet)`,
+    /// borrowing a statically cached [`PrecompileMap`] via `Cow::Borrowed` with zero per-session
+    /// heap allocations.
     #[must_use]
     #[expect(
         clippy::fn_params_excessive_bools,
@@ -779,106 +952,15 @@ impl OpBasePrecompileProvider {
     )]
     pub(crate) fn new(spec: OpBaseSpecId, is_base_mainnet: bool) -> Self {
         let upgrade = spec.upgrade();
-        let base_spec: SpecId = spec.into();
-        let mut inner = Precompiles::<OpBaseEvmTypes>::base(base_spec);
-        let map = inner.as_map_mut();
-
-        // Fjord..=Jovian: RIP-7212 secp256r1 P256VERIFY at 3450 gas.
-        // Azul+ inherits SpecId::OSAKA which already installs P256VERIFY_OSAKA (6900 gas) and
-        // MODEXP_OSAKA.
-        if upgrade.is_enabled_in(BaseUpgradeId::Fjord)
-            && !upgrade.is_enabled_in(BaseUpgradeId::Azul)
-        {
-            map.insert(P256VERIFY::<OpBaseEvmTypes>());
-        }
-
-        // Granite..=Isthmus vs Jovian+: BN254 pairing input size caps.
-        let bn254_addr = BN254_PAIR_ISTANBUL::<OpBaseEvmTypes>().address();
-        if upgrade.is_enabled_in(BaseUpgradeId::Jovian) {
-            map.insert(Precompile::new(
-                bn254_addr,
-                PrecompileId::Bn254Pairing,
-                run_bn254_pair_jovian,
-            ));
-        } else if upgrade.is_enabled_in(BaseUpgradeId::Granite) {
-            map.insert(Precompile::new(
-                bn254_addr,
-                PrecompileId::Bn254Pairing,
-                run_bn254_pair_granite,
-            ));
-        }
-
-        // Isthmus vs Jovian+: BLS12-381 G1 MSM, G2 MSM, and pairing input size caps.
-        let g1_msm_addr = BLS12_381_G1_MSM::<OpBaseEvmTypes>().address();
-        let g2_msm_addr = BLS12_381_G2_MSM::<OpBaseEvmTypes>().address();
-        let pairing_addr = BLS12_381_PAIRING::<OpBaseEvmTypes>().address();
-        if upgrade.is_enabled_in(BaseUpgradeId::Jovian) {
-            map.insert(Precompile::new(
-                g1_msm_addr,
-                PrecompileId::Bls12G1Msm,
-                run_bls_g1_msm_jovian,
-            ));
-            map.insert(Precompile::new(
-                g2_msm_addr,
-                PrecompileId::Bls12G2Msm,
-                run_bls_g2_msm_jovian,
-            ));
-            map.insert(Precompile::new(
-                pairing_addr,
-                PrecompileId::Bls12Pairing,
-                run_bls_pairing_jovian,
-            ));
-        } else if upgrade.is_enabled_in(BaseUpgradeId::Isthmus) {
-            map.insert(Precompile::new(
-                g1_msm_addr,
-                PrecompileId::Bls12G1Msm,
-                run_bls_g1_msm_isthmus,
-            ));
-            map.insert(Precompile::new(
-                g2_msm_addr,
-                PrecompileId::Bls12G2Msm,
-                run_bls_g2_msm_isthmus,
-            ));
-            map.insert(Precompile::new(
-                pairing_addr,
-                PrecompileId::Bls12Pairing,
-                run_bls_pairing_isthmus,
-            ));
-        }
-
-        // Base Mainnet >= Beryl: register static native registry/factory addresses so EIP-2929
-        // prewarming matches Base's PrecompilesMap and any call cleanly triggers the quarantined
-        // B20 fallback engine.
-        if is_base_mainnet && upgrade.is_enabled_in(BaseUpgradeId::Beryl) {
-            map.insert(Precompile::new(
-                BASE_B20_FACTORY,
-                PrecompileId::custom("base:b20_factory"),
-                trigger_b20_fallback,
-            ));
-            map.insert(Precompile::new(
-                BASE_ACTIVATION_REGISTRY,
-                PrecompileId::custom("base:activation_registry"),
-                trigger_b20_fallback,
-            ));
-            map.insert(Precompile::new(
-                BASE_POLICY_REGISTRY,
-                PrecompileId::custom("base:policy_registry"),
-                trigger_b20_fallback,
-            ));
-        }
-        if is_base_mainnet && upgrade.is_enabled_in(BaseUpgradeId::Cobalt) {
-            map.insert(Precompile::new(
-                BASE_NONCE_MANAGER,
-                PrecompileId::custom("base:nonce_manager"),
-                trigger_b20_fallback,
-            ));
-            map.insert(Precompile::new(
-                BASE_TX_CONTEXT,
-                PrecompileId::custom("base:tx_context"),
-                trigger_b20_fallback,
-            ));
-        }
-
+        let flavor = if is_base_mainnet {
+            OpBaseChainFlavor::BaseMainnet
+        } else {
+            OpBaseChainFlavor::Optimism
+        };
+        let inner = cached_op_base_precompile_map(spec, flavor).map_or_else(
+            || Precompiles::new(Cow::Owned(build_op_base_precompile_map(spec, flavor))),
+            |static_map| Precompiles::new(Cow::Borrowed(static_map)),
+        );
         Self {
             inner,
             upgrade,

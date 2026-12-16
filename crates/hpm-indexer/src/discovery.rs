@@ -655,10 +655,20 @@ pub(crate) async fn scan_wallet_log_footprint(
     }
 
     // Deduplicate logs across overlapping topic scans by (block, tx_idx, log_idx).
-    // Drop removed or pending/unmined logs missing block/tx/log indices instead of defaulting to 0.
+    // Dispatch independent topic batches concurrently (bounded by client-wide RPC semaphore)
+    // instead of sequentially.
     let mut deduped: BTreeMap<(u64, u64, u64), Log> = BTreeMap::new();
-    for scan in &scan_batches {
-        let logs = client.get_logs_adaptive(scan).await?;
+    let scan_results = run_bounded_indexed(
+        4,
+        scan_batches.into_iter().map(|scan| async move {
+            client
+                .get_logs_adaptive(&scan)
+                .await
+                .map_err(IndexerError::Rpc)
+        }),
+    )
+    .await?;
+    for logs in scan_results {
         for log in logs {
             if log.removed {
                 continue;
@@ -675,11 +685,11 @@ pub(crate) async fn scan_wallet_log_footprint(
     client.verify_header_canonical(&bounds.pin_header).await?;
 
     // Resolve concrete ERC-4626 underlying `asset()` addresses AND concrete DEX pool token pairs
-    // (`token0`/`token1` / Curve `coins`) via EIP-1898-pinned Multicall3 so neither ERC-4626 nor
-    // DEX swap legs EVER use wildcard token matching (`R3-M6` / `R4-M3`).
-    let erc4626_assets =
-        resolve_erc4626_underlying_assets(client, &bounds.pin_header, &deduped).await?;
-    let swap_tokens = resolve_dex_swap_tokens(client, &bounds.pin_header, deduped.values()).await?;
+    // (`token0`/`token1` / Curve `coins`) concurrently via EIP-1898-pinned Multicall3 (`R3-M6` / `R4-M3`).
+    let (erc4626_assets, swap_tokens) = tokio::try_join!(
+        resolve_erc4626_underlying_assets(client, &bounds.pin_header, &deduped),
+        resolve_dex_swap_tokens(client, &bounds.pin_header, deduped.values()),
+    )?;
 
     // Persist resumable watermark in redb when store is provided.
     if let Some(st) = store {
@@ -2301,13 +2311,26 @@ async fn fetch_corroborating_counterparty_swaps(
         }
     }
 
+    let lookup_results = run_bounded_indexed(
+        8,
+        lookups
+            .into_iter()
+            .map(|((blk, cp), wanted_txs)| async move {
+                let mut req = LogScanRequest::new(chain, blk, blk);
+                req.initial_chunk_size = 1;
+                req.addresses = vec![cp];
+                req.topics[0] = Some(all_dex_swap_topic0s());
+                let logs = client
+                    .get_logs_adaptive(&req)
+                    .await
+                    .map_err(IndexerError::Rpc)?;
+                Ok((blk, wanted_txs, logs))
+            }),
+    )
+    .await?;
+
     let mut matched_logs: Vec<(TxLogKey, Log)> = Vec::new();
-    for ((blk, cp), wanted_txs) in lookups {
-        let mut req = LogScanRequest::new(chain, blk, blk);
-        req.initial_chunk_size = 1;
-        req.addresses = vec![cp];
-        req.topics[0] = Some(all_dex_swap_topic0s());
-        let logs = client.get_logs_adaptive(&req).await?;
+    for (blk, wanted_txs, logs) in lookup_results {
         for log in logs {
             if log.removed {
                 continue;
@@ -3137,6 +3160,43 @@ fn extract_aave_v4_legs(
             },
         );
     }
+}
+
+async fn run_bounded_indexed<F, T>(
+    concurrency: usize,
+    futures: impl IntoIterator<Item = F>,
+) -> Result<Vec<T>, IndexerError>
+where
+    F: Future<Output = Result<T, IndexerError>>,
+{
+    let limit = concurrency.max(1);
+    let mut queued = futures.into_iter().enumerate();
+    let mut active: Vec<(usize, std::pin::Pin<Box<F>>)> = queued
+        .by_ref()
+        .take(limit)
+        .map(|(idx, fut)| (idx, Box::pin(fut)))
+        .collect();
+    let mut completed: Vec<(usize, T)> = Vec::new();
+
+    while !active.is_empty() {
+        let (pos, res) = std::future::poll_fn(|cx| {
+            for (pos, (_, fut)) in active.iter_mut().enumerate() {
+                if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
+                    return std::task::Poll::Ready((pos, res));
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        let (idx, _) = active.swap_remove(pos);
+        completed.push((idx, res?));
+        if let Some((next_idx, next_fut)) = queued.next() {
+            active.push((next_idx, Box::pin(next_fut)));
+        }
+    }
+
+    completed.sort_unstable_by_key(|(idx, _)| *idx);
+    Ok(completed.into_iter().map(|(_, val)| val).collect())
 }
 
 #[cfg(test)]

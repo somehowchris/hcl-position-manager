@@ -798,31 +798,37 @@ impl ExtractionWatchSets {
             return self.addr_flags.get(&addr).copied().unwrap_or(0);
         }
         let mut flags: u16 = 0;
-        if self.watched_pools.contains(&addr) {
+        if !self.watched_pools.is_empty() && self.watched_pools.contains(&addr) {
             flags |= WATCH_POOL;
         }
-        if self.transient_singletons.contains(&addr) {
+        if !self.transient_singletons.is_empty() && self.transient_singletons.contains(&addr) {
             flags |= WATCH_SINGLETON;
         }
-        if self.watched_protocols_and_proxies.contains(&addr) {
+        if !self.watched_protocols_and_proxies.is_empty()
+            && self.watched_protocols_and_proxies.contains(&addr)
+        {
             flags |= WATCH_PROTOCOL_OR_PROXY;
         }
-        if self.watched_beacons.contains_key(&addr) {
+        if !self.watched_beacons.is_empty() && self.watched_beacons.contains_key(&addr) {
             flags |= WATCH_BEACON;
         }
-        if self.watched_unitrollers.contains(&addr) {
+        if !self.watched_unitrollers.is_empty() && self.watched_unitrollers.contains(&addr) {
             flags |= WATCH_UNITROLLER;
         }
-        if self.watched_oracles.contains(&addr) {
+        if !self.watched_oracles.is_empty() && self.watched_oracles.contains(&addr) {
             flags |= WATCH_ORACLE;
         }
-        if self.watched_bridges.contains(&addr) {
+        if !self.watched_bridges.is_empty() && self.watched_bridges.contains(&addr) {
             flags |= WATCH_BRIDGE;
         }
-        if self.watched_custody_accounts.contains(&addr) {
+        if !self.watched_custody_accounts.is_empty()
+            && self.watched_custody_accounts.contains(&addr)
+        {
             flags |= WATCH_CUSTODY;
         }
-        if self.watched_morpho_singletons.contains(&addr) {
+        if !self.watched_morpho_singletons.is_empty()
+            && self.watched_morpho_singletons.contains(&addr)
+        {
             flags |= WATCH_MORPHO_SINGLETON;
         }
         flags
@@ -1121,7 +1127,6 @@ impl ThreeChannelExtractor {
         let block_hash_bytes = B256Bytes::from(frame.header.hash);
 
         // === Channel 1: Committed Receipt Event Logs (arbitrary depth, zero re-exec) ===
-        let mut logged_addresses: HashSet<Address> = HashSet::new();
         let mut logged_by_addr_txs: HashMap<Address, SmallVec<[u32; 4]>> = HashMap::new();
         let mut factory_logged_txs: HashSet<u32> = HashSet::new();
         let mut bridge_logged_txs: HashSet<u32> = HashSet::new();
@@ -1131,7 +1136,6 @@ impl ThreeChannelExtractor {
             if log.block_number != block_number {
                 continue;
             }
-            logged_addresses.insert(log.address);
             let tx_list = logged_by_addr_txs.entry(log.address).or_default();
             if !tx_list.contains(&log.tx_index) {
                 tx_list.push(log.tx_index);
@@ -1177,8 +1181,6 @@ impl ThreeChannelExtractor {
             }
         }
 
-        let mut silent_mutated_set: HashSet<Address> = HashSet::new();
-
         for slot_diff in &diff.storage_diffs {
             if slot_diff.prev_value == slot_diff.next_value {
                 continue;
@@ -1192,24 +1194,35 @@ impl ThreeChannelExtractor {
                     .push(*slot_diff);
             }
 
-            let silent =
-                logged_addresses.is_empty() || !logged_addresses.contains(&slot_diff.address);
-            if silent && (addr_flags & WATCH_ANY_SECURITY_MASK) != 0 {
-                silent_mutated_set.insert(slot_diff.address);
+            let silent = logged_by_addr_txs.is_empty()
+                || !logged_by_addr_txs.contains_key(&slot_diff.address);
+            if silent
+                && (addr_flags & WATCH_ANY_SECURITY_MASK) != 0
+                && out.ch2.silent_watched_mutations.last() != Some(&slot_diff.address)
+            {
+                out.ch2.silent_watched_mutations.push(slot_diff.address);
             }
 
-            let is_watched_safe = (addr_flags & WATCH_CUSTODY) != 0;
-            let is_watched_unitroller = (addr_flags & WATCH_UNITROLLER) != 0;
-            let proxy_kind = if slot_diff.slot == EIP1967_IMPL_SLOT_U256 {
+            // Fast-reject ordinary low storage slots (0..2^192) before comparing against the
+            // 5 keccak256-derived EIP-1967 / Safe / Unitroller slots.
+            let slot_high_limb = slot_diff.slot.as_limbs()[3];
+            let proxy_kind = if slot_high_limb == 0 {
+                if (addr_flags & WATCH_CUSTODY) != 0 && slot_diff.slot == SAFE_MASTERCOPY_SLOT_U256
+                {
+                    Some(ProxySlotMutationKind::SafeMasterCopy)
+                } else {
+                    None
+                }
+            } else if slot_diff.slot == EIP1967_IMPL_SLOT_U256 {
                 Some(ProxySlotMutationKind::Eip1967Impl)
             } else if slot_diff.slot == EIP1967_ADMIN_SLOT_U256 {
                 Some(ProxySlotMutationKind::Eip1967Admin)
             } else if slot_diff.slot == EIP1967_BEACON_SLOT_U256 {
                 Some(ProxySlotMutationKind::Eip1967Beacon)
-            } else if is_watched_unitroller && slot_diff.slot == UNITROLLER_IMPL_SLOT_U256 {
+            } else if (addr_flags & WATCH_UNITROLLER) != 0
+                && slot_diff.slot == UNITROLLER_IMPL_SLOT_U256
+            {
                 Some(ProxySlotMutationKind::CompoundUnitrollerImpl)
-            } else if is_watched_safe && slot_diff.slot == SAFE_MASTERCOPY_SLOT_U256 {
-                Some(ProxySlotMutationKind::SafeMasterCopy)
             } else if slot_diff.slot == SAFE_GUARD_SLOT_U256 {
                 Some(ProxySlotMutationKind::SafeGuard)
             } else if slot_diff.slot == SAFE_FALLBACK_SLOT_U256 {
@@ -1348,9 +1361,9 @@ impl ThreeChannelExtractor {
             }
         }
 
-        if !silent_mutated_set.is_empty() {
-            out.ch2.silent_watched_mutations = silent_mutated_set.into_iter().collect();
+        if out.ch2.silent_watched_mutations.len() > 1 {
             out.ch2.silent_watched_mutations.sort_unstable();
+            out.ch2.silent_watched_mutations.dedup();
         }
 
         // Fast path: when no committed transactions are attached, Channel-3 scheduling is empty.
@@ -1599,20 +1612,26 @@ impl ThreeChannelExtractor {
                         continue;
                     }
 
-                    let elapsed_ms =
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    if elapsed_ms >= self.max_ch3_time_budget_ms && replayed_count > 0 {
-                        let newly_trimmed =
-                            replayable_admitted_count.saturating_sub(replayed_count);
-                        out.ch3_trimmed_count = out.ch3_trimmed_count.saturating_add(newly_trimmed);
-                        out.warnings
-                            .push(ExExIndexerWarning::SelectiveTraceBudgetTrimmed {
-                                block_number,
-                                total_candidates,
-                                admitted: replayed_count,
-                                trimmed: out.ch3_trimmed_count,
-                            });
-                        break;
+                    if replayed_count > 0
+                        && (self.max_ch3_time_budget_ms == 0
+                            || replayed_count.trailing_zeros() >= 2)
+                    {
+                        let elapsed_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        if elapsed_ms >= self.max_ch3_time_budget_ms {
+                            let newly_trimmed =
+                                replayable_admitted_count.saturating_sub(replayed_count);
+                            out.ch3_trimmed_count =
+                                out.ch3_trimmed_count.saturating_add(newly_trimmed);
+                            out.warnings
+                                .push(ExExIndexerWarning::SelectiveTraceBudgetTrimmed {
+                                    block_number,
+                                    total_candidates,
+                                    admitted: replayed_count,
+                                    trimmed: out.ch3_trimmed_count,
+                                });
+                            break;
+                        }
                     }
 
                     if let Some(&cand_idx) = admitted_by_tx_index.get(&tx.tx_index) {

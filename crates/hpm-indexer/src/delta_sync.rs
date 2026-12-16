@@ -109,6 +109,13 @@ pub async fn hydrate_discovered_route_pools(
 /// Default maximum reorg rollback search depth (`SPEC-06 §3.5`: 128 unfinalized blocks).
 pub const DEFAULT_MAX_REORG_DEPTH: u64 = 128;
 
+/// Default block interval between crash-atomic `.rkyv` disk checkpoints during RPC delta sync.
+///
+/// Every block still commits atomically to `RedbJournal` immediately, and startup/reopen
+/// reconciles any ahead-of-snapshot journal deltas seamlessly. Always clamped strictly below the
+/// journal retention depth so journal pruning never overtakes the oldest required replay base.
+pub const DEFAULT_SNAPSHOT_CHECKPOINT_CADENCE_BLOCKS: u64 = 32;
+
 /// Maximum concurrent `eth_getBlockByNumber` RPC requests issued per batch when fetching a
 /// contiguous header range in [`DeltaSyncEngine`].
 const HEADER_FETCH_CONCURRENCY: usize = 8;
@@ -126,6 +133,12 @@ pub enum NonLogRefreshMode {
     /// for Balancer pools, or SY token address for Pendle markets) emitted at least one canonical
     /// log (of any event topic) in the current block.
     TouchedByLogsOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiskCheckpointMode {
+    WriteNow,
+    Defer,
 }
 
 /// Configuration for [`DeltaSyncEngine`].
@@ -287,6 +300,7 @@ pub struct DeltaSyncEngine<'a> {
     pendle_router_addr: Option<Address>,
     verified_venues: Vec<crate::pool_discovery::ComposedDiscoveryVenue>,
     allowlisted_v4_hooks: Vec<Address>,
+    snapshot_checkpoint_cadence_blocks: u64,
 }
 
 impl<'a> DeltaSyncEngine<'a> {
@@ -307,7 +321,17 @@ impl<'a> DeltaSyncEngine<'a> {
             pendle_router_addr: None,
             verified_venues: Vec::new(),
             allowlisted_v4_hooks: Vec::new(),
+            snapshot_checkpoint_cadence_blocks: DEFAULT_SNAPSHOT_CHECKPOINT_CADENCE_BLOCKS,
         }
+    }
+
+    /// Configures how frequently crash-atomic `.rkyv` snapshot files are written to disk during
+    /// forward block sync (`1` = every block; default `32`). Structural factory admissions and
+    /// reorg rollbacks always force an immediate disk checkpoint regardless of cadence.
+    #[must_use]
+    pub const fn with_snapshot_checkpoint_cadence_blocks(mut self, cadence: u64) -> Self {
+        self.snapshot_checkpoint_cadence_blocks = cadence;
+        self
     }
 
     /// Configures how non-log pools (`CurveNg`, `Balancer`, `Pendle`, `ERC-4626`) are refreshed
@@ -448,12 +472,32 @@ impl<'a> DeltaSyncEngine<'a> {
         let mut auxiliary_pool_updates: usize = 0;
         let mut factory_pool_creations: Vec<PersistedFactoryCreation> = Vec::new();
         let mut last_snapshot_path: Option<PathBuf> = None;
+        let max_safe_cadence = self.config.max_reorg_depth.clamp(1, 64);
+        let cadence = self
+            .snapshot_checkpoint_cadence_blocks
+            .clamp(1, max_safe_cadence);
+        let has_disk_base = self.store.latest_snapshot_path(chain).is_file();
+        let mut last_disk_checkpoint_block = if has_disk_base {
+            Some(working.header.block_number)
+        } else {
+            None
+        };
 
         for (idx, hdr) in headers.iter().enumerate() {
             let block_logs = logs_by_block
                 .get(&hdr.block_number)
                 .map_or(&[][..], Vec::as_slice);
             let block_log_count = block_logs.len();
+            let blocks_since_disk = last_disk_checkpoint_block
+                .map_or(u64::MAX, |prev| hdr.block_number.saturating_sub(prev));
+            let checkpoint_mode = if cadence <= 1
+                || hdr.block_number.rem_euclid(cadence) == 0
+                || blocks_since_disk >= cadence
+            {
+                DiskCheckpointMode::WriteNow
+            } else {
+                DiskCheckpointMode::Defer
+            };
             let (counts, block_creations, new_watch_addrs, snap_path) = self
                 .apply_and_journal_single_block(
                     chain,
@@ -463,6 +507,7 @@ impl<'a> DeltaSyncEngine<'a> {
                     block_logs,
                     &factory_watch,
                     &mut refresh_meta,
+                    checkpoint_mode,
                 )
                 .await?;
             blocks_applied = blocks_applied.saturating_add(1);
@@ -471,7 +516,10 @@ impl<'a> DeltaSyncEngine<'a> {
             clmm_updates = clmm_updates.saturating_add(counts.clmm);
             auxiliary_pool_updates = auxiliary_pool_updates.saturating_add(counts.auxiliary);
             factory_pool_creations.extend(block_creations);
-            last_snapshot_path = Some(snap_path);
+            if let Some(path) = snap_path {
+                last_disk_checkpoint_block = Some(hdr.block_number);
+                last_snapshot_path = Some(path);
+            }
 
             if !new_watch_addrs.is_empty() {
                 // Rebuild O(1) pool address lookup immediately so subsequent blocks in this
@@ -623,21 +671,31 @@ impl<'a> DeltaSyncEngine<'a> {
                     // the `delta_sync_topic0s()` filter for purely log-reconstructible addresses.
                     let non_log_addrs = lookup.non_log_emitter_addresses();
                     let log_only_addrs = lookup.log_only_watched_addresses();
-                    let mut combined = Vec::new();
-                    if !log_only_addrs.is_empty() {
-                        let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
-                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                        scan_req.addresses = log_only_addrs;
-                        scan_req.topics[0] = Some(delta_sync_topic0s());
-                        combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
-                    }
-                    if !non_log_addrs.is_empty() {
-                        let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
-                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                        scan_req.addresses = non_log_addrs;
-                        scan_req.topics[0] = None;
-                        combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
-                    }
+                    let log_only_fut = async {
+                        if log_only_addrs.is_empty() {
+                            Ok(Vec::new())
+                        } else {
+                            let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
+                            scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                            scan_req.addresses = log_only_addrs;
+                            scan_req.topics[0] = Some(delta_sync_topic0s());
+                            self.client.get_logs_adaptive(&scan_req).await
+                        }
+                    };
+                    let non_log_fut = async {
+                        if non_log_addrs.is_empty() {
+                            Ok(Vec::new())
+                        } else {
+                            let mut scan_req = LogScanRequest::new(chain, from_block, target_block);
+                            scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                            scan_req.addresses = non_log_addrs;
+                            scan_req.topics[0] = None;
+                            self.client.get_logs_adaptive(&scan_req).await
+                        }
+                    };
+                    let (mut combined, mut non_log_logs) =
+                        tokio::try_join!(log_only_fut, non_log_fut)?;
+                    combined.append(&mut non_log_logs);
                     combined
                 }
             };
@@ -877,12 +935,13 @@ impl<'a> DeltaSyncEngine<'a> {
         logs: &[Log],
         factory_watch: &FactoryWatch,
         refresh_meta: &mut HashMap<Address, PoolRefreshMeta>,
+        checkpoint_mode: DiskCheckpointMode,
     ) -> Result<
         (
             BlockApplyCounts,
             Vec<PersistedFactoryCreation>,
             Vec<Address>,
-            PathBuf,
+            Option<PathBuf>,
         ),
         IndexerError,
     > {
@@ -1033,7 +1092,13 @@ impl<'a> DeltaSyncEngine<'a> {
             &live_hyd.unhydrated_factories,
             &factory_watch.factories,
         )?;
-        let snap_path = self.store.write_snapshot_files(chain, working)?;
+        let snap_path = if matches!(checkpoint_mode, DiskCheckpointMode::WriteNow)
+            || !live_hyd.hydrated_seeds.is_empty()
+        {
+            Some(self.store.write_snapshot_files(chain, working)?)
+        } else {
+            None
+        };
         let _ = self.store.cache_block_header(header);
 
         Ok((
@@ -1044,6 +1109,10 @@ impl<'a> DeltaSyncEngine<'a> {
         ))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fetches logs for newly created pools in parallel topic/unfiltered batches and verifies canonical block hashes"
+    )]
     async fn fetch_and_merge_new_pool_logs(
         &self,
         chain: Chain,
@@ -1079,23 +1148,38 @@ impl<'a> DeltaSyncEngine<'a> {
                         log_only_addrs.push(addr);
                     }
                 }
-                let mut combined = Vec::new();
-                if !log_only_addrs.is_empty() {
-                    let mut scan_req =
-                        LogScanRequest::new(chain, first_hdr.block_number, last_hdr.block_number);
-                    scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                    scan_req.addresses = log_only_addrs;
-                    scan_req.topics[0] = Some(delta_sync_topic0s());
-                    combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
-                }
-                if !non_log_addrs.is_empty() {
-                    let mut scan_req =
-                        LogScanRequest::new(chain, first_hdr.block_number, last_hdr.block_number);
-                    scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
-                    scan_req.addresses = non_log_addrs;
-                    scan_req.topics[0] = None;
-                    combined.extend(self.client.get_logs_adaptive(&scan_req).await?);
-                }
+                let log_only_fut = async {
+                    if log_only_addrs.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        let mut scan_req = LogScanRequest::new(
+                            chain,
+                            first_hdr.block_number,
+                            last_hdr.block_number,
+                        );
+                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                        scan_req.addresses = log_only_addrs;
+                        scan_req.topics[0] = Some(delta_sync_topic0s());
+                        self.client.get_logs_adaptive(&scan_req).await
+                    }
+                };
+                let non_log_fut = async {
+                    if non_log_addrs.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        let mut scan_req = LogScanRequest::new(
+                            chain,
+                            first_hdr.block_number,
+                            last_hdr.block_number,
+                        );
+                        scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
+                        scan_req.addresses = non_log_addrs;
+                        scan_req.topics[0] = None;
+                        self.client.get_logs_adaptive(&scan_req).await
+                    }
+                };
+                let (mut combined, mut non_log_logs) = tokio::try_join!(log_only_fut, non_log_fut)?;
+                combined.append(&mut non_log_logs);
                 combined
             }
         };

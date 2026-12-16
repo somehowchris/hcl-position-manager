@@ -395,6 +395,7 @@ pub(super) fn execute_calls_on_overlay(
     calls: &[ConcreteCall],
     replay_opts: ReplayOptions,
     balance_range: Option<(&Range<usize>, &[TrackedBalanceQuery])>,
+    pre_erc20: &BTreeMap<TrackedBalanceQuery, U256>,
 ) -> Result<ExecutedBundle, SimError> {
     if balance_range.is_some_and(|(range, _)| range.is_empty() || range.end > calls.len()) {
         return Err(SimError::InvalidTxEnv(
@@ -409,7 +410,23 @@ pub(super) fn execute_calls_on_overlay(
         if let Some((range, queries)) = balance_range
             && index == range.start
         {
-            pre_range = Some(observe_erc20_balances(session, queries)?);
+            // When the measured range starts at tx 0, Step 2 already observed pre-execution
+            // balances (backed by `L0ObservationCache`), so reuse them without duplicate views.
+            let reused = if range.start == 0 && queries.iter().all(|q| pre_erc20.contains_key(q)) {
+                let mut map = BTreeMap::new();
+                for &q in queries {
+                    if let Some(&val) = pre_erc20.get(&q) {
+                        map.insert(q, val);
+                    }
+                }
+                Some(map)
+            } else {
+                None
+            };
+            pre_range = Some(match reused {
+                Some(map) => map,
+                None => observe_erc20_balances(session, queries)?,
+            });
         }
         let tx_req = ReplayTxRequest::eip1559_call(
             bundle.sender,
