@@ -1,3 +1,5 @@
+@import "./globals.css";
+
 /* Glacier Ledger workbench visualization stylesheet — 100% canonical OKLCH tokens (ADR-026 / SPEC-10).
  * Use only the shared palette. Realizable Exit uses Lagoon Ice (--lagoon-mark / --lagoon-ink)
  * and friction/cost/loss uses Ember (--ember-mark / --ember-ink) for >= 0.23 dE_OK separation. */
@@ -12,14 +14,11 @@
   --viz-sheet: var(--surface);
   --viz-well: var(--well);
   --viz-rule: var(--line-hair);
-  --viz-plum: var(--ink);
   --viz-accent: var(--glacier);
   --viz-ice: var(--lagoon-mark);
   --viz-ice-ink: var(--lagoon-ink);
   --viz-selection: var(--selection-bg);
   --viz-grid: color-mix(in oklch, var(--line-control) 22%, transparent);
-  --review-field: var(--glacier-field);
-  --review-light: var(--on-glacier);
   --aui-font: var(--font-sans);
   --aui-ink: var(--ink);
   --aui-muted: var(--ink-2);
@@ -34,7 +33,6 @@
 :is([data-cvd="plus"], [data-contrast="more"]) .viz-workbench {
   --viz-ice: var(--lagoon-mark);
   --viz-ice-ink: var(--lagoon-ink);
-  --viz-plum: var(--ink);
   --rule: var(--line-control);
 }
 
@@ -70,7 +68,7 @@
   align-self: end;
 }
 
-/* Unified Operate-mode Cobalt Header Band across all 5 secondary routes. */
+/* Secondary workspaces share the ledger ground and the masthead grid. */
 .operate-hero-band {
   position: relative;
   isolation: isolate;
@@ -84,144 +82,126 @@
   z-index: 1;
 }
 
-@media (forced-colors: none) {
-  :is(.operate-hero-band, .workbench-header, .viz-verdict[data-layout="panorama"]) :focus-visible {
-    outline: 2px solid var(--field-ink);
-    outline-offset: 3px;
-  }
-
-  .operate-hero-band {
-    --ink: var(--field-ink);
-    --ink-2: var(--field-ink-2);
-    --ink-3: var(--field-ink-3);
-    --rule: var(--field-rule);
-    --line-control: var(--field-stroke);
-    --sheet: var(--glacier-field);
-    --well: var(--field-wash);
-    --viz-selection: color-mix(in oklch, var(--on-glacier) 14%, transparent);
-    color: var(--field-ink);
-    background: var(--glacier-field);
-    border-block-end: 1px solid var(--field-rule);
-  }
-
-  /* Flat borderless control row inside the Cobalt header band. */
-  .operate-glass-tray {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: .5rem 1.25rem;
-    padding: 0;
-    border: 0;
-    background: transparent;
-  }
-
-  .operate-glass-tab {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-block-size: 2.25rem;
-    padding: .25rem .15rem;
-    border: 0;
-    border-block-end: 1.5px solid transparent;
-    border-radius: 0;
-    background: transparent;
-    color: var(--field-ink-2);
-    font-size: .8125rem;
-    font-weight: 400;
-    line-height: 1.25;
-    white-space: nowrap;
-    transition: color 140ms var(--ease-enter), border-color 140ms var(--ease-enter);
-  }
-
-  .operate-glass-tab:hover:not(:disabled) {
-    color: var(--field-ink);
-  }
-
-  .operate-glass-tab[aria-pressed="true"] {
-    color: var(--field-ink);
-    background: transparent;
-    border-block-end-color: var(--field-ink);
-    font-weight: 500;
-  }
-
-  .operate-glass-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: .4rem;
-    min-block-size: 2.25rem;
-    padding: .35rem .65rem;
-    border-radius: .375rem;
-    border: 0;
-    background: transparent;
-    color: var(--field-ink-2);
-    font-size: .8125rem;
-    font-weight: 500;
-    line-height: 1.25;
-    white-space: nowrap;
-    transition: background-color 140ms var(--ease-enter), color 140ms var(--ease-enter);
-  }
-
-  .operate-glass-btn:hover:not(:disabled):not([aria-disabled="true"]) {
-    background: color-mix(in oklch, var(--on-glacier) 12%, transparent);
-    color: var(--field-ink);
-  }
-
-  .operate-glass-btn:is(:disabled, [aria-disabled="true"]) {
-    color: var(--field-dim);
-    cursor: not-allowed;
-  }
-
-  /* Flat borderless primary CTA matching the Review Desk hero action. */
-  .operate-poppy-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: .4rem;
-    min-block-size: 2.75rem;
-    padding: .35rem 1.05rem;
-    border-radius: var(--radius-action);
-    border: 0;
-    background: var(--field-ink);
-    color: var(--field);
-    font-size: .8125rem;
-    font-weight: 500;
-    line-height: 1.25;
-    white-space: nowrap;
-    transition: box-shadow 120ms var(--ease-enter);
-  }
-
-  .operate-poppy-btn:hover:not(:disabled):not([aria-disabled="true"]) {
-    box-shadow: inset 0 0 0 1px currentColor;
-  }
-
-  .operate-poppy-btn:is(:disabled, [aria-disabled="true"]) {
-    color: var(--ink-3);
-    background: var(--well);
-    cursor: not-allowed;
-  }
-
-  .operate-glass-divider {
-    inline-size: 1px;
-    block-size: 1.15rem;
-    background: color-mix(in oklch, var(--on-glacier) 22%, transparent);
-    flex-shrink: 0;
-  }
-
-  .operate-eyebrow-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: .35rem;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: var(--ink-3);
-    font-size: .75rem;
-    font-weight: 400;
-    line-height: 1.3;
-  }
+.operate-hero-band {
+  color: var(--ink);
+  background: var(--canvas);
 }
 
+.operate-glass-tray {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem 1.25rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.operate-glass-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 2.25rem;
+  padding: .25rem .15rem;
+  border: 0;
+  border-block-end: 1.5px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: .8125rem;
+  font-weight: 400;
+  line-height: 1.25;
+  white-space: nowrap;
+  transition: color 140ms var(--ease-enter), border-color 140ms var(--ease-enter);
+}
+
+.operate-glass-tab:hover:not(:disabled) {
+  color: var(--brand);
+}
+
+.operate-glass-tab[aria-pressed="true"] {
+  color: var(--brand);
+  background: transparent;
+  border-block-end-color: var(--brand);
+  font-weight: 500;
+}
+
+.operate-glass-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+  min-block-size: 2.25rem;
+  padding: .35rem .65rem;
+  border-radius: var(--radius-action);
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: .8125rem;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease-enter), color 140ms var(--ease-enter);
+}
+
+.operate-glass-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+  background: color-mix(in oklch, var(--ink) 12%, transparent);
+  color: var(--brand);
+}
+
+.operate-glass-btn:is(:disabled, [aria-disabled="true"]) {
+  color: var(--ink-3);
+  cursor: not-allowed;
+}
+
+/* Flat borderless primary CTA matching the Review Desk hero action. */
+.operate-poppy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+  min-block-size: 2.75rem;
+  padding: .35rem 1.05rem;
+  border-radius: var(--radius-action);
+  border: 0;
+  background: var(--field);
+  color: var(--field-ink);
+  font-size: .8125rem;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  transition: box-shadow 120ms var(--ease-enter);
+}
+
+.operate-poppy-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+
+.operate-poppy-btn:is(:disabled, [aria-disabled="true"]) {
+  color: var(--ink-3);
+  background: var(--well);
+  cursor: not-allowed;
+}
+
+.operate-glass-divider {
+  inline-size: 1px;
+  block-size: 1.15rem;
+  background: color-mix(in oklch, var(--ink) 22%, transparent);
+  flex-shrink: 0;
+}
+
+.operate-eyebrow-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: .75rem;
+  font-weight: 400;
+  line-height: 1.3;
+}
 /* Storybook renders views inside `main.max-w-6xl` rather than full-bleed `.workbench-canvas`. */
 main:not(.workbench-canvas) .operate-hero-band {
   border-radius: .75rem;
@@ -412,7 +392,6 @@ main:not(.workbench-canvas) .workbench-route-content {
     --viz-sheet: Canvas;
     --viz-well: Canvas;
     --viz-rule: ButtonBorder;
-    --viz-plum: CanvasText;
     --viz-accent: Highlight;
     --viz-ice: Highlight;
     --viz-ice-ink: CanvasText;
@@ -609,72 +588,48 @@ main:not(.workbench-canvas) .workbench-route-content {
   }
 }
 
-/* Unified airy Cobalt topbar floating seamlessly over all 6 routes. */
+/* Only Review has an inverted masthead. */
+.workbench-header {
+  background: var(--canvas);
+  color: var(--ink);
+}
+.workbench-header .workbench-route[aria-current="page"] {
+  color: var(--brand);
+  font-weight: 550;
+  background: transparent;
+}
+.workbench-route[aria-current="page"] .firn-nav-label {
+  box-shadow: 0 2px currentColor;
+}
+.workbench-utilities .workbench-utility-solid,
+.workbench-utilities .workbench-utility-solid:hover {
+  color: var(--ink);
+  color-scheme: inherit;
+}
+.workbench-utilities .workbench-utility-solid option {
+  color: var(--ink);
+  background: var(--sheet);
+}
 @media (forced-colors: none) {
-  .workbench-header {
-    color-scheme: dark;
+  .workbench-header[data-review="true"] {
     --ink: var(--field-ink);
-    --ink-2: var(--field-ink-2);
-    --ink-3: var(--field-ink-3);
+    --ink-2: var(--field-dim);
+    --ink-3: var(--field-dim);
+    --brand: var(--field-ink);
     --glacier: var(--field-ink);
     --signal-ink: var(--tone-signal-solid);
-    --sheet: var(--glacier-field);
-    --well: var(--field-wash);
-    --rule: var(--field-rule);
-    --viz-selection: transparent;
-    color: var(--field-ink);
+    --sheet: var(--field);
+    --raised: var(--field);
+    --well: var(--field);
+    --rule: var(--field-stroke);
     background: var(--field);
-    border-block-end-color: color-mix(in oklch, var(--on-glacier) 14%, transparent);
-  }
-
-  .workbench-header:has(+ main .review-opening),
-  .workbench-header:has(+ main .operate-hero-band) {
-    background: var(--glacier-field);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
+    color: var(--field-ink);
     border-block-end-color: transparent;
   }
-
-  .workbench-header .workbench-menu {
-    background-color: var(--glacier-field);
-    border-block-end-color: var(--field-rule);
-  }
-
-  .workbench-header .workbench-route {
-    color: var(--field-dim);
-    background-color: transparent;
-  }
-
-  .workbench-header .workbench-route:hover {
-    color: var(--field-ink);
-    background-color: transparent;
-  }
-
-  .workbench-header .workbench-route[aria-current="page"] {
-    background-color: transparent;
-    color: var(--field-ink);
-    font-weight: 500;
-  }
-
-  .workbench-header .workbench-route[aria-current="page"] .firn-nav-label {
-    border-block-end: 1.5px solid var(--field-ink);
-    padding-block-end: 2px;
-  }
-
-  .workbench-header .firn-nav-link[aria-current="page"] .firn-nav-icon {
-    color: var(--field-ink);
-  }
-
-  .workbench-header .workbench-utilities .firn-toggle[aria-pressed="true"],
-  .workbench-header .workbench-menu .firn-toggle[aria-pressed="true"] {
-    color: var(--field-ink);
-    border-block-end-color: var(--field-ink);
-  }
-
-  .workbench-header .workbench-menu select {
-    color-scheme: dark;
-    background-color: var(--glacier-field);
-    color: var(--field-ink);
+  .workbench-header[data-review="true"] :focus-visible,
+  .viz-verdict[data-layout="panorama"] :focus-visible {
+    outline: 2px solid var(--field-ink);
+    outline-offset: 3px;
   }
 }
 
@@ -693,7 +648,7 @@ main:not(.workbench-canvas) .workbench-route-content {
   z-index: 3;
   display: grid;
   justify-items: center;
-  padding-block: clamp(1.75rem, 3.2vw, 2.85rem) 0;
+  padding-block: clamp(1.25rem, 2vw, 2rem) 0;
   text-align: center;
 }
 
@@ -708,7 +663,7 @@ main:not(.workbench-canvas) .workbench-route-content {
 }
 
 .viz-verdict-content > p {
-  max-inline-size: 46ch;
+  max-inline-size: min(100%, 72ch);
   font-size: .9375rem;
   line-height: 1.5;
   color: var(--field-dim);
@@ -745,7 +700,7 @@ main:not(.workbench-canvas) .workbench-route-content {
   flex-wrap: wrap;
   gap: .65rem;
   margin-block-start: .65rem;
-  margin-block-end: -2.25rem;
+  margin-block-end: 0;
 }
 
 .review-horizon-actions .review-horizon-action,
@@ -785,71 +740,48 @@ main:not(.workbench-canvas) .workbench-route-content {
   box-shadow: inset 0 0 0 1px currentColor;
 }
 
-/* Full-bleed concentric stipple horizon rising directly up to kiss the hero CTA buttons. */
-.viz-verdict-horizon {
+/* The elliptical print dissolves into the surrounding paper. */
+.alpine-horizon {
   position: relative;
-  z-index: 1;
   isolation: isolate;
-  block-size: clamp(14.75rem, 28vw, 23.75rem);
-  background: linear-gradient(to bottom, var(--glacier-field) 0% 5%, var(--paper) 5% 100%);
+  overflow: hidden;
+  pointer-events: none;
+  block-size: 7rem;
 }
-
-.viz-verdict-horizon::before {
+.alpine-horizon svg {
   position: absolute;
-  inset: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max(100%, 48rem);
+  height: 100%;
+  mask-image: linear-gradient(to bottom, currentColor 70%, transparent);
+}
+.alpine-horizon::before {
+  position: absolute;
+  z-index: 1;
   content: "";
-  background: url("/art/review-contour-field.webp") center 36% / cover no-repeat;
-  mask-image: linear-gradient(to bottom, transparent 0%, black 4%, black 80%, transparent 100%);
+  inline-size: clamp(.75rem, 1.5vw, 1.5rem);
+  aspect-ratio: 24 / 50;
+  left: 50%;
+  bottom: 49%;
+  transform: translateX(-50%);
+  clip-path: polygon(50% 0, 100% 42%, 50% 100%, 0 42%);
+  background: var(--field) url("/art/waymark.svg") center / contain no-repeat;
 }
-
-[data-scheme="dark"] .viz-verdict-horizon {
-  background: linear-gradient(to bottom, var(--glacier-field) 0% 5%, var(--paper) 5% 100%);
+.viz-verdict-horizon {
+  block-size: clamp(8rem, 12.5vw, 12rem);
+  margin-block-start: .75rem;
+  background: linear-gradient(to bottom, var(--field) 0 40%, var(--canvas) 40% 100%);
 }
-
-[data-scheme="dark"] .viz-verdict-horizon::before {
-  background: url("/art/review-contour-field-dark.webp") center 36% / cover no-repeat;
-  mask-image: linear-gradient(to bottom, transparent 0%, black 4%, black 80%, transparent 100%);
+.viz-verdict[data-layout="panorama"] .review-horizon-action[data-glow="true"] {
+  box-shadow: var(--glow-shadow);
 }
-
-/* Monochrome verification stack strip directly beneath the dissolved stipple horizon. */
-.review-stack-strip {
-  padding-block: clamp(.5rem, 1.2vw, 1rem) clamp(1.35rem, 2.6vw, 2.25rem);
-  background: var(--paper);
-}
-
-.review-stack-list {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: .75rem clamp(1.65rem, 3.6vw, 3.5rem);
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.review-stack-item {
-  display: inline-flex;
-  align-items: center;
-  gap: .45rem;
-  color: color-mix(in oklch, var(--glacier) 88%, var(--ink));
-  font-family: var(--font-sans);
-  font-size: .9375rem;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  white-space: nowrap;
-}
-
-[data-scheme="dark"] .review-stack-item {
-  color: var(--ink-2);
-}
-
 /* Full-bleed edge-to-edge 4-ray radial constellation centered on the compact certificate instrument. */
 .review-constellation-band {
   position: relative;
   inline-size: 100%;
   overflow-x: clip;
-  padding-block: clamp(.5rem, 1.4vw, 1.25rem) clamp(1.35rem, 2.5vw, 2.15rem);
+  padding-block: 0 2rem;
 }
 
 .review-workspace-top {
@@ -857,8 +789,7 @@ main:not(.workbench-canvas) .workbench-route-content {
 }
 
 .review-constellation-rays,
-.review-constellation-dots,
-.review-constellation-satellites {
+.review-constellation-dots {
   display: none;
 }
 
@@ -881,7 +812,7 @@ main:not(.workbench-canvas) .workbench-route-content {
   display: grid;
   inline-size: 100%;
   padding-inline: var(--workbench-edge);
-  --certificate-width: 21.5rem;
+  --certificate-width: 42rem;
 }
 
 .review-certificate-scene[data-sealed="true"] {
@@ -890,315 +821,147 @@ main:not(.workbench-canvas) .workbench-route-content {
 
 .review-certificate-scene > aside {
   min-inline-size: 0;
+  inline-size: 100%;
+  max-inline-size: var(--certificate-width);
+  margin-inline: auto;
   position: relative;
   z-index: 3;
 }
 
-/* Flat, un-nested Swiss certificate sheet (whisper-thin 1px hairline, zero shadow, zero inner box). */
-.review-desk[data-panorama="true"] .review-decision.firn-rail-card {
-  padding: 0;
-  inline-size: 100%;
-  max-inline-size: var(--certificate-width);
+/* One continuous cobalt bezel frames the certificate and its receipt. */
+.review-decision.firn-rail-card {
   margin-inline: auto;
-  background: var(--sheet);
-  border: 1px solid var(--rule);
-  border-radius: .625rem;
-  box-shadow: none;
-  overflow: hidden;
-  transition: max-inline-size 220ms var(--ease-enter);
+  max-inline-size: var(--certificate-width, 57rem);
+  padding: .25rem;
+  background: var(--field);
+  border-radius: var(--radius-panel);
+  box-shadow: 0 4px 16px -8px color-mix(in oklch, var(--ink) 12%, transparent);
 }
-
-[data-scheme="dark"] .review-desk[data-panorama="true"] .review-decision.firn-rail-card {
-  border: 1px solid var(--rule);
-  box-shadow: none;
+.review-paper {
+  padding: clamp(1rem, 1.7vw, 1.5rem);
+  border-radius: var(--radius-well);
+  background: var(--surface);
 }
-
-/* Quiet top row with minimal brand mark + title/subtitle + Certified status. */
-.review-desk[data-panorama="true"] .review-decision-heading {
+.review-decision-heading {
+  --ink: var(--field-ink);
+  --glacier: var(--field-ink);
+  min-height: 2.75rem;
+  padding: .25rem 1rem .5rem;
+  color: var(--field-ink);
+  align-items: center;
   display: flex;
-  align-items: center;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: .5rem;
-  color: var(--ink);
-  background: transparent;
-  border-block-end: 1px solid var(--rule);
-  padding: .85rem 1.05rem;
+  gap: .4rem;
 }
-
-.review-card-emblem {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  inline-size: 1.75rem;
-  block-size: 1.75rem;
-  border-radius: .375rem;
-  background: var(--well);
-  flex-shrink: 0;
+.review-card-title { font-size: 1rem; }
+.review-card-subtitle { color: var(--field-dim); }
+.review-decision-heading [data-testid="sign-rail-status"] {
+  background: var(--tone-slate-bg);
+  color: var(--tone-slate-fg);
+  padding: .2rem .55rem;
+  border-radius: var(--radius-control);
 }
-
-.review-desk[data-panorama="true"] .review-card-title {
-  font-size: .875rem;
-  font-weight: 600;
-  line-height: 1.2;
-  color: var(--ink);
+.review-decision-heading [data-state="final-sealed"] {
+  background: var(--tone-lagoon-bg);
+  color: var(--tone-lagoon-fg);
 }
-
-.review-card-subtitle {
-  font-size: .6875rem;
-  line-height: 1.25;
-  color: var(--ink-2);
+.review-decision-heading [data-state="critical"] {
+  background: var(--tone-garnet-bg);
+  color: var(--tone-garnet-fg);
 }
-
-.review-desk[data-panorama="true"] .review-decision-body {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0;
-  padding: 0;
-}
-
-/* Flat unified valuation readout directly on the certificate sheet (zero nested dark box). */
-.review-decision-chamber {
-  display: contents;
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber {
-  display: grid;
-  gap: .7rem;
-  margin: 0;
-  padding: .95rem 1.05rem;
-  border-radius: 0;
-  background: transparent;
-  color: var(--ink);
-}
-
-.review-chamber-bubble {
-  display: inline-flex;
-  align-items: center;
-  justify-self: start;
-  gap: .35rem;
-  padding: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--ink-3);
-  font-family: var(--font-mono);
-  font-size: .6875rem;
-  font-weight: 400;
-  line-height: 1.3;
-  max-inline-size: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .review-decision-amount {
-  display: grid;
-  gap: .1rem;
-  margin-block-end: 0;
-  padding-block-end: 0;
-  border-block-end: 0;
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .review-decision-amount dt {
-  font-size: .75rem;
-  color: var(--ink-2);
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber .review-decision-amount .type-figure {
-  font-size: clamp(1.5rem, 2.3vw, 1.8rem);
-  font-weight: 500;
-  letter-spacing: -0.028em;
-  line-height: 1.1;
-  color: var(--ink);
-}
-
-/* Flat hairline-separated certificate TTL & mark/gap breakdown (zero inner box). */
-.review-chamber-inset {
-  display: contents;
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-chamber-inset {
-  display: grid;
-  gap: .65rem;
-  padding: .75rem 0 0;
-  border-radius: 0;
-  background: transparent;
-  border: 0;
-  border-block-start: 1px solid var(--rule);
-}
-
-.review-chamber-expiry {
-  display: grid;
-  gap: .35rem;
-}
-
-.review-chamber-pill {
-  display: inline-flex;
-  align-items: center;
-  justify-self: start;
-  gap: .35rem;
-  padding: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--ink-2);
-  font-size: .75rem;
-  font-weight: 500;
-  line-height: 1.25;
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-chamber-inset .firn-ttl-track {
-  height: .25rem;
-  border: 0;
-  background: var(--well);
-}
-
-.review-chamber-kvs {
-  display: grid;
-  gap: .3rem;
-}
-
-.review-chamber-kv {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: .5rem;
-  font-size: .75rem;
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-actions {
-  padding: .75rem 1.05rem .85rem;
-  border-block-start: 1px solid var(--rule);
-  background: transparent;
-}
-
-.review-card-footer {
-  display: grid;
-  gap: .5rem;
-}
-
-.review-card-footer-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: .5rem;
-  padding-inline: 0;
-}
-
-.review-card-download-btn {
-  display: inline-flex;
-  align-items: center;
-  min-block-size: 1.75rem;
-  padding: .15rem .25rem;
-  border-radius: .25rem;
-  color: var(--glacier);
-  font-weight: 500;
-  text-decoration: underline;
-  text-underline-offset: 3px;
-  transition: text-decoration-thickness 120ms var(--ease-enter);
-}
-
-.review-card-download-btn:hover:not(:disabled) {
-  text-decoration-thickness: 2px;
-}
-
-.review-card-download-btn:disabled {
-  color: var(--ink-3);
-  cursor: not-allowed;
-  text-decoration: none;
-}
-
-@media (pointer: coarse), (max-width: 63.99rem) {
-  .review-card-download-btn {
-    min-block-size: 2.75rem;
-    padding-inline: .5rem;
-  }
-}
-
-/* Flat full-width institutional export button. */
-.review-card-cta {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: .5rem;
-  padding: .5rem 1.25rem;
-  min-block-size: 3rem;
-  border-radius: var(--radius-action);
-  background: var(--action);
-  color: var(--on-action);
-  border: 0;
-  box-shadow: none;
-  font-weight: 500;
-  transition: box-shadow 120ms var(--ease-enter);
-}
-
-.review-card-cta:hover:not(:disabled) {
-  box-shadow: inset 0 0 0 1px currentColor;
-}
-
-.review-card-cta:disabled {
-  background: var(--well);
-  color: var(--ink-3);
-  cursor: not-allowed;
-}
-
-/* Compact flat hairline proof footer (borderless inline hashes, zero grey chip boxes). */
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-proof {
-  margin: 0;
-  padding: .65rem 1.05rem .8rem;
-  border-radius: 0;
-  border-block-start: 1px solid var(--rule);
-  background: transparent;
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-proof > dl {
+.review-decision-body, .review-decision-chamber, .review-chamber-inset,
+.review-card-footer, .review-chamber-expiry, .review-chamber-kvs {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: .35rem;
-  border-block-start: 0;
-  padding-block-start: 0;
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-proof > dl > div {
-  display: flex;
+  gap: .75rem;
   align-items: center;
-  justify-content: space-between;
-  gap: .5rem;
-  margin-block: 0;
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-proof dt {
-  font-size: .6875rem;
-  white-space: nowrap;
-}
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-proof dd {
-  margin-block: 0;
   min-inline-size: 0;
 }
-
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-proof [data-slot="address-chip"] {
-  background: transparent;
-  padding: 0;
+.review-chamber-kvs { gap: .25rem; }
+.review-chamber-kv, .review-card-footer-meta, .review-chamber-bubble, .review-chamber-pill {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: .25rem .5rem;
 }
-
-.review-desk[data-panorama="true"] #sealed-confirmation {
-  margin-inline: 1.5rem;
-  margin-block-end: 1.25rem;
+.review-chamber-bubble {
+  justify-content: start;
+  font-size: .75rem;
+  color: var(--ink-2);
 }
-
-.review-desk[data-panorama="true"] .review-certificate-scene[data-sealed="true"] .review-decision-body {
-  padding: 1.15rem 1.5rem .85rem;
-  gap: 1rem 1.5rem;
+.review-chamber-pill {
+  justify-content: start;
+  align-items: center;
+  font-size: .8125rem;
 }
-
-.review-desk[data-panorama="true"] .review-certificate-scene[data-sealed="true"] .review-decision-proof {
-  margin: 0 1.5rem 1.35rem;
-  padding: .75rem .85rem;
-  border-radius: .45rem;
-  background: var(--well);
+.review-chamber-pill[data-warning="true"], .review-verdict-expiry[data-warning="true"] {
+  background: var(--tone-saffron-bg);
+  color: var(--tone-saffron-fg);
+  padding-inline: .375rem;
+  border-radius: var(--radius-control);
 }
-
-.review-desk[data-panorama="true"] .review-certificate-scene[data-sealed="true"] .review-decision-proof > dl {
-  border-block-start: 0;
-  padding-block-start: 0;
+.review-chamber-pill time { margin-inline-start: auto; font-weight: 550; }
+.review-decision-amount .type-figure {
+  font-size: clamp(1.6rem, 2.5vw, 2.5rem);
+  line-height: 1.2;
+  letter-spacing: -.03em;
+  overflow-wrap: anywhere;
+}
+.review-card-download-btn {
+  color: var(--brand);
+  text-decoration: underline;
+  text-underline-offset: .2rem;
+  min-block-size: 1.75rem;
+}
+.review-card-cta {
+  color: var(--field-ink);
+  background: var(--field);
+  border-radius: var(--radius-action);
+  min-height: 3rem;
+  font-weight: 500;
+}
+.review-card-cta:hover { box-shadow: inset 0 0 0 2px var(--field-stroke); }
+.review-card-cta:disabled { background: var(--well); color: var(--ink-3); }
+.review-decision-proof, #sealed-confirmation {
+  border-block-start: 1px solid var(--hairline);
+  margin-block-start: 1rem;
+  padding-block-start: .75rem;
+}
+.review-decision-proof > dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem 1rem;
+  justify-content: space-between;
+}
+.review-decision-proof > dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .125rem .5rem;
+  min-inline-size: 0;
+}
+.review-decision-proof .firn-caution-border { margin-block-start: 1rem; }
+@media (min-width: 40rem) {
+  .review-decision-chamber {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: .75rem 1.5rem;
+  }
+  .review-chamber-bubble { grid-column: 1 / -1; }
+  .review-card-footer {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 1.5rem;
+  }
+  .review-card-footer-meta { align-items: start; flex-direction: column; }
+}
+@media (max-width: 39.99rem) {
+  .review-card-emblem { display: none; }
+  .review-decision-heading { padding-inline: .625rem; }
+  .review-chamber-bubble { font-size: .6875rem; }
+  .review-chamber-expiry { gap: .375rem; }
+  .review-card-download-btn { min-height: 2.75rem; }
+  .review-decision-actions:has(.review-card-footer) { margin-block: -.4rem; }
 }
 
 /* Sealed Hardware-Verification Receipt: spacious 2-column ledger sheet (decoded fields left, JSON right) */
@@ -1215,17 +978,6 @@ main:not(.workbench-canvas) .workbench-route-content {
     gap: 1.75rem;
   }
 
-  .review-desk[data-panorama="true"] .review-certificate-scene[data-sealed="true"] .review-decision-body {
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, .9fr);
-  }
-
-  .review-desk[data-panorama="true"] .review-certificate-scene[data-sealed="true"] .review-decision-certificate {
-    padding-block-start: 0;
-    border-block-start: 0;
-    border-inline-start-width: 1px;
-    border-inline-start-style: solid;
-    padding-inline-start: 1.5rem;
-  }
 }
 
 /* Evidence anchor pills: 2x2 grid on mobile -> mathematically aligned along the 4 diagonal rays on desktop. */
@@ -1260,9 +1012,9 @@ main:not(.workbench-canvas) .workbench-route-content {
   min-block-size: 2.75rem;
   padding: .3rem .85rem .3rem .6rem;
   border-radius: 9999px;
-  background: var(--sheet);
-  color: var(--ink);
-  border: 1px solid var(--rule);
+  background: var(--surface);
+  color: var(--brand);
+  border: 1px solid var(--line-control);
   box-shadow: none;
   font-size: .78125rem;
   font-weight: 500;
@@ -1277,9 +1029,9 @@ main:not(.workbench-canvas) .workbench-route-content {
 }
 
 [data-scheme="dark"] .review-cobalt-pill {
-  background: var(--sheet);
-  color: var(--ink);
-  border: 1px solid var(--rule);
+  background: var(--surface);
+  color: var(--brand);
+  border: 1px solid var(--line-control);
 }
 
 [data-scheme="dark"] .review-cobalt-pill:hover {
@@ -1344,8 +1096,8 @@ main:not(.workbench-canvas) .workbench-route-content {
     display: grid;
     place-items: center;
     padding-inline: 0;
-    min-block-size: 27.5rem;
-    --certificate-width: 20.5rem;
+    min-block-size: 0;
+    --certificate-width: min(49vw, 42rem);
   }
 
   .review-certificate-scene:not([data-sealed="true"]) .review-constellation-rays {
@@ -1395,10 +1147,10 @@ main:not(.workbench-canvas) .workbench-route-content {
   }
 
   /* 64rem..79.99rem coordinates along y = 7.5 + 0.78534 * x */
-  .review-ray-node-ul-in { inset-inline-start: 32.2%; inset-block-start: 32.79%; }
-  .review-ray-node-ll-in { inset-inline-start: 32.2%; inset-block-start: 67.21%; }
-  .review-ray-node-ur-in { inset-inline-start: 67.8%; inset-block-start: 32.79%; }
-  .review-ray-node-lr-in { inset-inline-start: 67.8%; inset-block-start: 67.21%; }
+  .review-ray-node-ul-in { inset-inline-start: 22%; inset-block-start: 24.8%; }
+  .review-ray-node-ll-in { inset-inline-start: 22%; inset-block-start: 75.2%; }
+  .review-ray-node-ur-in { inset-inline-start: 78%; inset-block-start: 24.8%; }
+  .review-ray-node-lr-in { inset-inline-start: 78%; inset-block-start: 75.2%; }
 
   .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches {
     position: absolute;
@@ -1420,251 +1172,35 @@ main:not(.workbench-canvas) .workbench-route-content {
     transform: translate(-50%, -50%);
   }
 
-  /* 64rem..79.99rem inner pills locked dead-center on the 4 diagonal rays (x = 17.5% / 82.5%) */
+  /* 64rem..79.99rem inner pills locked dead-center on the 4 diagonal rays (x = 13% / 87%) */
   .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(1) {
-    inset-inline-start: 17.5%;
-    inset-block-start: 21.24%;
+    inset-inline-start: 13%;
+    inset-block-start: 17.7%;
   }
 
   .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(2) {
-    inset-inline-start: 82.5%;
-    inset-block-start: 21.24%;
+    inset-inline-start: 87%;
+    inset-block-start: 17.7%;
   }
 
   .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(3) {
-    inset-inline-start: 17.5%;
-    inset-block-start: 78.76%;
+    inset-inline-start: 13%;
+    inset-block-start: 82.3%;
   }
 
   .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(4) {
-    inset-inline-start: 82.5%;
-    inset-block-start: 78.76%;
+    inset-inline-start: 87%;
+    inset-block-start: 82.3%;
   }
 
+  .review-certificate-scene:not([data-sealed="true"]) .review-pill-label { white-space: normal; }
+  .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li { max-width: 23vw; }
   .review-certificate-scene:not([data-sealed="true"]) .review-cobalt-pill {
     inline-size: fit-content;
     min-block-size: 2.1rem;
     padding: .28rem .85rem .28rem .35rem;
     pointer-events: auto;
   }
-}
-
-/* Wide desktop (>= 80rem): full two-tier cascading pills + mid-ray waypoint dots on all 4 rays. */
-@media (min-width: 80rem) {
-  .review-certificate-scene:not([data-sealed="true"]) {
-    --certificate-width: 21.5rem;
-  }
-
-  .review-ray-node-ul-in { inset-inline-start: 36.25%; inset-block-start: 35.97%; }
-  .review-ray-node-ll-in { inset-inline-start: 36.25%; inset-block-start: 64.03%; }
-  .review-ray-node-ur-in { inset-inline-start: 63.75%; inset-block-start: 35.97%; }
-  .review-ray-node-lr-in { inset-inline-start: 63.75%; inset-block-start: 64.03%; }
-
-  html:not([lang="en-XA"]) .review-certificate-scene:not([data-sealed="true"]) .review-ray-node-mid {
-    display: block;
-  }
-
-  .review-ray-node-ul-out { inset-inline-start: 16.8%; inset-block-start: 20.69%; }
-  .review-ray-node-ll-out { inset-inline-start: 16.8%; inset-block-start: 79.31%; }
-  .review-ray-node-ur-out { inset-inline-start: 83.2%; inset-block-start: 20.69%; }
-  .review-ray-node-lr-out { inset-inline-start: 83.2%; inset-block-start: 79.31%; }
-
-  html:not([lang="en-XA"]) .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(1) {
-    inset-inline-start: 26.8%;
-    inset-block-start: 28.55%;
-  }
-
-  html:not([lang="en-XA"]) .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(2) {
-    inset-inline-start: 73.2%;
-    inset-block-start: 28.55%;
-  }
-
-  html:not([lang="en-XA"]) .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(3) {
-    inset-inline-start: 26.8%;
-    inset-block-start: 71.45%;
-  }
-
-  html:not([lang="en-XA"]) .review-certificate-scene:not([data-sealed="true"]) .review-evidence-branches li:nth-child(4) {
-    inset-inline-start: 73.2%;
-    inset-block-start: 71.45%;
-  }
-
-  html:not([lang="en-XA"]) .review-certificate-scene:not([data-sealed="true"]) .review-constellation-satellites {
-    display: block;
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    z-index: 2;
-  }
-
-  .review-satellite-pill {
-    position: absolute;
-    display: inline-flex;
-    align-items: center;
-    gap: .35rem;
-    min-block-size: 1.75rem;
-    padding: .15rem .5rem;
-    border-radius: 0;
-    background: var(--paper);
-    color: var(--ink-2);
-    border: 0;
-    box-shadow: none;
-    font-size: .75rem;
-    font-weight: 400;
-    line-height: 1.2;
-    white-space: nowrap;
-    max-inline-size: 14rem;
-    transform: translate(-50%, -50%);
-  }
-
-  .review-satellite-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    inline-size: .95rem;
-    block-size: .95rem;
-    border-radius: 0;
-    background: transparent;
-    color: var(--ink-3);
-    flex-shrink: 0;
-  }
-
-  [data-scheme="dark"] .review-satellite-pill {
-    background: var(--paper);
-    color: var(--ink-2);
-    border: 0;
-  }
-
-  [data-scheme="dark"] .review-satellite-icon {
-    background: transparent;
-    color: var(--ink-3);
-  }
-
-  /* Outer translucent pills locked dead-center on the 4 diagonal rays (x = 8.0% / 92.0%) */
-  .review-satellite-ul { inset-inline-start: 8.2%; inset-block-start: 13.94%; }
-  .review-satellite-ur { inset-inline-start: 91.8%; inset-block-start: 13.94%; }
-  .review-satellite-ll { inset-inline-start: 8.2%; inset-block-start: 86.06%; }
-  .review-satellite-lr { inset-inline-start: 91.8%; inset-block-start: 86.06%; }
-}
-
-/* Editorial Mixed Sans + Italic-Serif Cobalt Section Statement with centered star. */
-.review-editorial-statement {
-  display: grid;
-  justify-items: center;
-  gap: .65rem;
-  padding-block: clamp(1rem, 2.2vw, 1.85rem) clamp(.25rem, 1vw, .75rem);
-  text-align: center;
-}
-
-.review-editorial-star {
-  color: var(--glacier);
-}
-
-[data-scheme="dark"] .review-editorial-star {
-  color: var(--glacier);
-}
-
-.review-editorial-heading {
-  max-inline-size: 22ch;
-  margin: 0;
-  color: var(--glacier);
-  font-family: var(--font-sans);
-  font-size: clamp(2rem, 3.4vw, 2.95rem);
-  font-weight: 400;
-  letter-spacing: -0.028em;
-  line-height: 1.08;
-  text-wrap: balance;
-}
-
-[data-scheme="dark"] .review-editorial-heading {
-  color: var(--ink);
-}
-
-.review-editorial-em {
-  font-family: var(--font-display);
-  font-style: italic;
-  font-weight: 400;
-  letter-spacing: -0.01em;
-}
-
-[data-scheme="dark"] .review-editorial-em {
-  color: var(--glacier);
-}
-
-.review-editorial-sub {
-  max-inline-size: 52ch;
-  color: var(--ink-2);
-  text-wrap: pretty;
-}
-
-.review-decision.firn-rail-card {
-  border-radius: .625rem;
-  padding: clamp(1rem, 2.4vw, 2rem);
-  background: var(--sheet);
-  border: 1px solid var(--rule);
-  box-shadow: none;
-}
-
-.review-decision-heading,
-.review-decision-body,
-.review-decision-proof {
-  min-inline-size: 0;
-}
-
-.review-decision-heading {
-  display: flex;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: .5rem 1rem;
-  padding-block-end: .8rem;
-  border-block-end: 1px solid var(--rule);
-}
-
-.review-decision-body {
-  display: grid;
-  align-items: start;
-  gap: clamp(.8rem, 2.15vw, 2.25rem);
-  padding-block: .95rem;
-}
-
-.review-decision-body > * {
-  min-inline-size: 0;
-}
-
-.review-decision-values {
-  display: grid;
-  gap: .4rem;
-}
-
-.review-decision-amount {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0 .75rem;
-  margin-block-end: .2rem;
-}
-
-.review-decision-amount .type-figure {
-  font-size: clamp(1.2rem, 2.1vw, 1.65rem);
-  line-height: 1.16;
-}
-
-.review-decision-proof > dl {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: .65rem 2rem;
-}
-
-.review-decision-proof > dl > * {
-  margin-block: 0;
-  min-inline-size: 0;
-}
-
-.review-decision-proof .firn-caution-border {
-  margin-block-start: 1rem;
 }
 
 .review-lifecycle {
@@ -1677,20 +1213,6 @@ main:not(.workbench-canvas) .workbench-route-content {
 
 .review-analysis {
   padding-block-start: .3rem;
-}
-
-@media (min-width: 52rem) {
-  .review-decision-body {
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, .91fr);
-  }
-
-  .review-decision-certificate {
-    padding-block-start: 0;
-    border-block-start: 0;
-    border-inline-start-width: 1px;
-    border-inline-start-style: solid;
-    padding-inline-start: clamp(.8rem, 2.15vw, 2.25rem);
-  }
 }
 
 @media (max-width: 63.99rem) {
@@ -1712,17 +1234,9 @@ main:not(.workbench-canvas) .workbench-route-content {
     padding-block: 1.35rem 0;
   }
 
-  .review-horizon-actions {
-    margin-block-end: -1.65rem;
-  }
+  .review-horizon-actions { margin-block: .15rem 0; }
 
-  .viz-verdict-horizon {
-    block-size: clamp(12.5rem, 48vw, 16rem);
-  }
-
-  .viz-verdict-horizon::before {
-    background-position: center 36%;
-  }
+  .viz-verdict-horizon { block-size: 7rem; }
 
   .review-lifecycle > nav {
     flex-basis: 100%;
@@ -1752,10 +1266,9 @@ main:not(.workbench-canvas) .workbench-route-content {
     border-block-end: 1px solid ButtonBorder;
   }
 
-  .viz-verdict-horizon,
+  .alpine-horizon,
   .review-constellation-rays,
-  .review-constellation-dots,
-  .review-constellation-satellites {
+  .review-constellation-dots {
     display: none;
   }
 
@@ -1763,9 +1276,7 @@ main:not(.workbench-canvas) .workbench-route-content {
     padding-block: 2rem 1.5rem;
   }
 
-  .review-horizon-actions {
-    margin-block-end: 0;
-  }
+  .review-horizon-actions { margin-block: .15rem 0; }
 
   .review-desk[data-panorama="true"] .review-decision-heading,
   .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-decision-chamber,
@@ -1811,9 +1322,7 @@ main:not(.workbench-canvas) .workbench-route-content {
   }
 
   .review-verdict-expiry[data-warning="true"],
-  .review-stack-item,
-  .review-editorial-heading,
-  .review-editorial-star {
+  .review-decision-heading {
     color: CanvasText;
   }
 }

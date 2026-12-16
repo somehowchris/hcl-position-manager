@@ -72,7 +72,7 @@ export function formatDecimalString(
   }
 
   // Strictly suppress signed zero ("+0.00" / "−0.00" -> "0.00")
-  const isZero = numericVal === 0 || Math.abs(numericVal) < 1e-12;
+  const isZero = numericVal === 0;
   const normalizedZero = isZero ? 0 : numericVal;
 
   const absVal = Math.abs(normalizedZero);
@@ -84,7 +84,7 @@ export function formatDecimalString(
   const nf = new Intl.NumberFormat(intlLocaleFor(locale), {
     minimumFractionDigits: compact ? 2 : minimumFractionDigits,
     maximumFractionDigits: compact ? 2 : maximumFractionDigits,
-    signDisplay: signed && !isZero ? "always" : "auto",
+    signDisplay: signed ? "exceptZero" : "negative",
     notation: compact ? "compact" : "standard",
   });
 

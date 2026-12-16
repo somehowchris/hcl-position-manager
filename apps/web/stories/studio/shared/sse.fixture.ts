@@ -36,3 +36,8 @@ export const StudioConnection = createContext(studioConnection);
 export function useSseStore(): SseStoreSnapshot {
   return useContext(StudioConnection);
 }
+
+// Static transcripts have no subsequent events or live stream to unsubscribe.
+export function onWorkbenchEvent(): () => void {
+  return () => {};
+}

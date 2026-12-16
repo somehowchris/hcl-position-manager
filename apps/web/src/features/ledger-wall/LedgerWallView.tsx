@@ -25,9 +25,12 @@ import {
 } from "@/components/glacier/BrandArt";
 import {
   EditorialSheet,
+  FigureStrip,
   MuseumLabel,
 } from "@/components/glacier/Surfaces";
-import { Amount } from "@/components/glacier/FinancialPrimitives";
+import { Amount, ExitGap } from "@/components/glacier/FinancialPrimitives";
+import { onWorkbenchEvent } from "@/lib/api/sse-store";
+import { useStableLedger } from "./useStableLedger";
 import { fetchPortfolioPositions } from "@/lib/api/client";
 import type { ApiResult, FleetPositionRow, PortfolioData } from "@/lib/api/types";
 import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
@@ -112,7 +115,7 @@ function matchesCommandQuery(row: FleetPositionRow, rawQuery: string): boolean {
       if (!row.protocol.toLowerCase().includes(target)) return false;
     } else if (tok.startsWith("chain:")) {
       const target = tok.slice("chain:".length);
-      if (!row.chain.toLowerCase().includes(target)) return false;
+      if (!row.chain.toLowerCase().replace(/\s+/g, "-").includes(target)) return false;
     } else if (tok.startsWith("gap>")) {
       const rawThreshold = tok.slice("gap>".length);
       const isPct = rawThreshold.endsWith("%");
@@ -219,20 +222,21 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   const scrollParentRef = useRef<HTMLDivElement | null>(null);
   const ledgerRef = useRef<HTMLSpanElement | null>(null);
 
+  const requestId = useRef(0);
   const refresh = useCallback(async () => {
+    const id = ++requestId.current;
     const fresh = await fetchPortfolioPositions();
-    setResult(fresh);
+    if (id === requestId.current) setResult(fresh);
   }, []);
 
   useEffect(() => {
-    let active = true;
-    void fetchPortfolioPositions().then((fresh) => {
-      if (active) setResult(fresh);
-    });
+    void refresh();
+    const unsubscribe = onWorkbenchEvent("portfolio.updated", refresh);
     return () => {
-      active = false;
+      requestId.current++;
+      unsubscribe();
     };
-  }, []);
+  }, [refresh]);
 
   const isDemo = result.ok && result.source === "demo";
   const allRows = useMemo(() => (result.ok ? result.data.fleetRows : []), [result]);
@@ -261,7 +265,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     [allRows],
   );
   const queuePreview = allExceptions.slice(0, 4);
-  const filteredRows = useMemo(() => {
+  const sortedRows = useMemo(() => {
     const out = allRows.filter((row) => {
       if (chainFilter !== "all" && row.chain !== chainFilter) return false;
       if (protocolFilter !== "all" && row.protocol !== protocolFilter) return false;
@@ -282,6 +286,10 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     return out;
   }, [allRows, chainFilter, locale, protocolFilter, riskFilter, search, sortKey, sortDir]);
 
+  const { rows: filteredRows, pending, setOver, setFocused } = useStableLedger(
+    sortedRows, JSON.stringify([search, chainFilter, protocolFilter, riskFilter, locale, sortKey, sortDir]),
+  );
+
   const minHf = useMemo(() => allRows.reduce<number | null>((min, row) => {
     if (row.healthFactorBps === null) return min;
     return min === null ? row.healthFactorBps : Math.min(min, row.healthFactorBps);
@@ -301,7 +309,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     count: filteredRows.length,
     getScrollElement: () => scrollParentRef.current,
     getItemKey: (index) => filteredRows[index]?.positionId ?? index,
-    estimateSize: () => (isWideLedger ? 44 : 134),
+    estimateSize: () => (isWideLedger ? 40 : 134),
     rangeExtractor: (range) => {
       const indexes = defaultRangeExtractor(range);
       if (activeRowIndex < 0 || indexes.includes(activeRowIndex)) return indexes;
@@ -319,7 +327,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
 
   useEffect(() => {
     if (activeRowIndex >= 0) rowVirtualizer.scrollToIndex(activeRowIndex, { align: "auto" });
-  }, [activeRowIndex, filteredRows, rowVirtualizer]);
+  }, [activeRowIndex, rowVirtualizer]);
 
   const handleSort = (key: SortKey) => {
     if (selectedPositionId === null && activeRow) setSelectedPositionId(activeRow.positionId);
@@ -397,7 +405,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     const padL = 44;
     const padR = 16;
     const top = 48;
-    const base = 212;
+    const base = W > 640 ? 184 : 212;
     const plotted = allRows.filter((row): row is FleetPositionRow & { exitBase: number; gapBps: number } =>
       row.exitBase !== null && row.exitBase > 0 && row.gapBps !== null,
     );
@@ -429,6 +437,9 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
         xTicks.push(val);
         lastTickX = tx;
       }
+    }
+    if (xTicks.length < 2) {
+      xTicks.splice(0, xTicks.length, 10 ** (loLog + .1 * (hiLog - loLog)), 10 ** (hiLog - .1 * (hiLog - loLog)));
     }
     const yTicks = Array.from(
       new Set([0, RISK_THRESHOLDS.spreadCautionBps, RISK_THRESHOLDS.spreadCapBps, yMax]),
@@ -518,9 +529,8 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   }
 
   const { valuation } = result.data;
-  const compact = (amount: string) => formatDecimalString(amount, { locale, compact: true });
   const gapDetail = valuation.markBase !== null && valuation.exitBase !== null
-    ? `${formatDecimalString((Number(valuation.exitBase) - Number(valuation.markBase)).toFixed(0), { locale, signed: true })} ${baseCurrency}`
+    ? `${formatDecimalString((Number(valuation.exitBase) - Number(valuation.markBase)).toFixed(2), { locale, signed: true })} ${baseCurrency}`
     : t("fleet.fig.gapUnassessed");
   const selectedPlotPoint = gapMap.ordered.find((point) => point.positionId === activeRow?.positionId);
   const pickPlotPoint = (event: React.MouseEvent<SVGSVGElement>) => {
@@ -578,27 +588,16 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
               {formatInteger(uniqueChains.length, locale)} {t("fleet.subtitleChains")}
             </p>
           </div>
-          <div className="fleet-overview-values operate-glass-tray" role="group" aria-label={t("fleet.figuresLabel")}>
-            <dl className="fleet-primary-value" data-testid="fleet-fig-realizable">
-              <dt>{t("fleet.fig.realizable")}</dt>
-              <dd>
-                <Amount value={valuation.exitBase} denom={baseCurrency} compact />
-              </dd>
-            </dl>
-            <dl className="fleet-valuation-comparison">
-              <div>
-                <dt>{t("fleet.fig.mark")}</dt>
-                <dd>{valuation.markBase === null ? t("fin.unpriced") : `${compact(valuation.markBase)} ${baseCurrency}`}</dd>
-              </div>
-              <div>
-                <dt>{t("fleet.fig.gap")}</dt>
-                <dd>
-                  {valuation.gapBps === null ? "—" : formatBps(valuation.gapBps, locale, { decimals: 1 })}
-                  <span className="fleet-gap-detail">{gapDetail}</span>
-                </dd>
-              </div>
-            </dl>
-          </div>
+          <FigureStrip ariaLabel={t("fleet.figuresLabel")} items={[
+            { id: "realizable", label: t("fleet.fig.realizable"), testId: "fleet-fig-realizable",
+              value: <Amount value={valuation.exitBase} denom={baseCurrency} compact /> },
+            { id: "mark", label: t("fleet.fig.mark"), value: <Amount value={valuation.markBase} denom={baseCurrency} compact /> },
+            { id: "gap", label: t("fleet.fig.gap"), detail: gapDetail,
+              value: valuation.gapBps === null ? "—" : formatBps(valuation.gapBps, locale, { decimals: 1 }) },
+            { id: "risk", label: t("fleet.kpiRisk"), value: <bdi dir="ltr">
+              {minHf === null ? "—" : formatDecimalString((minHf / 10000).toFixed(2), { locale })} / {formatInteger(allExceptions.length, locale)}
+            </bdi> },
+          ]} />
         </div>
       </header>
 
@@ -626,7 +625,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             ) : (
               <>
                 <svg
-                  viewBox={`0 0 ${gapMap.W} 248`}
+                  viewBox={`0 0 ${gapMap.W} ${gapMap.base + 36}`}
                   className="fleet-gap-plot w-full h-auto block"
                   onClick={pickPlotPoint}
                   role="group"
@@ -686,12 +685,12 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                       </g>
                     );
                   })}
-                  <text x={(gapMap.W + gapMap.padL) / 2} y="244" textAnchor="middle" fill="var(--ink-3)" fontSize="11">
+                  <text x={(gapMap.W + gapMap.padL) / 2} y={gapMap.base + 32} textAnchor="middle" fill="var(--ink-3)" fontSize="11">
                     {`${t("fleet.gapMap.axisX")} (${baseCurrency}, ${t("fleet.gapMap.logScale")}) · ${t("fleet.gapMap.axisY")}`}
                   </text>
 
                   {/* Every position — nominal first so severe marks draw on top */}
-                  <g opacity="0.65">
+                  <g>
                     {gapMap.ordered
                       .filter((pt) => !gapMap.outlierIds.has(pt.positionId))
                       .map((pt) => (
@@ -792,7 +791,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             )}
 
             <MuseumLabel
-              className="fleet-chart-note mt-1.5"
+              className="fleet-chart-note mt-1"
               finding={`${t("fleet.gapMap.plotted")} · ${formatInteger(gapMap.plottedCount, locale)}`}
               detail={
                 gapMap.unplotted > 0
@@ -1008,7 +1007,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
               EXCEPTION_TOKEN,
               "gap>100",
               uniqueProtocols[0] ? `protocol:${uniqueProtocols[0]}` : null,
-              uniqueChains[0] ? `chain:${uniqueChains[0].toLowerCase()}` : null,
+              uniqueChains[0] ? `chain:${uniqueChains[0].toLowerCase().replace(/\s+/g, "-")}` : null,
             ].filter((tok): tok is string => tok !== null)
           ).map((token) => {
             const active = search.trim().toLowerCase().split(/\s+/).includes(token.toLowerCase());
@@ -1075,6 +1074,11 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
         </div>
         </div>
 
+        {pending > 0 && (
+          <p role="status" className="type-caption text-ink-2" data-testid="fleet-pending-moves">
+            {formatInteger(pending, locale)} {t("fleet.movesPending")}
+          </p>
+        )}
         {/* The selected row stays mounted as the grid's virtual focus target. */}
         <div
           ref={scrollParentRef}
@@ -1085,6 +1089,10 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
           aria-colcount={7}
           aria-activedescendant={activeRowMounted && activeRow ? rowId(activeRow.positionId) : undefined}
           data-testid="fleet-virtual-list"
+          onPointerEnter={() => setOver(true)}
+          onPointerLeave={() => setOver(false)}
+          onFocus={() => setFocused(true)}
+          onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false); }}
           onKeyDown={handleTableKeyDown}
           className="portfolio-ledger overflow-auto scroll-mt-16 border-t border-rule focus-visible:outline-signal-ink"
           style={{ height: "max(24rem, calc(100dvh - 18rem))", "--ledger-columns": GRID_TEMPLATE } as React.CSSProperties}
@@ -1190,7 +1198,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                   </div>
                   <div role="gridcell" className="portfolio-ledger-value text-end type-caption text-ink-2">
                     <span className="portfolio-ledger-label">{t("fleet.col.gap")}</span>
-                    <span data-ui-number="true">{row.gapBps === null ? "—" : formatBps(row.gapBps, locale, { decimals: 0 })}</span>
+                    <ExitGap bps={row.gapBps} />
                   </div>
                   <div role="gridcell" className="portfolio-ledger-value text-end type-caption text-ink">
                     <span className="portfolio-ledger-label">{t("fleet.col.yield")}</span>
@@ -1200,7 +1208,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
                   </div>
                   <div role="gridcell" className="portfolio-ledger-risk text-end">
                     <span
-                      className={`inline-block rounded px-2 py-0.5 type-caption font-medium ${bandPillClass(row.riskBand)}`}
+                      data-risk={row.riskBand} className={`inline-block rounded-control border border-current px-2 py-0.5 type-caption font-medium ${bandPillClass(row.riskBand)}`}
                     >
                       {t(BAND_KEYS[row.riskBand])}
                     </span>

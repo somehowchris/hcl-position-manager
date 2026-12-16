@@ -19,6 +19,7 @@ import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import { DemoModeBanner } from "@/components/glacier/BrandArt";
 import {
   EditorialSheet,
+  FigureStrip,
   HairlineWaterfall,
   QuietToggleGroup,
   type WaterfallStep,
@@ -383,7 +384,7 @@ export function HistoricalAnalyticsView({
       };
 
       pts.forEach((checkpoint, index) => {
-        const value = selector(checkpoint);
+        const value = checkpoint.completeness === "unpriced" ? null : selector(checkpoint);
         if (value === null) {
           finishSegment();
         } else {
@@ -1056,6 +1057,17 @@ export function HistoricalAnalyticsView({
             </div>
           )}
 
+          <FigureStrip ariaLabel={t("history.figuresLabel")} items={[
+            { id: "twr", label: t("history.kpiTwr"), value: payload.summary.windowTwrBps === null
+              ? <NotReported /> : formatPercentFromBps(payload.summary.windowTwrBps, locale) },
+            { id: "mwr", label: t("history.kpiMwr"), value: payload.summary.windowMwrBps === null
+              ? <NotReported /> : formatPercentFromBps(payload.summary.windowMwrBps, locale) },
+            { id: "pnl", label: t("history.fig.pnl"), value: payload.summary.totalPnlBase === null
+              ? <NotReported /> : <Amount value={String(payload.summary.totalPnlBase)} denom={ccy} signed prefixAtLeast={pnlNeedsFloor} /> },
+            { id: "gap", label: t("history.kpiGap"), detail: t("history.fig.gapLatestPriced"),
+              value: payload.summary.currentGapBps === null ? <NotReported /> : formatBps(payload.summary.currentGapBps, locale, { decimals: 0 }) },
+          ]} />
+
           {/* The timestamp scale stays common to the equity curve and the exit gap strip. */}
           {payload.checkpoints.length > 0 && activeCheckpoint && pinnedCheckpoint && (
             <section aria-labelledby="history-chart-title" className="history-timeline">
@@ -1504,44 +1516,6 @@ export function HistoricalAnalyticsView({
           {payload.checkpoints.length === 0 && (
             <p role="status" className="history-ready type-body-sm text-ink-2">{t("history.emptyCheckpoints")}</p>
           )}
-
-          <section className="history-window-performance" aria-labelledby="history-window-heading">
-            <h2 id="history-window-heading" className="history-section-title">{t("history.figuresLabel")}</h2>
-            <dl className="history-window-values">
-              <div>
-                <dt>{t("history.kpiTwr")}</dt>
-                <dd>{payload.summary.windowTwrBps !== null
-                  ? formatPercentFromBps(payload.summary.windowTwrBps, locale)
-                  : <NotReported />}</dd>
-              </div>
-              <div>
-                <dt>{t("history.kpiMwr")}</dt>
-                <dd>{payload.summary.windowMwrBps !== null
-                  ? formatPercentFromBps(payload.summary.windowMwrBps, locale)
-                  : <NotReported />}</dd>
-              </div>
-              <div>
-                <dt>{t("history.fig.pnl")}</dt>
-                <dd>
-                  {payload.summary.totalPnlBase !== null ? (
-                    <Amount
-                      value={payload.summary.totalPnlBase.toFixed(2)}
-                      denom={ccy}
-                      signed
-                      prefixAtLeast={pnlNeedsFloor}
-                    />
-                  ) : <NotReported />}
-                </dd>
-              </div>
-              <div>
-                <dt>{t("history.kpiGap")}</dt>
-                <dd>{payload.summary.currentGapBps !== null
-                  ? formatBps(payload.summary.currentGapBps, locale, { decimals: 0 })
-                  : <NotReported />}</dd>
-                <dd className="history-window-note">{t("history.fig.gapLatestPriced")}</dd>
-              </div>
-            </dl>
-          </section>
 
           {/* PnL attribution: hairline waterfall from final cumulative values, closing to Window PnL */}
           <EditorialSheet as="section" aria-labelledby="history-attr-title" className="history-card history-attribution space-y-4">

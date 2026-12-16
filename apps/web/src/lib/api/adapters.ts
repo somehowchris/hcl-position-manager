@@ -1,7 +1,7 @@
 /**
  * Pure Rust `hpm-api` OpenAPI 3.1 -> Firn & Ice View-Model Adapters.
  *
- * - Converts exact 6-decimal USDC base-unit raw integers (`"42804010000"` -> `"42804.01"`)
+ * - Converts asset-specific base-unit raw integers (`"42804010000"` -> `"42804.01"`)
  *   cleanly without IEEE-754 precision loss.
  * - Strictly fail-closed: `passed`, `can_approve`, and `signable` default to `false` whenever
  *   absent or ambiguous — NEVER synthesizes passing state or fake digests!
@@ -82,38 +82,20 @@ function nullableNum(val: unknown): number | null {
  */
 export function normalizeBaseCurrencyDecimal(
   raw: unknown,
-  decimals = 6,
+  decimals: number | null,
 ): string | null {
-  if (raw === null || raw === undefined) return null;
+  if (decimals === null) return null;
   if (typeof raw === "number") {
-    return Number.isFinite(raw) ? raw.toFixed(2) : null;
+    if (!Number.isSafeInteger(raw)) return null;
+    return scaleRawToDecimalString(String(raw), decimals);
   }
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (!/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) return null;
   if (trimmed.includes(".")) {
     return trimmed;
   }
   return scaleRawToDecimalString(trimmed, decimals);
-}
-
-export function normalizeBaseSymbol(raw: unknown): string {
-  const s = strVal(raw, "USDC");
-  if (!s) return "USDC";
-  if (s.toUpperCase() === "USDC" || s.toUpperCase() === "USD" || s.toUpperCase() === "ETH") {
-    return s.toUpperCase();
-  }
-  const lower = s.toLowerCase();
-  if (
-    lower.includes("833589fcd6edb6e08f4c7c32d4f71b54bda02913") ||
-    lower.includes("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48") ||
-    lower.includes("0b2c639c533813f4aa9d7837caf62653d097ff85") ||
-    lower.includes("af88d065e77c8cc2239327c5edb3a432268e5831")
-  ) {
-    return "USDC";
-  }
-  if (lower.endsWith(":native")) return "ETH";
-  return s.length > 10 ? "USDC" : s;
 }
 
 export function normalizeChainDisplay(raw: unknown): string {
@@ -142,14 +124,14 @@ function normalizeOutcome(raw: unknown): ValuationOutcomeKind {
   return "valued";
 }
 
-function formatTokenQtyFromRaw(raw: string, decimals = 18, fixedFractionDigits?: number): string {
+function formatTokenQtyFromRaw(raw: string, decimals: number, fixedFractionDigits?: number): string {
   const dec = scaleRawToDecimalString(raw, decimals);
-  const n = Number(dec);
-  if (!Number.isFinite(n)) return dec;
-  return n.toLocaleString("en-US", {
-    minimumFractionDigits: fixedFractionDigits ?? (n < 10 ? 4 : 2),
+  if (dec.startsWith("0.0000")) return dec;
+  // Intl accepts decimal strings losslessly, even beyond MAX_SAFE_INTEGER.
+  return new Intl.NumberFormat("en-US", {
+    minimumFractionDigits: fixedFractionDigits ?? (Number(dec) < 10 ? 4 : 2),
     maximumFractionDigits: fixedFractionDigits ?? 4,
-  });
+  }).format(dec as unknown as number);
 }
 
 /** Lot Ledger quantities share ONE fixed precision down the column (`11.6000`, `7.1200`). */
@@ -282,7 +264,8 @@ export function normalizeAssetChainKey(prefix: string): string {
 export function assetLabelFromId(assetId: string): { symbol: string; decimals: number | null } {
   const trimmed = assetId.trim();
   const lower = trimmed.toLowerCase();
-  if (lower === "native" || lower.endsWith(":native")) {
+  if (lower === "native" || lower === "eth" ||
+      (lower.endsWith(":native") && ["1", "10", "8453", "42161"].includes(normalizeAssetChainKey(lower.slice(0, -7))))) {
     return { symbol: "ETH", decimals: 18 };
   }
   const colonIdx = trimmed.indexOf(":");
@@ -292,11 +275,31 @@ export function assetLabelFromId(assetId: string): { symbol: string; decimals: n
     const known = CANONICAL_ASSET_META[`${chainKey}:${addrLower}`];
     if (known) return known;
   }
+  // Bare symbols are used by the compact API. Never resolve a chain-qualified
+  // address by suffix, substring or a token from another chain.
+  if (colonIdx < 0) {
+    const meta = Object.values(CANONICAL_ASSET_META).find((asset) => asset.symbol.toLowerCase() === lower);
+    if (meta) return meta;
+  }
   const suffix = colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : trimmed;
   if (suffix.startsWith("0x") && suffix.length > 12) {
     return { symbol: `${suffix.slice(0, 6)}…${suffix.slice(-4)}`, decimals: null };
   }
   return { symbol: suffix || "TOKEN", decimals: null };
+}
+
+function baseUnit(raw: unknown) {
+  const asset = assetLabelFromId(strVal(raw));
+  const decimal = (value: unknown) => normalizeBaseCurrencyDecimal(value, asset.decimals);
+  function numeric(value: unknown): number | null {
+    const scaled = decimal(value);
+    return scaled !== null && Number.isFinite(Number(scaled)) ? Number(scaled) : null;
+  }
+  return { ...asset, decimal, numeric };
+}
+
+export function normalizeBaseSymbol(raw: unknown): string {
+  return baseUnit(raw).symbol;
 }
 
 export function formatModuleImportSnippet(mod: ProtocolModuleEntry): string {
@@ -427,7 +430,8 @@ export function normalizeRailDag(
   const sim = asRec(simRaw);
   const guardReceipts = asArr(sim?.guard_pin_receipts);
   const primaryGuardAddr = strVal(asRec(guardReceipts[0])?.guard_address);
-  const baseCurrency = normalizeBaseSymbol(plan.base_currency);
+  const unit = baseUnit(plan.base_currency);
+  const baseCurrency = unit.symbol;
 
   const planId = strVal(plan.plan_id, "plan");
   const asyncStrategy =
@@ -577,7 +581,7 @@ export function normalizeRailDag(
       (minAmountOut === null && outgoingEdge?.asset ? formatFlowList([outgoingEdge]) : null);
 
     const valRaw = outgoingEdge?.base_value_raw ?? incomingEdge?.base_value_raw;
-    const valueBase = normalizeBaseCurrencyDecimal(valRaw);
+    const valueBase = unit.decimal(valRaw);
 
     nodes.push({
       id: `n-${idx}`,
@@ -752,9 +756,11 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
   // Fail-closed booleans (NEVER default to true!). Top-level `passed: false`, `signable: false`
   // or any status other than "ready" is authoritative: nested simulation payloads can only ever
   // DOWNGRADE the verdict, never upgrade it.
-  const isDemoSource = rec.source === "demo";
+  const isLive = !("source" in rec) || rec.source === "live";
   const topPassed = rec.passed === true;
-  const topSignable = rec.signable === true && !isDemoSource && statusRaw === "ready";
+  const topSignable = rec.signable === true && isLive && statusRaw === "ready" &&
+    Number.isSafeInteger(rec.server_unix_secs) && serverUnixSecs > 0 &&
+    (!("guard_verified_onchain" in rec) || rec.guard_verified_onchain === true);
 
   if (status === "empty" && !rec.simulation && !rec.review) {
     return {
@@ -771,7 +777,7 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
   const preNormalized = asRec(rec.review);
   if (preNormalized && typeof preNormalized.planId === "string") {
     const nestedPassed = preNormalized.passed === true;
-    const nestedSignable = preNormalized.signable === true && status !== "preview_offline";
+    const nestedSignable = preNormalized.signable === true && rec.guard_verified_onchain === true;
     const reviewData = {
       ...(preNormalized as unknown as ReviewDeskData),
       passed: topPassed && nestedPassed,
@@ -811,10 +817,11 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
   const blockRef = asRec(cert?.block_ref) ?? asRec(report.block_ref);
   const gas = asRec(report.gas_breakdown) ?? {};
 
-  const baseCurrency = normalizeBaseSymbol(dv.base_currency ?? plan?.base_currency);
-  const onchainMarkBase = normalizeBaseCurrencyDecimal(dv.onchain_mark_base);
-  const swapRealizableBase = normalizeBaseCurrencyDecimal(dv.swap_realizable_base);
-  const rawJointRealizable = normalizeBaseCurrencyDecimal(dv.joint_realizable_base);
+  const unit = baseUnit(dv.base_currency ?? plan?.base_currency);
+  const baseCurrency = unit.symbol;
+  const onchainMarkBase = unit.decimal(dv.onchain_mark_base);
+  const swapRealizableBase = unit.decimal(dv.swap_realizable_base);
+  const rawJointRealizable = unit.decimal(dv.joint_realizable_base);
   const hasJointQuote = rawJointRealizable !== null;
   const jointRealizableBase = rawJointRealizable ?? swapRealizableBase;
   const rawMandateCap = nullableNum(
@@ -824,22 +831,18 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
 
   const markNum = Number(onchainMarkBase ?? "0");
   const exitNum = Number(swapRealizableBase ?? "0");
-  const rawGap = normalizeBaseCurrencyDecimal(dv.inefficiency_gap_base);
-  const gapNumeric =
-    rawGap !== null
-      ? -Math.abs(Number(rawGap))
-      : onchainMarkBase !== null && swapRealizableBase !== null
-        ? exitNum - markNum
-        : null;
-  const inefficiencyGapBase = gapNumeric !== null ? gapNumeric.toFixed(2) : null;
+  const rawGap = unit.decimal(dv.inefficiency_gap_base);
+  const inefficiencyGapBase = rawGap !== null
+    ? rawGap === "0" ? "0" : "-" + rawGap.replace(/^[+-]/, "")
+    : onchainMarkBase !== null && swapRealizableBase !== null ? (exitNum - markNum).toFixed(2) : null;
   const inefficiencyGapBps = nullableNum(dv.inefficiency_gap_bps);
 
-  const slippageNum = Math.abs(Number(normalizeBaseCurrencyDecimal(fb.slippage_base) ?? "0"));
+  const slippageNum = Math.abs(Number(unit.decimal(fb.slippage_base) ?? "0"));
   const protoFeeNum = Math.abs(
-    Number(normalizeBaseCurrencyDecimal(fb.protocol_exit_fees_base) ?? "0"),
+    Number(unit.decimal(fb.protocol_exit_fees_base) ?? "0"),
   );
-  const gasFeeNum = Math.abs(Number(normalizeBaseCurrencyDecimal(fb.gas_cost_base) ?? "0"));
-  const leakNum = Math.abs(Number(normalizeBaseCurrencyDecimal(fb.unexplained_leak_base) ?? "0"));
+  const gasFeeNum = Math.abs(Number(unit.decimal(fb.gas_cost_base) ?? "0"));
+  const leakNum = Math.abs(Number(unit.decimal(fb.unexplained_leak_base) ?? "0"));
 
   const bridgeSteps: ProceedsBridgeStep[] = [];
   if (onchainMarkBase !== null) {
@@ -917,7 +920,7 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
     const assetMeta = assetLabelFromId(assetRaw);
     const deltaRaw = strVal(recTd.delta_raw_signed ?? recTd.delta_raw, "0");
     const isOut = deltaRaw.startsWith("-");
-    const absRaw = isOut ? deltaRaw.slice(1) : deltaRaw;
+    const absRaw = deltaRaw.replace(/^[+-]/, "");
 
     // Parse exact display label & symbol from backend `display` field (e.g. "+148.200000 AERO")
     const displayStr = strVal(recTd.display).trim();
@@ -925,20 +928,18 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
     const parsedSymbol =
       displayParts.length >= 2 ? displayParts.slice(1).join(" ") : assetMeta.symbol;
     const rawQtyPart =
-      displayParts.length >= 1 && displayParts[0]
-        ? displayParts[0].replace(/^-/, "−")
-        : `${isOut ? "−" : "+"}${
-            assetMeta.decimals !== null
-              ? formatTokenQtyFromRaw(absRaw, assetMeta.decimals)
-              : `${absRaw} raw`
-          }`;
+      assetMeta.decimals !== null && /^[0-9]+$/.test(absRaw)
+        ? `${isOut ? "−" : "+"}${formatExactDecimalWithGrouping(absRaw, assetMeta.decimals)}`
+        : displayParts.length >= 1 && displayParts[0]
+          ? displayParts[0].replace(/^-/, "−")
+          : `${isOut ? "−" : "+"}${absRaw} raw`;
 
     // Derive chain per delta from `<chain_id>:<address>` prefix when available
     const colonIdx = assetRaw.indexOf(":");
     const deltaChain =
       colonIdx > 0 ? normalizeChainDisplay(assetRaw.slice(0, colonIdx)) : blockChain;
 
-    const explicitValBase = normalizeBaseCurrencyDecimal(recTd.value_base_raw);
+    const explicitValBase = unit.decimal(recTd.value_base_raw);
     let markBase: string | null = explicitValBase;
     let exitBase: string | null = explicitValBase;
     let rowMarkOutcome = normalizeOutcome(dv.mark_outcome);
@@ -1060,7 +1061,9 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
   const hasBlocking = riskAlerts.some((a) => a.blocks_approval);
   const hasWarning = riskAlerts.some((a) => a.severity === "warning");
   const approvalDeltas = asArr(report.approval_deltas);
-  const postcondFailed = guardReceipts.some((g) => strVal(asRec(g)?.status) === "failed_revert");
+  const postcondFailed = sim.guard_verified_onchain !== true ||
+    [rec, report].some((source) => "guard_verified_onchain" in source && source.guard_verified_onchain !== true) ||
+    guardReceipts.some((g) => asRec(g)?.status !== "enforced_verified");
   const guards: SafetyGuardCheck[] = [
     {
       id: "g-revm",
@@ -1181,14 +1184,14 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
   const txGasUsed = numVal(gas.tx_gas_used ?? report.gas_used, 0);
   const gasLimit = numVal(gas.gas_limit, Math.max(txGasUsed, 21000));
   const totalFeeStr =
-    normalizeBaseCurrencyDecimal(gas.total_fee_base_raw ?? gas.total_fee_base) ??
+    unit.decimal(gas.total_fee_base_raw ?? gas.total_fee_base) ??
     (gasFeeNum > 0 ? gasFeeNum.toFixed(2) : "0.00");
   const totalFeeNum = Number(totalFeeStr) || 0;
 
-  let execFee = normalizeBaseCurrencyDecimal(gas.execution_fee_base);
-  let l1Fee = normalizeBaseCurrencyDecimal(gas.l1_data_fee_base);
-  let opFee = normalizeBaseCurrencyDecimal(gas.operator_fee_base);
-  let blobFee = normalizeBaseCurrencyDecimal(gas.blob_fee_base);
+  let execFee = unit.decimal(gas.execution_fee_base);
+  let l1Fee = unit.decimal(gas.l1_data_fee_base);
+  let opFee = unit.decimal(gas.operator_fee_base);
+  let blobFee = unit.decimal(gas.blob_fee_base);
 
   if (execFee === null && l1Fee === null && opFee === null && totalFeeNum > 0) {
     const execWei = numVal(gas.execution_fee_wei, 0);
@@ -1225,20 +1228,24 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
   blobFee = blobFee ?? "0.00";
   const totalFee = totalFeeStr;
 
-  const expiresAt = nullableNum(cert?.expires_at_unix_secs);
+  const expiry = nullableNum(cert?.expires_at_unix_secs);
+  const expiresAt = expiry !== null && Number.isSafeInteger(expiry) && expiry >= 0 && expiry <= 8640000000000
+    ? expiry : null;
   const issuedAt = numVal(blockRef?.timestamp, serverUnixSecs);
-  // Nested evidence that contradicts a passing top-level verdict downgrades it (fail-closed).
-  // `simulation.signable === false` / `simulation.passed === false` ALWAYS force non-signable.
-  const nestedContradicts =
-    report.success === false ||
-    report.passed === false ||
-    sim.can_approve === false ||
-    sim.passed === false ||
-    sim.signable === false ||
-    hasBlocking;
-  const passed = topPassed && !nestedContradicts;
-  const signable = topSignable && passed && sim.signable !== false && status === "ready";
-  const simSuccess = passed;
+  const passed = topPassed && report.success === true && report.passed !== false &&
+    sim.passed !== false && sim.can_approve === true && !hasBlocking;
+  const certificateMatches = (value: unknown) => {
+    const binding = asRec(value);
+    return binding !== null && binding.execution_id === sim.execution_id &&
+      binding.approval_digest === sim.approval_digest && binding.expires_at_unix_secs === expiresAt;
+  };
+  const signable = topSignable && passed && sim.signable === true &&
+    sim.simulation_mode === "live_fork" && (!("simulation_mode" in rec) || rec.simulation_mode === "live_fork") &&
+    !postcondFailed && guardReceipts.length > 0 && postConditionPins.length === guardReceipts.length &&
+    unit.decimals !== null && expiresAt !== null && expiresAt > serverUnixSecs &&
+    certificateMatches(sim.certificate) && (!("certificate" in report) || certificateMatches(report.certificate)) &&
+    (!("plan_id" in report) || report.plan_id === sim.plan_id) &&
+    (!("approval_digest" in report) || report.approval_digest === sim.approval_digest);
   const rawTier = strVal(sim.confirmation_tier ?? sim.verdict_tier).toLowerCase();
   const verdictTier: ReviewDeskData["verdictTier"] =
     rawTier === "tier_1_clean" || rawTier === "tier_2_caution_digest" || rawTier === "blocked_hazard"
@@ -1251,7 +1258,7 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
     : approvalDigest.slice(-6).toLowerCase();
 
   const review: ReviewDeskData = {
-    planId: strVal(sim.plan_id ?? plan?.plan_id, "plan"),
+    planId: strVal(sim.plan_id ?? plan?.plan_id),
     backendLabel: `Local REVM · ${blockChain}`,
     simulationMode: strVal(sim.simulation_mode, "offline_sandbox_witness"),
     asyncStrategy:
@@ -1268,9 +1275,9 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
     approvalDigestSuffix,
     verdictTier,
     passed,
-    signable,
-    markOutcome: normalizeOutcome(dv.mark_outcome),
-    unwindOutcome: normalizeOutcome(dv.unwind_outcome),
+    signable: signable && (!declaredSuffix || declaredSuffix === approvalDigest.slice(-6).toLowerCase()),
+    markOutcome: unit.decimals === null ? "unpriced" : normalizeOutcome(dv.mark_outcome),
+    unwindOutcome: unit.decimals === null ? "unpriced" : normalizeOutcome(dv.unwind_outcome),
     onchainMarkBase,
     swapRealizableBase,
     jointRealizableBase,
@@ -1303,7 +1310,7 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
 
   return {
     // `preview_offline`, `blocked` and `expired` pass through verbatim (never relabelled).
-    status: status === "empty" ? (simSuccess ? "ready" : "blocked") : status,
+    status: status === "empty" ? (passed ? "ready" : "blocked") : status,
     // NOTE: a derived "ready" never makes the plan signable — `signable` above requires the
     // backend's own top-level `status: "ready"` + `signable: true` + `passed: true`.
     passed: review.passed,
@@ -1318,15 +1325,7 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
 // GET /v1/positions -> PortfolioData (Strata Tree + Fleet Rows) Adapter
 // ============================================================================
 
-function signedWireToDecimal(wire: unknown): string {
-  const rec = asRec(wire);
-  if (rec && typeof rec.raw_signed === "string") {
-    return normalizeBaseCurrencyDecimal(rec.raw_signed) ?? "0.00";
-  }
-  return normalizeBaseCurrencyDecimal(wire) ?? "0.00";
-}
-
-function normalizePositionNode(raw: unknown, defaultBlock: string): StrataNodeData {
+function normalizePositionNode(raw: unknown, defaultBlock: string, inheritedBase: unknown): StrataNodeData {
   const n = asRec(raw) ?? {};
   // Support already-normalized StrataNodeData directly
   if (typeof n.positionId === "string") {
@@ -1336,9 +1335,17 @@ function normalizePositionNode(raw: unknown, defaultBlock: string): StrataNodeDa
   const dv = asRec(n.dual_valuation) ?? {};
   const chain = normalizeChainDisplay(n.chain);
   const protocol = strVal(n.protocol, "protocol");
-  const baseCurrency = normalizeBaseSymbol(n.base_currency ?? dv.base_currency);
-  const markBase = normalizePortfolioAmount(dv.onchain_mark_base);
-  const exitBase = normalizePortfolioAmount(dv.swap_realizable_base);
+  const denomination = dv.base_currency ?? n.base_currency ?? inheritedBase;
+  const unit = baseUnit(denomination);
+  const baseCurrency = unit.symbol;
+  const signedWireToDecimal = (wire: unknown) => {
+    const amount = asRec(wire);
+    const reported = amount?.denom ? baseUnit(amount.denom) : unit;
+    if (reported.symbol !== unit.symbol || reported.decimals === null) return "—";
+    return reported.decimal(amount?.raw_signed ?? wire) ?? "0.00";
+  };
+  const markBase = unit.decimal(dv.onchain_mark_base);
+  const exitBase = unit.decimal(dv.swap_realizable_base);
   const markOutcome = normalizeOutcome(dv.mark_outcome);
   const unwindOutcome = normalizeOutcome(dv.unwind_outcome);
   const gapBps = markOutcome === "valued" && unwindOutcome === "valued" &&
@@ -1363,7 +1370,7 @@ function normalizePositionNode(raw: unknown, defaultBlock: string): StrataNodeDa
   }
 
   const maturityFlag = riskFlags.find((f) => f.toLowerCase().includes("maturity"));
-  const children = asArr(n.children).map((c) => normalizePositionNode(c, defaultBlock));
+  const children = asArr(n.children).map((c) => normalizePositionNode(c, defaultBlock, denomination));
   const pnlWire = (wire: unknown): string | null =>
     wire === null || wire === undefined ? null : signedWireToDecimal(wire);
 
@@ -1500,23 +1507,17 @@ function flattenStrataToFleet(nodes: readonly StrataNodeData[]): FleetPositionRo
   return out;
 }
 
-function normalizePortfolioAmount(raw: unknown): string | null {
-  const amount = normalizeBaseCurrencyDecimal(raw);
-  return amount !== null && /^-?\d+(?:\.\d+)?$/.test(amount) && Number.isFinite(Number(amount))
-    ? amount
-    : null;
-}
-
 function normalizePortfolioValuation(
   raw: unknown,
   rows: readonly FleetPositionRow[],
+  unit: ReturnType<typeof baseUnit>,
 ): PortfolioValuation {
   const reported = asRec(raw);
   const total = (field: "markBase" | "exitBase", wireKey: string, outcomeKey: string) => {
     if (rows.length === 0 || rows.some((row) => row[field] == null)) return null;
     if (reported) {
       return normalizeOutcome(reported[outcomeKey]) === "valued"
-        ? normalizePortfolioAmount(reported[wireKey])
+        ? unit.decimal(reported[wireKey])
         : null;
     }
     return rows.reduce((sum, row) => sum + (row[field] ?? 0), 0).toFixed(2);
@@ -1555,7 +1556,9 @@ export function normalizePortfolioResponse(raw: unknown): PortfolioData {
       : "Pinned snapshot";
 
   const rawPositions = asArr(rec.positions);
-  const strataTree = rawPositions.map((p) => normalizePositionNode(p, defaultBlock));
+  const denomination = asRec(rec.total_dual_valuation)?.base_currency ?? rec.base_currency;
+  const unit = baseUnit(denomination);
+  const strataTree = rawPositions.map((p) => normalizePositionNode(p, defaultBlock, denomination));
 
   // If pre-normalized `fleetRows` provided, use directly; else flatten from `positions`
   const fleetRows = rawPositions.length === 0 && Array.isArray(rec.fleetRows)
@@ -1564,10 +1567,10 @@ export function normalizePortfolioResponse(raw: unknown): PortfolioData {
 
   return {
     owner: strVal(rec.owner),
-    baseCurrency: normalizeBaseSymbol(rec.base_currency),
+    baseCurrency: unit.symbol,
     completeness: strVal(rec.completeness, "complete"),
     blockRefs,
-    valuation: normalizePortfolioValuation(rec.total_dual_valuation, fleetRows),
+    valuation: normalizePortfolioValuation(rec.total_dual_valuation, fleetRows, unit),
     strataTree,
     fleetRows,
   };
@@ -1576,13 +1579,6 @@ export function normalizePortfolioResponse(raw: unknown): PortfolioData {
 // ============================================================================
 // POST /v1/analyze -> HistoricalAnalyticsPayload Adapter
 // ============================================================================
-
-function nullableBaseNum(raw: unknown): number | null {
-  const dec = normalizeBaseCurrencyDecimal(raw);
-  if (dec === null) return null;
-  const n = Number(dec);
-  return Number.isFinite(n) ? n : null;
-}
 
 function normalizeCostBasisMethod(raw: unknown): CostBasisMethod {
   const s = strVal(raw, "fifo").toLowerCase();
@@ -1632,25 +1628,28 @@ export function normalizeAnalyzeResponse(raw: unknown): HistoryResponse | null {
   const summaryRec = asRec(exp.summary) ?? {};
   const rawSeries = exp.series;
   const rawLots = asArr(rec.lots);
-  const baseCurrency = normalizeBaseSymbol(exp.base_currency);
+  const unit = baseUnit(exp.base_currency);
+  // Unknown precision cannot support a reconciled series or an export.
+  if (unit.decimals === null) return null;
+  const baseCurrency = unit.symbol;
 
   // NOTE: attribution fields in `series` (yield, fees, incentives, gas, PnL) are CUMULATIVE
   // to each checkpoint. Consumers must read the final value — never sum across checkpoints.
   const checkpoints: HistoricalCheckpoint[] = rawSeries.map((row) => {
     const r = asRec(row) ?? {};
     const ts = numVal(r.timestamp_unix_secs, 0);
-    const markStr = normalizeBaseCurrencyDecimal(r.onchain_mark_base_raw);
-    const exitStr = normalizeBaseCurrencyDecimal(r.swap_realizable_base_raw);
+    const markStr = unit.decimal(r.onchain_mark_base_raw);
+    const exitStr = unit.decimal(r.swap_realizable_base_raw);
     const rawComp = strVal(r.completeness, "complete").toLowerCase();
     const completeness: HistoricalCheckpoint["completeness"] =
-      rawComp === "unavailable" || markStr === null
+      rawComp === "unavailable" || rawComp === "unpriced" || markStr === null
         ? "unpriced"
         : rawComp === "partial"
           ? "partial"
           : "complete";
     const twrBps = nullableNum(r.cumulative_twr_bps);
-    const extCf = Number(normalizeBaseCurrencyDecimal(r.external_cashflow_base_raw) ?? "0");
-    const borrow = nullableBaseNum(r.borrow_interest_base_raw ?? r.borrow_interest_paid_base_raw);
+    const extCf = Number(unit.decimal(r.external_cashflow_base_raw) ?? "0");
+    const borrow = unit.numeric(r.borrow_interest_base_raw ?? r.borrow_interest_paid_base_raw);
 
     return {
       timestampUnixSecs: ts,
@@ -1658,22 +1657,22 @@ export function normalizeAnalyzeResponse(raw: unknown): HistoryResponse | null {
       chain: normalizeChainDisplay(r.chain),
       blockNumber: numVal(r.block_number, 0),
       blockHash: strVal(r.block_hash),
-      onchainMarkBase: markStr !== null ? Number(markStr) : null,
-      swapRealizableBase: exitStr !== null ? Number(exitStr) : null,
-      exitGapBps: nullableNum(r.inefficiency_gap_bps),
-      twrIndex: twrBps !== null ? Number((100 * (1 + twrBps / 10000)).toFixed(2)) : null,
+      onchainMarkBase: completeness !== "unpriced" && markStr !== null ? Number(markStr) : null,
+      swapRealizableBase: completeness !== "unpriced" && exitStr !== null ? Number(exitStr) : null,
+      exitGapBps: completeness !== "unpriced" && exitStr !== null ? nullableNum(r.inefficiency_gap_bps) : null,
+      twrIndex: completeness !== "unpriced" && twrBps !== null ? Number((100 * (1 + twrBps / 10000)).toFixed(2)) : null,
       mwrBps: nullableNum(r.cumulative_mwr_bps),
       externalCashflowBase: extCf,
-      nativeYieldBase: Number(normalizeBaseCurrencyDecimal(r.native_yield_base_raw) ?? "0"),
-      swapFeesBase: Number(normalizeBaseCurrencyDecimal(r.swap_fees_base_raw) ?? "0"),
-      incentivesBase: Number(normalizeBaseCurrencyDecimal(r.incentives_base_raw) ?? "0"),
+      nativeYieldBase: Number(unit.decimal(r.native_yield_base_raw) ?? "0"),
+      swapFeesBase: Number(unit.decimal(r.swap_fees_base_raw) ?? "0"),
+      incentivesBase: Number(unit.decimal(r.incentives_base_raw) ?? "0"),
       protocolFeesBase: -Math.abs(
-        Number(normalizeBaseCurrencyDecimal(r.protocol_fees_base_raw) ?? "0"),
+        Number(unit.decimal(r.protocol_fees_base_raw) ?? "0"),
       ),
-      gasFeesBase: -Math.abs(Number(normalizeBaseCurrencyDecimal(r.gas_fees_base_raw) ?? "0")),
+      gasFeesBase: -Math.abs(Number(unit.decimal(r.gas_fees_base_raw) ?? "0")),
       borrowInterestBase: borrow === null ? null : -Math.abs(borrow),
-      realizedPnlBase: nullableBaseNum(r.realized_pnl_base_raw),
-      unrealizedPnlBase: nullableBaseNum(r.unrealized_pnl_base_raw),
+      realizedPnlBase: unit.numeric(r.realized_pnl_base_raw),
+      unrealizedPnlBase: unit.numeric(r.unrealized_pnl_base_raw),
       eventTag: extCf > 0 ? "deposit" : extCf < 0 ? "withdraw" : undefined,
       completeness,
     };
@@ -1684,7 +1683,7 @@ export function normalizeAnalyzeResponse(raw: unknown): HistoryResponse | null {
     const acq = numVal(lr.acquired_unix_secs, 0);
     const disposed = numVal(lr.disposed_unix_secs, 0);
     const assetMeta = assetLabelFromId(strVal(lr.asset));
-    const costBasis = Number(normalizeBaseCurrencyDecimal(lr.cost_basis_base_raw) ?? "0");
+    const costBasis = Number(unit.decimal(lr.cost_basis_base_raw) ?? "0");
     return {
       lotId: `LOT-${numVal(lr.lot_id, 0)}`,
       acquiredUtc: acq > 0 ? formatUtcIsoDate(acq) : "—",
@@ -1699,18 +1698,18 @@ export function normalizeAnalyzeResponse(raw: unknown): HistoryResponse | null {
           : `${rawQty} raw`;
       })(),
       costBasisBase: costBasis,
-      proceedsBase: nullableBaseNum(lr.proceeds_base_raw),
+      proceedsBase: unit.numeric(lr.proceeds_base_raw),
       // Unknown lot PnL stays `null` (rendered "—") — never fabricated as 0.00.
-      realizedPnlBase: nullableBaseNum(lr.realized_pnl_base_raw),
-      unrealizedPnlBase: nullableBaseNum(lr.unrealized_pnl_base_raw),
+      realizedPnlBase: unit.numeric(lr.realized_pnl_base_raw),
+      unrealizedPnlBase: unit.numeric(lr.unrealized_pnl_base_raw),
     };
   });
 
   // Missing summary fields stay `null` (rendered "—") — never defaulted to 0.
-  const startNav = nullableBaseNum(summaryRec.start_nav_base_raw);
-  const endNav = nullableBaseNum(summaryRec.end_nav_base_raw);
-  const netCf = nullableBaseNum(summaryRec.net_external_cashflow_base_raw);
-  const totalPnl = nullableBaseNum(summaryRec.total_pnl_base_raw);
+  const startNav = unit.numeric(summaryRec.start_nav_base_raw);
+  const endNav = unit.numeric(summaryRec.end_nav_base_raw);
+  const netCf = unit.numeric(summaryRec.net_external_cashflow_base_raw);
+  const totalPnl = unit.numeric(summaryRec.total_pnl_base_raw);
   const windowTwrBps = nullableNum(summaryRec.cumulative_twr_bps);
   const windowMwrBps = nullableNum(summaryRec.cumulative_mwr_bps);
 

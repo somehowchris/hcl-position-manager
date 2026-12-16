@@ -12,7 +12,7 @@
  *   (used by `/score?step=<id>` deep links from the Review Desk HazardSlab).
  */
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Annotation, Compartment, EditorState, Prec, Transaction } from "@codemirror/state";
 import {
   Decoration,
@@ -114,13 +114,12 @@ function buildMonochromeDecorations(view: EditorView): DecorationSet {
       const to = from + tok.length;
 
       if (tok.startsWith('"')) {
-        const isUnverifiedShaPin = /^"sha256:/i.test(tok);
         ranges.push({
           from,
           to,
           deco: Decoration.mark({
             attributes: {
-              style: isUnverifiedShaPin ? "color: var(--ink-2);" : "color: var(--lagoon-ink);",
+              style: "color: var(--ink-2);",
             },
           }),
         });
@@ -148,7 +147,7 @@ function buildMonochromeDecorations(view: EditorView): DecorationSet {
       ranges.push({
         from: line.from + commentStart,
         to: line.to,
-        deco: Decoration.mark({ attributes: { style: "color: var(--ink-3);" } }),
+        deco: Decoration.mark({ attributes: { style: "color: var(--ink-2);" } }),
       });
     }
   }
@@ -214,11 +213,11 @@ const glacierTheme = EditorView.theme({
     backgroundColor: "var(--sheet)",
     color: "var(--ink)",
     fontFamily: "var(--font-mono)",
-    fontSize: "13px",
+    fontSize: ".8125rem",
   },
   ".cm-scroller": {
     fontFamily: "var(--font-mono)",
-    lineHeight: "1.55",
+    lineHeight: "1.25rem",
   },
   ".cm-content": {
     caretColor: "var(--signal-ink)",
@@ -232,8 +231,8 @@ const glacierTheme = EditorView.theme({
     color: "var(--ink)",
   },
   ".cm-gutters": {
-    backgroundColor: "var(--paper)",
-    color: "var(--ink-3)",
+    backgroundColor: "var(--well)",
+    color: "var(--ink-2)",
     borderInlineEnd: "1px solid var(--rule)",
     fontFamily: "var(--font-mono)",
   },
@@ -326,7 +325,7 @@ export function HclCodeMirror({
   const onDefResolvedRef = useRef(onDefinitionResolved);
   onDefResolvedRef.current = onDefinitionResolved;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const host = hostRef.current;
     if (!host) return;
 
@@ -376,6 +375,12 @@ export function HclCodeMirror({
     view.scrollDOM.setAttribute("tabindex", "0");
     view.scrollDOM.setAttribute("role", "region");
     viewRef.current = view;
+    // CodeMirror starts with estimated line heights. Paint line numbers only
+    // after it has measured the actual wrapped lines in the reserved gutter.
+    view.requestMeasure({
+      read: () => undefined,
+      write: () => view.dom.dataset.measured = "true",
+    });
 
     return () => {
       view.destroy();

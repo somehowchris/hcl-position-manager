@@ -61,6 +61,8 @@ import type {
   RiskAlertItem,
   SafetyGuardCheck,
 } from "@/lib/api/types";
+import { advanceClock, clockSample, hasCertificate, hasVerifiedEvidence, type ClockSample } from "@/lib/domain/certificate";
+import { onWorkbenchEvent } from "@/lib/api/sse-store";
 import { deriveVerdict } from "@/lib/domain/deriveVerdict";
 import { RISK_THRESHOLDS, computeCeilBpsFromDecimals } from "@/lib/domain/riskThresholds";
 import type { StatusGlyphState } from "@/lib/domain/glyphForState";
@@ -130,20 +132,6 @@ function exportCacheKey(review: ReviewDeskData): string {
     review.approvalDigest.trim().toLowerCase(),
     review.certificateExpiresAtUnixSecs ?? "no-expiry",
   ].join("|");
-}
-
-/**
- * Pure elapsed wall-clock helper anchored to the server timestamp (immune to suspended/throttled
- * browser tabs where `setInterval` pauses). Returns `serverAnchorUnixSecs` during SSR before mount.
- */
-function computeAnchoredUnixSecs(
-  serverAnchorUnixSecs: number,
-  clientAnchorMs: number,
-  nowMs: number,
-): number {
-  if (clientAnchorMs <= 0) return serverAnchorUnixSecs;
-  const elapsedSecs = Math.max(0, Math.floor((nowMs - clientAnchorMs) / 1000));
-  return serverAnchorUnixSecs + elapsedSecs;
 }
 
 /** `0x78356e47…c8299` → `["7835", "6e47", …]` 4-hex groups (the `0x` prefix is kept apart). */
@@ -280,74 +268,6 @@ const OUTCOME_KEYS: Record<ValuationOutcomeKind, MessageKey> = {
   incomplete: "review.outcome.incomplete",
 };
 
-const VERIFICATION_STACK: readonly {
-  readonly id: string;
-  readonly label: string;
-  readonly glyph: React.ReactNode;
-}[] = [
-  {
-    id: "revm",
-    label: "REVM 43",
-    glyph: (
-      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <path d="M8 1.75L13.5 4.85V11.15L8 14.25L2.5 11.15V4.85L8 1.75Z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
-        <path d="M8 1.75V8M8 8L13.5 4.85M8 8L2.5 4.85" stroke="currentColor" strokeWidth="1.2" />
-      </svg>
-    ),
-  },
-  {
-    id: "aave",
-    label: "Aave v3",
-    glyph: (
-      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <path d="M3 13.25L8 2.75L13 13.25" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-        <path d="M5.5 9.25H10.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-      </svg>
-    ),
-  },
-  {
-    id: "pendle",
-    label: "Pendle v4",
-    glyph: (
-      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.4" />
-        <path d="M8 2.5V8L11.75 10.25" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-      </svg>
-    ),
-  },
-  {
-    id: "across",
-    label: "Across v3",
-    glyph: (
-      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <path d="M2.25 11.25C4.5 6.25 11.5 6.25 13.75 11.25" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-        <path d="M4.25 12.75C6 9.5 10 9.5 11.75 12.75" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-        <circle cx="8" cy="4.25" r="1.4" fill="currentColor" />
-      </svg>
-    ),
-  },
-  {
-    id: "uniswap",
-    label: "Uniswap v4",
-    glyph: (
-      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <path d="M2.5 12.5C5.25 12.5 5.75 3.5 8 3.5C10.25 3.5 10.75 12.5 13.5 12.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-        <line x1="2.5" y1="12.5" x2="13.5" y2="12.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-      </svg>
-    ),
-  },
-  {
-    id: "safe",
-    label: "Safe 1.4.1",
-    glyph: (
-      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <rect x="2.5" y="2.5" width="11" height="11" rx="2.25" stroke="currentColor" strokeWidth="1.4" />
-        <rect x="6" y="6" width="4" height="4" rx="0.75" fill="currentColor" />
-      </svg>
-    ),
-  },
-];
-
 export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskViewProps) {
   const { locale, t } = usePreferences();
   const mobileDockRef = useRef<HTMLDivElement>(null);
@@ -355,6 +275,12 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   const [comparatorTab, setComparatorTab] = useState<"bridge" | "sankey">("bridge");
   const [unwindMode, setUnwindMode] = useState<"solo" | "joint">("solo");
   const [digestInput, setDigestInput] = useState("");
+  const [digestRejected, setDigestRejected] = useState(false);
+  const editDigest = (value: string) => {
+    const invalid = !/^[a-f0-9]{0,6}$/i.test(value);
+    setDigestRejected(invalid);
+    setDigestInput(invalid ? "" : value);
+  };
   const [hoveredSankeyNode, setHoveredSankeyNode] = useState<string | null>(null);
   const [focusedSankeyNode, setFocusedSankeyNode] = useState<string | null>(null);
   const highlightedSankeyNode = focusedSankeyNode ?? hoveredSankeyNode;
@@ -372,86 +298,89 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     expiresAtUnixSecs: null,
   });
 
-  // Wall-clock-anchored server clock (immune to suspended browser tabs where setInterval pauses!)
   const initialServerSecs = initialResult.ok ? initialResult.data.serverUnixSecs : 0;
-  const clockAnchorRef = useRef<{ serverAnchorUnixSecs: number; clientAnchorMs: number }>({
-    serverAnchorUnixSecs: initialServerSecs,
-    clientAnchorMs: 0,
-  });
-  const [nowUnixSecs, setNowUnixSecs] = useState<number>(initialServerSecs);
+  const [nowUnixSecs, setNowUnixSecs] = useState(initialServerSecs);
+  const [synced, setSynced] = useState(false);
+  const clock = useRef<{ start: ClockSample; serverMs: number; key: string | null } | null>(null);
+  const generation = useRef(0);
+  const refreshId = useRef(0);
 
-  const getCurrentAnchoredUnixSecs = useCallback(
-    (): number =>
-      computeAnchoredUnixSecs(
-        clockAnchorRef.current.serverAnchorUnixSecs,
-        clockAnchorRef.current.clientAnchorMs,
-        Date.now(),
-      ),
-    [],
-  );
+  const readClock = useCallback(() => {
+    const anchor = clock.current;
+    return anchor ? advanceClock(anchor.serverMs / 1000, anchor.start, clockSample()) : initialServerSecs * 1000;
+  }, [initialServerSecs]);
+  const getCurrentAnchoredUnixSecs = useCallback(() => Math.floor(readClock() / 1000), [readClock]);
 
-  const applyFresh = useCallback((fresh: ApiResult<LatestReviewPayload>) => {
-    const nextReview = selectReview(fresh, expectedReview);
-    if (!nextReview?.passed || !nextReview.signable || exportCacheKey(nextReview) !== exportGateRef.current.key) {
-      exportGateRef.current = { open: false, key: null, expiresAtUnixSecs: null };
-    }
-    setResult(fresh);
-    if (fresh.ok) {
-      clockAnchorRef.current = {
-        serverAnchorUnixSecs: fresh.data.serverUnixSecs,
-        clientAnchorMs: Date.now(),
-      };
-      setNowUnixSecs(fresh.data.serverUnixSecs);
-    }
-  }, [expectedReview]);
+  // Never give time back to a previously observed certificate, even after a
+  // refresh or a longer Execute response. Keep sub-second transit time intact.
+  const observeClock = useCallback((key: string | null, serverSecs: number, start: ClockSample) => {
+    const now = clockSample();
+    const serverMs = Math.max(advanceClock(serverSecs, start, now),
+      key && clock.current?.key === key ? readClock() : 0);
+    clock.current = { start: now, serverMs, key };
+    setNowUnixSecs(Math.floor(serverMs / 1000));
+  }, [readClock]);
 
   const refreshReview = useCallback(async () => {
-    applyFresh(await fetchLatestReview());
-  }, [applyFresh]);
+    const id = ++refreshId.current;
+    const start = clockSample();
+    const fresh = await fetchLatestReview();
+    if (id !== refreshId.current) return;
+    const next = selectReview(fresh, expectedReview);
+    const key = next ? exportCacheKey(next) : null;
+    if (fresh.ok) observeClock(key, fresh.data.serverUnixSecs, start);
+    setResult(fresh);
+    setSynced(true);
+  }, [expectedReview, observeClock]);
 
-  // Client-side mount sync (browser-level mocks / live updates hydrate cleanly)
   useEffect(() => {
-    if (clockAnchorRef.current.clientAnchorMs <= 0) {
-      clockAnchorRef.current.clientAnchorMs = Date.now();
-    }
-    let active = true;
-    void fetchLatestReview().then((fresh) => {
-      if (active) applyFresh(fresh);
-    });
-    return () => {
-      active = false;
+    const invalidate = () => {
+      generation.current++;
+      setSynced(false);
+      setExportState({ kind: "idle" });
+      setExportNotice(null);
+      void refreshReview();
     };
-  }, [applyFresh]);
+    invalidate();
+    const unsubscribe = onWorkbenchEvent("simulation.completed", invalidate);
+    return () => {
+      refreshId.current++;
+      unsubscribe();
+    };
+  }, [refreshReview, initialResult]);
 
   const review = selectReview(result, expectedReview);
-  const hasActiveCert = review !== null && review.certificateExpiresAtUnixSecs !== null;
-  const reviewExecutionId = review?.executionId ?? "";
-  const reviewApprovalDigest = review?.approvalDigest ?? "";
+  const currentExportKey = review ? exportCacheKey(review) : null;
+  const expiresAt = review?.certificateExpiresAtUnixSecs ?? null;
+  const evidenceReady = review !== null && result.ok && result.source === "live" &&
+    result.data.status === "ready" && result.data.passed && result.data.signable && hasVerifiedEvidence(review);
 
-  // A new ExecutionId or approval digest invalidates every cached payload, notice and typed suffix.
-  useEffect(() => {
+  useLayoutEffect(() => {
     setExportState({ kind: "idle" });
     setExportNotice(null);
     setDigestInput("");
-  }, [reviewExecutionId, reviewApprovalDigest]);
+    setDigestRejected(false);
+  }, [currentExportKey, evidenceReady]);
 
-  // Sync display every 1s AND immediately on tab wake (`visibilitychange`) from real elapsed time.
+  // Schedule the next *server* second boundary, not a 1s tick from receipt.
   useEffect(() => {
-    if (!hasActiveCert) return undefined;
-    if (clockAnchorRef.current.clientAnchorMs <= 0) {
-      clockAnchorRef.current.clientAnchorMs = Date.now();
-    }
-    const syncClock = () => setNowUnixSecs(getCurrentAnchoredUnixSecs());
-    const id = window.setInterval(syncClock, 1000);
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") syncClock();
+    if (!synced || expiresAt === null) return;
+    let timer: number;
+    const syncClock = () => {
+      window.clearTimeout(timer);
+      const now = readClock();
+      setNowUnixSecs(Math.floor(now / 1000));
+      if (now < expiresAt * 1000) timer = window.setTimeout(syncClock, Math.ceil(1000 - now % 1000));
     };
-    document.addEventListener("visibilitychange", onVisibility);
+    syncClock();
+    document.addEventListener("visibilitychange", syncClock);
+    window.addEventListener("pageshow", syncClock);
     return () => {
-      window.clearInterval(id);
-      document.removeEventListener("visibilitychange", onVisibility);
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", syncClock);
+      window.removeEventListener("pageshow", syncClock);
     };
-  }, [hasActiveCert, getCurrentAnchoredUnixSecs]);
+  }, [synced, expiresAt, readClock, result]);
 
   const isDemo = result.ok && result.source === "demo";
   const isPreviewOffline = result.ok && result.data.status === "preview_offline";
@@ -463,7 +392,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
         review
           ? {
               success: review.passed,
-              signable: review.signable,
+              signable: evidenceReady,
               isPreviewOnly,
               simulationMode: review.simulationMode,
               confirmationTier: review.verdictTier,
@@ -484,14 +413,13 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
             },
         nowUnixSecs,
       ),
-    [review, isPreviewOnly, nowUnixSecs],
+    [review, evidenceReady, isPreviewOnly, nowUnixSecs],
   );
 
-  const expiresAt = review?.certificateExpiresAtUnixSecs ?? null;
   const remainingSecs = expiresAt !== null ? Math.max(0, expiresAt - nowUnixSecs) : null;
   const totalTtlSecs =
     expiresAt !== null && review ? Math.max(1, expiresAt - review.certificateIssuedAtUnixSecs) : 120;
-  const ttlVisible = !verdict.isHazardSlab && remainingSecs !== null;
+  const ttlVisible = !verdict.isHazardSlab && !!review?.rawCertificate && remainingSecs !== null;
   const remainingRatio =
     ttlVisible && remainingSecs !== null ? Math.min(1, Math.max(0, remainingSecs / totalTtlSecs)) : 0;
   const isExpiringSoon =
@@ -505,13 +433,13 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   const requiresDigestConfirmation =
     verdict.requiresDigestSuffix || review?.verdictTier === "tier_2_caution_digest";
   const expectedSuffix = review?.approvalDigestSuffix ?? "";
-  const typedSuffix = digestInput.trim().toLowerCase();
+  const typedSuffix = digestInput.toLowerCase();
   const digestMatched = expectedSuffix.length === 6 && typedSuffix === expectedSuffix;
   const exportUnlocked =
     review !== null &&
     !isPreviewOnly &&
     !isExpired &&
-    review.signable &&
+    synced && evidenceReady &&
     !verdict.isHazardSlab &&
     verdict.canSign &&
     (!requiresDigestConfirmation || digestMatched);
@@ -528,25 +456,30 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
           ? "review.disabled.expired"
           : verdict.code === "simulation_reverted"
             ? "review.disabled.reverted"
-            : !review.signable
-              ? "review.disabled.notSignable"
-              : requiresDigestConfirmation && !digestMatched
-                ? "review.disabled.digest"
-                : null;
+            : !hasCertificate(review)
+              ? "review.disabled.missing"
+              : !evidenceReady
+                ? "review.disabled.notSignable"
+                : requiresDigestConfirmation && !digestMatched
+                  ? "review.disabled.digest"
+                  : null;
   const lockDescribedBy = lockReasonKey ? "export-lock-reason" : undefined;
 
-  const currentExportKey = review ? exportCacheKey(review) : null;
-  const exportGateOpen = exportUnlocked && !isExpired;
   useLayoutEffect(() => {
+    if (!exportUnlocked) {
+      setExportState({ kind: "idle" });
+      setExportNotice(null);
+    }
     exportGateRef.current = {
-      open: exportGateOpen,
+      open: exportUnlocked,
       key: currentExportKey,
       expiresAtUnixSecs: expiresAt,
     };
     return () => {
+      generation.current++;
       exportGateRef.current = { open: false, key: null, expiresAtUnixSecs: null };
     };
-  }, [exportGateOpen, currentExportKey, expiresAt]);
+  }, [exportUnlocked, currentExportKey, expiresAt]);
   const isVerifying = exportState.kind === "verifying" && exportState.key === currentExportKey;
   // A sealed payload is shown ONLY for the exact tuple it was verified for, and only while the
   // gate is still open (an expired certificate withdraws it from view).
@@ -554,8 +487,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     exportState.kind === "sealed" && currentExportKey !== null && exportState.key === currentExportKey
       ? exportState
       : null;
-  const sealed = sealedForReview && exportGateOpen ? sealedForReview : null;
-  const sealedButWithdrawn = sealedForReview !== null && sealed === null;
+  const sealed = sealedForReview && exportUnlocked ? sealedForReview : null;
   const clipboardFallbackForReview =
     exportState.kind === "clipboard_fallback" &&
     currentExportKey !== null &&
@@ -563,7 +495,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       ? exportState
       : null;
   const clipboardFallback =
-    clipboardFallbackForReview && exportGateOpen ? clipboardFallbackForReview : null;
+    clipboardFallbackForReview && exportUnlocked ? clipboardFallbackForReview : null;
   const verifiedPayloadPanel = sealed ?? clipboardFallback;
   const exportError =
     exportState.kind === "error" && exportState.key === currentExportKey ? exportState : null;
@@ -579,9 +511,9 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
    * server timestamp is strictly before the certificate expiry (immune to suspended tabs).
    */
   const gateStillOpenFor = useCallback(
-    (key: string | null): boolean => {
+    (key: string | null, attempt: number): boolean => {
       const gate = exportGateRef.current;
-      if (!gate.open || key === null || gate.key !== key) return false;
+      if (attempt !== generation.current || !gate.open || key === null || gate.key !== key) return false;
       if (gate.expiresAtUnixSecs === null) return false;
       const liveNow = getCurrentAnchoredUnixSecs();
       if (liveNow >= gate.expiresAtUnixSecs) {
@@ -597,8 +529,8 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
    * Obtains a verified unsigned payload from `POST /v1/execute`, cached ONLY under the exact
    * `(planId, executionId, approvalDigest, expiresAtUnixSecs)` tuple it was verified for.
    */
-  const obtainVerifiedPayload = useCallback(async (): Promise<VerifiedUnsignedExecution | null> => {
-    if (!exportGateOpen || !review || currentExportKey === null) return null;
+  const obtainVerifiedPayload = useCallback(async (attempt: number): Promise<VerifiedUnsignedExecution | null> => {
+    if (!exportUnlocked || !review || currentExportKey === null) return null;
     const expectedExpiresAt = review.certificateExpiresAtUnixSecs;
     if (expectedExpiresAt === null) {
       setExportState({ kind: "error", key: currentExportKey, message: t("review.export.invalid") });
@@ -615,7 +547,27 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       exportState.key === key &&
       exportState.data.expiresAtUnixSecs === expectedExpiresAt
     ) {
-      return exportState.data;
+      // A different tab can supersede the simulation while this receipt is
+      // open. Re-read the authoritative evidence before reusing its JSON.
+      const started = clockSample();
+      const fresh = await fetchLatestReview();
+      if (!gateStillOpenFor(key, attempt)) return null;
+      const latest = selectReview(fresh, expectedReview);
+      if (fresh.ok) observeClock(latest ? exportCacheKey(latest) : null, fresh.data.serverUnixSecs, started);
+      if (!fresh.ok || fresh.source !== "live" || fresh.data.status !== "ready" ||
+          !fresh.data.passed || !fresh.data.signable || !latest || exportCacheKey(latest) !== key ||
+          !hasVerifiedEvidence(latest) || latest.verdictTier !== review.verdictTier ||
+          latest.baseCurrency !== review.baseCurrency || latest.markOutcome !== review.markOutcome ||
+          latest.unwindOutcome !== review.unwindOutcome || latest.onchainMarkBase !== review.onchainMarkBase ||
+          latest.swapRealizableBase !== review.swapRealizableBase ||
+          JSON.stringify(latest.riskAlerts) !== JSON.stringify(review.riskAlerts)) {
+        generation.current++;
+        setExportState({ kind: "idle" });
+        setExportNotice(null);
+        setResult(fresh);
+        return null;
+      }
+      return gateStillOpenFor(key, attempt) ? exportState.data : null;
     }
     if (!review.rawCertificate) {
       setExportState({ kind: "error", key, message: t("review.export.invalid") });
@@ -623,6 +575,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     }
     setExportNotice(null);
     setExportState({ kind: "verifying", key });
+    const started = clockSample();
     const res = await requestUnsignedExecution({
       executionId: review.executionId,
       approvalDigest: review.approvalDigest,
@@ -632,14 +585,11 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       getCurrentAnchoredUnixSecs,
       nowUnixSecs: preNow,
     });
-    // Re-check live wall-clock expiry and review tuple IMMEDIATELY after await (M6).
-    const postAwaitNow = getCurrentAnchoredUnixSecs();
-    if (postAwaitNow >= expectedExpiresAt) {
-      setNowUnixSecs(postAwaitNow);
-      setExportState({ kind: "idle" });
-      return null;
+    if (!gateStillOpenFor(key, attempt)) return null;
+    if (res.ok && res.data.remainingValiditySecs !== undefined) {
+      observeClock(key, expectedExpiresAt - res.data.remainingValiditySecs, started);
+      if (!gateStillOpenFor(key, attempt)) return null;
     }
-    if (!gateStillOpenFor(key)) return null;
     if (!res.ok) {
       setExportState({
         kind: "error",
@@ -658,10 +608,12 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     }
     return res.data;
   }, [
-    exportGateOpen,
+    exportUnlocked,
     review,
     currentExportKey,
     exportState,
+    expectedReview,
+    observeClock,
     requiresDigestConfirmation,
     typedSuffix,
     getCurrentAnchoredUnixSecs,
@@ -670,28 +622,29 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   ]);
 
   const handleCopyUnsigned = useCallback(async () => {
-    if (!exportGateOpen || !gateStillOpenFor(currentExportKey)) return;
+    const attempt = generation.current;
+    if (!exportUnlocked || !gateStillOpenFor(currentExportKey, attempt)) return;
     const key = currentExportKey;
     const expectedExpiresAt = review?.certificateExpiresAtUnixSecs ?? null;
-    const data = await obtainVerifiedPayload();
+    const data = await obtainVerifiedPayload(attempt);
     if (
       !data ||
       key === null ||
       expectedExpiresAt === null ||
       data.expiresAtUnixSecs !== expectedExpiresAt ||
-      !gateStillOpenFor(key)
+      !gateStillOpenFor(key, attempt)
     ) {
       return;
     }
     try {
       // Await clipboard write BEFORE sealing as "Exported. Sign on your device." (Astra hold #4).
       await navigator.clipboard.writeText(data.json);
-      if (!gateStillOpenFor(key)) return;
+      if (!gateStillOpenFor(key, attempt)) return;
       setExportState({ kind: "sealed", key, data });
       setJsonOpen(true);
       setExportNotice(t("review.export.copied"));
     } catch {
-      if (!gateStillOpenFor(key)) return;
+      if (!gateStillOpenFor(key, attempt)) return;
       setExportState({
         kind: "clipboard_fallback",
         key,
@@ -701,19 +654,20 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       setJsonOpen(true);
       setExportNotice(null);
     }
-  }, [exportGateOpen, currentExportKey, review, obtainVerifiedPayload, gateStillOpenFor, t]);
+  }, [exportUnlocked, currentExportKey, review, obtainVerifiedPayload, gateStillOpenFor, t]);
 
   const handleDownloadUnsigned = useCallback(async () => {
-    if (!exportGateOpen || !review || !gateStillOpenFor(currentExportKey)) return;
+    const attempt = generation.current;
+    if (!exportUnlocked || !review || !gateStillOpenFor(currentExportKey, attempt)) return;
     const key = currentExportKey;
     const expectedExpiresAt = review.certificateExpiresAtUnixSecs;
-    const data = await obtainVerifiedPayload();
+    const data = await obtainVerifiedPayload(attempt);
     if (
       !data ||
       key === null ||
       expectedExpiresAt === null ||
       data.expiresAtUnixSecs !== expectedExpiresAt ||
-      !gateStillOpenFor(key)
+      !gateStillOpenFor(key, attempt)
     ) {
       return;
     }
@@ -727,7 +681,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     setExportState({ kind: "sealed", key, data });
     setJsonOpen(true);
     setExportNotice(t("review.export.downloaded"));
-  }, [exportGateOpen, currentExportKey, review, obtainVerifiedPayload, gateStillOpenFor, t]);
+  }, [exportUnlocked, currentExportKey, review, obtainVerifiedPayload, gateStillOpenFor, t]);
 
   const focusDigestConfirmation = useCallback(() => {
     const el = document.getElementById("approval-digest-input");
@@ -762,6 +716,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
 
   const [copiedHashKey, setCopiedHashKey] = useState<string | null>(null);
   const handleCopyText = useCallback(async (key: string, text: string) => {
+    if (!gateStillOpenFor(currentExportKey, generation.current)) return;
     try {
       await navigator.clipboard.writeText(text);
       setCopiedHashKey(key);
@@ -769,7 +724,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     } catch {
       setCopiedHashKey(null);
     }
-  }, []);
+  }, [currentExportKey, gateStillOpenFor]);
 
   // Fail-Closed HTTP 503 Offline State
   if (!result.ok) {
@@ -1064,7 +1019,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
         ? { state: "critical", key: "review.cert.blocked" }
         : isExpired
           ? { state: "failed", key: "review.cert.expired" }
-          : verdict.code === "simulation_reverted" || !review.signable
+          : verdict.code === "simulation_reverted" || !evidenceReady
             ? { state: "failed", key: "review.cert.blocked" }
             : requiresDigestConfirmation && !digestMatched
               ? { state: "caution", key: "review.cert.caution" }
@@ -1439,21 +1394,6 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
         )}
       </div>
 
-      {hasPanorama && (
-        <section aria-label={t("review.stackAria")} className="review-stack-strip">
-          <div className="workbench-content">
-            <ul className="review-stack-list">
-              {VERIFICATION_STACK.map((item) => (
-                <li key={item.id} className="review-stack-item">
-                  {item.glyph}
-                  <span>{item.label}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        </section>
-      )}
-
       <div
         className={hasPanorama ? "review-constellation-band" : "workbench-content review-workspace-top"}
         data-sealed={verifiedPayloadPanel ? "true" : undefined}
@@ -1507,15 +1447,16 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                   )}
                 </div>
               </div>
-              <span data-testid="sign-rail-status" className="inline-flex items-center gap-1.5 type-caption font-medium text-ink shrink-0">
+              <span data-testid="sign-rail-status" data-state={railStatus.state} className="inline-flex items-center gap-1.5 type-caption font-medium text-ink shrink-0">
                 <StatusGlyph state={railStatus.state} size={14} decorative />
                 {t(railStatus.key)}
               </span>
             </header>
+            <div className="review-paper">
             <div className="review-decision-body">
               <div className="review-decision-chamber">
                 {hasPanorama && !verifiedPayloadPanel && (
-                  <div className="review-chamber-bubble" data-ui-number="true">
+                  <div className="review-chamber-bubble type-hash" data-ui-number="true">
                     <span>{t("review.planLabel")} {truncateAddress(review.planId, 6, 4)}</span>
                     <span aria-hidden="true">·</span>
                     <span>{pinnedBlocksDisplay}</span>
@@ -1553,10 +1494,9 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                             : ""
                       }`.trim()}
                     >
-                      <div className="review-chamber-pill">
+                      <div className="review-chamber-pill" data-warning={isExpiringSoon}>
                         <StatusGlyph state={railStatus.state} size={12} decorative />
                         <span>{t("review.certificate")}</span>
-                        <span aria-hidden="true">·</span>
                         <time
                           data-testid="certificate-countdown-time"
                           dateTime={expiresAt && ttlVisible ? new Date(expiresAt * 1000).toISOString() : undefined}
@@ -1614,7 +1554,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                     </div>
                   </dl>
                 </div>
-                {!verdict.isHazardSlab && !(hasPanorama && !verifiedPayloadPanel) && (
+                {ttlVisible && !(hasPanorama && !verifiedPayloadPanel) && (
                   <div
                     data-testid="certificate-expiry-box"
                     className={`review-decision-certificate space-y-2 border-t pt-3.5 ${
@@ -1685,7 +1625,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                   <Link
                     href={scoreStepHref}
                     data-testid="rail-open-step-link"
-                    className="review-desktop-export firn-ghost-btn border border-line-control rounded-full w-full px-5 py-2.5 type-body-sm font-medium text-ink min-h-11"
+                    className="review-desktop-export firn-ghost-btn border border-line-control w-full px-5 py-2.5 type-body-sm font-medium text-ink min-h-11"
                   >
                     {t("review.hazard.openStep")}
                   </Link>
@@ -1760,19 +1700,17 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                         id="export-lock-reason"
                         data-testid="export-lock-reason"
                         className={`type-caption ${
-                          lockReasonKey === "review.disabled.digest" ? "text-ink-2" : "text-garnet-ink"
+                          isExpired ? "text-garnet-ink" : "text-ink-2"
                         }`}
                       >
                         {t(lockReasonKey)}
                       </p>
                     )}
 
-                    {(exportError || sealedButWithdrawn || exportNotice) && (
+                    {(exportError || exportNotice) && (
                       <p role="status" className="type-caption text-ink-2">
                         {exportError ? (
-                          <span className="text-garnet-ink">{exportError.message}</span>
-                        ) : sealedButWithdrawn ? (
-                          <span className="text-garnet-ink">{t("review.sealed.expired")}</span>
+                          <span className="text-ember-ink">{exportError.message}</span>
                         ) : (
                           exportNotice
                         )}
@@ -2060,7 +1998,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
             {!verdict.isHazardSlab && (
               <div className="review-decision-proof min-w-0">
                 {/* ExecutionId & Certificate binding digest (digest shown ONCE: omitted below when sealed panel already shows it!) */}
-                <dl className="space-y-3 border-t border-rule pt-3.5">
+                <dl>
                   <div className="space-y-1">
                     <dt className="type-caption text-ink-2">{t("review.executionId")}</dt>
                     <dd>
@@ -2123,22 +2061,30 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                       autoCapitalize="off"
                       spellCheck={false}
                       value={digestInput}
-                      onChange={(ev) => setDigestInput(ev.target.value)}
+                      onChange={(ev) => editDigest(ev.target.value)}
+                      onPaste={(ev) => {
+                        const raw = ev.clipboardData.getData("text/plain");
+                        if (!/^[a-f0-9]{1,6}$/i.test(raw)) {
+                          ev.preventDefault();
+                          editDigest(raw);
+                        }
+                      }}
                       placeholder={t("review.digestPlaceholder")}
                       aria-describedby="approval-digest-hint"
-                      aria-invalid={typedSuffix.length >= 6 && !digestMatched ? true : undefined}
+                      aria-invalid={digestRejected || (typedSuffix.length === 6 && !digestMatched)}
                       className={`w-full rounded-lg border bg-sheet px-3 py-2 type-hash text-ink min-h-10 ${
                         digestMatched ? "border-lagoon-ink" : "border-line-control"
                       }`}
                     />
-                    <p id="approval-digest-hint" className="flex items-center gap-1.5 type-caption text-ink-2">
+                    <p role="status" id="approval-digest-hint" className="flex items-center gap-1.5 type-caption text-ink-2">
                       {digestMatched && <StatusGlyph state="succeeded" size={14} decorative />}
-                      {digestMatched ? t("review.digestMatched") : t("review.digestMismatch")}
+                      {digestRejected ? t("review.digestRejected") : digestMatched ? t("review.digestMatched") : t("review.digestMismatch")}
                     </p>
                   </div>
                 )}
               </div>
             )}
+            </div>
           </EditorialSheet>
         </aside>
         {hasPanorama && (
@@ -2218,71 +2164,10 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
             </ul>
           </nav>
         )}
-        {hasPanorama && !verifiedPayloadPanel && (
-          <div className="review-constellation-satellites" aria-hidden="true">
-            <span className="review-satellite-pill review-satellite-ul" data-ui-number="true">
-              <span className="review-satellite-icon">
-                <svg width="10" height="10" viewBox="0 0 16 16" fill="none">
-                  <path d="M8 2L13 5V11L8 14L3 11V5L8 2Z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" />
-                </svg>
-              </span>
-              <span className="truncate">{t("review.pinnedAt")} {pinnedBlocksDisplay}</span>
-            </span>
-            <span className="review-satellite-pill review-satellite-ur" data-ui-number="true">
-              <span className="review-satellite-icon">
-                <svg width="10" height="10" viewBox="0 0 16 16" fill="none">
-                  <path d="M4.5 8.25L7 10.75L11.75 5.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              </span>
-              <span className="truncate">{t("review.satelliteGas")} · {formatDecimalString(review.gasBreakdown.totalFeeBase, { locale })} {ccy}</span>
-            </span>
-            <span className="review-satellite-pill review-satellite-ll">
-              <span className="review-satellite-icon">
-                <svg width="10" height="10" viewBox="0 0 16 16" fill="none">
-                  <rect x="4" y="7" width="8" height="6" rx="1.25" stroke="currentColor" strokeWidth="1.6" />
-                  <path d="M5.75 7V5.25a2.25 2.25 0 0 1 4.5 0V7" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-                </svg>
-              </span>
-              <span className="truncate">{t("review.satelliteZeroCustody")}</span>
-            </span>
-            <span className="review-satellite-pill review-satellite-lr">
-              <span className="review-satellite-icon">
-                <svg width="10" height="10" viewBox="0 0 16 16" fill="none">
-                  <path d="M4.5 8.25L7 10.75L11.75 5.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              </span>
-              <span className="truncate">{t("review.satelliteLocalRevm")}</span>
-            </span>
-          </div>
-        )}
         </div>
       </div>
 
       <div className="workbench-content review-workspace" data-panorama={hasPanorama}>
-        {hasPanorama && (
-          <section className="review-editorial-statement" aria-labelledby="review-editorial-heading">
-            <svg
-              width="22"
-              height="22"
-              viewBox="0 0 24 24"
-              fill="none"
-              aria-hidden="true"
-              className="review-editorial-star"
-            >
-              <path
-                d="M12 1.5C12.85 7.4 16.6 11.15 22.5 12C16.6 12.85 12.85 16.6 12 22.5C11.15 16.6 7.4 12.85 1.5 12C7.4 11.15 11.15 7.4 12 1.5Z"
-                fill="currentColor"
-              />
-            </svg>
-            <h2 id="review-editorial-heading" className="review-editorial-heading">
-              {t("review.statementLead")}{" "}
-              <em className="review-editorial-em">{t("review.statementEm")}</em>{" "}
-              {t("review.statementTail")}
-            </h2>
-            <p className="review-editorial-sub type-body-sm">{t("review.statementSub")}</p>
-          </section>
-        )}
-
         <div className="review-lifecycle">
           <StepStrip steps={stepItems} ariaLabel={t("step.lifecycleLabel")} />
           <p className="type-caption text-ink-2">{t("fin.zeroCustodyNote")}</p>
@@ -2877,7 +2762,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
             <p
               data-testid="mobile-lock-reason"
               className={`type-caption leading-snug ${
-                lockReasonKey === "review.disabled.digest" ? "text-ink-2" : "text-garnet-ink"
+                isExpired ? "text-garnet-ink" : "text-ink-2"
               }`}
             >
               {t(lockReasonKey)}

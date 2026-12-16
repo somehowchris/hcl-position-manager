@@ -174,7 +174,9 @@
 }
 
 .score-source .cm-editor .cm-gutters {
-  background: color-mix(in oklch, var(--paper) 46%, var(--sheet));
+  background: var(--well);
+  inline-size: 3.5rem;
+  justify-content: end;
 }
 
 @layer components {
@@ -584,3 +586,15 @@
     background-color: transparent;
   }
 }
+
+.score-source .cm-editor { background: var(--surface); border: 1px solid var(--hairline); }
+.score-source .cm-lineNumbers .cm-gutterElement { padding-inline: .5rem; }
+.score-actions .score-action:not([data-variant="primary"]) { border: 1px solid var(--line-control); }
+.score-status[data-state="critical"] {
+  color: var(--tone-garnet-fg);
+  background: var(--tone-garnet-bg);
+  border-inline-start: 2px solid var(--tone-garnet-border);
+  padding: .5rem;
+}
+
+.score-source .cm-editor:not([data-measured]) .cm-gutterElement { visibility: hidden; }

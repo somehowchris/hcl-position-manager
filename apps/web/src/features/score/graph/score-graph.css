@@ -36,6 +36,10 @@
   white-space: nowrap;
 }
 
+/* Reserve the label columns while the analyzer and graph settle. */
+.score-graph-meta .score-graph-mode-tag { min-inline-size: 5.25rem; }
+.score-graph-meta [data-testid="score-lsp-engine-label"] { min-inline-size: 7rem; }
+
 .score-graph-mode-tag {
   color: var(--ink);
   font-weight: 500;

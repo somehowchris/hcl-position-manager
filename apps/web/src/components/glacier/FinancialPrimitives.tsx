@@ -13,10 +13,13 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   formatDecimalString,
+  formatBps,
   truncateAddress,
   type ValuationOutcomeKind,
 } from "@/lib/format/amount";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
+import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
+import { toChecksumAddress } from "@/lib/evm/eip1559Hash";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 
 export interface AmountProvenance {
@@ -72,7 +75,7 @@ export function Amount({
 
   useEffect(() => {
     if (!open) return undefined;
-    const onPointerDown = (ev: PointerEvent) => {
+    const onOutside = (ev: Event) => {
       if (ev.target instanceof Node && !containerRef.current?.contains(ev.target)) {
         setOpen(false);
       }
@@ -83,10 +86,12 @@ export function Amount({
       setOpen(false);
       triggerRef.current?.focus();
     };
-    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("pointerdown", onOutside);
+    document.addEventListener("focusin", onOutside);
     document.addEventListener("keydown", onEscape);
     return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("pointerdown", onOutside);
+      document.removeEventListener("focusin", onOutside);
       document.removeEventListener("keydown", onEscape);
     };
   }, [open]);
@@ -203,7 +208,7 @@ export function Amount({
 }
 
 export function AddressChip({
-  address,
+  address: raw,
   label,
   head = 6,
   tail = 4,
@@ -217,6 +222,7 @@ export function AddressChip({
   readonly className?: string;
   readonly "data-testid"?: string;
 }) {
+  const address = /^0x[0-9a-f]{40}$/i.test(raw) ? toChecksumAddress(raw) : raw;
   const { t } = usePreferences();
   const [copied, setCopied] = useState(false);
 
@@ -234,10 +240,10 @@ export function AddressChip({
     <span
       data-slot="address-chip"
       data-testid={testId}
-      className={`inline-flex items-center gap-1.5 rounded bg-well/60 px-2 py-0.5 ${className}`.trim()}
+      className={`address-chip inline-flex items-center gap-1.5 rounded bg-well px-2 py-0.5 ${className}`.trim()}
     >
       {label && <span className="type-caption text-ink-2">{label}</span>}
-      <bdi dir="ltr" title={address} className="type-hash text-ink select-all">
+      <bdi dir="ltr" data-short="" title={address} className="type-hash text-ink select-all">
         {address.length > head + tail + 3 ? (
           <>
             {address.slice(0, head + 2)}…
@@ -249,6 +255,7 @@ export function AddressChip({
           truncateAddress(address, head, tail)
         )}
       </bdi>
+      <bdi data-full="" dir="ltr" className="type-hash text-ink select-all">{address}</bdi>
       <button
         type="button"
         onClick={handleCopy}
@@ -344,5 +351,35 @@ export function SvgPatternsDefs({ idPrefix = "glacier" }: { readonly idPrefix?: 
         <line x1="0" y1="0" x2="0" y2="8" stroke="var(--garnet-mark)" strokeWidth="4" />
       </pattern>
     </defs>
+  );
+}
+
+// Same four decades and piecewise interpolation as hpm-app-core::format.
+// The scale is geometric only, never used to calculate a monetary amount.
+const mantissa = Array.from({ length: 91 }, (_, i) => Math.round(2500 * Math.log10(1 + i / 10)));
+export function gapPosition(bps: number): number {
+  if (bps <= 1) return 0;
+  if (bps >= 10000) return 100;
+  const decade = bps < 10 ? 0 : bps < 100 ? 1 : bps < 1000 ? 2 : 3;
+  const tick = bps * 10 / 10 ** decade;
+  const index = Math.floor(tick) - 10;
+  const low = mantissa[index]!;
+  return (decade * 2500 + low + Math.round((mantissa[index + 1]! - low) * (tick % 1))) / 100;
+}
+
+export function ExitGap({ bps, cap = RISK_THRESHOLDS.spreadCapBps }: {
+  readonly bps: number | null;
+  readonly cap?: number;
+}) {
+  const { locale, t } = usePreferences();
+  if (bps === null || !Number.isFinite(bps)) {
+    return <span title={t("fin.exitUnavailable")}>—<span className="sr-only"> {t("fin.exitUnavailable")}</span></span>;
+  }
+  return (
+    <span className="exit-gap" data-ui-number="true">
+      <bdi dir="ltr">{formatBps(bps, locale, { decimals: Number.isInteger(bps) ? 0 : 1 })}</bdi>
+      <span className="exit-gap-track" data-zero={bps === 0} aria-hidden="true"
+        style={{ "--gap": `${gapPosition(bps)}%`, "--cap": `${gapPosition(cap)}%` } as React.CSSProperties} />
+    </span>
   );
 }
