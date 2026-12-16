@@ -60,50 +60,67 @@ export function Ledger() {
 }
 
 function Certificate() {
-  const { option, advisory, needsDigest, eligible } = useReview();
+  const { option, advisory, needsDigest, eligible, incomplete } = useReview();
   return (
     <section className="d-certificate" aria-label="Simulation certificate">
       <div className="d-between d-cert-head">
-        <span className="d-row"><StatusGlyph state="succeeded" decorative />Simulation certificate</span>
+        <span className="d-row"><StatusGlyph state={incomplete ? "incomplete" : "simulated"} decorative />Simulation certificate</span>
         <Pin />
       </div>
       <div className="d-cert-body studio-paper">
-        <div className="d-between"><Solo /><CertificateLatch variant="A" /></div>
-        {option !== "A" && <Ledger />}
-        <Binding />
+        <div className="d-between d-balance">
+          <Solo />
+          {incomplete ? <ExportControls compact /> : <CertificateLatch variant="A" />}
+        </div>
+        {option === "B" && !incomplete && <Ledger />}
         {advisory && <Caution />}
         {needsDigest && <DigestConfirm />}
-        <div className="d-between">
+        {!incomplete && <div className="d-between d-decision">
           <span className={"d-tag " + (eligible ? "d-good" : "d-warn")}>
-            <StatusGlyph state={eligible ? "succeeded" : "awaiting-approval"} decorative />
-            {eligible ? "Eligible for export" : "Confirmation required"}
+            <StatusGlyph state={eligible ? "simulated" : "awaiting-approval"} decorative />
+            {eligible ? "Simulation passed" : "Confirmation required"}
           </span>
           <ExportControls compact />
-        </div>
+        </div>}
+        <Binding />
       </div>
     </section>
   );
 }
 
 export function Verdict() {
-  const { option, lock, eligible, incomplete } = useReview();
+  const { option, lock, eligible, incomplete, guards } = useReview();
   if (lock === "Hazard") return <Hazard />;
-  if (lock) return <div className="d-page d-stack"><LockedStates /><ExportControls /></div>;
-  const lead = eligible ? <>Ready for <em className="studio-type-editorial">export</em></> :
-    incomplete ? "Exit incomplete" : "Review the caution";
+  if (lock && !incomplete) return <div className="d-page d-stack">
+    <LockedStates />
+    {lock === "Guards" && <GuardEvidence />}
+  </div>;
+  const lead = incomplete ? "Exit incomplete" : eligible ?
+    <>Ready for unsigned <em className="studio-type-editorial">export</em></> : "Review the exit costs";
   return (
-    <div className={"d-verdict d-verdict-" + option}>
+    <div className={"d-verdict d-verdict-" + option} data-incomplete={incomplete}>
       <div className="d-hero">
         <div className="d-lead">
-          <h1 className={option === "C" ? "studio-type-page" : "studio-type-verdict"}>{lead}</h1>
-          <p>{eligible ? "Check the Solo exit, then preview the unsigned transaction." : "Verify the approval digest before exporting."}</p>
+          <h1 className={option === "C" ? "studio-type-page" : "studio-type-verdict"}>
+            {incomplete && <StatusGlyph state="caution" decorative size={20} />} {lead}
+          </h1>
+          <p>{incomplete ? "Export locked. Choose an executable Solo route and simulate again." :
+            eligible ? "Check the Solo exit before you preview. Nothing is signed or sent." :
+              "Compare the plan costs and confirm the HPM digest."}</p>
         </div>
-        {option === "A" && <Horizon />}
+        {option === "A" && !incomplete && <Horizon />}
         <Certificate />
       </div>
       <div className="d-evidence d-stack">
-        {option === "A" && <Ledger />}
-        <GuardEvidence />
+        {option === "A" && !incomplete && <Ledger />}
+        {option === "C" && !incomplete && <details>
+          <summary>Exit breakdown</summary>
+          <Ledger />
+        </details>}
+        <details>
+          <summary>Guard evidence · {guards.filter((guard) => guard.result === "Passed").length} of {guards.length} passed</summary>
+          <GuardEvidence />
+        </details>
       </div>
     </div>
   );

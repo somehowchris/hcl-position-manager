@@ -1,12 +1,12 @@
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import type { StatusGlyphState } from "@/lib/domain/glyphForState";
-import { Pin, useReview, type Lock } from "./Review";
+import { ExportControls, Pin, useReview, type Lock } from "./Review";
 
 type Notice = { title: string; reason: string; recovery: string; action: string; tone: string; glyph: StatusGlyphState };
 export const notices: Record<Exclude<Lock, "Hazard">, Notice> = {
   Expired: {
-    title: "Expired — Do not sign", reason: "The certificate expired. Any previous preview has been withdrawn.",
-    recovery: "Dismiss any outstanding wallet prompt and simulate again.", action: "Review expiry steps", tone: "expired", glyph: "critical",
+    title: "Expired — Do not sign.", reason: "The previous preview no longer applies to this Solo exit.",
+    recovery: "Dismiss any open wallet prompt. Simulate the Solo exit again.", action: "Review expiry steps", tone: "expired", glyph: "critical",
   },
   Offline: {
     title: "Offline", reason: "The local gateway cannot verify this block.",
@@ -17,7 +17,7 @@ export const notices: Record<Exclude<Lock, "Hazard">, Notice> = {
     recovery: "Leave demo mode and run a new simulation with your own local node.", action: "Review setup", tone: "neutral", glyph: "simulated",
   },
   Preview: {
-    title: "Preview only", reason: "An offline witness cannot authorize an export.",
+    title: "Preview only", reason: "An offline simulation cannot authorize an export.",
     recovery: "Connect to a live fork and simulate the plan again.", action: "Review requirements", tone: "neutral", glyph: "awaiting-approval",
   },
   MissingCertificate: {
@@ -40,8 +40,12 @@ export const notices: Record<Exclude<Lock, "Hazard">, Notice> = {
     title: "Plan is not signable", reason: "The simulation did not authorize this plan.",
     recovery: "Inspect the trace and obtain a signable certificate before exporting.", action: "Review requirements", tone: "neutral", glyph: "skipped",
   },
+  Exit: {
+    title: "Exit incomplete", reason: "No executable route for the Solo exit.",
+    recovery: "Choose an executable route and simulate again.", action: "Review requirements", tone: "warn", glyph: "incomplete",
+  },
   Identity: {
-    title: "Review identity changed", reason: "The plan or execution no longer matches its certificate.",
+    title: "Review identity changed", reason: "The plan, execution or digest no longer matches the certificate.",
     recovery: "Discard previous previews. Simulate the current plan and check the new digest.", action: "Review identity checks", tone: "warn", glyph: "caution",
   },
   Guards: {
@@ -50,7 +54,7 @@ export const notices: Record<Exclude<Lock, "Hazard">, Notice> = {
   },
 };
 
-export function LockedStates() {
+export function LockedStates({ resimulate, rail = false }: { resimulate?: () => void; rail?: boolean }) {
   const { lock, option } = useReview();
   if (!lock || lock === "Hazard") return null;
   const item = notices[lock];
@@ -58,17 +62,21 @@ export function LockedStates() {
     <section className={"d-lock d-lock-" + option + " d-" + item.tone} data-lock={lock}>
       {option === "C" && <div className="d-between d-label"><span>Read-only receipt</span><Pin /></div>}
       <div className="d-lock-lead">
-        <h2 className="d-row studio-type-section"><StatusGlyph state={item.glyph} size={20} decorative />{item.title}</h2>
+        <h2 tabIndex={-1} className="d-row studio-type-section"><StatusGlyph state={item.glyph} size={20} decorative />{item.title}</h2>
         <p>{item.reason}</p>
       </div>
       <div className="d-recovery">
         <p>{item.recovery}</p>
-        <details>
+        {resimulate ? <button type="button" className="d-button d-primary" onClick={resimulate}>Resimulate</button> : <details>
           <summary>{item.action}</summary>
           <p>In Review, check the simulation result, block, execution ID and approval digest together.
             A previous export cannot establish readiness for this review.</p>
-        </details>
+        </details>}
       </div>
+      {!rail && !resimulate && <div className="d-lock-actions d-between">
+        <strong>Export locked</strong>
+        <ExportControls compact />
+      </div>}
     </section>
   );
 }

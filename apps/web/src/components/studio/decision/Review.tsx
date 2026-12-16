@@ -6,13 +6,14 @@ import { formatDecimalString, formatInteger, scaleRawToDecimalString, truncateAd
 
 export type Option = "A" | "B" | "C";
 export type Lock = "Expired" | "Offline" | "Demo" | "Preview" | "MissingCertificate" | "StaleBlockPin"
-  | "SimulationPending" | "Reverted" | "NotSignable" | "Identity" | "Guards" | "Hazard";
+  | "SimulationPending" | "Reverted" | "NotSignable" | "Identity" | "Guards" | "Hazard" | "Exit";
 
 export interface Guard {
   label: string;
   detail: string;
   operation: string;
   evidence: string;
+  floor?: { expected: string; actual: string; shortfall: string };
   result: "Passed" | "Failed" | "Conflict" | "Unchecked";
 }
 
@@ -98,25 +99,27 @@ export function Binding() {
 }
 
 export function ExportControls({ compact = false }: { compact?: boolean }) {
-  const { eligible, receipt, verifying, feedback, intent, needsDigest, lock } = useReview();
+  const { eligible, receipt, verifying, feedback, intent, needsDigest } = useReview();
   const enabled = eligible && !verifying;
   const { isGlowing } = useGlowClaim(useId(), "armed-sign", enabled && !receipt && !needsDigest);
+  // A busy control stays focusable throughout verification. The session
+  // rejects duplicate requests and checks the live deadline again on completion.
+  const state = { disabled: !eligible, "aria-disabled": verifying || !eligible };
   return (
-    <div className="d-export">
+    <div className="d-export" data-locked={!eligible}>
       <div className="d-row">
         <button type="button" className="d-button d-primary" data-intent="export" data-glow={isGlowing}
-          disabled={!enabled} onClick={() => intent("export")}>
-          {verifying ? "Verifying…" : eligible ? "Preview unsigned export" : "Export locked"}
+          {...state} onClick={() => intent("export")}>
+          {verifying ? "Verifying…" : eligible ? "Preview unsigned export" : "Preview"}
         </button>
-        {(!compact || receipt) && <>
-          <button type="button" className="d-button" data-intent="copy" disabled={!enabled} onClick={() => intent("copy")}>Copy</button>
-          <button type="button" className="d-button" data-intent="download" disabled={!enabled} onClick={() => intent("download")}>Download</button>
+        {eligible && (!compact || receipt) && <>
+          <button type="button" className="d-button" data-intent="copy" {...state} onClick={() => intent("copy")}>Copy</button>
+          <button type="button" className="d-button" data-intent="download" {...state} onClick={() => intent("download")}>Download</button>
         </>}
       </div>
       <div role="status">
         {verifying && "Checking the current certificate."}
-        {receipt && <p className="d-receipt" data-receipt><StatusGlyph state="succeeded" decorative /> {feedback}</p>}
-        {!eligible && !lock && needsDigest && <span className="d-note">Match the approval digest to unlock export.</span>}
+        {receipt && !verifying && <p className="d-receipt" data-receipt><StatusGlyph state="succeeded" decorative /> {feedback}</p>}
       </div>
     </div>
   );
