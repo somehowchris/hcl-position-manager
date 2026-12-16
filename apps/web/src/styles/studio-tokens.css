@@ -1,0 +1,355 @@
+/* Storybook only. Put the theme and preferences on the iframe root so sheets and
+   dialogs mounted on document.body share the exact same computed variables. */
+[data-studio-theme="swiss-panelo-lonser"] {
+  color-scheme: light;
+  --canvas: oklch(.957 .020 85);
+  --surface: oklch(1 0 0);
+  --raised: var(--surface);
+  --well: oklch(.929 .026 82);
+  --ink: oklch(.166 .020 260);
+  --ink-2: oklch(.387 .022 257);
+  --ink-3: oklch(.484 .018 257);
+  --hairline: oklch(.854 .018 82);
+  --line-control: oklch(.548 .021 257);
+  --brand: var(--field);
+  --field: oklch(.376 .1635 264.57);
+  --field-ink: oklch(1 0 0);
+  --field-dim: oklch(.897 .043 259);
+  --field-stroke: oklch(.755 .080 259);
+  --art-sand: oklch(.905 .0338 82);
+  --action: oklch(.240 .136 265);
+  --on-action: var(--surface);
+
+  /* Keep graphical strokes independent of increased-contrast text overrides. */
+  --tone-cobalt-bg: oklch(.941 .026 264);
+  --tone-cobalt-border: var(--brand);
+  --tone-cobalt-fg: var(--brand);
+  --tone-cobalt-solid: var(--brand);
+  --tone-signal-bg: oklch(.936 .033 224);
+  --tone-signal-border: oklch(.493 .087 218);
+  --tone-signal-fg: var(--tone-signal-border);
+  --tone-signal-solid: oklch(.810 .126 215);
+  --tone-lagoon-bg: oklch(.953 .031 156);
+  --tone-lagoon-border: var(--tone-lagoon-solid);
+  --tone-lagoon-fg: oklch(.351 .081 153);
+  --tone-lagoon-solid: oklch(.572 .118 166);
+  --tone-saffron-bg: oklch(.958 .049 91);
+  --tone-saffron-border: oklch(.415 .084 84);
+  --tone-saffron-fg: var(--tone-saffron-border);
+  --tone-saffron-solid: oklch(.803 .155 84);
+  --tone-ember-bg: oklch(.948 .026 50);
+  --tone-ember-border: var(--tone-ember-solid);
+  --tone-ember-fg: oklch(.425 .126 42);
+  --tone-ember-solid: oklch(.584 .163 42);
+  --tone-garnet-bg: oklch(.942 .028 12);
+  --tone-garnet-border: oklch(.298 .115 13);
+  --tone-garnet-fg: var(--tone-garnet-border);
+  --tone-garnet-solid: oklch(.307 .120 13);
+  --tone-slate-bg: oklch(.943 .010 254);
+  --tone-slate-border: var(--tone-slate-solid);
+  --tone-slate-fg: var(--ink-2);
+  --tone-slate-solid: oklch(.537 .024 254);
+  --tone-lilac-bg: oklch(.944 .025 311);
+  --tone-lilac-border: var(--tone-lilac-solid);
+  --tone-lilac-fg: oklch(.418 .125 312);
+  --tone-lilac-solid: oklch(.545 .140 311);
+
+  --cvd-gain-mark: oklch(.309 .050 204);
+  --cvd-loss-mark: oklch(.600 .134 58);
+  --gain-mark: var(--tone-lagoon-solid);
+  --loss-mark: var(--tone-ember-solid);
+  --ttl-nominal: var(--brand);
+  --ttl-warning: var(--tone-saffron-solid);
+
+  /* Existing Glacier primitives and Tailwind utilities. */
+  --paper: var(--canvas);
+  --sheet: var(--surface);
+  --rule: var(--hairline);
+  --line-hair: var(--hairline);
+  --ring-hair: var(--hairline);
+  --glacier: var(--brand);
+  --glacier-field: var(--field);
+  --on-glacier: var(--field-ink);
+  --on-glacier-field: var(--field-ink);
+  --field-ink-2: var(--field-dim);
+  --field-ink-3: var(--field-dim);
+  --field-rule: var(--field-stroke);
+  --hcl-keyword: var(--brand);
+  --accent-system: var(--brand);
+  --signal-core: var(--tone-signal-solid);
+  --signal-ink: var(--tone-signal-fg);
+  --signal-wash: var(--tone-signal-bg);
+  --lagoon-ink: var(--tone-lagoon-fg);
+  --lagoon-mark: var(--gain-mark);
+  --lagoon-wash: var(--tone-lagoon-bg);
+  --ember-ink: var(--tone-ember-fg);
+  --ember-mark: var(--loss-mark);
+  --ember-wash: var(--tone-ember-bg);
+  --saffron-ink: var(--tone-saffron-fg);
+  --saffron-mark: var(--tone-saffron-solid);
+  --saffron-wash: var(--tone-saffron-bg);
+  --garnet-ink: var(--tone-garnet-fg);
+  --garnet-mark: var(--tone-garnet-solid);
+  --garnet-wash: var(--tone-garnet-bg);
+  --slate-mark: var(--tone-slate-solid);
+  --lilac-ink: var(--tone-lilac-fg);
+  --lilac-mark: var(--tone-lilac-solid);
+  --lilac-wash: var(--tone-lilac-bg);
+
+  --studio-radius-none: 0;
+  --studio-radius-action: .125rem;
+  --studio-radius-control: .375rem;
+  --studio-radius-well: .5rem;
+  --studio-radius-sheet: .625rem;
+  --studio-radius-panel: .75rem;
+  --studio-radius-pill: 9999px;
+  --studio-border-width: 1px;
+  --studio-e0: none;
+  --studio-e1: 0 4px 16px -8px oklch(from var(--ink) l c h / .12);
+  --studio-e2: 0 12px 32px -12px oklch(from var(--ink) l c h / .18);
+  --shadow-card: var(--studio-e1);
+  --shadow-e3: var(--studio-e2);
+  --glow-shadow: 0 0 0 2px var(--tone-signal-border), 0 0 0 4px var(--tone-signal-bg);
+  --studio-focus: var(--action);
+
+  --studio-motion-quick: 120ms;
+  --studio-motion-tabs: 160ms;
+  --studio-motion-enter: 240ms;
+  --studio-motion-seal: 340ms;
+  --studio-motion-row: 360ms;
+  --studio-motion-hold: 720ms;
+  --studio-motion-release: 800ms;
+  --studio-ease-enter: cubic-bezier(.22, 1, .36, 1);
+
+  --studio-columns: 4;
+  --studio-gutter: 1rem;
+  --studio-gap: .75rem;
+  --studio-row-height: 2.5rem;
+}
+
+[data-studio-theme="swiss-panelo-lonser"]:where([data-scheme="dark"]) {
+  color-scheme: dark;
+  --canvas: oklch(.165 .017 258);
+  --surface: oklch(.205 .019 259);
+  --raised: oklch(.239 .021 258);
+  --well: oklch(.134 .014 258);
+  --ink: oklch(.983 .010 84);
+  --ink-2: oklch(.806 .017 250);
+  --ink-3: oklch(.674 .018 249);
+  --hairline: oklch(.325 .020 258);
+  --line-control: oklch(.566 .019 257);
+  --brand: oklch(.766 .117 265);
+  --action: var(--ink);
+  --on-action: var(--canvas);
+
+  --tone-cobalt-bg: oklch(.261 .061 265);
+  --tone-signal-bg: oklch(.273 .042 223);
+  --tone-signal-border: oklch(.646 .111 215);
+  --tone-signal-solid: oklch(.829 .137 192);
+  --tone-lagoon-bg: oklch(.260 .037 156);
+  --tone-lagoon-fg: oklch(.807 .120 142);
+  --tone-lagoon-solid: oklch(.595 .107 170);
+  --tone-saffron-bg: oklch(.270 .040 84);
+  --tone-saffron-border: oklch(.876 .133 87);
+  --tone-saffron-solid: oklch(.880 .155 92);
+  --tone-ember-bg: oklch(.264 .047 45);
+  --tone-ember-fg: oklch(.814 .117 51);
+  --tone-ember-solid: oklch(.786 .126 49);
+  --tone-garnet-bg: oklch(.244 .064 12);
+  --tone-garnet-border: oklch(.680 .204 12);
+  --tone-garnet-solid: var(--tone-garnet-border);
+  --tone-slate-bg: oklch(.268 .015 254);
+  --tone-slate-solid: oklch(.640 .025 250);
+  --tone-lilac-bg: oklch(.262 .045 312);
+  --tone-lilac-fg: oklch(.800 .095 312);
+  --tone-lilac-solid: oklch(.706 .130 311);
+  --cvd-gain-mark: oklch(.534 .088 210);
+  --cvd-loss-mark: oklch(.791 .124 48);
+}
+
+[data-studio-theme="swiss-panelo-lonser"]:where([data-cvd="plus"]) {
+  --ink-3: var(--ink-2);
+  --hairline: var(--line-control);
+  --gain-mark: var(--cvd-gain-mark);
+  --loss-mark: var(--cvd-loss-mark);
+  --ttl-nominal: var(--ink);
+  --ttl-warning: var(--ink);
+}
+
+[data-studio-theme="swiss-panelo-lonser"]:where([data-contrast="more"], [data-contrast="more"][data-cvd="plus"]) {
+  --ink-3: var(--ink-2);
+  --hairline: var(--ink-2);
+  --line-control: var(--ink-2);
+  --tone-cobalt-fg: var(--ink);
+  --tone-signal-fg: var(--ink);
+  --tone-lagoon-fg: var(--ink);
+  --tone-saffron-fg: var(--ink);
+  --tone-ember-fg: var(--ink);
+  --tone-garnet-fg: var(--ink);
+  --tone-slate-fg: var(--ink);
+  --tone-lilac-fg: var(--ink);
+  --studio-border-width: 2px;
+  --studio-e1: none;
+  --studio-e2: none;
+  --glow-shadow: none;
+}
+
+[data-studio-theme="swiss-panelo-lonser"][data-contrast="more"] * {
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+
+[data-studio-theme="swiss-panelo-lonser"] {
+  &[data-density="calm"] { --studio-row-height: 3rem; }
+  &[data-density="dense"] { --studio-row-height: 2rem; }
+  @media (pointer: coarse) { &[data-density] { --studio-row-height: 3rem; } }
+  @media (min-width: 40rem) {
+    --studio-columns: 8;
+    --studio-gutter: 1.5rem;
+    --studio-gap: 1rem;
+  }
+  @media (min-width: 64rem) {
+    --studio-columns: 12;
+    --studio-gutter: 2rem;
+    --studio-gap: 1.5rem;
+  }
+  @media (min-width: 90rem) { --studio-gutter: 3rem; }
+
+  .studio-e0 { box-shadow: var(--studio-e0); }
+  .studio-e1 {
+    background: var(--surface);
+    border: var(--studio-border-width) solid var(--hairline);
+    box-shadow: var(--studio-e1);
+  }
+  .studio-e2 {
+    background: var(--raised);
+    border: var(--studio-border-width) solid var(--line-control);
+    box-shadow: var(--studio-e2);
+  }
+
+  .studio-field {
+    background: var(--field);
+    color: var(--field-ink);
+  }
+  :is(.studio-field, .workbench-header, .operate-hero-band) { --studio-focus: var(--field-ink); }
+  :is(.studio-e1, .studio-e2, .studio-paper) { --studio-focus: var(--action); }
+  .workbench-header {
+    --glacier: var(--field-ink);
+    --signal-core: var(--tone-signal-solid);
+    --signal-ink: var(--tone-signal-solid);
+    background: var(--field);
+    backdrop-filter: none;
+  }
+  .viz-verdict[data-layout="panorama"] .review-horizon-action {
+    background: var(--field-ink);
+    color: var(--field);
+  }
+  [data-glow="true"]:focus-visible { --glow-shadow: 0 0 0 2px var(--tone-signal-border); }
+  :focus-visible {
+    /* An independent outline survives the winning and losing glow strokes. */
+    outline: 2px solid var(--studio-focus) !important;
+    outline-offset: 3px !important;
+  }
+
+  .studio-type-verdict { font: 500 3.25rem/3.5rem var(--font-sans); letter-spacing: -.04em; }
+  .studio-type-page { font: 500 2.25rem/2.5rem var(--font-sans); letter-spacing: -.035em; }
+  /* Only the upright local Instrument Serif 400 is bundled. Allow synthesized italic. */
+  .studio-type-editorial {
+    font: italic 400 3.25rem/3.5rem var(--font-display);
+    font-synthesis: style;
+    letter-spacing: -.025em;
+  }
+  @media (width < 40rem) {
+    .studio-type-verdict, .studio-type-editorial { font-size: 2.25rem; line-height: 2.5rem; }
+    .studio-type-verdict { letter-spacing: -.035em; }
+    .studio-type-page { font-size: 1.75rem; line-height: 2rem; letter-spacing: -.025em; }
+  }
+  .studio-type-figure-xl { font: 500 2.5rem/2.75rem var(--font-sans); letter-spacing: -.03em; }
+  .studio-type-figure { font: 500 1.75rem/2.25rem var(--font-sans); letter-spacing: -.02em; }
+  .studio-type-section { font: 550 1.25rem/1.75rem var(--font-sans); letter-spacing: -.015em; }
+  .studio-type-title { font: 550 1rem/1.5rem var(--font-sans); letter-spacing: -.01em; }
+  .studio-type-body { font: 400 .875rem/1.25rem var(--font-sans); letter-spacing: 0; }
+  .studio-type-control { font: 500 .875rem/1.25rem var(--font-sans); letter-spacing: -.005em; }
+  .studio-type-table { font: 450 .8125rem/1.25rem var(--font-sans); letter-spacing: 0; }
+  .studio-type-label { font: 500 .75rem/1rem var(--font-sans); letter-spacing: 0; }
+  .studio-type-code { font: 400 .8125rem/1.25rem var(--font-mono); letter-spacing: 0; }
+  .studio-type-hash { font: 400 .75rem/1.25rem var(--font-mono); letter-spacing: 0; }
+  .studio-type-prose { font: 400 1.0625rem/1.75rem var(--font-sans); letter-spacing: 0; max-inline-size: 68ch; }
+  :is(.studio-type-figure-xl, .studio-type-figure, [data-ui-number]) { color: var(--ink); }
+  :is(.studio-type-figure-xl, .studio-type-figure, .studio-type-table, [data-ui-number]) {
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+}
+
+@media (forced-colors: active) {
+  [data-studio-theme="swiss-panelo-lonser"] {
+    --canvas: Canvas;
+    --surface: Canvas;
+    --raised: Canvas;
+    --well: Canvas;
+    --ink: CanvasText;
+    --ink-2: CanvasText;
+    --ink-3: CanvasText;
+    --hairline: ButtonBorder;
+    --line-control: ButtonBorder;
+    --brand: LinkText;
+    --field: Canvas;
+    --field-ink: CanvasText;
+    --field-dim: CanvasText;
+    --field-stroke: ButtonBorder;
+    --art-sand: Canvas;
+    --action: ButtonFace;
+    --on-action: ButtonText;
+    --gain-mark: Highlight;
+    --loss-mark: CanvasText;
+    --studio-e1: none;
+    --studio-e2: none;
+    --glow-shadow: none;
+    --tone-cobalt-bg: Canvas;
+    --tone-signal-bg: Canvas;
+    --tone-lagoon-bg: Canvas;
+    --tone-saffron-bg: Canvas;
+    --tone-ember-bg: Canvas;
+    --tone-garnet-bg: Canvas;
+    --tone-slate-bg: Canvas;
+    --tone-lilac-bg: Canvas;
+    --tone-cobalt-border: ButtonBorder;
+    --tone-signal-border: ButtonBorder;
+    --tone-lagoon-border: ButtonBorder;
+    --tone-saffron-border: ButtonBorder;
+    --tone-ember-border: ButtonBorder;
+    --tone-garnet-border: ButtonBorder;
+    --tone-slate-border: ButtonBorder;
+    --tone-lilac-border: ButtonBorder;
+    --tone-cobalt-fg: CanvasText;
+    --tone-signal-fg: CanvasText;
+    --tone-lagoon-fg: CanvasText;
+    --tone-saffron-fg: CanvasText;
+    --tone-ember-fg: CanvasText;
+    --tone-garnet-fg: CanvasText;
+    --tone-slate-fg: CanvasText;
+    --tone-lilac-fg: CanvasText;
+    --tone-cobalt-solid: Highlight;
+    --tone-signal-solid: Highlight;
+    --tone-lagoon-solid: Highlight;
+    --tone-saffron-solid: CanvasText;
+    --tone-ember-solid: CanvasText;
+    --tone-garnet-solid: CanvasText;
+    --tone-slate-solid: CanvasText;
+    --tone-lilac-solid: CanvasText;
+    [data-studio-art] { display: none; }
+    * { box-shadow: none !important; text-shadow: none !important; }
+    ::selection { background: Highlight; color: HighlightText; }
+    :focus-visible { outline-color: Highlight !important; }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-studio-theme="swiss-panelo-lonser"] *,
+  [data-studio-theme="swiss-panelo-lonser"] *::before,
+  [data-studio-theme="swiss-panelo-lonser"] *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
