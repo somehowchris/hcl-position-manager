@@ -1,0 +1,69 @@
+.pf-sentinel {
+  padding: 0 var(--studio-gutter) 2rem;
+  max-width: calc(29rem + 2 * var(--studio-gutter));
+  --pf-inset: clamp(1.125rem, 5vw, 1.75rem);
+}
+.pf-decision { min-height: 100svh; padding-block: 1rem; display: grid; align-items: center; }
+.pf-decision article {
+  border-radius: var(--studio-radius-sheet);
+  border: var(--pf-rule);
+  background: var(--surface);
+  box-shadow: var(--studio-e1);
+}
+.pf-decision section { padding: var(--pf-inset); }
+.pf-decision section + section { border-top: var(--pf-rule); }
+.pf-decision .pf-kicker { margin: 0; letter-spacing: .055em; }
+.pf-situation time { font: .75rem/1rem var(--font-mono); color: var(--ink-2); }
+.pf-incident-state {
+  color: var(--tone-saffron-fg);
+  background: var(--tone-saffron-bg);
+  display: inline-flex;
+  gap: .375rem;
+  align-items: center;
+  margin: 2rem 0 .875rem;
+  padding: .375rem .625rem;
+  font-weight: 550;
+  border-radius: var(--studio-radius-control);
+}
+.pf-protected { background: var(--tone-lagoon-bg); color: var(--tone-lagoon-fg); }
+.pf-situation h1 {
+  font: 500 clamp(1.625rem, 8vw, 2.125rem)/1.13 var(--font-sans);
+  letter-spacing: -.03em;
+  text-wrap: balance;
+}
+.pf-exposure > :first-child { color: var(--ink-2); font-size: .8125rem; font-weight: 500; }
+.pf-exposure button.pf-link { font-size: .8125rem; padding-inline: 0; }
+.pf-decision .pf-exposure { padding-top: .75rem; }
+.pf-impact { font: 500 clamp(2.125rem, 10vw, 2.875rem)/1.15 var(--font-sans); letter-spacing: -.035em; }
+.pf-impact > :last-child { font-size: 1rem; letter-spacing: 0; }
+.pf-response h2 { font-size: 1.25rem; line-height: 1.35; font-weight: 550; letter-spacing: -.02em; }
+.pf-response p { margin-top: .375rem; color: var(--ink-2); }
+.pf-next { padding: 0 var(--pf-inset) var(--pf-inset); }
+.pf-next button.pf-action { width: 100%; display: flex; justify-content: space-between; align-items: center; min-height: 3.25rem; font-size: 1rem; }
+.pf-next button span { font-size: 1.375rem; }
+.pf-sentinel[data-option=A] article { border-top: 4px solid var(--brand); }
+.pf-sentinel[data-option=B] article { --pf-inset: 1rem; border-radius: 0; }
+.pf-sentinel[data-option=B] .pf-impact { font-size: clamp(2.5rem, 12vw, 3.25rem); }
+.pf-sentinel[data-option=B] h1 { font-size: 1.375rem; }
+.pf-sentinel[data-option=B] .pf-incident-state { margin-top: 1rem; }
+.pf-sentinel[data-option=B] .pf-response { background: var(--well); }
+.pf-sentinel[data-option=B] .pf-next { background: var(--well); }
+.pf-sentinel[data-option=C] .pf-response {
+  background: var(--field);
+  color: var(--field-ink);
+  border-radius: var(--studio-radius-sheet) var(--studio-radius-sheet) 0 0;
+}
+.pf-sentinel[data-option=C] .pf-response h2 { font-size: 1.75rem; }
+.pf-sentinel[data-option=C] .pf-response p { color: var(--field-dim); }
+.pf-sentinel[data-option=C] h1 { font-size: 1.5rem; }
+.pf-sentinel[data-option=C] .pf-incident-state { margin-top: 1rem; }
+.pf-management, .pf-scenarios, .pf-trace details { border-top: var(--pf-rule); padding-block: 1rem; }
+.pf-trace > h2 { margin-bottom: .75rem; scroll-margin-top: 2rem; }
+.pf-trace > p { margin-bottom: 1rem; }
+.pf-management p { margin-top: .625rem; color: var(--ink-2); }
+.pf-scenarios { display: grid; gap: .5rem; }
+@media (max-height: 40rem) {
+  .pf-sentinel { --pf-inset: .875rem; }
+  .pf-decision .pf-incident-state { margin-top: .75rem; }
+  .pf-situation h1 { font-size: 1.375rem; }
+}

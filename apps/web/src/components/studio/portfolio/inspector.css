@@ -1,0 +1,50 @@
+.pf-inspector { display: grid; gap: var(--studio-gap); align-items: start; }
+.pf-list .pf-foot { background: var(--well); }
+.pf-inspector aside {
+  position: sticky;
+  top: 1rem;
+  max-height: calc(100dvh - 2rem);
+  overflow: auto;
+  border-radius: var(--studio-radius-sheet);
+}
+.pf-inspector dialog {
+  width: min(100%, 26rem);
+  max-width: 100%;
+  max-height: 94dvh;
+  margin: auto auto 0;
+  color: var(--ink);
+  border-radius: var(--studio-radius-sheet) var(--studio-radius-sheet) 0 0;
+}
+.pf-inspector dialog::backdrop { background: oklch(from var(--ink) l c h / .16); }
+.pf-inspector button.pf-record {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: .875rem;
+  text-align: left;
+  width: 100%;
+  padding: .875rem var(--pf-inset);
+  border: none;
+  border-top: var(--pf-rule);
+  border-radius: 0;
+  overflow-wrap: anywhere;
+}
+.pf-record > :last-child { color: var(--brand); font-size: 1.125rem; }
+.pf-record small { display: block; margin-top: .25rem; }
+.pf-evidence { padding: 1rem var(--pf-inset); overflow-wrap: anywhere; }
+.pf-evidence h2 { margin-top: .625rem; }
+.pf-evidence h3 { margin: .75rem 0 .5rem; }
+.pf-evidence details { border-top: var(--pf-rule); }
+.pf-exit { padding-block: 1.25rem; }
+@media (min-width: 52rem) {
+  .pf-inspector[data-option=A]:has(aside) { grid-template-columns: 1fr clamp(20rem, 30%, 25rem); }
+  .pf-inspector[data-option=B] .pf-evidence { display: grid; grid-template-columns: 1fr 1fr; gap: 0 3rem; }
+  .pf-inspector[data-option=B] .pf-evidence > :is(div, p, h2, details) { grid-column: 1 / -1; }
+  .pf-inspector[data-option=B] .pf-evidence h3 { margin-top: 0; }
+  .pf-inspector dialog { margin: auto; border-radius: var(--studio-radius-sheet); }
+}
+@media (max-width: 51.99rem) {
+  .pf-inspector dialog { min-height: 88svh; }
+  .pf-inspector aside { position: static; max-height: none; }
+  .pf-inspector[data-option=A] aside { grid-row: 1; }
+}

@@ -1,0 +1,42 @@
+.pf-claims { --pf-inset: 1rem; }
+.pf-branch { display: grid; grid-template-columns: minmax(21rem, 2.5fr) 1fr 1fr 1fr minmax(12rem, 1.3fr); align-items: stretch; }
+.pf-branch > * { display: flex; align-items: center; padding: .625rem var(--pf-inset); }
+.pf-branch > :nth-child(n+3) { justify-content: flex-end; }
+.pf-branch [role=rowheader] { font-weight: 550; padding-block: 0; min-height: 3.75rem; }
+.pf-branch [role=rowheader] > :last-child { padding-block: .5rem; overflow-wrap: anywhere; }
+.pf-branch small { display: block; font-weight: 400; }
+.pf-branch-head { background: var(--well); font-size: .75rem; }
+.pf-indent { display: flex; align-self: stretch; }
+.pf-indent i { width: 1.375rem; border-right: 1px dotted var(--line-control); }
+.pf-branch button, .pf-leaf {
+  flex: 0 0 2.25rem;
+  text-align: center;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--brand);
+  font-size: 1.125rem;
+}
+.pf-leaf { font-size: .625rem; }
+.pf-claims[data-option=B] .pf-branch[aria-level="1"] { border-top: 2px solid var(--brand); }
+.pf-claims[data-option=B] .pf-branch[aria-level="1"] [role=rowheader] { min-height: 4.5rem; font-size: 1rem; }
+.pf-claims[data-option=B] .pf-indent i { width: .75rem; border: 0; }
+.pf-claims[data-option=B] .pf-branch:not([aria-level="1"]) [role=rowheader] { min-height: 3rem; color: var(--ink-2); }
+.pf-path { background: var(--field); padding: .875rem var(--pf-inset); --studio-focus: var(--field-ink); }
+.pf-path button { color: var(--field-ink); background: transparent; border-color: var(--field-stroke); }
+.pf-path button[aria-current] { color: var(--field); background: var(--field-ink); }
+.pf-claims[data-option=C] .pf-indent i { width: .625rem; border: 0; }
+.pf-claims[data-option=C] [role=row]:not([aria-selected=true]) [role=rowheader] { min-height: 3rem; }
+.pf-claim-detail { margin-top: 1.5rem; overflow-wrap: anywhere; }
+.pf-claim-detail p { margin-top: .375rem; color: var(--ink-2); }
+@media (max-width: 64rem) {
+  .pf-branch { grid-template-columns: 2fr 1fr 1fr; }
+  .pf-branch > :is(:nth-child(3), :nth-child(5)) { display: none; }
+}
+@media (max-width: 40rem) {
+  .pf-claims { --pf-inset: .625rem; }
+  .pf-branch { grid-template-columns: minmax(0, 1fr) 7rem; }
+  .pf-branch > :nth-child(4) { display: none; }
+  .pf-indent i { width: .5rem; }
+  .pf-branch > :nth-child(2) { justify-content: end; padding-left: 0; }
+}

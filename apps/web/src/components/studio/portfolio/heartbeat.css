@@ -1,0 +1,30 @@
+.pf-heartbeat {
+  --hb-bg: var(--tone-slate-bg);
+  --hb-fg: var(--tone-slate-fg);
+  --hb-edge: var(--tone-slate-border);
+  background: var(--surface);
+}
+.pf-heartbeat[data-elapsed="600"] {
+  --hb-bg: var(--tone-saffron-bg);
+  --hb-fg: var(--tone-saffron-fg);
+  --hb-edge: var(--tone-saffron-border);
+}
+.pf-heartbeat[data-elapsed="86400"] {
+  --hb-bg: var(--tone-ember-bg);
+  --hb-fg: var(--tone-ember-fg);
+  --hb-edge: var(--tone-ember-border);
+}
+.pf-heartbeat .pf-badge { background: var(--hb-bg); color: var(--hb-fg); border: var(--studio-border-width) solid var(--hb-edge); }
+.pf-signal, .pf-inline, .pf-incident { padding: var(--pf-inset); }
+.pf-signal { background: var(--hb-bg); border-left: 4px solid var(--hb-edge); gap: 1.25rem; }
+.pf-heartbeat[data-option=A] { position: sticky; top: 0; }
+.pf-heartbeat h2 { margin-block: .75rem .375rem; }
+.pf-inline { border-top: var(--pf-rule); }
+.pf-inline > :first-child { color: var(--ink-2); font-size: .8125rem; }
+.pf-inline > :nth-child(2) { margin: .25rem 0; }
+.pf-incident { border-top: 3px solid var(--hb-edge); }
+.pf-incident p { max-width: 48ch; }
+.pf-incident button { margin-top: 1.25rem; }
+.pf-clock { margin-top: 2rem; padding-block: 1rem; border-top: var(--pf-rule); gap: 1rem; }
+.pf-clock p { color: var(--ink-2); font-size: .8125rem; }
+.pf-clock button:disabled { color: var(--ink-3); background: var(--well); cursor: default; box-shadow: none; }
