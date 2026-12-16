@@ -1,135 +1,328 @@
 ---
 name: Glacier Ledger
-description: "Firn & Ice (ADR-026): an editorial alpine-material signing workbench where stippled Firn marks and solid Ice exits are legible at a glance."
+description: "Swiss × Panelo × Lonser signing workbench with stippled Firn marks and solid Ice exits."
 colors:
-  canvas: "oklch(0.952 0.016 76)"
-  surface: "oklch(0.990 0.005 76)"
-  raised: "oklch(0.997 0.002 76)"
-  well: "oklch(0.926 0.018 70)"
-  ink: "oklch(0.185 0.024 332)"
-  ink-2: "oklch(0.410 0.024 336)"
-  ink-3: "oklch(0.498 0.020 340)"
-  line-hair: "oklch(0.855 0.016 62)"
-  line-control: "oklch(0.562 0.024 338)"
-  glacier: "oklch(0.310 0.082 338)"
-  glacier-field: "oklch(0.208 0.038 329)"
-  on-glacier: "oklch(0.980 0.009 76)"
-  action: "oklch(0.310 0.082 338)"
-  on-action: "oklch(0.980 0.009 76)"
-  signal-core: "oklch(0.800 0.090 222)"
-  signal-ink: "oklch(0.465 0.110 244)"
-  signal-wash: "oklch(0.935 0.032 232)"
-  lagoon-wash: "oklch(0.942 0.028 178)"
-  lagoon-ink: "oklch(0.450 0.078 180)"
-  lagoon-mark: "oklch(0.588 0.104 178)"
-  ember-wash: "oklch(0.942 0.028 40)"
-  ember-ink: "oklch(0.475 0.150 36)"
-  ember-mark: "oklch(0.600 0.172 36)"
-  saffron-wash: "oklch(0.950 0.042 86)"
-  saffron-ink: "oklch(0.458 0.095 74)"
-  saffron-mark: "oklch(0.785 0.142 82)"
-  garnet-wash: "oklch(0.936 0.028 12)"
-  garnet-ink: "oklch(0.435 0.170 10)"
-  garnet-mark: "oklch(0.480 0.190 10)"
-  lilac-wash: "oklch(0.942 0.026 320)"
-  lilac-ink: "oklch(0.455 0.122 318)"
-  lilac-mark: "oklch(0.595 0.124 320)"
-  slate-mark: "oklch(0.518 0.032 336)"
-  cvd-gain-mark: "oklch(0.382 0.064 215)"
-  cvd-loss-mark: "oklch(0.610 0.142 58)"
-  canvas-dark: "oklch(0.170 0.022 334)"
-  surface-dark: "oklch(0.214 0.026 334)"
-  raised-dark: "oklch(0.256 0.028 334)"
-  well-dark: "oklch(0.138 0.020 334)"
-  ink-dark: "oklch(0.962 0.010 74)"
-  ink-2-dark: "oklch(0.794 0.018 355)"
-  ink-3-dark: "oklch(0.668 0.018 352)"
-  line-hair-dark: "oklch(0.315 0.026 336)"
-  line-control-dark: "oklch(0.568 0.026 342)"
-  glacier-dark: "oklch(0.760 0.135 36)"
-  glacier-field-dark: "oklch(0.278 0.050 338)"
-  on-glacier-dark: "oklch(0.978 0.008 76)"
-  action-dark: "oklch(0.962 0.010 74)"
-  on-action-dark: "oklch(0.170 0.022 334)"
-  signal-core-dark: "oklch(0.840 0.115 218)"
-  signal-ink-dark: "oklch(0.742 0.095 240)"
-  signal-wash-dark: "oklch(0.285 0.045 225)"
-  lagoon-wash-dark: "oklch(0.272 0.040 185)"
-  lagoon-ink-dark: "oklch(0.775 0.110 174)"
-  lagoon-mark-dark: "oklch(0.725 0.110 178)"
-  ember-wash-dark: "oklch(0.272 0.048 36)"
-  ember-ink-dark: "oklch(0.805 0.115 42)"
-  ember-mark-dark: "oklch(0.725 0.145 38)"
-  saffron-wash-dark: "oklch(0.272 0.040 80)"
-  saffron-ink-dark: "oklch(0.862 0.120 85)"
-  saffron-mark-dark: "oklch(0.822 0.140 82)"
-  garnet-wash-dark: "oklch(0.272 0.072 12)"
-  garnet-ink-dark: "oklch(0.770 0.132 12)"
-  garnet-mark-dark: "oklch(0.630 0.200 10)"
-  lilac-wash-dark: "oklch(0.272 0.052 318)"
-  lilac-ink-dark: "oklch(0.804 0.100 318)"
-  lilac-mark-dark: "oklch(0.725 0.120 318)"
-  slate-mark-dark: "oklch(0.632 0.030 338)"
-  cvd-gain-mark-dark: "oklch(0.605 0.095 200)"
-  cvd-loss-mark-dark: "oklch(0.862 0.115 75)"
+  canvas: "oklch(0.957 0.020 85)"
+  surface: "oklch(1 0 0)"
+  raised: "oklch(1 0 0)"
+  well: "oklch(0.929 0.026 82)"
+  ink: "oklch(0.166 0.020 260)"
+  ink-2: "oklch(0.387 0.022 257)"
+  ink-3: "oklch(0.484 0.018 257)"
+  line-hair: "oklch(0.854 0.018 82)"
+  line-control: "oklch(0.548 0.021 257)"
+  glacier: "oklch(0.376 0.1635 264.57)"
+  glacier-field: "oklch(0.376 0.1635 264.57)"
+  on-glacier: "oklch(1 0 0)"
+  signal-core: "oklch(0.810 0.126 215)"
+  signal-ink: "oklch(0.493 0.087 218)"
+  signal-wash: "oklch(0.936 0.033 224)"
+  lagoon-ink: "oklch(0.351 0.081 153)"
+  lagoon-mark: "oklch(0.572 0.118 166)"
+  lagoon-wash: "oklch(0.953 0.031 156)"
+  ember-ink: "oklch(0.425 0.126 42)"
+  ember-mark: "oklch(0.584 0.163 42)"
+  ember-wash: "oklch(0.948 0.026 50)"
+  saffron-ink: "oklch(0.415 0.084 84)"
+  saffron-mark: "oklch(0.803 0.155 84)"
+  saffron-wash: "oklch(0.958 0.049 91)"
+  garnet-ink: "oklch(0.298 0.115 13)"
+  garnet-mark: "oklch(0.307 0.120 13)"
+  garnet-wash: "oklch(0.942 0.028 12)"
+  lilac-ink: "oklch(0.418 0.125 312)"
+  lilac-mark: "oklch(0.545 0.140 311)"
+  lilac-wash: "oklch(0.944 0.025 311)"
+  slate-mark: "oklch(0.537 0.024 254)"
+  cvd-gain-mark: "oklch(0.309 0.050 204)"
+  cvd-loss-mark: "oklch(0.600 0.134 58)"
+  hairline: "oklch(0.854 0.018 82)"
+  brand: "oklch(0.376 0.1635 264.57)"
+  field: "oklch(0.376 0.1635 264.57)"
+  field-ink: "oklch(1 0 0)"
+  field-dim: "oklch(0.897 0.043 259)"
+  field-stroke: "oklch(0.755 0.080 259)"
+  art-sand: "oklch(0.905 0.0338 82)"
+  action: "oklch(0.240 0.136 265)"
+  on-action: "oklch(1 0 0)"
+  on-glacier-field: "oklch(1 0 0)"
+  hcl-keyword: "oklch(0.376 0.1635 264.57)"
+  accent-system: "oklch(0.376 0.1635 264.57)"
+  focus-line-wash: "oklch(0.936 0.033 224)"
+  cta-bg: "oklch(0.240 0.136 265)"
+  cta-fg: "oklch(1 0 0)"
+  on-signal: "oklch(0.166 0.020 260)"
+  ring-hair: "oklch(0.854 0.018 82)"
+  gain-mark: "oklch(0.572 0.118 166)"
+  loss-mark: "oklch(0.584 0.163 42)"
+  ttl-nominal: "oklch(0.376 0.1635 264.57)"
+  ttl-warning: "oklch(0.803 0.155 84)"
+  paper: "oklch(0.957 0.020 85)"
+  sheet: "oklch(1 0 0)"
+  rule: "oklch(0.854 0.018 82)"
+  selection-bg: "oklch(0.936 0.033 224)"
+  field-ink-2: "oklch(0.897 0.043 259)"
+  field-ink-3: "oklch(0.897 0.043 259)"
+  field-rule: "oklch(0.755 0.080 259)"
+  field-wash: "oklch(0.376 0.1635 264.57)"
+  field-warn: "oklch(1 0 0)"
+  tone-cobalt-bg: "oklch(0.941 0.026 264)"
+  tone-cobalt-border: "oklch(0.376 0.1635 264.57)"
+  tone-cobalt-fg: "oklch(0.376 0.1635 264.57)"
+  tone-cobalt-solid: "oklch(0.376 0.1635 264.57)"
+  tone-signal-bg: "oklch(0.936 0.033 224)"
+  tone-signal-border: "oklch(0.493 0.087 218)"
+  tone-signal-fg: "oklch(0.493 0.087 218)"
+  tone-signal-solid: "oklch(0.810 0.126 215)"
+  tone-lagoon-bg: "oklch(0.953 0.031 156)"
+  tone-lagoon-border: "oklch(0.572 0.118 166)"
+  tone-lagoon-fg: "oklch(0.351 0.081 153)"
+  tone-lagoon-solid: "oklch(0.572 0.118 166)"
+  tone-saffron-bg: "oklch(0.958 0.049 91)"
+  tone-saffron-border: "oklch(0.415 0.084 84)"
+  tone-saffron-fg: "oklch(0.415 0.084 84)"
+  tone-saffron-solid: "oklch(0.803 0.155 84)"
+  tone-ember-bg: "oklch(0.948 0.026 50)"
+  tone-ember-border: "oklch(0.584 0.163 42)"
+  tone-ember-fg: "oklch(0.425 0.126 42)"
+  tone-ember-solid: "oklch(0.584 0.163 42)"
+  tone-garnet-bg: "oklch(0.942 0.028 12)"
+  tone-garnet-border: "oklch(0.298 0.115 13)"
+  tone-garnet-fg: "oklch(0.298 0.115 13)"
+  tone-garnet-solid: "oklch(0.307 0.120 13)"
+  tone-slate-bg: "oklch(0.943 0.010 254)"
+  tone-slate-border: "oklch(0.537 0.024 254)"
+  tone-slate-fg: "oklch(0.387 0.022 257)"
+  tone-slate-solid: "oklch(0.537 0.024 254)"
+  tone-lilac-bg: "oklch(0.944 0.025 311)"
+  tone-lilac-border: "oklch(0.545 0.140 311)"
+  tone-lilac-fg: "oklch(0.418 0.125 312)"
+  tone-lilac-solid: "oklch(0.545 0.140 311)"
+  canvas-dark: "oklch(0.165 0.017 258)"
+  surface-dark: "oklch(0.205 0.019 259)"
+  raised-dark: "oklch(0.239 0.021 258)"
+  well-dark: "oklch(0.134 0.014 258)"
+  ink-dark: "oklch(0.983 0.010 84)"
+  ink-2-dark: "oklch(0.806 0.017 250)"
+  ink-3-dark: "oklch(0.674 0.018 249)"
+  line-hair-dark: "oklch(0.325 0.020 258)"
+  line-control-dark: "oklch(0.566 0.019 257)"
+  glacier-dark: "oklch(0.766 0.117 265)"
+  glacier-field-dark: "oklch(0.376 0.1635 264.57)"
+  on-glacier-dark: "oklch(1 0 0)"
+  signal-core-dark: "oklch(0.829 0.137 192)"
+  signal-ink-dark: "oklch(0.646 0.111 215)"
+  signal-wash-dark: "oklch(0.273 0.042 223)"
+  lagoon-ink-dark: "oklch(0.807 0.120 142)"
+  lagoon-mark-dark: "oklch(0.595 0.107 170)"
+  lagoon-wash-dark: "oklch(0.260 0.037 156)"
+  ember-ink-dark: "oklch(0.814 0.117 51)"
+  ember-mark-dark: "oklch(0.786 0.126 49)"
+  ember-wash-dark: "oklch(0.264 0.047 45)"
+  saffron-ink-dark: "oklch(0.876 0.133 87)"
+  saffron-mark-dark: "oklch(0.880 0.155 92)"
+  saffron-wash-dark: "oklch(0.270 0.040 84)"
+  garnet-ink-dark: "oklch(0.680 0.204 12)"
+  garnet-mark-dark: "oklch(0.680 0.204 12)"
+  garnet-wash-dark: "oklch(0.244 0.064 12)"
+  lilac-ink-dark: "oklch(0.800 0.095 312)"
+  lilac-mark-dark: "oklch(0.706 0.130 311)"
+  lilac-wash-dark: "oklch(0.262 0.045 312)"
+  slate-mark-dark: "oklch(0.640 0.025 250)"
+  cvd-gain-mark-dark: "oklch(0.534 0.088 210)"
+  cvd-loss-mark-dark: "oklch(0.791 0.124 48)"
+  hairline-dark: "oklch(0.325 0.020 258)"
+  brand-dark: "oklch(0.766 0.117 265)"
+  field-dark: "oklch(0.376 0.1635 264.57)"
+  field-ink-dark: "oklch(1 0 0)"
+  field-dim-dark: "oklch(0.897 0.043 259)"
+  field-stroke-dark: "oklch(0.755 0.080 259)"
+  art-sand-dark: "oklch(0.905 0.0338 82)"
+  action-dark: "oklch(0.983 0.010 84)"
+  on-action-dark: "oklch(0.165 0.017 258)"
+  on-glacier-field-dark: "oklch(1 0 0)"
+  hcl-keyword-dark: "oklch(0.766 0.117 265)"
+  accent-system-dark: "oklch(0.766 0.117 265)"
+  focus-line-wash-dark: "oklch(0.273 0.042 223)"
+  cta-bg-dark: "oklch(0.983 0.010 84)"
+  cta-fg-dark: "oklch(0.165 0.017 258)"
+  on-signal-dark: "oklch(0.134 0.014 258)"
+  ring-hair-dark: "oklch(0.325 0.020 258)"
+  gain-mark-dark: "oklch(0.595 0.107 170)"
+  loss-mark-dark: "oklch(0.786 0.126 49)"
+  ttl-nominal-dark: "oklch(0.766 0.117 265)"
+  ttl-warning-dark: "oklch(0.880 0.155 92)"
+  paper-dark: "oklch(0.165 0.017 258)"
+  sheet-dark: "oklch(0.205 0.019 259)"
+  rule-dark: "oklch(0.325 0.020 258)"
+  selection-bg-dark: "oklch(0.273 0.042 223)"
+  field-ink-2-dark: "oklch(0.897 0.043 259)"
+  field-ink-3-dark: "oklch(0.897 0.043 259)"
+  field-rule-dark: "oklch(0.755 0.080 259)"
+  field-wash-dark: "oklch(0.376 0.1635 264.57)"
+  field-warn-dark: "oklch(1 0 0)"
+  tone-cobalt-bg-dark: "oklch(0.261 0.061 265)"
+  tone-cobalt-border-dark: "oklch(0.766 0.117 265)"
+  tone-cobalt-fg-dark: "oklch(0.766 0.117 265)"
+  tone-cobalt-solid-dark: "oklch(0.766 0.117 265)"
+  tone-signal-bg-dark: "oklch(0.273 0.042 223)"
+  tone-signal-border-dark: "oklch(0.646 0.111 215)"
+  tone-signal-fg-dark: "oklch(0.646 0.111 215)"
+  tone-signal-solid-dark: "oklch(0.829 0.137 192)"
+  tone-lagoon-bg-dark: "oklch(0.260 0.037 156)"
+  tone-lagoon-border-dark: "oklch(0.595 0.107 170)"
+  tone-lagoon-fg-dark: "oklch(0.807 0.120 142)"
+  tone-lagoon-solid-dark: "oklch(0.595 0.107 170)"
+  tone-saffron-bg-dark: "oklch(0.270 0.040 84)"
+  tone-saffron-border-dark: "oklch(0.876 0.133 87)"
+  tone-saffron-fg-dark: "oklch(0.876 0.133 87)"
+  tone-saffron-solid-dark: "oklch(0.880 0.155 92)"
+  tone-ember-bg-dark: "oklch(0.264 0.047 45)"
+  tone-ember-border-dark: "oklch(0.786 0.126 49)"
+  tone-ember-fg-dark: "oklch(0.814 0.117 51)"
+  tone-ember-solid-dark: "oklch(0.786 0.126 49)"
+  tone-garnet-bg-dark: "oklch(0.244 0.064 12)"
+  tone-garnet-border-dark: "oklch(0.680 0.204 12)"
+  tone-garnet-fg-dark: "oklch(0.680 0.204 12)"
+  tone-garnet-solid-dark: "oklch(0.680 0.204 12)"
+  tone-slate-bg-dark: "oklch(0.268 0.015 254)"
+  tone-slate-border-dark: "oklch(0.640 0.025 250)"
+  tone-slate-fg-dark: "oklch(0.806 0.017 250)"
+  tone-slate-solid-dark: "oklch(0.640 0.025 250)"
+  tone-lilac-bg-dark: "oklch(0.262 0.045 312)"
+  tone-lilac-border-dark: "oklch(0.706 0.130 311)"
+  tone-lilac-fg-dark: "oklch(0.800 0.095 312)"
+  tone-lilac-solid-dark: "oklch(0.706 0.130 311)"
 typography:
-  display:
-    fontFamily: "Instrument Serif, Georgia, Times New Roman, serif"
+  verdict:
+    fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
+    fontSize: "3.25rem"
+    fontWeight: 500
+    lineHeight: "3.5rem"
+    letterSpacing: "-0.04em"
+  verdict-mobile:
+    fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
+    fontSize: "2.25rem"
+    fontWeight: 500
+    lineHeight: "2.5rem"
+    letterSpacing: "-0.035em"
+  page:
+    fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
+    fontSize: "2.25rem"
+    fontWeight: 500
+    lineHeight: "2.5rem"
+    letterSpacing: "-0.035em"
+  page-mobile:
+    fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
+    fontSize: "1.75rem"
+    fontWeight: 500
+    lineHeight: "2rem"
+    letterSpacing: "-0.025em"
+  editorial:
+    fontFamily: "Instrument Serif, Georgia, serif"
     fontSize: "3.25rem"
     fontWeight: 400
-    lineHeight: 1.04
+    lineHeight: "3.5rem"
+    letterSpacing: "-0.025em"
+    fontStyle: "italic"
+  figure-xl:
+    fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
+    fontSize: "2.5rem"
+    fontWeight: 500
+    lineHeight: "2.75rem"
     letterSpacing: "-0.03em"
-  headline:
-    fontFamily: "Instrument Serif, Georgia, Times New Roman, serif"
-    fontSize: "2.75rem"
-    fontWeight: 400
-    lineHeight: 1.06
-    letterSpacing: "-0.03em"
-  brand:
-    fontFamily: "Instrument Serif, Georgia, Times New Roman, serif"
-    fontSize: "1.5rem"
-    fontWeight: 400
-    lineHeight: 1
-    letterSpacing: "-0.02em"
+    fontFeature: "tnum, lnum"
   figure:
     fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
     fontSize: "1.75rem"
     fontWeight: 500
     lineHeight: "2.25rem"
     letterSpacing: "-0.02em"
-    fontFeature: "\"tnum\" 1, \"lnum\" 1"
+    fontFeature: "tnum, lnum"
+  section:
+    fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
+    fontSize: "1.25rem"
+    fontWeight: 550
+    lineHeight: "1.75rem"
+    letterSpacing: "-0.015em"
   title:
     fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
-    fontSize: "1.0625rem"
-    fontWeight: 500
+    fontSize: "1rem"
+    fontWeight: 550
     lineHeight: "1.5rem"
     letterSpacing: "-0.01em"
   body:
     fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
     fontSize: "0.875rem"
     fontWeight: 400
-    lineHeight: "1.375rem"
-  body-lg:
+    lineHeight: "1.25rem"
+    letterSpacing: "0em"
+  control:
     fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
-    fontSize: "1rem"
-    fontWeight: 400
-    lineHeight: "1.5rem"
+    fontSize: "0.875rem"
+    fontWeight: 500
+    lineHeight: "1.25rem"
+    letterSpacing: "-0.005em"
+  table:
+    fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
+    fontSize: "0.8125rem"
+    fontWeight: 450
+    lineHeight: "1.25rem"
+    letterSpacing: "0em"
+    fontFeature: "tnum, lnum"
   label:
     fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
     fontSize: "0.75rem"
-    fontWeight: 400
-    lineHeight: "1.125rem"
+    fontWeight: 500
+    lineHeight: "1rem"
+    letterSpacing: "0em"
   code:
-    fontFamily: "Geist Mono, ui-monospace, SFMono-Regular, Menlo, monospace"
+    fontFamily: "Geist Mono, ui-monospace, monospace"
     fontSize: "0.8125rem"
     fontWeight: 400
-    lineHeight: "1.35rem"
+    lineHeight: "1.25rem"
+    letterSpacing: "0em"
   hash:
-    fontFamily: "Geist Mono, ui-monospace, SFMono-Regular, Menlo, monospace"
+    fontFamily: "Geist Mono, ui-monospace, monospace"
     fontSize: "0.75rem"
     fontWeight: 400
-    lineHeight: "1.125rem"
+    lineHeight: "1.25rem"
+    letterSpacing: "0em"
+  prose:
+    fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
+    fontSize: "1.0625rem"
+    fontWeight: 400
+    lineHeight: "1.75rem"
+    letterSpacing: "0em"
+  display:
+    fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
+    fontSize: "3.25rem"
+    fontWeight: 500
+    lineHeight: "3.5rem"
+    letterSpacing: "-0.04em"
+  headline:
+    fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
+    fontSize: "2.25rem"
+    fontWeight: 500
+    lineHeight: "2.5rem"
+    letterSpacing: "-0.035em"
+  brand:
+    fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
+    fontSize: "1.25rem"
+    fontWeight: 550
+    lineHeight: "1.75rem"
+    letterSpacing: "-0.015em"
+  body-lg:
+    fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif"
+    fontSize: "1.0625rem"
+    fontWeight: 400
+    lineHeight: "1.75rem"
+    letterSpacing: "0em"
 rounded:
+  action: "0.125rem"
+  control: "0.375rem"
+  well: "0.5rem"
+  sheet: "0.625rem"
+  panel: "0.75rem"
   none: "0"
   sm: "0.25rem"
   md: "0.375rem"
@@ -147,24 +340,24 @@ spacing:
   section: "2.5rem"
 components:
   button-primary:
-    backgroundColor: "{colors.glacier}"
-    textColor: "{colors.on-glacier}"
-    rounded: "{rounded.full}"
+    backgroundColor: "{colors.action}"
+    textColor: "{colors.on-action}"
+    rounded: "{rounded.action}"
     padding: "12px 20px"
     height: "44px"
   button-primary-dark:
-    backgroundColor: "{colors.glacier-dark}"
-    textColor: "{colors.canvas-dark}"
-    rounded: "{rounded.full}"
+    backgroundColor: "{colors.action-dark}"
+    textColor: "{colors.on-action-dark}"
+    rounded: "{rounded.action}"
     padding: "12px 20px"
     height: "44px"
   button-primary-disabled:
     backgroundColor: "{colors.well}"
     textColor: "{colors.ink-3}"
-    rounded: "{rounded.full}"
+    rounded: "{rounded.action}"
   button-ghost:
     textColor: "{colors.ink-2}"
-    rounded: "{rounded.full}"
+    rounded: "{rounded.action}"
     padding: "6px 12px"
   button-ghost-hover:
     backgroundColor: "{colors.well}"
@@ -185,14 +378,14 @@ components:
     backgroundColor: "{colors.surface}"
     textColor: "{colors.ink}"
     typography: "{typography.hash}"
-    rounded: "{rounded.lg}"
+    rounded: "{rounded.control}"
     padding: "8px 12px"
     height: "40px"
   chip-address:
     backgroundColor: "{colors.well}"
     textColor: "{colors.ink}"
     typography: "{typography.hash}"
-    rounded: "{rounded.lg}"
+    rounded: "{rounded.control}"
     padding: "4px 10px"
   editorial-sheet:
     textColor: "{colors.ink}"
@@ -201,25 +394,25 @@ components:
   rail-card:
     backgroundColor: "{colors.surface}"
     textColor: "{colors.ink}"
-    rounded: "{rounded.2xl}"
+    rounded: "{rounded.panel}"
     padding: "24px"
   hero-glacier:
     backgroundColor: "{colors.glacier-field}"
     textColor: "{colors.on-glacier}"
     typography: "{typography.display}"
-    rounded: "{rounded.2xl}"
+    rounded: "{rounded.panel}"
     padding: "32px"
   hero-caution:
     backgroundColor: "{colors.surface}"
     textColor: "{colors.ink}"
     typography: "{typography.display}"
-    rounded: "{rounded.2xl}"
+    rounded: "{rounded.panel}"
     padding: "32px"
   hazard-slab:
     backgroundColor: "{colors.garnet-wash}"
     textColor: "{colors.ink}"
     typography: "{typography.display}"
-    rounded: "{rounded.2xl}"
+    rounded: "{rounded.panel}"
     padding: "28px"
   nav-link:
     textColor: "{colors.ink-2}"
@@ -235,71 +428,19 @@ components:
 
 # Design System: Glacier Ledger
 
-## Overview
+## Swiss × Panelo × Lonser
 
-**Creative North Star: "Firn & Ice"**
-
-Glacier Ledger is an operator's signing desk, not a dashboard. The North Star is the physical transition from granular firn to solid glacier ice: the unrealized accounting mark is drawn as stippled Firn, the verified realizable exit as solid Ice, and the friction between them as a hatched gap. The whole system exists so an operator can tell in seconds whether a plan is safe to export for signing, and why not when it is locked.
-
-The workbench uses sunlit cream parchment paper, velvet dusk-plum structure, and glacial-ice live signal. Dark mode shifts the paper to obsidian-plum night while preserving the exact same hierarchy. Velvet Dusk-Plum (`--action` Light) and luminous parchment (`--action` Dark, and on always-dark `--glacier-field` bands in both schemes) mark the primary action. Each route gives the operator one focal surface. The Review export surface uses elevation at the artwork boundary. The other routes establish hierarchy with typography, spacing and hairlines.
-
-The rejected direction is explicit: no 1990s Silverlight double-bezel grey chrome, no nested frames, no card grids of SaaS KPI tiles, no uppercase mono eyebrows, and never decorative texture behind numbers. Safety states are fail-closed and visually unmistakable: a Saffron-ruled Caution band, a 4-sided Garnet Hazard Slab, and a Seal that draws once along the Clean band's edge and settles away.
-
-**Key Characteristics:**
-- Open hairline editorial sections on warm bone paper; one elevated rail card per view.
-- Stippled Firn (mark) vs. solid Ice (exit) vs. hatched gap, CVD-proof by density, not hue.
-- Velvet Dusk-Plum (`--glacier` Light) & non-interactive poppy brand ink (`--glacier` Dark); Glacial Ice (`--signal-ink` / `--signal-core`) for live state; Garnet reserved strictly for blocking hazards; Saffron for caution.
-- Instrument Serif for wordmark, verdict and h1 only; Geist tabular figures for every number; Geist Mono for hashes, code and ticks.
-- Charts share one percentage coordinate system with their dimension ticks; magnitudes are proportional.
-- Fail-closed export: Sign, Copy and Download share one gate and a verified backend payload.
+An operator should see what can be realized, whether a plan is eligible for export and what to do next. Show the accounting mark as stippled Firn, the verified realizable exit as solid Ice and friction as a hatched gap. Keep every export pathway behind the same eligibility check.
 
 ## Colors
 
-A warm-paper neutral world with Velvet Dusk-Plum brand architecture, decoupled Glacial Ice live signal, and six Machado-2009-verified semantic families; 66 OKLCH tokens (33 per scheme), 100% sRGB in gamut, validated fail-closed by `scripts/verify-palette.sh`.
+The frontmatter lists the resolved Light and Dark colors. The production source is [tokens.css](apps/web/src/styles/tokens.css). [SPEC-10 §3.5](docs/specs/10-ui-ux-design-system.md) mirrors its declarations. Regenerate the platform outputs with `python3 scripts/native-tokens/generate-native-tokens.py --write-json --all` and the public theme with `cargo run --locked -p xtask -- docs generate`.
 
-### Primary
-- **Velvet Dusk-Plum / Brand Ink** (`--glacier`: oklch(0.310 0.082 338) `#4a1d3e`; dark non-interactive poppy-vermilion oklch(0.760 0.135 36) `#fa9073`): Brand mark, tab underline, and resting rule/progress accent. Interactive actions use decoupled `--action` (`--glacier` on Light canvas, luminous parchment `--ink` on Dark canvas, and `--on-glacier` parchment on always-dark `--glacier-field` bands in both schemes so primary CTAs never sit plum-on-plum).
-- **Velvet Horizon Field** (`--glacier-field`: oklch(0.208 0.038 329) `#211120`; dark oklch(0.278 0.050 338) `#381e31`): Full-bleed dark-sky horizon field paired with the stippled monolith panorama. Never a decorative fill inside data tables.
-- **Parchment on Field** (`--on-glacier`: oklch(0.980 0.009 76) `#fcf8f2`; dark oklch(0.978 0.008 76) `#fbf7f2`): Text, Seal stroke, and primary CTA fill seated on `--glacier-field` (≥ 14:1 AAA in both schemes) and primary CTA text on Light `--action` (`12.89:1` AAA).
+Use archival parchment and white paper in Light, blue-black slate and warm paper ink in Dark. Swiss ultramarine and luminous cobalt carry identity, navigation and topology. The field remains deep ultramarine in both schemes. Cyan signals live activity. Use `--hairline` for decorative divisions and `--line-control` for meaningful boundaries.
 
-### Secondary
-- **Cherenkov Core / Cherenkov Core** (`--signal-core`: oklch(0.800 0.135 222) ≈ #39d0fc; dark oklch(0.840 0.115 218) ≈ #66ddfc): Cherenkov live wire: at most one glowing element per view (the armed Sign CTA or a live edge). Never text.
-- **Cherenkov Ink / Cherenkov Ink** (`--signal-ink`: oklch(0.475 0.125 248) ≈ #065f9e; dark oklch(0.730 0.092 242) ≈ #72afdd): Focus rings, caret, links-as-signal. Kept ≥ 0.10 ΔE_OK away from signal-core in both schemes.
-- **Cherenkov Wash / Cherenkov Wash** (`--signal-wash`: oklch(0.945 0.028 228) ≈ #daf1fc; dark oklch(0.265 0.055 242) ≈ #07283d): Text selection and CodeMirror active line.
+Each of Cobalt, Signal, Lagoon, Saffron, Ember, Garnet, Slate and Lilac has a background, border, foreground and solid. Use foreground on background for text. Outline light Signal and Saffron marks with their border. Lagoon indicates verified evidence and realizable value. Ember indicates recoverable errors and friction. Slate represents principal and unavailable data. Lilac encodes incentives.
 
-### Tertiary
-- **Ice Lagoon Mark / Ice Lagoon Mark** (`--lagoon-mark`: oklch(0.595 0.105 178) ≈ #16937f; dark oklch(0.720 0.110 178) ≈ #46bba5): Solid Ice fill (realizable exit), gains, yield.
-- **Lagoon Ink / Lagoon Ink** (`--lagoon-ink`: oklch(0.455 0.080 180) ≈ #096558; dark oklch(0.770 0.110 174) ≈ #5dcbaf): Ice bar stroke, succeeded/sealed glyphs, verified states.
-- **Lagoon Wash / Lagoon Wash** (`--lagoon-wash`: oklch(0.945 0.028 178) ≈ #daf3ed; dark oklch(0.265 0.040 185) ≈ #082b28): Verified / sealed status badge tint (the sealed export confirmation itself is an untinted hairline section).
-- **Ember Mark / Ember Mark** (`--ember-mark`: oklch(0.610 0.155 40) ≈ #ce5c32; dark oklch(0.720 0.140 42) ≈ #ed845b): Cost hatching in waterfalls (slippage, fees, gas).
-- **Ember Ink / Ember Ink** (`--ember-ink`: oklch(0.485 0.145 38) ≈ #a03814; dark oklch(0.800 0.110 45) ≈ #f9a782): Cost bar stroke; never used for blocking hazards.
-- **Ember Wash / Ember Wash** (`--ember-wash`: oklch(0.948 0.024 44) ≈ #fde9e1; dark oklch(0.265 0.045 40) ≈ #381d14): Cost hatch ground.
-- **Saffron Rule / Saffron Rule** (`--saffron-mark`: oklch(0.785 0.142 82) ≈ #e6af3b; dark oklch(0.820 0.140 82) ≈ #f1ba4b): Caution verdict border, digest-confirmation rule, TTL bar at ≤ 20s.
-- **Saffron Ink / Saffron Ink** (`--saffron-ink`: oklch(0.465 0.095 74) ≈ #795008; dark oklch(0.860 0.120 85) ≈ #f5cb70): Caution text, countdown text only at ≤ 20s, stale-input notices.
-- **Saffron Wash / Saffron Wash** (`--saffron-wash`: oklch(0.955 0.042 86) ≈ #fdefd1; dark oklch(0.265 0.040 80) ≈ #2f230d): Caution notice ground and demo banner.
-- **Garnet Hazard / Garnet Hazard** (`--garnet-mark`: oklch(0.485 0.192 10) ≈ #b00446; dark oklch(0.620 0.200 8) ≈ #e2406f): Hazard band hatch, expired TTL bar.
-- **Garnet Ink / Garnet Ink** (`--garnet-ink`: oklch(0.440 0.172 10) ≈ #99073c; dark oklch(0.760 0.130 10) ≈ #f78c9e): Hazard Slab 2px border and critical text; expired countdown.
-- **Garnet Wash / Garnet Wash** (`--garnet-wash`: oklch(0.940 0.028 12) ≈ #fde4e6; dark oklch(0.265 0.070 10) ≈ #40141d): Hazard Slab field.
-- **Incentive Lilac / Incentive Lilac** (`--lilac-mark`: oklch(0.615 0.122 300) ≈ #9072c3; dark oklch(0.720 0.120 300) ≈ #b093e5): Incentive stripes in composition bars and attribution.
-- **Lilac Ink / Lilac Ink** (`--lilac-ink`: oklch(0.465 0.132 300) ≈ #664497; dark oklch(0.800 0.100 300) ≈ #c7aff5): Incentive bar stroke.
-- **Lilac Wash / Lilac Wash** (`--lilac-wash`: oklch(0.948 0.024 300) ≈ #f0ebfc; dark oklch(0.265 0.050 300) ≈ #291f3a): Incentive stripe ground.
-- **Principal Slate / Principal Slate** (`--slate-mark`: oklch(0.530 0.032 262) ≈ #626c7f; dark oklch(0.620 0.030 255) ≈ #7a8798): Principal fill in Strata composition bars.
-- **CVD+ Gain Teal / CVD+ Gain Teal** (`--cvd-gain-mark`: oklch(0.385 0.064 215) ≈ #0a4c59; dark oklch(0.600 0.095 200) ≈ #1f9197): Replaces lagoon-mark under `data-cvd="plus"` (high-lightness separation).
-- **CVD+ Loss Amber / CVD+ Loss Amber** (`--cvd-loss-mark`: oklch(0.615 0.142 58) ≈ #c26b11; dark oklch(0.860 0.115 75) ≈ #fdc678): Replaces ember-mark under `data-cvd="plus"`.
-
-### Neutral
-- **Sunlit Bone Paper / Alpine Night** (`--canvas`: oklch(0.964 0.013 82) ≈ #f8f2ea; dark oklch(0.158 0.024 262) ≈ #070d17): The paper: page background, Gap Lens axis-break mask, carries the micro-dot field only in the top 11rem.
-- **Alabaster Sheet / Basalt Sheet** (`--surface`: oklch(0.994 0.004 85) ≈ #fefdfa; dark oklch(0.200 0.026 262) ≈ #101622): The single elevated rail card, the Caution band, inputs.
-- **Pure Raised White / Raised Basalt** (`--raised`: oklch(1.000 0.000 0) ≈ #ffffff; dark oklch(0.240 0.026 262) ≈ #181f2c): Popovers (provenance dialog) only.
-- **Packed Snow Well / Crevasse Well** (`--well`: oklch(0.940 0.016 82) ≈ #f1eadf; dark oklch(0.128 0.022 262) ≈ #040710): Disabled pill ground, address/command chips, code wells, ghost hover, hatched gap ground, recessed TTL meter track.
-- **Glacier Ink / Moonlit Ink** (`--ink`: oklch(0.190 0.016 262) ≈ #10141b; dark oklch(0.962 0.010 84) ≈ #f6f2eb): All text of record and EVERY `<Amount>` (≥ 14:1).
-- **Slate Ink / Mist Ink** (`--ink-2`: oklch(0.415 0.016 262) ≈ #474c55; dark oklch(0.790 0.014 255) ≈ #b5bbc4): Secondary text, labels, captions.
-- **Fog Ink / Dusk Ink** (`--ink-3`: oklch(0.505 0.014 262) ≈ #60656d; dark oklch(0.660 0.014 255) ≈ #8d939b): Tertiary meta and inactive toggles.
-- **Bone Hairline / Night Hairline** (`--line-hair`: oklch(0.865 0.014 82) ≈ #d7d2c9; dark oklch(0.300 0.022 262) ≈ #282e39): The `--rule` hairline: section tops, row dividers, figure-strip dividers, the 1px TTL meter track outline.
-- **Control Stroke / Control Stroke** (`--line-control`: oklch(0.580 0.016 262) ≈ #757b84; dark oklch(0.555 0.020 262) ≈ #6d737f): Input strokes, dimension-line ticks, waterfall close rule (≥ 3:1).
-
-### Named Rules
-**Decoupled Role Rule (Fable 5.2).** Interactive `--action`, live `--signal-ink`/`--signal-core` (Glacial Ice `222°–244°`), and error/cost `--ember-*` (`36°–42°`) occupy strictly separated OKLCH hues (`ΔE_OK >= 0.10`), so an armed button or focus ring never shares the Failed/Cost hue.
+Increased contrast promotes labels to ink, tertiary text and control edges to secondary ink, and suppresses shadows. CVD+ substitutes gain and loss graphics, reinforces hairlines and uses ink for the active TTL fill. Keep status colors, labels and shape cues stable. Increased contrast wins conflicts. Forced colors uses system colors for focus, controls and selection.
 
 **The Garnet Authority Rule.** Garnet appears only when `blocks_approval === true` (the Hazard Slab) or a certificate has expired. It is never a generic destructive colour.
 
@@ -309,26 +450,7 @@ A warm-paper neutral world with Velvet Dusk-Plum brand architecture, decoupled G
 
 ## Typography
 
-**Display Font:** Instrument Serif 400, self-hosted (with Georgia, Times New Roman)
-**Body Font:** Geist Sans 400/500 (with ui-sans-serif, system-ui)
-**Label/Mono Font:** Geist Mono 400 (with ui-monospace, SFMono-Regular, Menlo)
-
-**Character:** A calm editorial serif sets the verdict like a headline in a printed ledger, while Geist carries every figure with tabular, lining precision; mono is reserved for things that are literally code or measurement.
-
-### Hierarchy
-- **Display** (400, 2.25rem → 3.25rem at ≥ 640px, 1.04, −0.03em): the verdict headline in the hero band and Hazard Slab ("Ready to export.", "Exported. Sign on your device.", "Do not sign.").
-- **Headline** (400, 2rem → 2.75rem, 1.06, −0.03em): route `h1` page titles.
-- **Brand** (400, 1.5rem, 1, −0.02em): the `Glacier` wordmark beside the 3-strata mark.
-- **Figure** (Geist 500, 1.75rem / 2.25rem, −0.02em, tnum + lnum): the 4-column editorial figure strips.
-- **Title** (500, 1.0625rem / 1.5rem, −0.01em): section `h2`.
-- **Body** (400, 0.875rem / 1.375rem; body-lg 1rem / 1.5rem, max 68ch): prose and verdict summaries.
-- **Label** (400, 0.75rem / 1.125rem; table headers 500 sentence case): captions, tabs, toggles, chip text.
-- **Code / Hash** (Geist Mono 400, 0.8125rem / 1.35rem and 0.75rem / 1.125rem): HCL source, calldata, EVM addresses, block numbers (`#54,218,400` in the hero anchor, History and pinned checkpoints alike), chart ticks.
-
-### Named Rules
-**The Three Voices Rule.** Serif only for the wordmark, the verdict and route `h1`; Geist for every number, control and sentence; Geist Mono only for hashes, addresses, code and axis ticks. No italics anywhere (only the upright Instrument Serif 400 faces ship).
-
-**The No Eyebrow Rule.** No uppercase letter-spaced micro-labels above headings and no mono as decoration. A heading carries its own weight.
+Use Geist Sans for headings, verdicts, controls and financial figures. Geist Mono carries HCL, hashes, addresses and technical measurements. Allow one short Instrument Serif Italic 400 phrase in an editorial introduction or a clean verdict. Keep critical instructions and all figures upright. The composite scale above maps to Tailwind `text-*` utilities. Keep body copy at 14/20, table text at 13/20 and documentation prose at 17/28 with a 68ch measure.
 
 ## Layout
 
@@ -340,44 +462,29 @@ The Rail Map keeps the selected operation and its ordered direct relationships i
 
 Figure strips are one 4-column grid (2 columns under `lg`) separated by 1px vertical hairlines directly on paper. Tables are hairline-divided with sticky headers; the 520-row fleet ledger is virtualised. Every layout is verified at 320, 390 and 1440px with zero horizontal page scroll.
 
-## Elevation & Depth
+## Elevation and geometry
 
-Flat by default. Depth is carried by tone and hairlines, not shadows: open sections are transparent with a 1px top rule; the paper's micro-dot field lives only in the top 11rem and fades out before any data. One soft, offset shadow lifts the single rail card; popovers get the e3 ring-and-drop; the Cherenkov glow is rationed to one armed element.
+Keep the canvas, ledgers and recessed wells flat. A single focal certificate or inspector may use an opaque sheet, hairline and 12% ink shadow at `0 4px 16px -8px`. Temporary overlays use an opaque raised sheet, control edge and 18% ink shadow at `0 12px 32px -12px`. Only one element wins glow arbitration. Keyboard focus stays visible independently.
 
-### Shadow Vocabulary
-- **Rail card** (`box-shadow: 0 1px 2px oklch(0.190 0.016 262 / 0.04), 0 8px 24px -12px oklch(0.190 0.016 262 / 0.08)`; dark adds an inset top highlight): the one elevated card per view.
-- **Popover e3** (`box-shadow: 0 0 0 1px var(--ring-hair), 0 12px 32px -8px oklch(0.190 0.016 262 / 0.14)`): provenance dialogs.
-- **Cherenkov ice glow** (Light: flat `0 0 0 1.5px var(--signal-ink), 0 0 0 3px var(--signal-wash)`; Dark: `0 0 0 1.5px var(--signal-core), 0 4px 20px -4px oklch(0.840 0.115 218 / 0.42)`): the armed Sign CTA only, arbitrated by `GlowProvider` (`<= 1` winner per viewport).
-
-### Named Rules
-**The One Card Rule.** Use elevation once where the route has a focal object that benefits from it. Use open sections and hairlines for the evidence around it.
-
-**The No Stipple Behind Numbers Rule.** Texture (dot field, horizon stipple) never sits behind figures, tables or signing controls.
-
-## Shapes
-
-Editorial sections are square (radius 0) and defined only by their top hairline. The single rail card, hero bands and Hazard Slab use gently curved 1rem corners; popovers 0.75rem; inputs, chips and code wells 0.5rem; data bars 0.375rem (gaps and waterfall segments 0.25rem). Primary CTAs are full Dune pills. The Rail Map draws pill nodes (up to 3 soft-wrapped label lines, full label in a `title` tooltip) on 1px orthogonal edges with circular port dots and corner-tick bundle brackets. Status is a 13-shape custom SVG glyph grammar (true octagon for critical) at 12–20px; the brand is a 3-strata alpine peak that never collides with a status shape.
+Use square data bars and tables, 2px action corners, 6px controls, 8px wells, 10px sheets and 12px outer panels. A 4px inset keeps panel and well curves concentric. Reserve full rounding for compact state and topology tags.
 
 ## Components
 
 ### Buttons
-- **Shape:** full pill (9999px).
-- **Primary:** `--action` / `--on-action` on paper (`#4a1d3e` plum / `#fcf8f2` Light, `#f7f2eb` parchment / `#150c13` Dark), and luminous parchment `--on-glacier` / `--glacier-field` on always-dark horizon fields in both schemes (`>= 14:1` AAA); min-height 42–48px, one per view, never wraps.
-- **Hover / Focus:** opacity 0.92 over 120ms exponential ease-out; 2px `--signal-ink` focus outline at 3px offset.
-- **Disabled:** `--well` ground, `--ink-3` text, and ALWAYS an `aria-describedby` sentence naming the lock and the recovery.
-- **Ghost:** borderless `--ink-2` text, `--well` wash on hover.
+
+Use `--action` with `--on-action` on neutral hosts. Invert to a white primary button with ultramarine text on cobalt fields. Secondary field buttons use white text and a field stroke. Use a 44px minimum height and 48px for elevated export. Add inset keylines on hover and press. Outline focus at 2px with a 3px offset in action ink or white on cobalt. Disabled buttons use `--well` and `--ink-3` with a recovery sentence.
 
 ### Chips
-- **Address / command chips:** `--well` ground, 1px `--rule`, 0.5rem radius, Geist Mono text, inline Copy; approval digests show a 6-hex tail.
+- **Address / command chips:** `--well` ground, 1px `--rule`, 0.375rem radius, Geist Mono text, inline Copy; approval digests show a 6-hex tail.
 - **Status badges:** glyph + label + tint (Carbon 3-of-4); never colour-only.
 
 ### Cards / Containers
 - **Editorial sheet:** transparent, radius 0, 1px top `--rule`, 1.5rem top padding, no side padding.
-- **Rail card:** `--surface`, 1px `--rule`, 1rem radius, rail shadow, 20–24px padding. The only elevated card.
+- **Rail card:** `--surface`, 1px `--rule`, 0.75rem radius, rail shadow, 20–24px padding. The only elevated card.
 
 ### Inputs / Fields
-- **Style:** `--surface` ground, 1px `--line-control`, 0.5rem radius, 40px min-height.
-- **Focus:** 2px `--signal-ink` outline. **Verified:** `--lagoon-ink` stroke plus a succeeded glyph.
+- **Style:** `--surface` ground, 1px `--line-control`, 0.375rem radius, 40px min-height.
+- **Focus:** 2px `--action` outline. **Verified:** `--lagoon-ink` stroke plus a succeeded glyph.
 - **Stale / error:** saffron inline notice ("Inputs changed — Reconstruct to update") and dependent downloads disabled.
 
 ### Navigation
@@ -385,7 +492,7 @@ Editorial sections are square (radius 0) and defined only by their top hairline.
 - **Tabs vs. toggles:** view switches are underline tabs (2px brand underline); parameter choices are quiet ink-weight text toggles, separated from tabs by a 1px vertical `--rule`. Never two active underlines on one row.
 
 ### Verdict Hero Band (signature)
-Certified: Center the verdict, Solo amount, pin, expiry and actions in a Velvet Horizon field (`--glacier-field`) shared seamlessly with the navigation (`color-scheme: dark` with distinct `--field-ink` / `--field-ink-2` / `--field-ink-3` hierarchy, luminous parchment primary CTA, and outlined secondary CTA). A curved horizon opens into the etched stippled landscape (multiplying cleanly onto sunlit parchment paper in Light Mode and inverting into a calm alpine-night nocturnal contour field in Dark Mode), fading gently into the certificate workspace. Caution uses `--surface` with a full 1px Saffron border, a leading caution glyph and the 1–3 triggering reasons inline. Critical uses the Hazard Slab (2px Garnet on four sides, 6px 45° hatch, octagon glyph, "If signed, you lose:", honest decoded-call evidence when present, and one primary recovery CTA).
+Certified: Center the verdict, Solo amount, pin, expiry and actions in a cobalt field (`--glacier-field`) shared seamlessly with the navigation (`color-scheme: dark` with distinct `--field-ink` / `--field-ink-2` / `--field-ink-3` hierarchy, white primary CTA, and outlined secondary CTA). A curved horizon opens into the etched stippled landscape (multiplying cleanly onto sunlit parchment paper in Light Mode and inverting into a calm alpine-night nocturnal contour field in Dark Mode), fading gently into the certificate workspace. Caution uses `--surface` with a full 1px Saffron border, a leading caution glyph and the 1–3 triggering reasons inline. Critical uses the Hazard Slab (2px Garnet on four sides, 6px 45° hatch, octagon glyph, "If signed, you lose:", honest decoded-call evidence when present, and one primary recovery CTA).
 
 ### Sign Rail (signature)
 Header with an explicit status label (glyph + "Certified" / "Exported"); certificate as a hairline row with the authoritative countdown and a proportional TTL meter (recessed `--well` track with a 1px `--line-hair` outline; `--glacier` fill, Saffron at ≤ 20 s, Garnet when expired, `--ink` under CVD+), omitted entirely when no certificate applies (Hazard, preview, offline, empty); a polite live region at ≤ 20s and at expiry; tabular summary figures reconciled to the active Solo/Joint basis; execution ID and certificate binding digest chips; Tier-2 digest input that never prints the answer. Export ("Export unsigned payload") and Download JSON share ONE gate and a verified `POST /v1/execute`; success expands the centered receipt smoothly into a spacious two-column ledger sheet inside the single `.firn-rail-card` (never a nested card) — decoded per-transaction verification fields (Chain, full EIP-55 From/To, Nonce, Value, Max Total Fee, Priority Fee, Calldata, and real `keccak256(0x02 || rlp([...]))` EIP-1559 signing hash) on the left and the canonical allowlist-only unsigned EIP-1559 JSON in a full-width non-clipping scrollable code well on the right — while advancing the lifecycle to `Sign externally` (awaiting external signature). On Critical Hazard, the rail terminates cleanly at the blocking evidence and a quiet secondary "Open step in Score" link (preserving the Decoupled Role Rule). The payload is cached only under its exact (plan, ExecutionId, digest, expiry) tuple and is withdrawn when the certificate expires.
@@ -395,7 +502,7 @@ HTML bars share one percentage coordinate system with the dimension-line ticks. 
 
 ## Workbench visualizations
 
-The [visualization stylesheet](apps/web/src/styles/visualizations.css) routes every surface, ink, selection (`--selection-bg: var(--signal-wash)`), and chart mark strictly through the 66 verified OKLCH tokens in [tokens.css](apps/web/src/styles/tokens.css) — zero raw hex or RGB overrides anywhere in `apps/web/src/**/*.css`, enforced fail-closed by `scripts/verify-palette.sh`. Raw amounts, status glyphs, caution and blocking colors, and the export rail keep their semantic hierarchy across light, dark, CVD+ and forced colors.
+The [visualization stylesheet](apps/web/src/styles/visualizations.css) routes every surface, ink, selection (`--selection-bg: var(--signal-wash)`), and chart mark strictly through the verified OKLCH tokens in [tokens.css](apps/web/src/styles/tokens.css) — zero raw hex or RGB overrides anywhere in `apps/web/src/**/*.css`, enforced fail-closed by `scripts/verify-palette.sh`. Raw amounts, status glyphs, caution and blocking colors, and the export rail keep their semantic hierarchy across light, dark, CVD+ and forced colors.
 
 - **Navigation.** Group Review Desk, Rail Map and Score under Execution. Group Strata, Ledger Wall and History under Portfolio. Anchor the compact menu to the sticky header and restore focus on Escape.
 - **Review Desk.** Center a single certificate on the paper workspace. Four links lead to valuation, flow, net asset flows and guards. Their lines meet the certificate on wide screens, and the links form two rows beneath it on narrow screens. Link activation moves focus to the corresponding evidence. Keep the certified Solo amount beside the export action and offer Joint as a comparison in the evidence area. Use a stippled accounting mark, a solid realizable exit and hatched friction on a shared scale. Flow nodes expose adjacent paths on hover and keyboard focus.
@@ -434,8 +541,8 @@ The [workbench plan](plan/WEB_WORKBENCH.md) maps each operator journey to Storyb
 - Don't nest cards, draw boxed KPI tiles, or put rounded bordered boxes inside sections.
 - Don't place stipple, dots or imagery behind numbers, tables or signing controls.
 - Don't use Saffron in a countdown above 20 seconds, or Garnet for anything but blocking hazards and expiry.
-- Don't use italics, uppercase mono eyebrows, or mono as decoration.
+- Keep labels upright and avoid decorative monospace captions.
 - Don't fabricate values: unknown PnL is "—", missing lowered calldata says so, and no address is ever prefilled.
 - Don't use a one-sided accent border on a rounded box; use a full border, a tint or a leading glyph.
 - Don't use `break-all`: wrap at semantic boundaries (`<wbr>` after `]`, camelCase joints, 4-hex digest groups) and let only raw hex fall back to `overflow-wrap: anywhere`.
-- Don't add arbitrary Tailwind `[...px]` / `[...ms]` values or new colour tokens outside the 66-token palette.
+- Don't add arbitrary Tailwind `[...px]` / `[...ms]` values or new colour tokens outside the verified palette.

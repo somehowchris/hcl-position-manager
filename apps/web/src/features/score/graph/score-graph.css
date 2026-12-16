@@ -76,7 +76,7 @@
   padding: .45rem .7rem;
   margin-block-end: .55rem;
   border: 0;
-  border-block: 1px solid var(--saffron-mark);
+  border-block: var(--border-width) solid var(--tone-saffron-border);
   background: var(--saffron-wash);
   color: var(--saffron-ink);
 }
@@ -314,7 +314,7 @@
 }
 
 .score-graph-node[data-diag="warning"] {
-  border-color: var(--saffron-mark);
+  border-color: var(--tone-saffron-border);
   background-color: var(--saffron-wash);
 }
 

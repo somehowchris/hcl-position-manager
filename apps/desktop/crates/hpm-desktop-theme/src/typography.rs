@@ -5,6 +5,8 @@
 //! (Regular 400, Medium 500), and Geist Mono (Regular 400) are embedded directly into the
 //! desktop binary under SIL Open Font License 1.1.
 
+use crate::glacier_theme::typography as scale;
+
 /// Embedded offline Instrument Serif Regular (`400`) font bytes (SIL OFL 1.1, reconstructed
 /// offline from `apps/web/public/fonts/instrument-serif-400-latin.woff2`).
 pub const INSTRUMENT_SERIF_REGULAR_BYTES: &[u8] =
@@ -97,15 +99,15 @@ impl TypeScalePreset {
 pub struct TypeScale {
     /// Active zoom preset.
     pub preset: TypeScalePreset,
-    /// `glacier.verdict` (`48px` base; Verdict hero lead).
+    /// `glacier.verdict` (`52px` base; Verdict hero lead).
     pub verdict_px: f32,
-    /// `glacier.pageTitle` (`34px` base; top-level route title).
+    /// `glacier.pageTitle` (`36px` base; top-level route title).
     pub page_title_px: f32,
     /// `glacier.figure` (`28px` base; primary `<Amount>` figure, tabular lining).
     pub figure_px: f32,
-    /// `glacier.title` (`17px` base; section heading).
+    /// `glacier.title` (`16px` base; section heading).
     pub title_px: f32,
-    /// `glacier.bodyLg` (`16px` base; lead prose `<= 68ch`).
+    /// `glacier.bodyLg` (`17px` base; lead prose `<= 68ch`).
     pub body_lg_px: f32,
     /// `glacier.body` (`14px` base; standard UI body & table cells).
     pub body_px: f32,
@@ -126,16 +128,16 @@ impl TypeScale {
         let m = preset.multiplier();
         Self {
             preset,
-            verdict_px: (54.0 * m).clamp(36.0, 74.0),
-            page_title_px: (32.0 * m).clamp(24.0, 52.0),
-            figure_px: (26.0 * m).clamp(20.0, 44.0),
-            title_px: (17.0 * m).clamp(14.0, 28.0),
-            body_lg_px: (15.5 * m).clamp(13.0, 26.0),
-            body_px: (13.5 * m).clamp(12.0, 24.0),
-            label_px: (12.0 * m).clamp(11.0, 22.0),
-            code_px: (13.0 * m).clamp(11.5, 22.0),
-            hash_px: (12.0 * m).clamp(11.0, 20.0),
-            axis_tick_px: (11.0 * m).max(11.0),
+            verdict_px: (scale::VERDICT.size_px * m).clamp(36.0, 74.0),
+            page_title_px: (scale::PAGE_TITLE.size_px * m).clamp(24.0, 52.0),
+            figure_px: (scale::FIGURE.size_px * m).clamp(20.0, 44.0),
+            title_px: (scale::TITLE.size_px * m).clamp(14.0, 28.0),
+            body_lg_px: (scale::BODY_LG.size_px * m).clamp(13.0, 26.0),
+            body_px: (scale::BODY.size_px * m).clamp(12.0, 24.0),
+            label_px: (scale::LABEL.size_px * m).clamp(11.0, 22.0),
+            code_px: (scale::CODE.size_px * m).clamp(11.5, 22.0),
+            hash_px: (scale::HASH.size_px * m).clamp(11.0, 20.0),
+            axis_tick_px: (scale::AXIS_TICK.size_px * m).max(11.0),
         }
     }
 }

@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.hpm.glacier.tokens.GlacierColorScheme as GeneratedGlacierColorScheme
+import dev.hpm.glacier.tokens.GlacierRadius
 import dev.hpm.glacier.tokens.LocalGlacierColors as GeneratedLocalGlacierColors
 import dev.hpm.glacier.tokens.resolveGlacierColorScheme
 
@@ -47,17 +48,10 @@ enum class GlacierGlowClaimant {
 }
 
 /**
- * Complete 33-token semantic Glacier color scheme + Fable 5.2 semantic role aliases sourced
- * directly from `dev.hpm.glacier.tokens.resolveGlacierColorScheme` (`GlacierTokens.generated.kt` —
- * exact 66/66 sRGB in-gamut match vs `apps/web/src/styles/tokens.css`, `0.0000` drift).
+ * The generated palette resolves both schemes, increased contrast and CVD+.
+ * Use [action] and [onAction] on neutral surfaces. Invert [glacierField] and
+ * [onGlacierField] on the cobalt field. Cyan highlights live state.
  *
- * - **Role Separation (C1 fix):** Interactive primary CTAs use [action] / [onAction]
- *   (Light `#4a1d3e`/`#fcf8f2`; Dark parchment `#f7f2eb`/`#150c13`, `17.18:1` AAA).
- *   Dark [glacier] (`#fa9073`) is strictly reserved for non-interactive poppy brand ink
- *   (wordmark, alpine peak, 1.dp panoramic horizon accent rule).
- * - **Ice Signal in Light:** `signalCore` (`#78cbe7`), `signalInk` (`#0b5e92`), `signalWash` (`#d5eefc`).
- * - **Dark Verdict Anchor (C6 fix):** Dark `glacierField` lifted to `#381e31` (`14.06:1` with [onGlacierField]).
- * - **Dark HCL Keywords:** [hclKeyword] (`#eccde2` mauve in Dark; `#4a1d3e` in Light).
  * - **Garnet Authority Law:** `garnetWash`, `garnetInk`, and `garnetMark` are strictly
  *   reserved for `HazardSlab` (`blocks_approval == true`) and expired `SimulationCertificate`
  *   states. Generic errors/fees use `ember*` (`MaterialTheme.colorScheme.error = emberInk`).
@@ -108,10 +102,10 @@ data class GlacierColorScheme(
     // Derived Layer A chrome & graphic tones with opaque High-Contrast / CVD+ collapse
     val chromeBarContainer: Color = if (tokens.prefersOpaqueChrome) tokens.surface else tokens.well,
     val chromeDrawerContainer: Color = if (tokens.prefersOpaqueChrome) tokens.surface else tokens.well,
-    val fieldInk: Color = tokens.onGlacierField,
-    val fieldInk2: Color = tokens.onGlacierField.copy(alpha = 0.84f),
-    val fieldRule: Color = tokens.onGlacierField.copy(alpha = 0.24f),
-    val fieldWash: Color = tokens.onGlacierField.copy(alpha = if (tokens.isDark) 0.14f else 0.12f),
+    val fieldInk: Color = tokens.fieldInk,
+    val fieldInk2: Color = tokens.fieldDim,
+    val fieldRule: Color = tokens.fieldStroke,
+    val fieldWash: Color = tokens.fieldWash,
     val dotGridInk: Color = tokens.dotGridInk,
     val laneTintA: Color = tokens.laneTintA,
     val laneTintB: Color = tokens.laneTintB,
@@ -149,13 +143,16 @@ data class GlacierSpacing(
 @Immutable
 data class GlacierRadii(
     val leaf: Dp = 0.dp,
-    val sheet: Dp = 0.dp,
-    val chip: Dp = 4.dp,
-    val badge: Dp = 6.dp,
-    val input: Dp = 8.dp,
-    val card: Dp = 12.dp,
-    val panel: Dp = 16.dp,
-    val pill: Dp = 999.dp,
+    val action: Dp = GlacierRadius.Action,
+    val control: Dp = GlacierRadius.Control,
+    val well: Dp = GlacierRadius.Well,
+    val sheet: Dp = GlacierRadius.Sheet,
+    val chip: Dp = GlacierRadius.Chip,
+    val badge: Dp = GlacierRadius.Badge,
+    val input: Dp = GlacierRadius.Input,
+    val card: Dp = GlacierRadius.Card,
+    val panel: Dp = GlacierRadius.Panel,
+    val pill: Dp = GlacierRadius.Pill,
 ) {
     /** Concentric inner corner radius (`max(outer - inset, 4.dp)`). */
     fun concentricInner(outer: Dp, inset: Dp): Dp = (outer - inset).coerceAtLeast(4.dp)
@@ -181,10 +178,7 @@ object GlacierPaletteFactory {
     }
 
     /**
-     * Maps Glacier neutrals & role aliases to Material 3 ColorScheme:
-     * - `primary` = `scheme.action` (`#4a1d3e` Light / `#f7f2eb` Dark parchment — never coral!)
-     * - `onPrimary` = `scheme.onAction` (`12.89:1` Light / `17.18:1` Dark AAA)
-     * - `error` = `scheme.emberInk` (NEVER Garnet!)
+     * Map actions to primary, cobalt to secondary and recoverable errors to Ember.
      */
     fun toMaterialColorScheme(scheme: GlacierColorScheme): ColorScheme =
         if (scheme.isDark) {
@@ -225,7 +219,7 @@ object GlacierPaletteFactory {
                 onPrimary = scheme.onAction,
                 primaryContainer = scheme.glacierField,
                 onPrimaryContainer = scheme.onGlacierField,
-                secondary = scheme.signalInk,
+                secondary = scheme.accentSystem,
                 onSecondary = scheme.onGlacier,
                 secondaryContainer = scheme.signalWash,
                 onSecondaryContainer = scheme.ink,
@@ -255,9 +249,7 @@ object GlacierPaletteFactory {
 }
 
 /**
- * Provides Dark-scheme semantic inks inside always-dark `glacierField` panoramic bands
- * (`#211120` in Light, `#381e31` in Dark) so status glyphs and badges pass AAA contrast
- * in BOTH Light and Dark appearances (`Fable 5.2 C6`).
+ * Provide the inverse CTA and field-specific inks on the cobalt masthead.
  */
 @Composable
 fun ProvideDarkFieldGlacierColors(
@@ -272,8 +264,11 @@ fun ProvideDarkFieldGlacierColors(
     ).copy(
         glacierField = current.glacierField,
         onGlacierField = current.onGlacierField,
-        // On always-dark velvet glacierField, primary CTA is luminous parchment in BOTH Light & Dark
-        // (16.96:1 L / 14.06:1 D AAA — never collapses plum-on-plum beneath a bright secondary!).
+        ink = current.tokens.fieldInk,
+        ink2 = current.tokens.fieldDim,
+        ink3 = current.tokens.fieldDim,
+        lineControl = current.tokens.fieldStroke,
+        ctaForeground = current.glacierField,
         isHostDark = current.isHostDark,
         action = current.onGlacierField,
         onAction = current.glacierField,

@@ -1,4 +1,4 @@
-/* Strategy Score Editor stylesheet — 100% canonical OKLCH tokens, Velvet Dusk-Plum IDE chrome. */
+/* Strategy Score Editor stylesheet — 100% canonical OKLCH tokens, Swiss cobalt IDE chrome. */
 .score-workbench {
   min-inline-size: 0;
 }
@@ -68,7 +68,7 @@
 
 .score-actions .score-action {
   padding: .35rem .95rem;
-  min-block-size: 2.5rem;
+  min-block-size: 2.75rem;
   font-size: .8125rem;
   line-height: 1.25;
   text-wrap: wrap;
@@ -76,7 +76,8 @@
 
 .score-actions .score-action[aria-disabled='true'] {
   cursor: not-allowed;
-  opacity: .56;
+  color: var(--ink-3);
+  background: var(--well);
 }
 
 .score-status {

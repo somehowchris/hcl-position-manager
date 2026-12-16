@@ -45,6 +45,7 @@ lcov.info
 !.env.example
 
 # Logs, coverage & temporary files
+__pycache__/
 coverage/
 *.log
 tmp/

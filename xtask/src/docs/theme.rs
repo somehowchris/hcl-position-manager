@@ -114,12 +114,14 @@ pub(super) fn generate(workspace_root: &Path, files: &mut GeneratedFiles) -> Res
 fn parse_palette(source: &str) -> Result<Palette, String> {
     let clean = strip_comments(source)?;
     let layer = layer_body(&clean, TOKEN_LAYER)?;
-    let root = rule_bodies(layer, |prelude| prelude == ":root")?
-        .into_iter()
-        .find(|body| body.contains(TOKEN_BLOCK_MARKER))
-        .ok_or_else(|| {
-            format!("no `:root` block in `@layer {TOKEN_LAYER}` declares `{TOKEN_BLOCK_MARKER}`")
-        })?;
+    let root = rule_bodies(layer, |prelude| {
+        matches!(prelude, ":root" | r#"[data-night="true"], :root"#)
+    })?
+    .into_iter()
+    .find(|body| body.contains(TOKEN_BLOCK_MARKER))
+    .ok_or_else(|| {
+        format!("no `:root` block in `@layer {TOKEN_LAYER}` declares `{TOKEN_BLOCK_MARKER}`")
+    })?;
     // Without the dark rules, the CTA aliases would silently lose their dark half.
     let lookalikes = rule_bodies(layer, |prelude| {
         prelude.contains("data-scheme")
@@ -391,7 +393,33 @@ fn fold_aliases(
 ) -> Result<Vec<PaletteToken>, String> {
     let root_decls = declarations(root)?;
     let dark_decls = declarations(dark)?;
-    let mut aliases = Vec::with_capacity(ALIASES.len());
+    // Also expose plain references (including chains such as signal-ink →
+    // tone-signal-fg → tone-signal-border). Only carry aliases rooted in
+    // palette colours. Shadows, geometry and component CSS stay private.
+    let mut aliases = Vec::new();
+    let mut known: BTreeSet<_> = tokens.iter().map(|token| token.name.as_str()).collect();
+    loop {
+        let before = known.len();
+        for &(name, value) in &root_decls {
+            if ALIASES.iter().any(|(alias, _)| name == *alias) || known.contains(name) {
+                continue;
+            }
+            if let Some(target) = plain_var_target(value)
+                && known.contains(target)
+            {
+                known.insert(name);
+                let reference = format!("var(--gl-{target})");
+                aliases.push(PaletteToken {
+                    name: name.to_owned(),
+                    light: reference.clone(),
+                    dark: reference,
+                });
+            }
+        }
+        if before == known.len() {
+            break;
+        }
+    }
     for (alias, dark_override) in ALIASES {
         let light = alias_target(&root_decls, alias, tokens)?
             .ok_or_else(|| format!("missing alias `--{alias}` in the palette block"))?;
@@ -622,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_light_dark_pairs_and_skips_aliases() {
+    fn parses_light_dark_pairs_and_folds_colour_aliases() {
         let palette = palette();
         let names: Vec<&str> = palette.tokens.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(
@@ -652,8 +680,8 @@ mod tests {
             "two declarations on one line both parse"
         );
         assert!(
-            palette.get("paper").is_none(),
-            "unlisted aliases are skipped"
+            token(&palette, "paper").light == "var(--gl-canvas)",
+            "plain palette aliases are preserved"
         );
     }
 
@@ -862,6 +890,13 @@ mod tests {
             css.contains("\n  --gl-glacier: light-dark(oklch("),
             "the accent token is an oklch light-dark pair"
         );
+        for family in [
+            "cobalt", "signal", "lagoon", "saffron", "ember", "garnet", "slate", "lilac",
+        ] {
+            for part in ["bg", "border", "fg", "solid"] {
+                assert!(palette.contains(&format!("tone-{family}-{part}")));
+            }
+        }
         for (variable, name) in BAR_TOKENS {
             assert!(
                 palette.get(name).is_some(),

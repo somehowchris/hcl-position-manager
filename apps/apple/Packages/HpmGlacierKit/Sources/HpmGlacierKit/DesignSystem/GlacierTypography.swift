@@ -7,11 +7,7 @@ public enum GlacierLocale: String, Codable, Hashable, CaseIterable, Sendable {
     case pseudo = "pseudo"
 }
 
-/// Three-voice semantic typography scale matching SPEC-16 §4.1–4.2 (Fable 5.2 upgrade).
-/// - Voice 1: Instrument Serif (falls back to Apple New York ONLY on `legibilityWeight == .bold`
-///   or Increase Contrast — NOT `AX3`! Uses `.kerning` to preserve `fi`/`fl` ligatures; omitted on watchOS).
-/// - Voice 2: SF Pro / SF Compact with `.monospacedDigit()` for financial amounts; allows `.semibold` at `<= 15pt`.
-/// - Voice 3: SF Mono for HCL source, EIP-55 addresses, `0x` hashes, block pins, and axis ticks.
+/// Shared interface and technical roles with native Dynamic Type adaptations.
 public enum GlacierTextRole: Sendable {
     case verdict
     case verdictCompact
@@ -30,7 +26,7 @@ public enum GlacierTextRole: Sendable {
 }
 
 public enum GlacierTypography {
-    /// PostScript name for bundled Instrument Serif Regular (zero italics!).
+    /// Legacy PostScript name for bundled Instrument Serif Regular.
     public static let displaySerifFontName = "InstrumentSerif-Regular"
 
     /// Maximum point size permitted to use `.semibold` weight (`<= 15pt` per SPEC-16 / Fable 5.2).
@@ -65,108 +61,67 @@ public enum GlacierTypography {
         case .axisTick: return .system(size: 10, weight: .regular, design: .monospaced).monospacedDigit()
         }
         #else
-        // Fall back from Instrument Serif to Apple New York strictly on Bold Text or Increase Contrast
-        // (NOT AX3 Dynamic Type, so large accessibility displays retain authentic display voice!).
-        let useNewYorkFallback = (legibilityWeight == .bold) || isIncreasedContrast
+        let token = spec(for: role)
         #if os(macOS)
-        let verdictSize: CGFloat = 48
-        let verdictCompactSize: CGFloat = 44
-        let bodyLgSize: CGFloat = 15
-        let bodySize: CGFloat = 13
-        let labelSize: CGFloat = 12
-        let hashSize: CGFloat = 11.5
+        let size = token.macosSizePt
         #else
-        let isAx5 = dynamicTypeSize >= .accessibility5
-        let isAx3 = dynamicTypeSize >= .accessibility3
-        let verdictSize: CGFloat = isAx5 ? 56 : (isAx3 ? 48 : 42)
-        let verdictCompactSize: CGFloat = isAx5 ? 50 : (isAx3 ? 44 : 36)
-        let bodyLgSize: CGFloat = 17
-        let bodySize: CGFloat = 15
-        let labelSize: CGFloat = 13
-        let hashSize: CGFloat = 12
+        let size = dynamicTypeSize >= .accessibility5 ? token.iosAx5SizePt
+            : dynamicTypeSize >= .accessibility3 ? token.iosAx3SizePt : token.iosSizePt
         #endif
-
-        switch role {
-        case .verdict:
-            if useNewYorkFallback {
-                return .system(size: verdictSize, weight: legibilityWeight == .bold ? .medium : .regular, design: .serif)
-            }
-            return .custom(displaySerifFontName, size: verdictSize, relativeTo: .largeTitle)
-        case .verdictCompact:
-            if useNewYorkFallback {
-                return .system(size: verdictCompactSize, weight: legibilityWeight == .bold ? .medium : .regular, design: .serif)
-            }
-            return .custom(displaySerifFontName, size: verdictCompactSize, relativeTo: .largeTitle)
-        case .pageTitle:
-            if useNewYorkFallback {
-                return .system(size: 34, weight: legibilityWeight == .bold ? .medium : .regular, design: .serif)
-            }
-            return .custom(displaySerifFontName, size: 34, relativeTo: .title)
-        case .figure:
-            return .system(size: 28, weight: .medium, design: .default).monospacedDigit()
-        case .title:
-            return .system(size: 17, weight: .medium, design: .default)
-        case .bodyLg:
-            return .system(size: bodyLgSize, weight: .regular, design: .default)
-        case .body:
-            return .system(size: bodySize, weight: .regular, design: .default)
-        case .bodyMedium:
-            return .system(size: bodySize, weight: .medium, design: .default)
-        case .bodySemibold:
-            let weight: Font.Weight = allowsSemibold(sizePt: bodySize) ? .semibold : .medium
-            return .system(size: bodySize, weight: weight, design: .default)
-        case .label:
-            return .system(size: labelSize, weight: .medium, design: .default)
-        case .labelSemibold:
-            let weight: Font.Weight = allowsSemibold(sizePt: labelSize) ? .semibold : .medium
-            return .system(size: labelSize, weight: weight, design: .default)
-        case .code:
-            return .system(size: 13, weight: .regular, design: .monospaced).monospacedDigit()
-        case .hash:
-            return .system(size: hashSize, weight: .regular, design: .monospaced).monospacedDigit()
-        case .axisTick:
-            return .system(size: 11, weight: .regular, design: .monospaced).monospacedDigit()
-        }
+        let emphasized = role == .bodySemibold || role == .labelSemibold
+        let boldHeading = (legibilityWeight == .bold || isIncreasedContrast)
+            && (role == .verdict || role == .verdictCompact || role == .pageTitle)
+        let weight: Font.Weight = boldHeading || (emphasized && allowsSemibold(sizePt: size))
+            ? .semibold : (token.weight >= 500 || emphasized ? .medium : .regular)
+        let font = Font.system(size: size, weight: weight, design: token.voice == "mono" ? .monospaced : .default)
+        return token.tabularNums ? font.monospacedDigit() : font
         #endif
     }
 
-    /// Tapered display kerning preserving `fi`/`fl` ligatures in Instrument Serif:
-    /// `-0.03em` at `>= 40pt`, `-0.015em` at `34pt`, and `0` under AX Dynamic Type sizes.
-    public static func kerning(for role: GlacierTextRole, dynamicTypeSize: DynamicTypeSize = .large) -> CGFloat {
-        guard dynamicTypeSize < .accessibility1 else { return 0 }
+    private static func spec(for role: GlacierTextRole) -> GlacierTypeRoleSpec {
         switch role {
         case .verdict:
             #if os(macOS)
-            return -1.44 // -0.03em at 48pt
+            return GlacierTypographySpec.verdict
             #else
-            return -1.26 // -0.03em at 42pt
+            return GlacierTypographySpec.verdictMobile
             #endif
-        case .verdictCompact:
-            #if os(macOS)
-            return -1.32 // -0.03em at 44pt
-            #else
-            return -0.54 // -0.015em at 36pt
-            #endif
+        case .verdictCompact: return GlacierTypographySpec.verdictMobile
         case .pageTitle:
-            return -0.51 // -0.015em at 34pt
-        default:
-            return tracking(for: role)
+            #if os(macOS)
+            return GlacierTypographySpec.pageTitle
+            #else
+            return GlacierTypographySpec.pageMobile
+            #endif
+        case .figure: return GlacierTypographySpec.figure
+        case .title: return GlacierTypographySpec.title
+        case .bodyLg: return GlacierTypographySpec.bodyLg
+        case .body: return GlacierTypographySpec.body
+        case .bodyMedium, .bodySemibold: return GlacierTypographySpec.control
+        case .label, .labelSemibold: return GlacierTypographySpec.label
+        case .code: return GlacierTypographySpec.code
+        case .hash: return GlacierTypographySpec.hash
+        case .axisTick: return GlacierTypographySpec.axisTick
         }
+    }
+
+    public static func kerning(for role: GlacierTextRole, dynamicTypeSize: DynamicTypeSize = .large) -> CGFloat {
+        dynamicTypeSize >= .accessibility1 ? 0 : tracking(for: role)
     }
 
     public static func tracking(for role: GlacierTextRole) -> CGFloat {
-        switch role {
-        case .verdict: return -1.44
-        case .verdictCompact: return -1.32
-        case .pageTitle: return -0.51
-        case .figure: return -0.5
-        case .title: return -0.17
-        default: return 0
-        }
+        let token = spec(for: role)
+        #if os(macOS)
+        return token.macosSizePt * token.trackingEm
+        #elseif os(watchOS)
+        return 0
+        #else
+        return token.iosSizePt * token.trackingEm
+        #endif
     }
 
     public static func isDisplaySerifRole(_ role: GlacierTextRole) -> Bool {
-        role == .verdict || role == .verdictCompact || role == .pageTitle
+        spec(for: role).voice == "display"
     }
 }
 
@@ -183,18 +138,9 @@ public struct GlacierTextStyleModifier: ViewModifier {
             legibilityWeight: legibilityWeight,
             isIncreasedContrast: theme.isIncreasedContrast
         )
-        // Preserve Instrument Serif ligatures with tapered `.kerning` on display serif roles.
-        if GlacierTypography.isDisplaySerifRole(role) {
-            let kern = GlacierTypography.kerning(for: role, dynamicTypeSize: dynamicTypeSize)
-            content
-                .font(resolvedFont)
-                .kerning(kern)
-        } else {
-            let amount = GlacierTypography.tracking(for: role)
-            content
-                .font(resolvedFont)
-                .tracking(amount)
-        }
+        content
+            .font(resolvedFont)
+            .tracking(GlacierTypography.kerning(for: role, dynamicTypeSize: dynamicTypeSize))
     }
 }
 

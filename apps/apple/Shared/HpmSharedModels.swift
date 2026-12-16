@@ -25,57 +25,8 @@ public enum HpmAmbientTone: String, Codable, Hashable, Sendable {
 
 /// Lightweight inline palette used inside WidgetKit, ActivityKit, and watchOS extensions
 /// without linking Rust FFI or exceeding the 30 MiB extension memory ceiling.
-/// Exact sRGB coordinates match `apps/web/src/styles/tokens.css` (SHA-256 `86ca6886…`, Fable 5.2 re-hue).
+/// The generated extension provides the same sRGB values as the main app.
 public struct HpmAmbientColors: Sendable {
-    public static let lightCanvas = Color(red: 0.9627, green: 0.9331, blue: 0.8925)
-    public static let lightSurface = Color(red: 0.9950, green: 0.9856, blue: 0.9729)
-    public static let lightRaised = Color(red: 0.9993, green: 0.9956, blue: 0.9905)
-    public static let lightWell = Color(red: 0.9357, green: 0.8971, blue: 0.8549)
-    public static let lightInk = Color(red: 0.0982, green: 0.0576, blue: 0.0919)
-    public static let lightInk2 = Color(red: 0.3260, green: 0.2729, blue: 0.3112)
-    public static let lightInk3 = Color(red: 0.4194, green: 0.3703, blue: 0.4009)
-    public static let lightLineHair = Color(red: 0.8446, green: 0.8050, blue: 0.7725)
-    public static let lightLineControl = Color(red: 0.4979, green: 0.4387, blue: 0.4783)
-    public static let lightGlacier = Color(red: 0.2885, green: 0.1147, blue: 0.2451)
-    public static let lightGlacierField = Color(red: 0.1307, green: 0.0673, blue: 0.1268)
-    public static let lightAction = lightGlacier
-    public static let lightOnAction = Color(red: 0.9883, green: 0.9715, blue: 0.9486)
-    public static let lightSignalCore = Color(red: 0.4717, green: 0.7966, blue: 0.9072) // #78cbe7 (ice)
-    public static let lightSignalInk = Color(red: 0.0446, green: 0.3695, blue: 0.5721)  // #0b5e92 (ice)
-    public static let lightSignalWash = Color(red: 0.8363, green: 0.9330, blue: 0.9868) // #d5eefc (ice wash)
-    public static let lightLagoonInk = Color(red: 0.0490, green: 0.3888, blue: 0.3406)
-    public static let lightLagoonMark = Color(red: 0.0822, green: 0.5665, blue: 0.4887)
-    public static let lightSaffronInk = Color(red: 0.4646, green: 0.3060, blue: 0.0186)
-    public static let lightSaffronMark = Color(red: 0.9018, green: 0.6857, blue: 0.2305)
-    public static let lightGarnetInk = Color(red: 0.5920, green: 0.0271, blue: 0.2324)
-    public static let lightGarnetMark = Color(red: 0.6800, green: 0.0163, blue: 0.2688)
-    public static let lightGarnetWash = Color(red: 0.9884, green: 0.8889, blue: 0.8971)
-
-    public static let darkCanvas = Color(red: 0.0836, green: 0.0461, blue: 0.0759)
-    public static let darkSurface = Color(red: 0.1281, green: 0.0811, blue: 0.1183)
-    public static let darkRaised = Color(red: 0.1706, green: 0.1176, blue: 0.1594)
-    public static let darkWell = Color(red: 0.0537, green: 0.0237, blue: 0.0473)
-    public static let darkInk = Color(red: 0.9670, green: 0.9473, blue: 0.9225)
-    public static let darkInk2 = Color(red: 0.7764, green: 0.7187, blue: 0.7382)
-    public static let darkInk3 = Color(red: 0.6198, green: 0.5659, blue: 0.5869)
-    public static let darkLineHair = Color(red: 0.2286, green: 0.1751, blue: 0.2142)
-    public static let darkLineControl = Color(red: 0.5107, green: 0.4432, blue: 0.4826)
-    public static let darkGlacier = Color(red: 0.9800, green: 0.5648, blue: 0.4526)      // #fa9073 non-interactive poppy
-    public static let darkGlacierField = Color(red: 0.2200, green: 0.1185, blue: 0.1917) // #381e31 lifted velvet plum
-    public static let darkAction = darkInk                                               // #f7f2eb parchment CTA
-    public static let darkOnAction = darkCanvas                                          // #150c13 (17.18:1 AAA)
-    public static let darkHclKeyword = Color(red: 0.9265, green: 0.8026, blue: 0.8859)   // #eccde2 mauve
-    public static let darkSignalCore = Color(red: 0.3983, green: 0.8652, blue: 0.9894)   // #66ddfc
-    public static let darkSignalInk = Color(red: 0.4442, green: 0.7044, blue: 0.8845)    // #71b4e2 AccentColor
-    public static let darkSignalWash = Color(red: 0.0454, green: 0.1829, blue: 0.2307)   // #0c2f3b
-    public static let darkLagoonInk = Color(red: 0.3708, green: 0.8029, blue: 0.6918)
-    public static let darkLagoonMark = Color(red: 0.2802, green: 0.7396, blue: 0.6513)
-    public static let darkSaffronInk = Color(red: 0.9638, green: 0.7982, blue: 0.4400)
-    public static let darkSaffronMark = Color(red: 0.9480, green: 0.7332, blue: 0.2978)
-    public static let darkGarnetInk = Color(red: 0.9878, green: 0.5609, blue: 0.6186)
-    public static let darkGarnetMark = Color(red: 0.9044, green: 0.2637, blue: 0.4279)
-    public static let darkGarnetWash = Color(red: 0.2635, green: 0.0813, blue: 0.1151)
-
     /// Formats a UTC/local `"as of HH:mm"` label for explicit `isStale` dimming on system surfaces.
     public static func asOfLabel(unixMs: UInt64) -> String {
         let date = Date(timeIntervalSince1970: TimeInterval(unixMs) / 1000.0)

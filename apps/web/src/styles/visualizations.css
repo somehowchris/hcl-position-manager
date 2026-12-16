@@ -1,9 +1,12 @@
 /* Glacier Ledger workbench visualization stylesheet — 100% canonical OKLCH tokens (ADR-026 / SPEC-10).
- * Zero raw hex, rgb(), or hsl() literals. Realizable Exit uses Lagoon Ice (--lagoon-mark / --lagoon-ink)
+ * Use only the shared palette. Realizable Exit uses Lagoon Ice (--lagoon-mark / --lagoon-ink)
  * and friction/cost/loss uses Ember (--ember-mark / --ember-ink) for >= 0.23 dE_OK separation. */
 
 .viz-workbench {
-  --workbench-edge: clamp(1rem, 4vw, 4.5rem);
+  --workbench-edge: 1rem;
+  @media (min-width: 40rem) { --workbench-edge: 1.5rem; }
+  @media (min-width: 64rem) { --workbench-edge: 2rem; }
+  @media (min-width: 90rem) { --workbench-edge: 3rem; }
   --workbench-measure: 93rem;
   --viz-paper: var(--canvas);
   --viz-sheet: var(--surface);
@@ -45,9 +48,7 @@
   max-block-size: calc(100dvh - 3.5rem);
   overflow-y: auto;
   overscroll-behavior-y: contain;
-  background-color: color-mix(in oklch, var(--sheet) 92%, transparent);
-  backdrop-filter: blur(16px) saturate(135%);
-  -webkit-backdrop-filter: blur(16px) saturate(135%);
+  background-color: var(--raised);
   box-shadow: var(--shadow-e3);
 }
 
@@ -56,11 +57,6 @@
 }
 
 .viz-page-header .type-page-title {
-  font-family: var(--font-sans);
-  font-size: clamp(1.9rem, 3.1vw, 2.7rem);
-  font-weight: 400;
-  letter-spacing: -0.03em;
-  line-height: 1.06;
   text-wrap: balance;
   color: var(--ink);
 }
@@ -74,7 +70,7 @@
   align-self: end;
 }
 
-/* Unified Operate-mode Velvet Dusk-Plum Atmospheric Header Band across all 5 secondary routes. */
+/* Unified Operate-mode Cobalt Header Band across all 5 secondary routes. */
 .operate-hero-band {
   position: relative;
   isolation: isolate;
@@ -88,22 +84,18 @@
   z-index: 1;
 }
 
-.operate-hero-band :focus-visible {
-  outline: 2px solid var(--ember-mark);
-  outline-offset: 2px;
-}
-
-[data-scheme="dark"] .operate-hero-band :focus-visible {
-  outline-color: var(--glacier);
-}
-
 @media (forced-colors: none) {
+  :is(.operate-hero-band, .workbench-header, .viz-verdict[data-layout="panorama"]) :focus-visible {
+    outline: 2px solid var(--field-ink);
+    outline-offset: 3px;
+  }
+
   .operate-hero-band {
     --ink: var(--field-ink);
     --ink-2: var(--field-ink-2);
     --ink-3: var(--field-ink-3);
     --rule: var(--field-rule);
-    --line-control: color-mix(in oklch, var(--on-glacier) 40%, var(--glacier-field));
+    --line-control: var(--field-stroke);
     --sheet: var(--glacier-field);
     --well: var(--field-wash);
     --viz-selection: color-mix(in oklch, var(--on-glacier) 14%, transparent);
@@ -112,7 +104,7 @@
     border-block-end: 1px solid var(--field-rule);
   }
 
-  /* Flat borderless control row inside the Dusk-Plum header band. */
+  /* Flat borderless control row inside the Cobalt header band. */
   .operate-glass-tray {
     display: flex;
     flex-wrap: wrap;
@@ -148,12 +140,8 @@
   .operate-glass-tab[aria-pressed="true"] {
     color: var(--field-ink);
     background: transparent;
-    border-block-end-color: var(--ember-mark);
+    border-block-end-color: var(--field-ink);
     font-weight: 500;
-  }
-
-  [data-scheme="dark"] .operate-glass-tab[aria-pressed="true"] {
-    border-block-end-color: var(--glacier);
   }
 
   .operate-glass-btn {
@@ -180,7 +168,7 @@
   }
 
   .operate-glass-btn:is(:disabled, [aria-disabled="true"]) {
-    opacity: .52;
+    color: var(--field-dim);
     cursor: not-allowed;
   }
 
@@ -190,31 +178,27 @@
     align-items: center;
     justify-content: center;
     gap: .4rem;
-    min-block-size: 2.25rem;
+    min-block-size: 2.75rem;
     padding: .35rem 1.05rem;
-    border-radius: .375rem;
+    border-radius: var(--radius-action);
     border: 0;
-    background: var(--ember-ink);
-    color: var(--on-glacier);
+    background: var(--field-ink);
+    color: var(--field);
     font-size: .8125rem;
     font-weight: 500;
     line-height: 1.25;
     white-space: nowrap;
-    transition: opacity 140ms var(--ease-enter);
+    transition: box-shadow 120ms var(--ease-enter);
   }
 
   .operate-poppy-btn:hover:not(:disabled):not([aria-disabled="true"]) {
-    opacity: .92;
+    box-shadow: inset 0 0 0 1px currentColor;
   }
 
   .operate-poppy-btn:is(:disabled, [aria-disabled="true"]) {
-    opacity: .56;
+    color: var(--ink-3);
+    background: var(--well);
     cursor: not-allowed;
-  }
-
-  [data-scheme="dark"] .operate-poppy-btn {
-    background: var(--glacier);
-    color: var(--canvas);
   }
 
   .operate-glass-divider {
@@ -256,26 +240,10 @@ main:not(.workbench-canvas) .workbench-route-content {
 
 .viz-verdict[data-tone="glacier"] {
   background-color: var(--glacier-field);
-  background-image:
-    linear-gradient(
-      90deg,
-      color-mix(in oklch, var(--glacier-field) 96%, transparent) 0%,
-      color-mix(in oklch, var(--glacier-field) 88%, transparent) 46%,
-      color-mix(in oklch, var(--glacier-field) 42%, transparent) 100%
-    ),
-    url("/art/terrain-at-dusk.webp");
-  background-position: center, center 56%;
-  background-size: cover;
   border: 1px solid var(--field-rule);
   min-block-size: clamp(11.25rem, 15.3vw, 13.75rem);
   display: grid;
   align-items: center;
-}
-
-.viz-verdict[data-tone="glacier"] .type-verdict {
-  font-size: clamp(2.85rem, 5.4vw, 4.75rem);
-  line-height: 1.02;
-  text-wrap: balance;
 }
 
 .viz-stage {
@@ -420,10 +388,6 @@ main:not(.workbench-canvas) .workbench-route-content {
 @media (max-width: 40rem) {
   .operate-hero-band {
     padding-block: .9rem 1.05rem;
-  }
-
-  .viz-page-header .type-page-title {
-    font-size: clamp(1.65rem, 6.2vw, 2.2rem);
   }
 
   .viz-page-actions {
@@ -595,7 +559,7 @@ main:not(.workbench-canvas) .workbench-route-content {
     grid-row: 1;
   }
 
-  /* Airy unboxed centered navigation floating directly in the Dusk-Plum field. */
+  /* Airy unboxed centered navigation floating directly in the Cobalt field. */
   .workbench-nav-groups {
     display: flex;
     align-items: center;
@@ -645,24 +609,21 @@ main:not(.workbench-canvas) .workbench-route-content {
   }
 }
 
-/* Unified airy Velvet Dusk-Plum topbar floating seamlessly over all 6 routes. */
+/* Unified airy Cobalt topbar floating seamlessly over all 6 routes. */
 @media (forced-colors: none) {
   .workbench-header {
     color-scheme: dark;
     --ink: var(--field-ink);
     --ink-2: var(--field-ink-2);
     --ink-3: var(--field-ink-3);
-    --glacier: var(--ember-mark);
-    --signal-core: var(--ember-mark);
-    --signal-ink: var(--ember-ink);
+    --glacier: var(--field-ink);
+    --signal-ink: var(--tone-signal-solid);
     --sheet: var(--glacier-field);
     --well: var(--field-wash);
     --rule: var(--field-rule);
     --viz-selection: transparent;
     color: var(--field-ink);
-    background: color-mix(in oklch, var(--glacier-field) 96%, transparent);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    background: var(--field);
     border-block-end-color: color-mix(in oklch, var(--on-glacier) 14%, transparent);
   }
 
@@ -680,7 +641,7 @@ main:not(.workbench-canvas) .workbench-route-content {
   }
 
   .workbench-header .workbench-route {
-    color: color-mix(in oklch, var(--on-glacier) 76%, var(--glacier-field));
+    color: var(--field-dim);
     background-color: transparent;
   }
 
@@ -696,22 +657,18 @@ main:not(.workbench-canvas) .workbench-route-content {
   }
 
   .workbench-header .workbench-route[aria-current="page"] .firn-nav-label {
-    border-block-end: 1.5px solid var(--ember-mark);
+    border-block-end: 1.5px solid var(--field-ink);
     padding-block-end: 2px;
   }
 
-  [data-scheme="dark"] .workbench-header .workbench-route[aria-current="page"] .firn-nav-label {
-    border-block-end-color: var(--glacier);
-  }
-
   .workbench-header .firn-nav-link[aria-current="page"] .firn-nav-icon {
-    color: var(--ember-mark);
+    color: var(--field-ink);
   }
 
   .workbench-header .workbench-utilities .firn-toggle[aria-pressed="true"],
   .workbench-header .workbench-menu .firn-toggle[aria-pressed="true"] {
     color: var(--field-ink);
-    border-block-end-color: var(--ember-mark);
+    border-block-end-color: var(--field-ink);
   }
 
   .workbench-header .workbench-menu select {
@@ -746,12 +703,7 @@ main:not(.workbench-canvas) .workbench-route-content {
 
 /* Sculptural editorial display headline matching the reference hero geometry. */
 .viz-verdict[data-layout="panorama"] .type-verdict {
-  max-inline-size: 18ch;
-  font-family: var(--font-sans);
-  font-size: clamp(2.85rem, 5.4vw, 4.65rem);
-  font-weight: 400;
-  letter-spacing: -0.036em;
-  line-height: 1.01;
+  max-inline-size: 47.5rem;
   text-wrap: balance;
 }
 
@@ -759,7 +711,7 @@ main:not(.workbench-canvas) .workbench-route-content {
   max-inline-size: 46ch;
   font-size: .9375rem;
   line-height: 1.5;
-  color: color-mix(in oklch, var(--on-glacier) 82%, var(--glacier-field));
+  color: var(--field-dim);
   text-wrap: pretty;
 }
 
@@ -774,7 +726,7 @@ main:not(.workbench-canvas) .workbench-route-content {
 }
 
 .review-verdict-meta-panorama {
-  opacity: .84;
+  color: var(--field-dim);
   letter-spacing: -0.005em;
 }
 
@@ -798,7 +750,7 @@ main:not(.workbench-canvas) .workbench-route-content {
 
 .review-horizon-actions .review-horizon-action,
 .review-horizon-link {
-  border-radius: .375rem;
+  border-radius: var(--radius-action);
   min-block-size: 2.75rem;
   padding-inline: 1.5rem;
   padding-block: .55rem;
@@ -807,37 +759,30 @@ main:not(.workbench-canvas) .workbench-route-content {
 }
 
 .viz-verdict[data-layout="panorama"] .review-horizon-action {
-  background: var(--ember-ink);
-  color: var(--on-glacier);
+  background: var(--field-ink);
+  color: var(--field);
   border: 0;
   box-shadow: none;
-  transition: opacity 140ms var(--ease-enter);
+  transition: box-shadow 120ms var(--ease-enter);
 }
 
 .viz-verdict[data-layout="panorama"] .review-horizon-action:hover:not(:disabled) {
-  opacity: .92;
-}
-
-[data-scheme="dark"] .viz-verdict[data-layout="panorama"] .review-horizon-action {
-  background: var(--glacier);
-  color: var(--canvas);
-  border: 0;
-  box-shadow: none;
+  box-shadow: inset 0 0 0 1px currentColor;
 }
 
 .review-horizon-link {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--glacier-field);
-  background: var(--on-glacier);
-  border: 0;
+  color: var(--field-ink);
+  background: var(--field);
+  border: var(--border-width) solid var(--field-stroke);
   box-shadow: none;
-  transition: opacity 140ms var(--ease-enter);
+  transition: box-shadow 120ms var(--ease-enter);
 }
 
 .review-horizon-link:hover {
-  opacity: .92;
+  box-shadow: inset 0 0 0 1px currentColor;
 }
 
 /* Full-bleed concentric stipple horizon rising directly up to kiss the hero CTA buttons. */
@@ -1105,14 +1050,6 @@ main:not(.workbench-canvas) .workbench-route-content {
   background: var(--well);
 }
 
-.review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-chamber-inset .firn-ttl-fill[data-tone="rest"] {
-  background: var(--glacier);
-}
-
-[data-cvd="plus"] .review-desk[data-panorama="true"] .review-certificate-scene:not([data-sealed="true"]) .review-chamber-inset .firn-ttl-fill[data-tone="rest"] {
-  background: var(--ink);
-}
-
 .review-chamber-kvs {
   display: grid;
   gap: .3rem;
@@ -1155,15 +1092,15 @@ main:not(.workbench-canvas) .workbench-route-content {
   font-weight: 500;
   text-decoration: underline;
   text-underline-offset: 3px;
-  transition: opacity 120ms var(--ease-enter);
+  transition: text-decoration-thickness 120ms var(--ease-enter);
 }
 
 .review-card-download-btn:hover:not(:disabled) {
-  opacity: .8;
+  text-decoration-thickness: 2px;
 }
 
 .review-card-download-btn:disabled {
-  opacity: .45;
+  color: var(--ink-3);
   cursor: not-allowed;
   text-decoration: none;
 }
@@ -1181,29 +1118,25 @@ main:not(.workbench-canvas) .workbench-route-content {
   align-items: center;
   justify-content: center;
   gap: .5rem;
-  padding: .5rem 1rem;
-  border-radius: .375rem;
-  background: var(--glacier);
-  color: var(--on-glacier);
+  padding: .5rem 1.25rem;
+  min-block-size: 3rem;
+  border-radius: var(--radius-action);
+  background: var(--action);
+  color: var(--on-action);
   border: 0;
   box-shadow: none;
   font-weight: 500;
-  transition: opacity 140ms var(--ease-enter);
+  transition: box-shadow 120ms var(--ease-enter);
 }
 
 .review-card-cta:hover:not(:disabled) {
-  opacity: .92;
+  box-shadow: inset 0 0 0 1px currentColor;
 }
 
 .review-card-cta:disabled {
   background: var(--well);
   color: var(--ink-3);
   cursor: not-allowed;
-}
-
-[data-scheme="dark"] .review-card-cta {
-  background: var(--glacier);
-  color: var(--canvas);
 }
 
 /* Compact flat hairline proof footer (borderless inline hashes, zero grey chip boxes). */
@@ -1614,7 +1547,7 @@ main:not(.workbench-canvas) .workbench-route-content {
   .review-satellite-lr { inset-inline-start: 91.8%; inset-block-start: 86.06%; }
 }
 
-/* Editorial Mixed Sans + Italic-Serif Dusk-Plum Section Statement with centered star. */
+/* Editorial Mixed Sans + Italic-Serif Cobalt Section Statement with centered star. */
 .review-editorial-statement {
   display: grid;
   justify-items: center;

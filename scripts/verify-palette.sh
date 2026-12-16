@@ -33,19 +33,26 @@ assert status == "pass", f"Expected status=pass, got {status}"
 assert violations == [], f"Unexpected violations: {violations}"
 for scheme in ("light", "dark"):
     tokens = data["themes"][scheme]["tokens"]
-    assert len(tokens) == 33, f"Expected 33 tokens in {scheme}, got {len(tokens)}"
+    assert len(tokens) == 95, f"Expected 95 colors and aliases in {scheme}, got {len(tokens)}"
+    pairs = data["themes"][scheme]["role_pairs"]
+    assert len(pairs) == 10
+    for pair, distances in pairs.items():
+        assert set(distances) == {"normal", "protan", "deutan", "tritan"}
+        assert min(distances.values()) >= 0.10, f"{scheme} {pair}: {distances}"
+    modes = data["themes"][scheme]["modes"]
+    assert len(modes) == 4
+    for mode, minima in modes.items():
+        assert minima["graphic"] >= 3.0 and minima["text"] >= (7.0 if "high_contrast" in mode else 4.5), mode
     assert all(t["in_gamut"] for t in tokens.values()), f"Out-of-gamut token found in {scheme}"
     de = data["themes"][scheme]["key_cvd_pairs"]["lagoon-mark vs ember-mark"]["normal"]
     assert de >= 0.23, f"Expected lagoon-mark vs ember-mark dE_OK >= 0.23 in {scheme}, got {de}"
-print("OK: Structured --json output verified (66/66 sRGB in-gamut tokens, Lagoon/Ember dE_OK >= 0.23, 0 violations).")
+print("OK: Structured --json output verified (190/190 sRGB in-gamut, 10 role pairs >= 0.10, Lagoon/Ember >= 0.23, 8 modes, 0 violations).")
 '
 
 # 3. Validate live apps/web/src/styles/tokens.css with strict canonical parity
-if [[ -f "${WEB_TOKENS}" ]]; then
-  echo ""
-  echo "Validating live tokens.css at ${WEB_TOKENS}..."
-  python3 "${VALIDATOR}" --check --check-parity "${WEB_TOKENS}"
-fi
+echo ""
+echo "Validating live tokens.css at ${WEB_TOKENS}..."
+python3 "${VALIDATOR}" --check --check-parity "${WEB_TOKENS}"
 
 # 4. Fail closed if ANY raw #hex, rgb(), rgba(), hsl(), or hsla() color literal appears in
 #    apps/web/src/**/*.css OR apps/web/src/components/affectui/*.tsx (preventing inline-CSS bypass),
@@ -63,7 +70,6 @@ affectui_tsx = sorted(affectui_dir.glob("*.tsx")) if affectui_dir.is_dir() else 
 violations: list[str] = []
 
 block_comment_re = re.compile(r"/\*.*?\*/", re.DOTALL)
-line_comment_re = re.compile(r"(?m)//.*$")
 raw_color_re = re.compile(r"(#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(|\bhsla?\s*\()", re.IGNORECASE)
 ice_override_re = re.compile(r"\.firn-fill-ice\s*\{[^}]*\}", re.DOTALL)
 
@@ -74,18 +80,19 @@ for path in css_files:
     rel = path.relative_to(root.parent.parent.parent)
     text = path.read_text(encoding="utf-8")
     cleaned = block_comment_re.sub(strip_keep_lines, text)
-    for lineno, line in enumerate(cleaned.splitlines(), start=1):
+    for lineno, line in enumerate(text.splitlines(), start=1):
         for m in raw_color_re.finditer(line):
             violations.append(f"{rel}:{lineno}: raw color literal '{m.group(0)}' forbidden (route through tokens.css OKLCH variables)")
-    if path.name != "tokens.css":
+    if path != root / "styles" / "tokens.css":
+        for m in re.finditer(r"\boklch\(\s*(?!from\b)\s*[.0-9]", cleaned, re.IGNORECASE):
+            violations.append(f"{rel}: literal OKLCH outside tokens.css (use a palette variable)")
         for m in ice_override_re.finditer(cleaned):
             violations.append(f"{rel}: overriding .firn-fill-ice outside tokens.css is forbidden (breaks Lagoon Ice vs Ember Cost separation)")
 
 for path in affectui_tsx:
     rel = path.relative_to(root.parent.parent.parent)
     text = path.read_text(encoding="utf-8")
-    cleaned = line_comment_re.sub("", block_comment_re.sub(strip_keep_lines, text))
-    for lineno, line in enumerate(cleaned.splitlines(), start=1):
+    for lineno, line in enumerate(text.splitlines(), start=1):
         for m in raw_color_re.finditer(line):
             violations.append(f"{rel}:{lineno}: raw color literal '{m.group(0)}' forbidden in Affect UI component (route through tokens.css / affectui.css OKLCH variables)")
 

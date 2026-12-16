@@ -7,6 +7,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import dev.hpm.glacier.tokens.GlacierTypography
 
 /**
  * Three-Voice Glacier Ledger font families (SPEC-16 §4.1).
@@ -59,92 +60,24 @@ object GlacierTypographyDefaults {
     ): GlacierTypeScale {
         // Taper display tracking to 0 under large accessibility font scales (prevents wrapped collisions)
         val isAccessibilityScale = fontScale >= REFLOW_FONT_SCALE_THRESHOLD
-        val verdict = TextStyle(
-            fontFamily = fonts.displaySerif,
-            fontWeight = FontWeight.Normal,
-            fontSize = 42.sp,
-            lineHeight = 46.sp,
-            letterSpacing = if (isAccessibilityScale) 0.em else (-0.03).em,
+        val scale = GlacierTypography.buildTextStyles(
+            displayFamily = fonts.displaySerif,
+            sansFamily = fonts.uiSans,
+            monoFamily = fonts.technicalMono,
         )
-        val verdictCompact = TextStyle(
-            fontFamily = fonts.displaySerif,
-            fontWeight = FontWeight.Normal,
-            fontSize = 34.sp,
-            lineHeight = 40.sp,
-            letterSpacing = if (isAccessibilityScale) 0.em else (-0.015).em,
-        )
-        val pageTitle = TextStyle(
-            fontFamily = fonts.displaySerif,
-            fontWeight = FontWeight.Normal,
-            fontSize = 32.sp,
-            lineHeight = 36.sp,
-            letterSpacing = if (isAccessibilityScale) 0.em else (-0.025).em,
-        )
-        val figure = TextStyle(
-            fontFamily = fonts.uiSans,
-            fontWeight = FontWeight.Medium,
-            fontSize = 28.sp,
-            lineHeight = 34.sp,
-            letterSpacing = (-0.02).em,
-            fontFeatureSettings = UI_NUMERIC_FEATURES,
-        )
-        val title = TextStyle(
-            fontFamily = fonts.uiSans,
-            fontWeight = FontWeight.Medium,
-            fontSize = 18.sp,
-            lineHeight = 24.sp,
-            letterSpacing = (-0.01).em,
-            fontFeatureSettings = TABULAR_FEATURES,
-        )
-        val bodyLg = TextStyle(
-            fontFamily = fonts.uiSans,
-            fontWeight = FontWeight.Normal,
-            fontSize = 16.sp,
-            lineHeight = 24.sp,
-            letterSpacing = 0.sp,
-            fontFeatureSettings = TABULAR_FEATURES,
-        )
-        val body = TextStyle(
-            fontFamily = fonts.uiSans,
-            fontWeight = FontWeight.Normal,
-            fontSize = 14.sp,
-            lineHeight = 20.sp,
-            letterSpacing = 0.sp,
-            fontFeatureSettings = TABULAR_FEATURES,
-        )
-        val bodyMediumWeight = body.copy(fontWeight = FontWeight.Medium)
-        val label = TextStyle(
-            fontFamily = fonts.uiSans,
-            fontWeight = FontWeight.Medium,
-            fontSize = 12.sp,
-            lineHeight = 16.sp,
-            letterSpacing = 0.sp,
-            fontFeatureSettings = TABULAR_FEATURES,
-        )
-        val code = TextStyle(
-            fontFamily = fonts.technicalMono,
-            fontWeight = FontWeight.Normal,
-            fontSize = 13.sp,
-            lineHeight = 20.sp,
-            letterSpacing = 0.sp,
-            fontFeatureSettings = TABULAR_FEATURES,
-        )
-        val hash = TextStyle(
-            fontFamily = fonts.technicalMono,
-            fontWeight = FontWeight.Normal,
-            fontSize = 12.sp,
-            lineHeight = 16.sp,
-            letterSpacing = 0.sp,
-            fontFeatureSettings = TABULAR_FEATURES,
-        )
-        val axisTick = TextStyle(
-            fontFamily = fonts.technicalMono,
-            fontWeight = FontWeight.Normal,
-            fontSize = 11.sp,
-            lineHeight = 14.sp,
-            letterSpacing = 0.sp,
-            fontFeatureSettings = TABULAR_FEATURES,
-        )
+        fun heading(style: TextStyle) = if (isAccessibilityScale) style.copy(letterSpacing = 0.em) else style
+        val verdict = heading(scale.verdict)
+        val verdictCompact = heading(scale.verdictMobile)
+        val pageTitle = heading(scale.pageTitle)
+        val figure = scale.figure.copy(fontFeatureSettings = UI_NUMERIC_FEATURES)
+        val title = scale.title.copy(fontFeatureSettings = TABULAR_FEATURES)
+        val bodyLg = scale.bodyLg.copy(fontFeatureSettings = TABULAR_FEATURES)
+        val body = scale.body.copy(fontFeatureSettings = TABULAR_FEATURES)
+        val bodyMediumWeight = scale.control.copy(fontFeatureSettings = TABULAR_FEATURES)
+        val label = scale.label.copy(fontFeatureSettings = TABULAR_FEATURES)
+        val code = scale.code
+        val hash = scale.hash
+        val axisTick = scale.axisTick
 
         val material = Typography(
             displayLarge = verdict,
@@ -152,7 +85,7 @@ object GlacierTypographyDefaults {
             displaySmall = pageTitle.copy(fontSize = 26.sp, lineHeight = 30.sp),
             headlineLarge = figure,
             headlineMedium = figure.copy(fontSize = 24.sp, lineHeight = 30.sp),
-            headlineSmall = title.copy(fontSize = 20.sp, lineHeight = 26.sp),
+            headlineSmall = scale.section,
             titleLarge = title,
             titleMedium = bodyLg.copy(fontWeight = FontWeight.Medium),
             titleSmall = bodyMediumWeight,

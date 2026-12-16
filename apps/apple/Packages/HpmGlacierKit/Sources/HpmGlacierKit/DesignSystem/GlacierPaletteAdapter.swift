@@ -16,7 +16,7 @@ public enum GlacierContrastMode: String, Codable, Hashable, CaseIterable, Sendab
 extension GlacierGlowClaimant: Codable {}
 
 /// Thin convenience adapter around the generated `GlacierPalette` in `Tokens/GlacierTokens.generated.swift`.
-/// Keeps 100% single-source-of-truth parity with the 66 verified OKLCH tokens (`0.0000` drift).
+/// Forward shared roles directly so preference changes apply to sheets and fields.
 public struct GlacierTheme: Sendable, Equatable {
     public let palette: GlacierPalette
     public let colorScheme: ColorScheme
@@ -59,6 +59,14 @@ public struct GlacierTheme: Sendable, Equatable {
     public var ink3: Color { palette.ink3 }
     public var lineHair: Color { palette.lineHair }
     public var lineControl: Color { palette.lineControl }
+
+    public var brand: Color { palette.brand }
+    public var field: Color { palette.field }
+    public var fieldInk: Color { palette.fieldInk }
+    public var fieldDim: Color { palette.fieldDim }
+    public var fieldStroke: Color { palette.fieldStroke }
+    public var artSand: Color { palette.artSand }
+    public var hairline: Color { palette.hairline }
 
     public var glacier: Color { palette.glacier }
     public var glacierField: Color { palette.glacierField }

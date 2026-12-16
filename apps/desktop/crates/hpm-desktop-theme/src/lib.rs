@@ -121,28 +121,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn palette_token_counts_and_canonical_hexes_match_spec16() {
-        assert_eq!(IN_GAMUT_TOKEN_COUNT, 66, "must cover 33 light + 33 dark");
-        assert_eq!(TOKENS_PER_SCHEME, 33, "33 tokens per scheme");
-        assert_eq!(GlacierPalette::LIGHT.canvas.hex, "#f5eee4");
-        assert_eq!(GlacierPalette::LIGHT.raised.hex, "#fffefd");
-        assert_eq!(GlacierPalette::LIGHT.glacier.hex, "#4a1d3e");
-        assert_eq!(GlacierPalette::LIGHT.glacier_field.hex, "#211120");
-        assert_eq!(GlacierPalette::LIGHT.action.hex, "#4a1d3e");
-        assert_eq!(GlacierPalette::LIGHT.on_action.hex, "#fcf8f2");
-        assert_eq!(GlacierPalette::LIGHT.signal_core.hex, "#78cbe7");
-        assert_eq!(GlacierPalette::LIGHT.signal_ink.hex, "#0b5e92");
-        assert_eq!(GlacierPalette::LIGHT.signal_wash.hex, "#d5eefc");
-        assert_eq!(GlacierPalette::LIGHT.cta_fg.hex, "#fcf8f2");
-        assert_eq!(GlacierPalette::DARK.canvas.hex, "#150c13");
-        assert_eq!(GlacierPalette::DARK.glacier.hex, "#fa9073");
-        assert_eq!(GlacierPalette::DARK.glacier_field.hex, "#381e31");
-        assert_eq!(GlacierPalette::DARK.action.hex, "#f7f2eb");
-        assert_eq!(GlacierPalette::DARK.on_action.hex, "#150c13");
-        assert_eq!(GlacierPalette::DARK.hcl_keyword.hex, "#eccde2");
-        assert_eq!(GlacierPalette::DARK.signal_wash.hex, "#0c2f3b");
-        assert_eq!(GlacierPalette::DARK.cta_fg.hex, "#150c13");
-        assert_eq!(GlacierPalette::DARK.signal_core.hex, "#66ddfc");
+    fn palette_token_counts_and_canonical_hexes_match_spec10() {
+        assert_eq!(IN_GAMUT_TOKEN_COUNT, 2 * TOKENS_PER_SCHEME);
+        assert_eq!(TOKENS_PER_SCHEME, 95);
+        assert_eq!(GlacierPalette::LIGHT.canvas.hex, "#f7f0e2");
+        assert_eq!(GlacierPalette::LIGHT.raised.hex, "#ffffff");
+        assert_eq!(GlacierPalette::LIGHT.glacier.hex, "#133596");
+        assert_eq!(GlacierPalette::LIGHT.glacier_field.hex, "#133596");
+        assert_eq!(GlacierPalette::LIGHT.action.hex, "#02105e");
+        assert_eq!(GlacierPalette::LIGHT.on_action.hex, "#ffffff");
+        assert_eq!(GlacierPalette::LIGHT.signal_core.hex, "#45d5f3");
+        assert_eq!(GlacierPalette::LIGHT.signal_ink.hex, "#066d82");
+        assert_eq!(GlacierPalette::LIGHT.signal_wash.hex, "#d3effa");
+        assert_eq!(GlacierPalette::LIGHT.cta_fg.hex, "#ffffff");
+        assert_eq!(GlacierPalette::DARK.canvas.hex, "#0a0f16");
+        assert_eq!(GlacierPalette::DARK.glacier.hex, "#8eb1fe");
+        assert_eq!(GlacierPalette::DARK.glacier_field.hex, "#133596");
+        assert_eq!(GlacierPalette::DARK.action.hex, "#fdf9f2");
+        assert_eq!(GlacierPalette::DARK.on_action.hex, "#0a0f16");
+        assert_eq!(GlacierPalette::DARK.hcl_keyword.hex, "#8eb1fe");
+        assert_eq!(GlacierPalette::DARK.signal_wash.hex, "#0b2c36");
+        assert_eq!(GlacierPalette::DARK.cta_fg.hex, "#0a0f16");
+        assert_eq!(GlacierPalette::DARK.signal_core.hex, "#27e3de");
         assert_eq!(LATCH_SEAL_DRAW_MS, 340);
         assert_eq!(HOLD_TO_ARM_MS, 720);
         assert_eq!(SAFFRON_TTL_WARNING_THRESHOLD_S, 20);
@@ -171,6 +171,26 @@ mod tests {
             hc_dark.palette.line_hair.hex,
             hc_dark.palette.line_control.hex
         );
+
+        assert_eq!(hc_dark.palette.line_control.hex, hc_dark.palette.ink_2.hex);
+        assert_eq!(hc_dark.palette.tone_ember_fg.hex, hc_dark.palette.ink.hex);
+        assert_eq!(
+            hc_dark.palette.tone_signal_border.hex,
+            GlacierPalette::DARK.signal_ink.hex
+        );
+
+        let combined = GlacierPalette::resolve(ThemeConfig {
+            cvd: CvdPreference::Plus,
+            ..ThemeConfig::HIGH_CONTRAST_DARK
+        });
+        assert_eq!(combined.hairline.hex, combined.ink_2.hex);
+        assert_eq!(combined.gain_mark.hex, combined.cvd_gain_mark.hex);
+        assert_eq!(
+            combined.tone_lagoon_solid.hex,
+            GlacierPalette::DARK.lagoon_mark.hex
+        );
+        assert_eq!(combined.tone_garnet_fg.hex, combined.ink.hex);
+        assert_eq!(combined.ttl_fill_warn.hex, combined.ink.hex);
 
         let cvd_light = DesktopTheme::resolve(
             ThemeConfig::CVD_PLUS_LIGHT,
@@ -262,7 +282,7 @@ mod tests {
             forced_phase: Some(0.5),
         };
         assert!((phased.seal_phase(0.1) - 0.5).abs() < 1e-6);
-        assert!(evaluate_seal_draw(SealCurve::draw_480ms(), 0.5) > 0.8);
+        assert!(evaluate_seal_draw(SealCurve::draw_340ms(), 0.5) > 0.8);
     }
 
     #[test]

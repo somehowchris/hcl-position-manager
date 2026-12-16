@@ -3,12 +3,8 @@
 .ex .ex-code { border: var(--rule-ex); }
 @media (forced-colors:none) {
 .ex .ex-code[data-night=true] {
-  --canvas: oklch(.165 .017 258); --well: oklch(.134 .014 258);
-  --ink: oklch(.983 .010 84); --ink-2: oklch(.806 .017 250);
-  --brand: oklch(.766 .117 265); --hairline: oklch(.325 .020 258);
-  --signal-wash: oklch(.273 .042 223); --signal-ink: oklch(.829 .137 192);
-  --raised: oklch(.239 .021 258); --surface: var(--raised);
-  --ember-wash: oklch(.264 .047 45); --ember-ink: oklch(.814 .117 51);
+  --surface: var(--raised);
+  --signal-ink: var(--tone-signal-solid);
 }
 }
 .ex .ex-code .ex-file { background: var(--surface); color: var(--ink-2); font-size: .8125rem; padding: .375rem .875rem; gap: .375rem; }

@@ -51,6 +51,7 @@ targets:
     sources:
       - path: macOS
       - path: Shared/HpmSharedModels.swift
+      - path: Shared/HpmAmbientColors.generated.swift
       - path: Shared/Symbols.xcassets
       - path: Shared/Art.xcassets
       - path: Shared/Fonts/InstrumentSerif-Regular.ttf
@@ -86,6 +87,7 @@ targets:
     sources:
       - path: Widgets
       - path: Shared/HpmSharedModels.swift
+      - path: Shared/HpmAmbientColors.generated.swift
       - path: Shared/Symbols.xcassets
     settings:
       base:
@@ -104,6 +106,7 @@ targets:
     sources:
       - path: iOS
       - path: Shared/HpmSharedModels.swift
+      - path: Shared/HpmAmbientColors.generated.swift
       - path: Shared/HpmActivityAttributes.swift
       - path: Shared/Symbols.xcassets
       - path: Shared/Art.xcassets
@@ -150,6 +153,7 @@ targets:
       - path: Widgets
       - path: LiveActivities
       - path: Shared/HpmSharedModels.swift
+      - path: Shared/HpmAmbientColors.generated.swift
       - path: Shared/HpmActivityAttributes.swift
       - path: Shared/Symbols.xcassets
     settings:
@@ -169,6 +173,7 @@ targets:
     sources:
       - path: NotificationService
       - path: Shared/HpmSharedModels.swift
+      - path: Shared/HpmAmbientColors.generated.swift
     settings:
       base:
         INFOPLIST_FILE: Config/HpmNotificationServiceExtension-Info.plist
@@ -188,6 +193,7 @@ targets:
         excludes:
           - "WatchWidgets/**"
       - path: Shared/HpmSharedModels.swift
+      - path: Shared/HpmAmbientColors.generated.swift
       - path: Shared/Symbols.xcassets
     settings:
       base:
@@ -215,6 +221,7 @@ targets:
     sources:
       - path: Watch/WatchWidgets
       - path: Shared/HpmSharedModels.swift
+      - path: Shared/HpmAmbientColors.generated.swift
       - path: Shared/Symbols.xcassets
     settings:
       base:

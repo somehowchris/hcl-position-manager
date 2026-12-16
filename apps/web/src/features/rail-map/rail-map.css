@@ -22,7 +22,7 @@
 .rail-preview-banner {
   padding: .6rem .85rem;
   border: 0;
-  border-block: 1px solid var(--saffron-mark);
+  border-block: var(--border-width) solid var(--tone-saffron-border);
   border-radius: 0;
   background: var(--saffron-wash);
 }

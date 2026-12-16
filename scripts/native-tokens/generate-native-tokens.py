@@ -3,9 +3,8 @@
 
 Zero external dependencies (Python 3 stdlib only).
 
-Reads `design-tokens/tokens.native.json` (schema v1.0.0), cross-verifies every one of the
-66 OKLCH color tokens (33 Light + 33 Dark), Display P3 boosts, alpha hairlines, and
-accessibility overrides fail-closed against `apps/web/src/styles/tokens.css`, validates
+Reads the shared tonal families, field roles, scale and preference overrides
+from `apps/web/src/styles/tokens.css`, validates
 all sRGB gamut / WCAG 2.2 / WCAG 1.4.11 / signal-exclusivity / Machado-2009 CVD gates,
 and deterministically emits native platform code for:
   - Apple (SwiftUI 6 / AppKit / UIKit / watchOS): `GlacierTokens.generated.swift` + `Colors.xcassets/`
@@ -27,7 +26,6 @@ import argparse
 import colorsys
 import hashlib
 import json
-import math
 import pathlib
 import re
 import sys
@@ -39,153 +37,23 @@ DEFAULT_TOKENS_REL = "design-tokens/tokens.native.json"
 DEFAULT_GENERATED_REL = "design-tokens/generated"
 DEFAULT_ANDROID_PACKAGE = "dev.hpm.glacier.tokens"
 
-TOKEN_ORDER: tuple[str, ...] = (
-    "canvas",
-    "surface",
-    "raised",
-    "well",
-    "ink",
-    "ink-2",
-    "ink-3",
-    "line-hair",
-    "line-control",
-    "glacier",
-    "glacier-field",
-    "on-glacier",
-    "signal-core",
-    "signal-ink",
-    "signal-wash",
-    "lagoon-ink",
-    "lagoon-mark",
-    "lagoon-wash",
-    "ember-ink",
-    "ember-mark",
-    "ember-wash",
-    "saffron-ink",
-    "saffron-mark",
-    "saffron-wash",
-    "garnet-ink",
-    "garnet-mark",
-    "garnet-wash",
-    "lilac-ink",
-    "lilac-mark",
-    "lilac-wash",
-    "slate-mark",
-    "cvd-gain-mark",
-    "cvd-loss-mark",
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from palette import (
+    CVD_PLUS, HIGH_CONTRAST, REQUIRED_TOKENS as TOKEN_ORDER,
+    col as oklch_to_lin_srgb, declarations, enc as encode_companded,
+    in_gamut as in_srgb_gamut, parse_tokens_css, validate_themes,
 )
 
-SURFACES: tuple[str, ...] = ("canvas", "surface", "well", "raised")
-TEXT_TOKENS: tuple[str, ...] = (
-    "ink",
-    "ink-2",
-    "ink-3",
-    "signal-ink",
-    "lagoon-ink",
-    "ember-ink",
-    "saffron-ink",
-    "garnet-ink",
-    "lilac-ink",
-)
-NON_TEXT_TOKENS: tuple[str, ...] = (
-    "line-control",
-    "signal-core",
-    "lagoon-mark",
-    "ember-mark",
-    "saffron-mark",
-    "garnet-mark",
-    "lilac-mark",
-    "slate-mark",
-    "cvd-gain-mark",
-    "cvd-loss-mark",
-)
-KEY_CVD_PAIRS: tuple[tuple[str, str, float], ...] = (
-    ("lagoon-mark", "ember-mark", 0.090),
-    ("saffron-mark", "ember-mark", 0.090),
-    ("garnet-mark", "ember-mark", 0.090),
-    ("signal-core", "lagoon-mark", 0.090),
-    ("lilac-mark", "signal-core", 0.090),
-    ("cvd-gain-mark", "cvd-loss-mark", 0.200),
-)
-LIGHT_OUTLINE_REQUIRED: dict[str, str] = {
-    "signal-core": "signal-ink",
-    "saffron-mark": "saffron-ink",
+LIGHT_OUTLINE_REQUIRED = {
+    "signal-core": "tone-signal-border", "tone-signal-solid": "tone-signal-border",
+    "saffron-mark": "tone-saffron-border", "tone-saffron-solid": "tone-saffron-border",
+    "ttl-warning": "tone-saffron-border",
 }
-GARNET_RESTRICTED_TOKENS: frozenset[str] = frozenset(
-    ("garnet-ink", "garnet-mark", "garnet-wash")
-)
-
-TOKEN_ROLES: dict[str, dict[str, str]] = {
-    "light": {
-        "canvas": "Editorial paper ground (Sunlit Cream Parchment)",
-        "surface": "Alabaster sheet / single elevated focal card",
-        "raised": "Warm ivory popovers and command palette ground",
-        "well": "Recessed code well, chips, and TTL track",
-        "ink": "Primary editorial ink and ALL financial <Amount> figures (AAA)",
-        "ink-2": "Secondary prose, sentence-case table headers, and unverified SHA-256 pin strings (AAA)",
-        "ink-3": "Metadata and HCL comments; promotes to ink-2 under Increase Contrast or CVD+",
-        "line-hair": "1px editorial section hairlines; promotes to line-control under Increase Contrast or CVD+",
-        "line-control": "Interactive input borders and axis ticks (>= 3:1 non-text)",
-        "glacier": "Velvet Dusk Plum brand ink and Light action/CTA fill (AAA)",
-        "glacier-field": "Clean Verdict Band header field (AAA with on-glacier)",
-        "on-glacier": "Primary ink over glacier-field and Light action CTA (AAA)",
-        "signal-core": "Glacial Ice rationed live wire (<= 1 glowing element per viewport; requires 1.5pt signal-ink outline in Light)",
-        "signal-ink": "Glacial Cerulean focus rings, text caret, and mandatory 1.5pt outline for Light signal-core",
-        "signal-wash": "Glacial Ice text selection, active HCL editor line, and focusLine wash",
-        "lagoon-ink": "Ice stroke, sealed badge text, and HCL string literals / verified pins",
-        "lagoon-mark": "Solid Ice realizable exit bar (remapped to cvd-gain-mark under CVD+)",
-        "lagoon-wash": "Verified and sealed badge wash",
-        "ember-ink": "Fees, failed status, and generic destructive error role (never Garnet)",
-        "ember-mark": "Waterfall cost hatch bar (remapped to cvd-loss-mark under CVD+)",
-        "ember-wash": "Cost wash and HCL error diagnostic underline span",
-        "saffron-ink": "Caution text, TTL <= 20s label, and mandatory 1.5pt outline for Light saffron-mark",
-        "saffron-mark": "Caution rule and TTL bar <= 20s (mandatory 1.5pt saffron-ink outline in Light)",
-        "saffron-wash": "Caution notice wash and HCL warning diagnostic span",
-        "garnet-ink": "Hazard Slab border and text ONLY (blocks_approval == true / expired)",
-        "garnet-mark": "6px 45-deg Hazard Slab band and expired TTL ONLY",
-        "garnet-wash": "Hazard Slab field tint ONLY",
-        "lilac-ink": "Incentive attribution stroke and label",
-        "lilac-mark": "Incentive 45-deg stripe fill",
-        "lilac-wash": "Incentive stripe ground tint",
-        "slate-mark": "Principal / Net Contributions composition bar",
-        "cvd-gain-mark": "CVD+ high-lightness-separation gain mark (replaces lagoon-mark)",
-        "cvd-loss-mark": "CVD+ high-lightness-separation loss mark (replaces ember-mark)",
-    },
-    "dark": {
-        "canvas": "Velvet Obsidian-Plum Night editorial ground (watchOS uses #000000 outer bezel)",
-        "surface": "Dark editorial sheet and single elevated focal card",
-        "raised": "Elevated popover and command palette ground",
-        "well": "Recessed code well and TTL track",
-        "ink": "Primary warm ivory ink and ALL financial <Amount> figures (AAA)",
-        "ink-2": "Secondary prose and sentence-case table headers (AAA)",
-        "ink-3": "Metadata and HCL comments; promotes to ink-2 under Increase Contrast or CVD+",
-        "line-hair": "1px dark editorial hairline; promotes to line-control under Increase Contrast or CVD+",
-        "line-control": "Interactive input borders and axis ticks (>= 3:1 non-text)",
-        "glacier": "Radiant Poppy-Vermilion NON-INTERACTIVE brand ink (wordmark, alpine-peak, panoramic horizon rule; interactive CTAs use action = ink)",
-        "glacier-field": "Lifted Velvet Plum Clean Verdict Band dark header field (#381e31, AAA with on-glacier)",
-        "on-glacier": "Primary ink over glacier-field (AAA)",
-        "signal-core": "Cherenkov Cerulean rationed live wire (<= 1 glowing element per viewport)",
-        "signal-ink": "Cerulean focus rings, strokes, text caret, and Apple Dark accent-system (AAA)",
-        "signal-wash": "Deep glacial ice text selection, active HCL editor line, and focusLine wash",
-        "lagoon-ink": "Ice stroke, sealed badge text, and HCL string literals / verified pins (AAA)",
-        "lagoon-mark": "Solid Ice realizable exit bar (remapped to cvd-gain-mark under CVD+)",
-        "lagoon-wash": "Verified and sealed badge wash",
-        "ember-ink": "Fees, failed status, and generic destructive error role (never Garnet)",
-        "ember-mark": "Waterfall cost hatch bar (remapped to cvd-loss-mark under CVD+)",
-        "ember-wash": "Cost wash and HCL error diagnostic underline span",
-        "saffron-ink": "Caution text and TTL <= 20s label (AAA)",
-        "saffron-mark": "Caution rule and TTL bar <= 20s",
-        "saffron-wash": "Caution notice wash and HCL warning diagnostic span",
-        "garnet-ink": "Hazard Slab border and text ONLY (blocks_approval == true / expired)",
-        "garnet-mark": "6px 45-deg Hazard Slab band and expired TTL ONLY",
-        "garnet-wash": "Hazard Slab field tint ONLY",
-        "lilac-ink": "Incentive attribution stroke and label (AAA)",
-        "lilac-mark": "Incentive 45-deg stripe fill",
-        "lilac-wash": "Incentive stripe ground tint",
-        "slate-mark": "Principal / Net Contributions composition bar",
-        "cvd-gain-mark": "CVD+ high-lightness-separation gain mark (replaces lagoon-mark)",
-        "cvd-loss-mark": "CVD+ high-lightness-separation loss mark (replaces ember-mark)",
-    },
+AMBIENT = ("dot-grid-ink", "lane-tint-a", "lane-tint-b")
+APP_TARGETS = {
+    "apple": "apps/apple/Packages/HpmGlacierKit/Sources/HpmGlacierKit/Tokens",
+    "desktop": "apps/desktop/crates/hpm-desktop-theme/src",
+    "android": "apps/android/core/glacier-design/src/main/kotlin/dev/hpm/glacier/tokens",
 }
 
 # CSS Color 4 linear sRGB -> linear Display P3 (D65) matrix.
@@ -194,25 +62,6 @@ M_SRGB_TO_P3: tuple[tuple[float, float, float], ...] = (
     (0.033194199, 0.966805801, 0.0),
     (0.017082631, 0.072397441, 0.910519928),
 )
-
-# Machado 2009 full-severity CVD simulation matrices (linear sRGB).
-MACHADO: dict[str, tuple[tuple[float, float, float], ...]] = {
-    "protan": (
-        (0.152286, 1.052583, -0.204868),
-        (0.114503, 0.786281, 0.099216),
-        (-0.003882, -0.048116, 1.051998),
-    ),
-    "deutan": (
-        (0.367322, 0.860646, -0.227968),
-        (0.280085, 0.672501, 0.047413),
-        (-0.011820, 0.042940, 0.968881),
-    ),
-    "tritan": (
-        (1.255528, -0.076749, -0.178779),
-        (-0.078411, 0.930809, 0.147602),
-        (0.004733, 0.691367, 0.303900),
-    ),
-}
 
 EXPECTED_SPRINGS: dict[str, dict[str, Any]] = {
     "snappy": {
@@ -462,195 +311,107 @@ TYPOGRAPHY_ROLES: tuple[dict[str, Any], ...] = (
     {
         "id": "glacier.brand",
         "key": "brand",
-        "voice": "display",
-        "macos_pt": [24.0, 24.0],
-        "ios_default_pt": [24.0, 24.0],
         "ios_ax3_pt": [30.0, 32.0],
         "ios_ax5_pt": [34.0, 36.0],
         "watchos_pt": [18.0, 20.0],
-        "desktop_px": [24.0, 24.0],
-        "android_sp": [24.0, 24.0],
         "android_m3_role": "headlineSmall",
-        "weight": 400,
-        "tracking_em": -0.02,
         "tabular_nums": False,
         "max_measure_ch": None,
-        "escalate_to_new_york_at_ax3": True,
-        "omit_serif_on_watch": True,
     },
     {
         "id": "glacier.verdict",
         "key": "verdict",
-        "voice": "display",
-        "macos_pt": [48.0, 50.0],
-        "ios_default_pt": [38.0, 40.0],
         "ios_ax3_pt": [52.0, 56.0],
         "ios_ax5_pt": [60.0, 64.0],
         "watchos_pt": [22.0, 24.0],
-        "desktop_px": [48.0, 50.0],
-        "android_sp": [40.0, 44.0],
         "android_m3_role": "displayLarge",
-        "weight": 400,
-        "tracking_em": -0.03,
         "tabular_nums": False,
         "max_measure_ch": None,
-        "escalate_to_new_york_at_ax3": True,
-        "omit_serif_on_watch": True,
     },
     {
         "id": "glacier.pageTitle",
         "key": "page_title",
-        "voice": "display",
-        "macos_pt": [34.0, 38.0],
-        "ios_default_pt": [34.0, 38.0],
         "ios_ax3_pt": [44.0, 48.0],
         "ios_ax5_pt": [52.0, 56.0],
         "watchos_pt": [20.0, 22.0],
-        "desktop_px": [34.0, 38.0],
-        "android_sp": [32.0, 36.0],
         "android_m3_role": "displayMedium",
-        "weight": 400,
-        "tracking_em": -0.025,
         "tabular_nums": False,
         "max_measure_ch": None,
-        "escalate_to_new_york_at_ax3": True,
-        "omit_serif_on_watch": True,
     },
     {
         "id": "glacier.figure",
         "key": "figure",
-        "voice": "sans",
-        "macos_pt": [28.0, 34.0],
-        "ios_default_pt": [28.0, 34.0],
         "ios_ax3_pt": [36.0, 42.0],
         "ios_ax5_pt": [44.0, 50.0],
         "watchos_pt": [24.0, 28.0],
-        "desktop_px": [28.0, 36.0],
-        "android_sp": [28.0, 34.0],
         "android_m3_role": "headlineLarge",
-        "weight": 500,
-        "tracking_em": -0.02,
         "tabular_nums": True,
         "max_measure_ch": None,
-        "escalate_to_new_york_at_ax3": False,
-        "omit_serif_on_watch": False,
     },
     {
         "id": "glacier.title",
         "key": "title",
-        "voice": "sans",
-        "macos_pt": [17.0, 24.0],
-        "ios_default_pt": [17.0, 22.0],
         "ios_ax3_pt": [23.0, 28.0],
         "ios_ax5_pt": [28.0, 34.0],
         "watchos_pt": [16.0, 19.0],
-        "desktop_px": [17.0, 24.0],
-        "android_sp": [18.0, 24.0],
         "android_m3_role": "titleLarge",
-        "weight": 500,
-        "tracking_em": -0.01,
         "tabular_nums": False,
         "max_measure_ch": None,
-        "escalate_to_new_york_at_ax3": False,
-        "omit_serif_on_watch": False,
     },
     {
         "id": "glacier.bodyLg",
         "key": "body_lg",
-        "voice": "sans",
-        "macos_pt": [15.0, 22.0],
-        "ios_default_pt": [17.0, 24.0],
         "ios_ax3_pt": [24.0, 31.0],
         "ios_ax5_pt": [32.0, 40.0],
         "watchos_pt": [15.0, 19.0],
-        "desktop_px": [16.0, 24.0],
-        "android_sp": [16.0, 24.0],
         "android_m3_role": "bodyLarge",
-        "weight": 400,
-        "tracking_em": 0.0,
         "tabular_nums": False,
         "max_measure_ch": 68,
-        "escalate_to_new_york_at_ax3": False,
-        "omit_serif_on_watch": False,
     },
     {
         "id": "glacier.body",
         "key": "body",
-        "voice": "sans",
-        "macos_pt": [13.0, 19.0],
-        "ios_default_pt": [15.0, 20.0],
         "ios_ax3_pt": [21.0, 27.0],
         "ios_ax5_pt": [28.0, 35.0],
         "watchos_pt": [14.0, 17.0],
-        "desktop_px": [14.0, 20.0],
-        "android_sp": [14.0, 20.0],
         "android_m3_role": "bodyMedium",
-        "weight": 400,
-        "tracking_em": 0.0,
         "tabular_nums": False,
         "max_measure_ch": 68,
-        "escalate_to_new_york_at_ax3": False,
-        "omit_serif_on_watch": False,
     },
     {
         "id": "glacier.label",
         "key": "label",
-        "voice": "sans",
-        "macos_pt": [12.0, 16.0],
-        "ios_default_pt": [13.0, 18.0],
         "ios_ax3_pt": [19.0, 24.0],
         "ios_ax5_pt": [24.0, 30.0],
         "watchos_pt": [12.0, 15.0],
-        "desktop_px": [12.0, 16.0],
-        "android_sp": [12.0, 16.0],
         "android_m3_role": "labelLarge",
-        "weight": 500,
-        "tracking_em": 0.0,
         "tabular_nums": False,
         "max_measure_ch": None,
-        "escalate_to_new_york_at_ax3": False,
-        "omit_serif_on_watch": False,
     },
     {
         "id": "glacier.code",
         "key": "code",
-        "voice": "mono",
-        "macos_pt": [13.0, 20.0],
-        "ios_default_pt": [13.0, 19.0],
         "ios_ax3_pt": [17.0, 24.0],
         "ios_ax5_pt": [21.0, 28.0],
         "watchos_pt": [11.0, 14.0],
-        "desktop_px": [13.0, 20.0],
-        "android_sp": [13.0, 20.0],
         "android_m3_role": "bodySmall",
-        "weight": 400,
-        "tracking_em": 0.0,
         "tabular_nums": True,
         "max_measure_ch": None,
-        "escalate_to_new_york_at_ax3": False,
-        "omit_serif_on_watch": False,
     },
     {
         "id": "glacier.hash",
         "key": "hash",
-        "voice": "mono",
-        "macos_pt": [11.5, 16.0],
-        "ios_default_pt": [12.0, 16.0],
         "ios_ax3_pt": [16.0, 21.0],
         "ios_ax5_pt": [19.0, 25.0],
         "watchos_pt": [11.0, 13.0],
-        "desktop_px": [12.0, 16.0],
-        "android_sp": [12.0, 16.0],
         "android_m3_role": "labelSmall",
-        "weight": 400,
-        "tracking_em": 0.0,
         "tabular_nums": True,
         "max_measure_ch": None,
-        "escalate_to_new_york_at_ax3": False,
-        "omit_serif_on_watch": False,
     },
     {
         "id": "glacier.axisTick",
+        "mobile_tracking_em": 0.0,
+        "italic": False,
         "key": "axis_tick",
         "voice": "mono",
         "macos_pt": [11.0, 14.0],
@@ -678,52 +439,6 @@ def repo_root_from_script() -> pathlib.Path:
 # ---------------------------------------------------------------------------
 # Exact OKLCH / Oklab / sRGB / Display P3 / HSLA / WCAG / Machado-2009 math
 # ---------------------------------------------------------------------------
-
-
-def oklch_to_oklab(lightness: float, chroma: float, hue_deg: float) -> tuple[float, float, float]:
-    hr = math.radians(hue_deg)
-    return lightness, chroma * math.cos(hr), chroma * math.sin(hr)
-
-
-def oklab_to_lin_srgb(lightness: float, a: float, b: float) -> tuple[float, float, float]:
-    l_ = lightness + 0.3963377774 * a + 0.2158037573 * b
-    m_ = lightness - 0.1055613458 * a - 0.0638541728 * b
-    s_ = lightness - 0.0894841775 * a - 1.2914855480 * b
-    l_cubed, m_cubed, s_cubed = l_**3, m_**3, s_**3
-    return (
-        4.0767416621 * l_cubed - 3.3077115913 * m_cubed + 0.2309699292 * s_cubed,
-        -1.2684380046 * l_cubed + 2.6097574011 * m_cubed - 0.3413193965 * s_cubed,
-        -0.0041960863 * l_cubed - 0.7034186147 * m_cubed + 1.7076147010 * s_cubed,
-    )
-
-
-def lin_srgb_to_oklab(r: float, g: float, b: float) -> tuple[float, float, float]:
-    l_val = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
-    m_val = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
-    s_val = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
-    l_c = math.copysign(abs(l_val) ** (1.0 / 3.0), l_val)
-    m_c = math.copysign(abs(m_val) ** (1.0 / 3.0), m_val)
-    s_c = math.copysign(abs(s_val) ** (1.0 / 3.0), s_val)
-    return (
-        0.2104542553 * l_c + 0.7936177850 * m_c - 0.0040720468 * s_c,
-        1.9779984951 * l_c - 2.4285922050 * m_c + 0.4505937099 * s_c,
-        0.0259040371 * l_c + 0.7827717662 * m_c - 0.8086757660 * s_c,
-    )
-
-
-def oklch_to_lin_srgb(lightness: float, chroma: float, hue_deg: float) -> tuple[float, float, float]:
-    return oklab_to_lin_srgb(*oklch_to_oklab(lightness, chroma, hue_deg))
-
-
-def encode_companded(c: float) -> float:
-    clamped = min(max(c, 0.0), 1.0)
-    if clamped <= 0.0031308:
-        return 12.92 * clamped
-    return 1.055 * (clamped ** (1.0 / 2.4)) - 0.055
-
-
-def in_srgb_gamut(lin: tuple[float, float, float]) -> bool:
-    return all(-0.0005 <= c <= 1.0005 for c in lin)
 
 
 def lin_srgb_to_srgb_u8(lin: tuple[float, float, float]) -> tuple[int, int, int]:
@@ -757,59 +472,9 @@ def lin_srgb_to_hsla(lin: tuple[float, float, float], alpha: float = 1.0) -> tup
     return (h, sat, lum_v, alpha)
 
 
-def mix_oklch_shorter(
-    c1: tuple[float, float, float],
-    weight1: float,
-    c2: tuple[float, float, float],
-) -> tuple[float, float, float]:
-    w2 = 1.0 - weight1
-    l_mix = c1[0] * weight1 + c2[0] * w2
-    c_mix = c1[1] * weight1 + c2[1] * w2
-    h1, h2 = c1[2] % 360.0, c2[2] % 360.0
-    if c1[1] < 1e-6:
-        h_mix = h2
-    elif c2[1] < 1e-6:
-        h_mix = h1
-    else:
-        diff = h2 - h1
-        if diff > 180.0:
-            h1 += 360.0
-        elif diff < -180.0:
-            h2 += 360.0
-        h_mix = (h1 * weight1 + h2 * w2) % 360.0
-    return (round(l_mix, 4), round(c_mix, 4), round(h_mix, 2))
-
-
-def relative_luminance(lin: tuple[float, float, float]) -> float:
-    r, g, b = (min(max(c, 0.0), 1.0) for c in lin)
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b
-
-
-def contrast_ratio(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
-    la, lb = relative_luminance(a), relative_luminance(b)
-    hi, lo = max(la, lb), min(la, lb)
-    return (hi + 0.05) / (lo + 0.05)
-
-
-def simulate_cvd(lin: tuple[float, float, float], kind: str) -> tuple[float, float, float]:
-    if kind == "normal":
-        return lin
-    mat = MACHADO[kind]
-    return (
-        min(max(mat[0][0] * lin[0] + mat[0][1] * lin[1] + mat[0][2] * lin[2], 0.0), 1.0),
-        min(max(mat[1][0] * lin[0] + mat[1][1] * lin[1] + mat[1][2] * lin[2], 0.0), 1.0),
-        min(max(mat[2][0] * lin[0] + mat[2][1] * lin[1] + mat[2][2] * lin[2], 0.0), 1.0),
-    )
-
-
-def delta_e_ok(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
-    return math.dist(lin_srgb_to_oklab(*a), lin_srgb_to_oklab(*b))
-
-
 def compute_color_record(
     oklch: tuple[float, float, float],
     alpha: float = 1.0,
-    p3_boost_oklch: tuple[float, float, float] | None = None,
 ) -> dict[str, Any]:
     lin = oklch_to_lin_srgb(*oklch)
     u8 = lin_srgb_to_srgb_u8(lin)
@@ -835,573 +500,97 @@ def compute_color_record(
         ],
         "in_gamut": in_srgb_gamut(lin),
     }
-    if p3_boost_oklch is not None:
-        boost_lin = oklch_to_lin_srgb(*p3_boost_oklch)
-        boost_p3 = lin_srgb_to_display_p3(boost_lin)
-        record["oklch_p3_boost"] = [
-            round(p3_boost_oklch[0], 4),
-            round(p3_boost_oklch[1], 4),
-            round(p3_boost_oklch[2], 2),
-        ]
-        record["display_p3_boost"] = [
-            round(boost_p3[0], 4),
-            round(boost_p3[1], 4),
-            round(boost_p3[2], 4),
-        ]
     return record
 
 
-# ---------------------------------------------------------------------------
-# Strict parser for apps/web/src/styles/tokens.css
-# ---------------------------------------------------------------------------
+def typography_roles(css: str) -> list[dict[str, Any]]:
+    """Keep native Dynamic Type, watch and M3 metadata alongside the shared scale."""
+    theme = declarations(css, "@theme static")
 
+    def pair(token: str) -> list[float]:
+        return [float(theme[token + suffix].removesuffix("rem")) * 16 for suffix in ("", "--line-height")]
 
-def strip_css_comments(css_text: str) -> str:
-    return re.sub(r"/\*.*?\*/", "", css_text, flags=re.DOTALL)
+    roles = {role["key"]: role.copy() for role in TYPOGRAPHY_ROLES}
+    for key, template in {
+        "figure-xl": "figure", "section": "title", "control": "body", "table": "body",
+        "editorial": "verdict", "prose": "body_lg", "page": "page_title",
+        "verdict-mobile": "verdict", "page-mobile": "page_title",
+    }.items():
+        name = to_snake(key)
+        roles[name] = dict(roles[template], id=f"glacier.{to_camel(key)}", key=name)
+    for name, role in roles.items():
+        if name == "axis_tick":
+            continue
+        key = {"brand": "section", "body_lg": "prose", "page_title": "page"}.get(name, name.replace("_", "-"))
+        desktop = f"text-{key}"
+        mobile = f"{desktop}-mobile" if f"{desktop}-mobile" in theme else desktop
 
-
-def extract_block_body(cleaned: str, selector_pattern: str) -> str:
-    m = re.search(selector_pattern + r"\s*\{([^{}]*)\}", cleaned, flags=re.DOTALL)
-    if not m:
-        raise ValueError(f"Could not locate CSS block matching pattern: {selector_pattern}")
-    return m.group(1)
-
-
-def parse_var_assignments(body: str) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for m in re.finditer(r"--([a-z0-9-]+)\s*:\s*var\(--([a-z0-9-]+)\)\s*;", body):
-        out[m.group(1)] = m.group(2)
-    return out
-
-
-def parse_alpha_oklch(body: str, names: tuple[str, ...]) -> dict[str, tuple[float, float, float, float]]:
-    out: dict[str, tuple[float, float, float, float]] = {}
-    pat = re.compile(
-        r"--([a-z0-9-]+)\s*:\s*oklch\(\s*([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s*/\s*([0-9.]+)\s*\)\s*;",
-        re.IGNORECASE,
-    )
-    for m in pat.finditer(body):
-        if m.group(1) in names:
-            out[m.group(1)] = (
-                float(m.group(2)),
-                float(m.group(3)),
-                float(m.group(4)),
-                float(m.group(5)),
-            )
-    return out
-
-
-def parse_tokens_css(css_bytes: bytes) -> dict[str, Any]:
-    sha256 = hashlib.sha256(css_bytes).hexdigest()
-    css_text = css_bytes.decode("utf-8")
-    cleaned = strip_css_comments(css_text)
-
-    # Extract @media (color-gamut: p3) block before stripping it for baseline sRGB tokens.
-    p3_block_re = re.compile(
-        r"@media\s*\(\s*color-gamut\s*:\s*p3\s*\)\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}",
-        flags=re.DOTALL | re.IGNORECASE,
-    )
-    p3_boosts: dict[str, dict[str, tuple[float, float, float]]] = {"light": {}, "dark": {}}
-    ld_re = re.compile(
-        r"--([a-z0-9-]+)\s*:\s*light-dark\(\s*"
-        r"oklch\(\s*([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s*\)\s*,\s*"
-        r"oklch\(\s*([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s*\)\s*\)\s*;",
-        re.IGNORECASE,
-    )
-    for pm in p3_block_re.finditer(cleaned):
-        for tm in ld_re.finditer(pm.group(1)):
-            name = tm.group(1)
-            p3_boosts["light"][name] = (float(tm.group(2)), float(tm.group(3)), float(tm.group(4)))
-            p3_boosts["dark"][name] = (float(tm.group(5)), float(tm.group(6)), float(tm.group(7)))
-
-    baseline = p3_block_re.sub("", cleaned)
-
-    # Also remove @media (forced-colors: active) so system keywords never interfere.
-    forced_re = re.compile(
-        r"@media\s*\(\s*forced-colors\s*:\s*active\s*\)\s*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}",
-        flags=re.DOTALL | re.IGNORECASE,
-    )
-    baseline = forced_re.sub("", baseline)
-
-    themes: dict[str, dict[str, tuple[float, float, float]]] = {"light": {}, "dark": {}}
-    for m in ld_re.finditer(baseline):
-        name = m.group(1)
-        if name in TOKEN_ORDER:
-            themes["light"][name] = (float(m.group(2)), float(m.group(3)), float(m.group(4)))
-            themes["dark"][name] = (float(m.group(5)), float(m.group(6)), float(m.group(7)))
-
-    for scheme in ("light", "dark"):
-        missing = [t for t in TOKEN_ORDER if t not in themes[scheme]]
-        if missing:
-            raise ValueError(f"tokens.css missing [{scheme}] tokens: {', '.join(missing)}")
-
-    # Parse --ring-hair alpha pair.
-    ring_re = re.compile(
-        r"--ring-hair\s*:\s*light-dark\(\s*"
-        r"oklch\(\s*([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s*/\s*([0-9.]+)\s*\)\s*,\s*"
-        r"oklch\(\s*([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s*/\s*([0-9.]+)\s*\)\s*\)\s*;",
-        re.IGNORECASE,
-    )
-    ring_m = ring_re.search(baseline)
-    if not ring_m:
-        raise ValueError("tokens.css missing --ring-hair light-dark() alpha declaration")
-    ring_hair = {
-        "light": (float(ring_m.group(1)), float(ring_m.group(2)), float(ring_m.group(3)), float(ring_m.group(4))),
-        "dark": (float(ring_m.group(5)), float(ring_m.group(6)), float(ring_m.group(7)), float(ring_m.group(8))),
-    }
-
-    # Parse --on-signal, --action, --on-action, --accent-system light-dark(var(--x), var(--y)).
-    def parse_ld_var_pair(prop: str) -> dict[str, str]:
-        mm = re.search(
-            rf"--{prop}\s*:\s*light-dark\(\s*var\(--([a-z0-9-]+)\)\s*,\s*var\(--([a-z0-9-]+)\)\s*\)\s*;",
-            baseline,
-        )
-        if not mm:
-            raise ValueError(f"tokens.css missing --{prop} light-dark(var(--...), var(--...)) declaration")
-        return {"light": mm.group(1), "dark": mm.group(2)}
-
-    on_signal = parse_ld_var_pair("on-signal")
-    action = parse_ld_var_pair("action")
-    on_action = parse_ld_var_pair("on-action")
-    accent_system = parse_ld_var_pair("accent-system")
-
-    # Parse --hcl-keyword: light-dark(var(--glacier), oklch(L C H)).
-    hcl_kw_m = re.search(
-        r"--hcl-keyword\s*:\s*light-dark\(\s*var\(--([a-z0-9-]+)\)\s*,\s*"
-        r"oklch\(\s*([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s*\)\s*\)\s*;",
-        baseline,
-        flags=re.IGNORECASE,
-    )
-    if not hcl_kw_m:
-        raise ValueError("tokens.css missing --hcl-keyword light-dark(var(--...), oklch(...)) declaration")
-    hcl_keyword = {
-        "light_ref": hcl_kw_m.group(1),
-        "dark_oklch": (float(hcl_kw_m.group(2)), float(hcl_kw_m.group(3)), float(hcl_kw_m.group(4))),
-    }
-
-    # Locate the main :root token block (containing --canvas:).
-    root_body = ""
-    for rm in re.finditer(r":root\s*\{([^{}]*)\}", baseline, flags=re.DOTALL):
-        if "--canvas:" in rm.group(1):
-            root_body = rm.group(1)
-            break
-    if not root_body:
-        raise ValueError("tokens.css missing primary :root block containing --canvas")
-    root_vars = parse_var_assignments(root_body)
-
-    # Locate the dark override block containing --cta-fg.
-    dark_body = ""
-    for dm in re.finditer(r'\[data-scheme="dark"\]\s*\{([^{}]*)\}', baseline, flags=re.DOTALL):
-        if "--cta-fg:" in dm.group(1):
-            dark_body = dm.group(1)
-            break
-    if not dark_body:
-        raise ValueError('tokens.css missing [data-scheme="dark"] override block containing --cta-fg')
-    dark_vars = parse_var_assignments(dark_body)
-
-    on_glacier_field = root_vars.get("on-glacier-field", "")
-    focus_line_wash = root_vars.get("focus-line-wash", "")
-    if not on_glacier_field:
-        raise ValueError("tokens.css missing --on-glacier-field alias")
-    if not focus_line_wash:
-        raise ValueError("tokens.css missing --focus-line-wash alias")
-
-    def resolve_alias_target(raw: str, scheme: str) -> str:
-        if raw == "action":
-            return action[scheme]
-        if raw == "on-action":
-            return on_action[scheme]
-        return raw
-
-    cta_bg = {
-        "light": resolve_alias_target(root_vars.get("cta-bg", ""), "light"),
-        "dark": resolve_alias_target(dark_vars.get("cta-bg", root_vars.get("cta-bg", "")), "dark"),
-    }
-    cta_fg = {
-        "light": resolve_alias_target(root_vars.get("cta-fg", ""), "light"),
-        "dark": resolve_alias_target(dark_vars.get("cta-fg", ""), "dark"),
-    }
-
-    contrast_more = parse_var_assignments(extract_block_body(baseline, r'\[data-contrast="more"\]'))
-    cvd_plus = parse_var_assignments(extract_block_body(baseline, r'\[data-cvd="plus"\]'))
-
-    tint_names = ("dot-grid-ink", "lane-tint-a", "lane-tint-b")
-    ambient_tints = {
-        "light": parse_alpha_oklch(root_body, tint_names),
-        "dark": parse_alpha_oklch(dark_body, tint_names),
-    }
-    for scheme in ("light", "dark"):
-        missing_tints = [t for t in tint_names if t not in ambient_tints[scheme]]
-        if missing_tints:
-            raise ValueError(f"tokens.css missing [{scheme}] ambient tints: {', '.join(missing_tints)}")
-
-    return {
-        "sha256": sha256,
-        "themes": themes,
-        "p3_boosts": p3_boosts,
-        "ring_hair": ring_hair,
-        "on_signal": on_signal,
-        "action": action,
-        "on_action": on_action,
-        "on_glacier_field": on_glacier_field,
-        "hcl_keyword": hcl_keyword,
-        "accent_system": accent_system,
-        "focus_line_wash": focus_line_wash,
-        "cta_bg": cta_bg,
-        "cta_fg": cta_fg,
-        "contrast_more": contrast_more,
-        "cvd_plus": cvd_plus,
-        "ambient_tints": ambient_tints,
-    }
-
-
-def evaluate_palette_gates(
-    themes: dict[str, dict[str, tuple[float, float, float]]],
-    action_map: dict[str, str] | None = None,
-    on_action_map: dict[str, str] | None = None,
-    hcl_keyword_dark_oklch: tuple[float, float, float] = (0.880, 0.045, 338.0),
-) -> tuple[list[str], dict[str, Any]]:
-    """Run all normative gamut, WCAG 2.2, WCAG 1.4.11, ramp, signal, Fable 5.2 collision, and Machado-2009 CVD checks."""
-    violations: list[str] = []
-    metrics: dict[str, Any] = {}
-
-    for scheme in ("light", "dark"):
-        t = themes[scheme]
-        lin_map = {k: oklch_to_lin_srgb(*t[k]) for k in TOKEN_ORDER}
-
-        for k in TOKEN_ORDER:
-            if not in_srgb_gamut(lin_map[k]):
-                violations.append(f"[{scheme}] OUT-OF-GAMUT token --{k}: {t[k]}")
-
-        cr_ink = contrast_ratio(lin_map["ink"], lin_map["canvas"])
-        cr_ink2 = contrast_ratio(lin_map["ink-2"], lin_map["canvas"])
-        cr_ink3 = contrast_ratio(lin_map["ink-3"], lin_map["canvas"])
-        r12 = cr_ink / cr_ink2
-        r23 = cr_ink2 / cr_ink3
-        min_step = 1.45 if scheme == "light" else 1.50
-        if r12 < min_step:
-            violations.append(f"[{scheme}] Ramp step ratio ink/ink-2 = {r12:.3f} < {min_step:.2f}")
-        if r23 < min_step:
-            violations.append(f"[{scheme}] Ramp step ratio ink-2/ink-3 = {r23:.3f} < {min_step:.2f}")
-
-        for fg in TEXT_TOKENS:
-            bgs = list(SURFACES)
-            wash = fg.replace("-ink", "-wash")
-            if wash in lin_map and wash != fg:
-                bgs.append(wash)
-            min_cr = 7.00 if fg == "ink" else 4.50
-            for bg in bgs:
-                cr = contrast_ratio(lin_map[fg], lin_map[bg])
-                if cr < min_cr:
-                    violations.append(f"[{scheme}] Text contrast FAIL: {fg} on {bg} = {cr:.2f}:1 (< {min_cr:.2f}:1)")
-
-        on_sig_tok = "ink" if scheme == "light" else "well"
-        on_sig_cr = contrast_ratio(lin_map[on_sig_tok], lin_map["signal-core"])
-        if on_sig_cr < 7.00:
-            violations.append(f"[{scheme}] on-signal ({on_sig_tok}) on signal-core = {on_sig_cr:.2f}:1 (< 7.00:1)")
-
-        action_tok = (action_map or {"light": "glacier", "dark": "ink"})[scheme]
-        on_action_tok = (on_action_map or {"light": "on-glacier", "dark": "canvas"})[scheme]
-        glacier_canvas_cr = contrast_ratio(lin_map["glacier"], lin_map["canvas"])
-        glacier_surface_cr = contrast_ratio(lin_map["glacier"], lin_map["surface"])
-        on_glacier_field_cr = contrast_ratio(lin_map["on-glacier"], lin_map["glacier-field"])
-        cta_cr = contrast_ratio(lin_map[on_action_tok], lin_map[action_tok])
-        for label, cr in (
-            ("glacier on canvas", glacier_canvas_cr),
-            ("glacier on surface", glacier_surface_cr),
-            ("on-glacier on glacier-field", on_glacier_field_cr),
-            (f"{on_action_tok} on {action_tok} (action)", cta_cr),
-        ):
-            if cr < 7.00:
-                violations.append(f"[{scheme}] Brand contrast FAIL: {label} = {cr:.2f}:1 (< 7.00:1)")
-
-        for m_tok in NON_TEXT_TOKENS:
-            outline_tok = LIGHT_OUTLINE_REQUIRED.get(m_tok) if scheme == "light" else None
-            for bg in SURFACES:
-                if outline_tok:
-                    ocr = contrast_ratio(lin_map[outline_tok], lin_map[bg])
-                    if ocr < 3.00:
-                        violations.append(
-                            f"[{scheme}] Outline contrast FAIL: {m_tok} ({outline_tok}) on {bg} = {ocr:.2f}:1"
-                        )
-                else:
-                    cr = contrast_ratio(lin_map[m_tok], lin_map[bg])
-                    if cr < 3.00:
-                        violations.append(f"[{scheme}] Non-text contrast FAIL: {m_tok} on {bg} = {cr:.2f}:1")
-
-        sig_ink_de = delta_e_ok(lin_map["signal-ink"], lin_map["signal-core"])
-        if sig_ink_de < 0.10:
-            violations.append(f"[{scheme}] signal-ink vs signal-core dE_OK = {sig_ink_de:.4f} (< 0.10)")
-        for k in TOKEN_ORDER:
-            if k.startswith("signal-"):
-                continue
-            d = delta_e_ok(lin_map[k], lin_map["signal-core"])
-            if d < 0.10:
-                violations.append(f"[{scheme}] Signal exclusivity FAIL: {k} vs signal-core dE_OK = {d:.4f}")
-
-        cvd_dl = abs(t["cvd-loss-mark"][0] - t["cvd-gain-mark"][0])
-        cvd_lum_cr = contrast_ratio(lin_map["cvd-gain-mark"], lin_map["cvd-loss-mark"])
-        if cvd_dl < 0.20:
-            violations.append(f"[{scheme}] CVD+ delta_L = {cvd_dl:.3f} (< 0.200)")
-        if cvd_lum_cr < 2.00:
-            violations.append(f"[{scheme}] CVD+ mutual luminance CR = {cvd_lum_cr:.2f}:1 (< 2.00:1)")
-
-        pair_metrics: dict[str, dict[str, float]] = {}
-        for a, b, min_de in KEY_CVD_PAIRS:
-            vals: dict[str, float] = {}
-            for kind in ("normal", "protan", "deutan", "tritan"):
-                d = delta_e_ok(simulate_cvd(lin_map[a], kind), simulate_cvd(lin_map[b], kind))
-                vals[kind] = round(d, 4)
-                if d < min_de:
-                    violations.append(f"[{scheme}] CVD separation FAIL: {a} vs {b} ({kind}) = {d:.4f} (< {min_de:.3f})")
-            pair_metrics[f"{a} vs {b}"] = vals
-
-        lagoon_ember_normal = pair_metrics["lagoon-mark vs ember-mark"]["normal"]
-        if lagoon_ember_normal < 0.23:
-            violations.append(
-                f"[{scheme}] lagoon-mark vs ember-mark normal dE_OK = {lagoon_ember_normal:.4f} (< 0.230)"
-            )
-
-        sig_ink_ember_de = delta_e_ok(lin_map["signal-ink"], lin_map["ember-ink"])
-        sig_ink_lagoon_de = delta_e_ok(lin_map["signal-ink"], lin_map["lagoon-ink"])
-        sig_ink_cvd_de = delta_e_ok(lin_map["signal-ink"], lin_map["cvd-gain-mark"])
-        action_ember_de = delta_e_ok(lin_map[action_tok], lin_map["ember-mark"])
-        sig_wash_ember_de = delta_e_ok(lin_map["signal-wash"], lin_map["ember-wash"])
-        sig_wash_raised_de = delta_e_ok(lin_map["signal-wash"], lin_map["raised"])
-        hcl_kw_lin = lin_map["glacier"] if scheme == "light" else oklch_to_lin_srgb(*hcl_keyword_dark_oklch)
-        hcl_kw_surface_cr = contrast_ratio(hcl_kw_lin, lin_map["surface"])
-        hcl_kw_ember_de = delta_e_ok(hcl_kw_lin, lin_map["ember-ink"])
-        if sig_ink_ember_de < 0.10:
-            violations.append(f"[{scheme}] signal-ink vs ember-ink dE_OK = {sig_ink_ember_de:.4f} (< 0.100)")
-        if sig_ink_lagoon_de < 0.10:
-            violations.append(f"[{scheme}] signal-ink vs lagoon-ink dE_OK = {sig_ink_lagoon_de:.4f} (< 0.100)")
-        if sig_ink_cvd_de < 0.10:
-            violations.append(f"[{scheme}] signal-ink vs cvd-gain-mark dE_OK = {sig_ink_cvd_de:.4f} (< 0.100)")
-        if action_ember_de < 0.10:
-            violations.append(f"[{scheme}] action ({action_tok}) vs ember-mark dE_OK = {action_ember_de:.4f} (< 0.100)")
-        if scheme == "light" and sig_wash_ember_de < 0.05:
-            violations.append(f"[{scheme}] signal-wash vs ember-wash dE_OK = {sig_wash_ember_de:.4f} (< 0.050)")
-        if scheme == "dark" and sig_wash_raised_de < 0.04:
-            violations.append(f"[{scheme}] signal-wash vs raised dE_OK = {sig_wash_raised_de:.4f} (< 0.040)")
-        if not in_srgb_gamut(hcl_kw_lin):
-            violations.append(f"[{scheme}] OUT-OF-GAMUT semantic role --hcl-keyword")
-        if hcl_kw_surface_cr < 7.00:
-            violations.append(f"[{scheme}] hcl-keyword on surface = {hcl_kw_surface_cr:.2f}:1 (< 7.00:1)")
-        if hcl_kw_ember_de < 0.10:
-            violations.append(f"[{scheme}] hcl-keyword vs ember-ink dE_OK = {hcl_kw_ember_de:.4f} (< 0.100)")
-
-        metrics[scheme] = {
-            "ink_on_canvas_wcag": round(cr_ink, 2),
-            "ink_2_on_canvas_wcag": round(cr_ink2, 2),
-            "ink_3_on_canvas_wcag": round(cr_ink3, 2),
-            "ramp_ratios": {
-                "ink_to_ink2": round(r12, 3),
-                "ink2_to_ink3": round(r23, 3),
-                "min_required": min_step,
-            },
-            "glacier_on_canvas_wcag": round(glacier_canvas_cr, 2),
-            "on_glacier_on_field_wcag": round(on_glacier_field_cr, 2),
-            "primary_cta_wcag": round(cta_cr, 2),
-            "signal_ink_vs_core_de_ok": round(sig_ink_de, 4),
-            "signal_ink_vs_ember_ink_de_ok": round(sig_ink_ember_de, 4),
-            "signal_ink_vs_lagoon_ink_de_ok": round(sig_ink_lagoon_de, 4),
-            "signal_ink_vs_cvd_gain_mark_de_ok": round(sig_ink_cvd_de, 4),
-            "action_vs_ember_mark_de_ok": round(action_ember_de, 4),
-            "signal_wash_vs_ember_wash_de_ok": round(sig_wash_ember_de, 4),
-            "signal_wash_vs_raised_de_ok": round(sig_wash_raised_de, 4),
-            "hcl_keyword_on_surface_wcag": round(hcl_kw_surface_cr, 2),
-            "hcl_keyword_vs_ember_ink_de_ok": round(hcl_kw_ember_de, 4),
-            "cvd_plus_delta_l": round(cvd_dl, 3),
-            "cvd_plus_mutual_lum_wcag": round(cvd_lum_cr, 2),
-            "key_cvd_pairs": pair_metrics,
-        }
-
-    return violations, metrics
-
-
-def build_resolved_mode(
-    base_scheme: dict[str, dict[str, Any]],
-    scheme: str,
-    ring_hair_entry: dict[str, Any],
-    on_signal_target: str,
-    action_target: str,
-    on_action_target: str,
-    on_glacier_field_target: str,
-    hcl_keyword_entry: dict[str, Any],
-    accent_system_target: str,
-    focus_line_wash_target: str,
-    cta_bg_target: str,
-    cta_fg_target: str,
-    high_contrast: bool,
-    cvd_plus: bool,
-) -> dict[str, dict[str, Any]]:
-    resolved: dict[str, dict[str, Any]] = {}
-    remap: dict[str, str] = {}
-    if high_contrast:
-        remap["ink-3"] = "ink-2"
-        remap["line-hair"] = "line-control"
-    if cvd_plus:
-        remap["lagoon-mark"] = "cvd-gain-mark"
-        remap["ember-mark"] = "cvd-loss-mark"
-        remap["ink-3"] = "ink-2"
-        remap["line-hair"] = "line-control"
-
-    for name in TOKEN_ORDER:
-        target = remap.get(name, name)
-        src = base_scheme[target]
-        entry: dict[str, Any] = {
-            "oklch": list(src["oklch"]),
-            "alpha": src["alpha"],
-            "srgb_hex": src["srgb_hex"],
-            "argb_u32": src["argb_u32"],
-            "display_p3": list(src["display_p3"]),
-            "gpui_hsla": list(src["gpui_hsla"]),
-        }
-        if "display_p3_boost" in src:
-            entry["display_p3_boost"] = list(src["display_p3_boost"])
-        if target != name:
-            entry["resolved_from"] = target
-        resolved[name] = entry
-
-    def _alias_entry(src: dict[str, Any], resolved_from: str) -> dict[str, Any]:
-        return {
-            "oklch": list(src["oklch"]),
-            "alpha": src["alpha"],
-            "srgb_hex": src["srgb_hex"],
-            "argb_u32": src["argb_u32"],
-            "display_p3": list(src["display_p3"]),
-            "gpui_hsla": list(src["gpui_hsla"]),
-            "resolved_from": resolved_from,
-        }
-
-    resolved["action"] = _alias_entry(base_scheme[action_target], action_target)
-    resolved["on-action"] = _alias_entry(base_scheme[on_action_target], on_action_target)
-    resolved["on-glacier-field"] = _alias_entry(base_scheme[on_glacier_field_target], on_glacier_field_target)
-    resolved["hcl-keyword"] = _alias_entry(
-        hcl_keyword_entry,
-        hcl_keyword_entry.get("resolved_from", f"{scheme}.hcl-keyword"),
-    )
-    resolved["accent-system"] = _alias_entry(base_scheme[accent_system_target], accent_system_target)
-    resolved["focus-line-wash"] = _alias_entry(base_scheme[focus_line_wash_target], focus_line_wash_target)
-    resolved["cta-bg"] = _alias_entry(base_scheme[cta_bg_target], cta_bg_target)
-    resolved["cta-fg"] = _alias_entry(base_scheme[cta_fg_target], cta_fg_target)
-    resolved["on-signal"] = _alias_entry(base_scheme[on_signal_target], on_signal_target)
-    if high_contrast:
-        lc_src = base_scheme["line-control"]
-        resolved["ring-hair"] = {
-            "oklch": list(lc_src["oklch"]),
-            "alpha": lc_src["alpha"],
-            "srgb_hex": lc_src["srgb_hex"],
-            "argb_u32": lc_src["argb_u32"],
-            "display_p3": list(lc_src["display_p3"]),
-            "gpui_hsla": list(lc_src["gpui_hsla"]),
-            "resolved_from": "line-control",
-        }
-    else:
-        resolved["ring-hair"] = {
-            "oklch": list(ring_hair_entry["oklch"]),
-            "alpha": ring_hair_entry["alpha"],
-            "srgb_hex": ring_hair_entry["srgb_hex"],
-            "argb_u32": ring_hair_entry["argb_u32"],
-            "display_p3": list(ring_hair_entry["display_p3"]),
-            "gpui_hsla": list(ring_hair_entry["gpui_hsla"]),
-            "resolved_from": f"{scheme}.ring-hair",
-        }
-    return resolved
+        role["desktop_px"] = role["macos_pt"] = pair(desktop)
+        role["android_sp"] = role["ios_default_pt"] = pair(mobile)
+        role["weight"] = int(theme[desktop + "--font-weight"])
+        role["tracking_em"] = float(theme[desktop + "--letter-spacing"].removesuffix("em"))
+        role["mobile_tracking_em"] = float(theme[mobile + "--letter-spacing"].removesuffix("em"))
+        role["voice"] = "display" if key == "editorial" else "mono" if key in ("code", "hash") else "sans"
+        role["italic"] = key == "editorial"
+        role["escalate_to_new_york_at_ax3"] = role["omit_serif_on_watch"] = role["italic"]
+        role["tabular_nums"] = role["tabular_nums"] or key == "table"
+    return list(roles.values())
 
 
 def build_tokens_document(css_path: pathlib.Path, source_palette_rel: str = DEFAULT_SOURCE_PALETTE) -> dict[str, Any]:
-    parsed = parse_tokens_css(css_path.read_bytes())
-    violations, metrics = evaluate_palette_gates(
-        parsed["themes"],
-        action_map=parsed["action"],
-        on_action_map=parsed["on_action"],
-        hcl_keyword_dark_oklch=parsed["hcl_keyword"]["dark_oklch"],
-    )
-    if violations:
-        joined = "\n  - ".join(violations)
-        raise ValueError(f"Palette validation failed for {css_path}:\n  - {joined}")
+    raw = css_path.read_bytes()
+    css = raw.decode("utf-8")
+    themes = parse_tokens_css(css)
+    report = validate_themes(themes, str(css_path))
+    if report["violations"]:
+        raise ValueError("Palette validation failed: " + ", ".join(report["violations"]))
 
-    color_schemes: dict[str, dict[str, dict[str, Any]]] = {"light": {}, "dark": {}}
-    for scheme in ("light", "dark"):
+    color_schemes = {}
+    modes = {}
+    metrics = {}
+    ambient_records = {}
+    layer = css.split("@layer tokens {", 1)[1].split("@media (forced-colors:", 1)[0]
+    for scheme, colors in themes.items():
+        table = {}
         for name in TOKEN_ORDER:
-            boost = parsed["p3_boosts"][scheme].get(name)
-            rec = compute_color_record(parsed["themes"][scheme][name], alpha=1.0, p3_boost_oklch=boost)
+            record = compute_color_record(colors[name])
             if scheme == "light" and name in LIGHT_OUTLINE_REQUIRED:
-                rec["mandatory_outline_light"] = LIGHT_OUTLINE_REQUIRED[name]
-                rec["mandatory_outline_light_pt"] = 1.5
-            if name in GARNET_RESTRICTED_TOKENS:
-                rec["authority_restricted"] = True
-            rec["role"] = TOKEN_ROLES[scheme][name]
-            color_schemes[scheme][name] = rec
+                record["mandatory_outline_light"] = LIGHT_OUTLINE_REQUIRED[name]
+                record["mandatory_outline_light_pt"] = 1.5
+            if "garnet" in name:
+                record["authority_restricted"] = True
+            table[name] = record
+        color_schemes[scheme] = table
+        data = report["themes"][scheme]
+        metrics[scheme] = {k: v for k, v in data.items() if k != "tokens"}
+        for prefix, targets in (
+            ("", {}), ("high_contrast_", HIGH_CONTRAST), ("cvd_plus_", CVD_PLUS),
+            ("high_contrast_cvd_plus_", CVD_PLUS | HIGH_CONTRAST),
+        ):
+            resolved = {}
+            for name in TOKEN_ORDER:
+                source = targets.get(name, name)
+                entry = {k: table[source][k] for k in
+                         ("oklch", "alpha", "srgb_hex", "argb_u32", "display_p3", "gpui_hsla")}
+                if name != source:
+                    entry["resolved_from"] = source
+                resolved[name] = entry
+            modes[prefix + scheme] = resolved
 
-    hcl_kw_light_ref = parsed["hcl_keyword"]["light_ref"]
-    hcl_kw_light_rec = compute_color_record(parsed["themes"]["light"][hcl_kw_light_ref], alpha=1.0)
-    hcl_kw_light_rec["resolved_from"] = hcl_kw_light_ref
-    hcl_kw_light_rec["role"] = "HCL block & control keywords (Light aliases glacier #4a1d3e, weight 500)"
-    hcl_kw_dark_rec = compute_color_record(parsed["hcl_keyword"]["dark_oklch"], alpha=1.0)
-    hcl_kw_dark_rec["role"] = "HCL block & control keywords (Dark luminous mauve #eccde2, weight 500; zero coral/ember collision)"
-    hcl_keyword_records = {"light": hcl_kw_light_rec, "dark": hcl_kw_dark_rec}
+        props = declarations(layer, ":root" if scheme == "light" else '[data-scheme="dark"]')
+        ambient_records[scheme] = {}
+        for name in AMBIENT:
+            match = re.fullmatch(r"oklch\(([\d.]+) ([\d.]+) ([\d.]+) / ([\d.]+)\)", props.get(name, ""))
+            if not match:
+                raise ValueError(f"missing {scheme} tint --{name}")
+            l, c, h, a = map(float, match.groups())
+            record = compute_color_record((l, c, h), a)
+            if not record["in_gamut"] or not 0 <= a <= 1:
+                raise ValueError(f"invalid {scheme} tint --{name}")
+            ambient_records[scheme][name] = record
 
-    ring_hair_records = {
-        scheme: compute_color_record(
-            (parsed["ring_hair"][scheme][0], parsed["ring_hair"][scheme][1], parsed["ring_hair"][scheme][2]),
-            alpha=parsed["ring_hair"][scheme][3],
-        )
-        for scheme in ("light", "dark")
-    }
-
-    ambient_records: dict[str, dict[str, Any]] = {"light": {}, "dark": {}}
-    for scheme in ("light", "dark"):
-        for tname in ("dot-grid-ink", "lane-tint-a", "lane-tint-b"):
-            l_v, c_v, h_v, a_v = parsed["ambient_tints"][scheme][tname]
-            ambient_records[scheme][tname] = compute_color_record((l_v, c_v, h_v), alpha=a_v)
-
-    field_ramp: dict[str, dict[str, Any]] = {"light": {}, "dark": {}}
-    field_mixes = (
-        ("field-ink-2", "on-glacier", 0.82, "glacier-field"),
-        ("field-ink-3", "on-glacier", 0.72, "glacier-field"),
-        ("field-rule", "on-glacier", 0.22, "glacier-field"),
-        ("field-wash", "on-glacier", 0.12, "glacier-field"),
-        ("field-warn", "saffron-mark", 0.82, "on-glacier"),
-    )
-    for scheme in ("light", "dark"):
-        t = parsed["themes"][scheme]
-        for fname, a_tok, w_a, b_tok in field_mixes:
-            mixed = mix_oklch_shorter(t[a_tok], w_a, t[b_tok])
-            rec = compute_color_record(mixed, alpha=1.0)
-            rec["formula"] = f"color-mix(in oklch, var(--{a_tok}) {round(w_a * 100)}%, var(--{b_tok}))"
-            field_ramp[scheme][fname] = rec
-
-    mode_specs = (
-        ("light", "light", False, False),
-        ("dark", "dark", False, False),
-        ("high_contrast_light", "light", True, False),
-        ("high_contrast_dark", "dark", True, False),
-        ("cvd_plus_light", "light", False, True),
-        ("cvd_plus_dark", "dark", False, True),
-        ("high_contrast_cvd_plus_light", "light", True, True),
-        ("high_contrast_cvd_plus_dark", "dark", True, True),
-    )
-    modes = {
-        mode_key: build_resolved_mode(
-            color_schemes[scheme],
-            scheme,
-            ring_hair_records[scheme],
-            parsed["on_signal"][scheme],
-            parsed["action"][scheme],
-            parsed["on_action"][scheme],
-            parsed["on_glacier_field"],
-            hcl_keyword_records[scheme],
-            parsed["accent_system"][scheme],
-            parsed["focus_line_wash"],
-            parsed["cta_bg"][scheme],
-            parsed["cta_fg"][scheme],
-            high_contrast=hc,
-            cvd_plus=cvd,
-        )
-        for mode_key, scheme, hc, cvd in mode_specs
-    }
+    theme = declarations(css, "@theme static")
+    radii = {k[7:]: float(v[:-3]) * 16 for k, v in theme.items() if k.startswith("radius-") and v.endswith("rem")}
 
     minus_char = chr(0x2212)
     swiss_group_char = chr(0x2019)
@@ -1411,18 +600,17 @@ def build_tokens_document(css_path: pathlib.Path, source_palette_rel: str = DEFA
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "schema_version": SCHEMA_VERSION,
-        "brand": "Glacier Ledger - Firn & Ice",
-        "spec_ref": "docs/specs/16-native-apple-glacier-design-system.md",
+        "brand": "Glacier Ledger - Swiss × Panelo × Lonser",
+        "spec_ref": "docs/specs/10-ui-ux-design-system.md",
         "source_palette": source_palette_rel,
-        "source_sha256": parsed["sha256"],
+        "source_sha256": hashlib.sha256(raw).hexdigest(),
         "invariants": {
-            "srgb_in_gamut_count": 66,
-            "tokens_per_scheme": 33,
+            "srgb_in_gamut_count": 2 * len(TOKEN_ORDER),
+            "tokens_per_scheme": len(TOKEN_ORDER),
             "allow_list_count": 0,
             "garnet_authority_restricted_to": ["hazard_slab", "certificate_expired"],
             "mandatory_light_outlines": {
-                "signal-core": {"stroke_token": "signal-ink", "stroke_pt": 1.5},
-                "saffron-mark": {"stroke_token": "saffron-ink", "stroke_pt": 1.5},
+                k: {"stroke_token": v, "stroke_pt": 1.5} for k, v in LIGHT_OUTLINE_REQUIRED.items()
             },
             "max_glow_claimants_per_viewport": 1,
             "glow_priority_order": ["armed_sign", "live_node", "now_marker", "active_selection"],
@@ -1438,46 +626,25 @@ def build_tokens_document(css_path: pathlib.Path, source_palette_rel: str = DEFA
             "dark": color_schemes["dark"],
             "modes": modes,
             "derived_aliases": {
-                "paper": "canvas",
-                "sheet": "surface",
-                "rule": "line-hair",
-                "action": parsed["action"],
-                "on-action": parsed["on_action"],
-                "on-glacier-field": parsed["on_glacier_field"],
-                "hcl-keyword": hcl_keyword_records,
-                "accent-system": parsed["accent_system"],
-                "focus-line-wash": parsed["focus_line_wash"],
-                "cta-bg": parsed["cta_bg"],
-                "cta-fg": parsed["cta_fg"],
-                "on-signal": parsed["on_signal"],
-                "selection-bg": "signal-wash",
-                "field-ink": "on-glacier",
-                "ring-hair": ring_hair_records,
-                "field_ramp": field_ramp,
                 "ambient_tints": ambient_records,
             },
             "overrides": {
                 "increased_contrast": {
-                    "ink-3": parsed["contrast_more"].get("ink-3", "ink-2"),
-                    "line-hair": parsed["contrast_more"].get("line-hair", "line-control"),
-                    "ring-hair": parsed["contrast_more"].get("ring-hair", "line-control"),
+                    **HIGH_CONTRAST,
                     "chrome_translucency": "opaque_surface",
-                    "control_border_pt": 1.5,
+                    "control_border_pt": 2.0,
                 },
                 "cvd_plus": {
-                    "lagoon-mark": parsed["cvd_plus"].get("lagoon-mark", "cvd-gain-mark"),
-                    "ember-mark": parsed["cvd_plus"].get("ember-mark", "cvd-loss-mark"),
-                    "ink-3": parsed["cvd_plus"].get("ink-3", "ink-2"),
-                    "line-hair": parsed["cvd_plus"].get("line-hair", "line-control"),
+                    **CVD_PLUS,
                     "ttl_fill_rest_and_warn": "ink",
-                    "caution_border": "saffron-ink",
+                    "caution_border": "tone-saffron-border",
                     "status_glyph_size_pt": 20,
                     "force_categorical_patterns": True,
                 },
             },
             "hcl_syntax_palette": {
                 "editor_surface": "surface",
-                "gutter_surface": "canvas",
+                "gutter_surface": "well",
                 "gutter_divider": "line-hair",
                 "line_number": "ink-3",
                 "active_line_number": "ink",
@@ -1507,7 +674,7 @@ def build_tokens_document(css_path: pathlib.Path, source_palette_rel: str = DEFA
                 "display": {
                     "family": "Instrument Serif",
                     "weight": 400,
-                    "italic_permitted": False,
+                    "italic_permitted": True,
                     "apple": "Instrument Serif",
                     "apple_ax3_fallback": "New York",
                     "watchos": "SF Compact",
@@ -1515,11 +682,11 @@ def build_tokens_document(css_path: pathlib.Path, source_palette_rel: str = DEFA
                     "windows": "Instrument Serif",
                     "android": "Instrument Serif",
                     "fallback": ["Georgia", "Times New Roman", "serif"],
-                    "usage": "Brand wordmark, Review Verdict lead, and top-level editorial h1 ONLY",
+                    "usage": "One editorial phrase in an introduction or clean verdict",
                 },
                 "sans": {
                     "family": "Geist Sans",
-                    "weights": [400, 500],
+                    "weights": [400, 450, 500, 550],
                     "os_nav_weight": 600,
                     "apple": "SF Pro",
                     "watchos": "SF Compact",
@@ -1559,13 +726,13 @@ def build_tokens_document(css_path: pathlib.Path, source_palette_rel: str = DEFA
                 "frame_zero_truth": True,
                 "max_live_layout_shift_px": 1.0,
             },
-            "roles": list(TYPOGRAPHY_ROLES),
+            "roles": typography_roles(css),
             "dynamic_type_scale": list(DYNAMIC_TYPE_LADDER),
         },
         "motion": {
             "springs": EXPECTED_SPRINGS,
             "seal": {
-                "draw_ms": 480,
+                "draw_ms": 340,
                 "settle_delay_ms": 1400,
                 "settle_fade_ms": 640,
                 "bezier_enter": [0.22, 1.0, 0.36, 1.0],
@@ -1625,7 +792,7 @@ def build_tokens_document(css_path: pathlib.Path, source_palette_rel: str = DEFA
                     "android": "PRIMITIVE_CLICK (scale 0.7) / Confirm",
                 },
                 "approval_sealed": {
-                    "trigger": "Local REVM issues verified SimulationCertificate (synchronized with 480ms Seal ring)",
+                    "trigger": "Local REVM issues verified SimulationCertificate (synchronized with 340ms Seal ring)",
                     "ios_sensory_feedback": "success",
                     "ios_core_haptics": [
                         {"time_ms": 0, "intensity": 0.55, "sharpness": 0.60, "kind": "transient"},
@@ -1719,7 +886,7 @@ def build_tokens_document(css_path: pathlib.Path, source_palette_rel: str = DEFA
                         "bar_surface": "surface",
                         "overlay_surface": "raised",
                     },
-                    "web_popover_alpha": 0.88,
+                    "web_popover_alpha": 1.0,
                     "web_popover_blur_px": 16.0,
                 },
                 "layer_b_editorial_data": {
@@ -1757,10 +924,10 @@ def build_tokens_document(css_path: pathlib.Path, source_palette_rel: str = DEFA
                 "chrome_fallback_surface": "surface",
                 "sidebar_fallback_surface": "well",
                 "divider_token": "line-control",
-                "control_border_pt": 1.5,
+                "control_border_pt": 2.0,
                 "focus_ring_pt": 2.0,
                 "focus_ring_offset_pt": 3.0,
-                "focus_ring_token": "signal-ink",
+                "focus_ring_token": "action",
                 "omit_decorative_contours": True,
             },
         },
@@ -1785,14 +952,14 @@ def build_tokens_document(css_path: pathlib.Path, source_palette_rel: str = DEFA
             "menubar_width_pt": 340,
         },
         "radius_pt": {
-            "sheet": 0,
-            "chip": 4,
-            "badge": 6,
-            "input": 8,
-            "web_card": 10,
-            "card": 12,
-            "watch_card": 14,
-            "panel": 16,
+            **radii,
+            "chip": radii["control"],
+            "badge": radii["control"],
+            "input": radii["control"],
+            "web_card": radii["panel"],
+            "card": radii["panel"],
+            "watch_card": radii["panel"],
+            "pill": 9999,
             "pill": 9999,
         },
         "elevation": {
@@ -1810,66 +977,21 @@ def build_tokens_document(css_path: pathlib.Path, source_palette_rel: str = DEFA
                 "border_token": "line-hair",
                 "border_width_px": 1.0,
                 "max_per_view": 1,
-                "light_shadows": [
-                    {"inset": True, "x": 0, "y": 1, "blur": 0, "spread": 0, "oklch": [1.0, 0.0, 0.0], "alpha": 0.72},
-                    {"inset": False, "x": 0, "y": 1, "blur": 2, "spread": 0, "oklch": [0.208, 0.038, 329.0], "alpha": 0.05},
-                    {"inset": False, "x": 0, "y": 10, "blur": 26, "spread": -14, "oklch": [0.208, 0.038, 329.0], "alpha": 0.14},
-                ],
-                "dark_shadows": [
-                    {"inset": True, "x": 0, "y": 1, "blur": 0, "spread": 0, "oklch": [0.962, 0.01, 74.0], "alpha": 0.07},
-                    {"inset": False, "x": 0, "y": 12, "blur": 30, "spread": -12, "oklch": [0.08, 0.02, 334.0], "alpha": 0.55},
-                ],
+                "shadow": {"token": "ink", "x": 0, "y": 4, "blur": 16, "spread": -8, "alpha": 0.12},
             },
             "e2": {
-                "role": "Floating interactive controls (iOS Liquid Glass TabView, sticky mobile Export bar, selected Rail Map node)",
-                "radius_pt": 16,
-                "border_token": "line-hair",
-                "border_width_px": 1.0,
-                "max_per_view": None,
-                "shadow": True,
-            },
-            "e3": {
-                "role": "Escaping overlays (ProvenancePopover, Cmd+K Command Palette, MenuBarExtra)",
-                "radius_pt": 16,
+                "role": "Temporary opaque overlay",
+                "radius_pt": radii["sheet"],
                 "border_token": "line-control",
                 "border_width_px": 1.0,
-                "max_per_view": None,
-                "light_shadows": [
-                    {"inset": True, "x": 0, "y": 1, "blur": 0, "spread": 0, "oklch": [1.0, 0.0, 0.0], "alpha": 0.65},
-                    {"inset": False, "x": 0, "y": 14, "blur": 36, "spread": -10, "oklch": [0.208, 0.038, 329.0], "alpha": 0.18},
-                ],
-                "dark_shadows": [
-                    {"inset": True, "x": 0, "y": 1, "blur": 0, "spread": 0, "oklch": [0.962, 0.01, 74.0], "alpha": 0.09},
-                    {"inset": False, "x": 0, "y": 18, "blur": 40, "spread": -10, "oklch": [0.08, 0.02, 334.0], "alpha": 0.65},
-                ],
+                "shadow": {"token": "ink", "x": 0, "y": 12, "blur": 32, "spread": -12, "alpha": 0.18},
             },
             "glow": {
                 "max_claimants_per_viewport": 1,
                 "priority_order": ["armed_sign", "live_node", "now_marker", "active_selection"],
-                "stroke_pt": 1.5,
-                "stroke_token": "signal-ink",
-                "light_stroke_token": "signal-ink",
-                "dark_stroke_token": "signal-core",
-                "fallback_static_stroke_token": "signal-ink",
-                "light_halo": {
-                    "kind": "flat_ring",
-                    "x": 0,
-                    "y": 0,
-                    "blur": 0,
-                    "spread": 3,
-                    "token": "signal-wash",
-                    "oklch": [0.935, 0.032, 232.0],
-                    "alpha": 1.0,
-                },
-                "dark_halo": {
-                    "kind": "blur_halo",
-                    "x": 0,
-                    "y": 4,
-                    "blur": 20,
-                    "spread": -4,
-                    "oklch": [0.840, 0.115, 218.0],
-                    "alpha": 0.42,
-                },
+                "stroke_pt": 2,
+                "stroke_token": "tone-signal-border",
+                "halo": {"kind": "flat_ring", "spread": 4, "token": "tone-signal-bg"},
             },
         },
         "touch_targets": {
@@ -1879,9 +1001,9 @@ def build_tokens_document(css_path: pathlib.Path, source_palette_rel: str = DEFA
             "android_dp": 48,
             "desktop_px": 24,
             "desktop_recommended_pt": 28,
-            "desktop_dense_row_px": 28,
-            "desktop_row_px": 36,
-            "desktop_primary_cta_px": 36,
+            "desktop_dense_row_px": 32,
+            "desktop_row_px": 40,
+            "desktop_primary_cta_px": 44,
             "mobile_primary_cta_pt": 44,
             "android_primary_cta_dp": 48,
             "web_primary_cta_px": 44,
@@ -1905,191 +1027,12 @@ def build_tokens_document(css_path: pathlib.Path, source_palette_rel: str = DEFA
 # ---------------------------------------------------------------------------
 
 
-def floats_close(a: list[float], b: list[float], tol: float = 1e-9) -> bool:
-    return len(a) == len(b) and all(abs(float(x) - float(y)) <= tol for x, y in zip(a, b))
-
-
 def validate_tokens_document(doc: dict[str, Any], css_path: pathlib.Path) -> list[str]:
-    errors: list[str] = []
-    if doc.get("schema_version") != SCHEMA_VERSION:
-        errors.append(f"schema_version mismatch: got {doc.get('schema_version')!r}, expected {SCHEMA_VERSION!r}")
-    if doc.get("source_palette") != DEFAULT_SOURCE_PALETTE:
-        errors.append(f"source_palette mismatch: got {doc.get('source_palette')!r}, expected {DEFAULT_SOURCE_PALETTE!r}")
+    """Verify every field, including generated sRGB, P3, eight modes and platform metadata."""
+    expected = build_tokens_document(css_path)
+    return [f"{key} drift vs {css_path}" for key in sorted(set(doc) | set(expected))
+            if key not in doc or key not in expected or doc[key] != expected[key]]
 
-    parsed = parse_tokens_css(css_path.read_bytes())
-    if doc.get("source_sha256") != parsed["sha256"]:
-        errors.append(
-            f"source_sha256 drift vs {css_path}: json={doc.get('source_sha256')} css={parsed['sha256']}"
-        )
-
-    inv = doc.get("invariants", {})
-    if inv.get("srgb_in_gamut_count") != 66:
-        errors.append(f"invariants.srgb_in_gamut_count != 66 (got {inv.get('srgb_in_gamut_count')!r})")
-    if inv.get("tokens_per_scheme") != 33:
-        errors.append(f"invariants.tokens_per_scheme != 33 (got {inv.get('tokens_per_scheme')!r})")
-    if inv.get("allow_list_count") != 0:
-        errors.append(f"invariants.allow_list_count != 0 (got {inv.get('allow_list_count')!r})")
-    if inv.get("max_glow_claimants_per_viewport") != 1:
-        errors.append("invariants.max_glow_claimants_per_viewport != 1")
-    if inv.get("garnet_authority_restricted_to") != ["hazard_slab", "certificate_expired"]:
-        errors.append("invariants.garnet_authority_restricted_to mismatch")
-
-    color = doc.get("color")
-    if not isinstance(color, dict):
-        return errors + ["missing top-level 'color' object"]
-
-    # Validate baseline 66 color tokens (33 light + 33 dark) + Display P3 boost.
-    for scheme in ("light", "dark"):
-        scheme_obj = color.get(scheme)
-        if not isinstance(scheme_obj, dict):
-            errors.append(f"color.{scheme} missing or not an object")
-            continue
-        got_keys = list(scheme_obj.keys())
-        if set(got_keys) != set(TOKEN_ORDER):
-            missing = [k for k in TOKEN_ORDER if k not in scheme_obj]
-            extra = [k for k in got_keys if k not in TOKEN_ORDER]
-            errors.append(f"color.{scheme} key mismatch: missing={missing}, extra={extra}")
-            continue
-
-        for name in TOKEN_ORDER:
-            entry = scheme_obj[name]
-            css_oklch = parsed["themes"][scheme][name]
-            boost = parsed["p3_boosts"][scheme].get(name)
-            expected = compute_color_record(css_oklch, alpha=1.0, p3_boost_oklch=boost)
-
-            if not floats_close(entry.get("oklch", []), expected["oklch"]):
-                errors.append(f"[{scheme}] {name}: oklch drift json={entry.get('oklch')} css={expected['oklch']}")
-            if abs(float(entry.get("alpha", -1.0)) - 1.0) > 1e-9:
-                errors.append(f"[{scheme}] {name}: alpha must be 1.0")
-            if entry.get("srgb_hex") != expected["srgb_hex"]:
-                errors.append(f"[{scheme}] {name}: srgb_hex drift json={entry.get('srgb_hex')} expected={expected['srgb_hex']}")
-            if entry.get("argb_u32") != expected["argb_u32"]:
-                errors.append(f"[{scheme}] {name}: argb_u32 drift json={entry.get('argb_u32')} expected={expected['argb_u32']}")
-            if entry.get("srgb_u8") != expected["srgb_u8"]:
-                errors.append(f"[{scheme}] {name}: srgb_u8 drift json={entry.get('srgb_u8')} expected={expected['srgb_u8']}")
-            if not floats_close(entry.get("srgb_float", []), expected["srgb_float"]):
-                errors.append(f"[{scheme}] {name}: srgb_float drift json={entry.get('srgb_float')} expected={expected['srgb_float']}")
-            if not floats_close(entry.get("display_p3", []), expected["display_p3"]):
-                errors.append(f"[{scheme}] {name}: display_p3 drift json={entry.get('display_p3')} expected={expected['display_p3']}")
-            if not floats_close(entry.get("gpui_hsla", []), expected["gpui_hsla"]):
-                errors.append(f"[{scheme}] {name}: gpui_hsla drift json={entry.get('gpui_hsla')} expected={expected['gpui_hsla']}")
-            if entry.get("in_gamut") is not True:
-                errors.append(f"[{scheme}] {name}: in_gamut is not true")
-
-            if boost is not None:
-                if not floats_close(entry.get("oklch_p3_boost", []), expected["oklch_p3_boost"]):
-                    errors.append(
-                        f"[{scheme}] {name}: oklch_p3_boost drift json={entry.get('oklch_p3_boost')} css={expected['oklch_p3_boost']}"
-                    )
-                if not floats_close(entry.get("display_p3_boost", []), expected["display_p3_boost"]):
-                    errors.append(
-                        f"[{scheme}] {name}: display_p3_boost drift json={entry.get('display_p3_boost')} expected={expected['display_p3_boost']}"
-                    )
-            elif "oklch_p3_boost" in entry or "display_p3_boost" in entry:
-                errors.append(f"[{scheme}] {name}: unexpected P3 boost absent from tokens.css")
-
-    # Run gamut / WCAG / signal exclusivity / Fable 5.2 collision / Machado-2009 checks directly on parsed CSS themes.
-    gate_violations, _ = evaluate_palette_gates(
-        parsed["themes"],
-        action_map=parsed["action"],
-        on_action_map=parsed["on_action"],
-        hcl_keyword_dark_oklch=parsed["hcl_keyword"]["dark_oklch"],
-    )
-    errors.extend(gate_violations)
-
-    # Validate CSS overrides & derived aliases.
-    aliases = color.get("derived_aliases", {})
-    if aliases.get("action") != parsed["action"]:
-        errors.append(f"derived_aliases.action drift: {aliases.get('action')} != {parsed['action']}")
-    if aliases.get("on-action") != parsed["on_action"]:
-        errors.append(f"derived_aliases.on-action drift: {aliases.get('on-action')} != {parsed['on_action']}")
-    if aliases.get("on-glacier-field") != parsed["on_glacier_field"]:
-        errors.append(
-            f"derived_aliases.on-glacier-field drift: {aliases.get('on-glacier-field')} != {parsed['on_glacier_field']}"
-        )
-    if aliases.get("accent-system") != parsed["accent_system"]:
-        errors.append(
-            f"derived_aliases.accent-system drift: {aliases.get('accent-system')} != {parsed['accent_system']}"
-        )
-    if aliases.get("focus-line-wash") != parsed["focus_line_wash"]:
-        errors.append(
-            f"derived_aliases.focus-line-wash drift: {aliases.get('focus-line-wash')} != {parsed['focus_line_wash']}"
-        )
-    hcl_kw_alias = aliases.get("hcl-keyword", {})
-    exp_kw_light = compute_color_record(parsed["themes"]["light"][parsed["hcl_keyword"]["light_ref"]], alpha=1.0)
-    exp_kw_dark = compute_color_record(parsed["hcl_keyword"]["dark_oklch"], alpha=1.0)
-    for scheme_k, exp_kw in (("light", exp_kw_light), ("dark", exp_kw_dark)):
-        got_kw = hcl_kw_alias.get(scheme_k, {})
-        for field in ("oklch", "srgb_hex", "argb_u32", "display_p3", "gpui_hsla"):
-            if got_kw.get(field) != exp_kw[field]:
-                errors.append(
-                    f"derived_aliases.hcl-keyword.{scheme_k}.{field} drift: {got_kw.get(field)} != {exp_kw[field]}"
-                )
-    if aliases.get("cta-bg") != parsed["cta_bg"]:
-        errors.append(f"derived_aliases.cta-bg drift: {aliases.get('cta-bg')} != {parsed['cta_bg']}")
-    if aliases.get("cta-fg") != parsed["cta_fg"]:
-        errors.append(f"derived_aliases.cta-fg drift: {aliases.get('cta-fg')} != {parsed['cta_fg']}")
-    if aliases.get("on-signal") != parsed["on_signal"]:
-        errors.append(f"derived_aliases.on-signal drift: {aliases.get('on-signal')} != {parsed['on_signal']}")
-
-    for scheme in ("light", "dark"):
-        rh_css = parsed["ring_hair"][scheme]
-        rh_exp = compute_color_record((rh_css[0], rh_css[1], rh_css[2]), alpha=rh_css[3])
-        rh_got = aliases.get("ring-hair", {}).get(scheme, {})
-        for field in ("oklch", "srgb_hex", "argb_u32", "display_p3", "gpui_hsla", "alpha"):
-            if rh_got.get(field) != rh_exp[field]:
-                errors.append(f"derived_aliases.ring-hair.{scheme}.{field} drift: {rh_got.get(field)} != {rh_exp[field]}")
-
-    ov = color.get("overrides", {})
-    hc_ov = ov.get("increased_contrast", {})
-    for k, v in parsed["contrast_more"].items():
-        if hc_ov.get(k) != v:
-            errors.append(f"overrides.increased_contrast.{k} drift vs tokens.css: {hc_ov.get(k)} != {v}")
-    cvd_ov = ov.get("cvd_plus", {})
-    for k, v in parsed["cvd_plus"].items():
-        if cvd_ov.get(k) != v:
-            errors.append(f"overrides.cvd_plus.{k} drift vs tokens.css: {cvd_ov.get(k)} != {v}")
-
-    # Validate all 8 resolved color.modes maps.
-    expected_doc = build_tokens_document(css_path)
-    if color.get("modes") != expected_doc["color"]["modes"]:
-        errors.append("color.modes resolved map drift relative to baseline tokens + overrides")
-
-    # Validate spring physics, haptics, symbols, touch targets, and Dynamic Type ladder.
-    motion = doc.get("motion", {})
-    springs = motion.get("springs", {})
-    for sname, sexp in EXPECTED_SPRINGS.items():
-        sgot = springs.get(sname, {})
-        for field in ("duration_s", "bounce", "response", "damping_fraction", "zeta", "mass", "stiffness", "damping"):
-            if abs(float(sgot.get(field, -999.0)) - float(sexp[field])) > 1e-9:
-                errors.append(f"motion.springs.{sname}.{field} drift: {sgot.get(field)} != {sexp[field]}")
-    if motion.get("seal", {}).get("draw_ms") != 480:
-        errors.append("motion.seal.draw_ms must be 480")
-    if motion.get("reduced_motion_fade_ms") != 120:
-        errors.append("motion.reduced_motion_fade_ms must be 120")
-
-    if doc.get("haptics", {}).get("vocabulary") != list(EXPECTED_HAPTICS):
-        errors.append("haptics.vocabulary mismatch vs SPEC-16")
-
-    sym = doc.get("symbols", {})
-    got_status_names = [s.get("symbol_name") for s in sym.get("status", [])]
-    exp_status_names = [s["symbol_name"] for s in EXPECTED_STATUS_SYMBOLS]
-    if got_status_names != exp_status_names or len(got_status_names) != 16:
-        errors.append("symbols.status must contain the exact 16 canonical hpm.status.* symbols")
-    if sym.get("brand", {}).get("symbol_name") != "hpm.brand.alpine-peak":
-        errors.append("symbols.brand.symbol_name must be 'hpm.brand.alpine-peak'")
-
-    tt = doc.get("touch_targets", {})
-    for key, exp_val in (("ios_pt", 44), ("watchos_pt", 44), ("android_dp", 48), ("desktop_px", 24)):
-        if tt.get(key) != exp_val:
-            errors.append(f"touch_targets.{key} drift: {tt.get(key)} != {exp_val}")
-
-    dt_cats = [d.get("category") for d in doc.get("typography", {}).get("dynamic_type_scale", [])]
-    exp_dt_cats = [d["category"] for d in DYNAMIC_TYPE_LADDER]
-    if dt_cats != exp_dt_cats:
-        errors.append("typography.dynamic_type_scale must cover xSmall through AX5 in order")
-
-    return errors
 
 
 # ---------------------------------------------------------------------------
@@ -2178,10 +1121,10 @@ def render_apple_xcassets(doc: dict[str, Any]) -> dict[str, str]:
         l_hc = light_base[hc_target]
         d_hc = dark_base[hc_target]
 
-        l_p3 = l_std.get("display_p3_boost", l_std["display_p3"])
-        d_p3 = d_std.get("display_p3_boost", d_std["display_p3"])
-        l_hc_p3 = l_hc.get("display_p3_boost", l_hc["display_p3"])
-        d_hc_p3 = d_hc.get("display_p3_boost", d_hc["display_p3"])
+        l_p3 = l_std["display_p3"]
+        d_p3 = d_std["display_p3"]
+        l_hc_p3 = l_hc["display_p3"]
+        d_hc_p3 = d_hc["display_p3"]
 
         l_srgb = [c / 255.0 for c in l_std["srgb_u8"]]
         d_srgb = [c / 255.0 for c in d_std["srgb_u8"]]
@@ -2220,10 +1163,7 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
     sha = doc["source_sha256"]
     light = doc["color"]["light"]
     dark = doc["color"]["dark"]
-    ring = doc["color"]["derived_aliases"]["ring-hair"]
     ambient = doc["color"]["derived_aliases"]["ambient_tints"]
-    aliases = doc["color"]["derived_aliases"]
-    hcl_kw = aliases["hcl-keyword"]
     springs = doc["motion"]["springs"]
     seal = doc["motion"]["seal"]
     spacing = doc["spacing_pt"]
@@ -2237,7 +1177,7 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
         "// Source: design-tokens/tokens.native.json (schema v1.0.0) <- apps/web/src/styles/tokens.css",
         f"// Source SHA-256: {sha}",
         "// Generator: scripts/native-tokens/generate-native-tokens.py",
-        "// Spec: docs/specs/16-native-apple-glacier-design-system.md (SPEC-16)",
+        "// Palette and type scale: SPEC-10. Platform metadata: SPEC-16.",
         "",
         "import SwiftUI",
         "",
@@ -2246,8 +1186,8 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
         f'    public static let schemaVersion: String = "{doc["schema_version"]}"',
         f'    public static let sourcePalette: String = "{doc["source_palette"]}"',
         f'    public static let sourceSha256: String = "{sha}"',
-        "    public static let inGamutTokenCount: Int = 66",
-        "    public static let semanticTokenCountPerScheme: Int = 33",
+        f"    public static let inGamutTokenCount: Int = {2 * len(TOKEN_ORDER)}",
+        f"    public static let semanticTokenCountPerScheme: Int = {len(TOKEN_ORDER)}",
         "    public static let allowListCount: Int = 0",
         "    public static let maxGlowClaimantsPerViewport: Int = 1",
         "    public static let saffronTtlWarningThresholdSeconds: Int = 20",
@@ -2331,7 +1271,7 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
             "    }",
             "}",
             "",
-            "/// Raw verified 66-token tables (33 Light + 33 Dark + Display P3 boosted `signal-core`).",
+            "/// Verified Swiss colour tables in sRGB and Display P3.",
             "public enum GlacierRawTokens: Sendable {",
         ]
     )
@@ -2353,34 +1293,8 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
                 f'oklchC: {fmt_swift_float(e["oklch"][1])}, '
                 f'oklchH: {e["oklch"][2]:.2f})'
             )
-        sc = table["signal-core"]
-        lines.append(
-            f'        public static let signalCoreP3Boost = GlacierColorValue('
-            f'name: "signal-core-p3-boost", srgbHex: "{sc["srgb_hex"]}", argbU32: {sc["argb_u32"]}, '
-            f'srgbRed: {fmt_swift_float(sc["srgb_float"][0])}, '
-            f'srgbGreen: {fmt_swift_float(sc["srgb_float"][1])}, '
-            f'srgbBlue: {fmt_swift_float(sc["srgb_float"][2])}, '
-            f'p3Red: {fmt_swift_float(sc["display_p3_boost"][0])}, '
-            f'p3Green: {fmt_swift_float(sc["display_p3_boost"][1])}, '
-            f'p3Blue: {fmt_swift_float(sc["display_p3_boost"][2])}, '
-            f'oklchL: {fmt_swift_float(sc["oklch_p3_boost"][0])}, '
-            f'oklchC: {fmt_swift_float(sc["oklch_p3_boost"][1])}, '
-            f'oklchH: {sc["oklch_p3_boost"][2]:.2f})'
-        )
-        rh = ring[scheme]
-        lines.append(
-            f'        public static let ringHair = GlacierColorValue('
-            f'name: "ring-hair", srgbHex: "{rh["srgb_hex"]}", argbU32: {rh["argb_u32"]}, '
-            f'srgbRed: {fmt_swift_float(rh["srgb_float"][0])}, '
-            f'srgbGreen: {fmt_swift_float(rh["srgb_float"][1])}, '
-            f'srgbBlue: {fmt_swift_float(rh["srgb_float"][2])}, '
-            f'p3Red: {fmt_swift_float(rh["display_p3"][0])}, '
-            f'p3Green: {fmt_swift_float(rh["display_p3"][1])}, '
-            f'p3Blue: {fmt_swift_float(rh["display_p3"][2])}, '
-            f'oklchL: {fmt_swift_float(rh["oklch"][0])}, '
-            f'oklchC: {fmt_swift_float(rh["oklch"][1])}, '
-            f'oklchH: {rh["oklch"][2]:.2f}, alpha: {fmt_swift_float(rh["alpha"])})'
-        )
+        # Retain the old accessor without adding a separate wide-gamut colour.
+        lines.append("        public static let signalCoreP3Boost = signalCore")
         for tname in ("dot-grid-ink", "lane-tint-a", "lane-tint-b"):
             te = ambient[scheme][tname]
             lines.append(
@@ -2395,28 +1309,6 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
                 f'oklchL: {fmt_swift_float(te["oklch"][0])}, '
                 f'oklchC: {fmt_swift_float(te["oklch"][1])}, '
                 f'oklchH: {te["oklch"][2]:.2f}, alpha: {fmt_swift_float(te["alpha"])})'
-            )
-        role_entries = (
-            ("action", table[aliases["action"][scheme]]),
-            ("on-action", table[aliases["on-action"][scheme]]),
-            ("on-glacier-field", table[aliases["on-glacier-field"]]),
-            ("hcl-keyword", hcl_kw[scheme]),
-            ("accent-system", table[aliases["accent-system"][scheme]]),
-            ("focus-line-wash", table[aliases["focus-line-wash"]]),
-        )
-        for rname, re_val in role_entries:
-            lines.append(
-                f'        public static let {to_camel(rname)} = GlacierColorValue('
-                f'name: "{rname}", srgbHex: "{re_val["srgb_hex"]}", argbU32: {re_val["argb_u32"]}, '
-                f'srgbRed: {fmt_swift_float(re_val["srgb_float"][0])}, '
-                f'srgbGreen: {fmt_swift_float(re_val["srgb_float"][1])}, '
-                f'srgbBlue: {fmt_swift_float(re_val["srgb_float"][2])}, '
-                f'p3Red: {fmt_swift_float(re_val["display_p3"][0])}, '
-                f'p3Green: {fmt_swift_float(re_val["display_p3"][1])}, '
-                f'p3Blue: {fmt_swift_float(re_val["display_p3"][2])}, '
-                f'oklchL: {fmt_swift_float(re_val["oklch"][0])}, '
-                f'oklchC: {fmt_swift_float(re_val["oklch"][1])}, '
-                f'oklchH: {re_val["oklch"][2]:.2f})'
             )
         lines.append("    }")
 
@@ -2435,15 +1327,7 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
     lines.extend(
         [
             "    public let signalCoreP3Boost: Color",
-            "    public let action: Color",
-            "    public let onAction: Color",
-            "    public let onGlacierField: Color",
-            "    public let hclKeyword: Color",
-            "    public let accentSystem: Color",
-            "    public let focusLineWash: Color",
             "    public let ctaForeground: Color",
-            "    public let onSignal: Color",
-            "    public let ringHair: Color",
             "    public let dotGridInk: Color",
             "    public let laneTintA: Color",
             "    public let laneTintB: Color",
@@ -2468,101 +1352,34 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
             "        reduceTransparency: Bool = false",
             "    ) -> GlacierPalette {",
             "        let isDark = (appearance == .dark)",
-            "        let canvas = isDark ? GlacierRawTokens.Dark.canvas.displayP3Color : GlacierRawTokens.Light.canvas.displayP3Color",
-            "        let surface = isDark ? GlacierRawTokens.Dark.surface.displayP3Color : GlacierRawTokens.Light.surface.displayP3Color",
-            "        let raised = isDark ? GlacierRawTokens.Dark.raised.displayP3Color : GlacierRawTokens.Light.raised.displayP3Color",
-            "        let well = isDark ? GlacierRawTokens.Dark.well.displayP3Color : GlacierRawTokens.Light.well.displayP3Color",
-            "        let ink = isDark ? GlacierRawTokens.Dark.ink.displayP3Color : GlacierRawTokens.Light.ink.displayP3Color",
-            "        let ink2 = isDark ? GlacierRawTokens.Dark.ink2.displayP3Color : GlacierRawTokens.Light.ink2.displayP3Color",
-            "        let ink3Base = isDark ? GlacierRawTokens.Dark.ink3.displayP3Color : GlacierRawTokens.Light.ink3.displayP3Color",
-            "        let lineHairBase = isDark ? GlacierRawTokens.Dark.lineHair.displayP3Color : GlacierRawTokens.Light.lineHair.displayP3Color",
-            "        let lineControl = isDark ? GlacierRawTokens.Dark.lineControl.displayP3Color : GlacierRawTokens.Light.lineControl.displayP3Color",
-            "        let glacier = isDark ? GlacierRawTokens.Dark.glacier.displayP3Color : GlacierRawTokens.Light.glacier.displayP3Color",
-            "        let glacierField = isDark ? GlacierRawTokens.Dark.glacierField.displayP3Color : GlacierRawTokens.Light.glacierField.displayP3Color",
-            "        let onGlacier = isDark ? GlacierRawTokens.Dark.onGlacier.displayP3Color : GlacierRawTokens.Light.onGlacier.displayP3Color",
-            "        let signalCore = isDark ? GlacierRawTokens.Dark.signalCore.displayP3Color : GlacierRawTokens.Light.signalCore.displayP3Color",
-            "        let signalCoreP3Boost = isDark ? GlacierRawTokens.Dark.signalCoreP3Boost.displayP3Color : GlacierRawTokens.Light.signalCoreP3Boost.displayP3Color",
-            "        let signalInk = isDark ? GlacierRawTokens.Dark.signalInk.displayP3Color : GlacierRawTokens.Light.signalInk.displayP3Color",
-            "        let signalWash = isDark ? GlacierRawTokens.Dark.signalWash.displayP3Color : GlacierRawTokens.Light.signalWash.displayP3Color",
-            "        let lagoonInk = isDark ? GlacierRawTokens.Dark.lagoonInk.displayP3Color : GlacierRawTokens.Light.lagoonInk.displayP3Color",
-            "        let lagoonMarkBase = isDark ? GlacierRawTokens.Dark.lagoonMark.displayP3Color : GlacierRawTokens.Light.lagoonMark.displayP3Color",
-            "        let lagoonWash = isDark ? GlacierRawTokens.Dark.lagoonWash.displayP3Color : GlacierRawTokens.Light.lagoonWash.displayP3Color",
-            "        let emberInk = isDark ? GlacierRawTokens.Dark.emberInk.displayP3Color : GlacierRawTokens.Light.emberInk.displayP3Color",
-            "        let emberMarkBase = isDark ? GlacierRawTokens.Dark.emberMark.displayP3Color : GlacierRawTokens.Light.emberMark.displayP3Color",
-            "        let emberWash = isDark ? GlacierRawTokens.Dark.emberWash.displayP3Color : GlacierRawTokens.Light.emberWash.displayP3Color",
-            "        let saffronInk = isDark ? GlacierRawTokens.Dark.saffronInk.displayP3Color : GlacierRawTokens.Light.saffronInk.displayP3Color",
-            "        let saffronMark = isDark ? GlacierRawTokens.Dark.saffronMark.displayP3Color : GlacierRawTokens.Light.saffronMark.displayP3Color",
-            "        let saffronWash = isDark ? GlacierRawTokens.Dark.saffronWash.displayP3Color : GlacierRawTokens.Light.saffronWash.displayP3Color",
-            "        let garnetInk = isDark ? GlacierRawTokens.Dark.garnetInk.displayP3Color : GlacierRawTokens.Light.garnetInk.displayP3Color",
-            "        let garnetMark = isDark ? GlacierRawTokens.Dark.garnetMark.displayP3Color : GlacierRawTokens.Light.garnetMark.displayP3Color",
-            "        let garnetWash = isDark ? GlacierRawTokens.Dark.garnetWash.displayP3Color : GlacierRawTokens.Light.garnetWash.displayP3Color",
-            "        let lilacInk = isDark ? GlacierRawTokens.Dark.lilacInk.displayP3Color : GlacierRawTokens.Light.lilacInk.displayP3Color",
-            "        let lilacMark = isDark ? GlacierRawTokens.Dark.lilacMark.displayP3Color : GlacierRawTokens.Light.lilacMark.displayP3Color",
-            "        let lilacWash = isDark ? GlacierRawTokens.Dark.lilacWash.displayP3Color : GlacierRawTokens.Light.lilacWash.displayP3Color",
-            "        let slateMark = isDark ? GlacierRawTokens.Dark.slateMark.displayP3Color : GlacierRawTokens.Light.slateMark.displayP3Color",
-            "        let cvdGainMark = isDark ? GlacierRawTokens.Dark.cvdGainMark.displayP3Color : GlacierRawTokens.Light.cvdGainMark.displayP3Color",
-            "        let cvdLossMark = isDark ? GlacierRawTokens.Dark.cvdLossMark.displayP3Color : GlacierRawTokens.Light.cvdLossMark.displayP3Color",
-            "        let ringHairBase = isDark ? GlacierRawTokens.Dark.ringHair.displayP3Color : GlacierRawTokens.Light.ringHair.displayP3Color",
-            "        let dotGridInk = isDark ? GlacierRawTokens.Dark.dotGridInk.displayP3Color : GlacierRawTokens.Light.dotGridInk.displayP3Color",
-            "        let laneTintA = isDark ? GlacierRawTokens.Dark.laneTintA.displayP3Color : GlacierRawTokens.Light.laneTintA.displayP3Color",
-            "        let laneTintB = isDark ? GlacierRawTokens.Dark.laneTintB.displayP3Color : GlacierRawTokens.Light.laneTintB.displayP3Color",
-            "        let hclKeyword = isDark ? GlacierRawTokens.Dark.hclKeyword.displayP3Color : GlacierRawTokens.Light.hclKeyword.displayP3Color",
-            "        let boostHair = isIncreasedContrast || isCvdPlus",
-            "        return GlacierPalette(",
-            "            canvas: canvas,",
-            "            surface: surface,",
-            "            raised: raised,",
-            "            well: well,",
-            "            ink: ink,",
-            "            ink2: ink2,",
-            "            ink3: boostHair ? ink2 : ink3Base,",
-            "            lineHair: boostHair ? lineControl : lineHairBase,",
-            "            lineControl: lineControl,",
-            "            glacier: glacier,",
-            "            glacierField: glacierField,",
-            "            onGlacier: onGlacier,",
-            "            signalCore: signalCore,",
-            "            signalInk: signalInk,",
-            "            signalWash: signalWash,",
-            "            lagoonInk: lagoonInk,",
-            "            lagoonMark: isCvdPlus ? cvdGainMark : lagoonMarkBase,",
-            "            lagoonWash: lagoonWash,",
-            "            emberInk: emberInk,",
-            "            emberMark: isCvdPlus ? cvdLossMark : emberMarkBase,",
-            "            emberWash: emberWash,",
-            "            saffronInk: saffronInk,",
-            "            saffronMark: saffronMark,",
-            "            saffronWash: saffronWash,",
-            "            garnetInk: garnetInk,",
-            "            garnetMark: garnetMark,",
-            "            garnetWash: garnetWash,",
-            "            lilacInk: lilacInk,",
-            "            lilacMark: lilacMark,",
-            "            lilacWash: lilacWash,",
-            "            slateMark: slateMark,",
-            "            cvdGainMark: cvdGainMark,",
-            "            cvdLossMark: cvdLossMark,",
-            "            signalCoreP3Boost: signalCoreP3Boost,",
-            "            action: isDark ? ink : glacier,",
-            "            onAction: isDark ? canvas : onGlacier,",
-            "            onGlacierField: onGlacier,",
-            "            hclKeyword: hclKeyword,",
-            "            accentSystem: isDark ? signalInk : glacier,",
-            "            focusLineWash: signalWash,",
-            "            ctaForeground: isDark ? canvas : onGlacier,",
-            "            onSignal: isDark ? well : ink,",
-            "            ringHair: isIncreasedContrast ? lineControl : ringHairBase,",
+        ]
+    )
+    for name in (*TOKEN_ORDER, *AMBIENT):
+        k = to_camel(name)
+        lines.append(f"        let {k} = isDark ? GlacierRawTokens.Dark.{k}.displayP3Color : GlacierRawTokens.Light.{k}.displayP3Color")
+    lines.append("        return GlacierPalette(")
+    for name in TOKEN_ORDER:
+        value = to_camel(name)
+        if name in CVD_PLUS:
+            value = f"isCvdPlus ? {to_camel(CVD_PLUS[name])} : {value}"
+        if name in HIGH_CONTRAST:
+            value = f"isIncreasedContrast ? {to_camel(HIGH_CONTRAST[name])} : {value}"
+        lines.append(f"            {to_camel(name)}: {value},")
+    lines.extend(
+        [
+            "            signalCoreP3Boost: signalCore,",
+            "            ctaForeground: ctaFg,",
             "            dotGridInk: dotGridInk,",
             "            laneTintA: laneTintA,",
             "            laneTintB: laneTintB,",
-            "            ttlFillRest: isCvdPlus ? ink : glacier,",
-            "            ttlFillWarn: isCvdPlus ? ink : saffronMark,",
+            "            ttlFillRest: isCvdPlus ? ink : ttlNominal,",
+            "            ttlFillWarn: isCvdPlus ? ink : ttlWarning,",
             "            ttlFillExpired: garnetMark,",
-            "            cautionBorder: isCvdPlus ? saffronInk : saffronMark,",
+            "            cautionBorder: toneSaffronBorder,",
             "            watchBezelGround: Color(.sRGB, red: 0.0, green: 0.0, blue: 0.0, opacity: 1.0),",
             "            appearance: appearance,",
             "            statusGlyphSizePt: isCvdPlus ? 20.0 : 16.0,",
-            "            controlBorderPt: isIncreasedContrast ? 1.5 : 1.0,",
+            "            controlBorderPt: isIncreasedContrast ? 2.0 : 1.0,",
             "            forceCategoricalPatterns: isCvdPlus,",
             "            isCvdPlus: isCvdPlus,",
             "            isIncreasedContrast: isIncreasedContrast,",
@@ -2768,7 +1585,7 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
             "public enum GlacierRadius: Sendable {",
         ]
     )
-    for key in ("sheet", "chip", "badge", "input", "web_card", "card", "watch_card", "panel", "pill"):
+    for key in radius:
         val = float(radius[key])
         lines.append(f"    public static let {to_camel(key)}: CGFloat = {val:g}")
     lines.extend(
@@ -2803,6 +1620,7 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
             "    public let watchosLineHeightPt: CGFloat",
             "    public let weight: Int",
             "    public let trackingEm: CGFloat",
+            "    public let italic: Bool",
             "    public let tabularNums: Bool",
             "    public let escalateToNewYorkAtAx3: Bool",
             "}",
@@ -2829,7 +1647,7 @@ def render_apple_swift(doc: dict[str, Any]) -> str:
             f'iosAx5SizePt: {role["ios_ax5_pt"][0]:g}, iosAx5LineHeightPt: {role["ios_ax5_pt"][1]:g}, '
             f'watchosSizePt: {role["watchos_pt"][0]:g}, watchosLineHeightPt: {role["watchos_pt"][1]:g}, '
             f'weight: {role["weight"]}, trackingEm: {role["tracking_em"]:g}, '
-            f'tabularNums: {tnum}, escalateToNewYorkAtAx3: {esc})'
+            f'italic: {str(role.get("italic", False)).lower()}, tabularNums: {tnum}, escalateToNewYorkAtAx3: {esc})'
         )
     lines.extend(
         [
@@ -2918,10 +1736,7 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
     sha = doc["source_sha256"]
     light = doc["color"]["light"]
     dark = doc["color"]["dark"]
-    ring = doc["color"]["derived_aliases"]["ring-hair"]
     ambient = doc["color"]["derived_aliases"]["ambient_tints"]
-    aliases = doc["color"]["derived_aliases"]
-    hcl_kw = aliases["hcl-keyword"]
     springs = doc["motion"]["springs"]
     seal = doc["motion"]["seal"]
     spacing = doc["spacing_pt"]
@@ -2930,12 +1745,12 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
     status_syms = doc["symbols"]["status"]
     brand_sym = doc["symbols"]["brand"]
 
-    def token_expr(name: str, entry: dict[str, Any], use_p3_boost: bool = False) -> str:
+    def token_expr(name: str, entry: dict[str, Any]) -> str:
         u8 = entry["srgb_u8"]
         sf = entry["srgb_float"]
-        p3 = entry["display_p3_boost"] if (use_p3_boost and "display_p3_boost" in entry) else entry["display_p3"]
+        p3 = entry["display_p3"]
         hsla = entry["gpui_hsla"]
-        ok = entry["oklch_p3_boost"] if (use_p3_boost and "oklch_p3_boost" in entry) else entry["oklch"]
+        ok = entry["oklch"]
         alpha = entry["alpha"]
         a_u8 = round(alpha * 255)
         return (
@@ -2957,7 +1772,7 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
         "//! Source: `design-tokens/tokens.native.json` (schema `1.0.0`) <- `apps/web/src/styles/tokens.css`.",
         f"//! Source SHA-256: `{sha}`.",
         "//! Generator: `scripts/native-tokens/generate-native-tokens.py`.",
-        "//! Spec: `docs/specs/16-native-apple-glacier-design-system.md` (`SPEC-16`).",
+        "//! Palette and type scale: `SPEC-10`. Platform metadata: `SPEC-16`.",
         "//!",
         "//! Zero `unsafe`, zero `dyn`, zero runtime float conversions, and zero `as` casts.",
         "//! Works directly with GPUI (`gpui::hsla(c.h, c.s, c.l, c.a)`) or Iced (`rgba` / `srgb_u8`).",
@@ -2970,10 +1785,10 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
         f'pub const SOURCE_PALETTE: &str = "{doc["source_palette"]}";',
         "/// Exact SHA-256 digest of `apps/web/src/styles/tokens.css` verified at generation time.",
         f'pub const SOURCE_SHA256: &str = "{sha}";',
-        "/// Total verified `sRGB` in-gamut tokens (`33` Light + `33` Dark).",
-        "pub const IN_GAMUT_TOKEN_COUNT: usize = 66;",
+        "/// Total verified `sRGB` in-gamut tokens in both schemes.",
+        f"pub const IN_GAMUT_TOKEN_COUNT: usize = {2 * len(TOKEN_ORDER)};",
         "/// Verified semantic tokens per color scheme.",
-        "pub const TOKENS_PER_SCHEME: usize = 33;",
+        f"pub const TOKENS_PER_SCHEME: usize = {len(TOKEN_ORDER)};",
         "/// Maximum simultaneous glowing elements permitted per viewport.",
         "pub const MAX_GLOW_CLAIMANTS_PER_VIEWPORT: usize = 1;",
         "/// Certificate TTL threshold (seconds) where the meter transitions to Saffron warning.",
@@ -3121,9 +1936,9 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
         "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]",
         "#[non_exhaustive]",
         "pub enum GlacierAppearance {",
-        "    /// Sunlit Cream Parchment & Velvet Dusk Plum.",
+        "    /// Archival parchment and Swiss ultramarine.",
         "    Light,",
-        "    /// Velvet Obsidian-Plum Night & Cherenkov Signal.",
+        "    /// Blue-black slate and luminous cobalt.",
         "    Dark,",
         "}",
         "",
@@ -3332,7 +2147,7 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
             "/// The Seal authored certificate ring timing (`SPEC-16` section 6.1).",
             "#[derive(Clone, Copy, Debug, PartialEq)]",
             "pub struct SealCurve {",
-            "    /// Clockwise draw duration in milliseconds (`480`).",
+            "    /// Clockwise draw duration in milliseconds (`340`).",
             "    pub draw_ms: u32,",
             "    /// Hold delay before settle fade in milliseconds (`1400`).",
             "    pub settle_delay_ms: u32,",
@@ -3345,8 +2160,8 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
             "}",
             "",
             "impl SealCurve {",
-            "    /// Canonical `480ms` Seal ring draw specification.",
-            "    pub const fn draw_480ms() -> Self {",
+            "    /// Canonical `340ms` Seal ring draw specification.",
+            "    pub const fn draw_340ms() -> Self {",
             "        Self {",
             f"            draw_ms: {seal['draw_ms']},",
             f"            settle_delay_ms: {seal['settle_delay_ms']},",
@@ -3433,7 +2248,7 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
             "pub mod radius {",
         ]
     )
-    for key in ("sheet", "chip", "badge", "input", "web_card", "card", "watch_card", "panel", "pill"):
+    for key in radius:
         val = float(radius[key])
         lines.append(f"    /// Corner radius token `{key}`.")
         lines.append(f"    pub const {key.upper()}: f32 = {val:.1f};")
@@ -3541,6 +2356,8 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
             "    pub weight: u16,",
             "    /// Letter spacing in `em`.",
             "    pub tracking_em: f32,",
+            "    /// Opt-in editorial italic.",
+            "    pub italic: bool,",
             "    /// Whether tabular lining numerals (`tnum, lnum`) are mandatory.",
             "    pub tabular_nums: bool,",
             "}",
@@ -3573,6 +2390,7 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
                 f"        line_height_px: {role['desktop_px'][1]:.1f},",
                 f"        weight: {role['weight']},",
                 f"        tracking_em: {role['tracking_em']:.3f},",
+                f"        italic: {str(role.get('italic', False)).lower()},",
                 f"        tabular_nums: {tnum},",
                 "    };",
             ]
@@ -3591,26 +2409,8 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
         lines.append(f"    pub {to_snake(name)}: ColorToken,")
     lines.extend(
         [
-            "    /// Display P3 boosted `--signal-core` (`@media (color-gamut: p3)`).",
+            "    /// Compatibility alias of the verified signal core in Display P3.",
             "    pub signal_core_p3_boost: ColorToken,",
-            "    /// Interactive primary action fill (`glacier` `#4a1d3e` Light, `ink` `#f7f2eb` Dark; zero coral/ember collision).",
-            "    pub action: ColorToken,",
-            "    /// Foreground over `action` (`on-glacier` `#fcf8f2` Light, `canvas` `#150c13` Dark; AAA).",
-            "    pub on_action: ColorToken,",
-            "    /// Explicit foreground over `glacier-field` (aliases `on-glacier`; AAA).",
-            "    pub on_glacier_field: ColorToken,",
-            "    /// HCL syntax block/control keyword ink (`glacier` `#4a1d3e` Light, luminous mauve `#eccde2` Dark).",
-            "    pub hcl_keyword: ColorToken,",
-            "    /// Native system accent color (`glacier` Light, `signal-ink` `#71b4e2` Dark).",
-            "    pub accent_system: ColorToken,",
-            "    /// HCL editor deep-linked `focusLine` wash (aliases `signal-wash`; replaces `saffron-wash`).",
-            "    pub focus_line_wash: ColorToken,",
-            "    /// Primary CTA foreground (`on-glacier` Light, `canvas` Dark).",
-            "    pub cta_fg: ColorToken,",
-            "    /// Foreground over `signal-core` (`ink` Light, `well` Dark).",
-            "    pub on_signal: ColorToken,",
-            "    /// Translucent perimeter ring hairline (promotes to `line-control` under high contrast).",
-            "    pub ring_hair: ColorToken,",
             "    /// Top-margin micro-dot paper field ink.",
             "    pub dot_grid_ink: ColorToken,",
             "    /// Rail Map chain swimlane tint A.",
@@ -3623,7 +2423,7 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
             "    pub ttl_fill_warn: ColorToken,",
             "    /// Certificate TTL meter expired fill (Garnet).",
             "    pub ttl_fill_expired: ColorToken,",
-            "    /// Caution band border (`saffron-ink` under `CVD+`).",
+            "    /// Caution band border (stable in all modes).",
             "    pub caution_border: ColorToken,",
             "    /// Active appearance, contrast, `CVD+`, and transparency configuration.",
             "    pub config: ThemeConfig,",
@@ -3633,35 +2433,19 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
         ]
     )
     for scheme, const_name, table in (("light", "LIGHT", light), ("dark", "DARK", dark)):
-        action_target = aliases["action"][scheme]
-        on_action_target = aliases["on-action"][scheme]
-        on_gf_target = aliases["on-glacier-field"]
-        accent_sys_target = aliases["accent-system"][scheme]
-        focus_wash_target = aliases["focus-line-wash"]
-        cta_target = aliases["cta-fg"][scheme]
-        onsig_target = aliases["on-signal"][scheme]
-        lines.append(f"    /// Baseline `{scheme}` palette (`33` verified `sRGB` in-gamut tokens).")
+        lines.append(f"    /// Baseline `{scheme}` palette ({len(TOKEN_ORDER)} verified `sRGB` in-gamut tokens).")
         lines.append(f"    pub const {const_name}: Self = Self {{")
         for name in TOKEN_ORDER:
             lines.append(f"        {to_snake(name)}: {token_expr(name, table[name])},")
         lines.append(
-            f"        signal_core_p3_boost: {token_expr('signal-core-p3-boost', table['signal-core'], use_p3_boost=True)},"
+            f"        signal_core_p3_boost: {token_expr('signal-core-p3-boost', table['signal-core'])},"
         )
-        lines.append(f"        action: {token_expr('action', table[action_target])},")
-        lines.append(f"        on_action: {token_expr('on-action', table[on_action_target])},")
-        lines.append(f"        on_glacier_field: {token_expr('on-glacier-field', table[on_gf_target])},")
-        lines.append(f"        hcl_keyword: {token_expr('hcl-keyword', hcl_kw[scheme])},")
-        lines.append(f"        accent_system: {token_expr('accent-system', table[accent_sys_target])},")
-        lines.append(f"        focus_line_wash: {token_expr('focus-line-wash', table[focus_wash_target])},")
-        lines.append(f"        cta_fg: {token_expr('cta-fg', table[cta_target])},")
-        lines.append(f"        on_signal: {token_expr('on-signal', table[onsig_target])},")
-        lines.append(f"        ring_hair: {token_expr('ring-hair', ring[scheme])},")
         for tname in ("dot-grid-ink", "lane-tint-a", "lane-tint-b"):
             lines.append(f"        {to_snake(tname)}: {token_expr(tname, ambient[scheme][tname])},")
-        lines.append(f"        ttl_fill_rest: {token_expr('ttl-fill-rest', table['glacier'])},")
-        lines.append(f"        ttl_fill_warn: {token_expr('ttl-fill-warn', table['saffron-mark'])},")
+        lines.append(f"        ttl_fill_rest: {token_expr('ttl-fill-rest', table['ttl-nominal'])},")
+        lines.append(f"        ttl_fill_warn: {token_expr('ttl-fill-warn', table['ttl-warning'])},")
         lines.append(f"        ttl_fill_expired: {token_expr('ttl-fill-expired', table['garnet-mark'])},")
-        lines.append(f"        caution_border: {token_expr('caution-border', table['saffron-mark'])},")
+        lines.append(f"        caution_border: {token_expr('caution-border', table['tone-saffron-border'])},")
         lines.append(f"        config: ThemeConfig::{const_name},")
         lines.append("    };")
         lines.append("")
@@ -3674,20 +2458,20 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
             "            GlacierAppearance::Light => Self::LIGHT,",
             "            GlacierAppearance::Dark => Self::DARK,",
             "        };",
-            "        if matches!(config.contrast, ContrastPreference::More) {",
-            "            p.ink_3 = p.ink_2;",
-            "            p.line_hair = p.line_control;",
-            "            p.ring_hair = p.line_control;",
-            "        }",
-            "        if matches!(config.cvd, CvdPreference::Plus) {",
-            "            p.lagoon_mark = p.cvd_gain_mark;",
-            "            p.ember_mark = p.cvd_loss_mark;",
-            "            p.ink_3 = p.ink_2;",
-            "            p.line_hair = p.line_control;",
-            "            p.ttl_fill_rest = p.ink;",
-            "            p.ttl_fill_warn = p.ink;",
-            "            p.caution_border = p.saffron_ink;",
-            "        }",
+        ]
+    )
+    for condition, targets in (
+        ("config.cvd, CvdPreference::Plus", CVD_PLUS),
+        ("config.contrast, ContrastPreference::More", HIGH_CONTRAST),
+    ):
+        lines.append(f"        if matches!({condition}) {{")
+        for name, target in targets.items():
+            lines.append(f"            p.{to_snake(name)} = p.{to_snake(target)};")
+        lines.append("        }")
+    lines.extend(
+        [
+            "        p.ttl_fill_rest = p.ttl_nominal;",
+            "        p.ttl_fill_warn = p.ttl_warning;",
             "        p.config = config;",
             "        p",
             "    }",
@@ -3701,7 +2485,7 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
             "    /// `CVD+` Dark palette.",
             "    pub const CVD_PLUS_DARK: Self = Self::resolve(ThemeConfig::CVD_PLUS_DARK);",
             "",
-            "    /// Returns all 33 canonical semantic color tokens in specification order.",
+            "    /// Returns all canonical semantic color tokens in specification order.",
             "    pub const fn semantic_tokens(&self) -> [ColorToken; TOKENS_PER_SCHEME] {",
             "        [",
         ]
@@ -3747,7 +2531,7 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
             "    pub const fn materials(&self) -> MaterialTokens {",
             "        let opaque = self.prefers_opaque_chrome();",
             "        let border = match self.config.contrast {",
-            "            ContrastPreference::More => 1.5,",
+            "            ContrastPreference::More => 2.0,",
             "            ContrastPreference::Standard => 1.0,",
             "        };",
             "        MaterialTokens {",
@@ -3773,31 +2557,13 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
         lines.append(f"    pub {to_snake(name)}: Hsla,")
     lines.extend(
         [
-            "    /// Interactive primary action fill (`glacier` Light, `ink` Dark).",
-            "    pub action: Hsla,",
-            "    /// Foreground over `action` (`on-glacier` Light, `canvas` Dark).",
-            "    pub on_action: Hsla,",
-            "    /// Explicit foreground over `glacier-field` (aliases `on-glacier`).",
-            "    pub on_glacier_field: Hsla,",
-            "    /// HCL syntax block/control keyword ink (`glacier` Light, `#eccde2` mauve Dark).",
-            "    pub hcl_keyword: Hsla,",
-            "    /// Native system accent color (`glacier` Light, `signal-ink` Dark).",
-            "    pub accent_system: Hsla,",
-            "    /// HCL editor deep-linked `focusLine` wash (`signal-wash`).",
-            "    pub focus_line_wash: Hsla,",
-            "    /// Primary CTA foreground (`on-glacier` Light, `canvas` Dark).",
-            "    pub cta_fg: Hsla,",
-            "    /// Foreground over `signal-core` (`ink` Light, `well` Dark).",
-            "    pub on_signal: Hsla,",
-            "    /// Perimeter hairline ring (`line-control` under high contrast).",
-            "    pub ring_hair: Hsla,",
             "    /// TTL meter resting fill (`ink` under `CVD+`).",
             "    pub ttl_fill_rest: Hsla,",
             "    /// TTL meter warning fill (`<= 20s`; `ink` under `CVD+`).",
             "    pub ttl_fill_warn: Hsla,",
             "    /// TTL meter expired fill (Garnet).",
             "    pub ttl_fill_expired: Hsla,",
-            "    /// Caution band border (`saffron-ink` under `CVD+`).",
+            "    /// Caution band border (stable in all modes).",
             "    pub caution_border: Hsla,",
             "    /// Active appearance, contrast, `CVD+`, and transparency configuration.",
             "    pub config: ThemeConfig,",
@@ -3827,15 +2593,6 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
         lines.append(f"            {to_snake(name)}: p.{to_snake(name)}.hsla,")
     lines.extend(
         [
-            "            action: p.action.hsla,",
-            "            on_action: p.on_action.hsla,",
-            "            on_glacier_field: p.on_glacier_field.hsla,",
-            "            hcl_keyword: p.hcl_keyword.hsla,",
-            "            accent_system: p.accent_system.hsla,",
-            "            focus_line_wash: p.focus_line_wash.hsla,",
-            "            cta_fg: p.cta_fg.hsla,",
-            "            on_signal: p.on_signal.hsla,",
-            "            ring_hair: p.ring_hair.hsla,",
             "            ttl_fill_rest: p.ttl_fill_rest.hsla,",
             "            ttl_fill_warn: p.ttl_fill_warn.hsla,",
             "            ttl_fill_expired: p.ttl_fill_expired.hsla,",
@@ -3884,14 +2641,23 @@ def render_desktop(doc: dict[str, Any]) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+def kotlin_mode_value(name: str, glance: bool = False) -> str:
+    def ref(token: str) -> str:
+        return "p" + to_pascal(token) if glance else to_camel(token)
+
+    value = ref(name)
+    if name in CVD_PLUS:
+        value = f"if (isCvdPlus) {ref(CVD_PLUS[name])} else {value}"
+    if name in HIGH_CONTRAST:
+        value = f"if (isHighContrast) {ref(HIGH_CONTRAST[name])} else {value}"
+    return value
+
+
 def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
     sha = doc["source_sha256"]
     light = doc["color"]["light"]
     dark = doc["color"]["dark"]
-    ring = doc["color"]["derived_aliases"]["ring-hair"]
     ambient = doc["color"]["derived_aliases"]["ambient_tints"]
-    aliases = doc["color"]["derived_aliases"]
-    hcl_kw = aliases["hcl-keyword"]
     springs = doc["motion"]["springs"]
     seal = doc["motion"]["seal"]
     easings = doc["motion"]["easings"]
@@ -3909,7 +2675,7 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
         "// Source: design-tokens/tokens.native.json (schema v1.0.0) <- apps/web/src/styles/tokens.css",
         f"// Source SHA-256: {sha}",
         "// Generator: scripts/native-tokens/generate-native-tokens.py",
-        "// Spec: docs/specs/16-native-apple-glacier-design-system.md (SPEC-16)",
+        "// Palette and type scale: SPEC-10. Platform metadata: SPEC-16.",
         "",
         f"package {package}",
         "",
@@ -3933,8 +2699,8 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
         f'    const val SCHEMA_VERSION: String = "{doc["schema_version"]}"',
         f'    const val SOURCE_PALETTE: String = "{doc["source_palette"]}"',
         f'    const val SOURCE_SHA256: String = "{sha}"',
-        "    const val IN_GAMUT_TOKEN_COUNT: Int = 66",
-        "    const val SEMANTIC_TOKEN_COUNT_PER_SCHEME: Int = 33",
+        f"    const val IN_GAMUT_TOKEN_COUNT: Int = {2 * len(TOKEN_ORDER)}",
+        f"    const val SEMANTIC_TOKEN_COUNT_PER_SCHEME: Int = {len(TOKEN_ORDER)}",
         "    const val ALLOW_LIST_COUNT: Int = 0",
         "    const val MAX_GLOW_CLAIMANTS_PER_VIEWPORT: Int = 1",
         "    const val SAFFRON_TTL_WARNING_THRESHOLD_S: Int = 20",
@@ -3947,33 +2713,13 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
         ("light", "GlacierLightColors", light),
         ("dark", "GlacierDarkColors", dark),
     ):
-        action_target = aliases["action"][scheme]
-        on_action_target = aliases["on-action"][scheme]
-        on_gf_target = aliases["on-glacier-field"]
-        accent_sys_target = aliases["accent-system"][scheme]
-        focus_wash_target = aliases["focus-line-wash"]
-        cta_target = aliases["cta-fg"][scheme]
-        onsig_target = aliases["on-signal"][scheme]
-        kw_entry = hcl_kw[scheme]
-        lines.append(f"/** Verified {scheme.capitalize()} scheme ARGB colors (33 canonical in-gamut tokens). */")
+        lines.append(f"/** Verified {scheme.capitalize()} scheme ARGB colors ({len(TOKEN_ORDER)} canonical in-gamut tokens). */")
         lines.append(f"object {obj_name} {{")
         for name in TOKEN_ORDER:
             e = table[name]
             lines.append(
                 f"    val {to_pascal(name)}: Color = Color({kt_argb(e['argb_u32'])}) // {e['srgb_hex']}"
             )
-        lines.append(f"    val Action: Color = {to_pascal(action_target)}")
-        lines.append(f"    val OnAction: Color = {to_pascal(on_action_target)}")
-        lines.append(f"    val OnGlacierField: Color = {to_pascal(on_gf_target)}")
-        lines.append(
-            f"    val HclKeyword: Color = Color({kt_argb(kw_entry['argb_u32'])}) // {kw_entry['srgb_hex']}"
-        )
-        lines.append(f"    val AccentSystem: Color = {to_pascal(accent_sys_target)}")
-        lines.append(f"    val FocusLineWash: Color = {to_pascal(focus_wash_target)}")
-        lines.append(f"    val CtaFg: Color = {to_pascal(cta_target)}")
-        lines.append(f"    val OnSignal: Color = {to_pascal(onsig_target)}")
-        rh = ring[scheme]
-        lines.append(f"    val RingHair: Color = Color({kt_argb(rh['argb_u32'])}) // alpha {rh['alpha']:.2f}")
         for tname in ("dot-grid-ink", "lane-tint-a", "lane-tint-b"):
             te = ambient[scheme][tname]
             lines.append(
@@ -3997,15 +2743,6 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
         lines.append(f"    val {to_camel(name)}: Color,")
     lines.extend(
         [
-            "    val action: Color,",
-            "    val onAction: Color,",
-            "    val onGlacierField: Color,",
-            "    val hclKeyword: Color,",
-            "    val accentSystem: Color,",
-            "    val focusLineWash: Color,",
-            "    val ctaFg: Color,",
-            "    val onSignal: Color,",
-            "    val ringHair: Color,",
             "    val dotGridInk: Color,",
             "    val laneTintA: Color,",
             "    val laneTintB: Color,",
@@ -4029,93 +2766,25 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
             "    isCvdPlus: Boolean = false,",
             "    reduceTransparency: Boolean = false,",
             "): GlacierColorScheme {",
-            "    val boostHair = isHighContrast || isCvdPlus",
-            "    val canvas = if (isDark) GlacierDarkColors.Canvas else GlacierLightColors.Canvas",
-            "    val surface = if (isDark) GlacierDarkColors.Surface else GlacierLightColors.Surface",
-            "    val raised = if (isDark) GlacierDarkColors.Raised else GlacierLightColors.Raised",
-            "    val well = if (isDark) GlacierDarkColors.Well else GlacierLightColors.Well",
-            "    val ink = if (isDark) GlacierDarkColors.Ink else GlacierLightColors.Ink",
-            "    val ink2 = if (isDark) GlacierDarkColors.Ink2 else GlacierLightColors.Ink2",
-            "    val ink3Base = if (isDark) GlacierDarkColors.Ink3 else GlacierLightColors.Ink3",
-            "    val lineHairBase = if (isDark) GlacierDarkColors.LineHair else GlacierLightColors.LineHair",
-            "    val lineControl = if (isDark) GlacierDarkColors.LineControl else GlacierLightColors.LineControl",
-            "    val glacier = if (isDark) GlacierDarkColors.Glacier else GlacierLightColors.Glacier",
-            "    val glacierField = if (isDark) GlacierDarkColors.GlacierField else GlacierLightColors.GlacierField",
-            "    val onGlacier = if (isDark) GlacierDarkColors.OnGlacier else GlacierLightColors.OnGlacier",
-            "    val signalCore = if (isDark) GlacierDarkColors.SignalCore else GlacierLightColors.SignalCore",
-            "    val signalInk = if (isDark) GlacierDarkColors.SignalInk else GlacierLightColors.SignalInk",
-            "    val signalWash = if (isDark) GlacierDarkColors.SignalWash else GlacierLightColors.SignalWash",
-            "    val lagoonInk = if (isDark) GlacierDarkColors.LagoonInk else GlacierLightColors.LagoonInk",
-            "    val lagoonMarkBase = if (isDark) GlacierDarkColors.LagoonMark else GlacierLightColors.LagoonMark",
-            "    val lagoonWash = if (isDark) GlacierDarkColors.LagoonWash else GlacierLightColors.LagoonWash",
-            "    val emberInk = if (isDark) GlacierDarkColors.EmberInk else GlacierLightColors.EmberInk",
-            "    val emberMarkBase = if (isDark) GlacierDarkColors.EmberMark else GlacierLightColors.EmberMark",
-            "    val emberWash = if (isDark) GlacierDarkColors.EmberWash else GlacierLightColors.EmberWash",
-            "    val saffronInk = if (isDark) GlacierDarkColors.SaffronInk else GlacierLightColors.SaffronInk",
-            "    val saffronMark = if (isDark) GlacierDarkColors.SaffronMark else GlacierLightColors.SaffronMark",
-            "    val saffronWash = if (isDark) GlacierDarkColors.SaffronWash else GlacierLightColors.SaffronWash",
-            "    val garnetInk = if (isDark) GlacierDarkColors.GarnetInk else GlacierLightColors.GarnetInk",
-            "    val garnetMark = if (isDark) GlacierDarkColors.GarnetMark else GlacierLightColors.GarnetMark",
-            "    val garnetWash = if (isDark) GlacierDarkColors.GarnetWash else GlacierLightColors.GarnetWash",
-            "    val lilacInk = if (isDark) GlacierDarkColors.LilacInk else GlacierLightColors.LilacInk",
-            "    val lilacMark = if (isDark) GlacierDarkColors.LilacMark else GlacierLightColors.LilacMark",
-            "    val lilacWash = if (isDark) GlacierDarkColors.LilacWash else GlacierLightColors.LilacWash",
-            "    val slateMark = if (isDark) GlacierDarkColors.SlateMark else GlacierLightColors.SlateMark",
-            "    val cvdGainMark = if (isDark) GlacierDarkColors.CvdGainMark else GlacierLightColors.CvdGainMark",
-            "    val cvdLossMark = if (isDark) GlacierDarkColors.CvdLossMark else GlacierLightColors.CvdLossMark",
-            "    val ringHairBase = if (isDark) GlacierDarkColors.RingHair else GlacierLightColors.RingHair",
-            "    return GlacierColorScheme(",
-            "        canvas = canvas,",
-            "        surface = surface,",
-            "        raised = raised,",
-            "        well = well,",
-            "        ink = ink,",
-            "        ink2 = ink2,",
-            "        ink3 = if (boostHair) ink2 else ink3Base,",
-            "        lineHair = if (boostHair) lineControl else lineHairBase,",
-            "        lineControl = lineControl,",
-            "        glacier = glacier,",
-            "        glacierField = glacierField,",
-            "        onGlacier = onGlacier,",
-            "        signalCore = signalCore,",
-            "        signalInk = signalInk,",
-            "        signalWash = signalWash,",
-            "        lagoonInk = lagoonInk,",
-            "        lagoonMark = if (isCvdPlus) cvdGainMark else lagoonMarkBase,",
-            "        lagoonWash = lagoonWash,",
-            "        emberInk = emberInk,",
-            "        emberMark = if (isCvdPlus) cvdLossMark else emberMarkBase,",
-            "        emberWash = emberWash,",
-            "        saffronInk = saffronInk,",
-            "        saffronMark = saffronMark,",
-            "        saffronWash = saffronWash,",
-            "        garnetInk = garnetInk,",
-            "        garnetMark = garnetMark,",
-            "        garnetWash = garnetWash,",
-            "        lilacInk = lilacInk,",
-            "        lilacMark = lilacMark,",
-            "        lilacWash = lilacWash,",
-            "        slateMark = slateMark,",
-            "        cvdGainMark = cvdGainMark,",
-            "        cvdLossMark = cvdLossMark,",
-            "        action = if (isDark) ink else glacier,",
-            "        onAction = if (isDark) canvas else onGlacier,",
-            "        onGlacierField = onGlacier,",
-            "        hclKeyword = if (isDark) GlacierDarkColors.HclKeyword else GlacierLightColors.HclKeyword,",
-            "        accentSystem = if (isDark) signalInk else glacier,",
-            "        focusLineWash = signalWash,",
-            "        ctaFg = if (isDark) canvas else onGlacier,",
-            "        onSignal = if (isDark) well else ink,",
-            "        ringHair = if (isHighContrast) lineControl else ringHairBase,",
+        ]
+    )
+    for name in TOKEN_ORDER:
+        k = to_pascal(name)
+        lines.append(f"    val {to_camel(name)} = if (isDark) GlacierDarkColors.{k} else GlacierLightColors.{k}")
+    lines.append("    return GlacierColorScheme(")
+    for name in TOKEN_ORDER:
+        lines.append(f"        {to_camel(name)} = {kotlin_mode_value(name)},")
+    lines.extend(
+        [
             "        dotGridInk = if (isDark) GlacierDarkColors.DotGridInk else GlacierLightColors.DotGridInk,",
             "        laneTintA = if (isDark) GlacierDarkColors.LaneTintA else GlacierLightColors.LaneTintA,",
             "        laneTintB = if (isDark) GlacierDarkColors.LaneTintB else GlacierLightColors.LaneTintB,",
-            "        ttlFillRest = if (isCvdPlus) ink else glacier,",
-            "        ttlFillWarn = if (isCvdPlus) ink else saffronMark,",
+            "        ttlFillRest = if (isCvdPlus) ink else ttlNominal,",
+            "        ttlFillWarn = if (isCvdPlus) ink else ttlWarning,",
             "        ttlFillExpired = garnetMark,",
-            "        cautionBorder = if (isCvdPlus) saffronInk else saffronMark,",
+            "        cautionBorder = toneSaffronBorder,",
             "        statusGlyphSize = if (isCvdPlus) 20.dp else 16.dp,",
-            "        controlBorder = if (isHighContrast) 1.5.dp else 1.dp,",
+            "        controlBorder = if (isHighContrast) 2.dp else 1.dp,",
             "        forceCategoricalPatterns = isCvdPlus,",
             "        isDark = isDark,",
             "        isHighContrast = isHighContrast,",
@@ -4154,14 +2823,6 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
         lines.append(f"    val {to_camel(name)}: GlacierGlanceColorPair,")
     lines.extend(
         [
-            "    val action: GlacierGlanceColorPair,",
-            "    val onAction: GlacierGlanceColorPair,",
-            "    val onGlacierField: GlacierGlanceColorPair,",
-            "    val hclKeyword: GlacierGlanceColorPair,",
-            "    val accentSystem: GlacierGlanceColorPair,",
-            "    val focusLineWash: GlacierGlanceColorPair,",
-            "    val ctaFg: GlacierGlanceColorPair,",
-            "    val onSignal: GlacierGlanceColorPair,",
             "    val ttlFillRest: GlacierGlanceColorPair,",
             "    val ttlFillWarn: GlacierGlanceColorPair,",
             "    val ttlFillExpired: GlacierGlanceColorPair,",
@@ -4176,7 +2837,6 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
             "            isHighContrast: Boolean = false,",
             "            isCvdPlus: Boolean = false,",
             "        ): GlacierGlancePalette {",
-            "            val boostHair = isHighContrast || isCvdPlus",
         ]
     )
     for name in TOKEN_ORDER:
@@ -4192,30 +2852,13 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
         ]
     )
     for name in TOKEN_ORDER:
-        if name == "ink-3":
-            lines.append("                ink3 = if (boostHair) pInk2 else pInk3,")
-        elif name == "line-hair":
-            lines.append("                lineHair = if (boostHair) pLineControl else pLineHair,")
-        elif name == "lagoon-mark":
-            lines.append("                lagoonMark = if (isCvdPlus) pCvdGainMark else pLagoonMark,")
-        elif name == "ember-mark":
-            lines.append("                emberMark = if (isCvdPlus) pCvdLossMark else pEmberMark,")
-        else:
-            lines.append(f"                {to_camel(name)} = p{to_pascal(name)},")
+        lines.append(f"                {to_camel(name)} = {kotlin_mode_value(name, glance=True)},")
     lines.extend(
         [
-            f"                action = GlacierGlanceColorPair(GlacierLightColors.Glacier, GlacierDarkColors.Ink, {kt_argb(light['glacier']['argb_u32'])}, {kt_argb(dark['ink']['argb_u32'])}),",
-            f"                onAction = GlacierGlanceColorPair(GlacierLightColors.OnGlacier, GlacierDarkColors.Canvas, {kt_argb(light['on-glacier']['argb_u32'])}, {kt_argb(dark['canvas']['argb_u32'])}),",
-            f"                onGlacierField = GlacierGlanceColorPair(GlacierLightColors.OnGlacier, GlacierDarkColors.OnGlacier, {kt_argb(light['on-glacier']['argb_u32'])}, {kt_argb(dark['on-glacier']['argb_u32'])}),",
-            f"                hclKeyword = GlacierGlanceColorPair(GlacierLightColors.HclKeyword, GlacierDarkColors.HclKeyword, {kt_argb(hcl_kw['light']['argb_u32'])}, {kt_argb(hcl_kw['dark']['argb_u32'])}),",
-            f"                accentSystem = GlacierGlanceColorPair(GlacierLightColors.Glacier, GlacierDarkColors.SignalInk, {kt_argb(light['glacier']['argb_u32'])}, {kt_argb(dark['signal-ink']['argb_u32'])}),",
-            f"                focusLineWash = GlacierGlanceColorPair(GlacierLightColors.SignalWash, GlacierDarkColors.SignalWash, {kt_argb(light['signal-wash']['argb_u32'])}, {kt_argb(dark['signal-wash']['argb_u32'])}),",
-            f"                ctaFg = GlacierGlanceColorPair(GlacierLightColors.OnGlacier, GlacierDarkColors.Canvas, {kt_argb(light['on-glacier']['argb_u32'])}, {kt_argb(dark['canvas']['argb_u32'])}),",
-            f"                onSignal = GlacierGlanceColorPair(GlacierLightColors.Ink, GlacierDarkColors.Well, {kt_argb(light['ink']['argb_u32'])}, {kt_argb(dark['well']['argb_u32'])}),",
-            "                ttlFillRest = if (isCvdPlus) pInk else pGlacier,",
-            "                ttlFillWarn = if (isCvdPlus) pInk else pSaffronMark,",
+            "                ttlFillRest = if (isCvdPlus) pInk else pTtlNominal,",
+            "                ttlFillWarn = if (isCvdPlus) pInk else pTtlWarning,",
             "                ttlFillExpired = pGarnetMark,",
-            "                cautionBorder = if (isCvdPlus) pSaffronInk else pSaffronMark,",
+            "                cautionBorder = pToneSaffronBorder,",
             "            )",
             "        }",
             "    }",
@@ -4319,15 +2962,16 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
     )
     for role in doc["typography"]["roles"]:
         fam = {"display": "displayFamily", "sans": "sansFamily", "mono": "monoFamily"}[role["voice"]]
-        wt = "FontWeight.Medium" if role["weight"] == 500 else "FontWeight.Normal"
+        wt = f"FontWeight({role['weight']})"
+        style = "fontStyle = androidx.compose.ui.text.font.FontStyle.Italic, " if role.get("italic") else ""
         feat = '"tnum, lnum"' if role["tabular_nums"] else "null"
         sz, lh = role["android_sp"]
-        tr = role["tracking_em"]
+        tr = role["mobile_tracking_em"]
         lines.append(
             f"        {to_camel(role['key'])} = TextStyle("
-            f"fontFamily = {fam}, fontWeight = {wt}, "
+            f"fontFamily = {fam}, fontWeight = {wt}, {style}"
             f"fontSize = {sz:g}.sp, lineHeight = {lh:g}.sp, "
-            f"letterSpacing = {tr:g}.em, fontFeatureSettings = {feat}),"
+            f"letterSpacing = ({tr:g}).em, fontFeatureSettings = {feat}),"
         )
     lines.extend(
         [
@@ -4372,7 +3016,7 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
             "object GlacierRadius {",
         ]
     )
-    for key in ("sheet", "chip", "badge", "input", "web_card", "card", "watch_card", "panel", "pill"):
+    for key in radius:
         val = float(radius[key])
         lines.append(f"    val {to_pascal(key)}: Dp = {val:g}.dp")
     lines.extend(
@@ -4434,6 +3078,49 @@ def render_android_kotlin(doc: dict[str, Any], package: str) -> str:
 
 def render_android(doc: dict[str, Any], package: str = DEFAULT_ANDROID_PACKAGE) -> dict[str, str]:
     return {"GlacierTokens.generated.kt": render_android_kotlin(doc, package)}
+
+
+# ---------------------------------------------------------------------------
+# Small runtime mirrors for targets without the full native palette.
+# ---------------------------------------------------------------------------
+
+
+def render_ambient_swift(doc: dict[str, Any]) -> str:
+    """WidgetKit and watchOS share Swift models without linking the app package."""
+    names = (
+        "canvas", "surface", "raised", "well", "ink", "ink-2", "ink-3", "line-hair", "line-control",
+        "glacier", "glacier-field", "action", "on-action", "hcl-keyword", "signal-core", "signal-ink",
+        "signal-wash", "lagoon-ink", "lagoon-mark", "saffron-ink", "saffron-mark", "garnet-ink",
+        "garnet-mark", "garnet-wash",
+    )
+    lines = ["// Generated by generate-native-tokens.py. Do not edit.", "import SwiftUI", "",
+             "extension HpmAmbientColors {"]
+    for scheme in ("light", "dark"):
+        for name in names:
+            red, green, blue = doc["color"][scheme][name]["srgb_float"]
+            lines.append(f"    public static let {scheme}{to_pascal(name)} = "
+                         f"Color(red: {red:.4f}, green: {green:.4f}, blue: {blue:.4f})")
+    return "\n".join([*lines, "}", ""])
+
+
+def render_web_typescript(doc: dict[str, Any]) -> str:
+    """Maintain the existing numeric token export for non-CSS consumers."""
+    lines = [
+        "// Generated by generate-native-tokens.py from tokens.css. Do not edit.",
+        'import type { ColorScheme, OklchTuple } from "./tokens";', "",
+        "export const GLACIER_OKLCH_TOKENS = {",
+    ]
+    for scheme in ("light", "dark"):
+        lines.append(f"  {scheme}: {{")
+        for name in TOKEN_ORDER:
+            l, c, h = doc["color"][scheme][name]["oklch"]
+            lines.append(f'    "{name}": {{ l: {l:g}, c: {c:g}, h: {h:g} }},')
+        lines.append("  },")
+    lines.extend([
+        "} as const satisfies Record<ColorScheme, Record<string, OklchTuple>>;", "",
+        "export type GlacierTokenName = keyof typeof GLACIER_OKLCH_TOKENS.light;", "",
+    ])
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -4502,7 +3189,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--all",
         action="store_true",
-        help="Write generated outputs into design-tokens/generated/{apple,desktop,android}/.",
+        help="Update staging outputs and all three native app token directories.",
     )
     parser.add_argument(
         "--out-apple",
@@ -4556,7 +3243,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.write_json:
         try:
             doc = build_tokens_document(css_path)
-        except ValueError as exc:
+        except (KeyError, ValueError, IndexError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
         tokens_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4573,7 +3260,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: Invalid JSON in {tokens_path}: {exc}", file=sys.stderr)
         return 1
 
-    errors = validate_tokens_document(doc, css_path)
+    try:
+        errors = validate_tokens_document(doc, css_path)
+    except (KeyError, ValueError, IndexError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     if errors:
         print("NATIVE TOKEN VALIDATION FAILED (0 drift required):", file=sys.stderr)
         for err in errors:
@@ -4586,49 +3277,36 @@ def main(argv: list[str] | None = None) -> int:
     desktop_files = render_desktop(doc)
     android_files = render_android(doc, package=args.android_package)
 
+    platforms = {"apple": apple_files, "desktop": desktop_files, "android": android_files}
+    outputs = {staging / platform: files for platform, files in platforms.items()}
+    outputs.update({root / APP_TARGETS[platform]: files for platform, files in platforms.items()})
+    outputs[root / "apps/apple/Shared"] = {"HpmAmbientColors.generated.swift": render_ambient_swift(doc)}
+    outputs[root / "apps/web/src/styles"] = {"palette.generated.ts": render_web_typescript(doc)}
+
     if args.check:
-        diffs: list[str] = []
-        has_explicit = bool(args.out_apple or args.out_desktop or args.out_android)
-        if not has_explicit:
-            diffs.extend(check_tree(staging / "apple", apple_files, check_xcassets_extras=True))
-            diffs.extend(check_tree(staging / "desktop", desktop_files))
-            diffs.extend(check_tree(staging / "android", android_files))
-        else:
-            if args.out_apple:
-                diffs.extend(check_tree(args.out_apple, apple_files, check_xcassets_extras=True))
-            if args.out_desktop:
-                diffs.extend(check_tree(args.out_desktop, desktop_files))
-            if args.out_android:
-                diffs.extend(check_tree(args.out_android, android_files))
+        explicit = {out: platforms[k] for k, out in (
+            ("apple", args.out_apple), ("desktop", args.out_desktop), ("android", args.out_android)
+        ) if out}
+        targets = explicit or outputs
+        diffs = []
+        for directory, files in targets.items():
+            diffs.extend(check_tree(directory, files, check_xcassets_extras="Colors.xcassets/Contents.json" in files))
         if diffs:
             print("GENERATED TOKEN DRIFT DETECTED:", file=sys.stderr)
             for d in diffs:
                 print(f"  - {d}", file=sys.stderr)
             return 1
-        total_files = (
-            (len(apple_files) + len(desktop_files) + len(android_files))
-            if not has_explicit
-            else (
-                (len(apple_files) if args.out_apple else 0)
-                + (len(desktop_files) if args.out_desktop else 0)
-                + (len(android_files) if args.out_android else 0)
-            )
-        )
+        total_files = sum(map(len, targets.values()))
         print(
             f"OK: tokens.native.json v{SCHEMA_VERSION} verified against {DEFAULT_SOURCE_PALETTE} "
-            f"(66/66 sRGB in-gamut tokens, 0.0000 drift, P3 boost + HC + CVD+ + springs/haptics/16+1 symbols, "
+            f"({2 * len(TOKEN_ORDER)} sRGB in-gamut tokens, 0.0000 drift, P3 + HC + CVD+ + springs/haptics/16+1 symbols, "
             f"{total_files} generated files matched byte-for-byte)."
         )
         return 0
 
     if args.all:
-        n_a = write_tree(staging / "apple", apple_files)
-        n_d = write_tree(staging / "desktop", desktop_files)
-        n_k = write_tree(staging / "android", android_files)
-        print(
-            f"WROTE staging outputs under {staging}: "
-            f"apple={n_a} files, desktop={n_d} files, android={n_k} files."
-        )
+        count = sum(write_tree(directory, files) for directory, files in outputs.items())
+        print(f"WROTE {count} generated files including staging, app targets and runtime mirrors.")
 
     if args.out_apple:
         n = write_tree(args.out_apple, apple_files)
