@@ -13,40 +13,45 @@ export function Selection({ option, sample }: Specimen) {
       <div className="fd-frame fd-narrow fd-stack fd-selection" data-option={option}>
         <h1 className="studio-type-page">Plan evidence</h1>
         <div className="fd-split fd-bar">
-          <div role="tablist" aria-label="Evidence view">
-            {views.map((label, i) => (
-              <button key={label} role="tab" id={`${id}-tab${i}`} aria-selected={selected === i}
-                aria-controls={`${id}-view${i}`} tabIndex={selected === i ? 0 : -1}
-                onClick={() => select(i)} onKeyDown={(event) => {
-                  const next = new Map([
-                    ["ArrowRight", (i + 1) % views.length], ["ArrowLeft", (i + views.length - 1) % views.length],
-                    ["Home", 0], ["End", views.length - 1],
-                  ]).get(event.key);
-                  if (next === undefined) return;
-                  event.preventDefault();
-                  select(next);
-                  document.getElementById(`${id}-tab${next}`)?.focus();
-                }}>
-                {option === "C" && <span className="studio-type-hash" aria-hidden="true">0{i + 1}</span>}
-                {label}
-              </button>
-            ))}
+          <div className="fd-copy">
+            <span className="studio-type-control" id={id + "-view"}>Evidence view</span>
+            <div role="tablist" aria-labelledby={id + "-view"}>
+              {views.map((label, i) => (
+                <button key={label} role="tab" id={`${id}-tab${i}`} aria-selected={selected === i}
+                  aria-controls={`${id}-view${i}`} tabIndex={selected === i ? 0 : -1}
+                  onClick={() => select(i)} onKeyDown={(event) => {
+                    const next = new Map([
+                      ["ArrowRight", (i + 1) % views.length], ["ArrowLeft", (i + views.length - 1) % views.length],
+                      ["Home", 0], ["End", views.length - 1],
+                    ]).get(event.key);
+                    if (next === undefined) return;
+                    event.preventDefault();
+                    select(next);
+                    document.getElementById(`${id}-tab${next}`)?.focus();
+                  }}>
+                  {option === "C" && <span className="studio-type-hash" aria-hidden="true">0{i + 1}</span>}
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
-          <fieldset>
-            <legend className="sr-only">Exit basis</legend>
-            {["Solo", "Joint"].map((name, i) => (
-              <label key={name}>
-                <input type="radio" name={id} value={name} checked={solo === (i === 0)} onChange={() => setSolo(i === 0)} />
-                {name}
-              </label>
-            ))}
+          <fieldset className="fd-copy">
+            <legend className="studio-type-control">Exit basis</legend>
+            <div className="fd-basis">
+              {["Solo", "Joint"].map((name, i) => (
+                <label key={name}>
+                  <input type="radio" name={id} value={name} checked={solo === (i === 0)} onChange={() => setSolo(i === 0)} />
+                  {name}{i === 1 && <span className="studio-type-label">Estimate</span>}
+                </label>
+              ))}
+            </div>
           </fieldset>
         </div>
         {views.map((label, i) => (
           <div key={label} role="tabpanel" hidden={selected !== i} tabIndex={0} id={`${id}-view${i}`} aria-labelledby={`${id}-tab${i}`}>
             {i === 0 && (
               <div className="fd-copy">
-                <h2 className="studio-type-section">{solo ? "Solo" : "Joint"} exit</h2>
+                <h2 className="studio-type-section">{solo ? "Solo exit" : "Joint exit estimate"}</h2>
                 <Amount raw={solo ? sample.solo : sample.joint} large />
               </div>
             )}

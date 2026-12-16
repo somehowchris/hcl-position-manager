@@ -1,5 +1,5 @@
 import { useId, useMemo, useState } from "react";
-import { Action, Block, Brand, Icon, Ledger, Lock, Mark, type Option, type Specimen } from "./shared";
+import { Action, Block, Brand, Icon, Ledger, Lock, type Option, type Specimen } from "./shared";
 import "./print.css";
 
 // Broken elliptical strata, printed with a repeatable distribution of fine and coarse dots.
@@ -57,13 +57,24 @@ function Horizon() {
 }
 
 function Ridge() {
+  const grain = useId();
+  const ridge = "M0 64 112 37 192 56 265 34 305 36 380 7 461 46 484 40 600 71 720 84 848 58 938 31 973 43 1090 4 1132 28 1188 21 1302 66 1440 42V112H0Z";
   return (
-    <div data-studio-art="" className="fd-ridge">
-      <Mark />
-      <svg viewBox="0 0 1440 112" preserveAspectRatio="none" aria-hidden="true">
-        <path d="M0 70 112 40 192 59 265 35 305 38 380 7 461 46 484 40 600 78 736 84 848 58 938 31 973 43 1090 4 1132 28 1188 21 1302 66 1440 42V112H0Z" fill="var(--art-sand)" />
-        <path d="M0 76 180 88 278 65 338 49 380 7 337 74 490 69 629 96 772 88 826 77 910 68 1090 4 1018 62 1166 50 1275 79 1440 67V112H0Z" fill="var(--canvas)" />
+    <div data-studio-art="" className="fd-ridge" aria-hidden="true">
+      <svg viewBox="0 0 1440 112" preserveAspectRatio="none">
+        <defs>
+          <pattern id={grain} width="29" height="16" patternUnits="userSpaceOnUse" patternTransform="rotate(-32)">
+            <path d="M0 1h11m4 0h8M5 5h14m4 0h6M0 9h5m6 0h15M3 13h8m8 0h5"
+              stroke="var(--field)" strokeWidth="1.4" strokeDasharray="1 2 4 1" />
+          </pattern>
+        </defs>
+        <path d={ridge} fill="var(--art-sand)" />
+        <path d={ridge} fill={`url(#${grain})`} opacity=".65" />
+        <path d="M0 70 192 56 311 51 380 7 337 74 490 69 720 92 910 68 1090 4 1018 62 1166 50 1275 79 1440 67V112H0Z"
+          fill="var(--canvas)" />
+        <path d="M192 56 304 48 380 7 287 61ZM1090 4 1166 50 1302 66 1150 41Z" fill="var(--field)" />
       </svg>
+      <span className="fd-waymark" />
     </div>
   );
 }
@@ -89,7 +100,7 @@ export function BrandArt({ option, sample }: Specimen) {
   const [open, setOpen] = useState(false);
   const details = useId();
   return (
-    <div className="fd">
+    <div className="fd fd-art" data-option={option}>
       <header className="studio-field fd-mast fd-split"><Brand /><Lock /></header>
       <main>
         <div className="studio-field">
@@ -104,7 +115,7 @@ export function BrandArt({ option, sample }: Specimen) {
         </div>
         <div className="fd-frame fd-narrow fd-stack fd-art-ledger">
           <div className="fd-split"><h2 className="studio-type-section">Demo portfolio</h2><Block sample={sample} /></div>
-          <Ledger sample={sample} />
+          <Ledger sample={sample} netFirst={option === "A"} />
           <div hidden={!open} id={details}><Ledger sample={sample} costs /></div>
         </div>
       </main>

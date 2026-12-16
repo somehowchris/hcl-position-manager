@@ -47,19 +47,26 @@ export function Recovery({ option, sample }: Specimen) {
         <div className="fd-frame fd-repair">
           <section className="fd-stack">
             <div className="fd-copy" role="status">
-              <span className="fd-row studio-type-code"><StatusGlyph state="failed" decorative />HTTP {status}</span>
-              <h1 className={option === "B" ? "studio-type-section" : "studio-type-page"}>
+              <span className="fd-row studio-type-code"><StatusGlyph state="failed" decorative />HTTP {status} · {offline ? "Offline" : "Service reachable"}</span>
+              <h1 className="studio-type-page">
                 {offline ? "Local service unavailable" : "Session authentication required"}
               </h1>
               <p className="fd-muted">
                 {offline ? "Start the HPM backend in a local terminal, then retry the connection." :
-                  "The backend is reachable. Renew your session in the local app, then retry."}
+                  "Renew the session in the local terminals for the API and web app. Restart both with the same fresh HPM_SESSION_TOKEN, then retry."}
               </p>
             </div>
             {offline && <Command />}
+            {option !== "C" && (
+              <div className="fd-copy fd-observation">
+                <div className="fd-split"><strong>Last snapshot · Read only</strong><Block sample={sample} /></div>
+                <p className="studio-type-code">{formatUtcTimestamp(sample.observed)}</p>
+                <p className="fd-muted">Current values are unknown. Refresh after reconnecting.</p>
+              </div>
+            )}
             <div className="fd-split">
               <Action onClick={() => retry((n) => n + 1)}><Icon name="retry" />Retry {offline ? "connection" : "session"}</Action>
-              <Lock>Export locked</Lock>
+              <Lock />
             </div>
             <p role="status">{tries > 0 && `Demo retry ${tries} · HTTP ${status} · ${offline ? "Service still unavailable." : "Session still required."}`}</p>
           </section>

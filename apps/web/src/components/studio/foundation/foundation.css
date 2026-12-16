@@ -13,7 +13,7 @@
   :is(button, select, summary, input[type="checkbox"], input[type="radio"]) { cursor: pointer; }
   :is(button, a, input, select, summary, [tabindex]) { scroll-margin: 1rem; }
   :is(button, select, summary):focus-visible { position: relative; z-index: 1; }
-  :is(button, a, input, select) { min-width: 0; }
+  :is(button, a, input, select) { min-width: 0; max-width: 100%; }
   svg { flex: none; }
   strong { font-weight: 600; }
   :is(code, kbd) { font-family: var(--font-mono); }
@@ -35,9 +35,10 @@
     padding: .5rem;
     min-height: 2.5rem;
   }
-  button:disabled { cursor: not-allowed; }
+  button:disabled { cursor: not-allowed; opacity: 1; }
+  :is(.fd-copy, .fd-stack, .fd-split, .fd-row) > * { min-inline-size: 0; }
   :is(button, a, summary):hover:not(:disabled) { text-decoration: underline; text-underline-offset: .2em; }
-  bdi { white-space: nowrap; }
+  bdi { overflow-wrap: normal; }
   bdi span { letter-spacing: .01em; }
 }
 
@@ -47,6 +48,7 @@
   gap: .5rem;
   align-items: center;
 }
+.fd-lock, .fd-block, .fd-ledger dt { flex-wrap: nowrap; }
 .fd-split { justify-content: space-between; gap: 1rem; }
 .fd-brand { display: inline-flex; font: 650 1.25rem/1 var(--font-sans); letter-spacing: -.05em; color: var(--brand); }
 .studio-field .fd-brand { color: var(--field-ink); }
@@ -66,7 +68,7 @@
 }
 .fd-narrow { max-width: 44rem; }
 .fd-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem; align-content: start; }
-.fd-copy { display: grid; gap: .5rem; }
+.fd-copy { display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; }
 .fd-muted { color: var(--ink-2); }
 .fd-rule { border-top: var(--fd-rule); padding-top: 1rem; }
 .fd-action {
@@ -91,6 +93,7 @@
   &:is([data-action="primary"], [data-action="secondary"]):active:not(:disabled) {
     box-shadow: inset 0 0 0 2px currentColor;
   }
+  &[aria-expanded="true"] > svg:last-child { transform: rotate(180deg); }
   &:disabled { background: var(--well); color: var(--ink-3); border-color: var(--hairline); }
 }
 .fd .studio-field {
@@ -102,7 +105,7 @@
 .fd-ledger {
   > div { min-height: var(--studio-row-height); border-top: var(--fd-rule); gap: .25rem 1rem; padding-block: .375rem; }
   dd { margin-inline-start: auto; text-align: right; }
-  [data-swatch] { width: .875rem; height: .875rem; }
+  [data-swatch] { flex: none; width: .875rem; height: .875rem; }
   [data-swatch="mark"] { background: radial-gradient(var(--ink-2) 1px, transparent 1px) 0 0 / 4px 4px; }
   [data-swatch="exit"] { background: var(--gain-mark); }
   [data-swatch="cost"] { background: repeating-linear-gradient(135deg, var(--loss-mark) 0 2px, transparent 2px 4px); }
@@ -127,10 +130,28 @@
   &[open] { animation: fd-enter var(--studio-motion-enter) var(--studio-ease-enter); }
 }
 @keyframes fd-enter { from { transform: translateY(-.5rem); } }
+/* Container units track enlarged text as well as narrow viewports. */
+.fd { container-type: inline-size; }
+@container (width < 21rem) {
+  .fd .fd-action[data-action] { padding-inline: .5rem; flex-wrap: nowrap; }
+  .fd .fd-mast { padding-block: .625rem; }
+  .fd .fd-frame { padding-block: 1rem; }
+}
+@media (width < 24rem) {
+  .fd .studio-type-figure-xl { font-size: 2rem; line-height: 2.25rem; }
+  .fd-context { padding-left: .625rem; margin-left: 0; }
+}
 @media (pointer: coarse) {
   .fd :is(button, a, select, summary, input[type="text"]) { min-height: 2.75rem; }
 }
 @media (forced-colors: active) {
+  /* The outer Compare page has its own inverted identity toggle. Keep
+     this local to Foundation stories, including when labels are hidden. */
+  [data-studio-theme] .studio-compare:has(iframe[src*="studio-foundation-"]) > header button {
+    color: ButtonText;
+    background: ButtonFace;
+    border: 2px solid ButtonBorder;
+  }
   .fd :is(button, select, input) { border: 2px solid ButtonBorder; }
   .fd :is([aria-current="page"], [aria-selected="true"], [aria-pressed="true"]) {
     border-color: Highlight;

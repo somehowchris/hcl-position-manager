@@ -66,7 +66,7 @@ export function Brand() {
 }
 
 export function Lock({ children = "Demo · Export locked" }: { children?: ReactNode }) {
-  return <span className="fd-row studio-type-label"><Icon name="lock" />{children}</span>;
+  return <span className="fd-row fd-lock studio-type-label"><Icon name="lock" />{children}</span>;
 }
 
 export function Paper({ children, context, tools }: { children: ReactNode; context: string; tools?: ReactNode }) {
@@ -90,7 +90,7 @@ export function Action({ kind = "primary", className = "", ...props }: ButtonHTM
 export function Block({ sample }: Pick<Specimen, "sample">) {
   const { locale } = usePreferences();
   return (
-    <span className="fd-row studio-type-code">
+    <span className="fd-row fd-block studio-type-code">
       <Icon name="pin" />Base #{formatInteger(sample.block.number, locale)}
     </span>
   );
@@ -101,12 +101,12 @@ export function Amount({ raw, large = false, debit = false }: { raw: string; lar
   const value = formatDecimalString(scaleRawToDecimalString(debit ? "-" + raw : raw, 6), { locale });
   return (
     <bdi dir="ltr" data-ui-number className={large ? "studio-type-figure-xl" : undefined}>
-      {value} <span className="studio-type-label">USDC</span>
+      {value} <span className={large ? "studio-type-title" : "studio-type-label"}>USDC</span>
     </bdi>
   );
 }
 
-export function Ledger({ sample, costs = false }: Pick<Specimen, "sample"> & { costs?: boolean }) {
+export function Ledger({ sample, costs = false, netFirst = false }: Pick<Specimen, "sample"> & { costs?: boolean; netFirst?: boolean }) {
   const rows = costs ? [
     ["Slippage", sample.slippage, "cost"],
     ["Protocol fees", sample.fees, "cost"],
@@ -118,7 +118,7 @@ export function Ledger({ sample, costs = false }: Pick<Specimen, "sample"> & { c
   ] as const;
   return (
     <dl className="fd-ledger studio-type-table">
-      {rows.map(([label, raw, mark]) => (
+      {(netFirst && !costs ? [rows[2], rows[0], rows[1]] : rows).map(([label, raw, mark]) => (
         <div key={label} className="fd-split">
           <dt className="fd-row"><span data-swatch={mark} aria-hidden="true" />{label}</dt>
           <dd><Amount raw={raw} debit={mark === "cost"} /></dd>

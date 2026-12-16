@@ -19,11 +19,15 @@ const states = [
 ] as const satisfies readonly [StatusGlyphState, string, MessageKey, string][];
 
 export function Status({ option }: Specimen) {
-  const { t } = usePreferences();
+  const { t, locale } = usePreferences();
   const [index, setIndex] = useState(1);
   const [running, setRunning] = useState(true);
   const execution = useGlowClaim(useId(), "live-node", option === "C" && running);
-  const observation = useGlowClaim(useId(), "now-marker", option === "C");
+  function label(state: StatusGlyphState, key: MessageKey) {
+    if (state === "live") return locale === "de-CH" ? "Demo läuft" : "Demo running";
+    if (state === "awaiting-approval") return locale === "de-CH" ? "Pausiert" : "Paused";
+    return t(key);
+  }
   const examples = states.map((item) => !running && item[0] === "live"
     ? ["awaiting-approval", "slate", "status.awaitingApproval", "Resume the paused simulation to continue."] as const
     : item);
@@ -34,26 +38,27 @@ export function Status({ option }: Specimen) {
         <h1 className="studio-type-page">Simulation states</h1>
         <div className="fd-states" role="group" aria-label="Example states">
           {examples.map(([state, tone, key], i) => (
-            <button key={state} type="button" aria-pressed={i === index} onClick={() => setIndex(i)}>
+            <button key={states[i]![0]} type="button" aria-pressed={i === index} onClick={() => setIndex(i)}>
               <span className="fd-row studio-type-label" data-glow={state === "live" && execution.isGlowing}
                 style={{
-                  color: `var(--tone-${tone}-fg)`,
+                  color: option === "A" && i === index ? "var(--ink)" : `var(--tone-${tone}-fg)`,
                   borderColor: `var(--tone-${tone}-border)`,
                   background: option === "B" ? `var(--tone-${tone}-bg)` : undefined,
                 }}>
-                <StatusGlyph state={state} decorative />{state === "awaiting-approval" ? "Paused" : t(key)}
+                <StatusGlyph state={state} decorative />{label(state, key)}
               </span>
             </button>
           ))}
         </div>
         <div className="fd-copy" aria-live="polite">
-          <h2 className="studio-type-section">{current[0] === "awaiting-approval" ? "Paused" : t(current[2])}</h2>
+          <h2 className="studio-type-section">{label(current[0], current[2])}</h2>
           <p>{current[3]}</p>
         </div>
         {option === "C" && (
           <div className="fd-split fd-rule">
-            <span className="fd-row" data-glow={observation.isGlowing}>
-              <StatusGlyph state="live" decorative />Live observation
+            <span className="fd-row" role="status">
+              <StatusGlyph state={running ? "simulated" : "awaiting-approval"} decorative />
+              {running ? "Demo running" : "Demo paused"} · Recorded data
             </span>
             <Action kind="secondary" onClick={() => setRunning(!running)}>
               {running ? "Pause" : "Resume"} simulation

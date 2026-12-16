@@ -10,7 +10,7 @@ export function Typography({ option, sample }: Specimen) {
       <div className="fd-frame fd-type" data-option={option}>
         <div className="fd-stack">
           <h1 className="studio-type-verdict">
-            Your plan is ready {option === "C" ? <em className="studio-type-editorial">for review.</em> : "for review."}
+            Your plan is ready {option === "C" ? <strong>for review.</strong> : "for review."}
           </h1>
           <p className="studio-type-prose fd-muted">
             The Solo exit includes gas, slippage and protocol fees. Check the costs before you continue.

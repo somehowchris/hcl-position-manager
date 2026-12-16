@@ -4,6 +4,7 @@ import "./controls.css";
 
 export function Actions({ option, sample }: Specimen) {
   const title = useId();
+  const reason = useId();
   const review = useRef<HTMLDialogElement>(null);
   const [costs, setCosts] = useState(false);
   function inspect(showCosts: boolean) {
@@ -37,18 +38,18 @@ export function Actions({ option, sample }: Specimen) {
   return (
     <Paper context="Plan">
       <div className="fd-frame fd-narrow fd-stack fd-actions" data-option={option}>
-        <div className="fd-stack">
+        <div className="fd-split">
           <h1 className="studio-type-page">Review your plan</h1>
-          <div className="fd-split"><Block sample={sample} />{tools}</div>
+          <Block sample={sample} />
         </div>
-        <section className="studio-field fd-stack">
-          <h2 className="studio-type-section">Check the exit before you continue.</h2>
+        <section className="studio-field fd-stack" aria-label="Review actions on cobalt">
+          <h2 className="studio-type-section">Check your Solo exit after costs.</h2>
           {tools}
         </section>
-        <div className="fd-split fd-rule">
-          <p className="fd-muted">Export requires a verified plan outside the demo.</p>
-          <Action disabled><Icon name="lock" />Export</Action>
-        </div>
+        <section className="fd-export" aria-label="Export on paper">
+          <Action disabled aria-describedby={reason}><Icon name="lock" />Export</Action>
+          <p className="fd-muted" id={reason}>Demo locked. Export requires a verified plan outside the demo.</p>
+        </section>
         <dialog ref={review} className="studio-e2 fd-overlay" aria-labelledby={title}>
           <div className="fd-stack">
             <div className="fd-split">
