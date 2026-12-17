@@ -1,0 +1,87 @@
+.ex .ex-brief { padding-block: 2rem; }
+.ex .ex-brief h2 { font-size: clamp(1.625rem, 3vw, 2.25rem); line-height: 1.15; letter-spacing: -.032em; font-weight: 500; margin-bottom: .625rem; }
+.ex .ex-brief .ex-cap { display: block; margin-bottom: 1rem; }
+.ex .ex-brief .ex-ledger { display: flex; flex-wrap: wrap; gap: 1rem 3rem; }
+.ex .ex-brief .ex-ledger > div { border-top: var(--rule-ex); flex: 1 0 auto; }
+.ex .ex-brief .ex-ledger dd { font-size: 1rem; font-weight: 500; }
+.ex .ex-pearls { display: flex; padding: 2rem 0; border-bottom: var(--rule-ex); }
+.ex .ex-pearls li { flex: 1; position: relative; }
+.ex .ex-pearls li:not(:last-child)::before {
+  content: ""; position: absolute; top: 1.125rem; left: 1.125rem; height: 1px; width: 100%; background: var(--line-control);
+}
+.ex .ex-pearls li[data-done=true]::before { background: var(--brand); }
+.ex .ex-pearl {
+  display: grid; place-items: center; position: relative; width: 2.25rem; height: 2.25rem; margin-bottom: .875rem;
+  border: var(--edge); border-radius: 100%; background: var(--surface); font: 500 .8125rem/1 var(--font-mono);
+}
+.ex .ex-pearls li[aria-current] .ex-pearl { background: var(--field); color: var(--field-ink); border-color: var(--brand); }
+.ex .ex-pearls li[data-done=true] .ex-pearl { color: var(--brand); border-color: var(--brand); }
+.ex .ex-pearls strong { font-size: 1rem; }
+.ex .ex-pearls li[aria-current] strong { color: var(--brand); }
+.ex .ex-pearls p { color: var(--ink-2); margin-top: .25rem; }
+.ex .ex-saga[data-design=B] { display: grid; grid-template-columns: 32% 1fr; gap: 2rem; }
+.ex .ex-saga[data-design=B] .ex-pearls { flex-direction: column; gap: 1.5rem; }
+.ex .ex-saga[data-design=B] .ex-pearls li { display: flex; gap: 1rem; }
+.ex .ex-saga[data-design=B] .ex-pearls li::before { height: calc(100% + 1.5rem); width: 1px; }
+.ex .ex-saga[data-design=C] .ex-pearls { padding: 1rem 0; border-top: var(--rule-ex); }
+.ex .ex-saga[data-design=C] .ex-pearls p, .ex .ex-saga[data-design=C] .ex-pearls .ex-pearl,
+.ex .ex-saga[data-design=C] .ex-pearls li::before { display: none; }
+.ex .ex-saga[data-design=C] .ex-pearls strong { display: block; font-size: .875rem; }
+.ex .ex-saga[data-design=C], .ex .ex-withdrawal[data-design=C] { max-width: 56rem; margin: 1.5rem auto; }
+.ex .ex-saga[data-design=C] .ex-field, .ex .ex-withdrawal[data-design=C] .ex-brief { border-left: .375rem solid var(--brand); padding: 1.5rem; background: var(--surface); color: var(--ink); }
+.ex .ex-saga[data-design=C] .ex-cap { color: var(--brand); }
+.ex .ex-withdrawal li { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); align-items: center; gap: .75rem; padding: 1rem 0; border-bottom: var(--rule-ex); }
+.ex .ex-withdrawal li[aria-current] { border-color: var(--brand); }
+.ex .ex-withdrawal h3 { font-size: 1.25rem; margin-top: .5rem; }
+.ex .ex-withdrawal[data-design=A] ol { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 1.5rem; margin-top: 2rem; }
+.ex .ex-withdrawal[data-design=A] li { display: flex; align-items: start; flex-direction: column; padding: 1.5rem 0; border-top: var(--edge); position: relative; }
+.ex .ex-withdrawal[data-design=A] li::before { content: ""; width: .625rem; height: .625rem; position: absolute; top: -.375rem; border-radius: 100%; background: var(--brand); }
+.ex .ex-withdrawal[data-design=A] li[aria-current] { border-top: 3px solid var(--brand); padding-top: calc(1.5rem - 2px); }
+.ex .ex-withdrawal[data-design=A] h3 { font-size: 1.75rem; line-height: 2rem; letter-spacing: -.03em; }
+.ex .ex-chain { display: grid; grid-template-columns: 20% 1fr; margin-top: 1rem; background: var(--surface); }
+.ex .ex-chain h2 { background: var(--field); color: var(--field-ink); padding: 1rem; }
+.ex .ex-chain ol { padding-inline: 1rem; }
+@media (width < 56rem) {
+  .ex .ex-saga[data-design=B], .ex .ex-chain { display: flex; flex-direction: column; gap: 0; }
+  .ex .ex-saga[data-design=B] .ex-brief { order: -1; }
+  .ex .ex-pearls, .ex .ex-saga[data-design=B] .ex-pearls { flex-direction: column; padding: 1rem 0; gap: .75rem; }
+  .ex .ex-pearls li { display:flex; gap: .75rem; }
+  .ex .ex-saga .ex-pearls li:not(:last-child)::before { width: 1px; height: calc(100% + .75rem); }
+  .ex .ex-pearls p { display: none; }
+  .ex .ex-pearls small { display: block; }
+  .ex .ex-pearl { margin-bottom: 0; }
+  .ex .ex-brief { padding-block: 1.25rem; }
+  .ex .ex-brief .ex-ledger { gap: .5rem; }
+  .ex .ex-brief .ex-ledger dd { font-size: .875rem; }
+  .ex .ex-withdrawal[data-design=A] ol, .ex .ex-withdrawal li { grid-template-columns: 1fr; gap: .5rem; }
+  .ex .ex-withdrawal[data-design=A] li { padding-block: .75rem; gap: .25rem; border-bottom: 0; }
+  .ex .ex-withdrawal[data-design=A] li[aria-current] { padding-top: .625rem; }
+  .ex .ex-withdrawal[data-design=A] h3 { font-size: 1.25rem; line-height: 1.5rem; margin-top: .25rem; }
+}
+@media (width < 40rem) {
+  .ex .ex-withdrawal:not([data-design=C]) { display: flex; flex-direction: column; }
+  .ex .ex-withdrawal:not([data-design=C]) .ex-brief { order: -1; }
+  .ex .ex-withdrawal[data-design=A] ol { margin-top: .5rem; }
+}
+.ex .ex-replay { border-top: var(--rule-ex); margin-top: .75rem; padding-top: 1rem; }
+.ex .ex-replay h3 { font-size: .875rem; color: var(--ink-2); }
+.ex .ex-history { max-width: 56rem; margin-inline: auto; }
+.ex .ex-brief [role=status] { scroll-margin-block: 1rem; }
+.ex .ex-brief [role=status] .ex-flag { margin-bottom: .75rem; }
+.ex .ex-brief [role=status] .ex-note { display: block; margin-bottom: .5rem; }
+.ex .ex-brief :is([data-phase=ProofInvalidated], [data-state=SourceConfirmed]) {
+  padding: 1rem; color: var(--saffron-ink); background: var(--saffron-wash); border-left: .25rem solid currentColor;
+}
+.ex .ex-brief :is([data-phase=ProofInvalidated], [data-state=SourceConfirmed]) .ex-flag { padding: 0; }
+.ex .ex-brief [data-phase=ProofInvalidated] .ex-note { color: inherit; }
+@media (width < 56rem) {
+  .ex .ex-saga { display: flex; flex-direction: column; }
+  .ex .ex-saga .ex-brief { order: -1; gap: .75rem; }
+  .ex .ex-saga .ex-brief .ex-ledger { gap: 0; flex-direction: column; }
+  .ex .ex-saga .ex-brief .ex-ledger > div {
+    display: flex; justify-content: space-between; align-items: baseline; border-top: 0; padding: .5rem 0;
+  }
+  .ex .ex-saga .ex-brief .ex-ledger dt { margin-bottom: 0; }
+  .ex .ex-withdrawal[data-design=C] .ex-brief { padding: 1rem; }
+  .ex .ex-brief [data-phase=ProofInvalidated] h2 { font-size: 1.375rem; }
+}

@@ -56,6 +56,7 @@ export function StatusGlyph({
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       data-status-glyph="true"
+      data-state={state}
       data-shape={meta.shape}
       data-glyph-variant={glyphVariant}
       role={decorative ? undefined : "img"}
@@ -270,20 +271,18 @@ export function StatusBadge({
   readonly tone?: "neutral" | "signal" | "lagoon" | "saffron" | "ember" | "garnet" | "lilac";
   readonly className?: string;
 }) {
-  const toneStyles: Record<typeof tone, string> = {
-    neutral: "bg-well text-ink-2",
-    signal: "bg-signal-wash text-signal-ink",
-    lagoon: "bg-lagoon-wash text-lagoon-ink",
-    saffron: "bg-saffron-wash text-saffron-ink",
-    ember: "bg-ember-wash text-ember-ink",
-    garnet: "bg-garnet-wash text-garnet-ink",
-    lilac: "bg-lilac-wash text-lilac-ink",
-  };
+  const family = state === "critical" ? "garnet" : tone === "neutral" ? "slate" : tone;
 
   return (
     <span
       data-slot="status-badge"
-      className={`inline-flex items-center gap-1.5 rounded-md border border-transparent forced-colors:border-current px-2 py-0.5 type-caption font-medium ${toneStyles[tone]} ${className}`.trim()}
+      data-tone={family}
+      style={{
+        backgroundColor: `var(--tone-${family}-bg)`,
+        borderColor: `var(--tone-${family}-border)`,
+        color: `var(--tone-${family}-fg)`,
+      }}
+      className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 type-caption font-medium ${className}`.trim()}
     >
       <StatusGlyph state={state} decorative />
       <span>{label}</span>

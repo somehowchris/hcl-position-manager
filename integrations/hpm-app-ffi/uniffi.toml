@@ -1,0 +1,16 @@
+# UniFFI 0.31 proc-macro bindings configuration for integrations/hpm-app-ffi (ADR-031).
+# Generated Swift bindings target Swift 6 strict concurrency (`actor HpmCoreBridge`).
+# Generated Kotlin bindings target Jetpack Compose + Coroutines (`dev.hpm.glacier.ffi`).
+
+[bindings.swift]
+module_name = "HpmAppFfi"
+ffi_module_name = "hpm_app_ffiFFI"
+ffi_module_filename = "hpm_app_ffiFFI"
+cdylib_name = "hpm_app_ffi"
+generate_immutable_records = true
+omit_argument_labels = false
+
+[bindings.kotlin]
+package_name = "dev.hpm.glacier.ffi"
+cdylib_name = "hpm_app_ffi"
+generate_immutable_records = true

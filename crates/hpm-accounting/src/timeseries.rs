@@ -952,22 +952,71 @@ fn bisect_dirichlet_u(
     let (mut lo, mut f_lo) = lo_endpoint;
     let (mut hi, mut f_hi) = hi_endpoint;
     let lo_neg = f_lo.is_negative();
-    let mut iter: u32 = 0;
-    while hi.saturating_sub(lo) > U_BISECT_TOL && iter < 80 {
-        let diff = hi.checked_sub(lo)?;
-        let half = diff.checked_div(2)?;
-        let mid = lo.checked_add(half)?;
-        let (val_mid, abs_mid) = evaluate_dirichlet_u(norm, t_span, period_secs, mid)?;
-        if is_approx_zero(val_mid, abs_mid) {
-            return Some(mid);
+
+    // Split across `u = 0` first so the entire bracket uses a single smooth objective (`NPV` for
+    // `u >= 0` or `FV` for `u < 0`) during safeguarded Newton-Raphson steps.
+    if lo < 0 && hi > 0 {
+        let (val_zero, abs_zero) = evaluate_dirichlet_u(norm, t_span, period_secs, 0)?;
+        if is_approx_zero(val_zero, abs_zero) {
+            return Some(0);
         }
-        if val_mid.is_negative() == lo_neg {
-            lo = mid;
-            f_lo = val_mid;
+        if val_zero.is_negative() == lo_neg {
+            lo = 0;
+            f_lo = val_zero;
         } else {
-            hi = mid;
-            f_hi = val_mid;
+            hi = 0;
+            f_hi = val_zero;
         }
+    }
+
+    let mut next_probe = lo.checked_add(hi.checked_sub(lo)?.checked_div(2)?)?;
+    let mut stalled_steps: u8 = 0;
+    let mut iter: u32 = 0;
+    // Cap at 180 (>= 3 * 54 halvings needed to shrink `[MWR_U_MIN, 0]` to `U_BISECT_TOL`) so even
+    // worst-case 1-ULP quantization stalling (1 forced bisection per 3 steps) always reaches
+    // `U_BISECT_TOL` with zero overhead on fast-converging inputs.
+    while hi.saturating_sub(lo) > U_BISECT_TOL && iter < 180 {
+        let prev_width = hi.checked_sub(lo)?;
+        let u = if next_probe > lo && next_probe < hi {
+            next_probe
+        } else {
+            lo.checked_add(prev_width.checked_div(2)?)?
+        };
+        let (val, deriv, abs_sum) = evaluate_dirichlet_u_and_deriv(norm, t_span, period_secs, u)?;
+        if is_approx_zero(val, abs_sum) {
+            return Some(u);
+        }
+        if val.is_negative() == lo_neg {
+            lo = u;
+            f_lo = val;
+        } else {
+            hi = u;
+            f_hi = val;
+        }
+        let new_width = hi.checked_sub(lo)?;
+        if new_width <= U_BISECT_TOL {
+            break;
+        }
+
+        // Guard against slow one-sided Newton convergence by falling back to bisection midpoint
+        // whenever two consecutive steps fail to shrink the bracket by at least 25%.
+        if new_width.checked_mul(4) > prev_width.checked_mul(3) {
+            stalled_steps = stalled_steps.saturating_add(1);
+        } else {
+            stalled_steps = 0;
+        }
+
+        let mid = lo.checked_add(new_width.checked_div(2)?)?;
+        next_probe = if stalled_steps >= 2 {
+            stalled_steps = 0;
+            mid
+        } else if let Some(d) = deriv
+            && let Some(cand) = safeguarded_newton_step(u, val, d, lo, hi)
+        {
+            cand
+        } else {
+            mid
+        };
         iter = iter.saturating_add(1);
     }
 
@@ -976,6 +1025,105 @@ fn bisect_dirichlet_u(
     } else {
         Some(hi)
     }
+}
+
+/// Computes a strictly bracketed fixed-point Newton candidate `u - f(u) / f'(u)` inside `(lo, hi)`.
+fn safeguarded_newton_step(
+    u: i128,
+    val: SignedU256,
+    deriv: SignedU256,
+    lo: i128,
+    hi: i128,
+) -> Option<i128> {
+    if deriv.is_zero() {
+        return None;
+    }
+    let step_mag_u256 = checked_mul_div_u256_val(
+        val.magnitude(),
+        U256::from(FP_SCALE),
+        deriv.magnitude(),
+        Rounding::Down,
+    )
+    .ok()?;
+    let step_mag = i128::try_from(step_mag_u256).ok()?;
+    // `-f(u) / f'(u)` is negative when `f` and `f'` share the same sign.
+    let cand = if val.is_negative() == deriv.is_negative() {
+        u.checked_sub(step_mag)?
+    } else {
+        u.checked_add(step_mag)?
+    };
+    (cand > lo && cand < hi).then_some(cand)
+}
+
+/// Evaluates `(f(u), Option<f'(u)>, abs_l1_sum)` in one single pass reusing the exact `fp_exp`
+/// factors of [`evaluate_dirichlet_u`]:
+/// - For `u >= 0`: `f(u) = sum_j c_j * exp(-(dt_j/P)*u)`, `f'(u) = -sum_j c_j * (dt_j/P) * exp(...)`
+/// - For `u < 0`: `FV(u) = sum_j c_j * exp(((t_span-dt_j)/P)*u)`, `FV'(u) = sum_j c_j * ((t_span-dt_j)/P) * exp(...)`
+///
+/// If any derivative term overflows `U256` while `f(u)` stays in range, degrades `f'(u)` to `None`
+/// so callers fall back cleanly to bisection midpoint with exact domain parity.
+fn evaluate_dirichlet_u_and_deriv(
+    norm: &[(i128, SignedU256)],
+    t_span: i128,
+    period_secs: i128,
+    u_scaled: i128,
+) -> Option<(SignedU256, Option<SignedU256>, U256)> {
+    if period_secs <= 0 {
+        return None;
+    }
+    let period_u256 = U256::from(period_secs.unsigned_abs());
+    let mut total = SignedU256::ZERO;
+    let mut deriv_total: Option<SignedU256> = Some(SignedU256::ZERO);
+    let mut abs_sum = U256::ZERO;
+    for &(dt, amt) in norm {
+        if amt.is_zero() {
+            continue;
+        }
+        let (factor, coeff_dt, deriv_neg_rel): (u128, i128, bool) = if u_scaled >= 0 {
+            if dt == 0 {
+                (FP_SCALE, 0, true)
+            } else {
+                let exp_arg = fp_mul_div(dt, u_scaled, period_secs)?.checked_neg()?;
+                (fp_exp(exp_arg)?, dt, true)
+            }
+        } else {
+            let rem = t_span.checked_sub(dt)?;
+            if rem == 0 {
+                (FP_SCALE, 0, false)
+            } else {
+                let exp_arg = fp_mul_div(rem, u_scaled, period_secs)?;
+                (fp_exp(exp_arg)?, rem, false)
+            }
+        };
+        let term_mag = amt.magnitude().checked_mul(U256::from(factor))?;
+        let term = if amt.is_negative() {
+            SignedU256::negative(term_mag)
+        } else {
+            SignedU256::positive(term_mag)
+        };
+        total = total.checked_add(term).ok()?;
+        abs_sum = abs_sum.checked_add(term_mag)?;
+        if coeff_dt != 0
+            && let Some(acc) = deriv_total
+        {
+            deriv_total = checked_mul_div_u256_val(
+                term_mag,
+                U256::from(coeff_dt.unsigned_abs()),
+                period_u256,
+                Rounding::Down,
+            )
+            .ok()
+            .and_then(|deriv_mag| {
+                let deriv_term = if amt.is_negative() ^ deriv_neg_rel {
+                    SignedU256::negative(deriv_mag)
+                } else {
+                    SignedU256::positive(deriv_mag)
+                };
+                acc.checked_add(deriv_term).ok()
+            });
+        }
+    }
+    Some((total, deriv_total, abs_sum))
 }
 
 /// Evaluates a strictly sign-preserving 27-digit fixed-point Dirichlet objective directly in
@@ -1114,14 +1262,18 @@ fn fp_exp(y: i128) -> Option<u128> {
             .checked_neg()?
     };
     let r = clamped_y.checked_sub(k.checked_mul(LN2_SCALED)?)?;
-    let r_abs = r.unsigned_abs();
-    let r_neg = r < 0;
+    // Reduce `|r| <= ln(2)/2 ~ 0.3466` by 16x -> `|r_small| <= 0.02166` so the Taylor series
+    // converges to full 27-digit precision in <= 12 terms, then square 4 times and apply the
+    // exact tiny remainder `rem = r - 16 * r_small` (`|rem| <= 15` out of `10^27`).
+    let r_small = r.checked_div(16)?;
+    let r_rem = r.checked_sub(r_small.checked_mul(16)?)?;
+    let r_abs = r_small.unsigned_abs();
+    let r_neg = r_small < 0;
 
-    // Taylor series: exp(r) = sum_{n=0}^{26} r^n / n! — full 27-digit accuracy.
     let mut sum: i128 = FP_SCALE_I128;
     let mut term_mag: u128 = FP_SCALE;
     let mut n: u128 = 1;
-    while n <= 26 {
+    while n <= 16 {
         term_mag =
             hpm_kernel::checked_mul_div_u128(term_mag, r_abs, FP_SCALE, Rounding::Down).ok()?;
         term_mag = term_mag.checked_div(n)?;
@@ -1137,7 +1289,25 @@ fn fp_exp(y: i128) -> Option<u128> {
         n = n.checked_add(1)?;
     }
 
-    let sum_u128 = u128::try_from(sum).ok()?;
+    let mut sum_u128 = u128::try_from(sum).ok()?;
+    for _ in 0..4 {
+        sum_u128 =
+            hpm_kernel::checked_mul_div_u128(sum_u128, sum_u128, FP_SCALE, Rounding::Down).ok()?;
+    }
+    if r_rem != 0 {
+        let corr = hpm_kernel::checked_mul_div_u128(
+            sum_u128,
+            r_rem.unsigned_abs(),
+            FP_SCALE,
+            Rounding::Down,
+        )
+        .ok()?;
+        sum_u128 = if r_rem > 0 {
+            sum_u128.checked_add(corr)?
+        } else {
+            sum_u128.checked_sub(corr)?
+        };
+    }
     if k >= 0 {
         let shift = u32::try_from(k).ok()?;
         sum_u128.checked_shl(shift)
@@ -1306,19 +1476,38 @@ pub fn export_historical_json(
     serde_json::to_string_pretty(export).map_err(|e| AccountingError::Serialization(e.to_string()))
 }
 
+const CSV_DEC_LUT: [u8; 200] = *b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
 #[inline]
 fn write_u64_into(out: &mut String, mut val: u64) {
     let mut buf = [0u8; 20];
     let mut pos: usize = 20;
-    loop {
-        let d = u8::try_from(val.checked_rem(10).unwrap_or(0)).unwrap_or(0);
-        val = val.checked_div(10).unwrap_or(0);
+    while val >= 100 {
+        let rem = usize::try_from(val.checked_rem(100).unwrap_or(0)).unwrap_or(0);
+        val = val.checked_div(100).unwrap_or(0);
+        let lut_idx = rem.saturating_mul(2);
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(pos..pos.saturating_add(2)),
+            CSV_DEC_LUT.get(lut_idx..lut_idx.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+    if val >= 10 {
+        let lut_idx = usize::try_from(val).unwrap_or(0).saturating_mul(2);
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(pos..pos.saturating_add(2)),
+            CSV_DEC_LUT.get(lut_idx..lut_idx.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    } else {
+        let d = u8::try_from(val).unwrap_or(0);
         pos = pos.saturating_sub(1);
         if let Some(slot) = buf.get_mut(pos) {
             *slot = b'0'.saturating_add(d);
-        }
-        if val == 0 {
-            break;
         }
     }
     if let Some(bytes) = buf.get(pos..)
@@ -1338,25 +1527,8 @@ fn write_i64_into(out: &mut String, val: i64) {
 
 #[inline]
 fn write_b256_lower_hex(out: &mut String, hash: B256) {
-    const HEX: [u8; 16] = *b"0123456789abcdef";
-    let mut buf = [0u8; 66];
-    if let Some(prefix) = buf.get_mut(0..2) {
-        prefix.copy_from_slice(b"0x");
-    }
-    for (i, &byte) in hash.as_slice().iter().enumerate() {
-        let hi = usize::from(byte.wrapping_shr(4));
-        let lo = usize::from(byte & 0x0f);
-        let offset = 2usize.saturating_add(i.saturating_mul(2));
-        if let (Some(dst_hi), Some(&ch_hi)) = (buf.get_mut(offset), HEX.get(hi)) {
-            *dst_hi = ch_hi;
-        }
-        if let (Some(dst_lo), Some(&ch_lo)) = (buf.get_mut(offset.saturating_add(1)), HEX.get(lo)) {
-            *dst_lo = ch_lo;
-        }
-    }
-    if let Ok(s) = core::str::from_utf8(&buf) {
-        out.push_str(s);
-    }
+    let mut hex_buf = alloy_primitives::hex::Buffer::<32, true>::new();
+    out.push_str(hex_buf.format(&hash.0));
 }
 
 #[inline]
@@ -1542,5 +1714,141 @@ mod tests {
             write_i64_into(&mut s, v);
             assert_eq!(s, v.to_string(), "write_i64_into parity");
         }
+    }
+
+    #[test]
+    fn fp_exp_halving_squaring_matches_domain_identities() {
+        // exp(0) == 1.0, exp(ln(2)) == 2.0, exp(-ln(2)) == 0.5, exp(u) * exp(-u) == 1.0
+        assert_eq!(fp_exp(0), Some(FP_SCALE));
+        let e_ln2 = fp_exp(LN2_SCALED).expect("exp(ln2)");
+        assert!(e_ln2.abs_diff(FP_SCALE.saturating_mul(2)) <= 100);
+        let e_neg_ln2 = fp_exp(-LN2_SCALED).expect("exp(-ln2)");
+        assert!(e_neg_ln2.abs_diff(FP_SCALE / 2) <= 100);
+        for &u in &[
+            MWR_U_MIN,
+            -5_000_000_000_000_000_000_000_000_000i128,
+            -346_573_590_279_972_654_708_616_060i128,
+            -123_456_789_012_345_678_901_234_567i128,
+            123_456_789_012_345_678_901_234_567i128,
+            346_573_590_279_972_654_708_616_060i128,
+            MWR_U_MAX,
+        ] {
+            let pos = fp_exp(u).expect("exp(u)");
+            let neg = fp_exp(-u).expect("exp(-u)");
+            let prod =
+                hpm_kernel::checked_mul_div_u128(pos, neg, FP_SCALE, Rounding::Down).expect("mul");
+            assert!(
+                prod.abs_diff(FP_SCALE) <= 10_000_000,
+                "exp(u)*exp(-u) drifted for u={u}: prod={prod}"
+            );
+        }
+    }
+
+    #[test]
+    fn bisect_dirichlet_u_converges_within_tolerance_under_quantization_floor() {
+        // 2-term 10-year Annualized365Days cashflow whose root lies strictly between two adjacent
+        // quantized `fp_exp(10*u)` ULPs (`192_875` and `192_876`, around `u* ~= -5.0` where
+        // `tau * |u*| ~= 50 > 16.8`). `FV(u)` jumps from `+1e27` to `-1e27` (`|val|/abs_sum ~= 1e-6
+        // >> 1e-20`), so `is_approx_zero` never fires and the solver MUST shrink the full
+        // `[MWR_U_MIN, 0]` bracket (`~9.21e27`) all the way to `<= U_TOL` (`1e12`).
+        const U_TOL: i128 = 1_000_000_000_000;
+        let period_secs: i128 = 31_536_000;
+        let t_span: i128 = period_secs.saturating_mul(10);
+        let norm = [
+            (
+                0i128,
+                SignedU256::negative(U256::from(FP_SCALE).saturating_mul(U256::from(2u64))),
+            ),
+            (t_span, SignedU256::positive(U256::from(385_751u64))),
+        ];
+        let (f_lo, _) = evaluate_dirichlet_u(&norm, t_span, period_secs, MWR_U_MIN).expect("f_lo");
+        let (f_hi, _) = evaluate_dirichlet_u(&norm, t_span, period_secs, 0).expect("f_hi");
+        assert_ne!(f_lo.is_negative(), f_hi.is_negative(), "must bracket root");
+
+        // Pure reference bisection over `[MWR_U_MIN, 0]` until bracket <= U_TOL.
+        let mut ref_lo = MWR_U_MIN;
+        let mut ref_hi = 0i128;
+        let lo_neg = f_lo.is_negative();
+        while ref_hi.saturating_sub(ref_lo) > U_TOL {
+            let half = ref_hi
+                .checked_sub(ref_lo)
+                .and_then(|d| d.checked_div(2))
+                .expect("half");
+            let mid = ref_lo.checked_add(half).expect("mid");
+            let (val, abs_sum) =
+                evaluate_dirichlet_u(&norm, t_span, period_secs, mid).expect("mid");
+            if is_approx_zero(val, abs_sum) {
+                ref_lo = mid;
+                ref_hi = mid;
+                break;
+            }
+            if val.is_negative() == lo_neg {
+                ref_lo = mid;
+            } else {
+                ref_hi = mid;
+            }
+        }
+        let u_ref = ref_lo
+            .checked_add(
+                ref_hi
+                    .checked_sub(ref_lo)
+                    .and_then(|d| d.checked_div(2))
+                    .expect("half"),
+            )
+            .expect("u_ref");
+        let u_got = bisect_dirichlet_u(&norm, t_span, period_secs, (MWR_U_MIN, f_lo), (0, f_hi))
+            .expect("bisect_dirichlet_u converged");
+        let diff = u_got.abs_diff(u_ref);
+        assert!(
+            diff <= u128::try_from(U_TOL).expect("tol").saturating_mul(2),
+            "bisect_dirichlet_u exited prematurely under quantization floor: got={u_got}, ref={u_ref}, diff={diff}"
+        );
+    }
+
+    #[test]
+    fn evaluate_dirichlet_u_and_deriv_degrades_gracefully_on_derivative_overflow() {
+        // Multi-term 10-year Annualized365Days cashflow whose term magnitudes stay below
+        // `U256::MAX / 4` (so `evaluate_dirichlet_u` succeeds) while `term_mag * (t_span / P)`
+        // overflows `U256` in the derivative accumulator. Must degrade `deriv` to `None` and
+        // converge via bisection midpoint rather than failing with `NumericOverflow`.
+        let period_secs: i128 = 31_536_000;
+        let t_span: i128 = period_secs.saturating_mul(10);
+        let big_amt = U256::MAX
+            .checked_div(U256::from(FP_SCALE))
+            .expect("div")
+            .checked_div(U256::from(4u64))
+            .expect("div");
+        let half_amt = big_amt.checked_div(U256::from(2u64)).expect("half");
+        let norm = [
+            (0i128, SignedU256::negative(half_amt)),
+            (t_span, SignedU256::positive(big_amt)),
+        ];
+        // At `u = 10^25` (> 0): `dt = t_span` has `coeff_dt / period = 10`, and `exp(-0.1) ~= 0.905`,
+        // so `term_mag ~= 0.226 * U256::MAX` (valid) while `deriv_mag ~= 2.26 * U256::MAX` (overflows U256).
+        let probe_u: i128 = 10_000_000_000_000_000_000_000_000;
+        let (val_ref, abs_ref) =
+            evaluate_dirichlet_u(&norm, t_span, period_secs, probe_u).expect("value succeeds");
+        let (val, deriv, abs_sum) =
+            evaluate_dirichlet_u_and_deriv(&norm, t_span, period_secs, probe_u)
+                .expect("must not overflow when derivative overflows");
+        assert_eq!(val, val_ref, "value must match evaluate_dirichlet_u");
+        assert_eq!(abs_sum, abs_ref, "abs_sum must match evaluate_dirichlet_u");
+        assert!(
+            deriv.is_none(),
+            "overflowing derivative must degrade cleanly to None"
+        );
+
+        // Bracket `[0, MWR_U_MAX]` must converge via midpoint fallback without NumericOverflow.
+        let (f_lo, _) = evaluate_dirichlet_u(&norm, t_span, period_secs, 0).expect("f_lo");
+        let (f_hi, _) = evaluate_dirichlet_u(&norm, t_span, period_secs, MWR_U_MAX).expect("f_hi");
+        assert_ne!(f_lo.is_negative(), f_hi.is_negative(), "must bracket root");
+        let root = bisect_dirichlet_u(&norm, t_span, period_secs, (0, f_lo), (MWR_U_MAX, f_hi))
+            .expect("bisect_dirichlet_u must succeed via bisection fallback");
+        // Exact root of `-0.5 + 1.0 * exp(-10 * u) = 0` is `u = ln(2) / 10`.
+        let expected_u = LN2_SCALED.checked_div(10).expect("div");
+        assert!(
+            root.abs_diff(expected_u) <= 5_000_000_000_000,
+            "root={root} should match ln(2)/10={expected_u}"
+        );
     }
 }

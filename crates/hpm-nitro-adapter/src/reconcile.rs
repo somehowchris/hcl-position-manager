@@ -307,10 +307,11 @@ fn build_local_http_client(
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
+        .tcp_nodelay(true)
         .connect_timeout(connect_timeout)
         .timeout(request_timeout);
     if pool_mode == HttpPoolMode::IsolatedSyncBridge {
-        builder = builder.pool_max_idle_per_host(4);
+        builder = builder.pool_max_idle_per_host(16);
     }
     builder
         .build()
@@ -2419,7 +2420,7 @@ impl NitroRpcStateBridge {
         let worker = thread::Builder::new()
             .name("hpm-nitro-state-bridge".to_owned())
             .spawn(move || {
-                serve_state_bridge_loop(&bridge_rpc, block_number, block_hash, &rx, seeded_codes);
+                serve_state_bridge_loop(bridge_rpc, block_number, block_hash, rx, seeded_codes);
             })
             .map_err(|err| NitroAdapterError::RpcTransport {
                 method: "state_bridge_spawn",
@@ -2435,11 +2436,14 @@ impl NitroRpcStateBridge {
     }
 }
 
+/// Maximum concurrent RPC reads multiplexed by [`NitroRpcStateBridge`].
+const NITRO_BRIDGE_MAX_IN_FLIGHT: usize = 8;
+
 fn serve_state_bridge_loop(
-    rpc: &NitroRpcClient,
+    rpc: NitroRpcClient,
     block_number: u64,
     block_hash: B256,
-    rx: &mpsc::Receiver<StateReadRequest>,
+    rx: mpsc::Receiver<StateReadRequest>,
     seeded_codes: Vec<DeployedCodeDiff>,
 ) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -2454,55 +2458,94 @@ fn serve_state_bridge_loop(
         return;
     };
 
-    let mut code_index: HashMap<B256, Bytes> = HashMap::with_capacity(seeded_codes.len());
+    let mut code_map: HashMap<B256, Bytes> = HashMap::with_capacity(seeded_codes.len());
     for deployed in seeded_codes {
         if !deployed.bytecode.is_empty() {
-            code_index.insert(deployed.codehash, deployed.bytecode);
+            code_map.insert(deployed.codehash, deployed.bytecode);
         }
     }
+    let code_index = Arc::new(tokio::sync::RwLock::new(code_map));
+    let rpc = Arc::new(rpc);
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(NITRO_BRIDGE_MAX_IN_FLIGHT));
 
-    while let Ok(request) = rx.recv() {
-        match request {
-            StateReadRequest::BasicAccount { address, reply } => {
-                let res = rt.block_on(fetch_basic_account_pinned(
-                    rpc,
+    rt.block_on(async move {
+        let (async_tx, mut async_rx) =
+            tokio::sync::mpsc::channel::<StateReadRequest>(DEFAULT_STATE_CHANNEL_CAPACITY);
+        let forwarder = tokio::task::spawn_blocking(move || {
+            while let Ok(req) = rx.recv() {
+                if async_tx.blocking_send(req).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut in_flight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+        while let Some(request) = async_rx.recv().await {
+            while in_flight.try_join_next().is_some() {}
+            match request {
+                StateReadRequest::CodeByHash { code_hash, reply } => {
+                    let res = resolve_code_by_hash_shared(code_hash, &code_index).await;
+                    let _ = reply.send(res);
+                }
+                StateReadRequest::BlockHash { number, reply } if number == block_number => {
+                    let _ = reply.send(Ok(block_hash));
+                }
+                StateReadRequest::BasicAccount { address, reply } => {
+                    let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
+                        break;
+                    };
+                    let rpc_task = Arc::clone(&rpc);
+                    let code_task = Arc::clone(&code_index);
+                    in_flight.spawn(async move {
+                        let _permit = permit;
+                        let res =
+                            fetch_basic_account_pinned(&rpc_task, address, block_hash, &code_task)
+                                .await;
+                        let _ = reply.send(res);
+                    });
+                }
+                StateReadRequest::StorageAt {
                     address,
-                    block_hash,
-                    &mut code_index,
-                ));
-                let _ = reply.send(res);
-            }
-            StateReadRequest::CodeByHash { code_hash, reply } => {
-                let res = resolve_code_by_hash(code_hash, &code_index);
-                let _ = reply.send(res);
-            }
-            StateReadRequest::StorageAt {
-                address,
-                slot,
-                reply,
-            } => {
-                let res = rt
-                    .block_on(rpc.get_storage_at_pinned(address, slot, block_hash))
-                    .map_err(|err| map_rpc_to_sim_error(block_hash, &err));
-                let _ = reply.send(res);
-            }
-            StateReadRequest::BlockHash { number, reply } => {
-                let res = if number == block_number {
-                    Ok(block_hash)
-                } else {
-                    rt.block_on(fetch_block_hash(rpc, number, block_hash))
-                };
-                let _ = reply.send(res);
+                    slot,
+                    reply,
+                } => {
+                    let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
+                        break;
+                    };
+                    let rpc_task = Arc::clone(&rpc);
+                    in_flight.spawn(async move {
+                        let _permit = permit;
+                        let res = rpc_task
+                            .get_storage_at_pinned(address, slot, block_hash)
+                            .await
+                            .map_err(|err| map_rpc_to_sim_error(block_hash, &err));
+                        let _ = reply.send(res);
+                    });
+                }
+                StateReadRequest::BlockHash { number, reply } => {
+                    let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
+                        break;
+                    };
+                    let rpc_task = Arc::clone(&rpc);
+                    in_flight.spawn(async move {
+                        let _permit = permit;
+                        let res = fetch_block_hash(&rpc_task, number, block_hash).await;
+                        let _ = reply.send(res);
+                    });
+                }
             }
         }
-    }
+
+        while in_flight.join_next().await.is_some() {}
+        let _ = forwarder.await;
+    });
 }
 
 async fn fetch_basic_account_pinned(
     rpc: &NitroRpcClient,
     address: Address,
     block_hash: B256,
-    code_index: &mut HashMap<B256, Bytes>,
+    code_index: &tokio::sync::RwLock<HashMap<B256, Bytes>>,
 ) -> Result<Option<SimAccountInfo>, SimError> {
     let (balance, nonce, code) = tokio::try_join!(
         rpc.get_balance_pinned(address, block_hash),
@@ -2520,7 +2563,7 @@ async fn fetch_basic_account_pinned(
         (KECCAK256_EMPTY, None)
     } else {
         let hash = keccak256(&code);
-        code_index.insert(hash, Bytes::clone(&code));
+        code_index.write().await.insert(hash, Bytes::clone(&code));
         let bytecode = SimBytecode::from_stored(code);
         bytecode.seed_hash(hash);
         (hash, Some(bytecode))
@@ -2531,14 +2574,15 @@ async fn fetch_basic_account_pinned(
     )))
 }
 
-fn resolve_code_by_hash(
+async fn resolve_code_by_hash_shared(
     code_hash: B256,
-    code_index: &HashMap<B256, Bytes>,
+    code_index: &tokio::sync::RwLock<HashMap<B256, Bytes>>,
 ) -> Result<SimBytecode, SimError> {
     if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
         return Ok(SimBytecode::empty());
     }
-    let Some(raw) = code_index.get(&code_hash) else {
+    let guard = code_index.read().await;
+    let Some(raw) = guard.get(&code_hash) else {
         return Err(SimError::MissingWitness {
             key: format!("nitro_code_by_hash:{code_hash:#x}"),
         });

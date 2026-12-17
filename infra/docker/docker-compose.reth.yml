@@ -1,0 +1,455 @@
+# HCL Position Manager — Reth Node + Fork-Lab Docker Compose Stack
+#
+# Profiles:
+#   - fork-lab   : Instant-ready (<500 MB disk) live lab with real Reth 2.12.1
+#                  (--dev MDBX + TxPool + HTTP/WS/IPC + Prometheus), eRPC proxy
+#                  (infra/erpc/erpc.yaml), and clean ADR-003-compliant Mainnet
+#                  and Base live-pinned Anvil forks.
+#   - minimal-l1 (alias: mainnet-minimal):
+#                  Opt-in production minimal-footprint Ethereum Mainnet Reth
+#                  2.12.1 (--full, 256-block ExEx/mempool pruning window,
+#                  EIP-4444 10,064-block body retention, Storage V2, 10k static
+#                  segments, disk-guard <80/<50 GiB) + checkpoint-synced
+#                  Lighthouse + eRPC sidecar (main 2-of-3 quorum + sim 2,000 rps).
+#
+# Host disk invariant:
+#   ZERO anonymous Docker volumes are used. All chain, consensus, IPC, log, and
+#   fork-cache directories bind-mount under RETH_DATA_DIR (defaulting outside
+#   the git tree at /vol/md1/hpm/reth-data) so /var/lib/docker stays untouched.
+#
+# Usage:
+#   ./infra/docker/reth/disk-preflight.sh --profile fork-lab
+#   docker compose -f infra/docker/docker-compose.reth.yml --profile fork-lab up -d
+#   docker compose -f infra/docker/docker-compose.reth.yml --profile minimal-l1 config
+
+name: hpm-reth
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+services:
+  # =========================================================================
+  # One-shot bind-mount & JWT secret initializer (shared by both profiles)
+  # =========================================================================
+  reth-init:
+    image: "${BUSYBOX_IMAGE:-busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4}"
+    container_name: hpm-reth-init
+    profiles: ["fork-lab", "minimal-l1", "mainnet-minimal"]
+    restart: "no"
+    init: true
+    entrypoint: ["/bin/sh", "/etc/reth/init-data.sh"]
+    environment:
+      HOST_UID: "${HOST_UID:-1000}"
+      HOST_GID: "${HOST_GID:-1000}"
+    volumes:
+      - "${RETH_DATA_DIR:-${HPM_RETH_DATA_DIR:-/vol/md1/hpm/reth-data}}:/data"
+      - "./reth/init-data.sh:/etc/reth/init-data.sh:ro"
+    logging: *default-logging
+
+  # =========================================================================
+  # PROFILE: fork-lab (Instant-ready <500 MB live Reth + eRPC + clean forks)
+  # =========================================================================
+  reth-dev:
+    image: "${RETH_IMAGE:-ghcr.io/paradigmxyz/reth@sha256:196fb068635d1364c58b8a0982ddcb975c6f04a0d74e0c6b47797e1b0e28586c}"
+    container_name: hpm-reth-dev
+    profiles: ["fork-lab"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    depends_on:
+      reth-init:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/bash", "/etc/reth/reth-dev-entrypoint.sh"]
+    environment:
+      RETH_DEV_BLOCK_TIME: "${RETH_DEV_BLOCK_TIME:-2s}"
+      RETH_DEV_DB_MAX_SIZE: "${RETH_DEV_DB_MAX_SIZE:-1GB}"
+      RETH_DEV_DB_GROWTH_STEP: "${RETH_DEV_DB_GROWTH_STEP:-4MB}"
+      RETH_DEV_CROSS_BLOCK_CACHE_MB: "${RETH_DEV_CROSS_BLOCK_CACHE_MB:-128}"
+      RETH_DEV_HTTP_API: "${RETH_DEV_HTTP_API:-eth,net,web3,txpool,reth,rpc,debug,trace}"
+      RETH_DEV_WS_API: "${RETH_DEV_WS_API:-eth,net,web3,txpool,reth,rpc}"
+      RETH_DEV_RPC_MAX_CONNECTIONS: "${RETH_DEV_RPC_MAX_CONNECTIONS:-256}"
+      RETH_DEV_RPC_MAX_BLOCKING_IO: "${RETH_DEV_RPC_MAX_BLOCKING_IO:-32}"
+      RETH_TXPOOL_PENDING_COUNT: "${RETH_TXPOOL_PENDING_COUNT:-20000}"
+      RETH_TXPOOL_PENDING_MB: "${RETH_TXPOOL_PENDING_MB:-64}"
+      RETH_TXPOOL_PREWARMING: "${RETH_TXPOOL_PREWARMING:-false}"
+    ports:
+      - "127.0.0.1:${RETH_HTTP_PORT:-18545}:8545"
+      - "127.0.0.1:${RETH_WS_PORT:-18546}:8546"
+      - "127.0.0.1:${RETH_METRICS_PORT:-19001}:9001"
+    volumes:
+      - "${RETH_DATA_DIR:-${HPM_RETH_DATA_DIR:-/vol/md1/hpm/reth-data}}/fork-lab/reth:/data"
+      - "./reth/reth-dev-entrypoint.sh:/etc/reth/reth-dev-entrypoint.sh:ro"
+      - "./reth/reth-healthcheck.sh:/etc/reth/reth-healthcheck.sh:ro"
+    tmpfs:
+      - "/tmp:size=256m,mode=1777"
+    healthcheck:
+      test: ["CMD", "/bin/bash", "/etc/reth/reth-healthcheck.sh", "8545"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 3s
+    mem_limit: "${RETH_DEV_MEM_LIMIT:-4g}"
+    cpus: "${RETH_DEV_CPUS:-4}"
+    pids_limit: 1024
+    stop_grace_period: 30s
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    networks:
+      - hpm-reth-net
+    logging: *default-logging
+
+  erpc-fork-lab:
+    image: hpm-erpc-reth:local
+    build:
+      context: ./reth
+      dockerfile: Dockerfile.erpc
+    container_name: hpm-erpc-fork-lab
+    profiles: ["fork-lab"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    command: ["/erpc-server", "--config", "/root/erpc.yaml", "--require-config"]
+    environment:
+      ERPC_LOG_LEVEL: "${ERPC_LOG_LEVEL:-info}"
+    ports:
+      - "127.0.0.1:${ERPC_HTTP_PORT:-14000}:4000"
+      - "127.0.0.1:${ERPC_METRICS_PORT:-14001}:4001"
+    volumes:
+      - "${ERPC_FORK_LAB_CONFIG:-./reth/erpc-fork-lab.yaml}:/root/erpc.yaml:ro"
+    tmpfs:
+      - "/tmp:size=64m,mode=1777"
+    healthcheck:
+      test: ["CMD", "/bin/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:4001/metrics"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 3s
+    mem_limit: "${ERPC_MEM_LIMIT:-2g}"
+    cpus: "${ERPC_CPUS:-2}"
+    pids_limit: 512
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    networks:
+      hpm-reth-net:
+        aliases:
+          - erpc
+    logging: *default-logging
+
+  anvil-mainnet:
+    image: "${FOUNDRY_IMAGE:-ghcr.io/foundry-rs/foundry@sha256:477ed6a2574fcec250633915433201994a92dc7476697cda02adf684d9b42092}"
+    container_name: hpm-anvil-mainnet
+    profiles: ["fork-lab"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    depends_on:
+      reth-init:
+        condition: service_completed_successfully
+      erpc-fork-lab:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/etc/reth/anvil-fork-entrypoint.sh"]
+    environment:
+      HOME: /cache
+      FORK_NAME: mainnet
+      FORK_CHAIN_ID: "1"
+      FORK_NETWORK: ethereum
+      FORK_URL: "${ANVIL_MAINNET_FORK_URL:-http://erpc:4000/sim/evm/1}"
+      FORK_BLOCK_SOURCE_URL: "${ANVIL_MAINNET_BLOCK_SOURCE_URL:-http://erpc:4000/sim/evm/1}"
+      FORK_BLOCK_NUMBER: "${ANVIL_MAINNET_FORK_BLOCK:-}"
+      FORK_BLOCK_LAG: "${ANVIL_MAINNET_BLOCK_LAG:-3}"
+      ANVIL_PORT: "8545"
+      ANVIL_ACCOUNTS: "${ANVIL_ACCOUNTS:-3}"
+      ANVIL_PRUNE_HISTORY: "${ANVIL_PRUNE_HISTORY:-64}"
+      ANVIL_FORK_RETRIES: "${ANVIL_FORK_RETRIES:-10}"
+      ANVIL_FORK_RETRY_BACKOFF_MS: "${ANVIL_FORK_RETRY_BACKOFF_MS:-1000}"
+      ANVIL_CUPS: "${ANVIL_MAINNET_CUPS:-100}"
+      ANVIL_FORK_STATE_BY_NUMBER: "${ANVIL_FORK_STATE_BY_NUMBER:-true}"
+    ports:
+      - "127.0.0.1:${ANVIL_MAINNET_PORT:-18547}:8545"
+    volumes:
+      - "${RETH_DATA_DIR:-${HPM_RETH_DATA_DIR:-/vol/md1/hpm/reth-data}}/fork-lab/anvil-mainnet-cache:/cache"
+      - "./reth/anvil-fork-entrypoint.sh:/etc/reth/anvil-fork-entrypoint.sh:ro"
+    tmpfs:
+      - "/tmp:size=256m,mode=1777"
+    healthcheck:
+      test: ["CMD", "cast", "block-number", "--rpc-url", "http://127.0.0.1:8545"]
+      interval: 5s
+      timeout: 5s
+      retries: 18
+      start_period: 5s
+    mem_limit: "${ANVIL_MEM_LIMIT:-4g}"
+    cpus: "${ANVIL_CPUS:-4}"
+    pids_limit: 512
+    stop_grace_period: 15s
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    networks:
+      - hpm-reth-net
+    logging: *default-logging
+
+  anvil-base:
+    image: "${FOUNDRY_IMAGE:-ghcr.io/foundry-rs/foundry@sha256:477ed6a2574fcec250633915433201994a92dc7476697cda02adf684d9b42092}"
+    container_name: hpm-anvil-base
+    profiles: ["fork-lab"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    depends_on:
+      reth-init:
+        condition: service_completed_successfully
+      erpc-fork-lab:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/etc/reth/anvil-fork-entrypoint.sh"]
+    environment:
+      HOME: /cache
+      FORK_NAME: base
+      FORK_CHAIN_ID: "8453"
+      FORK_NETWORK: base
+      FORK_BLOCK_SOURCE_URL: "${ANVIL_BASE_BLOCK_SOURCE_URL:-http://erpc:4000/sim/evm/8453}"
+      FORK_URL: "${ANVIL_BASE_FORK_URL:-http://erpc:4000/sim/evm/8453}"
+      FORK_FALLBACK_URL: "${ANVIL_BASE_FALLBACK_URL:-}"
+      FORK_BLOCK_NUMBER: "${ANVIL_BASE_FORK_BLOCK:-}"
+      FORK_BLOCK_LAG: "${ANVIL_BASE_BLOCK_LAG:-10}"
+      ANVIL_PORT: "8545"
+      ANVIL_ACCOUNTS: "${ANVIL_ACCOUNTS:-3}"
+      ANVIL_PRUNE_HISTORY: "${ANVIL_PRUNE_HISTORY:-64}"
+      ANVIL_FORK_RETRIES: "${ANVIL_FORK_RETRIES:-10}"
+      ANVIL_FORK_RETRY_BACKOFF_MS: "${ANVIL_FORK_RETRY_BACKOFF_MS:-1000}"
+      ANVIL_CUPS: "${ANVIL_BASE_CUPS:-100}"
+      ANVIL_FORK_STATE_BY_NUMBER: "${ANVIL_FORK_STATE_BY_NUMBER:-true}"
+    ports:
+      - "127.0.0.1:${ANVIL_BASE_PORT:-18548}:8545"
+    volumes:
+      - "${RETH_DATA_DIR:-${HPM_RETH_DATA_DIR:-/vol/md1/hpm/reth-data}}/fork-lab/anvil-base-cache:/cache"
+      - "./reth/anvil-fork-entrypoint.sh:/etc/reth/anvil-fork-entrypoint.sh:ro"
+    tmpfs:
+      - "/tmp:size=256m,mode=1777"
+    healthcheck:
+      test: ["CMD", "cast", "block-number", "--rpc-url", "http://127.0.0.1:8545"]
+      interval: 5s
+      timeout: 5s
+      retries: 18
+      start_period: 5s
+    mem_limit: "${ANVIL_MEM_LIMIT:-4g}"
+    cpus: "${ANVIL_CPUS:-4}"
+    pids_limit: 512
+    stop_grace_period: 15s
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    networks:
+      - hpm-reth-net
+    logging: *default-logging
+
+  # =========================================================================
+  # PROFILE: minimal-l1 (alias: mainnet-minimal)
+  # Production minimal-footprint Mainnet Reth + Lighthouse CL + eRPC sidecar
+  # =========================================================================
+  reth-mainnet:
+    image: "${RETH_IMAGE:-ghcr.io/paradigmxyz/reth@sha256:196fb068635d1364c58b8a0982ddcb975c6f04a0d74e0c6b47797e1b0e28586c}"
+    container_name: hpm-reth-mainnet
+    profiles: ["minimal-l1", "mainnet-minimal"]
+    # on-failure prevents automatic restart loops when disk guard exits 0 cleanly
+    restart: on-failure:3
+    init: true
+    read_only: true
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    depends_on:
+      reth-init:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/bash", "/etc/reth/reth-mainnet-entrypoint.sh"]
+    environment:
+      RETH_DISK_WARN_GIB: "${RETH_DISK_WARN_GIB:-80}"
+      RETH_DISK_STOP_GIB: "${RETH_DISK_STOP_GIB:-50}"
+      RETH_MAINNET_INIT_MIN_GIB: "${RETH_MAINNET_INIT_MIN_GIB:-300}"
+      RETH_SKIP_INITIAL_DISK_GATE: "${RETH_SKIP_INITIAL_DISK_GATE:-false}"
+      RETH_DISK_CHECK_INTERVAL_SECS: "${RETH_DISK_CHECK_INTERVAL_SECS:-60}"
+      RETH_PRUNE_BLOCK_INTERVAL: "${RETH_PRUNE_BLOCK_INTERVAL:-64}"
+      RETH_PRUNE_DISTANCE: "${RETH_PRUNE_DISTANCE:-256}"
+      RETH_BODIES_DISTANCE: "${RETH_BODIES_DISTANCE:-10064}"
+      RETH_STATIC_BLOCKS_PER_FILE: "${RETH_STATIC_BLOCKS_PER_FILE:-10000}"
+      RETH_DB_GROWTH_STEP: "${RETH_DB_GROWTH_STEP:-1GB}"
+      RETH_HTTP_API: "${RETH_HTTP_API:-eth,net,web3,txpool,reth,rpc}"
+      RETH_WS_API: "${RETH_WS_API:-eth,net,web3,txpool,reth,rpc}"
+      RETH_MAX_OUTBOUND_PEERS: "${RETH_MAX_OUTBOUND_PEERS:-60}"
+      RETH_MAX_INBOUND_PEERS: "${RETH_MAX_INBOUND_PEERS:-20}"
+      RETH_CROSS_BLOCK_CACHE_MB: "${RETH_CROSS_BLOCK_CACHE_MB:-2048}"
+      RETH_TXPOOL_PREWARMING: "${RETH_TXPOOL_PREWARMING:-false}"
+      RETH_RPC_MAX_CONNECTIONS: "${RETH_RPC_MAX_CONNECTIONS:-256}"
+      RETH_RPC_MAX_BLOCKING_IO: "${RETH_RPC_MAX_BLOCKING_IO:-16}"
+      RETH_TXPOOL_PENDING_COUNT: "${RETH_TXPOOL_PENDING_COUNT:-20000}"
+      RETH_TXPOOL_PENDING_MB: "${RETH_TXPOOL_PENDING_MB:-64}"
+      RETH_TXPOOL_VALIDATION_TASKS: "${RETH_TXPOOL_VALIDATION_TASKS:-2}"
+    # Engine API (:8551) stays internal-only on hpm-reth-net between Reth & Lighthouse
+    expose:
+      - "8551"
+    ports:
+      - "127.0.0.1:${RETH_HTTP_PORT:-18545}:8545"
+      - "127.0.0.1:${RETH_WS_PORT:-18546}:8546"
+      - "127.0.0.1:${RETH_METRICS_PORT:-19001}:9001"
+      - "${RETH_P2P_PORT:-30313}:30303/tcp"
+      - "${RETH_P2P_PORT:-30313}:30303/udp"
+      - "${RETH_DISCV5_PORT:-19200}:9200/udp"
+    volumes:
+      - "${RETH_DATA_DIR:-${HPM_RETH_DATA_DIR:-/vol/md1/hpm/reth-data}}/minimal-l1/reth:/data/reth"
+      - "${RETH_DATA_DIR:-${HPM_RETH_DATA_DIR:-/vol/md1/hpm/reth-data}}/minimal-l1/ipc:/data/ipc"
+      - "${RETH_DATA_DIR:-${HPM_RETH_DATA_DIR:-/vol/md1/hpm/reth-data}}/minimal-l1/logs:/data/logs"
+      - "${RETH_DATA_DIR:-${HPM_RETH_DATA_DIR:-/vol/md1/hpm/reth-data}}/minimal-l1/jwt:/data/jwt:ro"
+      - "./reth/reth-mainnet-entrypoint.sh:/etc/reth/reth-mainnet-entrypoint.sh:ro"
+      - "./reth/reth-healthcheck.sh:/etc/reth/reth-healthcheck.sh:ro"
+    tmpfs:
+      - "/tmp:size=512m,mode=1777"
+    healthcheck:
+      test: ["CMD", "/bin/bash", "/etc/reth/reth-healthcheck.sh", "8545"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    mem_limit: "${RETH_MAINNET_MEM_LIMIT:-64g}"
+    cpus: "${RETH_MAINNET_CPUS:-12}"
+    pids_limit: 4096
+    stop_grace_period: 120s
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    networks:
+      - hpm-reth-net
+    logging: *default-logging
+
+  lighthouse:
+    image: "${LIGHTHOUSE_IMAGE:-sigp/lighthouse@sha256:53f9063d98c3d3a2d290207873f019ea2298cfc02f8cd58d87c33b04aab856d1}"
+    container_name: hpm-lighthouse-mainnet
+    profiles: ["minimal-l1", "mainnet-minimal"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    depends_on:
+      reth-init:
+        condition: service_completed_successfully
+      reth-mainnet:
+        condition: service_healthy
+    command:
+      - lighthouse
+      - bn
+      - --network
+      - mainnet
+      - --datadir
+      - /data/lighthouse
+      - --execution-endpoint
+      - http://reth-mainnet:8551
+      - --execution-jwt
+      - /data/jwt/jwt.hex
+      - --checkpoint-sync-url
+      - "${LIGHTHOUSE_CHECKPOINT_SYNC_URL:-https://mainnet.checkpoint.sigp.io}"
+      - --prune-blobs
+      - "true"
+      - --prune-payloads
+      - "true"
+      - --target-peers
+      - "${LIGHTHOUSE_TARGET_PEERS:-50}"
+      - --disable-upnp
+      - --port
+      - "9000"
+      - --quic-port
+      - "9001"
+      - --http
+      - --http-address
+      - 0.0.0.0
+      - --http-port
+      - "5052"
+      - --metrics
+      - --metrics-address
+      - 0.0.0.0
+      - --metrics-port
+      - "5054"
+    ports:
+      - "127.0.0.1:${LIGHTHOUSE_HTTP_PORT:-15052}:5052"
+      - "127.0.0.1:${LIGHTHOUSE_METRICS_PORT:-15054}:5054"
+      - "${LIGHTHOUSE_P2P_PORT:-19000}:9000/tcp"
+      - "${LIGHTHOUSE_P2P_PORT:-19000}:9000/udp"
+      - "${LIGHTHOUSE_QUIC_PORT:-19002}:9001/udp"
+    volumes:
+      - "${RETH_DATA_DIR:-${HPM_RETH_DATA_DIR:-/vol/md1/hpm/reth-data}}/minimal-l1/lighthouse:/data/lighthouse"
+      - "${RETH_DATA_DIR:-${HPM_RETH_DATA_DIR:-/vol/md1/hpm/reth-data}}/minimal-l1/jwt:/data/jwt:ro"
+      - "./reth/lighthouse-healthcheck.sh:/etc/reth/lighthouse-healthcheck.sh:ro"
+    tmpfs:
+      - "/tmp:size=256m,mode=1777"
+    healthcheck:
+      test: ["CMD", "/bin/bash", "/etc/reth/lighthouse-healthcheck.sh", "5052"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    mem_limit: "${LIGHTHOUSE_MEM_LIMIT:-8g}"
+    cpus: "${LIGHTHOUSE_CPUS:-2}"
+    pids_limit: 2048
+    stop_grace_period: 60s
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    networks:
+      - hpm-reth-net
+    logging: *default-logging
+
+  erpc-minimal-l1:
+    image: hpm-erpc-reth:local
+    build:
+      context: ./reth
+      dockerfile: Dockerfile.erpc
+    container_name: hpm-erpc-minimal-l1
+    profiles: ["minimal-l1", "mainnet-minimal"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    depends_on:
+      reth-mainnet:
+        condition: service_healthy
+    command: ["/erpc-server", "--config", "/root/erpc.yaml", "--require-config"]
+    environment:
+      ERPC_LOG_LEVEL: "${ERPC_LOG_LEVEL:-info}"
+    ports:
+      - "127.0.0.1:${ERPC_HTTP_PORT:-14000}:4000"
+      - "127.0.0.1:${ERPC_METRICS_PORT:-14001}:4001"
+    volumes:
+      - "./reth/erpc-minimal-l1.yaml:/root/erpc.yaml:ro"
+    tmpfs:
+      - "/tmp:size=64m,mode=1777"
+    healthcheck:
+      test: ["CMD", "/bin/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:4001/metrics"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    mem_limit: "${ERPC_MEM_LIMIT:-2g}"
+    cpus: "${ERPC_CPUS:-2}"
+    pids_limit: 512
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    networks:
+      hpm-reth-net:
+        aliases:
+          - erpc
+    logging: *default-logging
+
+networks:
+  hpm-reth-net:
+    name: hpm-reth-net
+    driver: bridge

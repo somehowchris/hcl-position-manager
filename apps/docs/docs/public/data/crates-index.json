@@ -1,5 +1,5 @@
 {
-  "crate_count": 25,
+  "crate_count": 26,
   "crates": [
     {
       "key_enums": [
@@ -35,16 +35,16 @@
         "ConsumedLot",
         "CustodyRootKey",
         "DeduplicatedNavSummary",
+        "DeduplicatedNavTotals",
         "DenomDisplaySpec",
-        "DisposalRequest",
-        "DisposalResult"
+        "DisposalRequest"
       ],
       "name": "hpm-accounting",
       "public_api_counts": {
         "consts": 2,
         "enums": 7,
         "functions": 22,
-        "structs": 30,
+        "structs": 32,
         "traits": 0,
         "type_aliases": 0
       },
@@ -127,6 +127,64 @@
         "hpm-rpc",
         "hpm-runtime",
         "hpm-sim"
+      ]
+    },
+    {
+      "key_enums": [
+        "AccountNonceObservation",
+        "AckState",
+        "AlertHandlingMode",
+        "AppCommand",
+        "AppEffect",
+        "AutoQuietSuggestion",
+        "BaseCurrency",
+        "BridgeSagaState",
+        "CapabilityOperation",
+        "ConfirmationGate"
+      ],
+      "key_functions": [
+        "abbreviate_hex_id",
+        "align_tabular_right",
+        "analyze_hcl_offline",
+        "apply_reconciliation_outcome",
+        "block_keyword_completions",
+        "build_a11y_id",
+        "canonical_approval_digest_tail",
+        "classify_live_activity_horizon",
+        "compute_rearm_threshold_bps",
+        "contains_currency_amount",
+        "contains_evm_address",
+        "critical_unhandled_realert_schedule"
+      ],
+      "key_structs": [
+        "AmountFormatSpec",
+        "AntiNagPolicyConfig",
+        "AppCore",
+        "B256",
+        "BlockPinView",
+        "BridgeSagaRecord",
+        "ChainFeedHealthView",
+        "CoSignerBrief",
+        "DirtySlices",
+        "DispatchOutput",
+        "ExportAuthInput",
+        "ExportAuthorization"
+      ],
+      "name": "hpm-app-core",
+      "public_api_counts": {
+        "consts": 78,
+        "enums": 70,
+        "functions": 46,
+        "structs": 91,
+        "traits": 0,
+        "type_aliases": 2
+      },
+      "rustdoc_path": "/rustdoc/hpm_app_core/index.html",
+      "summary": "Shared sans-IO native application core with view-model slices, fail-closed signing gate, HCL intel, and durable intent journal.",
+      "version": "0.1.0",
+      "workspace_deps": [
+        "hpm-domain",
+        "hpm-hcl"
       ]
     },
     {
@@ -606,7 +664,7 @@
         "consts": 33,
         "enums": 32,
         "functions": 34,
-        "structs": 71,
+        "structs": 76,
         "traits": 0,
         "type_aliases": 0
       },
@@ -795,7 +853,7 @@
       "public_api_counts": {
         "consts": 13,
         "enums": 71,
-        "functions": 59,
+        "functions": 62,
         "structs": 105,
         "traits": 0,
         "type_aliases": 0
@@ -853,7 +911,7 @@
       ],
       "name": "hpm-indexer",
       "public_api_counts": {
-        "consts": 11,
+        "consts": 13,
         "enums": 21,
         "functions": 29,
         "structs": 54,
@@ -1116,11 +1174,11 @@
         "apply_exact_in_bps",
         "apply_pool_swap",
         "apply_twamm_virtual_offset",
+        "benefits_from_prepared_quote",
         "bin_price_x128",
         "build_chain_discovery_spec",
         "carbon_trade_by_source_amount",
-        "check_compound_error_code",
-        "classify_hook_policy"
+        "check_compound_error_code"
       ],
       "key_structs": [
         "AaveV4SpokeContext",
@@ -1140,8 +1198,8 @@
       "public_api_counts": {
         "consts": 93,
         "enums": 17,
-        "functions": 184,
-        "structs": 65,
+        "functions": 185,
+        "structs": 66,
         "traits": 0,
         "type_aliases": 1
       },
@@ -1286,6 +1344,7 @@
         "encode_aggregate3_call",
         "estimated_aggregate3_calldata_bytes",
         "is_log_limit_error",
+        "is_log_rate_limit_error",
         "partition_multicall_batches",
         "redact_url_for_debug",
         "validate_erpc_url"
@@ -1306,7 +1365,7 @@
       "public_api_counts": {
         "consts": 12,
         "enums": 6,
-        "functions": 9,
+        "functions": 10,
         "structs": 10,
         "traits": 0,
         "type_aliases": 0

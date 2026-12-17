@@ -298,8 +298,8 @@ enum HeldoutError {
     Index(String),
     /// A tracked file could not be read.
     Read { path: String, source: io::Error },
-    /// `git check-attr` could not be fed the tracked paths.
-    AttrInput(io::Error),
+    /// Git could not be fed the tracked paths or object IDs.
+    GitInput(io::Error),
     /// A `git check-attr -z` output is not `<path> NUL <attribute> NUL <value> NUL` records.
     AttrOutput(String),
     /// Held-out addresses where the allowlist does not permit them, tracked symlinks and
@@ -328,7 +328,7 @@ impl fmt::Display for HeldoutError {
                 write!(f, "unexpected git ls-files --stage record: {record}")
             }
             Self::Read { path, source } => write!(f, "failed reading {path}: {source}"),
-            Self::AttrInput(source) => write!(f, "cannot pass tracked paths to git: {source}"),
+            Self::GitInput(source) => write!(f, "cannot write batch input to git: {source}"),
             Self::AttrOutput(output) => {
                 write!(f, "unexpected git check-attr -z output: {output}")
             }
@@ -508,31 +508,39 @@ fn content_attributes<'a>(
         input.extend_from_slice(path.as_bytes());
         input.push(0);
     }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["check-attr", "-z", "--stdin"])
-        .args(CONTENT_ATTRIBUTES)
+    let output = git_batch(
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["check-attr", "-z", "--stdin"])
+            .args(CONTENT_ATTRIBUTES),
+        &input,
+    )?;
+    parse_check_attr(&output)
+}
+
+/// Both check-attr and cat-file answer while reading. Drain stdout and stderr
+/// concurrently with stdin so large indexes cannot fill both pipes and deadlock.
+fn git_batch(command: &mut Command, input: &[u8]) -> Result<Vec<u8>, HeldoutError> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(HeldoutError::GitSpawn)?;
     let stdin = child.stdin.take();
-    // Feed the paths on another thread: git answers as it reads, so writing every path before
-    // reading would block once the output pipe fills.
     let output = thread::scope(|scope| {
         let writer = scope.spawn(move || {
             stdin.map_or_else(
                 || Err(io::Error::from(io::ErrorKind::BrokenPipe)),
-                |mut stdin| stdin.write_all(&input),
+                |mut stdin| stdin.write_all(input),
             )
         });
         let output = child.wait_with_output().map_err(HeldoutError::GitSpawn);
         let written = writer
             .join()
-            .unwrap_or_else(|_| Err(io::Error::other("the path writer panicked")));
-        written.map_err(HeldoutError::AttrInput)?;
+            .unwrap_or_else(|_| Err(io::Error::other("the git batch writer panicked")));
+        written.map_err(HeldoutError::GitInput)?;
         output
     })?;
     if !output.status.success() {
@@ -541,7 +549,7 @@ fn content_attributes<'a>(
             stderr: String::from(String::from_utf8_lossy(&output.stderr).trim()),
         });
     }
-    parse_check_attr(&output.stdout)
+    Ok(output.stdout)
 }
 
 /// The set attributes in `git check-attr -z` output: `<path> NUL <attribute> NUL <value> NUL`
@@ -628,29 +636,18 @@ fn read_staged_blobs(
     if oids.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let mut child = Command::new("git")
-        .args(["cat-file", "--batch"])
-        .current_dir(workspace_root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(HeldoutError::GitSpawn)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write as _;
-        for oid in oids {
-            let _ = writeln!(stdin, "{oid}");
-        }
+    let mut input = Vec::new();
+    for oid in oids {
+        input.extend_from_slice(oid.as_bytes());
+        input.push(b'\n');
     }
-    let output = child.wait_with_output().map_err(HeldoutError::GitSpawn)?;
-    if !output.status.success() {
-        return Err(HeldoutError::GitFailed {
-            status: output.status.to_string(),
-            stderr: String::from(String::from_utf8_lossy(&output.stderr).trim()),
-        });
-    }
+    let buf = git_batch(
+        Command::new("git")
+            .args(["cat-file", "--batch"])
+            .current_dir(workspace_root),
+        &input,
+    )?;
     let mut blobs = BTreeMap::new();
-    let buf = output.stdout.as_slice();
     let mut pos = 0usize;
     while pos < buf.len() {
         let Some(nl_rel) = buf

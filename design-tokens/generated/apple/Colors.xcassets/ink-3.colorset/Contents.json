@@ -1,0 +1,159 @@
+{
+  "colors": [
+    {
+      "color": {
+        "color-space": "display-p3",
+        "components": {
+          "alpha": "1.000",
+          "blue": "0.4085",
+          "green": "0.3729",
+          "red": "0.3515"
+        }
+      },
+      "display-gamut": "display-P3",
+      "idiom": "universal"
+    },
+    {
+      "color": {
+        "color-space": "srgb",
+        "components": {
+          "alpha": "1.000",
+          "blue": "0.4118",
+          "green": "0.3725",
+          "red": "0.3451"
+        }
+      },
+      "display-gamut": "sRGB",
+      "idiom": "universal"
+    },
+    {
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ],
+      "color": {
+        "color-space": "display-p3",
+        "components": {
+          "alpha": "1.000",
+          "blue": "0.6289",
+          "green": "0.5935",
+          "red": "0.5645"
+        }
+      },
+      "display-gamut": "display-P3",
+      "idiom": "universal"
+    },
+    {
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ],
+      "color": {
+        "color-space": "srgb",
+        "components": {
+          "alpha": "1.000",
+          "blue": "0.6314",
+          "green": "0.5961",
+          "red": "0.5569"
+        }
+      },
+      "display-gamut": "sRGB",
+      "idiom": "universal"
+    },
+    {
+      "appearances": [
+        {
+          "appearance": "contrast",
+          "value": "high"
+        }
+      ],
+      "color": {
+        "color-space": "display-p3",
+        "components": {
+          "alpha": "1.000",
+          "blue": "0.3103",
+          "green": "0.2690",
+          "red": "0.2445"
+        }
+      },
+      "display-gamut": "display-P3",
+      "idiom": "universal"
+    },
+    {
+      "appearances": [
+        {
+          "appearance": "contrast",
+          "value": "high"
+        }
+      ],
+      "color": {
+        "color-space": "srgb",
+        "components": {
+          "alpha": "1.000",
+          "blue": "0.3137",
+          "green": "0.2706",
+          "red": "0.2392"
+        }
+      },
+      "display-gamut": "sRGB",
+      "idiom": "universal"
+    },
+    {
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        },
+        {
+          "appearance": "contrast",
+          "value": "high"
+        }
+      ],
+      "color": {
+        "color-space": "display-p3",
+        "components": {
+          "alpha": "1.000",
+          "blue": "0.7901",
+          "green": "0.7547",
+          "red": "0.7268"
+        }
+      },
+      "display-gamut": "display-P3",
+      "idiom": "universal"
+    },
+    {
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        },
+        {
+          "appearance": "contrast",
+          "value": "high"
+        }
+      ],
+      "color": {
+        "color-space": "srgb",
+        "components": {
+          "alpha": "1.000",
+          "blue": "0.7922",
+          "green": "0.7569",
+          "red": "0.7216"
+        }
+      },
+      "display-gamut": "sRGB",
+      "idiom": "universal"
+    }
+  ],
+  "info": {
+    "author": "glacier-token-forge",
+    "version": 1
+  },
+  "properties": {
+    "localizable": false
+  }
+}

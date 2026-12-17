@@ -1,0 +1,115 @@
+/* Storybook inherits the production palette, preference overrides and scale
+   on the iframe root, including for portals mounted on document.body. */
+[data-studio-theme="swiss-panelo-lonser"] {
+  --studio-radius-none: 0;
+  --studio-radius-action: var(--radius-action);
+  --studio-radius-control: var(--radius-control);
+  --studio-radius-well: var(--radius-well);
+  --studio-radius-sheet: var(--radius-sheet);
+  --studio-radius-panel: var(--radius-panel);
+  --studio-radius-pill: var(--radius-pill);
+  --studio-border-width: var(--border-width);
+  --studio-e0: none;
+  --studio-e1: var(--shadow-card);
+  --studio-e2: var(--shadow-e3);
+  --studio-focus: var(--action);
+
+  --studio-motion-quick: 120ms;
+  --studio-motion-tabs: 160ms;
+  --studio-motion-enter: 240ms;
+  --studio-motion-seal: 340ms;
+  --studio-motion-row: 360ms;
+  --studio-motion-hold: 720ms;
+  --studio-motion-release: 800ms;
+  --studio-ease-enter: cubic-bezier(.22, 1, .36, 1);
+
+  --studio-columns: 4;
+  --studio-gutter: 1rem;
+  --studio-gap: .75rem;
+  --studio-row-height: 2.5rem;
+}
+
+[data-studio-theme="swiss-panelo-lonser"] {
+  &[data-density="calm"] { --studio-row-height: 3rem; }
+  &[data-density="dense"] { --studio-row-height: 2rem; }
+  @media (pointer: coarse) { &[data-density] { --studio-row-height: 3rem; } }
+  @media (min-width: 40rem) {
+    --studio-columns: 8;
+    --studio-gutter: 1.5rem;
+    --studio-gap: 1rem;
+  }
+  @media (min-width: 64rem) {
+    --studio-columns: 12;
+    --studio-gutter: 2rem;
+    --studio-gap: 1.5rem;
+  }
+  @media (min-width: 90rem) { --studio-gutter: 3rem; }
+
+  .studio-e0 { box-shadow: var(--studio-e0); }
+  .studio-e1 {
+    background: var(--surface);
+    border: var(--studio-border-width) solid var(--hairline);
+    box-shadow: var(--studio-e1);
+  }
+  .studio-e2 {
+    background: var(--raised);
+    border: var(--studio-border-width) solid var(--line-control);
+    box-shadow: var(--studio-e2);
+  }
+
+  .studio-field {
+    background: var(--field);
+    color: var(--field-ink);
+  }
+  :is(.studio-field, .workbench-header, .operate-hero-band) { --studio-focus: var(--field-ink); }
+  :is(.studio-e1, .studio-e2, .studio-paper) { --studio-focus: var(--action); }
+  [data-glow="true"]:focus-visible { --glow-shadow: 0 0 0 2px var(--tone-signal-border); }
+  :focus-visible {
+    /* An independent outline survives the winning and losing glow strokes. */
+    outline: 2px solid var(--studio-focus) !important;
+    outline-offset: 3px !important;
+  }
+
+  .studio-type-verdict { font: var(--text-verdict--font-weight) var(--text-verdict)/var(--text-verdict--line-height) var(--font-sans); letter-spacing: var(--text-verdict--letter-spacing); }
+  .studio-type-page { font: var(--text-page--font-weight) var(--text-page)/var(--text-page--line-height) var(--font-sans); letter-spacing: var(--text-page--letter-spacing); }
+  .studio-type-editorial { font: italic var(--text-editorial--font-weight) var(--text-editorial)/var(--text-editorial--line-height) var(--font-display); letter-spacing: var(--text-editorial--letter-spacing); }
+  .studio-type-figure-xl { font: var(--text-figure-xl--font-weight) var(--text-figure-xl)/var(--text-figure-xl--line-height) var(--font-sans); letter-spacing: var(--text-figure-xl--letter-spacing); }
+  .studio-type-figure { font: var(--text-figure--font-weight) var(--text-figure)/var(--text-figure--line-height) var(--font-sans); letter-spacing: var(--text-figure--letter-spacing); }
+  .studio-type-section { font: var(--text-section--font-weight) var(--text-section)/var(--text-section--line-height) var(--font-sans); letter-spacing: var(--text-section--letter-spacing); }
+  .studio-type-title { font: var(--text-title--font-weight) var(--text-title)/var(--text-title--line-height) var(--font-sans); letter-spacing: var(--text-title--letter-spacing); }
+  .studio-type-body { font: var(--text-body--font-weight) var(--text-body)/var(--text-body--line-height) var(--font-sans); letter-spacing: var(--text-body--letter-spacing); }
+  .studio-type-control { font: var(--text-control--font-weight) var(--text-control)/var(--text-control--line-height) var(--font-sans); letter-spacing: var(--text-control--letter-spacing); }
+  .studio-type-table { font: var(--text-table--font-weight) var(--text-table)/var(--text-table--line-height) var(--font-sans); letter-spacing: var(--text-table--letter-spacing); }
+  .studio-type-label { font: var(--text-label--font-weight) var(--text-label)/var(--text-label--line-height) var(--font-sans); letter-spacing: var(--text-label--letter-spacing); }
+  .studio-type-code { font: var(--text-code--font-weight) var(--text-code)/var(--text-code--line-height) var(--font-mono); letter-spacing: var(--text-code--letter-spacing); }
+  .studio-type-hash { font: var(--text-hash--font-weight) var(--text-hash)/var(--text-hash--line-height) var(--font-mono); letter-spacing: var(--text-hash--letter-spacing); }
+  .studio-type-prose { font: var(--text-prose--font-weight) var(--text-prose)/var(--text-prose--line-height) var(--font-sans); letter-spacing: var(--text-prose--letter-spacing); max-inline-size: 68ch; }
+  @media (width < 40rem) {
+    .studio-type-verdict, .studio-type-editorial { font-size: 2.25rem; line-height: 2.5rem; }
+    .studio-type-verdict { letter-spacing: -.035em; }
+    .studio-type-page { font-size: 1.75rem; line-height: 2rem; letter-spacing: -.025em; }
+  }
+  :is(.studio-type-figure-xl, .studio-type-figure, [data-ui-number]) { color: var(--ink); }
+  :is(.studio-type-figure-xl, .studio-type-figure, .studio-type-table, [data-ui-number]) {
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+}
+
+@media (forced-colors: active) {
+  [data-studio-theme="swiss-panelo-lonser"] {
+    [data-studio-art] { display: none; }
+    * { box-shadow: none !important; text-shadow: none !important; }
+    ::selection { background: Highlight; color: HighlightText; }
+    :focus-visible { outline-color: Highlight !important; }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-studio-theme="swiss-panelo-lonser"] *,
+  [data-studio-theme="swiss-panelo-lonser"] *::before,
+  [data-studio-theme="swiss-panelo-lonser"] *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

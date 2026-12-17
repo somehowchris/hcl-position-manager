@@ -170,3 +170,53 @@ test("Fleet exposes readable values and sorting in the compact ledger", async ({
   expect(await grid.evaluate((element) => element.scrollWidth)).toBe(await grid.evaluate((element) => element.clientWidth));
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 });
+
+test("touch Strata rows grow around multiline descriptions and valuations", async ({ browser, baseURL }) => {
+  const page = await browser.newPage({ baseURL, hasTouch: true, viewport: { width: 375, height: 812 } });
+  try {
+    await installFixtureRoutes(page, { positionsKind: "strata" });
+    await page.goto("/strata");
+    await expect(page.getByTestId("strata-treegrid")).toBeVisible();
+    const overflow = await page.locator(".viz-strata-row").evaluateAll(rows =>
+      rows.filter(row => row.scrollHeight > row.clientHeight + 1).map(row => row.getAttribute("data-testid")));
+    expect(overflow).toEqual([]);
+  } finally {
+    await page.close();
+  }
+});
+
+test("Fleet updates values in place during inspection and releases rank after 800ms", async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript(() => {
+    class TestStream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("price-update", () => {
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" }));
+        });
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: TestStream });
+  });
+  await installFixtureRoutes(page, { positionsKind: "strata" });
+  const updated = buildStrataPositionsFixture();
+  const positions = (updated.portfolio as { positions: { dual_valuation: Record<string, unknown> }[] }).positions;
+  Object.assign(positions[1]!.dual_valuation, { swap_realizable_base: "70000000000", onchain_mark_base: "70100000000" });
+  await openPortfolio(page, "/fleet");
+  const ledger = page.getByTestId("fleet-virtual-list");
+  const first = ledger.getByRole("row").nth(1);
+  await expect(first).toContainText("Pendle");
+  await ledger.focus();
+  await ledger.press("End");
+  await page.route("**/api/hpm/v1/positions", route => route.fulfill({ json: updated }));
+  await page.evaluate(() => window.dispatchEvent(new Event("price-update")));
+  await expect(page.getByTestId("fleet-pending-moves")).toContainText("2 moves pending");
+  await expect(first).toContainText("Pendle");
+  await expect(ledger.locator('[aria-selected="true"]')).toContainText("70,000.00");
+  await page.mouse.move(1, 1);
+  await page.getByTestId("fleet-search-input").focus();
+  await page.clock.fastForward(850);
+  await expect(first).toContainText("Aave");
+  await expect(first).toHaveAttribute("aria-selected", "true");
+});

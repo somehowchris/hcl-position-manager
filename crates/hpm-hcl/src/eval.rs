@@ -220,6 +220,71 @@ pub enum DecimalParseError {
     Overflow(String),
 }
 
+const POW10_U128: [u128; 39] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+    100_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000_000_000,
+];
+
+const POW10_U64: [u64; 20] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+];
+
 /// Parses an exact base-10 decimal string (e.g. `"10.5"`, `"0.000001"`, `"1000"`) into smallest
 /// `U256` token units using `decimals` with **ZERO floating point** and **ZERO silent truncation**.
 ///
@@ -265,30 +330,73 @@ pub fn parse_decimal_to_u256(raw: &str, decimals: u8) -> Result<U256, DecimalPar
         });
     }
 
-    let ten = U256::from(10u64);
-    let mut acc = U256::ZERO;
-
-    for b in int_part.bytes() {
-        let digit = u64::from(b.wrapping_sub(b'0'));
-        acc = acc
-            .checked_mul(ten)
-            .and_then(|v| v.checked_add(U256::from(digit)))
-            .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
-    }
-
-    for b in frac_part.bytes() {
-        let digit = u64::from(b.wrapping_sub(b'0'));
-        acc = acc
-            .checked_mul(ten)
-            .and_then(|v| v.checked_add(U256::from(digit)))
-            .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
-    }
-
     let pad_zeros = max_decimals.saturating_sub(frac_part.len());
-    for _ in 0..pad_zeros {
+    let total_digits = int_part.len().saturating_add(max_decimals);
+    if total_digits <= 38 {
+        let mut acc_u128 = 0u128;
+        for b in int_part.bytes().chain(frac_part.bytes()) {
+            let digit = u128::from(b.wrapping_sub(b'0'));
+            acc_u128 = acc_u128
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(digit))
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+        }
+        if pad_zeros > 0 {
+            let factor = POW10_U128
+                .get(pad_zeros)
+                .copied()
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+            acc_u128 = acc_u128
+                .checked_mul(factor)
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+        }
+        return Ok(U256::from(acc_u128));
+    }
+
+    let mut acc = U256::ZERO;
+    let mut chunk_val = 0u64;
+    let mut chunk_len = 0usize;
+    for b in int_part.bytes().chain(frac_part.bytes()) {
+        chunk_val = chunk_val
+            .saturating_mul(10)
+            .saturating_add(u64::from(b.wrapping_sub(b'0')));
+        chunk_len = chunk_len.saturating_add(1);
+        if chunk_len == 19 {
+            let mult = U256::from(POW10_U64[19]);
+            acc = acc
+                .checked_mul(mult)
+                .and_then(|v| v.checked_add(U256::from(chunk_val)))
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+            chunk_val = 0;
+            chunk_len = 0;
+        }
+    }
+    if chunk_len > 0 {
+        let mult = U256::from(
+            POW10_U64
+                .get(chunk_len)
+                .copied()
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?,
+        );
         acc = acc
-            .checked_mul(ten)
+            .checked_mul(mult)
+            .and_then(|v| v.checked_add(U256::from(chunk_val)))
             .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+    }
+
+    let mut rem_zeros = pad_zeros;
+    while rem_zeros > 0 {
+        let step = rem_zeros.min(19);
+        let mult = U256::from(
+            POW10_U64
+                .get(step)
+                .copied()
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?,
+        );
+        acc = acc
+            .checked_mul(mult)
+            .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+        rem_zeros = rem_zeros.saturating_sub(step);
     }
 
     Ok(acc)
@@ -1190,8 +1298,29 @@ fn eval_traversal(
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let root_node = arena.get_expr(root)?;
-    let steps = arena
-        .traversal_ops(ops_range)
+    let ops = arena.traversal_ops(ops_range);
+
+    // Fast path: pure dotted `Var.a.b...` reference (e.g., `asset.weth_mainnet`,
+    // `position.p.receipt`, `swap.s.outputs.amount_out`) avoids `Step`, `Cow`, and `projection`.
+    if let ExprKind::Var(root_sym) = root_node.kind
+        && !ops.is_empty()
+        && ops
+            .iter()
+            .all(|op| matches!(op.kind, TraversalOpKind::GetAttr(_)))
+    {
+        let root_name = arena.resolve(root_sym)?;
+        let mut path: SmallVec<[&str; 4]> = SmallVec::with_capacity(ops.len());
+        for op in ops {
+            if let TraversalOpKind::GetAttr(sym) = op.kind {
+                path.push(arena.resolve(sym)?);
+            }
+        }
+        let mut value = resolve_dotted_reference(root_name, &path, span, scope, diagnostics)?;
+        value.span = span;
+        return Some(value);
+    }
+
+    let steps = ops
         .iter()
         .map(|op| traversal_step(arena, op, diagnostics))
         .collect::<Option<SmallVec<[Step<'_>; 4]>>>()?;

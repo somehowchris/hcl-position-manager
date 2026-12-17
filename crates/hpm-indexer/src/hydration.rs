@@ -1111,15 +1111,17 @@ pub async fn hydrate_pool_snapshot_with_store(
         });
     }
 
-    let pass1_results = client
-        .multicall3_pinned_concurrent(
-            header,
-            &requests,
-            HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
-        )
-        .await?;
-
-    let (bancor, solidly_fees, curve_metadata, hook_reads) = tokio::try_join!(
+    let (pass1_results, bancor, solidly_fees, curve_metadata) = tokio::try_join!(
+        async {
+            client
+                .multicall3_pinned_concurrent(
+                    header,
+                    &requests,
+                    HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
+                )
+                .await
+                .map_err(IndexerError::Rpc)
+        },
         native::read_bancor_states(
             client,
             header,
@@ -1161,8 +1163,8 @@ pub async fn hydrate_pool_snapshot_with_store(
                 ))
             }),
         ),
-        hydrate_balancer_hooks(client, header, &spans, &pass1_results),
     )?;
+    let hook_reads = hydrate_balancer_hooks(client, header, &spans, &pass1_results).await?;
 
     // 5. Decode Pass 1 responses into intermediate hydrated pool records + orthogonal PoolVenueMeta.
     let tables = TokenTables {

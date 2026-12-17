@@ -1,0 +1,118 @@
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "hpm-app-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Thin zero-business-logic UniFFI 0.31 bridge wrapping hpm-app-core for Apple (Swift) and Android (Kotlin) native apps (ADR-031)."
+
+[lib]
+name = "hpm_app_ffi"
+path = "src/lib.rs"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+# Keep bundled `uniffi-bindgen` enabled by default so `cargo run --bin uniffi-bindgen` works with
+# zero extra flags; mobile cross-compile scripts pass `--lib --no-default-features` to strip CLI deps.
+default = ["bindgen-cli"]
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+hpm-app-core = { path = "../../crates/hpm-app-core", features = ["local-journal"] }
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+uniffi = { version = "0.31.2" }
+
+[dev-dependencies]
+tempfile = "3.20"
+
+[lints.rust]
+# UniFFI proc-macros insert `#[allow(unsafe_code)]` on generated `extern "C"` scaffolding;
+# `deny` guarantees zero first-party `unsafe` blocks anywhere in `integrations/hpm-app-ffi/src/`.
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unused_must_use = "deny"
+unused_qualifications = "warn"
+elided_lifetimes_in_paths = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+
+# Zero panics / zero unwraps / zero unchecked indexing
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+unwrap_in_result = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+unimplemented = "deny"
+todo = "deny"
+exit = "deny"
+
+# Numeric safety & cast discipline
+as_conversions = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+cast_lossless = "deny"
+float_cmp = "deny"
+lossy_float_literal = "deny"
+
+# Allocation & ownership discipline
+clone_on_ref_ptr = "deny"
+redundant_clone = "deny"
+implicit_clone = "deny"
+cloned_instead_of_copied = "deny"
+unnecessary_to_owned = "deny"
+inefficient_to_string = "deny"
+rc_buffer = "deny"
+rc_mutex = "deny"
+
+# Hygiene discipline
+disallowed_types = "deny"
+disallowed_methods = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+wildcard_imports = "deny"
+fn_params_excessive_bools = "deny"
+struct_excessive_bools = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+
+# Selective overrides for UniFFI proc-macro signatures
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+significant_drop_tightening = "allow"
+needless_pass_by_value = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

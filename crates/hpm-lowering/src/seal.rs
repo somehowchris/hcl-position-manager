@@ -543,16 +543,8 @@ pub fn seal_lowered_bundle(
     encoded_envelope: Bytes,
     warnings: Vec<LoweringWarning>,
 ) -> SealedBundle {
-    if !bundle.required_boundaries.is_empty() {
-        required_boundaries.extend(bundle.required_boundaries.iter().copied());
-    }
-    required_boundaries.sort_unstable();
-    required_boundaries.dedup();
-    if bundle.required_boundaries != required_boundaries {
-        bundle.required_boundaries.clear();
-        bundle
-            .required_boundaries
-            .extend_from_slice(&required_boundaries);
+    if !bundle.required_boundaries.is_empty() || !required_boundaries.is_empty() {
+        normalize_required_boundaries(&mut bundle.required_boundaries, &mut required_boundaries);
     }
     let (execution_id, calldata_hash, policy_proof_hash) =
         compute_seal_digests(&bundle, &required_boundaries);
@@ -574,6 +566,28 @@ pub fn seal_lowered_bundle(
         approval_digest,
         encoded_envelope,
         warnings,
+    }
+}
+
+#[cold]
+fn normalize_required_boundaries(
+    bundle_boundaries: &mut Vec<BoundaryId>,
+    required_boundaries: &mut Vec<BoundaryId>,
+) {
+    let strictly_sorted =
+        |slice: &[BoundaryId]| slice.windows(2).all(|pair| matches!(pair, [a, b] if a < b));
+    if bundle_boundaries.is_empty() {
+        if !strictly_sorted(required_boundaries) {
+            required_boundaries.sort_unstable();
+            required_boundaries.dedup();
+        }
+        bundle_boundaries.extend_from_slice(required_boundaries);
+    } else if required_boundaries != bundle_boundaries || !strictly_sorted(required_boundaries) {
+        required_boundaries.extend(bundle_boundaries.iter().copied());
+        required_boundaries.sort_unstable();
+        required_boundaries.dedup();
+        bundle_boundaries.clear();
+        bundle_boundaries.extend_from_slice(required_boundaries);
     }
 }
 

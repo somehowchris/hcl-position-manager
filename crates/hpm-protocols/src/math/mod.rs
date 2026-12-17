@@ -29,26 +29,30 @@ pub mod univ2;
 pub mod univ4;
 
 use alloy_primitives::U256;
-use hpm_kernel::KernelMathError;
+use hpm_kernel::{KernelMathError, Rounding};
 use hpm_pool_state::{
-    CarbonOrder, ClmmFlavor, ClmmSoA, CurveStableFlavor, DiscreteBinSoA, FluidDualCurve,
-    HookPolicy, PmmFlavor, PoolFlags, PoolId, PoolKindTag, PoolSnapshot, ShiftedFlavor,
-    SingletonVariant, TokenId, U256Bytes, UniV2Flavor, VaultPauseState, WrapperMode,
+    BalancerFlavor, CarbonOrder, ClmmFlavor, ClmmSoA, CurveStableFlavor, DiscreteBinSoA,
+    FluidDualCurve, HookPolicy, PmmFlavor, PoolFlags, PoolId, PoolKindTag, PoolSnapshot,
+    ShiftedFlavor, SingletonVariant, TokenId, U256Bytes, UniV2Flavor, VaultPauseState, WrapperMode,
 };
 use smallvec::SmallVec;
 
 use crate::error::ProtocolError;
-use crate::math::balancer::{BALANCER_SWAP_GAS, BalancerExtendedView, quote_balancer_with_flavor};
+use crate::math::balancer::{
+    BALANCER_SWAP_GAS, BalancerExtendedView, PreparedBalancerStable, WeightedSwapParams,
+    quote_balancer_with_flavor, quote_cow_bpool_exact_in, quote_weighted_exact_in,
+};
 use crate::math::clmm::{
-    ClmmFlavorExtras, ClmmPoolView, ClmmPostState, ComputePostTick, SwapDirection,
+    AMBIENT_BASE_SWAP_GAS, ClmmFeeSplit, ClmmFlavorExtras, ClmmPoolView, ClmmPostState,
+    ComputePostTick, PreparedClmmQ96, PreparedEkuboQ128, SwapDirection,
     quote_clmm_with_flavor_and_protocol_take,
 };
 use crate::math::curve_crypto::{
-    CURVE_CRYPTO_SWAP_GAS, CurveCryptoPoolView, MAX_CRYPTO_COINS,
+    CURVE_CRYPTO_SWAP_GAS, CurveCryptoPoolView, MAX_CRYPTO_COINS, PreparedCurveCrypto,
     quote_curve_crypto_exchange_at_time,
 };
 use crate::math::curve_ng::{
-    CURVE_NG_SWAP_GAS, CurveBasePoolView, CurveNgPoolView, MAX_STACK_COINS,
+    CURVE_NG_SWAP_GAS, CurveBasePoolView, CurveNgPoolView, MAX_STACK_COINS, PreparedCurveSwap,
     quote_curve_metapool_underlying, quote_curve_with_flavor,
 };
 use crate::math::discrete_bin::{
@@ -74,7 +78,7 @@ use crate::math::solidly::{
     SOLIDLY_STABLE_SWAP_GAS, SOLIDLY_VOLATILE_SWAP_GAS, quote_solidly_exact_in,
 };
 use crate::math::univ2::{UNIV2_SWAP_GAS, quote_univ2_with_flavor};
-use crate::math::univ4::quote_univ4_with_fees_and_post_tick;
+use crate::math::univ4::{prepare_univ4_with_fees, quote_univ4_with_fees_and_post_tick};
 
 /// Unified exact `U256` swap quote returned across all 14 `hpm-pool-state` pool families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,6 +251,7 @@ impl<'a> PoolOverlay<'a> {
             pool_id,
             [token_in, token_out],
             amount_in,
+            PostStateMode::Discard,
         )? {
             return Ok(transition.quote);
         }
@@ -286,9 +291,20 @@ impl<'a> PoolOverlay<'a> {
             pool_id,
             [token_in, token_out],
             amount_in,
+            PostStateMode::Capture,
         )? {
-            self.set_entry(pool_id, transition.meta_state);
-            self.set_entry(transition.base_pool, transition.base_state);
+            let meta_state = transition
+                .meta_state
+                .ok_or(ProtocolError::InvalidParameters(
+                    "missing Curve metapool post-swap state",
+                ))?;
+            let base_state = transition
+                .base_state
+                .ok_or(ProtocolError::InvalidParameters(
+                    "missing Curve base pool post-swap state",
+                ))?;
+            self.set_entry(pool_id, meta_state);
+            self.set_entry(transition.base_pool, base_state);
             return Ok(transition.quote);
         }
         let existing_pos = self.entries.iter().position(|(id, _)| *id == pool_id);
@@ -348,9 +364,14 @@ pub fn quote_pool_swap(
     token_out: TokenId,
     amount_in: U256,
 ) -> Result<SwapQuote, ProtocolError> {
-    if let Some(transition) =
-        eval_curve_underlying(snapshot, &[], pool_id, [token_in, token_out], amount_in)?
-    {
+    if let Some(transition) = eval_curve_underlying(
+        snapshot,
+        &[],
+        pool_id,
+        [token_in, token_out],
+        amount_in,
+        PostStateMode::Discard,
+    )? {
         return Ok(transition.quote);
     }
     let (quote, _) = eval_pool_swap(
@@ -380,9 +401,14 @@ pub fn quote_pool_swap_for_execution(
     token_out: TokenId,
     amount_in: U256,
 ) -> Result<SwapQuote, ProtocolError> {
-    if let Some(transition) =
-        eval_curve_underlying(snapshot, &[], pool_id, [token_in, token_out], amount_in)?
-    {
+    if let Some(transition) = eval_curve_underlying(
+        snapshot,
+        &[],
+        pool_id,
+        [token_in, token_out],
+        amount_in,
+        PostStateMode::Discard,
+    )? {
         return Ok(transition.quote);
     }
     let (quote, _) = eval_pool_swap(
@@ -414,23 +440,28 @@ pub fn apply_pool_swap(
     token_out: TokenId,
     amount_in: U256,
 ) -> Result<SwapQuote, ProtocolError> {
-    if let Some(transition) =
-        eval_curve_underlying(snapshot, &[], pool_id, [token_in, token_out], amount_in)?
-    {
+    if let Some(transition) = eval_curve_underlying(
+        snapshot,
+        &[],
+        pool_id,
+        [token_in, token_out],
+        amount_in,
+        PostStateMode::Capture,
+    )? {
+        let meta_state = transition
+            .meta_state
+            .ok_or(ProtocolError::InvalidParameters(
+                "missing Curve metapool post-swap state",
+            ))?;
+        let base_state = transition
+            .base_state
+            .ok_or(ProtocolError::InvalidParameters(
+                "missing Curve base pool post-swap state",
+            ))?;
         let meta_row = curve_row(snapshot, pool_id)?;
         let base_row = curve_row(snapshot, transition.base_pool)?;
-        commit_state_to_snapshot(
-            snapshot,
-            PoolKindTag::CurveNg,
-            meta_row,
-            transition.meta_state,
-        )?;
-        commit_state_to_snapshot(
-            snapshot,
-            PoolKindTag::CurveNg,
-            base_row,
-            transition.base_state,
-        )?;
+        commit_state_to_snapshot(snapshot, PoolKindTag::CurveNg, meta_row, meta_state)?;
+        commit_state_to_snapshot(snapshot, PoolKindTag::CurveNg, base_row, base_state)?;
         return Ok(transition.quote);
     }
     let (quote, next_state) = eval_pool_swap(
@@ -458,6 +489,997 @@ pub fn apply_pool_swap(
         .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
     commit_state_to_snapshot(snapshot, locator.protocol_tag, row, next_state)?;
     Ok(quote)
+}
+
+/// Returns `true` iff `pool_id` benefits from caching a [`PreparedPoolQuote`].
+///
+/// Matches Curve Stable/Crypto, Balancer Stable/Surge, and hydrated-tick CLMM / `UniV4` / Ekubo
+/// pools that amortize non-trivial invariant or tick-ratio setup across repeated read-only quotes.
+/// Pools with O(1) direct math (`UniV2`, `AeroV2`, `BalancerWeighted`, `CowBPool`, `Erc4626`,
+/// `Pendle`, `GyroElliptic`, `DiscreteBin`, `ProactivePmm`, `ShiftedCp`, and empty-tick full-range
+/// CLMM pools) return `false` so callers invoke [`quote_pool_swap_for_execution`] directly.
+#[inline]
+#[must_use]
+pub fn benefits_from_prepared_quote(snapshot: &PoolSnapshot, pool_id: PoolId) -> bool {
+    let Some(loc) = snapshot.csr.locator(pool_id) else {
+        return false;
+    };
+    let Ok(row) = usize::try_from(loc.row_index) else {
+        return false;
+    };
+    match loc.protocol_tag {
+        PoolKindTag::CurveNg | PoolKindTag::CurveCrypto => true,
+        PoolKindTag::Balancer => snapshot
+            .balancer
+            .amplification
+            .get(row)
+            .is_some_and(|&amp| amp > 0),
+        PoolKindTag::UniV3 => snapshot
+            .uni_v3
+            .tick_page_range
+            .get(row)
+            .is_some_and(|range| range.len > 0),
+        PoolKindTag::AeroCl => snapshot
+            .aero_cl
+            .tick_page_range
+            .get(row)
+            .is_some_and(|range| range.len > 0),
+        PoolKindTag::UniV4 => snapshot
+            .uni_v4
+            .clmm
+            .tick_page_range
+            .get(row)
+            .is_some_and(|range| range.len > 0),
+        PoolKindTag::UniV2
+        | PoolKindTag::AeroV2
+        | PoolKindTag::Pendle
+        | PoolKindTag::Erc4626
+        | PoolKindTag::GyroElliptic
+        | PoolKindTag::DiscreteBin
+        | PoolKindTag::ProactivePmm
+        | PoolKindTag::ShiftedCp => false,
+    }
+}
+
+/// Prepared immutable read-only pool quote context bound to `&'a PoolSnapshot`.
+///
+/// Caches invariant setup (`D`, scaled balances, ramped `A`, `StableSurge` initial imbalance,
+/// unpacked `UniV2`/`Balancer` parameters) and lazily caches directional CLMM / `UniV4` / Ekubo
+/// tick-ratio lookups across repeated read-only probes for the same
+/// `(pool_id, token_in, token_out)`.
+///
+/// Because this type borrows `&'a PoolSnapshot`, the Rust borrow checker statically forbids
+/// reusing a prepared handle across any `&mut PoolSnapshot` mutation.
+#[derive(Debug)]
+pub struct PreparedPoolQuote<'a> {
+    inner: PreparedPoolQuoteInner<'a>,
+}
+
+#[derive(Debug)]
+struct PreparedUniV2State {
+    pool_id: PoolId,
+    r0: U256,
+    r1: U256,
+    direction: SwapDirection,
+    fee_ppm_01: u32,
+    fee_ppm_10: u32,
+    flavor: UniV2Flavor,
+    twamm_off0: i128,
+    twamm_off1: i128,
+    estimated_gas: u64,
+}
+
+#[derive(Debug)]
+enum PreparedPoolQuoteInner<'a> {
+    UniV2(Box<PreparedUniV2State>),
+    CurveNg {
+        pool_id: PoolId,
+        prepared: Box<PreparedCurveSwap>,
+        estimated_gas: u64,
+    },
+    BalancerStable {
+        pool_id: PoolId,
+        prepared: Box<PreparedBalancerStable>,
+        estimated_gas: u64,
+    },
+    BalancerWeighted {
+        pool_id: PoolId,
+        params: Box<WeightedSwapParams>,
+        is_cow: bool,
+        estimated_gas: u64,
+    },
+    CurveCrypto {
+        pool_id: PoolId,
+        prepared: Box<PreparedCurveCrypto>,
+        estimated_gas: u64,
+    },
+    ClmmQ96 {
+        snapshot: &'a PoolSnapshot,
+        pool_id: PoolId,
+        pool_kind: PoolKindTag,
+        prepared: Box<PreparedClmmQ96<'a>>,
+    },
+    EkuboQ128 {
+        snapshot: &'a PoolSnapshot,
+        pool_id: PoolId,
+        pool_kind: PoolKindTag,
+        prepared: Box<PreparedEkuboQ128<'a>>,
+    },
+    Fallback {
+        snapshot: &'a PoolSnapshot,
+        pool_id: PoolId,
+        token_in: TokenId,
+        token_out: TokenId,
+        fluid_policy: FluidSplitPolicy,
+    },
+}
+
+impl<'a> PreparedPoolQuote<'a> {
+    /// Prepares a read-only pool quote handle matching [`quote_pool_swap`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError`] if the pool is unknown, paused, lacks the token pair, or fails
+    /// static family preparation (e.g. denied/simulation-bounded v4 hook or invalid parameters).
+    pub fn prepare(
+        snapshot: &'a PoolSnapshot,
+        pool_id: PoolId,
+        token_in: TokenId,
+        token_out: TokenId,
+    ) -> Result<Self, ProtocolError> {
+        Self::prepare_with_policy(
+            snapshot,
+            pool_id,
+            token_in,
+            token_out,
+            FluidSplitPolicy::Constrained,
+        )
+    }
+
+    /// Prepares a read-only pool quote handle matching [`quote_pool_swap_for_execution`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same preparation errors as [`Self::prepare`].
+    pub fn prepare_for_execution(
+        snapshot: &'a PoolSnapshot,
+        pool_id: PoolId,
+        token_in: TokenId,
+        token_out: TokenId,
+    ) -> Result<Self, ProtocolError> {
+        Self::prepare_with_policy(
+            snapshot,
+            pool_id,
+            token_in,
+            token_out,
+            FluidSplitPolicy::OnChain,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "closed dispatch preparing reusable read-only quote contexts across pool families"
+    )]
+    fn prepare_with_policy(
+        snapshot: &'a PoolSnapshot,
+        pool_id: PoolId,
+        token_in: TokenId,
+        token_out: TokenId,
+        fluid_policy: FluidSplitPolicy,
+    ) -> Result<Self, ProtocolError> {
+        if token_in == token_out {
+            return Err(ProtocolError::InvalidParameters(
+                "token_in and token_out must be distinct",
+            ));
+        }
+        let locator = snapshot
+            .csr
+            .locator(pool_id)
+            .ok_or(ProtocolError::InvalidParameters(
+                "unknown PoolId in snapshot",
+            ))?;
+        if locator.flags.contains(PoolFlags::PAUSED) {
+            return Err(ProtocolError::PoolPaused {
+                pool_id: Some(pool_id),
+            });
+        }
+        let row = usize::try_from(locator.row_index)
+            .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+        let tokens =
+            snapshot
+                .csr
+                .tokens_for_pool(pool_id)
+                .ok_or(ProtocolError::InvalidParameters(
+                    "missing CSR tokens for PoolId",
+                ))?;
+
+        // Never cache coupled Curve metapool-underlying transitions across meta + base pools.
+        if locator.protocol_tag == PoolKindTag::CurveNg
+            && snapshot.curve_ng.flavor_at(row) == Some(CurveStableFlavor::MetaPool)
+            && !(snapshot
+                .venue_meta(pool_id)
+                .is_none_or(|m| m.wire_abi != hpm_domain::SwapWireAbi::CurveUnderlying)
+                && tokens.len() == 2
+                && tokens.contains(&token_in)
+                && tokens.contains(&token_out))
+        {
+            return Ok(Self {
+                inner: PreparedPoolQuoteInner::Fallback {
+                    snapshot,
+                    pool_id,
+                    token_in,
+                    token_out,
+                    fluid_policy,
+                },
+            });
+        }
+
+        let idx_in = tokens
+            .iter()
+            .position(|&t| t == token_in)
+            .ok_or(ProtocolError::InvalidParameters("token_in not in pool"))?;
+        let idx_out = tokens
+            .iter()
+            .position(|&t| t == token_out)
+            .ok_or(ProtocolError::InvalidParameters("token_out not in pool"))?;
+
+        let inner = match locator.protocol_tag {
+            PoolKindTag::UniV2 => {
+                let direction = pair_direction(idx_in, idx_out)?;
+                let r0 = snapshot
+                    .uni_v2
+                    .reserve0
+                    .get(row)
+                    .copied()
+                    .ok_or(ProtocolError::InvalidParameters("UniV2 row out of bounds"))?;
+                let r1 = snapshot
+                    .uni_v2
+                    .reserve1
+                    .get(row)
+                    .copied()
+                    .ok_or(ProtocolError::InvalidParameters("UniV2 row out of bounds"))?;
+                let fee_ppm_01 = snapshot
+                    .uni_v2
+                    .fee_ppm_01_at(row)
+                    .ok_or(ProtocolError::InvalidParameters("UniV2 fee missing"))?;
+                let fee_ppm_10 = snapshot
+                    .uni_v2
+                    .fee_ppm_10_at(row)
+                    .ok_or(ProtocolError::InvalidParameters("UniV2 fee_10 missing"))?;
+                let flavor = snapshot
+                    .uni_v2
+                    .flavor_at(row)
+                    .unwrap_or(UniV2Flavor::Standard);
+                let (twamm_off0, twamm_off1) = snapshot.uni_v2.twamm_offsets_at(row);
+                let row_gas =
+                    u64::from(snapshot.uni_v2.gas_overhead.get(row).copied().unwrap_or(0));
+                let fallback_gas = if row_gas > 0 { row_gas } else { UNIV2_SWAP_GAS };
+                PreparedPoolQuoteInner::UniV2(Box::new(PreparedUniV2State {
+                    pool_id,
+                    r0: U256::from(r0),
+                    r1: U256::from(r1),
+                    direction,
+                    fee_ppm_01,
+                    fee_ppm_10,
+                    flavor,
+                    twamm_off0,
+                    twamm_off1,
+                    estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, fallback_gas),
+                }))
+            }
+            PoolKindTag::UniV3 => prepare_clmm_quote_inner(
+                snapshot,
+                &snapshot.uni_v3,
+                PoolKindTag::UniV3,
+                pool_id,
+                row,
+                pair_direction(idx_in, idx_out)?,
+                (token_in, token_out, fluid_policy),
+                None,
+            )?,
+            PoolKindTag::AeroCl => prepare_clmm_quote_inner(
+                snapshot,
+                &snapshot.aero_cl,
+                PoolKindTag::AeroCl,
+                pool_id,
+                row,
+                pair_direction(idx_in, idx_out)?,
+                (token_in, token_out, fluid_policy),
+                None,
+            )?,
+            PoolKindTag::UniV4 => {
+                let key = snapshot
+                    .uni_v4
+                    .pool_keys
+                    .get(row)
+                    .ok_or(ProtocolError::InvalidParameters("UniV4 pool_key missing"))?;
+                let policy = snapshot.uni_v4.hook_policy.get(row).copied().ok_or(
+                    ProtocolError::InvalidParameters("UniV4 hook_policy missing"),
+                )?;
+                let variant = snapshot
+                    .uni_v4
+                    .singleton_variant_at(row)
+                    .unwrap_or(SingletonVariant::UniV4);
+                let effective_fee = snapshot
+                    .uni_v4
+                    .live_lp_fee_ppm_at(row)
+                    .ok_or(ProtocolError::InvalidParameters("UniV4 fee_ppm missing"))?;
+                let direction = pair_direction(idx_in, idx_out)?;
+                let protocol_fee = directional_fee_at(
+                    direction,
+                    row,
+                    &snapshot.uni_v4.protocol_fee_01_ppm,
+                    &snapshot.uni_v4.protocol_fee_10_ppm,
+                );
+                prepare_clmm_quote_inner(
+                    snapshot,
+                    &snapshot.uni_v4.clmm,
+                    PoolKindTag::UniV4,
+                    pool_id,
+                    row,
+                    direction,
+                    (token_in, token_out, fluid_policy),
+                    Some((key, policy, variant, effective_fee, protocol_fee)),
+                )?
+            }
+            PoolKindTag::CurveNg => {
+                let (balances, rates) = curve_columns(&snapshot.curve_ng, row, None)?;
+                let flavor = snapshot
+                    .curve_ng
+                    .flavor_at(row)
+                    .unwrap_or(CurveStableFlavor::StableNg);
+                let a_precision = snapshot.curve_ng.a_precision_at(row).unwrap_or(100);
+                let base_vp = snapshot
+                    .curve_ng
+                    .base_virtual_price_at(row)
+                    .map(U256Bytes::to_u256);
+                let view = curve_view(snapshot, row, &balances, &rates)?;
+                let prepared = PreparedCurveSwap::prepare(
+                    &view,
+                    flavor,
+                    a_precision,
+                    base_vp,
+                    (idx_in, idx_out),
+                    Rounding::Up,
+                )?;
+                PreparedPoolQuoteInner::CurveNg {
+                    pool_id,
+                    prepared: Box::new(prepared),
+                    estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, CURVE_NG_SWAP_GAS),
+                }
+            }
+            PoolKindTag::Balancer => {
+                let range = snapshot.balancer.token_range.get(row).copied().ok_or(
+                    ProtocolError::InvalidParameters("Balancer token_range missing"),
+                )?;
+                let (start, end) = range_bounds(range)?;
+                let balances: SmallVec<[U256; MAX_STACK_COINS]> = snapshot
+                    .balancer
+                    .balances
+                    .get(start..end)
+                    .ok_or(ProtocolError::InvalidParameters(
+                        "Balancer balances out of bounds",
+                    ))?
+                    .iter()
+                    .map(|b| b.to_u256())
+                    .collect();
+                if balances.len() != tokens.len() {
+                    return Err(ProtocolError::InvalidParameters(
+                        "Balancer balances must match swap tokens",
+                    ));
+                }
+                let weights: SmallVec<[U256; MAX_STACK_COINS]> = snapshot
+                    .balancer
+                    .weights_wad
+                    .get(start..end)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|weight| weight.to_u256())
+                    .collect();
+                let scales: SmallVec<[U256; MAX_STACK_COINS]> = snapshot
+                    .balancer
+                    .scaling_factors
+                    .get(start..end)
+                    .ok_or(ProtocolError::InvalidParameters(
+                        "Balancer scales out of bounds",
+                    ))?
+                    .iter()
+                    .map(|s| s.to_u256())
+                    .collect();
+                let swap_fee_wad = *snapshot.balancer.swap_fee_wad.get(row).ok_or(
+                    ProtocolError::InvalidParameters("Balancer swap_fee_wad missing"),
+                )?;
+                let amplification = *snapshot.balancer.amplification.get(row).ok_or(
+                    ProtocolError::InvalidParameters("Balancer amplification missing"),
+                )?;
+                let flavor = snapshot
+                    .balancer
+                    .flavor_at(row)
+                    .ok_or(ProtocolError::InvalidParameters("Balancer flavor missing"))?;
+                let estimated_gas = estimate_pool_gas(snapshot, pool_id, 0, BALANCER_SWAP_GAS);
+                match flavor {
+                    BalancerFlavor::Weighted | BalancerFlavor::CowBPool => {
+                        let balance_in = balances.get(idx_in).copied().ok_or(
+                            ProtocolError::InvalidParameters("Balancer idx_in out of bounds"),
+                        )?;
+                        let balance_out = balances.get(idx_out).copied().ok_or(
+                            ProtocolError::InvalidParameters("Balancer idx_out out of bounds"),
+                        )?;
+                        let weight_in = weights.get(idx_in).copied().ok_or(
+                            ProtocolError::InvalidParameters("Balancer weight_in out of bounds"),
+                        )?;
+                        let weight_out = weights.get(idx_out).copied().ok_or(
+                            ProtocolError::InvalidParameters("Balancer weight_out out of bounds"),
+                        )?;
+                        let scale_in =
+                            scales
+                                .get(idx_in)
+                                .copied()
+                                .ok_or(ProtocolError::InvalidParameters(
+                                    "Balancer scale_in out of bounds",
+                                ))?;
+                        let scale_out = scales.get(idx_out).copied().ok_or(
+                            ProtocolError::InvalidParameters("Balancer scale_out out of bounds"),
+                        )?;
+                        PreparedPoolQuoteInner::BalancerWeighted {
+                            pool_id,
+                            params: Box::new(WeightedSwapParams {
+                                balance_in,
+                                weight_in,
+                                scale_in,
+                                balance_out,
+                                weight_out,
+                                scale_out,
+                                swap_fee_wad,
+                            }),
+                            is_cow: flavor == BalancerFlavor::CowBPool,
+                            estimated_gas,
+                        }
+                    }
+                    BalancerFlavor::Stable | BalancerFlavor::StableSurge => {
+                        let amp_precision = snapshot.balancer.amp_precision_at(row).unwrap_or(1);
+                        let max_surge_fee_wad = snapshot
+                            .balancer
+                            .max_surge_fee_wad
+                            .get(row)
+                            .copied()
+                            .unwrap_or(0);
+                        let surge_threshold_wad = snapshot
+                            .balancer
+                            .surge_threshold_wad
+                            .get(row)
+                            .copied()
+                            .unwrap_or(0);
+                        let ext_view = BalancerExtendedView {
+                            flavor,
+                            balances: &balances,
+                            weights_wad: &weights,
+                            scaling_factors: &scales,
+                            swap_fee_wad,
+                            amplification,
+                            amp_precision,
+                            max_surge_fee_wad,
+                            surge_threshold_wad,
+                            virtual_balance_0: U256::ZERO,
+                            virtual_balance_1: U256::ZERO,
+                        };
+                        let prepared = PreparedBalancerStable::prepare(&ext_view, idx_in, idx_out)?;
+                        PreparedPoolQuoteInner::BalancerStable {
+                            pool_id,
+                            prepared: Box::new(prepared),
+                            estimated_gas,
+                        }
+                    }
+                    BalancerFlavor::ReClamm => PreparedPoolQuoteInner::Fallback {
+                        snapshot,
+                        pool_id,
+                        token_in,
+                        token_out,
+                        fluid_policy,
+                    },
+                }
+            }
+            PoolKindTag::CurveCrypto => {
+                let range = snapshot.curve_crypto.coin_range.get(row).copied().ok_or(
+                    ProtocolError::InvalidParameters("CurveCrypto coin_range missing"),
+                )?;
+                let (start, end) = range_bounds(range)?;
+                let balances: SmallVec<[U256; MAX_STACK_COINS]> = snapshot
+                    .curve_crypto
+                    .balances
+                    .get(start..end)
+                    .ok_or(ProtocolError::InvalidParameters(
+                        "CurveCrypto balances out of bounds",
+                    ))?
+                    .iter()
+                    .map(|b| b.to_u256())
+                    .collect();
+                let price_scale: SmallVec<[U256; MAX_CRYPTO_COINS]> = snapshot
+                    .curve_crypto
+                    .price_scale
+                    .get(start..end)
+                    .ok_or(ProtocolError::InvalidParameters(
+                        "CurveCrypto price_scale out of bounds",
+                    ))?
+                    .iter()
+                    .map(|p| p.to_u256())
+                    .collect();
+                let precisions: SmallVec<[U256; MAX_CRYPTO_COINS]> = snapshot
+                    .curve_crypto
+                    .precisions
+                    .get(start..end)
+                    .ok_or(ProtocolError::InvalidParameters(
+                        "CurveCrypto precisions out of bounds",
+                    ))?
+                    .iter()
+                    .map(|p| p.to_u256())
+                    .collect();
+                let view = CurveCryptoPoolView {
+                    balances: &balances,
+                    price_scale: &price_scale,
+                    precisions: &precisions,
+                    a: snapshot
+                        .curve_crypto
+                        .a
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("CurveCrypto A missing"))?
+                        .to_u256(),
+                    gamma: snapshot
+                        .curve_crypto
+                        .gamma
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters(
+                            "CurveCrypto gamma missing",
+                        ))?
+                        .to_u256(),
+                    d: snapshot
+                        .curve_crypto
+                        .d
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters("CurveCrypto D missing"))?
+                        .to_u256(),
+                    mid_fee: *snapshot.curve_crypto.mid_fee.get(row).ok_or(
+                        ProtocolError::InvalidParameters("CurveCrypto mid_fee missing"),
+                    )?,
+                    out_fee: *snapshot.curve_crypto.out_fee.get(row).ok_or(
+                        ProtocolError::InvalidParameters("CurveCrypto out_fee missing"),
+                    )?,
+                    fee_gamma: snapshot
+                        .curve_crypto
+                        .fee_gamma
+                        .get(row)
+                        .ok_or(ProtocolError::InvalidParameters(
+                            "CurveCrypto fee_gamma missing",
+                        ))?
+                        .to_u256(),
+                    admin_fee: *snapshot.curve_crypto.admin_fee.get(row).ok_or(
+                        ProtocolError::InvalidParameters("CurveCrypto admin_fee missing"),
+                    )?,
+                };
+                let prepared = PreparedCurveCrypto::prepare(
+                    &view,
+                    idx_in,
+                    idx_out,
+                    snapshot.header.timestamp,
+                    snapshot.curve_crypto.future_a_gamma_time_at(row),
+                )?;
+                PreparedPoolQuoteInner::CurveCrypto {
+                    pool_id,
+                    prepared: Box::new(prepared),
+                    estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, CURVE_CRYPTO_SWAP_GAS),
+                }
+            }
+            PoolKindTag::AeroV2
+            | PoolKindTag::Pendle
+            | PoolKindTag::Erc4626
+            | PoolKindTag::GyroElliptic
+            | PoolKindTag::DiscreteBin
+            | PoolKindTag::ProactivePmm
+            | PoolKindTag::ShiftedCp => PreparedPoolQuoteInner::Fallback {
+                snapshot,
+                pool_id,
+                token_in,
+                token_out,
+                fluid_policy,
+            },
+        };
+
+        Ok(Self { inner })
+    }
+
+    /// Evaluates an exact `U256` read-only quote for `amount_in`, reusing cached invariant and
+    /// directional tick-ratio state with bit-exact parity against [`quote_pool_swap`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact same [`ProtocolError`] variants as [`quote_pool_swap`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "closed dispatch over prepared read-only pool quote variants"
+    )]
+    pub fn quote(&mut self, amount_in: U256) -> Result<SwapQuote, ProtocolError> {
+        match &mut self.inner {
+            PreparedPoolQuoteInner::UniV2(state) => {
+                if amount_in.is_zero() {
+                    return Err(ProtocolError::ZeroInputAmount);
+                }
+                let q = quote_univ2_with_flavor(
+                    state.r0,
+                    state.r1,
+                    state.direction,
+                    amount_in,
+                    state.fee_ppm_01,
+                    state.fee_ppm_10,
+                    state.flavor,
+                    state.twamm_off0,
+                    state.twamm_off1,
+                )?;
+                let _ = u128::try_from(q.new_reserve_in)
+                    .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+                let _ = u128::try_from(q.new_reserve_out)
+                    .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?;
+                Ok(SwapQuote {
+                    pool_id: state.pool_id,
+                    pool_kind: PoolKindTag::UniV2,
+                    amount_in: q.amount_in,
+                    amount_out: q.amount_out,
+                    fee_paid: q.fee_paid,
+                    crossed_ticks: 0,
+                    estimated_gas: state.estimated_gas,
+                })
+            }
+            PreparedPoolQuoteInner::CurveNg {
+                pool_id,
+                prepared,
+                estimated_gas,
+            } => {
+                let q = prepared.quote(amount_in)?;
+                Ok(SwapQuote {
+                    pool_id: *pool_id,
+                    pool_kind: PoolKindTag::CurveNg,
+                    amount_in: q.amount_in,
+                    amount_out: q.amount_out,
+                    fee_paid: q.fee_paid,
+                    crossed_ticks: 0,
+                    estimated_gas: *estimated_gas,
+                })
+            }
+            PreparedPoolQuoteInner::BalancerStable {
+                pool_id,
+                prepared,
+                estimated_gas,
+            } => {
+                let q = prepared.quote(amount_in)?;
+                Ok(SwapQuote {
+                    pool_id: *pool_id,
+                    pool_kind: PoolKindTag::Balancer,
+                    amount_in: q.amount_in,
+                    amount_out: q.amount_out,
+                    fee_paid: q.fee_paid,
+                    crossed_ticks: 0,
+                    estimated_gas: *estimated_gas,
+                })
+            }
+            PreparedPoolQuoteInner::BalancerWeighted {
+                pool_id,
+                params,
+                is_cow,
+                estimated_gas,
+            } => {
+                if amount_in.is_zero() {
+                    return Err(ProtocolError::ZeroInputAmount);
+                }
+                let q = if *is_cow {
+                    quote_cow_bpool_exact_in(**params, amount_in)?
+                } else {
+                    quote_weighted_exact_in(**params, amount_in)?
+                };
+                Ok(SwapQuote {
+                    pool_id: *pool_id,
+                    pool_kind: PoolKindTag::Balancer,
+                    amount_in: q.amount_in,
+                    amount_out: q.amount_out,
+                    fee_paid: q.fee_paid,
+                    crossed_ticks: 0,
+                    estimated_gas: *estimated_gas,
+                })
+            }
+            PreparedPoolQuoteInner::CurveCrypto {
+                pool_id,
+                prepared,
+                estimated_gas,
+            } => {
+                let q = prepared.quote(amount_in)?;
+                Ok(SwapQuote {
+                    pool_id: *pool_id,
+                    pool_kind: PoolKindTag::CurveCrypto,
+                    amount_in: q.amount_in,
+                    amount_out: q.amount_out,
+                    fee_paid: q.fee_paid,
+                    crossed_ticks: 0,
+                    estimated_gas: *estimated_gas,
+                })
+            }
+            PreparedPoolQuoteInner::ClmmQ96 {
+                snapshot,
+                pool_id,
+                pool_kind,
+                prepared,
+            } => {
+                let q = prepared.quote(amount_in, ComputePostTick::Skip)?;
+                Ok(SwapQuote {
+                    pool_id: *pool_id,
+                    pool_kind: *pool_kind,
+                    amount_in: q.amount_in,
+                    amount_out: q.amount_out,
+                    fee_paid: q.fee_paid,
+                    crossed_ticks: q.crossed_ticks,
+                    estimated_gas: estimate_pool_gas(
+                        snapshot,
+                        *pool_id,
+                        q.crossed_ticks,
+                        q.estimated_gas,
+                    ),
+                })
+            }
+            PreparedPoolQuoteInner::EkuboQ128 {
+                snapshot,
+                pool_id,
+                pool_kind,
+                prepared,
+            } => {
+                let q = prepared.quote(amount_in, ComputePostTick::Skip)?;
+                Ok(SwapQuote {
+                    pool_id: *pool_id,
+                    pool_kind: *pool_kind,
+                    amount_in: q.amount_in,
+                    amount_out: q.amount_out,
+                    fee_paid: q.fee_paid,
+                    crossed_ticks: q.crossed_ticks,
+                    estimated_gas: estimate_pool_gas(
+                        snapshot,
+                        *pool_id,
+                        q.crossed_ticks,
+                        q.estimated_gas,
+                    ),
+                })
+            }
+            PreparedPoolQuoteInner::Fallback {
+                snapshot,
+                pool_id,
+                token_in,
+                token_out,
+                fluid_policy,
+            } => match fluid_policy {
+                FluidSplitPolicy::Constrained => {
+                    quote_pool_swap(snapshot, *pool_id, *token_in, *token_out, amount_in)
+                }
+                FluidSplitPolicy::OnChain => quote_pool_swap_for_execution(
+                    snapshot, *pool_id, *token_in, *token_out, amount_in,
+                ),
+            },
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "shared CLMM/UniV4/Ekubo preparation matching eval_clmm_table dispatch"
+)]
+fn prepare_clmm_quote_inner<'a>(
+    snapshot: &'a PoolSnapshot,
+    clmm: &'a ClmmSoA,
+    kind: PoolKindTag,
+    pool_id: PoolId,
+    row: usize,
+    direction: SwapDirection,
+    (token_in, token_out, fluid_policy): (TokenId, TokenId, FluidSplitPolicy),
+    v4_guard: Option<(
+        &hpm_pool_state::UniV4PoolKey,
+        HookPolicy,
+        SingletonVariant,
+        u32,
+        Option<u32>,
+    )>,
+) -> Result<PreparedPoolQuoteInner<'a>, ProtocolError> {
+    let sqrt_price_x96 = clmm
+        .sqrt_price_x96
+        .get(row)
+        .ok_or(ProtocolError::InvalidParameters("CLMM row out of bounds"))?
+        .to_u256();
+    let tick = *clmm
+        .tick
+        .get(row)
+        .ok_or(ProtocolError::InvalidParameters("CLMM tick missing"))?;
+    let liquidity = *clmm
+        .liquidity
+        .get(row)
+        .ok_or(ProtocolError::InvalidParameters("CLMM liquidity missing"))?;
+    let flavor = clmm.flavor_at(row).unwrap_or(ClmmFlavor::UniV3Q96);
+    let fee_ppm = if flavor == ClmmFlavor::EkuboQ128 && v4_guard.is_none() {
+        0
+    } else {
+        clmm.replay_fee_ppm(row)
+            .ok_or(ProtocolError::InvalidParameters("CLMM fee_ppm missing"))?
+    };
+    let fee_otz_ppm = clmm.replay_fee_otz_ppm(row).unwrap_or(fee_ppm);
+    let ambient_liq = clmm.ambient_liq_at(row);
+    let tick_spacing = *clmm
+        .tick_spacing
+        .get(row)
+        .ok_or(ProtocolError::InvalidParameters(
+            "CLMM tick_spacing missing",
+        ))?;
+    let range = *clmm
+        .tick_page_range
+        .get(row)
+        .ok_or(ProtocolError::InvalidParameters(
+            "CLMM tick_page_range missing",
+        ))?;
+    let (ticks, liquidity_net) = clmm
+        .ticks
+        .page(range)
+        .ok_or(ProtocolError::InvalidParameters(
+            "CLMM tick page range out of bounds",
+        ))?;
+    let view = ClmmPoolView {
+        sqrt_price_x96,
+        tick,
+        liquidity,
+        fee_ppm,
+        tick_spacing,
+        ticks,
+        liquidity_net,
+    };
+    let protocol_fee = directional_fee_at(
+        direction,
+        row,
+        &clmm.protocol_fee_01_ppm,
+        &clmm.protocol_fee_10_ppm,
+    )
+    .unwrap_or_default();
+
+    match v4_guard {
+        Some((key, policy, variant, effective_fee, singleton_fee)) => {
+            let prepared = prepare_univ4_with_fees(
+                key,
+                policy,
+                variant,
+                (effective_fee, singleton_fee.unwrap_or(protocol_fee)),
+                view,
+                direction,
+            )?;
+            Ok(PreparedPoolQuoteInner::ClmmQ96 {
+                snapshot,
+                pool_id,
+                pool_kind: kind,
+                prepared: Box::new(prepared),
+            })
+        }
+        None if flavor == ClmmFlavor::EkuboQ128 => {
+            let fee = clmm
+                .ekubo_fee_q64_at(row)
+                .ok_or(ProtocolError::InsufficientLiquidity {
+                    pool_id: Some(pool_id),
+                    detail: "Ekubo native fee is missing",
+                })?;
+            let prepared = PreparedEkuboQ128::prepare(
+                view,
+                clmm.hydrated_word_bounds.get(row).copied(),
+                fee,
+                direction,
+            )?;
+            Ok(PreparedPoolQuoteInner::EkuboQ128 {
+                snapshot,
+                pool_id,
+                pool_kind: kind,
+                prepared: Box::new(prepared),
+            })
+        }
+        None if protocol_fee != 0
+            && matches!(flavor, ClmmFlavor::UniV3Q96 | ClmmFlavor::AlgebraDynFee) =>
+        {
+            let lp_fee =
+                if flavor == ClmmFlavor::AlgebraDynFee && direction == SwapDirection::OneForZero {
+                    fee_otz_ppm
+                } else {
+                    fee_ppm
+                };
+            let swap_ppm = clmm::composite_swap_fee_ppm(protocol_fee, lp_fee)?;
+            let view = ClmmPoolView {
+                fee_ppm: swap_ppm,
+                ..view
+            };
+            let prepared = PreparedClmmQ96::prepare(
+                view,
+                direction,
+                ClmmFeeSplit::Singleton {
+                    protocol_ppm: protocol_fee,
+                    swap_ppm,
+                },
+                0,
+                None,
+            )?;
+            Ok(PreparedPoolQuoteInner::ClmmQ96 {
+                snapshot,
+                pool_id,
+                pool_kind: kind,
+                prepared: Box::new(prepared),
+            })
+        }
+        None => match flavor {
+            ClmmFlavor::UniV3Q96 => {
+                let prepared =
+                    PreparedClmmQ96::prepare(view, direction, ClmmFeeSplit::None, 0, None)?;
+                Ok(PreparedPoolQuoteInner::ClmmQ96 {
+                    snapshot,
+                    pool_id,
+                    pool_kind: kind,
+                    prepared: Box::new(prepared),
+                })
+            }
+            ClmmFlavor::AlgebraDynFee => {
+                let dir_fee = match direction {
+                    SwapDirection::ZeroForOne => view.fee_ppm,
+                    SwapDirection::OneForZero => fee_otz_ppm,
+                };
+                let view = ClmmPoolView {
+                    fee_ppm: dir_fee,
+                    ..view
+                };
+                let prepared =
+                    PreparedClmmQ96::prepare(view, direction, ClmmFeeSplit::None, 0, None)?;
+                Ok(PreparedPoolQuoteInner::ClmmQ96 {
+                    snapshot,
+                    pool_id,
+                    pool_kind: kind,
+                    prepared: Box::new(prepared),
+                })
+            }
+            ClmmFlavor::AmbientL => {
+                if view.fee_ppm >= 1_000_000 {
+                    return Err(ProtocolError::InvalidParameters(
+                        "Ambient fee_ppm must be < 1_000_000",
+                    ));
+                }
+                if view.ticks.is_empty() {
+                    return Ok(PreparedPoolQuoteInner::Fallback {
+                        snapshot,
+                        pool_id,
+                        token_in,
+                        token_out,
+                        fluid_policy,
+                    });
+                }
+                let total_liq = view
+                    .liquidity
+                    .checked_add(ambient_liq)
+                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+                let view = ClmmPoolView {
+                    liquidity: total_liq,
+                    ..view
+                };
+                let protocol_take = clmm.protocol_take.get(row).copied().unwrap_or_default();
+                let prepared = PreparedClmmQ96::prepare(
+                    view,
+                    direction,
+                    ClmmFeeSplit::Ambient(protocol_take),
+                    ambient_liq,
+                    Some(AMBIENT_BASE_SWAP_GAS),
+                )?;
+                Ok(PreparedPoolQuoteInner::ClmmQ96 {
+                    snapshot,
+                    pool_id,
+                    pool_kind: kind,
+                    prepared: Box::new(prepared),
+                })
+            }
+            ClmmFlavor::EkuboQ128 => Err(ProtocolError::InvalidParameters(
+                "Ekubo quoting requires a native Q0.64 fee",
+            )),
+        },
+    }
 }
 
 /// Estimates execution gas units for one leg on `pool_id` crossing `steps_crossed` ticks or bins.
@@ -1713,9 +2735,9 @@ fn curve_supply(
 
 struct CurveUnderlyingTransition {
     quote: SwapQuote,
-    meta_state: OverlayPoolState,
+    meta_state: Option<OverlayPoolState>,
     base_pool: PoolId,
-    base_state: OverlayPoolState,
+    base_state: Option<OverlayPoolState>,
 }
 
 #[expect(
@@ -1728,7 +2750,11 @@ fn eval_curve_underlying(
     meta_pool: PoolId,
     tokens: [TokenId; 2],
     amount_in: U256,
+    post_state: PostStateMode,
 ) -> Result<Option<CurveUnderlyingTransition>, ProtocolError> {
+    if snapshot.curve_ng.flavor.is_empty() {
+        return Ok(None);
+    }
     let Some(locator) = snapshot
         .csr
         .locator(meta_pool)
@@ -1817,6 +2843,7 @@ fn eval_curve_underlying(
         j,
         amount_in,
     )?;
+    let capture_state = matches!(post_state, PostStateMode::Capture);
     Ok(Some(CurveUnderlyingTransition {
         quote: SwapQuote {
             pool_id: meta_pool,
@@ -1831,14 +2858,18 @@ fn eval_curve_underlying(
             crossed_ticks: 0,
             estimated_gas: estimate_pool_gas(snapshot, meta_pool, 0, 230_000),
         },
-        meta_state: OverlayPoolState::MultiCoinBalances(Box::new(CurveCoins::from_slice(
-            &quote.meta_balances,
-        ))),
+        meta_state: capture_state.then(|| {
+            OverlayPoolState::MultiCoinBalances(Box::new(CurveCoins::from_slice(
+                &quote.meta_balances,
+            )))
+        }),
         base_pool,
-        base_state: curve_balance_state(
-            quote.base_balances,
-            base_supply.map(|_| quote.base_lp_total_supply),
-        ),
+        base_state: capture_state.then(|| {
+            curve_balance_state(
+                quote.base_balances,
+                base_supply.map(|_| quote.base_lp_total_supply),
+            )
+        }),
     }))
 }
 
@@ -2359,7 +3390,7 @@ fn eval_clmm_table(
                 &view,
                 direction,
                 amount_in,
-                clmm::ClmmFeeSplit::Singleton {
+                ClmmFeeSplit::Singleton {
                     protocol_ppm: protocol_fee,
                     swap_ppm,
                 },
@@ -2767,5 +3798,692 @@ mod overlay_size_tests {
             "PoolOverlay must stay compact (~1.3 KB), got {}",
             size_of::<PoolOverlay<'_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod prepared_quote_parity_tests {
+    use alloy_primitives::{Address, B256, U256};
+    use hpm_pool_state::{
+        AddressBytes, B256Bytes, BalancerFlavor, ClmmFlavor, CurveStableFlavor, CustodyKind,
+        HookPolicy, NO_LINKED_POOL, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag,
+        PoolLocator, PoolSnapshot, PoolSnapshotHeader, RangeU32, SingletonVariant,
+        TickWordCoverage, TokenFlags, TokenId, TokenMeta, U256Bytes, UniV4PoolKey,
+    };
+
+    use super::{
+        PreparedPoolQuote, apply_pool_swap, quote_pool_swap, quote_pool_swap_for_execution,
+    };
+    use crate::error::ProtocolError;
+    use crate::math::clmm::{get_ekubo_sqrt_ratio_at_tick, get_sqrt_ratio_at_tick};
+    use crate::math::fixed::WAD;
+
+    fn test_tokens(count: u8) -> Vec<TokenMeta> {
+        (0..count)
+            .map(|i| TokenMeta {
+                address: AddressBytes::from(Address::repeat_byte(0x10 + i)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            })
+            .collect()
+    }
+
+    fn base_snapshot(
+        pool_tokens: &[&[TokenId]],
+        locators: Vec<PoolLocator>,
+        timestamp: u64,
+    ) -> PoolSnapshot {
+        let csr = PoolGraphCsr::build(4, pool_tokens, locators).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: 1,
+                block_number: 22_000_000,
+                block_hash: B256Bytes::from(B256::repeat_byte(0x11)),
+                parent_hash: B256Bytes::from(B256::repeat_byte(0x12)),
+                state_root: B256Bytes::from(B256::repeat_byte(0x13)),
+                timestamp,
+            },
+            test_tokens(4),
+            csr,
+            bitmaps,
+        )
+    }
+
+    fn active_flags() -> PoolFlags {
+        PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE)
+    }
+
+    fn assert_parity_across_amounts(
+        snap: &PoolSnapshot,
+        pool_id: PoolId,
+        token_in: TokenId,
+        token_out: TokenId,
+        amounts: &[U256],
+    ) {
+        let mut prepared = PreparedPoolQuote::prepare(snap, pool_id, token_in, token_out).unwrap();
+        let mut prepared_exec =
+            PreparedPoolQuote::prepare_for_execution(snap, pool_id, token_in, token_out).unwrap();
+        for &amt in amounts {
+            let direct = quote_pool_swap(snap, pool_id, token_in, token_out, amt);
+            let cached = prepared.quote(amt);
+            assert_eq!(
+                cached.map_err(|e| format!("{e:?}")),
+                direct.map_err(|e| format!("{e:?}")),
+                "mismatch for {pool_id:?} amt={amt}"
+            );
+
+            let direct_exec =
+                quote_pool_swap_for_execution(snap, pool_id, token_in, token_out, amt);
+            let cached_exec = prepared_exec.quote(amt);
+            assert_eq!(
+                cached_exec.map_err(|e| format!("{e:?}")),
+                direct_exec.map_err(|e| format!("{e:?}")),
+                "exec mismatch for {pool_id:?} amt={amt}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fixture setup across CurveNg, Balancer, CurveCrypto, and UniV2 parity probes"
+    )]
+    fn prepared_curve_balancer_and_crypto_match_direct_quotes_bit_for_bit() {
+        let t0 = TokenId(0);
+        let t1 = TokenId(1);
+        let t2 = TokenId(2);
+        let active = active_flags();
+        let mut snap = base_snapshot(
+            &[
+                &[t0, t1],     // 0: CurveNg StableNg
+                &[t0, t1],     // 1: CurveNg V1Plain
+                &[t0, t1, t2], // 2: Balancer StableSurge
+                &[t0, t1],     // 3: Balancer Weighted
+                &[t0, t1],     // 4: Balancer CowBPool
+                &[t0, t1],     // 5: CurveCrypto (ramping D recompute)
+                &[t0, t1],     // 6: CurveCrypto (cached D)
+                &[t0, t1],     // 7: UniV2
+            ],
+            vec![
+                PoolLocator {
+                    protocol_tag: PoolKindTag::CurveNg,
+                    flags: active,
+                    row_index: 0,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::CurveNg,
+                    flags: active,
+                    row_index: 1,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::Balancer,
+                    flags: active,
+                    row_index: 0,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::Balancer,
+                    flags: active,
+                    row_index: 1,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::Balancer,
+                    flags: active,
+                    row_index: 2,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::CurveCrypto,
+                    flags: active,
+                    row_index: 0,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::CurveCrypto,
+                    flags: active,
+                    row_index: 1,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags: active,
+                    row_index: 0,
+                },
+            ],
+            1_750_000_000,
+        );
+
+        let million = U256::from(1_000_000u64) * WAD;
+        // CurveNg row 0: StableNg with offpeg multiplier + active ramp
+        snap.curve_ng.pool_ids.push(PoolId(0));
+        snap.curve_ng
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(0x20)));
+        snap.curve_ng.coin_range.push(RangeU32 { start: 0, len: 2 });
+        snap.curve_ng.balances.push(U256Bytes::from(million));
+        snap.curve_ng
+            .balances
+            .push(U256Bytes::from(million + U256::from(150_000u64) * WAD));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(WAD));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(WAD));
+        snap.curve_ng.initial_a.push(20_000);
+        snap.curve_ng.future_a.push(40_000);
+        snap.curve_ng.initial_a_time.push(1_749_990_000);
+        snap.curve_ng.future_a_time.push(1_750_010_000);
+        snap.curve_ng.fee.push(4_000_000);
+        snap.curve_ng.offpeg_fee_multiplier.push(20_000_000_000);
+        snap.curve_ng.admin_fee.push(5_000_000_000);
+        snap.curve_ng.flavor.push(CurveStableFlavor::StableNg);
+        snap.curve_ng.a_precision.push(100);
+        snap.curve_ng
+            .base_virtual_price
+            .push(U256Bytes::from(U256::ZERO));
+        snap.curve_ng.base_pool_id.push(NO_LINKED_POOL);
+        snap.curve_ng
+            .lp_total_supply
+            .push(U256Bytes::from(U256::ZERO));
+
+        // CurveNg row 1: V1Plain
+        snap.curve_ng.pool_ids.push(PoolId(1));
+        snap.curve_ng
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(0x21)));
+        snap.curve_ng.coin_range.push(RangeU32 { start: 2, len: 2 });
+        snap.curve_ng.balances.push(U256Bytes::from(million));
+        snap.curve_ng.balances.push(U256Bytes::from(million));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(WAD));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(WAD));
+        snap.curve_ng.initial_a.push(200);
+        snap.curve_ng.future_a.push(200);
+        snap.curve_ng.initial_a_time.push(0);
+        snap.curve_ng.future_a_time.push(0);
+        snap.curve_ng.fee.push(4_000_000);
+        snap.curve_ng.offpeg_fee_multiplier.push(0);
+        snap.curve_ng.admin_fee.push(5_000_000_000);
+        snap.curve_ng.flavor.push(CurveStableFlavor::V1Plain);
+        snap.curve_ng.a_precision.push(1);
+        snap.curve_ng
+            .base_virtual_price
+            .push(U256Bytes::from(U256::ZERO));
+        snap.curve_ng.base_pool_id.push(NO_LINKED_POOL);
+        snap.curve_ng
+            .lp_total_supply
+            .push(U256Bytes::from(U256::ZERO));
+
+        // Balancer row 0: StableSurge (3 coins)
+        snap.balancer.pool_ids.push(PoolId(2));
+        snap.balancer
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(0x22)));
+        snap.balancer
+            .token_range
+            .push(RangeU32 { start: 0, len: 3 });
+        snap.balancer.balances.push(U256Bytes::from(million));
+        snap.balancer
+            .balances
+            .push(U256Bytes::from(U256::from(800_000u64) * WAD));
+        snap.balancer
+            .balances
+            .push(U256Bytes::from(U256::from(1_200_000u64) * WAD));
+        for _ in 0..3 {
+            snap.balancer.weights_wad.push(U256Bytes::from(U256::ZERO));
+            snap.balancer.scaling_factors.push(U256Bytes::from(WAD));
+        }
+        snap.balancer.swap_fee_wad.push(1_000_000_000_000_000);
+        snap.balancer.amplification.push(200_000);
+        snap.balancer.flavor.push(BalancerFlavor::StableSurge);
+        snap.balancer.amp_precision.push(1_000);
+        snap.balancer.max_surge_fee_wad.push(50_000_000_000_000_000);
+        snap.balancer
+            .surge_threshold_wad
+            .push(100_000_000_000_000_000);
+        snap.balancer
+            .virtual_balance_0
+            .push(U256Bytes::from(U256::ZERO));
+        snap.balancer
+            .virtual_balance_1
+            .push(U256Bytes::from(U256::ZERO));
+
+        // Balancer row 1: Weighted
+        snap.balancer.pool_ids.push(PoolId(3));
+        snap.balancer
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(0x23)));
+        snap.balancer
+            .token_range
+            .push(RangeU32 { start: 3, len: 2 });
+        snap.balancer.balances.push(U256Bytes::from(million));
+        snap.balancer.balances.push(U256Bytes::from(million));
+        snap.balancer
+            .weights_wad
+            .push(U256Bytes::from(U256::from(800_000_000_000_000_000u64)));
+        snap.balancer
+            .weights_wad
+            .push(U256Bytes::from(U256::from(200_000_000_000_000_000u64)));
+        snap.balancer.scaling_factors.push(U256Bytes::from(WAD));
+        snap.balancer.scaling_factors.push(U256Bytes::from(WAD));
+        snap.balancer.swap_fee_wad.push(3_000_000_000_000_000);
+        snap.balancer.amplification.push(0);
+        snap.balancer.flavor.push(BalancerFlavor::Weighted);
+        snap.balancer.amp_precision.push(1);
+        snap.balancer.max_surge_fee_wad.push(0);
+        snap.balancer.surge_threshold_wad.push(0);
+        snap.balancer
+            .virtual_balance_0
+            .push(U256Bytes::from(U256::ZERO));
+        snap.balancer
+            .virtual_balance_1
+            .push(U256Bytes::from(U256::ZERO));
+
+        // Balancer row 2: CowBPool
+        snap.balancer.pool_ids.push(PoolId(4));
+        snap.balancer
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(0x24)));
+        snap.balancer
+            .token_range
+            .push(RangeU32 { start: 5, len: 2 });
+        snap.balancer.balances.push(U256Bytes::from(million));
+        snap.balancer.balances.push(U256Bytes::from(million));
+        snap.balancer
+            .weights_wad
+            .push(U256Bytes::from(U256::from(500_000_000_000_000_000u64)));
+        snap.balancer
+            .weights_wad
+            .push(U256Bytes::from(U256::from(500_000_000_000_000_000u64)));
+        snap.balancer.scaling_factors.push(U256Bytes::from(WAD));
+        snap.balancer.scaling_factors.push(U256Bytes::from(WAD));
+        snap.balancer.swap_fee_wad.push(2_000_000_000_000_000);
+        snap.balancer.amplification.push(0);
+        snap.balancer.flavor.push(BalancerFlavor::CowBPool);
+        snap.balancer.amp_precision.push(1);
+        snap.balancer.max_surge_fee_wad.push(0);
+        snap.balancer.surge_threshold_wad.push(0);
+        snap.balancer
+            .virtual_balance_0
+            .push(U256Bytes::from(U256::ZERO));
+        snap.balancer
+            .virtual_balance_1
+            .push(U256Bytes::from(U256::ZERO));
+
+        // CurveCrypto rows 0 (ramping: future_a_gamma_time > now) and 1 (static D=0 recomputed)
+        for (idx, future_t) in [(0u32, 1_750_100_000u64), (1u32, 0u64)] {
+            snap.curve_crypto.pool_ids.push(PoolId(5 + idx));
+            snap.curve_crypto
+                .addresses
+                .push(AddressBytes::from(Address::repeat_byte(
+                    0x25 + u8::try_from(idx).unwrap(),
+                )));
+            snap.curve_crypto.coin_range.push(RangeU32 {
+                start: idx * 2,
+                len: 2,
+            });
+            snap.curve_crypto
+                .balances
+                .push(U256Bytes::from(U256::from(500_000u64) * WAD));
+            snap.curve_crypto
+                .balances
+                .push(U256Bytes::from(U256::from(250u64) * WAD));
+            snap.curve_crypto.price_scale.push(U256Bytes::from(WAD));
+            snap.curve_crypto
+                .price_scale
+                .push(U256Bytes::from(U256::from(2_000u64) * WAD));
+            snap.curve_crypto
+                .precisions
+                .push(U256Bytes::from(U256::ONE));
+            snap.curve_crypto
+                .precisions
+                .push(U256Bytes::from(U256::ONE));
+            snap.curve_crypto
+                .a
+                .push(U256Bytes::from(U256::from(400_000u64)));
+            snap.curve_crypto
+                .gamma
+                .push(U256Bytes::from(U256::from(145_000_000_000_000u64)));
+            snap.curve_crypto.d.push(U256Bytes::from(U256::ZERO));
+            snap.curve_crypto.mid_fee.push(26_000_000);
+            snap.curve_crypto.out_fee.push(45_000_000);
+            snap.curve_crypto
+                .fee_gamma
+                .push(U256Bytes::from(U256::from(230_000_000_000_000u64)));
+            snap.curve_crypto.admin_fee.push(5_000_000_000);
+            snap.curve_crypto.future_a_gamma_time.push(future_t);
+        }
+
+        // UniV2 row 0
+        snap.uni_v2.pool_ids.push(PoolId(7));
+        snap.uni_v2
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(0x27)));
+        snap.uni_v2.reserve0.push(1_000_000_000_000_000_000_000);
+        snap.uni_v2.reserve1.push(2_000_000_000_000_000_000_000);
+        snap.uni_v2.fee_bps.push(30);
+
+        let probe_amounts = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(100u64) * WAD,
+            U256::from(10_000u64) * WAD,
+            U256::from(250_000u64) * WAD,
+            U256::from(600_000u64) * WAD,
+        ];
+        for pid in 0u32..=7 {
+            assert_parity_across_amounts(&snap, PoolId(pid), t0, t1, &probe_amounts);
+            assert_parity_across_amounts(&snap, PoolId(pid), t1, t0, &probe_amounts);
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fixture setup across CLMM Q96, AlgebraDynFee, AmbientL, EkuboQ128, and UniV4 hooks"
+    )]
+    fn prepared_clmm_univ4_and_ekubo_match_direct_across_words_gaps_and_boundaries() {
+        let t0 = TokenId(0);
+        let t1 = TokenId(1);
+        let active = active_flags();
+        let mut snap = base_snapshot(
+            &[
+                &[t0, t1], // 0: UniV3 Q96 with negative ticks, zero-liq gap, empty word boundaries
+                &[t0, t1], // 1: UniV3 AlgebraDynFee + directional protocol fee
+                &[t0, t1], // 2: UniV3 AmbientL with ticks
+                &[t0, t1], // 3: UniV3 AmbientL pure full-range (empty ticks -> Fallback)
+                &[t0, t1], // 4: UniV3 EkuboQ128 with hydrated word bounds
+                &[t0, t1], // 5: UniV4 PancakeInfinityCl hookless + protocol fee
+                &[t0, t1], // 6: UniV4 Denied hook
+                &[t0, t1], // 7: UniV4 SimulationBounded hook
+            ],
+            vec![
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV3,
+                    flags: active,
+                    row_index: 0,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV3,
+                    flags: active,
+                    row_index: 1,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV3,
+                    flags: active,
+                    row_index: 2,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV3,
+                    flags: active,
+                    row_index: 3,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV3,
+                    flags: active,
+                    row_index: 4,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV4,
+                    flags: active,
+                    row_index: 0,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV4,
+                    flags: active,
+                    row_index: 1,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV4,
+                    flags: active,
+                    row_index: 2,
+                },
+            ],
+            1_750_000_000,
+        );
+
+        let liq: i128 = 500_000_000_000_000_000;
+        // Row 0: UniV3 Q96 crossing negative ticks, zero-liq gap [-20000, -10000], and empty words (spacing 10 -> 2560 ticks/word).
+        let r0_range = snap
+            .uni_v3
+            .ticks
+            .push_page(&[
+                (-40_000i32, liq),
+                (-20_000, -liq),
+                (-10_000, liq),
+                (-100, 0),
+                (100, -liq),
+                (10_000, liq),
+                (40_000, -liq),
+            ])
+            .unwrap();
+        snap.uni_v3.pool_ids.push(PoolId(0));
+        snap.uni_v3
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(0x30)));
+        snap.uni_v3
+            .sqrt_price_x96
+            .push(U256Bytes::from(get_sqrt_ratio_at_tick(-50).unwrap()));
+        snap.uni_v3.tick.push(-50);
+        snap.uni_v3.liquidity.push(liq.unsigned_abs());
+        snap.uni_v3.fee_ppm.push(3_000);
+        snap.uni_v3.tick_spacing.push(10);
+        snap.uni_v3.tick_page_range.push(r0_range);
+        snap.uni_v3.flavor.push(ClmmFlavor::UniV3Q96);
+        snap.uni_v3.fee_otz_ppm.push(3_000);
+        snap.uni_v3.ambient_liq.push(0);
+        snap.uni_v3.ekubo_fee_q64.push(None);
+        snap.uni_v3.protocol_take.push(0);
+        snap.uni_v3.protocol_fee_01_ppm.push(0);
+        snap.uni_v3.protocol_fee_10_ppm.push(0);
+        snap.uni_v3
+            .hydrated_word_bounds
+            .push(TickWordCoverage::None);
+
+        // Row 1: AlgebraDynFee with asymmetric directional fees & protocol fees.
+        let r1_range = snap
+            .uni_v3
+            .ticks
+            .push_page(&[(-600, liq), (-60, liq), (60, -liq), (600, -liq)])
+            .unwrap();
+        snap.uni_v3.pool_ids.push(PoolId(1));
+        snap.uni_v3
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(0x31)));
+        snap.uni_v3
+            .sqrt_price_x96
+            .push(U256Bytes::from(get_sqrt_ratio_at_tick(0).unwrap()));
+        snap.uni_v3.tick.push(0);
+        snap.uni_v3.liquidity.push(liq.unsigned_abs() * 2);
+        snap.uni_v3.fee_ppm.push(2_500);
+        snap.uni_v3.tick_spacing.push(60);
+        snap.uni_v3.tick_page_range.push(r1_range);
+        snap.uni_v3.flavor.push(ClmmFlavor::AlgebraDynFee);
+        snap.uni_v3.fee_otz_ppm.push(4_500);
+        snap.uni_v3.ambient_liq.push(0);
+        snap.uni_v3.ekubo_fee_q64.push(None);
+        snap.uni_v3.protocol_take.push(0);
+        snap.uni_v3.protocol_fee_01_ppm.push(300);
+        snap.uni_v3.protocol_fee_10_ppm.push(500);
+        snap.uni_v3
+            .hydrated_word_bounds
+            .push(TickWordCoverage::None);
+
+        // Row 2: AmbientL with ticks
+        let r2_range = snap
+            .uni_v3
+            .ticks
+            .push_page(&[(-300, liq), (300, -liq)])
+            .unwrap();
+        snap.uni_v3.pool_ids.push(PoolId(2));
+        snap.uni_v3
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(0x32)));
+        snap.uni_v3
+            .sqrt_price_x96
+            .push(U256Bytes::from(get_sqrt_ratio_at_tick(0).unwrap()));
+        snap.uni_v3.tick.push(0);
+        snap.uni_v3.liquidity.push(liq.unsigned_abs());
+        snap.uni_v3.fee_ppm.push(3_000);
+        snap.uni_v3.tick_spacing.push(60);
+        snap.uni_v3.tick_page_range.push(r2_range);
+        snap.uni_v3.flavor.push(ClmmFlavor::AmbientL);
+        snap.uni_v3.fee_otz_ppm.push(3_000);
+        snap.uni_v3.ambient_liq.push(liq.unsigned_abs());
+        snap.uni_v3.ekubo_fee_q64.push(None);
+        snap.uni_v3.protocol_take.push(16);
+        snap.uni_v3.protocol_fee_01_ppm.push(0);
+        snap.uni_v3.protocol_fee_10_ppm.push(0);
+        snap.uni_v3
+            .hydrated_word_bounds
+            .push(TickWordCoverage::None);
+
+        // Row 3: AmbientL pure full-range (empty ticks)
+        let r3_range = snap.uni_v3.ticks.push_page(&[]).unwrap();
+        snap.uni_v3.pool_ids.push(PoolId(3));
+        snap.uni_v3
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(0x33)));
+        snap.uni_v3
+            .sqrt_price_x96
+            .push(U256Bytes::from(get_sqrt_ratio_at_tick(0).unwrap()));
+        snap.uni_v3.tick.push(0);
+        snap.uni_v3.liquidity.push(0);
+        snap.uni_v3.fee_ppm.push(3_000);
+        snap.uni_v3.tick_spacing.push(60);
+        snap.uni_v3.tick_page_range.push(r3_range);
+        snap.uni_v3.flavor.push(ClmmFlavor::AmbientL);
+        snap.uni_v3.fee_otz_ppm.push(3_000);
+        snap.uni_v3.ambient_liq.push(liq.unsigned_abs());
+        snap.uni_v3.ekubo_fee_q64.push(None);
+        snap.uni_v3.protocol_take.push(16);
+        snap.uni_v3.protocol_fee_01_ppm.push(0);
+        snap.uni_v3.protocol_fee_10_ppm.push(0);
+        snap.uni_v3
+            .hydrated_word_bounds
+            .push(TickWordCoverage::None);
+
+        // Row 4: EkuboQ128 with negative/positive ticks & word coverage
+        let r4_range = snap
+            .uni_v3
+            .ticks
+            .push_page(&[
+                (-50_000i32, liq),
+                (-5_000, liq),
+                (5_000, -liq),
+                (50_000, -liq),
+            ])
+            .unwrap();
+        snap.uni_v3.pool_ids.push(PoolId(4));
+        snap.uni_v3
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(0x34)));
+        snap.uni_v3
+            .sqrt_price_x96
+            .push(U256Bytes::from(get_ekubo_sqrt_ratio_at_tick(0).unwrap()));
+        snap.uni_v3.tick.push(0);
+        snap.uni_v3.liquidity.push(liq.unsigned_abs() * 2);
+        snap.uni_v3.fee_ppm.push(0);
+        snap.uni_v3.tick_spacing.push(100);
+        snap.uni_v3.tick_page_range.push(r4_range);
+        snap.uni_v3.flavor.push(ClmmFlavor::EkuboQ128);
+        snap.uni_v3.fee_otz_ppm.push(0);
+        snap.uni_v3.ambient_liq.push(0);
+        snap.uni_v3.ekubo_fee_q64.push(Some(1u64 << 54));
+        snap.uni_v3.protocol_take.push(0);
+        snap.uni_v3.protocol_fee_01_ppm.push(0);
+        snap.uni_v3.protocol_fee_10_ppm.push(0);
+        snap.uni_v3
+            .hydrated_word_bounds
+            .push(TickWordCoverage::None);
+
+        // UniV4 rows 0 (PancakeInfinityCl Hookless), 1 (Denied), 2 (SimulationBounded)
+        for (idx, (policy, variant, hooks_byte)) in [
+            (
+                HookPolicy::Hookless,
+                SingletonVariant::PancakeInfinityCl,
+                0x00u8,
+            ),
+            (HookPolicy::Denied, SingletonVariant::UniV4, 0xFFu8),
+            (
+                HookPolicy::SimulationBounded,
+                SingletonVariant::UniV4,
+                0x80u8,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let range = snap
+                .uni_v4
+                .clmm
+                .ticks
+                .push_page(&[(-1200, liq), (-60, liq), (60, -liq), (1200, -liq)])
+                .unwrap();
+            let pid = PoolId(5 + u32::try_from(idx).unwrap());
+            snap.uni_v4.clmm.pool_ids.push(pid);
+            snap.uni_v4
+                .clmm
+                .addresses
+                .push(AddressBytes::from(Address::repeat_byte(
+                    0x40 + u8::try_from(idx).unwrap(),
+                )));
+            snap.uni_v4
+                .clmm
+                .sqrt_price_x96
+                .push(U256Bytes::from(get_sqrt_ratio_at_tick(0).unwrap()));
+            snap.uni_v4.clmm.tick.push(0);
+            snap.uni_v4.clmm.liquidity.push(liq.unsigned_abs() * 2);
+            snap.uni_v4.clmm.fee_ppm.push(3_000);
+            snap.uni_v4.clmm.tick_spacing.push(60);
+            snap.uni_v4.clmm.tick_page_range.push(range);
+            snap.uni_v4.pool_keys.push(UniV4PoolKey {
+                currency0: AddressBytes::from(Address::repeat_byte(0x10)),
+                currency1: AddressBytes::from(Address::repeat_byte(0x11)),
+                fee: 3_000,
+                tick_spacing: 60,
+                hooks: AddressBytes::from(Address::repeat_byte(hooks_byte)),
+            });
+            snap.uni_v4.hook_policy.push(policy);
+            snap.uni_v4.singleton_variant.push(variant);
+            snap.uni_v4.protocol_fee_01_ppm.push(250);
+            snap.uni_v4.protocol_fee_10_ppm.push(150);
+        }
+
+        // Exact-boundary, +-1 wei, multi-word crossing, and tick-window exhaustion probes.
+        let amounts = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(2u64),
+            U256::from(10_000_000_000_000u64),
+            U256::from(10_000_000_000_001u64),
+            U256::from(5_000_000_000_000_000u64),
+            U256::from(50_000_000_000_000_000u64),
+            U256::from(500_000_000_000_000_000u64),
+            U256::from(5_000_000_000_000_000_000u128),
+            U256::from(500_000_000_000_000_000_000u128),
+        ];
+        for pid in 0u32..=5 {
+            assert_parity_across_amounts(&snap, PoolId(pid), t0, t1, &amounts);
+            assert_parity_across_amounts(&snap, PoolId(pid), t1, t0, &amounts);
+        }
+
+        // Denied and SimulationBounded hooks fail closed identically during prepare.
+        assert!(matches!(
+            PreparedPoolQuote::prepare(&snap, PoolId(6), t0, t1),
+            Err(ProtocolError::HookDenied { .. })
+        ));
+        assert!(matches!(
+            PreparedPoolQuote::prepare(&snap, PoolId(7), t0, t1),
+            Err(ProtocolError::HookRequiresSimulation { .. })
+        ));
+
+        // Verify post-mutation safety: after apply_pool_swap mutates snap, a fresh PreparedPoolQuote
+        // matches quote_pool_swap on the updated snapshot.
+        let mut mutated = snap.clone();
+        let _ = apply_pool_swap(
+            &mut mutated,
+            PoolId(0),
+            t0,
+            t1,
+            U256::from(5_000_000_000_000_000u64),
+        )
+        .unwrap();
+        assert_parity_across_amounts(&mutated, PoolId(0), t0, t1, &amounts);
     }
 }

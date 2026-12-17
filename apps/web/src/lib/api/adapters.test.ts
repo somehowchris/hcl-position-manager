@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assetLabelFromId, formatExactDecimalWithGrouping, normalizeRailDag } from "./adapters";
+import { assetLabelFromId, formatExactDecimalWithGrouping, normalizeRailDag, normalizeAnalyzeResponse, normalizeLatestReviewResponse, normalizePortfolioResponse } from "./adapters";
+import { formatDecimalString } from "../format/amount";
 
 test("normalizeRailDag preserves exact lossless Ex 14 swap min_amount_out without rounding or fabricating tokenOut", () => {
   const dag = normalizeRailDag({
@@ -374,4 +375,130 @@ test("assetLabelFromId resolves canonical Ethereum Mainnet stETH with 18 decimal
     assetLabelFromId("8453:0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84").decimals,
     null,
   );
+});
+
+test("one unit retains the asset precision through review, fees, portfolio, Rail and History", () => {
+  for (const [asset, symbol, places] of [
+    ["8453:native", "ETH", 18], ["WETH", "WETH", 18], ["WBTC", "WBTC", 8],
+    ["8453:0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf", "cbBTC", 8],
+    ["USDT", "USDT", 6], ["USDC", "USDC", 6],
+  ] as const) {
+    const raw = (10n ** BigInt(places)).toString();
+    const dv = { base_currency: asset, onchain_mark_base: raw, swap_realizable_base: raw,
+      mark_outcome: "valued", unwind_outcome: "valued" };
+    const review = normalizeLatestReviewResponse({
+      simulation: { dual_valuation: dv, report: { gas_breakdown: { total_fee_base_raw: raw } } },
+    }).review;
+    assert.equal(review?.baseCurrency, symbol);
+    assert.equal(review?.onchainMarkBase, "1");
+    assert.equal(review?.absoluteValueBase, 1);
+    assert.equal(review?.gasBreakdown.totalFeeBase, "1");
+    const portfolio = normalizePortfolioResponse({
+      base_currency: asset, total_dual_valuation: dv, positions: [
+        { dual_valuation: dv, principal_base: { raw_signed: raw }, children: [
+          { is_look_through_only: true, accrued_yield_base: { raw_signed: "-" + raw } },
+        ] },
+      ],
+    });
+    assert.equal(portfolio.valuation.exitBase, "1");
+    assert.equal(portfolio.strataTree[0]?.principalBase, "1");
+    assert.equal(portfolio.strataTree[0]?.children[0]?.yieldBase, "-1");
+    const rail = normalizeRailDag({ base_currency: asset, dag: {
+      nodes: [{ idx: 0 }, { idx: 1 }], edges: [{ from: 0, to: 1, base_value_raw: raw }],
+    } });
+    assert.equal(rail?.nodes[0]?.valueBase, "1");
+    const history = normalizeAnalyzeResponse({ export: { base_currency: asset,
+      series: [{ onchain_mark_base_raw: raw, swap_realizable_base_raw: raw }],
+      summary: { end_nav_base_raw: raw } }, lots: [{ cost_basis_base_raw: raw }] });
+    assert.equal(history?.payload.summary.endNavBase, 1);
+    assert.equal(history?.payload.checkpoints[0]?.swapRealizableBase, 1);
+    assert.equal(history?.payload.lots[0]?.costBasisBase, 1);
+  }
+});
+
+test("unknown asset IDs cannot masquerade as USDC or use another chain's decimals", () => {
+  for (const id of ["not-a-currency", "99:native", "1:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"]) {
+    const review = normalizeLatestReviewResponse({ simulation: {
+      dual_valuation: { base_currency: id, onchain_mark_base: "1000000" },
+    } }).review;
+    assert.notEqual(review?.baseCurrency, "USDC");
+    assert.equal(review?.onchainMarkBase, null);
+    assert.equal(review?.signable, false);
+  }
+});
+
+test("atom-sized quantities retain exact wire digits and reject conflicting denominations", () => {
+  const review = normalizeLatestReviewResponse({ simulation: {
+    dual_valuation: { base_currency: "ETH", onchain_mark_base: "1000000000000000001", swap_realizable_base: "1" },
+    report: { token_deltas: [{ asset: "cbBTC", delta_raw_signed: "+1", display: "+0.00 cbBTC" }] },
+  } }).review;
+  assert.equal(review?.onchainMarkBase, "1.000000000000000001");
+  assert.equal(review?.swapRealizableBase, "0.000000000000000001");
+  assert.equal(review?.flows[0]?.formattedQty, "+0.00000001");
+  const portfolio = normalizePortfolioResponse({ base_currency: "ETH",
+    positions: [{ principal_base: { denom: "USDC", raw_signed: "1000000" } }] });
+  assert.equal(portfolio.strataTree[0]?.principalBase, "—");
+});
+
+test("sub-cent native ETH mark/exit/gap/gas preserve non-zero precision and never round to 0.00 or 1.00", () => {
+  const review = normalizeLatestReviewResponse({
+    simulation: {
+      dual_valuation: {
+        base_currency: "1:native",
+        onchain_mark_base: "1000000000000000000",
+        swap_realizable_base: "999000000000000000",
+        mark_outcome: "valued",
+        unwind_outcome: "valued",
+      },
+      report: {
+        gas_breakdown: {
+          total_fee_base_raw: "1000000000000000",
+          execution_fee_wei: "700000000000000",
+          l1_data_fee_wei: "300000000000000",
+          total_native_fee_wei: "1000000000000000",
+        },
+      },
+    },
+  }).review;
+
+  assert.ok(review);
+  assert.equal(review.baseCurrency, "ETH");
+  assert.equal(formatDecimalString(review.onchainMarkBase ?? "0", { locale: "en-US" }), "1.00");
+  assert.equal(formatDecimalString(review.swapRealizableBase ?? "0", { locale: "en-US" }), "0.999");
+  const gap = Number((Number(review.swapRealizableBase) - Number(review.onchainMarkBase)).toFixed(6)).toString();
+  assert.equal(formatDecimalString(gap, { locale: "en-US", signed: true }), "\u22120.001");
+  assert.equal(formatDecimalString(review.gasBreakdown.totalFeeBase, { locale: "en-US" }), "0.001");
+  assert.equal(formatDecimalString(review.gasBreakdown.executionFeeBase, { locale: "en-US" }), "0.0007");
+  assert.equal(formatDecimalString(review.gasBreakdown.l1DataFeeBase, { locale: "en-US" }), "0.0003");
+});
+
+test("portfolio fallback refuses to sum mixed denominations when total_dual_valuation is absent", () => {
+  const portfolio = normalizePortfolioResponse({
+    base_currency: "USDC",
+    positions: [
+      {
+        position_id: "pos-eth",
+        dual_valuation: {
+          base_currency: "1:native",
+          onchain_mark_base: "1000000000000000000",
+          swap_realizable_base: "1000000000000000000",
+          mark_outcome: "valued",
+          unwind_outcome: "valued",
+        },
+      },
+      {
+        position_id: "pos-usdc",
+        dual_valuation: {
+          base_currency: "USDC",
+          onchain_mark_base: "1000000",
+          swap_realizable_base: "1000000",
+          mark_outcome: "valued",
+          unwind_outcome: "valued",
+        },
+      },
+    ],
+  });
+
+  assert.equal(portfolio.valuation.markBase, null);
+  assert.equal(portfolio.valuation.exitBase, null);
 });

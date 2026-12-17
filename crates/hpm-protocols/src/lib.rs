@@ -75,8 +75,8 @@ pub use makina::{
     makina_dialect_metadata, makina_msb_bitmap_bit,
 };
 pub use math::{
-    PoolOverlay, SwapQuote, apply_pool_swap, estimate_pool_gas, quote_pool_spot_rate_e18,
-    quote_pool_swap,
+    PoolOverlay, PreparedPoolQuote, SwapQuote, apply_pool_swap, estimate_pool_gas,
+    quote_pool_spot_rate_e18, quote_pool_swap,
 };
 pub use vaults::{
     BeefyClmVaultState, BeefyClmWithdrawAmounts, BeefyV7Valuation, CooldownStatus,

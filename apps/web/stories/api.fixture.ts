@@ -132,6 +132,7 @@ export async function simulateHclSource(
     source: "demo",
     data: {
       passed: simulation.report.success,
+      blocksApproval: false,
       planId: planId ?? simulation.plan_id,
       executionId: simulation.execution_id,
       approvalDigest: simulation.approval_digest,

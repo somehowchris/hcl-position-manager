@@ -1,0 +1,114 @@
+/* Common operator controls, financial typography and high-contrast states. */
+.workbench-root :is(.firn-pill-cta, .firn-ghost-btn, .operate-poppy-btn, .operate-glass-btn,
+  .history-submit, .score-action, .workbench-skip) { border-radius: var(--radius-action); }
+.workbench-root .firn-pill-cta:enabled,
+.workbench-root a.firn-pill-cta { background-color: var(--field); color: var(--field-ink); }
+.workbench-root .operate-hero-band h1 {
+  font-family: var(--font-sans);
+  font-size: clamp(1.75rem, 2.6vw, 2.25rem);
+  font-weight: 500;
+  line-height: 1.12;
+  letter-spacing: -.035em;
+}
+.workbench-root .operate-hero-band:has([data-slot="figure-strip"]) {
+  padding-block: 1.25rem 0;
+  border-block-end: 0;
+}
+.workbench-root [data-slot="figure-strip"] {
+  margin-block-start: 1rem;
+  font-variant-numeric: tabular-nums lining-nums;
+}
+[data-slot="figure-strip"] > div { padding-block: .75rem; }
+[data-slot="figure-strip"] .type-figure {
+  font-size: clamp(1.125rem, 2vw, 1.75rem);
+  line-height: 1.2;
+  letter-spacing: -.025em;
+}
+[data-slot="figure-strip"] .type-figure :where(span:not(.type-caption)) {
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.address-chip { max-inline-size: 100%; flex-wrap: wrap; }
+.address-chip [data-full], .address-chip:focus-within [data-short] { display: none; }
+.address-chip:focus-within [data-full] {
+  display: inline;
+  overflow-wrap: anywhere;
+  background: var(--tone-cobalt-bg);
+  color: var(--tone-cobalt-fg);
+}
+[data-slot="status-badge"] [data-status-glyph] { color: inherit; }
+[data-state="critical"][data-status-glyph] { color: var(--tone-garnet-fg); }
+.workbench-canvas :focus-visible, .workbench-header :focus-visible { outline: 2px solid var(--action); outline-offset: 3px; }
+.workbench-root .workbench-skip:focus-visible {
+  color: var(--ink);
+  background: var(--raised);
+  outline-color: var(--brand);
+}
+.exit-gap {
+  display: inline-grid;
+  gap: .15rem;
+  text-align: end;
+  font-size: .75rem;
+  line-height: 1rem;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.exit-gap-track {
+  position: relative;
+  display: block;
+  width: 3.25rem;
+  height: .5rem;
+  margin-inline-start: auto;
+  background: linear-gradient(var(--line-control) 0 0) center / 100% 1px no-repeat;
+}
+.exit-gap-track::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: var(--cap);
+  border-inline-start: 1px dashed var(--ink);
+}
+.exit-gap-track::after {
+  content: "";
+  position: absolute;
+  left: var(--gap);
+  top: 50%;
+  width: .375rem;
+  height: .375rem;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: var(--tone-ember-fg);
+}
+.exit-gap-track[data-zero="true"]::after {
+  background: var(--surface);
+  border: 1px solid var(--tone-lagoon-fg);
+}
+@media (forced-colors: active) {
+  /* System ink and the host canvas must agree across locally inverted surfaces. */
+  [data-night="true"] { color-scheme: inherit; }
+  .workbench-root :is(button, input, select, textarea, .firn-pill-cta, .firn-ghost-btn,
+    .review-horizon-link, .workbench-skip, .score-action, [data-slot="status-badge"]) {
+    forced-color-adjust: auto;
+    color: ButtonText !important;
+    background: ButtonFace !important;
+    border: 1px solid ButtonBorder !important;
+    box-shadow: none !important;
+  }
+  .workbench-root :is(button:disabled, [aria-disabled="true"]) { color: GrayText !important; }
+  .workbench-root :is([aria-pressed="true"], [aria-selected="true"], [aria-current="page"]) {
+    text-decoration: underline;
+    border-color: Highlight !important;
+  }
+  .workbench-canvas :focus-visible, .workbench-header :focus-visible { outline: 2px solid Highlight !important; }
+  .workbench-root .workbench-skip:focus-visible { outline-offset: 3px; }
+  .workbench-root [data-slot="hazard-slab"] { border: 2px solid CanvasText; }
+  .exit-gap-track { border-block-end: 1px solid CanvasText; }
+  .exit-gap-track::after { background: Highlight; forced-color-adjust: none; }
+}
+
+@media (forced-colors: none) {
+  [data-scheme="dark"] :is(.review-card-cta, .review-mobile-bar .firn-pill-cta, .operate-poppy-btn):enabled {
+    border: 1px solid var(--field-stroke);
+  }
+}

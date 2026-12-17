@@ -13,6 +13,8 @@
 //!   `code` to `None`; runtime bytecode is always loaded through [`SimStateRead::code_by_hash`].
 
 use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
@@ -22,7 +24,7 @@ use hpm_sim::{
     OfflineWitnessDb, ReplayCommitMode, ReplayOptions, ReplayTxOutcome, SimAccountInfo,
     SimBytecode, SimError, SimStateRead, derive_subblock_overlay,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::error::ExExCoreError;
 use crate::feed::{CanonicalBlockFrame, OverlayPin};
@@ -75,21 +77,96 @@ pub enum StateReadRequest {
     },
 }
 
-/// Snapshot-pinned read-through cache honoring `TMPO19-13`/`19`, `TMPO19-24`, and `TMPO19-29`.
+type WaiterMap<K, T> = Mutex<HashMap<K, Vec<mpsc::SyncSender<Result<T, SimError>>>>>;
+
+/// Snapshot-pinned read-through cache with independent per-table `RwLock`s honoring
+/// `TMPO19-13`/`19`, `TMPO19-24`, and `TMPO19-29`.
 #[derive(Debug, Default)]
 struct PinnedReadCache {
-    accounts: HashMap<Address, Option<SimAccountInfo>>,
-    code_by_hash: HashMap<B256, SimBytecode>,
-    storage: HashMap<(Address, U256), U256>,
-    block_hashes: HashMap<u64, B256>,
+    accounts: RwLock<HashMap<Address, Option<SimAccountInfo>>>,
+    code_by_hash: RwLock<HashMap<B256, SimBytecode>>,
+    storage: RwLock<HashMap<(Address, U256), U256>>,
+    block_hashes: RwLock<HashMap<u64, B256>>,
 }
 
 impl PinnedReadCache {
-    fn clear(&mut self) {
-        self.accounts.clear();
-        self.code_by_hash.clear();
-        self.storage.clear();
-        self.block_hashes.clear();
+    fn clear(&self) {
+        self.accounts.write().clear();
+        self.code_by_hash.write().clear();
+        self.storage.write().clear();
+        self.block_hashes.write().clear();
+    }
+}
+
+/// Keyed in-flight miss coalescing maps preventing concurrent candidate workers from dispatching
+/// duplicate worker-channel requests for the same cold key.
+#[derive(Debug, Default)]
+struct InFlightCoalescer {
+    basic: WaiterMap<Address, Option<SimAccountInfo>>,
+    code: WaiterMap<B256, SimBytecode>,
+    storage: WaiterMap<(Address, U256), U256>,
+    block_hash: WaiterMap<u64, B256>,
+}
+
+enum CoalesceStep<T> {
+    Hit(T),
+    Follower(mpsc::Receiver<Result<T, SimError>>),
+    Leader,
+}
+
+fn duplicate_sim_error(err: &SimError) -> SimError {
+    match err {
+        SimError::RpcUnavailable {
+            chain,
+            block_hash,
+            reason,
+        } => SimError::RpcUnavailable {
+            chain: *chain,
+            block_hash: *block_hash,
+            reason: String::from(reason.as_str()),
+        },
+        SimError::ReorgDetected { expected, observed } => SimError::ReorgDetected {
+            expected: *expected,
+            observed: *observed,
+        },
+        SimError::MissingWitness { key } => SimError::MissingWitness {
+            key: String::from(key.as_str()),
+        },
+        other => SimError::EvmExecutionError(other.to_string()),
+    }
+}
+
+fn begin_coalesced_lookup<K: Eq + Hash, T>(
+    in_flight: &WaiterMap<K, T>,
+    key: K,
+    recheck_cache: impl FnOnce() -> Option<T>,
+) -> CoalesceStep<T> {
+    let mut guard = in_flight.lock();
+    if let Some(hit) = recheck_cache() {
+        return CoalesceStep::Hit(hit);
+    }
+    if let Some(waiters) = guard.get_mut(&key) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        waiters.push(tx);
+        return CoalesceStep::Follower(rx);
+    }
+    guard.insert(key, Vec::new());
+    CoalesceStep::Leader
+}
+
+fn finish_coalesced_lookup<K: Eq + Hash, T>(
+    in_flight: &WaiterMap<K, T>,
+    key: &K,
+    result: &Result<T, SimError>,
+    share_ok: impl Fn(&T) -> T,
+) {
+    let waiters = in_flight.lock().remove(key).unwrap_or_default();
+    for waiter in waiters {
+        let msg = match result {
+            Ok(val) => Ok(share_ok(val)),
+            Err(err) => Err(duplicate_sim_error(err)),
+        };
+        let _ = waiter.send(msg);
     }
 }
 
@@ -102,7 +179,9 @@ struct ChannelStateInner {
     block_number: u64,
     block_hash: B256,
     tx: mpsc::SyncSender<StateReadRequest>,
-    cache: RwLock<PinnedReadCache>,
+    cache: PinnedReadCache,
+    in_flight: InFlightCoalescer,
+    cache_epoch: AtomicU64,
 }
 
 impl ChannelStateInner {
@@ -119,7 +198,9 @@ impl ChannelStateInner {
             block_number,
             block_hash,
             tx,
-            cache: RwLock::new(PinnedReadCache::default()),
+            cache: PinnedReadCache::default(),
+            in_flight: InFlightCoalescer::default(),
+            cache_epoch: AtomicU64::new(0),
         }
     }
 
@@ -135,122 +216,206 @@ impl ChannelStateInner {
     }
 
     fn clear_cache(&self) {
-        self.cache.write().clear();
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
+        self.cache.clear();
     }
 
     fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
-        {
-            let guard = self.cache.read();
-            if let Some(cached) = guard.accounts.get(&address) {
-                return Ok(cached.as_ref().map(SimAccountInfo::without_code));
-            }
+        if let Some(cached) = self.cache.accounts.read().get(&address) {
+            return Ok(cached.as_ref().map(SimAccountInfo::without_code));
         }
 
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(StateReadRequest::BasicAccount {
-                address,
-                reply: reply_tx,
-            })
-            .map_err(|_| self.disconnected_error("basic_account"))?;
-        let fetched = reply_rx
-            .recv()
-            .map_err(|_| self.disconnected_error("basic_account"))??;
+        let epoch = self.cache_epoch.load(Ordering::Acquire);
+        match begin_coalesced_lookup(&self.in_flight.basic, address, || {
+            self.cache
+                .accounts
+                .read()
+                .get(&address)
+                .map(|cached| cached.as_ref().map(SimAccountInfo::without_code))
+        }) {
+            CoalesceStep::Hit(hit) => return Ok(hit),
+            CoalesceStep::Follower(rx) => {
+                return rx
+                    .recv()
+                    .map_err(|_| self.disconnected_error("basic_account"))?;
+            }
+            CoalesceStep::Leader => {}
+        }
 
-        let mut extracted_code: Option<(B256, SimBytecode)> = None;
-        let normalized = fetched.map(|info| {
-            let stripped = info.without_code();
-            if let Some(code) = info.code {
-                let hash = stripped.normalized_code_hash();
-                if hash != KECCAK256_EMPTY {
-                    code.seed_hash(hash);
-                    extracted_code = Some((hash, code));
+        let outcome = (|| -> Result<Option<SimAccountInfo>, SimError> {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            self.tx
+                .send(StateReadRequest::BasicAccount {
+                    address,
+                    reply: reply_tx,
+                })
+                .map_err(|_| self.disconnected_error("basic_account"))?;
+            let fetched = reply_rx
+                .recv()
+                .map_err(|_| self.disconnected_error("basic_account"))??;
+
+            let mut extracted_code: Option<(B256, SimBytecode)> = None;
+            let normalized = fetched.map(|info| {
+                let stripped = info.without_code();
+                if let Some(code) = info.code {
+                    let hash = stripped.normalized_code_hash();
+                    if hash != KECCAK256_EMPTY {
+                        code.seed_hash(hash);
+                        extracted_code = Some((hash, code));
+                    }
                 }
-            }
-            stripped
-        });
+                stripped
+            });
 
-        let result = normalized.as_ref().map(SimAccountInfo::without_code);
-        {
-            let mut guard = self.cache.write();
-            if let Some((hash, code)) = extracted_code {
-                guard.code_by_hash.insert(hash, code);
+            let result = normalized.as_ref().map(SimAccountInfo::without_code);
+            if self.cache_epoch.load(Ordering::Acquire) == epoch {
+                // Publish bytecode BEFORE account metadata so readers observing a code_hash never
+                // miss an already-fetched contract (`TMPO19-29`).
+                if let Some((hash, code)) = extracted_code {
+                    self.cache.code_by_hash.write().insert(hash, code);
+                }
+                self.cache.accounts.write().insert(address, normalized);
             }
-            guard.accounts.insert(address, normalized);
-        }
-        Ok(result)
+            Ok(result)
+        })();
+
+        finish_coalesced_lookup(&self.in_flight.basic, &address, &outcome, |opt| {
+            opt.as_ref().map(SimAccountInfo::without_code)
+        });
+        outcome
     }
 
     fn code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError> {
         if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
             return Ok(SimBytecode::empty());
         }
-        {
-            let guard = self.cache.read();
-            if let Some(code) = guard.code_by_hash.get(&code_hash) {
-                return Ok(code.share());
-            }
+        if let Some(code) = self.cache.code_by_hash.read().get(&code_hash) {
+            return Ok(code.share());
         }
 
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(StateReadRequest::CodeByHash {
-                code_hash,
-                reply: reply_tx,
-            })
-            .map_err(|_| self.disconnected_error("code_by_hash"))?;
-        let fetched = reply_rx
-            .recv()
-            .map_err(|_| self.disconnected_error("code_by_hash"))??;
-        fetched.seed_hash(code_hash);
-        let shared = fetched.share();
-        self.cache.write().code_by_hash.insert(code_hash, fetched);
-        Ok(shared)
+        let epoch = self.cache_epoch.load(Ordering::Acquire);
+        match begin_coalesced_lookup(&self.in_flight.code, code_hash, || {
+            self.cache
+                .code_by_hash
+                .read()
+                .get(&code_hash)
+                .map(SimBytecode::share)
+        }) {
+            CoalesceStep::Hit(hit) => return Ok(hit),
+            CoalesceStep::Follower(rx) => {
+                return rx
+                    .recv()
+                    .map_err(|_| self.disconnected_error("code_by_hash"))?;
+            }
+            CoalesceStep::Leader => {}
+        }
+
+        let outcome = (|| -> Result<SimBytecode, SimError> {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            self.tx
+                .send(StateReadRequest::CodeByHash {
+                    code_hash,
+                    reply: reply_tx,
+                })
+                .map_err(|_| self.disconnected_error("code_by_hash"))?;
+            let fetched = reply_rx
+                .recv()
+                .map_err(|_| self.disconnected_error("code_by_hash"))??;
+            fetched.seed_hash(code_hash);
+            let shared = fetched.share();
+            if self.cache_epoch.load(Ordering::Acquire) == epoch {
+                self.cache.code_by_hash.write().insert(code_hash, fetched);
+            }
+            Ok(shared)
+        })();
+
+        finish_coalesced_lookup(
+            &self.in_flight.code,
+            &code_hash,
+            &outcome,
+            SimBytecode::share,
+        );
+        outcome
     }
 
     fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
-        {
-            let guard = self.cache.read();
-            if let Some(&val) = guard.storage.get(&(address, slot)) {
-                return Ok(val);
-            }
+        let key = (address, slot);
+        if let Some(&val) = self.cache.storage.read().get(&key) {
+            return Ok(val);
         }
 
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(StateReadRequest::StorageAt {
-                address,
-                slot,
-                reply: reply_tx,
-            })
-            .map_err(|_| self.disconnected_error("storage_at"))?;
-        let val = reply_rx
-            .recv()
-            .map_err(|_| self.disconnected_error("storage_at"))??;
-        self.cache.write().storage.insert((address, slot), val);
-        Ok(val)
+        let epoch = self.cache_epoch.load(Ordering::Acquire);
+        match begin_coalesced_lookup(&self.in_flight.storage, key, || {
+            self.cache.storage.read().get(&key).copied()
+        }) {
+            CoalesceStep::Hit(hit) => return Ok(hit),
+            CoalesceStep::Follower(rx) => {
+                return rx
+                    .recv()
+                    .map_err(|_| self.disconnected_error("storage_at"))?;
+            }
+            CoalesceStep::Leader => {}
+        }
+
+        let outcome = (|| -> Result<U256, SimError> {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            self.tx
+                .send(StateReadRequest::StorageAt {
+                    address,
+                    slot,
+                    reply: reply_tx,
+                })
+                .map_err(|_| self.disconnected_error("storage_at"))?;
+            let val = reply_rx
+                .recv()
+                .map_err(|_| self.disconnected_error("storage_at"))??;
+            if self.cache_epoch.load(Ordering::Acquire) == epoch {
+                self.cache.storage.write().insert(key, val);
+            }
+            Ok(val)
+        })();
+
+        finish_coalesced_lookup(&self.in_flight.storage, &key, &outcome, |v| *v);
+        outcome
     }
 
     fn block_hash(&self, number: u64) -> Result<B256, SimError> {
-        {
-            let guard = self.cache.read();
-            if let Some(&hash) = guard.block_hashes.get(&number) {
-                return Ok(hash);
-            }
+        if let Some(&hash) = self.cache.block_hashes.read().get(&number) {
+            return Ok(hash);
         }
 
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(StateReadRequest::BlockHash {
-                number,
-                reply: reply_tx,
-            })
-            .map_err(|_| self.disconnected_error("block_hash"))?;
-        let hash = reply_rx
-            .recv()
-            .map_err(|_| self.disconnected_error("block_hash"))??;
-        self.cache.write().block_hashes.insert(number, hash);
-        Ok(hash)
+        let epoch = self.cache_epoch.load(Ordering::Acquire);
+        match begin_coalesced_lookup(&self.in_flight.block_hash, number, || {
+            self.cache.block_hashes.read().get(&number).copied()
+        }) {
+            CoalesceStep::Hit(hit) => return Ok(hit),
+            CoalesceStep::Follower(rx) => {
+                return rx
+                    .recv()
+                    .map_err(|_| self.disconnected_error("block_hash"))?;
+            }
+            CoalesceStep::Leader => {}
+        }
+
+        let outcome = (|| -> Result<B256, SimError> {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            self.tx
+                .send(StateReadRequest::BlockHash {
+                    number,
+                    reply: reply_tx,
+                })
+                .map_err(|_| self.disconnected_error("block_hash"))?;
+            let hash = reply_rx
+                .recv()
+                .map_err(|_| self.disconnected_error("block_hash"))??;
+            if self.cache_epoch.load(Ordering::Acquire) == epoch {
+                self.cache.block_hashes.write().insert(number, hash);
+            }
+            Ok(hash)
+        })();
+
+        finish_coalesced_lookup(&self.in_flight.block_hash, &number, &outcome, |h| *h);
+        outcome
     }
 }
 
@@ -465,6 +630,17 @@ pub enum CanonicalStateReader {
 }
 
 impl CanonicalStateReader {
+    /// Cheap `O(1)` shared handle (`Arc::clone` across all four concrete backends).
+    #[must_use]
+    pub fn share(&self) -> Self {
+        match self {
+            Self::MdbxLocal(handle) => Self::MdbxLocal(handle.share()),
+            Self::NitroLocalIpc(handle) => Self::NitroLocalIpc(handle.share()),
+            Self::ErpcPinned(fork_db) => Self::ErpcPinned(fork_db.share()),
+            Self::InMemoryFixture(witness) => Self::InMemoryFixture(witness.share()),
+        }
+    }
+
     /// Flushes any cached reads held by the active canonical backend (`TMPO19-24`).
     pub fn clear_cache(&self) {
         match self {
@@ -1486,6 +1662,70 @@ mod tests {
                 .expect("canonical recipient present")
                 .balance,
             U256::ZERO
+        );
+    }
+
+    #[test]
+    fn mdbx_snapshot_handle_coalesces_concurrent_cold_reads_into_single_worker_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+        use std::time::Duration;
+
+        let (handle, rx) = MdbxSnapshotHandle::channel_pair(
+            Chain::EthereumMainnet,
+            21_000_000,
+            B256::repeat_byte(0xAA),
+            16,
+        );
+        let worker_calls = Arc::new(AtomicUsize::new(0));
+        let worker_calls_bg = Arc::clone(&worker_calls);
+        let target_addr = Address::repeat_byte(0x42);
+        let target_slot = U256::from(8u64);
+        let expected_val = U256::from(0xDEAD_BEEF_u64);
+
+        let worker = thread::spawn(move || {
+            while let Ok(req) = rx.recv() {
+                worker_calls_bg.fetch_add(1, AtomicOrdering::SeqCst);
+                thread::sleep(Duration::from_millis(25));
+                match req {
+                    StateReadRequest::StorageAt { reply, .. } => {
+                        let _ = reply.send(Ok(expected_val));
+                    }
+                    StateReadRequest::BasicAccount { reply, .. } => {
+                        let _ = reply.send(Ok(None));
+                    }
+                    StateReadRequest::CodeByHash { reply, .. } => {
+                        let _ = reply.send(Ok(SimBytecode::empty()));
+                    }
+                    StateReadRequest::BlockHash { reply, .. } => {
+                        let _ = reply.send(Ok(B256::ZERO));
+                    }
+                }
+            }
+        });
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut threads = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let h = handle.share();
+            let b = Arc::clone(&barrier);
+            threads.push(thread::spawn(move || {
+                b.wait();
+                h.storage_at(target_addr, target_slot)
+                    .expect("coalesced storage read")
+            }));
+        }
+        for t in threads {
+            assert_eq!(t.join().expect("reader thread"), expected_val);
+        }
+        drop(handle);
+        worker.join().expect("worker join");
+
+        assert_eq!(
+            worker_calls.load(AtomicOrdering::SeqCst),
+            1,
+            "4 concurrent cold reads on the same key must coalesce into exactly 1 worker request"
         );
     }
 }

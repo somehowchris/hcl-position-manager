@@ -1908,6 +1908,11 @@ impl IndexerStore {
         Ok(arc)
     }
 
+    pub(crate) fn latest_snapshot_path(&self, chain: Chain) -> PathBuf {
+        let cid = chain.chain_id().0;
+        self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"))
+    }
+
     pub(crate) fn write_snapshot_files(
         &self,
         chain: Chain,
@@ -1917,7 +1922,76 @@ impl IndexerStore {
         let publish_lock = self.chain_publish_lock(chain);
         let _publish_guard = publish_lock.lock();
         write_versioned_and_latest_files(&versioned_path, &latest_path, bytes.as_slice())?;
+        self.prune_unpinned_versioned_snapshots(
+            chain,
+            &versioned_path,
+            DEFAULT_RETAINED_SNAPSHOT_GENERATIONS,
+        );
         Ok(versioned_path)
+    }
+
+    fn prune_unpinned_versioned_snapshots(
+        &self,
+        chain: Chain,
+        newly_written_path: &Path,
+        max_unpinned: usize,
+    ) {
+        let cid = chain.chain_id().0;
+        let prefix = format!("chain-{cid}-block-");
+        let mut pinned_names: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        if let Some(name) = newly_written_path.file_name().and_then(|n| n.to_str()) {
+            pinned_names.insert(name.to_owned());
+        }
+        if let Ok(Some(generation)) = self.journal.current_generation(chain)
+            && !generation.snapshot_file.is_empty()
+        {
+            pinned_names.insert(generation.snapshot_file);
+        }
+        if let Some(active) = self.active_snapshot(chain) {
+            let hash_hex = format!("{:x}", active.header.block_hash.to_b256());
+            let hash_prefix = hash_hex.get(..16).unwrap_or(hash_hex.as_str());
+            pinned_names.insert(format!(
+                "chain-{cid}-block-{}-{hash_prefix}.rkyv",
+                active.header.block_number
+            ));
+        }
+
+        let Ok(entries) = fs::read_dir(&self.snapshot_dir) else {
+            return;
+        };
+        let mut candidates: Vec<(u64, String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with(&prefix)
+                || !Path::new(name_str)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rkyv"))
+            {
+                continue;
+            }
+            if pinned_names.contains(name_str) {
+                continue;
+            }
+            let rest = name_str.strip_prefix(&prefix).unwrap_or_default();
+            let block_num = rest
+                .split('-')
+                .next()
+                .and_then(|digits| digits.parse::<u64>().ok())
+                .unwrap_or(0);
+            candidates.push((block_num, name_str.to_owned(), entry.path()));
+        }
+
+        if candidates.len() <= max_unpinned {
+            return;
+        }
+        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, _, path) in candidates.into_iter().skip(max_unpinned) {
+            let _ = remove_file_if_exists(&path);
+        }
     }
 
     fn prepare_snapshot_write(
@@ -4137,6 +4211,10 @@ fn write_versioned_and_latest_files(
     PoolSnapshot::write_preencoded_rkyv_file(preencoded_bytes, latest_path)?;
     Ok(())
 }
+
+/// Default number of unpinned historical versioned `.rkyv` snapshots retained on disk per chain
+/// in addition to actively pinned (`latest`, journal generation, replay base) snapshots.
+pub const DEFAULT_RETAINED_SNAPSHOT_GENERATIONS: usize = 4;
 
 fn remove_file_if_exists(path: &Path) -> Result<(), IndexerError> {
     match fs::remove_file(path) {

@@ -24,7 +24,9 @@ use crate::error::RoutingError;
 use crate::math::WAD;
 use crate::num::{pow10_u256, u256_mul_div_ceil};
 use crate::replay::{
-    SplitReplayOutcome, SplitShape, replay_weighted_split_at_guaranteed_inputs, widen,
+    PreparedHopQuoteCache, SplitReplayOutcome, SplitShape,
+    replay_weighted_split_at_guaranteed_inputs,
+    replay_weighted_split_at_guaranteed_inputs_with_cache, widen,
 };
 use crate::subgraph::{
     CandidatePath, CandidateSubgraph, MAX_CANDIDATE_PATHS, fast_pool_depth_score,
@@ -665,6 +667,48 @@ struct Erc20AllowanceState {
     holder_funding: SmallVec<[Address; 8]>,
 }
 
+/// Precomputed sorted `(AssetId, in_count, out_count)` frequency table for O(log L) dynamic
+/// allowance checks in `price_execution_layout_core` (replaces O(L²) scans over `legs`).
+struct LegTokenCounts {
+    entries: SmallVec<[(AssetId, u32, u32); 16]>,
+}
+
+impl LegTokenCounts {
+    fn from_legs(legs: &[SwapLeg]) -> Self {
+        let mut raw: SmallVec<[(AssetId, bool); 32]> =
+            SmallVec::with_capacity(legs.len().saturating_mul(2));
+        for leg in legs {
+            raw.push((leg.token_in, true));
+            raw.push((leg.token_out, false));
+        }
+        raw.sort_unstable_by_key(|&(asset, _)| asset);
+        let mut entries: SmallVec<[(AssetId, u32, u32); 16]> = SmallVec::new();
+        for (asset, is_in) in raw {
+            if let Some(last) = entries.last_mut()
+                && last.0 == asset
+            {
+                if is_in {
+                    last.1 = last.1.saturating_add(1);
+                } else {
+                    last.2 = last.2.saturating_add(1);
+                }
+            } else {
+                entries.push((asset, u32::from(is_in), u32::from(!is_in)));
+            }
+        }
+        Self { entries }
+    }
+
+    #[inline]
+    fn is_unique_hop_token(&self, token: AssetId) -> bool {
+        self.entries
+            .binary_search_by_key(&token, |&(asset, _, _)| asset)
+            .ok()
+            .and_then(|idx| self.entries.get(idx))
+            .is_some_and(|&(_, in_count, out_count)| in_count == 1 && out_count == 1)
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper factoring ERC-20 approval/permit/funding layout steps out of price_execution_layout_core"
@@ -675,6 +719,7 @@ fn price_erc20_input_allowance(
     backend: ExecutionBackendKind,
     ctx: GasContext,
     legs: &[SwapLeg],
+    token_counts: Option<&LegTokenCounts>,
     leg: &SwapLeg,
     token: Address,
     venue: Option<PoolVenueMeta>,
@@ -720,16 +765,20 @@ fn price_erc20_input_allowance(
                 && !root_leg
                 && !permit
                 && last_token_out == Some(leg.token_in)
-                && legs
-                    .iter()
-                    .filter(|hop| hop.token_out == leg.token_in)
-                    .count()
-                    == 1
-                && legs
-                    .iter()
-                    .filter(|hop| hop.token_in == leg.token_in)
-                    .count()
-                    == 1;
+                && token_counts.map_or_else(
+                    || {
+                        legs.iter()
+                            .filter(|hop| hop.token_out == leg.token_in)
+                            .count()
+                            == 1
+                            && legs
+                                .iter()
+                                .filter(|hop| hop.token_in == leg.token_in)
+                                .count()
+                                == 1
+                    },
+                    |counts| counts.is_unique_hop_token(leg.token_in),
+                );
             if dynamic_allowance || insert_unique(&mut state.approvals, (token, spender)) {
                 layout.approve(backend, chain, token);
                 if dynamic_allowance {
@@ -769,6 +818,8 @@ fn price_execution_layout_core(
     let mut prior_split = None;
     let pulls_holder_input = ctx.pulls_holder_input();
     let atomic = !matches!(backend, ExecutionBackendKind::DirectHolderSequence);
+    let token_counts =
+        (backend.pipes_outputs() && legs.len() > 8).then(|| LegTokenCounts::from_legs(legs));
     let mut last_token_out = None;
 
     for (index, leg) in legs.iter().enumerate() {
@@ -794,6 +845,7 @@ fn price_execution_layout_core(
                 backend,
                 ctx,
                 legs,
+                token_counts.as_ref(),
                 leg,
                 token,
                 venue,
@@ -1167,7 +1219,7 @@ pub(crate) fn evaluate_active_set_with_pricer<W: Copy + Into<u128>>(
     gas_ctx: GasContext,
     backend: ConvexBackendUsed,
 ) -> Result<EvaluatedActiveSet, RoutingError> {
-    let mut replay = replay_weighted_split_at_guaranteed_inputs(
+    let replay = replay_weighted_split_at_guaranteed_inputs(
         snapshot,
         chain,
         paths,
@@ -1175,6 +1227,46 @@ pub(crate) fn evaluate_active_set_with_pricer<W: Copy + Into<u128>>(
         amount_in,
         max_slippage_bps,
     )?;
+    finalize_active_set_eval(snapshot, pricer, paths, weights, replay, gas_ctx, backend)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot active-set evaluator sharing per-trade pricer and prepared hop quote cache"
+)]
+pub(crate) fn evaluate_active_set_with_pricer_and_cache<'s, W: Copy + Into<u128>>(
+    snapshot: &'s PoolSnapshot,
+    pricer: &mut ResolvedGasPricer<'_>,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
+    chain: Chain,
+    paths: &[&CandidatePath],
+    weights: &[W],
+    amount_in: U256,
+    max_slippage_bps: u16,
+    gas_ctx: GasContext,
+    backend: ConvexBackendUsed,
+) -> Result<EvaluatedActiveSet, RoutingError> {
+    let replay = replay_weighted_split_at_guaranteed_inputs_with_cache(
+        snapshot,
+        chain,
+        paths,
+        weights,
+        amount_in,
+        max_slippage_bps,
+        hop_cache,
+    )?;
+    finalize_active_set_eval(snapshot, pricer, paths, weights, replay, gas_ctx, backend)
+}
+
+fn finalize_active_set_eval<W: Copy + Into<u128>>(
+    snapshot: &PoolSnapshot,
+    pricer: &mut ResolvedGasPricer<'_>,
+    paths: &[&CandidatePath],
+    weights: &[W],
+    mut replay: SplitReplayOutcome,
+    gas_ctx: GasContext,
+    backend: ConvexBackendUsed,
+) -> Result<EvaluatedActiveSet, RoutingError> {
     let (total_gas_units, total_fee_wei, effective_legs_gas) =
         price_and_apply_execution_layout(snapshot, gas_ctx, &mut replay.legs)?;
     let (gas_cost_base, gas_cost_out_token) = pricer.price_fee(gas_ctx, total_fee_wei)?;
@@ -1280,10 +1372,12 @@ pub(crate) fn search_active_sets(
 ) -> Result<ActiveSetSearchOutput, RoutingError> {
     let mut pricer = ResolvedGasPricer::new(pricing_snapshot);
     let mut model_cache = Stage3PathModelCache::new(amount_in);
+    let mut hop_cache = PreparedHopQuoteCache::new(snapshot);
     search_active_sets_with_caches(
         snapshot,
         &mut pricer,
         &mut model_cache,
+        &mut hop_cache,
         chain,
         subgraph,
         continuous_seeds,
@@ -1299,12 +1393,13 @@ pub(crate) fn search_active_sets(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Stage-3 active-set orchestrator sharing per-trade pricer and concave relaxation cache"
+    reason = "Stage-3 active-set orchestrator sharing per-trade pricer, concave relaxation cache, and prepared hop cache"
 )]
-pub(crate) fn search_active_sets_with_caches(
-    snapshot: &PoolSnapshot,
+pub(crate) fn search_active_sets_with_caches<'s>(
+    snapshot: &'s PoolSnapshot,
     pricer: &mut ResolvedGasPricer<'_>,
     model_cache: &mut Stage3PathModelCache,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
     chain: Chain,
     subgraph: &CandidateSubgraph,
     continuous_seeds: &[ContinuousSplitCandidate],
@@ -1337,9 +1432,10 @@ pub(crate) fn search_active_sets_with_caches(
         SmallVec::new();
     for (idx, path) in subgraph.paths.iter().enumerate() {
         let t0 = gate.now_us();
-        let res = evaluate_active_set_with_pricer(
+        let res = evaluate_active_set_with_pricer_and_cache(
             snapshot,
             pricer,
+            hop_cache,
             chain,
             &[path],
             &[SPLIT_WEIGHT_SCALE],
@@ -1415,6 +1511,7 @@ pub(crate) fn search_active_sets_with_caches(
             let eval_cur = evaluate_ref_pairs(
                 snapshot,
                 pricer,
+                hop_cache,
                 chain,
                 &active,
                 amount_in,
@@ -1471,7 +1568,7 @@ pub(crate) fn search_active_sets_with_caches(
                             }
                             single
                         } else if let Some((indexed, _, _)) =
-                            model_cache.solve_split_weights(snapshot, &reduced_paths)
+                            model_cache.solve_split_weights(snapshot, &reduced_paths, hop_cache)
                         {
                             indexed
                                 .into_iter()
@@ -1496,6 +1593,7 @@ pub(crate) fn search_active_sets_with_caches(
                         let res = evaluate_ref_pairs(
                             snapshot,
                             pricer,
+                            hop_cache,
                             chain,
                             &reduced_pairs,
                             amount_in,
@@ -1586,7 +1684,7 @@ pub(crate) fn search_active_sets_with_caches(
                     let eval_idx_opt = if let Some(&cached) = seen_subsets.get(&subset_key) {
                         cached
                     } else if let Some((indexed, backend, _)) =
-                        model_cache.solve_split_weights(snapshot, &trial_refs)
+                        model_cache.solve_split_weights(snapshot, &trial_refs, hop_cache)
                     {
                         let pairs: WeightedSplitRefList<'_> = indexed
                             .into_iter()
@@ -1595,6 +1693,7 @@ pub(crate) fn search_active_sets_with_caches(
                         let res = evaluate_ref_pairs(
                             snapshot,
                             pricer,
+                            hop_cache,
                             chain,
                             &pairs,
                             amount_in,
@@ -1707,11 +1806,12 @@ fn rebuild_pairs_from_evaluated<'a>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal wrapper bridging borrowed (path, weight) pairs into evaluate_active_set_with_pricer"
+    reason = "internal wrapper bridging borrowed (path, weight) pairs into evaluate_active_set_with_pricer_and_cache"
 )]
-fn evaluate_ref_pairs(
-    snapshot: &PoolSnapshot,
+fn evaluate_ref_pairs<'s>(
+    snapshot: &'s PoolSnapshot,
     pricer: &mut ResolvedGasPricer<'_>,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
     chain: Chain,
     pairs: &[(&CandidatePath, u64)],
     amount_in: U256,
@@ -1725,9 +1825,10 @@ fn evaluate_ref_pairs(
     let path_refs: SmallVec<[&CandidatePath; 8]> = pairs.iter().map(|&(p, _)| p).collect();
     let weights: SmallVec<[u64; 8]> = pairs.iter().map(|&(_, w)| w).collect();
     let t0 = gate.now_us();
-    let res = evaluate_active_set_with_pricer(
+    let res = evaluate_active_set_with_pricer_and_cache(
         snapshot,
         pricer,
+        hop_cache,
         chain,
         &path_refs,
         &weights,

@@ -139,6 +139,8 @@ export default defineConfig({
       link: 'https://github.com/somehowchris/hcl-position-manager',
     },
   ],
+  // The generated reference pins samples to loopback. The Vite plugin removes
+  // Scalar's interactive client so no session is entered or stored on this site.
   openapi: [
     {
       spec: path.join(CONFIG_DIR, 'openapi/openapi.vocs.json'),

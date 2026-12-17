@@ -1,0 +1,108 @@
+{
+  "snapshot_id": "s00000001",
+  "platform": "synthetic",
+  "viewport_width": 640.0,
+  "viewport_height": 388.0,
+  "nodes": [
+    {
+      "element_token": "s00000001:1",
+      "identifier": "hpm.review.verdict-heading",
+      "role": "heading",
+      "label": "VERIFIED TO SIGN",
+      "value": "REVM SIMULATION & GUARD V2 POST-CONDITIONS GREEN",
+      "parent_token": null,
+      "depth": 1,
+      "bounds": {
+        "x": 20.0,
+        "y": 60.0,
+        "width": 600.0,
+        "height": 92.0
+      },
+      "state": {
+        "enabled": true,
+        "focused": false,
+        "interactive": false
+      },
+      "contrast": {
+        "foreground_hex": "#FCF8F2",
+        "background_hex": "#211120",
+        "is_large_or_non_text": true
+      }
+    },
+    {
+      "element_token": "s00000001:2",
+      "identifier": "hpm.review.dual-valuation",
+      "role": "region",
+      "label": "Dual Valuation Ghost and Solid",
+      "value": "$48,912.40 / $48,690.15",
+      "parent_token": null,
+      "depth": 1,
+      "bounds": {
+        "x": 20.0,
+        "y": 170.0,
+        "width": 600.0,
+        "height": 120.0
+      },
+      "state": {
+        "enabled": true,
+        "focused": false,
+        "interactive": false
+      },
+      "contrast": {
+        "foreground_hex": "#231926",
+        "background_hex": "#FEFBF8",
+        "is_large_or_non_text": false
+      }
+    },
+    {
+      "element_token": "s00000001:3",
+      "identifier": "hpm.review.handoff-wallet-btn",
+      "role": "button",
+      "label": "Hand Off to External Wallet",
+      "value": "ready",
+      "parent_token": null,
+      "depth": 1,
+      "bounds": {
+        "x": 20.0,
+        "y": 316.0,
+        "width": 290.0,
+        "height": 44.0
+      },
+      "state": {
+        "enabled": true,
+        "focused": true,
+        "interactive": true
+      },
+      "contrast": {
+        "foreground_hex": "#FCF8F2",
+        "background_hex": "#4A1D3E",
+        "is_large_or_non_text": false
+      }
+    },
+    {
+      "element_token": "s00000001:4",
+      "identifier": "hpm.review.inspect-hazard-btn",
+      "role": "button",
+      "label": "Inspect Hazard",
+      "value": null,
+      "parent_token": null,
+      "depth": 1,
+      "bounds": {
+        "x": 330.0,
+        "y": 316.0,
+        "width": 220.0,
+        "height": 44.0
+      },
+      "state": {
+        "enabled": true,
+        "focused": false,
+        "interactive": true
+      },
+      "contrast": {
+        "foreground_hex": "#231926",
+        "background_hex": "#FEFBF8",
+        "is_large_or_non_text": false
+      }
+    }
+  ]
+}

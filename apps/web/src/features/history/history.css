@@ -1,7 +1,7 @@
 /* Historical Wallet Analytics stylesheet — 100% canonical OKLCH tokens, flat editorial canvas. */
 .history-workbench {
   --history-heading: var(--ink);
-  --history-field: transparent;
+  --history-field: var(--surface);
   min-inline-size: 0;
 }
 
@@ -88,7 +88,7 @@
 }
 
 .history-field[aria-invalid="true"] {
-  border-color: var(--garnet-ink);
+  border-color: var(--tone-ember-fg);
 }
 
 .history-field:disabled {
@@ -136,25 +136,18 @@
   font-weight: 600;
 }
 
-/* Flat borderless primary submit button matching the Review Desk hero action. */
 .history-submit {
   padding-inline: 1.25rem;
   border: 0;
-  border-radius: .375rem;
-  background: var(--ember-ink);
-  color: var(--on-glacier);
+  border-radius: var(--radius-action);
+  background: var(--action);
+  color: var(--on-action);
   font-weight: 500;
-  box-shadow: none;
-  transition: opacity 140ms var(--ease-enter);
-}
-
-[data-scheme="dark"] .history-submit {
-  background: var(--glacier);
-  color: var(--canvas);
+  transition: box-shadow 120ms var(--ease-enter);
 }
 
 .history-submit:enabled:hover {
-  opacity: .92;
+  box-shadow: inset 0 0 0 1px currentColor;
 }
 
 .history-submit:disabled {
@@ -392,8 +385,7 @@
   margin-block-end: .7rem;
 }
 
-.history-pin-values,
-.history-window-values {
+.history-pin-values {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-content: start;
@@ -402,22 +394,18 @@
   min-inline-size: 0;
 }
 
-.history-pin-values > div,
-.history-window-values > div {
+.history-pin-values > div {
   min-inline-size: 0;
 }
 
-.history-pin-values dt,
-.history-window-values dt,
-.history-window-values .history-window-note {
+.history-pin-values dt {
   color: var(--ink-2);
   font-size: .8125rem;
   font-weight: 400;
   line-height: 1.35;
 }
 
-.history-pin-values dd,
-.history-window-values dd {
+.history-pin-values dd {
   color: var(--ink);
   font-size: 1.075rem;
   line-height: 1.4;
@@ -432,30 +420,6 @@
 .history-pin-exit dd {
   font-size: clamp(1.4rem, 2.25vw, 1.8rem);
   font-weight: 500;
-}
-
-/* Flat hairline-divided Window Performance figure strip & open EditorialSheet sections (zero boxed KPI tiles). */
-.history-window-values {
-  margin-block-start: .75rem;
-  gap: 0;
-  border-block: 1px solid var(--rule);
-}
-
-.history-window-values > div {
-  padding: .95rem 1.15rem .95rem 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-}
-
-.history-window-values > div:nth-child(even) {
-  border-inline-start: 1px solid var(--rule);
-  padding-inline-start: 1.15rem;
-}
-
-.history-window-values > div:nth-child(n + 3) {
-  border-block-start: 1px solid var(--rule);
 }
 
 .history-card {
@@ -544,19 +508,6 @@
     grid-template-columns: minmax(12rem, .65fr) minmax(0, 1.35fr);
   }
 
-  .history-window-values {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-
-  .history-window-values > div:nth-child(n + 3) {
-    border-block-start: 0;
-  }
-
-  .history-window-values > div:nth-child(n + 2) {
-    border-inline-start: 1px solid var(--rule);
-    padding-inline-start: 1.15rem;
-  }
-
   .history-pin-details {
     display: none;
   }
@@ -596,7 +547,6 @@
 
   .history-query-editor,
   .history-pinned-record,
-  .history-window-values > div,
   .history-card {
     background: Canvas;
     color: CanvasText;
@@ -609,4 +559,24 @@
     background: ButtonFace;
     border-color: ButtonBorder;
   }
+}
+
+.history-timeline-figure, .history-workbench table {
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+}
+.history-timeline-figure { padding: clamp(.5rem, 1.5vw, 1.25rem); }
+.history-workbench th { background: var(--well); }
+@container history (min-width: 48rem) { .history-workbench tbody tr { height: 2.5rem; } }
+.history-workbench :is(th, td):first-child { position: sticky; left: 0; background: var(--surface); }
+
+.history-body.workbench-route-content { padding-block-start: 1rem; gap: 1rem; }
+.viz-workbench .history-body [data-slot="figure-strip"] { margin-block: 0; }
+.history-header.operate-hero-band { padding-block: 1.25rem .75rem; }
+@media (width < 40rem) {
+  .history-header-inner { gap: .25rem; }
+  .history-loaded-scope { gap: .125rem .35rem; }
+  .history-header-tray { gap: .25rem .5rem; }
+  .history-header-tray .history-exports { gap: .375rem; }
+  .history-header-tray :is(.operate-poppy-btn, .operate-glass-btn) { padding-inline: .45rem; }
 }

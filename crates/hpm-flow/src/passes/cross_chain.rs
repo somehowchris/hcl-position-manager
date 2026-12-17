@@ -621,7 +621,7 @@ struct BridgeDepthInfo {
     inbound_boundaries_by_chain: BTreeMap<Chain, Vec<BoundaryId>>,
     bridge_depth: Vec<u16>,
     node_boundaries: NodeBoundaries,
-    out_edges_by_node: Vec<Vec<(usize, DependencyKind)>>,
+    out_edges_by_node: Vec<SmallVec<[(usize, DependencyKind); 4]>>,
 }
 
 fn resolve_bridge_boundary_id(
@@ -791,7 +791,7 @@ fn boundary_bit_for(palette: &[BoundaryId], id: BoundaryId) -> u64 {
 fn propagate_bridge_depths(
     arena: &FlowDagArena,
     topo: &[GraphIdx],
-    out_edges_by_node: &[Vec<(usize, DependencyKind)>],
+    out_edges_by_node: &[SmallVec<[(usize, DependencyKind); 4]>],
     active_bridges: &[BridgeSummary],
     active_bridge_meta: &BTreeMap<GraphIdx, (Chain, BoundaryId)>,
     propagated_boundaries: &BTreeSet<BoundaryId>,
@@ -854,7 +854,7 @@ fn propagate_bridge_depths(
 
 fn propagate_bridge_depths_bitmask(
     topo: &[GraphIdx],
-    out_edges_by_node: &[Vec<(usize, DependencyKind)>],
+    out_edges_by_node: &[SmallVec<[(usize, DependencyKind); 4]>],
     produced_mask: &[u64],
     bridge_depth: &mut [u16],
     masks: &mut [u64],
@@ -895,7 +895,7 @@ fn propagate_bridge_depths_bitmask(
 
 fn propagate_bridge_depths_general(
     topo: &[GraphIdx],
-    out_edges_by_node: &[Vec<(usize, DependencyKind)>],
+    out_edges_by_node: &[SmallVec<[(usize, DependencyKind); 4]>],
     active_bridge_meta: &BTreeMap<GraphIdx, (Chain, BoundaryId)>,
     bridge_depth: &mut [u16],
     lists: &mut [SmallVec<[BoundaryId; 4]>],
@@ -1204,7 +1204,7 @@ fn build_pre_async_context<'a>(
 
 fn propagate_wave_monotonicity(
     topo: &[GraphIdx],
-    out_edges_by_node: &[Vec<(usize, DependencyKind)>],
+    out_edges_by_node: &[SmallVec<[(usize, DependencyKind); 4]>],
     waves: &mut [u16],
     mut demoted_from_wave0: Option<&mut Vec<GraphIdx>>,
 ) -> bool {
@@ -1885,10 +1885,18 @@ fn verify_pre_async_flags(
     pre_ctx: &PreAsyncContext<'_>,
 ) -> PreAsyncSafetyFlags {
     let mut bits = vertex.pre_async_safety.bits();
+    if bits == 0 {
+        return PreAsyncSafetyFlags::new(0);
+    }
     let owner = vertex.custody.as_ref().map_or(vertex.sender, |c| c.owner);
 
     // Preconditions 3 & 4: Disjoint nonce/allowance/cooldown and risk/pool locks vs Wave 1+.
-    if let Some(locks) = pre_ctx.post_async_lane_locks.get(&vertex.chain) {
+    let disjoint_mask = PreAsyncSafetyFlags::DISJOINT_NONCE_ALLOWANCE_COOLDOWN
+        | PreAsyncSafetyFlags::DISJOINT_RISK_AND_POOL_LIMITS;
+    if (bits & disjoint_mask) != 0
+        && !vertex.resources.is_empty()
+        && let Some(locks) = pre_ctx.post_async_lane_locks.get(&vertex.chain)
+    {
         for res in &vertex.resources {
             if locks.contains(&res.key) {
                 match res.key {
@@ -1901,10 +1909,14 @@ fn verify_pre_async_flags(
                         bits &= !PreAsyncSafetyFlags::DISJOINT_RISK_AND_POOL_LIMITS;
                     }
                 }
+                if (bits & disjoint_mask) == 0 {
+                    break;
+                }
             }
         }
     }
-    if vertex.is_onchain_write()
+    if (bits & PreAsyncSafetyFlags::DISJOINT_NONCE_ALLOWANCE_COOLDOWN) != 0
+        && vertex.is_onchain_write()
         && pre_ctx
             .post_async_senders
             .get(&vertex.chain)
@@ -1912,7 +1924,8 @@ fn verify_pre_async_flags(
     {
         bits &= !PreAsyncSafetyFlags::DISJOINT_NONCE_ALLOWANCE_COOLDOWN;
     }
-    if let FlowNodePayload::LendingAction { protocol, .. } = &vertex.payload
+    if (bits & PreAsyncSafetyFlags::DISJOINT_RISK_AND_POOL_LIMITS) != 0
+        && let FlowNodePayload::LendingAction { protocol, .. } = &vertex.payload
         && pre_ctx
             .post_async_lending
             .get(&vertex.chain)
@@ -1923,7 +1936,9 @@ fn verify_pre_async_flags(
 
     // Precondition 0: Pre-existing destination inventory verified cumulatively across ALL Wave 0
     // nodes sharing `(chain, owner, asset)` so two Wave 0 nodes can NEVER double-spend `observed`.
-    if !has_verified_preexisting_inventory(vertex, owner, assigned_wave, config, pre_ctx) {
+    if (bits & PreAsyncSafetyFlags::HAS_PREEXISTING_INVENTORY) != 0
+        && !has_verified_preexisting_inventory(vertex, owner, assigned_wave, config, pre_ctx)
+    {
         bits &= !PreAsyncSafetyFlags::HAS_PREEXISTING_INVENTORY;
     }
 
@@ -1932,24 +1947,28 @@ fn verify_pre_async_flags(
     //   (b) non-zero Wave 0 execution tx gas fee accounting (wave0_tx_gas_fee_wei > 0 per
     //       executable Wave 0 node); AND
     //   (c) observed_native_balance >= pre_async_native_spend + wave0_tx_gas_fee_wei + reserved_native_gas_wei!
-    if !has_verified_wave0_gas_and_reserve(vertex, assigned_wave, config, pre_ctx) {
+    if (bits & PreAsyncSafetyFlags::HAS_RESERVED_NATIVE_GAS) != 0
+        && !has_verified_wave0_gas_and_reserve(vertex, assigned_wave, config, pre_ctx)
+    {
         bits &= !PreAsyncSafetyFlags::HAS_RESERVED_NATIVE_GAS;
     }
 
     // Precondition 2: Structural safety if source leg fails/refunds (forbid Borrow/Withdraw/Bridge,
     // explicit AfterReceipt dependencies, or any cross-chain edge coupling!).
-    let is_cross_chain_coupled = usize::try_from(vertex.idx.0)
-        .ok()
-        .and_then(|i| pre_ctx.cross_chain_coupled.get(i).copied())
-        .unwrap_or(false);
-    if matches!(
-        vertex.kind,
-        FlowNodeKind::Borrow | FlowNodeKind::Withdraw | FlowNodeKind::Bridge
-    ) || matches!(vertex.availability, Availability::AfterReceipt(_))
-        || !vertex.required_boundaries.is_empty()
-        || is_cross_chain_coupled
-    {
-        bits &= !PreAsyncSafetyFlags::SAFE_IF_SOURCE_FAILS;
+    if (bits & PreAsyncSafetyFlags::SAFE_IF_SOURCE_FAILS) != 0 {
+        let is_cross_chain_coupled = usize::try_from(vertex.idx.0)
+            .ok()
+            .and_then(|i| pre_ctx.cross_chain_coupled.get(i).copied())
+            .unwrap_or(false);
+        if matches!(
+            vertex.kind,
+            FlowNodeKind::Borrow | FlowNodeKind::Withdraw | FlowNodeKind::Bridge
+        ) || matches!(vertex.availability, Availability::AfterReceipt(_))
+            || !vertex.required_boundaries.is_empty()
+            || is_cross_chain_coupled
+        {
+            bits &= !PreAsyncSafetyFlags::SAFE_IF_SOURCE_FAILS;
+        }
     }
 
     PreAsyncSafetyFlags::new(bits)
@@ -2059,9 +2078,9 @@ fn describe_missing_preconditions(missing: u8) -> String {
     parts.join("; ")
 }
 
-fn index_edges_by_from(arena: &FlowDagArena) -> Vec<Vec<(usize, DependencyKind)>> {
+fn index_edges_by_from(arena: &FlowDagArena) -> Vec<SmallVec<[(usize, DependencyKind); 4]>> {
     let n = arena.node_count();
-    let mut out = vec![Vec::new(); n];
+    let mut out = vec![SmallVec::new(); n];
     for edge in arena.edges() {
         if let (Ok(from), Ok(to)) = (usize::try_from(edge.from.0), usize::try_from(edge.to.0))
             && to < n
@@ -2493,10 +2512,10 @@ mod tests {
         let _ = arena.push_vertex(v2);
 
         let topo = [GraphIdx(0), GraphIdx(1), GraphIdx(2)];
-        let out_edges = vec![
-            vec![(1usize, DependencyKind::AsyncBridgeArrival)],
-            vec![(2usize, DependencyKind::TokenFlow)],
-            Vec::new(),
+        let out_edges: Vec<SmallVec<[(usize, DependencyKind); 4]>> = vec![
+            smallvec::smallvec![(1usize, DependencyKind::AsyncBridgeArrival)],
+            smallvec::smallvec![(2usize, DependencyKind::TokenFlow)],
+            SmallVec::new(),
         ];
         let active_bridges = vec![BridgeSummary {
             boundary_id: BoundaryId(68),

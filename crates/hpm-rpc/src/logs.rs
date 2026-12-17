@@ -47,10 +47,25 @@ impl LogScanRequest {
     }
 }
 
+/// Returns `true` if an upstream JSON-RPC error string indicates transient rate limiting
+/// (which should back off and retry rather than halving the `eth_getLogs` block range).
+#[must_use]
+pub fn is_log_rate_limit_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("rate-limit")
+        || lower.contains("rate limit")
+        || lower.contains("ratelimit")
+        || lower.contains("too many requests")
+        || lower.contains("429")
+}
+
 /// Returns `true` if an upstream JSON-RPC error string indicates a log range or response-size
 /// limit that should trigger deterministic chunk halving.
 #[must_use]
 pub fn is_log_limit_error(err_msg: &str) -> bool {
+    if is_log_rate_limit_error(err_msg) {
+        return false;
+    }
     let lower = err_msg.to_ascii_lowercase();
     lower.contains("-32005")
         || lower.contains("log response size exceeded")
@@ -123,6 +138,12 @@ impl AdaptiveRangeCursor {
     #[must_use]
     pub const fn current_chunk_size(&self) -> u64 {
         self.chunk_size
+    }
+
+    /// Inclusive upper bound block number of this scan cursor.
+    #[must_use]
+    pub const fn to_block(&self) -> u64 {
+        self.to_block
     }
 
     /// Learned soft cap from prior upstream limit errors, if any.

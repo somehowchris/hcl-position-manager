@@ -475,24 +475,30 @@ fn serialize_conflicting_resource_writes(
         for pair in list.windows(2) {
             if let [prev, next] = *pair
                 && let (Ok(prev_i), Ok(next_i)) = (usize::try_from(prev.0), usize::try_from(next.0))
-                && !scratch.has_path_bidir(out_adj, in_adj, prev_i, next_i)
-                && !scratch.has_path_bidir(out_adj, in_adj, next_i, prev_i)
             {
-                arena.push_edge(FlowGraphEdge {
-                    from: prev,
-                    to: next,
-                    kind: DependencyKind::ResourceOrder,
-                    asset: None,
-                    amount_raw: None,
-                    base_value_raw: None,
-                })?;
-                if let Some(nbrs) = out_adj.get_mut(prev_i) {
-                    nbrs.push(next_i);
+                let prev_rank = topo_rank.get(prev_i).copied().unwrap_or(usize::MAX);
+                let next_rank = topo_rank.get(next_i).copied().unwrap_or(usize::MAX);
+                // Every existing and newly added edge strictly increases `topo_rank`, so when
+                // `prev_rank < next_rank`, no reverse path `next -> prev` can exist.
+                let has_reverse = prev_rank >= next_rank
+                    && scratch.has_path_bidir(out_adj, in_adj, next_i, prev_i);
+                if !has_reverse && !scratch.has_path_bidir(out_adj, in_adj, prev_i, next_i) {
+                    arena.push_edge(FlowGraphEdge {
+                        from: prev,
+                        to: next,
+                        kind: DependencyKind::ResourceOrder,
+                        asset: None,
+                        amount_raw: None,
+                        base_value_raw: None,
+                    })?;
+                    if let Some(nbrs) = out_adj.get_mut(prev_i) {
+                        nbrs.push(next_i);
+                    }
+                    if let Some(preds) = in_adj.get_mut(next_i) {
+                        preds.push(prev_i);
+                    }
+                    mutated = TopologyChange::Mutated;
                 }
-                if let Some(preds) = in_adj.get_mut(next_i) {
-                    preds.push(prev_i);
-                }
-                mutated = TopologyChange::Mutated;
             }
         }
     }

@@ -139,39 +139,56 @@ pub async fn post_compile(
     }
 
     let mode = parse_compile_mode(req.mode.as_deref(), &instance, &trace_id)?;
-    let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let outcome = if req.input_bindings.is_empty() {
-        compile_str(
-            path,
-            req.source.as_str(),
-            Some(state.runtime().registry()),
-            state.base_compile_options(mode),
-        )
-    } else {
-        let opts = state.compile_options_with_bindings(mode, req.input_bindings);
-        compile_str(
-            path,
-            req.source.as_str(),
-            Some(state.runtime().registry()),
-            &opts,
-        )
-    };
-    let rendered = if req.render_miette && !outcome.diagnostics.diagnostics.is_empty() {
-        SourceFile::new(FileId(0), path, req.source.as_str())
-            .ok()
-            .map(|sf| render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor))
-    } else {
-        None
-    };
+    let permit = state
+        .acquire_cpu_permit()
+        .await
+        .ok_or_else(|| ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail: String::from("API CPU work queue unavailable"),
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
+        })?;
+    let worker_state = state.share();
+    let compiled = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let path = req.path.as_deref().unwrap_or("strategy.hcl");
+        let outcome = if req.input_bindings.is_empty() {
+            compile_str(
+                path,
+                req.source.as_str(),
+                Some(worker_state.runtime().registry()),
+                worker_state.base_compile_options(mode),
+            )
+        } else {
+            let opts = worker_state.compile_options_with_bindings(mode, req.input_bindings);
+            compile_str(
+                path,
+                req.source.as_str(),
+                Some(worker_state.runtime().registry()),
+                &opts,
+            )
+        };
+        let rendered = if req.render_miette && !outcome.diagnostics.diagnostics.is_empty() {
+            SourceFile::new(FileId(0), path, req.source.as_str())
+                .ok()
+                .map(|sf| render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor))
+        } else {
+            None
+        };
+        CompileResponse::from_outcome(&outcome, req.source.as_str(), rendered)
+    })
+    .await
+    .map_err(|err| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: format!("HCL compilation worker failed: {err}"),
+        instance,
+        trace_id,
+    })?;
 
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     state.metrics().record_hcl_compile(elapsed_us);
 
-    Ok(Json(CompileResponse::from_outcome(
-        &outcome,
-        req.source.as_str(),
-        rendered,
-    )))
+    Ok(Json(compiled))
 }
 
 /// Flow DAG planning & convex routing endpoint (`POST /v1/plan`).
@@ -221,211 +238,238 @@ pub async fn post_plan(
         });
     }
 
-    let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let (outcome, input_bindings) = if req.input_bindings.is_empty() {
-        let outcome = compile_str(
-            path,
-            req.source.as_str(),
-            Some(state.runtime().registry()),
-            state.base_compile_options(CompileMode::Check),
-        );
-        (outcome, req.input_bindings)
-    } else {
-        let opts = state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
-        let outcome = compile_str(
-            path,
-            req.source.as_str(),
-            Some(state.runtime().registry()),
-            &opts,
-        );
-        (outcome, opts.input_bindings)
-    };
-    if outcome.diagnostics.has_errors() {
-        return Err(ApiError::Unprocessable {
-            diag_code: outcome
-                .diagnostics
-                .diagnostics
-                .first()
-                .map_or(DiagCode::E0001, |d| d.code),
-            title: "HCL Compilation Failed During Planning",
-            detail: format!(
-                "strategy failed compilation with {} diagnostic(s)",
-                outcome.diagnostics.diagnostics.len()
-            ),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
-    }
-    let Some(program) = outcome.program else {
-        return Err(ApiError::Unprocessable {
-            diag_code: DiagCode::E0001,
-            title: "HCL Compilation Produced No Program",
-            detail: String::from("compiler returned no CompiledProgram"),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
-    };
-
-    let target = if let Some(raw_backend) = req.backend.as_deref() {
-        let Some(parsed) = parse_execution_target_label(raw_backend) else {
-            return Err(ApiError::BadRequest {
-                diag_code: DiagCode::E1003,
-                title: "Unsupported Execution Backend",
-                detail: format!("unrecognized backend `{raw_backend}`"),
-                instance,
-                trace_id,
-            });
-        };
-        Some(parsed)
-    } else {
-        Some(program.workspace.default_backend)
-    };
-
-    let async_strategy = if let Some(raw_async) = req.async_strategy.as_deref() {
-        parse_async_strategy(raw_async, &instance, &trace_id)?
-    } else {
-        program.workspace.async_strategy
-    };
-
-    let sender = if let Some(raw_sender) = req.sender.as_deref() {
-        parse_evm_address(raw_sender, "sender", &instance, &trace_id)?
-    } else {
-        program
-            .workspace
-            .default_owner
-            .unwrap_or(DEFAULT_SIM_SENDER)
-    };
-    let executor = if target == Some(ExecutionTarget::RawCalldata) {
-        sender
-    } else if let Some(raw_exec) = req.executor.as_deref() {
-        parse_evm_address(raw_exec, "executor", &instance, &trace_id)?
-    } else if target == Some(ExecutionTarget::Multicall3)
-        && program
-            .ir
-            .graph
-            .nodes()
-            .iter()
-            .any(|node| matches!(node.op, IrOp::Swap { .. }))
-    {
-        sender
-    } else {
-        CANONICAL_MULTICALL3
-    };
-
-    let base_currency = program
-        .workspace
-        .base_currency
-        .unwrap_or_else(|| state.runtime().config().base_currency);
-    let mut planner_cfg = FlowPlannerConfig::new(base_currency);
-    planner_cfg.async_strategy = async_strategy;
-    // Provide non-zero balance reservations for declared positions/chains so offline planning
-    // produces a full Flow DAG preview without spuriously tripping E6005 before RPC hydration.
-    for chain in Chain::ALL {
-        let _ = planner_cfg
-            .observed_balances
-            .insert((chain, sender, AssetId::native(chain)), u128::MAX / 4);
-        let _ = planner_cfg
-            .observed_balances
-            .insert((chain, sender, base_currency), u128::MAX / 4);
-    }
-    for asset_def in program.assets.values() {
-        let _ = planner_cfg.observed_balances.insert(
-            (asset_def.asset_id.chain, sender, asset_def.asset_id),
-            u128::MAX / 4,
-        );
-    }
-
-    let planned = state
-        .runtime()
-        .plan_and_route(PlanAndRouteRequest {
-            input: PlanInput::for_backend(
-                &program,
-                target.unwrap_or(program.workspace.default_backend),
-                sender,
-                executor,
-            )
-            .map_err(|e| {
-                map_runtime_error(
-                    e,
-                    String::from(instance.as_str()),
-                    String::from(trace_id.as_str()),
-                )
-            })?,
-            planner_config: Some(planner_cfg),
-            initial_diagnostics: outcome.diagnostics.diagnostics,
-            route_request: None,
-            pool_snapshot: None,
-        })
-        .map_err(|e| {
-            map_runtime_error(
-                e,
-                String::from(instance.as_str()),
-                String::from(trace_id.as_str()),
-            )
+    let permit = state
+        .acquire_cpu_permit()
+        .await
+        .ok_or_else(|| ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail: String::from("API CPU work queue unavailable"),
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
         })?;
+    let worker_state = state.share();
+    let err_instance = String::from(instance.as_str());
+    let err_trace_id = String::from(trace_id.as_str());
+    let response =
+        tokio::task::spawn_blocking(move || -> Result<Arc<PlanApiResponse>, ApiError> {
+            let _permit = permit;
+            let state = worker_state;
+            let path = req.path.as_deref().unwrap_or("strategy.hcl");
+            let (outcome, input_bindings) = if req.input_bindings.is_empty() {
+                let outcome = compile_str(
+                    path,
+                    req.source.as_str(),
+                    Some(state.runtime().registry()),
+                    state.base_compile_options(CompileMode::Check),
+                );
+                (outcome, req.input_bindings)
+            } else {
+                let opts =
+                    state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+                let outcome = compile_str(
+                    path,
+                    req.source.as_str(),
+                    Some(state.runtime().registry()),
+                    &opts,
+                );
+                (outcome, opts.input_bindings)
+            };
+            if outcome.diagnostics.has_errors() {
+                return Err(ApiError::Unprocessable {
+                    diag_code: outcome
+                        .diagnostics
+                        .diagnostics
+                        .first()
+                        .map_or(DiagCode::E0001, |d| d.code),
+                    title: "HCL Compilation Failed During Planning",
+                    detail: format!(
+                        "strategy failed compilation with {} diagnostic(s)",
+                        outcome.diagnostics.diagnostics.len()
+                    ),
+                    instance,
+                    trace_id,
+                    diagnostics: outcome.diagnostics.diagnostics,
+                });
+            }
+            let Some(program) = outcome.program else {
+                return Err(ApiError::Unprocessable {
+                    diag_code: DiagCode::E0001,
+                    title: "HCL Compilation Produced No Program",
+                    detail: String::from("compiler returned no CompiledProgram"),
+                    instance,
+                    trace_id,
+                    diagnostics: outcome.diagnostics.diagnostics,
+                });
+            };
 
-    let preview_dv = DualValuationDto::from_domain(&DualValuation {
-        base_currency,
-        mark_outcome: ValuationOutcome::Unpriced,
-        unwind_outcome: ValuationOutcome::Unpriced,
-        onchain_mark_base: None,
-        swap_realizable_base: None,
-        joint_realizable_base: None,
-        inefficiency_gap_base: None,
-        inefficiency_gap_bps: None,
-        friction_breakdown: FrictionBreakdown {
-            slippage_base: String::from("0"),
-            protocol_exit_fees_base: String::from("0"),
-            gas_cost_base: String::from("0"),
-            unexplained_leak_base: String::from("0"),
-        },
-        status: InefficiencyStatus::Incomplete,
-        completeness: ValuationCompleteness::Partial,
-    });
+            let target = if let Some(raw_backend) = req.backend.as_deref() {
+                let Some(parsed) = parse_execution_target_label(raw_backend) else {
+                    return Err(ApiError::BadRequest {
+                        diag_code: DiagCode::E1003,
+                        title: "Unsupported Execution Backend",
+                        detail: format!("unrecognized backend `{raw_backend}`"),
+                        instance,
+                        trace_id,
+                    });
+                };
+                Some(parsed)
+            } else {
+                Some(program.workspace.default_backend)
+            };
 
-    let response = Arc::new(PlanApiResponse::from_domain(
-        &planned.plan.response,
-        program.program_id,
-        preview_dv,
-        Some(req.source.as_str()),
-    ));
+            let async_strategy = if let Some(raw_async) = req.async_strategy.as_deref() {
+                parse_async_strategy(raw_async, &instance, &trace_id)?
+            } else {
+                program.workspace.async_strategy
+            };
 
-    let plan_id_str = String::from(response.plan_id.as_str());
-    let wave_count = response.wave_count;
-    let bundle_count = response.dag.atomic_bundles.len();
-    let boundary_count = response.dag.async_boundaries.len();
+            let sender = if let Some(raw_sender) = req.sender.as_deref() {
+                parse_evm_address(raw_sender, "sender", &instance, &trace_id)?
+            } else {
+                program
+                    .workspace
+                    .default_owner
+                    .unwrap_or(DEFAULT_SIM_SENDER)
+            };
+            let executor = if target == Some(ExecutionTarget::RawCalldata) {
+                sender
+            } else if let Some(raw_exec) = req.executor.as_deref() {
+                parse_evm_address(raw_exec, "executor", &instance, &trace_id)?
+            } else if target == Some(ExecutionTarget::Multicall3)
+                && program
+                    .ir
+                    .graph
+                    .nodes()
+                    .iter()
+                    .any(|node| matches!(node.op, IrOp::Swap { .. }))
+            {
+                sender
+            } else {
+                CANONICAL_MULTICALL3
+            };
 
-    state.cache_plan(
-        session_key.as_str(),
-        plan_id_str.as_str(),
-        CachedPlan {
-            path: String::from(path),
-            source: req.source,
-            input_bindings,
-            sender,
-            executor,
-            backend: target.unwrap_or(program.workspace.default_backend),
-            async_strategy,
-            base_currency,
-            response: Arc::clone(&response),
-        },
-    );
+            let base_currency = program
+                .workspace
+                .base_currency
+                .unwrap_or_else(|| state.runtime().config().base_currency);
+            let mut planner_cfg = FlowPlannerConfig::new(base_currency);
+            planner_cfg.async_strategy = async_strategy;
+            // Provide non-zero balance reservations for declared positions/chains so offline planning
+            // produces a full Flow DAG preview without spuriously tripping E6005 before RPC hydration.
+            for chain in Chain::ALL {
+                let _ = planner_cfg
+                    .observed_balances
+                    .insert((chain, sender, AssetId::native(chain)), u128::MAX / 4);
+                let _ = planner_cfg
+                    .observed_balances
+                    .insert((chain, sender, base_currency), u128::MAX / 4);
+            }
+            for asset_def in program.assets.values() {
+                let _ = planner_cfg.observed_balances.insert(
+                    (asset_def.asset_id.chain, sender, asset_def.asset_id),
+                    u128::MAX / 4,
+                );
+            }
 
-    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    state.metrics().record_plan(elapsed_us);
-    let _ = state.publish_session_event(
-        session_key.as_str(),
-        "plan.created",
-        Some(plan_id_str),
-        None,
-        serde_json::json!({
-            "wave_count": wave_count,
-            "atomic_bundle_count": bundle_count,
-            "async_boundary_count": boundary_count
-        }),
-    );
+            let planned = state
+                .runtime()
+                .plan_and_route(PlanAndRouteRequest {
+                    input: PlanInput::for_backend(
+                        &program,
+                        target.unwrap_or(program.workspace.default_backend),
+                        sender,
+                        executor,
+                    )
+                    .map_err(|e| {
+                        map_runtime_error(
+                            e,
+                            String::from(instance.as_str()),
+                            String::from(trace_id.as_str()),
+                        )
+                    })?,
+                    planner_config: Some(planner_cfg),
+                    initial_diagnostics: outcome.diagnostics.diagnostics,
+                    route_request: None,
+                    pool_snapshot: None,
+                })
+                .map_err(|e| {
+                    map_runtime_error(
+                        e,
+                        String::from(instance.as_str()),
+                        String::from(trace_id.as_str()),
+                    )
+                })?;
+
+            let preview_dv = DualValuationDto::from_domain(&DualValuation {
+                base_currency,
+                mark_outcome: ValuationOutcome::Unpriced,
+                unwind_outcome: ValuationOutcome::Unpriced,
+                onchain_mark_base: None,
+                swap_realizable_base: None,
+                joint_realizable_base: None,
+                inefficiency_gap_base: None,
+                inefficiency_gap_bps: None,
+                friction_breakdown: FrictionBreakdown {
+                    slippage_base: String::from("0"),
+                    protocol_exit_fees_base: String::from("0"),
+                    gas_cost_base: String::from("0"),
+                    unexplained_leak_base: String::from("0"),
+                },
+                status: InefficiencyStatus::Incomplete,
+                completeness: ValuationCompleteness::Partial,
+            });
+
+            let response = Arc::new(PlanApiResponse::from_domain(
+                &planned.plan.response,
+                program.program_id,
+                preview_dv,
+                Some(req.source.as_str()),
+            ));
+
+            let plan_id_str = String::from(response.plan_id.as_str());
+            let wave_count = response.wave_count;
+            let bundle_count = response.dag.atomic_bundles.len();
+            let boundary_count = response.dag.async_boundaries.len();
+
+            state.cache_plan(
+                session_key.as_str(),
+                plan_id_str.as_str(),
+                CachedPlan {
+                    path: String::from(path),
+                    source: req.source,
+                    input_bindings,
+                    sender,
+                    executor,
+                    backend: target.unwrap_or(program.workspace.default_backend),
+                    async_strategy,
+                    base_currency,
+                    response: Arc::clone(&response),
+                },
+            );
+
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            state.metrics().record_plan(elapsed_us);
+            let _ = state.publish_session_event(
+                session_key.as_str(),
+                "plan.created",
+                Some(plan_id_str),
+                None,
+                serde_json::json!({
+                    "wave_count": wave_count,
+                    "atomic_bundle_count": bundle_count,
+                    "async_boundary_count": boundary_count
+                }),
+            );
+
+            Ok(response)
+        })
+        .await
+        .map_err(|err| ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail: format!("strategy planning worker failed: {err}"),
+            instance: err_instance,
+            trace_id: err_trace_id,
+        })??;
 
     Ok(Json(response))
 }

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Sunlit Cream Parchment Light default window background (#f5eee4) for zero white flash on launch -->
+    <style name="Theme.GlacierLedger" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FFF5EEE4</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>

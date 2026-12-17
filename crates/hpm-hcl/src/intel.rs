@@ -515,6 +515,9 @@ pub struct LiveGraphDto {
 // UTF-8 <-> UTF-16 Offset & Line/Column Mapper (Zero Panics, Zero Clones)
 // ============================================================================
 
+/// Sparse byte-stride between intra-line UTF-8 -> UTF-16 checkpoints on non-ASCII documents.
+const UTF16_CHECKPOINT_STRIDE: usize = 256;
+
 /// Owned precomputed UTF-8 <-> UTF-16 line-boundary index table suitable for caching across
 /// repeated cursor queries (`hover` / `complete` / `definition`) without re-scanning the source.
 #[derive(Debug)]
@@ -523,6 +526,9 @@ pub struct Utf16LineIndex {
     line_byte_starts: Vec<usize>,
     /// Cumulative UTF-16 code unit offset of the start of each 0-based line.
     line_utf16_starts: Vec<usize>,
+    /// Sparse `(byte_offset, utf16_offset)` char-boundary checkpoints every `>= 256` bytes for
+    /// non-ASCII documents (strictly empty for pure-ASCII documents so ASCII incurs zero cost).
+    non_ascii_checkpoints: Vec<(usize, usize)>,
     /// Total UTF-16 code units in the indexed document.
     total_utf16: usize,
 }
@@ -538,6 +544,7 @@ impl Utf16LineIndex {
         line_byte_starts.push(0);
         line_utf16_starts.push(0);
 
+        let mut non_ascii_checkpoints = Vec::new();
         let total_utf16 = if text.is_ascii() {
             for (idx, &b) in text.as_bytes().iter().enumerate() {
                 if b == b'\n' {
@@ -548,12 +555,22 @@ impl Utf16LineIndex {
             }
             text.len()
         } else {
+            if text.len() >= UTF16_CHECKPOINT_STRIDE {
+                non_ascii_checkpoints.reserve(text.len() / UTF16_CHECKPOINT_STRIDE);
+            }
             let mut utf16_acc = 0usize;
+            let mut last_cp_byte = 0usize;
             for (byte_idx, ch) in text.char_indices() {
+                if byte_idx.saturating_sub(last_cp_byte) >= UTF16_CHECKPOINT_STRIDE {
+                    non_ascii_checkpoints.push((byte_idx, utf16_acc));
+                    last_cp_byte = byte_idx;
+                }
                 utf16_acc = utf16_acc.saturating_add(ch.len_utf16());
                 if ch == '\n' {
-                    line_byte_starts.push(byte_idx.saturating_add(1));
+                    let next_byte = byte_idx.saturating_add(1);
+                    line_byte_starts.push(next_byte);
                     line_utf16_starts.push(utf16_acc);
+                    last_cp_byte = next_byte;
                 }
             }
             utf16_acc
@@ -562,6 +579,7 @@ impl Utf16LineIndex {
         Self {
             line_byte_starts,
             line_utf16_starts,
+            non_ascii_checkpoints,
             total_utf16,
         }
     }
@@ -655,8 +673,26 @@ impl<'a> Utf16Mapper<'a> {
         {
             safe.saturating_sub(line_byte_start)
         } else {
-            let prefix = self.text.get(line_byte_start..safe).unwrap_or("");
-            prefix.chars().map(char::len_utf16).sum()
+            let (scan_start, base_col) = if !index.non_ascii_checkpoints.is_empty()
+                && safe.saturating_sub(line_byte_start) >= UTF16_CHECKPOINT_STRIDE
+            {
+                let pos = index
+                    .non_ascii_checkpoints
+                    .partition_point(|&(b, _)| b <= safe);
+                if let Some(&(cp_byte, cp_utf16)) = pos
+                    .checked_sub(1)
+                    .and_then(|i| index.non_ascii_checkpoints.get(i))
+                    && cp_byte >= line_byte_start
+                {
+                    (cp_byte, cp_utf16.saturating_sub(line_utf16_start))
+                } else {
+                    (line_byte_start, 0)
+                }
+            } else {
+                (line_byte_start, 0)
+            };
+            let tail = self.text.get(scan_start..safe).unwrap_or("");
+            base_col.saturating_add(tail.chars().map(char::len_utf16).sum::<usize>())
         };
 
         let utf16_offset = line_utf16_start.saturating_add(col_utf16);
@@ -709,11 +745,29 @@ impl<'a> Utf16Mapper<'a> {
                 .min(line_byte_end);
         }
 
-        let line_slice = self.text.get(line_byte_start..line_byte_end).unwrap_or("");
-        let mut acc = 0usize;
+        let (scan_byte, mut acc) =
+            if !index.non_ascii_checkpoints.is_empty() && target_col >= UTF16_CHECKPOINT_STRIDE {
+                let pos = index
+                    .non_ascii_checkpoints
+                    .partition_point(|&(_, u)| u <= utf16_offset);
+                if let Some(&(cp_byte, cp_utf16)) = pos
+                    .checked_sub(1)
+                    .and_then(|i| index.non_ascii_checkpoints.get(i))
+                    && cp_byte >= line_byte_start
+                    && cp_utf16 >= line_utf16_start
+                {
+                    (cp_byte, cp_utf16.saturating_sub(line_utf16_start))
+                } else {
+                    (line_byte_start, 0)
+                }
+            } else {
+                (line_byte_start, 0)
+            };
+
+        let line_slice = self.text.get(scan_byte..line_byte_end).unwrap_or("");
         for (rel_byte, ch) in line_slice.char_indices() {
             if acc >= target_col {
-                return line_byte_start.saturating_add(rel_byte);
+                return scan_byte.saturating_add(rel_byte);
             }
             acc = acc.saturating_add(ch.len_utf16());
         }
@@ -1504,61 +1558,95 @@ pub fn parse_best_effort(source: &str, cursor_byte: Option<usize>) -> AstArena {
         return raw.arena;
     }
 
+    recover_parsed_arena(source, cursor_byte, &raw.arena).unwrap_or(raw.arena)
+}
+
+/// Attempts offset-preserving patched recovery from an already-parsed [`AstArena`].
+///
+/// Skips the redundant raw re-parse performed by [`parse_best_effort`]; callers should invoke
+/// this only when the initial parse reported syntax errors. Returns `Some(recovered)` when the
+/// patched parse recovers at least as many top-level blocks as `raw_arena`.
+#[must_use]
+pub fn recover_parsed_arena(
+    source: &str,
+    cursor_byte: Option<usize>,
+    raw_arena: &AstArena,
+) -> Option<AstArena> {
     let patched = patch_incomplete_hcl(source, cursor_byte);
     let Ok(sf_patched) = SourceFile::new(FileId(0), "strategy.hcl", patched.as_str()) else {
-        return raw.arena;
+        return None;
     };
     let recovered = parse_source(&sf_patched);
-    if recovered.arena.top_blocks.len() >= raw.arena.top_blocks.len() {
-        recovered.arena
+    if recovered.arena.top_blocks.len() >= raw_arena.top_blocks.len() {
+        Some(recovered.arena)
     } else {
-        raw.arena
+        None
     }
+}
+
+/// Returns the byte range `(line_start, line_end)` that patched recovery blanks for `cursor_byte`.
+///
+/// Returns `None` when the cursor line is complete (meaning cursor-aware patching produces the
+/// exact same buffer as cursor-less patching).
+#[must_use]
+pub fn cursor_recovery_patch_key(source: &str, cursor_byte: usize) -> Option<(usize, usize)> {
+    let safe_cursor = source.floor_char_boundary(cursor_byte.min(source.len()));
+    let line_start = source
+        .get(..safe_cursor)
+        .and_then(|s| s.rfind('\n').map(|i| i.saturating_add(1)))
+        .unwrap_or(0);
+    let line_end = source
+        .get(safe_cursor..)
+        .and_then(|s| s.find('\n').map(|rel| safe_cursor.saturating_add(rel)))
+        .unwrap_or(source.len());
+
+    let line_str = source.get(line_start..line_end).unwrap_or("");
+    let trimmed = line_str.trim();
+    let looks_incomplete = trimmed.ends_with('.')
+        || trimmed.ends_with("::")
+        || trimmed.ends_with('=')
+        || trimmed.ends_with('(')
+        || count_unescaped_quotes(line_str) % 2 == 1;
+    looks_incomplete.then_some((line_start, line_end))
 }
 
 /// Replaces an incomplete cursor line with equal-byte spaces/comment and balances trailing braces
 /// so earlier and later declarations retain their exact UTF-8 byte offsets.
 fn patch_incomplete_hcl(source: &str, cursor_byte: Option<usize>) -> String {
-    let mut bytes: Vec<u8> = source.as_bytes().to_vec();
-
-    if let Some(cursor) = cursor_byte {
-        let safe_cursor = source.floor_char_boundary(cursor.min(source.len()));
-        let line_start = source
-            .get(..safe_cursor)
-            .and_then(|s| s.rfind('\n').map(|i| i.saturating_add(1)))
-            .unwrap_or(0);
-        let line_end = source
-            .get(safe_cursor..)
-            .and_then(|s| s.find('\n').map(|rel| safe_cursor.saturating_add(rel)))
-            .unwrap_or(source.len());
-
-        let line_str = source.get(line_start..line_end).unwrap_or("");
-        let trimmed = line_str.trim();
-        let looks_incomplete = trimmed.ends_with('.')
-            || trimmed.ends_with("::")
-            || trimmed.ends_with('=')
-            || trimmed.ends_with('(')
-            || count_unescaped_quotes(line_str) % 2 == 1;
-
-        if looks_incomplete {
-            for b in bytes.iter_mut().take(line_end).skip(line_start) {
-                if *b != b'\r' && *b != b'\n' {
-                    *b = b' ';
+    let mut out = String::with_capacity(source.len().saturating_add(16));
+    if let Some((line_start, line_end)) =
+        cursor_byte.and_then(|cursor| cursor_recovery_patch_key(source, cursor))
+    {
+        if let Some(prefix) = source.get(..line_start) {
+            out.push_str(prefix);
+        }
+        if let Some(line_bytes) = source.as_bytes().get(line_start..line_end) {
+            for &b in line_bytes {
+                if b == b'\r' {
+                    out.push('\r');
+                } else if b == b'\n' {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
                 }
             }
         }
+        if let Some(suffix) = source.get(line_end..) {
+            out.push_str(suffix);
+        }
+    } else {
+        out.push_str(source);
     }
 
-    let mut out = String::from_utf8(bytes).unwrap_or_else(|_| String::from(source));
-
-    // Balance any unclosed `{` braces at EOF.
+    // Balance any unclosed `{` braces at EOF. All syntax delimiters are ASCII (< 0x80) and never
+    // appear inside multi-byte UTF-8 continuation sequences, so a raw byte scan is exact.
     let mut brace_depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
     let mut in_comment = false;
-    for ch in out.chars() {
+    for &b in out.as_bytes() {
         if in_comment {
-            if ch == '\n' {
+            if b == b'\n' {
                 in_comment = false;
             }
             continue;
@@ -1566,18 +1654,18 @@ fn patch_incomplete_hcl(source: &str, cursor_byte: Option<usize>) -> String {
         if in_string {
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
+            } else if b == b'\\' {
                 escaped = true;
-            } else if ch == '"' {
+            } else if b == b'"' {
                 in_string = false;
             }
             continue;
         }
-        match ch {
-            '#' => in_comment = true,
-            '"' => in_string = true,
-            '{' => brace_depth = brace_depth.saturating_add(1),
-            '}' => brace_depth = brace_depth.saturating_sub(1),
+        match b {
+            b'#' => in_comment = true,
+            b'"' => in_string = true,
+            b'{' => brace_depth = brace_depth.saturating_add(1),
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
             _ => {}
         }
     }
@@ -4079,6 +4167,99 @@ pub fn extract_ast_fallback_graph(
     extract_ast_fallback_graph_from_arena(&arena, mapper, diagnostics)
 }
 
+/// Extracts [`LiveGraphSummaryDto`] metrics directly from an already-parsed [`AstArena`].
+///
+/// Matches [`extract_ast_fallback_graph_from_arena`]'s `.summary` without allocating per-block
+/// [`LiveGraphNodeDto`], [`LiveGraphEdgeDto`], or UTF-16 spans.
+#[must_use]
+pub fn extract_ast_fallback_summary_from_arena(arena: &AstArena) -> LiveGraphSummaryDto {
+    let mut chains_set: BTreeSet<&str> = BTreeSet::new();
+    let mut position_ids: BTreeSet<&str> = BTreeSet::new();
+
+    for block in arena.blocks(&arena.top_blocks) {
+        if block.kind == BlockKind::Position
+            && let Some(name) = first_block_label(arena, block)
+        {
+            position_ids.insert(name);
+        }
+    }
+
+    let mut node_count = 0usize;
+    let mut edge_count = 0usize;
+    let mut position_count = 0usize;
+    let mut action_count = 0usize;
+
+    for block in arena.blocks(&arena.top_blocks) {
+        if first_block_label(arena, block).is_none() {
+            continue;
+        }
+        match block.kind {
+            BlockKind::Position => {
+                node_count = node_count.saturating_add(1);
+                position_count = position_count.saturating_add(1);
+                let chain = find_string_attr(arena, block, "chain").unwrap_or("unknown");
+                chains_set.insert(chain);
+                if let Some(parent_name) = find_traversal_leaf_attr_str(arena, block, "parent")
+                    && position_ids.contains(parent_name)
+                {
+                    edge_count = edge_count.saturating_add(1);
+                }
+            }
+            BlockKind::Use => {
+                node_count = node_count.saturating_add(1);
+                action_count = action_count.saturating_add(1);
+                let (chain_opt, parent_opt) = extract_use_params_hints_str(arena, block);
+                chains_set.insert(chain_opt.unwrap_or("unknown"));
+                if let Some(parent_name) = parent_opt
+                    && position_ids.contains(parent_name)
+                {
+                    edge_count = edge_count.saturating_add(1);
+                }
+            }
+            BlockKind::Read => {
+                node_count = node_count.saturating_add(1);
+                action_count = action_count.saturating_add(1);
+                let chain = find_string_attr(arena, block, "chain").unwrap_or("unknown");
+                chains_set.insert(chain);
+            }
+            BlockKind::Action(_) => {
+                node_count = node_count.saturating_add(1);
+                action_count = action_count.saturating_add(1);
+                let chain = find_string_attr(arena, block, "chain")
+                    .or_else(|| find_string_attr(arena, block, "source_chain"))
+                    .unwrap_or("unknown");
+                chains_set.insert(chain);
+                if let Some(dest) = find_string_attr(arena, block, "dest_chain") {
+                    chains_set.insert(dest);
+                }
+                if let Some(p) = find_traversal_leaf_attr_str(arena, block, "position")
+                    && position_ids.contains(p)
+                {
+                    edge_count = edge_count.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let chains: Vec<String> = chains_set.into_iter().map(String::from).collect();
+    LiveGraphSummaryDto {
+        node_count,
+        edge_count,
+        position_count,
+        action_count,
+        wave_count: usize::from(node_count > 0),
+        bundle_count: 0,
+        async_boundary_count: 0,
+        chains,
+        pooled_reads: 0,
+        coalesced_approvals: 0,
+        netted_flows: 0,
+        merged_swaps: 0,
+        eliminated_bridges: 0,
+    }
+}
+
 /// Extracts a structural [`LiveGraphDto`] from an already-parsed [`AstArena`] without re-parsing.
 #[must_use]
 #[expect(
@@ -4415,9 +4596,17 @@ fn find_u8_attr(arena: &AstArena, block: &BlockNode, key: &str) -> Option<u8> {
     }
 }
 
-fn find_traversal_leaf_attr(arena: &AstArena, block: &BlockNode, key: &str) -> Option<String> {
+fn find_traversal_leaf_attr_str<'a>(
+    arena: &'a AstArena,
+    block: &BlockNode,
+    key: &str,
+) -> Option<&'a str> {
     let attr = arena.find_attr(block, key)?;
-    traversal_leaf(arena, attr.value)
+    traversal_leaf_str(arena, attr.value)
+}
+
+fn find_traversal_leaf_attr(arena: &AstArena, block: &BlockNode, key: &str) -> Option<String> {
+    find_traversal_leaf_attr_str(arena, block, key).map(String::from)
 }
 
 fn find_traversal_full_attr(arena: &AstArena, block: &BlockNode, key: &str) -> Option<String> {
@@ -4425,18 +4614,18 @@ fn find_traversal_full_attr(arena: &AstArena, block: &BlockNode, key: &str) -> O
     traversal_full(arena, attr.value)
 }
 
-fn traversal_leaf(arena: &AstArena, expr_id: ExprId) -> Option<String> {
+fn traversal_leaf_str(arena: &AstArena, expr_id: ExprId) -> Option<&str> {
     let expr = arena.get_expr(expr_id)?;
     match expr.kind {
         ExprKind::Traversal { ops, .. } => {
             let last = arena.traversal_ops(ops).last()?;
             if let TraversalOpKind::GetAttr(sym) = last.kind {
-                arena.resolve(sym).map(String::from)
+                arena.resolve(sym)
             } else {
                 None
             }
         }
-        ExprKind::String(sym) | ExprKind::Var(sym) => arena.resolve(sym).map(String::from),
+        ExprKind::String(sym) | ExprKind::Var(sym) => arena.resolve(sym),
         _ => None,
     }
 }
@@ -4465,12 +4654,12 @@ fn traversal_full(arena: &AstArena, expr_id: ExprId) -> Option<String> {
     }
 }
 
-fn extract_use_params_hints(
-    arena: &AstArena,
+fn extract_use_params_hints_str<'a>(
+    arena: &'a AstArena,
     use_block: &BlockNode,
-) -> (Option<String>, Option<String>) {
-    let mut chain: Option<String> = None;
-    let mut parent: Option<String> = None;
+) -> (Option<&'a str>, Option<&'a str>) {
+    let mut chain: Option<&'a str> = None;
+    let mut parent: Option<&'a str> = None;
 
     if let Some(params_attr) = arena.find_attr(use_block, "params")
         && let Some(expr) = arena.get_expr(params_attr.value)
@@ -4484,9 +4673,9 @@ fn extract_use_params_hints(
                     && let Some(v) = arena.get_expr(entry.value)
                     && let ExprKind::String(s) = v.kind
                 {
-                    chain = arena.resolve(s).map(String::from);
+                    chain = arena.resolve(s);
                 } else if k == "parent" {
-                    parent = traversal_leaf(arena, entry.value);
+                    parent = traversal_leaf_str(arena, entry.value);
                 }
             }
         }
@@ -4496,17 +4685,25 @@ fn extract_use_params_hints(
         && let Some(tpl) = find_string_attr(arena, use_block, "template")
     {
         if tpl.contains("_base") {
-            chain = Some(String::from("base"));
+            chain = Some("base");
         } else if tpl.contains("_mainnet") {
-            chain = Some(String::from("mainnet"));
+            chain = Some("mainnet");
         } else if tpl.contains("_arbitrum") {
-            chain = Some(String::from("arbitrum"));
+            chain = Some("arbitrum");
         } else if tpl.contains("_optimism") {
-            chain = Some(String::from("optimism"));
+            chain = Some("optimism");
         }
     }
 
     (chain, parent)
+}
+
+fn extract_use_params_hints(
+    arena: &AstArena,
+    use_block: &BlockNode,
+) -> (Option<String>, Option<String>) {
+    let (chain, parent) = extract_use_params_hints_str(arena, use_block);
+    (chain.map(String::from), parent.map(String::from))
 }
 
 fn find_enclosing_block(arena: &AstArena, byte_offset: usize) -> Option<&BlockNode> {
@@ -5725,5 +5922,88 @@ call "wrap" {
                 .is_none(),
             "bare keyword definition must return None via fast path"
         );
+    }
+
+    #[test]
+    fn utf16_checkpoints_match_linear_scan_across_multibyte_and_surrogate_pairs() {
+        let mut long_line = String::from("# ");
+        for idx in 0..40 {
+            long_line.push_str("héllo…−’🚀🦀");
+            if idx % 3 == 0 {
+                long_line.push_str("abcdefghijklmnop");
+            }
+        }
+        let doc = format!("{long_line}\nsecond_line_ascii\n# tail🚀é…end");
+        let mapper = Utf16Mapper::new(&doc);
+
+        // Build naive per-char reference table for every byte boundary and UTF-16 offset.
+        let mut expected_line = 1u32;
+        let mut expected_col = 1u32;
+        let mut expected_utf16 = 0usize;
+        for (byte_idx, ch) in doc.char_indices() {
+            assert_eq!(
+                mapper.byte_to_pos(byte_idx),
+                (expected_utf16, expected_line, expected_col),
+                "byte_to_pos mismatch at byte {byte_idx}"
+            );
+            assert_eq!(
+                mapper.utf16_to_byte(expected_utf16),
+                byte_idx,
+                "utf16_to_byte mismatch at utf16 {expected_utf16}"
+            );
+            if ch.len_utf16() == 2 {
+                // Mid-surrogate offset must snap forward to the next char boundary.
+                let next_byte = byte_idx + ch.len_utf8();
+                assert_eq!(
+                    mapper.utf16_to_byte(expected_utf16 + 1),
+                    next_byte,
+                    "mid-surrogate utf16_to_byte mismatch at utf16 {}",
+                    expected_utf16 + 1
+                );
+            }
+            expected_utf16 += ch.len_utf16();
+            if ch == '\n' {
+                expected_line += 1;
+                expected_col = 1;
+            } else {
+                expected_col += u32::try_from(ch.len_utf16()).expect("len_utf16 fits u32");
+            }
+        }
+        assert_eq!(mapper.total_utf16(), expected_utf16);
+        assert_eq!(mapper.utf16_to_byte(expected_utf16), doc.len());
+    }
+
+    #[test]
+    fn ast_fallback_summary_matches_full_fallback_graph_summary() {
+        let src = r#"
+position "root_eth" {
+  chain = "mainnet"
+  protocol = "weth"
+}
+position "child_wst" {
+  parent = position.root_eth
+  chain = "mainnet"
+  protocol = "lido"
+}
+use "wrap_base" {
+  template = "weth.wrap_base"
+  params = {
+    parent = position.child_wst
+  }
+}
+read "spot" {
+  chain = "base"
+}
+bridge "to_arb" {
+  source_chain = "base"
+  dest_chain = "arbitrum"
+  position = position.child_wst
+}
+"#;
+        let arena = parse_best_effort(src, None);
+        let mapper = Utf16Mapper::new(src);
+        let full = extract_ast_fallback_graph_from_arena(&arena, &mapper, &[]);
+        let summary = extract_ast_fallback_summary_from_arena(&arena);
+        assert_eq!(summary, full.summary);
     }
 }

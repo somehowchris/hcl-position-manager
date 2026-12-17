@@ -41,6 +41,7 @@ pub(super) fn generate(workspace_root: &Path, files: &mut GeneratedFiles) -> Res
     let mut parsed: Value = serde_json::from_str(&canonical_raw)
         .map_err(|e| format!("failed parsing {}: {e}", fixture_path.display()))?;
 
+    pin_playground_server(&mut parsed)?;
     break_schema_cycles(&mut parsed);
     clean_vocs_operation_summaries(&mut parsed);
     clean_vocs_operation_descriptions(&mut parsed);
@@ -51,6 +52,29 @@ pub(super) fn generate(workspace_root: &Path, files: &mut GeneratedFiles) -> Res
     vocs_json.push('\n');
     insert_unique(files, String::from("openapi/openapi.vocs.json"), vocs_json)?;
 
+    Ok(())
+}
+
+/// Keep Vocs samples on loopback even if the live client is re-enabled. Path and
+/// operation servers take precedence over the document server in `OpenAPI`.
+fn pin_playground_server(spec: &mut Value) -> Result<(), String> {
+    let paths = spec
+        .get_mut("paths")
+        .and_then(Value::as_object_mut)
+        .ok_or("missing OpenAPI paths")?;
+    for (path, item) in paths {
+        if !path.starts_with('/') || path.starts_with("//") || path.contains('\\') {
+            return Err(format!("invalid local API path {path}"));
+        }
+        let item = item.as_object_mut().ok_or("invalid OpenAPI path item")?;
+        item.remove("servers");
+        for method in VOCS_METHODS {
+            if let Some(operation) = item.get_mut(method).and_then(Value::as_object_mut) {
+                operation.remove("servers");
+            }
+        }
+    }
+    spec["servers"] = json!([{ "url": "http://127.0.0.1:8080" }]);
     Ok(())
 }
 
@@ -678,6 +702,30 @@ mod tests {
             "tags": tags,
             "paths": paths,
         })
+    }
+
+    #[test]
+    fn playground_uses_only_loopback_even_with_operation_overrides() {
+        let mut doc = json!({
+            "servers": [{"url": "/"}],
+            "paths": {"/v1/compile": {
+                "servers": [{"url": "/api"}],
+                "post": {"servers": [{"url": "https://example.org"}], "security": [{"session": []}]}
+            }}
+        });
+        let res = super::pin_playground_server(&mut doc);
+        assert!(res.is_ok(), "pin_playground_server failed: {res:?}");
+        assert_eq!(
+            doc.get("servers"),
+            Some(&json!([{"url": "http://127.0.0.1:8080"}]))
+        );
+        assert_eq!(
+            doc.get("paths").and_then(|p| p.get("/v1/compile")),
+            Some(&json!({"post": {"security": [{"session": []}]}}))
+        );
+        assert!(
+            super::pin_playground_server(&mut json!({"paths": {"//example.org": {}}})).is_err()
+        );
     }
 
     fn sample() -> Value {

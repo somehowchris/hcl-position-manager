@@ -110,6 +110,8 @@ const NAV_ITEMS: readonly NavItem[] = [
   },
 ];
 
+const ALIASES: Record<string, string> = { "/rail": "/rails", "/history": "/analytics/history", "/strata": "/positions" };
+
 const NAV_GROUPS = ["execution", "portfolio"] as const;
 const NAV_GROUP_LABELS = {
   execution: "nav.group.execution",
@@ -178,7 +180,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
               <li key={item.href}>
                 <Link
                   href={item.href}
-                  aria-current={pathname === item.href ? "page" : undefined}
+                  aria-current={(ALIASES[pathname] ?? pathname) === item.href ? "page" : undefined}
                   onClick={compact ? () => setMobileNavOpen(false) : undefined}
                   className="firn-nav-link workbench-route flex min-h-11 items-center gap-2.5 px-2 py-2 type-body-sm font-medium"
                 >
@@ -289,11 +291,11 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
   return (
     <GlowProvider>
       <GlyphSetProvider variant="outlined">
-        <div className="min-h-dvh flex flex-col bg-paper text-ink">
+        <div className="workbench-root min-h-dvh flex flex-col bg-paper text-ink">
           {/* WCAG 2.4.1 Skip to Main Content */}
           <a
             href="#main-content"
-            className="sr-only focus:not-sr-only focus:fixed focus:start-3 focus:top-3 focus:z-50 focus:rounded-full focus:bg-raised focus:px-4 focus:py-2 focus:text-ink focus:firn-popover"
+            className="workbench-skip sr-only focus:not-sr-only focus:fixed focus:start-3 focus:top-3 focus:z-50 focus:rounded-action focus:bg-raised focus:px-4 focus:py-2 focus:text-ink focus:firn-popover"
           >
             {t("app.skipToContent")}
           </a>
@@ -301,6 +303,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
           <header
             ref={headerRef}
             data-slot="topbar"
+            data-review={pathname === "/"}
             className="workbench-header sticky top-0 z-30 shrink-0 border-b border-rule bg-sheet"
           >
             <div className="workbench-topbar">
@@ -312,7 +315,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
                   aria-expanded={mobileNavOpen}
                   aria-controls="mobile-nav-drawer"
                   aria-label={t("topbar.menuToggle")}
-                  className="lg:hidden inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-rule bg-sheet text-ink hover:bg-well transition-colors transition-quick"
+                  className="lg:hidden inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-action border border-rule bg-sheet text-ink hover:bg-well transition-colors transition-quick"
                 >
                   <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
                     <path
