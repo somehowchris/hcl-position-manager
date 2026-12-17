@@ -49,21 +49,7 @@ final class LiveActivityManager {
     func refreshPrivacy(redacted: Bool) {
         #if os(iOS) && canImport(ActivityKit)
         Task {
-            for activity in Activity<HpmSagaActivityAttributes>.activities {
-                var next = activity.content.state
-                next.redacted = redacted
-                next.observedAt = Date()
-                await activity.update(ActivityContent(state: next, staleDate: activity.content.staleDate))
-            }
-            for activity in Activity<HpmSentinelActivityAttributes>.activities {
-                var next = activity.content.state
-                next.redacted = redacted
-                if redacted {
-                    next.avoidedLossBpsText = "High Impact"
-                }
-                next.observedAt = Date()
-                await activity.update(ActivityContent(state: next, staleDate: activity.content.staleDate))
-            }
+            await Self.refreshPrivacyNonisolated(redacted: redacted)
         }
         #else
         let _ = redacted
@@ -111,9 +97,7 @@ final class LiveActivityManager {
         if let existing = Activity<HpmExecutionActivityAttributes>.activities.first(where: { $0.attributes.entityId == intent.id }) {
             let existingId = existing.id
             Task {
-                for live in Activity<HpmExecutionActivityAttributes>.activities where live.id == existingId {
-                    await live.update(content)
-                }
+                await Self.updateExecutionActivity(id: existingId, state: state, staleDate: staleAt)
             }
             activeExecutionId = existingId
         } else {
@@ -169,10 +153,8 @@ final class LiveActivityManager {
             updatedAt: now,
             tone: .sealed
         )
-        Task {
-            for live in Activity<HpmExecutionActivityAttributes>.activities where live.id == existingId {
-                await live.update(ActivityContent(state: signedState, staleDate: now.addingTimeInterval(180)))
-            }
+        Task { [weak self] in
+            await Self.updateExecutionActivity(id: existingId, state: signedState, staleDate: now.addingTimeInterval(180))
             try? await Task.sleep(for: .milliseconds(1_600))
             let isSealed = currentConfirmations >= targetConfirmations
             let nextStage: HpmExecutionStage = isSealed ? .sealed : .confirming
@@ -190,18 +172,16 @@ final class LiveActivityManager {
                 tone: isSealed ? .sealed : .active
             )
             if isSealed {
-                for live in Activity<HpmExecutionActivityAttributes>.activities where live.id == existingId {
-                    await live.end(
-                        ActivityContent(state: confirmState, staleDate: updatedAt.addingTimeInterval(60)),
-                        dismissalPolicy: .after(updatedAt.addingTimeInterval(20))
-                    )
-                }
-                if activeExecutionId == existingId { activeExecutionId = nil }
-                if highestActiveLane == .activeSigning { highestActiveLane = nil }
+                await Self.endExecutionActivity(
+                    id: existingId,
+                    state: confirmState,
+                    staleDate: updatedAt.addingTimeInterval(60),
+                    dismissalAfterSeconds: 20
+                )
+                if self?.activeExecutionId == existingId { self?.activeExecutionId = nil }
+                if self?.highestActiveLane == .activeSigning { self?.highestActiveLane = nil }
             } else {
-                for live in Activity<HpmExecutionActivityAttributes>.activities where live.id == existingId {
-                    await live.update(ActivityContent(state: confirmState, staleDate: updatedAt.addingTimeInterval(180)))
-                }
+                await Self.updateExecutionActivity(id: existingId, state: confirmState, staleDate: updatedAt.addingTimeInterval(180))
             }
         }
         #else
@@ -218,45 +198,46 @@ final class LiveActivityManager {
         ttlThresholdTask?.cancel()
         #if os(iOS) && canImport(ActivityKit)
         let targetEntityId = intent.id
-        ttlThresholdTask = Task { [weak self] in
+        let walletCode = shortWalletCode(intent.targetWallet)
+        let walletHash = intent.walletVerification.watchGroupedHashOptional ?? ""
+        let nonce = intent.nonce
+        ttlThresholdTask = Task {
             if remainingSeconds > 20 {
                 let waitToWarn = remainingSeconds - 20
                 try? await Task.sleep(for: .seconds(waitToWarn))
-                guard !Task.isCancelled, let self,
-                      let existing = Activity<HpmExecutionActivityAttributes>.activities.first(where: { $0.attributes.entityId == targetEntityId }) else { return }
+                guard !Task.isCancelled else { return }
                 let warnState = HpmExecutionActivityAttributes.ContentState(
                     stage: .signing,
-                    compactLead5: self.shortWalletCode(intent.targetWallet),
+                    compactLead5: walletCode,
                     compactTrail5: "20s",
                     statusLine: "Expiring soon — verify before 00:00",
-                    walletHashGrouped: intent.walletVerification.watchGroupedHashOptional ?? "",
-                    confirmationsText: "#\(intent.nonce)",
+                    walletHashGrouped: walletHash,
+                    confirmationsText: "#\(nonce)",
                     startedAt: startedAt,
                     deadlineAt: expiresAt,
                     updatedAt: Date(),
                     tone: .caution
                 )
-                await existing.update(ActivityContent(state: warnState, staleDate: expiresAt))
+                await Self.updateExecutionActivity(entityId: targetEntityId, state: warnState, staleDate: expiresAt)
             }
             let waitToExpire = min(remainingSeconds, 20)
             if waitToExpire > 0 {
                 try? await Task.sleep(for: .seconds(waitToExpire))
             }
-            guard !Task.isCancelled, let self,
-                  let existing = Activity<HpmExecutionActivityAttributes>.activities.first(where: { $0.attributes.entityId == targetEntityId }) else { return }
+            guard !Task.isCancelled else { return }
             let expState = HpmExecutionActivityAttributes.ContentState(
                 stage: .expired,
-                compactLead5: self.shortWalletCode(intent.targetWallet),
+                compactLead5: walletCode,
                 compactTrail5: "00:00",
                 statusLine: "Expired — Do not sign in external wallet",
-                walletHashGrouped: intent.walletVerification.watchGroupedHashOptional ?? "",
+                walletHashGrouped: walletHash,
                 confirmationsText: "EXPRD",
                 startedAt: startedAt,
                 deadlineAt: nil,
                 updatedAt: Date(),
                 tone: .critical
             )
-            await existing.update(ActivityContent(state: expState, staleDate: Date()))
+            await Self.updateExecutionActivity(entityId: targetEntityId, state: expState, staleDate: Date())
         }
         #else
         let _ = (intent, startedAt, expiresAt, remainingSeconds)
@@ -270,43 +251,37 @@ final class LiveActivityManager {
 
         #if os(iOS) && canImport(ActivityKit)
         let targetSagaId = saga.id
+        let dayText = saga.dayRingCurrentDay.flatMap { cur in
+            saga.dayRingTotalDays.map { "Day \(cur)/\($0)" }
+        } ?? "Parked"
+        let parkedExecState = HpmExecutionActivityAttributes.ContentState(
+            stage: .parkedToWidget,
+            compactLead5: shortRouteCode(saga.compactRoute),
+            compactTrail5: "PARK",
+            statusLine: dayText,
+            walletHashGrouped: saga.id,
+            confirmationsText: dayText,
+            startedAt: Date(timeIntervalSince1970: TimeInterval(saga.startedAtUnixMs) / 1_000.0),
+            deadlineAt: nil,
+            updatedAt: Date(),
+            tone: .neutral,
+            parkReason: reason
+        )
         Task {
+            let now = Date()
             // End ONLY the matching `HpmSagaActivityAttributes` for `saga.id`!
-            for activity in Activity<HpmSagaActivityAttributes>.activities where activity.attributes.sagaIdShort == targetSagaId {
-                let now = Date()
-                var parked = activity.content.state
-                parked.phaseLabel = "Parked to Widget day-ring"
-                parked.tone = .neutral
-                parked.observedAt = now
-                await activity.end(
-                    ActivityContent(state: parked, staleDate: now.addingTimeInterval(60)),
-                    dismissalPolicy: .after(now.addingTimeInterval(20))
-                )
-            }
+            await Self.endSagaActivity(
+                sagaIdShort: targetSagaId,
+                staleDate: now.addingTimeInterval(60),
+                dismissalAfterSeconds: 20
+            )
             // Also end matching execution activity ONLY if its entityId matches this sagaId (never unrelated signing!).
-            for activity in Activity<HpmExecutionActivityAttributes>.activities where activity.attributes.entityId == targetSagaId {
-                let now = Date()
-                let dayText = saga.dayRingCurrentDay.flatMap { cur in
-                    saga.dayRingTotalDays.map { "Day \(cur)/\($0)" }
-                } ?? "Parked"
-                let parked = HpmExecutionActivityAttributes.ContentState(
-                    stage: .parkedToWidget,
-                    compactLead5: shortRouteCode(saga.compactRoute),
-                    compactTrail5: "PARK",
-                    statusLine: dayText,
-                    walletHashGrouped: saga.id,
-                    confirmationsText: dayText,
-                    startedAt: Date(timeIntervalSince1970: TimeInterval(saga.startedAtUnixMs) / 1_000.0),
-                    deadlineAt: nil,
-                    updatedAt: now,
-                    tone: .neutral,
-                    parkReason: reason
-                )
-                await activity.end(
-                    ActivityContent(state: parked, staleDate: now.addingTimeInterval(60)),
-                    dismissalPolicy: .after(now.addingTimeInterval(20))
-                )
-            }
+            await Self.endExecutionActivity(
+                entityId: targetSagaId,
+                state: parkedExecState,
+                staleDate: now.addingTimeInterval(60),
+                dismissalAfterSeconds: 20
+            )
         }
         #endif
 
@@ -325,27 +300,29 @@ final class LiveActivityManager {
     func endSigningHandoff(entityId: String? = nil, finalLabel: String = "Returned to Glacier") {
         ttlThresholdTask?.cancel()
         #if os(iOS) && canImport(ActivityKit)
-        Task {
-            for activity in Activity<HpmExecutionActivityAttributes>.activities {
-                if let entityId, activity.attributes.entityId != entityId { continue }
-                let now = Date()
-                let state = HpmExecutionActivityAttributes.ContentState(
-                    stage: .sealed,
-                    compactLead5: "DONE",
-                    compactTrail5: "OK \u{2713}",
-                    statusLine: finalLabel,
-                    walletHashGrouped: "",
-                    confirmationsText: "OK",
-                    startedAt: now,
-                    deadlineAt: nil,
-                    updatedAt: now,
-                    tone: .sealed
-                )
-                await activity.end(ActivityContent(state: state, staleDate: now), dismissalPolicy: .after(now.addingTimeInterval(15)))
-            }
-            activeExecutionId = nil
-            activeSigningId = nil
-            if highestActiveLane == .activeSigning { highestActiveLane = nil }
+        Task { [weak self] in
+            let now = Date()
+            let state = HpmExecutionActivityAttributes.ContentState(
+                stage: .sealed,
+                compactLead5: "DONE",
+                compactTrail5: "OK \u{2713}",
+                statusLine: finalLabel,
+                walletHashGrouped: "",
+                confirmationsText: "OK",
+                startedAt: now,
+                deadlineAt: nil,
+                updatedAt: now,
+                tone: .sealed
+            )
+            await Self.endExecutionActivity(
+                entityId: entityId,
+                state: state,
+                staleDate: now,
+                dismissalAfterSeconds: 15
+            )
+            self?.activeExecutionId = nil
+            self?.activeSigningId = nil
+            if self?.highestActiveLane == .activeSigning { self?.highestActiveLane = nil }
         }
         #else
         let _ = (entityId, finalLabel)
@@ -398,14 +375,13 @@ final class LiveActivityManager {
             tone: tone,
             redacted: redacted
         )
-        let content = ActivityContent(state: state, staleDate: now.addingTimeInterval(180))
+        let staleDate = now.addingTimeInterval(180)
+        let content = ActivityContent(state: state, staleDate: staleDate)
 
         if let existing = Activity<HpmSagaActivityAttributes>.activities.first(where: { $0.attributes.sagaIdShort == saga.id }) {
             let existingId = existing.id
             Task {
-                for live in Activity<HpmSagaActivityAttributes>.activities where live.id == existingId {
-                    await live.update(content)
-                }
+                await Self.updateSagaActivity(id: existingId, state: state, staleDate: staleDate)
             }
             activeSagaId = existingId
             return
@@ -442,14 +418,13 @@ final class LiveActivityManager {
             tone: threat.severity >= 3 ? .critical : .caution,
             redacted: redacted
         )
-        let content = ActivityContent(state: state, staleDate: now.addingTimeInterval(180))
+        let staleDate = now.addingTimeInterval(180)
+        let content = ActivityContent(state: state, staleDate: staleDate)
 
         if let existing = Activity<HpmSentinelActivityAttributes>.activities.first(where: { $0.attributes.eventIdShort == eventShort }) {
             let existingId = existing.id
             Task {
-                for live in Activity<HpmSentinelActivityAttributes>.activities where live.id == existingId {
-                    await live.update(content)
-                }
+                await Self.updateSentinelActivity(id: existingId, state: state, staleDate: staleDate)
             }
             activeSentinelId = existingId
             return
@@ -468,6 +443,97 @@ final class LiveActivityManager {
         let _ = (threat, redacted)
         #endif
     }
+
+    #if os(iOS) && canImport(ActivityKit)
+    // Nonisolated ActivityKit helpers ensure non-Sendable `Activity<T>` instances never cross
+    // `@MainActor` isolation boundaries under Swift 6 strict concurrency.
+
+    private nonisolated static func refreshPrivacyNonisolated(redacted: Bool) async {
+        for activity in Activity<HpmSagaActivityAttributes>.activities {
+            var next = activity.content.state
+            next.redacted = redacted
+            next.observedAt = Date()
+            await activity.update(ActivityContent(state: next, staleDate: activity.content.staleDate))
+        }
+        for activity in Activity<HpmSentinelActivityAttributes>.activities {
+            var next = activity.content.state
+            next.redacted = redacted
+            if redacted {
+                next.avoidedLossBpsText = "High Impact"
+            }
+            next.observedAt = Date()
+            await activity.update(ActivityContent(state: next, staleDate: activity.content.staleDate))
+        }
+    }
+
+    private nonisolated static func updateExecutionActivity(
+        id: String? = nil,
+        entityId: String? = nil,
+        state: HpmExecutionActivityAttributes.ContentState,
+        staleDate: Date?
+    ) async {
+        let content = ActivityContent(state: state, staleDate: staleDate)
+        for live in Activity<HpmExecutionActivityAttributes>.activities {
+            if let id, live.id != id { continue }
+            if let entityId, live.attributes.entityId != entityId { continue }
+            await live.update(content)
+        }
+    }
+
+    private nonisolated static func endExecutionActivity(
+        id: String? = nil,
+        entityId: String? = nil,
+        state: HpmExecutionActivityAttributes.ContentState,
+        staleDate: Date?,
+        dismissalAfterSeconds: TimeInterval
+    ) async {
+        let content = ActivityContent(state: state, staleDate: staleDate)
+        let dismissal = Date().addingTimeInterval(dismissalAfterSeconds)
+        for live in Activity<HpmExecutionActivityAttributes>.activities {
+            if let id, live.id != id { continue }
+            if let entityId, live.attributes.entityId != entityId { continue }
+            await live.end(content, dismissalPolicy: .after(dismissal))
+        }
+    }
+
+    private nonisolated static func updateSagaActivity(
+        id: String,
+        state: HpmSagaActivityAttributes.ContentState,
+        staleDate: Date?
+    ) async {
+        let content = ActivityContent(state: state, staleDate: staleDate)
+        for live in Activity<HpmSagaActivityAttributes>.activities where live.id == id {
+            await live.update(content)
+        }
+    }
+
+    private nonisolated static func endSagaActivity(
+        sagaIdShort: String,
+        staleDate: Date?,
+        dismissalAfterSeconds: TimeInterval
+    ) async {
+        let now = Date()
+        let dismissal = now.addingTimeInterval(dismissalAfterSeconds)
+        for activity in Activity<HpmSagaActivityAttributes>.activities where activity.attributes.sagaIdShort == sagaIdShort {
+            var parked = activity.content.state
+            parked.phaseLabel = "Parked to Widget day-ring"
+            parked.tone = .neutral
+            parked.observedAt = now
+            await activity.end(ActivityContent(state: parked, staleDate: staleDate), dismissalPolicy: .after(dismissal))
+        }
+    }
+
+    private nonisolated static func updateSentinelActivity(
+        id: String,
+        state: HpmSentinelActivityAttributes.ContentState,
+        staleDate: Date?
+    ) async {
+        let content = ActivityContent(state: state, staleDate: staleDate)
+        for live in Activity<HpmSentinelActivityAttributes>.activities where live.id == id {
+            await live.update(content)
+        }
+    }
+    #endif
 
     private func shortWalletCode(_ target: ExternalWalletTarget) -> String {
         switch target {
