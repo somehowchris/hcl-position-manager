@@ -266,32 +266,32 @@ public struct VerdictBandView: View {
             // 2. Seamless `review-contour-field` panoramic monolith horizon (host colorScheme selects Light vs Dark WebP!).
             // Automatically omitted under Reduce Transparency, Increase Contrast, or CVD+.
             if !shouldOmitBrandArt {
-                ZStack(alignment: .bottom) {
-                    theme.glacierField
-                    Image("review-contour-field")
-                        .resizable()
-                        .scaledToFill()
-                        .frame(maxWidth: .infinity)
-                        .frame(height: compact ? 150 : 250)
-                        .clipped()
-                        .accessibilityHidden(true)
-
-                    // Seamless dissolve into editorial `canvas` ground
-                    LinearGradient(
-                        colors: [.clear, theme.canvas.opacity(0.92), theme.canvas],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: compact ? 36 : 54)
-                    .allowsHitTesting(false)
-                }
-                .frame(height: compact ? 150 : 250)
-                .clipped()
-                .overlay(alignment: .bottom) {
-                    if isDarkScheme {
-                        Rectangle().fill(theme.glacier.opacity(0.40)).frame(height: 1)
+                theme.glacierField
+                    .frame(maxWidth: .infinity)
+                    .frame(height: compact ? 150 : 250)
+                    .overlay {
+                        Image("review-contour-field")
+                            .resizable()
+                            .scaledToFill()
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
-                }
+                    .overlay(alignment: .bottom) {
+                        // Seamless dissolve into editorial `canvas` ground
+                        LinearGradient(
+                            colors: [.clear, theme.canvas.opacity(0.92), theme.canvas],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: compact ? 36 : 54)
+                        .allowsHitTesting(false)
+                    }
+                    .clipped()
+                    .overlay(alignment: .bottom) {
+                        if isDarkScheme {
+                            Rectangle().fill(theme.glacier.opacity(0.40)).frame(height: 1)
+                        }
+                    }
             } else {
                 // Opaque collapse crisp horizontal rule
                 Rectangle()

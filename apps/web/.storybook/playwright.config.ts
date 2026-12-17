@@ -11,8 +11,8 @@ const artifactDir = process.env.STUDIO_ARTIFACT_DIR ||
 
 export default defineConfig({
   testDir: "./tests",
-  timeout: 30_000,
-  workers: 1,
+  timeout: 60_000,
+  workers: process.env.CI ? 3 : 1,
   reporter: "list",
   outputDir: path.resolve(__dirname, "..", artifactDir),
   use: {

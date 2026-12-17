@@ -56,49 +56,53 @@ public struct OnboardingSheetView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                // Full-bleed dusk panorama header (omitted under HC / Reduce Transparency / CVD+)
-                ZStack(alignment: .bottomLeading) {
-                    theme.glacierField
-                    if !shouldOmitBrandArt {
-                        Image("terrain-at-dusk")
-                            .resizable()
-                            .scaledToFill()
-                            .frame(maxWidth: .infinity, maxHeight: 176)
-                            .clipped()
-                            .overlay(
-                                LinearGradient(
-                                    colors: [theme.glacierField.opacity(0.18), theme.glacierField.opacity(0.88)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
-                            .allowsHitTesting(false)
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: GlacierSpacing.xs) {
-                            GlacierStatusGlyphView(.brandAlpinePeak, size: 20, color: GlacierRawTokens.Dark.glacier.displayP3Color)
-                            Text("Glacier Ledger")
-                                .glacierText(.bodySemibold)
-                                .foregroundStyle(theme.onGlacierField)
-                            Spacer()
-                            Button("Skip") {
-                                onDismiss()
-                            }
-                            .glacierText(.label)
-                            .foregroundStyle(theme.onGlacierField.opacity(0.82))
-                            .buttonStyle(.plain)
-                        }
-                        Text("Start in under a minute.")
-                            .glacierText(.pageTitle)
+                // Full-bleed dusk panorama header (omitted under HC / Reduce Transparency / CVD+).
+                // Keep the scaledToFill image inside `.background` so wide aspect ratios never stretch
+                // the VStack past the viewport width and push the Skip button off-screen.
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: GlacierSpacing.xs) {
+                        GlacierStatusGlyphView(.brandAlpinePeak, size: 20, color: GlacierRawTokens.Dark.glacier.displayP3Color)
+                        Text("Glacier Ledger")
+                            .glacierText(.bodySemibold)
                             .foregroundStyle(theme.onGlacierField)
-                        Text("Zero private keys enter Glacier. Choose how you want to inspect positions right now.")
-                            .glacierText(.body)
-                            .foregroundStyle(theme.onGlacierField.opacity(0.84))
+                        Spacer()
+                        Button("Skip") {
+                            onDismiss()
+                        }
+                        .glacierText(.label)
+                        .foregroundStyle(theme.onGlacierField.opacity(0.92))
+                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
                     }
-                    .padding(GlacierSpacing.lg)
-                    .environment(\.colorScheme, .dark)
+                    Text("Start in under a minute.")
+                        .glacierText(.pageTitle)
+                        .foregroundStyle(theme.onGlacierField)
+                    Text("Zero private keys enter Glacier. Choose how you want to inspect positions right now.")
+                        .glacierText(.body)
+                        .foregroundStyle(theme.onGlacierField.opacity(0.84))
                 }
-                .frame(height: shouldOmitBrandArt ? 148 : 176)
+                .padding(GlacierSpacing.lg)
+                .frame(maxWidth: .infinity, minHeight: shouldOmitBrandArt ? 148 : 176, alignment: .bottomLeading)
+                .environment(\.colorScheme, .dark)
+                .background {
+                    ZStack {
+                        theme.glacierField
+                        if !shouldOmitBrandArt {
+                            Image("terrain-at-dusk")
+                                .resizable()
+                                .scaledToFill()
+                                .overlay(
+                                    LinearGradient(
+                                        colors: [theme.glacierField.opacity(0.18), theme.glacierField.opacity(0.88)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                                .allowsHitTesting(false)
+                        }
+                    }
+                }
                 .clipped()
                 .overlay(alignment: .bottom) {
                     if theme.colorScheme == .dark {
