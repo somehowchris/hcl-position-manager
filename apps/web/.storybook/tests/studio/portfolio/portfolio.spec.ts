@@ -589,6 +589,7 @@ test("Heartbeat C withdraws nominal telemetry immediately on client disconnect a
     const panel = page.locator(".pf-heartbeat");
     await expect(panel).toHaveAttribute("data-elapsed", "599");
     await expect(panel).toContainText("Nominal");
+    await page.waitForLoadState("networkidle");
     await context.setOffline(true);
     try {
       await expect(panel.getByRole("alert")).toHaveText("Client offline — telemetry unverified (last observation may be stale)");

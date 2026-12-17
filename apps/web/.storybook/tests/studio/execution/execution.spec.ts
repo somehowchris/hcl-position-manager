@@ -670,9 +670,14 @@ for (const option of options) {
     await visit(page, "SimulationTrace", option, "scheme:dark");
     const simulate = button(page, "Simulate");
     const review = button(page, "Open in Review");
+    await page.clock.pauseAt(new Date(STUDIO_NOW));
     await simulate.press("Enter");
     await expect(simulate).toBeFocused();
     await expect(review).toBeDisabled();
+    await page.clock.runFor(399);
+    await expect(review).toBeDisabled();
+    await page.clock.runFor(1);
+    await page.clock.resume();
     await expect(review).toBeEnabled();
     await expect(simulate).toBeFocused();
     await expect(page.getByRole("status")).toContainText("Plan and execution IDs match");
