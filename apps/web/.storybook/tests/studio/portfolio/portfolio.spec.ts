@@ -572,7 +572,7 @@ test("Mobile ledger shows measured risk and scatter keeps precise figures", asyn
   await expect(page.locator(".pf-map")).toContainText("Up to " + Math.max(...groups) + " per dot");
   await expect(slider.locator(".pf-pin text")).toHaveText("pos-517");
   await expect(slider).toHaveAttribute("aria-valuetext", /pos-517.*mark.*exit.*310 bp/);
-  await expect(page.getByLabel("Selected point")).toContainText("138,380.09");
+  await expect(page.getByLabel("Selected point")).toContainText("138,380.087652 USDC");
   await slider.locator(".pf-pin text").click();
   await expect(slider).toHaveAttribute("aria-valuenow", "517");
   await slider.press("Home");
