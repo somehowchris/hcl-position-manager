@@ -132,6 +132,32 @@ impl HpmJournalHandle {
         })
     }
 
+    /// Records verified Safe multi-sig signature progress (`CollectingSignatures` / `ThresholdMet`)
+    /// with `Durability::Immediate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HpmFfiError::JournalNotFound`], [`HpmFfiError::JournalInvalidTransition`],
+    /// [`HpmFfiError::JournalInvalidRecord`], [`HpmFfiError::JournalStorage`], or
+    /// [`HpmFfiError::Serialization`].
+    pub fn record_multisig_progress(
+        &self,
+        intent_id: String,
+        signed_count: u8,
+        threshold: u8,
+        shelf_life_unix_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<String, HpmFfiError> {
+        let saved = self.journal.lock().record_multisig_progress(
+            &intent_id,
+            signed_count,
+            threshold,
+            shelf_life_unix_ms,
+            now_unix_ms,
+        )?;
+        serde_json::to_string(&saved).map_err(|err| HpmFfiError::from_serde(&err))
+    }
+
     /// Marks an intent explicitly `Expired` (refused if already `BroadcastConfirmed`).
     ///
     /// # Errors

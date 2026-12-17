@@ -1136,8 +1136,7 @@ impl NotificationRateLimiter {
                 });
                 let at_rolling_cap = self.ts_hour_history.len() >= MAX_TIME_SENSITIVE_PER_HOUR
                     || self.ts_day_history.len() >= MAX_TIME_SENSITIVE_PER_DAY;
-                let allow_step_override = severity_stepped
-                    || (is_loss_imminent && incident.last_time_sensitive_push_ms.is_none());
+                let allow_step_override = severity_stepped || is_loss_imminent;
 
                 if (in_cooldown || at_rolling_cap) && !allow_step_override {
                     incident.suppressed_over_cap_count =

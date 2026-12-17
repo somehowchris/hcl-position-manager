@@ -11,16 +11,20 @@ use crate::format::{
 };
 use crate::intel::HclIntelCache;
 use crate::model::{
-    BaseCurrency, BlockPinView, ChainFeedHealthView, ConnectivityState, DemoScenario, FleetRowView,
-    FleetSlice, FleetSortBy, FrictionBreakdownView, GuardCheckView, HazardItem, HistoryPointView,
-    HistorySlice, Locale, MAX_GATE_PIN_AGE_SECS, OnboardingStage, PanelVisibility,
+    BaseCurrency, BlockPinView, ChainFeedHealthView, ConnectivityState, DemoScenario,
+    ExportAuthInput, FleetRowView, FleetSlice, FleetSortBy, FrictionBreakdownView, GuardCheckView,
+    HazardItem, HistoryPointView, HistoryQueryStatus, HistorySlice, JointValuationView, Locale,
+    MAX_GATE_PIN_AGE_SECS, OnboardingStage, OperatingMode, PanelVisibility, PolicyPauseState,
     PolicyStatusView, PrivacyMode, RailBundleView, RailEdgeView, RailMapSlice, RailNodeView,
-    ReviewSlice, Route, SagaSlice, ScoreSlice, SentinelAlertView, SentinelSeverity, SentinelSlice,
-    ShellSlice, SignGateInput, SignGateState, SigningHandoffSlice, SimulationCertificateMeta,
-    SimulationStatus, SliceRevisions, StatusTone, StrataNodeView, StrataSlice, VerdictKind,
-    ViewModelSnapshot, WhoMustAct, derive_verdict, evaluate_sign_gate,
+    ReviewOrigin, ReviewSlice, Route, SagaSlice, ScoreSlice, SentinelAlertView, SentinelSeverity,
+    SentinelSlice, ShellSlice, SignGateInput, SignGateState, SigningHandoffSlice,
+    SimulationCertificateMeta, SimulationStatus, SliceRevisions, StatusTone, StrataNodeView,
+    StrataSlice, VerdictKind, ViewModelSnapshot, WhoMustAct, derive_verdict,
+    derive_verdict_for_mode, evaluate_export_authorization, evaluate_sign_gate,
 };
+use crate::notify::{OvernightHandledEvent, OvernightSummary, evaluate_pipeline_heartbeat};
 use crate::saga::{BridgeSagaRecord, BridgeSagaState, summarize_usdc_saga_balances};
+use crate::signing_journal::VerifiedUnsignedExecution;
 use crate::test_hooks::TestHarnessConfig;
 
 /// Synthetic treasury holder Safe address (strictly RFC/test placeholder; zero held-out addresses).
@@ -43,6 +47,51 @@ pub const DEMO_CLEAN_EXECUTION_ID: &str =
 /// Synthetic clean pinned block hash (`Base #54,218,400`).
 pub const DEMO_BASE_BLOCK_HASH: &str =
     "0x8f4c2a91e3b7d5064c8a1f9e2b7d40536a8e1c94f2b5703d6e1a84c9b2f057e3";
+
+/// Synthetic clean plan ID (distinct from `approval_digest` and wallet hashes).
+pub const DEMO_CLEAN_PLAN_ID: &str =
+    "0x60c9c623bacaa55c6a5e0056cdeddfbd423462f1cdd800d70ab83616d374f09e";
+
+/// Synthetic calldata keccak256 digest for demo unsigned execution artifact.
+pub const DEMO_CALLDATA_KECCAK: &str =
+    "0x4b9e2c118f0a7d6352e1b4c8a9d0f3e217654890abcdef1234567890fedcba98";
+
+/// Synthetic EIP-712 `safeTxHash` for demo Safe multi-sig preview (strictly synthetic).
+pub const DEMO_SAFE_TX_HASH: &str =
+    "0x91d4a7c2e8b5f01362749a8c3d1e5f702468ace013579bdf2468ace013579bdf";
+
+/// Builds the canonical synthetic [`VerifiedUnsignedExecution`] bound to the demo clean cert.
+#[must_use]
+pub fn demo_unsigned_execution() -> VerifiedUnsignedExecution {
+    VerifiedUnsignedExecution {
+        execution_id: String::from(DEMO_CLEAN_EXECUTION_ID),
+        approval_digest: String::from(DEMO_CLEAN_APPROVAL_DIGEST),
+        plan_id: String::from(DEMO_CLEAN_PLAN_ID),
+        chain_id: 8453,
+        holder: String::from(DEMO_HOLDER_ADDRESS),
+        submitter: String::from(DEMO_SUBMITTER_ADDRESS),
+        to: String::from(DEMO_GUARD_ADDRESS),
+        nonce: 84,
+        value_wei: String::from("0"),
+        value_display: String::from("0.0000 ETH"),
+        gas_ceiling: 340_000,
+        max_fee_ceiling_wei: String::from("2400000000000000"),
+        calldata_keccak: String::from(DEMO_CALLDATA_KECCAK),
+        method_label: String::from("executeGuardedBatch"),
+        operation_label: String::from("DelegateCall"),
+        safe_tx_hash: Some(String::from(DEMO_SAFE_TX_HASH)),
+        eip712_domain_hash: Some(String::from(
+            "0x11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
+        )),
+        eip712_message_hash: Some(String::from(
+            "0xffeeddccbbaa00998877665544332211ffeeddccbbaa00998877665544332211",
+        )),
+        passkey_rp_id: Some(String::from("glacier.local")),
+        unsigned_payload_json: format!(
+            "{{\"type\":\"eip1559\",\"chainId\":8453,\"from\":\"{DEMO_SUBMITTER_ADDRESS}\",\"to\":\"{DEMO_GUARD_ADDRESS}\",\"nonce\":84,\"value\":\"0x0\",\"gas\":\"0x53020\",\"maxFeePerGas\":\"0x886787e8000\",\"calldataKeccak\":\"{DEMO_CALLDATA_KECCAK}\"}}"
+        ),
+    }
+}
 
 /// Default certificate validity window in milliseconds (`120 s` matching fixture 01).
 pub const DEMO_CERT_TTL_MS: u64 = 120_000;
@@ -239,11 +288,22 @@ pub(crate) fn build_empty_snapshot(config: &TestHarnessConfig) -> ViewModelSnaps
     );
     let gate = evaluate_sign_gate(&SignGateInput {
         now_unix_ms: now,
-        connectivity: ConnectivityState::Online,
+        operating_mode: OperatingMode::OfflineUnconfigured,
+        connectivity: ConnectivityState::Offline503,
         simulation_status: SimulationStatus::Idle,
         certificate: None,
         hazards: &[],
         max_pin_age_secs: MAX_GATE_PIN_AGE_SECS,
+        current_source_blake3_hex: None,
+    });
+    let export_authorization = evaluate_export_authorization(&ExportAuthInput {
+        gate: &gate,
+        operating_mode: OperatingMode::OfflineUnconfigured,
+        hazards: &[],
+        caution_digest_input: "",
+        has_verified_unsigned_execution: false,
+        has_blocking_active_intent: false,
+        journal_committed_for_qr: false,
     });
 
     ViewModelSnapshot {
@@ -252,12 +312,17 @@ pub(crate) fn build_empty_snapshot(config: &TestHarnessConfig) -> ViewModelSnaps
         review: ReviewSlice {
             plan_title: String::from("No active execution plan"),
             plan_id: String::new(),
+            review_origin: ReviewOrigin::default(),
             verdict: derive_verdict(&gate, &[]),
             verdict_headline: gate.primary_label(),
             verdict_detail: String::from(
-                "Author a strategy in Strategy Score or connect local eRPC (http://127.0.0.1:4000).",
+                "Connect local hpm serve or author a strategy in Strategy Score before signing.",
             ),
             sign_gate: gate,
+            export_authorization,
+            caution_digest_input: String::new(),
+            has_active_ttl: false,
+            source_stale: false,
             ttl_clock_display: String::from("00:00"),
             ttl_progress_bps: 0,
             firn_mark: format_amount_i128(
@@ -269,6 +334,7 @@ pub(crate) fn build_empty_snapshot(config: &TestHarnessConfig) -> ViewModelSnaps
                 AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy),
             ),
             joint_realizable: None,
+            joint_valuation: None,
             gap_amount: format_amount_i128(
                 0,
                 AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy),
@@ -293,6 +359,7 @@ pub(crate) fn build_empty_snapshot(config: &TestHarnessConfig) -> ViewModelSnaps
             guard_checks: Vec::new(),
             hazards: Vec::new(),
             certificate: None,
+            unsigned_execution: None,
             simulation_status: SimulationStatus::Idle,
             active_scenario: DemoScenario::CleanReview,
         },
@@ -315,6 +382,8 @@ pub(crate) fn build_empty_snapshot(config: &TestHarnessConfig) -> ViewModelSnaps
                 0,
                 AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy),
             ),
+            look_through_total_mark: None,
+            is_partial_total: false,
             excluded_look_through_count: 0,
             selected_node_id: None,
         },
@@ -349,10 +418,14 @@ pub(crate) fn build_empty_snapshot(config: &TestHarnessConfig) -> ViewModelSnaps
                 AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy),
             )
             .display,
+            pinned_ids: Vec::new(),
             rows: Vec::new(),
         },
         history: HistorySlice {
-            queried_address: String::from("0x0000000000000000000000000000000000000000"),
+            queried_address: String::new(),
+            completed_address: None,
+            query_status: HistoryQueryStatus::Idle,
+            is_fixture_data: false,
             window_days: 90,
             backfill_completed: 0,
             backfill_total: 0,
@@ -362,6 +435,7 @@ pub(crate) fn build_empty_snapshot(config: &TestHarnessConfig) -> ViewModelSnaps
             mwr_display: format_bps(0, locale, SignDisplay::ExplicitPlus, privacy),
             snapshot_pin_label: String::from("unpinned"),
             points: Vec::new(),
+            selected_point_index: None,
             export_ready: false,
         },
         score: ScoreSlice {
@@ -375,13 +449,19 @@ pub(crate) fn build_empty_snapshot(config: &TestHarnessConfig) -> ViewModelSnaps
         },
         sentinel: SentinelSlice {
             overall_severity: SentinelSeverity::Nominal,
-            summary: String::from("Shield nominal \u{2014} awaiting ExEx feed connection"),
+            summary: String::from("Awaiting ExEx feed connection"),
             feeds: Vec::new(),
             alerts: Vec::new(),
             policies: Vec::new(),
             griefing_budget_used_bps: 0,
             griefing_budget_cap_bps: 150,
             unacknowledged_count: 0,
+            unresolved_count: 0,
+            last_heartbeat_unix_ms: 0,
+            heartbeat_status: None,
+            overnight_summary: None,
+            wake_on_handled_guardian: false,
+            suppressed_over_cap_count: 0,
         },
         saga: SagaSlice {
             sagas: Vec::new(),
@@ -404,6 +484,7 @@ pub(crate) fn build_empty_snapshot(config: &TestHarnessConfig) -> ViewModelSnaps
             preferred_transport: crate::model::ExternalSignerTransport::WalletConnectV2,
             active_digest_short: None,
             plan_id: None,
+            approval_digest: None,
             wallet_verification: None,
             co_signer_brief: None,
             signer_chips: Vec::new(),
@@ -411,6 +492,12 @@ pub(crate) fn build_empty_snapshot(config: &TestHarnessConfig) -> ViewModelSnaps
             tone: StatusTone::Neutral,
             status_message: String::from("No active external signing handoff."),
             status: None,
+            can_retry: false,
+            can_replace: false,
+            can_dismiss: true,
+            retry_block_reason: None,
+            journal_committed: false,
+            pending_recovery_count: 0,
             sheet_visibility: PanelVisibility::Closed,
             link_session: None,
             history_count: 0,
@@ -418,7 +505,7 @@ pub(crate) fn build_empty_snapshot(config: &TestHarnessConfig) -> ViewModelSnaps
         shell: ShellSlice {
             route: Route::Review,
             now_unix_ms: now,
-            connectivity: ConnectivityState::Online,
+            connectivity: ConnectivityState::Offline503,
             theme: config.theme.unwrap_or_default(),
             cvd: config.cvd.unwrap_or_default(),
             contrast: config.contrast.unwrap_or_default(),
@@ -437,11 +524,15 @@ pub(crate) fn build_empty_snapshot(config: &TestHarnessConfig) -> ViewModelSnaps
                 block_hash_short: String::from("unpinned"),
                 observed_at_unix_ms: now,
                 age_secs: 0,
-                tone: StatusTone::Neutral,
+                tone: StatusTone::Garnet,
             },
             motion_disabled: config.is_motion_disabled(),
             motion_phase_bps: config.motion_phase_bps,
-            fixture_mode: config.fixture_mode,
+            fixture_mode: false,
+            operating_mode: OperatingMode::OfflineUnconfigured,
+            api_base_url: None,
+            clock_anchor_server_ms: None,
+            clock_anchor_monotonic_ms: None,
             active_glow_target: None,
             unread_notifications: 0,
             last_event_id: None,
@@ -655,41 +746,121 @@ pub(crate) fn demo_history_points(now_unix_ms: u64) -> Vec<RawHistoryPoint> {
     ]
 }
 
+/// Signing-context flags bundled into [`project_review_slice`] without boolean parameter lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReviewProjectionFlags {
+    pub has_blocking_active_intent: bool,
+    pub journal_committed_for_qr: bool,
+}
+
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "internal slice projector taking borrowed fixture/state inputs without extra wrapper cloning"
 )]
 pub(crate) fn project_review_slice(
     scenario: DemoScenario,
+    review_origin: ReviewOrigin,
     raw: &RawReviewAmounts,
     hazards: Vec<HazardItem>,
     guard_checks: Vec<GuardCheckView>,
     certificate: Option<SimulationCertificateMeta>,
     simulation_status: SimulationStatus,
+    operating_mode: OperatingMode,
     connectivity: ConnectivityState,
+    current_source_blake3_hex: Option<&str>,
+    caution_digest_input: &str,
+    flags: ReviewProjectionFlags,
     now_unix_ms: u64,
     locale: Locale,
     privacy: PrivacyMode,
 ) -> ReviewSlice {
     let gate = evaluate_sign_gate(&SignGateInput {
         now_unix_ms,
+        operating_mode,
         connectivity,
         simulation_status,
         certificate: certificate.as_ref(),
         hazards: &hazards,
         max_pin_age_secs: MAX_GATE_PIN_AGE_SECS,
+        current_source_blake3_hex,
     });
-    let verdict = derive_verdict(&gate, &hazards);
+    let unsigned_execution = certificate
+        .as_ref()
+        .and_then(|c| c.unsigned_execution.as_ref())
+        .map(VerifiedUnsignedExecution::duplicate);
+    let has_valid_exec = unsigned_execution
+        .as_ref()
+        .is_some_and(VerifiedUnsignedExecution::is_complete_and_valid);
+    let export_authorization = evaluate_export_authorization(&ExportAuthInput {
+        gate: &gate,
+        operating_mode,
+        hazards: &hazards,
+        caution_digest_input,
+        has_verified_unsigned_execution: has_valid_exec,
+        has_blocking_active_intent: flags.has_blocking_active_intent,
+        journal_committed_for_qr: flags.journal_committed_for_qr,
+    });
+    let verdict = derive_verdict_for_mode(
+        &gate,
+        &hazards,
+        operating_mode,
+        certificate.as_ref(),
+        now_unix_ms,
+    );
+    let has_active_ttl = matches!(
+        gate,
+        SignGateState::Ready { .. } | SignGateState::Expired { .. }
+    );
     let (ttl_clock_display, ttl_progress_bps) = compute_ttl_display(&gate, raw.cert_ttl_total_ms);
+    let source_stale = matches!(
+        (&certificate, current_source_blake3_hex),
+        (Some(cert), Some(cur))
+            if cert
+                .source_blake3_hex
+                .as_deref()
+                .is_some_and(|bound| !bound.is_empty() && !cur.is_empty() && !bound.eq_ignore_ascii_case(cur))
+    );
 
-    let (plan_title, plan_id) = match scenario {
-        DemoScenario::GarnetHazard => (
+    let (plan_title, plan_id) = match (&review_origin, scenario) {
+        (
+            ReviewOrigin::SentinelExit {
+                event_id,
+                policy_id,
+                ..
+            },
+            _,
+        ) => (
+            format!("Sentinel Emergency Exit ({policy_id} \u{00b7} {event_id})"),
+            unsigned_execution.as_ref().map_or_else(
+                || format!("sentinel:{event_id}"),
+                |u| String::from(u.plan_id.as_str()),
+            ),
+        ),
+        (ReviewOrigin::SagaWave1 { saga_id, .. }, _) => (
+            format!("Bridge Saga Wave 1 ({saga_id})"),
+            unsigned_execution.as_ref().map_or_else(
+                || format!("saga:{saga_id}"),
+                |u| String::from(u.plan_id.as_str()),
+            ),
+        ),
+        (ReviewOrigin::OpStackStep { saga_id, phase, .. }, _) => (
+            format!("OP Stack {} ({saga_id})", phase.label()),
+            unsigned_execution.as_ref().map_or_else(
+                || format!("opstack:{saga_id}"),
+                |u| String::from(u.plan_id.as_str()),
+            ),
+        ),
+        (_, DemoScenario::GarnetHazard) => (
             String::from("Base CLMM Rebalance (Unverified Spender Blocked)"),
             String::from("0x7815695f2146eeb5e5de49c66912e1c1def4796dd95f42eef1c7f781f77c34b0"),
         ),
         _ => (
             String::from("ETH Aave v3 \u{2192} Base Aerodrome CLMM + Pendle PT"),
-            String::from("0x60c9c623bacaa55c6a5e0056cdeddfbd423462f1cdd800d70ab83616d374f09e"),
+            unsigned_execution.as_ref().map_or_else(
+                || String::from(DEMO_CLEAN_PLAN_ID),
+                |u| String::from(u.plan_id.as_str()),
+            ),
         ),
     };
 
@@ -697,11 +868,17 @@ pub(crate) fn project_review_slice(
         VerdictKind::Clean => String::from(
             "Local evm2 simulation sealed. HpmPostConditionGuardV2 enforced 7 codehash pins and 2 min-output bounds.",
         ),
-        VerdictKind::Caution => String::from(
-            "Certificate TTL is within the 20s Saffron warning band \u{2014} sign promptly or re-simulate.",
+        VerdictKind::Caution => hazards.first().map_or_else(
+            || {
+                String::from(
+                    "Advisory caution active \u{2014} confirm 6-hex digest tail before export.",
+                )
+            },
+            |h| String::from(h.detail.as_str()),
         ),
-        VerdictKind::HazardSlab => String::from(
-            "Simulated realizable unwind drain of 312 bps and unlimited approval to 0x9999\u{2026}9999 blocked by HpmPostConditionGuardV2.",
+        VerdictKind::HazardSlab => hazards.first().map_or_else(
+            || String::from("Blocking guard hazard detected by HpmPostConditionGuardV2."),
+            |h| String::from(h.detail.as_str()),
         ),
         VerdictKind::Expired => String::from(
             "Server-clock-anchored simulation certificate reached 00:00. Do not sign stale calldata; run a fresh simulation.",
@@ -713,20 +890,52 @@ pub(crate) fn project_review_slice(
         VerdictKind::PendingSimulation => {
             String::from("Replaying lowered bundle locally in evm2 at pinned block hash.")
         }
-        VerdictKind::MissingCertificate => String::from(
-            gate.recovery_hint()
-                .unwrap_or("Run local evm2 simulation to certify this plan."),
-        ),
+        VerdictKind::MissingCertificate => match &gate {
+            SignGateState::MissingCertificate { reason, .. } => String::from(reason.as_str()),
+            _ => String::from(
+                gate.recovery_hint()
+                    .unwrap_or("Run local evm2 simulation to certify this plan."),
+            ),
+        },
     };
 
     let spec = AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy);
+    let joint_valuation = raw.joint_realizable_raw.map(|joint_raw| {
+        let joint_gap_raw = raw.firn_mark_raw.saturating_sub(joint_raw).max(0);
+        let joint_gap_bps = if raw.firn_mark_raw > 0 {
+            let num = joint_gap_raw.unsigned_abs().saturating_mul(10_000);
+            let den = raw.firn_mark_raw.unsigned_abs();
+            u32::try_from(num.div_ceil(den)).unwrap_or(0)
+        } else {
+            0
+        };
+        JointValuationView {
+            label: String::from("Joint exit estimate (aggregate)"),
+            realizable: format_amount_i128(joint_raw, spec),
+            gap_amount: format_amount_i128(joint_gap_raw, spec),
+            gap_bps: joint_gap_bps,
+            gap_bps_display: format_bps(
+                i64::from(joint_gap_bps),
+                locale,
+                SignDisplay::Standard,
+                privacy,
+            ),
+            aggregate_friction_cost: format_amount_i128(joint_gap_raw, spec),
+        }
+    });
+
     ReviewSlice {
         plan_title,
         plan_id,
+        review_origin,
         verdict,
         verdict_headline: gate.primary_label(),
         verdict_detail,
         sign_gate: gate,
+        export_authorization,
+        caution_digest_input: String::from(caution_digest_input),
+        has_active_ttl,
+        source_stale,
         ttl_clock_display,
         ttl_progress_bps,
         firn_mark: format_amount_i128(raw.firn_mark_raw, spec),
@@ -734,6 +943,7 @@ pub(crate) fn project_review_slice(
         joint_realizable: raw
             .joint_realizable_raw
             .map(|v| format_amount_i128(v, spec)),
+        joint_valuation,
         gap_amount: format_amount_i128(
             raw.gap_raw,
             AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy),
@@ -754,6 +964,7 @@ pub(crate) fn project_review_slice(
         guard_checks,
         hazards,
         certificate,
+        unsigned_execution,
         simulation_status,
         active_scenario: scenario,
     }
@@ -805,6 +1016,8 @@ pub(crate) fn scenario_payload(
                 block_hash: String::from(DEMO_BASE_BLOCK_HASH),
                 block_observed_at_unix_ms: now_unix_ms.saturating_sub(4_000),
                 guard_verified: true,
+                source_blake3_hex: None,
+                unsigned_execution: Some(demo_unsigned_execution()),
             }),
             SimulationStatus::Certified,
             ConnectivityState::Online,
@@ -844,7 +1057,14 @@ pub(crate) fn scenario_payload(
         ),
         DemoScenario::SaffronTtlWarning => (
             RawReviewAmounts::clean_demo(),
-            Vec::new(),
+            vec![HazardItem {
+                diag_code: String::from("W5004"),
+                title: String::from("Elevated route impact (41 bps)"),
+                detail: String::from(
+                    "Exit friction exceeds 35 bps advisory threshold — confirm 6-hex tail before exporting.",
+                ),
+                blocks_approval: false,
+            }],
             vec![clean_guard_check()],
             Some(SimulationCertificateMeta {
                 execution_id: String::from(DEMO_CLEAN_EXECUTION_ID),
@@ -855,6 +1075,8 @@ pub(crate) fn scenario_payload(
                 block_hash: String::from(DEMO_BASE_BLOCK_HASH),
                 block_observed_at_unix_ms: now_unix_ms.saturating_sub(102_000),
                 guard_verified: true,
+                source_blake3_hex: None,
+                unsigned_execution: Some(demo_unsigned_execution()),
             }),
             SimulationStatus::Certified,
             ConnectivityState::Online,
@@ -872,6 +1094,8 @@ pub(crate) fn scenario_payload(
                 block_hash: String::from(DEMO_BASE_BLOCK_HASH),
                 block_observed_at_unix_ms: now_unix_ms.saturating_sub(124_000),
                 guard_verified: true,
+                source_blake3_hex: None,
+                unsigned_execution: Some(demo_unsigned_execution()),
             }),
             SimulationStatus::Certified,
             ConnectivityState::Online,
@@ -889,6 +1113,8 @@ pub(crate) fn scenario_payload(
                 block_hash: String::from(DEMO_BASE_BLOCK_HASH),
                 block_observed_at_unix_ms: now_unix_ms.saturating_sub(185_000),
                 guard_verified: true,
+                source_blake3_hex: None,
+                unsigned_execution: Some(demo_unsigned_execution()),
             }),
             SimulationStatus::Certified,
             ConnectivityState::Degraded,
@@ -906,6 +1132,8 @@ pub(crate) fn scenario_payload(
                 block_hash: String::from(DEMO_BASE_BLOCK_HASH),
                 block_observed_at_unix_ms: now_unix_ms.saturating_sub(4_000),
                 guard_verified: true,
+                source_blake3_hex: None,
+                unsigned_execution: Some(demo_unsigned_execution()),
             }),
             SimulationStatus::Certified,
             ConnectivityState::Offline503,
@@ -925,11 +1153,37 @@ fn clean_guard_check() -> GuardCheckView {
     }
 }
 
+fn sort_fleet_rows(rows: &mut [FleetRowView], sort_by: FleetSortBy) {
+    match sort_by {
+        FleetSortBy::RealizableDesc => rows.sort_by(|a, b| {
+            b.realizable_raw
+                .cmp(&a.realizable_raw)
+                .then_with(|| a.id.cmp(&b.id))
+        }),
+        FleetSortBy::ExitGapDesc => rows.sort_by(|a, b| {
+            b.exit_gap_bps
+                .cmp(&a.exit_gap_bps)
+                .then_with(|| a.id.cmp(&b.id))
+        }),
+        FleetSortBy::HealthFactorAsc => rows.sort_by(|a, b| {
+            let lhs = a.health_factor_bps.unwrap_or(u32::MAX);
+            let rhs = b.health_factor_bps.unwrap_or(u32::MAX);
+            lhs.cmp(&rhs).then_with(|| a.id.cmp(&b.id))
+        }),
+        FleetSortBy::LabelAsc => rows.sort_by(|a, b| a.label.cmp(&b.label)),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal slice projector taking borrowed filter, pin, transit, and formatting inputs"
+)]
 pub(crate) fn project_fleet_slice(
     raw_rows: &[RawFleetRow],
     search_query: &str,
     chain_filter: Option<&str>,
     sort_by: FleetSortBy,
+    pinned_ids: &[String],
     transit: SagaTransitTotals,
     locale: Locale,
     privacy: PrivacyMode,
@@ -1002,24 +1256,7 @@ pub(crate) fn project_fleet_slice(
         })
         .collect();
 
-    match sort_by {
-        FleetSortBy::RealizableDesc => rows.sort_by(|a, b| {
-            b.realizable_raw
-                .cmp(&a.realizable_raw)
-                .then_with(|| a.id.cmp(&b.id))
-        }),
-        FleetSortBy::ExitGapDesc => rows.sort_by(|a, b| {
-            b.exit_gap_bps
-                .cmp(&a.exit_gap_bps)
-                .then_with(|| a.id.cmp(&b.id))
-        }),
-        FleetSortBy::HealthFactorAsc => rows.sort_by(|a, b| {
-            let lhs = a.health_factor_bps.unwrap_or(u32::MAX);
-            let rhs = b.health_factor_bps.unwrap_or(u32::MAX);
-            lhs.cmp(&rhs).then_with(|| a.id.cmp(&b.id))
-        }),
-        FleetSortBy::LabelAsc => rows.sort_by(|a, b| a.label.cmp(&b.label)),
-    }
+    sort_fleet_rows(&mut rows, sort_by);
 
     let (in_transit_usdc_display, awaiting_wave1_usdc_display) =
         transit.format_displays(locale, privacy);
@@ -1037,6 +1274,10 @@ pub(crate) fn project_fleet_slice(
         min_health_factor_bps: min_hf,
         in_transit_usdc_display,
         awaiting_wave1_usdc_display,
+        pinned_ids: pinned_ids
+            .iter()
+            .map(|s| String::from(s.as_str()))
+            .collect(),
         rows,
     }
 }
@@ -1050,6 +1291,7 @@ pub(crate) fn project_strata_slice(
     let spec = AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy);
     let mut owned_mark: i128 = 0;
     let mut owned_real: i128 = 0;
+    let mut look_through_mark: i128 = 0;
     let mut excluded_count = 0u32;
 
     let nodes = raw_rows
@@ -1057,6 +1299,9 @@ pub(crate) fn project_strata_slice(
         .map(|row| {
             if row.is_look_through_only {
                 excluded_count = excluded_count.saturating_add(1);
+                if row.depth <= 1 {
+                    look_through_mark = look_through_mark.saturating_add(row.firn_mark_raw);
+                }
             } else {
                 owned_mark = owned_mark.saturating_add(row.firn_mark_raw);
                 owned_real = owned_real.saturating_add(row.ice_realizable_raw);
@@ -1085,13 +1330,36 @@ pub(crate) fn project_strata_slice(
         nodes,
         owned_total_mark: format_amount_i128(owned_mark, spec),
         owned_total_realizable: format_amount_i128(owned_real, spec),
+        look_through_total_mark: if excluded_count > 0 {
+            Some(format_amount_i128(look_through_mark, spec))
+        } else {
+            None
+        },
+        is_partial_total: false,
         excluded_look_through_count: excluded_count,
         selected_node_id: selected_node_id.map(String::from),
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryDataOrigin {
+    LiveRpc,
+    OfflineFixture,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "history projector binds queried vs completed address and fixture provenance cleanly"
+)]
 pub(crate) fn project_history_slice(
-    address: &str,
+    queried_address: &str,
+    completed_address: Option<&str>,
+    window_days: u16,
+    data_origin: HistoryDataOrigin,
+    twr_bps: i64,
+    mwr_bps: i64,
+    snapshot_pin_label: &str,
+    selected_point_index: Option<usize>,
     raw_points: &[RawHistoryPoint],
     locale: Locale,
     privacy: PrivacyMode,
@@ -1117,20 +1385,27 @@ pub(crate) fn project_history_slice(
         .collect();
 
     let total = u32::try_from(raw_points.len()).unwrap_or(0);
-    let twr_bps: i64 = 296;
-    let mwr_bps: i64 = 281;
+    let has_completed = completed_address.is_some() && total > 0;
     HistorySlice {
-        queried_address: String::from(address),
-        window_days: 90,
+        queried_address: String::from(queried_address),
+        completed_address: completed_address.map(String::from),
+        query_status: if has_completed {
+            HistoryQueryStatus::Loaded
+        } else {
+            HistoryQueryStatus::Idle
+        },
+        is_fixture_data: data_origin == HistoryDataOrigin::OfflineFixture,
+        window_days,
         backfill_completed: total,
         backfill_total: total,
         twr_bps,
         twr_display: format_bps(twr_bps, locale, SignDisplay::ExplicitPlus, privacy),
         mwr_bps,
         mwr_display: format_bps(mwr_bps, locale, SignDisplay::ExplicitPlus, privacy),
-        snapshot_pin_label: String::from("base#54218400"),
+        snapshot_pin_label: String::from(snapshot_pin_label),
         points,
-        export_ready: total > 0,
+        selected_point_index,
+        export_ready: has_completed,
     }
 }
 
@@ -1289,6 +1564,7 @@ pub(crate) fn build_demo_sentinel_slice(
             guard_selector: String::from("0xa439a450"),
             observed_at_unix_ms: now_unix_ms.saturating_sub(8_000),
             acknowledged: false,
+            resolved: false,
             silenced_until_unix_ms: None,
             plain_verdict: String::from(
                 "Base pool reserves fell 28%. Review and export the prepared exit plan.",
@@ -1311,7 +1587,8 @@ pub(crate) fn build_demo_sentinel_slice(
             top_frame_indices: Vec::new(),
             guard_selector: String::from("0x00000000"),
             observed_at_unix_ms: now_unix_ms.saturating_sub(240_000),
-            acknowledged: false,
+            acknowledged: true,
+            resolved: true,
             silenced_until_unix_ms: None,
             plain_verdict: String::from(
                 "Your Optimism stablecoin yield was compounded automatically \u{2014} no action needed.",
@@ -1321,6 +1598,17 @@ pub(crate) fn build_demo_sentinel_slice(
             outcome_label: String::from(WhoMustAct::GuardianHandled.default_outcome_label()),
         },
     ];
+
+    let overnight_summary = OvernightSummary::from_events(
+        vec![OvernightHandledEvent {
+            event_id: String::from("sent_op_002"),
+            policy_id: String::from("op_stable_compound"),
+            chain_label: String::from("Optimism"),
+            summary: String::from("Auto-compounded stablecoin yield (+14 bps net)."),
+            handled_at_unix_ms: now_unix_ms.saturating_sub(240_000),
+        }],
+        now_unix_ms,
+    );
 
     SentinelSlice {
         overall_severity: SentinelSeverity::High,
@@ -1366,6 +1654,7 @@ pub(crate) fn build_demo_sentinel_slice(
                 position_id: Some(String::from("pos_base_pendle_pt")),
                 kind: String::from("protect"),
                 paused: false,
+                pause_state: PolicyPauseState::Active,
                 paused_until_unix_ms: None,
             },
             PolicyStatusView {
@@ -1373,12 +1662,19 @@ pub(crate) fn build_demo_sentinel_slice(
                 position_id: Some(String::from("pos_op_velodrome")),
                 kind: String::from("compound"),
                 paused: false,
+                pause_state: PolicyPauseState::Active,
                 paused_until_unix_ms: None,
             },
         ],
         griefing_budget_used_bps: 18,
         griefing_budget_cap_bps: 150,
         unacknowledged_count: 1,
+        unresolved_count: 1,
+        last_heartbeat_unix_ms: now_unix_ms,
+        heartbeat_status: Some(evaluate_pipeline_heartbeat(now_unix_ms, now_unix_ms, None)),
+        overnight_summary: Some(overnight_summary),
+        wake_on_handled_guardian: false,
+        suppressed_over_cap_count: 0,
     }
 }
 
@@ -1416,11 +1712,16 @@ pub(crate) fn build_demo_saga_slice(
         wave1_tx_hash: None,
         eta_p50_secs: 28,
         eta_p95_secs: 45,
+        started_at_unix_ms: now_unix_ms.saturating_sub(180_000),
         updated_at_unix_ms: now_unix_ms.saturating_sub(4_000),
         status_note: String::from(
             "Confirming Base finality (4/6 blocks) via eRPC ArrivalVerifier.",
         ),
         op_stack_phase: None,
+        op_stack_proven_at_unix_ms: None,
+        op_stack_initiate_tx_hash: None,
+        op_stack_prove_tx_hash: None,
+        op_stack_finalize_tx_hash: None,
     }];
 
     let (in_transit_usdc_display, awaiting_wave1_usdc_display) =
@@ -1453,17 +1754,30 @@ pub(crate) fn build_demo_bundle(
     let now = config.initial_clock_ms();
     let locale = config.locale.unwrap_or_default();
     let privacy = PrivacyMode::Visible;
-    let (raw_review, hazards, guard_checks, cert, sim_status, connectivity) =
+    let analysis = intel_cache.analyze("positions/rebalance.hcl", SAMPLE_HCL_STRATEGY, 1, 0);
+    let source_hash = String::from(analysis.source_blake3_hex.as_str());
+    let (raw_review, hazards, guard_checks, mut cert, sim_status, connectivity) =
         scenario_payload(DemoScenario::CleanReview, now);
+    if let Some(c) = cert.as_mut() {
+        c.source_blake3_hex = Some(String::from(source_hash.as_str()));
+    }
 
     let review = project_review_slice(
         DemoScenario::CleanReview,
+        ReviewOrigin::Strategy {
+            file_path: String::from("positions/rebalance.hcl"),
+            source_blake3_hex: String::from(source_hash.as_str()),
+        },
         &raw_review,
         hazards,
         guard_checks,
         cert,
         sim_status,
+        OperatingMode::DemoLocked,
         connectivity,
+        Some(&source_hash),
+        "",
+        ReviewProjectionFlags::default(),
         now,
         locale,
         privacy,
@@ -1479,6 +1793,7 @@ pub(crate) fn build_demo_bundle(
         "",
         None,
         FleetSortBy::RealizableDesc,
+        &[],
         transit,
         locale,
         privacy,
@@ -1488,10 +1803,21 @@ pub(crate) fn build_demo_bundle(
     let strata = project_strata_slice(&raw_strata, Some("strata_pt_root"), locale, privacy);
 
     let raw_history = demo_history_points(now);
-    let history = project_history_slice(DEMO_HOLDER_ADDRESS, &raw_history, locale, privacy);
+    let history = project_history_slice(
+        DEMO_HOLDER_ADDRESS,
+        Some(DEMO_HOLDER_ADDRESS),
+        90,
+        HistoryDataOrigin::OfflineFixture,
+        296,
+        281,
+        "base#54218400",
+        None,
+        &raw_history,
+        locale,
+        privacy,
+    );
 
     let rail_map = build_demo_rail_map(locale, privacy);
-    let analysis = intel_cache.analyze("positions/rebalance.hcl", SAMPLE_HCL_STRATEGY, 1, 0);
     let score = ScoreSlice {
         file_path: String::from("positions/rebalance.hcl"),
         document_version: 1,
@@ -1545,13 +1871,24 @@ pub(crate) fn build_demo_bundle(
             preferred_transport: crate::model::ExternalSignerTransport::WalletConnectV2,
             active_digest_short: None,
             plan_id: None,
+            approval_digest: None,
             wallet_verification: None,
             co_signer_brief: None,
             signer_chips: Vec::new(),
             ttl_clock_display: String::from("00:00"),
             tone: StatusTone::Neutral,
-            status_message: String::from("Ready for zero-custody external wallet handoff."),
+            status_message: String::from(
+                "Demo mode \u{2014} external wallet handoff is permanently locked.",
+            ),
             status: None,
+            can_retry: false,
+            can_replace: false,
+            can_dismiss: true,
+            retry_block_reason: Some(String::from(
+                "Offline demo mode \u{2014} connect a live hpm serve backend to sign.",
+            )),
+            journal_committed: false,
+            pending_recovery_count: 0,
             sheet_visibility: PanelVisibility::Closed,
             link_session: None,
             history_count: 0,
@@ -1574,6 +1911,10 @@ pub(crate) fn build_demo_bundle(
             motion_disabled: config.is_motion_disabled(),
             motion_phase_bps: config.motion_phase_bps,
             fixture_mode: true,
+            operating_mode: OperatingMode::DemoLocked,
+            api_base_url: None,
+            clock_anchor_server_ms: None,
+            clock_anchor_monotonic_ms: None,
             active_glow_target: active_glow,
             unread_notifications: 1,
             last_event_id: Some(String::from("evt-0001")),

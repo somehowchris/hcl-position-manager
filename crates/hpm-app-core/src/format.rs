@@ -114,6 +114,35 @@ impl AmountFormatSpec<'_> {
             unit: "ETH",
         }
     }
+
+    /// Standard cbBTC (`8` raw decimals, `6` displayed decimals) format specification.
+    #[must_use]
+    pub const fn cb_btc(locale: Locale, sign: SignDisplay, privacy: PrivacyMode) -> Self {
+        Self {
+            raw_decimals: 8,
+            display_decimals: 6,
+            locale,
+            sign,
+            privacy,
+            rounding: TruncateMode::TowardZero,
+            unit: "cbBTC",
+        }
+    }
+
+    /// Format specification matching a [`crate::model::BaseCurrency`].
+    #[must_use]
+    pub const fn for_base_currency(
+        currency: crate::model::BaseCurrency,
+        locale: Locale,
+        sign: SignDisplay,
+        privacy: PrivacyMode,
+    ) -> Self {
+        match currency {
+            crate::model::BaseCurrency::Usdc => Self::usdc(locale, sign, privacy),
+            crate::model::BaseCurrency::Eth => Self::eth(locale, sign, privacy),
+            crate::model::BaseCurrency::CbBtc => Self::cb_btc(locale, sign, privacy),
+        }
+    }
 }
 
 /// Formats a signed 128-bit integer smallest-unit amount into a [`FormattedAmount`] without any
@@ -331,6 +360,42 @@ pub fn redact_if_needed(text: &str, privacy: PrivacyMode) -> String {
         PrivacyMode::Visible => String::from(text),
         PrivacyMode::Redacted => String::from(REDACTED_MASK),
     }
+}
+
+/// Returns `true` iff `raw` is a canonical 32-byte (`0x` + 64 ASCII hex chars) digest/hash.
+#[must_use]
+pub fn is_valid_canonical_b256_hex(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(stripped) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    else {
+        return false;
+    };
+    stripped.len() == 64 && stripped.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns `true` iff `raw` is a canonical 20-byte (`0x` + 40 ASCII hex chars) EVM address.
+#[must_use]
+pub fn is_valid_evm_address(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(stripped) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    else {
+        return false;
+    };
+    stripped.len() == 40 && stripped.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Extracts the canonical lowercase 6-hex-character tail from a strictly canonical 32-byte
+/// (`0x` + 64 hex) `approval_digest`. Rejects short or malformed strings fail-closed.
+#[must_use]
+pub fn canonical_approval_digest_tail(digest: &str) -> Option<String> {
+    if !is_valid_canonical_b256_hex(digest) {
+        return None;
+    }
+    short_approval_digest_tail(digest)
 }
 
 /// Extracts the canonical lowercase 6-hex-character tail of an `approval_digest` (stripping any

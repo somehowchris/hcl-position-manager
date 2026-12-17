@@ -26,9 +26,9 @@ use hpm_app_ffi::{
     FfiRevisionEvent, HpmCoreHandle, HpmFfiError, HpmJournalHandle, RevisionListener,
     analyze_hcl_standalone_json, classify_saga_horizon_json, derive_hpm_link_sas,
     encode_watch_snapshot_v1_strict, evaluate_pipeline_heartbeat_json, ffi_abi_version,
-    journal_open, log_exit_gap_position_bps, overnight_summary_json, seal_hpm_link_envelope,
-    validate_zero_pii_push_json, verify_hpm_link_envelope, verify_hpm_link_envelope_with_aad,
-    watch_snapshot_max_bytes,
+    format_monetary_amount_json, journal_open, log_exit_gap_position_bps, overnight_summary_json,
+    seal_hpm_link_envelope, validate_evm_address, validate_zero_pii_push_json,
+    verify_hpm_link_envelope, verify_hpm_link_envelope_with_aad, watch_snapshot_max_bytes,
 };
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -749,18 +749,32 @@ fn fable52_ffi_helpers_and_onboarding_round_trip() {
         Some("Overnight: 2 events, all handled.")
     );
 
-    // 5. OnboardingStage command & in-transit USDC fields visible over JSON slices.
+    // 5. OnboardingStage fail-closed DemoLocked guard + Live transition & in-transit USDC fields.
     let handle = HpmCoreHandle::new_fixture_demo(String::from("{}")).expect("demo");
     let _ = handle
         .dispatch_json(String::from(
             r#"{"cmd":"set_onboarding_stage","stage":"paired_ready"}"#,
         ))
-        .expect("set_onboarding_stage");
+        .expect("set_onboarding_stage on demo");
     let shell: Value =
         serde_json::from_str(&handle.slice_json(String::from("shell")).expect("shell"))
             .expect("json");
     assert_eq!(
         shell.get("onboarding_stage").and_then(Value::as_str),
+        Some("demo_portfolio"),
+        "PairedReady MUST NOT bypass DemoLocked provenance"
+    );
+    let live_handle = HpmCoreHandle::new_from_env().expect("env");
+    let _ = live_handle
+        .dispatch_json(String::from(
+            r#"{"cmd":"connect_live_backend","api_base_url":"http://127.0.0.1:8080"}"#,
+        ))
+        .expect("connect_live_backend");
+    let live_shell: Value =
+        serde_json::from_str(&live_handle.slice_json(String::from("shell")).expect("shell"))
+            .expect("json");
+    assert_eq!(
+        live_shell.get("onboarding_stage").and_then(Value::as_str),
         Some("paired_ready")
     );
     let fleet: Value =
@@ -770,4 +784,180 @@ fn fable52_ffi_helpers_and_onboarding_round_trip() {
         fleet.get("in_transit_usdc_display").and_then(Value::as_str),
         Some("49,972.00 USDC")
     );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies Stage A live constructor, export authorization, pause verifier, multisig journal, monetary formatter, address validation, and all 14 cross-platform JSON commands"
+)]
+fn stage_a_ffi_live_provenance_formatter_journal_and_command_parity() {
+    // 1. Live handle constructor rejects empty URL and starts in OperatingMode::Live with no fixtures.
+    assert!(matches!(
+        HpmCoreHandle::new_live(String::new(), String::from("   ")),
+        Err(HpmFfiError::InvalidConfig { .. })
+    ));
+    let live = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1:8080"))
+        .expect("new_live");
+    let live_shell: Value =
+        serde_json::from_str(&live.slice_json(String::from("shell")).expect("shell"))
+            .expect("json");
+    assert_eq!(
+        live_shell.get("operating_mode").and_then(Value::as_str),
+        Some("live")
+    );
+    assert_eq!(
+        live_shell.get("api_base_url").and_then(Value::as_str),
+        Some("http://127.0.0.1:8080")
+    );
+
+    // ExportAuthorization starts fail-closed on both Live (no cert yet) and DemoLocked!
+    let live_auth: Value =
+        serde_json::from_str(&live.export_authorization_json().expect("export_auth"))
+            .expect("json");
+    assert_eq!(
+        live_auth.get("can_launch_wallet").and_then(Value::as_bool),
+        Some(false)
+    );
+    let demo = HpmCoreHandle::new_fixture_demo(String::from("{}")).expect("demo");
+    let demo_auth: Value =
+        serde_json::from_str(&demo.export_authorization_json().expect("demo export_auth"))
+            .expect("json");
+    assert_eq!(
+        demo_auth.get("can_launch_wallet").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        demo_auth
+            .get("can_export_unsigned_json")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+
+    // 2. Pause verifier key rejects non-32-byte keys and accepts 32-byte keys.
+    assert!(matches!(
+        live.configure_pause_verifier_key(vec![0x11; 16]),
+        Err(HpmFfiError::InvalidArgument { .. })
+    ));
+    live.configure_pause_verifier_key(vec![0x22; 32])
+        .expect("32-byte pause key accepted");
+
+    // 3. EVM address validation helper (`ADR-010`).
+    assert!(validate_evm_address(String::from(SYNTHETIC_HOLDER)));
+    assert!(!validate_evm_address(String::from("0x1234")));
+    assert!(!validate_evm_address(String::from(
+        "0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    )));
+
+    // 4. Shared zero-float monetary formatter (`P1-09` 6-dec USDC, 18-dec ETH, 8-dec cbBTC, de-CH, redacted).
+    let usdc_val: Value = serde_json::from_str(
+        &format_monetary_amount_json(
+            String::from("428910400000"),
+            6,
+            2,
+            String::from("USDC"),
+            String::from("\"en-US\""),
+            String::from("\"standard\""),
+            String::from("\"visible\""),
+        )
+        .expect("format USDC"),
+    )
+    .expect("json");
+    assert_eq!(
+        usdc_val.get("display").and_then(Value::as_str),
+        Some("428,910.40 USDC")
+    );
+
+    let neg_ch_eth: Value = serde_json::from_str(
+        &format_monetary_amount_json(
+            String::from("-12500000000000000000"),
+            18,
+            4,
+            String::from("ETH"),
+            String::from("\"de-CH\""),
+            String::from("\"explicit_plus\""),
+            String::from("\"visible\""),
+        )
+        .expect("format ETH"),
+    )
+    .expect("json");
+    assert_eq!(
+        neg_ch_eth.get("display").and_then(Value::as_str),
+        Some("\u{2212}12.5000 ETH")
+    );
+
+    let cbbtc_redacted: Value = serde_json::from_str(
+        &format_monetary_amount_json(
+            String::from("100000000"),
+            8,
+            6,
+            String::from("cbBTC"),
+            String::from("\"en-US\""),
+            String::from("\"standard\""),
+            String::from("\"redacted\""),
+        )
+        .expect("format cbBTC redacted"),
+    )
+    .expect("json");
+    assert_eq!(
+        cbbtc_redacted.get("display").and_then(Value::as_str),
+        Some("\u{2022}\u{2022}\u{2022}\u{2022} cbBTC")
+    );
+
+    // 5. Journal multi-sig progress FFI round-trip (`P1-07`).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let journal = journal_open(
+        dir.path()
+            .join("msig-ffi.redb")
+            .to_str()
+            .expect("utf8")
+            .to_owned(),
+    )
+    .expect("open journal");
+    let safe_rec = sample_intent(
+        "msig-ffi-1",
+        55,
+        Some("0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"),
+    );
+    let _ = journal
+        .record_prepared_json(serde_json::to_string(&safe_rec).expect("encode"))
+        .expect("prepared");
+    let prog_json = journal
+        .record_multisig_progress(
+            String::from("msig-ffi-1"),
+            1,
+            2,
+            1_795_962_600_000,
+            1_795_876_210_000,
+        )
+        .expect("record_multisig_progress");
+    assert!(prog_json.contains("collecting_signatures"));
+
+    // 6. All 14 previously-missing Android commands + `offline_503` wire alias parse & execute cleanly!
+    let parity_commands = [
+        r#"{"cmd":"set_connectivity","connectivity":"offline_503","degraded_reason":"probe"}"#,
+        r#"{"cmd":"set_connectivity","connectivity":"online","degraded_reason":null}"#,
+        r#"{"cmd":"set_watch_only_address","address":"0x1111111111111111111111111111111111111111"}"#,
+        r#"{"cmd":"refresh_snapshot"}"#,
+        r#"{"cmd":"update_digest_input","input":"bc8299"}"#,
+        r#"{"cmd":"toggle_fleet_pin","position_id":"pos_base_aero_usdc"}"#,
+        r#"{"cmd":"select_history_point","index":0}"#,
+        r#"{"cmd":"focus_score_line","line":3}"#,
+        r#"{"cmd":"toggle_wake_on_handled_guardian"}"#,
+        r#"{"cmd":"simulate_heartbeat_silence","elapsed_secs":600}"#,
+        r#"{"cmd":"advance_saga_demo","saga_id":"saga_9f3a8c"}"#,
+        r#"{"cmd":"resimulate_saga_wave1","saga_id":"saga_9f3a8c"}"#,
+        r#"{"cmd":"transition_op_stack_phase","saga_id":"saga_9f3a8c","next_phase":"initiate","tx_hash":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        r#"{"cmd":"record_multisig_progress","intent_id":"missing_id","signed_count":1,"threshold":2,"shelf_life_unix_ms":1795962600000}"#,
+        r#"{"cmd":"replace_at_same_nonce","intent_id":"missing_id","reason":"speed up"}"#,
+        r#"{"cmd":"register_hpm_link_peer","qr_json":"{\"proto\":\"hpm-link/1\",\"session_id\":\"s1\",\"device_id\":\"d1\",\"device_label\":\"Desk\",\"ephemeral_pk_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"sas_salt_hex\":\"22222222222222222222222222222222\",\"lan_mdns_service\":\"_hpm-link._tcp.local\",\"expires_at_unix_ms\":1895876200000}","responder_device_id":"phone-1","responder_label":"Pixel","responder_platform":"android","responder_pk_hex":"3333333333333333333333333333333333333333333333333333333333333333"}"#,
+    ];
+    for cmd_json in parity_commands {
+        let res = demo.dispatch_json(String::from(cmd_json));
+        assert!(res.is_ok(), "command `{cmd_json}` must parse cleanly: {res:?}");
+        if let Ok(dispatch_res) = res {
+            let _: Value = serde_json::from_str(&dispatch_res.effects_json)
+                .expect("effects json array");
+        }
+    }
 }

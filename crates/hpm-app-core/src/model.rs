@@ -5,13 +5,16 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::format::{FormattedAmount, format_ttl_clock, short_approval_digest_tail};
+use crate::format::{
+    FormattedAmount, canonical_approval_digest_tail, format_ttl_clock, is_valid_canonical_b256_hex,
+};
 use crate::intel::HclAnalysis;
 use crate::link::PairingSessionState;
-use crate::saga::BridgeSagaRecord;
+use crate::notify::{HeartbeatStatus, OvernightSummary};
+use crate::saga::{BridgeSagaRecord, OpStackWithdrawalPhase};
 use crate::signing_journal::{
     CoSignerBrief, SignerSignatureChip, SigningIntentRecord, SigningIntentStatus,
-    WalletVerificationView,
+    VerifiedUnsignedExecution, WalletVerificationView,
 };
 
 /// Threshold in seconds at or below which an active certificate TTL enters the Saffron warning
@@ -88,6 +91,51 @@ pub enum CustodyMode {
     ScopedSessionVault,
     /// Separate isolated `hpm-exec` Guardian daemon process over authenticated UDS.
     IsolatedGuardianDaemon,
+}
+
+/// Authoritative operational provenance mode owned exclusively by `AppCore` (`P0-01`).
+///
+/// Only [`OperatingMode::Live`] can ever unlock outbound signing, unsigned transaction export,
+/// QR signing, or external wallet launch. Demo, Watch-Only, and Unconfigured modes fail closed.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 4-mode operational provenance taxonomy (P0-01)"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatingMode {
+    /// Connected to a verified self-hosted `hpm-api` / `erpc` backend (`ADR-001`).
+    Live,
+    /// Clean initial startup before backend discovery, pairing, or demo opt-in.
+    #[default]
+    OfflineUnconfigured,
+    /// Read-only arbitrary public EVM wallet inspection (`ADR-010`, signing locked).
+    WatchOnly,
+    /// Deterministic offline Glacier Ledger fixture dataset (signing permanently locked).
+    DemoLocked,
+}
+
+impl OperatingMode {
+    /// Returns `true` iff outbound signing and unsigned transaction export are permitted.
+    #[must_use]
+    pub const fn allows_live_signing(self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    /// Plain-English lock explanation when `self != OperatingMode::Live`.
+    #[must_use]
+    pub const fn lock_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Live => None,
+            Self::OfflineUnconfigured => {
+                Some("No live hpm serve backend connected — signing and export are locked.")
+            }
+            Self::WatchOnly => Some("Watch-only address mode — read-only; signing is locked."),
+            Self::DemoLocked => {
+                Some("Offline demo mode — signing and transaction export are permanently locked.")
+            }
+        }
+    }
 }
 
 /// Calm `< 60 s` first-run onboarding stage (eliminates cold `HPM-API-OFFLINE` dead ends,
@@ -380,6 +428,7 @@ pub enum ConnectivityState {
     /// Elevated RPC latency or missed SSE heartbeat; read views remain stale-while-revalidate.
     Degraded,
     /// Offline (`HTTP 503` / `HPM-API-OFFLINE`); signing is unconditionally locked fail-closed.
+    #[serde(alias = "offline_503")]
     Offline503,
 }
 
@@ -635,6 +684,12 @@ pub struct SimulationCertificateMeta {
     pub block_observed_at_unix_ms: u64,
     /// Whether `HpmPostConditionGuardV2` verification passed on-chain/locally.
     pub guard_verified: bool,
+    /// Optional BLAKE3 hex digest of the exact Strategy Score HCL buffer that produced this cert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_blake3_hex: Option<String>,
+    /// Optional verified immutable unsigned execution artifact bound to this certificate (`P0-03`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsigned_execution: Option<VerifiedUnsignedExecution>,
 }
 
 /// Pure input bundle passed to [`evaluate_sign_gate`].
@@ -642,6 +697,8 @@ pub struct SimulationCertificateMeta {
 pub struct SignGateInput<'a> {
     /// Current deterministic clock in Unix milliseconds.
     pub now_unix_ms: u64,
+    /// Authoritative core-owned operational provenance (`Live` required for `Ready`).
+    pub operating_mode: OperatingMode,
     /// Current backend connectivity state (`Offline503` fails closed).
     pub connectivity: ConnectivityState,
     /// Current simulation request lifecycle status.
@@ -652,6 +709,86 @@ pub struct SignGateInput<'a> {
     pub hazards: &'a [HazardItem],
     /// Maximum tolerated pinned-block age in seconds (typically [`MAX_GATE_PIN_AGE_SECS`] = `120`).
     pub max_pin_age_secs: u64,
+    /// Optional current Strategy Score HCL source BLAKE3 digest for synchronous edit invalidation.
+    pub current_source_blake3_hex: Option<&'a str>,
+}
+
+/// Typed origin proving which workflow owns the active Review Desk plan (`P0-06`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 4-origin Review Desk binding taxonomy preventing unrelated-plan signing"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "origin", rename_all = "snake_case")]
+pub enum ReviewOrigin {
+    /// Standard Strategy Score HCL plan.
+    Strategy {
+        /// Logical HCL source file path.
+        file_path: String,
+        /// BLAKE3 digest of the bound HCL source.
+        source_blake3_hex: String,
+    },
+    /// Emergency unwind bound to a specific Sentinel threat incident.
+    SentinelExit {
+        /// Threat incident identifier.
+        event_id: String,
+        /// Protected policy identifier.
+        policy_id: String,
+        /// Target chain ID.
+        chain_id: u64,
+    },
+    /// Destination Wave-1 execution bound to a finalized cross-chain Bridge Saga arrival.
+    SagaWave1 {
+        /// Bridge saga identifier.
+        saga_id: String,
+        /// Destination chain ID.
+        dst_chain_id: u64,
+        /// Finalized destination block hash.
+        dst_block_hash: String,
+        /// Exact arrived destination amount (decimal smallest units).
+        actual_delivered_amount_raw: String,
+    },
+    /// OP Stack L2 -> L1 withdrawal step (`Initiate`, `Prove`, or `Finalize`).
+    OpStackStep {
+        /// Bridge saga / withdrawal identifier.
+        saga_id: String,
+        /// Target OP Stack signature phase.
+        phase: OpStackWithdrawalPhase,
+        /// Execution chain ID (L2 for `Initiate`, L1 for `Prove`/`Finalize`).
+        chain_id: u64,
+    },
+}
+
+impl Default for ReviewOrigin {
+    fn default() -> Self {
+        Self::Strategy {
+            file_path: String::from("strategy.hcl"),
+            source_blake3_hex: String::new(),
+        }
+    }
+}
+
+/// Single authoritative export/signing authorization decision consumed identically by Copy, QR,
+/// Download, Wallet Handoff, Menu, and Keyboard controls (`P0-02`, `P1-05`).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "JSON wire DTO projecting explicit boolean capability flags across Swift, Kotlin, and Rust shells"
+)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportAuthorization {
+    /// Whether copying or downloading the verified unsigned transaction JSON is permitted.
+    pub can_export_unsigned_json: bool,
+    /// Whether launching an external wallet handoff is permitted.
+    pub can_launch_wallet: bool,
+    /// Whether revealing an ERC-4527 air-gap signing QR is permitted (post-journal commit only).
+    pub can_display_qr: bool,
+    /// Whether non-blocking advisory caution requires exact 6-hex digest confirmation.
+    pub requires_caution_confirmation: bool,
+    /// Whether the operator has supplied an exact matching 6-hex confirmation for this execution.
+    pub caution_confirmed: bool,
+    /// Explicit plain-English lock reason whenever export/signing is denied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_reason: Option<String>,
 }
 
 /// Exact **6-state fail-closed** signing eligibility predicate (`ADR-031`, `SPEC-17` `NAT-002`).
@@ -802,23 +939,27 @@ impl SignGateState {
 /// Single authoritative, pure, fail-closed predicate computing [`SignGateState`].
 ///
 /// Evaluation priority (strictly fail-closed, highest safety priority first):
-/// 1. Any hazard with `blocks_approval == true` -> [`SignGateState::BlockedByHazard`] (Garnet)
+/// 1. Any hazard with `blocks_approval == true`, OR `certificate.guard_verified == false` ->
+///    [`SignGateState::BlockedByHazard`] (Garnet)
 /// 2. `SimulationStatus::Pending` -> [`SignGateState::SimulationPending`]
 /// 3. `ConnectivityState::Offline503` -> [`SignGateState::StaleBlockPin`] (offline recovery hint)
-/// 4. Missing certificate, failed simulation, or malformed `approval_digest` / `execution_id` ->
+/// 4. Failed simulation, missing certificate, malformed non-64-hex `execution_id`/`approval_digest`,
+///    HCL source-digest mismatch, or incomplete `unsigned_execution` ->
 ///    [`SignGateState::MissingCertificate`]
 /// 5. `now_unix_ms >= cert.expires_at_unix_ms` (0 s left) -> [`SignGateState::Expired`]
 ///    (`"Expired — Do not sign"`, Garnet)
 /// 6. Block pin age strictly exceeds `max_pin_age_secs` -> [`SignGateState::StaleBlockPin`]
-/// 7. Otherwise -> [`SignGateState::Ready`] with `TtlBand::Caution` (Saffron) strictly when
+/// 7. `operating_mode != OperatingMode::Live` (`DemoLocked`, `WatchOnly`, `OfflineUnconfigured`) ->
+///    [`SignGateState::MissingCertificate`] with immutable provenance lock reason (`P0-01`)
+/// 8. Otherwise -> [`SignGateState::Ready`] with `TtlBand::Caution` (Saffron) strictly when
 ///    `remaining_ms <= 20_000` (`<= 20 s`) and `TtlBand::Nominal` otherwise.
 #[expect(
     clippy::too_many_lines,
-    reason = "single authoritative 7-step fail-closed SignGateState decision tree"
+    reason = "single authoritative 8-step fail-closed SignGateState decision tree"
 )]
 #[must_use]
 pub fn evaluate_sign_gate(input: &SignGateInput<'_>) -> SignGateState {
-    // 1. Garnet Hazard Slab always dominates.
+    // 1. Garnet Hazard Slab always dominates (including failed on-chain/local guard verification!).
     let mut blocking_reasons = Vec::new();
     let mut blocking_codes = Vec::new();
     for hazard in input.hazards {
@@ -828,6 +969,14 @@ pub fn evaluate_sign_gate(input: &SignGateInput<'_>) -> SignGateState {
                 blocking_codes.push(String::from(hazard.diag_code.as_str()));
             }
         }
+    }
+    if let Some(cert) = input.certificate
+        && !cert.guard_verified
+    {
+        blocking_reasons.push(String::from(
+            "HpmPostConditionGuardV2 verification did not pass",
+        ));
+        blocking_codes.push(String::from("E5002"));
     }
     if !blocking_reasons.is_empty() {
         return SignGateState::BlockedByHazard {
@@ -866,7 +1015,7 @@ pub fn evaluate_sign_gate(input: &SignGateInput<'_>) -> SignGateState {
         };
     }
 
-    // 4. Failed simulation or missing/malformed certificate.
+    // 4. Failed simulation or missing/malformed/stale-source certificate.
     if input.simulation_status == SimulationStatus::Failed {
         return SignGateState::MissingCertificate {
             reason: String::from("Latest simulation failed without issuing a certificate."),
@@ -885,19 +1034,60 @@ pub fn evaluate_sign_gate(input: &SignGateInput<'_>) -> SignGateState {
         };
     };
 
-    if cert.execution_id.trim().is_empty() {
+    if !is_valid_canonical_b256_hex(&cert.execution_id) {
         return SignGateState::MissingCertificate {
-            reason: String::from("SimulationCertificate is missing execution_id."),
-            recovery_hint: String::from("Re-run plan and simulation to generate an ExecutionId."),
+            reason: String::from(
+                "SimulationCertificate execution_id is missing or not a canonical 32-byte hex digest.",
+            ),
+            recovery_hint: String::from(
+                "Re-run plan and simulation to generate a canonical ExecutionId.",
+            ),
         };
     }
 
-    let Some(short_tail) = short_approval_digest_tail(&cert.approval_digest) else {
+    let Some(short_tail) = canonical_approval_digest_tail(&cert.approval_digest) else {
         return SignGateState::MissingCertificate {
-            reason: String::from("SimulationCertificate approval_digest is missing or malformed."),
-            recovery_hint: String::from("Re-simulate to bind a valid hexadecimal approval_digest."),
+            reason: String::from(
+                "SimulationCertificate approval_digest is missing or not a canonical 32-byte hex digest.",
+            ),
+            recovery_hint: String::from("Re-simulate to bind a valid 64-hex approval_digest."),
         };
     };
+
+    if let (Some(bound_src), Some(current_src)) = (
+        cert.source_blake3_hex.as_deref(),
+        input.current_source_blake3_hex,
+    ) && !bound_src.is_empty()
+        && !current_src.is_empty()
+        && !bound_src.eq_ignore_ascii_case(current_src)
+    {
+        return SignGateState::MissingCertificate {
+            reason: String::from(
+                "Strategy HCL source was edited after this certificate was sealed.",
+            ),
+            recovery_hint: String::from(
+                "Run a fresh local evm2 simulation to certify the updated strategy.",
+            ),
+        };
+    }
+
+    if let Some(exec) = cert.unsigned_execution.as_ref()
+        && (!exec.is_complete_and_valid()
+            || !exec.execution_id.eq_ignore_ascii_case(&cert.execution_id)
+            || !exec
+                .approval_digest
+                .eq_ignore_ascii_case(&cert.approval_digest)
+            || exec.chain_id != cert.chain_id)
+    {
+        return SignGateState::MissingCertificate {
+            reason: String::from(
+                "Unsigned execution artifact is incomplete or mismatched against the simulation certificate.",
+            ),
+            recovery_hint: String::from(
+                "Re-simulate to regenerate a verified unsigned transaction payload.",
+            ),
+        };
+    }
 
     // 5. Server-clock-anchored expiry (Garnet strictly at 0s remaining).
     if input.now_unix_ms >= cert.expires_at_unix_ms {
@@ -925,7 +1115,21 @@ pub fn evaluate_sign_gate(input: &SignGateInput<'_>) -> SignGateState {
         };
     }
 
-    // 7. Armed / Ready (Saffron strictly at <= 20s remaining).
+    // 7. Operational provenance guard (`P0-01`): non-Live modes NEVER arm for outbound signing.
+    if !input.operating_mode.allows_live_signing() {
+        let reason = input
+            .operating_mode
+            .lock_reason()
+            .unwrap_or("Signing is locked outside Live mode.");
+        return SignGateState::MissingCertificate {
+            reason: String::from(reason),
+            recovery_hint: String::from(
+                "Connect a live local hpm serve backend to certify and export real transactions.",
+            ),
+        };
+    }
+
+    // 8. Armed / Ready (Saffron strictly at <= 20s remaining).
     let remaining_ms = cert.expires_at_unix_ms.saturating_sub(input.now_unix_ms);
     let remaining_secs = remaining_ms.div_ceil(1_000);
     let ttl_band = if remaining_ms <= SAFFRON_TTL_WARNING_MS {
@@ -944,7 +1148,127 @@ pub fn evaluate_sign_gate(input: &SignGateInput<'_>) -> SignGateState {
     }
 }
 
-/// Derives the canonical [`VerdictKind`] directly from [`SignGateState`] and non-blocking hazards.
+/// Pure input bundle passed to [`evaluate_export_authorization`].
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "pure predicate input combining three independent authorization safety checks"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportAuthInput<'a> {
+    /// Evaluated 6-state fail-closed [`SignGateState`].
+    pub gate: &'a SignGateState,
+    /// Core-owned [`OperatingMode`].
+    pub operating_mode: OperatingMode,
+    /// Active hazards on the Review Desk.
+    pub hazards: &'a [HazardItem],
+    /// Operator's current 6-hex caution confirmation text.
+    pub caution_digest_input: &'a str,
+    /// Whether a complete verified unsigned execution artifact is bound.
+    pub has_verified_unsigned_execution: bool,
+    /// Whether any unresolved active or recovered signing intent blocks the nonce.
+    pub has_blocking_active_intent: bool,
+    /// Whether durable journal persistence has been acknowledged for QR reveal.
+    pub journal_committed_for_qr: bool,
+}
+
+/// Evaluates the unified [`ExportAuthorization`] predicate governing Copy, Download, QR, Wallet
+/// Handoff, Menu, and Keyboard controls (`P0-02`, `P1-05`, `P1-06`).
+#[must_use]
+pub fn evaluate_export_authorization(input: &ExportAuthInput<'_>) -> ExportAuthorization {
+    let requires_caution = input.hazards.iter().any(|h| !h.blocks_approval);
+    let caution_confirmed = match input.gate {
+        SignGateState::Ready {
+            approval_digest_short,
+            ..
+        } if requires_caution => {
+            let trimmed = input.caution_digest_input.trim();
+            trimmed.len() == 6
+                && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+                && trimmed.eq_ignore_ascii_case(approval_digest_short)
+        }
+        _ => !requires_caution,
+    };
+
+    if !input.operating_mode.allows_live_signing() {
+        return ExportAuthorization {
+            can_export_unsigned_json: false,
+            can_launch_wallet: false,
+            can_display_qr: false,
+            requires_caution_confirmation: requires_caution,
+            caution_confirmed: false,
+            lock_reason: input.operating_mode.lock_reason().map(String::from),
+        };
+    }
+
+    if !input.gate.is_ready() {
+        return ExportAuthorization {
+            can_export_unsigned_json: false,
+            can_launch_wallet: false,
+            can_display_qr: false,
+            requires_caution_confirmation: requires_caution,
+            caution_confirmed: false,
+            lock_reason: input
+                .gate
+                .recovery_hint()
+                .map(String::from)
+                .or_else(|| Some(input.gate.primary_label())),
+        };
+    }
+
+    if !input.has_verified_unsigned_execution {
+        return ExportAuthorization {
+            can_export_unsigned_json: false,
+            can_launch_wallet: false,
+            can_display_qr: false,
+            requires_caution_confirmation: requires_caution,
+            caution_confirmed,
+            lock_reason: Some(String::from(
+                "Verified unsigned transaction artifact is unavailable — re-simulate via hpm serve.",
+            )),
+        };
+    }
+
+    if requires_caution && !caution_confirmed {
+        return ExportAuthorization {
+            can_export_unsigned_json: false,
+            can_launch_wallet: false,
+            can_display_qr: false,
+            requires_caution_confirmation: true,
+            caution_confirmed: false,
+            lock_reason: Some(String::from(
+                "Enter the exact 6-character certificate confirmation tail to acknowledge advisory warnings.",
+            )),
+        };
+    }
+
+    if input.has_blocking_active_intent {
+        return ExportAuthorization {
+            can_export_unsigned_json: false,
+            can_launch_wallet: false,
+            can_display_qr: input.journal_committed_for_qr,
+            requires_caution_confirmation: requires_caution,
+            caution_confirmed,
+            lock_reason: Some(String::from(
+                "An unresolved signing intent already locks this nonce — check wallet status on-chain before retrying.",
+            )),
+        };
+    }
+
+    ExportAuthorization {
+        can_export_unsigned_json: true,
+        can_launch_wallet: true,
+        can_display_qr: input.journal_committed_for_qr,
+        requires_caution_confirmation: requires_caution,
+        caution_confirmed,
+        lock_reason: None,
+    }
+}
+
+/// Derives the canonical [`VerdictKind`] directly from [`SignGateState`] and advisory hazards.
+///
+/// Strictly separates advisory caution (`!hazards.is_empty()`) from the Saffron TTL countdown band
+/// (`TtlBand::Caution` changes only the timer presentation, not the verdict or confirmation tier,
+/// per `P1-06`!).
 #[must_use]
 pub const fn derive_verdict(gate: &SignGateState, hazards: &[HazardItem]) -> VerdictKind {
     match gate {
@@ -953,14 +1277,7 @@ pub const fn derive_verdict(gate: &SignGateState, hazards: &[HazardItem]) -> Ver
         SignGateState::StaleBlockPin { .. } => VerdictKind::Stale,
         SignGateState::SimulationPending { .. } => VerdictKind::PendingSimulation,
         SignGateState::MissingCertificate { .. } => VerdictKind::MissingCertificate,
-        SignGateState::Ready {
-            ttl_band: TtlBand::Caution | TtlBand::Expired,
-            ..
-        } => VerdictKind::Caution,
-        SignGateState::Ready {
-            ttl_band: TtlBand::Nominal,
-            ..
-        } => {
+        SignGateState::Ready { .. } => {
             if hazards.is_empty() {
                 VerdictKind::Clean
             } else {
@@ -968,6 +1285,33 @@ pub const fn derive_verdict(gate: &SignGateState, hazards: &[HazardItem]) -> Ver
             }
         }
     }
+}
+
+/// Derives [`VerdictKind`] with read-only preview rendering for [`OperatingMode::DemoLocked`].
+///
+/// Allows `DemoLocked` previews to display `Clean` / `Caution` cards even though
+/// [`SignGateState`] and [`ExportAuthorization`] remain permanently locked fail-closed (`P0-01`).
+#[must_use]
+pub fn derive_verdict_for_mode(
+    gate: &SignGateState,
+    hazards: &[HazardItem],
+    operating_mode: OperatingMode,
+    certificate: Option<&SimulationCertificateMeta>,
+    now_unix_ms: u64,
+) -> VerdictKind {
+    if operating_mode == OperatingMode::DemoLocked
+        && matches!(gate, SignGateState::MissingCertificate { .. })
+        && let Some(cert) = certificate
+        && cert.guard_verified
+        && now_unix_ms < cert.expires_at_unix_ms
+    {
+        return if hazards.is_empty() {
+            VerdictKind::Clean
+        } else {
+            VerdictKind::Caution
+        };
+    }
+    derive_verdict(gate, hazards)
 }
 
 // ============================================================================
@@ -1062,6 +1406,24 @@ pub struct GuardCheckView {
     pub tone: StatusTone,
 }
 
+/// Reconciled Joint portfolio-exit comparison valuation (`P1-11`), strictly separated from
+/// Solo single-plan execution figures so Joint never inherits Solo's gap or friction bridge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JointValuationView {
+    /// Explicit provenance label (e.g., `"Joint exit estimate (aggregate)"`).
+    pub label: String,
+    /// Realizable joint exit valuation (`Ice` joint).
+    pub realizable: FormattedAmount,
+    /// Absolute gap (`Firn - Joint Ice`).
+    pub gap_amount: FormattedAmount,
+    /// Integer joint exit gap in basis points.
+    pub gap_bps: u32,
+    /// Pre-formatted basis-point gap string (e.g., `"27 bps"`).
+    pub gap_bps_display: String,
+    /// Aggregate joint friction estimate (honestly labeled aggregate when unitemized).
+    pub aggregate_friction_cost: FormattedAmount,
+}
+
 /// Review Desk coarse slice (`review_rev`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSlice {
@@ -1069,6 +1431,9 @@ pub struct ReviewSlice {
     pub plan_title: String,
     /// Canonical `PlanId` hex digest.
     pub plan_id: String,
+    /// Typed workflow origin bound to this review (`Strategy`, `SentinelExit`, `SagaWave1`, `OpStackStep`).
+    #[serde(default)]
+    pub review_origin: ReviewOrigin,
     /// Verdict band classification derived from `sign_gate` + `hazards`.
     pub verdict: VerdictKind,
     /// Verdict band headline copy.
@@ -1077,6 +1442,18 @@ pub struct ReviewSlice {
     pub verdict_detail: String,
     /// Single authoritative 6-state fail-closed signing gate.
     pub sign_gate: SignGateState,
+    /// Single authoritative export/signing authorization governing Copy, Download, QR, and Wallet Launch.
+    #[serde(default)]
+    pub export_authorization: ExportAuthorization,
+    /// Operator's current 6-hex advisory caution confirmation input (`AppCommand::UpdateDigestInput`).
+    #[serde(default)]
+    pub caution_digest_input: String,
+    /// `true` iff a certificate countdown is applicable (`Ready` or `Expired`; `false` when missing/pending/blocked/stale, `P2-08`).
+    #[serde(default)]
+    pub has_active_ttl: bool,
+    /// `true` when Strategy Score HCL was edited since the last certified simulation (`P1-04`).
+    #[serde(default)]
+    pub source_stale: bool,
     /// Formatted TTL display clock (`"01:56"`, `"00:18"`, or `"00:00"`).
     pub ttl_clock_display: String,
     /// Certificate TTL progress in basis points (`0..=10_000`, `10_000` = full TTL).
@@ -1085,8 +1462,11 @@ pub struct ReviewSlice {
     pub firn_mark: FormattedAmount,
     /// Realizable Exit (`Ice` solid dual valuation).
     pub ice_realizable: FormattedAmount,
-    /// Optional joint-exit realizable valuation.
+    /// Optional joint-exit realizable valuation (legacy field kept synced with `joint_valuation`).
     pub joint_realizable: Option<FormattedAmount>,
+    /// Reconciled Joint exit valuation with its own gap and basis points (`P1-11`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_valuation: Option<JointValuationView>,
     /// Absolute gap (`Firn - Ice`).
     pub gap_amount: FormattedAmount,
     /// Integer inefficiency / exit gap in basis points.
@@ -1101,6 +1481,9 @@ pub struct ReviewSlice {
     pub hazards: Vec<HazardItem>,
     /// Active server-clock-anchored certificate metadata, if issued.
     pub certificate: Option<SimulationCertificateMeta>,
+    /// Verified immutable unsigned execution artifact bound to `certificate`, if available (`P0-03`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsigned_execution: Option<VerifiedUnsignedExecution>,
     /// Active simulation lifecycle status.
     pub simulation_status: SimulationStatus,
     /// Active demo scenario tag (in fixture mode).
@@ -1233,6 +1616,12 @@ pub struct StrataSlice {
     pub owned_total_mark: FormattedAmount,
     /// Owned-only deduplicated total realizable (`∑`, excluding `is_look_through_only`).
     pub owned_total_realizable: FormattedAmount,
+    /// Aggregate look-through exposure mark (`is_look_through_only == true`), strictly separate from owned totals (`P1-12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look_through_total_mark: Option<FormattedAmount>,
+    /// `true` iff any owned position was unpriced/unavailable (never conflated with deduplicated look-through rows, `P1-12`).
+    #[serde(default)]
+    pub is_partial_total: bool,
     /// Count of look-through exposure rows excluded from owned `∑`.
     pub excluded_look_through_count: u32,
     /// Currently selected node ID.
@@ -1304,6 +1693,9 @@ pub struct FleetSlice {
     /// Settled bridged USDC awaiting Wave-1 re-simulation / approval (or held in custody hold).
     #[serde(default)]
     pub awaiting_wave1_usdc_display: String,
+    /// Operator-pinned position IDs kept above standard rows (`ToggleFleetPin`).
+    #[serde(default)]
+    pub pinned_ids: Vec<String>,
     /// Filtered and sorted rows ready for virtualized rendering.
     pub rows: Vec<FleetRowView>,
 }
@@ -1329,11 +1721,42 @@ pub struct HistoryPointView {
     pub exit_gap_bps: Option<u32>,
 }
 
+/// Historical query execution status separating requested vs completed address (`P1-10`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 4-state arbitrary-wallet History query status"
+)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum HistoryQueryStatus {
+    /// No query submitted yet.
+    #[default]
+    Idle,
+    /// Backfill query in flight for `queried_address`; stale points cleared/held separate.
+    Loading,
+    /// Query completed and bound to `completed_address`.
+    Loaded,
+    /// Query failed or address rejected.
+    Error {
+        /// Human-readable diagnostic message.
+        detail: String,
+    },
+}
+
 /// Historical Analytics coarse slice (`history_rev`, arbitrary-address `ADR-010`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistorySlice {
-    /// Queried arbitrary EVM address (`0x...`, synthetic in fixture mode).
+    /// Most recently submitted arbitrary EVM address (`0x...`, synthetic in fixture mode).
     pub queried_address: String,
+    /// Exact EVM address that the displayed `points` and returns actually belong to (`P1-10`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_address: Option<String>,
+    /// Current query lifecycle status.
+    #[serde(default)]
+    pub query_status: HistoryQueryStatus,
+    /// `true` iff the displayed series is offline fixture demo data (never live RPC data).
+    #[serde(default)]
+    pub is_fixture_data: bool,
     /// Requested lookback window in days (e.g., `90`).
     pub window_days: u16,
     /// Determinate backfill checkpoints completed.
@@ -1346,13 +1769,16 @@ pub struct HistorySlice {
     pub twr_display: String,
     /// Money-weighted return in integer bps (signed).
     pub mwr_bps: i64,
-    /// Pre-formatted MWR display string.
+    /// Pre-formatted MWR display string (explicit `+` / Unicode `−`).
     pub mwr_display: String,
     /// Pinned snapshot summary (`"base#54218400"`).
     pub snapshot_pin_label: String,
     /// Chronological dual-valuation points (with explicit `None` gap breaks for unpriced intervals).
     pub points: Vec<HistoryPointView>,
-    /// Whether deterministic RFC 4180 CSV/JSON export is unlocked (complete backfill).
+    /// Currently selected/scrubbed checkpoint index (`SelectHistoryPoint`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_point_index: Option<usize>,
+    /// Whether deterministic RFC 4180 CSV/JSON export is unlocked (complete backfill bound to `completed_address`).
     pub export_ready: bool,
 }
 
@@ -1425,8 +1851,11 @@ pub struct SentinelAlertView {
     pub guard_selector: String,
     /// Observed timestamp (Unix ms).
     pub observed_at_unix_ms: u64,
-    /// `true` once acknowledged by the operator (silences wrist repeat haptic).
+    /// `true` once acknowledged by the operator (silences wrist repeat haptic, NEVER clears risk!).
     pub acknowledged: bool,
+    /// `true` ONLY once on-chain exit or verified Guardian resolution ended the threat (`P1-16`).
+    #[serde(default)]
+    pub resolved: bool,
     /// Optional local silence expiration timestamp (Unix ms).
     pub silenced_until_unix_ms: Option<u64>,
     /// Single plain-English 3:14 AM verdict sentence shown before bps or hashes.
@@ -1447,6 +1876,28 @@ pub struct SentinelAlertView {
 /// Alias matching concise `SentinelAlert` terminology in UI/FFI documentation.
 pub type SentinelAlert = SentinelAlertView;
 
+/// Confirmed remote pause delivery state preventing optimistic pause lies (`P0-08`, `P1-18`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed 4-state remote policy pause lifecycle"
+)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PolicyPauseState {
+    /// Automation policy is active.
+    #[default]
+    Active,
+    /// Pause request dispatched to guardian daemon; awaiting confirmed acknowledgment.
+    PendingConfirmation,
+    /// Pause confirmed by guardian daemon until `paused_until_unix_ms`.
+    PausedConfirmed,
+    /// Pause request failed or was rejected by the companion/guardian daemon.
+    Failed {
+        /// Plain-English failure reason.
+        reason: String,
+    },
+}
+
 /// Policy automation pause state tracked by the Sentinel Shield console.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyStatusView {
@@ -1457,8 +1908,11 @@ pub struct PolicyStatusView {
     pub position_id: Option<String>,
     /// Policy kind (`"protect"` or `"compound"`).
     pub kind: String,
-    /// `true` when paused via disarm-only `PolicyPauseCapability` or desktop pause action.
+    /// `true` ONLY when pause is confirmed active (`pause_state == PausedConfirmed` and unexpired).
     pub paused: bool,
+    /// Explicit confirmation lifecycle state (`Active`, `PendingConfirmation`, `PausedConfirmed`, `Failed`).
+    #[serde(default)]
+    pub pause_state: PolicyPauseState,
     /// Optional pause expiry timestamp (Unix ms).
     pub paused_until_unix_ms: Option<u64>,
 }
@@ -1466,7 +1920,7 @@ pub struct PolicyStatusView {
 /// `ExEx` Sentinel Shield coarse slice (`sentinel_rev`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SentinelSlice {
-    /// Highest active unacknowledged severity across watched chains.
+    /// Highest active **unresolved** severity across watched chains (`P1-16`).
     pub overall_severity: SentinelSeverity,
     /// Short summary sentence (`<= 64` chars, mirrored to Watch & Menu Bar).
     pub summary: String,
@@ -1482,6 +1936,24 @@ pub struct SentinelSlice {
     pub griefing_budget_cap_bps: u32,
     /// Count of active unacknowledged alerts.
     pub unacknowledged_count: u32,
+    /// Count of active unresolved action-required alerts (acknowledging NEVER decrements this, `P1-16`).
+    #[serde(default)]
+    pub unresolved_count: u32,
+    /// Last observed alert-pipeline heartbeat timestamp (Unix ms, `P1-17`).
+    #[serde(default)]
+    pub last_heartbeat_unix_ms: u64,
+    /// Authoritative evaluated pipeline heartbeat status (`599s`/`600s`/`86,400s`, `P1-17`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_status: Option<HeartbeatStatus>,
+    /// Batched calm morning summary of Guardian-handled overnight events (`P1-17`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overnight_summary: Option<OvernightSummary>,
+    /// Operator preference: wake on Guardian-handled saves (`ToggleWakeOnHandledGuardian`).
+    #[serde(default)]
+    pub wake_on_handled_guardian: bool,
+    /// Cumulative anti-nagging suppressed/folded event count (`P1-17`).
+    #[serde(default)]
+    pub suppressed_over_cap_count: u32,
 }
 
 // --- 8. SagaSlice ---
@@ -1523,6 +1995,10 @@ pub struct PairedDeviceView {
 }
 
 /// Tier-3 External-Wallet Signing Handoff & continuity coarse slice (`handoff_rev`).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "JSON wire slice projecting explicit retry/replace/dismiss/journal-commit capability flags across native shells"
+)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SigningHandoffSlice {
     /// Active unsigned signing intent being orchestrated, if any.
@@ -1532,9 +2008,12 @@ pub struct SigningHandoffSlice {
     /// Short 6-hex internal `plan_id` (`approval_digest`) tail used inside HPM.
     /// Note: external wallets do NOT compute BLAKE3 digests — show [`Self::wallet_verification`]!
     pub active_digest_short: Option<String>,
-    /// Full internal HPM `plan_id` (`approval_digest`), demoted alongside [`Self::wallet_verification`].
+    /// Full internal HPM `PlanId` (strictly distinct from `approval_digest` and external wallet hashes, `P3-05`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
+    /// Full internal HPM `approval_digest` (64-hex BLAKE3 certificate binding, distinct from `plan_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_digest: Option<String>,
     /// Authentic wallet-visible fields (`safeTxHash` / EOA `to`+`nonce`+`value`+`method` / EIP-712 / Passkey).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallet_verification: Option<WalletVerificationView>,
@@ -1552,12 +2031,34 @@ pub struct SigningHandoffSlice {
     pub status_message: String,
     /// Current intent lifecycle status when `active_intent` is `Some`.
     pub status: Option<SigningIntentStatus>,
+    /// Authoritative retry permission (`true` iff no active intent or `AbandonedSafeToRetry`, `P1-08`).
+    #[serde(default)]
+    pub can_retry: bool,
+    /// Authoritative same-nonce replacement permission (`P1-08`).
+    #[serde(default)]
+    pub can_replace: bool,
+    /// Authoritative sheet-dismissal permission (`false` while any unresolved intent blocks nonce, `P1-08`).
+    #[serde(default = "default_true")]
+    pub can_dismiss: bool,
+    /// Explicit plain-English reason why retry/dismiss is blocked (`P1-08`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_block_reason: Option<String>,
+    /// `true` ONLY after durable write-ahead journal persistence was acknowledged (`P0-05`).
+    #[serde(default)]
+    pub journal_committed: bool,
+    /// Count of unresolved intents restored from durable journal on boot (`P0-05`).
+    #[serde(default)]
+    pub pending_recovery_count: usize,
     /// Whether the handoff sheet is currently open.
     pub sheet_visibility: PanelVisibility,
     /// Last `HPM-LINK/1` pairing session / paired companion device state.
     pub link_session: Option<PairedDeviceView>,
     /// Count of recorded historical/resolved intents in memory.
     pub history_count: usize,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 // --- 10. ShellSlice ---
@@ -1620,6 +2121,18 @@ pub struct ShellSlice {
     pub motion_phase_bps: Option<u16>,
     /// `true` when running in deterministic offline fixture mode (`HPM_TEST_FIXTURE_MODE=1`).
     pub fixture_mode: bool,
+    /// Immutable core-owned operational provenance mode (`Live`, `OfflineUnconfigured`, `WatchOnly`, `DemoLocked`).
+    #[serde(default)]
+    pub operating_mode: OperatingMode,
+    /// Configured self-hosted `hpm-api` base URL when in [`OperatingMode::Live`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+    /// Server-synchronized Unix ms time anchor (`P0-07`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_anchor_server_ms: Option<u64>,
+    /// Monotonic clock reading (ms) corresponding to `clock_anchor_server_ms` (`P0-07`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_anchor_monotonic_ms: Option<u64>,
     /// Canonical single-glow arbitration target ID (at most 1 armed element globally).
     pub active_glow_target: Option<String>,
     /// Unread notification badge count.

@@ -14,6 +14,7 @@ use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinitio
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
 
+use crate::format::{abbreviate_hex_id, is_valid_canonical_b256_hex, is_valid_evm_address};
 use crate::model::ExternalSignerTransport;
 
 /// Fixed 32-byte zero-allocation EVM hash (`0x` + 64 lowercase hex in JSON), keeping
@@ -170,6 +171,172 @@ pub enum WalletVerificationView {
         /// Abbreviated WebAuthn challenge digest derived from `safeTxHash`.
         challenge_short: String,
     },
+}
+
+/// Single immutable verified unsigned execution artifact (`P0-03`, `INV-CLI-06`).
+///
+/// Every wallet verification prompt, clipboard unsigned JSON export, QR payload, and durable
+/// signing-journal entry MUST derive strictly from this verified artifact rather than shell-local
+/// defaults or certificate metadata. Contains zero private keys or custody material.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedUnsignedExecution {
+    /// Canonical `0x` + 64-hex `ExecutionId` binding exact lowered calldata.
+    pub execution_id: String,
+    /// Canonical `0x` + 64-hex `approval_digest` (internal HPM approval binding).
+    pub approval_digest: String,
+    /// Canonical `PlanId` (distinct from `approval_digest` and external wallet hashes).
+    pub plan_id: String,
+    /// Target EVM chain ID (`1`, `8453`, `10`, `42161`, ...).
+    pub chain_id: u64,
+    /// Position holder EVM address (`0x` + 40 hex, public only).
+    pub holder: String,
+    /// Submitter / Safe contract EVM address (`0x` + 40 hex, public only).
+    pub submitter: String,
+    /// Target contract EVM address (`0x` + 40 hex).
+    pub to: String,
+    /// Exact leased EOA or Safe transaction nonce.
+    pub nonce: u64,
+    /// Exact native value in wei (decimal string).
+    pub value_wei: String,
+    /// Human-readable native value display (e.g., `"0.0000 ETH"`).
+    pub value_display: String,
+    /// Approved gas limit ceiling.
+    pub gas_ceiling: u64,
+    /// Approved maximum total fee ceiling in wei (decimal string).
+    pub max_fee_ceiling_wei: String,
+    /// Exact `keccak256` (`0x` + 64 hex) of the lowered unsigned transaction calldata.
+    pub calldata_keccak: String,
+    /// Decoded human-readable method name (e.g., `"executeBatch"`, `"execTransaction"`).
+    pub method_label: String,
+    /// Operation label (`"Call"` or `"DelegateCall"`).
+    pub operation_label: String,
+    /// Optional authentic EIP-712 `safeTxHash` (`0x` + 64 hex) for Safe multi-sig wallets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_tx_hash: Option<String>,
+    /// Optional EIP-712 domain separator hash (`0x` + 64 hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eip712_domain_hash: Option<String>,
+    /// Optional EIP-712 struct/message hash (`0x` + 64 hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eip712_message_hash: Option<String>,
+    /// Optional WebAuthn relying party identifier for Passkey Safe co-signers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey_rp_id: Option<String>,
+    /// Canonical executable unsigned transaction JSON (EIP-1559 or Safe EIP-712; never cert JSON).
+    pub unsigned_payload_json: String,
+}
+
+impl VerifiedUnsignedExecution {
+    /// Returns `true` iff every mandatory identity, address, hash, and unsigned payload field is
+    /// structurally valid and non-empty.
+    #[must_use]
+    pub fn is_complete_and_valid(&self) -> bool {
+        if self.chain_id == 0
+            || self.gas_ceiling == 0
+            || self.plan_id.trim().is_empty()
+            || self.method_label.trim().is_empty()
+            || self.operation_label.trim().is_empty()
+            || self.unsigned_payload_json.trim().is_empty()
+            || self.max_fee_ceiling_wei.trim().is_empty()
+            || self.value_wei.trim().is_empty()
+        {
+            return false;
+        }
+        if !is_valid_canonical_b256_hex(&self.execution_id)
+            || !is_valid_canonical_b256_hex(&self.approval_digest)
+            || !is_valid_canonical_b256_hex(&self.calldata_keccak)
+        {
+            return false;
+        }
+        if !is_valid_evm_address(&self.holder)
+            || !is_valid_evm_address(&self.submitter)
+            || !is_valid_evm_address(&self.to)
+        {
+            return false;
+        }
+        if let Some(safe_hash) = self.safe_tx_hash.as_deref()
+            && !is_valid_canonical_b256_hex(safe_hash)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Projects the authentic wallet-visible verification fields directly from this verified
+    /// unsigned execution artifact (never substituting HPM's internal BLAKE3 `approval_digest`
+    /// for a Safe hash, passkey challenge, or EOA field!).
+    #[must_use]
+    pub fn derive_wallet_verification(
+        &self,
+        transport: ExternalSignerTransport,
+    ) -> Option<WalletVerificationView> {
+        if !self.is_complete_and_valid() {
+            return None;
+        }
+        if transport == ExternalSignerTransport::PasskeySafeCosigner {
+            let safe_hash = self.safe_tx_hash.as_deref()?;
+            let rp_id = self
+                .passkey_rp_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())?;
+            return Some(WalletVerificationView::Passkey {
+                rp_id: String::from(rp_id),
+                challenge_short: abbreviate_hex_id(safe_hash),
+            });
+        }
+        if let Some(safe_hash) = self.safe_tx_hash.as_deref() {
+            return Some(WalletVerificationView::Safe {
+                safe_tx_hash: String::from(safe_hash),
+                to_short: abbreviate_hex_id(&self.to),
+                nonce: self.nonce,
+                operation_label: String::from(self.operation_label.as_str()),
+            });
+        }
+        if let (Some(domain), Some(message)) = (
+            self.eip712_domain_hash.as_deref(),
+            self.eip712_message_hash.as_deref(),
+        ) && is_valid_canonical_b256_hex(domain)
+            && is_valid_canonical_b256_hex(message)
+        {
+            return Some(WalletVerificationView::Eip712 {
+                domain_hash: String::from(domain),
+                message_hash: String::from(message),
+            });
+        }
+        Some(WalletVerificationView::Eoa {
+            to_short: abbreviate_hex_id(&self.to),
+            nonce: self.nonce,
+            value_display: String::from(self.value_display.as_str()),
+            method_label: String::from(self.method_label.as_str()),
+        })
+    }
+
+    /// Creates an exact copy without calling `.clone()` (keeps `hpm-app-core` at 0 clones).
+    #[must_use]
+    pub fn duplicate(&self) -> Self {
+        Self {
+            execution_id: String::from(self.execution_id.as_str()),
+            approval_digest: String::from(self.approval_digest.as_str()),
+            plan_id: String::from(self.plan_id.as_str()),
+            chain_id: self.chain_id,
+            holder: String::from(self.holder.as_str()),
+            submitter: String::from(self.submitter.as_str()),
+            to: String::from(self.to.as_str()),
+            nonce: self.nonce,
+            value_wei: String::from(self.value_wei.as_str()),
+            value_display: String::from(self.value_display.as_str()),
+            gas_ceiling: self.gas_ceiling,
+            max_fee_ceiling_wei: String::from(self.max_fee_ceiling_wei.as_str()),
+            calldata_keccak: String::from(self.calldata_keccak.as_str()),
+            method_label: String::from(self.method_label.as_str()),
+            operation_label: String::from(self.operation_label.as_str()),
+            safe_tx_hash: self.safe_tx_hash.as_deref().map(String::from),
+            eip712_domain_hash: self.eip712_domain_hash.as_deref().map(String::from),
+            eip712_message_hash: self.eip712_message_hash.as_deref().map(String::from),
+            passkey_rp_id: self.passkey_rp_id.as_deref().map(String::from),
+            unsigned_payload_json: String::from(self.unsigned_payload_json.as_str()),
+        }
+    }
 }
 
 /// `redb` table storing serialized [`SigningIntentRecord`] rows keyed by `intent_id`.

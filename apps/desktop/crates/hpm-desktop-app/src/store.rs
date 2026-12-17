@@ -1294,6 +1294,7 @@ impl HpmDesktopApp {
             DesktopMessage::PausePolicy(policy_id) => {
                 self.dispatch_core(AppCommand::PauseAutomationPolicy {
                     policy_id,
+                    position_id: None,
                     pause_ttl_secs: 3_600,
                 });
             }

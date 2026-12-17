@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use hpm_app_core::{
     AppCommand, AppCore, ContrastMode, CvdMode, DynamicTypeSize, Locale, MotionMode,
-    TestHarnessConfig, ThemeMode, WATCH_SNAPSHOT_MAX_BYTES,
+    PauseCapabilityKey, PolicyPauseVerifier, TestHarnessConfig, ThemeMode,
+    WATCH_SNAPSHOT_MAX_BYTES,
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -136,7 +137,33 @@ impl HpmCoreHandle {
         Ok(Self::from_core(AppCore::from_env()))
     }
 
-    /// Constructs a deterministic Glacier Ledger demo/fixture core instance.
+    /// Constructs a production [`HpmCoreHandle`] bound to a live self-hosted `hpm-api` backend
+    /// (`OperatingMode::Live`, `fixture_mode = false`, zero synthetic demo state).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HpmFfiError::InvalidConfig`] if `config_json` is malformed or `api_base_url` is empty.
+    #[uniffi::constructor]
+    pub fn new_live(config_json: String, api_base_url: String) -> Result<Arc<Self>, HpmFfiError> {
+        let trimmed_url = api_base_url.trim();
+        if trimmed_url.is_empty() {
+            return Err(HpmFfiError::InvalidConfig {
+                detail: String::from("api_base_url must not be empty"),
+            });
+        }
+        let mut cfg = if config_json.trim().is_empty() || config_json.trim() == "{}" {
+            TestHarnessConfig::default()
+        } else {
+            parse_fixture_config(&config_json)?
+        };
+        cfg.fixture_mode = false;
+        Ok(Self::from_core(AppCore::with_live_backend(
+            cfg,
+            String::from(trimmed_url),
+        )))
+    }
+
+    /// Constructs a deterministic Glacier Ledger demo/fixture core instance (`OperatingMode::DemoLocked`).
     ///
     /// Accepts `""`, `"{}"`, a partial `TestHarnessConfig` JSON object (merged onto
     /// `TestHarnessConfig::fixture_default()`), or a full serialized `TestHarnessConfig`.
@@ -148,6 +175,27 @@ impl HpmCoreHandle {
     pub fn new_fixture_demo(config_json: String) -> Result<Arc<Self>, HpmFfiError> {
         let cfg = parse_fixture_config(&config_json)?;
         Ok(Self::from_core(AppCore::with_fixture_demo(cfg)))
+    }
+
+    /// Installs the 32-byte non-EVM HMAC session key used to authenticate Watch pause capabilities.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HpmFfiError::InvalidArgument`] if `key_bytes.len() != 32`.
+    pub fn configure_pause_verifier_key(&self, key_bytes: Vec<u8>) -> Result<(), HpmFfiError> {
+        let key_arr: [u8; 32] =
+            key_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| HpmFfiError::InvalidArgument {
+                    detail: format!(
+                        "pause verifier key must be 32 bytes, got {}",
+                        key_bytes.len()
+                    ),
+                })?;
+        let verifier = PolicyPauseVerifier::new(PauseCapabilityKey::from_bytes(key_arr));
+        self.core.lock().configure_pause_verifier(verifier);
+        Ok(())
     }
 
     /// Parses and dispatches a tagged `AppCommand` JSON payload (`{"cmd":"...", ...}`).
@@ -270,6 +318,17 @@ impl HpmCoreHandle {
     pub fn sign_gate_json(&self) -> Result<String, HpmFfiError> {
         let guard = self.core.lock();
         serde_json::to_string(guard.sign_gate()).map_err(|err| HpmFfiError::from_serde(&err))
+    }
+
+    /// Serializes the single authoritative `ExportAuthorization` predicate as compact JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HpmFfiError::Serialization`] on JSON encoding failure.
+    pub fn export_authorization_json(&self) -> Result<String, HpmFfiError> {
+        let guard = self.core.lock();
+        serde_json::to_string(&guard.snapshot().review.export_authorization)
+            .map_err(|err| HpmFfiError::from_serde(&err))
     }
 
     /// Runs synchronous `< 5 ms` offline HCL language analysis using the core's BLAKE3 cache

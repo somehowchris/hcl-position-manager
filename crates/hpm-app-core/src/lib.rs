@@ -14,14 +14,16 @@ pub mod test_hooks;
 pub mod watch;
 
 pub use engine::{
-    AppCommand, AppCore, AppEffect, DirtySlices, DispatchOutput, InitiateHandoffParams,
-    LinkPeerHandshakeParams, SimulationResultPayload,
+    AppCommand, AppCore, AppEffect, DirtySlices, DispatchOutput, HistoryPointInput,
+    HistoryQueryResultPayload, InitiateHandoffParams, LinkPeerHandshakeParams, LiveFleetRowInput,
+    LiveSnapshotPayload, MultisigProgressParams, RegisterLinkPeerParams, SimulationResultPayload,
 };
 pub use format::{
     AmountFormatSpec, DE_CH_GROUP_SEP, DEFAULT_MICROBAR_MIN_SLIVER_BPS, EN_US_GROUP_SEP,
     FormattedAmount, REDACTED_MASK, SignDisplay, StrataMicrobar, TruncateMode, UNICODE_MINUS,
-    abbreviate_hex_id, align_tabular_right, format_amount_i128, format_bps, format_grouped_u128,
-    format_health_factor_bps, format_ttl_clock, log_exit_gap_position_bps, redact_if_needed,
+    abbreviate_hex_id, align_tabular_right, canonical_approval_digest_tail, format_amount_i128,
+    format_bps, format_grouped_u128, format_health_factor_bps, format_ttl_clock,
+    is_valid_canonical_b256_hex, is_valid_evm_address, log_exit_gap_position_bps, redact_if_needed,
     short_approval_digest_tail,
 };
 pub use intel::{
@@ -37,15 +39,17 @@ pub use link::{
 pub use model::{
     BaseCurrency, BlockPinView, ChainFeedHealthView, ConfirmationGate, ConnectivityState,
     ContrastMode, CustodyMode, CvdMode, DemoScenario, DynamicTypeSize, EXPIRED_SIGN_LABEL,
-    ExternalSignerTransport, FleetRowView, FleetSlice, FleetSortBy, FrictionBreakdownView,
-    GuardCheckView, HazardItem, HistoryPointView, HistorySlice, LatencyClass, Locale,
-    MAX_GATE_PIN_AGE_SECS, OnboardingStage, PairedDeviceView, PanelVisibility, PolicyStatusView,
-    PrivacyMode, RailBundleView, RailEdgeView, RailMapSlice, RailNodeView, ReviewSlice, Route,
-    SAFFRON_TTL_WARNING_MS, SAFFRON_TTL_WARNING_SECS, SagaSlice, ScoreSlice, SentinelAlert,
-    SentinelAlertView, SentinelSeverity, SentinelSlice, ShellSlice, SignGateInput, SignGateState,
-    SigningHandoffSlice, SimulationCertificateMeta, SimulationStatus, SliceRevisions, StatusTone,
-    StrataNodeView, StrataSlice, ThemeMode, TtlBand, VerdictKind, ViewModelSnapshot, WhoMustAct,
-    derive_verdict, evaluate_sign_gate,
+    ExportAuthInput, ExportAuthorization, ExternalSignerTransport, FleetRowView, FleetSlice,
+    FleetSortBy, FrictionBreakdownView, GuardCheckView, HazardItem, HistoryPointView,
+    HistoryQueryStatus, HistorySlice, JointValuationView, LatencyClass, Locale,
+    MAX_GATE_PIN_AGE_SECS, OnboardingStage, OperatingMode, PairedDeviceView, PanelVisibility,
+    PolicyPauseState, PolicyStatusView, PrivacyMode, RailBundleView, RailEdgeView, RailMapSlice,
+    RailNodeView, ReviewOrigin, ReviewSlice, Route, SAFFRON_TTL_WARNING_MS,
+    SAFFRON_TTL_WARNING_SECS, SagaSlice, ScoreSlice, SentinelAlert, SentinelAlertView,
+    SentinelSeverity, SentinelSlice, ShellSlice, SignGateInput, SignGateState, SigningHandoffSlice,
+    SimulationCertificateMeta, SimulationStatus, SliceRevisions, StatusTone, StrataNodeView,
+    StrataSlice, ThemeMode, TtlBand, VerdictKind, ViewModelSnapshot, WhoMustAct, derive_verdict,
+    evaluate_export_authorization, evaluate_sign_gate,
 };
 pub use notify::{
     ACK_SYNC_TARGET_MS, AUTO_QUIET_DISMISS_THRESHOLD, AUTO_QUIET_DISMISS_WINDOW_MS,
@@ -73,7 +77,7 @@ pub use notify::{
 pub use saga::{
     ACTIVITY_KIT_SELF_PARK_SECS, BridgeSagaRecord, BridgeSagaState, LiveActivityHorizon,
     MULTI_DAY_HORIZON_SECS, OP_STACK_CHALLENGE_WINDOW_SECS, OpStackTransitionError,
-    OpStackWithdrawalPhase, SagaError, Wave1Approval, Wave1ResimReceipt,
+    OpStackWithdrawalPhase, SagaError, Wave1Approval, Wave1ApprovalEligibility, Wave1ResimReceipt,
     classify_live_activity_horizon, summarize_usdc_saga_balances,
 };
 #[cfg(feature = "local-journal")]
@@ -81,8 +85,8 @@ pub use signing_journal::SigningIntentJournal;
 pub use signing_journal::{
     AccountNonceObservation, B256, CoSignerBrief, JournalError, NonceObservation,
     ObservedOnChainTx, ReconciliationOutcome, SafeExecutionLog, SignerSignatureChip,
-    SigningIntentRecord, SigningIntentStatus, WalletFeedback, WalletVerificationView,
-    apply_reconciliation_outcome, reconcile_nonce_observation,
+    SigningIntentRecord, SigningIntentStatus, VerifiedUnsignedExecution, WalletFeedback,
+    WalletVerificationView, apply_reconciliation_outcome, reconcile_nonce_observation,
 };
 pub use test_hooks::{
     ALL_TEST_ENV_VARS, CANONICAL_A11Y_SURFACES, DEFAULT_FROZEN_CLOCK_MS, MotionMode,

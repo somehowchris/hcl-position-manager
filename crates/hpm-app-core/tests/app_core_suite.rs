@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use hpm_app_core::fixtures::{
-    DEMO_BASE_BLOCK_HASH, DEMO_CLEAN_APPROVAL_DIGEST, DEMO_CLEAN_EXECUTION_ID, DEMO_HOLDER_ADDRESS,
-    DEMO_SUBMITTER_ADDRESS, SAMPLE_HCL_STRATEGY,
+    DEMO_BASE_BLOCK_HASH, DEMO_CLEAN_APPROVAL_DIGEST, DEMO_CLEAN_EXECUTION_ID, DEMO_CLEAN_PLAN_ID,
+    DEMO_HOLDER_ADDRESS, DEMO_SAFE_TX_HASH, DEMO_SUBMITTER_ADDRESS, SAMPLE_HCL_STRATEGY,
+    demo_unsigned_execution,
 };
 use hpm_app_core::{
     ALL_TEST_ENV_VARS, AccountNonceObservation, AmountFormatSpec, AppCommand, AppCore, AppEffect,
@@ -18,20 +19,20 @@ use hpm_app_core::{
     InitiateHandoffParams, JournalError, LinkError, LinkPeerHandshakeParams, LinkSharedKey, Locale,
     MAX_GATE_PIN_AGE_SECS, MotionMode, NonceObservation, NotificationCandidate,
     NotificationDecision, NotificationRateLimiter, NotificationTier, NotifyError,
-    ObservedOnChainTx, PairingSession, PairingSessionState, PairingStartParams, PanelVisibility,
-    PauseCapabilityKey, PauseCapabilityScope, PolicyPauseCapability, PolicyPauseVerifier,
-    PrivacyMode, PushTopicKind, QuietHoursState, REDACTED_MASK, ROLLING_HOUR_MS,
-    ReconciliationOutcome, Route, SafeExecutionLog, SagaError, SentinelSeverity, SignDisplay,
-    SignGateInput, SignGateState, SigningHandoffPayload, SigningIntentJournal, SigningIntentRecord,
-    SigningIntentStatus, SimulationCertificateMeta, SimulationResultPayload, SimulationStatus,
-    StatusTone, TestHarnessConfig, ThemeMode, TimeSensitiveBreakFocus, TruncateMode, TtlBand,
-    UNICODE_MINUS, VerdictKind, WATCH_SNAPSHOT_MAX_BYTES, WalletFeedback, WatchActionIntent,
-    WatchAlertSummary, WatchError, WatchSnapshotV1, Wave1Approval, Wave1ResimReceipt,
-    ZeroPiiPushEnvelope, abbreviate_hex_id, align_tabular_right, analyze_hcl_offline,
-    block_keyword_completions, build_a11y_id, contains_currency_amount, contains_evm_address,
-    derive_visual_sas, evaluate_sign_gate, format_amount_i128, format_bps, format_grouped_u128,
-    format_health_factor_bps, format_ttl_clock, is_valid_a11y_id, open_envelope,
-    parse_unit_interval_to_bps, seal_envelope, short_approval_digest_tail,
+    ObservedOnChainTx, OperatingMode, PairingSession, PairingSessionState, PairingStartParams,
+    PanelVisibility, PauseCapabilityKey, PauseCapabilityScope, PolicyPauseCapability,
+    PolicyPauseVerifier, PrivacyMode, PushTopicKind, QuietHoursState, REDACTED_MASK,
+    ROLLING_HOUR_MS, ReconciliationOutcome, Route, SafeExecutionLog, SagaError, SentinelSeverity,
+    SignDisplay, SignGateInput, SignGateState, SigningHandoffPayload, SigningIntentJournal,
+    SigningIntentRecord, SigningIntentStatus, SimulationCertificateMeta, SimulationResultPayload,
+    SimulationStatus, StatusTone, TestHarnessConfig, ThemeMode, TimeSensitiveBreakFocus,
+    TruncateMode, TtlBand, UNICODE_MINUS, VerdictKind, WATCH_SNAPSHOT_MAX_BYTES, WalletFeedback,
+    WatchActionIntent, WatchAlertSummary, WatchError, WatchSnapshotV1, Wave1Approval,
+    Wave1ResimReceipt, ZeroPiiPushEnvelope, abbreviate_hex_id, align_tabular_right,
+    analyze_hcl_offline, block_keyword_completions, build_a11y_id, contains_currency_amount,
+    contains_evm_address, derive_visual_sas, evaluate_sign_gate, format_amount_i128, format_bps,
+    format_grouped_u128, format_health_factor_bps, format_ttl_clock, is_valid_a11y_id,
+    open_envelope, parse_unit_interval_to_bps, seal_envelope, short_approval_digest_tail,
     validate_zero_pii_envelope, validate_zero_pii_json, verify_envelope_and_digest,
 };
 use hpm_domain::DiagCode;
@@ -46,6 +47,8 @@ fn sample_cert(now_ms: u64, ttl_ms: u64, pin_age_ms: u64) -> SimulationCertifica
         block_hash: String::from(DEMO_BASE_BLOCK_HASH),
         block_observed_at_unix_ms: now_ms.saturating_sub(pin_age_ms),
         guard_verified: true,
+        source_blake3_hex: None,
+        unsigned_execution: Some(demo_unsigned_execution()),
     }
 }
 
@@ -106,9 +109,14 @@ fn fresh_saga(now_ms: u64) -> BridgeSagaRecord {
         wave1_tx_hash: None,
         eta_p50_secs: 30,
         eta_p95_secs: 45,
+        started_at_unix_ms: now_ms,
         updated_at_unix_ms: now_ms,
         status_note: String::from("Wave 0 submitted on Ethereum."),
         op_stack_phase: None,
+        op_stack_proven_at_unix_ms: None,
+        op_stack_initiate_tx_hash: None,
+        op_stack_prove_tx_hash: None,
+        op_stack_finalize_tx_hash: None,
     }
 }
 
@@ -128,11 +136,13 @@ fn sign_gate_covers_all_six_states_and_exact_ttl_boundaries() {
     let cert_nominal = sample_cert(now, 20_001, 4_000);
     let gate_nom = evaluate_sign_gate(&SignGateInput {
         now_unix_ms: now,
+        operating_mode: OperatingMode::Live,
         connectivity: ConnectivityState::Online,
         simulation_status: SimulationStatus::Certified,
         certificate: Some(&cert_nominal),
         hazards: &[],
         max_pin_age_secs: MAX_GATE_PIN_AGE_SECS,
+        current_source_blake3_hex: None,
     });
     assert!(gate_nom.is_ready(), "20.001s remaining should be Ready");
     assert_eq!(gate_nom.ttl_band(), Some(TtlBand::Nominal));
@@ -143,11 +153,13 @@ fn sign_gate_covers_all_six_states_and_exact_ttl_boundaries() {
         let cert_caution = sample_cert(now, rem_ms, 4_000);
         let gate_c = evaluate_sign_gate(&SignGateInput {
             now_unix_ms: now,
+            operating_mode: OperatingMode::Live,
             connectivity: ConnectivityState::Online,
             simulation_status: SimulationStatus::Certified,
             certificate: Some(&cert_caution),
             hazards: &[],
             max_pin_age_secs: MAX_GATE_PIN_AGE_SECS,
+            current_source_blake3_hex: None,
         });
         assert!(gate_c.is_ready(), "rem_ms={rem_ms} should still be Ready");
         assert_eq!(
@@ -162,11 +174,13 @@ fn sign_gate_covers_all_six_states_and_exact_ttl_boundaries() {
     let cert_exp = sample_cert(now, 0, 4_000);
     let gate_exp = evaluate_sign_gate(&SignGateInput {
         now_unix_ms: now,
+        operating_mode: OperatingMode::Live,
         connectivity: ConnectivityState::Online,
         simulation_status: SimulationStatus::Certified,
         certificate: Some(&cert_exp),
         hazards: &[],
         max_pin_age_secs: MAX_GATE_PIN_AGE_SECS,
+        current_source_blake3_hex: None,
     });
     assert!(!gate_exp.is_ready());
     assert_eq!(gate_exp.tone(), StatusTone::Garnet);
@@ -180,11 +194,13 @@ fn sign_gate_covers_all_six_states_and_exact_ttl_boundaries() {
     let cert_stale = sample_cert(now, 60_000, 121_000);
     let gate_stale = evaluate_sign_gate(&SignGateInput {
         now_unix_ms: now,
+        operating_mode: OperatingMode::Live,
         connectivity: ConnectivityState::Online,
         simulation_status: SimulationStatus::Certified,
         certificate: Some(&cert_stale),
         hazards: &[],
         max_pin_age_secs: MAX_GATE_PIN_AGE_SECS,
+        current_source_blake3_hex: None,
     });
     assert!(matches!(
         gate_stale,
@@ -198,11 +214,13 @@ fn sign_gate_covers_all_six_states_and_exact_ttl_boundaries() {
     // Offline503 also locks fail-closed to StaleBlockPin with explicit recovery hint.
     let gate_offline = evaluate_sign_gate(&SignGateInput {
         now_unix_ms: now,
+        operating_mode: OperatingMode::Live,
         connectivity: ConnectivityState::Offline503,
         simulation_status: SimulationStatus::Certified,
         certificate: Some(&cert_nominal),
         hazards: &[],
         max_pin_age_secs: MAX_GATE_PIN_AGE_SECS,
+        current_source_blake3_hex: None,
     });
     assert!(!gate_offline.is_ready());
     assert!(
@@ -215,11 +233,13 @@ fn sign_gate_covers_all_six_states_and_exact_ttl_boundaries() {
     // MissingCertificate.
     let gate_missing = evaluate_sign_gate(&SignGateInput {
         now_unix_ms: now,
+        operating_mode: OperatingMode::Live,
         connectivity: ConnectivityState::Online,
         simulation_status: SimulationStatus::Idle,
         certificate: None,
         hazards: &[],
         max_pin_age_secs: MAX_GATE_PIN_AGE_SECS,
+        current_source_blake3_hex: None,
     });
     assert!(matches!(
         gate_missing,
@@ -229,11 +249,13 @@ fn sign_gate_covers_all_six_states_and_exact_ttl_boundaries() {
     // SimulationPending.
     let gate_pending = evaluate_sign_gate(&SignGateInput {
         now_unix_ms: now,
+        operating_mode: OperatingMode::Live,
         connectivity: ConnectivityState::Online,
         simulation_status: SimulationStatus::Pending,
         certificate: Some(&cert_nominal),
         hazards: &[],
         max_pin_age_secs: MAX_GATE_PIN_AGE_SECS,
+        current_source_blake3_hex: None,
     });
     assert!(matches!(
         gate_pending,
@@ -249,11 +271,13 @@ fn sign_gate_covers_all_six_states_and_exact_ttl_boundaries() {
     };
     let gate_hazard = evaluate_sign_gate(&SignGateInput {
         now_unix_ms: now,
+        operating_mode: OperatingMode::Live,
         connectivity: ConnectivityState::Online,
         simulation_status: SimulationStatus::Certified,
         certificate: Some(&cert_nominal),
         hazards: &[hazard],
         max_pin_age_secs: MAX_GATE_PIN_AGE_SECS,
+        current_source_blake3_hex: None,
     });
     assert!(!gate_hazard.is_ready());
     assert_eq!(gate_hazard.tone(), StatusTone::Garnet);
@@ -1264,34 +1288,79 @@ fn app_core_isolates_dirty_slices_and_orchestrates_handoff_and_scenarios() {
     );
     let _ = core.dispatch(AppCommand::TogglePrivacyMode);
 
-    // Tier-3 signing handoff emits `PersistSigningIntent` BEFORE `LaunchExternalWalletHandoff`!
-    let handoff_out = core.dispatch(AppCommand::InitiateSigningHandoff(Box::new(
+    // DemoLocked categorically refuses outbound signing handoff (`P0-01`)!
+    let demo_refused = core.dispatch(AppCommand::InitiateSigningHandoff(Box::new(
         InitiateHandoffParams {
             transport: ExternalSignerTransport::WalletConnectV2,
             wallet_name: String::from("Safe Mobile"),
             nonce: 42,
-            safe_tx_hash: Some(String::from("0xabcd")),
-            expected_calldata_keccak: String::from("0x1234"),
+            safe_tx_hash: Some(String::from(DEMO_SAFE_TX_HASH)),
+            expected_calldata_keccak: String::from(DEMO_BASE_BLOCK_HASH),
+            max_fee_ceiling_wei: String::from("1000000000000000"),
+            gas_ceiling: 300_000,
+        },
+    )));
+    assert_eq!(demo_refused.effects, Vec::<AppEffect>::new());
+    assert!(core.snapshot().signing_handoff.active_intent.is_none());
+    assert!(
+        !core
+            .snapshot()
+            .review
+            .export_authorization
+            .can_launch_wallet
+    );
+
+    // Tier-3 live signing handoff uses strict two-phase write-ahead persistence (`P0-05`):
+    // `InitiateSigningHandoff` emits ONLY `PersistSigningIntent`; `SigningIntentPersisted`
+    // then unlocks `LaunchExternalWalletHandoff`!
+    let mut live_core = AppCore::with_live_backend(
+        TestHarnessConfig::default(),
+        String::from("http://127.0.0.1:8080"),
+    );
+    let live_sim_seq = request_sim_seq(&mut live_core).expect("live sim seq");
+    let _ = live_core.dispatch(AppCommand::SimulationCompleted(Box::new(
+        SimulationResultPayload {
+            request_seq: live_sim_seq,
+            certificate: Some(sample_cert(now, 120_000, 4_000)),
+            guard_checks: Vec::new(),
+            hazards: Vec::new(),
+            firn_mark_raw: 1_000_000,
+            ice_realizable_raw: 999_000,
+            joint_realizable_raw: None,
+            gap_bps: 10,
+            gas_cost_raw: 500,
+            protocol_exit_fees_raw: 500,
+            slippage_raw: 0,
+            unexplained_leak_raw: 0,
+        },
+    )));
+    let handoff_out = live_core.dispatch(AppCommand::InitiateSigningHandoff(Box::new(
+        InitiateHandoffParams {
+            transport: ExternalSignerTransport::WalletConnectV2,
+            wallet_name: String::from("Safe Mobile"),
+            nonce: 42,
+            safe_tx_hash: Some(String::from(DEMO_SAFE_TX_HASH)),
+            expected_calldata_keccak: String::from(DEMO_BASE_BLOCK_HASH),
             max_fee_ceiling_wei: String::from("1000000000000000"),
             gas_ceiling: 300_000,
         },
     )));
     assert!(handoff_out.dirty.contains(DirtySlices::SIGNING_HANDOFF));
-    let persist_pos = handoff_out
-        .effects
-        .iter()
-        .position(|e| matches!(e, AppEffect::PersistSigningIntent(_)))
-        .expect("PersistSigningIntent effect");
-    let launch_pos = handoff_out
-        .effects
-        .iter()
-        .position(|e| matches!(e, AppEffect::LaunchExternalWalletHandoff { .. }))
-        .expect("LaunchExternalWalletHandoff effect");
     assert!(
-        persist_pos < launch_pos,
-        "write-ahead journal persistence MUST strictly precede external wallet launch (NAT-004)"
+        handoff_out
+            .effects
+            .iter()
+            .any(|e| matches!(e, AppEffect::PersistSigningIntent(_))),
+        "InitiateSigningHandoff must emit PersistSigningIntent"
     );
-    let intent_id = core
+    assert!(
+        !handoff_out
+            .effects
+            .iter()
+            .any(|e| matches!(e, AppEffect::LaunchExternalWalletHandoff { .. })),
+        "external wallet launch MUST NOT fire before durable journal commit (P0-05)"
+    );
+    let intent_id = live_core
         .snapshot()
         .signing_handoff
         .active_intent
@@ -1299,30 +1368,46 @@ fn app_core_isolates_dirty_slices_and_orchestrates_handoff_and_scenarios() {
         .expect("active intent")
         .intent_id
         .clone();
+    let persist_ack = live_core.dispatch(AppCommand::SigningIntentPersisted {
+        intent_id: intent_id.clone(),
+    });
+    assert!(
+        persist_ack
+            .effects
+            .iter()
+            .any(|e| matches!(e, AppEffect::LaunchExternalWalletHandoff { .. })),
+        "SigningIntentPersisted must unlock LaunchExternalWalletHandoff"
+    );
 
     // Ticking forward to T+102s (18s remaining) triggers Saffron TTL warning on BOTH Review & Handoff!
-    let tick_saffron = core.dispatch(AppCommand::Tick {
+    let tick_saffron = live_core.dispatch(AppCommand::Tick {
         now_unix_ms: now + 102_000,
     });
     assert!(tick_saffron.dirty.contains(DirtySlices::REVIEW));
-    assert_eq!(core.sign_gate().ttl_band(), Some(TtlBand::Caution));
-    assert_eq!(core.snapshot().signing_handoff.tone, StatusTone::Saffron);
+    assert_eq!(live_core.sign_gate().ttl_band(), Some(TtlBand::Caution));
+    assert_eq!(
+        live_core.snapshot().signing_handoff.tone,
+        StatusTone::Saffron
+    );
 
     // Ticking to T+120s (0s remaining) triggers Garnet expiry `"Expired — Do not sign"`.
-    let _ = core.dispatch(AppCommand::Tick {
+    let _ = live_core.dispatch(AppCommand::Tick {
         now_unix_ms: now + 120_000,
     });
-    assert_eq!(core.sign_gate().primary_label(), EXPIRED_SIGN_LABEL);
-    assert_eq!(core.snapshot().signing_handoff.tone, StatusTone::Garnet);
+    assert_eq!(live_core.sign_gate().primary_label(), EXPIRED_SIGN_LABEL);
+    assert_eq!(
+        live_core.snapshot().signing_handoff.tone,
+        StatusTone::Garnet
+    );
 
     // Attempting to cancel unverified handoff MUST fail closed while unverified!
-    let _ = core.dispatch(AppCommand::CancelSigningHandoff {
+    let _ = live_core.dispatch(AppCommand::CancelSigningHandoff {
         intent_id: intent_id.clone(),
     });
-    assert!(core.snapshot().signing_handoff.active_intent.is_some());
+    assert!(live_core.snapshot().signing_handoff.active_intent.is_some());
 
     // Reconcile Safe ExecutionSuccess -> BroadcastConfirmed -> now dismissing sheet succeeds.
-    let _ = core.dispatch(AppCommand::ReconcileSigningIntent {
+    let _ = live_core.dispatch(AppCommand::ReconcileSigningIntent {
         intent_id: intent_id.clone(),
         observation: Box::new(NonceObservation {
             now_unix_ms: now + 121_000,
@@ -1336,11 +1421,11 @@ fn app_core_isolates_dirty_slices_and_orchestrates_handoff_and_scenarios() {
         }),
     });
     assert_eq!(
-        core.snapshot().signing_handoff.status,
+        live_core.snapshot().signing_handoff.status,
         Some(SigningIntentStatus::BroadcastConfirmed)
     );
-    let _ = core.dispatch(AppCommand::CancelSigningHandoff { intent_id });
-    assert!(core.snapshot().signing_handoff.active_intent.is_none());
+    let _ = live_core.dispatch(AppCommand::CancelSigningHandoff { intent_id });
+    assert!(live_core.snapshot().signing_handoff.active_intent.is_none());
 
     // Load GarnetHazard demo scenario -> VerdictKind::HazardSlab & handoff refused fail-closed!
     let _ = core.dispatch(AppCommand::LoadDemoScenario {
@@ -1401,7 +1486,8 @@ fn app_core_isolates_dirty_slices_and_orchestrates_handoff_and_scenarios() {
         SignGateState::SimulationPending { .. }
     ));
 
-    // Sentinel acknowledge & Watch zero-custody action dispatch.
+    // Sentinel acknowledge stops wrist haptics but NEVER clears unresolved risk (`P1-16`);
+    // only verified resolution clears overall_severity to Nominal!
     let _ = core.dispatch(AppCommand::DispatchWatchAction(Box::new(
         WatchActionIntent::AcknowledgeSentinelEvent {
             event_id: String::from("sent_base_001"),
@@ -1411,6 +1497,17 @@ fn app_core_isolates_dirty_slices_and_orchestrates_handoff_and_scenarios() {
         event_id: String::from("sent_op_002"),
         duration_secs: 3_600,
     });
+    assert_eq!(core.snapshot().sentinel.unresolved_count, 1);
+    assert_eq!(
+        core.snapshot().sentinel.overall_severity,
+        SentinelSeverity::High
+    );
+    let _ = core.dispatch(AppCommand::ResolveSentinelAlert {
+        event_id: String::from("sent_base_001"),
+        resolution_tx_hash: Some(String::from(DEMO_CLEAN_EXECUTION_ID)),
+        note: String::from("Emergency unwind confirmed on Base"),
+    });
+    assert_eq!(core.snapshot().sentinel.unresolved_count, 0);
     assert_eq!(
         core.snapshot().sentinel.overall_severity,
         SentinelSeverity::Nominal
@@ -1723,6 +1820,10 @@ fn watch_relevance_ladder_and_binary_validation() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers SAS mismatch, expiry, and full two-phase live HPM-LINK/1 cross-device handoff"
+)]
 fn hpm_link_sas_mismatch_expiry_and_cross_device_handoff() {
     let now = DEFAULT_FROZEN_CLOCK_MS;
     assert_eq!(
@@ -1771,8 +1872,16 @@ fn hpm_link_sas_mismatch_expiry_and_cross_device_handoff() {
     assert_eq!(exp_err.code_str(), "E8101");
     assert_eq!(exp_sess.state, PairingSessionState::Revoked);
 
-    // CrossDeviceHpmLink handoff via AppCore emits SendLinkHandoff with seq = 1.
-    let mut core = AppCore::with_fixture_demo(TestHarnessConfig::fixture_default());
+    // CrossDeviceHpmLink handoff via Live AppCore emits PersistSigningIntent first,
+    // then SendLinkHandoff with seq = 1 after SigningIntentPersisted!
+    let mut core = AppCore::with_live_backend(
+        TestHarnessConfig::default(),
+        String::from("http://127.0.0.1:8080"),
+    );
+    let sim_seq = request_sim_seq(&mut core).expect("live sim seq");
+    let _ = core.dispatch(AppCommand::SimulationCompleted(clean_sim_payload(
+        sim_seq, now,
+    )));
     let _ = core.dispatch(AppCommand::StartLinkPairing(Box::new(PairingStartParams {
         session_id: String::from("s_live"),
         local_device_id: String::from("d_live"),
@@ -1794,17 +1903,32 @@ fn hpm_link_sas_mismatch_expiry_and_cross_device_handoff() {
     )));
     let sas = derive_visual_sas(&[7u8; 32], &[9u8; 32], &[8u8; 16]);
     let _ = core.dispatch(AppCommand::ConfirmLinkSas { sas_code: sas });
-    let out = core.dispatch(AppCommand::InitiateSigningHandoff(Box::new(
+    let init_out = core.dispatch(AppCommand::InitiateSigningHandoff(Box::new(
         InitiateHandoffParams {
             transport: ExternalSignerTransport::CrossDeviceHpmLink,
             wallet_name: String::from("Rabby Mobile"),
             nonce: 99,
             safe_tx_hash: None,
-            expected_calldata_keccak: String::from("0xabcd"),
+            expected_calldata_keccak: String::from(DEMO_BASE_BLOCK_HASH),
             max_fee_ceiling_wei: String::from("1000"),
             gas_ceiling: 210_000,
         },
     )));
+    assert!(
+        init_out
+            .effects
+            .iter()
+            .any(|e| matches!(e, AppEffect::PersistSigningIntent(_)))
+    );
+    let intent_id = core
+        .snapshot()
+        .signing_handoff
+        .active_intent
+        .as_ref()
+        .expect("active link intent")
+        .intent_id
+        .clone();
+    let out = core.dispatch(AppCommand::SigningIntentPersisted { intent_id });
     assert!(out.effects.iter().any(|e| matches!(
         e,
         AppEffect::SendLinkHandoff {
@@ -1817,23 +1941,31 @@ fn hpm_link_sas_mismatch_expiry_and_cross_device_handoff() {
 
 #[test]
 fn all_six_demo_scenarios_and_large_eth_formatting() {
+    // DemoLocked categorically locks outbound signing in EVERY demo scenario (`P0-01`)!
     let mut core = AppCore::with_fixture_demo(TestHarnessConfig::fixture_default());
     let expectations = [
-        (DemoScenario::CleanReview, VerdictKind::Clean, true),
-        (DemoScenario::GarnetHazard, VerdictKind::HazardSlab, false),
-        (DemoScenario::SaffronTtlWarning, VerdictKind::Caution, true),
-        (
-            DemoScenario::ExpiredCertificate,
-            VerdictKind::Expired,
-            false,
-        ),
-        (DemoScenario::StaleBlockPin, VerdictKind::Stale, false),
-        (DemoScenario::OfflineReadOnly, VerdictKind::Stale, false),
+        (DemoScenario::CleanReview, VerdictKind::Clean),
+        (DemoScenario::GarnetHazard, VerdictKind::HazardSlab),
+        (DemoScenario::SaffronTtlWarning, VerdictKind::Caution),
+        (DemoScenario::ExpiredCertificate, VerdictKind::Expired),
+        (DemoScenario::StaleBlockPin, VerdictKind::Stale),
+        (DemoScenario::OfflineReadOnly, VerdictKind::Stale),
     ];
-    for (scenario, expected_verdict, expected_ready) in expectations {
+    for (scenario, expected_verdict) in expectations {
         let _ = core.dispatch(AppCommand::LoadDemoScenario { scenario });
         assert_eq!(core.snapshot().review.verdict, expected_verdict);
-        assert_eq!(core.sign_gate().is_ready(), expected_ready);
+        assert!(
+            !core.sign_gate().is_ready(),
+            "DemoLocked must never produce SignGateState::Ready for {scenario:?}"
+        );
+        assert!(
+            !core
+                .snapshot()
+                .review
+                .export_authorization
+                .can_launch_wallet,
+            "DemoLocked must never authorize wallet launch for {scenario:?}"
+        );
     }
 
     // 18-decimal ETH formatting on large u128-scale integer (zero float overflow).
@@ -2648,13 +2780,20 @@ fn multisig_collecting_signatures_ambiguous_states_and_wallet_verification() {
         chip
     );
 
-    let mut core = AppCore::with_fixture_demo(TestHarnessConfig::fixture_default());
+    let mut core = AppCore::with_live_backend(
+        TestHarnessConfig::default(),
+        String::from("http://127.0.0.1:8080"),
+    );
+    let sim_seq = request_sim_seq(&mut core).expect("sim_seq");
+    let _ = core.dispatch(AppCommand::SimulationCompleted(clean_sim_payload(
+        sim_seq, now,
+    )));
     let _ = core.dispatch(AppCommand::InitiateSigningHandoff(Box::new(
         InitiateHandoffParams {
             transport: ExternalSignerTransport::WalletConnectV2,
             wallet_name: String::from("Safe Mobile"),
             nonce: 42,
-            safe_tx_hash: Some(String::from(DEMO_CLEAN_EXECUTION_ID)),
+            safe_tx_hash: Some(String::from(DEMO_SAFE_TX_HASH)),
             expected_calldata_keccak: String::from(DEMO_BASE_BLOCK_HASH),
             max_fee_ceiling_wei: String::from("5000000000000000"),
             gas_ceiling: 400_000,
@@ -2662,11 +2801,15 @@ fn multisig_collecting_signatures_ambiguous_states_and_wallet_verification() {
     )));
     assert_eq!(
         core.snapshot().signing_handoff.plan_id.as_deref(),
+        Some(DEMO_CLEAN_PLAN_ID)
+    );
+    assert_eq!(
+        core.snapshot().signing_handoff.approval_digest.as_deref(),
         Some(DEMO_CLEAN_APPROVAL_DIGEST)
     );
     assert!(matches!(
         core.snapshot().signing_handoff.wallet_verification,
-        Some(WalletVerificationView::Safe { nonce: 42, .. })
+        Some(WalletVerificationView::Safe { nonce: 84, .. })
     ));
 }
 
@@ -2927,8 +3070,16 @@ fn clean_sim_payload(request_seq: u64, now: u64) -> Box<SimulationResultPayload>
 
 #[test]
 fn simulation_responses_rejected_unless_request_is_still_active() {
-    let mut core = AppCore::with_fixture_demo(TestHarnessConfig::fixture_default());
+    let mut core = AppCore::with_live_backend(
+        TestHarnessConfig::default(),
+        String::from("http://127.0.0.1:8080"),
+    );
     let now = core.snapshot().shell.now_unix_ms;
+    let init_seq = request_sim_seq(&mut core).expect("init_seq");
+    let _ = core.dispatch(AppCommand::SimulationCompleted(clean_sim_payload(
+        init_seq, now,
+    )));
+    assert!(core.sign_gate().is_ready());
 
     // 1. Unsolicited failure when active_sim_seq == None is rejected.
     let initial_rev = core.revision();

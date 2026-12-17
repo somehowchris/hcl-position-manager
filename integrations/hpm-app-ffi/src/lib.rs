@@ -18,9 +18,9 @@ pub use error::HpmFfiError;
 pub use helpers::{
     analyze_hcl_standalone_json, classify_saga_horizon_json, derive_hpm_link_sas,
     encode_watch_snapshot_v1_strict, evaluate_pipeline_heartbeat_json, ffi_abi_version,
-    journal_open, log_exit_gap_position_bps, overnight_summary_json, seal_hpm_link_envelope,
-    validate_zero_pii_push_json, verify_hpm_link_envelope, verify_hpm_link_envelope_with_aad,
-    watch_snapshot_max_bytes,
+    format_monetary_amount_json, journal_open, log_exit_gap_position_bps, overnight_summary_json,
+    seal_hpm_link_envelope, validate_evm_address, validate_zero_pii_push_json,
+    verify_hpm_link_envelope, verify_hpm_link_envelope_with_aad, watch_snapshot_max_bytes,
 };
 pub use journal_handle::HpmJournalHandle;
 pub use types::{FfiDispatchResult, FfiReconciliationResult, FfiRevisionEvent, RevisionListener};

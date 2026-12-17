@@ -343,6 +343,9 @@ pub struct BridgeSagaRecord {
     pub eta_p50_secs: u64,
     /// Conservative p95 ETA in seconds (0 once settled/ready).
     pub eta_p95_secs: u64,
+    /// Immutable saga creation/start timestamp (Unix ms) used for 7h30m Live Activity parking (`P2-11`).
+    #[serde(default)]
+    pub started_at_unix_ms: u64,
     /// Last state mutation timestamp (Unix ms).
     pub updated_at_unix_ms: u64,
     /// Calm human-readable status message (zero alarming false positives on reorg).
@@ -350,6 +353,42 @@ pub struct BridgeSagaRecord {
     /// Optional OP Stack 3-signature L2 -> L1 canonical withdrawal phase (`None` for fast bridges).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op_stack_phase: Option<OpStackWithdrawalPhase>,
+    /// Timestamp (Unix ms) when OP Stack `Prove` (Sig 2) was confirmed on L1 (anchors 7-day challenge window).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_stack_proven_at_unix_ms: Option<u64>,
+    /// Verified L2 transaction hash for OP Stack Signature 1 (`Initiate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_stack_initiate_tx_hash: Option<String>,
+    /// Verified L1 transaction hash for OP Stack Signature 2 (`Prove`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_stack_prove_tx_hash: Option<String>,
+    /// Verified L1 transaction hash for OP Stack Signature 3 (`Finalize`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_stack_finalize_tx_hash: Option<String>,
+}
+
+/// Core-computed Wave-1 approval eligibility projection consumed identically by every shell (`P1-14`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wave1ApprovalEligibility {
+    /// `true` iff a fresh, unexpired, amount- and block-hash-matched Wave-1 receipt exists.
+    pub eligible: bool,
+    /// Whether the operator can currently request a fresh destination re-simulation.
+    pub can_request_resim: bool,
+    /// Bound Wave-1 `ExecutionId`, if a valid receipt is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_execution_id: Option<String>,
+    /// Bound Wave-1 `approval_digest`, if a valid receipt is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_approval_digest: Option<String>,
+    /// Receipt expiration timestamp (Unix ms), if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+    /// Exact delivered amount in raw smallest units, if observed/reserved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_delivered_amount_raw: Option<u128>,
+    /// Explicit recovery / lock reason when `eligible == false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<String>,
 }
 
 /// Typed state-machine errors emitted when a saga transition violates `NAT-006`.
@@ -405,6 +444,13 @@ pub enum SagaError {
     /// Wave-1 re-simulation certificate already expired (`now_unix_ms >= expires_at_unix_ms`).
     #[error("Wave 1 re-simulation certificate expired (E8101) — re-simulate before approving")]
     ApprovalExpired,
+    /// OP Stack phase transition failed verification (illegal transition, missing tx evidence, or
+    /// 7-day challenge window still open).
+    #[error("OP Stack withdrawal transition refused: {reason}")]
+    OpStackVerificationFailed {
+        /// Plain-English explanation of why the phase advance was refused.
+        reason: String,
+    },
 }
 
 impl BridgeSagaRecord {
@@ -761,8 +807,114 @@ impl BridgeSagaRecord {
         started_at_unix_ms: u64,
         now_unix_ms: u64,
     ) -> LiveActivityHorizon {
+        let anchor = if started_at_unix_ms > 0 {
+            started_at_unix_ms
+        } else if self.started_at_unix_ms > 0 {
+            self.started_at_unix_ms
+        } else {
+            self.updated_at_unix_ms
+        };
         let eta = self.eta_p95_secs.max(self.eta_p50_secs);
-        classify_live_activity_horizon(started_at_unix_ms, now_unix_ms, eta)
+        classify_live_activity_horizon(anchor, now_unix_ms, eta)
+    }
+
+    /// Computes authoritative Wave-1 approval eligibility (`P1-14`) for all native shells.
+    #[must_use]
+    pub fn wave1_approval_eligibility(&self, now_unix_ms: u64) -> Wave1ApprovalEligibility {
+        let can_request_resim = matches!(
+            self.state,
+            BridgeSagaState::SettledReserved | BridgeSagaState::Wave1ResimRequired
+        );
+        if self.state != BridgeSagaState::Wave1ResimRequired {
+            return Wave1ApprovalEligibility {
+                eligible: false,
+                can_request_resim,
+                receipt_execution_id: None,
+                receipt_approval_digest: None,
+                expires_at_unix_ms: None,
+                actual_delivered_amount_raw: self.actual_delivered_amount_raw,
+                block_reason: Some(format!(
+                    "Saga is in `{}` — Wave 1 approval is available only after destination settlement and fresh re-simulation.",
+                    self.state.label()
+                )),
+            };
+        }
+        let Some(delivered) = self.actual_delivered_amount_raw.filter(|&a| a > 0) else {
+            return Wave1ApprovalEligibility {
+                eligible: false,
+                can_request_resim,
+                receipt_execution_id: None,
+                receipt_approval_digest: None,
+                expires_at_unix_ms: None,
+                actual_delivered_amount_raw: None,
+                block_reason: Some(String::from(
+                    "Delivered destination amount not yet verified on-chain.",
+                )),
+            };
+        };
+        let Some(resim) = self.wave1_resim.as_ref() else {
+            return Wave1ApprovalEligibility {
+                eligible: false,
+                can_request_resim: true,
+                receipt_execution_id: None,
+                receipt_approval_digest: None,
+                expires_at_unix_ms: None,
+                actual_delivered_amount_raw: Some(delivered),
+                block_reason: Some(String::from(
+                    "Run fresh local evm2 Wave-1 re-simulation sized to the actual delivered amount first.",
+                )),
+            };
+        };
+        if resim.simulated_input_amount_raw != delivered {
+            return Wave1ApprovalEligibility {
+                eligible: false,
+                can_request_resim: true,
+                receipt_execution_id: None,
+                receipt_approval_digest: None,
+                expires_at_unix_ms: Some(resim.expires_at_unix_ms),
+                actual_delivered_amount_raw: Some(delivered),
+                block_reason: Some(String::from(
+                    "Wave-1 re-simulation amount does not match actual delivered funds — re-simulate.",
+                )),
+            };
+        }
+        if let Some(settled_hash) = self.dst_block_hash.as_deref()
+            && !settled_hash.eq_ignore_ascii_case(&resim.dst_block_hash)
+        {
+            return Wave1ApprovalEligibility {
+                eligible: false,
+                can_request_resim: true,
+                receipt_execution_id: None,
+                receipt_approval_digest: None,
+                expires_at_unix_ms: Some(resim.expires_at_unix_ms),
+                actual_delivered_amount_raw: Some(delivered),
+                block_reason: Some(String::from(
+                    "Destination block hash changed after re-simulation — run a fresh Wave-1 re-simulation.",
+                )),
+            };
+        }
+        if now_unix_ms >= resim.expires_at_unix_ms {
+            return Wave1ApprovalEligibility {
+                eligible: false,
+                can_request_resim: true,
+                receipt_execution_id: None,
+                receipt_approval_digest: None,
+                expires_at_unix_ms: Some(resim.expires_at_unix_ms),
+                actual_delivered_amount_raw: Some(delivered),
+                block_reason: Some(String::from(
+                    "Wave-1 re-simulation receipt expired — re-simulate before approving.",
+                )),
+            };
+        }
+        Wave1ApprovalEligibility {
+            eligible: true,
+            can_request_resim: true,
+            receipt_execution_id: Some(String::from(resim.execution_id.as_str())),
+            receipt_approval_digest: Some(String::from(resim.approval_digest.as_str())),
+            expires_at_unix_ms: Some(resim.expires_at_unix_ms),
+            actual_delivered_amount_raw: Some(delivered),
+            block_reason: None,
+        }
     }
 
     /// Advances [`Self::op_stack_phase`] using the validated OP Stack 3-signature transition graph.
@@ -787,8 +939,137 @@ impl BridgeSagaRecord {
             Some(current) => current.transition_to(next)?,
         };
         self.op_stack_phase = Some(updated);
+        if updated == OpStackWithdrawalPhase::Prove {
+            self.op_stack_proven_at_unix_ms = Some(now_unix_ms);
+        } else if updated == OpStackWithdrawalPhase::ProofInvalidated {
+            self.op_stack_proven_at_unix_ms = None;
+            self.op_stack_prove_tx_hash = None;
+            self.op_stack_finalize_tx_hash = None;
+            self.wave1_resim = None;
+            self.wave1_approved_digest = None;
+        }
         self.updated_at_unix_ms = now_unix_ms;
         self.status_note = String::from(updated.label());
+        Ok(())
+    }
+
+    /// Advances [`Self::op_stack_phase`] with strict chain-evidence and 7-day challenge-window
+    /// enforcement (`P1-15`).
+    ///
+    /// - `Initiate`, `Prove`, and `Finalize` require a canonical `0x` + 64-hex `tx_hash`.
+    /// - `Finalize` additionally requires the `OP_STACK_CHALLENGE_WINDOW_SECS` (`7 days`) elapsed
+    ///   since `op_stack_proven_at_unix_ms` (and refuses if `op_stack_prove_tx_hash` is absent).
+    /// - `ProofInvalidated` clears proven timestamps, proof tx hashes, and dependent Wave-1 state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SagaError::OpStackVerificationFailed`] on illegal edge, missing tx hash, or
+    /// premature finalization inside the 7-day dispute window.
+    pub fn advance_op_stack_phase_verified(
+        &mut self,
+        next: OpStackWithdrawalPhase,
+        tx_hash: Option<&str>,
+        now_unix_ms: u64,
+    ) -> Result<(), SagaError> {
+        let target = match self.op_stack_phase {
+            None if next == OpStackWithdrawalPhase::Initiate => OpStackWithdrawalPhase::Initiate,
+            None => {
+                return Err(SagaError::OpStackVerificationFailed {
+                    reason: format!("OP Stack withdrawal must start at Initiate, not {next:?}"),
+                });
+            }
+            Some(current) => {
+                current
+                    .transition_to(next)
+                    .map_err(|err| SagaError::OpStackVerificationFailed {
+                        reason: format!("{err}"),
+                    })?
+            }
+        };
+
+        match target {
+            OpStackWithdrawalPhase::Initiate => {
+                let hash = tx_hash
+                    .filter(|h| crate::format::is_valid_canonical_b256_hex(h))
+                    .ok_or_else(|| SagaError::OpStackVerificationFailed {
+                        reason: String::from(
+                            "Initiate (Sig 1) requires a verified L2 transaction hash.",
+                        ),
+                    })?;
+                self.op_stack_initiate_tx_hash = Some(String::from(hash));
+                self.op_stack_phase = Some(target);
+                self.updated_at_unix_ms = now_unix_ms;
+                self.status_note = String::from(target.label());
+            }
+            OpStackWithdrawalPhase::Prove => {
+                let hash = tx_hash
+                    .filter(|h| crate::format::is_valid_canonical_b256_hex(h))
+                    .ok_or_else(|| SagaError::OpStackVerificationFailed {
+                        reason: String::from(
+                            "Prove (Sig 2) requires a verified L1 OptimismPortal2 transaction hash.",
+                        ),
+                    })?;
+                self.op_stack_prove_tx_hash = Some(String::from(hash));
+                self.op_stack_proven_at_unix_ms = Some(now_unix_ms);
+                self.op_stack_finalize_tx_hash = None;
+                self.eta_p50_secs = OP_STACK_CHALLENGE_WINDOW_SECS;
+                self.eta_p95_secs = OP_STACK_CHALLENGE_WINDOW_SECS;
+                self.op_stack_phase = Some(target);
+                self.updated_at_unix_ms = now_unix_ms;
+                self.status_note = String::from(target.label());
+            }
+            OpStackWithdrawalPhase::Finalize => {
+                let Some(proven_at) = self.op_stack_proven_at_unix_ms else {
+                    return Err(SagaError::OpStackVerificationFailed {
+                        reason: String::from(
+                            "Finalize (Sig 3) refused: no verified L1 Prove timestamp on record.",
+                        ),
+                    });
+                };
+                if self.op_stack_prove_tx_hash.is_none() {
+                    return Err(SagaError::OpStackVerificationFailed {
+                        reason: String::from(
+                            "Finalize (Sig 3) refused: missing verified L1 Prove transaction hash.",
+                        ),
+                    });
+                }
+                let elapsed_secs = now_unix_ms.saturating_sub(proven_at) / 1_000;
+                if elapsed_secs < OP_STACK_CHALLENGE_WINDOW_SECS {
+                    let remaining = OP_STACK_CHALLENGE_WINDOW_SECS.saturating_sub(elapsed_secs);
+                    return Err(SagaError::OpStackVerificationFailed {
+                        reason: format!(
+                            "OP Stack 7-day challenge window still active ({remaining}s remaining before Finalize)."
+                        ),
+                    });
+                }
+                let hash = tx_hash
+                    .filter(|h| crate::format::is_valid_canonical_b256_hex(h))
+                    .ok_or_else(|| SagaError::OpStackVerificationFailed {
+                        reason: String::from(
+                            "Finalize (Sig 3) requires a verified L1 claim transaction hash.",
+                        ),
+                    })?;
+                self.op_stack_finalize_tx_hash = Some(String::from(hash));
+                self.op_stack_phase = Some(target);
+                self.state = BridgeSagaState::Completed;
+                self.wave1_tx_hash = Some(String::from(hash));
+                self.eta_p50_secs = 0;
+                self.eta_p95_secs = 0;
+                self.updated_at_unix_ms = now_unix_ms;
+                self.status_note = String::from(target.label());
+            }
+            OpStackWithdrawalPhase::ProofInvalidated => {
+                self.op_stack_phase = Some(target);
+                self.op_stack_proven_at_unix_ms = None;
+                self.op_stack_prove_tx_hash = None;
+                self.op_stack_finalize_tx_hash = None;
+                self.wave1_resim = None;
+                self.wave1_approved_digest = None;
+                self.reorg_rollback_count = self.reorg_rollback_count.saturating_add(1);
+                self.updated_at_unix_ms = now_unix_ms;
+                self.status_note = String::from(target.label());
+            }
+        }
         Ok(())
     }
 }

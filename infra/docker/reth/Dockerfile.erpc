@@ -6,3 +6,4 @@ FROM alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f7
 FROM ghcr.io/erpc/erpc@sha256:f8a292d5e867cf878e5fad1c3b0702531bbf86f3f1d7db1af18e34cbcd5b5a6e
 COPY --from=probe /bin/busybox /bin/busybox
 COPY --from=probe /lib/ld-musl-*.so.1 /lib/libc.musl-*.so.1 /lib/
+USER 65532:65532

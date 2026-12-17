@@ -488,9 +488,14 @@ fn apply_capture_preset(app: &mut HpmDesktopApp, preset: CapturePreset) {
                 wave1_tx_hash: None,
                 eta_p50_secs: OP_STACK_CHALLENGE_WINDOW_SECS,
                 eta_p95_secs: OP_STACK_CHALLENGE_WINDOW_SECS,
+                started_at_unix_ms: now_ms.saturating_sub(3_600_000),
                 updated_at_unix_ms: now_ms.saturating_sub(3_600_000),
                 status_note: "Step 2 of 3 \u{00b7} Prove withdrawal (L1) \u{2014} OptimismPortal2 output root proposed; 604,800s (7-day) fault-dispute challenge window before Finalize.".to_owned(),
                 op_stack_phase: Some(OpStackWithdrawalPhase::Prove),
+                op_stack_proven_at_unix_ms: Some(now_ms.saturating_sub(3_600_000)),
+                op_stack_initiate_tx_hash: Some(DEMO_OP_WITHDRAWAL_TX_HASH.to_owned()),
+                op_stack_prove_tx_hash: None,
+                op_stack_finalize_tx_hash: None,
             };
             app.dispatch_core(AppCommand::TrackBridgeSaga(Box::new(op_saga)));
             // Keep the OP Stack 7-day withdrawal first so it sits above the fold and feeds

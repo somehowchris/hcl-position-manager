@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use hpm_app_core::{
-    HeartbeatSilenceStage, LinkSharedKey, OvernightHandledEvent, OvernightSummary,
-    SigningHandoffPayload, WATCH_SNAPSHOT_MAX_BYTES, WatchSnapshotV1, analyze_hcl_offline,
-    classify_live_activity_horizon, derive_visual_sas, evaluate_pipeline_heartbeat,
+    AmountFormatSpec, HeartbeatSilenceStage, LinkSharedKey, Locale, OvernightHandledEvent,
+    OvernightSummary, PrivacyMode, SignDisplay, SigningHandoffPayload, TruncateMode,
+    WATCH_SNAPSHOT_MAX_BYTES, WatchSnapshotV1, analyze_hcl_offline, classify_live_activity_horizon,
+    derive_visual_sas, evaluate_pipeline_heartbeat, format_amount_i128, is_valid_evm_address,
     log_exit_gap_position_bps as core_log_exit_gap_position_bps, seal_envelope,
     validate_zero_pii_json, verify_envelope_and_digest,
 };
@@ -258,4 +259,59 @@ pub fn overnight_summary_json(
         serde_json::from_str(&events_json).map_err(|err| HpmFfiError::from_serde(&err))?;
     let summary = OvernightSummary::from_events(events, generated_at_unix_ms);
     serde_json::to_string(&summary).map_err(|err| HpmFfiError::from_serde(&err))
+}
+
+/// Validates whether `address` is a canonical `0x` + 40-hex public EVM address (`ADR-010`).
+#[uniffi::export]
+pub fn validate_evm_address(address: String) -> bool {
+    is_valid_evm_address(&address)
+}
+
+/// Formats an arbitrary fixed-point signed decimal integer string using the canonical zero-float
+/// Rust formatter, returning serialized `FormattedAmount` JSON (`P1-09`, `P3-05`).
+///
+/// `locale_json`, `sign_display_json`, and `privacy_mode_json` accept the serialized JSON strings
+/// for `Locale` (`"en-US"` / `"de-CH"` / `"pseudo"`), `SignDisplay` (`"standard"` / `"explicit_plus"`),
+/// and `PrivacyMode` (`"visible"` / `"redacted"`).
+///
+/// # Errors
+///
+/// Returns [`HpmFfiError::InvalidArgument`] if `raw_signed_str` is not a valid `i128`, or
+/// [`HpmFfiError::Serialization`] if any enum JSON fails parsing or encoding fails.
+#[uniffi::export]
+pub fn format_monetary_amount_json(
+    raw_signed_str: String,
+    raw_decimals: u8,
+    display_decimals: u8,
+    unit: String,
+    locale_json: String,
+    sign_display_json: String,
+    privacy_mode_json: String,
+) -> Result<String, HpmFfiError> {
+    let raw: i128 =
+        raw_signed_str
+            .trim()
+            .parse::<i128>()
+            .map_err(|err| HpmFfiError::InvalidArgument {
+                detail: format!("invalid i128 monetary amount `{raw_signed_str}`: {err}"),
+            })?;
+    let locale: Locale =
+        serde_json::from_str(&locale_json).map_err(|err| HpmFfiError::from_serde(&err))?;
+    let sign: SignDisplay =
+        serde_json::from_str(&sign_display_json).map_err(|err| HpmFfiError::from_serde(&err))?;
+    let privacy: PrivacyMode =
+        serde_json::from_str(&privacy_mode_json).map_err(|err| HpmFfiError::from_serde(&err))?;
+    let formatted = format_amount_i128(
+        raw,
+        AmountFormatSpec {
+            raw_decimals,
+            display_decimals,
+            locale,
+            sign,
+            privacy,
+            rounding: TruncateMode::TowardZero,
+            unit: unit.as_str(),
+        },
+    );
+    serde_json::to_string(&formatted).map_err(|err| HpmFfiError::from_serde(&err))
 }

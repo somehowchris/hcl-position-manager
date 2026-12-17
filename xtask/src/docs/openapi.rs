@@ -56,7 +56,7 @@ pub(super) fn generate(workspace_root: &Path, files: &mut GeneratedFiles) -> Res
 }
 
 /// Keep Vocs samples on loopback even if the live client is re-enabled. Path and
-/// operation servers take precedence over the document server in OpenAPI.
+/// operation servers take precedence over the document server in `OpenAPI`.
 fn pin_playground_server(spec: &mut Value) -> Result<(), String> {
     let paths = spec
         .get_mut("paths")
@@ -705,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn playground_uses_only_loopback_even_with_operation_overrides() -> Result<(), String> {
+    fn playground_uses_only_loopback_even_with_operation_overrides() {
         let mut doc = json!({
             "servers": [{"url": "/"}],
             "paths": {"/v1/compile": {
@@ -713,16 +713,19 @@ mod tests {
                 "post": {"servers": [{"url": "https://example.org"}], "security": [{"session": []}]}
             }}
         });
-        super::pin_playground_server(&mut doc)?;
-        assert_eq!(doc["servers"], json!([{"url": "http://127.0.0.1:8080"}]));
+        let res = super::pin_playground_server(&mut doc);
+        assert!(res.is_ok(), "pin_playground_server failed: {res:?}");
         assert_eq!(
-            doc["paths"]["/v1/compile"],
-            json!({"post": {"security": [{"session": []}]}})
+            doc.get("servers"),
+            Some(&json!([{"url": "http://127.0.0.1:8080"}]))
+        );
+        assert_eq!(
+            doc.get("paths").and_then(|p| p.get("/v1/compile")),
+            Some(&json!({"post": {"security": [{"session": []}]}}))
         );
         assert!(
             super::pin_playground_server(&mut json!({"paths": {"//example.org": {}}})).is_err()
         );
-        Ok(())
     }
 
     fn sample() -> Value {
