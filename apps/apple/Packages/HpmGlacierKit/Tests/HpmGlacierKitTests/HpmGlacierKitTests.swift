@@ -215,14 +215,14 @@ final class HpmGlacierKitTests: XCTestCase {
     }
 
     func testUnfrozenTickAdvancesClockAndExpiresTtlWithdrawingJson() async {
-        let startMs: UInt64 = 1_795_789_800_000
         let cfg = TestHarnessConfig(
-            frozenClockMs: startMs,
+            frozenClockMs: nil,
             fixtureMode: false,
             simulatedLiveArmedForTests: true
         )
         let bridge = HpmCoreBridge(config: cfg)
         let initial = await bridge.initialSnapshot()
+        let startMs = initial.shell.nowUnixMs
         XCTAssertTrue(initial.review.signGate.isArmed)
         XCTAssertTrue(initial.review.exportAuthorization.canExportUnsignedJson)
 
@@ -497,12 +497,27 @@ final class HpmGlacierKitTests: XCTestCase {
         }
 
         if let saga = snap.sagas.activeSagas.first {
+            // Unfinalized saga MUST refuse binding Review Desk fail-closed!
+            let (_, refusedSaga) = await bridge.dispatch(.prepareSagaWave1Review(sagaId: saga.id))
+            if case .sagaWave1 = refusedSaga.review.reviewOrigin {
+                XCTFail("Unfinalized saga must not bind .sagaWave1 ReviewOrigin")
+            }
+
+            // Advance to SettledReserved + complete destination Wave-1 re-simulation, then bind!
+            var cur = refusedSaga
+            for _ in 0..<5 {
+                if let s = cur.sagas.activeSagas.first(where: { $0.id == saga.id }), s.phase == .settledReserved {
+                    break
+                }
+                (_, cur) = await bridge.dispatch(.simulateSagaAdvance(sagaId: saga.id))
+            }
+            _ = await bridge.dispatch(.resimulateSagaWave1(sagaId: saga.id))
             let (_, afterSaga) = await bridge.dispatch(.prepareSagaWave1Review(sagaId: saga.id))
             XCTAssertEqual(afterSaga.shell.selectedRoute, .review)
             if case let .sagaWave1(sagaId, _, _, _) = afterSaga.review.reviewOrigin {
                 XCTAssertEqual(sagaId, saga.id)
             } else {
-                XCTFail("Expected .sagaWave1 ReviewOrigin")
+                XCTFail("Expected .sagaWave1 ReviewOrigin after SettledReserved + Wave-1 re-sim")
             }
         } else {
             XCTFail("Expected fixture saga")
@@ -528,11 +543,22 @@ final class HpmGlacierKitTests: XCTestCase {
         let validAddr = "0x1234567890abcdef1234567890abcdef12345678"
         XCTAssertTrue(HpmAddressValidator.isValidEvmAddress(validAddr))
 
-        let bridge = HpmCoreBridge(config: TestHarnessConfig(fixtureMode: true))
-        let (_, invalidSnap) = await bridge.dispatch(.submitHistoryQuery(address: "0xBAD"))
+        let demoBridge = HpmCoreBridge(config: TestHarnessConfig(fixtureMode: true))
+        let (_, invalidSnap) = await demoBridge.dispatch(.submitHistoryQuery(address: "0xBAD"))
         XCTAssertNotNil(invalidSnap.history.addressValidationError)
 
-        let (ack, submittedSnap) = await bridge.dispatch(.submitHistoryQuery(address: validAddr))
+        // DemoLocked refuses live RPC history queries fail-closed!
+        let (_, demoRefused) = await demoBridge.dispatch(.submitHistoryQuery(address: validAddr))
+        if case .error = demoRefused.history.queryStatus {
+            // expected fail-closed refusal in DemoLocked
+        } else {
+            XCTFail("Expected DemoLocked to refuse RPC history query")
+        }
+
+        // Live backend clears stale points, sets .loading, and emits .fetchHistoryAnalytics!
+        let liveBridge = HpmCoreBridge(config: TestHarnessConfig(fixtureMode: false, apiBaseUrl: "http://127.0.0.1:8787"))
+        _ = await liveBridge.dispatch(.backendConnectionSucceeded(apiBaseUrl: "http://127.0.0.1:8787", serverNowUnixMs: 1_795_789_800_000))
+        let (ack, submittedSnap) = await liveBridge.dispatch(.submitHistoryQuery(address: validAddr))
         XCTAssertNil(submittedSnap.history.addressValidationError)
         XCTAssertEqual(submittedSnap.history.queryStatus, .loading)
         XCTAssertTrue(submittedSnap.history.points.isEmpty)

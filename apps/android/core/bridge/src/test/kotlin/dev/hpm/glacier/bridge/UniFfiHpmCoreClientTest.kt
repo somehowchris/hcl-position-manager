@@ -255,7 +255,8 @@ class UniFfiHpmCoreClientTest {
             ),
             snap,
         )
-        assertTrue(recJson.contains("\"observed_calldata_keccak\":null"))
+        assertTrue(recJson.contains("\"tx_at_leased_nonce\":null"))
+        assertFalse(recJson.contains("calldata_keccak"))
     }
 
     @Test

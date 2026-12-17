@@ -493,7 +493,8 @@ fun ReviewScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(text = "Dual valuation", style = type.title, color = colors.ink)
-                    if (slice.jointValuation != null) {
+                    val jointVal = slice.jointValuation
+                    if (jointVal != null) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             OutlinedButton(
                                 onClick = { showJoint = false },
@@ -509,9 +510,9 @@ fun ReviewScreen(
                                 border = BorderStroke(if (showJoint) 1.5.dp else 1.dp, if (showJoint) colors.signalInk else colors.lineHair),
                                 modifier = Modifier
                                     .glacierMinTouchTarget(minWidth = 56.dp)
-                                    .glacierTestTag("hpm.review.valuation-joint-btn", "Joint valuation (${slice.jointValuation.gapBps} bps)"),
+                                    .glacierTestTag("hpm.review.valuation-joint-btn", "Joint valuation (${jointVal.gapBps} bps)"),
                             ) {
-                                Text("Joint (${slice.jointValuation.gapBps} bps)", style = type.label, color = colors.ink)
+                                Text("Joint (${jointVal.gapBps} bps)", style = type.label, color = colors.ink)
                             }
                         }
                     }

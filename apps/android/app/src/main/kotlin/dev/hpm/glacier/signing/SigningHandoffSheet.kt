@@ -144,18 +144,19 @@ fun SigningHandoffSheet(
             }
 
             // Explicit fail-closed lock banner whenever export/signing is locked
-            if (!auth.canLaunchWallet && !auth.lockReason.isNullOrBlank()) {
+            val lockReason = auth.lockReason
+            if (!auth.canLaunchWallet && !lockReason.isNullOrBlank()) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(colors.well, RoundedCornerShape(10.dp))
                         .border(1.dp, colors.lineControl, RoundedCornerShape(10.dp))
-                        .glacierTestTag("hpm.signing.lock-banner", auth.lockReason)
+                        .glacierTestTag("hpm.signing.lock-banner", lockReason)
                         .padding(spacing.sm),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(text = "Export locked", style = type.bodyMediumWeight, color = colors.ink)
-                    Text(text = auth.lockReason, style = type.body, color = colors.ink2)
+                    Text(text = lockReason, style = type.body, color = colors.ink2)
                 }
             }
 
@@ -484,9 +485,10 @@ fun SigningHandoffSheet(
                 Text(label, style = type.bodyMediumWeight)
             }
 
-            if (!handoff.canRetry && !handoff.retryBlockReason.isNullOrBlank()) {
+            val retryBlockReason = handoff.retryBlockReason
+            if (!handoff.canRetry && !retryBlockReason.isNullOrBlank()) {
                 Text(
-                    text = handoff.retryBlockReason,
+                    text = retryBlockReason,
                     style = type.axisTick,
                     color = colors.saffronInk,
                 )

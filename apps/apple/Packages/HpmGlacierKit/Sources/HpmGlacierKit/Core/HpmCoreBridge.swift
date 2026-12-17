@@ -2944,7 +2944,7 @@ public struct HpmStateReducer: Sendable {
         var shell = ShellSlice(
             selectedRoute: .review,
             operatingMode: operatingMode,
-            apiBaseUrl: config.apiBaseUrl,
+            apiBaseUrl: config.apiBaseUrl ?? (operatingMode == .live ? "http://127.0.0.1:8787" : nil),
             sessionTokenConfigured: false,
             watchOnlyAddress: nil,
             connectivity: .online,
