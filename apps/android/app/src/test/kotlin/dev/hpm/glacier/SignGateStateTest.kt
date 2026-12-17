@@ -174,6 +174,7 @@ class SignGateStateTest {
     fun exportAuthorizationLocksDemoOfflineMissingExecutionAndUnconfirmedCaution() {
         val readyGate = SignGateState.Ready(
             executionId = "exec_1",
+            approvalDigestHex = "0x9c81d4e70a39b4f2",
             digestFingerprint6 = "39b4f2",
             remainingSeconds = 90L,
             expiresAtUnixMs = baseNowMs + 90_000L,

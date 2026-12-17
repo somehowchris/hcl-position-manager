@@ -78,7 +78,6 @@ class SigningReconciliationTest {
             approvalDigest = digest,
             planId = digest,
             chainId = 8453L,
-            chainLabel = "Base",
             holder = "0x1111111111111111111111111111111111111111",
             submitter = "0x2222222222222222222222222222222222222222",
             to = "0x3333333333333333333333333333333333333333",
@@ -451,8 +450,40 @@ class SigningReconciliationTest {
         assertEquals(LogExitGapScale.positionBps(250), client.logExitGapPositionBps(250))
 
         // P1-12: Collapsing parent hides descendants cleanly
-        val parent = StrataNode("p1", null, 0, "Vault", "Morpho", "Base", "receipt", 10_000, "100 USDC", "99 USDC", 10, false, false, true)
-        val child = StrataNode("c1", "p1", 1, "Pool", "Aave", "Base", "underlying", 10_000, "100 USDC", "99 USDC", 10, true, false, false)
+        val parent = StrataNode(
+            positionId = "p1",
+            parentId = null,
+            label = "Vault",
+            protocol = "Morpho",
+            chainLabel = "Base",
+            depth = 0,
+            isLookThroughOnly = false,
+            realizableDisplay = "99 USDC",
+            markDisplay = "100 USDC",
+            principalBps = 10_000,
+            yieldBps = 0,
+            incentivesBps = 0,
+            debtBps = 0,
+            expanded = false,
+            hasChildren = true,
+        )
+        val child = StrataNode(
+            positionId = "c1",
+            parentId = "p1",
+            label = "Pool",
+            protocol = "Aave",
+            chainLabel = "Base",
+            depth = 1,
+            isLookThroughOnly = true,
+            realizableDisplay = "99 USDC",
+            markDisplay = "100 USDC",
+            principalBps = 10_000,
+            yieldBps = 0,
+            incentivesBps = 0,
+            debtBps = 0,
+            expanded = false,
+            hasChildren = false,
+        )
         assertEquals(listOf("p1"), filterVisibleStrataNodes(listOf(parent, child)).map { it.positionId })
         assertEquals(listOf("p1", "c1"), filterVisibleStrataNodes(listOf(parent.copy(expanded = true), child)).map { it.positionId })
 

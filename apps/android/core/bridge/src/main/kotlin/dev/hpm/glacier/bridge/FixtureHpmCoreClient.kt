@@ -505,6 +505,7 @@ class FixtureHpmCoreClient(
                     } else {
                         "Net $iceDisplay realizable; ${p.gapBps} bps exit gap."
                     },
+                    signGate = SignGateState.MissingCertificate(demoMode = false),
                     hazard = blockingHazard,
                     hazardPreviewInjected = blockingHazard != null,
                     executionId = exec?.executionId ?: cert?.executionId.orEmpty(),
