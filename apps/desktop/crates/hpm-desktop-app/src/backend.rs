@@ -1779,6 +1779,48 @@ mod tests {
 
     use super::*;
 
+    fn read_full_http_request(sock: &mut std::net::TcpStream) {
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut received = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        let mut header_end: Option<usize> = None;
+        let mut expected_total: Option<usize> = None;
+        while let Ok(n) = sock.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if let Some(slice) = chunk.get(..n) {
+                received.extend_from_slice(slice);
+            }
+            if header_end.is_none()
+                && let Some(pos) = received.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let body_start = pos.saturating_add(4);
+                header_end = Some(body_start);
+                let headers = received
+                    .get(..pos)
+                    .map_or_default(|b| String::from_utf8_lossy(b));
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                expected_total = Some(body_start.saturating_add(content_len));
+            }
+            if let Some(total) = expected_total
+                && received.len() >= total
+            {
+                break;
+            }
+        }
+    }
+
     fn spawn_one_shot_http_server(
         responses: Vec<(&'static str, String)>,
     ) -> (String, thread::JoinHandle<()>) {
@@ -1787,10 +1829,19 @@ mod tests {
         let handle = thread::spawn(move || {
             for (_expected_prefix, raw_http) in responses {
                 if let Ok((mut sock, _)) = listener.accept() {
-                    let mut buf = [0_u8; 4096];
-                    let _ = sock.read(&mut buf);
+                    // Drain the complete request (headers + Content-Length body) before replying so
+                    // Windows Winsock never emits TCP RST on drop with unread bytes in the buffer.
+                    read_full_http_request(&mut sock);
                     let _ = sock.write_all(raw_http.as_bytes());
                     let _ = sock.flush();
+                    let _ = sock.shutdown(std::net::Shutdown::Write);
+                    let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut drain = [0_u8; 64];
+                    while let Ok(n) = sock.read(&mut drain) {
+                        if n == 0 {
+                            break;
+                        }
+                    }
                 }
             }
         });
