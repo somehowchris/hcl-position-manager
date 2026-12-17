@@ -330,7 +330,7 @@ private struct GlacierAppSwitcherPrivacyCover: View {
                     .foregroundStyle(HpmAmbientColors.darkGlacier)
                 Text("Glacier Ledger")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(HpmAmbientColors.darkOnGlacierField)
+                    .foregroundStyle(GlacierRawTokens.Dark.onGlacierField.displayP3Color)
             }
         }
         .accessibilityHidden(true)
