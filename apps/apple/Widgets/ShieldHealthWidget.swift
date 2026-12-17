@@ -71,7 +71,10 @@ private struct ShieldHealthWidgetView: View {
 
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {
-                Label("Glacier · \(entry.snapshot.shieldStatusLabel)", image: entry.snapshot.shieldGlyphId)
+                Label(
+                    entry.isStale ? "Glacier · Stale" : "Glacier · \(entry.snapshot.shieldStatusLabel)",
+                    image: entry.snapshot.shieldGlyphId
+                )
                     .font(.system(size: 12, weight: .semibold))
                     .lineLimit(1)
                 Text(entry.snapshot.netRealizableDisplay)
@@ -79,7 +82,9 @@ private struct ShieldHealthWidgetView: View {
                     .monospacedDigit()
                     .privacySensitive()
                     .lineLimit(1)
-                Text("HF \(entry.snapshot.minHealthFactorDisplay) · Gap \(entry.snapshot.exitGapBps) bps")
+                Text(entry.isStale
+                    ? HpmAmbientColors.asOfLabel(unixMs: entry.snapshot.generatedAtUnixMs)
+                    : "HF \(entry.snapshot.minHealthFactorDisplay) · Gap \(entry.snapshot.exitGapBps) bps")
                     .font(.system(size: 10, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
@@ -89,7 +94,9 @@ private struct ShieldHealthWidgetView: View {
 
         case .accessoryInline:
             Label(
-                "\(entry.snapshot.shieldStatusLabel) · HF \(entry.snapshot.minHealthFactorDisplay)",
+                entry.isStale
+                    ? "Glacier · Stale"
+                    : "\(entry.snapshot.shieldStatusLabel) · HF \(entry.snapshot.minHealthFactorDisplay)",
                 image: entry.snapshot.shieldGlyphId
             )
             .widgetURL(URL(string: "hpm://sentinel"))

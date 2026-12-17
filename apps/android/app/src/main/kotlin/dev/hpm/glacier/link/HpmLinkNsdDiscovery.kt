@@ -4,35 +4,44 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
-import dev.hpm.glacier.bridge.HpmLinkEnvelopeAuth
+import dev.hpm.glacier.bridge.Blake3
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import java.nio.charset.StandardCharsets
 
 /**
- * Pairing QR payload emitted by Linux/Windows GPUI Desktop (`SPEC-17 §4.2`, `NAT-009`).
- * Strictly carries transport-auth public keys — NEVER EVM private keys (`INV-CLI-06`).
+ * Canonical `HPM-LINK/1` Pairing QR payload aligned 1:1 with `crates/hpm-app-core/src/link.rs::PairingQrPayload`
+ * (`SPEC-17 §4.2`, `NAT-009`, `P0-08`).
+ *
+ * Strictly carries ephemeral transport-auth public keys — NEVER EVM private keys (`INV-CLI-06`).
  */
 @Serializable
 data class HpmLinkPairingQr(
     @SerialName("proto") val proto: String,
-    @SerialName("device_name") val deviceName: String = "desktop-workstation",
-    @SerialName("platform") val platform: String = "Linux Desktop",
-    @SerialName("device_ephemeral_x25519_pk") val ephemeralPkHex: String,
-    @SerialName("sas_salt") val sasSaltHex: String,
+    @SerialName("session_id") val sessionId: String? = null,
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("device_label") val deviceLabel: String,
+    @SerialName("platform") val platform: String = "linux",
+    @SerialName("ephemeral_pk_hex") val ephemeralPkHex: String,
+    @SerialName("sas_salt_hex") val sasSaltHex: String,
     @SerialName("lan_mdns_service") val lanMdnsService: String = HpmLinkNsdDiscovery.SERVICE_TYPE,
-    @SerialName("host") val host: String = "192.168.1.42",
-    @SerialName("port") val port: Int = 47812,
     @SerialName("self_hosted_relay_url") val selfHostedRelayUrl: String? = null,
-)
+    @SerialName("expires_at_unix_ms") val expiresAtUnixMs: Long? = null,
+) {
+    fun initiatorPkBytes(): ByteArray? = Blake3.decodeHexExact(ephemeralPkHex, 32)
+    fun sasSaltBytes(): ByteArray? = Blake3.decodeHexExact(sasSaltHex, 16)
+}
 
 /**
  * Local zero-cloud mDNS/NSD discovery controller for `_hpm-link._tcp.` (`ADR-001`, `NAT-009`).
+ *
+ * Discovery locates unauthenticated LAN endpoints only; SAS derivation happens exclusively
+ * after scanning the initiator's signed/ephemeral `PairingQrPayload` and exchanging 32-byte
+ * ephemeral transport public keys (`P0-08`).
  */
 class HpmLinkNsdDiscovery(
     context: Context,
-    private val onPeerResolved: (peerName: String, host: String, port: Int, sasCode6: String) -> Unit,
+    private val onPeerLocated: (peerName: String, host: String, port: Int) -> Unit,
     private val onError: (String) -> Unit,
 ) {
     private val nsdManager: NsdManager? = context.getSystemService(NsdManager::class.java)
@@ -92,10 +101,7 @@ class HpmLinkNsdDiscovery(
                         override fun onServiceInfoCallbackUnregistered() = Unit
                         override fun onServiceUpdated(updated: NsdServiceInfo) {
                             val host = updated.hostAddresses.firstOrNull()?.hostAddress ?: return
-                            val sas = HpmLinkEnvelopeAuth.deriveSas6(
-                                "${updated.serviceName}:$host:${updated.port}".toByteArray(StandardCharsets.UTF_8),
-                            )
-                            onPeerResolved(updated.serviceName, host, updated.port, sas)
+                            onPeerLocated(updated.serviceName, host, updated.port)
                             runCatching { manager.unregisterServiceInfoCallback(this) }
                         }
                     },
@@ -109,10 +115,7 @@ class HpmLinkNsdDiscovery(
                     override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
                     override fun onServiceResolved(resolved: NsdServiceInfo) {
                         val host = resolved.host?.hostAddress ?: return
-                        val sas = HpmLinkEnvelopeAuth.deriveSas6(
-                            "${resolved.serviceName}:$host:${resolved.port}".toByteArray(StandardCharsets.UTF_8),
-                        )
-                        onPeerResolved(resolved.serviceName, host, resolved.port, sas)
+                        onPeerLocated(resolved.serviceName, host, resolved.port)
                     }
                 },
             )
@@ -123,10 +126,21 @@ class HpmLinkNsdDiscovery(
         const val SERVICE_TYPE = "_hpm-link._tcp."
         private val qrJson = Json { ignoreUnknownKeys = true }
 
-        fun parsePairingQr(rawQr: String): Result<HpmLinkPairingQr> = runCatching {
-            val parsed = qrJson.decodeFromString<HpmLinkPairingQr>(rawQr.trim())
-            require(parsed.proto == "hpm-link/1") { "Unsupported protocol '${parsed.proto}' (expected hpm-link/1)" }
-            require(parsed.ephemeralPkHex.length >= 16) { "Invalid ephemeral X25519 public key" }
+        /**
+         * Strictly parses and validates a canonical `HPM-LINK/1` `PairingQrPayload` JSON string.
+         */
+        fun parsePairingQr(rawQr: String, nowUnixMs: Long? = null): Result<HpmLinkPairingQr> = runCatching {
+            val trimmed = rawQr.trim()
+            require(trimmed.isNotEmpty()) { "Paste or scan an HPM-LINK/1 pairing QR payload from Desktop." }
+            val parsed = qrJson.decodeFromString<HpmLinkPairingQr>(trimmed)
+            require(parsed.proto == "hpm-link/1") { "Unsupported protocol '${parsed.proto}' (expected hpm-link/1)." }
+            require(parsed.deviceId.isNotBlank()) { "Missing required device_id." }
+            require(parsed.deviceLabel.isNotBlank()) { "Missing required device_label." }
+            require(parsed.initiatorPkBytes() != null) { "Invalid ephemeral_pk_hex (expected 32-byte / 64-hex key)." }
+            require(parsed.sasSaltBytes() != null) { "Invalid sas_salt_hex (expected 16-byte / 32-hex salt)." }
+            if (nowUnixMs != null && parsed.expiresAtUnixMs != null && nowUnixMs >= parsed.expiresAtUnixMs) {
+                throw IllegalArgumentException("Pairing QR expired (E8101) \u2014 generate a fresh QR on Desktop.")
+            }
             parsed
         }
     }

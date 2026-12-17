@@ -3,10 +3,11 @@
 //! Renders the vector pan/zoom execution DAG canvas alongside zoom controls, atomic bundle chips,
 //! and a synchronized accessible Steps Table (`hpm.railmap.steps-grid`).
 
+use hpm_app_core::PrivacyMode;
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol, GlowClaimant};
 use hpm_desktop_ui::{
     BadgeTone, RailEdgeItem, RailMapProps, RailNodeItem, font_mono, font_sans, font_sans_medium,
-    map_status_tone, rail_map_canvas, status_badge, to_iced,
+    map_status_tone, rail_map_canvas, redact_monetary_tokens, status_badge, to_iced,
 };
 use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Background, Border, Element, Length};
@@ -196,8 +197,14 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
 
     let sig_wash = to_iced(p.signal_wash);
     let ink_c = to_iced(p.ink);
+    let redacted = app.snapshot.shell.privacy == PrivacyMode::Redacted;
     for n in &rm.nodes {
         let selected = rm.selected_node_id.as_deref() == Some(n.id.as_str());
+        let abi_display = if redacted {
+            redact_monetary_tokens(&n.abi_summary)
+        } else {
+            n.abi_summary.clone()
+        };
         let step_row = button(
             row![
                 column![
@@ -220,7 +227,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     .font(font_mono())
                     .color(to_iced(p.ink_2))
                     .width(Length::FillPortion(2)),
-                text(n.abi_summary.clone())
+                text(abi_display)
                     .size(theme.type_scale.axis_tick_px)
                     .font(font_mono())
                     .color(to_iced(p.ink_2))

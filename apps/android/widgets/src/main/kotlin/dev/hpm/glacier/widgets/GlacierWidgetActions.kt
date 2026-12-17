@@ -44,8 +44,16 @@ class RefreshWidgetActionCallback : ActionCallback {
     }
 }
 
-/** Helper creating safe read/verify `hpm://` deep-link Actions (never blind-executes). */
+/** Helper creating package-bound safe read/verify `hpm://` deep-link Actions (never blind-executes). */
 object GlacierWidgetDeepLinks {
+    fun openRoute(context: Context, host: String): Action {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("hpm://$host")).apply {
+            setPackage(context.packageName)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        return actionStartActivity(intent)
+    }
+
     fun openRoute(host: String): Action {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse("hpm://$host")).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP

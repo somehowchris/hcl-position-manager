@@ -64,7 +64,7 @@ public struct TheLatchRingView: View {
         if reduceMotion || disableMotion {
             return targetTtlFraction
         }
-        return isSealing ? ringTrim : targetTtlFraction
+        return ringTrim
     }
 
     private var activeStrokeColor: Color {
@@ -235,6 +235,7 @@ public struct HoldToArmButton: View {
     @State private var holdProgress: CGFloat = 0.0
     @State private var isPressing: Bool = false
     @State private var holdTask: Task<Void, Never>?
+    @State private var buttonSize: CGSize = CGSize(width: 240, height: 48)
     @FocusState private var isKeyboardFocused: Bool
 
     public init(
@@ -258,7 +259,8 @@ public struct HoldToArmButton: View {
     }
 
     private var prefersDirectAccessibleActivation: Bool {
-        voiceOverEnabled || switchControlEnabled || isKeyboardFocused
+        // Expose single-press accessible confirmation for VoiceOver, Switch Control, Keyboard, and Reduce Motion (`P1-24`).
+        voiceOverEnabled || switchControlEnabled || isKeyboardFocused || reduceMotion
     }
 
     private var normalizedChars: [Character] {
@@ -383,6 +385,14 @@ public struct HoldToArmButton: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             .overlay(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { buttonSize = geo.size }
+                        .onChange(of: geo.size) { _, next in buttonSize = next }
+                }
+                .allowsHitTesting(false)
+            )
+            .overlay(
                 shape.strokeBorder(
                     borderStroke,
                     lineWidth: state.isGarnetLocked ? 1.5 : theme.controlBorderWidth
@@ -398,14 +408,21 @@ public struct HoldToArmButton: View {
         .accessibilityLabel(state.isArmed ? "\(title), hold briefly or activate to export unsigned payload" : state.lockTitle)
         .accessibilityValue(
             state.isArmed
-                ? "Plan ID \(fingerprintHex6). \(walletVisibleSummary ?? "Unsigned zero-custody export.")"
+                ? "Wallet verification: \(walletVisibleSummary ?? "Verify fields externally.")"
                 : "Locked"
         )
         .accessibilityHint(state.isArmed ? "Activates external signing handoff with zero key custody." : state.recoverySentence)
         .simultaneousGesture(
             DragGesture(minimumDistance: 0)
-                .onChanged { _ in
+                .onChanged { value in
                     guard state.isArmed, !prefersDirectAccessibleActivation, !disableMotion else { return }
+                    let hitRect = CGRect(origin: .zero, size: buttonSize).insetBy(dx: -12, dy: -12)
+                    if !hitRect.contains(value.location) {
+                        if isPressing {
+                            cancelHoldSilently()
+                        }
+                        return
+                    }
                     if !isPressing {
                         beginHold()
                     }
@@ -416,6 +433,11 @@ public struct HoldToArmButton: View {
                     }
                 }
         )
+        .onChange(of: state) { _, nextState in
+            if !nextState.isArmed && isPressing {
+                cancelHoldSilently()
+            }
+        }
         .glacierArbitratedGlow(
             claimant: .armedSign,
             winner: state.isArmed ? glowWinner : nil,
@@ -429,6 +451,7 @@ public struct HoldToArmButton: View {
 
     private func beginHold() {
         holdTask?.cancel()
+        let startingState = state
         isPressing = true
         holdProgress = 0.0
         GlacierHaptics.shared.startHoldToArmRamp(disabled: disableMotion)
@@ -438,13 +461,19 @@ public struct HoldToArmButton: View {
             let stepMs = GlacierMotion.holdToArmCharStepMs
             for step in 1...steps {
                 try? await Task.sleep(for: .milliseconds(stepMs))
-                guard !Task.isCancelled, isPressing else { return }
+                guard !Task.isCancelled, isPressing, state.isArmed, state == startingState else {
+                    cancelHoldSilently()
+                    return
+                }
                 let next = CGFloat(step) / CGFloat(steps)
                 withAnimation(reduceMotion ? .easeOut(duration: 0.08) : .linear(duration: Double(stepMs) / 1000.0)) {
                     holdProgress = next
                 }
             }
-            guard !Task.isCancelled, isPressing else { return }
+            guard !Task.isCancelled, isPressing, state.isArmed, state == startingState else {
+                cancelHoldSilently()
+                return
+            }
             isPressing = false
             GlacierHaptics.shared.playHoldToArmComplete(disabled: disableMotion)
             announceArmedDigest()
@@ -474,11 +503,10 @@ public struct HoldToArmButton: View {
 
     private func announceArmedDigest() {
         #if os(iOS) && canImport(UIKit)
-        let grouped = GlacierNumberFormatter.groupHexFingerprint(fingerprintHex6, groupSize: 2)
         let summary = walletVisibleSummary ?? "Verify fields in your external wallet."
         UIAccessibility.post(
             notification: .announcement,
-            argument: "Unsigned export ready. Plan ID \(grouped). \(summary)"
+            argument: "Unsigned export ready. \(summary)"
         )
         #endif
     }

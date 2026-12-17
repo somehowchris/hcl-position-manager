@@ -2,6 +2,7 @@ package dev.hpm.glacier.bridge
 
 import kotlinx.serialization.SerializationException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -9,12 +10,14 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 /**
- * Verifies [RustWireAdapter] and [UniFfiHpmCoreClient] against canonical `snake_case` JSON
- * payloads emitted by `crates/hpm-app-core` (`integrations/hpm-app-ffi`):
- * - Snapshot decoding maps `slice_revs`, `rail_map`, `saga`, `signing_handoff`, and nested fields.
- * - Schema mismatches fail loudly with [SerializationException] (zero silent fixture fallback).
- * - Dispatched native effects (`effects_json`) are decoded and returned in exact order, with
- *   `persist_signing_intent` written to [SigningIntentJournalStore] prior to wallet launch (`NAT-004`).
+ * Verifies [RustWireAdapter], [UniFfiHpmCoreClient], and [Blake3] against canonical `snake_case`
+ * JSON payloads emitted by `crates/hpm-app-core` (`integrations/hpm-app-ffi`):
+ * - Exhaustive command encoding across all Stage A & previously missing commands (`P0-02`).
+ * - Exact `offline503` wire serialization & zero fake calldata-hash echo (`P0-02`, `P0-04`).
+ * - Stage A snapshot decoding (`operating_mode`, `export_authorization`, `unsigned_execution`,
+ *   `joint_valuation` 27 bps vs Solo 41 bps, `strata.look_through_total_mark`, `history.points`
+ *   preformatted displays, `sentinel.alerts[].pause_state`).
+ * - Pure-Kotlin `Blake3` exact NIST/reference test vectors & `deriveVisualSas` parity (`P0-08`).
  */
 class UniFfiHpmCoreClientTest {
 
@@ -46,15 +49,24 @@ class UniFfiHpmCoreClientTest {
         assertEquals(5L, initial.sliceRevs.sagaRev)
         assertEquals(6L, initial.sliceRevs.handoffRev)
         assertEquals(AppRoute.REVIEW, initial.shell.activeRoute)
+        assertEquals(OperatingMode.LIVE, initial.shell.operatingMode)
         assertEquals(ThemePreference.LIGHT, initial.shell.themeMode)
         assertEquals(PrivacyMode.VISIBLE, initial.shell.privacyMode)
         assertEquals("Rebalance Base Aave + Aero CLM", initial.review.strategyTitle)
         assertEquals(41, initial.review.soloValuation.gapBps)
+        assertNotNull(initial.review.jointValuation)
+        assertEquals(27, initial.review.jointValuation!!.gapBps)
         assertTrue(initial.review.signGate is SignGateState.Ready)
         assertEquals("39b4f2", (initial.review.signGate as SignGateState.Ready).digestFingerprint6)
+        assertTrue(initial.review.exportAuthorization.canLaunchWallet)
+        assertNotNull(initial.review.unsignedExecution)
+        assertEquals(42L, initial.review.unsignedExecution!!.nonce)
         assertEquals(1, initial.railMap.steps.size)
         assertEquals(1, initial.strata.nodes.size)
+        assertEquals("14,200.00 USDC", initial.strata.lookThroughExposureDisplay)
         assertEquals(1, initial.fleet.rows.size)
+        assertEquals(1, initial.history.points.size)
+        assertEquals("42,630.50 USDC", initial.history.points.first().realizableDisplay)
         assertEquals(1, initial.sagas.activeSagas.size)
         assertEquals("op_stack_canonical", initial.sagas.activeSagas.first().executionMode)
         assertEquals(OpStackWithdrawalPhase.PROVE, initial.sagas.activeSagas.first().opStackPhase)
@@ -98,7 +110,7 @@ class UniFfiHpmCoreClientTest {
     }
 
     @Test
-    fun forwardsNativeDispatchEffectsInOrderAndPersistsIntentBeforeLaunch() {
+    fun forwardsNativeDispatchEffectsInOrderForTwoPhaseJournalCommit() {
         val effectsPayload = """
             [
               {
@@ -178,6 +190,9 @@ class UniFfiHpmCoreClientTest {
         assertTrue(result.effects[2] is AppEffect.ReconcileNonceOnChain)
         assertEquals(AppEffect.PushWidgetSnapshot, result.effects[3])
 
+        // Two-phase: effect coordinator persists the returned PersistSigningIntent to durable store
+        val persist = result.effects[0] as AppEffect.PersistSigningIntent
+        journal.saveIntent(persist.intent)
         val persisted = journal.loadIntent("intent_safe_001")
         assertNotNull(persisted)
         assertEquals(SigningIntentStatus.COLLECTING_SIGNATURES, persisted!!.status)
@@ -187,6 +202,78 @@ class UniFfiHpmCoreClientTest {
         val launch = result.effects[1] as AppEffect.LaunchExternalWallet
         assertEquals("intent_safe_001", launch.intent.intentId)
         assertTrue(launch.deepLinkUri.startsWith("safe://"))
+    }
+
+    @Test
+    fun encodesAllStageACommandsExhaustivelyAndNeverEchoesCalldataHash() {
+        val snap = FixtureHpmCoreClient(TestHarnessConfig(fixtureMode = true, frozenClockMs = baseNowMs)).snapshot()
+
+        val connectJson = RustWireAdapter.encodeCommand(AppCommand.ConnectLiveBackend("http://127.0.0.1:8787"), snap)
+        assertTrue(connectJson.contains("\"cmd\":\"connect_live_backend\""))
+        assertTrue(connectJson.contains("\"api_base_url\":\"http://127.0.0.1:8787\""))
+
+        val offlineJson = RustWireAdapter.encodeCommand(AppCommand.SetConnectivity(ConnectivityState.OFFLINE_503), snap)
+        assertTrue("Must serialize offline503 wire tag, got $offlineJson", offlineJson.contains("\"connectivity\":\"offline503\""))
+        assertFalse(offlineJson.contains("offline_503"))
+
+        val enterDemo = RustWireAdapter.encodeCommand(AppCommand.EnterDemoMode, snap)
+        assertTrue(enterDemo.contains("\"cmd\":\"enter_demo_mode\""))
+
+        val exitDemo = RustWireAdapter.encodeCommand(AppCommand.ExitDemoMode, snap)
+        assertTrue(exitDemo.contains("\"cmd\":\"exit_demo_mode\""))
+
+        val sentinelExit = RustWireAdapter.encodeCommand(AppCommand.PrepareSentinelExit("evt_base_01"), snap)
+        assertTrue(sentinelExit.contains("\"cmd\":\"prepare_sentinel_exit\""))
+        assertTrue(sentinelExit.contains("\"event_id\":\"evt_base_01\""))
+
+        val sagaReview = RustWireAdapter.encodeCommand(AppCommand.PrepareSagaWave1Review("saga_2c7d14"), snap)
+        assertTrue(sagaReview.contains("\"cmd\":\"prepare_saga_wave1_review\""))
+        assertTrue(sagaReview.contains("\"saga_id\":\"saga_2c7d14\""))
+
+        val reqRec = RustWireAdapter.encodeCommand(AppCommand.RequestSigningReconciliation("intent_1"), snap)
+        assertTrue(reqRec.contains("\"cmd\":\"request_signing_reconciliation\""))
+
+        val persisted = RustWireAdapter.encodeCommand(AppCommand.SigningIntentPersisted("intent_1"), snap)
+        assertTrue(persisted.contains("\"cmd\":\"signing_intent_persisted\""))
+
+        val persistFailed = RustWireAdapter.encodeCommand(AppCommand.SigningIntentPersistFailed("intent_1", "disk full"), snap)
+        assertTrue(persistFailed.contains("\"cmd\":\"signing_intent_persist_failed\""))
+
+        val launchFailed = RustWireAdapter.encodeCommand(AppCommand.WalletLaunchFailed("intent_1", "wallet missing"), snap)
+        assertTrue(launchFailed.contains("\"cmd\":\"wallet_launch_failed\""))
+
+        // P0-04: ReconcileSigningIntent MUST NOT echo expectedCalldataKeccak when observedCalldataKeccak is null!
+        val recJson = RustWireAdapter.encodeCommand(
+            AppCommand.ReconcileSigningIntent(
+                intentId = "intent_1",
+                observation = NonceObservation(
+                    pendingNonceOnChain = 43L,
+                    matchingTxHashFound = "0x1234",
+                    observedCalldataKeccak = null,
+                    nowUnixMs = baseNowMs,
+                ),
+            ),
+            snap,
+        )
+        assertTrue(recJson.contains("\"observed_calldata_keccak\":null"))
+    }
+
+    @Test
+    fun pureKotlinBlake3MatchesCanonicalVectorsAndDerivesVisualSas() {
+        assertEquals(
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+            Blake3.hashHex(""),
+        )
+        assertEquals(
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+            Blake3.hashHex("abc"),
+        )
+        val sas = Blake3.deriveVisualSas(
+            initiatorPk = ByteArray(32) { 0x11 },
+            responderPk = ByteArray(32) { 0x22 },
+            sasSalt = ByteArray(16) { 0x33 },
+        )
+        assertEquals("a8a221", sas)
     }
 
     @Test
@@ -252,7 +339,12 @@ class UniFfiHpmCoreClientTest {
         route: String,
         theme: String,
         privacy: String,
-    ): String = """
+    ): String {
+        val b256Exec = "0x" + "8a12".repeat(16)
+        val b256Digest = "0x" + "9c81d4e70a39b4f2".repeat(4)
+        val b256Calldata = "0x" + "ab34".repeat(16)
+        val b256Safe = "0x" + "5f9c".repeat(16)
+        return """
         {
           "revision": $revision,
           "slice_revs": {
@@ -269,24 +361,54 @@ class UniFfiHpmCoreClientTest {
           },
           "review": {
             "plan_title": "Rebalance Base Aave + Aero CLM",
-            "plan_id": "0x9c81d4e70a39b4f2",
+            "plan_id": "$b256Digest",
             "verdict": "clean",
             "verdict_headline": "Ready to export.",
             "verdict_detail": "All post-condition guards verified.",
             "sign_gate": {
               "state": "ready",
-              "execution_id": "exec_8a12",
-              "approval_digest": "0x9c81d4e70a39b4f2",
+              "execution_id": "$b256Exec",
+              "approval_digest": "$b256Digest",
               "approval_digest_short": "39b4f2",
               "expires_at_unix_ms": ${baseNowMs + 116_000L},
               "remaining_secs": 116,
               "ttl_band": "nominal"
             },
+            "export_authorization": {
+              "can_export_unsigned_json": true,
+              "can_launch_wallet": true,
+              "can_display_qr": false,
+              "requires_caution_confirmation": false,
+              "caution_confirmed": true,
+              "lock_reason": null
+            },
+            "unsigned_execution": {
+              "execution_id": "$b256Exec",
+              "approval_digest": "$b256Digest",
+              "plan_id": "$b256Digest",
+              "chain_id": 8453,
+              "chain_label": "Base",
+              "holder": "0x1111111111111111111111111111111111111111",
+              "submitter": "0x2222222222222222222222222222222222222222",
+              "to": "0x3333333333333333333333333333333333333333",
+              "nonce": 42,
+              "value_wei": "0",
+              "value_display": "0.00 ETH",
+              "method_label": "execTransaction",
+              "operation_label": "Call",
+              "calldata_keccak": "$b256Calldata",
+              "max_fee_ceiling_wei": "1000000000000000",
+              "gas_ceiling": 250000,
+              "safe_tx_hash": "$b256Safe",
+              "unsigned_payload_json": "{\"chainId\":8453,\"to\":\"0x3333333333333333333333333333333333333333\",\"nonce\":42,\"data\":\"0x\"}"
+            },
             "ttl_clock_display": "01:56",
             "ttl_progress_bps": 9667,
+            "has_active_ttl": true,
             "firn_mark": {"raw_signed": "42806000000", "display": "42,806.00", "unit": "USDC", "decimals": 6, "locale": "en-US", "privacy": "$privacy"},
             "ice_realizable": {"raw_signed": "42630500000", "display": "42,630.50", "unit": "USDC", "decimals": 6, "locale": "en-US", "privacy": "$privacy"},
-            "joint_realizable": null,
+            "joint_realizable": {"raw_signed": "42690400000", "display": "42,690.40", "unit": "USDC", "decimals": 6, "locale": "en-US", "privacy": "$privacy"},
+            "joint_gap_bps": 27,
             "gap_amount": {"raw_signed": "175500000", "display": "175.50", "unit": "USDC", "decimals": 6, "locale": "en-US", "privacy": "$privacy"},
             "gap_bps": 41,
             "gap_bps_display": "41 bps",
@@ -309,8 +431,8 @@ class UniFfiHpmCoreClientTest {
             ],
             "hazards": [],
             "certificate": {
-              "execution_id": "exec_8a12",
-              "approval_digest": "0x9c81d4e70a39b4f2",
+              "execution_id": "$b256Exec",
+              "approval_digest": "$b256Digest",
               "expires_at_unix_ms": ${baseNowMs + 116_000L},
               "chain_id": 8453,
               "block_number": 54218400,
@@ -366,7 +488,9 @@ class UniFfiHpmCoreClientTest {
             ],
             "owned_total_mark": {"raw_signed": "42806000000", "display": "42,806.00", "unit": "USDC", "decimals": 6, "locale": "en-US", "privacy": "$privacy"},
             "owned_total_realizable": {"raw_signed": "42630500000", "display": "42,630.50", "unit": "USDC", "decimals": 6, "locale": "en-US", "privacy": "$privacy"},
-            "excluded_look_through_count": 0,
+            "look_through_total_mark": {"raw_signed": "14200000000", "display": "14,200.00", "unit": "USDC", "decimals": 6, "locale": "en-US", "privacy": "$privacy"},
+            "excluded_look_through_count": 1,
+            "is_partial_total": false,
             "selected_node_id": "pos_1"
           },
           "fleet": {
@@ -403,6 +527,9 @@ class UniFfiHpmCoreClientTest {
           },
           "history": {
             "queried_address": "0x1111111111111111111111111111111111111111",
+            "completed_address": "0x1111111111111111111111111111111111111111",
+            "query_status": {"status": "ready"},
+            "is_fixture_data": false,
             "window_days": 7,
             "backfill_completed": 7,
             "backfill_total": 7,
@@ -411,7 +538,17 @@ class UniFfiHpmCoreClientTest {
             "mwr_bps": 118,
             "mwr_display": "+1.18%",
             "snapshot_pin_label": "base#54218400",
-            "points": [],
+            "points": [
+              {
+                "timestamp_unix_ms": $baseNowMs,
+                "date_label": "May 14",
+                "mark_raw": 42806000000,
+                "realizable_raw": 42630500000,
+                "mark_display": "42,806.00 USDC",
+                "realizable_display": "42,630.50 USDC",
+                "exit_gap_bps": 41
+              }
+            ],
             "export_ready": true
           },
           "score": {
@@ -503,10 +640,10 @@ class UniFfiHpmCoreClientTest {
             "active_intent": null,
             "preferred_transport": "wallet_connect_v2",
             "active_digest_short": "39b4f2",
-            "plan_id": "0x9c81d4e70a39b4f2",
+            "plan_id": "$b256Digest",
             "wallet_verification": {
               "wallet_kind": "safe",
-              "safe_tx_hash": "0x5f9c0000",
+              "safe_tx_hash": "$b256Safe",
               "to_short": "0x3333…3333",
               "nonce": 42,
               "operation_label": "Call"
@@ -524,6 +661,8 @@ class UniFfiHpmCoreClientTest {
           "shell": {
             "route": "$route",
             "now_unix_ms": $baseNowMs,
+            "operating_mode": "live",
+            "api_base_url": "http://127.0.0.1:8787",
             "connectivity": "online",
             "theme": "$theme",
             "cvd": "off",
@@ -555,7 +694,8 @@ class UniFfiHpmCoreClientTest {
             "onboarding_stage": "paired_ready"
           }
         }
-    """.trimIndent()
+        """.trimIndent()
+    }
 
     private class FakeHpmCoreBridge(
         private val nextEffectsJson: String = "[]",
@@ -606,6 +746,11 @@ class UniFfiHpmCoreClientTest {
         ): Long = 1L
         override fun unsubscribeRevisions(subscriptionId: Long): Boolean = true
         override fun openJournal(path: String): HpmJournalBridge = error("unused in unit test")
+        override fun deriveHpmLinkSas(
+            initiatorPk: ByteArray,
+            responderPk: ByteArray,
+            sasSalt: ByteArray,
+        ): String = Blake3.deriveVisualSas(initiatorPk, responderPk, sasSalt)
         override fun verifyHpmLinkEnvelope(
             sharedKey: ByteArray,
             envelopeBytes: ByteArray,

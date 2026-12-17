@@ -4,7 +4,9 @@
 //! **NEVER 1-keystroke blind execution!**
 
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol, TypeScalePreset, radius};
-use iced::widget::{button, column, container, row, scrollable, text, text_input};
+use iced::widget::{
+    Id, button, column, container, mouse_area, row, scrollable, stack, text, text_input,
+};
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector};
 
 use crate::color::{
@@ -14,6 +16,12 @@ use crate::glyph::status_glyph;
 
 /// Maximum filtered entries surfaced inside [`command_palette`] at once.
 pub const MAX_PALETTE_RESULTS: usize = 12;
+
+/// Canonical widget ID for focusing the Command Palette search input on open (`P1-15`).
+pub const PALETTE_SEARCH_INPUT_ID: &str = "hpm.shell.palette-search";
+
+/// Canonical widget ID for scrolling the Command Palette result list to keep selection visible.
+pub const PALETTE_SCROLL_ID: &str = "hpm.shell.palette-scroll";
 
 /// Single searchable entry inside [`command_palette`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,14 +73,20 @@ pub fn filter_palette_entries<'a, Action>(
 /// `signal_ink` title typography, and sizes the viewport cleanly to exact whole rows so the
 /// 6th row is never clipped mid-line.
 #[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stateless modal dialog component accepting explicit query, entries, selection, and message callbacks"
+)]
 pub fn command_palette<'a, Message: Clone + 'a>(
     query: &str,
     entries: &[PaletteEntry<Message>],
     selected_index: usize,
     theme: &DesktopTheme,
     on_query_change: fn(String) -> Message,
+    on_activate: fn(usize) -> Message,
     on_submit: Message,
     on_close: Message,
+    on_absorb: Message,
 ) -> Element<'a, Message> {
     let p = &theme.palette;
     let overlay_bg = to_iced_alpha(p.raised, theme.materials.overlay_alpha);
@@ -107,6 +121,7 @@ pub fn command_palette<'a, Message: Clone + 'a>(
         "Jump to route, position, HCL module, or toggle\u{2026}",
         query,
     )
+    .id(Id::new(PALETTE_SEARCH_INPUT_ID))
     .on_input(on_query_change)
     .on_submit(on_submit)
     .padding([10, 12])
@@ -120,7 +135,7 @@ pub fn command_palette<'a, Message: Clone + 'a>(
             .font(font_mono())
             .color(ink2_c),
     )
-    .on_press(on_close)
+    .on_press(on_close.clone())
     .padding([6, 10])
     .style(move |_t, _s| button::Style {
         background: Some(Background::Color(well_c)),
@@ -222,7 +237,7 @@ pub fn command_palette<'a, Message: Clone + 'a>(
                     .height(Length::Fill)
                     .align_y(Alignment::Center),
             )
-            .on_press(entry.action.clone())
+            .on_press(on_activate(idx))
             .width(Length::Fill)
             .height(Length::Fixed(row_h))
             .padding([6, 10])
@@ -286,6 +301,7 @@ pub fn command_palette<'a, Message: Clone + 'a>(
                 let sc_c = ink3_c.scale_alpha(if theme.is_dark() { 0.34 } else { 0.26 });
                 let sc_h = ink2_c.scale_alpha(0.55);
                 scrollable(list)
+                    .id(Id::new(PALETTE_SCROLL_ID))
                     .direction(scrollable::Direction::Vertical(
                         scrollable::Scrollbar::new()
                             .width(5)
@@ -342,14 +358,25 @@ pub fn command_palette<'a, Message: Clone + 'a>(
         ..container::Style::default()
     });
 
-    container(panel)
+    let backdrop = mouse_area(
+        container(text(""))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(scrim_c)),
+                ..container::Style::default()
+            }),
+    )
+    .on_press(on_close);
+
+    let panel_foreground = container(mouse_area(panel).on_press(on_absorb))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Center)
-        .padding([56, 24])
-        .style(move |_t| container::Style {
-            background: Some(Background::Color(scrim_c)),
-            ..container::Style::default()
-        })
+        .padding([56, 24]);
+
+    stack![backdrop, panel_foreground]
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
 }

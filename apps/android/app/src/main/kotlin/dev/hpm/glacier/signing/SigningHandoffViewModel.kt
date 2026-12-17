@@ -1,5 +1,6 @@
 package dev.hpm.glacier.signing
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -12,21 +13,25 @@ import dev.hpm.glacier.bridge.AppCommand
 import dev.hpm.glacier.bridge.CoSignerBrief
 import dev.hpm.glacier.bridge.ExternalWalletKind
 import dev.hpm.glacier.bridge.HpmCoreRepository
-import dev.hpm.glacier.bridge.NonceObservation
 import dev.hpm.glacier.bridge.SigningHandoffSlice
 import dev.hpm.glacier.bridge.SigningIntent
-import dev.hpm.glacier.bridge.SigningIntentStatus
 import dev.hpm.glacier.bridge.SigningReconciler
 import dev.hpm.glacier.bridge.SigningTransportKind
 import kotlinx.coroutines.flow.StateFlow
+
+/** Result of attempting to open an external wallet app (`P0-10`). */
+sealed interface WalletLaunchResult {
+    data object Launched : WalletLaunchResult
+    data class Failed(val reason: String) : WalletLaunchResult
+}
 
 /**
  * Tier-3 External-Wallet Signing Handoff ViewModel (`SPEC-17 §2.3`, `NAT-004`).
  *
  * Survives Android process death & OEM background kills via:
- * 1. Persisting [KEY_ACTIVE_INTENT_ID] in [SavedStateHandle].
- * 2. Write-ahead durable `SigningIntentJournal` commit BEFORE launching any external wallet Intent.
- * 3. Automatic on-chain nonce reconciliation hook on `ON_RESUME` preventing double-broadcast.
+ * 1. Two-phase durable write-ahead journal commit BEFORE launching any external wallet Intent (`P0-05`).
+ * 2. Strict package-bound external wallet launch reporting failures via [WalletLaunchResult.Failed] (`P0-10`).
+ * 3. Automatic on-chain nonce reconciliation hook on `ON_RESUME` for ANY unresolved pending intent (`P0-04`).
  *
  * Strictly ZERO private-key custody (`INV-CLI-06`).
  */
@@ -44,10 +49,15 @@ class SigningHandoffViewModel(
 
     fun openSheet() {
         savedStateHandle[KEY_SHEET_OPEN] = true
+        repository.dispatch(AppCommand.SetSigningSheetVisibility(open = true))
     }
 
     fun closeSheet() {
+        if (!repository.handoff.value.canDismiss) {
+            return
+        }
         savedStateHandle[KEY_SHEET_OPEN] = false
+        repository.dispatch(AppCommand.SetSigningSheetVisibility(open = false))
     }
 
     fun selectWallet(wallet: ExternalWalletKind, transport: SigningTransportKind) {
@@ -55,36 +65,47 @@ class SigningHandoffViewModel(
     }
 
     /**
-     * Initiates durable write-ahead journal commit BEFORE launching external wallet.
-     * Refuses launch if `SignGateState` is locked or an un-reconciled intent already exists.
+     * Initiates Phase-1 durable write-ahead journal commit BEFORE launching external wallet.
+     * Refuses launch if `ExportAuthorization` is locked or an unresolved intent already exists.
      */
     fun initiateHandoff(wallet: ExternalWalletKind, transport: SigningTransportKind) {
         val result = repository.dispatchImmediate(AppCommand.InitiateSigningHandoff(wallet, transport))
         val created = repository.handoff.value.activeIntent
         if (created != null && result.revision > 0L) {
             savedStateHandle[KEY_ACTIVE_INTENT_ID] = created.intentId
-            savedStateHandle[KEY_AWAITING_WALLET_RETURN] = true
         }
     }
 
     /**
+     * Dispatches honest on-chain nonce reconciliation (`P0-04`) without fabricating any evidence.
+     */
+    fun requestReconciliation(intentId: String) {
+        repository.dispatch(AppCommand.RequestSigningReconciliation(intentId))
+    }
+
+    /**
      * Handles `hpm://sign-return?intent=<id>&status=rejected|submitted&txHash=...` callback URI.
+     * Strictly validates [intentId] against the active / journaled intent so forged callbacks are ignored.
      */
     fun handleWalletReturnUri(uri: Uri) {
-        val intentId = uri.getQueryParameter("intent")
-            ?: activeSavedIntentId
-            ?: repository.handoff.value.activeIntent?.intentId
-            ?: return
+        val active = repository.handoff.value.activeIntent
+        val callbackIntentId = uri.getQueryParameter("intent")?.trim()?.takeIf { it.isNotEmpty() }
+        val resolvedId = when {
+            callbackIntentId != null && active != null && callbackIntentId == active.intentId -> callbackIntentId
+            callbackIntentId != null && active == null && runCatching { repository.journalStore.loadIntent(callbackIntentId) }.getOrNull() != null -> callbackIntentId
+            callbackIntentId == null && active != null -> active.intentId
+            else -> return
+        }
         val status = uri.getQueryParameter("status").orEmpty()
         val txHash = uri.getQueryParameter("txHash")?.takeIf { it.isNotBlank() }
         val rejected = status.equals("rejected", ignoreCase = true) ||
             uri.getQueryParameter("code") == "4001"
 
-        savedStateHandle[KEY_ACTIVE_INTENT_ID] = intentId
+        savedStateHandle[KEY_ACTIVE_INTENT_ID] = resolvedId
         savedStateHandle[KEY_SHEET_OPEN] = true
         repository.dispatchImmediate(
             AppCommand.WalletReturnCallback(
-                intentId = intentId,
+                intentId = resolvedId,
                 rejected = rejected,
                 returnedTxHash = txHash,
             ),
@@ -92,57 +113,17 @@ class SigningHandoffViewModel(
     }
 
     /**
-     * Called from `MainActivity` on `ON_RESUME`. Hydrates any surviving pending intent from
-     * [SavedStateHandle] / durable journal and transitions it to `RECONCILING_ON_CHAIN`
-     * so no second signing prompt can open before `erpc` nonce verification (`NAT-004`).
+     * Called from `MainActivity` on `ON_RESUME`. Checks any unresolved pending intent in state
+     * or durable journal independently of transient SavedState flags and requests honest on-chain
+     * nonce reconciliation via `HpmEffectCoordinator` (`NAT-004`).
      */
     fun onActivityResumed() {
-        val intentId = activeSavedIntentId
-            ?: repository.handoff.value.activeIntent?.intentId
-            ?: return
-        val stored = repository.journalStore.loadIntent(intentId)
-            ?: repository.handoff.value.activeIntent?.takeIf { it.intentId == intentId }
-            ?: return
-
-        val awaitingReturn = savedStateHandle.get<Boolean>(KEY_AWAITING_WALLET_RETURN) == true
-        if (awaitingReturn && stored.status == SigningIntentStatus.HANDED_OFF_TO_EXTERNAL_WALLET) {
-            savedStateHandle[KEY_AWAITING_WALLET_RETURN] = false
+        val active = repository.handoff.value.activeIntent
+        if (active != null && active.status.blocksNewExport()) {
+            savedStateHandle[KEY_ACTIVE_INTENT_ID] = active.intentId
             savedStateHandle[KEY_SHEET_OPEN] = true
-            repository.dispatchImmediate(
-                AppCommand.WalletReturnCallback(
-                    intentId = stored.intentId,
-                    rejected = false,
-                    returnedTxHash = null,
-                ),
-            )
+            repository.dispatch(AppCommand.RequestSigningReconciliation(active.intentId))
         }
-    }
-
-    /** Applies an eRPC nonce / receipt observation via `SigningReconciler`. */
-    fun reconcileWithObservation(
-        intentId: String,
-        observation: NonceObservation,
-    ) {
-        repository.dispatchImmediate(AppCommand.ReconcileSigningIntent(intentId, observation))
-    }
-
-    /** Records observed Safe multi-sig co-signer signature progress (`CollectingSignatures` / `ThresholdMet`). */
-    fun recordMultisigProgress(
-        intentId: String,
-        signedCount: Int,
-        threshold: Int,
-        signerLabel: String = "Co-signer",
-        signerShort: String = "0xA1b2\u20269f0E",
-    ) {
-        repository.dispatchImmediate(
-            AppCommand.RecordMultisigProgress(
-                intentId = intentId,
-                signedCount = signedCount,
-                threshold = threshold,
-                signerLabel = signerLabel,
-                signerShort = signerShort,
-            ),
-        )
     }
 
     /** Prepares deterministic same-nonce replacement superseding an unexecuted multi-sig or stuck tx. */
@@ -170,44 +151,46 @@ class SigningHandoffViewModel(
         intent != null && SigningReconciler.canSafelyRetry(intent)
 
     fun clearActiveIntent() {
+        if (!repository.handoff.value.canDismiss) return
         savedStateHandle.remove<String>(KEY_ACTIVE_INTENT_ID)
-        savedStateHandle[KEY_AWAITING_WALLET_RETURN] = false
         repository.dispatchImmediate(AppCommand.ClearSigningIntent)
     }
 
     /**
-     * Launches the external wallet app via Android `ACTION_VIEW` deep link without throwing
-     * if the target wallet is not installed on an emulator or test device.
+     * Launches the selected external wallet app via package-bound Android `ACTION_VIEW` deep link
+     * (`P0-10`). NEVER silently strips package binding to open an unrelated wallet app; returns
+     * [WalletLaunchResult.Failed] on `ActivityNotFoundException` so core transitions cleanly.
      */
-    fun launchExternalWalletIntent(context: Context, wallet: ExternalWalletKind, uriString: String): Boolean {
+    fun launchExternalWalletIntent(
+        context: Context,
+        wallet: ExternalWalletKind,
+        uriString: String,
+    ): WalletLaunchResult {
+        if (wallet.packageName.isBlank()) {
+            return WalletLaunchResult.Failed(
+                "${wallet.displayName} uses air-gap QR rather than Android Intent deep links.",
+            )
+        }
         val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(uriString)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (wallet.packageName.isNotBlank()) {
-                setPackage(wallet.packageName)
-            }
+            setPackage(wallet.packageName)
         }
-        return runCatching {
-            if (viewIntent.resolveActivity(context.packageManager) != null) {
-                context.startActivity(viewIntent)
-                true
-            } else {
-                // Retry without explicit package constraint for generic WalletConnect handlers
-                val genericIntent = Intent(Intent.ACTION_VIEW, Uri.parse(uriString)).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                if (genericIntent.resolveActivity(context.packageManager) != null) {
-                    context.startActivity(genericIntent)
-                    true
-                } else {
-                    false
-                }
-            }
-        }.getOrDefault(false)
+        return try {
+            context.startActivity(viewIntent)
+            WalletLaunchResult.Launched
+        } catch (_: ActivityNotFoundException) {
+            WalletLaunchResult.Failed(
+                "${wallet.displayName} (${wallet.packageName}) is not installed on this device.",
+            )
+        } catch (err: Exception) {
+            WalletLaunchResult.Failed(
+                "Could not launch ${wallet.displayName}: ${err.message ?: "launch rejected"}",
+            )
+        }
     }
 
     companion object {
         const val KEY_ACTIVE_INTENT_ID = "hpm_active_signing_intent_id"
-        const val KEY_AWAITING_WALLET_RETURN = "hpm_awaiting_wallet_return"
         const val KEY_SHEET_OPEN = "hpm_signing_sheet_open"
 
         fun factory(repository: HpmCoreRepository): ViewModelProvider.Factory =

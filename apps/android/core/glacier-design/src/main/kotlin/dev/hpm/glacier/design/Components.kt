@@ -37,6 +37,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -61,6 +62,11 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
@@ -709,6 +715,7 @@ fun HoldToArmButton(
     val motionConfig = LocalGlacierMotionConfig.current
     val haptics = rememberGlacierHaptics(motionConfig)
     val claimant = LocalGlacierGlowClaimant.current
+    val activeGlowTarget = LocalGlacierActiveGlowTarget.current
 
     val fpChars = remember(fingerprint6) {
         val clean = fingerprint6.trim().removePrefix("0x").removePrefix("0X").lowercase()
@@ -720,7 +727,8 @@ fun HoldToArmButton(
     var isHolding by remember { mutableStateOf(false) }
     var illuminatedCount by remember { mutableIntStateOf(0) }
 
-    val hasGlow = enabled && claimant == GlacierGlowClaimant.ARMED_SIGN
+    val targetMatches = activeGlowTarget == null || activeGlowTarget == testTagId
+    val hasGlow = enabled && claimant == GlacierGlowClaimant.ARMED_SIGN && targetMatches
     val shape = RoundedCornerShape(10.dp)
 
     val containerBg = when {
@@ -790,6 +798,18 @@ fun HoldToArmButton(
                 },
             )
             .focusable(enabled = enabled)
+            .onPreviewKeyEvent { keyEvent ->
+                if (enabled &&
+                    keyEvent.type == KeyEventType.KeyUp &&
+                    (keyEvent.key == Key.Enter || keyEvent.key == Key.Spacebar || keyEvent.key == Key.NumPadEnter)
+                ) {
+                    haptics.trigger(GlacierHaptic.CONFIRM)
+                    onArmed()
+                    true
+                } else {
+                    false
+                }
+            }
             .pointerInput(enabled, fpChars, motionConfig.reducedMotion) {
                 if (!enabled) return@pointerInput
                 coroutineScope {
@@ -953,16 +973,18 @@ fun VerdictBand(
     onViewCertificate: (() -> Unit)? = null,
     showContourHorizon: Boolean = true,
     showProvenanceStrip: Boolean = true,
+    privacyRedacted: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val outerColors = LocalGlacierColors.current
     val type = LocalGlacierType.current
     val spacing = LocalGlacierSpacing.current
+    val bandDesc = if (privacyRedacted) "$headline. Summary redacted for privacy." else "$headline. $summary"
 
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .glacierTestTag("hpm.review.verdict-band", "$headline. $summary"),
+            .glacierTestTag("hpm.review.verdict-band", bandDesc),
     ) {
         // Dark lifted glacierField gets crisp 1.dp poppy top accent rule (Fable 5.2 C6)
         if (outerColors.isDark) {
@@ -1093,7 +1115,7 @@ fun VerdictBand(
                                         Text(
                                             text = "View certificate",
                                             style = type.bodyMediumWeight,
-                                            color = outerColors.glacierField,
+                                            color = outerColors.onGlacierField,
                                             maxLines = 1,
                                             softWrap = false,
                                         )
@@ -1375,7 +1397,9 @@ fun SignGateButton(
     val colors = LocalGlacierColors.current
     val type = LocalGlacierType.current
     val claimant = LocalGlacierGlowClaimant.current
-    val hasGlow = gate.isArmed && claimant == GlacierGlowClaimant.ARMED_SIGN
+    val activeGlowTarget = LocalGlacierActiveGlowTarget.current
+    val targetMatches = activeGlowTarget == null || activeGlowTarget == testTagId
+    val hasGlow = gate.isArmed && claimant == GlacierGlowClaimant.ARMED_SIGN && targetMatches
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -1393,6 +1417,21 @@ fun SignGateButton(
                 modifier = Modifier.fillMaxWidth(),
                 testTagId = testTagId,
             )
+            if (gate.isArmed) {
+                TextButton(
+                    onClick = onClick,
+                    modifier = Modifier
+                        .align(Alignment.End)
+                        .glacierMinTouchTarget()
+                        .glacierTestTag("$testTagId.single-press", "Single-press confirm ${gate.primaryLabel}"),
+                ) {
+                    Text(
+                        text = "Single-press confirm",
+                        style = type.label,
+                        color = colors.ink2,
+                    )
+                }
+            }
         } else {
             val shape = RoundedCornerShape(10.dp)
             val desc = if (gate.isArmed) {
@@ -1724,12 +1763,18 @@ fun FirnIceBar(
 
     val safeRatio = (realizableRatioBps.coerceIn(0, 10_000)) / 10_000f
 
+    val firnIceSemanticDesc = if (privacyRedacted) {
+        "$title. Monetary amounts redacted. Exit gap $gapBps bps."
+    } else {
+        "$title. Accounting mark $markDisplay, realizable exit ${if (exitUnavailable) "unavailable" else realizableDisplay}, gap $gapBps bps."
+    }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
             .glacierTestTag(
                 "hpm.review.firn-ice-comparator",
-                "$title. Accounting mark $markDisplay, realizable exit ${if (exitUnavailable) "unavailable" else realizableDisplay}, gap $gapBps bps.",
+                firnIceSemanticDesc,
             ),
         verticalArrangement = Arrangement.spacedBy(spacing.xs),
     ) {

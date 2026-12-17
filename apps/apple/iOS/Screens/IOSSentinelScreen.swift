@@ -43,7 +43,8 @@ struct IOSSentinelScreen: View {
 
                 // Active threats — strictly <= 4 calm chunks above the fold
                 ForEach(store.sentinel.threats) { threat in
-                    let isPaused = store.sentinel.pausedPolicies[threat.policyId] != nil
+                    let pauseState = store.sentinel.pauseState(for: threat.policyId, nowUnixMs: store.shell.nowUnixMs)
+                    let isBusyOrPaused = pauseState.isPendingConfirmation || pauseState.isPausedConfirmed(at: store.shell.nowUnixMs)
                     let isCritical = threat.severity >= 3 && threat.whoMustAct.requiresUserAction
                     VStack(alignment: .leading, spacing: GlacierSpacing.sm) {
                         // Chunk 1: Unambiguous Who-Must-Act badge
@@ -71,9 +72,9 @@ struct IOSSentinelScreen: View {
                             .foregroundStyle(theme.ink)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        // Chunk 3: Single calm primary action
+                        // Chunk 3: Incident-bound Review Desk preparation (`P0-10`, `P1-07`)
                         Button {
-                            store.dispatch(.selectRoute(.review))
+                            store.dispatch(.prepareSentinelExit(eventId: threat.id))
                         } label: {
                             Text(threat.whoMustAct.requiresUserAction ? "Prepare unsigned exit" : "Inspect settlement")
                                 .glacierText(.bodySemibold)
@@ -83,15 +84,21 @@ struct IOSSentinelScreen: View {
                         }
                         .buttonStyle(.plain)
 
-                        // Chunk 4: Secondary non-cancelling 1-position x 1h Pause + Pin Island
+                        // Chunk 4: Secondary non-cancelling 1-position x 1h Pause + Pin Island (`P1-08`)
                         HStack(spacing: GlacierSpacing.xs) {
-                            Button(isPaused ? "Paused · 1 pos · 1h" : "Pause 1 pos · 1h") {
-                                store.dispatch(.pauseAutomationPolicy(policyId: threat.policyId, durationSecs: PolicyPauseCapability.defaultDurationSecs))
+                            Button(pauseState.isPendingConfirmation || pauseState.isPausedConfirmed(at: store.shell.nowUnixMs)
+                                ? pauseState.statusLabel(nowUnixMs: store.shell.nowUnixMs)
+                                : "Pause 1 pos · 1h") {
+                                store.dispatch(.pauseAutomationPolicy(
+                                    policyId: threat.policyId,
+                                    positionId: threat.positionId,
+                                    durationSecs: PolicyPauseCapability.defaultDurationSecs
+                                ))
                                 GlacierHaptics.shared.play(.confirm, disabled: store.testConfig.disableMotion)
                             }
                             .buttonStyle(.bordered)
                             .frame(maxWidth: .infinity, minHeight: GlacierTouchTargets.iosPt)
-                            .disabled(isPaused)
+                            .disabled(isBusyOrPaused)
                             .accessibilityIdentifier("hpm.sentinel.pause-policy-btn")
                             .accessibilityHint("Pauses future automated legs for \(threat.positionId) for 1 hour. Never cancels an in-flight transaction.")
 
@@ -100,6 +107,12 @@ struct IOSSentinelScreen: View {
                             }
                             .buttonStyle(.bordered)
                             .frame(minHeight: GlacierTouchTargets.iosPt)
+                        }
+
+                        if case let .failed(reason) = pauseState {
+                            Text("Pause failed: \(reason)")
+                                .glacierText(.axisTick)
+                                .foregroundStyle(theme.garnetInk)
                         }
 
                         Text("1h pause auto-resumes for \(threat.positionId) only; never cancels an in-flight tx.")

@@ -6,6 +6,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
+import androidx.glance.LocalContext
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
@@ -27,11 +28,13 @@ import androidx.glance.semantics.semantics
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
+import dev.hpm.glacier.design.GlacierAmountFormatter
 
 /**
  * Sentinel Shield & Active Cross-Chain Sagas Widget (`hpm.widget.shield`, `SPEC-17 §3.2`).
  *
  * Uses Garnet tint strictly at severity level 3 (active exploit threat / critical hazard).
+ * Masks any embedded monetary figures when privacy redaction is active (`P2-13`).
  * Exposes zero transaction signing or private-key operations (`INV-CLI-06`).
  */
 class GlacierSentinelWidget : GlanceAppWidget() {
@@ -53,32 +56,44 @@ private fun GlacierSentinelWidgetContent(
     snapshot: GlacierWidgetSnapshot,
     nowUnixMs: Long,
 ) {
+    val context = LocalContext.current
+    val redacted = snapshot.isEffectivelyRedacted(nowUnixMs)
     val stale = snapshot.isStale(nowUnixMs)
-    val heartbeatLost = !snapshot.pipelineHeartbeatHealthy
-    val isCritical = snapshot.sentinelSeverityLevel >= WidgetSnapshotStore.CRITICAL_SEVERITY_LEVEL
-    val isCaution = heartbeatLost || snapshot.sentinelSeverityLevel in 1..2
+    val freshness = snapshot.honestFreshnessLabel(nowUnixMs)
+    val activeNode = snapshot.isConnected || snapshot.isDemoMode
+    val heartbeatLost = activeNode && !snapshot.pipelineHeartbeatHealthy
+    val isCritical = activeNode && snapshot.sentinelSeverityLevel >= WidgetSnapshotStore.CRITICAL_SEVERITY_LEVEL
+    val isCaution = activeNode && (heartbeatLost || snapshot.sentinelSeverityLevel in 1..2)
 
     val containerBg = if (isCritical) GlanceGlacierColors.garnetWash else GlanceGlacierColors.surface
     val statusBg = when {
+        !activeNode -> GlanceGlacierColors.well
         isCritical -> GlanceGlacierColors.garnetMark
         isCaution -> GlanceGlacierColors.saffronWash
         else -> GlanceGlacierColors.lagoonWash
     }
     val statusFg = when {
+        !activeNode -> GlanceGlacierColors.ink2
         isCritical -> GlanceGlacierColors.surface
         isCaution -> GlanceGlacierColors.saffronInk
         else -> GlanceGlacierColors.lagoonInk
     }
-    val displayStatus = if (heartbeatLost) "Not being watched" else snapshot.sentinelLabel
+    val displayStatus = when {
+        !activeNode -> "Not connected"
+        heartbeatLost -> "Not being watched"
+        else -> GlacierAmountFormatter.redactMonetaryProse(snapshot.sentinelLabel, redacted)
+    }
+    val safeRoute = GlacierAmountFormatter.redactMonetaryProse(snapshot.nextSagaRouteLabel, redacted)
+    val safeEta = GlacierAmountFormatter.redactMonetaryProse(snapshot.nextSagaEtaLabel, redacted)
 
     Box(
         modifier = GlanceModifier
             .fillMaxSize()
             .cornerRadius(16.dp)
             .background(containerBg)
-            .clickable(GlacierWidgetDeepLinks.openRoute("sentinel"))
+            .clickable(GlacierWidgetDeepLinks.openRoute(context, "sentinel"))
             .semantics {
-                contentDescription = "hpm.widget.shield Sentinel status ${snapshot.sentinelLabel}, ${snapshot.activeSagaCount} active sagas"
+                contentDescription = "hpm.widget.shield Sentinel status $displayStatus, ${snapshot.activeSagaCount} active sagas"
             }
             .padding(14.dp),
     ) {
@@ -130,16 +145,18 @@ private fun GlacierSentinelWidgetContent(
 
             Text(
                 text = when {
+                    !activeNode -> "Connect local hpm serve"
                     !snapshot.parkedSagaDayLabel.isNullOrBlank() -> "Parked: ${snapshot.parkedSagaDayLabel}"
-                    snapshot.activeSagaCount > 0 -> "Bridge: ${snapshot.nextSagaRouteLabel}"
+                    snapshot.activeSagaCount > 0 && safeRoute.isNotBlank() -> "Bridge: $safeRoute"
+                    snapshot.activeSagaCount > 0 -> "${snapshot.activeSagaCount} active bridges"
                     else -> "No active cross-chain bridges"
                 },
                 style = TextStyle(color = GlanceGlacierColors.ink, fontSize = 12.sp, fontWeight = FontWeight.Medium),
                 maxLines = 1,
             )
-            if (snapshot.activeSagaCount > 0) {
+            if (activeNode && snapshot.activeSagaCount > 0 && safeEta.isNotBlank()) {
                 Text(
-                    text = snapshot.nextSagaEtaLabel,
+                    text = safeEta,
                     style = TextStyle(color = GlanceGlacierColors.signalInk, fontSize = 11.sp),
                     maxLines = 1,
                 )
@@ -149,7 +166,7 @@ private fun GlacierSentinelWidgetContent(
 
             Text(
                 text = if (stale) {
-                    "${snapshot.sentinelChainSummary} \u00b7 ${snapshot.asOfLabel}"
+                    "${snapshot.sentinelChainSummary} \u00b7 $freshness"
                 } else {
                     "${snapshot.sentinelChainSummary} \u00b7 ${snapshot.blockPinLabel}"
                 },

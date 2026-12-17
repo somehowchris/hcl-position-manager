@@ -24,36 +24,43 @@ pub mod ttl_meter;
 pub mod verdict_band;
 
 pub use a11y::{
-    A11yNode, A11yNodeSpec, A11yRect, A11yState, A11yTree, A11yTreeBuilder, CANONICAL_SURFACES,
-    ContrastSample, DESKTOP_MIN_HIT_TARGET_PX, LiveRegion, current_platform_label,
-    is_valid_canonical_id,
+    A11yNode, A11yNodeSpec, A11yRect, A11yState, A11yTree, A11yTreeBuilder, AccessKitBridge,
+    CANONICAL_SURFACES, ContrastSample, DESKTOP_MIN_HIT_TARGET_PX, LiveRegion, ResolvedA11yAction,
+    current_platform_label, is_valid_canonical_id,
 };
 pub use charts::{
     CompositionBarData, GapMapDot, HistoryChartPoint, MICROBAR_MIN_SLIVER_PX, PearlStage,
     StrataMicrobarData, composition_bar, compute_strata_microbar_px, equity_curve_canvas,
-    exit_gap_strip_canvas, gap_map_canvas, pearl_chain_canvas, strata_microbar,
+    exit_gap_strip_canvas, gap_map_canvas, gap_map_canvas_with_privacy, pearl_chain_canvas,
+    strata_microbar,
 };
 pub use color::{
     font_brand_serif, font_display, font_mono, font_sans, font_sans_medium, glacier_input_style,
     to_iced, to_iced_alpha, to_iced_theme,
 };
-pub use command_palette::{PaletteEntry, command_palette, filter_palette_entries};
+pub use command_palette::{
+    PALETTE_SCROLL_ID, PALETTE_SEARCH_INPUT_ID, PaletteEntry, command_palette,
+    filter_palette_entries,
+};
 pub use firn_ice_bar::{
     DEFAULT_MANDATE_CAP_BPS, FirnIceProps, GAP_LENS_THRESHOLD_BPS, firn_ice_bar,
     log_exit_gap_ruler, log_exit_gap_ruler_inline, log_ruler_unit_x,
 };
 pub use glyph::{status_glyph, status_glyph_colored, symbol_stroke_hex};
-pub use handoff_sheet::{HandoffSheetProps, handoff_sheet};
+pub use handoff_sheet::{HandoffSheetActions, HandoffSheetProps, handoff_sheet};
 pub use hazard_slab::{HazardAuthority, HazardSlabProps, hazard_slab};
 pub use horizon::{
     alpine_peak_on_field, constellation_rays_canvas, contour_horizon_band, contour_horizon_handle,
     latch_ring, protocol_provenance_strip,
 };
 pub use rail_map_canvas::{RailEdgeItem, RailMapProps, RailNodeItem, rail_map_canvas};
-pub use sign_gate_button::{SignGatePresentation, present_sign_gate, sign_gate_button};
+pub use sign_gate_button::{
+    SignGatePresentation, present_sign_gate, present_sign_gate_with_auth, sign_gate_button,
+    sign_gate_hold_button, sign_gate_hold_button_with_auth,
+};
 pub use status_badge::{BadgeTone, status_badge};
 pub use syntax::{HCL_KEYWORDS, HclTokenKind, HclTokenSpan, tokenize_hcl_line};
-pub use tray::{TrayAction, TrayIconSeverity, TrayStatusModel};
+pub use tray::{TrayAction, TrayIconSeverity, TrayStatusModel, redact_monetary_tokens};
 pub use ttl_meter::{
     TtlMeterProps, TtlVisualBand, classify_ttl_band, format_ttl_clock, ttl_fill_token, ttl_meter,
 };

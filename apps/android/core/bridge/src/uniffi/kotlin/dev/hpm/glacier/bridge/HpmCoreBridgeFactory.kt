@@ -6,6 +6,7 @@ import dev.hpm.glacier.ffi.HpmFfiException
 import dev.hpm.glacier.ffi.HpmJournalHandle
 import dev.hpm.glacier.ffi.RevisionListener
 import dev.hpm.glacier.ffi.classifySagaHorizonJson as ffiClassifySagaHorizonJson
+import dev.hpm.glacier.ffi.deriveHpmLinkSas as ffiDeriveHpmLinkSas
 import dev.hpm.glacier.ffi.evaluatePipelineHeartbeatJson as ffiEvaluatePipelineHeartbeatJson
 import dev.hpm.glacier.ffi.ffiAbiVersion
 import dev.hpm.glacier.ffi.journalOpen
@@ -14,6 +15,8 @@ import dev.hpm.glacier.ffi.overnightSummaryJson as ffiOvernightSummaryJson
 import dev.hpm.glacier.ffi.validateZeroPiiPushJson as ffiValidateZeroPiiPushJson
 import dev.hpm.glacier.ffi.verifyHpmLinkEnvelope as ffiVerifyHpmLinkEnvelope
 import dev.hpm.glacier.ffi.watchSnapshotMaxBytes as ffiWatchSnapshotMaxBytes
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Strongly typed UniFFI 0.31.2 bridge factory compiled when `hpm.enableUniFfiNative=true`.
@@ -30,6 +33,12 @@ internal object HpmCoreBridgeFactory {
                 HpmCoreHandle.newFromEnv()
             }
             DirectUniFfiCoreBridge(handle)
+        }.getOrNull()
+    }
+
+    fun tryOpenJournal(path: String): HpmJournalBridge? {
+        return runCatching {
+            DirectUniFfiJournalBridge(journalOpen(path))
         }.getOrNull()
     }
 }
@@ -92,6 +101,12 @@ private class DirectUniFfiCoreBridge(
     override fun openJournal(path: String): HpmJournalBridge =
         DirectUniFfiJournalBridge(journalOpen(path))
 
+    override fun deriveHpmLinkSas(
+        initiatorPk: ByteArray,
+        responderPk: ByteArray,
+        sasSalt: ByteArray,
+    ): String = ffiDeriveHpmLinkSas(initiatorPk, responderPk, sasSalt)
+
     override fun verifyHpmLinkEnvelope(
         sharedKey: ByteArray,
         envelopeBytes: ByteArray,
@@ -99,10 +114,17 @@ private class DirectUniFfiCoreBridge(
     ): HpmLinkVerifyResult {
         return try {
             val verifiedJson = ffiVerifyHpmLinkEnvelope(sharedKey, envelopeBytes, expectedDigestHex)
-            val clean = expectedDigestHex.trim().removePrefix("0x").removePrefix("0X").lowercase()
+            val parsed = runCatching {
+                DefaultBridgeJson.parseToJsonElement(verifiedJson) as? JsonObject
+            }.getOrNull()
+            val payloadObj = (parsed?.get("payload") as? JsonObject) ?: parsed
+            val execId = (payloadObj?.get("execution_id") as? JsonPrimitive)?.content.orEmpty()
+            val actualDigest = (payloadObj?.get("approval_digest") as? JsonPrimitive)?.content
+                ?: expectedDigestHex
+            val clean = actualDigest.trim().removePrefix("0x").removePrefix("0X").lowercase()
             HpmLinkVerifyResult.Verified(
-                executionId = "exec_link",
-                approvalDigestHex = if (clean.isNotEmpty()) "0x$clean" else "0x000000",
+                executionId = execId.ifBlank { "verified_envelope" },
+                approvalDigestHex = if (clean.isNotEmpty()) "0x$clean" else "",
                 digestFingerprint6 = clean.takeLast(6),
                 payloadJson = verifiedJson,
             )

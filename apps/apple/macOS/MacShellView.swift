@@ -118,10 +118,27 @@ struct MacShellView: View {
                         .zIndex(4)
                 }
 
-                // Non-monetary transient toast bar
-                if let toast = store.shell.lastToastMessage {
-                    VStack {
-                        Spacer()
+                // Non-monetary transient toast bar & Handoff mismatch banner (`P1-13`)
+                VStack {
+                    if let mismatch = store.shell.handoffMismatchBanner {
+                        HStack(spacing: GlacierSpacing.xs) {
+                            GlacierStatusGlyphView(.caution, size: 14)
+                            Text(mismatch)
+                                .glacierText(.label)
+                                .foregroundStyle(theme.saffronInk)
+                            Button("Dismiss") { store.dispatch(.setHandoffMismatchBanner(nil)) }
+                                .glacierText(.axisTick)
+                                .foregroundStyle(theme.signalInk)
+                                .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, GlacierSpacing.md)
+                        .padding(.vertical, 8)
+                        .background(RoundedRectangle(cornerRadius: GlacierRadius.pill).fill(theme.saffronWash))
+                        .overlay(RoundedRectangle(cornerRadius: GlacierRadius.pill).strokeBorder(theme.saffronInk, lineWidth: 1))
+                        .padding(.top, GlacierSpacing.sm)
+                    }
+                    Spacer()
+                    if let toast = store.shell.lastToastMessage {
                         HStack(spacing: GlacierSpacing.xs) {
                             GlacierStatusGlyphView(.succeeded, size: 14)
                             Text(toast)
@@ -137,9 +154,9 @@ struct MacShellView: View {
                         .glacierChrome(.floatingPill, cornerRadius: GlacierRadius.pill)
                         .padding(.bottom, GlacierSpacing.md)
                     }
-                    .frame(maxWidth: .infinity)
-                    .zIndex(5)
                 }
+                .frame(maxWidth: .infinity)
+                .zIndex(5)
             }
             .onAppear {
                 windowWidth = geo.size.width
@@ -162,8 +179,8 @@ struct MacShellView: View {
             MacHandoffToPhoneSheet(store: store)
                 .glacierThemed(
                     schemeOverride: store.shell.themeMode.preferredColorScheme,
-                    contrastOverride: store.shell.contrastMode,
-                    cvdOverride: store.shell.cvdMode,
+                    contrastOverride: store.shell.contrastOverride,
+                    cvdOverride: store.shell.cvdOverride,
                     disableMotion: store.testConfig.disableMotion,
                     motionPhase: store.testConfig.motionPhase
                 )
@@ -177,16 +194,23 @@ struct MacShellView: View {
             OnboardingSheetView(
                 stage: store.shell.onboardingStage,
                 hpmLink: store.handoff.hpmLink,
+                initialNodeUrl: store.shell.apiBaseUrl ?? "http://127.0.0.1:8080",
                 onSelectStage: { store.dispatch(.setOnboardingStage($0)) },
                 onSubmitWatchAddress: { addr in
-                    store.dispatch(.updateHistoryAddress(addr))
+                    store.dispatch(.setWatchOnlyAddress(addr))
                     store.dispatch(.selectRoute(.history))
                 },
+                onConnectNode: { url in
+                    store.dispatch(.connectLiveBackend(apiBaseUrl: url, sessionToken: nil))
+                    store.dispatch(.setOnboardingPresented(false))
+                },
                 onCompleteDemo: {
+                    store.dispatch(.enterDemoMode)
                     store.dispatch(.setOnboardingPresented(false))
                     store.dispatch(.selectRoute(.review))
                 },
                 onOpenQrPairing: {
+                    store.dispatch(.startHpmLinkPairing(localDeviceName: Host.current().localizedName ?? "Mac"))
                     store.dispatch(.setOnboardingPresented(false))
                     store.dispatch(.presentSigningSheet(true))
                 },
@@ -197,8 +221,8 @@ struct MacShellView: View {
             .frame(width: 560, height: 560)
             .glacierThemed(
                 schemeOverride: store.shell.themeMode.preferredColorScheme,
-                contrastOverride: store.shell.contrastMode,
-                cvdOverride: store.shell.cvdMode,
+                contrastOverride: store.shell.contrastOverride,
+                cvdOverride: store.shell.cvdOverride,
                 disableMotion: store.testConfig.disableMotion,
                 motionPhase: store.testConfig.motionPhase
             )
@@ -206,11 +230,14 @@ struct MacShellView: View {
     }
 
     /// Enforces the 3 Fable 5.2 responsive desktop width classes (`>=1440`, `1180–1439`, `<1180`).
+    /// Restores sidebar visibility cleanly when narrowing below `1180pt` where Inspector becomes overlay (`P2-01`).
     private func applyResponsiveWidthPolicy(width: CGFloat, inspectorOpen: Bool) {
         if width >= 1440 {
             columnVisibility = .all
         } else if width >= 1180 {
             columnVisibility = inspectorOpen ? .detailOnly : .all
+        } else {
+            columnVisibility = .all
         }
     }
 
@@ -223,7 +250,7 @@ struct MacShellView: View {
                     Text("Glacier")
                         .glacierText(.title)
                         .foregroundStyle(theme.ink)
-                    Text(store.shell.isFixtureDemoMode ? "Fixture · Read-Only" : "Zero-Custody Desk")
+                    Text(store.shell.operatingMode.isReadOnly ? store.shell.operatingMode.badgeLabel : "Zero-Custody Desk")
                         .glacierText(.axisTick)
                         .foregroundStyle(theme.ink3)
                 }
@@ -291,7 +318,10 @@ struct MacShellView: View {
                     if theme.isIncreasedContrast {
                         badge("HC · Opaque")
                     }
-                    badge(store.usingNativeFfi ? "UniFFI" : "RPC Local")
+                    badge(store.shell.operatingMode.badgeLabel)
+                    if store.usingNativeFfi {
+                        badge("UniFFI")
+                    }
                     Spacer()
                     Button("Setup") {
                         store.dispatch(.setOnboardingPresented(true))
@@ -409,11 +439,12 @@ struct MacCommandPaletteView: View {
                 store.dispatch(.selectRoute(.fleet))
             }
         })
+        #if DEBUG || HPM_ALLOW_TEST_HARNESS
         all.append(contentsOf: ReviewSlice.ReviewScenarioPreset.allCases.map { preset in
             PaletteItem(
                 id: "scenario-\(preset.rawValue)",
                 title: "Review Scenario: \(preset.rawValue)",
-                subtitle: "Deterministic simulation preset",
+                subtitle: "Debug fixture simulation preset",
                 symbol: preset == .criticalHazard || preset == .expired ? .critical : (preset == .cautionDigest || preset == .ttlExpiring ? .caution : .finalSealed),
                 shortcut: nil
             ) {
@@ -421,11 +452,12 @@ struct MacCommandPaletteView: View {
                 store.dispatch(.selectRoute(.review))
             }
         })
+        #endif
         all.append(
             PaletteItem(
                 id: "act-onboarding",
                 title: "Open First-Run Setup (<60s)",
-                subtitle: "Demo / Watch-only / Local Bonjour / QR pairing",
+                subtitle: "Demo / Watch-only / Local node / QR pairing",
                 symbol: .live,
                 shortcut: nil
             ) {
@@ -448,12 +480,12 @@ struct MacCommandPaletteView: View {
         all.append(
             PaletteItem(
                 id: "act-cvd",
-                title: store.shell.cvdMode == .plus ? "Switch CVD+ off" : "Enable CVD+ palette & patterns",
+                title: store.shell.cvdOverride == .plus ? "Switch CVD+ override off" : "Enable CVD+ palette & patterns",
                 subtitle: "Accessibility",
                 symbol: .succeeded,
                 shortcut: nil
             ) {
-                store.dispatch(.setCvd(store.shell.cvdMode == .plus ? .off : .plus))
+                store.dispatch(.setCvd(store.shell.cvdOverride == .plus ? nil : .plus))
                 store.dispatch(.setCommandPalette(false))
             }
         )
@@ -465,7 +497,7 @@ struct MacCommandPaletteView: View {
                 symbol: .simulated,
                 shortcut: "Cmd+Shift+Enter"
             ) {
-                store.dispatch(.runLocalSimulation)
+                store.dispatch(.requestSimulation)
                 store.dispatch(.selectRoute(.review))
             }
         )
@@ -539,12 +571,22 @@ struct MacCommandPaletteView: View {
 /// 340pt Menu Bar Extra live portfolio & Sentinel heartbeat popover (`hpm.shell.menubar-popover`).
 struct MacMenuBarPopoverView: View {
     @Environment(\.glacierTheme) private var theme
+    @Environment(\.openWindow) private var openWindow
     let store: HpmCoreStore
 
     var body: some View {
         let sev = store.sentinel.highestSeverity
-        let shieldSym: GlacierSymbol = sev >= 3 ? .critical : (sev >= 1 ? .caution : .succeeded)
-        let shieldLabel = sev >= 3 ? "Threat · Base 200ms" : (sev >= 1 ? "1 Caution" : "Shield Nominal")
+        let disconnected = store.shell.operatingMode == .offlineUnconfigured
+        let shieldSym: GlacierSymbol = disconnected ? .incomplete : (sev >= 3 ? .critical : (sev >= 1 ? .caution : .succeeded))
+        let shieldLabel: String = {
+            if disconnected { return "Not connected" }
+            switch sev {
+            case 3: return "Threat"
+            case 2: return "High Alert"
+            case 1: return "Caution"
+            default: return "Shield Nominal"
+            }
+        }()
 
         VStack(alignment: .leading, spacing: GlacierSpacing.sm) {
             HStack {
@@ -559,27 +601,30 @@ struct MacMenuBarPopoverView: View {
             PipelineHeartbeatPill(heartbeat: store.sentinel.pipelineHeartbeat)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Net realizable exit")
+                Text(store.fleet.isPartialTotal ? "Net realizable exit (partial)" : "Net realizable exit")
                     .glacierText(.axisTick)
                     .foregroundStyle(theme.ink3)
                 FormattedAmountText(
                     rawUnits: store.fleet.totalRealizableUnits,
                     scale: 2,
                     symbol: store.fleet.baseCurrency,
+                    availability: store.fleet.rows.isEmpty ? .unpriced : (store.fleet.isPartialTotal ? .incomplete : .priced),
                     locale: store.shell.locale,
                     redacted: store.shell.privacyMode.isRedacted,
                     role: .figure
                 )
                 .glacierLiveNumeric(value: store.fleet.totalRealizableUnits)
-                FormattedAmountText(
-                    rawUnits: store.fleet.totalDelta24hUnits,
-                    scale: 2,
-                    symbol: store.fleet.baseCurrency,
-                    showPlus: true,
-                    locale: store.shell.locale,
-                    redacted: store.shell.privacyMode.isRedacted,
-                    role: .hash
-                )
+                if !store.fleet.rows.isEmpty {
+                    FormattedAmountText(
+                        rawUnits: store.fleet.totalDelta24hUnits,
+                        scale: 2,
+                        symbol: store.fleet.baseCurrency,
+                        showPlus: true,
+                        locale: store.shell.locale,
+                        redacted: store.shell.privacyMode.isRedacted,
+                        role: .hash
+                    )
+                }
                 if store.fleet.inTransitUnits > 0 {
                     Text("+ \(store.shell.privacyMode.isRedacted ? "••••" : store.fleet.inTransitUsdcDisplay) in bridge transit")
                         .glacierText(.axisTick)
@@ -613,6 +658,7 @@ struct MacMenuBarPopoverView: View {
 
             HStack(spacing: GlacierSpacing.xs) {
                 Button {
+                    openWindow(id: "main-desk")
                     NSApp.activate(ignoringOtherApps: true)
                     store.dispatch(.selectRoute(.review))
                 } label: {

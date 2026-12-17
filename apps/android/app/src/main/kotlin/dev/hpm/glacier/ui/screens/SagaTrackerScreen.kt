@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import dev.hpm.glacier.bridge.BridgeSaga
 import dev.hpm.glacier.bridge.LiveActivityHorizon
 import dev.hpm.glacier.bridge.OpStackWithdrawalPhase
+import dev.hpm.glacier.bridge.OperatingMode
 import dev.hpm.glacier.bridge.SagaPhase
 import dev.hpm.glacier.bridge.SagaSlice
 import dev.hpm.glacier.design.GlacierAmountFormatter
@@ -48,17 +49,17 @@ import dev.hpm.glacier.design.glacierTestTag
 /**
  * Cross-Chain Bridge Saga & OP Stack 3-Step Withdrawal Tracker (`SPEC-07`, `SPEC-17 §2.4`, `NAT-006`).
  *
- * - Transparent **in-transit / awaiting Wave 1** balance summary matching `FleetSlice`.
- * - **Long-horizon `> 8h` parking (`< 7h30m` cutoff):** avoids ongoing status-bar chip fatigue by
- *   parking long waits into the Glance Widget day-ring + local offline milestone notification.
- * - **OP Stack 3-signature withdrawal (`Initiate -> Prove -> Finalize` + `ProofInvalidated`).**
- * - Destination reorg rollback (`DestObservedUnfinalized -> SourceConfirmed`) & mandatory fresh
- *   Wave-1 re-simulation on `actual_delivered_amount`.
+ * - **`P0-07` Review Desk binding:** `"Review Wave 1"` and OP Stack `"Review Finalize tx"` dispatch
+ *   `PrepareSagaWave1Review(sagaId)` (never a bare tab switch!).
+ * - **Demo controls isolated:** `"Test reorg rollback"`, `"Advance phase"`, and `"Test ProofInvalidated"`
+ *   appear ONLY when `operatingMode == OperatingMode.DEMO_LOCKED`.
+ * - **`P2-13` Privacy redaction:** redacts expected/actual amounts inside OP Stack and notice prose.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SagaTrackerScreen(
     slice: SagaSlice,
+    operatingMode: OperatingMode,
     nowUnixMs: Long,
     privacyRedacted: Boolean,
     classifyHorizon: (startedAtUnixMs: Long, nowUnixMs: Long, remainingEtaSecs: Long) -> LiveActivityHorizon,
@@ -66,11 +67,12 @@ fun SagaTrackerScreen(
     onSimulateReorg: (String) -> Unit,
     onResimulateWave1: (String) -> Unit,
     onTransitionOpStack: (String, OpStackWithdrawalPhase) -> Unit,
-    onApproveWave1: (String) -> Unit,
+    onPrepareWave1Review: (String) -> Unit,
 ) {
     val colors = LocalGlacierColors.current
     val type = LocalGlacierType.current
     val spacing = LocalGlacierSpacing.current
+    val isDemo = operatingMode == OperatingMode.DEMO_LOCKED
 
     Column(
         modifier = Modifier
@@ -100,6 +102,28 @@ fun SagaTrackerScreen(
             }
         }
 
+        if (slice.activeSagas.isEmpty() && slice.completedSagas.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surface, RoundedCornerShape(12.dp))
+                    .border(colors.controlBorderWidthDp.dp, colors.lineHair, RoundedCornerShape(12.dp))
+                    .padding(spacing.md),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("No active cross-chain sagas", style = type.title, color = colors.ink)
+                Text(
+                    text = if (operatingMode == OperatingMode.OFFLINE_UNCONFIGURED) {
+                        "Connect your self-hosted hpm serve node to track live bridges and OP Stack withdrawals."
+                    } else {
+                        "No funds are currently in transit across bridges or waiting on Wave 1 re-simulation."
+                    },
+                    style = type.body,
+                    color = colors.ink2,
+                )
+            }
+        }
+
         slice.activeSagas.forEach { saga ->
             val horizon = classifyHorizon(saga.startedAtUnixMs, nowUnixMs, saga.etaSeconds)
             val confFrac = if (saga.confirmationsTarget > 0) {
@@ -107,7 +131,9 @@ fun SagaTrackerScreen(
             } else {
                 0f
             }
-            val isWave1Gate = saga.phase == SagaPhase.WAVE1_RESIM_REQUIRED || saga.phase == SagaPhase.SETTLED_RESERVED
+            val isWave1Gate = saga.phase == SagaPhase.WAVE1_RESIM_REQUIRED ||
+                saga.phase == SagaPhase.SETTLED_RESERVED ||
+                saga.phase == SagaPhase.WAVE1_APPROVED
             val opPhase = saga.opStackPhase
 
             Column(
@@ -187,7 +213,7 @@ fun SagaTrackerScreen(
                 // Calm Saffron reorg rollback or OP Stack proof-invalidation notice
                 saga.reorgNotice?.let { notice ->
                     Text(
-                        text = notice,
+                        text = GlacierAmountFormatter.redactMonetaryProse(notice, privacyRedacted),
                         style = type.label,
                         color = colors.saffronInk,
                         modifier = Modifier
@@ -260,7 +286,11 @@ fun SagaTrackerScreen(
 
                 // Vertical timeline: OP Stack 3-step OR standard cross-chain bridge steps
                 PearlChainTimeline(
-                    steps = if (opPhase != null) buildOpStackSteps(opPhase, saga) else buildPearlChainSteps(saga),
+                    steps = if (opPhase != null) {
+                        buildOpStackSteps(opPhase, saga, privacyRedacted)
+                    } else {
+                        buildPearlChainSteps(saga)
+                    },
                 )
 
                 HorizontalDivider(color = colors.lineHair)
@@ -279,7 +309,7 @@ fun SagaTrackerScreen(
                                         .glacierMinTouchTarget()
                                         .glacierTestTag("hpm.saga.op.prove.${saga.sagaIdShort}", "Prove withdrawal on L1"),
                                 ) {
-                                    Text("Export Prove (Sig 2)", style = type.label)
+                                    Text("Prepare Prove (Sig 2)", style = type.label)
                                 }
                             }
                             OpStackWithdrawalPhase.PROVE -> {
@@ -292,15 +322,17 @@ fun SagaTrackerScreen(
                                 ) {
                                     Text("Advance to Finalize (Sig 3)", style = type.label)
                                 }
-                                OutlinedButton(
-                                    onClick = { onTransitionOpStack(saga.sagaId, OpStackWithdrawalPhase.PROOF_INVALIDATED) },
-                                    border = BorderStroke(if (!colors.isDark) 1.5.dp else 1.dp, colors.saffronInk),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                                    modifier = Modifier
-                                        .glacierMinTouchTarget()
-                                        .glacierTestTag("hpm.saga.op.invalidate.${saga.sagaIdShort}", "Simulate proof invalidation"),
-                                ) {
-                                    Text("Test ProofInvalidated", style = type.label, color = colors.saffronInk)
+                                if (isDemo) {
+                                    OutlinedButton(
+                                        onClick = { onTransitionOpStack(saga.sagaId, OpStackWithdrawalPhase.PROOF_INVALIDATED) },
+                                        border = BorderStroke(if (!colors.isDark) 1.5.dp else 1.dp, colors.saffronInk),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        modifier = Modifier
+                                            .glacierMinTouchTarget()
+                                            .glacierTestTag("hpm.saga.op.invalidate.${saga.sagaIdShort}", "Simulate proof invalidation"),
+                                    ) {
+                                        Text("Test ProofInvalidated", style = type.label, color = colors.saffronInk)
+                                    }
                                 }
                             }
                             OpStackWithdrawalPhase.PROOF_INVALIDATED -> {
@@ -316,11 +348,13 @@ fun SagaTrackerScreen(
                             }
                             OpStackWithdrawalPhase.FINALIZE -> {
                                 Button(
-                                    onClick = { onApproveWave1(saga.sagaId) },
+                                    onClick = { onPrepareWave1Review(saga.sagaId) },
                                     colors = ButtonDefaults.buttonColors(containerColor = colors.action, contentColor = colors.onAction),
-                                    modifier = Modifier.glacierMinTouchTarget(),
+                                    modifier = Modifier
+                                        .glacierMinTouchTarget()
+                                        .glacierTestTag("hpm.saga.op.review-finalize.${saga.sagaIdShort}", "Review Finalize transaction in Review Desk"),
                                 ) {
-                                    Text("Export Finalize tx", style = type.label)
+                                    Text("Review Finalize tx", style = type.label)
                                 }
                             }
                         }
@@ -341,19 +375,19 @@ fun SagaTrackerScreen(
                         }
                         if (isWave1Gate && saga.wave1ResimVerified) {
                             Button(
-                                onClick = { onApproveWave1(saga.sagaId) },
+                                onClick = { onPrepareWave1Review(saga.sagaId) },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = colors.action,
                                     contentColor = colors.onAction,
                                 ),
                                 modifier = Modifier
                                     .glacierMinTouchTarget()
-                                    .glacierTestTag("hpm.saga.approve-wave1.${saga.sagaIdShort}", "Review and approve Wave 1 externally"),
+                                    .glacierTestTag("hpm.saga.approve-wave1.${saga.sagaIdShort}", "Review Wave 1 in Review Desk"),
                             ) {
-                                Text("Approve Wave 1", style = type.label)
+                                Text("Review Wave 1", style = type.label)
                             }
                         }
-                        if (saga.phase == SagaPhase.DEST_OBSERVED_UNFINALIZED) {
+                        if (isDemo && saga.phase == SagaPhase.DEST_OBSERVED_UNFINALIZED) {
                             OutlinedButton(
                                 onClick = { onSimulateReorg(saga.sagaId) },
                                 border = BorderStroke(if (!colors.isDark) 1.5.dp else 1.dp, colors.saffronInk),
@@ -364,7 +398,7 @@ fun SagaTrackerScreen(
                                 Text("Test reorg rollback", style = type.label, color = colors.saffronInk)
                             }
                         }
-                        if (saga.phase != SagaPhase.COMPLETED) {
+                        if (isDemo && saga.phase != SagaPhase.COMPLETED) {
                             OutlinedButton(
                                 onClick = { onAdvanceDemo(saga.sagaId) },
                                 border = BorderStroke(1.dp, colors.lineControl),
@@ -409,6 +443,7 @@ fun SagaTrackerScreen(
 private fun buildOpStackSteps(
     phase: OpStackWithdrawalPhase,
     saga: BridgeSaga,
+    privacyRedacted: Boolean,
 ): List<PearlChainStepUi> = listOf(
     PearlChainStepUi(
         id = "op_initiate",
@@ -443,7 +478,8 @@ private fun buildOpStackSteps(
         id = "op_finalize",
         title = "3. Finalize claim (L1)",
         subtitle = if (phase == OpStackWithdrawalPhase.FINALIZE) {
-            "Ready to claim ${saga.expectedDeliveredDisplay} on Ethereum L1"
+            val claimAmount = if (privacyRedacted) GlacierAmountFormatter.PRIVACY_MASK else saga.expectedDeliveredDisplay
+            "Ready to claim $claimAmount on Ethereum L1"
         } else {
             "Unlocks after 7-day challenge window"
         },
@@ -462,7 +498,7 @@ private fun buildPearlChainSteps(saga: BridgeSaga): List<PearlChainStepUi> {
         PearlChainStepUi(
             id = "wave0",
             title = "Wave 0 source bundle",
-            subtitle = "Confirmed via eRPC",
+            subtitle = if (idx == 0) "Pending source confirmation" else "Confirmed via eRPC",
             glyph = if (idx >= 1) GlacierStatusGlyph.SUCCEEDED else GlacierStatusGlyph.LIVE,
             isCurrent = idx == 0,
         ),
@@ -492,9 +528,15 @@ private fun buildPearlChainSteps(saga: BridgeSaga): List<PearlChainStepUi> {
         PearlChainStepUi(
             id = "wave1",
             title = "Wave 1 re-simulation & approval",
-            subtitle = if (saga.wave1ResimVerified) "Fresh local cert ready" else "Mandatory manual re-sim gate",
+            subtitle = when {
+                saga.phase == SagaPhase.COMPLETED -> "Completed and final sealed"
+                saga.phase == SagaPhase.WAVE1_APPROVED -> "Approved \u2014 awaiting destination execution"
+                saga.wave1ResimVerified -> "Fresh local cert ready \u2014 review in Review Desk"
+                else -> "Mandatory manual re-sim gate"
+            },
             glyph = when {
                 saga.phase == SagaPhase.COMPLETED -> GlacierStatusGlyph.FINAL_SEALED
+                saga.phase == SagaPhase.WAVE1_APPROVED -> GlacierStatusGlyph.SUCCEEDED
                 idx >= 3 && saga.wave1ResimVerified -> GlacierStatusGlyph.SIMULATED
                 idx == 3 -> GlacierStatusGlyph.AWAITING_APPROVAL
                 else -> GlacierStatusGlyph.NOT_STARTED

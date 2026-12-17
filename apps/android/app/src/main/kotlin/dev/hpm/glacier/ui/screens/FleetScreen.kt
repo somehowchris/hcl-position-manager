@@ -155,7 +155,10 @@ fun FleetScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(colors.glacierField)
-                                .glacierTestTag("hpm.fleet.kpi-strip", "Portfolio realizable ${slice.netRealizableDisplay}")
+                                .glacierTestTag(
+                                    "hpm.fleet.kpi-strip",
+                                    if (privacyRedacted) "Portfolio realizable hidden" else "Portfolio realizable ${slice.netRealizableDisplay}",
+                                )
                                 .padding(horizontal = spacing.md, vertical = spacing.lg),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
@@ -225,7 +228,11 @@ fun FleetScreen(
                         .padding(horizontal = spacing.md)
                         .glacierTestTag(
                             "hpm.fleet.in-transit-strip",
-                            "In transit ${slice.inTransitUsdcDisplay}, awaiting Wave 1 ${slice.awaitingWave1UsdcDisplay}",
+                            if (privacyRedacted) {
+                                "In transit and awaiting Wave 1 hidden"
+                            } else {
+                                "In transit ${slice.inTransitUsdcDisplay}, awaiting Wave 1 ${slice.awaitingWave1UsdcDisplay}"
+                            },
                         )
                         .background(colors.surface, RoundedCornerShape(10.dp))
                         .border(colors.controlBorderWidthDp.dp, colors.lineHair, RoundedCornerShape(10.dp))
@@ -364,7 +371,12 @@ fun FleetScreen(
                         val w = (size.width - pad * 2f).coerceAtLeast(1f)
                         val h = (size.height - pad * 2f).coerceAtLeast(1f)
                         drawLine(colors.lineHair, Offset(pad, size.height - pad), Offset(size.width - pad, size.height - pad), 1.dp.toPx())
-                        val maxLogVal = ln(25_000_000.0).toFloat()
+                        val maxMinor = slice.rows
+                            .filter { !it.exitUnavailable && it.realizableMinor > 0L }
+                            .maxOfOrNull { it.realizableMinor }
+                            ?.coerceAtLeast(1_000_000L)
+                            ?: 1_000_000L
+                        val maxLogVal = ln(maxMinor.toDouble()).toFloat().coerceAtLeast(1f)
                         slice.rows.filter { !it.exitUnavailable && it.realizableMinor > 0L }.forEach { row ->
                             val xNorm = (ln(row.realizableMinor.toDouble().coerceAtLeast(1.0)).toFloat() / maxLogVal).coerceIn(0.05f, 1f)
                             val yNorm = (logExitGapPositionBps(row.exitGapBps).toFloat() / 10_000f).coerceIn(0.05f, 1f)
@@ -474,7 +486,10 @@ fun FleetScreen(
                             .fillMaxWidth()
                             .glacierMinTouchTarget()
                             .clickable { onInspectStrata(row.positionId) }
-                            .glacierTestTag("hpm.fleet.row.${row.positionId}", "${row.label} ${row.realizableDisplay}")
+                            .glacierTestTag(
+                                "hpm.fleet.row.${row.positionId}",
+                                if (privacyRedacted) "${row.label}, amount hidden" else "${row.label} ${row.realizableDisplay}",
+                            )
                             .padding(top = 10.dp, bottom = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -490,7 +505,9 @@ fun FleetScreen(
                                 color = colors.ink,
                             )
                             Text(
-                                text = "${row.protocol} \u00b7 ${row.chainLabel} \u00b7 ${row.holderShort}",
+                                text = listOf(row.protocol, row.chainLabel, row.holderShort)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString(" \u00b7 "),
                                 style = type.axisTick,
                                 color = colors.ink3,
                             )

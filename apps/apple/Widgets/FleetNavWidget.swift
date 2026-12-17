@@ -86,9 +86,11 @@ private struct FleetNavWidgetView: View {
                 .frame(height: 6)
                 .padding(.top, 4)
 
-                Text(entry.isStale
-                    ? "Stale · \(HpmAmbientColors.asOfLabel(unixMs: entry.snapshot.generatedAtUnixMs))"
-                    : "Gap \(entry.snapshot.exitGapBps) bps · \(entry.snapshot.pinnedBlockLabel)")
+                Text(!entry.snapshot.isAvailable
+                    ? "Connect local hpm serve"
+                    : (entry.isStale
+                        ? "Stale · \(HpmAmbientColors.asOfLabel(unixMs: entry.snapshot.generatedAtUnixMs))"
+                        : "Gap \(entry.snapshot.exitGapBps) bps · \(entry.snapshot.pinnedBlockLabel)"))
                     .font(.system(size: 9.5, design: .monospaced))
                     .foregroundStyle(ink3)
                     .lineLimit(1)
@@ -163,6 +165,14 @@ private struct FleetNavWidgetView: View {
                         if let eta = entry.snapshot.nextSagaEtaLabel {
                             Label("Next ETA \(eta)", image: "hpm.status.bridge-attested")
                                 .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(ink2)
+                        } else if !entry.snapshot.isAvailable {
+                            Text("Not connected")
+                                .font(.system(size: 10))
+                                .foregroundStyle(ink3)
+                        } else if entry.snapshot.activeSagaCount > 0 {
+                            Text("Awaiting finality")
+                                .font(.system(size: 10))
                                 .foregroundStyle(ink2)
                         } else {
                             Text("All settled")

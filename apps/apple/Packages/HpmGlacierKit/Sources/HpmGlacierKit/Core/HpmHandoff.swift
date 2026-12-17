@@ -32,14 +32,21 @@ public enum HpmHandoffPayload: Equatable, Sendable {
         }
     }
 
+    /// Strict zero-PII generic activity title (never exposes file paths, strategy names, or balances over BLE, `P1-15`).
     public var title: String {
         switch self {
-        case let .reviewPlan(_, _, tail, _, _): return "Review Plan · Digest \(tail)"
-        case let .signHandoff(_, _, _, tail, wallet): return "Sign in \(wallet) · \(tail)"
-        case let .triageSentinel(_, _, _, policy): return "Sentinel Triage · \(policy)"
-        case let .trackSaga(sagaId, _, _): return "Track Bridge Saga \(sagaId)"
-        case let .inspectStrata(posId, _, _): return "Inspect Strata \(posId)"
-        case let .editScore(_, path, line, _, _): return "Edit \(path):\(line)"
+        case let .reviewPlan(_, _, tail, _, _):
+            return tail.isEmpty ? "Glacier Review" : "Glacier Review · \(tail)"
+        case let .signHandoff(_, _, _, tail, _):
+            return tail.isEmpty ? "Glacier Signing" : "Glacier Signing · \(tail)"
+        case .triageSentinel:
+            return "Glacier Sentinel Triage"
+        case let .trackSaga(sagaId, _, _):
+            return "Glacier Bridge Saga #\(sagaId)"
+        case .inspectStrata:
+            return "Glacier Position Strata"
+        case let .editScore(_, _, line, _, _):
+            return "Glacier Score · L\(max(1, line))"
         }
     }
 
@@ -61,7 +68,7 @@ public enum HpmHandoffPayload: Equatable, Sendable {
                 "run_id": Self.sanitizeToken(runId),
                 "execution_id": Self.sanitizeToken(executionId),
                 "approval_digest_tail": String(Self.sanitizeHex(tail).suffix(6)),
-                "preferred_wallet": String(wallet.prefix(32)),
+                "preferred_wallet": Self.sanitizeToken(String(wallet.prefix(32))),
             ]
         case let .triageSentinel(eventId, chainId, blockHash, policyId):
             raw = [
@@ -83,9 +90,11 @@ public enum HpmHandoffPayload: Equatable, Sendable {
                 "block_pin_hash": String(Self.sanitizeHex(blockPinHash).prefix(16)),
             ]
         case let .editScore(workspaceId, path, line, col, blake3):
+            // Use opaque sanitized relative handle (never full filesystem paths or secrets).
+            let safeBase = URL(fileURLWithPath: path).lastPathComponent
             raw = [
                 "workspace_id": Self.sanitizeToken(workspaceId),
-                "file_rel_path": String(path.prefix(128)),
+                "file_rel_path": Self.sanitizeToken(String(safeBase.prefix(64))),
                 "line": String(max(1, line)),
                 "col": String(max(1, col)),
                 "draft_blake3": String(Self.sanitizeHex(blake3).prefix(16)),
@@ -97,9 +106,16 @@ public enum HpmHandoffPayload: Equatable, Sendable {
     public func makeUserActivity() -> NSUserActivity {
         let activity = NSUserActivity(activityType: activityType.rawValue)
         activity.title = title
-        activity.isEligibleForHandoff = true
         activity.isEligibleForSearch = false
         let info = toSanitizedUserInfo()
+        // Fail closed on PII check before publishing over BLE Handoff (`P1-15`).
+        if Self.containsForbiddenPii(info) {
+            activity.isEligibleForHandoff = false
+            activity.userInfo = [:]
+            activity.requiredUserInfoKeys = []
+            return activity
+        }
+        activity.isEligibleForHandoff = true
         activity.userInfo = info
         activity.requiredUserInfoKeys = Set(info.keys)
         return activity
@@ -110,8 +126,17 @@ public enum HpmHandoffPayload: Equatable, Sendable {
               let info = activity.userInfo as? [String: Any] else {
             return nil
         }
+        var stringInfo: [String: String] = [:]
+        for (k, v) in info {
+            if let s = v as? String {
+                stringInfo[k] = s
+            }
+        }
+        if containsForbiddenPii(stringInfo) {
+            return nil
+        }
         func str(_ key: String) -> String? {
-            info[key] as? String
+            stringInfo[key]
         }
         switch kind {
         case .reviewPlan:
@@ -206,6 +231,7 @@ public enum HpmHandoffPayload: Equatable, Sendable {
 
 /// Allowlisted `hpm://` and self-hosted Universal Link route decoder.
 /// Deep links land strictly on read/verify surfaces — NEVER execute side effects on open (`INV-NAT-05`).
+/// Duplicate query parameters are rejected fail-closed (`P1-14`) so malformed URLs can NEVER crash `Dictionary(uniqueKeysWithValues:)`.
 public enum HpmDeepLink: Equatable, Sendable {
     case review(planId: String?)
     case sagas(sagaId: String?)
@@ -216,32 +242,47 @@ public enum HpmDeepLink: Equatable, Sendable {
     case signReturn(intentId: String, txHash: String?, rejectedCode: Int?)
     case hpmLinkPair(payload: String)
 
-    public static func parse(_ url: URL) -> HpmDeepLink? {
+    public static func parse(_ url: URL, allowedUniversalLinkHost: String? = nil) -> HpmDeepLink? {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return nil
         }
-        let host: String
+        let routeHost: String
         let pathSegments: [String]
 
-        if url.scheme?.lowercased() == "hpm" {
-            host = (components.host ?? "").lowercased()
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "hpm" {
+            routeHost = (components.host ?? "").lowercased()
             pathSegments = url.pathComponents.filter { $0 != "/" }
-        } else if url.scheme?.lowercased() == "https" {
+        } else if scheme == "https" {
+            // Verify self-hosted origin when an allowed host is configured (`P1-14`).
+            if let allowedHost = allowedUniversalLinkHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !allowedHost.isEmpty {
+                guard let urlHost = components.host?.lowercased(),
+                      urlHost == allowedHost.lowercased() else {
+                    return nil
+                }
+            }
             let parts = url.pathComponents.filter { $0 != "/" }
             guard parts.count >= 4, parts[0] == "hpm", parts[1] == "v1", parts[2] == "open" else {
                 return nil
             }
-            host = parts[3].lowercased()
+            routeHost = parts[3].lowercased()
             pathSegments = Array(parts.dropFirst(4))
         } else {
             return nil
         }
 
-        let query = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).compactMap { item in
-            item.value.map { (item.name, $0) }
-        })
+        // Reject duplicate query keys fail-closed (`P1-14`, prevents crash on duplicate params!).
+        var query: [String: String] = [:]
+        for item in components.queryItems ?? [] {
+            guard let val = item.value else { continue }
+            if query[item.name] != nil {
+                return nil
+            }
+            query[item.name] = val
+        }
 
-        switch host {
+        switch routeHost {
         case "review":
             return .review(planId: pathSegments.first ?? query["plan"])
         case "sagas":
@@ -257,9 +298,20 @@ public enum HpmDeepLink: Equatable, Sendable {
             return .score(line: line)
         case "sign-return":
             guard let intent = query["intent"], !intent.isEmpty else { return nil }
+            let tx: String?
+            if let rawTx = query["tx"], !rawTx.isEmpty {
+                // Only accept valid 0x-prefixed hex tx hash candidates.
+                let hex = rawTx.hasPrefix("0x") ? String(rawTx.dropFirst(2)) : rawTx
+                let validHex = hex.count == 64 && hex.unicodeScalars.allSatisfy {
+                    ("0"..."9").contains($0) || ("a"..."f").contains($0) || ("A"..."F").contains($0)
+                }
+                tx = validHex ? "0x" + hex.lowercased() : nil
+            } else {
+                tx = nil
+            }
             return .signReturn(
                 intentId: String(intent.prefix(64)),
-                txHash: query["tx"].map { String($0.prefix(66)) },
+                txHash: tx,
                 rejectedCode: query["error"].flatMap(Int.init)
             )
         case "link":

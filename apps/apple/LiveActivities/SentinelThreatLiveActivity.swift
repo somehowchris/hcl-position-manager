@@ -130,13 +130,13 @@ struct SentinelThreatLiveActivity: Widget {
                     .font(.system(size: 11))
                     .foregroundStyle(HpmAmbientColors.darkInk2)
                 Spacer()
-                Text(context.isStale ? HpmAmbientColors.asOfLabel(date: Date()) : context.state.custodyModeLabel)
+                Text(context.isStale ? HpmAmbientColors.asOfLabel(date: context.state.observedAt) : context.state.custodyModeLabel)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(context.isStale ? HpmAmbientColors.darkInk3 : border)
+                    .foregroundStyle(context.isStale ? HpmAmbientColors.darkInk2 : border)
             }
         }
         .padding(14)
-        .opacity(context.isStale ? 0.60 : 1.0)
+        .opacity(context.isStale ? 0.78 : 1.0)
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(border, lineWidth: isCritical ? 2 : 1)

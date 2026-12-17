@@ -8,6 +8,7 @@ public struct WalletVerificationCardView: View {
 
     public let verification: WalletVerificationView
     public let planIdHex6: String
+    public let approvalDigestHex6: String?
     public let chainLabel: String
     public let maxFeeCeilingDisplay: String
     public let compact: Bool
@@ -15,12 +16,14 @@ public struct WalletVerificationCardView: View {
     public init(
         verification: WalletVerificationView,
         planIdHex6: String,
+        approvalDigestHex6: String? = nil,
         chainLabel: String,
         maxFeeCeilingDisplay: String,
         compact: Bool = false
     ) {
         self.verification = verification
         self.planIdHex6 = planIdHex6
+        self.approvalDigestHex6 = approvalDigestHex6
         self.chainLabel = chainLabel
         self.maxFeeCeilingDisplay = maxFeeCeilingDisplay
         self.compact = compact
@@ -61,7 +64,12 @@ public struct WalletVerificationCardView: View {
                 kvRow("messageHash", messageHash)
             case let .passkey(rpId, challengeShort):
                 kvRow("Relying party", rpId, emphasize: true)
-                kvRow("Challenge", challengeShort)
+                kvRow("Challenge (safeTxHash)", challengeShort)
+            case let .unavailable(reason):
+                Text(reason)
+                    .glacierText(.axisTick)
+                    .foregroundStyle(theme.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             kvRow("Chain", chainLabel)
@@ -69,16 +77,30 @@ public struct WalletVerificationCardView: View {
 
             Divider().overlay(theme.lineHair)
 
-            // Demoted internal BLAKE3 identifier — NEVER claim an external wallet renders BLAKE3!
-            HStack(alignment: .firstTextBaseline) {
-                Text("Plan ID (internal, not shown in wallet)")
-                    .glacierText(.axisTick)
-                    .foregroundStyle(theme.ink3)
-                Spacer()
-                Text(planIdHex6)
-                    .glacierText(.hash)
-                    .foregroundStyle(theme.ink2)
-                    .textSelection(.enabled)
+            // Distinct internal HPM identifiers — NEVER claim an external wallet renders BLAKE3 (`P1-06`)!
+            if !planIdHex6.isEmpty {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Plan ID (internal)")
+                        .glacierText(.axisTick)
+                        .foregroundStyle(theme.ink3)
+                    Spacer()
+                    Text(planIdHex6)
+                        .glacierText(.hash)
+                        .foregroundStyle(theme.ink2)
+                        .textSelection(.enabled)
+                }
+            }
+            if let digest = approvalDigestHex6, !digest.isEmpty, digest != planIdHex6 {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Approval digest (internal, not shown in wallet)")
+                        .glacierText(.axisTick)
+                        .foregroundStyle(theme.ink3)
+                    Spacer()
+                    Text(digest)
+                        .glacierText(.hash)
+                        .foregroundStyle(theme.ink2)
+                        .textSelection(.enabled)
+                }
             }
 
             // Honest TTL disclaimer (Fable 5.2 C3)
@@ -128,6 +150,8 @@ public struct CollectingSignaturesView: View {
     public let shelfLifeTotalSecs: Int
     public let signers: [SignerSignatureChip]
     public let brief: CoSignerBrief
+    public let canShareBrief: Bool
+    public let canReplace: Bool
     public let onCopyBrief: (String) -> Void
     public let onReplaceAtSameNonce: () -> Void
     public let onSimulateCoSign: (() -> Void)?
@@ -142,6 +166,8 @@ public struct CollectingSignaturesView: View {
         shelfLifeTotalSecs: Int = 3_600,
         signers: [SignerSignatureChip],
         brief: CoSignerBrief,
+        canShareBrief: Bool = true,
+        canReplace: Bool = true,
         onCopyBrief: @escaping (String) -> Void,
         onReplaceAtSameNonce: @escaping () -> Void,
         onSimulateCoSign: (() -> Void)? = nil
@@ -153,6 +179,8 @@ public struct CollectingSignaturesView: View {
         self.shelfLifeTotalSecs = max(1, shelfLifeTotalSecs)
         self.signers = signers
         self.brief = brief
+        self.canShareBrief = canShareBrief
+        self.canReplace = canReplace
         self.onCopyBrief = onCopyBrief
         self.onReplaceAtSameNonce = onReplaceAtSameNonce
         self.onSimulateCoSign = onSimulateCoSign
@@ -259,34 +287,40 @@ public struct CollectingSignaturesView: View {
                 .frame(height: 6)
             }
 
-            // Actions: Copy CoSignerBrief, ShareLink, Replace at same nonce
+            // Actions: Copy CoSignerBrief, ShareLink (strictly gated on `canShareBrief && shelfLifeRemainingSecs > 0`, `P1-03`), Replace at same nonce
+            let shareAllowed = canShareBrief && shelfLifeRemainingSecs > 0
             HStack(spacing: GlacierSpacing.xs) {
                 Button {
+                    guard shareAllowed else { return }
                     onCopyBrief(brief.formattedShareText)
                     copied = true
                 } label: {
                     Text(copied ? "Brief copied" : "Copy co-signer brief")
                         .glacierText(.labelSemibold)
-                        .foregroundStyle(theme.ink)
+                        .foregroundStyle(shareAllowed ? theme.ink : theme.ink3)
                         .padding(.horizontal, 10)
                         .frame(minHeight: 34)
                         .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.surface))
                         .overlay(RoundedRectangle(cornerRadius: GlacierRadius.badge).strokeBorder(theme.lineControl, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
+                .disabled(!shareAllowed)
 
-                ShareLink(item: brief.formattedShareText) {
-                    Text("Share")
-                        .glacierText(.label)
-                        .foregroundStyle(theme.signalInk)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 34)
-                        .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.signalWash))
+                if shareAllowed {
+                    ShareLink(item: brief.formattedShareText) {
+                        Text("Share")
+                            .glacierText(.label)
+                            .foregroundStyle(theme.signalInk)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 34)
+                            .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.signalWash))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
 
                 Spacer()
 
+                #if DEBUG || HPM_ALLOW_TEST_HARNESS
                 if let onSimulateCoSign, !thresholdMet {
                     Button("+1 co-sign") {
                         onSimulateCoSign()
@@ -295,13 +329,16 @@ public struct CollectingSignaturesView: View {
                     .foregroundStyle(theme.lagoonInk)
                     .buttonStyle(.plain)
                 }
+                #endif
 
-                Button("Replace nonce #\(brief.fixedNonce)") {
-                    onReplaceAtSameNonce()
+                if canReplace {
+                    Button("Replace nonce #\(brief.fixedNonce)") {
+                        onReplaceAtSameNonce()
+                    }
+                    .glacierText(.axisTick)
+                    .foregroundStyle(theme.emberInk)
+                    .buttonStyle(.plain)
                 }
-                .glacierText(.axisTick)
-                .foregroundStyle(theme.emberInk)
-                .buttonStyle(.plain)
             }
         }
         .padding(GlacierSpacing.sm)

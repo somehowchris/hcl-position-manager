@@ -14,30 +14,39 @@ public struct OnboardingSheetView: View {
 
     public let stage: OnboardingStage
     public let hpmLink: HpmLinkPairingState
+    public let initialNodeUrl: String
     public let onSelectStage: (OnboardingStage) -> Void
     public let onSubmitWatchAddress: (String) -> Void
+    public let onConnectNode: ((String) -> Void)?
     public let onCompleteDemo: () -> Void
     public let onOpenQrPairing: () -> Void
     public let onDismiss: () -> Void
 
     @State private var watchAddressInput: String = ""
+    @State private var watchAddressError: String?
+    @State private var nodeUrlInput: String
 
     public init(
         stage: OnboardingStage,
         hpmLink: HpmLinkPairingState,
+        initialNodeUrl: String = "http://127.0.0.1:8080",
         onSelectStage: @escaping (OnboardingStage) -> Void,
         onSubmitWatchAddress: @escaping (String) -> Void,
+        onConnectNode: ((String) -> Void)? = nil,
         onCompleteDemo: @escaping () -> Void,
         onOpenQrPairing: @escaping () -> Void,
         onDismiss: @escaping () -> Void
     ) {
         self.stage = stage
         self.hpmLink = hpmLink
+        self.initialNodeUrl = initialNodeUrl
         self.onSelectStage = onSelectStage
         self.onSubmitWatchAddress = onSubmitWatchAddress
+        self.onConnectNode = onConnectNode
         self.onCompleteDemo = onCompleteDemo
         self.onOpenQrPairing = onOpenQrPairing
         self.onDismiss = onDismiss
+        self._nodeUrlInput = State(initialValue: initialNodeUrl)
     }
 
     private var shouldOmitBrandArt: Bool {
@@ -121,26 +130,37 @@ public struct OnboardingSheetView: View {
                     }
 
                     if stage == .watchOnlyAddress {
-                        HStack(spacing: GlacierSpacing.xs) {
-                            TextField("0x… or treasury.eth", text: $watchAddressInput)
-                                .glacierText(.code)
-                                .textFieldStyle(.plain)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.well))
-                                .overlay(RoundedRectangle(cornerRadius: GlacierRadius.badge).strokeBorder(theme.lineControl, lineWidth: 1))
-                            Button("Inspect") {
-                                let trimmed = watchAddressInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard !trimmed.isEmpty else { return }
-                                onSubmitWatchAddress(trimmed)
-                                onDismiss()
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: GlacierSpacing.xs) {
+                                TextField("0x… (42-char EVM address)", text: $watchAddressInput)
+                                    .glacierText(.code)
+                                    .textFieldStyle(.plain)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.well))
+                                    .overlay(RoundedRectangle(cornerRadius: GlacierRadius.badge).strokeBorder(theme.lineControl, lineWidth: 1))
+                                Button("Inspect") {
+                                    let trimmed = watchAddressInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    guard HpmAddressValidator.isValidEvmAddress(trimmed) else {
+                                        watchAddressError = "Enter a valid 42-character 0x EVM address."
+                                        return
+                                    }
+                                    watchAddressError = nil
+                                    onSubmitWatchAddress(trimmed)
+                                    onDismiss()
+                                }
+                                .glacierText(.labelSemibold)
+                                .foregroundStyle(theme.onAction)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 34)
+                                .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.action))
+                                .buttonStyle(.plain)
                             }
-                            .glacierText(.labelSemibold)
-                            .foregroundStyle(theme.onAction)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: 34)
-                            .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.action))
-                            .buttonStyle(.plain)
+                            if let watchAddressError {
+                                Text(watchAddressError)
+                                    .glacierText(.axisTick)
+                                    .foregroundStyle(theme.emberInk)
+                            }
                         }
                         .padding(.leading, 32)
                         .padding(.bottom, 4)
@@ -149,26 +169,48 @@ public struct OnboardingSheetView: View {
                     optionRow(
                         target: .discoveringLocalNode,
                         symbol: .live,
-                        title: "Local node auto-discovery",
-                        subtitle: "Scan Bonjour (_hpm-link._tcp.local) & localhost eRPC daemon.",
-                        badge: "LAN"
+                        title: "Connect local hpm serve node",
+                        subtitle: "Connect directly to your self-hosted loopback or LAN hpm serve endpoint.",
+                        badge: "Live RPC"
                     ) {
                         onSelectStage(.discoveringLocalNode)
                     }
 
                     if stage == .discoveringLocalNode {
-                        HStack(spacing: GlacierSpacing.xs) {
-                            GlacierStatusGlyphView(.live, size: 13)
-                            Text("Listening for local hpm serve on _hpm-link._tcp.local · zero cloud relay required.")
-                                .glacierText(.axisTick)
-                                .foregroundStyle(theme.ink2)
-                            Spacer()
-                            Button("Use demo meanwhile") {
-                                onCompleteDemo()
+                        VStack(alignment: .leading, spacing: GlacierSpacing.xs) {
+                            HStack(spacing: GlacierSpacing.xs) {
+                                TextField("http://127.0.0.1:8080", text: $nodeUrlInput)
+                                    .glacierText(.code)
+                                    .textFieldStyle(.plain)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.well))
+                                    .overlay(RoundedRectangle(cornerRadius: GlacierRadius.badge).strokeBorder(theme.lineControl, lineWidth: 1))
+                                Button("Connect") {
+                                    let trimmed = nodeUrlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    guard HpmApiEffectExecutor.validateBaseURL(trimmed) != nil else { return }
+                                    onConnectNode?(trimmed)
+                                }
+                                .glacierText(.labelSemibold)
+                                .foregroundStyle(theme.onAction)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 34)
+                                .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.action))
+                                .buttonStyle(.plain)
                             }
-                            .glacierText(.axisTick)
-                            .foregroundStyle(theme.signalInk)
-                            .buttonStyle(.plain)
+                            HStack(spacing: GlacierSpacing.xs) {
+                                GlacierStatusGlyphView(.live, size: 13)
+                                Text("Self-hosted hpm serve only · zero cloud relay or third-party APIs (ADR-001).")
+                                    .glacierText(.axisTick)
+                                    .foregroundStyle(theme.ink2)
+                                Spacer()
+                                Button("Use demo meanwhile") {
+                                    onCompleteDemo()
+                                }
+                                .glacierText(.axisTick)
+                                .foregroundStyle(theme.signalInk)
+                                .buttonStyle(.plain)
+                            }
                         }
                         .padding(GlacierSpacing.xs)
                         .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.signalWash))
@@ -179,7 +221,9 @@ public struct OnboardingSheetView: View {
                         target: .pairedReady,
                         symbol: .bridgeAttested,
                         title: "Single-QR phone pairing",
-                        subtitle: "Pair with desktop or phone via Noise XX LAN (SAS \(hpmLink.sasCodeHex6.uppercased())).",
+                        subtitle: hpmLink.sasCodeHex6.isEmpty
+                            ? "Pair with desktop or phone via Noise XX LAN (derives visual SAS on scan)."
+                            : "Pair with \(hpmLink.peerDeviceName) via Noise XX LAN (SAS \(hpmLink.sasCodeHex6.uppercased())).",
                         badge: "HPM-LINK/1"
                     ) {
                         onSelectStage(.pairedReady)

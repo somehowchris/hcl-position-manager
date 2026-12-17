@@ -7,8 +7,13 @@ struct WatchSentinelDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
-                if store.snapshot.activeAlerts.isEmpty {
-                    Label("All 4 ExEx feeds nominal", image: "hpm.status.succeeded")
+                if !store.snapshot.isAvailable {
+                    Label("Open Glacier on iPhone", image: "hpm.status.incomplete")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HpmAmbientColors.darkInk2)
+                        .padding(12)
+                } else if store.snapshot.activeAlerts.isEmpty {
+                    Label("Sentinel feeds nominal", image: "hpm.status.succeeded")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(HpmAmbientColors.darkLagoonInk)
                         .padding(12)
@@ -32,6 +37,7 @@ struct WatchSentinelDetailView: View {
                                 store.handoffToCompanion(
                                     activityType: "org.hpm.glacier.activity.triage-sentinel",
                                     entityId: alert.id,
+                                    policyId: alert.policyId,
                                     title: "Sentinel Triage"
                                 )
                             } label: {
@@ -157,12 +163,36 @@ struct WatchPolicyPauseView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(HpmAmbientColors.darkInk2)
 
-                let paused = store.pausedPolicyIds.contains(policyId)
-                Button(paused ? "Paused · 1 pos · 1h" : "Pause 1 position · 1h") {
+                let nowMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000))
+                let pauseState = store.pauseStates[policyId] ?? .active
+                let isBusyOrPaused: Bool = {
+                    switch pauseState {
+                    case .pendingConfirmation: return true
+                    case let .pausedConfirmed(until): return nowMs < until
+                    case .active, .failed: return false
+                    }
+                }()
+                let buttonLabel: String = {
+                    switch pauseState {
+                    case .active: return "Pause 1 position · 1h"
+                    case .pendingConfirmation: return "Pending iPhone confirmation…"
+                    case let .pausedConfirmed(until):
+                        return nowMs < until ? "Paused · 1 pos · 1h (confirmed)" : "Pause 1 position · 1h"
+                    case .failed: return "Retry pause (1h)"
+                    }
+                }()
+
+                Button(buttonLabel) {
                     store.pauseAutomationPolicy(policyId: policyId, pauseTtlSecs: 3600)
                 }
-                .disabled(paused)
+                .disabled(isBusyOrPaused || !store.snapshot.isAvailable)
                 .frame(minHeight: 44)
+
+                if case let .failed(reason) = pauseState {
+                    Text(reason)
+                        .font(.system(size: 10))
+                        .foregroundStyle(HpmAmbientColors.darkGarnetInk)
+                }
 
                 Text("Auto-resumes after 1 hour. Scoped strictly to 1 position; never cancels an in-flight tx.")
                     .font(.system(size: 10))

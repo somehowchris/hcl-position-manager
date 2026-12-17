@@ -8,7 +8,11 @@
 //!    layout shifts, WCAG 2.2 luminance contrast, duplicate interactive labels, and the `24px`
 //!    desktop minimum hit-target floor (`WCAG 2.2 SC 2.5.8`) directly against real desktop runs.
 
-use accesskit::{Live, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
+use std::collections::BTreeMap;
+
+use accesskit::{
+    Action, ActionData, ActionRequest, Live, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate,
+};
 use serde::{Deserialize, Serialize};
 
 /// Permitted top-level surfaces in the canonical `hpm.<surface>.<element>[.<id>]` taxonomy
@@ -291,6 +295,9 @@ impl A11yTreeBuilder {
         let parent_token = self.nodes.get(safe_parent).map(|n| n.element_token.clone());
 
         if spec.focused {
+            for existing in &mut self.nodes {
+                existing.state.focused = false;
+            }
             self.focused_index = idx;
         }
 
@@ -339,6 +346,22 @@ impl A11yTreeBuilder {
             }
             if !n.state.enabled {
                 ak.set_disabled();
+            } else if n.state.interactive {
+                ak.add_action(Action::Focus);
+                match n.role.as_str() {
+                    "text_input" | "multiline_text_input" => {
+                        ak.add_action(Action::Click);
+                        ak.add_action(Action::SetValue);
+                    }
+                    "row" => {
+                        ak.add_action(Action::Click);
+                        ak.add_action(Action::Expand);
+                        ak.add_action(Action::Collapse);
+                    }
+                    _ => {
+                        ak.add_action(Action::Click);
+                    }
+                }
             }
             ak.set_bounds(n.bounds.to_accesskit());
             match n.live {
@@ -414,5 +437,134 @@ pub const fn current_platform_label() -> &'static str {
     #[cfg(not(target_os = "windows"))]
     {
         "linux-desktop"
+    }
+}
+
+/// Decoded assistive-technology action targeting a canonical `hpm.<surface>.<element>` ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedA11yAction {
+    /// Activate or press an interactive control (`Action::Click`).
+    Click {
+        /// Canonical `hpm.*` author identifier.
+        author_id: String,
+    },
+    /// Move keyboard/AT focus to an interactive control (`Action::Focus`).
+    Focus {
+        /// Canonical `hpm.*` author identifier.
+        author_id: String,
+    },
+    /// Replace text value on a text input (`Action::SetValue`).
+    SetValue {
+        /// Canonical `hpm.*` author identifier.
+        author_id: String,
+        /// Replacement string supplied by assistive technology.
+        value: String,
+    },
+    /// Expand a collapsible row or disclosure control (`Action::Expand`).
+    Expand {
+        /// Canonical `hpm.*` author identifier.
+        author_id: String,
+    },
+    /// Collapse an expanded row or disclosure control (`Action::Collapse`).
+    Collapse {
+        /// Canonical `hpm.*` author identifier.
+        author_id: String,
+    },
+}
+
+/// Live AccessKit tree synchronizer & action router (`P0-09`, `SPEC-16 §7.2`).
+///
+/// Tracks the latest synchronized [`TreeUpdate`] emitted from `AppCore` view-model revisions,
+/// maps `accesskit::NodeId` <-> canonical `hpm.*` author IDs, and translates incoming
+/// [`accesskit::ActionRequest`] events into deterministic [`ResolvedA11yAction`] values.
+#[derive(Debug, Clone, Default)]
+pub struct AccessKitBridge {
+    revision: u64,
+    latest_update: Option<TreeUpdate>,
+    node_to_author: BTreeMap<u64, String>,
+    author_to_node: BTreeMap<String, NodeId>,
+    focused_author_id: Option<String>,
+}
+
+impl AccessKitBridge {
+    /// Create an empty live AccessKit bridge awaiting its first tree sync.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            revision: 0,
+            latest_update: None,
+            node_to_author: BTreeMap::new(),
+            author_to_node: BTreeMap::new(),
+            focused_author_id: None,
+        }
+    }
+
+    /// Synchronize the live bridge with the latest [`A11yTree`] and [`TreeUpdate`].
+    pub fn sync_tree(&mut self, tree: &A11yTree, update: TreeUpdate) {
+        self.node_to_author.clear();
+        self.author_to_node.clear();
+        self.focused_author_id = None;
+        for (idx, node) in tree.nodes.iter().enumerate() {
+            let nid = node_id_for(idx);
+            if let Some(id) = &node.identifier {
+                self.node_to_author.insert(nid.0, id.clone());
+                self.author_to_node.insert(id.clone(), nid);
+                if node.state.focused {
+                    self.focused_author_id = Some(id.clone());
+                }
+            }
+        }
+        self.latest_update = Some(update);
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Monotonic count of synchronized [`TreeUpdate`] frames.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Borrow the latest synchronized [`TreeUpdate`].
+    #[must_use]
+    pub const fn latest_update(&self) -> Option<&TreeUpdate> {
+        self.latest_update.as_ref()
+    }
+
+    /// Currently focused canonical `hpm.*` author ID, if any.
+    #[must_use]
+    pub fn focused_author_id(&self) -> Option<&str> {
+        self.focused_author_id.as_deref()
+    }
+
+    /// Look up the canonical `hpm.*` author ID for an AccessKit [`NodeId`].
+    #[must_use]
+    pub fn author_id_for(&self, id: NodeId) -> Option<&str> {
+        self.node_to_author.get(&id.0).map(String::as_str)
+    }
+
+    /// Look up the current AccessKit [`NodeId`] for a canonical `hpm.*` author ID.
+    #[must_use]
+    pub fn node_id_for_author(&self, author_id: &str) -> Option<NodeId> {
+        self.author_to_node.get(author_id).copied()
+    }
+
+    /// Resolve an incoming [`ActionRequest`] into a typed [`ResolvedA11yAction`].
+    #[must_use]
+    pub fn resolve_action(&self, req: &ActionRequest) -> Option<ResolvedA11yAction> {
+        let author_id = self.author_id_for(req.target_node)?.to_owned();
+        match req.action {
+            Action::Click => Some(ResolvedA11yAction::Click { author_id }),
+            Action::Focus => Some(ResolvedA11yAction::Focus { author_id }),
+            Action::SetValue => match req.data.as_ref() {
+                Some(ActionData::Value(val)) => Some(ResolvedA11yAction::SetValue {
+                    author_id,
+                    value: val.to_string(),
+                }),
+                _ => None,
+            },
+            Action::Expand => Some(ResolvedA11yAction::Expand { author_id }),
+            Action::Collapse => Some(ResolvedA11yAction::Collapse { author_id }),
+            _ => None,
+        }
     }
 }

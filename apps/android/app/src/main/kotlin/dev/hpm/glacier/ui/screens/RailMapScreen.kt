@@ -129,8 +129,14 @@ fun RailMapScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text("Selector ${selected.loweredSelector}", style = type.hash, color = colors.ink3)
+                    val isReadOnlyRpc = selected.loweredSelector.equals("eth_getLogs", ignoreCase = true) ||
+                        selected.loweredSelector.startsWith("eth_call", ignoreCase = true)
                     Text(
-                        text = if (selected.gasEstimate > 0L) "Gas ${selected.gasEstimate}" else "Read-only RPC check",
+                        text = when {
+                            selected.gasEstimate > 0L -> "Gas ${selected.gasEstimate}"
+                            isReadOnlyRpc -> "Read-only RPC check"
+                            else -> "Gas simulated on run"
+                        },
                         style = type.hash,
                         color = colors.ink3,
                     )
@@ -178,8 +184,14 @@ fun RailMapScreen(
                         Text("${step.label} (${step.protocol})", style = type.bodyMediumWeight, color = colors.ink)
                         Text("${step.chainLabel} \u00b7 ${step.loweredSelector}", style = type.axisTick, color = colors.ink3)
                     }
+                    val isReadOnlyStep = step.loweredSelector.equals("eth_getLogs", ignoreCase = true) ||
+                        step.loweredSelector.startsWith("eth_call", ignoreCase = true)
                     Text(
-                        text = if (step.gasEstimate > 0L) "${step.gasEstimate}" else "RPC",
+                        text = when {
+                            step.gasEstimate > 0L -> "${step.gasEstimate}"
+                            isReadOnlyStep -> "RPC"
+                            else -> "Est."
+                        },
                         style = type.hash,
                         color = colors.ink2,
                     )

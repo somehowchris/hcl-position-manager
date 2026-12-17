@@ -125,6 +125,7 @@ public struct WidgetChainFeed: Codable, Hashable, Identifiable, Sendable {
 /// Pre-projected WidgetKit snapshot (<= 32 KiB JSON, zero PII, zero FFI required).
 public struct WidgetSnapshotV1: Codable, Equatable, Sendable {
     public let schemaVersion: UInt16
+    public let isAvailable: Bool
     public let generatedAtUnixMs: UInt64
     public let staleAfterUnixMs: UInt64
     public let privacyRedacted: Bool
@@ -157,6 +158,7 @@ public struct WidgetSnapshotV1: Codable, Equatable, Sendable {
 
     public init(
         schemaVersion: UInt16,
+        isAvailable: Bool = true,
         generatedAtUnixMs: UInt64,
         staleAfterUnixMs: UInt64,
         privacyRedacted: Bool,
@@ -177,12 +179,13 @@ public struct WidgetSnapshotV1: Codable, Equatable, Sendable {
         nextSagaEtaLabel: String?,
         digestItems: [WidgetDigestItem],
         chainFeeds: [WidgetChainFeed],
-        parkedSagaRoute: String? = "OP→ETH",
-        parkedSagaDayLabel: String? = "Day 3/7",
-        parkedSagaDayCurrent: Int? = 3,
-        parkedSagaDayTotal: Int? = 7
+        parkedSagaRoute: String? = nil,
+        parkedSagaDayLabel: String? = nil,
+        parkedSagaDayCurrent: Int? = nil,
+        parkedSagaDayTotal: Int? = nil
     ) {
         self.schemaVersion = schemaVersion
+        self.isAvailable = isAvailable
         self.generatedAtUnixMs = generatedAtUnixMs
         self.staleAfterUnixMs = staleAfterUnixMs
         self.privacyRedacted = privacyRedacted
@@ -210,14 +213,42 @@ public struct WidgetSnapshotV1: Codable, Equatable, Sendable {
     }
 
     public var netRealizableDisplay: String {
+        if !isAvailable { return "Not connected" }
         if privacyRedacted { return "••••" }
         return netRealizableByCurrency[baseCurrency] ?? "—"
     }
 
     public var delta24hDisplay: String {
+        if !isAvailable { return "Open Glacier to connect node" }
         if privacyRedacted { return "••••" }
         return delta24hByCurrency[baseCurrency] ?? "—"
     }
+
+    /// Honest fail-closed state returned when no App Group snapshot has been written yet (`P1-21`).
+    public static let unavailable = WidgetSnapshotV1(
+        schemaVersion: 1,
+        isAvailable: false,
+        generatedAtUnixMs: 0,
+        staleAfterUnixMs: 0,
+        privacyRedacted: false,
+        baseCurrency: "USDC",
+        netRealizableByCurrency: [:],
+        delta24hByCurrency: [:],
+        firnRatioBps: 0,
+        iceRatioBps: 0,
+        exitGapBps: 0,
+        minHealthFactorBps: nil,
+        policyFloorHfBps: 15_000,
+        shieldStatusLabel: "Not connected",
+        shieldGlyphId: "hpm.status.incomplete",
+        shieldTone: .neutral,
+        pinnedBlockLabel: "—",
+        blockAgeLabel: "No node connected",
+        activeSagaCount: 0,
+        nextSagaEtaLabel: nil,
+        digestItems: [],
+        chainFeeds: []
+    )
 
     public var minHealthFactorDisplay: String {
         guard let bps = minHealthFactorBps else { return "—" }
@@ -369,6 +400,7 @@ public struct WatchSagaSummary: Codable, Hashable, Identifiable, Sendable {
 /// Strictly zero keys, zero raw wallet addresses, zero monetary floats.
 public struct WatchSnapshotV1: Codable, Equatable, Sendable {
     public let schemaVersion: UInt16
+    public let isAvailable: Bool
     public let generatedAtUnixMs: UInt64
     public let staleAfterUnixMs: UInt64
     public let privacyRedacted: Bool
@@ -390,6 +422,7 @@ public struct WatchSnapshotV1: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
+        case isAvailable = "is_available"
         case generatedAtUnixMs = "generated_at_unix_ms"
         case staleAfterUnixMs = "stale_after_unix_ms"
         case privacyRedacted = "privacy_redacted"
@@ -410,8 +443,33 @@ public struct WatchSnapshotV1: Codable, Equatable, Sendable {
         case pauseCapabilityNonce = "pause_capability_nonce"
     }
 
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decode(UInt16.self, forKey: .schemaVersion)
+        self.isAvailable = try c.decodeIfPresent(Bool.self, forKey: .isAvailable) ?? true
+        self.generatedAtUnixMs = try c.decode(UInt64.self, forKey: .generatedAtUnixMs)
+        self.staleAfterUnixMs = try c.decode(UInt64.self, forKey: .staleAfterUnixMs)
+        self.privacyRedacted = try c.decode(Bool.self, forKey: .privacyRedacted)
+        self.baseCurrency = try c.decode(String.self, forKey: .baseCurrency)
+        self.netRealizableDisplay = try c.decode(String.self, forKey: .netRealizableDisplay)
+        self.delta24hDisplay = try c.decode(String.self, forKey: .delta24hDisplay)
+        self.exitGapBps = try c.decode(UInt32.self, forKey: .exitGapBps)
+        self.minHealthFactorBps = try c.decodeIfPresent(UInt32.self, forKey: .minHealthFactorBps)
+        self.sentinelSeverity = try c.decode(UInt8.self, forKey: .sentinelSeverity)
+        self.sentinelSummary = try c.decode(String.self, forKey: .sentinelSummary)
+        self.activeAlerts = try c.decode([WatchAlertSummary].self, forKey: .activeAlerts)
+        self.activeSagas = try c.decode([WatchSagaSummary].self, forKey: .activeSagas)
+        self.activeSigningDigestTail = try c.decodeIfPresent(String.self, forKey: .activeSigningDigestTail)
+        self.activeSigningWalletHash = try c.decodeIfPresent(String.self, forKey: .activeSigningWalletHash)
+        self.activeSigningToShort = try c.decodeIfPresent(String.self, forKey: .activeSigningToShort)
+        self.activeSigningNonce = try c.decodeIfPresent(UInt64.self, forKey: .activeSigningNonce)
+        self.activeSigningWalletName = try c.decodeIfPresent(String.self, forKey: .activeSigningWalletName)
+        self.pauseCapabilityNonce = try c.decodeIfPresent(UInt64.self, forKey: .pauseCapabilityNonce)
+    }
+
     public init(
         schemaVersion: UInt16 = 1,
+        isAvailable: Bool = true,
         generatedAtUnixMs: UInt64,
         staleAfterUnixMs: UInt64,
         privacyRedacted: Bool,
@@ -432,6 +490,7 @@ public struct WatchSnapshotV1: Codable, Equatable, Sendable {
         pauseCapabilityNonce: UInt64?
     ) {
         self.schemaVersion = schemaVersion
+        self.isAvailable = isAvailable
         self.generatedAtUnixMs = generatedAtUnixMs
         self.staleAfterUnixMs = staleAfterUnixMs
         self.privacyRedacted = privacyRedacted
@@ -451,6 +510,36 @@ public struct WatchSnapshotV1: Codable, Equatable, Sendable {
         self.activeSigningWalletName = activeSigningWalletName.map { String($0.prefix(20)) }
         self.pauseCapabilityNonce = pauseCapabilityNonce
     }
+
+    /// Accurate severity-derived status label — NEVER reports `"Shield OK"` on Caution/High or disconnected (`P1-23`).
+    public var statusLabel: String {
+        guard isAvailable else { return "Not connected" }
+        switch sentinelSeverity {
+        case 3: return "Sentinel Threat"
+        case 2: return "High Alert"
+        case 1: return "Caution"
+        default: return "Shield OK"
+        }
+    }
+
+    public static let unavailable = WatchSnapshotV1(
+        schemaVersion: 1,
+        isAvailable: false,
+        generatedAtUnixMs: 0,
+        staleAfterUnixMs: 0,
+        privacyRedacted: false,
+        baseCurrency: "USDC",
+        netRealizableDisplay: "Not connected",
+        delta24hDisplay: "Open iPhone to sync",
+        exitGapBps: 0,
+        minHealthFactorBps: nil,
+        sentinelSeverity: 0,
+        sentinelSummary: "Open Glacier on iPhone to connect",
+        activeAlerts: [],
+        activeSagas: [],
+        activeSigningDigestTail: nil,
+        pauseCapabilityNonce: nil
+    )
 
     /// Smart Stack relevance score per SPEC-17 §3.3 (range 10..100).
     public var smartStackRelevanceScore: Float {
@@ -570,6 +659,21 @@ public enum WatchActionIntent: Codable, Equatable, Sendable {
     case handoffToCompanion(activityType: String, entityId: String)
 }
 
+/// Confirmation reply sent from iPhone companion back to Apple Watch after processing `WatchActionIntent` (`P1-22`).
+public struct WatchActionAck: Codable, Equatable, Sendable {
+    public let policyId: String
+    public let confirmed: Bool
+    public let pausedUntilUnixMs: UInt64?
+    public let errorReason: String?
+
+    public init(policyId: String, confirmed: Bool, pausedUntilUnixMs: UInt64?, errorReason: String?) {
+        self.policyId = policyId
+        self.confirmed = confirmed
+        self.pausedUntilUnixMs = pausedUntilUnixMs
+        self.errorReason = errorReason
+    }
+}
+
 /// Atomic App Group file persistence shared by main app, WidgetKit, Watch, and NotificationService.
 public enum HpmAppGroupStore {
     private static func containerURL() -> URL {
@@ -597,7 +701,8 @@ public enum HpmAppGroupStore {
               data.count <= HpmAppGroup.maxWidgetSnapshotBytes,
               let decoded = try? JSONDecoder().decode(WidgetSnapshotV1.self, from: data)
         else {
-            return applyPreferences(to: .placeholder)
+            // Fail closed: NEVER fabricate plausible $428,910 placeholder balances on missing file (`P1-21`).
+            return applyPreferences(to: .unavailable)
         }
         return applyPreferences(to: decoded)
     }
@@ -616,9 +721,17 @@ public enum HpmAppGroupStore {
               data.count <= HpmAppGroup.maxWatchSnapshotBytes,
               let decoded = try? JSONDecoder().decode(WatchSnapshotV1.self, from: data)
         else {
-            return .placeholder
+            return .unavailable
         }
         return decoded
+    }
+
+    public static func syncPrivacyRedacted(_ redacted: Bool) {
+        var prefs = readPreferences()
+        if prefs.privacyRedacted != redacted {
+            prefs.privacyRedacted = redacted
+            writePreferences(prefs)
+        }
     }
 
     public static func readPreferences() -> HpmAmbientPreferences {
@@ -649,6 +762,7 @@ public enum HpmAppGroupStore {
         }
         return WidgetSnapshotV1(
             schemaVersion: snapshot.schemaVersion,
+            isAvailable: snapshot.isAvailable,
             generatedAtUnixMs: snapshot.generatedAtUnixMs,
             staleAfterUnixMs: snapshot.staleAfterUnixMs,
             privacyRedacted: prefs.privacyRedacted || snapshot.privacyRedacted,

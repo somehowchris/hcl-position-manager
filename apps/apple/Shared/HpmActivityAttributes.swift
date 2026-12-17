@@ -130,12 +130,20 @@ public struct HpmExecutionActivityAttributes: ActivityAttributes {
         }
     }
 
+    public let entityId: String
     public let planIdHex6: String       // Internal Plan ID (demoted secondary label, never claimed as wallet BLAKE3!)
     public let targetWalletName: String // e.g. "Safe{Mobile}" | "Rabby"
     public let routeShort: String       // e.g. "ETH → Base"
     public let nonceDisplay: String     // e.g. "#142"
 
-    public init(planIdHex6: String, targetWalletName: String, routeShort: String, nonceDisplay: String) {
+    public init(
+        entityId: String = "",
+        planIdHex6: String,
+        targetWalletName: String,
+        routeShort: String,
+        nonceDisplay: String
+    ) {
+        self.entityId = entityId.isEmpty ? planIdHex6 : entityId
         self.planIdHex6 = planIdHex6
         self.targetWalletName = targetWalletName
         self.routeShort = routeShort
@@ -152,6 +160,7 @@ public struct HpmSagaActivityAttributes: ActivityAttributes {
         public var phaseLabel: String           // e.g., "Across v3 Transit" / "Approve Wave 1"
         public var confirmationsText: String    // e.g., "4/6 Base"
         public var etaRange: ClosedRange<Date>? // Drives zero-push local Text(timerInterval:) countdown
+        public var observedAt: Date             // Genuine observation timestamp for stale "as of HH:mm" (`P1-20`)
         public var tone: HpmActivityTone
         public var redacted: Bool
 
@@ -162,6 +171,7 @@ public struct HpmSagaActivityAttributes: ActivityAttributes {
             phaseLabel: String,
             confirmationsText: String,
             etaRange: ClosedRange<Date>?,
+            observedAt: Date = Date(),
             tone: HpmActivityTone,
             redacted: Bool
         ) {
@@ -171,6 +181,7 @@ public struct HpmSagaActivityAttributes: ActivityAttributes {
             self.phaseLabel = phaseLabel
             self.confirmationsText = confirmationsText
             self.etaRange = etaRange
+            self.observedAt = observedAt
             self.tone = tone
             self.redacted = redacted
         }
@@ -197,6 +208,7 @@ public struct HpmTxInclusionActivityAttributes: ActivityAttributes {
         public var currentConfirmations: Int
         public var targetConfirmations: Int     // e.g., 10 Base / 3 ETH
         public var pinnedBlockDisplay: String   // e.g., "#54,218,402"
+        public var observedAt: Date
         public var tone: HpmActivityTone
 
         public init(
@@ -205,6 +217,7 @@ public struct HpmTxInclusionActivityAttributes: ActivityAttributes {
             currentConfirmations: Int,
             targetConfirmations: Int,
             pinnedBlockDisplay: String,
+            observedAt: Date = Date(),
             tone: HpmActivityTone
         ) {
             self.stage = stage
@@ -212,6 +225,7 @@ public struct HpmTxInclusionActivityAttributes: ActivityAttributes {
             self.currentConfirmations = currentConfirmations
             self.targetConfirmations = targetConfirmations
             self.pinnedBlockDisplay = pinnedBlockDisplay
+            self.observedAt = observedAt
             self.tone = tone
         }
     }
@@ -285,6 +299,7 @@ public struct HpmSentinelActivityAttributes: ActivityAttributes {
         public var triggerKind: String          // e.g., "Pool Reserve Drain"
         public var avoidedLossBpsText: String   // e.g., "ΔL 1,420 bps" (redacted to "High Impact" if redacted)
         public var custodyModeLabel: String     // "Action Needed" (Tier 0) | "Guardian Active" (Tier 1/2)
+        public var observedAt: Date
         public var tone: HpmActivityTone
         public var redacted: Bool
 
@@ -294,6 +309,7 @@ public struct HpmSentinelActivityAttributes: ActivityAttributes {
             triggerKind: String,
             avoidedLossBpsText: String,
             custodyModeLabel: String,
+            observedAt: Date = Date(),
             tone: HpmActivityTone,
             redacted: Bool
         ) {
@@ -302,6 +318,7 @@ public struct HpmSentinelActivityAttributes: ActivityAttributes {
             self.triggerKind = triggerKind
             self.avoidedLossBpsText = avoidedLossBpsText
             self.custodyModeLabel = custodyModeLabel
+            self.observedAt = observedAt
             self.tone = tone
             self.redacted = redacted
         }

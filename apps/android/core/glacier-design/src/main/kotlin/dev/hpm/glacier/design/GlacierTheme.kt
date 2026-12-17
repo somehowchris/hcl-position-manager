@@ -282,6 +282,7 @@ val LocalGlacierSpacing = staticCompositionLocalOf { GlacierSpacing() }
 val LocalGlacierRadii = staticCompositionLocalOf { GlacierRadii() }
 val LocalGlacierMotionConfig = staticCompositionLocalOf { GlacierMotionConfig() }
 val LocalGlacierGlowClaimant = staticCompositionLocalOf { GlacierGlowClaimant.NONE }
+val LocalGlacierActiveGlowTarget = staticCompositionLocalOf<String?> { null }
 
 /**
  * Root Glacier Ledger Material 3 Expressive adaptive theme (`SPEC-16 §2.4.3`, `§3.2`).
@@ -300,6 +301,7 @@ fun GlacierTheme(
     disableMotion: Boolean = false,
     frozenMotionPhase: Float? = null,
     glowClaimant: GlacierGlowClaimant = GlacierGlowClaimant.NONE,
+    activeGlowTarget: String? = null,
     fontFamilies: GlacierFontFamilies = GlacierFontFamilies(),
     content: @Composable () -> Unit,
 ) {
@@ -337,6 +339,7 @@ fun GlacierTheme(
         LocalGlacierRadii provides GlacierRadii(),
         LocalGlacierMotionConfig provides motionConfig,
         LocalGlacierGlowClaimant provides glowClaimant,
+        LocalGlacierActiveGlowTarget provides activeGlowTarget,
     ) {
         MaterialExpressiveTheme(
             colorScheme = materialScheme,

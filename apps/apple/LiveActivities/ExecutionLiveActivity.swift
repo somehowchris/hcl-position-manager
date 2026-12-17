@@ -22,7 +22,8 @@ struct HpmExecutionActivity: Widget {
         } dynamicIsland: { context in
             let accent = HpmAmbientColors.toneColor(context.state.tone.ambientTone, scheme: .dark)
             let isStale = context.isStale
-            let dim: Double = isStale ? 0.58 : 1.0
+            let isDeadlineExpired = (context.state.stage == .signing && context.state.deadlineAt.map { $0 <= Date() } == true)
+            let dim: Double = (isStale && !isDeadlineExpired) ? 0.72 : 1.0
 
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
@@ -92,14 +93,14 @@ struct HpmExecutionActivity: Widget {
                                 .font(.system(size: 10))
                                 .foregroundStyle(HpmAmbientColors.darkInk2)
                                 .lineLimit(1)
-                        } else if context.state.stage == .expired {
+                        } else if context.state.stage == .expired || isDeadlineExpired {
                             Text("Expired — Do not sign in wallet")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(HpmAmbientColors.darkGarnetInk)
                         } else if isStale {
                             Text("Stale · \(HpmAmbientColors.asOfLabel(date: context.state.updatedAt))")
                                 .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(HpmAmbientColors.darkInk3)
+                                .foregroundStyle(HpmAmbientColors.darkInk2)
                         } else {
                             Text(context.state.stage == .signedCheck ? "Safe to stay in wallet · tracking live" : context.state.statusLine)
                                 .font(.system(size: 11))
@@ -203,10 +204,17 @@ struct HpmExecutionActivity: Widget {
             }
 
             if context.state.stage == .signing || context.state.stage == .collectingSignatures {
-                Text(context.state.walletHashGrouped)
-                    .font(.system(size: 16, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(HpmAmbientColors.darkInk)
+                if let deadline = context.state.deadlineAt, context.state.stage == .signing, deadline <= Date() {
+                    Text("Expired — Do not sign in external wallet")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(HpmAmbientColors.darkGarnetInk)
+                } else {
+                    Text(context.state.walletHashGrouped)
+                        .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(HpmAmbientColors.darkInk)
+                        .privacySensitive()
+                }
             } else {
                 stageBar(step: context.state.stage.progressStep, accent: accent)
             }
@@ -215,6 +223,7 @@ struct HpmExecutionActivity: Widget {
                 Text("\(context.attributes.routeShort) · \(context.attributes.nonceDisplay)")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(HpmAmbientColors.darkInk2)
+                    .privacySensitive()
                 Spacer()
                 Text("Plan \(context.attributes.planIdHex6)")
                     .font(.system(size: 10, design: .monospaced))
@@ -222,7 +231,7 @@ struct HpmExecutionActivity: Widget {
             }
         }
         .padding(14)
-        .opacity(isStale ? 0.62 : 1.0)
+        .opacity(isStale ? 0.78 : 1.0)
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(

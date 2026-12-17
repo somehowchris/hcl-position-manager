@@ -32,6 +32,10 @@ struct ScoreWorkbenchView: View {
                     .toggleStyle(.checkbox)
                     .glacierText(.label)
 
+                if store.review.sourceStale {
+                    StatusPillView(symbol: .caution, label: "Edited · Re-simulate", compact: true)
+                }
+
                 Button {
                     store.dispatch(.updateHclSource(store.score.source))
                     GlacierHaptics.shared.play(.tick, disabled: store.testConfig.disableMotion)
@@ -48,7 +52,7 @@ struct ScoreWorkbenchView: View {
                 .accessibilityIdentifier("hpm.score.compile-btn")
 
                 Button {
-                    store.dispatch(.runLocalSimulation)
+                    store.dispatch(.requestSimulation)
                     store.dispatch(.selectRoute(.review))
                 } label: {
                     Text("Plan & REVM Simulate")

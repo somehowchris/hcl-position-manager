@@ -13,7 +13,7 @@ struct SigningHandoffLiveActivity: Widget {
         ActivityConfiguration(for: HpmSigningHandoffActivityAttributes.self) { context in
             signingLockScreenBanner(context: context)
                 .activityBackgroundTint(
-                    context.state.tone == .critical ? HpmAmbientColors.darkGarnetWash : HpmAmbientColors.darkSurface
+                    context.state.effectiveTone(at: Date()) == .critical ? HpmAmbientColors.darkGarnetWash : HpmAmbientColors.darkSurface
                 )
                 .activitySystemActionForegroundColor(HpmAmbientColors.darkInk)
         } dynamicIsland: { context in
@@ -23,7 +23,7 @@ struct SigningHandoffLiveActivity: Widget {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(HpmAmbientColors.darkInk)
                         .lineLimit(1)
-                        .opacity(context.isStale ? 0.58 : 1.0)
+                        .opacity(context.isStale ? 0.78 : 1.0)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     VStack(alignment: .trailing, spacing: 1) {
@@ -31,22 +31,24 @@ struct SigningHandoffLiveActivity: Widget {
                         if context.isStale {
                             Text(HpmAmbientColors.asOfLabel(date: context.state.startedAt))
                                 .font(.system(size: 9, design: .monospaced))
-                                .foregroundStyle(HpmAmbientColors.darkInk3)
+                                .foregroundStyle(HpmAmbientColors.darkInk2)
                         }
                     }
-                    .opacity(context.isStale ? 0.58 : 1.0)
+                    .opacity(context.isStale ? 0.78 : 1.0)
                 }
                 DynamicIslandExpandedRegion(.center) {
+                    let tone = context.state.effectiveTone(at: Date())
                     VStack(spacing: 3) {
                         Text("Plan ID \u{2026}\(context.attributes.approvalDigestHex6)")
                             .font(.system(size: 18, weight: .semibold, design: .monospaced))
                             .monospacedDigit()
-                            .foregroundStyle(context.state.tone == .critical ? HpmAmbientColors.darkGarnetInk : HpmAmbientColors.darkInk)
+                            .foregroundStyle(tone == .critical ? HpmAmbientColors.darkGarnetInk : HpmAmbientColors.darkInk)
+                            .privacySensitive()
                         Text("\(context.attributes.chainLabel) · verify wallet fields")
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(HpmAmbientColors.darkInk3)
                     }
-                    .opacity(context.isStale ? 0.58 : 1.0)
+                    .opacity(context.isStale ? 0.78 : 1.0)
                     .accessibilityIdentifier("hpm.island.expanded")
                 }
                 DynamicIslandExpandedRegion(.bottom) {
@@ -157,27 +159,29 @@ struct SigningHandoffLiveActivity: Widget {
         let isExpired = (tone == .critical)
 
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label(
-                    isExpired ? "Expired — Do not sign" : "Match digest in \(context.attributes.targetWalletName)",
-                    image: isExpired ? "hpm.status.critical" : context.state.statusGlyphId
-                )
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(isExpired ? HpmAmbientColors.darkGarnetInk : HpmAmbientColors.darkInk)
-                Spacer()
-                ttlClockView(state: context.state, compact: false)
-            }
-
-            HStack(alignment: .firstTextBaseline) {
-                Text("Digest \u{2026}\(context.attributes.approvalDigestHex6)")
-                    .font(.system(size: 20, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
+                HStack {
+                    Label(
+                        isExpired ? "Expired — Do not sign" : "Verify wallet fields in \(context.attributes.targetWalletName)",
+                        image: isExpired ? "hpm.status.critical" : context.state.statusGlyphId
+                    )
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(isExpired ? HpmAmbientColors.darkGarnetInk : HpmAmbientColors.darkInk)
-                Spacer()
-                Text("\(context.attributes.chainLabel) · \(context.attributes.executionIdShort)")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(HpmAmbientColors.darkInk3)
-            }
+                    Spacer()
+                    ttlClockView(state: context.state, compact: false)
+                }
+
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Plan ID \u{2026}\(context.attributes.approvalDigestHex6)")
+                        .font(.system(size: 20, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(isExpired ? HpmAmbientColors.darkGarnetInk : HpmAmbientColors.darkInk)
+                        .privacySensitive()
+                    Spacer()
+                    Text("\(context.attributes.chainLabel) · \(context.attributes.executionIdShort)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(HpmAmbientColors.darkInk3)
+                        .privacySensitive()
+                }
 
             if !isExpired && context.state.expiresAt > context.state.startedAt {
                 ProgressView(
@@ -196,12 +200,12 @@ struct SigningHandoffLiveActivity: Widget {
             }
         }
         .padding(14)
-        .opacity(context.isStale ? 0.60 : 1.0)
+        .opacity(context.isStale ? 0.78 : 1.0)
         .overlay(alignment: .bottomTrailing) {
             if context.isStale {
                 Text(HpmAmbientColors.asOfLabel(date: context.state.startedAt))
                     .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(HpmAmbientColors.darkInk3)
+                    .foregroundStyle(HpmAmbientColors.darkInk2)
                     .padding(8)
             }
         }

@@ -18,7 +18,7 @@ struct ReviewDeskView: View {
             VStack(alignment: .center, spacing: 0) {
                 // Full-bleed Top-level Panoramic Verdict Hero OR Garnet Hazard Slab (NEVER nested!)
                 if let hazard = store.review.blockingHazard {
-                    HazardSlabView(hazard: hazard) {
+                    HazardSlabView(hazard: hazard, redacted: store.shell.privacyMode.isRedacted) {
                         store.dispatch(.focusHclLine(hazard.scoreFocusLine))
                         store.dispatch(.selectRoute(.score))
                     }
@@ -26,7 +26,7 @@ struct ReviewDeskView: View {
                     .frame(maxWidth: 960)
                 } else if store.review.verdictKind == .expired {
                     HazardSlabView(expiredExecutionId: store.review.executionId) {
-                        store.dispatch(.runLocalSimulation)
+                        store.dispatch(.requestSimulation)
                     }
                     .padding(GlacierSpacing.lg)
                     .frame(maxWidth: 960)
@@ -39,7 +39,7 @@ struct ReviewDeskView: View {
                         compact: false,
                         heroCtaAccessibilityId: "hpm.review.hero-export-cta",
                         onDigestInputChanged: { store.dispatch(.updateTypedDigest($0)) },
-                        onResimulate: { store.dispatch(.runLocalSimulation) },
+                        onResimulate: { store.dispatch(.requestSimulation) },
                         onExportUnsigned: { store.dispatch(.presentSigningSheet(true)) },
                         onViewCertificate: {
                             if !store.shell.inspectorVisible {
@@ -54,20 +54,33 @@ struct ReviewDeskView: View {
                     // Strategy provenance subtitle line
                     HStack(alignment: .firstTextBaseline) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(store.review.strategyTitle)
-                                .glacierText(.title)
-                                .foregroundStyle(theme.ink)
-                            Text("Plan \(store.review.planId) · Execution \(store.review.executionId) · Nonce #\(store.review.nonce)")
+                            HStack(spacing: GlacierSpacing.xs) {
+                                Text(store.review.strategyTitle)
+                                    .glacierText(.title)
+                                    .foregroundStyle(theme.ink)
+                                StatusPillView(
+                                    symbol: store.review.sourceStale ? .caution : .simulated,
+                                    label: store.review.sourceStale ? "Edited · Re-simulate" : store.review.reviewOrigin.badgeLabel,
+                                    compact: true
+                                )
+                            }
+                            Text("Plan \(store.review.planId.isEmpty ? "—" : store.review.planId) · Execution \(store.review.executionId.isEmpty ? "—" : store.review.executionId) · Nonce #\(store.review.nonce)")
                                 .glacierText(.hash)
                                 .foregroundStyle(theme.ink3)
+                            if let simErr = store.review.simulationError {
+                                Text(simErr)
+                                    .glacierText(.axisTick)
+                                    .foregroundStyle(theme.garnetInk)
+                            }
                         }
                         Spacer()
-                        Button("Re-simulate") {
-                            store.dispatch(.runLocalSimulation)
+                        Button(store.review.isSimulating ? "Simulating…" : "Re-simulate") {
+                            store.dispatch(.requestSimulation)
                         }
                         .glacierText(.label)
                         .foregroundStyle(theme.signalInk)
                         .buttonStyle(.plain)
+                        .disabled(store.review.isSimulating)
                     }
                     .padding(.top, GlacierSpacing.md)
                     .glacierHairlineTop()
@@ -79,6 +92,13 @@ struct ReviewDeskView: View {
                         let shelfRem = intent.shelfLifeUnixMs > store.shell.nowUnixMs
                             ? Int((intent.shelfLifeUnixMs - store.shell.nowUnixMs) / 1000)
                             : 0
+                        #if DEBUG || HPM_ALLOW_TEST_HARNESS
+                        let simulateCoSignAction: (() -> Void)? = {
+                            store.dispatch(.recordMultiSigSignature)
+                        }
+                        #else
+                        let simulateCoSignAction: (() -> Void)? = nil
+                        #endif
                         CollectingSignaturesView(
                             signedCount: intent.signedCount,
                             threshold: intent.signatureThreshold,
@@ -86,16 +106,17 @@ struct ReviewDeskView: View {
                             shelfLifeRemainingSecs: shelfRem,
                             signers: intent.signers,
                             brief: brief,
+                            canShareBrief: store.review.exportAuthorization.canShareCosignerBrief,
+                            canReplace: intent.canReplace,
                             onCopyBrief: { text in
+                                guard store.review.exportAuthorization.canShareCosignerBrief else { return }
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(text, forType: .string)
                             },
                             onReplaceAtSameNonce: {
                                 store.dispatch(.replaceMultiSigAtSameNonce)
                             },
-                            onSimulateCoSign: {
-                                store.dispatch(.recordMultiSigSignature)
-                            }
+                            onSimulateCoSign: simulateCoSignAction
                         )
                     }
 
@@ -180,7 +201,8 @@ struct ReviewDeskView: View {
                     // Wallet-visible side-by-side verification (demotes BLAKE3 to internal Plan ID)
                     WalletVerificationCardView(
                         verification: store.review.walletVerification,
-                        planIdHex6: store.review.approvalDigestHex6,
+                        planIdHex6: store.review.planId,
+                        approvalDigestHex6: store.review.approvalDigestHex6,
                         chainLabel: store.review.chainLabel,
                         maxFeeCeilingDisplay: store.review.maxFeeCeilingDisplay
                     )
@@ -199,60 +221,64 @@ struct ReviewDeskView: View {
     }
 
     private var bottomDockedSignRail: some View {
-        HStack(spacing: GlacierSpacing.lg) {
-            // 1. Frame-0 certified Net realizable exit
+        let canCopy = store.review.exportAuthorization.canCopy && !store.review.unsignedPayloadJson.isEmpty
+        return HStack(spacing: GlacierSpacing.lg) {
+            // 1. Frame-0 certified Solo Net realizable exit (NEVER bound to Joint fleet valuation, `P1-09`!)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Net realizable exit · Zero custody")
+                Text("Certified solo exit · Zero custody")
                     .glacierText(.axisTick)
                     .foregroundStyle(theme.ink3)
                 FormattedAmountText(
-                    rawUnits: store.review.activeValuation.realizableUnits,
-                    scale: store.review.activeValuation.scale,
-                    symbol: store.review.activeValuation.symbol,
-                    availability: store.review.activeValuation.availability,
+                    rawUnits: store.review.soloValuation.realizableUnits,
+                    scale: store.review.soloValuation.scale,
+                    symbol: store.review.soloValuation.symbol,
+                    availability: store.review.soloValuation.availability,
                     locale: store.shell.locale,
                     redacted: store.shell.privacyMode.isRedacted,
                     role: .title
                 )
             }
 
-            Divider().frame(height: 28).overlay(theme.lineHair)
+            if store.review.hasActiveTtl {
+                Divider().frame(height: 28).overlay(theme.lineHair)
 
-            // 2. Live The Latch ring + Saffron-Clock TTL meter
-            HStack(spacing: GlacierSpacing.xs) {
-                TheLatchRingView(
-                    sealSequence: store.review.sealSequence,
-                    remainingSeconds: store.review.certRemainingSecs,
-                    totalSeconds: store.review.certTotalDurationSecs,
-                    size: 28
-                )
-                TtlMeterView(
-                    remainingSeconds: store.review.certRemainingSecs,
-                    totalSeconds: store.review.certTotalDurationSecs,
-                    label: "TTL",
-                    compact: true
-                )
-                .frame(width: 150)
+                // 2. Live The Latch ring + Saffron-Clock TTL meter (only when an active certificate exists, `P1-04`)
+                HStack(spacing: GlacierSpacing.xs) {
+                    TheLatchRingView(
+                        sealSequence: store.review.sealSequence,
+                        remainingSeconds: store.review.certRemainingSecs,
+                        totalSeconds: store.review.certTotalDurationSecs,
+                        size: 28
+                    )
+                    TtlMeterView(
+                        remainingSeconds: store.review.certRemainingSecs,
+                        totalSeconds: store.review.certTotalDurationSecs,
+                        label: "TTL",
+                        compact: true
+                    )
+                    .frame(width: 150)
+                }
             }
 
             Spacer(minLength: GlacierSpacing.sm)
 
-            // 3. Calm secondary copy JSON button (strictly bound to SignGateState)
+            // 3. Calm secondary copy JSON button (strictly bound to `exportAuthorization.canCopy`, `P1-03`)
             Button {
+                guard canCopy else { return }
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(store.review.unsignedPayloadJson, forType: .string)
                 GlacierHaptics.shared.play(.confirm, disabled: store.testConfig.disableMotion)
             } label: {
                 Text("Copy JSON")
                     .glacierText(.label)
-                    .foregroundStyle(store.review.signGate.isArmed ? theme.ink : theme.ink3)
+                    .foregroundStyle(canCopy ? theme.ink : theme.ink3)
                     .padding(.horizontal, 12)
                     .frame(minHeight: 38)
                     .background(RoundedRectangle(cornerRadius: GlacierRadius.input).fill(theme.well))
                     .overlay(RoundedRectangle(cornerRadius: GlacierRadius.input).strokeBorder(theme.lineControl, lineWidth: 1))
             }
             .buttonStyle(.plain)
-            .disabled(!store.review.signGate.isArmed)
+            .disabled(!canCopy)
 
             // 4. Primary Hold-to-Arm CTA (`hpm.review.export-cta`, palette.action / onAction)
             HoldToArmButton(

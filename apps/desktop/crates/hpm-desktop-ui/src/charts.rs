@@ -86,9 +86,11 @@ pub fn compute_strata_microbar_px_scaled(
     };
 
     let cost_px = scale_side(data.cost_bps, left_max, left_max);
-    let earned_px = scale_side(data.earned_bps, right_max, right_max);
+    // Use ONE unified pixels-per-bps coefficient (`left_max / shared_scale_bps`) across both cost
+    // and return sides so 100 bps left of zero has identical pixel width to 100 bps right of zero (`P2-07`).
+    let earned_px = scale_side(data.earned_bps, left_max, right_max);
     let rem_right = (right_max - earned_px).max(0.0);
-    let incentive_px = scale_side(data.incentive_bps, right_max, rem_right);
+    let incentive_px = scale_side(data.incentive_bps, left_max, rem_right);
     (zero_x, cost_px, earned_px, incentive_px)
 }
 
@@ -785,8 +787,20 @@ pub fn gap_map_canvas<'a, Message: 'a>(
     dots: &[GapMapDot],
     theme: &DesktopTheme,
 ) -> Element<'a, Message> {
+    gap_map_canvas_with_privacy(dots, false, theme)
+}
+
+/// Render the Fleet Exit Friction scatter plot with optional [`hpm_app_core::PrivacyMode`]
+/// redaction hiding all dollar X-axis scale labels (`P1-12`).
+#[must_use]
+pub fn gap_map_canvas_with_privacy<'a, Message: 'a>(
+    dots: &[GapMapDot],
+    privacy_redacted: bool,
+    theme: &DesktopTheme,
+) -> Element<'a, Message> {
     Canvas::new(GapMapProgram {
         dots: dots.to_vec(),
+        privacy_redacted,
         palette: theme.palette,
     })
     .width(Length::Fill)
@@ -796,6 +810,7 @@ pub fn gap_map_canvas<'a, Message: 'a>(
 
 struct GapMapProgram {
     dots: Vec<GapMapDot>,
+    privacy_redacted: bool,
     palette: GlacierPalette,
 }
 
@@ -880,29 +895,41 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
             });
         }
 
-        // X-axis log ticks driven by the exact same `scatter_log_x_frac` function as the dots
-        let x_ticks: [(&str, u64); 7] = [
-            ("2.5k", 2_500),
-            ("5k", 5_000),
-            ("10k", 10_000),
-            ("25k", 25_000),
-            ("50k", 50_000),
-            ("100k", 100_000),
-            ("200k", 200_000),
-        ];
-        for (lbl, usd_val) in x_ticks {
-            if usd_val > max_usd {
-                continue;
-            }
-            let x = x_for_usd(usd_val);
+        // X-axis log ticks driven by the exact same `scatter_log_x_frac` function as the dots;
+        // redacted cleanly under Privacy Mode (`••••`, zero dollar magnitudes exposed!).
+        if self.privacy_redacted {
             frame.fill_text(Text {
-                content: lbl.to_owned(),
-                position: Point::new(x - 12.0, pad_t + ph + 4.0),
+                content: "•••• · Relative realizable size (redacted)".to_owned(),
+                position: Point::new(pad_l + 4.0, pad_t + ph + 4.0),
                 color: to_iced(p.ink_3),
                 size: 11.0.into(),
                 font: font_mono(),
                 ..Text::default()
             });
+        } else {
+            let x_ticks: [(&str, u64); 7] = [
+                ("2.5k", 2_500),
+                ("5k", 5_000),
+                ("10k", 10_000),
+                ("25k", 25_000),
+                ("50k", 50_000),
+                ("100k", 100_000),
+                ("200k", 200_000),
+            ];
+            for (lbl, usd_val) in x_ticks {
+                if usd_val > max_usd {
+                    continue;
+                }
+                let x = x_for_usd(usd_val);
+                frame.fill_text(Text {
+                    content: lbl.to_owned(),
+                    position: Point::new(x - 12.0, pad_t + ph + 4.0),
+                    color: to_iced(p.ink_3),
+                    size: 11.0.into(),
+                    font: font_mono(),
+                    ..Text::default()
+                });
+            }
         }
         frame.fill_text(Text {
             content: "Realizable size (USDC, log₁₀) · exit gap (bps, log₁₀)".to_owned(),

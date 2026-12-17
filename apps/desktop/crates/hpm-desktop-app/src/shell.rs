@@ -17,20 +17,20 @@
 //!   `340px` System Tray popover, and narrow-width overlay Inspector.
 
 use hpm_app_core::{
-    ConnectivityState, ContrastMode, CvdMode, DemoScenario, Locale, PanelVisibility, PrivacyMode,
-    Route, SignGateState, TtlBand,
+    ConnectivityState, ContrastMode, CvdMode, DemoScenario, HistoryQueryStatus, Locale,
+    OperatingMode, PanelVisibility, PrivacyMode, Route, SignGateState, TtlBand, abbreviate_hex_id,
 };
 use hpm_desktop_theme::{DesktopBackdrop, DesktopTheme, GlacierPalette, GlacierSymbol, radius};
-use hpm_desktop_ui::handoff_sheet::format_visual_sas;
+use hpm_desktop_ui::handoff_sheet::{HandoffSheetActions, format_visual_sas};
 use hpm_desktop_ui::{
     BadgeTone, PaletteEntry, TrayAction, TrayIconSeverity, TrayStatusModel, alpine_peak_on_field,
     command_palette, font_brand_serif, font_mono, font_sans, font_sans_medium, handoff_sheet,
-    status_badge, status_glyph, to_iced, to_iced_alpha,
+    redact_monetary_tokens, status_badge, status_glyph, to_iced, to_iced_alpha,
 };
 use iced::keyboard::{self, Key, Modifiers};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
-use iced::widget::{button, column, container, row, scrollable, stack, text};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, stack, text};
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Padding, Point, Rectangle, Renderer,
     Shadow, Size, Theme, Vector,
@@ -103,6 +103,49 @@ pub fn view<'a>(app: &'a HpmDesktopApp) -> Element<'a, DesktopMessage> {
     };
 
     let mut main_inner = column![].width(Length::Fill);
+
+    // P0-01: Persistent explicit Demo Mode provenance banner (never masquerades as live RPC data!)
+    if sh.operating_mode == OperatingMode::DemoLocked && !app.show_onboarding {
+        let demo_wash = to_iced(p.saffron_wash);
+        let demo_ink = to_iced(p.saffron_ink);
+        main_inner = main_inner.push(
+            container(
+                row![
+                    status_badge(
+                        GlacierSymbol::Incomplete,
+                        "Demo mode",
+                        BadgeTone::Saffron,
+                        &theme,
+                    ),
+                    text("Offline simulated portfolio — signing and unsigned export are permanently locked.")
+                        .size(theme.type_scale.label_px)
+                        .font(font_sans_medium())
+                        .color(demo_ink)
+                        .width(Length::Fill),
+                    views::ghost_chip_button(
+                        "Connect live node",
+                        false,
+                        DesktopMessage::ExitDemoMode,
+                        &theme,
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([6, 40])
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(demo_wash)),
+                border: Border {
+                    color: demo_ink,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..container::Style::default()
+            }),
+        );
+    }
+
     if let Some(banner) = &sh.status_banner {
         let wash = to_iced(p.signal_wash);
         let border_c = to_iced(p.signal_ink);
@@ -268,8 +311,10 @@ pub fn view<'a>(app: &'a HpmDesktopApp) -> Element<'a, DesktopMessage> {
             app.palette_selected_index,
             &theme,
             DesktopMessage::UpdatePaletteQuery,
+            DesktopMessage::PaletteActivateIndex,
             DesktopMessage::PaletteConfirmSelection,
             DesktopMessage::SetCommandPalette(false),
+            DesktopMessage::Noop,
         ));
     }
 
@@ -279,10 +324,15 @@ pub fn view<'a>(app: &'a HpmDesktopApp) -> Element<'a, DesktopMessage> {
             &props,
             app.link_qr_data.as_ref(),
             &theme,
-            DesktopMessage::CloseHandoffSheet,
-            DesktopMessage::ReconcileHandoffNonce,
-            DesktopMessage::CancelHandoff,
-            DesktopMessage::ToggleHandoffRawPayload,
+            HandoffSheetActions {
+                on_close: DesktopMessage::CloseHandoffSheet,
+                on_confirm_handoff: DesktopMessage::ConfirmSigningExport,
+                on_reconcile: DesktopMessage::ReconcileHandoffNonce,
+                on_copy_unsigned_json: DesktopMessage::CopyUnsignedJson,
+                on_cancel: DesktopMessage::CancelHandoff,
+                on_toggle_raw_payload: DesktopMessage::ToggleHandoffRawPayload,
+                on_absorb: DesktopMessage::Noop,
+            },
         ));
     }
 
@@ -398,12 +448,15 @@ fn build_header_bar<'a>(
         .spacing(5)
         .align_y(Alignment::Center);
 
-        if !app.show_onboarding
-            && dest == TopDestination::Protection
-            && app.snapshot.sentinel.unacknowledged_count > 0
+        let protection_badge_count = app
+            .snapshot
+            .sentinel
+            .unresolved_count
+            .max(app.snapshot.sentinel.unacknowledged_count);
+        if !app.show_onboarding && dest == TopDestination::Protection && protection_badge_count > 0
         {
             lbl_row = lbl_row.push(
-                text(format!("{}", app.snapshot.sentinel.unacknowledged_count))
+                text(format!("{protection_badge_count}"))
                     .size(10.5)
                     .font(font_mono())
                     .color(poppy),
@@ -584,116 +637,153 @@ fn build_view_menu_popover<'a>(
 
     let heading = |lbl: &'static str| text(lbl).size(11.0).font(font_sans_medium()).color(ink3_c);
 
-    let card = container(
-        column![
-            row![
-                text("View & Preferences")
-                    .size(13.5)
-                    .font(font_sans_medium())
-                    .color(ink_c)
-                    .width(Length::Fill),
-                views::ghost_chip_button("Done", false, DesktopMessage::ToggleViewMenu, theme),
-            ]
-            .align_y(Alignment::Center),
-            section_rule(theme),
-            heading("Appearance"),
-            row![
-                views::ghost_chip_button(
-                    "Light",
-                    !theme.is_dark(),
-                    DesktopMessage::SetThemeMode(hpm_app_core::ThemeMode::Light),
-                    theme
-                ),
-                views::ghost_chip_button(
-                    "Dark",
-                    theme.is_dark(),
-                    DesktopMessage::SetThemeMode(hpm_app_core::ThemeMode::Dark),
-                    theme
-                ),
-                views::ghost_chip_button(
-                    "CVD+",
-                    sh.cvd == CvdMode::Plus,
-                    DesktopMessage::ToggleCvd,
-                    theme
-                ),
-                views::ghost_chip_button(
-                    "High Contrast",
-                    sh.contrast == ContrastMode::More,
-                    DesktopMessage::ToggleContrast,
-                    theme
-                ),
-            ]
-            .spacing(6),
-            heading("Privacy & Locale"),
-            row![
-                views::ghost_chip_button(
-                    if sh.privacy == PrivacyMode::Redacted {
-                        "Amounts: ••••"
-                    } else {
-                        "Amounts: Visible"
-                    },
-                    sh.privacy == PrivacyMode::Redacted,
-                    DesktopMessage::TogglePrivacy,
-                    theme,
-                ),
-                views::ghost_chip_button(
-                    match sh.locale {
-                        Locale::EnUs => "en-US",
-                        Locale::DeCh => "de-CH",
-                        Locale::Pseudo => "pseudo",
-                    },
-                    sh.locale == Locale::DeCh,
-                    DesktopMessage::ToggleLocale,
-                    theme,
-                ),
-            ]
-            .spacing(6),
-            section_rule(theme),
-            heading("Demo Scenario"),
-            row![
-                views::ghost_chip_button(
-                    "Clean",
-                    rev.active_scenario == DemoScenario::CleanReview,
-                    DesktopMessage::LoadDemoScenario(DemoScenario::CleanReview),
-                    theme
-                ),
-                views::ghost_chip_button(
-                    "Garnet Hazard",
-                    rev.active_scenario == DemoScenario::GarnetHazard,
-                    DesktopMessage::LoadDemoScenario(DemoScenario::GarnetHazard),
-                    theme
-                ),
-                views::ghost_chip_button(
-                    "Saffron 18s",
-                    rev.active_scenario == DemoScenario::SaffronTtlWarning,
-                    DesktopMessage::LoadDemoScenario(DemoScenario::SaffronTtlWarning),
-                    theme
-                ),
-            ]
-            .spacing(6),
-            row![
-                views::ghost_chip_button(
-                    "Expired 0s",
-                    rev.active_scenario == DemoScenario::ExpiredCertificate,
-                    DesktopMessage::LoadDemoScenario(DemoScenario::ExpiredCertificate),
-                    theme
-                ),
-                views::ghost_chip_button(
-                    "Stale Pin",
-                    rev.active_scenario == DemoScenario::StaleBlockPin,
-                    DesktopMessage::LoadDemoScenario(DemoScenario::StaleBlockPin),
-                    theme
-                ),
-                views::ghost_chip_button(
-                    "Offline 503",
-                    rev.active_scenario == DemoScenario::OfflineReadOnly,
-                    DesktopMessage::LoadDemoScenario(DemoScenario::OfflineReadOnly),
-                    theme
-                ),
-            ]
-            .spacing(6),
-            section_rule(theme),
-            heading("Workspace"),
+    let mut card_col = column![
+        row![
+            text("View & Preferences")
+                .size(13.5)
+                .font(font_sans_medium())
+                .color(ink_c)
+                .width(Length::Fill),
+            views::ghost_chip_button("Done", false, DesktopMessage::ToggleViewMenu, theme),
+        ]
+        .align_y(Alignment::Center),
+        section_rule(theme),
+        heading("Appearance"),
+        row![
+            views::ghost_chip_button(
+                "Light",
+                !theme.is_dark(),
+                DesktopMessage::SetThemeMode(hpm_app_core::ThemeMode::Light),
+                theme
+            ),
+            views::ghost_chip_button(
+                "Dark",
+                theme.is_dark(),
+                DesktopMessage::SetThemeMode(hpm_app_core::ThemeMode::Dark),
+                theme
+            ),
+            views::ghost_chip_button(
+                "CVD+",
+                sh.cvd == CvdMode::Plus,
+                DesktopMessage::ToggleCvd,
+                theme
+            ),
+            views::ghost_chip_button(
+                "High Contrast",
+                sh.contrast == ContrastMode::More,
+                DesktopMessage::ToggleContrast,
+                theme
+            ),
+        ]
+        .spacing(6),
+        heading("Privacy & Locale"),
+        row![
+            views::ghost_chip_button(
+                if sh.privacy == PrivacyMode::Redacted {
+                    "Amounts: ••••"
+                } else {
+                    "Amounts: Visible"
+                },
+                sh.privacy == PrivacyMode::Redacted,
+                DesktopMessage::TogglePrivacy,
+                theme,
+            ),
+            views::ghost_chip_button(
+                match sh.locale {
+                    Locale::EnUs => "en-US",
+                    Locale::DeCh => "de-CH",
+                    Locale::Pseudo => "pseudo",
+                },
+                sh.locale == Locale::DeCh,
+                DesktopMessage::ToggleLocale,
+                theme,
+            ),
+        ]
+        .spacing(6),
+    ]
+    .spacing(8);
+
+    if sh.operating_mode == OperatingMode::DemoLocked {
+        card_col = card_col
+            .push(section_rule(theme))
+            .push(heading("Demo Scenario"))
+            .push(
+                row![
+                    views::ghost_chip_button(
+                        "Clean",
+                        rev.active_scenario == DemoScenario::CleanReview,
+                        DesktopMessage::LoadDemoScenario(DemoScenario::CleanReview),
+                        theme
+                    ),
+                    views::ghost_chip_button(
+                        "Garnet Hazard",
+                        rev.active_scenario == DemoScenario::GarnetHazard,
+                        DesktopMessage::LoadDemoScenario(DemoScenario::GarnetHazard),
+                        theme
+                    ),
+                    views::ghost_chip_button(
+                        "Saffron 18s",
+                        rev.active_scenario == DemoScenario::SaffronTtlWarning,
+                        DesktopMessage::LoadDemoScenario(DemoScenario::SaffronTtlWarning),
+                        theme
+                    ),
+                ]
+                .spacing(6),
+            )
+            .push(
+                row![
+                    views::ghost_chip_button(
+                        "Expired 0s",
+                        rev.active_scenario == DemoScenario::ExpiredCertificate,
+                        DesktopMessage::LoadDemoScenario(DemoScenario::ExpiredCertificate),
+                        theme
+                    ),
+                    views::ghost_chip_button(
+                        "Stale Pin",
+                        rev.active_scenario == DemoScenario::StaleBlockPin,
+                        DesktopMessage::LoadDemoScenario(DemoScenario::StaleBlockPin),
+                        theme
+                    ),
+                    views::ghost_chip_button(
+                        "Offline 503",
+                        rev.active_scenario == DemoScenario::OfflineReadOnly,
+                        DesktopMessage::LoadDemoScenario(DemoScenario::OfflineReadOnly),
+                        theme
+                    ),
+                ]
+                .spacing(6),
+            );
+    }
+
+    let mut mode_row = row![].spacing(6);
+    if sh.operating_mode == OperatingMode::DemoLocked {
+        mode_row = mode_row.push(views::ghost_chip_button(
+            "Exit Demo",
+            false,
+            DesktopMessage::ExitDemoMode,
+            theme,
+        ));
+    } else {
+        if sh.operating_mode == OperatingMode::Live {
+            mode_row = mode_row.push(views::ghost_chip_button(
+                "Refresh Live",
+                false,
+                DesktopMessage::RefreshLiveSnapshot,
+                theme,
+            ));
+        }
+        mode_row = mode_row.push(views::ghost_chip_button(
+            "Explore Demo",
+            false,
+            DesktopMessage::EnterDemoMode,
+            theme,
+        ));
+    }
+
+    card_col = card_col
+        .push(section_rule(theme))
+        .push(heading("Workspace"))
+        .push(
             row![
                 views::ghost_chip_button(
                     if app.sidebar_open {
@@ -719,27 +809,31 @@ fn build_view_menu_popover<'a>(
                 ),
             ]
             .spacing(6),
-        ]
-        .spacing(8),
-    )
-    .width(Length::Fixed(336.0))
-    .padding(16)
-    .style(move |_t| container::Style {
-        background: Some(Background::Color(bg)),
-        border: Border {
-            color: border_c,
-            width: bw,
-            radius: radius::CARD.into(),
-        },
-        shadow: Shadow {
-            color: ink_c.scale_alpha(0.24),
-            offset: Vector::new(0.0, 12.0),
-            blur_radius: 28.0,
-        },
-        ..container::Style::default()
-    });
+        )
+        .push(mode_row);
 
-    container(card)
+    let card = container(card_col)
+        .width(Length::Fixed(336.0))
+        .padding(16)
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: border_c,
+                width: bw,
+                radius: radius::CARD.into(),
+            },
+            shadow: Shadow {
+                color: ink_c.scale_alpha(0.24),
+                offset: Vector::new(0.0, 12.0),
+                blur_radius: 28.0,
+            },
+            ..container::Style::default()
+        });
+
+    let backdrop = mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
+        .on_press(DesktopMessage::DismissOverlays);
+
+    let positioned = container(mouse_area(card).on_press(DesktopMessage::Noop))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::End)
@@ -748,7 +842,11 @@ fn build_view_menu_popover<'a>(
             right: 40.0,
             bottom: 0.0,
             left: 0.0,
-        })
+        });
+
+    stack![backdrop, positioned]
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
 }
 
@@ -864,7 +962,14 @@ fn build_sidebar<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a
         nav_group("Protection"),
         nav_item(
             Route::Sentinel,
-            if !app.show_onboarding && app.snapshot.sentinel.unacknowledged_count > 0 {
+            if !app.show_onboarding
+                && app
+                    .snapshot
+                    .sentinel
+                    .unresolved_count
+                    .max(app.snapshot.sentinel.unacknowledged_count)
+                    > 0
+            {
                 GlacierSymbol::Critical
             } else {
                 GlacierSymbol::Live
@@ -872,7 +977,10 @@ fn build_sidebar<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a
             if app.show_onboarding {
                 0
             } else {
-                app.snapshot.sentinel.unacknowledged_count
+                app.snapshot
+                    .sentinel
+                    .unresolved_count
+                    .max(app.snapshot.sentinel.unacknowledged_count)
             },
         ),
         nav_item(
@@ -916,7 +1024,18 @@ fn build_overlay_inspector<'a>(
     theme: &DesktopTheme,
 ) -> Element<'a, DesktopMessage> {
     let ink_c = to_iced(theme.palette.ink);
-    container(build_inspector(app, theme))
+    let backdrop = mouse_area(
+        container(text(""))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(ink_c.scale_alpha(0.28))),
+                ..container::Style::default()
+            }),
+    )
+    .on_press(DesktopMessage::DismissOverlays);
+
+    let panel = container(mouse_area(build_inspector(app, theme)).on_press(DesktopMessage::Noop))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::End)
@@ -925,11 +1044,11 @@ fn build_overlay_inspector<'a>(
             right: 0.0,
             bottom: 0.0,
             left: 0.0,
-        })
-        .style(move |_t| container::Style {
-            background: Some(Background::Color(ink_c.scale_alpha(0.28))),
-            ..container::Style::default()
-        })
+        });
+
+    stack![backdrop, panel]
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
 }
 
@@ -958,6 +1077,7 @@ fn build_inspector<'a>(
     ]
     .spacing(8);
 
+    let redacted = app.snapshot.shell.privacy == PrivacyMode::Redacted;
     match app.snapshot.shell.route {
         Route::RailMap => {
             let selected = app
@@ -968,6 +1088,11 @@ fn build_inspector<'a>(
                 .and_then(|id| app.snapshot.rail_map.nodes.iter().find(|n| n.id == id))
                 .or_else(|| app.snapshot.rail_map.nodes.first());
             if let Some(n) = selected {
+                let abi_txt = if redacted {
+                    redact_monetary_tokens(&n.abi_summary)
+                } else {
+                    n.abi_summary.clone()
+                };
                 body = body
                     .push(
                         text(format!("Step · {}", n.label))
@@ -990,12 +1115,225 @@ fn build_inspector<'a>(
                             .font(font_sans_medium())
                             .color(ink3_c),
                     )
+                    .push(text(abi_txt).size(11.0).font(font_mono()).color(ink_c));
+            }
+        }
+        Route::Fleet => {
+            let visible = app.visible_fleet_rows();
+            let selected = app
+                .fleet_selected_row_id
+                .as_deref()
+                .and_then(|id| visible.iter().find(|r| r.id == id))
+                .or_else(|| visible.first());
+            if let Some(r) = selected {
+                body = body
                     .push(
-                        text(n.abi_summary.clone())
-                            .size(11.0)
-                            .font(font_mono())
+                        text(r.label.clone())
+                            .size(13.0)
+                            .font(font_sans_medium())
                             .color(ink_c),
-                    );
+                    )
+                    .push(hairline_kv_row("Chain", r.chain.clone(), true, theme))
+                    .push(hairline_kv_row("Protocol", r.protocol.clone(), true, theme))
+                    .push(hairline_kv_row(
+                        "Firn mark",
+                        r.firn_mark.display.clone(),
+                        true,
+                        theme,
+                    ))
+                    .push(hairline_kv_row(
+                        "Ice realizable",
+                        r.ice_realizable.display.clone(),
+                        true,
+                        theme,
+                    ))
+                    .push(hairline_kv_row(
+                        "Exit gap",
+                        format!("{} bps", r.exit_gap_bps),
+                        true,
+                        theme,
+                    ))
+                    .push(hairline_kv_row(
+                        "Health factor",
+                        r.health_factor_display.clone(),
+                        true,
+                        theme,
+                    ))
+                    .push(hairline_kv_row(
+                        "Attention",
+                        r.attention_reason
+                            .clone()
+                            .unwrap_or_else(|| "Within mandate".to_owned()),
+                        false,
+                        theme,
+                    ));
+            }
+        }
+        Route::History => {
+            let hi = &app.snapshot.history;
+            let status_txt = match &hi.query_status {
+                HistoryQueryStatus::Idle => "Idle".to_owned(),
+                HistoryQueryStatus::Loading => "Loading via RPC…".to_owned(),
+                HistoryQueryStatus::Loaded => "Loaded".to_owned(),
+                HistoryQueryStatus::Error { detail } => format!("Error: {detail}"),
+            };
+            let wallet_txt = if redacted {
+                "••••".to_owned()
+            } else {
+                hi.completed_address
+                    .as_deref()
+                    .map_or_else(|| "None".to_owned(), abbreviate_hex_id)
+            };
+            body = body
+                .push(hairline_kv_row("Query status", status_txt, false, theme))
+                .push(hairline_kv_row("Completed wallet", wallet_txt, true, theme))
+                .push(hairline_kv_row(
+                    "Data provenance",
+                    if hi.is_fixture_data {
+                        "Offline demo"
+                    } else {
+                        "Local RPC"
+                    }
+                    .to_owned(),
+                    false,
+                    theme,
+                ))
+                .push(hairline_kv_row("TWR", hi.twr_display.clone(), true, theme))
+                .push(hairline_kv_row("MWR", hi.mwr_display.clone(), true, theme))
+                .push(hairline_kv_row(
+                    "Export unlocked",
+                    format!(
+                        "{}",
+                        hi.query_status == HistoryQueryStatus::Loaded && hi.export_ready
+                    ),
+                    true,
+                    theme,
+                ));
+            if let Some(idx) = hi.selected_point_index
+                && let Some(pt) = hi.points.get(idx)
+            {
+                body = body
+                    .push(hairline_kv_row(
+                        "Checkpoint",
+                        pt.date_label.clone(),
+                        true,
+                        theme,
+                    ))
+                    .push(hairline_kv_row(
+                        "Mark",
+                        pt.mark_display.clone(),
+                        true,
+                        theme,
+                    ))
+                    .push(hairline_kv_row(
+                        "Realizable",
+                        pt.realizable_display.clone(),
+                        true,
+                        theme,
+                    ));
+            }
+        }
+        Route::Sentinel => {
+            let se = &app.snapshot.sentinel;
+            body = body
+                .push(hairline_kv_row(
+                    "Unresolved alerts",
+                    format!("{}", se.unresolved_count),
+                    true,
+                    theme,
+                ))
+                .push(hairline_kv_row(
+                    "Unacknowledged",
+                    format!("{}", se.unacknowledged_count),
+                    true,
+                    theme,
+                ))
+                .push(hairline_kv_row(
+                    "24h budget",
+                    format!(
+                        "{} / {} bps",
+                        se.griefing_budget_used_bps, se.griefing_budget_cap_bps
+                    ),
+                    true,
+                    theme,
+                ));
+            if let Some(lead) = se.alerts.first() {
+                body = body
+                    .push(hairline_kv_row(
+                        "Lead incident",
+                        lead.event_id.clone(),
+                        true,
+                        theme,
+                    ))
+                    .push(hairline_kv_row(
+                        "Policy",
+                        lead.policy_id.clone(),
+                        true,
+                        theme,
+                    ))
+                    .push(hairline_kv_row(
+                        "Guard selector",
+                        lead.guard_selector.clone(),
+                        true,
+                        theme,
+                    ));
+            }
+        }
+        Route::Sagas => {
+            let sg = &app.snapshot.saga;
+            let now_ms = app.snapshot.shell.now_unix_ms;
+            let selected = sg
+                .selected_saga_id
+                .as_deref()
+                .and_then(|id| sg.sagas.iter().find(|s| s.saga_id == id))
+                .or_else(|| sg.sagas.first());
+            if let Some(saga) = selected {
+                let elig = saga.wave1_approval_eligibility(now_ms);
+                body = body
+                    .push(
+                        text(format!(
+                            "{} ({} → {})",
+                            saga.bridge_protocol, saga.src_chain_label, saga.dst_chain_label
+                        ))
+                        .size(13.0)
+                        .font(font_sans_medium())
+                        .color(ink_c),
+                    )
+                    .push(hairline_kv_row(
+                        "Saga state",
+                        saga.state.label().to_owned(),
+                        false,
+                        theme,
+                    ))
+                    .push(hairline_kv_row(
+                        "Confirmations",
+                        format!(
+                            "{} / {}",
+                            saga.current_confirmations, saga.target_confirmations
+                        ),
+                        true,
+                        theme,
+                    ))
+                    .push(hairline_kv_row(
+                        "Reorg rollbacks",
+                        format!("{}", saga.reorg_rollback_count),
+                        true,
+                        theme,
+                    ))
+                    .push(hairline_kv_row(
+                        "Wave-1 eligible",
+                        if elig.eligible { "Yes" } else { "Locked" }.to_owned(),
+                        false,
+                        theme,
+                    ));
+                if let Some(op) = saga.op_stack_phase {
+                    body = body.push(hairline_kv_row(
+                        "OP Stack phase",
+                        op.label().to_owned(),
+                        false,
+                        theme,
+                    ));
+                }
             }
         }
         Route::Strata => {
@@ -1085,7 +1423,7 @@ fn build_inspector<'a>(
                     theme,
                 ));
         }
-        _ => {
+        Route::Review => {
             let rev = &app.snapshot.review;
             let (gate_label, digest_short) = match &rev.sign_gate {
                 SignGateState::Ready {
@@ -1138,7 +1476,11 @@ fn build_inspector<'a>(
                 ))
                 .push(hairline_kv_row(
                     "HPM-LINK SAS",
-                    format_visual_sas(&app.link_sas_code),
+                    if app.link_sas_code.trim().is_empty() {
+                        "Not paired".to_owned()
+                    } else {
+                        format_visual_sas(&app.link_sas_code)
+                    },
                     true,
                     theme,
                 ))
@@ -1215,27 +1557,37 @@ fn build_tray_popover<'a>(
         TrayIconSeverity::Offline => BadgeTone::Neutral,
     };
 
-    let card = container(
-        column![
-            row![
-                status_glyph(GlacierSymbol::AlpinePeak, theme, 18.0),
-                text("Glacier Tray")
-                    .size(13.5)
-                    .font(font_sans_medium())
-                    .color(ink_c)
-                    .width(Length::Fill),
-                status_badge(sym, tm.icon_severity.label(), tone, theme),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            section_rule(theme),
-            hairline_kv_row("Net realizable", tm.net_realizable_display, true, theme),
-            hairline_kv_row("Sentinel", tm.sentinel_summary, false, theme),
-            hairline_kv_row("Active saga", tm.active_saga_summary, false, theme),
+    let mut tray_col = column![
+        row![
+            status_glyph(GlacierSymbol::AlpinePeak, theme, 18.0),
+            text("Glacier Tray")
+                .size(13.5)
+                .font(font_sans_medium())
+                .color(ink_c)
+                .width(Length::Fill),
+            status_badge(sym, tm.icon_severity.label(), tone, theme),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        section_rule(theme),
+        hairline_kv_row("Net realizable", tm.net_realizable_display, true, theme),
+        hairline_kv_row("Sentinel", tm.sentinel_summary, false, theme),
+        hairline_kv_row("Active saga", tm.active_saga_summary, false, theme),
+    ]
+    .spacing(8);
+
+    if let Some(signing_summary) = tm.active_signing_summary {
+        tray_col = tray_col.push(hairline_kv_row("Signing", signing_summary, false, theme));
+    }
+
+    tray_col = tray_col
+        .push(
             text(tm.snapshot_pin_line)
                 .size(11.0)
                 .font(font_mono())
                 .color(ink3_c),
+        )
+        .push(
             row![
                 views::ghost_chip_button(
                     "Review Desk",
@@ -1244,7 +1596,7 @@ fn build_tray_popover<'a>(
                     theme,
                 ),
                 views::ghost_chip_button(
-                    "Phone Handoff",
+                    "Preflight",
                     false,
                     DesktopMessage::RunTrayAction(TrayAction::OpenPhoneHandoff),
                     theme,
@@ -1261,31 +1613,36 @@ fn build_tray_popover<'a>(
                 ),
             ]
             .spacing(6),
+        )
+        .push(
             text("StatusNotifierItem (Linux) / Shell_NotifyIcon (Windows) · Zero custody")
                 .size(11.0)
                 .font(font_sans())
                 .color(ink2_c),
-        ]
-        .spacing(8),
-    )
-    .width(Length::Fixed(TrayStatusModel::POPOVER_WIDTH_PX))
-    .padding(14)
-    .style(move |_t| container::Style {
-        background: Some(Background::Color(bg)),
-        border: Border {
-            color: border_c,
-            width: bw,
-            radius: radius::CARD.into(),
-        },
-        shadow: Shadow {
-            color: ink_c.scale_alpha(0.22),
-            offset: Vector::new(0.0, 10.0),
-            blur_radius: 24.0,
-        },
-        ..container::Style::default()
-    });
+        );
 
-    container(card)
+    let card = container(tray_col)
+        .width(Length::Fixed(TrayStatusModel::POPOVER_WIDTH_PX))
+        .padding(14)
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: border_c,
+                width: bw,
+                radius: radius::CARD.into(),
+            },
+            shadow: Shadow {
+                color: ink_c.scale_alpha(0.22),
+                offset: Vector::new(0.0, 10.0),
+                blur_radius: 24.0,
+            },
+            ..container::Style::default()
+        });
+
+    let backdrop = mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
+        .on_press(DesktopMessage::DismissOverlays);
+
+    let positioned = container(mouse_area(card).on_press(DesktopMessage::Noop))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::End)
@@ -1294,13 +1651,20 @@ fn build_tray_popover<'a>(
             right: 40.0,
             bottom: 0.0,
             left: 0.0,
-        })
+        });
+
+    stack![backdrop, positioned]
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
 }
 
-/// Build the deterministic searchable entry catalog for the `Ctrl/Cmd+K` Command Palette.
+/// Build the deterministic searchable entry catalog for the `Ctrl/Cmd+K` Command Palette
+/// aligned strictly to `SPEC-17` keyboard shortcut order (`Ctrl+1..8`).
 #[must_use]
 pub fn build_palette_entries(app: &HpmDesktopApp) -> Vec<PaletteEntry<DesktopMessage>> {
+    let sh = &app.snapshot.shell;
+    let redacted = sh.privacy == PrivacyMode::Redacted;
     let mut entries = vec![
         PaletteEntry {
             id: "review".to_owned(),
@@ -1312,11 +1676,29 @@ pub fn build_palette_entries(app: &HpmDesktopApp) -> Vec<PaletteEntry<DesktopMes
             action: DesktopMessage::Navigate(Route::Review),
         },
         PaletteEntry {
+            id: "railmap".to_owned(),
+            category: "Score".to_owned(),
+            title: "Rail Map".to_owned(),
+            subtitle: "Multi-wave execution DAG & ABI inspector".to_owned(),
+            shortcut: Some("Ctrl+2".to_owned()),
+            symbol: GlacierSymbol::AtomicBundle,
+            action: DesktopMessage::Navigate(Route::RailMap),
+        },
+        PaletteEntry {
+            id: "score".to_owned(),
+            category: "Score".to_owned(),
+            title: "Strategy Score (HCL)".to_owned(),
+            subtitle: "Live offline HCL IDE (<5ms intel)".to_owned(),
+            shortcut: Some("Ctrl+3".to_owned()),
+            symbol: GlacierSymbol::Simulated,
+            action: DesktopMessage::Navigate(Route::Score),
+        },
+        PaletteEntry {
             id: "fleet".to_owned(),
             category: "Positions".to_owned(),
             title: "Portfolio Fleet".to_owned(),
             subtitle: "Still Water table & Exit friction scatter".to_owned(),
-            shortcut: Some("Ctrl+2".to_owned()),
+            shortcut: Some("Ctrl+4".to_owned()),
             symbol: GlacierSymbol::Succeeded,
             action: DesktopMessage::Navigate(Route::Fleet),
         },
@@ -1325,7 +1707,7 @@ pub fn build_palette_entries(app: &HpmDesktopApp) -> Vec<PaletteEntry<DesktopMes
             category: "Positions".to_owned(),
             title: "Strata Explorer".to_owned(),
             subtitle: "4-layer claim graph & 3-segment microbar".to_owned(),
-            shortcut: Some("Ctrl+3".to_owned()),
+            shortcut: Some("Ctrl+5".to_owned()),
             symbol: GlacierSymbol::Incomplete,
             action: DesktopMessage::Navigate(Route::Strata),
         },
@@ -1334,27 +1716,9 @@ pub fn build_palette_entries(app: &HpmDesktopApp) -> Vec<PaletteEntry<DesktopMes
             category: "Positions".to_owned(),
             title: "History".to_owned(),
             subtitle: "Arbitrary-wallet RPC analytics (ADR-010)".to_owned(),
-            shortcut: Some("Ctrl+4".to_owned()),
+            shortcut: Some("Ctrl+6".to_owned()),
             symbol: GlacierSymbol::Queued,
             action: DesktopMessage::Navigate(Route::History),
-        },
-        PaletteEntry {
-            id: "score".to_owned(),
-            category: "Score".to_owned(),
-            title: "Strategy Score (HCL)".to_owned(),
-            subtitle: "Live offline HCL IDE (<5ms intel)".to_owned(),
-            shortcut: Some("Ctrl+5".to_owned()),
-            symbol: GlacierSymbol::Simulated,
-            action: DesktopMessage::Navigate(Route::Score),
-        },
-        PaletteEntry {
-            id: "railmap".to_owned(),
-            category: "Score".to_owned(),
-            title: "Rail Map".to_owned(),
-            subtitle: "Multi-wave execution DAG & ABI inspector".to_owned(),
-            shortcut: Some("Ctrl+6".to_owned()),
-            symbol: GlacierSymbol::AtomicBundle,
-            action: DesktopMessage::Navigate(Route::RailMap),
         },
         PaletteEntry {
             id: "sentinel".to_owned(),
@@ -1422,68 +1786,113 @@ pub fn build_palette_entries(app: &HpmDesktopApp) -> Vec<PaletteEntry<DesktopMes
         PaletteEntry {
             id: "open-handoff".to_owned(),
             category: "Continuity".to_owned(),
-            title: "Open HPM-LINK/1 Phone Handoff Sheet".to_owned(),
-            subtitle: "Show 6-char SAS & pairing QR (zero custody)".to_owned(),
+            title: "Inspect Signing Certificate & Preflight".to_owned(),
+            subtitle: "Read-only preflight inspection (zero custody)".to_owned(),
             shortcut: Some("Ctrl+Shift+H".to_owned()),
             symbol: GlacierSymbol::AwaitingApproval,
-            action: DesktopMessage::OpenHandoffSheet,
-        },
-        // Demo scenarios tucked cleanly inside Ctrl+K (and View menu) instead of inline pills!
-        PaletteEntry {
-            id: "scen-clean".to_owned(),
-            category: "Scenario".to_owned(),
-            title: "Scenario: Clean certified review".to_owned(),
-            subtitle: "Ready to export · 42,630.50 USDC · 41 bps".to_owned(),
-            shortcut: None,
-            symbol: GlacierSymbol::FinalSealed,
-            action: DesktopMessage::LoadDemoScenario(DemoScenario::CleanReview),
-        },
-        PaletteEntry {
-            id: "scen-hazard".to_owned(),
-            category: "Scenario".to_owned(),
-            title: "Scenario: Garnet Hazard Slab".to_owned(),
-            subtitle: "Blocked by hazard — Do not sign".to_owned(),
-            shortcut: None,
-            symbol: GlacierSymbol::Critical,
-            action: DesktopMessage::LoadDemoScenario(DemoScenario::GarnetHazard),
-        },
-        PaletteEntry {
-            id: "scen-saffron".to_owned(),
-            category: "Scenario".to_owned(),
-            title: "Scenario: Saffron 18s TTL Caution".to_owned(),
-            subtitle: "Inline Hold-to-Arm confirmation".to_owned(),
-            shortcut: None,
-            symbol: GlacierSymbol::Caution,
-            action: DesktopMessage::LoadDemoScenario(DemoScenario::SaffronTtlWarning),
-        },
-        PaletteEntry {
-            id: "scen-expired".to_owned(),
-            category: "Scenario".to_owned(),
-            title: "Scenario: Expired 0s Certificate".to_owned(),
-            subtitle: "TTL reached 00:00 — re-simulate required".to_owned(),
-            shortcut: None,
-            symbol: GlacierSymbol::Critical,
-            action: DesktopMessage::LoadDemoScenario(DemoScenario::ExpiredCertificate),
-        },
-        PaletteEntry {
-            id: "scen-stale".to_owned(),
-            category: "Scenario".to_owned(),
-            title: "Scenario: Stale Block Pin".to_owned(),
-            subtitle: "Pinned block age exceeds gate freshness ceiling".to_owned(),
-            shortcut: None,
-            symbol: GlacierSymbol::Caution,
-            action: DesktopMessage::LoadDemoScenario(DemoScenario::StaleBlockPin),
-        },
-        PaletteEntry {
-            id: "scen-offline".to_owned(),
-            category: "Scenario".to_owned(),
-            title: "Scenario: Offline 503 Read-Only".to_owned(),
-            subtitle: "Local hpm-api unreachable — fail-closed".to_owned(),
-            shortcut: None,
-            symbol: GlacierSymbol::Incomplete,
-            action: DesktopMessage::LoadDemoScenario(DemoScenario::OfflineReadOnly),
+            action: DesktopMessage::OpenCertificateInspect,
         },
     ];
+
+    if app
+        .snapshot
+        .review
+        .export_authorization
+        .can_export_unsigned_json
+    {
+        entries.push(PaletteEntry {
+            id: "copy-unsigned-json".to_owned(),
+            category: "Export".to_owned(),
+            title: "Copy Verified Unsigned JSON".to_owned(),
+            subtitle: "Copy certified unsigned payload to clipboard".to_owned(),
+            shortcut: Some("Ctrl+Shift+C".to_owned()),
+            symbol: GlacierSymbol::FinalSealed,
+            action: DesktopMessage::CopyUnsignedJson,
+        });
+    }
+
+    if sh.operating_mode == OperatingMode::DemoLocked {
+        let clean_sub = if redacted {
+            redact_monetary_tokens("Ready to export · 42,630.50 USDC · 41 bps")
+        } else {
+            "Ready to export · 42,630.50 USDC · 41 bps".to_owned()
+        };
+        entries.extend([
+            PaletteEntry {
+                id: "scen-clean".to_owned(),
+                category: "Scenario".to_owned(),
+                title: "Scenario: Clean certified review".to_owned(),
+                subtitle: clean_sub,
+                shortcut: None,
+                symbol: GlacierSymbol::FinalSealed,
+                action: DesktopMessage::LoadDemoScenario(DemoScenario::CleanReview),
+            },
+            PaletteEntry {
+                id: "scen-hazard".to_owned(),
+                category: "Scenario".to_owned(),
+                title: "Scenario: Garnet Hazard Slab".to_owned(),
+                subtitle: "Blocked by hazard — Do not sign".to_owned(),
+                shortcut: None,
+                symbol: GlacierSymbol::Critical,
+                action: DesktopMessage::LoadDemoScenario(DemoScenario::GarnetHazard),
+            },
+            PaletteEntry {
+                id: "scen-saffron".to_owned(),
+                category: "Scenario".to_owned(),
+                title: "Scenario: Saffron 18s TTL Caution".to_owned(),
+                subtitle: "Inline Hold-to-Arm confirmation".to_owned(),
+                shortcut: None,
+                symbol: GlacierSymbol::Caution,
+                action: DesktopMessage::LoadDemoScenario(DemoScenario::SaffronTtlWarning),
+            },
+            PaletteEntry {
+                id: "scen-expired".to_owned(),
+                category: "Scenario".to_owned(),
+                title: "Scenario: Expired 0s Certificate".to_owned(),
+                subtitle: "TTL reached 00:00 — re-simulate required".to_owned(),
+                shortcut: None,
+                symbol: GlacierSymbol::Critical,
+                action: DesktopMessage::LoadDemoScenario(DemoScenario::ExpiredCertificate),
+            },
+            PaletteEntry {
+                id: "scen-stale".to_owned(),
+                category: "Scenario".to_owned(),
+                title: "Scenario: Stale Block Pin".to_owned(),
+                subtitle: "Pinned block age exceeds gate freshness ceiling".to_owned(),
+                shortcut: None,
+                symbol: GlacierSymbol::Caution,
+                action: DesktopMessage::LoadDemoScenario(DemoScenario::StaleBlockPin),
+            },
+            PaletteEntry {
+                id: "scen-offline".to_owned(),
+                category: "Scenario".to_owned(),
+                title: "Scenario: Offline 503 Read-Only".to_owned(),
+                subtitle: "Local hpm-api unreachable — fail-closed".to_owned(),
+                shortcut: None,
+                symbol: GlacierSymbol::Incomplete,
+                action: DesktopMessage::LoadDemoScenario(DemoScenario::OfflineReadOnly),
+            },
+            PaletteEntry {
+                id: "exit-demo".to_owned(),
+                category: "Setup".to_owned(),
+                title: "Exit Offline Demo Mode".to_owned(),
+                subtitle: "Return to clean onboarding & connect local hpm serve".to_owned(),
+                shortcut: None,
+                symbol: GlacierSymbol::Live,
+                action: DesktopMessage::ExitDemoMode,
+            },
+        ]);
+    } else if sh.operating_mode == OperatingMode::Live {
+        entries.push(PaletteEntry {
+            id: "refresh-live".to_owned(),
+            category: "Sync".to_owned(),
+            title: "Refresh Live RPC Snapshot".to_owned(),
+            subtitle: format!("Fetch fresh portfolio & sagas from {}", app.api_base_url),
+            shortcut: None,
+            symbol: GlacierSymbol::Live,
+            action: DesktopMessage::RefreshLiveSnapshot,
+        });
+    }
 
     for pos in app.snapshot.fleet.rows.iter().take(6) {
         entries.push(PaletteEntry {
@@ -1496,7 +1905,7 @@ pub fn build_palette_entries(app: &HpmDesktopApp) -> Vec<PaletteEntry<DesktopMes
             ),
             shortcut: None,
             symbol: HpmDesktopApp::symbol_for_tone(pos.tone),
-            action: DesktopMessage::Navigate(Route::Fleet),
+            action: DesktopMessage::SelectFleetRow(pos.id.clone()),
         });
     }
 
@@ -1541,11 +1950,31 @@ pub const fn map_hold_key_event(event: &keyboard::Event) -> Option<DesktopMessag
     }
 }
 
-/// Map native desktop keyboard shortcuts (`Ctrl/Cmd+K`, `Ctrl/Cmd+1..8`, `Ctrl/Cmd+I`, `Ctrl+\`, `Esc`).
+/// Map native desktop keyboard shortcuts (`SPEC-17`: `Ctrl/Cmd+K`, `Ctrl/Cmd+1..8`, `Ctrl/Cmd+I`,
+/// `Ctrl+\`, `Ctrl/Cmd+Shift+C`, `Ctrl/Cmd+Enter`, `Tab`/`Shift+Tab`, `Esc`) honoring modal isolation!
 #[must_use]
-pub fn map_key_event(key: &Key, modifiers: Modifiers) -> Option<DesktopMessage> {
+pub fn map_key_event(
+    key: &Key,
+    modifiers: Modifiers,
+    modal_open: bool,
+    show_onboarding: bool,
+    route: Route,
+    can_export_unsigned_json: bool,
+) -> Option<DesktopMessage> {
     if matches!(key, Key::Named(keyboard::key::Named::Escape)) {
         return Some(DesktopMessage::DismissOverlays);
+    }
+    if matches!(key, Key::Named(keyboard::key::Named::Tab)) && (modal_open || route != Route::Score)
+    {
+        return if modifiers.shift() {
+            Some(DesktopMessage::FocusPreviousWidget)
+        } else {
+            Some(DesktopMessage::FocusNextWidget)
+        };
+    }
+    // P1-15: Modal isolation — never leak global navigation/export shortcuts behind an open modal!
+    if modal_open {
+        return None;
     }
     if modifiers.command() {
         if let Key::Character(c) = key {
@@ -1554,21 +1983,44 @@ pub fn map_key_event(key: &Key, modifiers: Modifiers) -> Option<DesktopMessage> 
                 "i" | "I" => Some(DesktopMessage::ToggleInspector),
                 "\\" => Some(DesktopMessage::ToggleSidebar),
                 "p" | "P" if modifiers.shift() => Some(DesktopMessage::TogglePrivacy),
-                "h" | "H" if modifiers.shift() => Some(DesktopMessage::OpenHandoffSheet),
+                "h" | "H" if modifiers.shift() => Some(DesktopMessage::OpenCertificateInspect),
+                "c" | "C" if modifiers.shift() && can_export_unsigned_json => {
+                    Some(DesktopMessage::CopyUnsignedJson)
+                }
+                // SPEC-17 canonical order: 1 Review, 2 Rail Map, 3 Score, 4 Fleet, 5 Strata, 6 History, 7 Sentinel, 8 Sagas
                 "1" => Some(DesktopMessage::Navigate(Route::Review)),
-                "2" => Some(DesktopMessage::Navigate(Route::Fleet)),
-                "3" => Some(DesktopMessage::Navigate(Route::Strata)),
-                "4" => Some(DesktopMessage::Navigate(Route::History)),
-                "5" => Some(DesktopMessage::Navigate(Route::Score)),
-                "6" => Some(DesktopMessage::Navigate(Route::RailMap)),
+                "2" => Some(DesktopMessage::Navigate(Route::RailMap)),
+                "3" => Some(DesktopMessage::Navigate(Route::Score)),
+                "4" => Some(DesktopMessage::Navigate(Route::Fleet)),
+                "5" => Some(DesktopMessage::Navigate(Route::Strata)),
+                "6" => Some(DesktopMessage::Navigate(Route::History)),
                 "7" => Some(DesktopMessage::Navigate(Route::Sentinel)),
                 "8" => Some(DesktopMessage::Navigate(Route::Sagas)),
                 _ => None,
             };
         }
-        if modifiers.shift() && matches!(key, Key::Named(keyboard::key::Named::Enter)) {
+        if matches!(key, Key::Named(keyboard::key::Named::Enter)) {
             return Some(DesktopMessage::RequestSimulation);
         }
+    }
+    // Directional keyboard list/tree/DAG selection on non-text routes
+    if !show_onboarding
+        && modifiers.is_empty()
+        && matches!(
+            route,
+            Route::RailMap | Route::Strata | Route::Fleet | Route::Sagas
+        )
+    {
+        return match key {
+            Key::Named(keyboard::key::Named::ArrowUp | keyboard::key::Named::ArrowLeft) => {
+                Some(DesktopMessage::RouteStepSelection(-1))
+            }
+            Key::Named(keyboard::key::Named::ArrowDown | keyboard::key::Named::ArrowRight) => {
+                Some(DesktopMessage::RouteStepSelection(1))
+            }
+            Key::Named(keyboard::key::Named::Enter) => Some(DesktopMessage::RouteActivateSelection),
+            _ => None,
+        };
     }
     None
 }

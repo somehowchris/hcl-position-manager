@@ -7,6 +7,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import dev.hpm.glacier.BuildConfig
+import dev.hpm.glacier.design.GlacierAmountFormatter
 import dev.hpm.glacier.notifications.LiveProgressNotifier
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -138,7 +139,7 @@ object ZeroPiiPushGuard {
  * Non-bothering notification fatigue limiter enforcing `NAT-010`:
  * - Maximum `2` Tier-2 Active pushes per rolling `3600 s` hour (excess coalesced via `collapse_id`).
  * - `90 s` multi-position correlation coalescing window.
- * - Tier-4 `Critical-Shield` bypasses cap strictly when opted in.
+ * - Tier-4 `Critical-Shield` bypasses cap strictly when explicitly opted in.
  */
 class PushFatigueLimiter(
     private val maxTier2PerHour: Int = 2,
@@ -222,6 +223,12 @@ object AndroidKeystorePushDecryptor : PushAeadDecryptor {
 
 /**
  * BroadcastReceiver validating zero-PII remote push envelopes and decrypting strictly on-device.
+ *
+ * Security hardening (`P2-13`):
+ * - Authenticates & AEAD-decrypts payloads **BEFORE** consuming [PushFatigueLimiter] quota so
+ *   unauthenticated broadcasts can never exhaust legitimate Tier-2 notification slots.
+ * - Defaults `criticalShieldOptIn` to `false` unless explicitly enabled in local preferences.
+ * - Redacts BOTH title and body when monetary content is flagged or detected.
  */
 class ZeroPiiPushReceiver : BroadcastReceiver() {
     private val payloadJson = Json { ignoreUnknownKeys = true }
@@ -232,9 +239,8 @@ class ZeroPiiPushReceiver : BroadcastReceiver() {
                 val raw = intent.getStringExtra(EXTRA_ENVELOPE_JSON) ?: return
                 val valid = ZeroPiiPushGuard.validateEnvelopeJson(raw) as? ZeroPiiValidationResult.Valid ?: return
                 val env = valid.envelope
-                if (!sharedLimiter.shouldEmit(env.tier, env.collapseId, System.currentTimeMillis(), criticalShieldOptIn = true)) {
-                    return
-                }
+
+                // 1. Authenticate & AEAD-decrypt BEFORE mutating fatigue quota!
                 val decrypted = runCatching {
                     val iv = Base64.decode(env.ivB64, Base64.DEFAULT)
                     val ct = Base64.decode(env.ciphertextB64, Base64.DEFAULT)
@@ -243,25 +249,47 @@ class ZeroPiiPushReceiver : BroadcastReceiver() {
                     payloadJson.decodeFromString<DecryptedPushPayload>(String(plaintext, StandardCharsets.UTF_8))
                 }.getOrNull() ?: return
 
+                // 2. Enforce Tier-2 fatigue cap and explicit opt-in for Tier-4 Critical-Shield
+                val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val criticalOptIn = prefs.getBoolean(KEY_CRITICAL_SHIELD_OPT_IN, false)
+                val appPrivacyRedacted = prefs.getBoolean(KEY_PRIVACY_REDACTED, false)
+                if (!sharedLimiter.shouldEmit(env.tier, env.collapseId, System.currentTimeMillis(), criticalShieldOptIn = criticalOptIn)) {
+                    return
+                }
+
                 val channel = when (env.topicKind) {
                     "sentinel" -> LiveProgressNotifier.CHANNEL_SENTINEL
                     "signing" -> LiveProgressNotifier.CHANNEL_SIGNING
                     "saga" -> LiveProgressNotifier.CHANNEL_SAGA
                     else -> LiveProgressNotifier.CHANNEL_PASSIVE
                 }
-                val privacyBody = if (decrypted.containsMonetaryValue) {
-                    "Open Glacier Ledger to review certified amounts."
+                val mustRedact = appPrivacyRedacted ||
+                    decrypted.containsMonetaryValue ||
+                    !ZeroPiiPushGuard.containsNoCleartextPii(decrypted.title) ||
+                    !ZeroPiiPushGuard.containsNoCleartextPii(decrypted.body)
+
+                val safeTitle = if (mustRedact) {
+                    GlacierAmountFormatter.redactMonetaryProse(decrypted.title, redacted = true)
+                        .takeIf { ZeroPiiPushGuard.containsNoCleartextPii(it) }
+                        ?: "Glacier Ledger alert"
+                } else {
+                    decrypted.title
+                }
+                val safeBody = if (mustRedact) {
+                    "Open Glacier Ledger to review certified details."
                 } else {
                     decrypted.body
                 }
+
                 LiveProgressNotifier.postDecryptedNotification(
                     context = context,
                     channelId = channel,
                     collapseId = env.collapseId,
-                    title = decrypted.title,
-                    body = privacyBody,
+                    title = safeTitle,
+                    body = safeBody,
                     deepLinkHost = decrypted.deepLinkHost,
                     tier = env.tier,
+                    privacyRedacted = mustRedact,
                 )
             }
 
@@ -279,6 +307,7 @@ class ZeroPiiPushReceiver : BroadcastReceiver() {
                     body = body,
                     deepLinkHost = "review",
                     tier = 2,
+                    privacyRedacted = false,
                 )
             }
         }
@@ -288,6 +317,9 @@ class ZeroPiiPushReceiver : BroadcastReceiver() {
         const val ACTION_E2EE_PUSH = "dev.hpm.glacier.action.E2EE_PUSH"
         const val ACTION_TEST_NOTIFICATION = "io.hpm.TEST_NOTIFICATION"
         const val EXTRA_ENVELOPE_JSON = "envelope_json"
+        const val PREFS_NAME = "glacier_push_prefs"
+        const val KEY_CRITICAL_SHIELD_OPT_IN = "critical_shield_opt_in"
+        const val KEY_PRIVACY_REDACTED = "privacy_redacted"
         private val sharedLimiter = PushFatigueLimiter()
     }
 }

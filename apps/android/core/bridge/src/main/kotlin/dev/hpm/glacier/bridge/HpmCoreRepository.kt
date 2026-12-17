@@ -16,10 +16,11 @@ import kotlinx.coroutines.withContext
 /**
  * Unidirectional Coroutines repository bridging [HpmCoreClient] to Jetpack Compose (`ADR-031 §3.4`).
  *
- * Runs FFI calls off the main thread on [ioDispatcher] (`Dispatchers.Default`), publishes
- * both the full [snapshot] `StateFlow<ViewModelSnapshot>` and isolated per-slice `StateFlow`s
- * keyed by [SliceRevisions] so `200ms` Sentinel ticks or `1s` TTL countdowns never recompose
- * unrelated screens (preserving Android's `8.33ms` 120Hz frame budget).
+ * Serializes every [dispatchSuspend] / [dispatchImmediate] call cleanly so concurrent UI clicks
+ * and background effect completions never interleave slice publications (`P2-15`).
+ *
+ * Strictly zero `allowInteractiveDemoSigning`: default startup without a connected backend boots
+ * fail-closed in [OperatingMode.OFFLINE_UNCONFIGURED] (`P0-01`).
  */
 class HpmCoreRepository(
     val client: HpmCoreClient,
@@ -28,6 +29,7 @@ class HpmCoreRepository(
     externalScope: CoroutineScope? = null,
 ) {
     private val scope = externalScope ?: CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val dispatchLock = Any()
 
     private val initial = client.snapshot()
     private val _snapshot = MutableStateFlow(initial)
@@ -63,8 +65,11 @@ class HpmCoreRepository(
     private val _shell = MutableStateFlow(initial.shell)
     val shell: StateFlow<ShellSlice> = _shell.asStateFlow()
 
-    private val _effects = MutableSharedFlow<AppEffect>(extraBufferCapacity = 32)
+    private val _effects = MutableSharedFlow<AppEffect>(extraBufferCapacity = 64)
     val effects: SharedFlow<AppEffect> = _effects.asSharedFlow()
+
+    private val _journalError = MutableStateFlow<String?>(null)
+    val journalError: StateFlow<String?> = _journalError.asStateFlow()
 
     private var lastRevs: SliceRevisions = initial.sliceRevs
 
@@ -79,29 +84,48 @@ class HpmCoreRepository(
 
     /** Suspending dispatch returning exact [DispatchResult] after updating dirty slice flows. */
     suspend fun dispatchSuspend(command: AppCommand): DispatchResult = withContext(ioDispatcher) {
-        val prevRevs = lastRevs
-        val result = client.dispatch(command)
-        val next = client.snapshotIfChanged(_snapshot.value.revision) ?: client.snapshot()
-        publishDirtySlices(prevRevs, next)
-        for (effect in result.effects) {
-            _effects.tryEmit(effect)
-        }
-        result
+        dispatchImmediate(command)
     }
 
-    /** Synchronous dispatch helper for deterministic tests and lifecycle `ON_RESUME` hydration. */
+    /** Synchronous serialized dispatch helper for deterministic tests and lifecycle hydration. */
     fun dispatchImmediate(command: AppCommand): DispatchResult {
-        val prevRevs = lastRevs
-        val result = client.dispatch(command)
-        val next = client.snapshot()
-        publishDirtySlices(prevRevs, next)
+        val result: DispatchResult
+        synchronized(dispatchLock) {
+            val prevRevs = lastRevs
+            result = client.dispatch(command)
+            val next = client.snapshotIfChanged(_snapshot.value.revision) ?: client.snapshot()
+            publishDirtySlicesLocked(prevRevs, next)
+        }
         for (effect in result.effects) {
             _effects.tryEmit(effect)
         }
         return result
     }
 
+    /**
+     * Cold-boot durable journal recovery (`P0-05`): reads unresolved pending signing intents
+     * from [journalStore] and dispatches [AppCommand.RestorePendingIntents] (or records a
+     * fail-closed [journalError] if the on-disk journal is corrupt).
+     */
+    fun restorePendingIntentsFromJournal() {
+        try {
+            val pending = journalStore.loadPending()
+            _journalError.value = null
+            if (pending.isNotEmpty()) {
+                dispatchImmediate(AppCommand.RestorePendingIntents(pending))
+            }
+        } catch (err: SigningJournalException) {
+            _journalError.value = err.message ?: "Durable signing journal failed to open."
+        }
+    }
+
     fun analyzeHclSync(source: String): List<HclDiagnostic> = client.analyzeHcl(source)
+
+    fun deriveHpmLinkSas(
+        initiatorPk: ByteArray,
+        responderPk: ByteArray,
+        sasSalt: ByteArray,
+    ): String = client.deriveHpmLinkSas(initiatorPk, responderPk, sasSalt)
 
     fun verifyHpmLinkEnvelope(
         sharedKey: ByteArray,
@@ -122,7 +146,7 @@ class HpmCoreRepository(
     fun buildOvernightSummary(events: List<OvernightHandledEvent>, generatedAtUnixMs: Long): OvernightSummary =
         client.buildOvernightSummary(events, generatedAtUnixMs)
 
-    private fun publishDirtySlices(prev: SliceRevisions, next: ViewModelSnapshot) {
+    private fun publishDirtySlicesLocked(prev: SliceRevisions, next: ViewModelSnapshot) {
         val r = next.sliceRevs
         _snapshot.value = next
         if (r.reviewRev != prev.reviewRev) _review.value = next.review
@@ -139,26 +163,35 @@ class HpmCoreRepository(
     }
 
     companion object {
+        /**
+         * Opens the durable signing journal (preferring Rust `redb` when native UniFFI is enabled,
+         * falling back to fail-closed atomic `fsync` file persistence) and creates [HpmCoreRepository].
+         *
+         * Never boots into signing-enabled fixtures (`P0-01`).
+         */
         fun create(
             config: TestHarnessConfig,
             journalStore: SigningIntentJournalStore,
-            allowInteractiveDemoSigning: Boolean = true,
+            nativeJournalPath: String? = null,
+            externalScope: CoroutineScope? = null,
         ): HpmCoreRepository {
-            val client: HpmCoreClient = if (config.fixtureMode) {
-                FixtureHpmCoreClient(
-                    config = config,
-                    journalStore = journalStore,
-                    allowInteractiveDemoSigning = allowInteractiveDemoSigning,
-                )
+            val effectiveJournal = if (!nativeJournalPath.isNullOrBlank()) {
+                UniFfiHpmCoreClient.tryOpenNativeJournalStore(nativeJournalPath) ?: journalStore
             } else {
-                UniFfiHpmCoreClient.tryCreate(config, journalStore)
-                    ?: FixtureHpmCoreClient(
-                        config = config,
-                        journalStore = journalStore,
-                        allowInteractiveDemoSigning = allowInteractiveDemoSigning,
-                    )
+                journalStore
             }
-            return HpmCoreRepository(client = client, journalStore = journalStore)
+            val client: HpmCoreClient = if (config.fixtureMode) {
+                UniFfiHpmCoreClient.tryCreate(config, effectiveJournal)
+                    ?: FixtureHpmCoreClient(config = config, journalStore = effectiveJournal)
+            } else {
+                UniFfiHpmCoreClient.tryCreate(config, effectiveJournal)
+                    ?: FixtureHpmCoreClient(config = config, journalStore = effectiveJournal)
+            }
+            return HpmCoreRepository(
+                client = client,
+                journalStore = effectiveJournal,
+                externalScope = externalScope,
+            )
         }
     }
 }

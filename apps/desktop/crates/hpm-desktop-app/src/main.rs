@@ -9,7 +9,9 @@
     reason = "binary crate internal modules use pub for clarity across views"
 )]
 
+mod backend;
 mod headless;
+mod journal;
 mod shell;
 mod store;
 mod views;
@@ -20,16 +22,16 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use hpm_app_core::{DemoScenario, PanelVisibility, Route, VerdictKind};
+use hpm_app_core::{DemoScenario, OperatingMode, PanelVisibility, Route, VerdictKind};
 use hpm_desktop_theme::{
     GEIST_MONO_REGULAR_BYTES, GEIST_SANS_MEDIUM_BYTES, GEIST_SANS_REGULAR_BYTES,
     INSTRUMENT_SERIF_REGULAR_BYTES,
 };
 use hpm_desktop_ui::{font_sans, to_iced_theme};
-use iced::{Size, Subscription, keyboard, time, window};
+use iced::{Size, Subscription, Task, keyboard, time, window};
 
 use crate::headless::{SnapshotOptions, run_headless_snapshots};
-use crate::store::{DEFAULT_API_BASE_URL, DesktopMessage, HpmDesktopApp};
+use crate::store::{DesktopMessage, HpmDesktopApp};
 
 /// CLI route selector for `--route`.
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -120,9 +122,15 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     scale: u32,
 
+    /// Explicitly opt into offline simulated demo mode (`OperatingMode::DemoLocked`).
+    #[arg(long, default_value_t = false)]
+    demo: bool,
+
     /// Self-hosted local `hpm-api` base URL (`ADR-001` RPC-only, zero third-party indexers).
-    #[arg(long, env = "HPM_API_URL", default_value = DEFAULT_API_BASE_URL)]
-    api_url: String,
+    /// When omitted (and `--demo` / `HPM_TEST_FIXTURE_MODE` are unset), starts in clean
+    /// `OperatingMode::OfflineUnconfigured` onboarding with zero demo fixtures.
+    #[arg(long, env = "HPM_API_URL")]
+    api_url: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -180,6 +188,7 @@ fn main() -> ExitCode {
     }
 
     let api_url = cli.api_url;
+    let force_demo = cli.demo;
     let initial_route = cli.route.map(CliRoute::to_core);
     let initial_scenario = cli.scenario.map(CliScenario::to_core);
     let start_onboarding = cli.onboarding;
@@ -188,18 +197,20 @@ fn main() -> ExitCode {
 
     let res = iced::application(
         move || {
-            let mut app = HpmDesktopApp::from_env(api_url.clone(), true);
+            let mut app = HpmDesktopApp::from_env(api_url.clone(), force_demo, true);
             app.viewport_width_px = win_w;
+            app.viewport_height_px = win_h;
+            let mut tasks = vec![app.boot_tasks()];
             if let Some(sc) = initial_scenario {
-                app.update(DesktopMessage::LoadDemoScenario(sc));
+                tasks.push(app.update(DesktopMessage::LoadDemoScenario(sc)));
             }
             if let Some(r) = initial_route {
-                app.update(DesktopMessage::Navigate(r));
+                tasks.push(app.update(DesktopMessage::Navigate(r)));
             }
             if start_onboarding {
-                app.update(DesktopMessage::SetOnboardingVisible(true));
+                tasks.push(app.update(DesktopMessage::SetOnboardingVisible(true)));
             }
-            app
+            (app, Task::batch(tasks))
         },
         HpmDesktopApp::update,
         shell::view,
@@ -230,24 +241,37 @@ fn main() -> ExitCode {
 }
 
 fn app_subscription(app: &HpmDesktopApp) -> Subscription<DesktopMessage> {
+    let key_ctx = (
+        app.has_modal_overlay_open(),
+        app.show_onboarding,
+        app.snapshot.shell.route,
+        app.snapshot
+            .review
+            .export_authorization
+            .can_export_unsigned_json,
+    );
     let mut subs: Vec<Subscription<DesktopMessage>> = vec![
-        keyboard::listen().filter_map(|event| match event {
-            keyboard::Event::KeyPressed { key, modifiers, .. } => {
-                shell::map_key_event(&key, modifiers)
-            }
+        keyboard::listen()
+            .with(key_ctx)
+            .filter_map(|((modal, onb, route, can_export), event)| match event {
+                keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                    shell::map_key_event(&key, modifiers, modal, onb, route, can_export)
+                }
+                _ => None,
+            }),
+        window::events().filter_map(|(_id, event)| match event {
+            window::Event::Resized(sz) => Some(DesktopMessage::WindowResized(sz.width)),
+            window::Event::Unfocused => Some(DesktopMessage::WindowUnfocused),
             _ => None,
         }),
-        window::resize_events().map(|(_id, sz)| DesktopMessage::WindowResized(sz.width)),
     ];
 
     if app.snapshot.shell.command_palette == PanelVisibility::Open {
         subs.push(keyboard::listen().filter_map(|event| shell::map_palette_key_event(&event)));
     } else if app.hold_to_arm_active
         || (!app.show_onboarding
-            && !app.view_menu_open
-            && !app.tray_popover_open
+            && !app.has_modal_overlay_open()
             && app.snapshot.shell.route == Route::Review
-            && app.snapshot.signing_handoff.sheet_visibility == PanelVisibility::Closed
             && app.is_sign_gate_armed()
             && (app.snapshot.review.verdict == VerdictKind::Clean
                 || app.is_caution_digest_matched()))
@@ -263,6 +287,9 @@ fn app_subscription(app: &HpmDesktopApp) -> Subscription<DesktopMessage> {
     if !app.clock_is_frozen {
         // Strictly >= 1,000ms cadence: never roll digits faster than 1s (#947)
         subs.push(time::every(Duration::from_secs(1)).map(|_| DesktopMessage::ClockTick));
+        if app.snapshot.shell.operating_mode == OperatingMode::Live {
+            subs.push(time::every(Duration::from_secs(5)).map(|_| DesktopMessage::SsePollTick));
+        }
     }
 
     Subscription::batch(subs)
@@ -271,11 +298,97 @@ fn app_subscription(app: &HpmDesktopApp) -> Subscription<DesktopMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::DEFAULT_API_BASE_URL;
+    use hpm_app_core::engine::SimulationResultPayload;
+    use hpm_app_core::fixtures::{
+        DEMO_BASE_BLOCK_HASH, DEMO_CLEAN_APPROVAL_DIGEST, DEMO_CLEAN_EXECUTION_ID,
+        DEMO_HOLDER_ADDRESS, DEMO_SUBMITTER_ADDRESS,
+    };
     use hpm_app_core::{
-        ContrastMode, CvdMode, DemoScenario, DynamicTypeSize, Locale, MotionMode, PrivacyMode,
-        TestHarnessConfig, ThemeMode, VerdictKind,
+        AppCommand, AppEffect, ContrastMode, CvdMode, DemoScenario, DynamicTypeSize,
+        GuardCheckView, HistoryQueryStatus, Locale, MotionMode, OpStackWithdrawalPhase,
+        OperatingMode, PolicyPauseState, PrivacyMode, ReviewOrigin, SimulationCertificateMeta,
+        StatusTone, TestHarnessConfig, ThemeMode, VerdictKind,
     };
     use hpm_desktop_ui::{DESKTOP_MIN_HIT_TARGET_PX, is_valid_canonical_id};
+
+    fn send(app: &mut HpmDesktopApp, msg: DesktopMessage) {
+        let _ = app.update(msg);
+    }
+
+    fn certify_live_app(app: &mut HpmDesktopApp, ttl_ms: u64, blocking_hazard: bool) {
+        let now_ms = app.snapshot.shell.now_unix_ms;
+        send(app, DesktopMessage::RequestSimulation);
+        let req_seq = app
+            .recorded_effects
+            .iter()
+            .find_map(|e| match e {
+                AppEffect::SimulateStrategy { request_seq, .. } => Some(*request_seq),
+                _ => None,
+            })
+            .unwrap_or(1);
+        let source_hash = app.snapshot.score.analysis.source_blake3_hex.clone();
+        let exec = HpmDesktopApp::build_verified_unsigned_execution(
+            DEMO_CLEAN_EXECUTION_ID,
+            DEMO_CLEAN_APPROVAL_DIGEST,
+            DEMO_CLEAN_APPROVAL_DIGEST,
+            8453,
+            DEMO_HOLDER_ADDRESS,
+            DEMO_SUBMITTER_ADDRESS,
+            "0x3333333333333333333333333333333333333333",
+            7,
+        );
+        let cert = SimulationCertificateMeta {
+            execution_id: DEMO_CLEAN_EXECUTION_ID.to_owned(),
+            approval_digest: DEMO_CLEAN_APPROVAL_DIGEST.to_owned(),
+            chain_id: 8453,
+            block_number: 54_218_400,
+            block_hash: DEMO_BASE_BLOCK_HASH.to_owned(),
+            block_observed_at_unix_ms: now_ms.saturating_sub(4_000),
+            expires_at_unix_ms: now_ms.saturating_add(ttl_ms),
+            guard_verified: !blocking_hazard,
+            source_blake3_hex: if source_hash.is_empty() {
+                None
+            } else {
+                Some(source_hash)
+            },
+            unsigned_execution: Some(exec),
+        };
+        let hazards = if blocking_hazard {
+            vec![hpm_app_core::HazardItem {
+                diag_code: "HPM-HAZ-001".to_owned(),
+                title: "Guard post-condition mismatch".to_owned(),
+                detail: "Unexplained value leak above mandate cap".to_owned(),
+                blocks_approval: true,
+            }]
+        } else {
+            Vec::new()
+        };
+        let _ = app.dispatch_core(AppCommand::SimulationCompleted(Box::new(
+            SimulationResultPayload {
+                request_seq: req_seq,
+                certificate: Some(cert),
+                guard_checks: vec![GuardCheckView {
+                    label: "HpmPostConditionGuardV2 (Base)".to_owned(),
+                    guard_address: "0x4444…4444".to_owned(),
+                    status: "Verified".to_owned(),
+                    tone: StatusTone::Lagoon,
+                    codehash_pin_count: 3,
+                    min_output_check_count: 2,
+                    health_check_count: 1,
+                }],
+                hazards,
+                firn_mark_raw: 42_806_000_000,
+                ice_realizable_raw: 42_630_500_000,
+                joint_realizable_raw: None,
+                gap_bps: 41,
+                gas_cost_raw: 28_500_000,
+                protocol_exit_fees_raw: 64_000_000,
+                slippage_raw: 83_000_000,
+                unexplained_leak_raw: 0,
+            },
+        )));
+    }
 
     #[test]
     fn reads_all_nine_hpm_test_env_hooks_without_mutation() {
@@ -300,7 +413,7 @@ mod tests {
         assert_eq!(cfg.locale, Some(Locale::DeCh));
         assert!(cfg.fixture_mode);
 
-        let app = HpmDesktopApp::from_config(cfg, DEFAULT_API_BASE_URL.to_owned(), true);
+        let app = HpmDesktopApp::from_config(cfg, None, true);
         let dt = app.desktop_theme();
         assert!(dt.is_dark());
         assert!(dt.palette.is_cvd_plus());
@@ -311,12 +424,35 @@ mod tests {
     }
 
     #[test]
-    fn all_eight_routes_emit_valid_canonical_a11y_trees_and_24px_targets() {
-        let mut app = HpmDesktopApp::from_config(
-            TestHarnessConfig::fixture_default(),
-            DEFAULT_API_BASE_URL.to_owned(),
-            false,
+    fn default_production_boot_is_unconfigured_with_zero_demo_fixtures_or_fake_sas() {
+        let app = HpmDesktopApp::from_config(TestHarnessConfig::default(), None, false);
+        assert_eq!(
+            app.snapshot.shell.operating_mode,
+            OperatingMode::OfflineUnconfigured
         );
+        assert!(app.show_onboarding);
+        assert_eq!(app.link_sas_code, "");
+        assert!(app.link_qr_data.is_none());
+        assert_eq!(app.snapshot.fleet.rows.len(), 0);
+        assert!(!app.snapshot.review.export_authorization.can_launch_wallet);
+        assert!(
+            !app.snapshot
+                .review
+                .export_authorization
+                .can_export_unsigned_json
+        );
+
+        let props = app.handoff_sheet_props();
+        assert_eq!(props.sas_code, "");
+        assert!(props.paired_device.starts_with("Not paired"));
+        assert!(props.from_address.is_none());
+        assert!(props.nonce.is_none());
+        assert!(props.unsigned_payload_json.is_none());
+    }
+
+    #[test]
+    fn all_eight_routes_emit_valid_canonical_a11y_trees_and_24px_targets() {
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
         let routes = [
             (Route::Review, "hpm.review.export-cta"),
             (Route::RailMap, "hpm.railmap.canvas"),
@@ -328,7 +464,7 @@ mod tests {
             (Route::Sagas, "hpm.saga.pearl-chain"),
         ];
         for (route, expected_id) in routes {
-            app.update(DesktopMessage::Navigate(route));
+            send(&mut app, DesktopMessage::Navigate(route));
             let (tree, ak) = app.build_a11y_snapshot("s00000001", 1280.0, 800.0);
             assert_eq!(tree.nodes.len(), ak.nodes.len());
             assert!(
@@ -356,12 +492,11 @@ mod tests {
 
     #[test]
     fn hazard_scenario_replaces_verdict_band_with_garnet_hazard_slab() {
-        let mut app = HpmDesktopApp::from_config(
-            TestHarnessConfig::fixture_default(),
-            DEFAULT_API_BASE_URL.to_owned(),
-            false,
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        send(
+            &mut app,
+            DesktopMessage::LoadDemoScenario(DemoScenario::GarnetHazard),
         );
-        app.update(DesktopMessage::LoadDemoScenario(DemoScenario::GarnetHazard));
         assert_eq!(app.snapshot.review.verdict, VerdictKind::HazardSlab);
         assert!(!app.snapshot.review.sign_gate.is_ready());
         let (tree, _) = app.build_a11y_snapshot("s00000002", 1280.0, 800.0);
@@ -385,25 +520,41 @@ mod tests {
     }
 
     #[test]
-    fn privacy_toggle_redacts_tray_model_and_live_hcl_edit_updates_diagnostics() {
-        let mut app = HpmDesktopApp::from_config(
-            TestHarnessConfig::fixture_default(),
+    fn privacy_toggle_redacts_tray_model_and_live_hcl_edit_updates_diagnostics_and_locks_signing() {
+        let mut app = HpmDesktopApp::with_live_backend(
+            TestHarnessConfig {
+                frozen_clock_ms: Some(hpm_app_core::DEFAULT_FROZEN_CLOCK_MS),
+                ..TestHarnessConfig::default()
+            },
             DEFAULT_API_BASE_URL.to_owned(),
             false,
         );
-        app.update(DesktopMessage::TogglePrivacy);
+        certify_live_app(&mut app, 116_000, false);
+        assert!(app.snapshot.review.export_authorization.can_launch_wallet);
+        assert!(!app.snapshot.review.source_stale);
+
+        send(&mut app, DesktopMessage::TogglePrivacy);
         assert_eq!(app.snapshot.shell.privacy, PrivacyMode::Redacted);
         assert_eq!(app.tray_model().net_realizable_display, "••••");
 
-        // Trigger real synchronous offline hpm-app-core::intel analysis via invalid HCL
+        // Trigger real synchronous offline hpm-app-core::intel analysis via invalid HCL edit (P0-03)
         let prev_rev = app.snapshot.slice_revs.score_rev;
-        app.update(DesktopMessage::InsertScoreSnippet(
-            "broken_block {{{".to_owned(),
-        ));
+        send(
+            &mut app,
+            DesktopMessage::InsertScoreSnippet("broken_block {{{".to_owned()),
+        );
         assert!(app.snapshot.slice_revs.score_rev > prev_rev);
         assert!(
             !app.snapshot.score.analysis.ok,
             "invalid HCL must emit compiler error diagnostic"
+        );
+        assert!(
+            app.snapshot.review.source_stale,
+            "HCL edit must immediately mark Review certificate stale"
+        );
+        assert!(
+            !app.snapshot.review.export_authorization.can_launch_wallet,
+            "stale HCL edit must immediately lock signing export"
         );
     }
 
@@ -444,58 +595,95 @@ mod tests {
         use crate::store::WidthClass;
         use hpm_app_core::{FleetSortBy, OnboardingStage, PanelVisibility};
 
-        let mut app = HpmDesktopApp::from_config(
-            TestHarnessConfig::fixture_default(),
+        // 1. DemoLocked remains permanently locked for signing, while Still Water & responsive classes work.
+        let mut demo_app =
+            HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        assert_eq!(
+            demo_app.snapshot.shell.operating_mode,
+            OperatingMode::DemoLocked
+        );
+        assert!(
+            !demo_app
+                .snapshot
+                .review
+                .export_authorization
+                .can_launch_wallet
+        );
+        assert!(!demo_app.is_sign_gate_armed());
+
+        // Wide (>= 1440): sidebar and inline inspector coexist
+        send(&mut demo_app, DesktopMessage::WindowResized(1440.0));
+        assert_eq!(demo_app.width_class(), WidthClass::Wide);
+        send(&mut demo_app, DesktopMessage::ToggleSidebar);
+        assert!(demo_app.sidebar_open);
+        send(&mut demo_app, DesktopMessage::ToggleInspector);
+        assert_eq!(demo_app.snapshot.shell.inspector, PanelVisibility::Open);
+        assert!(demo_app.sidebar_open);
+
+        // Compact13 (1180–1439): auto-hide sidebar when inspector opens
+        send(&mut demo_app, DesktopMessage::WindowResized(1280.0));
+        assert_eq!(demo_app.width_class(), WidthClass::Compact13);
+        assert!(!demo_app.sidebar_open);
+
+        // Narrow (< 1180): Esc dismisses overlay inspector
+        send(&mut demo_app, DesktopMessage::WindowResized(1080.0));
+        assert_eq!(demo_app.width_class(), WidthClass::Narrow);
+        send(&mut demo_app, DesktopMessage::DismissOverlays);
+        assert_eq!(demo_app.snapshot.shell.inspector, PanelVisibility::Closed);
+
+        // Still Water buffers sort moves while frozen and applies queued sort upon flush!
+        send(&mut demo_app, DesktopMessage::SetFleetStillWater(true));
+        send(
+            &mut demo_app,
+            DesktopMessage::FleetSort(FleetSortBy::ExitGapDesc),
+        );
+        assert_eq!(demo_app.fleet_pending_moves, 1);
+        assert_eq!(demo_app.fleet_pending_sort, Some(FleetSortBy::ExitGapDesc));
+        send(&mut demo_app, DesktopMessage::FlushFleetPendingMoves);
+        assert!(!demo_app.fleet_still_water_frozen);
+        assert_eq!(demo_app.fleet_pending_moves, 0);
+        assert_eq!(demo_app.snapshot.fleet.sort_by, FleetSortBy::ExitGapDesc);
+
+        // DemoLocked refuses bypassing provenance via PairedReady!
+        send(
+            &mut demo_app,
+            DesktopMessage::SetOnboardingStage(OnboardingStage::PairedReady),
+        );
+        assert!(demo_app.show_onboarding);
+        assert_eq!(
+            demo_app.snapshot.shell.onboarding_stage,
+            OnboardingStage::DemoPortfolio,
+            "DemoLocked must refuse transitioning directly to PairedReady"
+        );
+
+        // 2. Real Live mode with certified SimulationCompleted arms Clean Review Desk cleanly
+        //    and allows onboarding stage transitions cleanly!
+        let mut live_app = HpmDesktopApp::with_live_backend(
+            TestHarnessConfig {
+                frozen_clock_ms: Some(hpm_app_core::DEFAULT_FROZEN_CLOCK_MS),
+                ..TestHarnessConfig::default()
+            },
             DEFAULT_API_BASE_URL.to_owned(),
             false,
         );
-        // Wide (>= 1440): sidebar and inline inspector coexist
-        app.update(DesktopMessage::WindowResized(1440.0));
-        assert_eq!(app.width_class(), WidthClass::Wide);
-        app.update(DesktopMessage::ToggleSidebar);
-        assert!(app.sidebar_open);
-        app.update(DesktopMessage::ToggleInspector);
-        assert_eq!(app.snapshot.shell.inspector, PanelVisibility::Open);
-        assert!(app.sidebar_open);
-
-        // Compact13 (1180–1439): auto-hide sidebar when inspector opens
-        app.update(DesktopMessage::WindowResized(1280.0));
-        assert_eq!(app.width_class(), WidthClass::Compact13);
-        assert!(!app.sidebar_open);
-
-        // Narrow (< 1180): Esc dismisses overlay inspector
-        app.update(DesktopMessage::WindowResized(1080.0));
-        assert_eq!(app.width_class(), WidthClass::Narrow);
-        app.update(DesktopMessage::DismissOverlays);
-        assert_eq!(app.snapshot.shell.inspector, PanelVisibility::Closed);
-
-        // Clean verdict hides digest input until Hold-to-Arm panel is revealed
-        assert!(!app.arming_revealed);
-        app.arming_revealed = true;
-        assert!(app.arming_revealed);
-        let (tree, _) = app.build_a11y_snapshot("s00000009", 1440.0, 900.0);
+        send(
+            &mut live_app,
+            DesktopMessage::SetOnboardingStage(OnboardingStage::PairedReady),
+        );
+        assert_eq!(
+            live_app.snapshot.shell.onboarding_stage,
+            OnboardingStage::PairedReady
+        );
+        send(&mut live_app, DesktopMessage::SetOnboardingVisible(false));
+        certify_live_app(&mut live_app, 116_000, false);
+        assert!(live_app.is_sign_gate_armed());
+        assert!(!live_app.arming_revealed);
+        live_app.arming_revealed = true;
+        let (tree, _) = live_app.build_a11y_snapshot("s00000009", 1440.0, 900.0);
         assert!(
             tree.nodes
                 .iter()
                 .any(|n| n.identifier.as_deref() == Some("hpm.review.digest-input"))
-        );
-
-        // Still Water buffers sort moves while frozen
-        app.update(DesktopMessage::SetFleetStillWater(true));
-        app.update(DesktopMessage::FleetSort(FleetSortBy::ExitGapDesc));
-        assert_eq!(app.fleet_pending_moves, 1);
-        app.update(DesktopMessage::FlushFleetPendingMoves);
-        assert!(!app.fleet_still_water_frozen);
-        assert_eq!(app.fleet_pending_moves, 0);
-
-        // Onboarding stage transitions cleanly
-        app.update(DesktopMessage::SetOnboardingStage(
-            OnboardingStage::PairedReady,
-        ));
-        assert!(app.show_onboarding);
-        assert_eq!(
-            app.snapshot.shell.onboarding_stage,
-            OnboardingStage::PairedReady
         );
     }
 
@@ -504,17 +692,22 @@ mod tests {
         use hpm_desktop_theme::HOLD_TO_ARM_MS;
         use hpm_desktop_ui::sign_gate_button::illuminated_fingerprint_chars;
 
-        // 1. Locked in fixture_mode: HoldToArmPress must never activate or open handoff.
+        // 1. Locked in DemoLocked: HoldToArmPress must never activate or open handoff.
         let mut demo_app = HpmDesktopApp::from_config(
             TestHarnessConfig {
                 fixture_mode: true,
                 motion: MotionMode::Enabled,
                 ..TestHarnessConfig::default()
             },
-            DEFAULT_API_BASE_URL.to_owned(),
+            None,
             false,
         );
-        demo_app.update(DesktopMessage::HoldToArmPress);
+        assert_eq!(
+            demo_app.snapshot.shell.operating_mode,
+            OperatingMode::DemoLocked
+        );
+        assert!(!demo_app.is_sign_gate_armed());
+        send(&mut demo_app, DesktopMessage::HoldToArmPress);
         assert!(!demo_app.hold_to_arm_active);
         assert_eq!(demo_app.hold_to_arm_progress_bps, 0);
         assert_eq!(
@@ -522,27 +715,27 @@ mod tests {
             PanelVisibility::Closed
         );
 
-        // 2. Armed live Clean review with motion enabled: 720 ms real timer progression.
-        let mut live_app = HpmDesktopApp::from_config(
+        // 2. Armed real Live backend + certified SimulationCompleted: 720 ms real timer progression.
+        let mut live_app = HpmDesktopApp::with_live_backend(
             TestHarnessConfig {
-                fixture_mode: false,
+                frozen_clock_ms: Some(hpm_app_core::DEFAULT_FROZEN_CLOCK_MS),
                 motion: MotionMode::Enabled,
                 ..TestHarnessConfig::default()
             },
             DEFAULT_API_BASE_URL.to_owned(),
             false,
         );
-        // Simulate a live eRPC-backed snapshot (`with_fixture_demo` always stamps `fixture_mode = true` per NAT-002).
-        live_app.snapshot.shell.fixture_mode = false;
+        certify_live_app(&mut live_app, 116_000, false);
         assert!(live_app.is_sign_gate_armed());
-        live_app.update(DesktopMessage::HoldToArmPress);
+
+        send(&mut live_app, DesktopMessage::HoldToArmPress);
         assert!(live_app.hold_to_arm_active);
         let started = live_app
             .hold_to_arm_started_at
             .expect("hold start instant recorded");
 
         // Halfway tick (< 720 ms): illuminates 3/6 chars, does NOT open handoff!
-        live_app
+        let _ = live_app
             .advance_hold_to_arm_at(started + Duration::from_millis(u64::from(HOLD_TO_ARM_MS) / 2));
         assert!(live_app.hold_to_arm_active);
         assert_eq!(live_app.hold_to_arm_progress_bps, 5_000);
@@ -555,8 +748,15 @@ mod tests {
             PanelVisibility::Closed
         );
 
-        // Early release resets silently to 0 and keeps handoff closed.
-        live_app.update(DesktopMessage::HoldToArmRelease);
+        // Window blur / focus loss immediately cancels Hold-to-Arm (P0-09)!
+        send(&mut live_app, DesktopMessage::WindowUnfocused);
+        assert!(!live_app.hold_to_arm_active);
+        assert_eq!(live_app.hold_to_arm_progress_bps, 0);
+
+        // Early release also resets silently to 0 and keeps handoff closed.
+        send(&mut live_app, DesktopMessage::HoldToArmPress);
+        assert!(live_app.hold_to_arm_active);
+        send(&mut live_app, DesktopMessage::HoldToArmRelease);
         assert!(!live_app.hold_to_arm_active);
         assert_eq!(live_app.hold_to_arm_progress_bps, 0);
         assert_eq!(
@@ -564,12 +764,12 @@ mod tests {
             PanelVisibility::Closed
         );
 
-        // Full >= 720 ms hold opens handoff sheet cleanly.
-        live_app.update(DesktopMessage::HoldToArmPress);
+        // Full >= 720 ms hold initiates signing handoff cleanly and emits PersistSigningIntent!
+        send(&mut live_app, DesktopMessage::HoldToArmPress);
         let started2 = live_app
             .hold_to_arm_started_at
             .expect("second hold start instant recorded");
-        live_app
+        let _ = live_app
             .advance_hold_to_arm_at(started2 + Duration::from_millis(u64::from(HOLD_TO_ARM_MS)));
         assert!(!live_app.hold_to_arm_active);
         assert_eq!(live_app.hold_to_arm_progress_bps, 10_000);
@@ -581,39 +781,56 @@ mod tests {
             live_app.snapshot.signing_handoff.sheet_visibility,
             PanelVisibility::Open
         );
-        live_app.update(DesktopMessage::CloseHandoffSheet);
-        assert_eq!(live_app.hold_to_arm_progress_bps, 0);
+        assert!(
+            live_app
+                .recorded_effects
+                .iter()
+                .any(|e| matches!(e, AppEffect::PersistSigningIntent { .. })),
+            "confirmed signing export must emit durable PersistSigningIntent before launching wallet"
+        );
 
-        // 3. Stays blocked under Hazard, Expired, and Offline even with fixture_mode=false.
-        for blocked_scenario in [
-            DemoScenario::GarnetHazard,
-            DemoScenario::ExpiredCertificate,
-            DemoScenario::OfflineReadOnly,
-        ] {
-            live_app.update(DesktopMessage::LoadDemoScenario(blocked_scenario));
-            live_app.snapshot.shell.fixture_mode = false;
-            assert!(!live_app.is_sign_gate_armed());
-            live_app.update(DesktopMessage::HoldToArmPress);
-            assert!(!live_app.hold_to_arm_active);
-            assert_eq!(live_app.hold_to_arm_progress_bps, 0);
-            assert_eq!(
-                live_app.snapshot.signing_handoff.sheet_visibility,
-                PanelVisibility::Closed
-            );
-        }
+        // 3. Stays blocked under Hazard & Expired in Live mode.
+        let mut hazard_app = HpmDesktopApp::with_live_backend(
+            TestHarnessConfig {
+                frozen_clock_ms: Some(hpm_app_core::DEFAULT_FROZEN_CLOCK_MS),
+                motion: MotionMode::Enabled,
+                ..TestHarnessConfig::default()
+            },
+            DEFAULT_API_BASE_URL.to_owned(),
+            false,
+        );
+        certify_live_app(&mut hazard_app, 116_000, true);
+        assert!(!hazard_app.is_sign_gate_armed());
+        send(&mut hazard_app, DesktopMessage::HoldToArmPress);
+        assert!(!hazard_app.hold_to_arm_active);
+        assert_eq!(hazard_app.hold_to_arm_progress_bps, 0);
+
+        let mut expired_app = HpmDesktopApp::with_live_backend(
+            TestHarnessConfig {
+                frozen_clock_ms: Some(hpm_app_core::DEFAULT_FROZEN_CLOCK_MS),
+                motion: MotionMode::Enabled,
+                ..TestHarnessConfig::default()
+            },
+            DEFAULT_API_BASE_URL.to_owned(),
+            false,
+        );
+        certify_live_app(&mut expired_app, 0, false);
+        assert!(!expired_app.is_sign_gate_armed());
+        send(&mut expired_app, DesktopMessage::HoldToArmPress);
+        assert!(!expired_app.hold_to_arm_active);
 
         // 4. Reduced-motion two-step confirmation ("Arm export" -> "Confirm handoff").
-        let mut rm_app = HpmDesktopApp::from_config(
+        let mut rm_app = HpmDesktopApp::with_live_backend(
             TestHarnessConfig {
-                fixture_mode: false,
+                frozen_clock_ms: Some(hpm_app_core::DEFAULT_FROZEN_CLOCK_MS),
                 motion: MotionMode::Disabled,
                 ..TestHarnessConfig::default()
             },
             DEFAULT_API_BASE_URL.to_owned(),
             false,
         );
-        rm_app.snapshot.shell.fixture_mode = false;
-        rm_app.update(DesktopMessage::HoldToArmPress);
+        certify_live_app(&mut rm_app, 116_000, false);
+        send(&mut rm_app, DesktopMessage::HoldToArmPress);
         assert!(!rm_app.hold_to_arm_active);
         assert!(rm_app.hold_to_arm_confirm_step);
         assert_eq!(rm_app.hold_to_arm_progress_bps, 5_000);
@@ -622,10 +839,10 @@ mod tests {
             PanelVisibility::Closed
         );
         // Releasing click 1 preserves step 2.
-        rm_app.update(DesktopMessage::HoldToArmRelease);
+        send(&mut rm_app, DesktopMessage::HoldToArmRelease);
         assert!(rm_app.hold_to_arm_confirm_step);
         // Click 2 opens handoff cleanly.
-        rm_app.update(DesktopMessage::HoldToArmPress);
+        send(&mut rm_app, DesktopMessage::HoldToArmPress);
         assert!(!rm_app.hold_to_arm_confirm_step);
         assert_eq!(
             rm_app.snapshot.signing_handoff.sheet_visibility,
@@ -635,46 +852,62 @@ mod tests {
 
     #[test]
     fn palette_keyboard_navigation_offline_a11y_and_handoff_humanization() {
-        let mut app = HpmDesktopApp::from_config(
-            TestHarnessConfig::fixture_default(),
-            DEFAULT_API_BASE_URL.to_owned(),
-            false,
-        );
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
 
-        // Command palette Arrow Up/Down wrap + Enter confirms highlighted entry.
-        app.update(DesktopMessage::SetCommandPalette(true));
+        // Command palette Arrow Up/Down wrap + Enter confirms highlighted entry (SPEC-17 order: 0=Review, 1=RailMap).
+        send(&mut app, DesktopMessage::SetCommandPalette(true));
         assert_eq!(app.palette_selected_index, 0);
-        app.update(DesktopMessage::PaletteMoveSelection(1));
-        assert_eq!(app.palette_selected_index, 1); // Portfolio Fleet
-        app.update(DesktopMessage::PaletteConfirmSelection);
+        send(&mut app, DesktopMessage::PaletteMoveSelection(1));
+        assert_eq!(app.palette_selected_index, 1); // Rail Map (Ctrl+2 per SPEC-17)
+        send(&mut app, DesktopMessage::PaletteConfirmSelection);
         assert_eq!(app.snapshot.shell.command_palette, PanelVisibility::Closed);
-        assert_eq!(app.snapshot.shell.route, Route::Fleet);
+        assert_eq!(app.snapshot.shell.route, Route::RailMap);
 
-        // Handoff sheet humanizes preview ID, platform/state, SAS hyphenation, and hides raw JSON.
+        // Read-only inspect NEVER auto-dispatches InitiateSigningHandoff (P0-04)!
+        send(&mut app, DesktopMessage::OpenCertificateInspect);
+        assert_eq!(
+            app.snapshot.signing_handoff.sheet_visibility,
+            PanelVisibility::Open
+        );
+        assert!(
+            app.snapshot.signing_handoff.active_intent.is_none(),
+            "inspecting certificate must NEVER create a signing intent"
+        );
         let props = app.handoff_sheet_props();
         assert_eq!(props.intent_id_short, "Unsigned preview");
         assert!(props.paired_device.contains("iOS · Awaiting SAS match"));
         assert_eq!(props.sas_code.len(), 7);
         assert_eq!(props.sas_code.get(3..4), Some("-"));
         assert!(!props.show_raw_payload);
-        app.update(DesktopMessage::ToggleHandoffRawPayload);
+        assert!(
+            props.unsigned_payload_json.is_none(),
+            "DemoLocked must NEVER expose unsigned JSON"
+        );
+        send(&mut app, DesktopMessage::ToggleHandoffRawPayload);
         assert!(app.handoff_show_raw_payload);
         assert!(app.handoff_sheet_props().show_raw_payload);
 
         // Cross-agent toggles work deterministically.
-        app.update(DesktopMessage::ToggleSentinelDetails("evt-1".to_owned()));
+        send(
+            &mut app,
+            DesktopMessage::ToggleSentinelDetails("evt-1".to_owned()),
+        );
         assert!(app.expanded_sentinel_details.contains("evt-1"));
-        app.update(DesktopMessage::ToggleSentinelDetails("evt-1".to_owned()));
+        send(
+            &mut app,
+            DesktopMessage::ToggleSentinelDetails("evt-1".to_owned()),
+        );
         assert!(!app.expanded_sentinel_details.contains("evt-1"));
         assert!(!app.saga_show_reorg_drill);
-        app.update(DesktopMessage::ToggleSagaReorgDrill);
+        send(&mut app, DesktopMessage::ToggleSagaReorgDrill);
         assert!(app.saga_show_reorg_drill);
 
         // Offline review band hides 6-hex digest input in A11y tree.
-        app.update(DesktopMessage::Navigate(Route::Review));
-        app.update(DesktopMessage::LoadDemoScenario(
-            DemoScenario::OfflineReadOnly,
-        ));
+        send(&mut app, DesktopMessage::Navigate(Route::Review));
+        send(
+            &mut app,
+            DesktopMessage::LoadDemoScenario(DemoScenario::OfflineReadOnly),
+        );
         let (tree, _) = app.build_a11y_snapshot("s00000010", 1440.0, 900.0);
         assert!(
             !tree
@@ -683,5 +916,402 @@ mod tests {
                 .any(|n| n.identifier.as_deref() == Some("hpm.review.digest-input")),
             "offline snapshot must not expose an active 6-hex digest input"
         );
+    }
+
+    #[test]
+    fn p0_operational_invariants_history_sentinel_sagas_and_reconciliation() {
+        // 1. History invalid address fails closed & clears stale points (P0-02).
+        let mut live_app = HpmDesktopApp::with_live_backend(
+            TestHarnessConfig {
+                frozen_clock_ms: Some(hpm_app_core::DEFAULT_FROZEN_CLOCK_MS),
+                ..TestHarnessConfig::default()
+            },
+            DEFAULT_API_BASE_URL.to_owned(),
+            false,
+        );
+        send(
+            &mut live_app,
+            DesktopMessage::HistoryAddressChanged("not-an-evm-address".to_owned()),
+        );
+        send(&mut live_app, DesktopMessage::SubmitHistoryQuery(30));
+        assert!(matches!(
+            live_app.snapshot.history.query_status,
+            HistoryQueryStatus::Error { .. }
+        ));
+        assert_eq!(live_app.snapshot.history.points.len(), 0);
+        assert!(!live_app.snapshot.history.export_ready);
+
+        // 2. Sentinel PrepareSentinelExit binds ReviewOrigin::SentinelExit, Critical cannot be snoozed,
+        //    Ack does not clear unresolved_count, and PausePolicy enters PendingConfirmation (P0-07).
+        let mut demo_app =
+            HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        let lead = demo_app
+            .snapshot
+            .sentinel
+            .alerts
+            .first()
+            .expect("demo alert")
+            .clone();
+        let initial_unresolved = demo_app.snapshot.sentinel.unresolved_count;
+        assert!(initial_unresolved > 0);
+        send(
+            &mut demo_app,
+            DesktopMessage::AckSentinelAlert(lead.event_id.clone()),
+        );
+        assert_eq!(
+            demo_app.snapshot.sentinel.unresolved_count, initial_unresolved,
+            "acknowledging alert must NEVER clear unresolved_count"
+        );
+        // Resolving alert clears unresolved_count cleanly (`P0-07`).
+        send(
+            &mut demo_app,
+            DesktopMessage::ResolveSentinelAlert(lead.event_id.clone()),
+        );
+        assert!(
+            demo_app.snapshot.sentinel.unresolved_count < initial_unresolved,
+            "ResolveSentinelAlert must decrement unresolved_count"
+        );
+        send(
+            &mut demo_app,
+            DesktopMessage::PrepareSentinelExit(lead.event_id),
+        );
+        assert_eq!(demo_app.snapshot.shell.route, Route::Review);
+        assert!(matches!(
+            demo_app.snapshot.review.review_origin,
+            ReviewOrigin::SentinelExit { .. }
+        ));
+
+        if let Some(pol) = demo_app.snapshot.sentinel.policies.first().cloned() {
+            send(
+                &mut demo_app,
+                DesktopMessage::PausePolicy {
+                    policy_id: pol.policy_id.clone(),
+                    position_id: pol.position_id.clone(),
+                },
+            );
+            let updated_pol = demo_app
+                .snapshot
+                .sentinel
+                .policies
+                .iter()
+                .find(|p| p.policy_id == pol.policy_id)
+                .expect("policy exists");
+            assert_eq!(
+                updated_pol.pause_state,
+                PolicyPauseState::PendingConfirmation
+            );
+            assert!(
+                !updated_pol.paused,
+                "pause must not claim PausedConfirmed optimistically"
+            );
+        }
+
+        // 3. Bridge Saga: FinalizeDest uses observed hash (no mismatch) & Resimulate works cleanly (P0-08).
+        let saga_id = demo_app
+            .snapshot
+            .saga
+            .sagas
+            .first()
+            .expect("demo saga")
+            .saga_id
+            .clone();
+        send(
+            &mut demo_app,
+            DesktopMessage::SagaFinalizeDest(saga_id.clone()),
+        );
+        let finalized_saga = demo_app
+            .snapshot
+            .saga
+            .sagas
+            .iter()
+            .find(|s| s.saga_id == saga_id)
+            .expect("saga exists")
+            .clone();
+        assert_eq!(
+            finalized_saga.state,
+            hpm_app_core::BridgeSagaState::Wave1ResimRequired,
+            "FinalizeDest must match observed destination block hash and enter Wave1ResimRequired without rollback"
+        );
+        assert_eq!(finalized_saga.reorg_rollback_count, 0);
+        send(
+            &mut demo_app,
+            DesktopMessage::ResimulateSagaWave1(saga_id.clone()),
+        );
+        let now_demo = demo_app.snapshot.shell.now_unix_ms;
+        let resim_saga = demo_app
+            .snapshot
+            .saga
+            .sagas
+            .iter()
+            .find(|s| s.saga_id == saga_id)
+            .expect("saga exists after resim");
+        assert!(
+            resim_saga.wave1_approval_eligibility(now_demo).eligible,
+            "Demo ResimulateSagaWave1 in Wave1ResimRequired must produce an eligible Wave-1 receipt"
+        );
+        send(
+            &mut demo_app,
+            DesktopMessage::PrepareSagaWave1Review(saga_id.clone()),
+        );
+        assert_eq!(demo_app.snapshot.shell.route, Route::Review);
+        assert!(matches!(
+            demo_app.snapshot.review.review_origin,
+            ReviewOrigin::SagaWave1 { .. }
+        ));
+
+        // Live mode ResimulateSagaWave1 emits RequestWave1Resimulation without synthetic AdvanceSagaDemo.
+        let _ = live_app.dispatch_core(AppCommand::TrackBridgeSaga(Box::new(finalized_saga)));
+        send(&mut live_app, DesktopMessage::ResimulateSagaWave1(saga_id));
+        assert!(
+            live_app
+                .recorded_effects
+                .iter()
+                .any(|e| matches!(e, AppEffect::RequestWave1Resimulation { .. })),
+            "Live ResimulateSagaWave1 must emit RequestWave1Resimulation"
+        );
+
+        // 4. Honest non-fabricated reconciliation on active handoff (P0-06) + modal isolation (P1-15).
+        certify_live_app(&mut live_app, 116_000, false);
+        send(&mut live_app, DesktopMessage::ConfirmSigningExport);
+        let intent_id = live_app
+            .snapshot
+            .signing_handoff
+            .active_intent
+            .as_ref()
+            .expect("active intent created")
+            .intent_id
+            .clone();
+        send(
+            &mut live_app,
+            DesktopMessage::SigningIntentPersistedResult {
+                intent_id,
+                result: Ok(()),
+            },
+        );
+        send(&mut live_app, DesktopMessage::ReconcileHandoffNonce);
+        assert!(
+            live_app
+                .recorded_effects
+                .iter()
+                .any(|e| matches!(e, AppEffect::ReconcileNonceOnChain { .. })),
+            "Check transaction status must emit ReconcileNonceOnChain, never fabricate Abandoned"
+        );
+        // Modal isolation blocks global Ctrl+4 navigation while Handoff Sheet is open.
+        assert!(live_app.has_modal_overlay_open());
+        let blocked_shortcut = shell::map_key_event(
+            &keyboard::Key::Character("4".into()),
+            keyboard::Modifiers::CTRL,
+            true,
+            false,
+            Route::Review,
+            false,
+        );
+        assert!(
+            blocked_shortcut.is_none(),
+            "global Ctrl+4 must be blocked while modal overlay is open"
+        );
+
+        // 5. OP Stack phase transition refuses premature finalize before 7-day challenge window,
+        //    and recovers from ProofInvalidated back to Prove (`P0-08`).
+        let now_live = live_app.snapshot.shell.now_unix_ms;
+        let op_tx = "0xbbbb1111cccc2222dddd3333eeee4444ffff555500006666777788889999aaaa";
+        let op_saga = hpm_app_core::BridgeSagaRecord {
+            saga_id: "saga_op_test".to_owned(),
+            saga_id_short: "optest".to_owned(),
+            bridge_protocol: "OP Stack Canonical".to_owned(),
+            src_chain_id: 10,
+            src_chain_label: "OP".to_owned(),
+            dst_chain_id: 1,
+            dst_chain_label: "ETH".to_owned(),
+            asset_symbol: "USDC".to_owned(),
+            asset_decimals: 6,
+            expected_amount_raw: 10_000_000_000,
+            actual_delivered_amount_raw: None,
+            state: hpm_app_core::BridgeSagaState::SourceConfirmed,
+            src_tx_hash: op_tx.to_owned(),
+            src_confirmed_block: Some(132_409_120),
+            dst_block_number: None,
+            dst_block_hash: None,
+            current_confirmations: 12,
+            target_confirmations: 64,
+            reorg_rollback_count: 0,
+            wave1_resim: None,
+            wave1_approved_digest: None,
+            wave1_tx_hash: None,
+            eta_p50_secs: hpm_app_core::OP_STACK_CHALLENGE_WINDOW_SECS,
+            eta_p95_secs: hpm_app_core::OP_STACK_CHALLENGE_WINDOW_SECS,
+            started_at_unix_ms: now_live.saturating_sub(3_600_000),
+            updated_at_unix_ms: now_live.saturating_sub(3_600_000),
+            status_note: "Proven".to_owned(),
+            op_stack_phase: Some(OpStackWithdrawalPhase::Prove),
+            op_stack_proven_at_unix_ms: Some(now_live.saturating_sub(3_600_000)),
+            op_stack_initiate_tx_hash: Some(op_tx.to_owned()),
+            op_stack_prove_tx_hash: Some(op_tx.to_owned()),
+            op_stack_finalize_tx_hash: None,
+        };
+        let _ = live_app.dispatch_core(AppCommand::TrackBridgeSaga(Box::new(op_saga)));
+        // Premature Finalize (< 7 days) must be refused!
+        send(
+            &mut live_app,
+            DesktopMessage::TransitionOpStackPhase {
+                saga_id: "saga_op_test".to_owned(),
+                next_phase: OpStackWithdrawalPhase::Finalize,
+                tx_hash: Some(op_tx.to_owned()),
+                evidence_block: Some(132_409_200),
+            },
+        );
+        let still_prove = live_app
+            .snapshot
+            .saga
+            .sagas
+            .iter()
+            .find(|s| s.saga_id == "saga_op_test")
+            .expect("op saga present");
+        assert_eq!(
+            still_prove.op_stack_phase,
+            Some(OpStackWithdrawalPhase::Prove),
+            "OP Stack finalize must stay blocked during 7-day challenge window"
+        );
+        // ProofInvalidated -> Prove recovery works cleanly!
+        send(
+            &mut live_app,
+            DesktopMessage::TransitionOpStackPhase {
+                saga_id: "saga_op_test".to_owned(),
+                next_phase: OpStackWithdrawalPhase::ProofInvalidated,
+                tx_hash: None,
+                evidence_block: Some(132_409_205),
+            },
+        );
+        assert_eq!(
+            live_app
+                .snapshot
+                .saga
+                .sagas
+                .iter()
+                .find(|s| s.saga_id == "saga_op_test")
+                .and_then(|s| s.op_stack_phase),
+            Some(OpStackWithdrawalPhase::ProofInvalidated)
+        );
+        send(
+            &mut live_app,
+            DesktopMessage::TransitionOpStackPhase {
+                saga_id: "saga_op_test".to_owned(),
+                next_phase: OpStackWithdrawalPhase::Prove,
+                tx_hash: Some(op_tx.to_owned()),
+                evidence_block: Some(132_409_210),
+            },
+        );
+        assert_eq!(
+            live_app
+                .snapshot
+                .saga
+                .sagas
+                .iter()
+                .find(|s| s.saga_id == "saga_op_test")
+                .and_then(|s| s.op_stack_phase),
+            Some(OpStackWithdrawalPhase::Prove)
+        );
+    }
+
+    #[test]
+    fn accesskit_live_action_routing_strata_collapse_and_topmost_overlay_dismissal() {
+        use accesskit::{Action, ActionData, ActionRequest, TreeId};
+
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+
+        // 1. Live AccessKit bridge resolves Click on nav-fleet & Expand/Collapse on Strata row!
+        let nav_fleet_id = app
+            .accesskit_bridge
+            .node_id_for_author("hpm.shell.nav-fleet")
+            .expect("nav-fleet node present in live accesskit bridge");
+        let _ = app.handle_accesskit_action(&ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: nav_fleet_id,
+            data: None,
+        });
+        assert_eq!(app.snapshot.shell.route, Route::Fleet);
+
+        // Navigate to Strata and verify collapsed subtree hides descendants in A11y tree.
+        send(&mut app, DesktopMessage::Navigate(Route::Strata));
+        let expanded_count = crate::store::visible_strata_nodes(&app.snapshot.strata.nodes).len();
+        if let Some(parent) = app
+            .snapshot
+            .strata
+            .nodes
+            .iter()
+            .find(|n| {
+                app.snapshot
+                    .strata
+                    .nodes
+                    .iter()
+                    .any(|c| c.parent_id.as_deref() == Some(n.id.as_str()))
+            })
+            .cloned()
+        {
+            let row_author = format!(
+                "hpm.strata.row.{}",
+                parent
+                    .id
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    })
+                    .collect::<String>()
+            );
+            let row_node_id = app
+                .accesskit_bridge
+                .node_id_for_author(&row_author)
+                .expect("strata parent row present in live accesskit bridge");
+            let _ = app.handle_accesskit_action(&ActionRequest {
+                action: Action::Collapse,
+                target_tree: TreeId::ROOT,
+                target_node: row_node_id,
+                data: None,
+            });
+            let collapsed_count =
+                crate::store::visible_strata_nodes(&app.snapshot.strata.nodes).len();
+            assert!(
+                collapsed_count < expanded_count,
+                "collapsing Strata parent must hide descendants from both UI and A11y tree"
+            );
+        }
+
+        // 2. AccessKit SetValue on palette search input updates query cleanly.
+        send(&mut app, DesktopMessage::SetCommandPalette(true));
+        let search_node = app
+            .accesskit_bridge
+            .node_id_for_author("hpm.shell.palette-search")
+            .expect("palette search present when palette is open");
+        let _ = app.handle_accesskit_action(&ActionRequest {
+            action: Action::SetValue,
+            target_tree: TreeId::ROOT,
+            target_node: search_node,
+            data: Some(ActionData::Value("sentinel".into())),
+        });
+        assert_eq!(app.snapshot.shell.command_palette_query, "sentinel");
+
+        // 3. DismissOverlays pops ONLY the single topmost overlay layer (Palette before View menu).
+        app.view_menu_open = true;
+        send(&mut app, DesktopMessage::DismissOverlays);
+        assert_eq!(app.snapshot.shell.command_palette, PanelVisibility::Closed);
+        assert!(
+            app.view_menu_open,
+            "second overlay must stay open after single Esc"
+        );
+        send(&mut app, DesktopMessage::DismissOverlays);
+        assert!(!app.view_menu_open);
+
+        // 4. Caution 6-hex digest input strips non-hex chars, caps at 6, and notifies AppCore.
+        send(&mut app, DesktopMessage::Navigate(Route::Review));
+        send(
+            &mut app,
+            DesktopMessage::UpdateDigestInput("zzBC8299ff".to_owned()),
+        );
+        assert_eq!(app.digest_confirm_input, "BC8299");
+        assert!(app.digest_confirm_input.eq_ignore_ascii_case("bc8299"));
+        assert!(app.digest_input_warning.is_some());
     }
 }

@@ -24,16 +24,27 @@ struct StrataWorkbenchView: View {
                 }
 
                 // Owned vs Look-through KPI banner
+                let isPartial = store.strata.isPartialTotal || store.strata.hasIncompleteLeaf
                 HStack(spacing: GlacierSpacing.xl) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\u{2211} Owned realizable total (Ice)")
-                            .glacierText(.label)
-                            .foregroundStyle(theme.ink2)
+                        HStack(spacing: 6) {
+                            Text("\u{2211} Owned realizable total (Ice)")
+                                .glacierText(.label)
+                                .foregroundStyle(theme.ink2)
+                            if isPartial {
+                                Text("Partial")
+                                    .glacierText(.axisTick)
+                                    .foregroundStyle(theme.saffronInk)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(theme.saffronWash))
+                            }
+                        }
                         FormattedAmountText(
                             rawUnits: store.strata.ownedTotalUnits,
                             scale: 2,
                             symbol: store.strata.baseCurrency,
-                            availability: store.strata.hasIncompleteLeaf ? .incomplete : .priced,
+                            availability: store.strata.nodes.isEmpty ? .unpriced : (isPartial ? .incomplete : .priced),
                             locale: store.shell.locale,
                             redacted: store.shell.privacyMode.isRedacted,
                             role: .figure
@@ -43,7 +54,7 @@ struct StrataWorkbenchView: View {
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 4) {
-                            Text("\u{2248} Look-through exposure")
+                            Text("\u{2248} Look-through mark")
                                 .glacierText(.label)
                                 .foregroundStyle(theme.ink3)
                             Text("excluded from \u{2211}")
@@ -56,7 +67,7 @@ struct StrataWorkbenchView: View {
                         }
                         PrivacyRedactedText(
                             GlacierNumberFormatter.formatSignedScaled(
-                                store.strata.lookThroughExposureUnits,
+                                store.strata.lookThroughTotalMark,
                                 scale: 2,
                                 symbol: store.strata.baseCurrency,
                                 locale: store.shell.locale

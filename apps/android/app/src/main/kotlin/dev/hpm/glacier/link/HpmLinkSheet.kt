@@ -33,10 +33,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import dev.hpm.glacier.bridge.HpmLinkEnvelopeAuth
+import dev.hpm.glacier.bridge.Blake3
 import dev.hpm.glacier.bridge.HpmLinkSession
 import dev.hpm.glacier.bridge.HpmLinkStatus
-import dev.hpm.glacier.bridge.HpmLinkVerifyResult
 import dev.hpm.glacier.design.GlacierPillTone
 import dev.hpm.glacier.design.GlacierStatusGlyph
 import dev.hpm.glacier.design.LocalGlacierColors
@@ -45,25 +44,36 @@ import dev.hpm.glacier.design.LocalGlacierType
 import dev.hpm.glacier.design.StatusPill
 import dev.hpm.glacier.design.glacierMinTouchTarget
 import dev.hpm.glacier.design.glacierTestTag
-import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
 
 /**
- * `HPM-LINK/1` Cross-Ecosystem Continuity Sheet (`SPEC-17 §4.2`, `NAT-009`).
+ * `HPM-LINK/1` Cross-Ecosystem Continuity Sheet (`SPEC-17 §4.2`, `NAT-009`, `P0-08`).
  *
  * Bridges Linux/Windows GPUI Desktop <-> Android over local mDNS/NSD LAN (`_hpm-link._tcp.`)
- * with QR pairing, 6-character visual Short Authentication String (SAS), and independent
- * `approval_digest` + MAC tag verification failing closed with `E8100` on any 1-byte tamper.
+ * or an operator self-hosted relay:
+ * - Strictly parses canonical `PairingQrPayload` JSON (`proto`, `device_id`, `device_label`,
+ *   `ephemeral_pk_hex`, `sas_salt_hex`, `lan_mdns_service`, optional `self_hosted_relay_url` / `expires_at_unix_ms`).
+ * - Derives the authentic 6-char BLAKE3 Short Authentication String (SAS) via `derive_hpm_link_sas`
+ *   using a freshly generated 32-byte `SecureRandom` responder ephemeral public key.
+ * - Zero hardcoded demo keys, zero sample fallback payloads, zero self-sealed verification bypasses.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HpmLinkSheet(
     sessions: List<HpmLinkSession>,
-    expectedDigestHex: String,
-    onPeerDiscovered: (name: String, platform: String, host: String, port: Int, sas6: String) -> Unit,
+    nowUnixMs: Long,
+    onDeriveVisualSas: (initiatorPk: ByteArray, responderPk: ByteArray, sasSalt: ByteArray) -> String,
+    onPairFromQr: (
+        peerName: String,
+        platform: String,
+        host: String,
+        port: Int,
+        sas6: String,
+        qrJson: String,
+        responderPkHex: String,
+    ) -> Unit,
     onConfirmSas: (sessionId: String) -> Unit,
-    onTamperRejected: (sessionId: String, errorCode: String) -> Unit,
-    onVerifyEnvelope: (sharedKey: ByteArray, envelope: ByteArray, expectedDigest: String) -> HpmLinkVerifyResult,
-    onOpenSigningSheet: () -> Unit,
+    onRevokeSession: (sessionId: String, reasonCode: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = LocalGlacierColors.current
@@ -74,15 +84,19 @@ fun HpmLinkSheet(
 
     var scanning by remember { mutableStateOf(false) }
     var qrInput by remember { mutableStateOf("") }
+    var discoveredPeers by remember { mutableStateOf<List<Triple<String, String, Int>>>(emptyList()) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var lastVerifyError by remember { mutableStateOf<String?>(null) }
 
     val discovery = remember(context) {
         HpmLinkNsdDiscovery(
             context = context,
-            onPeerResolved = { name, host, port, sas ->
-                onPeerDiscovered(name, "Desktop LAN Peer", host, port, sas)
-                statusMessage = "Discovered $name at $host:$port. Compare 6-char SAS $sas."
+            onPeerLocated = { name, host, port ->
+                val entry = Triple(name, host, port)
+                if (entry !in discoveredPeers) {
+                    discoveredPeers = discoveredPeers + entry
+                }
+                statusMessage = "Found LAN workstation $name ($host:$port). Scan its pairing QR to derive SAS."
             },
             onError = { err ->
                 statusMessage = err
@@ -123,12 +137,11 @@ fun HpmLinkSheet(
             }
 
             Text(
-                text = "End-to-end encrypted handoff over local LAN (_hpm-link._tcp.) with visual 6-char SAS and independent approval_digest verification. Zero cloud relay required.",
+                text = "End-to-end encrypted handoff over local LAN (_hpm-link._tcp.) or your self-hosted relay with visual 6-char BLAKE3 SAS and independent approval_digest verification.",
                 style = type.body,
                 color = colors.ink2,
             )
 
-            // NSD LAN Scan button
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
@@ -154,13 +167,25 @@ fun HpmLinkSheet(
                 }
             }
 
-            // Pairing QR payload paste / CameraX QR hook
+            if (discoveredPeers.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Discovered LAN peers (unauthenticated until QR scanned)", style = type.axisTick, color = colors.ink3)
+                    discoveredPeers.forEach { (name, host, port) ->
+                        Text(
+                            text = "$name \u00b7 $host:$port",
+                            style = type.code,
+                            color = colors.ink2,
+                        )
+                    }
+                }
+            }
+
             OutlinedTextField(
                 value = qrInput,
                 onValueChange = { qrInput = it },
-                label = { Text("Paste HPM-LINK/1 pairing QR JSON") },
+                label = { Text("Paste HPM-LINK/1 pairing QR JSON from Desktop") },
                 textStyle = type.code,
-                maxLines = 3,
+                maxLines = 4,
                 modifier = Modifier
                     .fillMaxWidth()
                     .glacierTestTag("hpm.link.qr-input", "HPM-LINK/1 pairing QR payload"),
@@ -168,28 +193,41 @@ fun HpmLinkSheet(
 
             OutlinedButton(
                 onClick = {
-                    val sampleFallback = """{"proto":"hpm-link/1","device_name":"linux-gpui-desk","platform":"Linux Wayland","device_ephemeral_x25519_pk":"a1b2c3d4e5f60718293a4b5c","sas_salt":"9901fe","host":"192.168.1.58","port":47812}"""
-                    val source = qrInput.ifBlank { sampleFallback }
-                    HpmLinkNsdDiscovery.parsePairingQr(source).fold(
+                    val trimmed = qrInput.trim()
+                    HpmLinkNsdDiscovery.parsePairingQr(trimmed, nowUnixMs = nowUnixMs).fold(
                         onSuccess = { qr ->
-                            val sas = HpmLinkEnvelopeAuth.deriveSas6(
-                                "${qr.ephemeralPkHex}:${qr.sasSaltHex}".toByteArray(StandardCharsets.UTF_8),
+                            val initPk = qr.initiatorPkBytes()!!
+                            val salt = qr.sasSaltBytes()!!
+                            val responderPk = ByteArray(32).also { SecureRandom().nextBytes(it) }
+                            val responderPkHex = Blake3.toLowerHex(responderPk)
+                            val sas = onDeriveVisualSas(initPk, responderPk, salt)
+                            val matchedLan = discoveredPeers.firstOrNull {
+                                it.first.equals(qr.deviceLabel, ignoreCase = true)
+                            } ?: discoveredPeers.firstOrNull()
+                            onPairFromQr(
+                                qr.deviceLabel,
+                                qr.platform,
+                                matchedLan?.second ?: "lan-mdns",
+                                matchedLan?.third ?: 0,
+                                sas,
+                                trimmed,
+                                responderPkHex,
                             )
-                            onPeerDiscovered(qr.deviceName, qr.platform, qr.host, qr.port, sas)
-                            statusMessage = "Parsed pairing QR for ${qr.deviceName}. Confirm SAS $sas on desktop."
+                            statusMessage = "Derived BLAKE3 SAS ${sas.uppercase()} for ${qr.deviceLabel}. Confirm both devices match before approving."
                             lastVerifyError = null
                         },
                         onFailure = { err ->
-                            lastVerifyError = "Invalid pairing QR: ${err.message}"
+                            lastVerifyError = err.message ?: "Invalid HPM-LINK/1 pairing QR payload."
                         },
                     )
                 },
+                enabled = qrInput.isNotBlank(),
                 border = BorderStroke(1.dp, colors.lineControl),
                 modifier = Modifier
                     .glacierMinTouchTarget()
                     .glacierTestTag("hpm.link.pair-qr-btn", "Pair desktop from QR"),
             ) {
-                Text("Pair from QR payload", style = type.label, color = colors.ink)
+                Text("Derive SAS & pair from QR", style = type.label, color = if (qrInput.isNotBlank()) colors.ink else colors.ink3)
             }
 
             statusMessage?.let {
@@ -205,7 +243,15 @@ fun HpmLinkSheet(
             }
 
             HorizontalDivider(color = colors.lineHair)
-            Text(text = "Paired workstations", style = type.title, color = colors.ink)
+            Text(text = "Workstation sessions", style = type.title, color = colors.ink)
+
+            if (sessions.isEmpty()) {
+                Text(
+                    text = "No paired desktop workstations yet. Generate a pairing QR in Glacier Desktop and paste/scan it above.",
+                    style = type.body,
+                    color = colors.ink2,
+                )
+            }
 
             sessions.forEach { session ->
                 val isTampered = session.status == HpmLinkStatus.TAMPER_REJECTED
@@ -229,7 +275,7 @@ fun HpmLinkSheet(
                         Column {
                             Text(text = session.peerDeviceName, style = type.bodyMediumWeight, color = colors.ink)
                             Text(
-                                text = "${session.peerPlatform} \u00b7 ${session.serviceHost}:${session.servicePort}",
+                                text = "${session.peerPlatform} \u00b7 ${session.transportLabel}",
                                 style = type.axisTick,
                                 color = colors.ink3,
                             )
@@ -253,19 +299,12 @@ fun HpmLinkSheet(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text("Visual SAS", style = type.label, color = colors.ink2)
+                        Text("Visual BLAKE3 SAS", style = type.label, color = colors.ink2)
                         Text(
-                            text = session.sasCode6.uppercase(),
+                            text = session.sasCode6.uppercase().ifBlank { "\u2014" },
                             style = type.code,
                             color = colors.ink,
                             modifier = Modifier.glacierTestTag("hpm.link.sas.${session.sessionId}", "SAS ${session.sasCode6}"),
-                        )
-                    }
-                    session.activeEnvelopeDigest6?.let { digest6 ->
-                        Text(
-                            text = "What your wallet will show: Plan ID $digest6 (verify nonce, destination, and fee inside wallet after opening handoff).",
-                            style = type.axisTick,
-                            color = colors.ink3,
                         )
                     }
 
@@ -273,7 +312,7 @@ fun HpmLinkSheet(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        if (!session.sasVerified) {
+                        if (!session.sasVerified && session.sasCode6.length == 6 && !isTampered) {
                             Button(
                                 onClick = { onConfirmSas(session.sessionId) },
                                 colors = ButtonDefaults.buttonColors(
@@ -284,53 +323,17 @@ fun HpmLinkSheet(
                                     .glacierMinTouchTarget()
                                     .glacierTestTag("hpm.link.confirm-sas-btn", "Confirm SAS ${session.sasCode6}"),
                             ) {
-                                Text("SAS matches", style = type.label)
+                                Text("Confirm SAS matches", style = type.label)
                             }
-                        } else {
-                            OutlinedButton(
-                                onClick = {
-                                    val demoKey = "hpm-link-demo-session-key-32byte".toByteArray(StandardCharsets.UTF_8)
-                                    val cleanDigest = expectedDigestHex.removePrefix("0x").lowercase()
-                                    val payload = """{"execution_id":"exec_8a12","approval_digest":"0x$cleanDigest"}"""
-                                    val sealed = HpmLinkEnvelopeAuth.seal(demoKey, payload)
-                                    when (val res = onVerifyEnvelope(demoKey, sealed, expectedDigestHex)) {
-                                        is HpmLinkVerifyResult.Verified -> {
-                                            lastVerifyError = null
-                                            statusMessage = "Verified desktop envelope digest ${res.digestFingerprint6}."
-                                            onOpenSigningSheet()
-                                        }
-                                        is HpmLinkVerifyResult.Rejected -> {
-                                            lastVerifyError = "${res.errorCode}: ${res.reason}"
-                                            onTamperRejected(session.sessionId, res.errorCode)
-                                        }
-                                    }
-                                },
-                                modifier = Modifier
-                                    .glacierMinTouchTarget()
-                                    .glacierTestTag("hpm.link.verify-envelope-btn", "Verify desktop envelope"),
-                            ) {
-                                Text("Verify & open handoff", style = type.label)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    val demoKey = "hpm-link-demo-session-key-32byte".toByteArray(StandardCharsets.UTF_8)
-                                    val payload = """{"execution_id":"exec_8a12","approval_digest":"$expectedDigestHex"}"""
-                                    val tampered = HpmLinkEnvelopeAuth.seal(demoKey, payload).also {
-                                        it[it.lastIndex] = (it[it.lastIndex].toInt() xor 0x01).toByte()
-                                    }
-                                    val res = onVerifyEnvelope(demoKey, tampered, expectedDigestHex)
-                                    if (res is HpmLinkVerifyResult.Rejected) {
-                                        lastVerifyError = "${res.errorCode}: ${res.reason}"
-                                        onTamperRejected(session.sessionId, res.errorCode)
-                                    }
-                                },
-                                border = BorderStroke(1.dp, colors.garnetInk),
-                                modifier = Modifier
-                                    .glacierMinTouchTarget()
-                                    .glacierTestTag("hpm.link.test-tamper-btn", "Test fail-closed tamper E8100"),
-                            ) {
-                                Text("Test E8100 tamper", style = type.label, color = colors.garnetInk)
-                            }
+                        }
+                        OutlinedButton(
+                            onClick = { onRevokeSession(session.sessionId, "REVOKED") },
+                            border = BorderStroke(1.dp, colors.garnetInk),
+                            modifier = Modifier
+                                .glacierMinTouchTarget()
+                                .glacierTestTag("hpm.link.revoke-btn", "Revoke pairing session"),
+                        ) {
+                            Text("Revoke session", style = type.label, color = colors.garnetInk)
                         }
                     }
                 }

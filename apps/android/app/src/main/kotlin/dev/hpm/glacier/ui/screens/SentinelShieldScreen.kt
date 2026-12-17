@@ -32,7 +32,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.hpm.glacier.bridge.HeartbeatStatus
+import dev.hpm.glacier.bridge.OperatingMode
 import dev.hpm.glacier.bridge.PipelineHeartbeat
+import dev.hpm.glacier.bridge.PolicyPauseState
 import dev.hpm.glacier.bridge.SentinelSeverity
 import dev.hpm.glacier.bridge.SentinelSlice
 import dev.hpm.glacier.bridge.WhoMustAct
@@ -51,34 +53,41 @@ import dev.hpm.glacier.design.glacierTestTag
 /**
  * Sentinel Shield — 3:14 AM Stress-Tested Triage Console (`SPEC-14`, `SPEC-17 §5.2`).
  *
- * - **`<= 4` chunks above the fold per alert:**
- *   1. Plain-English verdict sentence + **currency at risk before bps**
- *   2. Unambiguous `WhoMustAct` responsibility badge (`Your action needed` vs `Handled by Guardian`)
- *   3. Single calm primary action (`colors.action` / `colors.onAction`) — NEVER makes Pause the sole button!
- *   4. Secondary non-cancelling `1 position · 1h` Pause (`auto-resumes`, never cancels in-flight tx)
- * - **Alert-pipeline heartbeat:** surfaces `"Not being watched"` after `10 min` (`600s`) silence
- *   (and once more at `24h`) so node silence never masquerades as safety.
- * - **Overnight morning summary:** quiet rollup of Guardian-handled events (`wake_on_handled_guardian = false`).
+ * - **`P0-07` Incident-bound exit:** `"Review & export exit"` dispatches `PrepareSentinelExit(eventId)`
+ *   to simulate and bind the exact incident position into Review Desk (never a bare tab switch!).
+ * - **`P0-08` / `P1-18` Confirmed policy pause:** shows `PendingConfirmation` vs `PausedConfirmed`
+ *   vs `Failed(reason)` scoped to `(policyId, positionId)` (`1 position · 1h`, never cancels in-flight tx).
+ * - **`P1-15` Critical integrity:** unresolved `CRITICAL` alerts cannot be snoozed; operators can
+ *   explicitly mark alerts resolved via `ResolveSentinelAlert`.
+ * - **`P1-16` Honest Guardian state:** distinguishes `"rescue in flight"` (`GUARDIAN_IN_FLIGHT`)
+ *   from `"protected"` (`GUARDIAN_HANDLED`).
+ * - **`P2-13` Privacy redaction:** masks monetary figures in alert prose, overnight summaries,
+ *   griefing budget, and accessibility semantics when `privacyRedacted == true`.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SentinelShieldScreen(
     slice: SentinelSlice,
+    operatingMode: OperatingMode,
     nowUnixMs: Long,
     heartbeatStatus: HeartbeatStatus,
     privacyRedacted: Boolean,
     localeTag: String,
+    notificationsPermissionGranted: Boolean = true,
+    onRequestNotificationPermission: () -> Unit = {},
     onAcknowledge: (String) -> Unit,
+    onResolveAlert: (String) -> Unit,
     onSilence: (String) -> Unit,
     onPausePolicy: (policyId: String, positionId: String) -> Unit,
     onToggleWakeOnHandled: () -> Unit,
     onCheckHeartbeat: (silenceSecs: Long) -> Unit,
-    onOpenReviewUnwind: () -> Unit,
+    onPrepareSentinelExit: (eventId: String) -> Unit,
 ) {
     val colors = LocalGlacierColors.current
     val type = LocalGlacierType.current
     val spacing = LocalGlacierSpacing.current
     var expandedDetailsId by remember { mutableStateOf<String?>(null) }
+    val effectiveHeartbeat = slice.heartbeatStatus ?: heartbeatStatus
 
     Column(
         modifier = Modifier
@@ -89,9 +98,38 @@ fun SentinelShieldScreen(
     ) {
         Text("Sentinel Protection", style = type.pageTitle, color = colors.ink)
 
+        // Android 13+ POST_NOTIFICATIONS runtime permission guidance (`P2-04`)
+        if (!notificationsPermissionGranted) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .glacierTestTag("hpm.sentinel.notifications-banner", "Notification permission required for alerts")
+                    .background(colors.signalWash, RoundedCornerShape(10.dp))
+                    .border(1.dp, colors.signalInk, RoundedCornerShape(10.dp))
+                    .padding(spacing.md),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("System notifications are paused", style = type.title, color = colors.signalInk)
+                Text(
+                    text = "Grant Android notification permission so Sentinel threats and signing TTL countdowns can surface while Glacier is backgrounded.",
+                    style = type.body,
+                    color = colors.ink,
+                )
+                OutlinedButton(
+                    onClick = onRequestNotificationPermission,
+                    border = BorderStroke(1.5.dp, colors.signalInk),
+                    modifier = Modifier
+                        .glacierMinTouchTarget()
+                        .glacierTestTag("hpm.sentinel.enable-notifications-btn", "Enable Android notifications"),
+                ) {
+                    Text("Enable notifications", style = type.label, color = colors.signalInk)
+                }
+            }
+        }
+
         // Alert-pipeline heartbeat banner — surfaces "Not being watched" after 10 min silence!
-        if (heartbeatStatus.isUnwatched) {
-            val mins = (heartbeatStatus.silenceSecs / 60L).coerceAtLeast(10L)
+        if (effectiveHeartbeat.isUnwatched) {
+            val mins = (effectiveHeartbeat.silenceSecs / 60L).coerceAtLeast(10L)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -117,7 +155,7 @@ fun SentinelShieldScreen(
                     )
                 }
                 Text(
-                    text = "No node heartbeat for ${mins}m. Silence does not mean safety \u2014 check your self-hosted hpm-api or eRPC feed.",
+                    text = "No node heartbeat for ${mins}m. Silence does not mean safety \u2014 check your self-hosted hpm serve or eRPC feed.",
                     style = type.body,
                     color = colors.ink,
                 )
@@ -128,22 +166,53 @@ fun SentinelShieldScreen(
                         .glacierMinTouchTarget()
                         .glacierTestTag("hpm.sentinel.heartbeat-reset-btn", "Reconnect watcher heartbeat"),
                 ) {
-                    Text("Reconnect watcher", style = type.label, color = colors.saffronInk)
+                    Text(
+                        text = if (operatingMode == OperatingMode.DEMO_LOCKED) "Reconnect demo watcher" else "Reconnect watcher",
+                        style = type.label,
+                        color = colors.saffronInk,
+                    )
                 }
+            }
+        }
+
+        if (slice.alerts.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surface, RoundedCornerShape(12.dp))
+                    .border(colors.controlBorderWidthDp.dp, colors.lineHair, RoundedCornerShape(12.dp))
+                    .padding(spacing.md),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("No active Sentinel incidents", style = type.title, color = colors.ink)
+                Text(
+                    text = if (operatingMode == OperatingMode.OFFLINE_UNCONFIGURED) {
+                        "Connect your self-hosted hpm serve node to stream live Sentinel policy events."
+                    } else {
+                        "All monitored positions are within their GuardV2 bounds."
+                    },
+                    style = type.body,
+                    color = colors.ink2,
+                )
             }
         }
 
         // Priority 3:14 AM Triage Alerts FIRST above the fold (<= 4 chunks visible before expanding!)
         slice.alerts.forEach { alert ->
             val isCrit = alert.severity == SentinelSeverity.CRITICAL
-            val requiresUserAction = alert.whoMustAct == WhoMustAct.USER_ACTION_REQUIRED ||
-                alert.whoMustAct == WhoMustAct.MULTI_SIG_CO_SIGN_NEEDED
+            val requiresUserAction = !alert.resolved && (
+                alert.whoMustAct == WhoMustAct.USER_ACTION_REQUIRED ||
+                    alert.whoMustAct == WhoMustAct.MULTI_SIG_CO_SIGN_NEEDED
+                )
             val detailsOpen = expandedDetailsId == alert.alertId
 
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .glacierTestTag("hpm.sentinel.threat-alert", "Sentinel alert ${alert.triggerKind} on ${alert.chainLabel}")
+                    .glacierTestTag(
+                        "hpm.sentinel.threat-alert",
+                        "Sentinel alert ${alert.triggerKind} on ${alert.chainLabel}",
+                    )
                     .background(if (isCrit && requiresUserAction) colors.garnetWash else colors.surface, RoundedCornerShape(12.dp))
                     .border(
                         width = if (isCrit && requiresUserAction) 2.dp else if (!colors.isDark && !requiresUserAction) 1.5.dp else 1.dp,
@@ -160,18 +229,22 @@ fun SentinelShieldScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     StatusPill(
-                        glyph = when (alert.whoMustAct) {
-                            WhoMustAct.GUARDIAN_HANDLED -> GlacierStatusGlyph.SUCCEEDED
-                            WhoMustAct.GUARDIAN_IN_FLIGHT -> GlacierStatusGlyph.LIVE
-                            WhoMustAct.MULTI_SIG_CO_SIGN_NEEDED -> GlacierStatusGlyph.AWAITING_APPROVAL
-                            WhoMustAct.USER_ACTION_REQUIRED -> if (isCrit) GlacierStatusGlyph.CRITICAL else GlacierStatusGlyph.CAUTION
+                        glyph = when {
+                            alert.resolved -> GlacierStatusGlyph.FINAL_SEALED
+                            alert.whoMustAct == WhoMustAct.GUARDIAN_HANDLED -> GlacierStatusGlyph.SUCCEEDED
+                            alert.whoMustAct == WhoMustAct.GUARDIAN_IN_FLIGHT -> GlacierStatusGlyph.LIVE
+                            alert.whoMustAct == WhoMustAct.MULTI_SIG_CO_SIGN_NEEDED -> GlacierStatusGlyph.AWAITING_APPROVAL
+                            isCrit -> GlacierStatusGlyph.CRITICAL
+                            else -> GlacierStatusGlyph.CAUTION
                         },
-                        label = alert.outcomeLabel,
-                        tone = when (alert.whoMustAct) {
-                            WhoMustAct.GUARDIAN_HANDLED -> GlacierPillTone.SEALED
-                            WhoMustAct.GUARDIAN_IN_FLIGHT -> GlacierPillTone.ACTIVE
-                            WhoMustAct.MULTI_SIG_CO_SIGN_NEEDED -> GlacierPillTone.CAUTION
-                            WhoMustAct.USER_ACTION_REQUIRED -> if (isCrit) GlacierPillTone.CRITICAL else GlacierPillTone.CAUTION
+                        label = if (alert.resolved) "Resolved" else alert.outcomeLabel,
+                        tone = when {
+                            alert.resolved -> GlacierPillTone.SEALED
+                            alert.whoMustAct == WhoMustAct.GUARDIAN_HANDLED -> GlacierPillTone.SEALED
+                            alert.whoMustAct == WhoMustAct.GUARDIAN_IN_FLIGHT -> GlacierPillTone.ACTIVE
+                            alert.whoMustAct == WhoMustAct.MULTI_SIG_CO_SIGN_NEEDED -> GlacierPillTone.CAUTION
+                            isCrit -> GlacierPillTone.CRITICAL
+                            else -> GlacierPillTone.CAUTION
                         },
                         testTagId = "hpm.sentinel.who-must-act.${alert.alertId}",
                     )
@@ -195,26 +268,39 @@ fun SentinelShieldScreen(
                                 style = type.figure,
                                 accessibleLabel = "Amount at risk",
                             )
+                            val exposureRole = when {
+                                alert.resolved -> "resolved"
+                                requiresUserAction -> "at risk"
+                                alert.whoMustAct == WhoMustAct.GUARDIAN_IN_FLIGHT -> "rescue in flight"
+                                else -> "protected"
+                            }
+                            val exposureColor = when {
+                                alert.resolved -> colors.lagoonInk
+                                isCrit && requiresUserAction -> colors.garnetInk
+                                requiresUserAction -> colors.saffronInk
+                                alert.whoMustAct == WhoMustAct.GUARDIAN_IN_FLIGHT -> colors.signalInk
+                                else -> colors.lagoonInk
+                            }
                             Text(
-                                text = if (requiresUserAction) "at risk" else "protected",
+                                text = exposureRole,
                                 style = type.label,
-                                color = if (isCrit && requiresUserAction) colors.garnetInk else colors.lagoonInk,
+                                color = exposureColor,
                                 modifier = Modifier.padding(bottom = 4.dp),
                             )
                         }
                     }
-                    val verdictCopy = alert.plainVerdict.ifBlank { alert.summary }
+                    val rawVerdict = alert.plainVerdict.ifBlank { alert.summary }
                     Text(
-                        text = verdictCopy,
+                        text = GlacierAmountFormatter.redactMonetaryProse(rawVerdict, privacyRedacted),
                         style = type.bodyLg,
                         color = colors.ink,
                     )
                 }
 
-                // Chunk 3: Single calm primary action (never Pause while rescue is in flight!)
+                // Chunk 3: Single calm incident-bound primary action (`P0-07`: PrepareSentinelExit(eventId))
                 if (requiresUserAction) {
                     Button(
-                        onClick = onOpenReviewUnwind,
+                        onClick = { onPrepareSentinelExit(alert.alertId) },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colors.action,
                             contentColor = colors.onAction,
@@ -223,27 +309,40 @@ fun SentinelShieldScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .glacierMinTouchTarget(minHeight = 50.dp)
-                            .glacierTestTag("hpm.sentinel.verify-unwind.${alert.alertId}", "Review and export exit"),
+                            .glacierTestTag("hpm.sentinel.verify-unwind.${alert.alertId}", "Prepare emergency exit for ${alert.positionId}"),
                     ) {
                         Text(
                             text = if (alert.whoMustAct == WhoMustAct.MULTI_SIG_CO_SIGN_NEEDED) {
-                                "Open Safe co-signer brief"
+                                "Prepare Safe co-signer exit"
                             } else {
-                                "Review & export exit"
+                                "Prepare emergency exit"
                             },
                             style = type.bodyMediumWeight,
                         )
                     }
                 }
 
-                // Chunk 4: Secondary non-cancelling 1 position x 1h Pause + Acknowledge + expandable trace
+                // Chunk 4: Secondary non-cancelling 1 position x 1h Pause + Acknowledge + Mark resolved + details
+                val pauseState = alert.pauseState
+                val pauseButtonEnabled = when (pauseState) {
+                    PolicyPauseState.Active -> !alert.policyPaused
+                    is PolicyPauseState.Failed -> true
+                    PolicyPauseState.PendingConfirmation, PolicyPauseState.PausedConfirmed -> false
+                }
+                val pauseButtonLabel = when (pauseState) {
+                    PolicyPauseState.PendingConfirmation -> "Pausing on node\u2026"
+                    PolicyPauseState.PausedConfirmed -> "Paused (1 pos \u00b7 1h)"
+                    is PolicyPauseState.Failed -> "Retry pause (1 pos \u00b7 1h)"
+                    PolicyPauseState.Active -> if (alert.policyPaused) "Paused (1 pos \u00b7 1h)" else "Pause 1 pos \u00b7 1h"
+                }
+
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedButton(
                         onClick = { onAcknowledge(alert.alertId) },
-                        enabled = !alert.acknowledged,
+                        enabled = !alert.acknowledged && !alert.resolved,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         modifier = Modifier
                             .glacierMinTouchTarget()
@@ -253,18 +352,33 @@ fun SentinelShieldScreen(
                     }
                     OutlinedButton(
                         onClick = { onPausePolicy(alert.policyId, alert.positionId) },
-                        enabled = !alert.policyPaused,
-                        border = BorderStroke(1.dp, colors.lineControl),
+                        enabled = pauseButtonEnabled,
+                        border = BorderStroke(
+                            1.dp,
+                            if (pauseState is PolicyPauseState.Failed) colors.emberInk else colors.lineControl,
+                        ),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         modifier = Modifier
                             .glacierMinTouchTarget()
                             .glacierTestTag("hpm.sentinel.pause-policy-btn", "Pause 1 position for 1 hour"),
                     ) {
                         Text(
-                            text = if (alert.policyPaused) "Paused (1 pos \u00b7 1h)" else "Pause 1 pos \u00b7 1h",
+                            text = pauseButtonLabel,
                             style = type.label,
-                            color = colors.ink2,
+                            color = if (pauseState is PolicyPauseState.Failed) colors.emberInk else colors.ink2,
                         )
+                    }
+                    if (!alert.resolved) {
+                        OutlinedButton(
+                            onClick = { onResolveAlert(alert.alertId) },
+                            border = BorderStroke(1.dp, colors.lagoonInk),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .glacierMinTouchTarget()
+                                .glacierTestTag("hpm.sentinel.resolve.${alert.alertId}", "Mark alert resolved"),
+                        ) {
+                            Text("Mark resolved", style = type.label, color = colors.lagoonInk)
+                        }
                     }
                     OutlinedButton(
                         onClick = { expandedDetailsId = if (detailsOpen) null else alert.alertId },
@@ -275,11 +389,42 @@ fun SentinelShieldScreen(
                         Text(if (detailsOpen) "Hide details" else "Technical details", style = type.label, color = colors.ink2)
                     }
                 }
-                Text(
-                    text = "Pause applies to ${alert.positionId} for 1h (auto-resumes) and never cancels an already-sent rescue tx.",
-                    style = type.axisTick,
-                    color = colors.ink3,
-                )
+
+                when (pauseState) {
+                    PolicyPauseState.PendingConfirmation -> {
+                        Text(
+                            text = "Awaiting remote pause confirmation from hpm serve for ${alert.positionId} (1h auto-resume).",
+                            style = type.axisTick,
+                            color = colors.signalInk,
+                        )
+                    }
+                    PolicyPauseState.PausedConfirmed -> {
+                        val remainingMins = alert.pausedUntilUnixMs?.let { ((it - nowUnixMs) / 60_000L).coerceAtLeast(0L) }
+                        Text(
+                            text = if (remainingMins != null) {
+                                "Pause confirmed on node for ${alert.positionId} (${remainingMins}m remaining, auto-resumes; never cancels in-flight tx)."
+                            } else {
+                                "Pause confirmed on node for ${alert.positionId} (1h auto-resume; never cancels in-flight tx)."
+                            },
+                            style = type.axisTick,
+                            color = colors.lagoonInk,
+                        )
+                    }
+                    is PolicyPauseState.Failed -> {
+                        Text(
+                            text = "Remote policy pause failed: ${pauseState.reason}",
+                            style = type.axisTick,
+                            color = colors.emberInk,
+                        )
+                    }
+                    PolicyPauseState.Active -> {
+                        Text(
+                            text = "Pause applies to ${alert.positionId} for 1h (auto-resumes) and never cancels an already-sent rescue tx.",
+                            style = type.axisTick,
+                            color = colors.ink3,
+                        )
+                    }
+                }
 
                 // Technical evidence & ONNX trace tucked below the 4-chunk fold
                 if (detailsOpen) {
@@ -342,14 +487,23 @@ fun SentinelShieldScreen(
                                 modifier = Modifier.fillMaxWidth().height(4.dp),
                             )
                         }
-                        OutlinedButton(
-                            onClick = { onSilence(alert.alertId) },
-                            border = BorderStroke(1.dp, colors.lineHair),
-                            modifier = Modifier
-                                .glacierMinTouchTarget()
-                                .glacierTestTag("hpm.sentinel.silence.${alert.alertId}", "Snooze ${alert.triggerKind} 1 hour"),
-                        ) {
-                            Text(alert.silencedLabel ?: "Snooze alerts 1h", style = type.label, color = colors.ink2)
+                        // P1-15: Never allow snoozing unresolved CRITICAL threats!
+                        if (!(isCrit && !alert.resolved)) {
+                            OutlinedButton(
+                                onClick = { onSilence(alert.alertId) },
+                                border = BorderStroke(1.dp, colors.lineHair),
+                                modifier = Modifier
+                                    .glacierMinTouchTarget()
+                                    .glacierTestTag("hpm.sentinel.silence.${alert.alertId}", "Snooze ${alert.triggerKind} 1 hour"),
+                            ) {
+                                Text(alert.silencedLabel ?: "Snooze alerts 1h", style = type.label, color = colors.ink2)
+                            }
+                        } else {
+                            Text(
+                                text = "Unresolved Critical threats cannot be snoozed \u2014 prepare an exit or mark resolved once verified on-chain.",
+                                style = type.axisTick,
+                                color = colors.garnetInk,
+                            )
                         }
                     }
                 }
@@ -358,10 +512,14 @@ fun SentinelShieldScreen(
 
         // Quiet Overnight Morning Summary (batching Guardian successes while sleeping)
         slice.overnightSummary?.let { summary ->
+            val safeHeadline = GlacierAmountFormatter.redactMonetaryProse(summary.headline, privacyRedacted)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .glacierTestTag("hpm.sentinel.overnight-summary", summary.headline),
+                    .glacierTestTag(
+                        "hpm.sentinel.overnight-summary",
+                        if (privacyRedacted) "Overnight Guardian summary, amounts hidden" else summary.headline,
+                    ),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 HorizontalDivider(color = colors.lineHair)
@@ -371,7 +529,7 @@ fun SentinelShieldScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(summary.headline, style = type.title, color = colors.ink, modifier = Modifier.weight(1f))
+                    Text(safeHeadline, style = type.title, color = colors.ink, modifier = Modifier.weight(1f))
                     OutlinedButton(
                         onClick = onToggleWakeOnHandled,
                         border = BorderStroke(1.dp, if (!slice.wakeOnHandledGuardian) colors.lagoonInk else colors.lineControl),
@@ -394,7 +552,11 @@ fun SentinelShieldScreen(
                         GlacierStatusGlyphView(glyph = GlacierStatusGlyph.SUCCEEDED, size = 16.dp)
                         Column(modifier = Modifier.weight(1f)) {
                             Text(ev.chainLabel, style = type.label, color = colors.ink)
-                            Text(ev.summary, style = type.body, color = colors.ink2)
+                            Text(
+                                text = GlacierAmountFormatter.redactMonetaryProse(ev.summary, privacyRedacted),
+                                style = type.body,
+                                color = colors.ink2,
+                            )
                         }
                     }
                 }
@@ -423,26 +585,30 @@ fun SentinelShieldScreen(
             ) {
                 StatusPill(
                     glyph = when {
-                        heartbeatStatus.isUnwatched -> GlacierStatusGlyph.CAUTION
+                        effectiveHeartbeat.isUnwatched -> GlacierStatusGlyph.CAUTION
                         slice.overallSeverity == SentinelSeverity.CRITICAL -> GlacierStatusGlyph.CRITICAL
                         slice.overallSeverity == SentinelSeverity.HIGH || slice.overallSeverity == SentinelSeverity.CAUTION -> GlacierStatusGlyph.CAUTION
                         else -> GlacierStatusGlyph.FINAL_SEALED
                     },
-                    label = if (heartbeatStatus.isUnwatched) PipelineHeartbeat.NOT_BEING_WATCHED_LABEL else slice.overallSeverity.label,
+                    label = if (effectiveHeartbeat.isUnwatched) PipelineHeartbeat.NOT_BEING_WATCHED_LABEL else slice.overallSeverity.label,
                     tone = when {
-                        heartbeatStatus.isUnwatched -> GlacierPillTone.CAUTION
+                        effectiveHeartbeat.isUnwatched -> GlacierPillTone.CAUTION
                         slice.overallSeverity == SentinelSeverity.CRITICAL -> GlacierPillTone.CRITICAL
                         slice.overallSeverity == SentinelSeverity.HIGH || slice.overallSeverity == SentinelSeverity.CAUTION -> GlacierPillTone.CAUTION
                         else -> GlacierPillTone.SEALED
                     },
                 )
                 Text(
-                    text = "Heartbeat ${heartbeatStatus.silenceSecs}s ago",
+                    text = "Heartbeat ${effectiveHeartbeat.silenceSecs}s ago",
                     style = type.axisTick,
-                    color = if (heartbeatStatus.isUnwatched) colors.saffronInk else colors.ink3,
+                    color = if (effectiveHeartbeat.isUnwatched) colors.saffronInk else colors.ink3,
                 )
             }
-            Text(slice.summaryText, style = type.body, color = colors.ink2)
+            Text(
+                text = GlacierAmountFormatter.redactMonetaryProse(slice.summaryText, privacyRedacted),
+                style = type.body,
+                color = colors.ink2,
+            )
 
             HorizontalDivider(color = colors.lineHair)
             slice.chainFeeds.forEach { feed ->
@@ -456,7 +622,7 @@ fun SentinelShieldScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         GlacierStatusGlyphView(
-                            glyph = if (feed.healthy && !heartbeatStatus.isUnwatched) GlacierStatusGlyph.LIVE else GlacierStatusGlyph.FAILED,
+                            glyph = if (feed.healthy && !effectiveHeartbeat.isUnwatched) GlacierStatusGlyph.LIVE else GlacierStatusGlyph.FAILED,
                             size = 14.dp,
                         )
                         Text("${feed.chainLabel} (${feed.cadenceLabel})", style = type.label, color = colors.ink)
@@ -474,21 +640,34 @@ fun SentinelShieldScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("24h budget ${slice.griefingBudgetCapDisplay}", style = type.axisTick, color = colors.ink3)
-                OutlinedButton(
-                    onClick = {
-                        val target = if (heartbeatStatus.isUnwatched) 0L else PipelineHeartbeat.INITIAL_SILENCE_SECS + 30L
-                        onCheckHeartbeat(target)
-                    },
-                    border = BorderStroke(1.dp, colors.lineHair),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.glacierMinTouchTarget(),
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = if (heartbeatStatus.isUnwatched) "Restore heartbeat" else "Test 10m silence",
+                    Text("24h budget", style = type.axisTick, color = colors.ink3)
+                    PrivacyRedactedText(
+                        value = slice.griefingBudgetCapDisplay,
+                        redacted = privacyRedacted,
                         style = type.axisTick,
-                        color = colors.ink2,
+                        accessibleLabel = "24 hour griefing budget cap",
                     )
+                }
+                if (operatingMode == OperatingMode.DEMO_LOCKED || effectiveHeartbeat.isUnwatched) {
+                    OutlinedButton(
+                        onClick = {
+                            val target = if (effectiveHeartbeat.isUnwatched) 0L else PipelineHeartbeat.INITIAL_SILENCE_SECS + 30L
+                            onCheckHeartbeat(target)
+                        },
+                        border = BorderStroke(1.dp, colors.lineHair),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.glacierMinTouchTarget(),
+                    ) {
+                        Text(
+                            text = if (effectiveHeartbeat.isUnwatched) "Refresh heartbeat" else "Test 10m silence",
+                            style = type.axisTick,
+                            color = colors.ink2,
+                        )
+                    }
                 }
             }
         }

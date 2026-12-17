@@ -42,7 +42,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         theme,
     );
 
-    let header_totals = row![
+    let mut header_totals = row![
         column![
             text("∑ Owned realizable (Ice)")
                 .size(11.0)
@@ -65,15 +65,39 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 .color(fg_field.scale_alpha(0.90)),
         ]
         .spacing(2),
-        status_badge(
-            GlacierSymbol::Succeeded,
-            format!("{} look-through excluded", st.excluded_look_through_count),
-            BadgeTone::Neutral,
-            theme,
-        ),
     ]
     .spacing(20)
     .align_y(Alignment::End);
+
+    if let Some(lt) = &st.look_through_total_mark {
+        header_totals = header_totals.push(
+            column![
+                text("≈ Look-through exposure (excluded)")
+                    .size(11.0)
+                    .font(font_sans())
+                    .color(fg_field.scale_alpha(0.66)),
+                text(lt.display.clone())
+                    .size(13.0)
+                    .font(font_mono())
+                    .color(fg_field.scale_alpha(0.78)),
+            ]
+            .spacing(2),
+        );
+    }
+    if st.is_partial_total {
+        header_totals = header_totals.push(status_badge(
+            GlacierSymbol::Caution,
+            "Partial (unpriced owned claim)",
+            BadgeTone::Saffron,
+            theme,
+        ));
+    }
+    header_totals = header_totals.push(status_badge(
+        GlacierSymbol::Succeeded,
+        format!("{} look-through excluded", st.excluded_look_through_count),
+        BadgeTone::Neutral,
+        theme,
+    ));
 
     let header = operate_hero_band(
         "Strata Explorer",
@@ -135,18 +159,8 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     ]
     .spacing(2);
 
-    let mut collapsed_ids: Vec<&str> = Vec::new();
-    for node in &st.nodes {
-        if let Some(pid) = node.parent_id.as_deref()
-            && collapsed_ids.contains(&pid)
-        {
-            collapsed_ids.push(&node.id);
-            continue;
-        }
-        if !node.expanded {
-            collapsed_ids.push(&node.id);
-        }
-
+    let visible_nodes = crate::store::visible_strata_nodes(&st.nodes);
+    for node in visible_nodes {
         let has_children = st
             .nodes
             .iter()

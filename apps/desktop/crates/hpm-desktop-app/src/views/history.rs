@@ -6,7 +6,8 @@
 //! - Directly aligned bottom `bps` Exit-Gap strip (NEVER dual y-axis!).
 
 use hpm_app_core::{
-    HistoryPointView, Locale, PrivacyMode, REDACTED_MASK, Route, format_grouped_u128,
+    HistoryPointView, HistoryQueryStatus, Locale, PrivacyMode, REDACTED_MASK, Route,
+    format_grouped_u128,
 };
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol, radius};
 use hpm_desktop_ui::charts::{EquityYAxisLabels, equity_curve_canvas_labeled};
@@ -14,11 +15,14 @@ use hpm_desktop_ui::{
     BadgeTone, HistoryChartPoint, exit_gap_strip_canvas, font_mono, font_sans, font_sans_medium,
     glacier_input_style, status_badge, to_iced,
 };
-use iced::widget::{column, container, row, text, text_input};
+use iced::widget::{button, column, container, row, text, text_input};
 use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::store::{DesktopMessage, HpmDesktopApp};
-use crate::views::{dark_sub_bar, ghost_chip_button, operate_hero_band, page_body, section_rule};
+use crate::views::{
+    dark_sub_bar, ghost_chip_button, ghost_chip_button_opt, operate_hero_band, page_body,
+    section_rule,
+};
 
 /// Render the History arbitrary-wallet analytics route.
 #[must_use]
@@ -40,30 +44,45 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         theme,
     );
 
+    let export_unlocked = hi.query_status == HistoryQueryStatus::Loaded
+        && hi.export_ready
+        && hi.completed_address.is_some();
+
+    let mut header_badges = row![].spacing(8).align_y(Alignment::Center);
+    if hi.is_fixture_data {
+        header_badges = header_badges.push(status_badge(
+            GlacierSymbol::Incomplete,
+            "Offline demo data",
+            BadgeTone::Saffron,
+            theme,
+        ));
+    }
+    let (status_sym, status_lbl, status_tone) = match &hi.query_status {
+        HistoryQueryStatus::Idle => (GlacierSymbol::Queued, "Enter 0x wallet", BadgeTone::Neutral),
+        HistoryQueryStatus::Loading => (GlacierSymbol::Live, "Querying RPC…", BadgeTone::Signal),
+        HistoryQueryStatus::Loaded if export_unlocked => (
+            GlacierSymbol::Succeeded,
+            "CSV/JSON ready",
+            BadgeTone::Lagoon,
+        ),
+        HistoryQueryStatus::Loaded => (
+            GlacierSymbol::Incomplete,
+            "Backfill partial",
+            BadgeTone::Saffron,
+        ),
+        HistoryQueryStatus::Error { .. } => {
+            (GlacierSymbol::Critical, "Query error", BadgeTone::Critical)
+        }
+    };
+    header_badges = header_badges.push(status_badge(status_sym, status_lbl, status_tone, theme));
+
     let header = operate_hero_band(
         "History",
         format!(
             "Arbitrary-wallet RPC reconstruction · pin {}",
             hi.snapshot_pin_label
         ),
-        Some(status_badge(
-            if hi.export_ready {
-                GlacierSymbol::Succeeded
-            } else {
-                GlacierSymbol::Incomplete
-            },
-            if hi.export_ready {
-                "CSV/JSON ready"
-            } else {
-                "Backfilling"
-            },
-            if hi.export_ready {
-                BadgeTone::Lagoon
-            } else {
-                BadgeTone::Neutral
-            },
-            theme,
-        )),
+        Some(header_badges.into()),
         theme,
     );
 
@@ -77,6 +96,12 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             .font(font_mono())
             .style(glacier_input_style(theme))
             .width(Length::Fill),
+        ghost_chip_button(
+            "Query",
+            false,
+            DesktopMessage::SubmitHistoryQuery(active_window_days),
+            theme,
+        ),
         ghost_chip_button(
             "7d",
             active_window_days == 7,
@@ -99,6 +124,18 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             "180d",
             active_window_days == 180,
             DesktopMessage::SubmitHistoryQuery(180),
+            theme,
+        ),
+        ghost_chip_button_opt(
+            "Export CSV",
+            false,
+            export_unlocked.then_some(DesktopMessage::ExportHistoryCsv),
+            theme,
+        ),
+        ghost_chip_button_opt(
+            "Export JSON",
+            false,
+            export_unlocked.then_some(DesktopMessage::ExportHistoryJson),
             theme,
         ),
     ]
@@ -148,6 +185,20 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         .into()
     };
 
+    let wallet_display = if privacy == PrivacyMode::Redacted {
+        REDACTED_MASK.to_owned()
+    } else if let Some(done_addr) = hi.completed_address.as_deref() {
+        if hi.is_fixture_data {
+            format!("{done_addr} (offline demo)")
+        } else {
+            done_addr.to_owned()
+        }
+    } else if !hi.queried_address.trim().is_empty() {
+        format!("{} (pending)", hi.queried_address)
+    } else {
+        "none".to_owned()
+    };
+
     let progress = column![
         row![
             text(format!(
@@ -158,7 +209,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             .font(font_mono())
             .color(ink_c),
             container(text("")).width(Length::Fill),
-            text(format!("Wallet {}", hi.queried_address))
+            text(format!("Wallet {wallet_display}"))
                 .size(theme.type_scale.axis_tick_px)
                 .font(font_mono())
                 .color(ink3_c),
@@ -177,6 +228,98 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             }),
     ]
     .spacing(6);
+
+    let status_callout: Option<Element<'a, DesktopMessage>> = match &hi.query_status {
+        HistoryQueryStatus::Error { detail } => {
+            let err_bg = to_iced(p.garnet_wash);
+            let err_ink = to_iced(p.garnet_ink);
+            Some(
+                container(
+                    row![
+                        status_badge(
+                            GlacierSymbol::Critical,
+                            "Invalid or failed query",
+                            BadgeTone::Critical,
+                            theme
+                        ),
+                        text(detail.clone())
+                            .size(12.5)
+                            .font(font_sans_medium())
+                            .color(err_ink)
+                            .width(Length::Fill),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([10, 14])
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(err_bg)),
+                    border: Border {
+                        color: err_ink,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..container::Style::default()
+                })
+                .into(),
+            )
+        }
+        HistoryQueryStatus::Loading => {
+            let wash = to_iced(p.signal_wash);
+            let sig = to_iced(p.signal_ink);
+            Some(
+                container(
+                    row![
+                        status_badge(GlacierSymbol::Live, "Backfilling via local RPC", BadgeTone::Signal, theme),
+                        text("Stale checkpoints cleared. Awaiting pinned historical valuation from local hpm serve.")
+                            .size(12.5)
+                            .font(font_sans())
+                            .color(ink_c)
+                            .width(Length::Fill),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([10, 14])
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(wash)),
+                    border: Border {
+                        color: sig,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..container::Style::default()
+                })
+                .into(),
+            )
+        }
+        HistoryQueryStatus::Idle if hi.points.is_empty() => {
+            let well_bg = to_iced(p.well);
+            Some(
+                container(
+                    text("Enter any 40-hex EVM address (0x…) above to reconstruct Mark vs Realizable Exit history strictly through your local RPC node.")
+                        .size(12.5)
+                        .font(font_sans())
+                        .color(ink2_c),
+                )
+                .width(Length::Fill)
+                .padding([10, 14])
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(well_bg)),
+                    border: Border {
+                        color: track_border,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..container::Style::default()
+                })
+                .into(),
+            )
+        }
+        _ => None,
+    };
 
     // Compute real integer USDC Y-axis domain & normalize checkpoints strictly in integer math
     let (axis_domain, y_axis_labels) = compute_equity_axis(&hi.points, locale, privacy);
@@ -248,7 +391,10 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         section_rule(theme),
     ]
     .spacing(0);
-    for pt in &hi.points {
+    let sel_wash = to_iced(p.signal_wash).scale_alpha(0.55);
+    let well_hover = to_iced(p.well).scale_alpha(0.55);
+    for (idx, pt) in hi.points.iter().enumerate() {
+        let is_selected = hi.selected_point_index == Some(idx);
         let is_priced = pt.mark_raw.is_some() && pt.realizable_raw.is_some();
         let gap_txt = pt.exit_gap_bps.map_or_else(
             || "—".to_owned(),
@@ -266,7 +412,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         };
         rows = rows
             .push(
-                container(
+                button(
                     row![
                         text(pt.date_label.clone())
                             .size(theme.type_scale.hash_px)
@@ -297,46 +443,65 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     .spacing(10)
                     .align_y(Alignment::Center),
                 )
-                .padding([6, 4]),
+                .on_press(DesktopMessage::SelectHistoryPoint(Some(idx)))
+                .width(Length::Fill)
+                .padding([6, 4])
+                .style(move |_t, status| {
+                    let hov = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: if is_selected {
+                            Some(Background::Color(sel_wash))
+                        } else if hov {
+                            Some(Background::Color(well_hover))
+                        } else {
+                            None
+                        },
+                        text_color: ink_c,
+                        border: Border::default(),
+                        ..button::Style::default()
+                    }
+                }),
             )
             .push(section_rule(theme));
     }
+
+    let mut content_col = column![addr_bar]
+        .spacing(16)
+        .max_width(1_240.0)
+        .width(Length::Fill);
+    if let Some(callout) = status_callout {
+        content_col = content_col.push(callout);
+    }
+    content_col = content_col
+        .push(progress)
+        .push(
+            column![
+                row![
+                    text("Equity Curve (USDC) · dashed = Firn mark · solid = Ice realizable")
+                        .size(theme.type_scale.label_px)
+                        .font(font_sans())
+                        .color(ink2_c),
+                    container(text("")).width(Length::Fill),
+                    text("Aligned Exit-Gap strip below (never dual y-axis)")
+                        .size(theme.type_scale.axis_tick_px)
+                        .font(font_mono())
+                        .color(ink3_c),
+                ],
+                curve,
+                gap_strip,
+            ]
+            .spacing(4),
+        )
+        .push(rows);
 
     column![
         sub_bar,
         header,
         page_body(
-            container(
-                column![
-                    addr_bar,
-                    progress,
-                    column![
-                        row![
-                            text(
-                                "Equity Curve (USDC) · dashed = Firn mark · solid = Ice realizable"
-                            )
-                            .size(theme.type_scale.label_px)
-                            .font(font_sans())
-                            .color(ink2_c),
-                            container(text("")).width(Length::Fill),
-                            text("Aligned Exit-Gap strip below (never dual y-axis)")
-                                .size(theme.type_scale.axis_tick_px)
-                                .font(font_mono())
-                                .color(ink3_c),
-                        ],
-                        curve,
-                        gap_strip,
-                    ]
-                    .spacing(4),
-                    rows,
-                ]
-                .spacing(16)
-                .max_width(1_240.0)
-                .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .align_x(Alignment::Center)
-            .into(),
+            container(content_col)
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .into(),
         ),
     ]
     .width(Length::Fill)

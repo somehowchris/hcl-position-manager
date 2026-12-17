@@ -6,6 +6,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
+import androidx.glance.LocalContext
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
@@ -34,7 +35,8 @@ import androidx.glance.text.TextStyle
  *
  * Displays portfolio Net Realizable value, transparent in-transit bridge balance, honest
  * staleness indicator (`"as of ..."`), and an interactive one-tap privacy blur (`••••`)
- * toggle that **automatically re-hides after 2 minutes** (`PRIVACY_AUTO_REHIDE_MS = 120_000L`).
+ * toggle that **automatically re-hides after 2 minutes** (`PRIVACY_AUTO_REHIDE_MS = 120_000L`)
+ * and defers strictly to app-wide Privacy Mode (`P2-13`).
  */
 class GlacierNavWidget : GlanceAppWidget() {
     override suspend fun provideGlance(context: Context, id: GlanceId) {
@@ -60,20 +62,23 @@ private fun GlacierNavWidgetContent(
     snapshot: GlacierWidgetSnapshot,
     nowUnixMs: Long,
 ) {
+    val context = LocalContext.current
     val redacted = snapshot.isEffectivelyRedacted(nowUnixMs)
     val stale = snapshot.isStale(nowUnixMs)
-    val navText = if (redacted) {
-        GlacierWidgetSnapshot.PRIVACY_MASK
-    } else {
-        snapshot.netRealizableDisplay
+    val freshness = snapshot.honestFreshnessLabel(nowUnixMs)
+    val navText = when {
+        !snapshot.isConnected && !snapshot.isDemoMode -> "Not connected"
+        redacted -> GlacierWidgetSnapshot.PRIVACY_MASK
+        else -> snapshot.netRealizableDisplay
     }
-    val deltaText = if (redacted) {
-        "Hidden"
-    } else {
-        snapshot.delta24hDisplay
+    val deltaText = when {
+        !snapshot.isConnected && !snapshot.isDemoMode -> "Connect local hpm serve"
+        redacted -> "Hidden"
+        else -> snapshot.delta24hDisplay
     }
     val hasAutoRehide = !redacted && snapshot.privacyAutoRehideAtUnixMs != null
     val toggleLabel = when {
+        snapshot.globalPrivacyEnforced -> "Hidden (App)"
         redacted -> "Show (2m)"
         hasAutoRehide -> "Hide \u00b7 2m"
         else -> "Hide"
@@ -85,11 +90,15 @@ private fun GlacierNavWidgetContent(
             .fillMaxSize()
             .cornerRadius(16.dp)
             .background(GlanceGlacierColors.surface)
-            .clickable(GlacierWidgetDeepLinks.openRoute("fleet"))
+            .clickable(GlacierWidgetDeepLinks.openRoute(context, "fleet"))
             .semantics {
                 val rehideNote = if (hasAutoRehide) ", auto-hides after 2 minutes" else ""
-                val staleNote = if (stale) ", stale ${snapshot.asOfLabel}" else ""
-                contentDescription = "hpm.widget.fleet-nav Realizable exit $navText, delta $deltaText$rehideNote$staleNote"
+                val staleNote = if (stale) ", $freshness" else ""
+                contentDescription = if (redacted) {
+                    "hpm.widget.fleet-nav Portfolio balance hidden$staleNote"
+                } else {
+                    "hpm.widget.fleet-nav Realizable exit $navText, delta $deltaText$rehideNote$staleNote"
+                }
             }
             .padding(14.dp),
     ) {
@@ -101,7 +110,7 @@ private fun GlacierNavWidgetContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = if (stale) "Realizable Exit \u00b7 ${snapshot.asOfLabel}" else "Realizable Exit",
+                    text = if (stale) "Realizable Exit \u00b7 $freshness" else "Realizable Exit",
                     style = TextStyle(
                         color = GlanceGlacierColors.ink2,
                         fontSize = 12.sp,
@@ -117,10 +126,10 @@ private fun GlacierNavWidgetContent(
                         .background(GlanceGlacierColors.well)
                         .clickable(actionRunCallback<TogglePrivacyActionCallback>())
                         .semantics {
-                            contentDescription = if (redacted) {
-                                "Show portfolio balance, auto-hides after 2 minutes"
-                            } else {
-                                "Hide portfolio balance"
+                            contentDescription = when {
+                                snapshot.globalPrivacyEnforced -> "Hidden by app-wide privacy mode"
+                                redacted -> "Show portfolio balance, auto-hides after 2 minutes"
+                                else -> "Hide portfolio balance"
                             }
                         }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -156,8 +165,13 @@ private fun GlacierNavWidgetContent(
             } else {
                 ""
             }
+            val subLine = if (!snapshot.isConnected && !snapshot.isDemoMode) {
+                deltaText
+            } else {
+                "$deltaText \u00b7 Gap ${snapshot.exitGapBps} bps$transitSuffix"
+            }
             Text(
-                text = "$deltaText \u00b7 Gap ${snapshot.exitGapBps} bps$transitSuffix",
+                text = subLine,
                 style = TextStyle(
                     color = GlanceGlacierColors.ink2,
                     fontSize = 11.sp,
@@ -177,7 +191,7 @@ private fun GlacierNavWidgetContent(
                         .defaultWeight()
                         .height(5.dp)
                         .cornerRadius(3.dp)
-                        .background(GlanceGlacierColors.lagoonMark),
+                        .background(if (stale) GlanceGlacierColors.ink3 else GlanceGlacierColors.lagoonMark),
                 ) {}
                 Spacer(modifier = GlanceModifier.width(4.dp))
                 Box(
@@ -195,22 +209,26 @@ private fun GlacierNavWidgetContent(
                 modifier = GlanceModifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val leftMeta = if (!snapshot.pipelineHeartbeatHealthy) {
-                    "Not being watched"
-                } else {
-                    "${snapshot.sentinelLabel} \u00b7 ${snapshot.activeSagaCount} bridges"
+                val leftMeta = when {
+                    !snapshot.isConnected && !snapshot.isDemoMode -> "Offline"
+                    !snapshot.pipelineHeartbeatHealthy -> "Not being watched"
+                    else -> "${snapshot.sentinelLabel} \u00b7 ${snapshot.activeSagaCount} bridges"
                 }
                 Text(
                     text = leftMeta,
                     style = TextStyle(
-                        color = if (!snapshot.pipelineHeartbeatHealthy) GlanceGlacierColors.saffronInk else GlanceGlacierColors.ink3,
+                        color = if (!snapshot.pipelineHeartbeatHealthy && (snapshot.isConnected || snapshot.isDemoMode)) {
+                            GlanceGlacierColors.saffronInk
+                        } else {
+                            GlanceGlacierColors.ink3
+                        },
                         fontSize = 11.sp,
                     ),
                     modifier = GlanceModifier.defaultWeight(),
                     maxLines = 1,
                 )
                 Text(
-                    text = if (stale) snapshot.asOfLabel else snapshot.blockPinLabel,
+                    text = if (stale) freshness else snapshot.blockPinLabel,
                     style = TextStyle(
                         color = GlanceGlacierColors.ink3,
                         fontSize = 11.sp,

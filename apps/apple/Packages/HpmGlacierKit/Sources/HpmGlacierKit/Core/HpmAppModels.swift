@@ -104,10 +104,29 @@ public enum HpmPrivacyMode: String, Codable, Hashable, CaseIterable, Sendable {
     public var isRedacted: Bool { self == .redacted }
 }
 
+/// Connectivity status decoding both `offline503` and Rust's canonical `offline_503` wire tag.
 public enum HpmConnectivityState: String, Codable, Hashable, Sendable {
     case online
     case degraded
-    case offline503
+    case offline503 = "offline_503"
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        switch raw {
+        case "online":
+            self = .online
+        case "degraded":
+            self = .degraded
+        case "offline_503", "offline503":
+            self = .offline503
+        default:
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown HpmConnectivityState raw value: \(raw)"
+            )
+        }
+    }
 }
 
 public enum HpmDynamicTypeOverride: String, Codable, Hashable, CaseIterable, Sendable {
@@ -135,9 +154,11 @@ public enum HpmDynamicTypeOverride: String, Codable, Hashable, CaseIterable, Sen
     }
 }
 
-// MARK: - TestHarnessConfig (All 9 HPM_TEST_* Launch Env Vars, SPEC-16 §7.1)
+// MARK: - TestHarnessConfig (All 9 HPM_TEST_* Launch Env Vars, Gated Strictly Behind DEBUG || HPM_ALLOW_TEST_HARNESS)
 
-/// Deterministic testing configuration parsing all 9 canonical `HPM_TEST_*` environment variables.
+/// Deterministic testing configuration parsing the 9 canonical `HPM_TEST_*` environment variables.
+/// In Release builds (`!DEBUG && !HPM_ALLOW_TEST_HARNESS`), `fromEnvironment()` ALWAYS returns an
+/// empty configuration with zero test overrides (`P0-01` / `P1-02`).
 public struct TestHarnessConfig: Codable, Equatable, Sendable {
     public var frozenClockMs: UInt64?
     public var disableMotion: Bool
@@ -148,6 +169,8 @@ public struct TestHarnessConfig: Codable, Equatable, Sendable {
     public var locale: GlacierLocale?
     public var dynamicType: HpmDynamicTypeOverride?
     public var fixtureMode: Bool
+    public var apiBaseUrl: String?
+    public var simulatedLiveArmedForTests: Bool
 
     public init(
         frozenClockMs: UInt64? = nil,
@@ -158,7 +181,9 @@ public struct TestHarnessConfig: Codable, Equatable, Sendable {
         cvd: GlacierCvdMode? = nil,
         locale: GlacierLocale? = nil,
         dynamicType: HpmDynamicTypeOverride? = nil,
-        fixtureMode: Bool = false
+        fixtureMode: Bool = false,
+        apiBaseUrl: String? = nil,
+        simulatedLiveArmedForTests: Bool = false
     ) {
         self.frozenClockMs = frozenClockMs
         self.disableMotion = disableMotion
@@ -169,10 +194,30 @@ public struct TestHarnessConfig: Codable, Equatable, Sendable {
         self.locale = locale
         self.dynamicType = dynamicType
         self.fixtureMode = fixtureMode
+        self.apiBaseUrl = apiBaseUrl
+        #if DEBUG || HPM_ALLOW_TEST_HARNESS
+        self.simulatedLiveArmedForTests = simulatedLiveArmedForTests
+        #else
+        self.simulatedLiveArmedForTests = false
+        #endif
+    }
+
+    /// True ONLY in Debug / Test Harness builds where scenario switches and test hooks are compiled in.
+    public static var isTestHarnessEnabled: Bool {
+        #if DEBUG || HPM_ALLOW_TEST_HARNESS
+        return true
+        #else
+        return false
+        #endif
     }
 
     public static func fromEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> TestHarnessConfig {
         var config = TestHarnessConfig()
+        // Allow user-supplied local node URL in all builds (strictly self-hosted, ADR-001).
+        if let rawUrl = env["HPM_API_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines), !rawUrl.isEmpty {
+            config.apiBaseUrl = rawUrl
+        }
+        #if DEBUG || HPM_ALLOW_TEST_HARNESS
         if let rawClock = env["HPM_TEST_FROZEN_CLOCK_MS"], let parsed = UInt64(rawClock) {
             config.frozenClockMs = parsed
         }
@@ -223,6 +268,10 @@ public struct TestHarnessConfig: Codable, Equatable, Sendable {
         if let rawFixture = env["HPM_TEST_FIXTURE_MODE"] {
             config.fixtureMode = (rawFixture == "1" || rawFixture.lowercased() == "true")
         }
+        if let rawLiveArm = env["HPM_TEST_SIMULATED_LIVE_ARMED"] {
+            config.simulatedLiveArmedForTests = (rawLiveArm == "1" || rawLiveArm.lowercased() == "true")
+        }
+        #endif
         return config
     }
 
@@ -320,7 +369,7 @@ public enum SignGateState: Codable, Equatable, Hashable, Sendable {
         case .lockedHazard: return "Do not sign · Hazard"
         case .lockedExpired: return "Expired — Do not sign"
         case .lockedMissingDigest: return "Verify digest to arm"
-        case .lockedDemoMode: return "Fixture mode · Locked"
+        case .lockedDemoMode: return "Demo mode · Locked"
         case .armed: return "Hand off unsigned payload"
         }
     }
@@ -328,25 +377,25 @@ public enum SignGateState: Codable, Equatable, Hashable, Sendable {
     public var recoverySentence: String {
         switch self {
         case let .lockedOffline(reason):
-            return reason.isEmpty ? "Backend offline — nothing to sign. Start hpm serve or check eRPC." : reason
+            return reason.isEmpty ? "Backend offline — nothing to sign. Connect hpm serve or check eRPC." : reason
         case let .lockedHazard(reasons):
             return reasons.first ?? "Critical guard violation blocks approval. Inspect step in Score."
         case .lockedExpired:
             return "Simulation certificate expired. Re-simulate at the current block pin before signing."
         case let .lockedMissingDigest(reason):
-            return reason.isEmpty ? "Enter or paste the 6-hex approval digest and run fresh REVM simulation." : reason
+            return reason.isEmpty ? "Enter the 6-hex approval digest tail and run fresh REVM simulation." : reason
         case .lockedDemoMode:
-            return "Deterministic fixture mode is permanently read-only (HPM_TEST_FIXTURE_MODE=1)."
+            return "Demo mode is permanently read-only. Connect your local hpm serve node to prepare live transactions."
         case let .armed(_, digest, _, band):
             let tail = String(digest.replacingOccurrences(of: "0x", with: "").suffix(6)).lowercased()
             if band == .warning {
-                return "Certificate expiring soon. Verify digest \(tail) in your external wallet."
+                return "Certificate expiring soon. Verify wallet fields externally (plan digest \(tail))."
             }
-            return "Exports unsigned payload only (zero key custody). Verify digest \(tail) externally."
+            return "Exports unsigned payload only (zero key custody). Verify wallet fields externally."
         }
     }
 
-    /// Evaluates the single pure fail-closed predicate shared across Apple fixture/preview paths.
+    /// Evaluates the single pure fail-closed predicate shared across Apple fallback/preview paths.
     /// Live runs receive the authoritative state directly from `crates/hpm-app-core`.
     public static func evaluate(
         connectivity: HpmConnectivityState,
@@ -357,8 +406,21 @@ public enum SignGateState: Codable, Equatable, Hashable, Sendable {
         digestConfirmed: Bool,
         requiresDigestConfirmation: Bool,
         expiresAtUnixMs: UInt64?,
-        nowUnixMs: UInt64
+        nowUnixMs: UInt64,
+        operatingMode: OperatingMode? = nil,
+        sourceStale: Bool = false
     ) -> SignGateState {
+        let effectiveMode: OperatingMode = operatingMode ?? (isFixtureDemo ? .demoLocked : .live)
+        switch effectiveMode {
+        case .demoLocked:
+            return .lockedDemoMode
+        case .offlineUnconfigured:
+            return .lockedOffline(reason: "Node not configured — connect a local hpm serve node to simulate and export unsigned payloads.")
+        case .watchOnly:
+            return .lockedOffline(reason: "Watch-only mode is read-only. Connect a local hpm serve node to prepare unsigned transactions.")
+        case .live:
+            break
+        }
         if isFixtureDemo {
             return .lockedDemoMode
         }
@@ -367,6 +429,9 @@ public enum SignGateState: Codable, Equatable, Hashable, Sendable {
         }
         if !blockingHazards.isEmpty {
             return .lockedHazard(reasons: blockingHazards)
+        }
+        if sourceStale {
+            return .lockedMissingDigest(reason: "Strategy edited or block pin moved — run fresh local REVM simulation before signing.")
         }
         guard let executionId, !executionId.isEmpty,
               let approvalDigest, !approvalDigest.isEmpty,
@@ -492,6 +557,19 @@ public struct DualValuationDisplay: Codable, Equatable, Hashable, Sendable {
         self.routeNote = routeNote
     }
 
+    public static func unpriced(label: String, symbol: String = "USDC", note: String = "Connect a local hpm serve node to simulate.") -> DualValuationDisplay {
+        DualValuationDisplay(
+            label: label,
+            markUnits: 0,
+            realizableUnits: 0,
+            scale: 2,
+            symbol: symbol,
+            gapBps: 0,
+            availability: .unpriced,
+            routeNote: note
+        )
+    }
+
     /// True when exit spread is < 15% (1,500 bps), activating the broken-axis Gap Lens (SPEC-16 §5.3).
     public var needsGapLens: Bool {
         availability == .priced && gapBps > 0 && gapBps < 1_500
@@ -565,6 +643,9 @@ public struct ReviewSlice: Codable, Equatable, Sendable {
     public var cautionReasons: [String]
     public var hazards: [HazardDetail]
     public var signGate: SignGateState
+    public var exportAuthorization: ExportAuthorization
+    public var unsignedExecution: VerifiedUnsignedExecution?
+    public var reviewOrigin: ReviewOrigin
     public var approvalDigestFull: String
     public var approvalDigestHex6: String
     public var typedDigestTail: String
@@ -574,6 +655,10 @@ public struct ReviewSlice: Codable, Equatable, Sendable {
     public var certTotalDurationSecs: Int
     public var certRemainingSecs: Int
     public var ttlBand: TtlBand
+    public var hasActiveTtl: Bool
+    public var sourceStale: Bool
+    public var simulationError: String?
+    public var isFixtureData: Bool
     public var sealSequence: Int
     public var soloValuation: DualValuationDisplay
     public var jointValuation: DualValuationDisplay
@@ -605,8 +690,15 @@ public struct ReviewSlice: Codable, Equatable, Sendable {
         hazards.first(where: { $0.blocksApproval })
     }
 
+    /// Always returns the active valuation selected for the valuation card.
+    /// Note: The Export Dock MUST always bind to `soloValuation` (certified execution proceeds), never `jointValuation` (`P1-09`).
     public var activeValuation: DualValuationDisplay {
         showJointView ? jointValuation : soloValuation
+    }
+
+    public var cautionDigestInput: String {
+        get { typedDigestTail }
+        set { typedDigestTail = newValue }
     }
 }
 
@@ -710,6 +802,7 @@ public struct RailMapSlice: Codable, Equatable, Sendable {
     public var bundles: [RailMapBundle]
     public var selectedNodeId: String?
     public var chainFilter: String
+    public var isFixtureData: Bool
 
     public var selectedNode: RailMapNode? {
         nodes.first(where: { $0.id == selectedNodeId })
@@ -806,10 +899,15 @@ public struct StrataSlice: Codable, Equatable, Sendable {
     public var lookThroughExposureUnits: Int64
     public var baseCurrency: String
     public var hasIncompleteLeaf: Bool
+    public var isPartialTotal: Bool
+    public var isFixtureData: Bool
     public var nodes: [StrataPositionNode]
     public var expandedIds: Set<String>
     public var selectedNodeId: String?
     public var attribution: [AttributionRow]
+
+    /// Alias matching Rust `look_through_total_mark` while preserving `lookThroughExposureUnits`.
+    public var lookThroughTotalMark: Int64 { lookThroughExposureUnits }
 
     public var visibleNodes: [StrataPositionNode] {
         nodes.filter { node in
@@ -909,6 +1007,10 @@ public struct FleetSlice: Codable, Equatable, Sendable {
     public var rows: [FleetPositionRow]
     public var selectedRowId: String?
     public var silencedRowIds: Set<String>
+    public var silencedRowExpiries: [String: UInt64]
+    public var isPartialTotal: Bool
+    public var isFixtureData: Bool
+    public var lastObservedAtUnixMs: UInt64?
 
     public var inTransitUsdcDisplay: String {
         GlacierNumberFormatter.formatSignedScaled(inTransitUnits, scale: 2, symbol: baseCurrency)
@@ -937,6 +1039,44 @@ public struct FleetSlice: Codable, Equatable, Sendable {
 
     public var needsYouRows: [FleetPositionRow] {
         rows.filter { $0.needsAttention && !silencedRowIds.contains($0.id) }
+    }
+
+    /// Recomputes reconciled integer totals strictly from `rows` (`P1-10`).
+    /// Priced rows sum into `totalRealizableUnits`; all rows with mark valuation sum into `totalMarkUnits`;
+    /// any `.exitUnavailable` / `.unpriced` / `.incomplete` row sets `isPartialTotal = true`.
+    public mutating func recomputeTotalsFromRows() {
+        var sumMark: Int64 = 0
+        var sumRealizable: Int64 = 0
+        var sumDelta: Int64 = 0
+        var partial = false
+        var minHf: Int64 = 0
+
+        for row in rows {
+            sumMark &+= row.markUnits
+            sumDelta &+= row.delta24hUnits
+            if row.availability == .priced {
+                sumRealizable &+= row.realizableUnits
+            } else {
+                partial = true
+            }
+            if row.healthFactorBps > 0 {
+                if minHf == 0 || row.healthFactorBps < minHf {
+                    minHf = row.healthFactorBps
+                }
+            }
+        }
+        self.totalMarkUnits = sumMark
+        self.totalRealizableUnits = sumRealizable
+        self.totalDelta24hUnits = sumDelta
+        self.minHealthFactorBps = minHf
+        self.isPartialTotal = partial
+
+        let pricedMark = rows.filter { $0.availability == .priced }.reduce(Int64(0)) { $0 &+ $1.markUnits }
+        if pricedMark > 0 && pricedMark >= sumRealizable {
+            self.fleetGapBps = ((pricedMark - sumRealizable) * 10_000) / pricedMark
+        } else {
+            self.fleetGapBps = 0
+        }
     }
 }
 
@@ -975,6 +1115,10 @@ public struct HistoryPoint: Codable, Equatable, Hashable, Identifiable, Sendable
 
 public struct HistorySlice: Codable, Equatable, Sendable {
     public var queryAddress: String
+    public var completedAddress: String?
+    public var queryStatus: HistoryQueryStatus
+    public var addressValidationError: String?
+    public var isFixtureData: Bool
     public var windowLabel: String
     public var backfillCompleted: Int
     public var backfillTotal: Int
@@ -1154,6 +1298,7 @@ public struct SentinelThreatEvent: Codable, Equatable, Hashable, Identifiable, S
     public let callFrames: [CallFrameNode]
     public let acknowledged: Bool
     public let silenced: Bool
+    public let resolved: Bool
     public let isAutonomousUnwind: Bool
     public let plainVerdict: String
     public let atRiskDisplay: String
@@ -1181,6 +1326,7 @@ public struct SentinelThreatEvent: Codable, Equatable, Hashable, Identifiable, S
         callFrames: [CallFrameNode],
         acknowledged: Bool,
         silenced: Bool,
+        resolved: Bool = false,
         isAutonomousUnwind: Bool,
         plainVerdict: String = "",
         atRiskDisplay: String = "",
@@ -1207,11 +1353,12 @@ public struct SentinelThreatEvent: Codable, Equatable, Hashable, Identifiable, S
         self.callFrames = callFrames
         self.acknowledged = acknowledged
         self.silenced = silenced
+        self.resolved = resolved
         self.isAutonomousUnwind = isAutonomousUnwind
         self.plainVerdict = plainVerdict.isEmpty
             ? (isAutonomousUnwind ? "Guardian handled this exit automatically." : "Funds remain in the pool — review and export an unsigned exit.")
             : plainVerdict
-        self.atRiskDisplay = atRiskDisplay.isEmpty ? "7,100.00 USDC at risk" : atRiskDisplay
+        self.atRiskDisplay = atRiskDisplay.isEmpty ? "Exposure unpriced" : atRiskDisplay
         self.whoMustAct = whoMustAct ?? (isAutonomousUnwind ? .guardianInFlight : .userActionRequired)
         self.outcomeLabel = outcomeLabel
         self.positionId = positionId
@@ -1224,16 +1371,36 @@ public struct SentinelSlice: Codable, Equatable, Sendable {
     public var selectedThreatId: String?
     public var griefingBudgetUsedBps: Int
     public var griefingBudgetCapBps: Int
-    public var pausedPolicies: [String: UInt64] // policyId -> resumeAfterUnixMs (1 pos x 1h disarm-only pause!)
+    public var pausedPolicies: [String: UInt64] // confirmed pause deadlines (policyId -> resumeAfterUnixMs)
+    public var pauseStates: [String: PolicyPauseState]
     public var pipelineHeartbeat: PipelineHeartbeat
+    public var lastHeartbeatUnixMs: UInt64?
     public var overnightSummary: OvernightSummary?
+    public var isFixtureData: Bool
 
     public var highestSeverity: UInt8 {
-        threats.filter { !$0.silenced }.map(\.severity).max() ?? 0
+        threats.filter { !$0.silenced && !$0.resolved }.map(\.severity).max() ?? 0
+    }
+
+    public var unresolvedCount: Int {
+        threats.filter { !$0.resolved && !$0.silenced }.count
     }
 
     public var selectedThreat: SentinelThreatEvent? {
         threats.first(where: { $0.id == selectedThreatId }) ?? threats.first
+    }
+
+    public func pauseState(for policyId: String, nowUnixMs: UInt64) -> PolicyPauseState {
+        if let state = pauseStates[policyId] {
+            if case let .pausedConfirmed(until) = state, nowUnixMs >= until {
+                return .active
+            }
+            return state
+        }
+        if let until = pausedPolicies[policyId], nowUnixMs < until {
+            return .pausedConfirmed(untilUnixMs: until)
+        }
+        return .active
     }
 }
 
@@ -1269,12 +1436,15 @@ public struct BridgeSagaRecord: Codable, Equatable, Hashable, Identifiable, Send
     public var phase: SagaPhase
     public var currentConfirmations: Int
     public var targetConfirmations: Int
+    public var dstChainId: UInt64
     public var dstChainLabel: String
     public var dstBlockNumber: UInt64
     public var dstBlockHashShort: String
+    public var startedAtUnixMs: UInt64
     public var etaP50Secs: Int
     public var etaP95Secs: Int
     public var deliveredAmountDisplay: String
+    public var actualDeliveredAmountRaw: String?
     public var wave1ResimCompleted: Bool
     public var wave1DriftBps: Int64
     public var reorgNotice: String?
@@ -1283,11 +1453,20 @@ public struct BridgeSagaRecord: Codable, Equatable, Hashable, Identifiable, Send
     public var opStackPhase: OpStackWithdrawalPhase?
     public var dayRingCurrentDay: Int?
     public var dayRingTotalDays: Int?
+
+    /// Privacy-safe route label omitting monetary amounts when privacy redaction is enabled (`P1-12`).
+    public func displayRouteLabel(redacted: Bool) -> String {
+        if redacted {
+            return "\(compactRoute) · ••••"
+        }
+        return routeLabel
+    }
 }
 
 public struct SagaSlice: Codable, Equatable, Sendable {
     public var activeSagas: [BridgeSagaRecord]
     public var selectedSagaId: String?
+    public var isFixtureData: Bool
 
     public var selectedSaga: BridgeSagaRecord? {
         activeSagas.first(where: { $0.id == selectedSagaId }) ?? activeSagas.first
@@ -1336,12 +1515,17 @@ public enum ExternalWalletTarget: String, CaseIterable, Codable, Hashable, Ident
         }
     }
 
+    /// Builds a deep link ONLY when a non-empty, non-placeholder WalletConnect URI is present (`P0-09`).
     public func buildDeepLinkURL(wcUri: String, intentId: String) -> URL? {
         guard let scheme = urlScheme else { return nil }
-        let encoded = wcUri.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? wcUri
+        let trimmed = wcUri.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.hasPrefix("wc:"), !trimmed.contains("00000000000000000000000000000000") else {
+            return nil
+        }
+        let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
         switch self {
         case .walletConnectV2:
-            return URL(string: wcUri)
+            return URL(string: trimmed)
         default:
             return URL(string: "\(scheme)://wc?uri=\(encoded)&return=hpm://sign-return?intent=\(intentId)")
         }
@@ -1367,6 +1551,47 @@ public enum SigningIntentStatus: String, Codable, Hashable, Sendable {
     case includedConfirmed = "Final Sealed"
     case expiredLocked = "Expired — Do not sign"
     case droppedNonceConsumed = "Nonce Consumed Elsewhere"
+
+    /// Exact fail-closed retry guard matching ALL 10 blocking states in Rust `SigningIntentStatus::blocks_retry()` (`P0-08`).
+    public var blocksRetry: Bool {
+        switch self {
+        case .preflightCertified,
+             .journaledExported,
+             .inExternalWallet,
+             .signatureObserved,
+             .collectingSignatures,
+             .thresholdMet,
+             .reconcilingOnChain,
+             .outcomeUnknownPendingRpc,
+             .broadcastStuckInMempool,
+             .broadcastTracked:
+            return true
+        case .walletRejectedClean,
+             .shelfLifeExpired,
+             .supersededAtNonce,
+             .rejectedOnChain,
+             .nonceConsumedByExternalTx,
+             .includedConfirmed,
+             .expiredLocked,
+             .droppedNonceConsumed:
+            return false
+        }
+    }
+
+    public var isTerminal: Bool {
+        switch self {
+        case .includedConfirmed,
+             .supersededAtNonce,
+             .rejectedOnChain,
+             .nonceConsumedByExternalTx,
+             .droppedNonceConsumed,
+             .expiredLocked,
+             .shelfLifeExpired:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 /// Durable unsigned signing intent journal record (NAT-004 — zero private keys, zero double-broadcast!).
@@ -1374,6 +1599,7 @@ public struct SigningIntentRecord: Codable, Equatable, Hashable, Identifiable, S
     public let id: String
     public let runId: String
     public let executionId: String
+    public let approvalDigestFull: String
     public let approvalDigestHex6: String
     public let chainId: UInt64
     public let chainLabel: String
@@ -1385,6 +1611,7 @@ public struct SigningIntentRecord: Codable, Equatable, Hashable, Identifiable, S
     public let expiresAtUnixMs: UInt64
     public var targetWallet: ExternalWalletTarget
     public var status: SigningIntentStatus
+    public var journalCommitted: Bool
     public var observedTxHashShort: String?
     public var note: String
     public var wcUri: String
@@ -1395,17 +1622,78 @@ public struct SigningIntentRecord: Codable, Equatable, Hashable, Identifiable, S
     public var signers: [SignerSignatureChip]
     public var coSignerBrief: CoSignerBrief?
     public var walletVerification: WalletVerificationView
+
+    public var canRetry: Bool {
+        status == .walletRejectedClean
+    }
+
+    public var canReplace: Bool {
+        switch status {
+        case .collectingSignatures, .thresholdMet, .shelfLifeExpired, .broadcastStuckInMempool:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var canDismiss: Bool {
+        !status.blocksRetry
+    }
+
+    public var retryBlockReason: String? {
+        guard !canRetry else { return nil }
+        switch status {
+        case .preflightCertified, .journaledExported:
+            return "Intent is committing to durable journal — wait for confirmation."
+        case .inExternalWallet, .reconcilingOnChain, .outcomeUnknownPendingRpc:
+            return "Check transaction status via local eRPC to prove nonce #\(nonce) is strictly unused before retrying."
+        case .collectingSignatures, .thresholdMet, .signatureObserved:
+            return "Safe multi-sig intent at fixed nonce #\(nonce) is active. Replace at same nonce or complete threshold."
+        case .broadcastStuckInMempool, .broadcastTracked:
+            return "Transaction is already in mempool or broadcast at nonce #\(nonce) — double-broadcast blocked."
+        case .includedConfirmed:
+            return "Transaction is already confirmed on-chain."
+        case .nonceConsumedByExternalTx, .droppedNonceConsumed:
+            return "Nonce #\(nonce) was consumed by a different transaction — re-simulate at a fresh nonce."
+        case .expiredLocked, .shelfLifeExpired:
+            return "Certificate or SafeTx shelf life expired — run a fresh local REVM simulation."
+        case .supersededAtNonce:
+            return "Superseded at nonce #\(nonce) — draft a replacement via fresh simulation."
+        case .rejectedOnChain:
+            return "Rejected on-chain — inspect revert reason and re-simulate."
+        case .walletRejectedClean:
+            return nil
+        }
+    }
 }
 
-/// HPM-LINK/1 pairing session for Linux/Windows GPUI <-> Apple continuity (NAT-009).
+/// HPM-LINK/1 pairing session for Linux/Windows GPUI <-> Apple continuity (NAT-009, P0-09).
 public struct HpmLinkPairingState: Codable, Equatable, Sendable {
     public var isPaired: Bool
     public var peerDeviceName: String
     public var transportLabel: String // e.g. "_hpm-link._tcp.local (Noise XX LAN)"
-    public var sasCodeHex6: String    // 6-char BLAKE3 visual SAS
+    public var localPubkeyHex: String
+    public var remotePubkeyHex: String?
+    public var pairingNonceHex: String?
+    public var sasCodeHex6: String    // 6-char visual SAS derived ONLY after real peer key registration!
     public var sasConfirmed: Bool
     public var qrPairingPayload: String
     public var lastErrorCode: String?
+
+    public static func unpaired() -> HpmLinkPairingState {
+        HpmLinkPairingState(
+            isPaired: false,
+            peerDeviceName: "",
+            transportLabel: "_hpm-link._tcp.local · Noise XX LAN",
+            localPubkeyHex: PairingQrPayload.randomHexBytes(count: 32),
+            remotePubkeyHex: nil,
+            pairingNonceHex: nil,
+            sasCodeHex6: "",
+            sasConfirmed: false,
+            qrPairingPayload: "",
+            lastErrorCode: nil
+        )
+    }
 }
 
 public struct SigningHandoffSlice: Codable, Equatable, Sendable {
@@ -1415,12 +1703,18 @@ public struct SigningHandoffSlice: Codable, Equatable, Sendable {
     public var journalHistory: [SigningIntentRecord]
     public var hpmLink: HpmLinkPairingState
     public var liveActivityActive: Bool
+    public var pendingRecoveryCount: Int
+    public var journalError: String?
 }
 
 // MARK: - 10. ShellSlice
 
 public struct ShellSlice: Codable, Equatable, Sendable {
     public var selectedRoute: HpmRoute
+    public var operatingMode: OperatingMode
+    public var apiBaseUrl: String?
+    public var sessionTokenConfigured: Bool
+    public var watchOnlyAddress: String?
     public var connectivity: HpmConnectivityState
     public var pinnedChainLabel: String
     public var pinnedBlock: UInt64
@@ -1430,6 +1724,8 @@ public struct ShellSlice: Codable, Equatable, Sendable {
     public var themeMode: HpmThemeMode
     public var contrastMode: GlacierContrastMode
     public var cvdMode: GlacierCvdMode
+    public var contrastOverride: GlacierContrastMode?
+    public var cvdOverride: GlacierCvdMode?
     public var locale: GlacierLocale
     public var dynamicTypeOverride: HpmDynamicTypeOverride
     public var baseCurrency: String
@@ -1438,7 +1734,9 @@ public struct ShellSlice: Codable, Equatable, Sendable {
     public var isFixtureDemoMode: Bool
     public var activeGlowWinner: GlacierGlowClaimant?
     public var nowUnixMs: UInt64
+    public var clockAnchorServerMs: UInt64?
     public var lastToastMessage: String?
+    public var handoffMismatchBanner: String?
     public var unreadSentinelCount: Int
     public var pairedCompanionLabel: String?
     public var onboardingStage: OnboardingStage

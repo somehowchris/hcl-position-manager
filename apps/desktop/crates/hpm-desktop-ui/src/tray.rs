@@ -107,8 +107,18 @@ impl TrayStatusModel {
         can_handoff_to_phone: bool,
         snapshot_pin_line: impl Into<String>,
     ) -> Self {
-        let sentinel_summary = sentinel_summary.into();
-        let active_saga_summary = active_saga_summary.into();
+        let raw_sentinel = sentinel_summary.into();
+        let raw_saga = active_saga_summary.into();
+        let sentinel_summary = if privacy_redacted {
+            redact_monetary_tokens(&raw_sentinel)
+        } else {
+            raw_sentinel
+        };
+        let active_saga_summary = if privacy_redacted {
+            redact_monetary_tokens(&raw_saga)
+        } else {
+            raw_saga
+        };
         let net_realizable_display = if privacy_redacted {
             "••••".to_owned()
         } else {
@@ -132,4 +142,33 @@ impl TrayStatusModel {
             snapshot_pin_line,
         }
     }
+}
+
+/// Redacts currency/token quantities (e.g. `$42,630.50`, `6,078.17 USDC`, `12.5 ETH`) in
+/// prose summaries when [`hpm_app_core::PrivacyMode::Redacted`] is active (`P1-12`).
+#[must_use]
+pub fn redact_monetary_tokens(raw: &str) -> String {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut idx = 0_usize;
+    while let Some(&tok) = tokens.get(idx) {
+        let next_is_unit = tokens.get(idx + 1).is_some_and(|n| {
+            let trimmed = n.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            matches!(
+                trimmed,
+                "USDC" | "USDT" | "DAI" | "ETH" | "WETH" | "cbBTC" | "WBTC" | "USD"
+            )
+        });
+        let looks_like_currency = tok.starts_with('$')
+            || tok.starts_with("-$")
+            || tok.starts_with("\u{2212}$")
+            || (next_is_unit && tok.chars().any(|c| c.is_ascii_digit()));
+        if looks_like_currency {
+            out.push("••••".to_owned());
+        } else {
+            out.push(tok.to_owned());
+        }
+        idx += 1;
+    }
+    out.join(" ")
 }

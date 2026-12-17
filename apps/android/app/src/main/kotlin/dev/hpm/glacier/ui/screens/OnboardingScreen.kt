@@ -10,7 +10,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import dev.hpm.glacier.bridge.EvmFormatValidator
 import dev.hpm.glacier.bridge.OnboardingStage
 import dev.hpm.glacier.design.GlacierBrandMark
 import dev.hpm.glacier.design.GlacierStatusGlyph
@@ -45,37 +49,41 @@ import dev.hpm.glacier.design.glacierTestTag
 import dev.hpm.glacier.link.HpmLinkNsdDiscovery
 
 /**
- * First-Run `<60s` Onboarding Screen (`Fable 5.2 Sample 5 P0`, `SPEC-17 §5.1`).
+ * First-Run & Offline Recovery Screen (`P0-01`, `SPEC-17 §5.1`).
  *
- * Replaces any cold `HPM-API-OFFLINE` dead-end wall with four calm, zero-custody entry paths:
- * 1. **Demo portfolio** (instant offline fixture exploration, zero setup)
- * 2. **Watch-only address** (arbitrary public EVM address via RPC-only analytics, `ADR-010`)
- * 3. **Local LAN NSD discovery** (`_hpm-link._tcp.` self-hosted `hpm-api` / desktop auto-check)
- * 4. **Single-QR pairing** (opens `HPM-LINK/1` authenticated QR handoff sheet)
+ * Default production startup when no backend is configured lands cleanly here in
+ * `OperatingMode.OFFLINE_UNCONFIGURED` (zero silent fallback into signing-enabled fixtures!):
+ * 1. **Connect local `hpm serve`** (`http://127.0.0.1:8787` or self-hosted LAN URL -> Live mode)
+ * 2. **Explore Read-Only Demo** (`OperatingMode.DEMO_LOCKED` — signing permanently locked)
+ * 3. **Watch-only public EVM address** (strict `0x` + 40-hex validation, `ADR-010`, read-only)
+ * 4. **Local LAN NSD discovery & `HPM-LINK/1` QR pairing**
  */
 @Composable
 fun OnboardingScreen(
     stage: OnboardingStage,
+    statusBanner: String? = null,
+    onConnectLiveBackend: (apiBaseUrl: String) -> Unit,
     onEnterDemoPortfolio: () -> Unit,
     onWatchOnlyAddress: (String) -> Unit,
     onStageChange: (OnboardingStage) -> Unit,
     onOpenQrPairing: () -> Unit,
-    onPeerDiscovered: (name: String, host: String, port: Int, sas6: String) -> Unit,
 ) {
     val colors = LocalGlacierColors.current
     val type = LocalGlacierType.current
     val spacing = LocalGlacierSpacing.current
     val context = LocalContext.current
 
+    var backendUrlInput by remember { mutableStateOf("http://127.0.0.1:8787") }
+    var backendUrlError by remember { mutableStateOf<String?>(null) }
     var addressInput by remember { mutableStateOf("") }
+    var addressError by remember { mutableStateOf<String?>(null) }
     var nsdStatus by remember { mutableStateOf<String?>(null) }
 
     val discovery = remember(context) {
         HpmLinkNsdDiscovery(
             context = context,
-            onPeerResolved = { name, host, port, sas ->
-                onPeerDiscovered(name, host, port, sas)
-                nsdStatus = "Found $name ($host:$port). Confirm 6-char SAS $sas to pair."
+            onPeerLocated = { name, host, port ->
+                nsdStatus = "Located LAN workstation $name ($host:$port). Open QR pairing to derive BLAKE3 SAS."
             },
             onError = { err ->
                 nsdStatus = err
@@ -92,18 +100,20 @@ fun OnboardingScreen(
             .fillMaxSize()
             .background(colors.canvas)
             .verticalScroll(rememberScrollState())
-            .glacierTestTag("hpm.onboarding.screen", "Glacier Ledger first-run onboarding"),
+            .navigationBarsPadding()
+            .imePadding()
+            .glacierTestTag("hpm.onboarding.screen", "Glacier Ledger setup and connection"),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         if (colors.isDark) {
             HorizontalDivider(thickness = 1.dp, color = colors.glacier)
         }
 
-        // Calm dark glacierField welcome header + terrain_at_dusk.webp horizon (auto-omitted under HC/CVD+)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.glacierField)
+                .statusBarsPadding()
                 .padding(horizontal = spacing.lg, vertical = spacing.xl),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(spacing.sm),
@@ -133,46 +143,117 @@ fun OnboardingScreen(
                 .padding(horizontal = spacing.md, vertical = spacing.lg),
             verticalArrangement = Arrangement.spacedBy(spacing.md),
         ) {
-            // Path 1: Instant Demo Portfolio (< 2 seconds)
-            Button(
-                onClick = onEnterDemoPortfolio,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.action,
-                    contentColor = colors.onAction,
-                ),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .glacierMinTouchTarget(minHeight = 52.dp)
-                    .glacierTestTag("hpm.onboarding.demo-btn", "Explore demo portfolio"),
-            ) {
-                Text("Explore demo portfolio", style = type.bodyMediumWeight)
+            if (!statusBanner.isNullOrBlank()) {
+                Text(
+                    text = statusBanner,
+                    style = type.label,
+                    color = colors.saffronInk,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.saffronWash, RoundedCornerShape(8.dp))
+                        .border(1.dp, colors.saffronInk, RoundedCornerShape(8.dp))
+                        .padding(12.dp),
+                )
             }
-            Text(
-                text = "Starts immediately offline with simulated positions, exit-gap ruler, and bridge tracker.",
-                style = type.axisTick,
-                color = colors.ink3,
-            )
+
+            // Path 1: Connect self-hosted live hpm serve backend (P0-01)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Connect local hpm serve", style = type.title, color = colors.ink)
+                Text(
+                    text = "Point Glacier at your own self-hosted hpm serve / eRPC instance to run local REVM simulations and export unsigned payloads.",
+                    style = type.body,
+                    color = colors.ink2,
+                )
+                OutlinedTextField(
+                    value = backendUrlInput,
+                    onValueChange = {
+                        backendUrlInput = it
+                        backendUrlError = null
+                    },
+                    label = { Text("Self-hosted hpm serve URL") },
+                    textStyle = type.code,
+                    singleLine = true,
+                    isError = backendUrlError != null,
+                    supportingText = backendUrlError?.let { err -> { Text(err, color = colors.emberInk) } },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .glacierTestTag("hpm.onboarding.backend-url-input", "Self-hosted hpm serve URL"),
+                )
+                Button(
+                    onClick = {
+                        val trimmed = backendUrlInput.trim()
+                        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+                            backendUrlError = "Enter a valid http:// or https:// URL (e.g. http://127.0.0.1:8787)."
+                        } else {
+                            backendUrlError = null
+                            onConnectLiveBackend(trimmed)
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.action,
+                        contentColor = colors.onAction,
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .glacierMinTouchTarget(minHeight = 52.dp)
+                        .glacierTestTag("hpm.onboarding.connect-live-btn", "Connect local hpm serve"),
+                ) {
+                    Text("Connect local hpm serve", style = type.bodyMediumWeight)
+                }
+            }
 
             HorizontalDivider(color = colors.lineHair)
 
-            // Path 2: Watch-only public EVM address (ADR-010, zero keys)
+            // Path 2: Explicit Read-Only Demo (P0-01 — signing permanently locked!)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = onEnterDemoPortfolio,
+                    border = BorderStroke(1.dp, colors.lineControl),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .glacierMinTouchTarget(minHeight = 50.dp)
+                        .glacierTestTag("hpm.onboarding.demo-btn", "Explore Read-Only Demo"),
+                ) {
+                    Text("Explore Read-Only Demo", style = type.bodyMediumWeight, color = colors.ink)
+                }
+                Text(
+                    text = "Browse simulated positions, exit-gap ruler, and bridge tracker offline. Signing and export stay permanently locked.",
+                    style = type.axisTick,
+                    color = colors.ink3,
+                )
+            }
+
+            HorizontalDivider(color = colors.lineHair)
+
+            // Path 3: Watch-only public EVM address (ADR-010, strict 0x + 40-hex validation)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Watch a public address", style = type.title, color = colors.ink)
                 OutlinedTextField(
                     value = addressInput,
-                    onValueChange = { addressInput = it },
-                    label = { Text("Public EVM address or ENS label (read-only)") },
+                    onValueChange = {
+                        addressInput = it
+                        addressError = null
+                    },
+                    label = { Text("Public EVM address (0x + 40 hex, read-only)") },
                     textStyle = type.hash,
                     singleLine = true,
+                    isError = addressError != null,
+                    supportingText = addressError?.let { err -> { Text(err, color = colors.emberInk) } },
                     modifier = Modifier
                         .fillMaxWidth()
                         .glacierTestTag("hpm.onboarding.watch-input", "Watch-only public address"),
                 )
                 OutlinedButton(
                     onClick = {
-                        val candidate = addressInput.trim().ifEmpty { "0x7c4e\u2026b4f2" }
-                        onWatchOnlyAddress(candidate)
+                        val candidate = addressInput.trim()
+                        if (!EvmFormatValidator.isValidAddress(candidate)) {
+                            addressError = "Enter a valid 42-character 0x EVM address."
+                        } else {
+                            addressError = null
+                            onWatchOnlyAddress(candidate)
+                        }
                     },
                     border = BorderStroke(1.dp, colors.lineControl),
                     modifier = Modifier
@@ -186,7 +267,7 @@ fun OnboardingScreen(
 
             HorizontalDivider(color = colors.lineHair)
 
-            // Path 3: Local LAN NSD discovery (_hpm-link._tcp.)
+            // Path 4: Local LAN NSD discovery & HPM-LINK/1 QR pairing
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val scanning = stage == OnboardingStage.DISCOVERING_LOCAL_NODE
                 Row(
@@ -194,13 +275,13 @@ fun OnboardingScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Connect self-hosted node", style = type.title, color = colors.ink)
+                    Text("Pair with Glacier Desktop", style = type.title, color = colors.ink)
                     if (scanning) {
                         GlacierStatusGlyphView(glyph = GlacierStatusGlyph.LIVE, size = 16.dp)
                     }
                 }
                 Text(
-                    text = "Scan your local network for hpm serve or a running Glacier Desktop workstation (_hpm-link._tcp.).",
+                    text = "Scan local LAN (_hpm-link._tcp.) or scan a canonical HPM-LINK/1 pairing QR with 6-character BLAKE3 SAS verification.",
                     style = type.body,
                     color = colors.ink2,
                 )
@@ -223,10 +304,20 @@ fun OnboardingScreen(
                         .glacierTestTag("hpm.onboarding.nsd-btn", "Discover local node on LAN"),
                 ) {
                     Text(
-                        text = if (scanning) "Stop LAN discovery" else "Find local node (NSD)",
+                        text = if (scanning) "Stop LAN discovery" else "Find local workstation (NSD)",
                         style = type.label,
                         color = if (scanning) colors.signalInk else colors.ink,
                     )
+                }
+                OutlinedButton(
+                    onClick = onOpenQrPairing,
+                    border = BorderStroke(1.dp, colors.lineControl),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .glacierMinTouchTarget()
+                        .glacierTestTag("hpm.onboarding.qr-btn", "Pair with single QR code"),
+                ) {
+                    Text("Pair with HPM-LINK/1 QR", style = type.label, color = colors.ink)
                 }
                 nsdStatus?.let { msg ->
                     Text(
@@ -239,28 +330,6 @@ fun OnboardingScreen(
                             .border(1.dp, colors.signalInk, RoundedCornerShape(6.dp))
                             .padding(10.dp),
                     )
-                }
-            }
-
-            HorizontalDivider(color = colors.lineHair)
-
-            // Path 4: Single-QR phone pairing (HPM-LINK/1)
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Pair with Desktop QR", style = type.title, color = colors.ink)
-                Text(
-                    text = "Scan or paste one HPM-LINK/1 QR code with 6-character SAS verification.",
-                    style = type.body,
-                    color = colors.ink2,
-                )
-                OutlinedButton(
-                    onClick = onOpenQrPairing,
-                    border = BorderStroke(1.dp, colors.lineControl),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .glacierMinTouchTarget()
-                        .glacierTestTag("hpm.onboarding.qr-btn", "Pair with single QR code"),
-                ) {
-                    Text("Pair with single QR", style = type.label, color = colors.ink)
                 }
             }
 

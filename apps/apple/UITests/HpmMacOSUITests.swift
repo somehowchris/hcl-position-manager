@@ -16,7 +16,8 @@ final class HpmMacOSUITests: XCTestCase {
         contrast: String = "standard",
         cvd: String = "off",
         locale: String = "en-US",
-        fixtureMode: String = "1"
+        fixtureMode: String = "1",
+        simulatedLiveArmed: String = "0"
     ) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment = [
@@ -29,9 +30,24 @@ final class HpmMacOSUITests: XCTestCase {
             "HPM_TEST_LOCALE": locale,
             "HPM_TEST_DYNAMIC_TYPE": "default",
             "HPM_TEST_FIXTURE_MODE": fixtureMode,
+            "HPM_TEST_SIMULATED_LIVE_ARMED": simulatedLiveArmed,
         ]
         app.launch()
         return app
+    }
+
+    func testUnconfiguredProductionLaunchPresentsOnboardingAndLocksExportGate() {
+        let app = launchMacApp(theme: "light", fixtureMode: "0", simulatedLiveArmed: "0")
+        XCTAssertTrue(app.descendants(matching: .any)["hpm.onboarding.sheet"].waitForExistence(timeout: 6))
+
+        let skipBtn = app.buttons["Skip"].firstMatch
+        if skipBtn.waitForExistence(timeout: 3) {
+            skipBtn.tap()
+        }
+
+        let cta = app.buttons["hpm.review.export-cta"].firstMatch
+        XCTAssertTrue(cta.waitForExistence(timeout: 5))
+        XCTAssertFalse(cta.isEnabled, "OfflineUnconfigured launch MUST keep SignGateButton locked")
     }
 
     func testLightBaselineSplitViewAndLockedFixtureSignGate() {

@@ -59,6 +59,56 @@ enum class CustodyMode(val label: String) {
 }
 
 /**
+ * Authoritative operational provenance mode owned exclusively by core (`P0-01`).
+ *
+ * Only [LIVE] can ever unlock outbound signing, unsigned transaction export, QR signing,
+ * or external wallet launch. [OFFLINE_UNCONFIGURED], [WATCH_ONLY], and [DEMO_LOCKED]
+ * fail closed unconditionally.
+ */
+@Serializable
+enum class OperatingMode(val label: String) {
+    @SerialName("live") LIVE("Live"),
+    @SerialName("offline_unconfigured") OFFLINE_UNCONFIGURED("Not connected"),
+    @SerialName("watch_only") WATCH_ONLY("Watch-only"),
+    @SerialName("demo_locked") DEMO_LOCKED("Demo (read-only)");
+
+    val allowsLiveSigning: Boolean
+        get() = this == LIVE
+
+    val lockReason: String?
+        get() = when (this) {
+            LIVE -> null
+            OFFLINE_UNCONFIGURED -> "No live hpm serve backend connected \u2014 signing and export are locked."
+            WATCH_ONLY -> "Watch-only address mode \u2014 read-only; signing is locked."
+            DEMO_LOCKED -> "Offline demo mode \u2014 signing and transaction export are permanently locked."
+        }
+}
+
+/** Strict EVM address & 32-byte hash syntax validators (zero hardcoded benchmark addresses). */
+object EvmFormatValidator {
+    fun isValidAddress(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("0x") && !trimmed.startsWith("0X")) return false
+        val body = trimmed.substring(2)
+        if (body.length != 40) return false
+        return body.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+    }
+
+    fun isValidB256Hex(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("0x") && !trimmed.startsWith("0X")) return false
+        val body = trimmed.substring(2)
+        if (body.length != 64) return false
+        return body.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+    }
+
+    fun abbreviateHex(raw: String): String {
+        val clean = raw.trim()
+        return if (clean.length <= 14) clean else "${clean.take(6)}\u2026${clean.takeLast(6)}"
+    }
+}
+
+/**
  * First-run `<60s` onboarding stage aligned 1:1 with `hpm_app_core::model::OnboardingStage`.
  * Eliminates cold `HPM-API-OFFLINE` dead ends on initial launch.
  */
@@ -111,7 +161,7 @@ enum class PrivacyMode {
 enum class ConnectivityState {
     @SerialName("online") ONLINE,
     @SerialName("degraded") DEGRADED,
-    @SerialName("offline_503") OFFLINE_503,
+    @SerialName("offline503") OFFLINE_503,
 }
 
 @Serializable
@@ -283,6 +333,7 @@ object SignGateEvaluator {
         nowUnixMs: Long,
         requiresDigestEntry: Boolean = false,
         digestVerified: Boolean = false,
+        operatingMode: OperatingMode = if (isDemoLocked) OperatingMode.DEMO_LOCKED else OperatingMode.LIVE,
     ): SignGateState {
         if (hasBlockingHazard) {
             return SignGateState.BlockedByHazard(
@@ -293,8 +344,11 @@ object SignGateEvaluator {
         if (connectivity == ConnectivityState.OFFLINE_503) {
             return SignGateState.StaleBlockPin(pinAgeSeconds = pinAgeSeconds, offline = true)
         }
-        if (isDemoLocked) {
-            return SignGateState.MissingCertificate(demoMode = true)
+        if (isDemoLocked || !operatingMode.allowsLiveSigning) {
+            return SignGateState.MissingCertificate(
+                demoMode = isDemoLocked || operatingMode == OperatingMode.DEMO_LOCKED,
+                detail = operatingMode.lockReason ?: "Demo preview \u2014 export permanently locked.",
+            )
         }
         if (isSimulating) {
             return SignGateState.SimulationPending()
@@ -329,6 +383,224 @@ object SignGateEvaluator {
     }
 }
 
+/**
+ * Single authoritative export/signing authorization governing Copy, Download, QR,
+ * and External Wallet Launch identically (`P0-02`, `P1-05`).
+ */
+@Serializable
+data class ExportAuthorization(
+    @SerialName("can_export_unsigned_json") val canExportUnsignedJson: Boolean = false,
+    @SerialName("can_launch_wallet") val canLaunchWallet: Boolean = false,
+    @SerialName("can_display_qr") val canDisplayQr: Boolean = false,
+    @SerialName("requires_caution_confirmation") val requiresCautionConfirmation: Boolean = false,
+    @SerialName("caution_confirmed") val cautionConfirmed: Boolean = false,
+    @SerialName("lock_reason") val lockReason: String? = "No verified simulation certificate.",
+)
+
+/**
+ * Typed workflow origin proving which workflow owns the active Review Desk plan (`P0-06`).
+ */
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+@JsonClassDiscriminator("origin")
+sealed interface ReviewOrigin {
+    @Serializable
+    @SerialName("strategy")
+    data class Strategy(
+        @SerialName("file_path") val filePath: String = "positions/rebalance.hcl",
+        @SerialName("source_blake3_hex") val sourceBlake3Hex: String = "",
+    ) : ReviewOrigin
+
+    @Serializable
+    @SerialName("sentinel_exit")
+    data class SentinelExit(
+        @SerialName("event_id") val eventId: String,
+        @SerialName("policy_id") val policyId: String,
+        @SerialName("chain_id") val chainId: Long,
+    ) : ReviewOrigin
+
+    @Serializable
+    @SerialName("saga_wave1")
+    data class SagaWave1(
+        @SerialName("saga_id") val sagaId: String,
+        @SerialName("dst_chain_id") val dstChainId: Long,
+        @SerialName("dst_block_hash") val dstBlockHash: String,
+        @SerialName("actual_delivered_amount_raw") val actualDeliveredAmountRaw: String,
+    ) : ReviewOrigin
+
+    @Serializable
+    @SerialName("op_stack_step")
+    data class OpStackStep(
+        @SerialName("saga_id") val sagaId: String,
+        val phase: OpStackWithdrawalPhase,
+        @SerialName("chain_id") val chainId: Long,
+    ) : ReviewOrigin
+}
+
+/**
+ * Single immutable verified unsigned execution artifact (`P0-03`, `INV-CLI-06`).
+ * Strictly zero private keys or custody inputs.
+ */
+@Serializable
+data class VerifiedUnsignedExecution(
+    @SerialName("execution_id") val executionId: String,
+    @SerialName("approval_digest") val approvalDigest: String,
+    @SerialName("plan_id") val planId: String,
+    @SerialName("chain_id") val chainId: Long,
+    val holder: String,
+    val submitter: String,
+    val to: String,
+    val nonce: Long,
+    @SerialName("value_wei") val valueWei: String,
+    @SerialName("value_display") val valueDisplay: String,
+    @SerialName("gas_ceiling") val gasCeiling: Long,
+    @SerialName("max_fee_ceiling_wei") val maxFeeCeilingWei: String,
+    @SerialName("calldata_keccak") val calldataKeccak: String,
+    @SerialName("method_label") val methodLabel: String,
+    @SerialName("operation_label") val operationLabel: String,
+    @SerialName("safe_tx_hash") val safeTxHash: String? = null,
+    @SerialName("eip712_domain_hash") val eip712DomainHash: String? = null,
+    @SerialName("eip712_message_hash") val eip712MessageHash: String? = null,
+    @SerialName("passkey_rp_id") val passkeyRpId: String? = null,
+    @SerialName("unsigned_payload_json") val unsignedPayloadJson: String,
+) {
+    fun isCompleteAndValid(): Boolean {
+        if (chainId <= 0L ||
+            gasCeiling <= 0L ||
+            planId.isBlank() ||
+            methodLabel.isBlank() ||
+            operationLabel.isBlank() ||
+            unsignedPayloadJson.isBlank() ||
+            maxFeeCeilingWei.isBlank() ||
+            valueWei.isBlank()
+        ) {
+            return false
+        }
+        if (!EvmFormatValidator.isValidB256Hex(executionId) ||
+            !EvmFormatValidator.isValidB256Hex(approvalDigest) ||
+            !EvmFormatValidator.isValidB256Hex(calldataKeccak)
+        ) {
+            return false
+        }
+        if (!EvmFormatValidator.isValidAddress(holder) ||
+            !EvmFormatValidator.isValidAddress(submitter) ||
+            !EvmFormatValidator.isValidAddress(to)
+        ) {
+            return false
+        }
+        if (safeTxHash != null && !EvmFormatValidator.isValidB256Hex(safeTxHash)) return false
+        return true
+    }
+
+    fun deriveWalletVerification(transport: SigningTransportKind): WalletVerificationView? {
+        if (!isCompleteAndValid()) return null
+        if (transport == SigningTransportKind.PASSKEY_SAFE_COSIGNER) {
+            val safeHash = safeTxHash ?: return null
+            val rp = passkeyRpId?.takeIf { it.isNotBlank() } ?: return null
+            return WalletVerificationView.Passkey(
+                rpId = rp,
+                challengeShort = EvmFormatValidator.abbreviateHex(safeHash),
+            )
+        }
+        if (safeTxHash != null) {
+            return WalletVerificationView.Safe(
+                safeTxHash = safeTxHash,
+                toShort = EvmFormatValidator.abbreviateHex(to),
+                nonce = nonce,
+                operationLabel = operationLabel,
+            )
+        }
+        if (eip712DomainHash != null &&
+            eip712MessageHash != null &&
+            EvmFormatValidator.isValidB256Hex(eip712DomainHash) &&
+            EvmFormatValidator.isValidB256Hex(eip712MessageHash)
+        ) {
+            return WalletVerificationView.Eip712(
+                domainHash = eip712DomainHash,
+                messageHash = eip712MessageHash,
+            )
+        }
+        return WalletVerificationView.Eoa(
+            toShort = EvmFormatValidator.abbreviateHex(to),
+            nonce = nonce,
+            valueDisplay = valueDisplay,
+            methodLabel = methodLabel,
+        )
+    }
+}
+
+/** Pure evaluator mirroring `hpm_app_core::model::evaluate_export_authorization`. */
+object ExportAuthorizationEvaluator {
+    fun evaluate(
+        operatingMode: OperatingMode,
+        gate: SignGateState,
+        hasVerifiedUnsignedExecution: Boolean,
+        requiresCautionConfirmation: Boolean,
+        cautionConfirmed: Boolean,
+        hasBlockingActiveIntent: Boolean,
+        journalCommittedForQr: Boolean,
+    ): ExportAuthorization {
+        if (!operatingMode.allowsLiveSigning) {
+            return ExportAuthorization(
+                canExportUnsignedJson = false,
+                canLaunchWallet = false,
+                canDisplayQr = false,
+                requiresCautionConfirmation = requiresCautionConfirmation,
+                cautionConfirmed = false,
+                lockReason = operatingMode.lockReason,
+            )
+        }
+        if (!gate.isArmed) {
+            return ExportAuthorization(
+                canExportUnsignedJson = false,
+                canLaunchWallet = false,
+                canDisplayQr = false,
+                requiresCautionConfirmation = requiresCautionConfirmation,
+                cautionConfirmed = false,
+                lockReason = gate.lockReason ?: gate.recoveryHint ?: gate.stateLabel,
+            )
+        }
+        if (!hasVerifiedUnsignedExecution) {
+            return ExportAuthorization(
+                canExportUnsignedJson = false,
+                canLaunchWallet = false,
+                canDisplayQr = false,
+                requiresCautionConfirmation = requiresCautionConfirmation,
+                cautionConfirmed = cautionConfirmed,
+                lockReason = "Verified unsigned transaction artifact is unavailable \u2014 re-simulate via hpm serve.",
+            )
+        }
+        if (requiresCautionConfirmation && !cautionConfirmed) {
+            return ExportAuthorization(
+                canExportUnsignedJson = false,
+                canLaunchWallet = false,
+                canDisplayQr = false,
+                requiresCautionConfirmation = true,
+                cautionConfirmed = false,
+                lockReason = "Enter the exact 6-character certificate confirmation tail to acknowledge advisory warnings.",
+            )
+        }
+        if (hasBlockingActiveIntent) {
+            return ExportAuthorization(
+                canExportUnsignedJson = false,
+                canLaunchWallet = false,
+                canDisplayQr = journalCommittedForQr,
+                requiresCautionConfirmation = requiresCautionConfirmation,
+                cautionConfirmed = cautionConfirmed,
+                lockReason = "An unresolved signing intent already locks this nonce \u2014 check wallet status on-chain before retrying.",
+            )
+        }
+        return ExportAuthorization(
+            canExportUnsignedJson = true,
+            canLaunchWallet = true,
+            canDisplayQr = journalCommittedForQr,
+            requiresCautionConfirmation = requiresCautionConfirmation,
+            cautionConfirmed = cautionConfirmed,
+            lockReason = null,
+        )
+    }
+}
+
 // --- Slice 1: ReviewSlice ---
 
 @Serializable
@@ -347,6 +619,8 @@ data class DualValuationSummary(
     val realizableRatioBps: Int,
     val exitUnavailable: Boolean = false,
     val mandateCapBps: Int = 120,
+    val gapAmountDisplay: String? = null,
+    val aggregateFrictionDisplay: String? = null,
 )
 
 @Serializable
@@ -407,17 +681,22 @@ data class ReviewSlice(
     val cautionReasons: List<String> = emptyList(),
     val hazard: HazardDetails? = null,
     val signGate: SignGateState,
+    val exportAuthorization: ExportAuthorization = ExportAuthorization(),
+    val reviewOrigin: ReviewOrigin = ReviewOrigin.Strategy(),
     val executionId: String,
     val planIdShort: String = "0x9c81\u202639b4f2",
     val sealEpoch: Int = 0,
     val certificateTotalSeconds: Long,
     val certificateRemainingSeconds: Long,
     val certificateSealed: Boolean,
+    val hasActiveTtl: Boolean = false,
+    val sourceStale: Boolean = false,
     val soloValuation: DualValuationSummary,
     val jointValuation: DualValuationSummary? = null,
     val proceedsBridge: List<ProceedsLine>,
     val guardChecks: List<GuardCheckRecord>,
     val unsignedTx: UnsignedTxPreview,
+    val unsignedExecution: VerifiedUnsignedExecution? = null,
     val walletVerification: WalletVerificationView? = null,
     val typedDigestInput: String = "",
     val digestCheckMessage: String? = null,
@@ -487,6 +766,7 @@ data class StrataMicrobar(
 @Serializable
 data class StrataNode(
     val positionId: String,
+    val parentId: String? = null,
     val label: String,
     val protocol: String,
     val chainLabel: String,
@@ -516,6 +796,8 @@ data class StrataSlice(
     val ownedTotalDisplay: String,
     val lookThroughExposureDisplay: String,
     val isPartialTotal: Boolean,
+    val excludedLookThroughCount: Int = 0,
+    val selectedNodeId: String? = null,
     val nodes: List<StrataNode>,
     val attribution: List<StrataAttributionItem>,
 )
@@ -570,12 +852,31 @@ data class FleetSlice(
 
 // --- Slice 5: HistorySlice ---
 
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+@JsonClassDiscriminator("status")
+sealed interface HistoryQueryStatus {
+    @Serializable @SerialName("idle")
+    data object Idle : HistoryQueryStatus
+
+    @Serializable @SerialName("loading")
+    data object Loading : HistoryQueryStatus
+
+    @Serializable @SerialName("loaded")
+    data object Loaded : HistoryQueryStatus
+
+    @Serializable @SerialName("error")
+    data class Error(val detail: String) : HistoryQueryStatus
+}
+
 @Serializable
 data class HistoryPoint(
     val label: String,
     val timestampUnixMs: Long,
     val markMinor: Long? = null,
     val realizableMinor: Long? = null,
+    val markDisplay: String? = null,
+    val realizableDisplay: String? = null,
     val exitGapBps: Int? = null,
     val isUnpricedGap: Boolean = false,
 )
@@ -590,6 +891,9 @@ data class PinnedChainCheckpoint(
 @Serializable
 data class HistorySlice(
     val addressDisplay: String,
+    val completedAddress: String? = null,
+    val queryStatus: HistoryQueryStatus = HistoryQueryStatus.Idle,
+    val isFixtureData: Boolean = false,
     val rangeLabel: String,
     val backfillCompleted: Int,
     val backfillTotal: Int,
@@ -792,6 +1096,24 @@ data class OnnxClassScore(
     val probabilityBps: Int,
 )
 
+/** Confirmed remote policy pause lifecycle (`P0-08`, `P1-18`). */
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+@JsonClassDiscriminator("state")
+sealed interface PolicyPauseState {
+    @Serializable @SerialName("active")
+    data object Active : PolicyPauseState
+
+    @Serializable @SerialName("pending_confirmation")
+    data object PendingConfirmation : PolicyPauseState
+
+    @Serializable @SerialName("paused_confirmed")
+    data object PausedConfirmed : PolicyPauseState
+
+    @Serializable @SerialName("failed")
+    data class Failed(val reason: String) : PolicyPauseState
+}
+
 @Serializable
 data class SentinelAlert(
     val alertId: String,
@@ -799,6 +1121,7 @@ data class SentinelAlert(
     @SerialName("position_id") val positionId: String = "pos_aero_4",
     val policyName: String,
     val chainLabel: String,
+    val chainId: Long = 8453L,
     val blockNumber: Long,
     val triggerKind: String,
     val severity: SentinelSeverity,
@@ -822,7 +1145,11 @@ data class SentinelAlert(
     val pauseDurationSeconds: Long = DEFAULT_PAUSE_DURATION_SECS,
     val pauseCancelsInFlightTx: Boolean = false,
     val acknowledged: Boolean = false,
+    val resolved: Boolean = false,
     val policyPaused: Boolean = false,
+    val pauseState: PolicyPauseState = PolicyPauseState.Active,
+    val pausedUntilUnixMs: Long? = null,
+    val silencedUntilUnixMs: Long? = null,
     val silencedLabel: String? = null,
 ) {
     companion object {
@@ -837,8 +1164,11 @@ data class SentinelSlice(
     val summaryText: String,
     val griefingBudgetUsedBps: Int,
     val griefingBudgetCapDisplay: String,
+    val unresolvedCount: Int = 0,
+    val suppressedOverCapCount: Int = 0,
     val wakeOnHandledGuardian: Boolean = false,
     val pipelineHeartbeat: PipelineHeartbeat = PipelineHeartbeat(lastHeartbeatUnixMs = TestHarnessConfig.DEFAULT_FIXTURE_CLOCK_MS - 12_000L),
+    val heartbeatStatus: HeartbeatStatus? = null,
     val overnightSummary: OvernightSummary? = null,
     val chainFeeds: List<ExExChainFeed>,
     val alerts: List<SentinelAlert>,
@@ -935,7 +1265,7 @@ enum class SagaPhase(val index: Int, val label: String, val glyphId: String) {
     @SerialName("dest_observed_unfinalized") DEST_OBSERVED_UNFINALIZED(2, "Awaiting Finality", "hpm.status.bridge-attested"),
     @SerialName("settled_reserved") SETTLED_RESERVED(3, "Settled Reserved", "hpm.status.bridge-finalized"),
     @SerialName("wave1_resim_required") WAVE1_RESIM_REQUIRED(3, "Re-Simulate Wave 1", "hpm.status.awaiting-approval"),
-    @SerialName("wave1_approved") WAVE1_APPROVED(4, "Wave 1 Approved", "hpm.status.succeeded"),
+    @SerialName("wave1_approved") WAVE1_APPROVED(3, "Wave 1 Approved", "hpm.status.succeeded"),
     @SerialName("completed") COMPLETED(4, "Final Sealed", "hpm.status.final-sealed"),
     @SerialName("recoverable_custody_hold") RECOVERABLE_CUSTODY_HOLD(3, "Custody Hold", "hpm.status.caution"),
 }
@@ -948,6 +1278,8 @@ data class BridgeSaga(
     val bridgeProtocol: String,
     val executionMode: String,
     val phase: SagaPhase,
+    val srcChainId: Long = 1L,
+    val dstChainId: Long = 8453L,
     val confirmationsCurrent: Int,
     val confirmationsTarget: Int,
     val confirmationsChain: String,
@@ -955,11 +1287,19 @@ data class BridgeSaga(
     val etaSeconds: Long,
     val expectedDeliveredDisplay: String,
     val actualDeliveredDisplay: String? = null,
+    val actualDeliveredAmountRaw: String? = null,
     val wave1ResimVerified: Boolean = false,
+    val wave1ApprovalDigest: String? = null,
     val reorgCount: Int = 0,
     val reorgNotice: String? = null,
+    val statusNote: String? = null,
     val destBlockHashShort: String? = null,
+    val destBlockHashFull: String? = null,
     @SerialName("op_stack_phase") val opStackPhase: OpStackWithdrawalPhase? = null,
+    val opStackProvenAtUnixMs: Long? = null,
+    val opStackInitiateTxHash: String? = null,
+    val opStackProveTxHash: String? = null,
+    val opStackFinalizeTxHash: String? = null,
     val challengeWindowLabel: String? = null,
 ) {
     fun horizon(nowUnixMs: Long): LiveActivityHorizon =
@@ -970,6 +1310,7 @@ data class BridgeSaga(
 data class SagaSlice(
     @SerialName("in_transit_usdc_display") val inTransitUsdcDisplay: String = "0.00 USDC",
     @SerialName("awaiting_wave1_usdc_display") val awaitingWave1UsdcDisplay: String = "0.00 USDC",
+    val selectedSagaId: String? = null,
     val activeSagas: List<BridgeSaga>,
     val completedSagas: List<BridgeSaga>,
 )
@@ -1107,6 +1448,21 @@ enum class SigningIntentStatus(val label: String, val plainEnglishLabel: String)
         -> true
         else -> false
     }
+
+    /** True while this intent blocks launching a new export or dismissing the handoff sheet. */
+    fun blocksNewExport(): Boolean = when (this) {
+        PREPARED,
+        HANDED_OFF_TO_EXTERNAL_WALLET,
+        WALLET_REJECTED,
+        RECONCILING_ON_CHAIN,
+        SIGNATURE_OBSERVED,
+        COLLECTING_SIGNATURES,
+        THRESHOLD_MET,
+        OUTCOME_UNKNOWN_PENDING_RPC,
+        BROADCAST_STUCK_IN_MEMPOOL,
+        -> true
+        else -> false
+    }
 }
 
 /**
@@ -1116,16 +1472,24 @@ enum class SigningIntentStatus(val label: String, val plainEnglishLabel: String)
 @Serializable
 data class SigningIntent(
     val intentId: String,
+    val runId: String = "",
     val executionId: String,
     val approvalDigestHex: String,
     val digestFingerprint6: String,
     val chainId: Long,
     val chainLabel: String,
+    val holderFull: String = "",
     val submitterShort: String,
+    val submitterFull: String = "",
     val nonce: Long,
     val safeTxHashShort: String? = null,
+    val safeTxHashFull: String? = null,
     val expectedCalldataKeccak: String,
+    val maxFeeCeilingWei: String = "0",
+    val gasCeiling: Long = 0L,
     val exportedAtBlock: Long,
+    val createdAtUnixMs: Long = 0L,
+    val updatedAtUnixMs: Long = 0L,
     val expiresAtUnixMs: Long,
     val wallet: ExternalWalletKind,
     val transport: SigningTransportKind,
@@ -1150,6 +1514,7 @@ data class SigningIntent(
 data class NonceObservation(
     val pendingNonceOnChain: Long,
     val matchingTxHashFound: String? = null,
+    val observedCalldataKeccak: String? = null,
     val conflictingTxHashAtNonce: String? = null,
     val safeExecutionSuccessTxHash: String? = null,
     val nowUnixMs: Long,
@@ -1294,10 +1659,18 @@ data class SigningHandoffSlice(
     val lastReconciliationMessage: String? = null,
     val selectedWallet: ExternalWalletKind = ExternalWalletKind.SAFE_MOBILE,
     val selectedTransport: SigningTransportKind = SigningTransportKind.WALLET_INTENT,
-    @SerialName("plan_id") val planId: String = "39b4f2",
+    @SerialName("plan_id") val planId: String = "",
+    @SerialName("approval_digest") val approvalDigest: String? = null,
     @SerialName("wallet_verification") val walletVerification: WalletVerificationView? = null,
     @SerialName("co_signer_brief") val coSignerBrief: CoSignerBrief? = null,
     @SerialName("signer_chips") val signerChips: List<SignerSignatureChip> = emptyList(),
+    @SerialName("can_retry") val canRetry: Boolean = true,
+    @SerialName("can_replace") val canReplace: Boolean = false,
+    @SerialName("can_dismiss") val canDismiss: Boolean = true,
+    @SerialName("retry_block_reason") val retryBlockReason: String? = null,
+    @SerialName("journal_committed") val journalCommitted: Boolean = false,
+    @SerialName("pending_recovery_count") val pendingRecoveryCount: Int = 0,
+    val sheetVisible: Boolean = false,
 )
 
 // --- Slice 10: ShellSlice & HPM-LINK/1 ---
@@ -1339,9 +1712,11 @@ data class SnapshotPinInfo(
 @Serializable
 data class ShellSlice(
     val activeRoute: AppRoute = AppRoute.REVIEW,
-    @SerialName("onboarding_stage") val onboardingStage: OnboardingStage = OnboardingStage.DEMO_PORTFOLIO,
+    @SerialName("onboarding_stage") val onboardingStage: OnboardingStage = OnboardingStage.WELCOME,
+    @SerialName("operating_mode") val operatingMode: OperatingMode = OperatingMode.OFFLINE_UNCONFIGURED,
+    @SerialName("api_base_url") val apiBaseUrl: String? = null,
     val watchOnlyAddress: String? = null,
-    val connectivity: ConnectivityState = ConnectivityState.ONLINE,
+    val connectivity: ConnectivityState = ConnectivityState.OFFLINE_503,
     val snapshotPin: SnapshotPinInfo,
     val privacyMode: PrivacyMode = PrivacyMode.VISIBLE,
     val themeMode: ThemePreference = ThemePreference.SYSTEM,
@@ -1350,15 +1725,20 @@ data class ShellSlice(
     val localeTag: String = "en-US",
     val baseCurrency: String = "USDC",
     val dynamicTypeOverride: String = "default",
-    val fixtureMode: Boolean = true,
+    val fixtureMode: Boolean = false,
     val disableMotion: Boolean = false,
     val frozenMotionPhase: Float? = null,
     val nowUnixMs: Long,
+    @SerialName("clock_anchor_server_ms") val clockAnchorServerMs: Long? = null,
+    @SerialName("clock_anchor_monotonic_ms") val clockAnchorMonotonicMs: Long? = null,
+    @SerialName("active_glow_target") val activeGlowTarget: String? = null,
+    @SerialName("last_event_id") val lastEventId: String? = null,
+    @SerialName("status_banner") val statusBanner: String? = null,
     val hpmLinkSessions: List<HpmLinkSession> = emptyList(),
     val unreadSentinelCount: Int = 0,
     val activeSagaCount: Int = 0,
     val activeTier2PushCountHour: Int = 0,
-    val backendEndpointLabel: String = "http://127.0.0.1:8787 (local hpm-api)",
+    val backendEndpointLabel: String = "Not connected",
 )
 
 /** Full immutable 10-slice snapshot projected by `hpm-app-core`. */
@@ -1378,6 +1758,95 @@ data class ViewModelSnapshot(
     val shell: ShellSlice,
 )
 
+// --- Live Async Payload DTOs (aligned 1:1 with `crates/hpm-app-core/src/engine.rs`) ---
+
+@Serializable
+data class SimulationCertificateInput(
+    @SerialName("execution_id") val executionId: String,
+    @SerialName("approval_digest") val approvalDigest: String,
+    @SerialName("expires_at_unix_ms") val expiresAtUnixMs: Long,
+    @SerialName("chain_id") val chainId: Long,
+    @SerialName("block_number") val blockNumber: Long,
+    @SerialName("block_hash") val blockHash: String,
+    @SerialName("block_observed_at_unix_ms") val blockObservedAtUnixMs: Long,
+    @SerialName("guard_verified") val guardVerified: Boolean,
+    @SerialName("source_blake3_hex") val sourceBlake3Hex: String? = null,
+    @SerialName("unsigned_execution") val unsignedExecution: VerifiedUnsignedExecution? = null,
+)
+
+@Serializable
+data class SimulationResultInput(
+    @SerialName("request_seq") val requestSeq: Long,
+    val certificate: SimulationCertificateInput? = null,
+    @SerialName("guard_checks") val guardChecks: List<GuardCheckRecord> = emptyList(),
+    @SerialName("hazards") val hazards: List<HazardDetails> = emptyList(),
+    @SerialName("firn_mark_raw") val firnMarkRaw: Long,
+    @SerialName("ice_realizable_raw") val iceRealizableRaw: Long,
+    @SerialName("joint_realizable_raw") val jointRealizableRaw: Long? = null,
+    @SerialName("gap_bps") val gapBps: Int,
+    @SerialName("gas_cost_raw") val gasCostRaw: Long = 0L,
+    @SerialName("protocol_exit_fees_raw") val protocolExitFeesRaw: Long = 0L,
+    @SerialName("slippage_raw") val slippageRaw: Long = 0L,
+    @SerialName("unexplained_leak_raw") val unexplainedLeakRaw: Long = 0L,
+)
+
+@Serializable
+data class HistoryPointInput(
+    @SerialName("timestamp_unix_ms") val timestampUnixMs: Long,
+    @SerialName("date_label") val dateLabel: String,
+    @SerialName("mark_raw") val markRaw: Long? = null,
+    @SerialName("realizable_raw") val realizableRaw: Long? = null,
+    @SerialName("exit_gap_bps") val exitGapBps: Int? = null,
+)
+
+@Serializable
+data class HistoryQueryResultInput(
+    @SerialName("request_seq") val requestSeq: Long,
+    val address: String,
+    @SerialName("window_days") val windowDays: Int = 90,
+    @SerialName("twr_bps") val twrBps: Long = 0L,
+    @SerialName("mwr_bps") val mwrBps: Long = 0L,
+    @SerialName("snapshot_pin_label") val snapshotPinLabel: String = "",
+    val points: List<HistoryPointInput> = emptyList(),
+)
+
+@Serializable
+data class LiveFleetRowInput(
+    val id: String,
+    val label: String,
+    val protocol: String,
+    val chain: String,
+    @SerialName("firn_mark_raw") val firnMarkRaw: Long,
+    @SerialName("ice_realizable_raw") val iceRealizableRaw: Long,
+    @SerialName("delta_24h_raw") val delta24hRaw: Long = 0L,
+    @SerialName("exit_gap_bps") val exitGapBps: Int = 0,
+    @SerialName("health_factor_bps") val healthFactorBps: Int? = null,
+    @SerialName("needs_attention") val needsAttention: Boolean = false,
+    @SerialName("attention_reason") val attentionReason: String? = null,
+    val tone: String = "lagoon",
+)
+
+@Serializable
+data class LiveSnapshotInput(
+    @SerialName("server_now_unix_ms") val serverNowUnixMs: Long,
+    @SerialName("chain_id") val chainId: Long,
+    @SerialName("chain_label") val chainLabel: String,
+    @SerialName("block_number") val blockNumber: Long,
+    @SerialName("block_hash") val blockHash: String,
+    @SerialName("fleet_rows") val fleetRows: List<LiveFleetRowInput> = emptyList(),
+)
+
+@Serializable
+data class Wave1ResimReceiptInput(
+    @SerialName("dst_block_number") val dstBlockNumber: Long,
+    @SerialName("dst_block_hash") val dstBlockHash: String,
+    @SerialName("simulated_input_amount_raw") val simulatedInputAmountRaw: Long,
+    @SerialName("execution_id") val executionId: String,
+    @SerialName("approval_digest") val approvalDigest: String,
+    @SerialName("market_drift_bps") val marketDriftBps: Long = 0L,
+    @SerialName("expires_at_unix_ms") val expiresAtUnixMs: Long,
+)
+
 // --- Commands & Effects ---
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -1389,6 +1858,21 @@ sealed interface AppCommand {
 
     @Serializable @SerialName("set_onboarding_stage")
     data class SetOnboardingStage(val stage: OnboardingStage) : AppCommand
+
+    @Serializable @SerialName("connect_live_backend")
+    data class ConnectLiveBackend(@SerialName("api_base_url") val apiBaseUrl: String) : AppCommand
+
+    @Serializable @SerialName("disconnect_backend")
+    data class DisconnectBackend(val reason: String) : AppCommand
+
+    @Serializable @SerialName("enter_demo_mode")
+    data object EnterDemoMode : AppCommand
+
+    @Serializable @SerialName("exit_demo_mode")
+    data object ExitDemoMode : AppCommand
+
+    @Serializable @SerialName("hydrate_live_snapshot")
+    data class HydrateLiveSnapshot(val payload: LiveSnapshotInput) : AppCommand
 
     @Serializable @SerialName("set_watch_only_address")
     data class SetWatchOnlyAddress(val address: String) : AppCommand
@@ -1411,14 +1895,32 @@ sealed interface AppCommand {
     @Serializable @SerialName("set_connectivity")
     data class SetConnectivity(val connectivity: ConnectivityState) : AppCommand
 
+    @Serializable @SerialName("clear_status_banner")
+    data object ClearStatusBanner : AppCommand
+
     @Serializable @SerialName("tick")
     data class Tick(@SerialName("now_unix_ms") val nowUnixMs: Long) : AppCommand
+
+    @Serializable @SerialName("sync_clock")
+    data class SyncClock(
+        @SerialName("server_now_unix_ms") val serverNowUnixMs: Long,
+        @SerialName("monotonic_elapsed_ms") val monotonicElapsedMs: Long,
+    ) : AppCommand
 
     @Serializable @SerialName("refresh_snapshot")
     data object RefreshSnapshot : AppCommand
 
-    @Serializable @SerialName("simulate_review")
+    @Serializable @SerialName("request_simulation")
     data object SimulateReview : AppCommand
+
+    @Serializable @SerialName("simulation_completed")
+    data class SimulationCompleted(val payload: SimulationResultInput) : AppCommand
+
+    @Serializable @SerialName("simulation_failed")
+    data class SimulationFailed(
+        @SerialName("request_seq") val requestSeq: Long,
+        val detail: String,
+    ) : AppCommand
 
     @Serializable @SerialName("toggle_hazard_preview")
     data object ToggleHazardPreview : AppCommand
@@ -1426,11 +1928,14 @@ sealed interface AppCommand {
     @Serializable @SerialName("update_digest_input")
     data class UpdateDigestInput(val typedHex: String) : AppCommand
 
-    @Serializable @SerialName("select_rail_step")
+    @Serializable @SerialName("select_rail_node")
     data class SelectRailStep(val stepId: String) : AppCommand
 
     @Serializable @SerialName("toggle_strata_node")
     data class ToggleStrataNode(val positionId: String) : AppCommand
+
+    @Serializable @SerialName("select_strata_node")
+    data class SelectStrataNode(val positionId: String?) : AppCommand
 
     @Serializable @SerialName("update_fleet_filter")
     data class UpdateFleetFilter(
@@ -1446,22 +1951,64 @@ sealed interface AppCommand {
     data class SelectHistoryPoint(val index: Int) : AppCommand
 
     @Serializable @SerialName("query_history_address")
-    data class QueryHistoryAddress(val address: String) : AppCommand
+    data class QueryHistoryAddress(val address: String, val windowDays: Int = 90) : AppCommand
+
+    @Serializable @SerialName("history_query_completed")
+    data class HistoryQueryCompleted(val payload: HistoryQueryResultInput) : AppCommand
+
+    @Serializable @SerialName("history_query_failed")
+    data class HistoryQueryFailed(
+        @SerialName("request_seq") val requestSeq: Long,
+        val detail: String,
+    ) : AppCommand
+
+    @Serializable @SerialName("edit_hcl_buffer")
+    data class EditHclBuffer(
+        val buffer: String,
+        @SerialName("cursor_utf16") val cursorUtf16: Int = 0,
+    ) : AppCommand
 
     @Serializable @SerialName("focus_score_line")
     data class FocusScoreLine(val line: Int) : AppCommand
 
+    @Serializable @SerialName("prepare_sentinel_exit")
+    data class PrepareSentinelExit(@SerialName("event_id") val eventId: String) : AppCommand
+
     @Serializable @SerialName("acknowledge_sentinel_alert")
     data class AcknowledgeSentinelAlert(val alertId: String) : AppCommand
+
+    @Serializable @SerialName("resolve_sentinel_alert")
+    data class ResolveSentinelAlert(
+        @SerialName("event_id") val eventId: String,
+        @SerialName("resolution_tx_hash") val resolutionTxHash: String? = null,
+        val note: String = "Resolved by operator verification",
+    ) : AppCommand
 
     @Serializable @SerialName("silence_sentinel_alert")
     data class SilenceSentinelAlert(val alertId: String, val durationMinutes: Int = 60) : AppCommand
 
-    @Serializable @SerialName("pause_sentinel_policy")
+    @Serializable @SerialName("pause_automation_policy")
     data class PauseSentinelPolicy(
         val policyId: String,
         @SerialName("position_id") val positionId: String = "",
     ) : AppCommand
+
+    @Serializable @SerialName("policy_pause_confirmed")
+    data class PolicyPauseConfirmed(
+        @SerialName("policy_id") val policyId: String,
+        @SerialName("position_id") val positionId: String? = null,
+        @SerialName("paused_until_unix_ms") val pausedUntilUnixMs: Long,
+    ) : AppCommand
+
+    @Serializable @SerialName("policy_pause_failed")
+    data class PolicyPauseFailed(
+        @SerialName("policy_id") val policyId: String,
+        @SerialName("position_id") val positionId: String? = null,
+        val reason: String,
+    ) : AppCommand
+
+    @Serializable @SerialName("record_heartbeat")
+    data class RecordHeartbeat(@SerialName("observed_at_unix_ms") val observedAtUnixMs: Long) : AppCommand
 
     @Serializable @SerialName("toggle_wake_on_handled_guardian")
     data object ToggleWakeOnHandledGuardian : AppCommand
@@ -1478,11 +2025,34 @@ sealed interface AppCommand {
     @Serializable @SerialName("resimulate_saga_wave1")
     data class ResimulateSagaWave1(val sagaId: String) : AppCommand
 
+    @Serializable @SerialName("prepare_saga_wave1_review")
+    data class PrepareSagaWave1Review(@SerialName("saga_id") val sagaId: String) : AppCommand
+
+    @Serializable @SerialName("saga_record_wave1_resim")
+    data class SagaRecordWave1Resim(
+        @SerialName("saga_id") val sagaId: String,
+        val receipt: Wave1ResimReceiptInput,
+    ) : AppCommand
+
+    @Serializable @SerialName("saga_approve_wave1")
+    data class SagaApproveWave1(
+        @SerialName("saga_id") val sagaId: String,
+        @SerialName("approval_digest") val approvalDigest: String,
+    ) : AppCommand
+
+    @Serializable @SerialName("select_saga")
+    data class SelectSaga(@SerialName("saga_id") val sagaId: String?) : AppCommand
+
     @Serializable @SerialName("transition_op_stack_phase")
     data class TransitionOpStackPhase(
         val sagaId: String,
         val nextPhase: OpStackWithdrawalPhase,
+        val txHash: String? = null,
+        val evidenceBlock: Long? = null,
     ) : AppCommand
+
+    @Serializable @SerialName("set_signing_sheet_visibility")
+    data class SetSigningSheetVisibility(val open: Boolean) : AppCommand
 
     @Serializable @SerialName("select_signing_wallet")
     data class SelectSigningWallet(
@@ -1495,6 +2065,27 @@ sealed interface AppCommand {
         val wallet: ExternalWalletKind,
         val transport: SigningTransportKind,
     ) : AppCommand
+
+    @Serializable @SerialName("signing_intent_persisted")
+    data class SigningIntentPersisted(@SerialName("intent_id") val intentId: String) : AppCommand
+
+    @Serializable @SerialName("signing_intent_persist_failed")
+    data class SigningIntentPersistFailed(
+        @SerialName("intent_id") val intentId: String,
+        val detail: String,
+    ) : AppCommand
+
+    @Serializable @SerialName("wallet_launch_failed")
+    data class WalletLaunchFailed(
+        @SerialName("intent_id") val intentId: String,
+        val reason: String,
+    ) : AppCommand
+
+    @Serializable @SerialName("restore_pending_intents")
+    data class RestorePendingIntents(val intents: List<SigningIntent>) : AppCommand
+
+    @Serializable @SerialName("request_signing_reconciliation")
+    data class RequestSigningReconciliation(@SerialName("intent_id") val intentId: String) : AppCommand
 
     @Serializable @SerialName("wallet_return_callback")
     data class WalletReturnCallback(
@@ -1519,7 +2110,10 @@ sealed interface AppCommand {
     ) : AppCommand
 
     @Serializable @SerialName("replace_at_same_nonce")
-    data class ReplaceAtSameNonce(val intentId: String) : AppCommand
+    data class ReplaceAtSameNonce(
+        val intentId: String,
+        val reason: String = "Operator requested replacement at same nonce",
+    ) : AppCommand
 
     @Serializable @SerialName("clear_signing_intent")
     data object ClearSigningIntent : AppCommand
@@ -1531,6 +2125,11 @@ sealed interface AppCommand {
         val host: String,
         val port: Int,
         val sasCode6: String,
+        val qrJson: String? = null,
+        val responderDeviceId: String = "",
+        val responderLabel: String = "Android",
+        val responderPlatform: String = "android",
+        val responderPkHex: String = "",
     ) : AppCommand
 
     @Serializable @SerialName("confirm_hpm_link_sas")
@@ -1570,6 +2169,27 @@ sealed interface AppEffect {
         val requestSeq: Long,
         val filePath: String,
         val sourceBlake3Hex: String,
+        val hclSource: String = "",
+    ) : AppEffect
+
+    @Serializable @SerialName("simulate_sentinel_exit")
+    data class SimulateSentinelExit(
+        val requestSeq: Long,
+        val eventId: String,
+        val policyId: String,
+        val chainId: Long,
+    ) : AppEffect
+
+    @Serializable @SerialName("refresh_portfolio_snapshot")
+    data class RefreshPortfolioSnapshot(val requestSeq: Long) : AppEffect
+
+    @Serializable @SerialName("request_same_nonce_replacement")
+    data class RequestSameNonceReplacement(
+        val intentId: String,
+        val chainId: Long,
+        val submitter: String,
+        val nonce: Long,
+        val reason: String,
     ) : AppEffect
 
     @Serializable @SerialName("fetch_history_analytics")
@@ -1593,6 +2213,7 @@ sealed interface AppEffect {
     @Serializable @SerialName("pause_policy_remote")
     data class PausePolicyRemote(
         val policyId: String,
+        val positionId: String? = null,
         val pauseTtlSecs: Long,
     ) : AppEffect
 

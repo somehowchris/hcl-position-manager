@@ -54,8 +54,24 @@ struct SentinelShieldView: View {
                 }
 
                 // Active threats — 3:14 AM Triage (`<= 4` chunks above the fold!)
+                if store.sentinel.threats.isEmpty {
+                    Text(
+                        store.shell.operatingMode == .offlineUnconfigured
+                            ? "Connect a local hpm serve node to stream live ExEx Sentinel alerts."
+                            : "No active Sentinel threats across monitored chains."
+                    )
+                    .glacierText(.body)
+                    .foregroundStyle(theme.ink3)
+                    .padding(GlacierSpacing.md)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: GlacierRadius.card).fill(theme.surface))
+                    .overlay(RoundedRectangle(cornerRadius: GlacierRadius.card).strokeBorder(theme.lineHair, lineWidth: 1))
+                }
+
                 ForEach(store.sentinel.threats) { threat in
-                    let isPaused = store.sentinel.pausedPolicies[threat.policyId] != nil
+                    let pauseState = store.sentinel.pauseState(for: threat.policyId, nowUnixMs: store.shell.nowUnixMs)
+                    let isPaused = pauseState.isPausedConfirmed(at: store.shell.nowUnixMs)
+                    let isPendingPause = pauseState.isPendingConfirmation
                     let isCritical = threat.severity >= 3 && threat.whoMustAct.requiresUserAction
                     VStack(alignment: .leading, spacing: GlacierSpacing.md) {
                         // Chunk 1 & 2: Unambiguous Who-Must-Act badge + Currency BEFORE bps + Plain-English verdict
@@ -88,10 +104,15 @@ struct SentinelShieldView: View {
                             Spacer()
                         }
 
-                        // Chunk 3 & 4: Calm primary action + secondary non-cancelling 1-position x 1h Pause
+                        // Chunk 3 & 4: Incident-bound Review CTA (`P0-10`) + confirmed 1-position x 1h Pause (`P1-08`)
                         HStack(spacing: GlacierSpacing.sm) {
                             Button {
-                                store.dispatch(.selectRoute(.review))
+                                if threat.whoMustAct.requiresUserAction {
+                                    store.dispatch(.prepareSentinelExit(eventId: threat.id))
+                                } else {
+                                    store.dispatch(.selectSentinelThreat(threat.id))
+                                    store.dispatch(.selectRoute(.sagas))
+                                }
                             } label: {
                                 Text(threat.whoMustAct.requiresUserAction ? "Prepare unsigned exit" : "Inspect settlement")
                                     .glacierText(.bodySemibold)
@@ -103,19 +124,29 @@ struct SentinelShieldView: View {
                             .buttonStyle(.plain)
 
                             Button {
-                                store.dispatch(.pauseAutomationPolicy(policyId: threat.policyId, durationSecs: PolicyPauseCapability.defaultDurationSecs))
+                                store.dispatch(
+                                    .pauseAutomationPolicy(
+                                        policyId: threat.policyId,
+                                        positionId: threat.positionId,
+                                        durationSecs: PolicyPauseCapability.defaultDurationSecs
+                                    )
+                                )
                                 GlacierHaptics.shared.play(.confirm, disabled: store.testConfig.disableMotion)
                             } label: {
-                                Text(isPaused ? "Paused · 1 position · 1h" : "Pause 1 position · 1h")
-                                    .glacierText(.label)
-                                    .foregroundStyle(isPaused ? theme.ink3 : theme.ink)
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: 38)
-                                    .background(RoundedRectangle(cornerRadius: GlacierRadius.input).fill(theme.surface))
-                                    .overlay(RoundedRectangle(cornerRadius: GlacierRadius.input).strokeBorder(theme.lineControl, lineWidth: 1))
+                                Text(
+                                    isPaused || isPendingPause
+                                        ? pauseState.statusLabel(nowUnixMs: store.shell.nowUnixMs)
+                                        : "Pause 1 position · 1h"
+                                )
+                                .glacierText(.label)
+                                .foregroundStyle((isPaused || isPendingPause) ? theme.ink3 : theme.ink)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 38)
+                                .background(RoundedRectangle(cornerRadius: GlacierRadius.input).fill(theme.surface))
+                                .overlay(RoundedRectangle(cornerRadius: GlacierRadius.input).strokeBorder(theme.lineControl, lineWidth: 1))
                             }
                             .buttonStyle(.plain)
-                            .disabled(isPaused)
+                            .disabled(isPaused || isPendingPause)
                             .help("Stops future automated legs for \(threat.positionId) only (1h auto-resume). Never cancels an already-sent transaction.")
                             .accessibilityIdentifier("hpm.sentinel.pause-policy-btn")
 
@@ -131,9 +162,15 @@ struct SentinelShieldView: View {
                             Spacer()
                         }
 
-                        Text("Pause applies to \(threat.positionId) for 1 hour (auto-resumes). In-flight rescue transactions are never cancelled.")
-                            .glacierText(.axisTick)
-                            .foregroundStyle(theme.ink3)
+                        if case let .failed(reason) = pauseState {
+                            Text("Pause request failed: \(reason)")
+                                .glacierText(.axisTick)
+                                .foregroundStyle(theme.garnetInk)
+                        } else {
+                            Text("Pause applies to \(threat.positionId) for 1 hour after backend confirmation (auto-resumes). In-flight rescue transactions are never cancelled.")
+                                .glacierText(.axisTick)
+                                .foregroundStyle(theme.ink3)
+                        }
 
                         // Deep forensic math & ONNX class distribution tucked cleanly below the fold
                         DisclosureGroup("Forensic evidence · \(threat.triggerKind) (\u{0394}L \(GlacierNumberFormatter.formatBps(threat.deltaLossBps, locale: store.shell.locale)))") {

@@ -161,9 +161,9 @@ struct BridgeSagaLiveActivity: Widget {
                     .foregroundStyle(HpmAmbientColors.darkInk2)
                 Spacer()
                 if context.isStale {
-                    Text(HpmAmbientColors.asOfLabel(date: context.state.etaRange?.lowerBound ?? Date()))
+                    Text(HpmAmbientColors.asOfLabel(date: context.state.observedAt))
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(HpmAmbientColors.darkInk3)
+                        .foregroundStyle(HpmAmbientColors.darkInk2)
                 } else if let range = context.state.etaRange, context.state.phaseIndex < 3 {
                     Text(timerInterval: range, countsDown: true)
                         .font(.system(size: 12, weight: .medium, design: .monospaced))

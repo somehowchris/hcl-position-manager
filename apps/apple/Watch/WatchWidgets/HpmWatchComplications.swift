@@ -107,18 +107,19 @@ private struct WatchComplicationView: View {
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {
                 Label(
-                    entry.snapshot.sentinelSeverity >= 3 ? "Glacier · Threat" : "Glacier · Shield OK",
+                    "Glacier · \(entry.snapshot.statusLabel)",
                     image: entry.snapshot.statusGlyphId
                 )
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(accent)
                 .lineLimit(1)
 
-                if let walletHash = entry.snapshot.activeSigningWalletHash ?? entry.snapshot.activeSigningDigestTail {
+                if let walletHash = entry.snapshot.activeSigningWalletHash, !walletHash.isEmpty {
                     Text(walletHash)
                         .font(.system(size: 12.5, weight: .bold, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(HpmAmbientColors.darkInk)
+                        .privacySensitive()
                         .lineLimit(1)
                         .minimumScaleFactor(0.72)
                 } else {
@@ -154,8 +155,14 @@ private struct WatchComplicationView: View {
             .accessibilityIdentifier("hpm.watch.complication")
 
         case .accessoryInline:
-            if entry.snapshot.sentinelSeverity >= 3 {
-                Label("Base Drain", image: "hpm.status.critical")
+            if !entry.snapshot.isAvailable {
+                Label("Glacier · Offline", image: "hpm.status.incomplete")
+                    .accessibilityIdentifier("hpm.watch.complication")
+            } else if entry.snapshot.sentinelSeverity >= 3 {
+                Label("Threat · \(entry.snapshot.sentinelSummary)", image: "hpm.status.critical")
+                    .accessibilityIdentifier("hpm.watch.complication")
+            } else if entry.snapshot.sentinelSeverity >= 1 {
+                Label("\(entry.snapshot.statusLabel) · HF \(entry.snapshot.minHealthFactorDisplay)", image: "hpm.status.caution")
                     .accessibilityIdentifier("hpm.watch.complication")
             } else if let saga = entry.snapshot.activeSagas.first {
                 Label("Bridge \(saga.etaSeconds)s", image: "hpm.status.bridge-pending")

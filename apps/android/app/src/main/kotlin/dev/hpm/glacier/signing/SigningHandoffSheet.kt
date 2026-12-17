@@ -1,7 +1,6 @@
 package dev.hpm.glacier.signing
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,7 +16,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -37,8 +35,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -47,16 +43,16 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import dev.hpm.glacier.bridge.CoSignerBrief
+import dev.hpm.glacier.bridge.EvmFormatValidator
 import dev.hpm.glacier.bridge.ExternalWalletKind
-import dev.hpm.glacier.bridge.NonceObservation
 import dev.hpm.glacier.bridge.ReviewSlice
 import dev.hpm.glacier.bridge.SignerSignatureChip
 import dev.hpm.glacier.bridge.SigningHandoffSlice
 import dev.hpm.glacier.bridge.SigningIntent
 import dev.hpm.glacier.bridge.SigningIntentStatus
 import dev.hpm.glacier.bridge.SigningTransportKind
-import dev.hpm.glacier.bridge.VerdictKind
 import dev.hpm.glacier.bridge.WalletVerificationView
+import dev.hpm.glacier.design.GlacierAmountFormatter
 import dev.hpm.glacier.design.GlacierPillTone
 import dev.hpm.glacier.design.GlacierStatusGlyph
 import dev.hpm.glacier.design.LocalGlacierColors
@@ -71,14 +67,14 @@ import dev.hpm.glacier.design.glacierTestTag
 /**
  * External-Wallet Signing Handoff Detent Sheet (`SPEC-17 §2.3`, `NAT-004`, `NAT-005`).
  *
- * - **`"What your wallet will show"` (`WalletVerificationView`):** displays authentic native
- *   wallet fields (`safeTxHash` / `to` + `nonce` + value + method / EIP-712 hashes / Passkey RP).
- *   Internal BLAKE3 hash is explicitly labeled **`"Plan ID"`** — NEVER claiming wallets compute it!
- * - **Multi-sig `CollectingSignatures` waiting card:** `●○` threshold pips, shelf-life bar,
- *   collected signer chips, copy/share `CoSignerBrief`, and replace-at-same-nonce action.
- * - **Plain-English ambiguous signing states:** `"Can't tell yet"`,
- *   `"A different transaction used this nonce"`, and `"Stuck in mempool"`.
- * - **Honest TTL copy:** HPM TTL expiry does NOT void an already-queued request inside an external wallet.
+ * Security & operational guarantees:
+ * - Strictly governed by [ReviewSlice.exportAuthorization] (`canExportUnsignedJson`, `canLaunchWallet`,
+ *   `canDisplayQr`) and [SigningHandoffSlice] (`canRetry`, `canReplace`, `canDismiss`, `journalCommitted`).
+ * - Projects `"What your wallet will show"` and unsigned JSON export EXCLUSIVELY from
+ *   [ReviewSlice.unsignedExecution] & [SigningHandoffSlice.walletVerification] (`P0-06`).
+ * - Zero fabricated reconciliation buttons: single honest `"Check wallet status"` CTA dispatches
+ *   `RequestSigningReconciliation` -> real on-chain eRPC query (`P0-04`).
+ * - Renders real ISO/IEC 18004 [IsoQrCodeMatrix] ONLY after durable journal commit (`P0-09`).
  * - Strictly zero private keys, mnemonics, or seed phrases (`INV-CLI-06`).
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -87,10 +83,11 @@ fun SigningHandoffSheet(
     review: ReviewSlice,
     handoff: SigningHandoffSlice,
     nowUnixMs: Long,
+    privacyRedacted: Boolean,
     onSelectWallet: (ExternalWalletKind, SigningTransportKind) -> Unit,
+    onUpdateDigestInput: (String) -> Unit,
     onInitiateHandoff: (ExternalWalletKind, SigningTransportKind) -> Unit,
-    onReconcile: (String, NonceObservation) -> Unit,
-    onRecordMultisigProgress: (intentId: String, signed: Int, threshold: Int, label: String, signerShort: String) -> Unit,
+    onRequestReconciliation: (String) -> Unit,
     onReplaceAtSameNonce: (String) -> Unit,
     onShareCoSignerBrief: (CoSignerBrief) -> Unit,
     onClearIntent: () -> Unit,
@@ -102,17 +99,21 @@ fun SigningHandoffSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val clipboard = LocalClipboardManager.current
 
-    val tx = review.unsignedTx
-    val planId6 = handoff.planId.ifBlank { tx.digestFingerprint6 }
-    var typedDigest by remember(planId6) { mutableStateOf(review.typedDigestInput) }
-    val digestMatches = typedDigest.trim().removePrefix("0x").equals(planId6, ignoreCase = true)
-    val gate = review.signGate
+    val auth = review.exportAuthorization
+    val exec = review.unsignedExecution
     val activeIntent = handoff.activeIntent
     val verification = handoff.walletVerification ?: review.walletVerification
+    val planIdDisplay = handoff.planId.ifBlank { review.planIdShort }.ifBlank { "\u2014" }
+    val approvalTail6 = exec?.approvalDigest
+        ?.removePrefix("0x")?.removePrefix("0X")?.lowercase()?.takeLast(6)
+        ?: review.unsignedTx.digestFingerprint6
     var briefCopiedNotice by remember { mutableStateOf(false) }
+    var unsignedCopiedNotice by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            if (handoff.canDismiss) onDismiss()
+        },
         sheetState = sheetState,
         containerColor = colors.surface,
         contentColor = colors.ink,
@@ -142,7 +143,23 @@ fun SigningHandoffSheet(
                 )
             }
 
-            // "What your wallet will show" — native wallet-visible verification tuple (Fable 5.2 C2)
+            // Explicit fail-closed lock banner whenever export/signing is locked
+            if (!auth.canLaunchWallet && !auth.lockReason.isNullOrBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.well, RoundedCornerShape(10.dp))
+                        .border(1.dp, colors.lineControl, RoundedCornerShape(10.dp))
+                        .glacierTestTag("hpm.signing.lock-banner", auth.lockReason)
+                        .padding(spacing.sm),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(text = "Export locked", style = type.bodyMediumWeight, color = colors.ink)
+                    Text(text = auth.lockReason, style = type.body, color = colors.ink2)
+                }
+            }
+
+            // "What your wallet will show" — strictly from VerifiedUnsignedExecution + WalletVerificationView (P0-06)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -162,89 +179,104 @@ fun SigningHandoffSheet(
                         style = type.bodyMediumWeight,
                         color = colors.ink,
                     )
+                    if (exec != null) {
+                        Text(
+                            text = "${review.unsignedTx.chainLabel} (${exec.chainId})",
+                            style = type.axisTick,
+                            color = colors.ink3,
+                        )
+                    }
+                }
+                HorizontalDivider(color = colors.lineHair)
+                if (exec == null || !exec.isCompleteAndValid()) {
                     Text(
-                        text = "${tx.chainLabel} (${tx.chainId})",
-                        style = type.axisTick,
-                        color = colors.ink3,
+                        text = "Verified unsigned execution artifact is unavailable. Connect local hpm serve and run simulation.",
+                        style = type.body,
+                        color = colors.ink2,
                     )
+                } else {
+                    when (verification) {
+                        is WalletVerificationView.Safe -> {
+                            ClearSignRow("safeTxHash", EvmFormatValidator.abbreviateHex(verification.safeTxHash))
+                            ClearSignRow("To", verification.toShort)
+                            ClearSignRow("Fixed nonce", "#${verification.nonce}")
+                            ClearSignRow("Operation", verification.operationLabel)
+                        }
+                        is WalletVerificationView.Eoa -> {
+                            ClearSignRow("To", verification.toShort)
+                            ClearSignRow("Nonce", "#${verification.nonce}")
+                            ClearSignRow("Value", if (privacyRedacted) GlacierAmountFormatter.PRIVACY_MASK else verification.valueDisplay)
+                            ClearSignRow("Method", verification.methodLabel)
+                        }
+                        is WalletVerificationView.Eip712 -> {
+                            ClearSignRow("domainHash", EvmFormatValidator.abbreviateHex(verification.domainHash))
+                            ClearSignRow("messageHash", EvmFormatValidator.abbreviateHex(verification.messageHash))
+                        }
+                        is WalletVerificationView.Passkey -> {
+                            ClearSignRow("Relying party", verification.rpId)
+                            ClearSignRow("Challenge", verification.challengeShort)
+                        }
+                        null -> {
+                            ClearSignRow("To", EvmFormatValidator.abbreviateHex(exec.to))
+                            ClearSignRow("Nonce", "#${exec.nonce}")
+                            ClearSignRow("Value", if (privacyRedacted) GlacierAmountFormatter.PRIVACY_MASK else exec.valueDisplay)
+                            ClearSignRow("Method", exec.methodLabel)
+                        }
+                    }
+                    ClearSignRow("From (submitter)", EvmFormatValidator.abbreviateHex(exec.submitter))
+                    ClearSignRow("Gas ceiling", exec.gasCeiling.toString())
+                    ClearSignRow("Calldata keccak", EvmFormatValidator.abbreviateHex(exec.calldataKeccak))
                 }
                 HorizontalDivider(color = colors.lineHair)
-                when (verification) {
-                    is WalletVerificationView.Safe -> {
-                        ClearSignRow("safeTxHash", verification.safeTxHash)
-                        ClearSignRow("To", verification.toShort)
-                        ClearSignRow("Fixed nonce", "#${verification.nonce}")
-                        ClearSignRow("Operation", verification.operationLabel)
-                    }
-                    is WalletVerificationView.Eoa -> {
-                        ClearSignRow("To", verification.toShort)
-                        ClearSignRow("Nonce", "#${verification.nonce}")
-                        ClearSignRow("Value", verification.valueDisplay)
-                        ClearSignRow("Method", verification.methodLabel)
-                    }
-                    is WalletVerificationView.Eip712 -> {
-                        ClearSignRow("domainHash", verification.domainHash)
-                        ClearSignRow("messageHash", verification.messageHash)
-                    }
-                    is WalletVerificationView.Passkey -> {
-                        ClearSignRow("Relying party", verification.rpId)
-                        ClearSignRow("Challenge", verification.challengeShort)
-                    }
-                    null -> {
-                        ClearSignRow("To", tx.toDisplay)
-                        ClearSignRow("Nonce", "#${tx.nonce}")
-                        ClearSignRow("Value", tx.valueDisplay)
-                        ClearSignRow("Method", tx.methodLabel)
-                    }
-                }
-                ClearSignRow("From", tx.fromDisplay)
-                ClearSignRow("Max fee", tx.maxFeeDisplay)
-                HorizontalDivider(color = colors.lineHair)
+                ClearSignRow("Plan ID (HPM)", planIdDisplay)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(text = "Plan ID (HPM internal BLAKE3)", style = type.axisTick, color = colors.ink3)
+                    Text(text = "Approval digest tail", style = type.axisTick, color = colors.ink3)
                     Text(
-                        text = planId6,
+                        text = approvalTail6.ifBlank { "\u2014" },
                         style = type.title,
                         color = colors.ink,
                         modifier = Modifier.glacierTestTag(
                             "hpm.signing.digest-fingerprint",
-                            "Plan ID $planId6",
+                            "Approval digest tail $approvalTail6",
                         ),
                     )
                 }
                 Text(
-                    text = "External wallets display the native fields above \u2014 they do not compute HPM's internal Plan ID.",
+                    text = "External wallets display the native transaction fields above \u2014 Plan ID and Approval Digest are distinct HPM identifiers.",
                     style = type.axisTick,
                     color = colors.ink3,
                 )
             }
 
-            // Live certificate TTL bar (Saffron <= 20s, Garnet 0s) + honest wallet expiry copy (Fable 5.2 C3)
-            TtlMeter(
-                remainingSeconds = review.certificateRemainingSeconds,
-                totalSeconds = review.certificateTotalSeconds,
-                testTagId = "hpm.signing.ttl-meter",
-            )
-            Text(
-                text = "TTL expiry locks Glacier only \u2014 it does not void an already-open prompt in your external wallet. Reject expired prompts there.",
-                style = type.axisTick,
-                color = colors.ink3,
-            )
+            // Show live certificate TTL meter ONLY when a certificate countdown is active
+            if (review.hasActiveTtl) {
+                TtlMeter(
+                    remainingSeconds = review.certificateRemainingSeconds,
+                    totalSeconds = review.certificateTotalSeconds,
+                    testTagId = "hpm.signing.ttl-meter",
+                )
+                Text(
+                    text = "TTL expiry locks Glacier only \u2014 it does not void an already-open prompt in your external wallet. Reject expired prompts there.",
+                    style = type.axisTick,
+                    color = colors.ink3,
+                )
+            }
 
-            // Active durable intent reconciliation + Multi-sig CollectingSignatures card (NAT-004 + C4)
+            // Active durable intent reconciliation card (zero fabricated buttons — P0-04!)
             if (activeIntent != null) {
                 ActiveIntentReconciliationCard(
                     intent = activeIntent,
+                    handoff = handoff,
                     coSignerBrief = handoff.coSignerBrief,
                     signerChips = handoff.signerChips,
                     briefCopied = briefCopiedNotice,
+                    privacyRedacted = privacyRedacted,
                     nowUnixMs = nowUnixMs,
-                    onReconcile = onReconcile,
-                    onRecordMultisigProgress = onRecordMultisigProgress,
+                    onRequestReconciliation = onRequestReconciliation,
                     onCopyBrief = { brief ->
                         clipboard.setText(AnnotatedString(brief.toShareableText()))
                         briefCopiedNotice = true
@@ -255,11 +287,11 @@ fun SigningHandoffSheet(
                 )
             } else {
                 val previewBrief = handoff.coSignerBrief
-                if (tx.isSafeBatch && previewBrief != null) {
-                    // Async Safe co-signer brief preview ready before/during multi-sitting coordination
+                if (exec?.safeTxHash != null && previewBrief != null) {
                     CoSignerBriefPanel(
                         brief = previewBrief,
                         copied = briefCopiedNotice,
+                        privacyRedacted = privacyRedacted,
                         onCopy = {
                             clipboard.setText(AnnotatedString(previewBrief.toShareableText()))
                             briefCopiedNotice = true
@@ -357,10 +389,11 @@ fun SigningHandoffSheet(
                 }
             }
 
-            // ERC-4527 Air-Gap QR preview
+            // Genuine ISO/IEC 18004 Air-Gap QR — STRICTLY guarded behind exportAuthorization.canDisplayQr && journalCommitted (P0-09!)
             if (handoff.selectedTransport == SigningTransportKind.ERC4527_AIRGAP_QR) {
-                val urData = activeIntent?.erc4527UrPayload
-                    ?: "UR:ETH-SIGN-REQUEST/OEADTPDAGD${planId6.uppercase()}0042"
+                val qrPayload = activeIntent?.erc4527UrPayload
+                    ?: exec?.unsignedPayloadJson.orEmpty()
+                val canRevealQr = auth.canDisplayQr && handoff.journalCommitted && qrPayload.isNotBlank()
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -370,50 +403,63 @@ fun SigningHandoffSheet(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    DeterministicQrMatrix(
-                        payload = urData,
-                        modifier = Modifier
-                            .size(164.dp)
-                            .glacierTestTag("hpm.signing.qr-code", "ERC-4527 unsigned air-gap QR code for plan $planId6"),
-                    )
-                    Text(text = urData, style = type.axisTick, color = colors.ink2)
-                    Text(
-                        text = "Scan with Keystone / AirGap Vault. Return signature via CameraX QR hook.",
-                        style = type.axisTick,
-                        color = colors.ink3,
-                    )
+                    if (canRevealQr) {
+                        IsoQrCodeMatrix(
+                            payload = qrPayload,
+                            contentDescriptionText = "ISO 18004 unsigned signing QR code for digest $approvalTail6",
+                            sizeDp = 216.dp,
+                            modifier = Modifier.glacierTestTag(
+                                "hpm.signing.qr-code",
+                                "ISO 18004 unsigned air-gap QR code",
+                            ),
+                        )
+                        Text(
+                            text = "Scan with Keystone / AirGap Vault. Nonce #${activeIntent?.nonce ?: exec?.nonce ?: 0} durably journaled.",
+                            style = type.axisTick,
+                            color = colors.ink2,
+                        )
+                    } else {
+                        Text(
+                            text = if (auth.canLaunchWallet) {
+                                "Air-gap QR is concealed until the signing intent is durably journaled. Tap 'Journal unsigned QR payload' below."
+                            } else {
+                                auth.lockReason ?: "Air-gap QR export is locked."
+                            },
+                            style = type.body,
+                            color = colors.ink2,
+                            modifier = Modifier.glacierTestTag(
+                                "hpm.signing.qr-locked",
+                                "Air-gap QR locked until durable journal commit",
+                            ),
+                        )
+                    }
                 }
             }
 
-            // Caution-only confirmation input (Clean verdict has ZERO ceremonial 6-hex typing box!)
-            if (review.verdictKind == VerdictKind.CAUTION || review.cautionReasons.isNotEmpty()) {
+            // Caution-only confirmation input (wired directly to core UpdateDigestInput)
+            if (auth.requiresCautionConfirmation) {
                 OutlinedTextField(
-                    value = typedDigest,
-                    onValueChange = { typedDigest = it.take(8) },
-                    label = { Text("Confirm Caution Plan ID ($planId6)") },
+                    value = review.typedDigestInput,
+                    onValueChange = { onUpdateDigestInput(it.take(8)) },
+                    label = { Text("Confirm Caution digest tail ($approvalTail6)") },
                     singleLine = true,
                     textStyle = type.code,
                     supportingText = {
                         val hint = when {
-                            typedDigest.isBlank() -> "Paste allowed (WCAG 3.3.8). Required only on Caution verdicts."
-                            digestMatches -> "Plan ID verified."
-                            else -> "Does not match $planId6."
+                            review.typedDigestInput.isBlank() -> "Paste allowed (WCAG 3.3.8). Required on advisory Caution verdicts."
+                            auth.cautionConfirmed -> "Approval digest tail verified."
+                            else -> "Does not match $approvalTail6."
                         }
-                        Text(hint, color = if (digestMatches) colors.lagoonInk else colors.ink3)
+                        Text(hint, color = if (auth.cautionConfirmed) colors.lagoonInk else colors.ink3)
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .glacierTestTag("hpm.signing.digest-confirm-input", "Confirm Caution Plan ID"),
+                        .glacierTestTag("hpm.signing.digest-confirm-input", "Confirm Caution approval digest"),
                 )
             }
 
-            // Primary handoff action using semantic colors.action / colors.onAction!
-            val blockedByPendingIntent = activeIntent != null &&
-                (activeIntent.status == SigningIntentStatus.HANDED_OFF_TO_EXTERNAL_WALLET ||
-                    activeIntent.status == SigningIntentStatus.OUTCOME_UNKNOWN_PENDING_RPC)
-            val needsCautionConfirm = review.verdictKind == VerdictKind.CAUTION || review.cautionReasons.isNotEmpty()
-            val canLaunch = gate.isArmed && !blockedByPendingIntent && (!needsCautionConfirm || digestMatches)
-
+            // Primary handoff action strictly gated by ExportAuthorization + handoff.canRetry
+            val canLaunch = auth.canLaunchWallet && handoff.canRetry
             Button(
                 onClick = { onInitiateHandoff(handoff.selectedWallet, handoff.selectedTransport) },
                 enabled = canLaunch,
@@ -430,23 +476,44 @@ fun SigningHandoffSheet(
                     .glacierTestTag("hpm.signing.launch-wallet-btn", "Journal and open ${handoff.selectedWallet.displayName}"),
             ) {
                 val label = when {
-                    blockedByPendingIntent -> "Check pending nonce first"
+                    !handoff.canRetry -> "Check pending nonce first"
+                    !auth.canLaunchWallet -> "Export locked"
                     handoff.selectedTransport == SigningTransportKind.ERC4527_AIRGAP_QR -> "Journal unsigned QR payload"
                     else -> "Journal & open ${handoff.selectedWallet.displayName}"
                 }
                 Text(label, style = type.bodyMediumWeight)
             }
 
+            if (!handoff.canRetry && !handoff.retryBlockReason.isNullOrBlank()) {
+                Text(
+                    text = handoff.retryBlockReason,
+                    style = type.axisTick,
+                    color = colors.saffronInk,
+                )
+            }
+
+            // Copy authentic unsigned payload JSON strictly gated by ExportAuthorization.canExportUnsignedJson
+            val canCopyUnsigned = auth.canExportUnsignedJson && !exec?.unsignedPayloadJson.isNullOrBlank()
             OutlinedButton(
-                onClick = { clipboard.setText(AnnotatedString(tx.unsignedJsonSnippet)) },
-                enabled = gate.isArmed,
+                onClick = {
+                    val payload = exec?.unsignedPayloadJson
+                    if (canCopyUnsigned && !payload.isNullOrBlank()) {
+                        clipboard.setText(AnnotatedString(payload))
+                        unsignedCopiedNotice = true
+                    }
+                },
+                enabled = canCopyUnsigned,
                 border = BorderStroke(1.dp, colors.lineControl),
                 modifier = Modifier
                     .fillMaxWidth()
                     .glacierMinTouchTarget()
                     .glacierTestTag("hpm.signing.copy-unsigned-btn", "Copy unsigned payload JSON"),
             ) {
-                Text("Copy unsigned payload JSON", style = type.label, color = if (gate.isArmed) colors.ink else colors.ink3)
+                Text(
+                    text = if (unsignedCopiedNotice) "Unsigned payload JSON copied" else "Copy unsigned payload JSON",
+                    style = type.label,
+                    color = if (canCopyUnsigned) colors.ink else colors.ink3,
+                )
             }
 
             Spacer(modifier = Modifier.height(spacing.lg))
@@ -458,12 +525,13 @@ fun SigningHandoffSheet(
 @Composable
 private fun ActiveIntentReconciliationCard(
     intent: SigningIntent,
+    handoff: SigningHandoffSlice,
     coSignerBrief: CoSignerBrief?,
     signerChips: List<SignerSignatureChip>,
     briefCopied: Boolean,
+    privacyRedacted: Boolean,
     nowUnixMs: Long,
-    onReconcile: (String, NonceObservation) -> Unit,
-    onRecordMultisigProgress: (String, Int, Int, String, String) -> Unit,
+    onRequestReconciliation: (String) -> Unit,
     onCopyBrief: (CoSignerBrief) -> Unit,
     onShareBrief: (CoSignerBrief) -> Unit,
     onReplaceAtSameNonce: (String) -> Unit,
@@ -535,7 +603,6 @@ private fun ActiveIntentReconciliationCard(
             StatusPill(glyph = glyph, label = intent.status.label, tone = tone)
         }
 
-        // Multi-sig CollectingSignatures waiting panel (pips + shelf-life bar + signer chips)
         if (intent.signatureThreshold > 1 || intent.isMultiSigCollecting) {
             val shelfRemSecs = intent.shelfLifeUnixMs?.let { ((it - nowUnixMs).coerceAtLeast(0L)) / 1_000L } ?: 0L
             MultiSigSignaturePips(
@@ -558,6 +625,7 @@ private fun ActiveIntentReconciliationCard(
                 CoSignerBriefPanel(
                     brief = coSignerBrief,
                     copied = briefCopied,
+                    privacyRedacted = privacyRedacted,
                     onCopy = { onCopyBrief(coSignerBrief) },
                     onShare = { onShareBrief(coSignerBrief) },
                 )
@@ -573,113 +641,31 @@ private fun ActiveIntentReconciliationCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (intent.status == SigningIntentStatus.HANDED_OFF_TO_EXTERNAL_WALLET ||
-                intent.status == SigningIntentStatus.RECONCILING_ON_CHAIN ||
-                intent.status == SigningIntentStatus.WALLET_REJECTED ||
-                intent.status == SigningIntentStatus.OUTCOME_UNKNOWN_PENDING_RPC
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        onReconcile(
-                            intent.intentId,
-                            NonceObservation(
-                                pendingNonceOnChain = intent.nonce,
-                                nowUnixMs = nowUnixMs,
-                                walletExplicitlyRejected = intent.status == SigningIntentStatus.WALLET_REJECTED,
-                            ),
-                        )
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            // P0-04: Single honest on-chain check CTA (ZERO fabricated outcome buttons!)
+            if (intent.status.blocksNewExport()) {
+                Button(
+                    onClick = { onRequestReconciliation(intent.intentId) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.action,
+                        contentColor = colors.onAction,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     modifier = Modifier
                         .glacierMinTouchTarget()
-                        .glacierTestTag("hpm.signing.reconcile-unused-btn", "Verify nonce unused via eRPC"),
+                        .glacierTestTag("hpm.signing.check-status-btn", "Check wallet status on-chain via eRPC"),
                 ) {
-                    Text("Verify nonce unused", style = type.axisTick)
-                }
-                OutlinedButton(
-                    onClick = {
-                        onReconcile(
-                            intent.intentId,
-                            NonceObservation(
-                                pendingNonceOnChain = intent.nonce + 1L,
-                                matchingTxHashFound = "0x92a4\u2026${intent.digestFingerprint6}",
-                                nowUnixMs = nowUnixMs,
-                            ),
-                        )
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier
-                        .glacierMinTouchTarget()
-                        .glacierTestTag("hpm.signing.reconcile-confirmed-btn", "Attach verified tx hash"),
-                ) {
-                    Text("Attach broadcast tx", style = type.axisTick)
-                }
-                OutlinedButton(
-                    onClick = {
-                        onRecordMultisigProgress(intent.intentId, 1, 2, "Treasury Key A", "0x7c4e\u2026b4f2")
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier
-                        .glacierMinTouchTarget()
-                        .glacierTestTag("hpm.signing.multisig-1of2-btn", "Record 1 of 2 Safe signature"),
-                ) {
-                    Text("1/2 Safe signed", style = type.axisTick)
-                }
-                OutlinedButton(
-                    onClick = {
-                        onReconcile(
-                            intent.intentId,
-                            NonceObservation(
-                                pendingNonceOnChain = intent.nonce,
-                                nowUnixMs = nowUnixMs,
-                                rpcUnavailablePending = true,
-                            ),
-                        )
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier.glacierMinTouchTarget(),
-                ) {
-                    Text("Can't tell yet", style = type.axisTick)
-                }
-                OutlinedButton(
-                    onClick = {
-                        onReconcile(
-                            intent.intentId,
-                            NonceObservation(
-                                pendingNonceOnChain = intent.nonce,
-                                nowUnixMs = nowUnixMs,
-                                stuckInMempool = true,
-                                stuckStillSafe = true,
-                            ),
-                        )
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier.glacierMinTouchTarget(),
-                ) {
-                    Text("Stuck in mempool", style = type.axisTick)
+                    Text(
+                        text = if (intent.status == SigningIntentStatus.RECONCILING_ON_CHAIN) {
+                            "Re-checking wallet status\u2026"
+                        } else {
+                            "Check wallet status"
+                        },
+                        style = type.label,
+                    )
                 }
             }
 
-            if (intent.status == SigningIntentStatus.COLLECTING_SIGNATURES) {
-                OutlinedButton(
-                    onClick = {
-                        val nextK = (intent.signedCount + 1).coerceAtMost(intent.signatureThreshold.coerceAtLeast(2))
-                        onRecordMultisigProgress(
-                            intent.intentId,
-                            nextK,
-                            intent.signatureThreshold.coerceAtLeast(2),
-                            "Treasury Key B",
-                            "0xA1b2\u20269f0E",
-                        )
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier.glacierMinTouchTarget(),
-                ) {
-                    Text("Add co-signer sig", style = type.axisTick)
-                }
-            }
-
-            if (intent.status.allowsSameNonceReplacement()) {
+            if (handoff.canReplace) {
                 OutlinedButton(
                     onClick = { onReplaceAtSameNonce(intent.intentId) },
                     border = BorderStroke(1.dp, colors.signalInk),
@@ -692,19 +678,13 @@ private fun ActiveIntentReconciliationCard(
                 }
             }
 
-            if (intent.status == SigningIntentStatus.BROADCAST_CONFIRMED ||
-                intent.status == SigningIntentStatus.ABANDONED_SAFE_TO_RETRY ||
-                intent.status == SigningIntentStatus.EXPIRED ||
-                intent.status == SigningIntentStatus.NONCE_CONSUMED_MISMATCH ||
-                intent.status == SigningIntentStatus.NONCE_CONSUMED_BY_EXTERNAL_TX ||
-                intent.status == SigningIntentStatus.SUPERSEDED_AT_NONCE ||
-                intent.status == SigningIntentStatus.REJECTED_ON_CHAIN ||
-                intent.status == SigningIntentStatus.THRESHOLD_MET
-            ) {
+            if (handoff.canDismiss) {
                 OutlinedButton(
                     onClick = onClearIntent,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    modifier = Modifier.glacierMinTouchTarget(),
+                    modifier = Modifier
+                        .glacierMinTouchTarget()
+                        .glacierTestTag("hpm.signing.clear-record-btn", "Clear reconciled record"),
                 ) {
                     Text("Clear record", style = type.axisTick)
                 }
@@ -718,6 +698,7 @@ private fun ActiveIntentReconciliationCard(
 private fun CoSignerBriefPanel(
     brief: CoSignerBrief,
     copied: Boolean,
+    privacyRedacted: Boolean,
     onCopy: () -> Unit,
     onShare: () -> Unit,
 ) {
@@ -733,9 +714,13 @@ private fun CoSignerBriefPanel(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text("Safe co-signer brief (fixed nonce #${brief.fixedNonce})", style = type.label, color = colors.ink)
-        Text(brief.plainSummary, style = type.axisTick, color = colors.ink2)
-        ClearSignRow("safeTxHash", brief.safeTxHash)
-        ClearSignRow("domainHash", brief.domainHash)
+        Text(
+            text = if (privacyRedacted) "Summary redacted while Privacy Mode is enabled." else brief.plainSummary,
+            style = type.axisTick,
+            color = colors.ink2,
+        )
+        ClearSignRow("safeTxHash", EvmFormatValidator.abbreviateHex(brief.safeTxHash))
+        ClearSignRow("domainHash", EvmFormatValidator.abbreviateHex(brief.domainHash))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = onCopy,
@@ -769,64 +754,5 @@ private fun ClearSignRow(label: String, value: String) {
     ) {
         Text(text = label, style = type.label, color = colors.ink3)
         Text(text = value, style = type.hash, color = colors.ink)
-    }
-}
-
-/**
- * Deterministic high-contrast visual QR matrix preview (finder squares + payload hash bits)
- * rendered natively on Compose `Canvas` without external runtime dependencies.
- */
-@Composable
-fun DeterministicQrMatrix(
-    payload: String,
-    modifier: Modifier = Modifier,
-) {
-    val colors = LocalGlacierColors.current
-    Canvas(modifier = modifier.background(colors.raised).padding(8.dp)) {
-        val grid = 21
-        val cell = size.minDimension / grid
-        val ink = colors.ink
-
-        fun isFinder(r: Int, c: Int): Boolean {
-            val tl = r < 7 && c < 7
-            val tr = r < 7 && c >= grid - 7
-            val bl = r >= grid - 7 && c < 7
-            return tl || tr || bl
-        }
-
-        fun drawFinder(originR: Int, originC: Int) {
-            for (dr in 0 until 7) {
-                for (dc in 0 until 7) {
-                    val outer = dr == 0 || dr == 6 || dc == 0 || dc == 6
-                    val inner = dr in 2..4 && dc in 2..4
-                    if (outer || inner) {
-                        drawRect(
-                            color = ink,
-                            topLeft = Offset((originC + dc) * cell, (originR + dr) * cell),
-                            size = Size(cell, cell),
-                        )
-                    }
-                }
-            }
-        }
-
-        drawFinder(0, 0)
-        drawFinder(0, grid - 7)
-        drawFinder(grid - 7, 0)
-
-        var seed = payload.hashCode()
-        for (r in 0 until grid) {
-            for (c in 0 until grid) {
-                if (isFinder(r, c)) continue
-                seed = seed * 1103515245 + 12345 + (r * 31 + c)
-                if ((seed ushr 16) and 1 == 1) {
-                    drawRect(
-                        color = ink,
-                        topLeft = Offset(c * cell, r * cell),
-                        size = Size(cell, cell),
-                    )
-                }
-            }
-        }
     }
 }

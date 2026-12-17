@@ -23,6 +23,13 @@ interface HpmCoreClient {
 
     fun analyzeHcl(source: String): List<HclDiagnostic>
 
+    /** Derives the canonical 6-char BLAKE3 visual SAS for `HPM-LINK/1` pairing. */
+    fun deriveHpmLinkSas(
+        initiatorPk: ByteArray,
+        responderPk: ByteArray,
+        sasSalt: ByteArray,
+    ): String = HpmLinkEnvelopeAuth.deriveVisualSas(initiatorPk, responderPk, sasSalt)
+
     /** Verifies an `HPM-LINK/1` authenticated envelope; returns `E8100` fail-closed on tamper. */
     fun verifyHpmLinkEnvelope(
         sharedKey: ByteArray,
@@ -57,5 +64,7 @@ interface SigningIntentJournalStore {
     fun saveIntent(intent: SigningIntent)
     fun loadIntent(intentId: String): SigningIntent?
     fun loadAll(): List<SigningIntent>
+    fun loadPending(): List<SigningIntent> =
+        loadAll().filter { it.status.blocksNewExport() }
     fun deleteIntent(intentId: String)
 }

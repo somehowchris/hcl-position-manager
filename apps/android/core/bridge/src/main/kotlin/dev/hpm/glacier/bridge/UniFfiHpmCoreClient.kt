@@ -27,6 +27,14 @@ interface HpmCoreBridge : AutoCloseable {
     fun unsubscribeRevisions(subscriptionId: Long): Boolean
 
     fun openJournal(path: String): HpmJournalBridge
+
+    /** Top-level UniFFI `derive_hpm_link_sas(initiator_pk, responder_pk, sas_salt) -> String`. */
+    fun deriveHpmLinkSas(
+        initiatorPk: ByteArray,
+        responderPk: ByteArray,
+        sasSalt: ByteArray,
+    ): String = HpmLinkEnvelopeAuth.deriveVisualSas(initiatorPk, responderPk, sasSalt)
+
     fun verifyHpmLinkEnvelope(
         sharedKey: ByteArray,
         envelopeBytes: ByteArray,
@@ -99,40 +107,46 @@ data class NativeReconciliationOutput(
  * [HpmCoreClient] backed by the real Rust UniFFI 0.31.2 [HpmCoreBridge] (`dev.hpm.glacier.ffi`).
  *
  * Activated when `hpm.enableUniFfiNative=true` and `hpm-app-ffi.aar` / `libhpm_app_ffi.so` is staged.
- * Otherwise [tryCreate] returns `null` so [HpmCoreRepository] uses deterministic [FixtureHpmCoreClient].
+ * Preserves the operator's selected [ExternalWalletKind] independently of Rust's transport enum (`P0-10`).
  */
 class UniFfiHpmCoreClient(
     private val bridge: HpmCoreBridge,
     private val fallbackDelegate: FixtureHpmCoreClient,
     private val json: Json = DefaultBridgeJson,
+    @Suppress("UNUSED_PARAMETER")
     private val journalStore: SigningIntentJournalStore? = null,
 ) : HpmCoreClient, AutoCloseable {
 
     override val backendKind: String = "uniffi-native (${bridge.abiVersion})"
 
+    /** Preserves concrete Android wallet app choice across Rust transport-only updates (`P0-10`). */
+    @Volatile
+    private var selectedWalletOverride: ExternalWalletKind? = null
+
     override fun snapshot(): ViewModelSnapshot {
         val raw = bridge.snapshotJson()
-        return RustWireAdapter.decodeSnapshot(raw, json)
+        return RustWireAdapter.decodeSnapshot(raw, json, selectedWalletOverride)
     }
 
     override fun snapshotIfChanged(sinceRevision: Long): ViewModelSnapshot? {
         val raw = bridge.snapshotIfChangedJson(sinceRevision) ?: return null
-        return RustWireAdapter.decodeSnapshot(raw, json)
+        return RustWireAdapter.decodeSnapshot(raw, json, selectedWalletOverride)
     }
 
     override fun dispatch(command: AppCommand): DispatchResult {
+        when (command) {
+            is AppCommand.SelectSigningWallet -> selectedWalletOverride = command.wallet
+            is AppCommand.InitiateSigningHandoff -> selectedWalletOverride = command.wallet
+            else -> Unit
+        }
         val current = if (needsCurrentSnapshot(command)) snapshot() else null
         val cmdJson = RustWireAdapter.encodeCommand(command, current, json)
         val out = bridge.dispatchJson(cmdJson)
         val snap = snapshot()
         val effects = RustWireAdapter.decodeEffects(out.effectsJson, snap, json)
-        // Enforce NAT-004 write-ahead durability: persist unsigned intents BEFORE any platform
-        // wallet-launch consumer executes downstream effects.
-        for (effect in effects) {
-            if (effect is AppEffect.PersistSigningIntent) {
-                journalStore?.saveIntent(effect.intent)
-            }
-        }
+        // Two-phase durability (`P0-05`): `PersistSigningIntent` is returned in `effects` for
+        // `HpmEffectCoordinator` to commit atomically via `journalStore` and acknowledge with
+        // `SigningIntentPersisted` / `SigningIntentPersistFailed` BEFORE any wallet launch!
         return DispatchResult(
             revision = out.revision,
             sliceRevs = snap.sliceRevs,
@@ -145,6 +159,7 @@ class UniFfiHpmCoreClient(
         is AppCommand.UpdateFleetFilter,
         is AppCommand.InitiateSigningHandoff,
         is AppCommand.ReconcileSigningIntent,
+        is AppCommand.RecordMultisigProgress,
         AppCommand.ClearSigningIntent,
         is AppCommand.ConfirmHpmLinkSas,
         -> true
@@ -155,6 +170,12 @@ class UniFfiHpmCoreClient(
         val raw = bridge.analyzeHclJson(source)
         return RustWireAdapter.decodeHclAnalysisDiagnostics(raw, json)
     }
+
+    override fun deriveHpmLinkSas(
+        initiatorPk: ByteArray,
+        responderPk: ByteArray,
+        sasSalt: ByteArray,
+    ): String = bridge.deriveHpmLinkSas(initiatorPk, responderPk, sasSalt)
 
     override fun verifyHpmLinkEnvelope(
         sharedKey: ByteArray,
@@ -234,6 +255,16 @@ class UniFfiHpmCoreClient(
                 json = json,
                 journalStore = journalStore,
             )
+        }
+
+        /** Opens a Rust `redb`-backed [UniFfiSigningIntentStore] when native UniFFI is enabled. */
+        fun tryOpenNativeJournalStore(
+            path: String,
+            json: Json = DefaultBridgeJson,
+        ): UniFfiSigningIntentStore? {
+            if (!BuildConfig.UNIFFI_NATIVE_ENABLED) return null
+            val bridge = HpmCoreBridgeFactory.tryOpenJournal(path) ?: return null
+            return UniFfiSigningIntentStore(bridge, json)
         }
     }
 }

@@ -16,8 +16,11 @@ import UserNotifications
 /// Apple APNs servers NEVER see wallet addresses, USD balances, token amounts, or strategy internals.
 /// Strictly zero Rust FFI and zero EVM private keys (`INV-CLI-06`).
 final class NotificationService: UNNotificationServiceExtension {
+    private let completionLock = NSLock()
+    private var hasDelivered = false
     private var contentHandler: ((UNNotificationContent) -> Void)?
     private var bestAttemptContent: UNMutableNotificationContent?
+    private var activeTopicKind: String = "sentinel"
 
     private struct DecryptedPushPayload: Codable {
         let title: String
@@ -28,16 +31,32 @@ final class NotificationService: UNNotificationServiceExtension {
         let deepLink: String?
     }
 
+    private func deliverOnce(_ content: UNNotificationContent) {
+        completionLock.lock()
+        guard !hasDelivered, let handler = contentHandler else {
+            completionLock.unlock()
+            return
+        }
+        hasDelivered = true
+        contentHandler = nil
+        completionLock.unlock()
+        handler(content)
+    }
+
     override func didReceive(
         _ request: UNNotificationRequest,
         withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
     ) {
+        completionLock.lock()
+        self.hasDelivered = false
         self.contentHandler = contentHandler
         let mutable = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
         self.bestAttemptContent = mutable
-
         let userInfo = request.content.userInfo
         let topicKind = (userInfo["topic_kind"] as? String) ?? "sentinel"
+        self.activeTopicKind = topicKind
+        completionLock.unlock()
+
         let tier = (userInfo["tier"] as? Int) ?? 2
 
         if let nonceB64 = userInfo["nonce_b64"] as? String,
@@ -48,10 +67,15 @@ final class NotificationService: UNNotificationServiceExtension {
            let decrypted = decryptPayload(keyData: deviceKey, nonce: nonceData, ciphertextAndTag: ctAndTag)
         {
             let prefs = HpmAppGroupStore.readPreferences()
-            mutable.title = decrypted.title
-            mutable.body = prefs.privacyRedacted
-                ? (decrypted.redactedBody ?? "Open Glacier Ledger to view encrypted update.")
-                : decrypted.body
+            // Redact BOTH title AND body when privacy redaction is active (`P1-16`).
+            if prefs.privacyRedacted {
+                mutable.title = genericTitle(for: topicKind)
+                mutable.subtitle = ""
+                mutable.body = decrypted.redactedBody ?? "Open Glacier Ledger to view encrypted update."
+            } else {
+                mutable.title = decrypted.title
+                mutable.body = decrypted.body
+            }
             if let thread = decrypted.threadId {
                 mutable.threadIdentifier = thread
             }
@@ -62,18 +86,24 @@ final class NotificationService: UNNotificationServiceExtension {
         } else {
             // Fail-closed generic zero-PII fallback if envelope is tampered or key unavailable.
             mutable.title = genericTitle(for: topicKind)
+            mutable.subtitle = ""
             mutable.body = "Open Glacier Ledger to verify update."
             applyInterruptionLevel(to: mutable, tier: min(tier, 2))
         }
 
-        contentHandler(mutable)
+        deliverOnce(mutable)
     }
 
     override func serviceExtensionTimeWillExpire() {
-        if let contentHandler, let bestAttemptContent {
-            bestAttemptContent.body = "Open Glacier Ledger to view encrypted update."
-            contentHandler(bestAttemptContent)
-        }
+        completionLock.lock()
+        let fallback = bestAttemptContent ?? UNMutableNotificationContent()
+        let topic = activeTopicKind
+        completionLock.unlock()
+        fallback.title = genericTitle(for: topic)
+        fallback.subtitle = ""
+        fallback.body = "Open Glacier Ledger to view encrypted update."
+        fallback.userInfo.removeValue(forKey: "hpm_deep_link")
+        deliverOnce(fallback)
     }
 
     private func applyInterruptionLevel(to content: UNMutableNotificationContent, tier: Int) {

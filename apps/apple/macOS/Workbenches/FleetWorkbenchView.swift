@@ -33,25 +33,34 @@ struct FleetWorkbenchView: View {
                     Text("Portfolio Fleet")
                         .glacierText(.pageTitle)
                         .foregroundStyle(theme.onGlacierField)
-                    Text("\(store.fleet.rows.count) positions on 4 chains · Strictly local eRPC snapshots")
+                    let chainCount = Set(store.fleet.rows.map(\.chainName)).count
+                    Text("\(store.fleet.rows.count) positions on \(chainCount) chains · \(store.shell.operatingMode.badgeLabel)")
                         .glacierText(.body)
                         .foregroundStyle(theme.onGlacierField.opacity(0.76))
                 }
                 Spacer()
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Realizable NAV")
-                        .glacierText(.axisTick)
-                        .foregroundStyle(theme.onGlacierField.opacity(0.70))
-                    PrivacyRedactedText(
-                        GlacierNumberFormatter.formatSignedScaled(
-                            store.fleet.totalRealizableUnits,
-                            scale: 2,
-                            symbol: store.fleet.baseCurrency,
-                            locale: store.shell.locale
-                        ),
+                    HStack(spacing: 6) {
+                        Text(store.fleet.isPartialTotal ? "Realizable NAV (partial)" : "Realizable NAV")
+                            .glacierText(.axisTick)
+                            .foregroundStyle(theme.onGlacierField.opacity(0.70))
+                        if store.fleet.isPartialTotal {
+                            Text("Exit unpriced rows excluded")
+                                .glacierText(.axisTick)
+                                .foregroundStyle(theme.onGlacierField.opacity(0.85))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(theme.onGlacierField.opacity(0.16)))
+                        }
+                    }
+                    FormattedAmountText(
+                        rawUnits: store.fleet.totalRealizableUnits,
+                        scale: 2,
+                        symbol: store.fleet.baseCurrency,
+                        availability: store.fleet.rows.isEmpty ? .unpriced : (store.fleet.isPartialTotal ? .incomplete : .priced),
+                        locale: store.shell.locale,
                         redacted: store.shell.privacyMode.isRedacted,
-                        role: .figure,
-                        color: theme.onGlacierField
+                        role: .figure
                     )
                 }
                 Rectangle()

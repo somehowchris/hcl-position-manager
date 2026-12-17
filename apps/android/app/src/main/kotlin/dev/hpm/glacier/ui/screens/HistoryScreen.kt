@@ -34,6 +34,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.unit.dp
+import dev.hpm.glacier.bridge.EvmFormatValidator
+import dev.hpm.glacier.bridge.HistoryQueryStatus
 import dev.hpm.glacier.bridge.HistorySlice
 import dev.hpm.glacier.design.GlacierAmountFormatter
 import dev.hpm.glacier.design.GlacierPillTone
@@ -47,11 +49,13 @@ import dev.hpm.glacier.design.glacierMinTouchTarget
 import dev.hpm.glacier.design.glacierTestTag
 
 /**
- * Historical Analytics screen (`ADR-010` general arbitrary-wallet analytics, `SPEC-16 §5.3`).
+ * Historical Analytics screen (`ADR-010` general arbitrary-wallet analytics, `P1-09`, `P1-10`).
  *
- * Strictly enforces the **No-Interpolation Gap Rule**: `Unpriced` / incomplete checkpoints
- * break both the dashed Firn (mark) and solid Ice (realizable) series cleanly with an explicit
- * incomplete marker and a dedicated aligned bottom `bps` Exit-Gap strip (NEVER dual y-axis!).
+ * - Renders Rust's pre-formatted 6-decimal USDC `realizableDisplay` / `markDisplay` directly
+ *   (falling back to exact 6-decimal integer truncation `formatRawUnits(..., rawDecimals = 6)` —
+ *   eliminating the former 10,000x micro-unit scaling bug, `P1-09`).
+ * - Clearly distinguishes requested vs [HistorySlice.completedAddress], [HistorySlice.queryStatus],
+ *   and [HistorySlice.isFixtureData] (`P1-10`).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -80,7 +84,21 @@ fun HistoryScreen(
             .padding(spacing.md),
         verticalArrangement = Arrangement.spacedBy(spacing.lg),
     ) {
-        Text("Historical Analytics", style = type.pageTitle, color = colors.ink)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Historical Analytics", style = type.pageTitle, color = colors.ink)
+            if (slice.isFixtureData) {
+                StatusPill(
+                    glyph = GlacierStatusGlyph.INCOMPLETE,
+                    label = "Offline Demo Data",
+                    tone = GlacierPillTone.NEUTRAL,
+                    testTagId = "hpm.history.fixture-badge",
+                )
+            }
+        }
 
         // Arbitrary EVM address query bar (ADR-010)
         Row(
@@ -99,13 +117,62 @@ fun HistoryScreen(
                     .glacierTestTag("hpm.history.address-bar", "Arbitrary wallet address input"),
             )
             OutlinedButton(
-                onClick = { onQueryAddress(addressInput) },
+                onClick = { onQueryAddress(addressInput.trim()) },
                 border = BorderStroke(1.dp, colors.lineControl),
                 modifier = Modifier
                     .glacierMinTouchTarget()
                     .glacierTestTag("hpm.history.query-btn", "Load wallet history via eRPC"),
             ) {
                 Text("Load", style = type.label, color = colors.ink)
+            }
+        }
+
+        // Query lifecycle status & bound completedAddress provenance (P1-10)
+        when (val qs = slice.queryStatus) {
+            HistoryQueryStatus.Loading -> {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Querying RPC archive for ${EvmFormatValidator.abbreviateHex(slice.addressDisplay)}\u2026",
+                        style = type.label,
+                        color = colors.signalInk,
+                    )
+                    LinearProgressIndicator(
+                        color = colors.signalInk,
+                        trackColor = colors.well,
+                        modifier = Modifier.fillMaxWidth().height(4.dp),
+                    )
+                }
+            }
+            is HistoryQueryStatus.Error -> {
+                Text(
+                    text = qs.detail,
+                    style = type.label,
+                    color = colors.emberInk,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.emberWash, RoundedCornerShape(8.dp))
+                        .border(1.dp, colors.emberInk, RoundedCornerShape(8.dp))
+                        .glacierTestTag("hpm.history.query-error", qs.detail)
+                        .padding(10.dp),
+                )
+            }
+            HistoryQueryStatus.Loaded -> {
+                slice.completedAddress?.let { bound ->
+                    Text(
+                        text = "Series bound to ${EvmFormatValidator.abbreviateHex(bound)}",
+                        style = type.axisTick,
+                        color = colors.ink3,
+                    )
+                }
+            }
+            HistoryQueryStatus.Idle -> {
+                if (slice.points.isEmpty()) {
+                    Text(
+                        text = "Enter any public 0x EVM address above to query historical Mark vs Realizable checkpoints via eRPC.",
+                        style = type.body,
+                        color = colors.ink2,
+                    )
+                }
             }
         }
 
@@ -187,7 +254,6 @@ fun HistoryScreen(
                     return padY + (1f - norm) * h
                 }
 
-                // Draw segment-by-segment; BREAK cleanly across any Unpriced checkpoint (zero interpolation!)
                 for (i in 0 until slice.points.lastIndex) {
                     val a = slice.points[i]
                     val b = slice.points[i + 1]
@@ -217,7 +283,6 @@ fun HistoryScreen(
                     }
                 }
 
-                // Highlight unpriced gaps and selected checkpoint crosshair
                 slice.points.forEachIndexed { idx, pt ->
                     val cx = padX + idx * stepX
                     val ptReal = pt.realizableMinor
@@ -246,7 +311,6 @@ fun HistoryScreen(
                 }
             }
 
-            // Directly aligned bottom panel: dedicated bps Exit-Gap strip (NEVER dual y-axis!)
             Text("Aligned exit-gap strip (bps)", style = type.label, color = colors.ink2)
             Canvas(
                 modifier = Modifier
@@ -260,11 +324,12 @@ fun HistoryScreen(
                 val w = (size.width - padX * 2f).coerceAtLeast(1f)
                 val stepX = if (slice.points.size > 1) w / (slice.points.size - 1) else w
                 val barW = 12.dp.toPx()
+                val maxGap = (slice.points.mapNotNull { it.exitGapBps }.maxOrNull() ?: 60).coerceAtLeast(60)
                 slice.points.forEachIndexed { idx, pt ->
                     val cx = padX + idx * stepX
                     val gap = pt.exitGapBps
                     if (gap != null && !pt.isUnpricedGap) {
-                        val barH = ((gap.toFloat() / 60f).coerceIn(0.1f, 1f)) * (size.height - 12.dp.toPx())
+                        val barH = ((gap.toFloat() / maxGap.toFloat()).coerceIn(0.1f, 1f)) * (size.height - 12.dp.toPx())
                         drawRect(
                             color = if (idx == slice.selectedPointIndex) colors.signalInk else colors.emberMark,
                             topLeft = Offset(cx - barW * 0.5f, size.height - 4.dp.toPx() - barH),
@@ -274,7 +339,6 @@ fun HistoryScreen(
                 }
             }
 
-            // Accessible checkpoint selector chips (>= 48dp touch targets)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -296,7 +360,7 @@ fun HistoryScreen(
                 }
             }
 
-            // Pinned readout for selected checkpoint
+            // Pinned readout for selected checkpoint — P1-09: strictly 6-decimal USDC or Rust pre-formatted string!
             if (selected != null) {
                 Row(
                     modifier = Modifier
@@ -310,23 +374,25 @@ fun HistoryScreen(
                     if (selected.isUnpricedGap || selectedReal == null) {
                         Text("${GlacierAmountFormatter.EM_DASH_UNPRICED} unpriced", style = type.hash, color = colors.ink3)
                     } else {
-                        val formatted = GlacierAmountFormatter.formatScaledInteger(
-                            minorUnits = selectedReal,
-                            decimals = 2,
-                            symbol = "USDC",
-                            localeTag = localeTag,
-                        )
+                        val formatted = selected.realizableDisplay?.takeIf { it.isNotBlank() }
+                            ?: GlacierAmountFormatter.formatRawUnits(
+                                rawUnits = selectedReal,
+                                rawDecimals = 6,
+                                displayDecimals = 2,
+                                symbol = "USDC",
+                                localeTag = localeTag,
+                            )
                         PrivacyRedactedText(
                             value = "$formatted (${selected.exitGapBps ?: 0} bps)",
                             redacted = privacyRedacted,
                             style = type.hash,
+                            accessibleLabel = "Selected checkpoint realizable value",
                         )
                     }
                 }
             }
         }
 
-        // Pinned per-chain block checkpoints & reconcile export gate
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -352,7 +418,7 @@ fun HistoryScreen(
                 }
             }
             Text(
-                text = if (slice.exportReady) "RFC 4180 CSV / JSON reconciliation ready (pinned offline snapshot)." else "Awaiting archive completion before export.",
+                text = if (slice.exportReady) "RFC 4180 CSV / JSON reconciliation ready." else "Awaiting archive completion before export.",
                 style = type.axisTick,
                 color = colors.ink3,
             )

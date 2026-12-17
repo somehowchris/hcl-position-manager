@@ -16,7 +16,7 @@ struct IOSSagasScreen: View {
                     VStack(alignment: .leading, spacing: GlacierSpacing.sm) {
                         HStack(alignment: .top) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(saga.routeLabel)
+                                Text(saga.displayRouteLabel(redacted: store.shell.privacyMode.isRedacted))
                                     .glacierText(.title)
                                     .foregroundStyle(theme.ink)
                                 Text("\(saga.bridgeProtocol) · Saga \(saga.id)")
@@ -154,17 +154,17 @@ struct IOSSagasScreen: View {
                                 .disabled(saga.wave1ResimCompleted)
 
                                 Button {
-                                    store.dispatch(.approveSagaWave1(sagaId: saga.id))
-                                    store.dispatch(.presentSigningSheet(true))
+                                    // Bind Review Desk strictly to this saga's finalized destination block & delivered amount (`P0-10`)!
+                                    store.dispatch(.prepareSagaWave1Review(sagaId: saga.id))
                                 } label: {
-                                    Text("Approve Wave 1 External Handoff")
+                                    Text("Review Wave 1 on Review Desk")
                                         .glacierText(.bodySemibold)
                                         .foregroundStyle(theme.onAction)
                                         .frame(maxWidth: .infinity, minHeight: GlacierTouchTargets.iosPt)
                                         .background(RoundedRectangle(cornerRadius: GlacierRadius.input).fill(theme.action))
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(!saga.wave1ResimCompleted || store.shell.isFixtureDemoMode)
+                                .disabled(!saga.wave1ResimCompleted || store.shell.operatingMode != .live)
                             } else {
                                 HStack(spacing: GlacierSpacing.xs) {
                                     Button(saga.horizon.isParked ? "Park to Widget" : "Pin to Dynamic Island") {
@@ -177,6 +177,7 @@ struct IOSSagasScreen: View {
                                     .buttonStyle(.bordered)
                                     .frame(minHeight: GlacierTouchTargets.iosPt)
 
+                                    #if DEBUG || HPM_ALLOW_TEST_HARNESS
                                     if saga.phase == .destObservedUnfinalized {
                                         Button("Reorg check") {
                                             store.dispatch(.simulateSagaReorg(sagaId: saga.id))
@@ -184,6 +185,7 @@ struct IOSSagasScreen: View {
                                         .buttonStyle(.bordered)
                                         .frame(minHeight: GlacierTouchTargets.iosPt)
                                     }
+                                    #endif
                                 }
                             }
                         }

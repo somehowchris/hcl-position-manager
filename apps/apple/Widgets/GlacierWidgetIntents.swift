@@ -27,17 +27,22 @@ struct RefreshSnapshotIntent: AppIntent {
     }
 }
 
-/// Cycles widget base denomination (`USDC` -> `ETH` -> `cbBTC`) without key custody.
+/// Cycles widget base denomination across currencies actually present in the snapshot (never fabricated).
 struct SwitchBaseCurrencyIntent: AppIntent {
     static let title: LocalizedStringResource = "Switch Base Currency"
-    static let description = IntentDescription("Cycles displayed widget currency across USDC, ETH, and cbBTC.")
+    static let description = IntentDescription("Cycles displayed widget currency across available denominations.")
 
     func perform() async throws -> some IntentResult {
+        let snap = HpmAppGroupStore.readWidgetSnapshot()
+        let available = snap.netRealizableByCurrency.keys.sorted()
+        guard available.count > 1 else {
+            return .result()
+        }
         var prefs = HpmAppGroupStore.readPreferences()
-        switch prefs.baseCurrency {
-        case "USDC": prefs.baseCurrency = "ETH"
-        case "ETH": prefs.baseCurrency = "cbBTC"
-        default: prefs.baseCurrency = "USDC"
+        if let idx = available.firstIndex(of: prefs.baseCurrency) {
+            prefs.baseCurrency = available[(idx + 1) % available.count]
+        } else if let first = available.first {
+            prefs.baseCurrency = first
         }
         HpmAppGroupStore.writePreferences(prefs)
         WidgetCenter.shared.reloadAllTimelines()

@@ -188,6 +188,50 @@ object GlacierAmountFormatter {
         return "$prefix$sign$numberBody$suffix"
     }
 
+    /**
+     * Formats an integer raw on-chain token unit (e.g. 6-decimal USDC `rawDecimals = 6`) into
+     * [displayDecimals] display precision (default `2`) using strictly integer truncation toward
+     * zero (zero floating-point conversion, prevents 10,000x micro-unit scaling bugs, `P1-09`).
+     */
+    fun formatRawUnits(
+        rawUnits: Long,
+        rawDecimals: Int = 6,
+        displayDecimals: Int = 2,
+        symbol: String = "USDC",
+        localeTag: String = "en-US",
+        explicitPlus: Boolean = false,
+        partial: Boolean = false,
+    ): String {
+        val safeRawDec = rawDecimals.coerceAtLeast(0)
+        val safeDispDec = displayDecimals.coerceIn(0, safeRawDec)
+        val dropDigits = safeRawDec - safeDispDec
+        var divisor = 1L
+        repeat(dropDigits) { divisor *= 10L }
+        val scaledMinor = rawUnits / divisor
+        return formatScaledInteger(
+            minorUnits = scaledMinor,
+            decimals = safeDispDec,
+            symbol = symbol,
+            localeTag = localeTag,
+            explicitPlus = explicitPlus,
+            partial = partial,
+        )
+    }
+
+    private val MONETARY_PROSE_REGEX = Regex(
+        """(?:\$\s?\d[\d,'’._]*[kKmMbB]?|\b\d[\d,'’._]*[kKmMbB]?\s?(?:USDC|USDT|DAI|ETH|WETH|stETH|wstETH|WBTC|cbBTC|USDe|sUSDe|USD|EUR|CHF)\b)""",
+    )
+
+    /**
+     * Masks monetary amounts embedded inside human-readable prose (`$142,000`, `50,000.00 USDC`,
+     * `2.45 ETH`) when privacy redaction is active (`P2-13`), preserving non-monetary operational
+     * facts (timings, block counts, basis points).
+     */
+    fun redactMonetaryProse(text: String, redacted: Boolean): String {
+        if (!redacted || text.isBlank()) return text
+        return MONETARY_PROSE_REGEX.replace(text, PRIVACY_MASK)
+    }
+
     /** Formats a signed delta string replacing any leading ASCII hyphen with Unicode `−` (U+2212). */
     fun normalizeSignedDisplay(raw: String, explicitPlus: Boolean = false): String {
         val trimmed = raw.trim()

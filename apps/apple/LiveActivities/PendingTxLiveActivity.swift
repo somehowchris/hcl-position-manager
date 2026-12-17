@@ -118,14 +118,14 @@ struct PendingTxLiveActivity: Widget {
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(HpmAmbientColors.darkInk2)
                 Spacer()
-                Text(context.isStale ? HpmAmbientColors.asOfLabel(date: Date()) : "\(context.state.currentConfirmations)/\(context.state.targetConfirmations)")
+                Text(context.isStale ? HpmAmbientColors.asOfLabel(date: context.state.observedAt) : "\(context.state.currentConfirmations)/\(context.state.targetConfirmations)")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundStyle(context.isStale ? HpmAmbientColors.darkInk3 : HpmAmbientColors.darkInk)
+                    .foregroundStyle(context.isStale ? HpmAmbientColors.darkInk2 : HpmAmbientColors.darkInk)
             }
         }
         .padding(14)
-        .opacity(context.isStale ? 0.60 : 1.0)
+        .opacity(context.isStale ? 0.78 : 1.0)
     }
 }
 #endif

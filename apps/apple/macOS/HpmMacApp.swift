@@ -17,12 +17,12 @@ struct HpmMacApp: App {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        WindowGroup("Glacier Ledger") {
+        WindowGroup("Glacier Ledger", id: "main-desk") {
             MacShellView(store: store)
                 .glacierThemed(
                     schemeOverride: store.shell.themeMode.preferredColorScheme,
-                    contrastOverride: store.shell.contrastMode,
-                    cvdOverride: store.shell.cvdMode,
+                    contrastOverride: store.shell.contrastOverride,
+                    cvdOverride: store.shell.cvdOverride,
                     disableMotion: store.testConfig.disableMotion,
                     motionPhase: store.testConfig.motionPhase
                 )
@@ -30,6 +30,9 @@ struct HpmMacApp: App {
                 .task {
                     configureAmbientSync()
                     store.startLiveClockIfUnfrozen()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    store.reconcileClockOnForegroundReturn()
                 }
                 .onOpenURL { url in
                     store.handleDeepLink(url)
@@ -42,9 +45,14 @@ struct HpmMacApp: App {
                 .onContinueUserActivity(HpmActivityType.editScore.rawValue) { store.handleUserActivity($0) }
                 .userActivity(store.currentHandoffPayload().activityType.rawValue) { activity in
                     let payload = store.currentHandoffPayload()
+                    let info = payload.toSanitizedUserInfo()
+                    guard !HpmHandoffPayload.containsForbiddenPii(info) else {
+                        activity.isEligibleForHandoff = false
+                        activity.userInfo = [:]
+                        return
+                    }
                     activity.title = payload.title
                     activity.isEligibleForHandoff = true
-                    let info = payload.toSanitizedUserInfo()
                     activity.userInfo = info
                     activity.requiredUserInfoKeys = Set(info.keys)
                 }
@@ -61,8 +69,8 @@ struct HpmMacApp: App {
             MacDetachedWorkbenchView(store: store, route: route)
                 .glacierThemed(
                     schemeOverride: store.shell.themeMode.preferredColorScheme,
-                    contrastOverride: store.shell.contrastMode,
-                    cvdOverride: store.shell.cvdMode,
+                    contrastOverride: store.shell.contrastOverride,
+                    cvdOverride: store.shell.cvdOverride,
                     disableMotion: store.testConfig.disableMotion,
                     motionPhase: store.testConfig.motionPhase
                 )
@@ -74,8 +82,8 @@ struct HpmMacApp: App {
             MacMenuBarPopoverView(store: store)
                 .glacierThemed(
                     schemeOverride: store.shell.themeMode.preferredColorScheme,
-                    contrastOverride: store.shell.contrastMode,
-                    cvdOverride: store.shell.cvdMode,
+                    contrastOverride: store.shell.contrastOverride,
+                    cvdOverride: store.shell.cvdOverride,
                     disableMotion: store.testConfig.disableMotion,
                     motionPhase: store.testConfig.motionPhase
                 )
@@ -137,16 +145,16 @@ struct HpmMacApp: App {
             Toggle(
                 "CVD+ Palette & Patterns",
                 isOn: Binding(
-                    get: { store.shell.cvdMode == .plus },
-                    set: { store.dispatch(.setCvd($0 ? .plus : .off)) }
+                    get: { store.shell.cvdOverride == .plus },
+                    set: { store.dispatch(.setCvd($0 ? .plus : nil)) }
                 )
             )
 
             Toggle(
                 "Increase Contrast (Opaque Chrome)",
                 isOn: Binding(
-                    get: { store.shell.contrastMode == .more },
-                    set: { store.dispatch(.setContrast($0 ? .more : .standard)) }
+                    get: { store.shell.contrastOverride == .more },
+                    set: { store.dispatch(.setContrast($0 ? .more : nil)) }
                 )
             )
 
@@ -174,8 +182,9 @@ struct HpmMacApp: App {
 
             Divider()
 
+            #if DEBUG || HPM_ALLOW_TEST_HARNESS
             Picker(
-                "Review Scenario",
+                "Review Scenario (Debug)",
                 selection: Binding(
                     get: { store.review.simulationScenario },
                     set: { store.dispatch(.selectReviewScenario($0)) }
@@ -189,6 +198,7 @@ struct HpmMacApp: App {
             Button(store.shell.connectivity == .offline503 ? "Simulate Online" : "Simulate Offline (503)") {
                 store.dispatch(.setConnectivity(store.shell.connectivity == .offline503 ? .online : .offline503))
             }
+            #endif
 
             Button("Welcome & Onboarding…") {
                 store.dispatch(.setOnboardingPresented(true))
@@ -208,7 +218,7 @@ struct HpmMacApp: App {
             .keyboardShortcut(.return, modifiers: .command)
 
             Button("Plan & Local REVM Simulate") {
-                store.dispatch(.runLocalSimulation)
+                store.dispatch(.requestSimulation)
                 store.dispatch(.selectRoute(.review))
             }
             .keyboardShortcut(.return, modifiers: [.command, .shift])
@@ -216,18 +226,20 @@ struct HpmMacApp: App {
             Divider()
 
             Button("Hand Off Signing to iPhone…") {
+                guard store.review.exportAuthorization.canLaunchWallet else { return }
                 store.dispatch(.selectRoute(.review))
                 store.dispatch(.presentSigningSheet(true))
             }
             .keyboardShortcut("h", modifiers: [.command, .shift])
-            .disabled(!store.review.signGate.isArmed)
+            .disabled(!store.review.exportAuthorization.canLaunchWallet)
 
             Button("Copy Unsigned Payload JSON") {
+                guard store.review.exportAuthorization.canCopy, !store.review.unsignedPayloadJson.isEmpty else { return }
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(store.review.unsignedPayloadJson, forType: .string)
             }
             .keyboardShortcut("c", modifiers: [.command, .shift])
-            .disabled(!store.review.signGate.isArmed)
+            .disabled(!store.review.exportAuthorization.canCopy || store.review.unsignedPayloadJson.isEmpty)
 
             Divider()
 
@@ -245,44 +257,106 @@ struct HpmMacApp: App {
 
     private func configureAmbientSync() {
         store.onAmbientSync = { snapshot in
+            let redacted = snapshot.shell.privacyMode.isRedacted
+            HpmAppGroupStore.syncPrivacyRedacted(redacted)
+
+            if snapshot.shell.operatingMode == .offlineUnconfigured || snapshot.fleet.rows.isEmpty {
+                HpmAppGroupStore.writeWidgetSnapshot(.unavailable)
+                return
+            }
+
             let sev = snapshot.sentinel.highestSeverity
             let tone: HpmAmbientTone = sev >= 3 ? .critical : (sev >= 1 ? .caution : .sealed)
-            let label = sev >= 3 ? "Threat" : (sev >= 1 ? "1 Caution" : "Shield OK")
+            let label: String
+            switch sev {
+            case 3: label = "Threat"
+            case 2: label = "High Alert"
+            case 1: label = "Caution"
+            default: label = "Shield OK"
+            }
             let glyph = sev >= 3 ? "hpm.status.critical" : (sev >= 1 ? "hpm.status.caution" : "hpm.status.succeeded")
-            let usdc = GlacierNumberFormatter.formatSignedScaled(
-                snapshot.fleet.totalRealizableUnits, scale: 2, symbol: "USDC", locale: snapshot.shell.locale
+            let base = snapshot.fleet.baseCurrency
+            let formattedNav = GlacierNumberFormatter.formatSignedScaled(
+                snapshot.fleet.totalRealizableUnits, scale: 2, symbol: base, locale: snapshot.shell.locale
             )
-            let delta = GlacierNumberFormatter.formatSignedScaled(
-                snapshot.fleet.totalDelta24hUnits, scale: 2, symbol: "USDC", showPlus: true, locale: snapshot.shell.locale
+            let formattedDelta = GlacierNumberFormatter.formatSignedScaled(
+                snapshot.fleet.totalDelta24hUnits, scale: 2, symbol: base, showPlus: true, locale: snapshot.shell.locale
             )
+            let observedMs = snapshot.fleet.lastObservedAtUnixMs ?? snapshot.shell.nowUnixMs
+
+            var digestItems: [WidgetDigestItem] = []
+            for saga in snapshot.sagas.activeSagas.prefix(2) {
+                digestItems.append(
+                    WidgetDigestItem(
+                        id: "saga-\(saga.id)",
+                        title: "\(saga.bridgeProtocol) · \(saga.compactRoute)",
+                        subtitle: "\(saga.phase.rawValue) · \(saga.currentConfirmations)/\(saga.targetConfirmations) \(saga.dstChainLabel)",
+                        glyphId: "hpm.status.bridge-attested",
+                        gapBpsText: saga.etaP50Secs > 0 ? GlacierNumberFormatter.formatCountdown(seconds: saga.etaP50Secs) : "Gate",
+                        tone: .active,
+                        isPassive: false,
+                        deepLinkUrl: "hpm://sagas/\(saga.id)"
+                    )
+                )
+            }
+            for row in snapshot.fleet.needsYouRows.prefix(max(0, 3 - digestItems.count)) {
+                digestItems.append(
+                    WidgetDigestItem(
+                        id: "pos-\(row.id)",
+                        title: row.name,
+                        subtitle: row.attentionReason ?? row.statusLabel,
+                        glyphId: row.statusSymbol.rawValue,
+                        gapBpsText: row.availability == .priced ? "\(row.exitGapBps) bps" : "—",
+                        tone: row.exitGapBps > 250 ? .critical : .caution,
+                        isPassive: true,
+                        deepLinkUrl: "hpm://strata/\(row.id)"
+                    )
+                )
+            }
+
+            let chainFeeds: [WidgetChainFeed] = snapshot.sentinel.feeds.prefix(4).map { feed in
+                WidgetChainFeed(
+                    id: feed.id,
+                    shortName: feed.chainName,
+                    cadenceLabel: feed.cadenceLabel,
+                    tone: feed.symbol == .critical ? .critical : (feed.symbol == .caution ? .caution : .sealed)
+                )
+            }
+
+            let parkedSaga = snapshot.sagas.activeSagas.first(where: { $0.horizon.isParked })
             let widget = WidgetSnapshotV1(
                 schemaVersion: 1,
-                generatedAtUnixMs: snapshot.shell.nowUnixMs,
-                staleAfterUnixMs: snapshot.shell.nowUnixMs + 900_000,
-                privacyRedacted: snapshot.shell.privacyMode.isRedacted,
-                baseCurrency: snapshot.shell.baseCurrency,
-                netRealizableByCurrency: ["USDC": usdc, "ETH": "134.1280 ETH", "cbBTC": "4.6142 cbBTC"],
-                delta24hByCurrency: ["USDC": delta, "ETH": "+0.3880 ETH", "cbBTC": "+0.0134 cbBTC"],
+                isAvailable: true,
+                generatedAtUnixMs: observedMs,
+                staleAfterUnixMs: observedMs + 900_000,
+                privacyRedacted: redacted,
+                baseCurrency: base,
+                netRealizableByCurrency: [base: redacted ? "••••" : formattedNav],
+                delta24hByCurrency: [base: redacted ? "••••" : formattedDelta],
                 firnRatioBps: 10_000,
                 iceRatioBps: UInt32(max(0, 10_000 - snapshot.fleet.fleetGapBps)),
                 exitGapBps: UInt32(max(0, snapshot.fleet.fleetGapBps)),
-                minHealthFactorBps: UInt32(max(0, snapshot.fleet.minHealthFactorBps)),
+                minHealthFactorBps: snapshot.fleet.minHealthFactorBps > 0 ? UInt32(snapshot.fleet.minHealthFactorBps) : nil,
                 policyFloorHfBps: 15_000,
                 shieldStatusLabel: label,
                 shieldGlyphId: glyph,
                 shieldTone: tone,
-                pinnedBlockLabel: GlacierNumberFormatter.formatBlockPin(snapshot.shell.pinnedBlock, locale: snapshot.shell.locale),
-                blockAgeLabel: "\(snapshot.shell.pinnedChainLabel) · \(snapshot.shell.pinnedBlockAgeSecs)s",
+                pinnedBlockLabel: snapshot.shell.pinnedBlock > 0
+                    ? GlacierNumberFormatter.formatBlockPin(snapshot.shell.pinnedBlock, locale: snapshot.shell.locale)
+                    : "—",
+                blockAgeLabel: snapshot.shell.pinnedBlock > 0
+                    ? "\(snapshot.shell.pinnedChainLabel) · \(snapshot.shell.pinnedBlockAgeSecs)s"
+                    : snapshot.shell.operatingMode.badgeLabel,
                 activeSagaCount: snapshot.sagas.activeSagas.count,
                 nextSagaEtaLabel: snapshot.sagas.activeSagas.first.map { GlacierNumberFormatter.formatCountdown(seconds: $0.etaP50Secs) },
-                digestItems: WidgetSnapshotV1.placeholder.digestItems,
-                chainFeeds: WidgetSnapshotV1.placeholder.chainFeeds,
-                parkedSagaRoute: snapshot.sagas.activeSagas.first(where: { $0.horizon.isParked })?.compactRoute,
-                parkedSagaDayLabel: snapshot.sagas.activeSagas.first(where: { $0.horizon.isParked }).flatMap { s in
+                digestItems: digestItems,
+                chainFeeds: chainFeeds,
+                parkedSagaRoute: parkedSaga?.compactRoute,
+                parkedSagaDayLabel: parkedSaga.flatMap { s in
                     s.dayRingCurrentDay.flatMap { cur in s.dayRingTotalDays.map { "Day \(cur)/\($0)" } }
                 },
-                parkedSagaDayCurrent: snapshot.sagas.activeSagas.first(where: { $0.horizon.isParked })?.dayRingCurrentDay,
-                parkedSagaDayTotal: snapshot.sagas.activeSagas.first(where: { $0.horizon.isParked })?.dayRingTotalDays
+                parkedSagaDayCurrent: parkedSaga?.dayRingCurrentDay,
+                parkedSagaDayTotal: parkedSaga?.dayRingTotalDays
             )
             HpmAppGroupStore.writeWidgetSnapshot(widget)
         }

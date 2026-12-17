@@ -1,13 +1,13 @@
 package dev.hpm.glacier.bridge
 
 import kotlinx.serialization.SerializationException
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
@@ -31,7 +31,11 @@ object RustWireAdapter {
      *
      * @throws SerializationException when any required wire key is absent or has an unexpected type.
      */
-    fun decodeSnapshot(rawJson: String, json: Json = DefaultBridgeJson): ViewModelSnapshot {
+    fun decodeSnapshot(
+        rawJson: String,
+        json: Json = DefaultBridgeJson,
+        selectedWalletOverride: ExternalWalletKind? = null,
+    ): ViewModelSnapshot {
         val root = parseObject(rawJson, json, "ViewModelSnapshot")
         val revision = root.reqLong("revision")
         val sliceRevs = decodeSliceRevisions(root.reqObj("slice_revs"))
@@ -50,25 +54,33 @@ object RustWireAdapter {
         val connectivity = decodeConnectivity(shellObj.reqStr("connectivity"))
         val nowUnixMs = shellObj.reqLong("now_unix_ms")
         val fixtureMode = shellObj.optBool("fixture_mode", default = false)
+        val operatingMode = shellObj.optStrOrNull("operating_mode")?.let(::decodeOperatingMode)
+            ?: if (fixtureMode) OperatingMode.DEMO_LOCKED else OperatingMode.OFFLINE_UNCONFIGURED
 
-        val handoff = decodeSigningHandoffSlice(handoffObj, json)
+        val handoff = decodeSigningHandoffSlice(handoffObj, json, selectedWalletOverride)
         val sagas = decodeSagaSlice(sagaObj, nowUnixMs)
-        val sentinel = decodeSentinelSlice(sentinelObj, nowUnixMs)
+        val sentinel = decodeSentinelSlice(sentinelObj, nowUnixMs, json)
         val shell = decodeShellSlice(
             obj = shellObj,
             connectivity = connectivity,
+            operatingMode = operatingMode,
             nowUnixMs = nowUnixMs,
             fixtureMode = fixtureMode,
             handoffObj = handoffObj,
-            unreadSentinelCount = sentinelObj.optInt("unacknowledged_count", sentinel.alerts.count { !it.acknowledged }),
+            unreadSentinelCount = sentinelObj.optInt(
+                "unresolved_count",
+                sentinelObj.optInt("unacknowledged_count", sentinel.alerts.count { !it.resolved }),
+            ),
             activeSagaCount = sagaObj.optInt("active_count", sagas.activeSagas.size),
         )
         val review = decodeReviewSlice(
             obj = reviewObj,
             connectivity = connectivity,
+            operatingMode = operatingMode,
             fixtureMode = fixtureMode,
             nowUnixMs = nowUnixMs,
             walletVerification = handoff.walletVerification,
+            json = json,
         )
 
         return ViewModelSnapshot(
@@ -114,6 +126,23 @@ object RustWireAdapter {
                     requestSeq = obj.reqLong("request_seq"),
                     filePath = obj.reqStr("file_path"),
                     sourceBlake3Hex = obj.reqStr("source_blake3_hex"),
+                    hclSource = obj.optStr("hcl_source", snapshot.score.sourceHcl),
+                )
+                "simulate_sentinel_exit" -> AppEffect.SimulateSentinelExit(
+                    requestSeq = obj.reqLong("request_seq"),
+                    eventId = obj.reqStr("event_id"),
+                    policyId = obj.reqStr("policy_id"),
+                    chainId = obj.reqLong("chain_id"),
+                )
+                "refresh_portfolio_snapshot" -> AppEffect.RefreshPortfolioSnapshot(
+                    requestSeq = obj.reqLong("request_seq"),
+                )
+                "request_same_nonce_replacement" -> AppEffect.RequestSameNonceReplacement(
+                    intentId = obj.reqStr("intent_id"),
+                    chainId = obj.reqLong("chain_id"),
+                    submitter = obj.reqStr("submitter"),
+                    nonce = obj.reqLong("nonce"),
+                    reason = obj.optStr("reason", "Same-nonce replacement requested"),
                 )
                 "fetch_history_analytics" -> AppEffect.FetchHistoryAnalytics(
                     requestSeq = obj.reqLong("request_seq"),
@@ -134,26 +163,32 @@ object RustWireAdapter {
                     val digestShort = obj.reqStr("approval_digest_short")
                     val expiresAt = obj.reqLong("expires_at_unix_ms")
                     val wallet = mapWalletKind(walletName, transport)
+                    val exec = snapshot.review.unsignedExecution
                     val matched = snapshot.handoff.activeIntent?.takeIf { it.intentId == intentId }
                         ?: snapshot.handoff.journalHistory.firstOrNull { it.intentId == intentId }
                         ?: SigningIntent(
                             intentId = intentId,
-                            executionId = snapshot.review.executionId,
-                            approvalDigestHex = snapshot.review.unsignedTx.approvalDigestHex,
+                            executionId = exec?.executionId ?: snapshot.review.executionId,
+                            approvalDigestHex = exec?.approvalDigest ?: snapshot.review.unsignedTx.approvalDigestHex,
                             digestFingerprint6 = digestShort,
-                            chainId = snapshot.review.unsignedTx.chainId,
-                            chainLabel = snapshot.review.unsignedTx.chainLabel,
-                            submitterShort = snapshot.review.unsignedTx.fromDisplay,
-                            nonce = snapshot.review.unsignedTx.nonce,
-                            safeTxHashShort = snapshot.review.unsignedTx.safeTxHash,
-                            expectedCalldataKeccak = snapshot.review.unsignedTx.signingHashShort,
+                            chainId = exec?.chainId ?: snapshot.review.unsignedTx.chainId,
+                            chainLabel = chainLabelForId(exec?.chainId ?: snapshot.review.unsignedTx.chainId),
+                            holderFull = exec?.holder.orEmpty(),
+                            submitterShort = exec?.submitter?.let(::abbreviateHex) ?: snapshot.review.unsignedTx.fromDisplay,
+                            submitterFull = exec?.submitter.orEmpty(),
+                            nonce = exec?.nonce ?: snapshot.review.unsignedTx.nonce,
+                            safeTxHashShort = (exec?.safeTxHash ?: snapshot.review.unsignedTx.safeTxHash)?.let(::abbreviateHex),
+                            safeTxHashFull = exec?.safeTxHash ?: snapshot.review.unsignedTx.safeTxHash,
+                            expectedCalldataKeccak = exec?.calldataKeccak ?: snapshot.review.unsignedTx.signingHashShort,
+                            maxFeeCeilingWei = exec?.maxFeeCeilingWei ?: "0",
+                            gasCeiling = exec?.gasCeiling ?: snapshot.review.unsignedTx.gasLimit,
                             exportedAtBlock = snapshot.shell.snapshotPin.blockNumber,
                             expiresAtUnixMs = expiresAt,
                             wallet = wallet,
                             transport = transport,
                             status = SigningIntentStatus.HANDED_OFF_TO_EXTERNAL_WALLET,
                         )
-                    val wcUri = matched.wcUri ?: "wc:${digestShort}@2"
+                    val wcUri = matched.wcUri ?: "wc:$digestShort@2"
                     val deepLink = FixtureHpmCoreClient.buildExternalWalletUri(
                         wallet = matched.wallet,
                         transport = transport,
@@ -179,6 +214,7 @@ object RustWireAdapter {
                 "push_watch_snapshot" -> AppEffect.PushWidgetSnapshot
                 "pause_policy_remote" -> AppEffect.PausePolicyRemote(
                     policyId = obj.reqStr("policy_id"),
+                    positionId = obj.optStrOrNull("position_id"),
                     pauseTtlSecs = obj.reqLong("pause_ttl_secs"),
                 )
                 "emit_companion_handoff" -> AppEffect.EmitCompanionHandoff(
@@ -217,13 +253,13 @@ object RustWireAdapter {
     }
 
     /**
-     * Encodes an Android [AppCommand] into canonical Rust `hpm_app_core::engine::AppCommand`
-     * `snake_case` internally-tagged JSON (`"cmd"` discriminator).
+     * Exhaustively encodes an Android [AppCommand] into canonical Rust `hpm_app_core::engine::AppCommand`
+     * `snake_case` internally-tagged JSON (`"cmd"` discriminator). Zero fallback `else` branch!
      */
     fun encodeCommand(
         command: AppCommand,
         currentSnapshot: ViewModelSnapshot? = null,
-        json: Json = DefaultBridgeJson,
+        @Suppress("UNUSED_PARAMETER") json: Json = DefaultBridgeJson,
     ): String {
         val payload: JsonObject = when (command) {
             is AppCommand.Navigate -> buildJsonObject {
@@ -233,6 +269,57 @@ object RustWireAdapter {
             is AppCommand.SetOnboardingStage -> buildJsonObject {
                 put("cmd", "set_onboarding_stage")
                 put("stage", onboardingWireName(command.stage))
+            }
+            is AppCommand.ConnectLiveBackend -> buildJsonObject {
+                put("cmd", "connect_live_backend")
+                put("api_base_url", command.apiBaseUrl)
+            }
+            is AppCommand.DisconnectBackend -> buildJsonObject {
+                put("cmd", "disconnect_backend")
+                put("reason", command.reason)
+            }
+            AppCommand.EnterDemoMode -> buildJsonObject {
+                put("cmd", "enter_demo_mode")
+            }
+            AppCommand.ExitDemoMode -> buildJsonObject {
+                put("cmd", "exit_demo_mode")
+            }
+            is AppCommand.HydrateLiveSnapshot -> buildJsonObject {
+                val p = command.payload
+                put("cmd", "hydrate_live_snapshot")
+                put("server_now_unix_ms", p.serverNowUnixMs)
+                put("chain_id", p.chainId)
+                put("chain_label", p.chainLabel)
+                put("block_number", p.blockNumber)
+                put("block_hash", p.blockHash)
+                put(
+                    "fleet_rows",
+                    buildJsonArray {
+                        for (row in p.fleetRows) {
+                            add(
+                                buildJsonObject {
+                                    put("id", row.id)
+                                    put("label", row.label)
+                                    put("protocol", row.protocol)
+                                    put("chain", row.chain)
+                                    put("firn_mark_raw", row.firnMarkRaw)
+                                    put("ice_realizable_raw", row.iceRealizableRaw)
+                                    put("delta_24h_raw", row.delta24hRaw)
+                                    put("exit_gap_bps", row.exitGapBps)
+                                    if (row.healthFactorBps != null) put("health_factor_bps", row.healthFactorBps) else put("health_factor_bps", JsonNull)
+                                    put("needs_attention", row.needsAttention)
+                                    if (row.attentionReason != null) put("attention_reason", row.attentionReason) else put("attention_reason", JsonNull)
+                                    put("tone", row.tone)
+                                },
+                            )
+                        }
+                    },
+                )
+                put("sagas", buildJsonArray { })
+            }
+            is AppCommand.SetWatchOnlyAddress -> buildJsonObject {
+                put("cmd", "set_watch_only_address")
+                put("address", command.address)
             }
             is AppCommand.SetTheme -> buildJsonObject {
                 put("cmd", "set_theme")
@@ -257,17 +344,90 @@ object RustWireAdapter {
                 put("cmd", "set_connectivity")
                 put("connectivity", connectivityWireName(command.connectivity))
             }
+            AppCommand.ClearStatusBanner -> buildJsonObject {
+                put("cmd", "clear_status_banner")
+            }
             is AppCommand.Tick -> buildJsonObject {
                 put("cmd", "tick")
                 put("now_unix_ms", command.nowUnixMs)
             }
+            is AppCommand.SyncClock -> buildJsonObject {
+                put("cmd", "sync_clock")
+                put("server_now_unix_ms", command.serverNowUnixMs)
+                put("monotonic_elapsed_ms", command.monotonicElapsedMs)
+            }
+            AppCommand.RefreshSnapshot -> buildJsonObject {
+                put("cmd", "refresh_snapshot")
+            }
             AppCommand.SimulateReview -> buildJsonObject {
                 put("cmd", "request_simulation")
+            }
+            is AppCommand.SimulationCompleted -> {
+                val p = command.payload
+                buildJsonObject {
+                    put("cmd", "simulation_completed")
+                    put("request_seq", p.requestSeq)
+                    if (p.certificate != null) {
+                        put("certificate", encodeSimulationCertificate(p.certificate))
+                    } else {
+                        put("certificate", JsonNull)
+                    }
+                    put(
+                        "guard_checks",
+                        buildJsonArray {
+                            for (g in p.guardChecks) {
+                                add(
+                                    buildJsonObject {
+                                        put("guard_address", "0x0000000000000000000000000000000000000000")
+                                        put("label", g.label)
+                                        put("status", if (g.passed) "enforced_verified" else "failed_revert")
+                                        put("codehash_pin_count", 0)
+                                        put("min_output_check_count", 0)
+                                        put("health_check_count", 0)
+                                        put("tone", if (g.passed) "lagoon" else "garnet")
+                                    },
+                                )
+                            }
+                        },
+                    )
+                    put(
+                        "hazards",
+                        buildJsonArray {
+                            for (h in p.hazards) {
+                                add(
+                                    buildJsonObject {
+                                        put("diag_code", h.guardCode)
+                                        put("title", h.headline)
+                                        put("detail", h.explanation)
+                                        put("blocks_approval", true)
+                                    },
+                                )
+                            }
+                        },
+                    )
+                    put("firn_mark_raw", p.firnMarkRaw)
+                    put("ice_realizable_raw", p.iceRealizableRaw)
+                    if (p.jointRealizableRaw != null) put("joint_realizable_raw", p.jointRealizableRaw) else put("joint_realizable_raw", JsonNull)
+                    put("gap_bps", p.gapBps)
+                    put("gas_cost_raw", p.gasCostRaw)
+                    put("protocol_exit_fees_raw", p.protocolExitFeesRaw)
+                    put("slippage_raw", p.slippageRaw)
+                    put("unexplained_leak_raw", p.unexplainedLeakRaw)
+                }
+            }
+            is AppCommand.SimulationFailed -> buildJsonObject {
+                put("cmd", "simulation_failed")
+                put("request_seq", command.requestSeq)
+                put("detail", command.detail)
             }
             AppCommand.ToggleHazardPreview -> buildJsonObject {
                 put("cmd", "load_demo_scenario")
                 val inject = !(currentSnapshot?.review?.hazardPreviewInjected ?: false)
                 put("scenario", if (inject) "garnet_hazard" else "clean_review")
+            }
+            is AppCommand.UpdateDigestInput -> buildJsonObject {
+                put("cmd", "update_digest_input")
+                put("input", command.typedHex)
             }
             is AppCommand.SelectRailStep -> buildJsonObject {
                 put("cmd", "select_rail_node")
@@ -276,6 +436,10 @@ object RustWireAdapter {
             is AppCommand.ToggleStrataNode -> buildJsonObject {
                 put("cmd", "toggle_strata_node")
                 put("node_id", command.positionId)
+            }
+            is AppCommand.SelectStrataNode -> buildJsonObject {
+                put("cmd", "select_strata_node")
+                if (command.positionId != null) put("node_id", command.positionId) else put("node_id", JsonNull)
             }
             is AppCommand.UpdateFleetFilter -> {
                 val prev = currentSnapshot?.fleet
@@ -294,14 +458,74 @@ object RustWireAdapter {
                     put("sort_by", sortBy)
                 }
             }
+            is AppCommand.ToggleFleetPin -> buildJsonObject {
+                put("cmd", "toggle_fleet_pin")
+                put("position_id", command.positionId)
+            }
+            is AppCommand.SelectHistoryPoint -> buildJsonObject {
+                put("cmd", "select_history_point")
+                put("index", command.index.coerceAtLeast(0))
+            }
             is AppCommand.QueryHistoryAddress -> buildJsonObject {
                 put("cmd", "query_history_address")
                 put("address", command.address)
-                put("window_days", 90)
+                put("window_days", command.windowDays.coerceIn(1, 3650))
+            }
+            is AppCommand.HistoryQueryCompleted -> {
+                val p = command.payload
+                buildJsonObject {
+                    put("cmd", "history_query_completed")
+                    put("request_seq", p.requestSeq)
+                    put("address", p.address)
+                    put("window_days", p.windowDays)
+                    put("twr_bps", p.twrBps)
+                    put("mwr_bps", p.mwrBps)
+                    put("snapshot_pin_label", p.snapshotPinLabel)
+                    put(
+                        "points",
+                        buildJsonArray {
+                            for (pt in p.points) {
+                                add(
+                                    buildJsonObject {
+                                        put("timestamp_unix_ms", pt.timestampUnixMs)
+                                        put("date_label", pt.dateLabel)
+                                        if (pt.markRaw != null) put("mark_raw", pt.markRaw) else put("mark_raw", JsonNull)
+                                        if (pt.realizableRaw != null) put("realizable_raw", pt.realizableRaw) else put("realizable_raw", JsonNull)
+                                        if (pt.exitGapBps != null) put("exit_gap_bps", pt.exitGapBps) else put("exit_gap_bps", JsonNull)
+                                    },
+                                )
+                            }
+                        },
+                    )
+                }
+            }
+            is AppCommand.HistoryQueryFailed -> buildJsonObject {
+                put("cmd", "history_query_failed")
+                put("request_seq", command.requestSeq)
+                put("detail", command.detail)
+            }
+            is AppCommand.EditHclBuffer -> buildJsonObject {
+                put("cmd", "edit_hcl_buffer")
+                put("buffer", command.buffer)
+                put("cursor_utf16", command.cursorUtf16.coerceAtLeast(0))
+            }
+            is AppCommand.FocusScoreLine -> buildJsonObject {
+                put("cmd", "focus_score_line")
+                put("line", command.line.coerceAtLeast(1))
+            }
+            is AppCommand.PrepareSentinelExit -> buildJsonObject {
+                put("cmd", "prepare_sentinel_exit")
+                put("event_id", command.eventId)
             }
             is AppCommand.AcknowledgeSentinelAlert -> buildJsonObject {
                 put("cmd", "acknowledge_sentinel_alert")
                 put("event_id", command.alertId)
+            }
+            is AppCommand.ResolveSentinelAlert -> buildJsonObject {
+                put("cmd", "resolve_sentinel_alert")
+                put("event_id", command.eventId)
+                if (command.resolutionTxHash != null) put("resolution_tx_hash", command.resolutionTxHash) else put("resolution_tx_hash", JsonNull)
+                put("note", command.note)
             }
             is AppCommand.SilenceSentinelAlert -> buildJsonObject {
                 put("cmd", "silence_sentinel_alert")
@@ -311,29 +535,136 @@ object RustWireAdapter {
             is AppCommand.PauseSentinelPolicy -> buildJsonObject {
                 put("cmd", "pause_automation_policy")
                 put("policy_id", command.policyId)
+                val pos = command.positionId.trim().takeIf { it.isNotEmpty() }
+                if (pos != null) put("position_id", pos) else put("position_id", JsonNull)
                 put("pause_ttl_secs", SentinelAlert.DEFAULT_PAUSE_DURATION_SECS)
+            }
+            is AppCommand.PolicyPauseConfirmed -> buildJsonObject {
+                put("cmd", "policy_pause_confirmed")
+                put("policy_id", command.policyId)
+                if (command.positionId != null) put("position_id", command.positionId) else put("position_id", JsonNull)
+                put("paused_until_unix_ms", command.pausedUntilUnixMs)
+            }
+            is AppCommand.PolicyPauseFailed -> buildJsonObject {
+                put("cmd", "policy_pause_failed")
+                put("policy_id", command.policyId)
+                if (command.positionId != null) put("position_id", command.positionId) else put("position_id", JsonNull)
+                put("reason", command.reason)
+            }
+            is AppCommand.RecordHeartbeat -> buildJsonObject {
+                put("cmd", "record_heartbeat")
+                put("observed_at_unix_ms", command.observedAtUnixMs)
+            }
+            AppCommand.ToggleWakeOnHandledGuardian -> buildJsonObject {
+                put("cmd", "toggle_wake_on_handled_guardian")
+            }
+            is AppCommand.SimulateHeartbeatSilence -> buildJsonObject {
+                put("cmd", "simulate_heartbeat_silence")
+                put("elapsed_secs", command.silenceSeconds.coerceAtLeast(0L))
+            }
+            is AppCommand.AdvanceSagaDemo -> buildJsonObject {
+                put("cmd", "advance_saga_demo")
+                put("saga_id", command.sagaId)
             }
             is AppCommand.SimulateSagaReorg -> buildJsonObject {
                 put("cmd", "saga_rollback_dest_reorg")
                 put("saga_id", command.sagaId)
                 put("reason", "Destination block hash reorg observed via eRPC.")
             }
+            is AppCommand.ResimulateSagaWave1 -> buildJsonObject {
+                put("cmd", "resimulate_saga_wave1")
+                put("saga_id", command.sagaId)
+            }
+            is AppCommand.PrepareSagaWave1Review -> buildJsonObject {
+                put("cmd", "prepare_saga_wave1_review")
+                put("saga_id", command.sagaId)
+            }
+            is AppCommand.SagaRecordWave1Resim -> {
+                val r = command.receipt
+                buildJsonObject {
+                    put("cmd", "saga_record_wave1_resim")
+                    put("saga_id", command.sagaId)
+                    put(
+                        "receipt",
+                        buildJsonObject {
+                            put("dst_block_number", r.dstBlockNumber)
+                            put("dst_block_hash", r.dstBlockHash)
+                            put("simulated_input_amount_raw", r.simulatedInputAmountRaw)
+                            put("execution_id", r.executionId)
+                            put("approval_digest", r.approvalDigest)
+                            put("market_drift_bps", r.marketDriftBps)
+                            put("expires_at_unix_ms", r.expiresAtUnixMs)
+                        },
+                    )
+                }
+            }
+            is AppCommand.SagaApproveWave1 -> buildJsonObject {
+                put("cmd", "saga_approve_wave1")
+                put("saga_id", command.sagaId)
+                put("approval_digest", command.approvalDigest)
+            }
+            is AppCommand.SelectSaga -> buildJsonObject {
+                put("cmd", "select_saga")
+                if (command.sagaId != null) put("saga_id", command.sagaId) else put("saga_id", JsonNull)
+            }
+            is AppCommand.TransitionOpStackPhase -> buildJsonObject {
+                put("cmd", "transition_op_stack_phase")
+                put("saga_id", command.sagaId)
+                put("next_phase", opStackPhaseWireName(command.nextPhase))
+                if (command.txHash != null) put("tx_hash", command.txHash) else put("tx_hash", JsonNull)
+                if (command.evidenceBlock != null) put("evidence_block", command.evidenceBlock) else put("evidence_block", JsonNull)
+            }
+            is AppCommand.SetSigningSheetVisibility -> buildJsonObject {
+                put("cmd", "set_signing_sheet_visibility")
+                put("visibility", if (command.open) "open" else "closed")
+            }
             is AppCommand.SelectSigningWallet -> buildJsonObject {
                 put("cmd", "select_signer_transport")
                 put("transport", transportWireName(command.transport))
             }
             is AppCommand.InitiateSigningHandoff -> {
+                val exec = currentSnapshot?.review?.unsignedExecution
                 val tx = currentSnapshot?.review?.unsignedTx
                 buildJsonObject {
                     put("cmd", "initiate_signing_handoff")
                     put("transport", transportWireName(command.transport))
                     put("wallet_name", command.wallet.displayName)
-                    put("nonce", tx?.nonce ?: 0L)
-                    if (tx?.safeTxHash != null) put("safe_tx_hash", tx.safeTxHash) else put("safe_tx_hash", JsonNull)
-                    put("expected_calldata_keccak", tx?.signingHashShort ?: "0x00")
-                    put("max_fee_ceiling_wei", "1000000000000000")
-                    put("gas_ceiling", tx?.gasLimit ?: 250_000L)
+                    put("nonce", exec?.nonce ?: tx?.nonce ?: 0L)
+                    val safeHash = exec?.safeTxHash ?: tx?.safeTxHash
+                    if (safeHash != null) put("safe_tx_hash", safeHash) else put("safe_tx_hash", JsonNull)
+                    put("expected_calldata_keccak", exec?.calldataKeccak ?: tx?.signingHashShort.orEmpty())
+                    put("max_fee_ceiling_wei", exec?.maxFeeCeilingWei ?: "0")
+                    put("gas_ceiling", exec?.gasCeiling ?: tx?.gasLimit ?: 0L)
                 }
+            }
+            is AppCommand.SigningIntentPersisted -> buildJsonObject {
+                put("cmd", "signing_intent_persisted")
+                put("intent_id", command.intentId)
+            }
+            is AppCommand.SigningIntentPersistFailed -> buildJsonObject {
+                put("cmd", "signing_intent_persist_failed")
+                put("intent_id", command.intentId)
+                put("detail", command.detail)
+            }
+            is AppCommand.WalletLaunchFailed -> buildJsonObject {
+                put("cmd", "wallet_launch_failed")
+                put("intent_id", command.intentId)
+                put("reason", command.reason)
+            }
+            is AppCommand.RestorePendingIntents -> buildJsonObject {
+                put("cmd", "restore_pending_intents")
+                put(
+                    "intents",
+                    buildJsonArray {
+                        for (intent in command.intents) {
+                            add(encodeSigningIntentRecord(intent))
+                        }
+                    },
+                )
+            }
+            is AppCommand.RequestSigningReconciliation -> buildJsonObject {
+                put("cmd", "request_signing_reconciliation")
+                put("intent_id", command.intentId)
             }
             is AppCommand.WalletReturnCallback -> {
                 if (command.rejected) {
@@ -374,15 +705,15 @@ object RustWireAdapter {
                         put("execution_log", execLog)
                     }
                 } else {
-                    val expectedKeccak = currentSnapshot?.handoff?.activeIntent?.expectedCalldataKeccak ?: "0x00"
+                    // P0-04: NEVER echo expectedCalldataKeccak — pass strictly the RPC-observed calldata hash!
                     val txObj = when {
-                        !obs.matchingTxHashFound.isNullOrBlank() -> buildJsonObject {
+                        !obs.matchingTxHashFound.isNullOrBlank() && !obs.observedCalldataKeccak.isNullOrBlank() -> buildJsonObject {
                             put("tx_hash", obs.matchingTxHashFound)
-                            put("calldata_keccak", expectedKeccak)
+                            put("calldata_keccak", obs.observedCalldataKeccak)
                         }
                         !obs.conflictingTxHashAtNonce.isNullOrBlank() -> buildJsonObject {
                             put("tx_hash", obs.conflictingTxHashAtNonce)
-                            put("calldata_keccak", "0xdeadbeef")
+                            put("calldata_keccak", obs.observedCalldataKeccak ?: "0x" + "00".repeat(32))
                         }
                         else -> JsonNull
                     }
@@ -414,14 +745,63 @@ object RustWireAdapter {
                     )
                 }
             }
+            is AppCommand.RecordMultisigProgress -> {
+                val nowMs = currentSnapshot?.shell?.nowUnixMs ?: TestHarnessConfig.DEFAULT_FIXTURE_CLOCK_MS
+                val shelfLife = currentSnapshot?.handoff?.activeIntent?.shelfLifeUnixMs ?: (nowMs + 86_400_000L)
+                buildJsonObject {
+                    put("cmd", "record_multisig_progress")
+                    put("intent_id", command.intentId)
+                    put("signed_count", command.signedCount.coerceIn(0, 255))
+                    put("threshold", command.threshold.coerceIn(1, 255))
+                    put("shelf_life_unix_ms", shelfLife)
+                    put(
+                        "signer_chips",
+                        buildJsonArray {
+                            add(
+                                buildJsonObject {
+                                    put("label", command.signerLabel)
+                                    put("signer_short", command.signerShort)
+                                    put("signed_at_unix_ms", nowMs)
+                                },
+                            )
+                        },
+                    )
+                    put("co_signer_brief", JsonNull)
+                }
+            }
+            is AppCommand.ReplaceAtSameNonce -> buildJsonObject {
+                put("cmd", "replace_at_same_nonce")
+                put("intent_id", command.intentId)
+                put("reason", command.reason)
+            }
             AppCommand.ClearSigningIntent -> buildJsonObject {
                 put("cmd", "cancel_signing_handoff")
                 put("intent_id", currentSnapshot?.handoff?.activeIntent?.intentId.orEmpty())
+            }
+            is AppCommand.RegisterHpmLinkPeer -> buildJsonObject {
+                put("cmd", "register_hpm_link_peer")
+                put(
+                    "qr_json",
+                    command.qrJson ?: buildJsonObject {
+                        put("proto", "hpm-link/1")
+                        put("device_id", "lan_${command.host}:${command.port}")
+                        put("device_label", command.peerName)
+                        put("platform", command.platform)
+                        put("ephemeral_pk_hex", "")
+                        put("sas_salt_hex", "")
+                        put("lan_mdns_service", "_hpm-link._tcp.local")
+                    }.toString(),
+                )
+                put("responder_device_id", command.responderDeviceId.ifBlank { "android_companion" })
+                put("responder_label", command.responderLabel.ifBlank { "Android Companion" })
+                put("responder_platform", command.responderPlatform.ifBlank { "android" })
+                put("responder_pk_hex", command.responderPkHex)
             }
             is AppCommand.ConfirmHpmLinkSas -> {
                 val sas = currentSnapshot?.shell?.hpmLinkSessions
                     ?.firstOrNull { it.sessionId == command.sessionId }
                     ?.sasCode6
+                    ?.takeIf { it.isNotBlank() }
                     ?: command.sessionId
                 buildJsonObject {
                     put("cmd", "confirm_link_sas")
@@ -431,9 +811,179 @@ object RustWireAdapter {
             is AppCommand.RejectHpmLinkTamper -> buildJsonObject {
                 put("cmd", "revoke_link_session")
             }
-            else -> return json.encodeToString(command)
         }
         return payload.toString()
+    }
+
+    /** Encodes an Android [SigningIntent] into Rust `SigningIntentRecord` JSON for `redb` / `RestorePendingIntents`. */
+    fun encodeSigningIntentRecord(intent: SigningIntent): JsonObject = buildJsonObject {
+        put("intent_id", intent.intentId)
+        put("run_id", intent.runId.ifBlank { intent.intentId })
+        put("execution_id", intent.executionId)
+        put("approval_digest", intent.approvalDigestHex)
+        put("approval_digest_short", intent.digestFingerprint6)
+        put("chain_id", intent.chainId)
+        put("holder", intent.holderFull.ifBlank { intent.submitterFull.ifBlank { intent.submitterShort } })
+        put("submitter", intent.submitterFull.ifBlank { intent.submitterShort })
+        put("nonce", intent.nonce)
+        val safeHash = intent.safeTxHashFull ?: intent.safeTxHashShort
+        if (safeHash != null) put("safe_tx_hash", safeHash) else put("safe_tx_hash", JsonNull)
+        put("expected_calldata_keccak", intent.expectedCalldataKeccak)
+        put("max_fee_ceiling_wei", intent.maxFeeCeilingWei)
+        put("gas_ceiling", intent.gasCeiling)
+        put("transport", transportWireName(intent.transport))
+        put("wallet_name", intent.wallet.displayName)
+        put("exported_at_block", intent.exportedAtBlock)
+        put("created_at_unix_ms", intent.createdAtUnixMs)
+        put("updated_at_unix_ms", intent.updatedAtUnixMs)
+        put("expires_at_unix_ms", intent.expiresAtUnixMs)
+        put("status", encodeSigningIntentStatus(intent))
+        if (intent.observedTxHash != null) put("observed_tx_hash", intent.observedTxHash) else put("observed_tx_hash", JsonNull)
+        if (intent.note != null) put("last_note", intent.note) else put("last_note", JsonNull)
+    }
+
+    /** Decodes a Rust `SigningIntentRecord` JSON object into an Android [SigningIntent]. */
+    fun decodeSigningIntentRecord(obj: JsonObject): SigningIntent {
+        val transport = decodeTransport(obj.reqStr("transport"))
+        val walletName = obj.reqStr("wallet_name")
+        val chainId = obj.reqLong("chain_id")
+        val statusEl = obj["status"]
+            ?: throw SerializationException("Missing required key 'status' in SigningIntentRecord")
+        val parsedStatus = decodeSigningIntentStatus(statusEl)
+        val submitter = obj.reqStr("submitter")
+        val holder = obj.optStr("holder", submitter)
+        val safeHash = obj.optStrOrNull("safe_tx_hash")
+        return SigningIntent(
+            intentId = obj.reqStr("intent_id"),
+            runId = obj.optStr("run_id", ""),
+            executionId = obj.reqStr("execution_id"),
+            approvalDigestHex = obj.reqStr("approval_digest"),
+            digestFingerprint6 = obj.reqStr("approval_digest_short"),
+            chainId = chainId,
+            chainLabel = chainLabelForId(chainId),
+            holderFull = holder,
+            submitterShort = abbreviateHex(submitter),
+            submitterFull = submitter,
+            nonce = obj.reqLong("nonce"),
+            safeTxHashShort = safeHash?.let(::abbreviateHex),
+            safeTxHashFull = safeHash,
+            expectedCalldataKeccak = obj.reqStr("expected_calldata_keccak"),
+            maxFeeCeilingWei = obj.optStr("max_fee_ceiling_wei", "0"),
+            gasCeiling = obj.optLong("gas_ceiling", 0L),
+            exportedAtBlock = obj.reqLong("exported_at_block"),
+            createdAtUnixMs = obj.optLong("created_at_unix_ms", 0L),
+            updatedAtUnixMs = obj.optLong("updated_at_unix_ms", 0L),
+            expiresAtUnixMs = obj.reqLong("expires_at_unix_ms"),
+            wallet = mapWalletKind(walletName, transport),
+            transport = transport,
+            status = parsedStatus.status,
+            signedCount = parsedStatus.signedCount,
+            signatureThreshold = parsedStatus.threshold,
+            shelfLifeUnixMs = parsedStatus.shelfLifeUnixMs,
+            isMempoolStillSafe = parsedStatus.isMempoolStillSafe,
+            observedTxHash = obj.optStrOrNull("observed_tx_hash") ?: parsedStatus.observedTxHash,
+            note = obj.optStrOrNull("last_note"),
+        )
+    }
+
+    private fun encodeSigningIntentStatus(intent: SigningIntent): JsonElement = when (intent.status) {
+        SigningIntentStatus.PREPARED -> JsonPrimitive("prepared")
+        SigningIntentStatus.HANDED_OFF_TO_EXTERNAL_WALLET -> JsonPrimitive("handed_off_to_external_wallet")
+        SigningIntentStatus.WALLET_REJECTED -> JsonPrimitive("wallet_rejected")
+        SigningIntentStatus.RECONCILING_ON_CHAIN -> JsonPrimitive("reconciling_on_chain")
+        SigningIntentStatus.BROADCAST_CONFIRMED -> JsonPrimitive("broadcast_confirmed")
+        SigningIntentStatus.ABANDONED_SAFE_TO_RETRY -> JsonPrimitive("abandoned_safe_to_retry")
+        SigningIntentStatus.EXPIRED -> JsonPrimitive("expired")
+        SigningIntentStatus.SHELF_LIFE_EXPIRED -> JsonPrimitive("shelf_life_expired")
+        SigningIntentStatus.SUPERSEDED_AT_NONCE -> JsonPrimitive("superseded_at_nonce")
+        SigningIntentStatus.REJECTED_ON_CHAIN -> JsonPrimitive("rejected_on_chain")
+        SigningIntentStatus.OUTCOME_UNKNOWN_PENDING_RPC -> JsonPrimitive("outcome_unknown_pending_rpc")
+        SigningIntentStatus.SIGNATURE_OBSERVED -> buildJsonObject {
+            put(
+                "signature_observed",
+                buildJsonObject {
+                    put("signed_count", intent.signedCount)
+                    put("threshold", intent.signatureThreshold)
+                },
+            )
+        }
+        SigningIntentStatus.COLLECTING_SIGNATURES -> buildJsonObject {
+            put(
+                "collecting_signatures",
+                buildJsonObject {
+                    put("signed_count", intent.signedCount)
+                    put("threshold", intent.signatureThreshold)
+                    put("shelf_life_unix_ms", intent.shelfLifeUnixMs ?: (intent.expiresAtUnixMs + 86_400_000L))
+                },
+            )
+        }
+        SigningIntentStatus.THRESHOLD_MET -> buildJsonObject {
+            put(
+                "threshold_met",
+                buildJsonObject {
+                    put("signed_count", intent.signedCount)
+                    put("threshold", intent.signatureThreshold)
+                },
+            )
+        }
+        SigningIntentStatus.NONCE_CONSUMED_MISMATCH,
+        SigningIntentStatus.NONCE_CONSUMED_BY_EXTERNAL_TX,
+        -> buildJsonObject {
+            put(
+                "nonce_consumed_by_external_tx",
+                buildJsonObject {
+                    val txHash = intent.observedTxHash?.takeIf { EvmFormatValidator.isValidB256Hex(it) }
+                        ?: ("0x" + "00".repeat(32))
+                    put("observed_tx_hash", txHash)
+                },
+            )
+        }
+        SigningIntentStatus.BROADCAST_STUCK_IN_MEMPOOL -> buildJsonObject {
+            put(
+                "broadcast_stuck_in_mempool",
+                buildJsonObject {
+                    put("is_still_safe", intent.isMempoolStillSafe)
+                },
+            )
+        }
+    }
+
+    private fun encodeSimulationCertificate(cert: SimulationCertificateInput): JsonObject = buildJsonObject {
+        put("execution_id", cert.executionId)
+        put("approval_digest", cert.approvalDigest)
+        put("expires_at_unix_ms", cert.expiresAtUnixMs)
+        put("chain_id", cert.chainId)
+        put("block_number", cert.blockNumber)
+        put("block_hash", cert.blockHash)
+        put("block_observed_at_unix_ms", cert.blockObservedAtUnixMs)
+        put("guard_verified", cert.guardVerified)
+        if (cert.sourceBlake3Hex != null) put("source_blake3_hex", cert.sourceBlake3Hex)
+        cert.unsignedExecution?.let { exec ->
+            put("unsigned_execution", encodeVerifiedUnsignedExecution(exec))
+        }
+    }
+
+    private fun encodeVerifiedUnsignedExecution(exec: VerifiedUnsignedExecution): JsonObject = buildJsonObject {
+        put("execution_id", exec.executionId)
+        put("approval_digest", exec.approvalDigest)
+        put("plan_id", exec.planId)
+        put("chain_id", exec.chainId)
+        put("holder", exec.holder)
+        put("submitter", exec.submitter)
+        put("to", exec.to)
+        put("nonce", exec.nonce)
+        put("value_wei", exec.valueWei)
+        put("value_display", exec.valueDisplay)
+        put("gas_ceiling", exec.gasCeiling)
+        put("max_fee_ceiling_wei", exec.maxFeeCeilingWei)
+        put("calldata_keccak", exec.calldataKeccak)
+        put("method_label", exec.methodLabel)
+        put("operation_label", exec.operationLabel)
+        if (exec.safeTxHash != null) put("safe_tx_hash", exec.safeTxHash)
+        if (exec.eip712DomainHash != null) put("eip712_domain_hash", exec.eip712DomainHash)
+        if (exec.eip712MessageHash != null) put("eip712_message_hash", exec.eip712MessageHash)
+        if (exec.passkeyRpId != null) put("passkey_rp_id", exec.passkeyRpId)
+        put("unsigned_payload_json", exec.unsignedPayloadJson)
     }
 
     // --- Slice Decoders ---
@@ -454,9 +1004,11 @@ object RustWireAdapter {
     private fun decodeReviewSlice(
         obj: JsonObject,
         connectivity: ConnectivityState,
+        operatingMode: OperatingMode,
         fixtureMode: Boolean,
         nowUnixMs: Long,
         walletVerification: WalletVerificationView?,
+        json: Json,
     ): ReviewSlice {
         val signGateObj = obj.reqObj("sign_gate")
         val signGate = decodeSignGate(signGateObj, connectivity, fixtureMode)
@@ -469,30 +1021,62 @@ object RustWireAdapter {
 
         val firnMark = obj.reqObj("firn_mark")
         val iceReal = obj.reqObj("ice_realizable")
-        val jointReal = obj.optObjOrNull("joint_realizable")
+        val jointValObj = obj.optObjOrNull("joint_valuation")
+        val jointRealLegacy = obj.optObjOrNull("joint_realizable")
         val gapBps = obj.reqInt("gap_bps")
         val realizableRatioBps = (10_000 - gapBps).coerceIn(0, 10_000)
 
         val firnDisplay = formatAmountDisplay(firnMark)
         val iceDisplay = formatAmountDisplay(iceReal)
+        val gapAmountDisplay = formatAmountDisplay(obj.reqObj("gap_amount"))
         val soloValuation = DualValuationSummary(
             scopeLabel = "Solo Exit",
             markDisplay = firnDisplay,
             realizableDisplay = iceDisplay,
             gapBps = gapBps,
             realizableRatioBps = realizableRatioBps,
+            gapAmountDisplay = gapAmountDisplay,
         )
-        val jointValuation = jointReal?.let {
-            DualValuationSummary(
-                scopeLabel = "Joint Exit",
-                markDisplay = firnDisplay,
-                realizableDisplay = formatAmountDisplay(it),
-                gapBps = gapBps,
-                realizableRatioBps = realizableRatioBps,
-            )
+        // P1-11: Decode reconciled JointValuationView with its OWN gap_bps & aggregate friction!
+        val jointValuation = when {
+            jointValObj != null -> {
+                val jGapBps = jointValObj.reqInt("gap_bps")
+                DualValuationSummary(
+                    scopeLabel = jointValObj.optStr("label", "Joint exit estimate (aggregate)"),
+                    markDisplay = firnDisplay,
+                    realizableDisplay = formatAmountDisplay(jointValObj.reqObj("realizable")),
+                    gapBps = jGapBps,
+                    realizableRatioBps = (10_000 - jGapBps).coerceIn(0, 10_000),
+                    gapAmountDisplay = formatAmountDisplay(jointValObj.reqObj("gap_amount")),
+                    aggregateFrictionDisplay = formatAmountDisplay(jointValObj.reqObj("aggregate_friction_cost")),
+                )
+            }
+            jointRealLegacy != null -> {
+                val firnRaw = firnMark.optBigIntClampedLongOrNull("raw_signed") ?: 0L
+                val jointRaw = jointRealLegacy.optBigIntClampedLongOrNull("raw_signed") ?: 0L
+                val computedGapBps = if (firnRaw > 0L) {
+                    (((firnRaw - jointRaw).coerceAtLeast(0L) * 10_000L) / firnRaw).toInt()
+                } else {
+                    gapBps
+                }
+                DualValuationSummary(
+                    scopeLabel = "Joint Exit",
+                    markDisplay = firnDisplay,
+                    realizableDisplay = formatAmountDisplay(jointRealLegacy),
+                    gapBps = computedGapBps,
+                    realizableRatioBps = (10_000 - computedGapBps).coerceIn(0, 10_000),
+                )
+            }
+            else -> null
         }
 
+        val firnRawAbs = (firnMark.optBigIntClampedLongOrNull("raw_signed") ?: 0L).let { if (it < 0L) -it else it }
         val friction = obj.reqObj("friction")
+        val gasObj = friction.reqObj("gas_cost")
+        val feesObj = friction.reqObj("protocol_exit_fees")
+        val slipObj = friction.reqObj("slippage")
+        val leakObj = friction.reqObj("unexplained_leak")
+
         val proceedsBridge = listOf(
             ProceedsLine(
                 id = "mark",
@@ -504,29 +1088,29 @@ object RustWireAdapter {
             ProceedsLine(
                 id = "gas",
                 label = "Execution + L1 gas",
-                amountDisplay = formatAmountDisplay(friction.reqObj("gas_cost")),
-                ratioBps = 0,
+                amountDisplay = formatAmountDisplay(gasObj),
+                ratioBps = computeFrictionRatioBps(gasObj, firnRawAbs),
                 isDeduction = true,
             ),
             ProceedsLine(
                 id = "fees",
                 label = "Protocol exit fees",
-                amountDisplay = formatAmountDisplay(friction.reqObj("protocol_exit_fees")),
-                ratioBps = 0,
+                amountDisplay = formatAmountDisplay(feesObj),
+                ratioBps = computeFrictionRatioBps(feesObj, firnRawAbs),
                 isDeduction = true,
             ),
             ProceedsLine(
                 id = "slippage",
                 label = "Routing slippage",
-                amountDisplay = formatAmountDisplay(friction.reqObj("slippage")),
-                ratioBps = 0,
+                amountDisplay = formatAmountDisplay(slipObj),
+                ratioBps = computeFrictionRatioBps(slipObj, firnRawAbs),
                 isDeduction = true,
             ),
             ProceedsLine(
                 id = "leak",
                 label = "Unexplained leak",
-                amountDisplay = formatAmountDisplay(friction.reqObj("unexplained_leak")),
-                ratioBps = 0,
+                amountDisplay = formatAmountDisplay(leakObj),
+                ratioBps = computeFrictionRatioBps(leakObj, firnRawAbs),
                 isDeduction = true,
             ),
             ProceedsLine(
@@ -562,14 +1146,15 @@ object RustWireAdapter {
             el as? JsonObject
                 ?: throw SerializationException("Expected object at review.hazards[$idx]")
         }
-        val blockingHazard = hazards.firstOrNull { it.optBool("blocks_approval", false) }
-        val hazardDetails = blockingHazard?.let { h ->
+        val blockingHazards = hazards.filter { it.optBool("blocks_approval", false) }
+        val hazardDetails = blockingHazards.firstOrNull()?.let { first ->
+            val combinedExplanation = blockingHazards.joinToString(" | ") { it.reqStr("detail") }
             HazardDetails(
-                guardCode = h.optStr("diag_code", "E7001"),
-                headline = h.reqStr("title"),
-                explanation = h.reqStr("detail"),
+                guardCode = first.optStr("diag_code", "E7001"),
+                headline = first.reqStr("title"),
+                explanation = combinedExplanation,
                 decodedCall = "",
-                counterfactualLossDisplay = formatAmountDisplay(obj.reqObj("gap_amount")),
+                counterfactualLossDisplay = gapAmountDisplay,
                 focusScoreLine = 1,
             )
         }
@@ -579,14 +1164,23 @@ object RustWireAdapter {
 
         val certObj = obj.optObjOrNull("certificate")
         val planId = obj.reqStr("plan_id")
-        val executionId = certObj?.optStr("execution_id", "")?.ifBlank { null }
+        val unsignedExecution = obj.optObjOrNull("unsigned_execution")?.let {
+            json.decodeFromJsonElement<VerifiedUnsignedExecution>(it)
+        } ?: certObj?.optObjOrNull("unsigned_execution")?.let {
+            json.decodeFromJsonElement<VerifiedUnsignedExecution>(it)
+        }
+
+        val executionId = unsignedExecution?.executionId
+            ?: certObj?.optStr("execution_id", "")?.ifBlank { null }
             ?: (signGate as? SignGateState.Ready)?.executionId
-            ?: planId
-        val approvalDigest = certObj?.optStr("approval_digest", "")?.ifBlank { null }
+            ?: ""
+        val approvalDigest = unsignedExecution?.approvalDigest
+            ?: certObj?.optStr("approval_digest", "")?.ifBlank { null }
             ?: (signGate as? SignGateState.Ready)?.approvalDigestHex
-            ?: planId
+            ?: ""
         val digestTail6 = (signGate as? SignGateState.Ready)?.digestFingerprint6
             ?: approvalDigest.removePrefix("0x").removePrefix("0X").lowercase().takeLast(6)
+
         val remainingSecs = when (signGate) {
             is SignGateState.Ready -> signGate.remainingSeconds
             is SignGateState.Expired -> 0L
@@ -595,43 +1189,93 @@ object RustWireAdapter {
                 ((exp - nowUnixMs).coerceAtLeast(0L) + 999L) / 1_000L
             } ?: 0L
         }
+        val hasActiveTtl = obj.optBool(
+            "has_active_ttl",
+            signGate is SignGateState.Ready || signGate is SignGateState.Expired,
+        )
+        val sourceStale = obj.optBool("source_stale", false)
+        val cautionDigestInput = obj.optStr("caution_digest_input", "")
         val progressBps = obj.optInt("ttl_progress_bps", 0)
         val totalSecs = if (remainingSecs > 0L && progressBps in 1..10_000) {
             (remainingSecs * 10_000L / progressBps.toLong()).coerceAtLeast(remainingSecs)
         } else {
             remainingSecs.coerceAtLeast(120L)
         }
-        val chainId = certObj?.optLong("chain_id", 8453L) ?: 8453L
-        val safeHash = (walletVerification as? WalletVerificationView.Safe)?.safeTxHash
-        val txNonce = when (walletVerification) {
-            is WalletVerificationView.Safe -> walletVerification.nonce
-            is WalletVerificationView.Eoa -> walletVerification.nonce
-            else -> 0L
+
+        // P0-06: Project UnsignedTxPreview strictly from VerifiedUnsignedExecution (never from==to or cert metadata JSON!)
+        val chainId = unsignedExecution?.chainId ?: certObj?.optLong("chain_id", 8453L) ?: 8453L
+        val unsignedTx = if (unsignedExecution != null) {
+            UnsignedTxPreview(
+                chainId = unsignedExecution.chainId,
+                chainLabel = chainLabelForId(unsignedExecution.chainId),
+                fromDisplay = abbreviateHex(unsignedExecution.submitter),
+                toDisplay = abbreviateHex(unsignedExecution.to),
+                nonce = unsignedExecution.nonce,
+                valueDisplay = unsignedExecution.valueDisplay,
+                maxFeeDisplay = formatAmountDisplay(gasObj),
+                gasLimit = unsignedExecution.gasCeiling,
+                methodLabel = unsignedExecution.methodLabel,
+                signingHashShort = unsignedExecution.safeTxHash ?: abbreviateHex(unsignedExecution.calldataKeccak),
+                safeTxHash = unsignedExecution.safeTxHash,
+                approvalDigestHex = unsignedExecution.approvalDigest,
+                digestFingerprint6 = digestTail6,
+                isSafeBatch = unsignedExecution.safeTxHash != null,
+                unsignedJsonSnippet = unsignedExecution.unsignedPayloadJson,
+            )
+        } else {
+            val safeHash = (walletVerification as? WalletVerificationView.Safe)?.safeTxHash
+            UnsignedTxPreview(
+                chainId = chainId,
+                chainLabel = chainLabelForId(chainId),
+                fromDisplay = "\u2014",
+                toDisplay = when (walletVerification) {
+                    is WalletVerificationView.Safe -> walletVerification.toShort
+                    is WalletVerificationView.Eoa -> walletVerification.toShort
+                    else -> "\u2014"
+                },
+                nonce = when (walletVerification) {
+                    is WalletVerificationView.Safe -> walletVerification.nonce
+                    is WalletVerificationView.Eoa -> walletVerification.nonce
+                    else -> 0L
+                },
+                valueDisplay = (walletVerification as? WalletVerificationView.Eoa)?.valueDisplay ?: "\u2014",
+                maxFeeDisplay = formatAmountDisplay(gasObj),
+                gasLimit = 0L,
+                methodLabel = (walletVerification as? WalletVerificationView.Eoa)?.methodLabel
+                    ?: (walletVerification as? WalletVerificationView.Safe)?.operationLabel
+                    ?: "\u2014",
+                signingHashShort = safeHash ?: "",
+                safeTxHash = safeHash,
+                approvalDigestHex = approvalDigest,
+                digestFingerprint6 = digestTail6,
+                isSafeBatch = walletVerification is WalletVerificationView.Safe,
+                unsignedJsonSnippet = "",
+            )
         }
-        val toShort = when (walletVerification) {
-            is WalletVerificationView.Safe -> walletVerification.toShort
-            is WalletVerificationView.Eoa -> walletVerification.toShort
-            else -> "0x0000\u20260000"
-        }
-        val unsignedTx = UnsignedTxPreview(
-            chainId = chainId,
-            chainLabel = chainLabelForId(chainId),
-            fromDisplay = toShort,
-            toDisplay = toShort,
-            nonce = txNonce,
-            valueDisplay = (walletVerification as? WalletVerificationView.Eoa)?.valueDisplay ?: "0.00 ETH",
-            maxFeeDisplay = formatAmountDisplay(friction.reqObj("gas_cost")),
-            gasLimit = 250_000L,
-            methodLabel = (walletVerification as? WalletVerificationView.Eoa)?.methodLabel
-                ?: (walletVerification as? WalletVerificationView.Safe)?.operationLabel
-                ?: "execTransaction",
-            signingHashShort = safeHash ?: abbreviateHex(approvalDigest),
-            safeTxHash = safeHash,
-            approvalDigestHex = approvalDigest,
-            digestFingerprint6 = digestTail6,
-            isSafeBatch = walletVerification is WalletVerificationView.Safe,
-            unsignedJsonSnippet = certObj?.toString() ?: "{}",
+
+        val exportAuthorization = obj.optObjOrNull("export_authorization")?.let { ea ->
+            ExportAuthorization(
+                canExportUnsignedJson = ea.optBool("can_export_unsigned_json", false),
+                canLaunchWallet = ea.optBool("can_launch_wallet", false),
+                canDisplayQr = ea.optBool("can_display_qr", false),
+                requiresCautionConfirmation = ea.optBool("requires_caution_confirmation", false),
+                cautionConfirmed = ea.optBool("caution_confirmed", false),
+                lockReason = ea.optStrOrNull("lock_reason"),
+            )
+        } ?: ExportAuthorizationEvaluator.evaluate(
+            operatingMode = operatingMode,
+            gate = signGate,
+            hasVerifiedUnsignedExecution = unsignedExecution?.isCompleteAndValid() == true,
+            requiresCautionConfirmation = cautionReasons.isNotEmpty(),
+            cautionConfirmed = cautionDigestInput.isNotEmpty() &&
+                cautionDigestInput.equals(digestTail6, ignoreCase = true),
+            hasBlockingActiveIntent = false,
+            journalCommittedForQr = false,
         )
+
+        val reviewOrigin = obj.optObjOrNull("review_origin")?.let { ro ->
+            runCatching { json.decodeFromJsonElement<ReviewOrigin>(ro) }.getOrNull()
+        } ?: ReviewOrigin.Strategy()
 
         val activeScenario = obj.optStr("active_scenario", "clean_review")
         return ReviewSlice(
@@ -642,19 +1286,32 @@ object RustWireAdapter {
             cautionReasons = cautionReasons,
             hazard = hazardDetails,
             signGate = signGate,
+            exportAuthorization = exportAuthorization,
+            reviewOrigin = reviewOrigin,
             executionId = executionId,
             planIdShort = abbreviateHex(planId),
             certificateTotalSeconds = totalSecs,
             certificateRemainingSeconds = remainingSecs,
             certificateSealed = obj.optStr("simulation_status", "idle") == "certified" && certObj != null,
+            hasActiveTtl = hasActiveTtl,
+            sourceStale = sourceStale,
             soloValuation = soloValuation,
             jointValuation = jointValuation,
             proceedsBridge = proceedsBridge,
             guardChecks = guardChecks,
             unsignedTx = unsignedTx,
+            unsignedExecution = unsignedExecution,
             walletVerification = walletVerification,
-            hazardPreviewInjected = activeScenario == "garnet_hazard" || blockingHazard != null,
+            typedDigestInput = cautionDigestInput,
+            hazardPreviewInjected = activeScenario == "garnet_hazard" || blockingHazards.isNotEmpty(),
         )
+    }
+
+    private fun computeFrictionRatioBps(amountObj: JsonObject, firnRawAbs: Long): Int {
+        if (firnRawAbs <= 0L) return 0
+        val raw = amountObj.optBigIntClampedLongOrNull("raw_signed") ?: 0L
+        val absRaw = if (raw < 0L) -raw else raw
+        return ((absRaw * 10_000L) / firnRawAbs).toInt().coerceIn(0, 10_000)
     }
 
     private fun decodeSignGate(
@@ -669,7 +1326,7 @@ object RustWireAdapter {
             expiresAtUnixMs = obj.reqLong("expires_at_unix_ms"),
             remainingSeconds = obj.reqLong("remaining_secs"),
             ttlBand = decodeTtlBand(obj.reqStr("ttl_band")),
-            requiresDigestEntry = obj.reqStr("ttl_band") == "caution",
+            requiresDigestEntry = false,
             digestVerified = false,
         )
         "blocked_by_hazard" -> {
@@ -701,16 +1358,29 @@ object RustWireAdapter {
     private fun decodeRailMapSlice(obj: JsonObject): RailMapSlice {
         val chains = obj.reqArr("chains").map { (it as JsonPrimitive).content }
         val nodeColMap = HashMap<String, Int>()
+        val occupiedLaneCols = HashSet<Pair<Int, Int>>()
         val steps = obj.reqArr("nodes").mapIndexed { idx, el ->
             val n = el as? JsonObject
                 ?: throw SerializationException("Expected object at rail_map.nodes[$idx]")
             val id = n.reqStr("id")
             val chain = n.reqStr("chain")
             val laneIndex = chains.indexOf(chain).coerceAtLeast(0)
-            val col = n.optInt("wave", idx)
+            var col = n.optInt("wave", idx)
+            while (!occupiedLaneCols.add(laneIndex to col)) {
+                col += 1
+            }
             nodeColMap[id] = col
             val abi = n.optStr("abi_summary", "")
             val kind = n.optStr("kind", "call")
+            val status = n.optStr("status", "ready")
+            val glyph = when {
+                n.optBool("is_async_boundary", false) || kind == "bridge" -> "hpm.status.bridge-attested"
+                kind == "guard" -> "hpm.status.simulated"
+                status == "blocked" -> "hpm.status.caution"
+                status == "settled" -> "hpm.status.succeeded"
+                status == "pending" -> "hpm.status.awaiting-approval"
+                else -> "hpm.status.live"
+            }
             RailMapStep(
                 stepId = id,
                 label = n.reqStr("label"),
@@ -718,12 +1388,12 @@ object RustWireAdapter {
                 protocol = n.optStr("protocol", ""),
                 laneIndex = laneIndex,
                 columnIndex = col,
-                glyphId = "hpm.rail.$kind",
+                glyphId = glyph,
                 isBridgeBoundary = n.optBool("is_async_boundary", false),
                 bundleId = n.optStrOrNull("bundle_id"),
                 loweredSelector = abi.substringBefore('(').ifBlank { kind },
                 gasEstimate = 0L,
-                summary = n.optStr("status", "ready"),
+                summary = status,
                 abiPreview = abi,
             )
         }
@@ -776,6 +1446,7 @@ object RustWireAdapter {
             val id = n.reqStr("id")
             StrataNode(
                 positionId = id,
+                parentId = n.optStrOrNull("parent_id"),
                 label = n.reqStr("label"),
                 protocol = n.reqStr("protocol"),
                 chainLabel = n.reqStr("chain"),
@@ -792,16 +1463,21 @@ object RustWireAdapter {
             )
         }
         val excludedCount = obj.optInt("excluded_look_through_count", 0)
+        // P1-12: Keep look_through_total_mark strictly separate from owned_total_mark & never conflate excludedCount with is_partial_total!
+        val lookThroughObj = obj.optObjOrNull("look_through_total_mark")
         return StrataSlice(
             ownedTotalDisplay = formatAmountDisplay(obj.reqObj("owned_total_realizable")),
-            lookThroughExposureDisplay = formatAmountDisplay(obj.reqObj("owned_total_mark")),
-            isPartialTotal = excludedCount > 0,
+            lookThroughExposureDisplay = lookThroughObj?.let(::formatAmountDisplay) ?: "0.00 USDC",
+            isPartialTotal = obj.optBool("is_partial_total", false),
+            excludedLookThroughCount = excludedCount,
+            selectedNodeId = obj.optStrOrNull("selected_node_id"),
             nodes = nodes,
             attribution = emptyList(),
         )
     }
 
     private fun decodeFleetSlice(obj: JsonObject): FleetSlice {
+        val pinnedIds = obj.optArr("pinned_ids").mapNotNull { (it as? JsonPrimitive)?.content }.toSet()
         val rows = obj.reqArr("rows").mapIndexed { idx, el ->
             val r = el as? JsonObject
                 ?: throw SerializationException("Expected object at fleet.rows[$idx]")
@@ -819,8 +1495,9 @@ object RustWireAdapter {
                 delta24hDisplay = r.optStr("delta_24h_display", "+0.00"),
                 exitGapBps = r.reqInt("exit_gap_bps"),
                 healthFactorBps = r.optIntOrNull("health_factor_bps"),
-                glyphId = if (attention) "hpm.status.caution" else "hpm.status.nominal",
+                glyphId = if (attention) "hpm.status.caution" else "hpm.status.succeeded",
                 needsAttentionReason = if (attention) r.optStrOrNull("attention_reason") else null,
+                pinned = id in pinnedIds,
             )
         }
         val sortKey = when (obj.optStr("sort_by", "realizable_desc")) {
@@ -856,6 +1533,8 @@ object RustWireAdapter {
                 timestampUnixMs = p.reqLong("timestamp_unix_ms"),
                 markMinor = mark,
                 realizableMinor = real,
+                markDisplay = p.optStrOrNull("mark_display"),
+                realizableDisplay = p.optStrOrNull("realizable_display"),
                 exitGapBps = p.optIntOrNull("exit_gap_bps"),
                 isUnpricedGap = mark == null || real == null,
             )
@@ -876,8 +1555,22 @@ object RustWireAdapter {
         } else {
             emptyList()
         }
+        val queryStatus = obj.optObjOrNull("query_status")?.let { qs ->
+            when (qs.optStr("status", "idle")) {
+                "loading" -> HistoryQueryStatus.Loading
+                "loaded" -> HistoryQueryStatus.Loaded
+                "error" -> HistoryQueryStatus.Error(qs.optStr("detail", "History query failed"))
+                else -> HistoryQueryStatus.Idle
+            }
+        } ?: if (points.isNotEmpty()) HistoryQueryStatus.Loaded else HistoryQueryStatus.Idle
+        val selectedIdx = obj.optIntOrNull("selected_point_index")
+            ?.coerceIn(0, (points.size - 1).coerceAtLeast(0))
+            ?: (points.size - 1).coerceAtLeast(0)
         return HistorySlice(
             addressDisplay = obj.reqStr("queried_address"),
+            completedAddress = obj.optStrOrNull("completed_address"),
+            queryStatus = queryStatus,
+            isFixtureData = obj.optBool("is_fixture_data", false),
             rangeLabel = "${windowDays}d",
             backfillCompleted = completed,
             backfillTotal = total,
@@ -886,7 +1579,7 @@ object RustWireAdapter {
             mwrDisplay = obj.optStr("mwr_display", "+0.00%"),
             unpricedCount = points.count { it.isUnpricedGap },
             points = points,
-            selectedPointIndex = (points.size - 1).coerceAtLeast(0),
+            selectedPointIndex = selectedIdx,
             pinnedCheckpoints = checkpoints,
             exportReady = obj.optBool("export_ready", false),
         )
@@ -940,7 +1633,7 @@ object RustWireAdapter {
         )
     }
 
-    private fun decodeSentinelSlice(obj: JsonObject, nowUnixMs: Long): SentinelSlice {
+    private fun decodeSentinelSlice(obj: JsonObject, nowUnixMs: Long, json: Json): SentinelSlice {
         val feeds = obj.reqArr("feeds").mapIndexed { idx, el ->
             val f = el as? JsonObject
                 ?: throw SerializationException("Expected object at sentinel.feeds[$idx]")
@@ -963,12 +1656,25 @@ object RustWireAdapter {
             val whoMustAct = decodeWhoMustAct(a.optStr("who_must_act", "user_action_required"))
             val silencedUntil = a.optLongOrNull("silenced_until_unix_ms")
             val topFrames = a.optArr("top_frame_indices").map { (it as JsonPrimitive).content.toInt() }
+            val guardSelector = a.optStr("guard_selector", "")
+            val pauseStateObj = policy?.optObjOrNull("pause_state")
+            val pauseState = when (pauseStateObj?.optStr("state", "active")) {
+                "pending_confirmation" -> PolicyPauseState.PendingConfirmation
+                "paused_confirmed" -> PolicyPauseState.PausedConfirmed
+                "failed" -> PolicyPauseState.Failed(pauseStateObj.optStr("reason", "Pause request failed"))
+                else -> if (policy?.optBool("paused", false) == true) {
+                    PolicyPauseState.PausedConfirmed
+                } else {
+                    PolicyPauseState.Active
+                }
+            }
             SentinelAlert(
                 alertId = a.reqStr("event_id"),
                 policyId = policyId,
                 positionId = policy?.optStrOrNull("position_id") ?: policyId,
                 policyName = policyId,
                 chainLabel = a.reqStr("chain_label"),
+                chainId = a.optLong("chain_id", 8453L),
                 blockNumber = a.reqLong("block_number"),
                 triggerKind = a.reqStr("trigger_kind"),
                 severity = decodeSentinelSeverity(a.reqStr("severity")),
@@ -980,8 +1686,8 @@ object RustWireAdapter {
                 deltaLossBps = a.optInt("avoided_loss_bps", 0),
                 totalCostBps = a.optInt("exit_cost_bps", 0),
                 guardV2ContractShort = "HpmPostConditionGuardV2",
-                guardV2Selector = a.optStr("guard_selector", "0x00000000"),
-                guardV2Verified = true,
+                guardV2Selector = guardSelector.ifBlank { "0x00000000" },
+                guardV2Verified = guardSelector.isNotBlank() && guardSelector != "0x00000000",
                 custodyModeLabel = if (whoMustAct == WhoMustAct.GUARDIAN_HANDLED || whoMustAct == WhoMustAct.GUARDIAN_IN_FLIGHT) {
                     "Isolated Guardian"
                 } else {
@@ -993,17 +1699,35 @@ object RustWireAdapter {
                 onnxScores = emptyList(),
                 summary = a.reqStr("summary"),
                 acknowledged = a.optBool("acknowledged", false),
-                policyPaused = policy?.optBool("paused", false) ?: false,
+                resolved = a.optBool("resolved", false),
+                policyPaused = pauseState == PolicyPauseState.PausedConfirmed,
+                pauseState = pauseState,
+                pausedUntilUnixMs = policy?.optLongOrNull("paused_until_unix_ms"),
+                silencedUntilUnixMs = silencedUntil,
                 silencedLabel = silencedUntil?.let { "Silenced" },
             )
         }
         val capBps = obj.optInt("griefing_budget_cap_bps", 100)
+        val lastHeartbeat = obj.optLong("last_heartbeat_unix_ms", 0L).let {
+            if (it > 0L) it else nowUnixMs
+        }
+        val heartbeatStatus = obj.optObjOrNull("heartbeat_status")?.let {
+            runCatching { json.decodeFromJsonElement<HeartbeatStatus>(it) }.getOrNull()
+        }
+        val overnightSummary = obj.optObjOrNull("overnight_summary")?.let {
+            runCatching { json.decodeFromJsonElement<OvernightSummary>(it) }.getOrNull()
+        }
         return SentinelSlice(
             overallSeverity = decodeSentinelSeverity(obj.reqStr("overall_severity")),
             summaryText = obj.reqStr("summary"),
             griefingBudgetUsedBps = obj.optInt("griefing_budget_used_bps", 0),
             griefingBudgetCapDisplay = "$capBps bps / 24h",
-            pipelineHeartbeat = PipelineHeartbeat(lastHeartbeatUnixMs = nowUnixMs),
+            unresolvedCount = obj.optInt("unresolved_count", alerts.count { !it.resolved }),
+            suppressedOverCapCount = obj.optInt("suppressed_over_cap_count", 0),
+            wakeOnHandledGuardian = obj.optBool("wake_on_handled_guardian", false),
+            pipelineHeartbeat = PipelineHeartbeat(lastHeartbeatUnixMs = lastHeartbeat),
+            heartbeatStatus = heartbeatStatus,
+            overnightSummary = overnightSummary,
             chainFeeds = feeds,
             alerts = alerts,
         )
@@ -1023,6 +1747,11 @@ object RustWireAdapter {
             val opStackPhase = s.optStrOrNull("op_stack_phase")?.let(::decodeOpStackPhase)
             val reorgCount = s.optInt("reorg_rollback_count", 0)
             val note = s.optStr("status_note", "")
+            val startedMs = s.optLong("started_at_unix_ms", 0L).let {
+                if (it > 0L) it else s.optLong("updated_at_unix_ms", nowUnixMs)
+            }
+            val dstHashFull = s.optStrOrNull("dst_block_hash")
+            val wave1ResimObj = s.optObjOrNull("wave1_resim")
             BridgeSaga(
                 sagaId = s.reqStr("saga_id"),
                 sagaIdShort = s.reqStr("saga_id_short"),
@@ -1030,18 +1759,29 @@ object RustWireAdapter {
                 bridgeProtocol = s.reqStr("bridge_protocol"),
                 executionMode = if (opStackPhase != null) "op_stack_canonical" else "async_bridge",
                 phase = phase,
+                srcChainId = s.optLong("src_chain_id", 1L),
+                dstChainId = s.optLong("dst_chain_id", 8453L),
                 confirmationsCurrent = s.optInt("current_confirmations", 0),
                 confirmationsTarget = s.optInt("target_confirmations", 1),
                 confirmationsChain = dst,
-                startedAtUnixMs = s.optLong("updated_at_unix_ms", nowUnixMs),
+                startedAtUnixMs = startedMs,
                 etaSeconds = s.optLong("eta_p50_secs", 0L),
                 expectedDeliveredDisplay = formatUnsignedUnits(expectedRaw, decimals, symbol),
                 actualDeliveredDisplay = actualRaw?.let { formatUnsignedUnits(it, decimals, symbol) },
-                wave1ResimVerified = s.optObjOrNull("wave1_resim") != null,
+                actualDeliveredAmountRaw = actualRaw,
+                wave1ResimVerified = wave1ResimObj != null,
+                wave1ApprovalDigest = s.optStrOrNull("wave1_approved_digest")
+                    ?: wave1ResimObj?.optStrOrNull("approval_digest"),
                 reorgCount = reorgCount,
                 reorgNotice = if (reorgCount > 0 && note.isNotBlank()) note else null,
-                destBlockHashShort = s.optStrOrNull("dst_block_hash")?.let(::abbreviateHex),
+                statusNote = note.ifBlank { null },
+                destBlockHashShort = dstHashFull?.let(::abbreviateHex),
+                destBlockHashFull = dstHashFull,
                 opStackPhase = opStackPhase,
+                opStackProvenAtUnixMs = s.optLongOrNull("op_stack_proven_at_unix_ms"),
+                opStackInitiateTxHash = s.optStrOrNull("op_stack_initiate_tx_hash"),
+                opStackProveTxHash = s.optStrOrNull("op_stack_prove_tx_hash"),
+                opStackFinalizeTxHash = s.optStrOrNull("op_stack_finalize_tx_hash"),
                 challengeWindowLabel = if (opStackPhase != null) "7d challenge window" else null,
             )
         }
@@ -1049,12 +1789,17 @@ object RustWireAdapter {
         return SagaSlice(
             inTransitUsdcDisplay = obj.optStr("in_transit_usdc_display", "0.00 USDC"),
             awaitingWave1UsdcDisplay = obj.optStr("awaiting_wave1_usdc_display", "0.00 USDC"),
+            selectedSagaId = obj.optStrOrNull("selected_saga_id"),
             activeSagas = active,
             completedSagas = completed,
         )
     }
 
-    private fun decodeSigningHandoffSlice(obj: JsonObject, json: Json): SigningHandoffSlice {
+    private fun decodeSigningHandoffSlice(
+        obj: JsonObject,
+        json: Json,
+        selectedWalletOverride: ExternalWalletKind?,
+    ): SigningHandoffSlice {
         val activeIntent = obj.optObjOrNull("active_intent")?.let(::decodeSigningIntentRecord)
         val transport = decodeTransport(obj.reqStr("preferred_transport"))
         val walletVerification = obj.optObjOrNull("wallet_verification")?.let {
@@ -1066,59 +1811,40 @@ object RustWireAdapter {
         val signerChips = obj.optArr("signer_chips").map {
             json.decodeFromJsonElement<SignerSignatureChip>(it)
         }
-        val planId = obj.optStrOrNull("active_digest_short")
-            ?: obj.optStrOrNull("plan_id")?.removePrefix("0x")?.takeLast(6)
+        val planId = obj.optStrOrNull("plan_id")
+            ?: obj.optStrOrNull("active_digest_short")
             ?: ""
+        val approvalDigest = obj.optStrOrNull("approval_digest")
+            ?: obj.optStrOrNull("active_digest_short")
         val statusMsg = obj.optStr("status_message", "").ifBlank { null }
+        val defaultCanRetry = activeIntent == null || activeIntent.status == SigningIntentStatus.ABANDONED_SAFE_TO_RETRY
+        val defaultCanDismiss = activeIntent == null || !activeIntent.status.blocksNewExport()
+        val defaultCanReplace = activeIntent?.status?.allowsSameNonceReplacement() == true
         return SigningHandoffSlice(
             activeIntent = activeIntent,
             journalHistory = listOfNotNull(activeIntent),
             lastReconciliationMessage = statusMsg,
-            selectedWallet = activeIntent?.wallet ?: ExternalWalletKind.SAFE_MOBILE,
+            selectedWallet = selectedWalletOverride ?: activeIntent?.wallet ?: ExternalWalletKind.SAFE_MOBILE,
             selectedTransport = transport,
             planId = planId,
+            approvalDigest = approvalDigest,
             walletVerification = walletVerification,
             coSignerBrief = coSignerBrief,
             signerChips = signerChips,
-        )
-    }
-
-    private fun decodeSigningIntentRecord(obj: JsonObject): SigningIntent {
-        val transport = decodeTransport(obj.reqStr("transport"))
-        val walletName = obj.reqStr("wallet_name")
-        val chainId = obj.reqLong("chain_id")
-        val statusEl = obj["status"]
-            ?: throw SerializationException("Missing required key 'status' in SigningIntentRecord")
-        val parsedStatus = decodeSigningIntentStatus(statusEl)
-        val submitter = obj.reqStr("submitter")
-        return SigningIntent(
-            intentId = obj.reqStr("intent_id"),
-            executionId = obj.reqStr("execution_id"),
-            approvalDigestHex = obj.reqStr("approval_digest"),
-            digestFingerprint6 = obj.reqStr("approval_digest_short"),
-            chainId = chainId,
-            chainLabel = chainLabelForId(chainId),
-            submitterShort = abbreviateHex(submitter),
-            nonce = obj.reqLong("nonce"),
-            safeTxHashShort = obj.optStrOrNull("safe_tx_hash")?.let(::abbreviateHex),
-            expectedCalldataKeccak = obj.reqStr("expected_calldata_keccak"),
-            exportedAtBlock = obj.reqLong("exported_at_block"),
-            expiresAtUnixMs = obj.reqLong("expires_at_unix_ms"),
-            wallet = mapWalletKind(walletName, transport),
-            transport = transport,
-            status = parsedStatus.status,
-            signedCount = parsedStatus.signedCount,
-            signatureThreshold = parsedStatus.threshold,
-            shelfLifeUnixMs = parsedStatus.shelfLifeUnixMs,
-            isMempoolStillSafe = parsedStatus.isMempoolStillSafe,
-            observedTxHash = obj.optStrOrNull("observed_tx_hash") ?: parsedStatus.observedTxHash,
-            note = obj.optStrOrNull("last_note"),
+            canRetry = obj.optBool("can_retry", defaultCanRetry),
+            canReplace = obj.optBool("can_replace", defaultCanReplace),
+            canDismiss = obj.optBool("can_dismiss", defaultCanDismiss),
+            retryBlockReason = obj.optStrOrNull("retry_block_reason"),
+            journalCommitted = obj.optBool("journal_committed", false),
+            pendingRecoveryCount = obj.optInt("pending_recovery_count", 0),
+            sheetVisible = obj.optStr("sheet_visibility", "closed") == "open",
         )
     }
 
     private fun decodeShellSlice(
         obj: JsonObject,
         connectivity: ConnectivityState,
+        operatingMode: OperatingMode,
         nowUnixMs: Long,
         fixtureMode: Boolean,
         handoffObj: JsonObject,
@@ -1155,10 +1881,19 @@ object RustWireAdapter {
             )
         } ?: emptyList()
 
+        val apiBaseUrl = obj.optStrOrNull("api_base_url")
+        val backendLabel = when (operatingMode) {
+            OperatingMode.LIVE -> apiBaseUrl ?: "Connected (hpm serve)"
+            OperatingMode.DEMO_LOCKED -> "Offline Demo (signing locked)"
+            OperatingMode.WATCH_ONLY -> "Watch-only (read-only)"
+            OperatingMode.OFFLINE_UNCONFIGURED -> "Not connected"
+        }
         val motionPhaseBps = obj.optIntOrNull("motion_phase_bps")
         return ShellSlice(
             activeRoute = decodeRoute(obj.reqStr("route")),
             onboardingStage = decodeOnboardingStage(obj.optStr("onboarding_stage", "welcome")),
+            operatingMode = operatingMode,
+            apiBaseUrl = apiBaseUrl,
             connectivity = connectivity,
             snapshotPin = pin,
             privacyMode = decodePrivacyMode(obj.reqStr("privacy")),
@@ -1172,9 +1907,15 @@ object RustWireAdapter {
             disableMotion = obj.optBool("motion_disabled", false),
             frozenMotionPhase = motionPhaseBps?.let { it.toFloat() / 10_000f },
             nowUnixMs = nowUnixMs,
+            clockAnchorServerMs = obj.optLongOrNull("clock_anchor_server_ms"),
+            clockAnchorMonotonicMs = obj.optLongOrNull("clock_anchor_monotonic_ms"),
+            activeGlowTarget = obj.optStrOrNull("active_glow_target"),
+            lastEventId = obj.optStrOrNull("last_event_id"),
+            statusBanner = obj.optStrOrNull("status_banner"),
             hpmLinkSessions = linkSessions,
             unreadSentinelCount = unreadSentinelCount,
             activeSagaCount = activeSagaCount,
+            backendEndpointLabel = backendLabel,
         )
     }
 
@@ -1288,6 +2029,14 @@ object RustWireAdapter {
         }
     }
 
+    private fun decodeOperatingMode(raw: String): OperatingMode = when (raw) {
+        "live" -> OperatingMode.LIVE
+        "offline_unconfigured" -> OperatingMode.OFFLINE_UNCONFIGURED
+        "watch_only" -> OperatingMode.WATCH_ONLY
+        "demo_locked" -> OperatingMode.DEMO_LOCKED
+        else -> OperatingMode.OFFLINE_UNCONFIGURED
+    }
+
     private fun decodeRoute(raw: String): AppRoute = when (raw) {
         "review" -> AppRoute.REVIEW
         "rail_map" -> AppRoute.RAIL_MAP
@@ -1331,14 +2080,14 @@ object RustWireAdapter {
     private fun decodeConnectivity(raw: String): ConnectivityState = when (raw) {
         "online" -> ConnectivityState.ONLINE
         "degraded" -> ConnectivityState.DEGRADED
-        "offline_503" -> ConnectivityState.OFFLINE_503
+        "offline503", "offline_503" -> ConnectivityState.OFFLINE_503
         else -> throw SerializationException("Unknown ConnectivityState: '$raw'")
     }
 
     private fun connectivityWireName(state: ConnectivityState): String = when (state) {
         ConnectivityState.ONLINE -> "online"
         ConnectivityState.DEGRADED -> "degraded"
-        ConnectivityState.OFFLINE_503 -> "offline_503"
+        ConnectivityState.OFFLINE_503 -> "offline503"
     }
 
     private fun decodeThemeMode(raw: String): ThemePreference = when (raw) {
@@ -1409,6 +2158,13 @@ object RustWireAdapter {
         else -> throw SerializationException("Unknown OpStackWithdrawalPhase: '$raw'")
     }
 
+    private fun opStackPhaseWireName(phase: OpStackWithdrawalPhase): String = when (phase) {
+        OpStackWithdrawalPhase.INITIATE -> "initiate"
+        OpStackWithdrawalPhase.PROVE -> "prove"
+        OpStackWithdrawalPhase.FINALIZE -> "finalize"
+        OpStackWithdrawalPhase.PROOF_INVALIDATED -> "proof_invalidated"
+    }
+
     private fun decodeTransport(raw: String): SigningTransportKind = when (raw) {
         "wallet_connect_v2" -> SigningTransportKind.WALLET_CONNECT_V2
         "erc4527_air_gap_qr", "erc4527_qr" -> SigningTransportKind.ERC4527_AIRGAP_QR
@@ -1462,10 +2218,7 @@ object RustWireAdapter {
         return "$whole.$frac $symbol".trim()
     }
 
-    private fun abbreviateHex(raw: String): String {
-        val clean = raw.trim()
-        return if (clean.length <= 14) clean else "${clean.take(6)}\u2026${clean.takeLast(6)}"
-    }
+    private fun abbreviateHex(raw: String): String = EvmFormatValidator.abbreviateHex(raw)
 
     // --- Strict JSON Primitives ---
 

@@ -128,10 +128,18 @@ class ZeroPiiPushGuardTest {
     }
 
     @Test
-    fun glanceWidgetDebounceEnforces60sAndAllowsCriticalBypass() {
+    fun glanceWidgetDebounceEnforces60sAllowsCriticalBypassAndGlobalPrivacyDominates() {
         val t0 = 1_795_876_200_000L
         assertFalse(WidgetSnapshotStore.shouldDispatchGlanceUpdate(t0, t0 + 15_000L, severityLevel = 0))
         assertTrue(WidgetSnapshotStore.shouldDispatchGlanceUpdate(t0, t0 + 60_000L, severityLevel = 0))
         assertTrue(WidgetSnapshotStore.shouldDispatchGlanceUpdate(t0, t0 + 2_000L, severityLevel = 3))
+
+        val globalMasked = dev.hpm.glacier.widgets.GlacierWidgetSnapshot(
+            isConnected = true,
+            privacyRedacted = false,
+            globalPrivacyEnforced = true,
+            privacyAutoRehideAtUnixMs = t0 + 120_000L,
+        )
+        assertTrue(globalMasked.isEffectivelyRedacted(t0 + 1_000L))
     }
 }

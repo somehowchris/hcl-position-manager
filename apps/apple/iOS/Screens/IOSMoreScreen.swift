@@ -114,7 +114,7 @@ struct IOSScoreScreen: View {
                 .glacierScrollEdgeHardTop()
             } else {
                 ScrollView {
-                    RailMapCanvasView(slice: store.railMap) { nodeId in
+                    RailMapCanvasView(slice: store.railMap, redacted: store.shell.privacyMode.isRedacted) { nodeId in
                         store.dispatch(.selectRailNode(nodeId))
                     }
                     .padding(GlacierSpacing.md)
@@ -255,7 +255,12 @@ struct IOSSearchHubScreen: View {
                 }
                 .listRowBackground(theme.surface)
 
-                Button("HPM-LINK/1 Desktop Pairing (SAS \(store.handoff.hpmLink.sasCodeHex6.uppercased()))", action: onOpenLinkPairing)
+                Button(
+                    store.handoff.hpmLink.sasCodeHex6.isEmpty
+                        ? "HPM-LINK/1 Desktop Pairing…"
+                        : "HPM-LINK/1 Desktop Pairing (SAS \(store.handoff.hpmLink.sasCodeHex6.uppercased()))",
+                    action: onOpenLinkPairing
+                )
                     .listRowBackground(theme.surface)
 
                 Button("Display, CVD+ & Locale Settings…", action: onOpenSettings)
@@ -293,7 +298,7 @@ struct IOSMoreScreen: View {
                                 .foregroundStyle(theme.ink3)
                         }
                         Spacer()
-                        Text("SAS \(store.handoff.hpmLink.sasCodeHex6.uppercased())")
+                        Text(store.handoff.hpmLink.sasCodeHex6.isEmpty ? "Not paired" : "SAS \(store.handoff.hpmLink.sasCodeHex6.uppercased())")
                             .glacierText(.hash)
                             .foregroundStyle(theme.ink2)
                     }
@@ -324,8 +329,8 @@ struct IOSMoreScreen: View {
                 Toggle(
                     "CVD+ Palette & Patterns",
                     isOn: Binding(
-                        get: { store.shell.cvdMode == .plus },
-                        set: { store.dispatch(.setCvd($0 ? .plus : .off)) }
+                        get: { store.shell.cvdOverride == .plus },
+                        set: { store.dispatch(.setCvd($0 ? .plus : nil)) }
                     )
                 )
                 .listRowBackground(theme.surface)
@@ -333,8 +338,8 @@ struct IOSMoreScreen: View {
                 Toggle(
                     "Increase Contrast (Opaque Chrome)",
                     isOn: Binding(
-                        get: { store.shell.contrastMode == .more },
-                        set: { store.dispatch(.setContrast($0 ? .more : .standard)) }
+                        get: { store.shell.contrastOverride == .more },
+                        set: { store.dispatch(.setContrast($0 ? .more : nil)) }
                     )
                 )
                 .listRowBackground(theme.surface)

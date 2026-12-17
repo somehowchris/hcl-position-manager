@@ -34,11 +34,25 @@ struct SagaTrackerView: View {
                     )
                 }
 
+                if store.sagas.activeSagas.isEmpty {
+                    Text(
+                        store.shell.operatingMode == .offlineUnconfigured
+                            ? "Connect a local hpm serve node to track active cross-chain bridge sagas."
+                            : "No active cross-chain bridge sagas."
+                    )
+                    .glacierText(.body)
+                    .foregroundStyle(theme.ink3)
+                    .padding(GlacierSpacing.md)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: GlacierRadius.card).fill(theme.surface))
+                    .overlay(RoundedRectangle(cornerRadius: GlacierRadius.card).strokeBorder(theme.lineHair, lineWidth: 1))
+                }
+
                 ForEach(store.sagas.activeSagas) { saga in
                     VStack(alignment: .leading, spacing: GlacierSpacing.md) {
                         HStack(alignment: .top) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(saga.routeLabel)
+                                Text(saga.displayRouteLabel(redacted: store.shell.privacyMode.isRedacted))
                                     .glacierText(.title)
                                     .foregroundStyle(theme.ink)
                                 Text("Saga \(saga.id) · \(saga.bridgeProtocol) · Delivered: \(store.shell.privacyMode.isRedacted ? "••••" : saga.deliveredAmountDisplay)")
@@ -201,7 +215,7 @@ struct SagaTrackerView: View {
                             }
                         }
 
-                        // Interactive state-machine controls (honors NAT-006 mandatory Wave-1 re-sim!)
+                        // Interactive state-machine controls (honors NAT-006 mandatory Wave-1 re-sim & P0-10 Saga-bound Review!)
                         HStack(spacing: GlacierSpacing.xs) {
                             if let opPhase = saga.opStackPhase, saga.phase != .completed {
                                 Button(opPhase == .proofInvalidated ? "Re-prove root (L1)" : "Advance OP Stack step") {
@@ -209,6 +223,7 @@ struct SagaTrackerView: View {
                                 }
                                 .buttonStyle(.bordered)
 
+                                #if DEBUG || HPM_ALLOW_TEST_HARNESS
                                 if opPhase != .proofInvalidated {
                                     Button("Simulate ProofInvalidated") {
                                         store.dispatch(.invalidateOpStackProof(sagaId: saga.id))
@@ -216,6 +231,7 @@ struct SagaTrackerView: View {
                                     }
                                     .buttonStyle(.bordered)
                                 }
+                                #endif
                             } else if saga.phase == .settledReserved {
                                 Button(saga.wave1ResimCompleted ? "Wave 1 re-simulated (+\(saga.wave1DriftBps) bps)" : "Re-simulate Wave 1 in evm2") {
                                     store.dispatch(.resimulateSagaWave1(sagaId: saga.id))
@@ -223,29 +239,33 @@ struct SagaTrackerView: View {
                                 .buttonStyle(.bordered)
                                 .disabled(saga.wave1ResimCompleted)
 
+                                let wave1Blocked = !saga.wave1ResimCompleted || store.shell.operatingMode.isReadOnly
                                 Button {
-                                    store.dispatch(.approveSagaWave1(sagaId: saga.id))
+                                    store.dispatch(.prepareSagaWave1Review(sagaId: saga.id))
                                     GlacierHaptics.shared.play(.confirm, disabled: store.testConfig.disableMotion)
                                 } label: {
-                                    Text("Approve Wave 1 External Handoff")
+                                    Text("Review Wave 1 External Handoff")
                                         .glacierText(.labelSemibold)
-                                        .foregroundStyle((!saga.wave1ResimCompleted || store.shell.isFixtureDemoMode) ? theme.ink3 : theme.onAction)
+                                        .foregroundStyle(wave1Blocked ? theme.ink3 : theme.onAction)
                                         .padding(.horizontal, 12)
                                         .frame(minHeight: 32)
                                         .background(
                                             RoundedRectangle(cornerRadius: GlacierRadius.badge)
-                                                .fill((!saga.wave1ResimCompleted || store.shell.isFixtureDemoMode) ? theme.well : theme.action)
+                                                .fill(wave1Blocked ? theme.well : theme.action)
                                         )
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(!saga.wave1ResimCompleted || store.shell.isFixtureDemoMode)
+                                .disabled(wave1Blocked)
                             } else if saga.phase != .completed {
+                                #if DEBUG || HPM_ALLOW_TEST_HARNESS
                                 Button("Advance checkpoint") {
                                     store.dispatch(.simulateSagaAdvance(sagaId: saga.id))
                                 }
                                 .buttonStyle(.bordered)
+                                #endif
                             }
 
+                            #if DEBUG || HPM_ALLOW_TEST_HARNESS
                             if saga.opStackPhase == nil && saga.phase == .destObservedUnfinalized {
                                 Button("Inject dest reorg rollback") {
                                     store.dispatch(.simulateSagaReorg(sagaId: saga.id))
@@ -253,6 +273,7 @@ struct SagaTrackerView: View {
                                 }
                                 .buttonStyle(.bordered)
                             }
+                            #endif
                         }
                     }
                     .padding(GlacierSpacing.md)

@@ -5,7 +5,7 @@
 //! [`sign_gate_hold_button`] with Latch ring coupling, progressive 6-character fingerprint
 //! illumination (`0..=6` chars), and reduced-motion two-step confirmation fallback.
 
-use hpm_app_core::{SignGateState, TtlBand};
+use hpm_app_core::{ExportAuthorization, SignGateState, TtlBand};
 use hpm_desktop_theme::{
     DesktopTheme, GlacierSymbol, GlowArbitrator, GlowClaimant, HOLD_TO_ARM_MS, touch_targets,
 };
@@ -299,6 +299,36 @@ pub fn present_sign_gate(
     }
 }
 
+/// Derive [`SignGatePresentation`] honoring BOTH [`SignGateState`] AND the authoritative
+/// [`ExportAuthorization`] decision (`P0-04`: caution confirmation, active intent lock, live mode).
+#[must_use]
+pub fn present_sign_gate_with_auth(
+    gate: &SignGateState,
+    auth: &ExportAuthorization,
+    action_verb: &str,
+    fixture_locked: bool,
+    glow: GlowArbitrator,
+) -> SignGatePresentation {
+    let mut pres = present_sign_gate(gate, action_verb, fixture_locked, glow);
+    if !auth.can_launch_wallet {
+        pres.enabled = false;
+        pres.glowing = false;
+        if let Some(reason) = auth.lock_reason.as_deref()
+            && !fixture_locked
+        {
+            reason.clone_into(&mut pres.recovery_sentence);
+            if auth.requires_caution_confirmation && !auth.caution_confirmed && gate.is_ready() {
+                "Confirm 6-char plan tail to unlock".clone_into(&mut pres.cta_label);
+                "Export locked until exact 6-character plan tail is entered"
+                    .clone_into(&mut pres.a11y_label);
+                pres.symbol = GlacierSymbol::AwaitingApproval;
+                pres.tone_tag = "caution";
+            }
+        }
+    }
+    pres
+}
+
 /// Render the authoritative primary pill CTA (`hpm.review.export-cta`, min height `>= 36px`).
 #[must_use]
 pub fn sign_gate_button<'a, Message: Clone + 'a>(
@@ -372,11 +402,32 @@ pub fn sign_gate_button<'a, Message: Clone + 'a>(
     .into()
 }
 
+/// Render the fail-closed signing CTA powered by a **`720 ms` Hold-to-Arm** gesture,
+/// governed strictly by [`SignGateState`] AND [`ExportAuthorization`] (`P0-04`, `P0-09`).
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stateless fail-closed hold-to-arm button accepting gate, export authorization, config, theme, and press/release handlers"
+)]
+pub fn sign_gate_hold_button_with_auth<'a, Message: Clone + 'a>(
+    gate: &SignGateState,
+    auth: &ExportAuthorization,
+    action_verb: &str,
+    fixture_locked: bool,
+    hold: HoldToArmConfig,
+    theme: &DesktopTheme,
+    on_press: Message,
+    on_release: Message,
+) -> Element<'a, Message> {
+    let pres = present_sign_gate_with_auth(gate, auth, action_verb, fixture_locked, hold.glow);
+    render_sign_gate_hold_button(gate, pres, action_verb, hold, theme, on_press, on_release)
+}
+
 /// Render the fail-closed signing CTA powered by a **`720 ms` Hold-to-Arm** gesture.
 ///
 /// Includes `mouse_area` press/release/exit tracking, live progress fill overlay, Latch ring
-/// coupling, optional progressive 6-char fingerprint reveal, and reduced-motion two-step
-/// confirmation (`"Arm export"` -> `"Confirm handoff"`).
+/// coupling, optional progressive 6-char fingerprint reveal, and reduced-motion accessible
+/// button activation (`"Arm export"` -> `"Confirm handoff"`).
 #[must_use]
 pub fn sign_gate_hold_button<'a, Message: Clone + 'a>(
     gate: &SignGateState,
@@ -387,8 +438,20 @@ pub fn sign_gate_hold_button<'a, Message: Clone + 'a>(
     on_press: Message,
     on_release: Message,
 ) -> Element<'a, Message> {
-    let p = &theme.palette;
     let pres = present_sign_gate(gate, action_verb, fixture_locked, hold.glow);
+    render_sign_gate_hold_button(gate, pres, action_verb, hold, theme, on_press, on_release)
+}
+
+fn render_sign_gate_hold_button<'a, Message: Clone + 'a>(
+    gate: &SignGateState,
+    pres: SignGatePresentation,
+    action_verb: &str,
+    hold: HoldToArmConfig,
+    theme: &DesktopTheme,
+    on_press: Message,
+    on_release: Message,
+) -> Element<'a, Message> {
+    let p = &theme.palette;
     let (bg, fg, halo, effective_border, bw) = resolve_gate_colors(&pres, theme);
     let btn_h = touch_targets::DESKTOP_PRIMARY_CTA_PX
         .max(42.0)
@@ -529,7 +592,20 @@ pub fn sign_gate_hold_button<'a, Message: Clone + 'a>(
             .into()
     };
 
-    let interactive_surface: Element<'a, Message> = if pres.enabled {
+    let interactive_surface: Element<'a, Message> = if pres.enabled && hold.reduced_motion {
+        // Accessible native button under Reduced Motion (`P0-09`) — keyboard focusable & single-click/Enter activatable!
+        button(button_surface)
+            .on_press(on_press)
+            .width(Length::Fill)
+            .padding(0)
+            .style(move |_t, _s| button::Style {
+                background: None,
+                text_color: fg,
+                border: Border::default(),
+                ..button::Style::default()
+            })
+            .into()
+    } else if pres.enabled {
         mouse_area(button_surface)
             .on_press(on_press)
             .on_release(on_release.clone())

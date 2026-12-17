@@ -126,6 +126,20 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     let line_count = sc.buffer.lines().count();
     let editor_widget = text_editor(&app.hcl_editor)
         .on_action(DesktopMessage::ScoreEditorAction)
+        .key_binding(|key_press| {
+            if key_press.modifiers.command()
+                && matches!(
+                    key_press.key,
+                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
+                )
+            {
+                Some(text_editor::Binding::Custom(
+                    DesktopMessage::RequestSimulation,
+                ))
+            } else {
+                text_editor::Binding::from_key_press(key_press)
+            }
+        })
         .font(font_mono())
         .size(theme.type_scale.code_px)
         .padding(14)
@@ -140,6 +154,15 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     ]
     .spacing(8)
     .align_y(Alignment::Center);
+
+    if app.snapshot.review.source_stale {
+        editor_header = editor_header.push(status_badge(
+            GlacierSymbol::Caution,
+            "Review stale — re-simulate",
+            BadgeTone::Saffron,
+            theme,
+        ));
+    }
 
     if let Some(focus_line) = app.score_focus_line {
         editor_header = editor_header.push(status_badge(
@@ -269,19 +292,38 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             }
             diag_col = diag_col
                 .push(
-                    column![
-                        row![
-                            status_badge(sym, d.hpm_code.clone(), tone, theme),
-                            text(format!("L{}:{}", d.line, d.col))
-                                .size(11.0)
-                                .font(font_mono())
-                                .color(ink3_c),
+                    button(
+                        column![
+                            row![
+                                status_badge(sym, d.hpm_code.clone(), tone, theme),
+                                text(format!("L{}:{}", d.line, d.col))
+                                    .size(11.0)
+                                    .font(font_mono())
+                                    .color(ink3_c),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                            detail_col,
                         ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                        detail_col,
-                    ]
-                    .spacing(4),
+                        .spacing(4),
+                    )
+                    .on_press(DesktopMessage::FocusScoreLine(d.line))
+                    .width(Length::Fill)
+                    .padding([4, 2])
+                    .style(move |_t, status| {
+                        let hov =
+                            matches!(status, button::Status::Hovered | button::Status::Pressed);
+                        button::Style {
+                            background: if hov {
+                                Some(Background::Color(well))
+                            } else {
+                                None
+                            },
+                            text_color: ink_c,
+                            border: Border::default(),
+                            ..button::Style::default()
+                        }
+                    }),
                 )
                 .push(section_rule(theme));
         }
@@ -311,24 +353,42 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         for sym in an.symbols.iter().take(12) {
             outline_col = outline_col
                 .push(
-                    row![
-                        text(sym.kind.clone())
-                            .size(11.5)
-                            .font(font_mono())
-                            .color(to_iced(p.hcl_keyword)),
-                        text(sym.name.clone())
-                            .size(12.0)
-                            .font(font_sans_medium())
-                            .color(ink_c)
-                            .width(Length::Fill),
-                        text(format!("L{}", sym.line))
-                            .size(11.0)
-                            .font(font_mono())
-                            .color(ink3_c),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .padding([4, 0]),
+                    button(
+                        row![
+                            text(sym.kind.clone())
+                                .size(11.5)
+                                .font(font_mono())
+                                .color(to_iced(p.hcl_keyword)),
+                            text(sym.name.clone())
+                                .size(12.0)
+                                .font(font_sans_medium())
+                                .color(ink_c)
+                                .width(Length::Fill),
+                            text(format!("L{}", sym.line))
+                                .size(11.0)
+                                .font(font_mono())
+                                .color(ink3_c),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press(DesktopMessage::FocusScoreLine(sym.line))
+                    .width(Length::Fill)
+                    .padding([4, 2])
+                    .style(move |_t, status| {
+                        let hov =
+                            matches!(status, button::Status::Hovered | button::Status::Pressed);
+                        button::Style {
+                            background: if hov {
+                                Some(Background::Color(well))
+                            } else {
+                                None
+                            },
+                            text_color: ink_c,
+                            border: Border::default(),
+                            ..button::Style::default()
+                        }
+                    }),
                 )
                 .push(section_rule(theme));
         }

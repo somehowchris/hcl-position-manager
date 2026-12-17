@@ -27,8 +27,8 @@ struct WatchRootView: View {
                     }
                     .buttonStyle(.plain)
 
-                    // 2. Physical Second-Screen Wallet-Visible Hash (side-by-side while Safe/Rabby fills iPhone!)
-                    if let walletHash = store.snapshot.activeSigningWalletHash ?? store.snapshot.activeSigningDigestTail {
+                    // 2. Physical Second-Screen Wallet-Visible Hash (shown ONLY when authentic wallet hash exists, with `.privacySensitive()`, `P1-23`)
+                    if let walletHash = store.snapshot.activeSigningWalletHash, !walletHash.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             Label(
                                 "Verify in \(store.snapshot.activeSigningWalletName ?? "Wallet")",
@@ -42,12 +42,14 @@ struct WatchRootView: View {
                                 .foregroundStyle(HpmAmbientColors.darkInk)
                                 .minimumScaleFactor(0.75)
                                 .lineLimit(2)
+                                .privacySensitive()
                             if let toShort = store.snapshot.activeSigningToShort {
                                 let nonceStr = store.snapshot.activeSigningNonce.map { " · #\($0)" } ?? ""
                                 Text("To \(toShort)\(nonceStr)")
                                     .font(.system(size: 10, design: .monospaced))
                                     .foregroundStyle(HpmAmbientColors.darkInk2)
                                     .lineLimit(1)
+                                    .privacySensitive()
                             }
                             if let planId = store.snapshot.activeSigningDigestTail {
                                 Text("Plan \(planId) · Second screen · 0 keys")
@@ -164,7 +166,7 @@ struct WatchRootView: View {
                     .resizable()
                     .frame(width: 15, height: 15)
                     .foregroundStyle(accent)
-                Text(isCritical ? "Sentinel Threat" : (store.snapshot.sentinelSeverity >= 1 ? "Caution" : "Shield OK"))
+                Text(store.snapshot.statusLabel)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(accent)
                 Spacer()
@@ -264,7 +266,8 @@ struct WatchRootView: View {
             store.handoffToCompanion(
                 activityType: "org.hpm.glacier.activity.triage-sentinel",
                 entityId: urgent.id,
-                title: "Sentinel Triage · \(urgent.policyId)"
+                policyId: urgent.policyId,
+                title: "Sentinel Triage"
             )
         } else {
             selectedCardIndex = (selectedCardIndex + 1) % cardCount

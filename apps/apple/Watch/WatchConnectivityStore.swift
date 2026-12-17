@@ -10,17 +10,33 @@ import WatchKit
 import WidgetKit
 #endif
 
+/// Confirmed policy pause state on watchOS — NEVER fakes a confirmed pause locally before companion ack (`P1-22`).
+enum WatchPolicyPauseState: Equatable, Sendable {
+    case active
+    case pendingConfirmation
+    case pausedConfirmed(untilUnixMs: UInt64)
+    case failed(String)
+
+    func isPausedConfirmed(nowMs: UInt64) -> Bool {
+        if case let .pausedConfirmed(until) = self {
+            return nowMs < until
+        }
+        return false
+    }
+}
+
 /// Pure-SwiftUI watchOS state store (`NAT-007`).
 /// Strictly enforces:
 /// 1. `WatchSnapshotV1 <= 16,384` bytes wire cap (`HpmAppGroup.maxWatchSnapshotBytes`).
 /// 2. Zero key custody — only closed `WatchActionIntent` non-custodial mutations may be sent to iPhone.
 /// 3. Tiered `WKInterfaceDevice` haptic escalation ladder (`SPEC-16 §6.3` / `SPEC-17 §3.3`).
+/// 4. Honest confirmation lifecycle for disarm-only policy pauses (`P1-22`).
 @MainActor
 @Observable
 final class WatchConnectivityStore {
     private(set) var snapshot: WatchSnapshotV1 = HpmAppGroupStore.readWatchSnapshot()
     private(set) var lastStatusNote: String?
-    private(set) var pausedPolicyIds: Set<String> = []
+    private(set) var pauseStates: [String: WatchPolicyPauseState] = [:]
     private(set) var silencedAlertIds: Set<String> = []
     private(set) var acknowledgedAlertIds: Set<String> = []
     private(set) var activeHandoffActivity: NSUserActivity?
@@ -32,6 +48,7 @@ final class WatchConnectivityStore {
 
     /// Explicit staleness indicator so stale Watch data dims with `"as of HH:mm"`.
     var isSnapshotStale: Bool {
+        guard snapshot.isAvailable else { return true }
         let nowMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000))
         return nowMs > snapshot.staleAfterUnixMs
     }
@@ -50,11 +67,18 @@ final class WatchConnectivityStore {
         snapshot = HpmAppGroupStore.readWatchSnapshot()
         #if canImport(WatchConnectivity)
         guard WCSession.isSupported(), delegateBridge == nil else { return }
-        let bridge = WatchSessionDelegateBridge { [weak self] data in
-            Task { @MainActor in
-                self?.ingestSnapshotData(data)
+        let bridge = WatchSessionDelegateBridge(
+            onSnapshotData: { [weak self] data in
+                Task { @MainActor in
+                    self?.ingestSnapshotData(data)
+                }
+            },
+            onActionAckData: { [weak self] data in
+                Task { @MainActor in
+                    self?.ingestActionAckData(data)
+                }
             }
-        }
+        )
         delegateBridge = bridge
         WCSession.default.delegate = bridge
         WCSession.default.activate()
@@ -84,31 +108,48 @@ final class WatchConnectivityStore {
         }
     }
 
+    func ingestActionAckData(_ data: Data) {
+        guard let ack = try? JSONDecoder().decode(WatchActionAck.self, from: data) else { return }
+        if ack.confirmed, let until = ack.pausedUntilUnixMs {
+            pauseStates[ack.policyId] = .pausedConfirmed(untilUnixMs: until)
+            lastStatusNote = "Paused \(ack.policyId) (1h confirmed)"
+            playHaptic(.confirm)
+        } else {
+            let reason = ack.errorReason ?? "Companion could not confirm pause."
+            pauseStates[ack.policyId] = .failed(reason)
+            lastStatusNote = "Pause failed: \(reason)"
+            playHaptic(.sentinelWarning)
+        }
+    }
+
     // MARK: - Closed Zero-Custody WatchActionIntent Dispatch (NAT-007)
 
+    /// Defers transmitting `.silencePassiveAlert` until the 6-second Undo window closes so Undo genuinely cancels it (`P2-14`).
     func silencePassiveAlert(alertId: String, durationSecs: UInt64 = 3600) {
         silencedAlertIds.insert(alertId)
         acknowledgedAlertIds.insert(alertId)
         pendingUndoSilencedAlertId = alertId
-        transmitIntent(.silencePassiveAlert(alertId: alertId, durationSecs: durationSecs))
         playHaptic(.confirm)
-        lastStatusNote = "Silenced 1h · Undo (6s)"
+        lastStatusNote = "Silencing in 6s · Tap Undo to cancel"
         undoExpiryTask?.cancel()
         undoExpiryTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(6))
             guard !Task.isCancelled, let self else { return }
             if self.pendingUndoSilencedAlertId == alertId {
                 self.pendingUndoSilencedAlertId = nil
+                self.transmitIntent(.silencePassiveAlert(alertId: alertId, durationSecs: durationSecs))
+                self.lastStatusNote = "Silenced 1h"
             }
         }
     }
 
     func undoSilencePassiveAlert(alertId: String) {
         undoExpiryTask?.cancel()
+        undoExpiryTask = nil
         silencedAlertIds.remove(alertId)
         pendingUndoSilencedAlertId = nil
         playHaptic(.tick)
-        lastStatusNote = "Silence undone"
+        lastStatusNote = "Silence cancelled"
     }
 
     func acknowledgeSentinelEvent(eventId: String) {
@@ -119,31 +160,58 @@ final class WatchConnectivityStore {
     }
 
     /// Disarm-only automation pause using the iPhone-provisioned revocable non-EVM capability nonce.
-    /// Structurally incapable of resuming a policy, altering recipients, or signing any transaction!
+    /// Enters `.pendingConfirmation` until companion confirms via `watch_action_ack_v1` — NEVER claims paused locally (`P1-22`)!
     func pauseAutomationPolicy(policyId: String, pauseTtlSecs: UInt64 = 3600) {
-        let clampedTtl = min(max(pauseTtlSecs, 3600), 86_400)
+        guard snapshot.isAvailable else {
+            pauseStates[policyId] = .failed("Open Glacier on iPhone first.")
+            lastStatusNote = "Companion not connected"
+            return
+        }
+        let clampedTtl = min(max(pauseTtlSecs, 3600), 3600)
         let nonce = snapshot.pauseCapabilityNonce ?? 0
         let capabilityToken = "cap_disarm_v1_\(policyId)_\(nonce)"
-        pausedPolicyIds.insert(policyId)
-        transmitIntent(.pauseAutomationPolicy(policyId: policyId, pauseTtlSecs: clampedTtl, capabilityToken: capabilityToken))
-        playHaptic(.confirm)
-        lastStatusNote = "Paused \(policyId) (\(clampedTtl / 3600)h)"
+        pauseStates[policyId] = .pendingConfirmation
+        lastStatusNote = "Awaiting iPhone confirmation…"
+        playHaptic(.tick)
+        transmitIntent(
+            .pauseAutomationPolicy(policyId: policyId, pauseTtlSecs: clampedTtl, capabilityToken: capabilityToken),
+            expectAckPolicyId: policyId
+        )
     }
 
-    /// Triggers native Apple `NSUserActivity` Handoff to open the exact screen on iPhone or Mac (zero PII!).
-    func handoffToCompanion(activityType: String, entityId: String, title: String) {
+    /// Triggers native Apple `NSUserActivity` Handoff matching `HpmHandoffPayload.decode` schemas (zero PII, `P1-23`).
+    func handoffToCompanion(activityType: String, entityId: String, policyId: String = "", title: String) {
         let activity = NSUserActivity(activityType: activityType)
         activity.title = title
         activity.isEligibleForHandoff = true
         let safeEntity = String(entityId.prefix(48))
-        let info: [String: String] = [
-            "sentinel_event_id": safeEntity,
-            "saga_id": safeEntity,
-            "plan_id": safeEntity,
-            "chain_id": "8453",
-            "block_hash": "7c4eb4f2",
-            "policy_id": "base_clmm_shield",
-        ]
+        let safePolicy = String((policyId.isEmpty ? "sentinel" : policyId).prefix(48))
+        let tail = snapshot.activeSigningDigestTail ?? "000000"
+
+        let info: [String: String]
+        switch activityType {
+        case "org.hpm.glacier.activity.triage-sentinel":
+            info = [
+                "sentinel_event_id": safeEntity,
+                "chain_id": "8453",
+                "block_hash": "00000000",
+                "policy_id": safePolicy,
+            ]
+        case "org.hpm.glacier.activity.track-saga":
+            info = [
+                "saga_id": safeEntity,
+                "run_id": "run_\(safeEntity)",
+                "focused_wave": "0",
+            ]
+        default:
+            info = [
+                "plan_id": safeEntity,
+                "execution_id": safeEntity,
+                "approval_digest_tail": tail,
+                "block_pin_hash": "00000000",
+                "solo_or_joint": "solo",
+            ]
+        }
         activity.userInfo = info
         activity.requiredUserInfoKeys = Set(info.keys)
         activity.becomeCurrent()
@@ -154,16 +222,49 @@ final class WatchConnectivityStore {
         lastStatusNote = "Continue on iPhone"
     }
 
-    private func transmitIntent(_ intent: WatchActionIntent) {
+    private func transmitIntent(_ intent: WatchActionIntent, expectAckPolicyId: String? = nil) {
         #if canImport(WatchConnectivity)
         guard WCSession.isSupported(),
               WCSession.default.activationState == .activated,
               let data = try? JSONEncoder().encode(intent) else {
+            if let policyId = expectAckPolicyId {
+                pauseStates[policyId] = .failed("WatchConnectivity session unavailable.")
+                lastStatusNote = "Cannot reach iPhone"
+            }
             return
         }
-        WCSession.default.transferUserInfo(["watch_action_intent_v1": data])
+        if WCSession.default.isReachable {
+            WCSession.default.sendMessage(
+                ["watch_action_intent_v1": data],
+                replyHandler: { [weak self] reply in
+                    if let ackData = reply["watch_action_ack_v1"] as? Data {
+                        Task { @MainActor in
+                            self?.ingestActionAckData(ackData)
+                        }
+                    }
+                },
+                errorHandler: { [weak self, data] error in
+                    // Fall back to queued background delivery while keeping pendingConfirmation honest.
+                    WCSession.default.transferUserInfo(["watch_action_intent_v1": data])
+                    if expectAckPolicyId != nil {
+                        let desc = error.localizedDescription
+                        Task { @MainActor in
+                            self?.lastStatusNote = "Queued for iPhone (\(desc))"
+                        }
+                    }
+                }
+            )
+        } else {
+            WCSession.default.transferUserInfo(["watch_action_intent_v1": data])
+            if expectAckPolicyId != nil {
+                lastStatusNote = "Queued — waiting for iPhone reachability"
+            }
+        }
         #else
-        _ = intent
+        if let policyId = expectAckPolicyId {
+            pauseStates[policyId] = .failed("WatchConnectivity unsupported on this build.")
+        }
+        let _ = intent
         #endif
     }
 
@@ -194,9 +295,14 @@ final class WatchConnectivityStore {
 #if canImport(WatchConnectivity)
 private final class WatchSessionDelegateBridge: NSObject, WCSessionDelegate, @unchecked Sendable {
     let onSnapshotData: @Sendable (Data) -> Void
+    let onActionAckData: @Sendable (Data) -> Void
 
-    init(onSnapshotData: @escaping @Sendable (Data) -> Void) {
+    init(
+        onSnapshotData: @escaping @Sendable (Data) -> Void,
+        onActionAckData: @escaping @Sendable (Data) -> Void
+    ) {
         self.onSnapshotData = onSnapshotData
+        self.onActionAckData = onActionAckData
     }
 
     func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: (any Error)?) {
@@ -214,6 +320,18 @@ private final class WatchSessionDelegateBridge: NSObject, WCSessionDelegate, @un
     func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
         if let data = userInfo["watch_snapshot_v1"] as? Data {
             onSnapshotData(data)
+        }
+        if let ack = userInfo["watch_action_ack_v1"] as? Data {
+            onActionAckData(ack)
+        }
+    }
+
+    func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
+        if let data = message["watch_snapshot_v1"] as? Data {
+            onSnapshotData(data)
+        }
+        if let ack = message["watch_action_ack_v1"] as? Data {
+            onActionAckData(ack)
         }
     }
 }

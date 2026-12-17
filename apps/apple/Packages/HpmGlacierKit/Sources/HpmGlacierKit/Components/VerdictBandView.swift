@@ -127,7 +127,7 @@ public struct VerdictBandView: View {
         if review.verdictKind == .demoReadOnly {
             return "Read-only demo fixture · Net \(redacted ? "••••" : formattedRealizable) realizable · \(review.soloValuation.gapBps) bps exit spread."
         }
-        return "Net \(redacted ? "••••" : formattedRealizable) realizable after \(redacted ? "••••" : formattedGas) gas; \(review.soloValuation.gapBps) bps exit spread (\(review.showJointView ? "Joint fleet" : "Solo unwind"))."
+        return "Net \(redacted ? "••••" : formattedRealizable) realizable after \(redacted ? "••••" : formattedGas) gas; \(review.soloValuation.gapBps) bps exit spread (Solo unwind · \(review.reviewOrigin.badgeLabel))."
     }
 
     public var body: some View {
@@ -167,54 +167,24 @@ public struct VerdictBandView: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 560)
 
-                // Provenance line + live The Latch ring (`340ms` clockwise seal -> CCW TTL countdown).
-                // `ViewThatFits` cleanly stacks onto two balanced rows on narrow iPhones so `"expires in 01:38"`
-                // never breaks mid-phrase and `"Pinned ETH → Base #…"` never truncates.
-                let countdownColor = review.ttlBand == .warning
-                    ? GlacierRawTokens.Dark.saffronInk.displayP3Color
-                    : theme.onGlacierField.opacity(0.86)
-                let pinnedText = "Pinned \(review.chainLabel) \(GlacierNumberFormatter.formatBlockPin(review.pinnedBlock, locale: locale))"
-                let countdownLabel = "expires in \(GlacierNumberFormatter.formatCountdown(seconds: review.certRemainingSecs))"
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: GlacierSpacing.xs) {
-                        TheLatchRingView(
-                            sealSequence: review.sealSequence,
-                            remainingSeconds: review.certRemainingSecs,
-                            totalSeconds: review.certTotalDurationSecs,
-                            tint: theme.onGlacierField,
-                            size: 24,
-                            onDarkField: true
-                        )
-                        Text("Plan \(review.approvalDigestHex6)")
-                            .glacierText(.hash)
-                            .foregroundStyle(theme.onGlacierField.opacity(0.76))
-                            .fixedSize(horizontal: true, vertical: false)
-                        Text("·")
-                            .foregroundStyle(theme.onGlacierField.opacity(0.42))
-                        Text(countdownLabel)
-                            .glacierText(.hash)
-                            .glacierLiveNumeric(value: review.certRemainingSecs, countsDown: true)
-                            .foregroundStyle(countdownColor)
-                            .fixedSize(horizontal: true, vertical: false)
-                        Text("·")
-                            .foregroundStyle(theme.onGlacierField.opacity(0.42))
-                        Text(pinnedText)
-                            .glacierText(.hash)
-                            .foregroundStyle(theme.onGlacierField.opacity(0.76))
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-
-                    VStack(spacing: 4) {
+                // Provenance line + live The Latch ring (rendered ONLY when an active certificate/TTL exists, `P1-04`).
+                if review.hasActiveTtl && !review.approvalDigestHex6.isEmpty {
+                    let countdownColor = review.ttlBand == .warning
+                        ? GlacierRawTokens.Dark.saffronInk.displayP3Color
+                        : theme.onGlacierField.opacity(0.86)
+                    let pinnedText = "Pinned \(review.chainLabel) \(GlacierNumberFormatter.formatBlockPin(review.pinnedBlock, locale: locale))"
+                    let countdownLabel = "expires in \(GlacierNumberFormatter.formatCountdown(seconds: review.certRemainingSecs))"
+                    ViewThatFits(in: .horizontal) {
                         HStack(spacing: GlacierSpacing.xs) {
                             TheLatchRingView(
                                 sealSequence: review.sealSequence,
                                 remainingSeconds: review.certRemainingSecs,
                                 totalSeconds: review.certTotalDurationSecs,
                                 tint: theme.onGlacierField,
-                                size: 22,
+                                size: 24,
                                 onDarkField: true
                             )
-                            Text("Plan \(review.approvalDigestHex6)")
+                            Text("Digest \(review.approvalDigestHex6)")
                                 .glacierText(.hash)
                                 .foregroundStyle(theme.onGlacierField.opacity(0.76))
                                 .fixedSize(horizontal: true, vertical: false)
@@ -225,25 +195,59 @@ public struct VerdictBandView: View {
                                 .glacierLiveNumeric(value: review.certRemainingSecs, countsDown: true)
                                 .foregroundStyle(countdownColor)
                                 .fixedSize(horizontal: true, vertical: false)
+                            Text("·")
+                                .foregroundStyle(theme.onGlacierField.opacity(0.42))
+                            Text(pinnedText)
+                                .glacierText(.hash)
+                                .foregroundStyle(theme.onGlacierField.opacity(0.76))
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                        Text(pinnedText)
-                            .glacierText(.hash)
-                            .foregroundStyle(theme.onGlacierField.opacity(0.76))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
+
+                        VStack(spacing: 4) {
+                            HStack(spacing: GlacierSpacing.xs) {
+                                TheLatchRingView(
+                                    sealSequence: review.sealSequence,
+                                    remainingSeconds: review.certRemainingSecs,
+                                    totalSeconds: review.certTotalDurationSecs,
+                                    tint: theme.onGlacierField,
+                                    size: 22,
+                                    onDarkField: true
+                                )
+                                Text("Digest \(review.approvalDigestHex6)")
+                                    .glacierText(.hash)
+                                    .foregroundStyle(theme.onGlacierField.opacity(0.76))
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Text("·")
+                                    .foregroundStyle(theme.onGlacierField.opacity(0.42))
+                                Text(countdownLabel)
+                                    .glacierText(.hash)
+                                    .glacierLiveNumeric(value: review.certRemainingSecs, countsDown: true)
+                                    .foregroundStyle(countdownColor)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            Text(pinnedText)
+                                .glacierText(.hash)
+                                .foregroundStyle(theme.onGlacierField.opacity(0.76))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
                     }
+                    .padding(.top, 2)
                 }
-                .padding(.top, 2)
 
                 // Balanced CTA row: Hold-to-Arm (`palette.action` / `palette.onAction`) + "View certificate"
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: GlacierSpacing.sm) {
                         primaryHeroCta
-                        secondaryCertificateButton
+                        if review.hasActiveTtl {
+                            secondaryCertificateButton
+                        }
                     }
                     VStack(spacing: GlacierSpacing.xs) {
                         primaryHeroCta
-                        secondaryCertificateButton
+                        if review.hasActiveTtl {
+                            secondaryCertificateButton
+                        }
                     }
                 }
                 .padding(.top, GlacierSpacing.xs)
@@ -435,7 +439,7 @@ public struct VerdictBandView: View {
                         Text("Unsigned export")
                             .glacierText(.bodySemibold)
                             .foregroundStyle(theme.ink)
-                        Text("\(review.showJointView ? "Joint fleet" : "Solo unwind") · \(passedCount)/\(totalCount) guards")
+                        Text("Solo unwind · \(passedCount)/\(totalCount) guards · \(review.reviewOrigin.badgeLabel)")
                             .glacierText(.axisTick)
                             .foregroundStyle(theme.ink3)
                     }
@@ -443,10 +447,19 @@ public struct VerdictBandView: View {
                     Spacer()
 
                     HStack(spacing: 5) {
-                        GlacierStatusGlyphView(.finalSealed, size: 13, color: theme.lagoonInk)
-                        Text(review.verdictKind == .demoReadOnly ? "Demo" : "Certified")
+                        let badgeLabel: String = {
+                            if review.verdictKind == .demoReadOnly { return "Demo · Locked" }
+                            if review.sourceStale { return "Stale" }
+                            return review.signGate.isArmed ? "Certified" : "Locked"
+                        }()
+                        GlacierStatusGlyphView(
+                            review.signGate.isArmed ? .finalSealed : .awaitingApproval,
+                            size: 13,
+                            color: review.signGate.isArmed ? theme.lagoonInk : theme.ink3
+                        )
+                        Text(badgeLabel)
                             .glacierText(.labelSemibold)
-                            .foregroundStyle(theme.lagoonInk)
+                            .foregroundStyle(review.signGate.isArmed ? theme.lagoonInk : theme.ink3)
                     }
                 }
 
@@ -542,23 +555,22 @@ public struct VerdictBandView: View {
                 )
             }
 
-            // Secondary Plan ID acknowledgment shown ONLY on Caution / Incomplete Exit (NEVER on Clean verdict!).
-            // Clipboard paste explicitly permitted (WCAG 3.3.8). Also displays honest wallet-visible fields below.
-            if isCaution {
+            // Secondary digest confirmation shown ONLY on Caution / Incomplete Exit (NEVER on Clean verdict!).
+            // NEVER prints the expected 6-hex answer inside the prompt or placeholder (`P1-05`).
+            if isCaution && !review.approvalDigestHex6.isEmpty && !review.sourceStale {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Acknowledge caution · Plan ID")
+                        Text("Confirm 6-hex approval digest tail")
                             .glacierText(.labelSemibold)
                             .foregroundStyle(theme.ink)
                         Spacer()
-                        Text("Expected: \(review.approvalDigestHex6)")
-                            .glacierText(.hash)
+                        Text("Verify from certificate")
+                            .glacierText(.axisTick)
                             .foregroundStyle(theme.saffronInk)
-                            .textSelection(.enabled)
                     }
                     HStack(spacing: GlacierSpacing.xs) {
                         TextField(
-                            "Paste or enter 6-hex Plan ID (\(review.approvalDigestHex6))",
+                            "6-hex digest tail",
                             text: Binding(
                                 get: { review.typedDigestTail },
                                 set: { onDigestInputChanged($0) }
@@ -578,7 +590,7 @@ public struct VerdictBandView: View {
                                 .strokeBorder(review.digestVerified ? theme.lagoonInk : theme.lineControl, lineWidth: 1.2)
                         )
                         .accessibilityIdentifier("hpm.review.digest-input")
-                        .accessibilityLabel("Six character hexadecimal Plan ID caution confirmation")
+                        .accessibilityLabel("Six character hexadecimal approval digest tail confirmation")
 
                         StatusPillView(
                             symbol: review.digestVerified ? .succeeded : .awaitingApproval,
@@ -586,7 +598,7 @@ public struct VerdictBandView: View {
                             compact: false
                         )
                     }
-                    Text("Internal HPM acknowledgment only — verify \(review.walletVerification.kindBadge) fields inside your wallet when signing.")
+                    Text("Internal HPM approval digest confirmation only — verify \(review.walletVerification.kindBadge) fields inside your wallet when signing.")
                         .glacierText(.axisTick)
                         .foregroundStyle(theme.ink3)
                 }

@@ -180,8 +180,9 @@ public struct GlacierThemeProviderModifier: ViewModifier {
 
     public func body(content: Content) -> some View {
         let effectiveScheme = schemeOverride ?? systemScheme
-        let effectiveContrast: GlacierContrastMode = contrastOverride ?? (systemContrast == .increased ? .more : .standard)
-        let effectiveCvd: GlacierCvdMode = cvdOverride ?? (differentiateWithoutColor ? .plus : .off)
+        // OS Increase Contrast and Differentiate Without Color act as non-downgradable accessibility floors (`P1-24`).
+        let effectiveContrast: GlacierContrastMode = (contrastOverride == .more || systemContrast == .increased) ? .more : .standard
+        let effectiveCvd: GlacierCvdMode = (cvdOverride == .plus || differentiateWithoutColor) ? .plus : .off
         let resolved = GlacierTheme.resolve(
             colorScheme: effectiveScheme,
             contrast: effectiveContrast,

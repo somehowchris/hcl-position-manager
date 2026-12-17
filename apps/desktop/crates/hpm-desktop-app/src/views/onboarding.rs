@@ -6,7 +6,7 @@
 //! 3. **Auto-discover local `hpm-api`** — scans loopback `127.0.0.1:8080` / LAN mDNS (RPC-only)
 //! 4. **Pair mobile via `HPM-LINK/1` QR** — native scannable QR + 6-char BLAKE3 visual SAS.
 
-use hpm_app_core::OnboardingStage;
+use hpm_app_core::{HistoryQueryStatus, OnboardingStage};
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol};
 use hpm_desktop_ui::{
     BadgeTone, alpine_peak_on_field, contour_horizon_band, font_brand_serif, font_display,
@@ -16,7 +16,7 @@ use hpm_desktop_ui::{
 use iced::widget::{button, column, container, qr_code, row, text, text_input};
 use iced::{Alignment, Background, Border, Element, Length, Padding};
 
-use crate::store::{DesktopMessage, HpmDesktopApp};
+use crate::store::{BackendProbeStatus, DesktopMessage, HpmDesktopApp};
 use crate::views::{ghost_chip_button, primary_action_button, section_rule};
 
 /// Render the calm `<60s` First-Run Onboarding screen.
@@ -35,7 +35,12 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     let sig_ink = to_iced(p.signal_ink);
     let sig_wash = to_iced(p.signal_wash);
     let bw = theme.materials.tokens.control_border_px;
-    let sas_display = format_sas_hyphenated(&app.link_sas_code);
+    let has_pairing = !app.link_sas_code.trim().is_empty() && app.link_qr_data.is_some();
+    let sas_display = if has_pairing {
+        format_sas_hyphenated(&app.link_sas_code)
+    } else {
+        "Not paired".to_owned()
+    };
 
     let hero = container(
         column![
@@ -153,7 +158,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         card_option(
             "3. Local node",
             "Connect to your self-hosted hpm-api or eRPC node on loopback or LAN.",
-            app.api_base_url.clone(),
+            app.onboarding_api_url.clone(),
             GlacierSymbol::Live,
             stage == OnboardingStage::DiscoveringLocalNode,
             OnboardingStage::DiscoveringLocalNode,
@@ -161,7 +166,11 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         card_option(
             "4. Pair mobile (QR)",
             "Link Glacier on iOS or Android for encrypted unsigned handoff.",
-            format!("SAS {sas_display}"),
+            if has_pairing {
+                format!("SAS {sas_display}")
+            } else {
+                "Not paired yet".to_owned()
+            },
             GlacierSymbol::AtomicBundle,
             stage == OnboardingStage::PairedReady,
             OnboardingStage::PairedReady,
@@ -172,13 +181,13 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
 
     // Contextual single seated detail panel matching active stage
     let detail_panel: Element<'a, DesktopMessage> = match stage {
-        OnboardingStage::WatchOnlyAddress => container(
-            column![
+        OnboardingStage::WatchOnlyAddress => {
+            let mut watch_col = column![
                 text("Watch any public EVM address")
                     .size(16.0)
                     .font(font_sans_medium())
                     .color(ink),
-                text("No seed phrase or wallet signature is requested. State is read directly through your configured RPC endpoint.")
+                text("No seed phrase or wallet signature is requested. State is read directly through your configured local hpm serve RPC endpoint.")
                     .size(13.0)
                     .font(font_sans())
                     .color(ink2),
@@ -200,68 +209,109 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 .spacing(10)
                 .align_y(Alignment::Center),
             ]
-            .spacing(10),
-        )
-        .width(Length::Fill)
-        .padding([18, 22])
-        .style(move |_t| container::Style {
-            background: Some(Background::Color(surface)),
-            border: Border {
-                color: rule,
-                width: bw,
-                radius: 10.0.into(),
-            },
-            ..container::Style::default()
-        })
-        .into(),
-        OnboardingStage::DiscoveringLocalNode => container(
-            row![
-                column![
-                    text("Auto-discovering local RPC node")
+            .spacing(10);
+            if let HistoryQueryStatus::Error { detail } = &app.snapshot.history.query_status {
+                watch_col = watch_col.push(
+                    text(detail.clone())
+                        .size(12.0)
+                        .font(font_sans_medium())
+                        .color(to_iced(p.garnet_ink)),
+                );
+            }
+            container(watch_col)
+                .width(Length::Fill)
+                .padding([18, 22])
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(surface)),
+                    border: Border {
+                        color: rule,
+                        width: bw,
+                        radius: 10.0.into(),
+                    },
+                    ..container::Style::default()
+                })
+                .into()
+        }
+        OnboardingStage::DiscoveringLocalNode => {
+            let (probe_sym, probe_lbl, probe_tone) = match &app.backend_probe_status {
+                BackendProbeStatus::Idle => (
+                    GlacierSymbol::Queued,
+                    "Not probed yet".to_owned(),
+                    BadgeTone::Neutral,
+                ),
+                BackendProbeStatus::Probing => (
+                    GlacierSymbol::Live,
+                    "Probing /healthz…".to_owned(),
+                    BadgeTone::Signal,
+                ),
+                BackendProbeStatus::Healthy(info) => (
+                    GlacierSymbol::Succeeded,
+                    format!("Healthy ({})", info.schema_version),
+                    BadgeTone::Lagoon,
+                ),
+                BackendProbeStatus::Unreachable(_) => (
+                    GlacierSymbol::Critical,
+                    "Unreachable".to_owned(),
+                    BadgeTone::Critical,
+                ),
+            };
+            let mut local_col = column![
+                row![
+                    text("Connect to local hpm serve RPC node")
                         .size(16.0)
                         .font(font_sans_medium())
-                        .color(ink),
-                    text(format!(
-                        "Scanning {} and your local network — zero third-party indexers.",
-                        app.api_base_url
-                    ))
-                    .size(13.0)
+                        .color(ink)
+                        .width(Length::Fill),
+                    status_badge(probe_sym, probe_lbl, probe_tone, theme),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                text("Zero third-party indexers (ADR-001). Start locally with: hpm serve --rpc-config infra/erpc/erpc.yaml")
+                    .size(12.5)
                     .font(font_sans())
                     .color(ink2),
-                    text("Start locally with:  hpm serve --rpc-config infra/erpc/erpc.yaml")
-                        .size(12.0)
+                row![
+                    text_input("http://127.0.0.1:8787", &app.onboarding_api_url)
+                        .on_input(DesktopMessage::OnboardingApiUrlChanged)
+                        .on_submit(DesktopMessage::ConnectLiveBackend)
+                        .padding([9, 12])
+                        .size(12.5)
                         .font(font_mono())
-                        .color(ink3),
+                        .style(glacier_input_style(theme))
+                        .width(Length::Fill),
+                    ghost_chip_button("Probe node", false, DesktopMessage::ProbeLocalBackend, theme),
+                    primary_action_button(
+                        "Connect Live Node",
+                        DesktopMessage::ConnectLiveBackend,
+                        theme,
+                    ),
                 ]
-                .spacing(6)
-                .width(Length::Fill),
-                status_badge(
-                    GlacierSymbol::Live,
-                    "127.0.0.1:8080 ready",
-                    BadgeTone::Signal,
-                    theme,
-                ),
-                primary_action_button(
-                    "Open Review Desk",
-                    DesktopMessage::SetOnboardingVisible(false),
-                    theme,
-                ),
+                .spacing(10)
+                .align_y(Alignment::Center),
             ]
-            .spacing(14)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([18, 22])
-        .style(move |_t| container::Style {
-            background: Some(Background::Color(surface)),
-            border: Border {
-                color: rule,
-                width: bw,
-                radius: 10.0.into(),
-            },
-            ..container::Style::default()
-        })
-        .into(),
+            .spacing(10);
+            if let BackendProbeStatus::Unreachable(err) = &app.backend_probe_status {
+                local_col = local_col.push(
+                    text(err.clone())
+                        .size(11.8)
+                        .font(font_mono())
+                        .color(to_iced(p.garnet_ink)),
+                );
+            }
+            container(local_col)
+                .width(Length::Fill)
+                .padding([18, 22])
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(surface)),
+                    border: Border {
+                        color: rule,
+                        width: bw,
+                        radius: 10.0.into(),
+                    },
+                    ..container::Style::default()
+                })
+                .into()
+        }
         OnboardingStage::PairedReady => {
             let qr_box: Element<'a, DesktopMessage> = if let Some(data) = &app.link_qr_data {
                 container(
@@ -284,12 +334,26 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 })
                 .into()
             } else {
-                container(text("QR unavailable").size(11.5).font(font_mono()).color(ink3))
-                    .width(Length::Fixed(140.0))
-                    .height(Length::Fixed(140.0))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .into()
+                container(
+                    text("No active pairing")
+                        .size(11.5)
+                        .font(font_mono())
+                        .color(ink3),
+                )
+                .width(Length::Fixed(140.0))
+                .height(Length::Fixed(140.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(raised)),
+                    border: Border {
+                        color: rule,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..container::Style::default()
+                })
+                .into()
             };
             container(
                 row![
@@ -299,24 +363,30 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                             .size(16.0)
                             .font(font_sans_medium())
                             .color(ink),
-                        text("Scan this code in Glacier on iOS or Android, then confirm the 6-character verification code matches on both screens.")
+                        text(if has_pairing {
+                            "Scan this code in Glacier on iOS or Android, then confirm the 6-character verification code matches on both screens."
+                        } else {
+                            "Connect a local hpm serve node first, then initiate an HPM-LINK/1 session to generate a cryptographic pairing QR and 6-char SAS."
+                        })
                             .size(13.0)
                             .font(font_sans())
                             .color(ink2),
                         text(format!("Visual SAS:  {sas_display}"))
                             .size(18.0)
                             .font(font_mono())
-                            .color(ink),
+                            .color(if has_pairing { ink } else { ink3 }),
                         row![
                             primary_action_button(
-                                "Continue to Review Desk",
-                                DesktopMessage::SetOnboardingVisible(false),
+                                "Connect Live Node",
+                                DesktopMessage::SetOnboardingStage(
+                                    OnboardingStage::DiscoveringLocalNode
+                                ),
                                 theme,
                             ),
                             ghost_chip_button(
-                                "Open full handoff sheet",
+                                "Inspect handoff preflight",
                                 false,
-                                DesktopMessage::OpenHandoffSheet,
+                                DesktopMessage::OpenCertificateInspect,
                                 theme,
                             ),
                         ]
@@ -342,56 +412,65 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             .into()
         }
         OnboardingStage::Welcome | OnboardingStage::DemoPortfolio => {
-            let qr_thumb: Element<'a, DesktopMessage> = if let Some(data) = &app.link_qr_data {
-                container(
-                    qr_code(data)
-                        .total_size(96.0)
-                        .style(move |_t| qr_code::Style {
-                            cell: ink,
-                            background: raised,
-                        }),
-                )
-                .padding(6)
-                .style(move |_t| container::Style {
-                    background: Some(Background::Color(raised)),
-                    border: Border {
-                        color: rule,
-                        width: 1.0,
-                        radius: 6.0.into(),
-                    },
-                    ..container::Style::default()
-                })
-                .into()
-            } else {
-                container(text("")).width(Length::Fixed(0.0)).into()
-            };
-            container(
-                row![
-                    column![
-                        text("Ready to explore demo mode")
-                            .size(16.0)
-                            .font(font_sans_medium())
-                            .color(ink),
-                        text("Inspect a realistic certified exit preview with zero setup, no private keys, and local RPC-only verification.")
-                            .size(13.0)
-                            .font(font_sans())
-                            .color(ink2),
-                        row![
-                            primary_action_button(
-                                "Enter Review Desk",
-                                DesktopMessage::SetOnboardingVisible(false),
-                                theme,
+            let mut row_content = row![
+                column![
+                    text("Explore offline demo portfolio")
+                        .size(16.0)
+                        .font(font_sans_medium())
+                        .color(ink),
+                    text("Explicit opt-in preview with synthetic multi-chain positions, Sentinel alerts, and Bridge Sagas. Signing and unsigned export remain permanently locked.")
+                        .size(13.0)
+                        .font(font_sans())
+                        .color(ink2),
+                    row![
+                        primary_action_button(
+                            "Explore Demo Portfolio",
+                            DesktopMessage::EnterDemoMode,
+                            theme,
+                        ),
+                        ghost_chip_button(
+                            "Connect Live Node",
+                            false,
+                            DesktopMessage::SetOnboardingStage(
+                                OnboardingStage::DiscoveringLocalNode
                             ),
-                            text("Signing stays locked in preview mode.")
-                                .size(12.0)
-                                .font(font_sans())
-                                .color(ink3),
-                        ]
-                        .spacing(14)
-                        .align_y(Alignment::Center),
+                            theme,
+                        ),
+                        text("Signing stays locked in demo mode.")
+                            .size(12.0)
+                            .font(font_sans())
+                            .color(ink3),
                     ]
                     .spacing(10)
-                    .width(Length::Fill),
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(10)
+                .width(Length::Fill),
+            ]
+            .spacing(20)
+            .align_y(Alignment::Center);
+
+            if has_pairing && let Some(data) = &app.link_qr_data {
+                let qr_thumb =
+                    container(
+                        qr_code(data)
+                            .total_size(96.0)
+                            .style(move |_t| qr_code::Style {
+                                cell: ink,
+                                background: raised,
+                            }),
+                    )
+                    .padding(6)
+                    .style(move |_t| container::Style {
+                        background: Some(Background::Color(raised)),
+                        border: Border {
+                            color: rule,
+                            width: 1.0,
+                            radius: 6.0.into(),
+                        },
+                        ..container::Style::default()
+                    });
+                row_content = row_content.push(
                     column![
                         qr_thumb,
                         text(format!("SAS {sas_display}"))
@@ -401,22 +480,22 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     ]
                     .spacing(4)
                     .align_x(Alignment::Center),
-                ]
-                .spacing(20)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding([16, 22])
-            .style(move |_t| container::Style {
-                background: Some(Background::Color(surface)),
-                border: Border {
-                    color: rule,
-                    width: bw,
-                    radius: 10.0.into(),
-                },
-                ..container::Style::default()
-            })
-            .into()
+                );
+            }
+
+            container(row_content)
+                .width(Length::Fill)
+                .padding([16, 22])
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(surface)),
+                    border: Border {
+                        color: rule,
+                        width: bw,
+                        radius: 10.0.into(),
+                    },
+                    ..container::Style::default()
+                })
+                .into()
         }
     };
 

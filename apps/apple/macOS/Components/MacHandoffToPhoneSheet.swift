@@ -3,16 +3,33 @@ import HpmGlacierKit
 import SwiftUI
 
 /// macOS Handoff-to-iPhone / External Wallet Signing Sheet (zero key custody, NAT-004 / NAT-005 / NAT-009).
-/// Showcases:
-/// - `"What your wallet will show"` (`safeTxHash` / `to` + `nonce`, BLAKE3 demoted to `"Plan ID"`)
-/// - Multi-sig `CollectingSignatures` (`●○` pips, shelf-life bar, Copy/Share `CoSignerBrief`, replace at same nonce)
-/// - Instant `"Send 'Confirm on iPhone' prompt"` + QR fallback + Continuity Camera note for Keystone return
-/// - `720ms` `HoldToArmButton` bound strictly to fail-closed `SignGateState`
+/// Enforces:
+/// - `"What your wallet will show"` derived strictly from `VerifiedUnsignedExecution` (`P0-05`)
+/// - Real `CoreImage` `CIQRCodeGenerator` (`GlacierQrCodeView`) gated on `exportAuthorization.canDisplayQr && journalCommitted` (`P0-09`)
+/// - Durable two-phase commit before export + honest `"Check transaction status"` via local eRPC (`P0-06`, `P0-07`, `P0-08`)
+/// - Real `HPM-LINK/1` Noise XX pairing QR & peer-derived visual SAS (`P0-09`)
 struct MacHandoffToPhoneSheet: View {
     @Environment(\.glacierTheme) private var theme
     let store: HpmCoreStore
 
     @State private var phonePromptSent: Bool = false
+    @State private var peerQrInput: String = ""
+    @State private var showPairingSection: Bool = false
+
+    private var exportAuth: ExportAuthorization {
+        store.review.exportAuthorization
+    }
+
+    private var canDisplaySigningQr: Bool {
+        exportAuth.canDisplayQr && (store.handoff.activeIntent?.journalCommitted == true)
+    }
+
+    private var signingQrPayload: String {
+        if let active = store.handoff.activeIntent, !active.erc4527UrPayload.isEmpty {
+            return active.erc4527UrPayload
+        }
+        return store.review.unsignedExecution?.erc4527UrPayload ?? ""
+    }
 
     var body: some View {
         ScrollView {
@@ -34,19 +51,21 @@ struct MacHandoffToPhoneSheet: View {
                     .keyboardShortcut(.escape, modifiers: [])
                 }
 
-                // Wallet-visible fingerprint + The Latch live TTL ring
+                // Wallet-visible fingerprint + The Latch live TTL ring (only when active TTL exists)
                 HStack(spacing: GlacierSpacing.md) {
-                    TheLatchRingView(
-                        sealSequence: store.review.sealSequence,
-                        remainingSeconds: store.review.certRemainingSecs,
-                        totalSeconds: store.review.certTotalDurationSecs,
-                        size: 40
-                    )
+                    if store.review.hasActiveTtl {
+                        TheLatchRingView(
+                            sealSequence: store.review.sealSequence,
+                            remainingSeconds: store.review.certRemainingSecs,
+                            totalSeconds: store.review.certTotalDurationSecs,
+                            size: 40
+                        )
+                    }
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Wallet-visible hash (\(store.review.walletVerification.kindBadge))")
                             .glacierText(.axisTick)
                             .foregroundStyle(theme.ink3)
-                        Text(store.review.walletVerification.watchGroupedHash)
+                        Text(store.review.walletVerification.watchGroupedHashOptional ?? "Unavailable")
                             .font(.system(size: 18, weight: .semibold, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(theme.ink)
@@ -54,13 +73,15 @@ struct MacHandoffToPhoneSheet: View {
                             .accessibilityIdentifier("hpm.signing.digest-fingerprint")
                     }
                     Spacer()
-                    TtlMeterView(
-                        remainingSeconds: store.review.certRemainingSecs,
-                        totalSeconds: store.review.certTotalDurationSecs,
-                        label: "Export TTL",
-                        compact: true
-                    )
-                    .frame(width: 170)
+                    if store.review.hasActiveTtl {
+                        TtlMeterView(
+                            remainingSeconds: store.review.certRemainingSecs,
+                            totalSeconds: store.review.certTotalDurationSecs,
+                            label: "Export TTL",
+                            compact: true
+                        )
+                        .frame(width: 170)
+                    }
                 }
                 .padding(GlacierSpacing.sm)
                 .glacierDataSurface(.e1SeatedFocalCard, cornerRadius: GlacierRadius.input)
@@ -68,10 +89,25 @@ struct MacHandoffToPhoneSheet: View {
                 // "What your wallet will show" card (demotes BLAKE3 to internal Plan ID)
                 WalletVerificationCardView(
                     verification: store.review.walletVerification,
-                    planIdHex6: store.review.approvalDigestHex6,
+                    planIdHex6: store.review.planId,
+                    approvalDigestHex6: store.review.approvalDigestHex6,
                     chainLabel: store.review.chainLabel,
                     maxFeeCeilingDisplay: store.review.maxFeeCeilingDisplay
                 )
+
+                // Durable journal error notice if atomic write failed (`P0-06`)
+                if let journalError = store.handoff.journalError {
+                    HStack(spacing: GlacierSpacing.xs) {
+                        GlacierStatusGlyphView(.critical, size: 15)
+                        Text("Durable journal error — export blocked: \(journalError)")
+                            .glacierText(.axisTick)
+                            .foregroundStyle(theme.garnetInk)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(GlacierSpacing.xs)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.garnetWash))
+                }
 
                 // Multi-sig `CollectingSignatures` queue when active Safe intent is pending co-signers
                 if let intent = store.handoff.activeIntent,
@@ -80,6 +116,13 @@ struct MacHandoffToPhoneSheet: View {
                     let shelfRem = intent.shelfLifeUnixMs > store.shell.nowUnixMs
                         ? Int((intent.shelfLifeUnixMs - store.shell.nowUnixMs) / 1000)
                         : 0
+                    #if DEBUG || HPM_ALLOW_TEST_HARNESS
+                    let simulateCoSignAction: (() -> Void)? = {
+                        store.dispatch(.recordMultiSigSignature)
+                    }
+                    #else
+                    let simulateCoSignAction: (() -> Void)? = nil
+                    #endif
                     CollectingSignaturesView(
                         signedCount: intent.signedCount,
                         threshold: intent.signatureThreshold,
@@ -87,16 +130,17 @@ struct MacHandoffToPhoneSheet: View {
                         shelfLifeRemainingSecs: shelfRem,
                         signers: intent.signers,
                         brief: brief,
+                        canShareBrief: exportAuth.canShareCosignerBrief,
+                        canReplace: intent.canReplace,
                         onCopyBrief: { text in
+                            guard exportAuth.canShareCosignerBrief else { return }
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(text, forType: .string)
                         },
                         onReplaceAtSameNonce: {
                             store.dispatch(.replaceMultiSigAtSameNonce)
                         },
-                        onSimulateCoSign: {
-                            store.dispatch(.recordMultiSigSignature)
-                        }
+                        onSimulateCoSign: simulateCoSignAction
                     )
                 }
 
@@ -122,29 +166,30 @@ struct MacHandoffToPhoneSheet: View {
                         .foregroundStyle(theme.ink3)
                 }
 
-                // Continuity methods: Active "Confirm on iPhone" push + QR fallback + Continuity Camera
+                // Continuity methods & scannable CoreImage QR (`P0-09`)
                 HStack(alignment: .top, spacing: GlacierSpacing.md) {
                     VStack(alignment: .leading, spacing: GlacierSpacing.xs) {
-                        Text("Mac → iPhone instant prompt")
+                        Text("Mac → iPhone handoff & air-gap QR")
                             .glacierText(.bodySemibold)
                             .foregroundStyle(theme.ink)
-                        Text("Sends a zero-PII push notification directly to your paired iPhone so you do not have to hunt for the App Switcher Handoff icon. Apple Watch displays the grouped wallet hash side by side.")
+                        Text("Commits the unsigned intent to the durable signing journal before revealing a scannable QR or notifying your paired iPhone.")
                             .glacierText(.axisTick)
                             .foregroundStyle(theme.ink2)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        Button(phonePromptSent ? "Prompt sent to iPhone" : "Send \"Confirm on iPhone\" prompt") {
+                        Button(phonePromptSent ? "Journal commit requested" : "Send \"Confirm on iPhone\" prompt") {
+                            guard exportAuth.canLaunchWallet else { return }
                             phonePromptSent = true
                             store.dispatch(.initiateExternalSigningHandoff)
                             GlacierHaptics.shared.play(.confirm, disabled: store.testConfig.disableMotion)
                         }
                         .glacierText(.labelSemibold)
-                        .foregroundStyle(theme.signalInk)
+                        .foregroundStyle(exportAuth.canLaunchWallet ? theme.signalInk : theme.ink3)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.signalWash))
+                        .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(exportAuth.canLaunchWallet ? theme.signalWash : theme.well))
                         .buttonStyle(.plain)
-                        .disabled(!store.review.signGate.isArmed)
+                        .disabled(!exportAuth.canLaunchWallet)
 
                         if store.handoff.selectedWallet == .keystoneErc4527 {
                             Text("Keystone return: use Continuity Camera on iPhone to scan ur:eth-signature back into Glacier.")
@@ -154,30 +199,101 @@ struct MacHandoffToPhoneSheet: View {
 
                         if let intent = store.handoff.activeIntent {
                             StatusPillView(
-                                symbol: intent.status == .broadcastTracked || intent.status == .thresholdMet ? .succeeded : .awaitingApproval,
+                                symbol: intent.status == .broadcastTracked || intent.status == .thresholdMet || intent.status == .includedConfirmed ? .succeeded : .awaitingApproval,
                                 label: "\(intent.status.rawValue) · Nonce #\(intent.nonce)",
                                 compact: true
                             )
                             Text(intent.note)
                                 .glacierText(.axisTick)
                                 .foregroundStyle(theme.ink3)
+                            if let blockReason = intent.retryBlockReason {
+                                Text(blockReason)
+                                    .glacierText(.axisTick)
+                                    .foregroundStyle(theme.saffronInk)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    // Deterministic vector matrix QR fallback (HPM-LINK/1 / ERC-4527)
+                    // Real CoreImage CIQRCodeGenerator (`P0-09`), gated on durable journal commit
                     VStack(spacing: 6) {
-                        DeterministicQrPreview(seed: store.handoff.hpmLink.qrPairingPayload)
-                            .frame(width: 112, height: 112)
-                            .accessibilityIdentifier("hpm.signing.qr-code")
-                        Text("SAS \(store.handoff.hpmLink.sasCodeHex6.uppercased())")
-                            .glacierText(.hash)
-                            .foregroundStyle(theme.ink2)
+                        GlacierQrCodeView(
+                            payload: signingQrPayload,
+                            isAuthorized: canDisplaySigningQr,
+                            lockedMessage: exportAuth.blockReason ?? "Hold to commit journal before revealing QR.",
+                            size: 112,
+                            accessibilityLabelText: "Scannable unsigned signing request QR"
+                        )
+                        .accessibilityIdentifier("hpm.signing.qr-code")
+                        Text(canDisplaySigningQr ? "Journal committed" : "QR locked")
+                            .glacierText(.axisTick)
+                            .foregroundStyle(canDisplaySigningQr ? theme.lagoonInk : theme.ink3)
                     }
-                    .padding(GlacierSpacing.xs)
-                    .background(RoundedRectangle(cornerRadius: GlacierRadius.input).fill(theme.surface))
-                    .overlay(RoundedRectangle(cornerRadius: GlacierRadius.input).strokeBorder(theme.lineHair, lineWidth: 1))
                 }
+
+                // HPM-LINK/1 pairing disclosure (real Noise XX QR + peer-derived SAS, zero hardcoded codes)
+                DisclosureGroup("HPM-LINK/1 Companion Pairing", isExpanded: $showPairingSection) {
+                    VStack(alignment: .leading, spacing: GlacierSpacing.xs) {
+                        HStack(alignment: .top, spacing: GlacierSpacing.md) {
+                            GlacierQrCodeView(
+                                payload: store.handoff.hpmLink.qrPairingPayload,
+                                isAuthorized: !store.handoff.hpmLink.qrPairingPayload.isEmpty,
+                                lockedMessage: "Click Generate Pairing QR to advertise Noise XX key.",
+                                size: 100,
+                                accessibilityLabelText: "HPM-LINK/1 Noise XX pairing QR"
+                            )
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(store.handoff.hpmLink.isPaired ? "Paired with \(store.handoff.hpmLink.peerDeviceName)" : "Not paired")
+                                    .glacierText(.labelSemibold)
+                                    .foregroundStyle(theme.ink)
+                                if !store.handoff.hpmLink.sasCodeHex6.isEmpty {
+                                    Text("Derived SAS: \(store.handoff.hpmLink.sasCodeHex6.uppercased())")
+                                        .glacierText(.hash)
+                                        .foregroundStyle(theme.signalInk)
+                                }
+                                HStack(spacing: GlacierSpacing.xs) {
+                                    Button("Generate Pairing QR") {
+                                        store.dispatch(.startHpmLinkPairing(localDeviceName: Host.current().localizedName ?? "Mac"))
+                                    }
+                                    .buttonStyle(.bordered)
+
+                                    if store.handoff.hpmLink.isPaired {
+                                        Button("Unpair") {
+                                            store.dispatch(.unpairHpmLink)
+                                        }
+                                        .buttonStyle(.bordered)
+                                    }
+                                }
+                                HStack(spacing: GlacierSpacing.xs) {
+                                    TextField("Paste peer HPM-LINK/1 QR JSON…", text: $peerQrInput)
+                                        .glacierText(.code)
+                                        .textFieldStyle(.roundedBorder)
+                                    Button("Register Peer") {
+                                        store.dispatch(.registerHpmLinkPeer(qrPayloadJson: peerQrInput))
+                                        peerQrInput = ""
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(peerQrInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                }
+                                if !store.handoff.hpmLink.sasCodeHex6.isEmpty && !store.handoff.hpmLink.sasConfirmed {
+                                    Button("Confirm matching visual SAS") {
+                                        store.dispatch(.confirmHpmLinkSas)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                }
+                                if let err = store.handoff.hpmLink.lastErrorCode {
+                                    Text(err)
+                                        .glacierText(.axisTick)
+                                        .foregroundStyle(theme.garnetInk)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, GlacierSpacing.xs)
+                }
+                .glacierText(.label)
+                .foregroundStyle(theme.ink2)
 
                 HoldToArmButton(
                     state: store.review.signGate,
@@ -187,74 +303,39 @@ struct MacHandoffToPhoneSheet: View {
                     glowWinner: store.shell.activeGlowWinner,
                     accessibilityId: "hpm.signing.confirm-handoff-btn"
                 ) {
+                    guard exportAuth.canLaunchWallet else { return }
                     store.dispatch(.initiateExternalSigningHandoff)
                 }
 
-                HStack {
+                HStack(spacing: GlacierSpacing.sm) {
                     Button("Copy unsigned JSON") {
+                        guard exportAuth.canCopy, !store.review.unsignedPayloadJson.isEmpty else { return }
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(store.review.unsignedPayloadJson, forType: .string)
                     }
-                    .disabled(!store.review.signGate.isArmed)
+                    .disabled(!exportAuth.canCopy || store.review.unsignedPayloadJson.isEmpty)
 
                     Spacer()
 
-                    if store.handoff.activeIntent != nil {
-                        Button("Reconcile nonce via eRPC") {
-                            store.dispatch(.reconcileActiveSigningIntent(nonceUnused: true, matchingTxHash: nil))
+                    // Honest RPC-backed reconciliation — NEVER fabricates nonce-unused or tx hashes (`P0-07`, `P0-08`).
+                    if let active = store.handoff.activeIntent {
+                        Button("Check transaction status") {
+                            store.dispatch(.requestSigningReconciliation(intentId: active.id))
+                        }
+                        .accessibilityIdentifier("hpm.signing.reconcile-status-btn")
+
+                        if active.canDismiss {
+                            Button("Dismiss intent") {
+                                store.dispatch(.dismissSigningIntent(intentId: active.id))
+                            }
                         }
                     }
                 }
             }
             .padding(GlacierSpacing.lg)
         }
-        .frame(width: 600, height: 640)
+        .frame(width: 620, height: 680)
         .background(theme.canvas)
         .accessibilityIdentifier("hpm.signing.handoff-sheet")
-    }
-}
-
-/// Deterministic high-contrast QR matrix preview drawn cleanly via SwiftUI Canvas.
-struct DeterministicQrPreview: View {
-    let seed: String
-
-    var body: some View {
-        Canvas { ctx, size in
-            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
-            let grid = 15
-            let cell = min(size.width, size.height) / CGFloat(grid + 2)
-            let bytes = Array(seed.utf8)
-
-            func drawFinder(gx: Int, gy: Int) {
-                for dy in 0..<5 {
-                    for dx in 0..<5 {
-                        let edge = dx == 0 || dx == 4 || dy == 0 || dy == 4
-                        let center = dx == 2 && dy == 2
-                        if edge || center {
-                            let r = CGRect(x: CGFloat(gx + dx + 1) * cell, y: CGFloat(gy + dy + 1) * cell, width: cell, height: cell)
-                            ctx.fill(Path(r), with: .color(.black))
-                        }
-                    }
-                }
-            }
-            drawFinder(gx: 0, gy: 0)
-            drawFinder(gx: grid - 5, gy: 0)
-            drawFinder(gx: 0, gy: grid - 5)
-
-            for y in 0..<grid {
-                for x in 0..<grid {
-                    let inFinder = (x < 6 && y < 6) || (x >= grid - 6 && y < 6) || (x < 6 && y >= grid - 6)
-                    if inFinder { continue }
-                    let idx = (y * grid + x) % max(1, bytes.count)
-                    let bit = ((Int(bytes[idx]) ^ (x * 31 + y * 17)) & 1) == 0
-                    if bit {
-                        let r = CGRect(x: CGFloat(x + 1) * cell, y: CGFloat(y + 1) * cell, width: cell, height: cell)
-                        ctx.fill(Path(r), with: .color(.black))
-                    }
-                }
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-        .accessibilityLabel("Zero-custody QR handoff payload")
     }
 }

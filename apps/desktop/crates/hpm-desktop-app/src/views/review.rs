@@ -23,13 +23,14 @@
 
 use hpm_app_core::signing_journal::SigningIntentStatus;
 use hpm_app_core::{
-    ConnectivityState, FormattedAmount, PrivacyMode, SignGateState, VerdictKind, abbreviate_hex_id,
+    ConnectivityState, FormattedAmount, PrivacyMode, ReviewOrigin, SignGateState, VerdictKind,
+    abbreviate_hex_id,
 };
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol, HOLD_TO_ARM_MS, radius};
 use hpm_desktop_ui::firn_ice_bar::firn_ice_bar_with_staleness;
 use hpm_desktop_ui::sign_gate_button::{
     HoldToArmConfig, illuminated_fingerprint_chars, illuminated_fingerprint_row,
-    sign_gate_hold_button,
+    sign_gate_hold_button_with_auth,
 };
 use hpm_desktop_ui::verdict_band::{
     HeroHoldAction, offline_review_band, panoramic_clean_hero_hold,
@@ -38,13 +39,14 @@ use hpm_desktop_ui::{
     BadgeTone, DEFAULT_MANDATE_CAP_BPS, FirnIceProps, HazardAuthority, HazardSlabProps,
     TtlMeterProps, VerdictBandKind, VerdictBandProps, constellation_rays_canvas, font_mono,
     font_sans, font_sans_medium, glacier_input_style, hazard_slab, latch_ring, map_status_tone,
-    protocol_provenance_strip, status_badge, status_glyph, to_iced, ttl_meter, verdict_band,
+    protocol_provenance_strip, redact_monetary_tokens, status_badge, status_glyph, to_iced,
+    ttl_meter, verdict_band,
 };
 use iced::widget::{button, column, container, row, stack, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
 use crate::store::{DesktopMessage, HpmDesktopApp};
-use crate::views::{ghost_chip_button, section_rule};
+use crate::views::{ghost_chip_button, ghost_chip_button_opt, section_rule};
 
 const FOCAL_CARD_WIDTH_PX: f32 = 384.0;
 
@@ -265,6 +267,79 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
 
     let mut page = column![].width(Length::Fill);
 
+    // P0-03: Prominent stale-source strip when Strategy Score HCL was modified after certification
+    if rev.source_stale {
+        let saf_wash = to_iced(p.saffron_wash);
+        let saf_ink = to_iced(p.saffron_ink);
+        page = page.push(
+            container(
+                row![
+                    status_badge(
+                        GlacierSymbol::Caution,
+                        "Source edited",
+                        BadgeTone::Saffron,
+                        theme,
+                    ),
+                    text("Strategy HCL source changed since last certification. Signing and unsigned export are locked until a fresh evm2 simulation completes.")
+                        .size(12.2)
+                        .font(font_sans_medium())
+                        .color(saf_ink)
+                        .width(Length::Fill),
+                    ghost_chip_button(
+                        "Re-simulate now",
+                        true,
+                        DesktopMessage::RequestSimulation,
+                        theme,
+                    ),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([10, 40])
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(saf_wash)),
+                border: Border {
+                    color: saf_ink,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..container::Style::default()
+            }),
+        );
+    }
+
+    // P0-07 / P0-08: Explicit provenance strip when Review Desk is bound to Sentinel Exit, Saga Wave 1, or OP Stack Step
+    if let Some((origin_badge, origin_detail)) = format_review_origin_strip(&rev.review_origin) {
+        let sig_wash = to_iced(p.signal_wash);
+        let sig_ink = to_iced(p.signal_ink);
+        page = page.push(
+            container(
+                row![
+                    status_badge(GlacierSymbol::Live, origin_badge, BadgeTone::Signal, theme),
+                    text(origin_detail)
+                        .size(12.0)
+                        .font(font_mono())
+                        .color(ink_c)
+                        .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([8, 40])
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(sig_wash)),
+                border: Border {
+                    color: sig_ink,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..container::Style::default()
+            }),
+        );
+    }
+
     if is_offline {
         // Dedicated calm Offline read-only band: NO Caution frame, NO active 6-hex input,
         // NO conflicting "Expired" TTL meter, NO repeated error prose!
@@ -389,7 +464,10 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                         label: if sh.fixture_mode {
                             "Export unsigned payload (Demo)".to_owned()
                         } else {
-                            rev.sign_gate.primary_label()
+                            rev.export_authorization
+                                .lock_reason
+                                .clone()
+                                .unwrap_or_else(|| rev.sign_gate.primary_label())
                         },
                         on_press: None,
                         on_release: None,
@@ -406,7 +484,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                             "Arm export".to_owned()
                         },
                         on_press: Some(DesktopMessage::HoldToArmPress),
-                        on_release: Some(DesktopMessage::HoldToArmRelease),
+                        on_release: None,
                         progress_bps: hold_bps,
                         active: false,
                         confirm_step: app.hold_to_arm_confirm_step,
@@ -434,7 +512,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     &props,
                     primary_action,
                     "View certificate".to_owned(),
-                    DesktopMessage::OpenHandoffSheet,
+                    DesktopMessage::OpenCertificateInspect,
                     horizon_h,
                     theme,
                 ));
@@ -599,10 +677,22 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                                 DesktopMessage::RequestSimulation,
                                 theme,
                             ),
+                            ghost_chip_button_opt(
+                                if app.unsigned_json_copied {
+                                    "JSON copied"
+                                } else {
+                                    "Copy JSON"
+                                },
+                                app.unsigned_json_copied,
+                                rev.export_authorization
+                                    .can_export_unsigned_json
+                                    .then_some(DesktopMessage::CopyUnsignedJson),
+                                theme,
+                            ),
                             ghost_chip_button(
-                                "Handoff QR",
+                                "Inspect preflight",
                                 false,
-                                DesktopMessage::OpenHandoffSheet,
+                                DesktopMessage::OpenCertificateInspect,
                                 theme,
                             ),
                         ]
@@ -734,10 +824,22 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                                 DesktopMessage::RequestSimulation,
                                 theme,
                             ),
+                            ghost_chip_button_opt(
+                                if app.unsigned_json_copied {
+                                    "JSON copied"
+                                } else {
+                                    "Copy JSON"
+                                },
+                                app.unsigned_json_copied,
+                                rev.export_authorization
+                                    .can_export_unsigned_json
+                                    .then_some(DesktopMessage::CopyUnsignedJson),
+                                theme,
+                            ),
                             ghost_chip_button(
-                                "Handoff QR",
+                                "Inspect preflight",
                                 false,
-                                DesktopMessage::OpenHandoffSheet,
+                                DesktopMessage::OpenCertificateInspect,
                                 theme,
                             ),
                         ]
@@ -745,8 +847,9 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                         .align_y(Alignment::Center),
                         ttl_meter(&TtlMeterProps::new(remaining_secs, 120), theme),
                         build_hold_to_arm_panel(app, theme),
-                        sign_gate_hold_button(
+                        sign_gate_hold_button_with_auth(
                             &rev.sign_gate,
+                            &rev.export_authorization,
                             "Export unsigned payload",
                             sh.fixture_mode,
                             hold_cfg,
@@ -839,9 +942,9 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     };
 
     // Proceeds & Friction Bridge (`e0` open hairline rows with true Unicode minus `−`, U+2212)
-    let mut bridge = column![
+    let bridge = column![
         container(
-            text("Proceeds & Friction Bridge")
+            text("Solo Proceeds & Friction Bridge")
                 .size(theme.type_scale.title_px)
                 .font(font_sans_medium())
                 .color(if is_offline { ink2_c } else { ink_c }),
@@ -892,17 +995,69 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         ),
     ]
     .width(Length::Fill);
-
-    if let Some(joint) = &rev.joint_realizable {
-        bridge = bridge.push(bridge_kv_row(
-            "Joint realizable exit",
-            joint.display.clone(),
-            BridgeRowEmphasis::Normal,
-            is_offline,
-            theme,
-        ));
-    }
     below = below.push(bridge);
+
+    // P0-09 / P1-11: Reconciled Joint portfolio-exit comparison strictly separated from Solo bridge!
+    if let Some(jv) = &rev.joint_valuation {
+        let joint_section = container(
+            column![
+                row![
+                    text(jv.label.clone())
+                        .size(theme.type_scale.title_px)
+                        .font(font_sans_medium())
+                        .color(if is_offline { ink2_c } else { ink_c })
+                        .width(Length::Fill),
+                    status_badge(
+                        GlacierSymbol::AtomicBundle,
+                        "Joint comparison (separate from Solo)",
+                        BadgeTone::Neutral,
+                        theme,
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                section_rule(theme),
+                bridge_kv_row(
+                    "Joint realizable exit (Ice)",
+                    jv.realizable.display.clone(),
+                    BridgeRowEmphasis::Total,
+                    is_offline,
+                    theme,
+                ),
+                bridge_kv_row(
+                    "Joint exit gap (Firn − Joint Ice)",
+                    format!(
+                        "{}  ({})",
+                        format_deduction_amount(&jv.gap_amount),
+                        jv.gap_bps_display
+                    ),
+                    BridgeRowEmphasis::Normal,
+                    is_offline,
+                    theme,
+                ),
+                bridge_kv_row(
+                    "Aggregate joint friction cost",
+                    format_deduction_amount(&jv.aggregate_friction_cost),
+                    row_emphasis_for_cost(&jv.aggregate_friction_cost),
+                    is_offline,
+                    theme,
+                ),
+            ]
+            .spacing(4),
+        )
+        .width(Length::Fill)
+        .padding([12, 16])
+        .style(move |_t| container::Style {
+            background: Some(Background::Color(surface)),
+            border: Border {
+                color: rule_c,
+                width: bw,
+                radius: radius::CARD.into(),
+            },
+            ..container::Style::default()
+        });
+        below = below.push(joint_section);
+    }
 
     // HpmPostConditionGuardV2 verification receipts (`e0` hairline rows)
     let mut guards = column![
@@ -1003,7 +1158,7 @@ fn build_hold_to_arm_panel<'a>(
         "Mismatch"
     };
 
-    column![
+    let mut panel = column![
         row![
             column![
                 text("Confirm 6-character plan tail")
@@ -1054,8 +1209,18 @@ fn build_hold_to_arm_panel<'a>(
         .align_y(Alignment::Center),
     ]
     .spacing(6)
-    .width(Length::Fill)
-    .into()
+    .width(Length::Fill);
+
+    if let Some(warn) = &app.digest_input_warning {
+        panel = panel.push(
+            text(warn.clone())
+                .size(11.0)
+                .font(font_sans())
+                .color(to_iced(p.saffron_ink)),
+        );
+    }
+
+    panel.into()
 }
 
 /// Multi-Sig `CollectingSignatures` coordination band (`●○` signer chips, shelf-life bar,
@@ -1172,10 +1337,15 @@ fn build_multisig_collecting_band<'a>(
         || "Safe nonce \u{2014}".to_owned(),
         |b| format!("Safe nonce #{}", b.fixed_nonce),
     );
-    let summary = ho.co_signer_brief.as_ref().map_or_else(
+    let summary_raw = ho.co_signer_brief.as_ref().map_or_else(
         || "Safe multi-sig awaiting remaining co-signers.".to_owned(),
         |b| b.plain_summary.clone(),
     );
+    let summary = if app.snapshot.shell.privacy == PrivacyMode::Redacted {
+        redact_monetary_tokens(&summary_raw)
+    } else {
+        summary_raw
+    };
 
     Some(
         container(
@@ -1239,7 +1409,7 @@ fn build_multisig_collecting_band<'a>(
                             .font(font_sans_medium())
                             .color(sig_ink),
                     )
-                    .on_press(DesktopMessage::OpenHandoffSheet)
+                    .on_press(DesktopMessage::OpenCertificateInspect)
                     .padding([4, 8])
                     .style(move |_t, _s| button::Style {
                         background: None,
@@ -1266,4 +1436,38 @@ fn build_multisig_collecting_band<'a>(
         })
         .into(),
     )
+}
+
+fn format_review_origin_strip(origin: &ReviewOrigin) -> Option<(&'static str, String)> {
+    match origin {
+        ReviewOrigin::Strategy { .. } => None,
+        ReviewOrigin::SentinelExit {
+            event_id,
+            policy_id,
+            chain_id,
+        } => Some((
+            "Sentinel Emergency Exit",
+            format!("Incident {event_id} · policy {policy_id} · chain {chain_id}"),
+        )),
+        ReviewOrigin::SagaWave1 {
+            saga_id,
+            dst_chain_id,
+            dst_block_hash,
+            actual_delivered_amount_raw,
+        } => Some((
+            "Bridge Saga Wave 1",
+            format!(
+                "Saga {saga_id} · chain {dst_chain_id} · block {} · delivered raw {actual_delivered_amount_raw}",
+                abbreviate_hex_id(dst_block_hash)
+            ),
+        )),
+        ReviewOrigin::OpStackStep {
+            saga_id,
+            phase,
+            chain_id,
+        } => Some((
+            "OP Stack Withdrawal",
+            format!("Saga {saga_id} · {} · chain {chain_id}", phase.label()),
+        )),
+    }
 }

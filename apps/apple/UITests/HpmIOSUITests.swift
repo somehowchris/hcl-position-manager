@@ -17,6 +17,7 @@ final class HpmIOSUITests: XCTestCase {
         locale: String = "en-US",
         dynamicType: String = "default",
         fixtureMode: String = "1",
+        simulatedLiveArmed: String = "0",
         motionPhase: String = "1.0"
     ) -> XCUIApplication {
         let app = XCUIApplication()
@@ -30,9 +31,24 @@ final class HpmIOSUITests: XCTestCase {
             "HPM_TEST_LOCALE": locale,
             "HPM_TEST_DYNAMIC_TYPE": dynamicType,
             "HPM_TEST_FIXTURE_MODE": fixtureMode,
+            "HPM_TEST_SIMULATED_LIVE_ARMED": simulatedLiveArmed,
         ]
         app.launch()
         return app
+    }
+
+    func testUnconfiguredProductionLaunchFailsClosedWithOnboardingAndLockedGate() {
+        let app = launchApp(theme: "light", fixtureMode: "0", simulatedLiveArmed: "0")
+        XCTAssertTrue(app.descendants(matching: .any)["hpm.onboarding.sheet"].waitForExistence(timeout: 5))
+
+        let skipBtn = app.buttons["Skip"].firstMatch
+        if skipBtn.waitForExistence(timeout: 3) {
+            skipBtn.tap()
+        }
+
+        let exportCta = app.buttons["hpm.review.export-cta"].firstMatch
+        XCTAssertTrue(exportCta.waitForExistence(timeout: 5))
+        XCTAssertFalse(exportCta.isEnabled, "OfflineUnconfigured production launch MUST fail closed and disable export CTA")
     }
 
     func testLightBaselineReviewSurfaceAndLockedFixtureGate() {
@@ -67,7 +83,7 @@ final class HpmIOSUITests: XCTestCase {
     }
 
     func testHazardSlabReplacesVerdictBandAndBlocksSigning() {
-        let app = launchApp(theme: "light", fixtureMode: "0")
+        let app = launchApp(theme: "light", fixtureMode: "0", simulatedLiveArmed: "1")
         let optionsMenu = app.buttons["Review options"].firstMatch
         XCTAssertTrue(optionsMenu.waitForExistence(timeout: 5))
         if optionsMenu.isHittable {
@@ -124,7 +140,7 @@ final class HpmIOSUITests: XCTestCase {
     }
 
     func testArmedSigningHandoffSheetExposesAntiPhishingDigest() {
-        let app = launchApp(theme: "dark", fixtureMode: "0")
+        let app = launchApp(theme: "dark", fixtureMode: "0", simulatedLiveArmed: "1")
         let exportCta = app.buttons["hpm.review.export-cta"]
         XCTAssertTrue(exportCta.waitForExistence(timeout: 5))
         XCTAssertTrue(exportCta.isEnabled)

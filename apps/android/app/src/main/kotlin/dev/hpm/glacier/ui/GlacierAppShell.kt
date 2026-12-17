@@ -51,6 +51,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -75,6 +76,7 @@ import dev.hpm.glacier.bridge.CvdPreference
 import dev.hpm.glacier.bridge.FleetPositionRow
 import dev.hpm.glacier.bridge.HpmCoreRepository
 import dev.hpm.glacier.bridge.OnboardingStage
+import dev.hpm.glacier.bridge.OperatingMode
 import dev.hpm.glacier.bridge.PrivacyMode
 import dev.hpm.glacier.bridge.ShellSlice
 import dev.hpm.glacier.bridge.ThemePreference
@@ -150,12 +152,11 @@ private enum class PrimaryDestination(
  * Adaptive Material 3 Expressive shell supporting phone (`NavigationBar`), foldable/tablet
  * (`NavigationRail`), and expanded tablet (`PermanentNavigationDrawer`) (`SPEC-16 §5.2.5`).
  *
- * - Unified **4 primary destinations + Search** (zero buried `More` dumping ground!).
- * - **Single bottom dock** on Review (zero stacked floating pill bars!).
- * - **Calm zero-pill top bar** (`<= 4` items: Brand, Snapshot Pin, Privacy toggle, Preferences/Search)
- *   seamlessly matching dark `glacierField` above Review & Fleet panoramas (`ui-v3`).
- * - **First-run `<60s` Onboarding** shown when `onboardingStage` is `WELCOME`, `WATCH_ONLY_ADDRESS`,
- *   or `DISCOVERING_LOCAL_NODE` — never a cold `HPM-API-OFFLINE` wall!
+ * - Real navigation back stack for predictive back (`BackHandler`).
+ * - Clear `OperatingMode.DEMO_LOCKED` banner (`"Read-Only Demo — Signing Locked"`) and fail-closed
+ *   journal error banner (`P0-01`, `P0-05`).
+ * - Incident-bound Sentinel (`PrepareSentinelExit`) & Saga (`PrepareSagaWave1Review`) Review Desk
+ *   wiring (`P0-07`).
  * - Exposes `testTagsAsResourceId = true` at the root for `uiautomator` / `AndroidEmulatorDriver`.
  */
 @Composable
@@ -163,6 +164,10 @@ fun GlacierAppShell(
     repository: HpmCoreRepository,
     signingViewModel: SigningHandoffViewModel,
     isSigningSheetOpen: Boolean,
+    externalOpenLinkSheet: Boolean = false,
+    onExternalLinkSheetHandled: () -> Unit = {},
+    notificationsPermissionGranted: Boolean = true,
+    onRequestNotificationPermission: () -> Unit = {},
 ) {
     val colors = LocalGlacierColors.current
     val type = LocalGlacierType.current
@@ -171,10 +176,32 @@ fun GlacierAppShell(
     val review by repository.review.collectAsStateWithLifecycle()
     val fleet by repository.fleet.collectAsStateWithLifecycle()
     val handoff by repository.handoff.collectAsStateWithLifecycle()
+    val journalError by repository.journalError.collectAsStateWithLifecycle()
 
     var showSearchSheet by rememberSaveable { mutableStateOf(false) }
     var showHpmLinkSheet by rememberSaveable { mutableStateOf(false) }
+    val backStack = remember { mutableStateListOf<AppRoute>() }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    fun navigateTo(route: AppRoute) {
+        val current = shell.activeRoute
+        if (current != route) {
+            if (backStack.lastOrNull() != current) {
+                backStack.add(current)
+                if (backStack.size > 16) {
+                    backStack.removeAt(0)
+                }
+            }
+            repository.dispatch(AppCommand.Navigate(route))
+        }
+    }
+
+    LaunchedEffect(externalOpenLinkSheet) {
+        if (externalOpenLinkSheet) {
+            showHpmLinkSheet = true
+            onExternalLinkSheetHandled()
+        }
+    }
 
     LaunchedEffect(repository) {
         repository.effects.collect { effect ->
@@ -184,7 +211,6 @@ fun GlacierAppShell(
         }
     }
 
-    // First-run <60s onboarding overlay (never opens to cold HPM-API-OFFLINE wall!)
     val showOnboarding = shell.onboardingStage == OnboardingStage.WELCOME ||
         shell.onboardingStage == OnboardingStage.WATCH_ONLY_ADDRESS ||
         shell.onboardingStage == OnboardingStage.DISCOVERING_LOCAL_NODE
@@ -193,8 +219,12 @@ fun GlacierAppShell(
         Box(modifier = Modifier.fillMaxSize().semantics { testTagsAsResourceId = true }) {
             OnboardingScreen(
                 stage = shell.onboardingStage,
+                statusBanner = shell.statusBanner,
+                onConnectLiveBackend = { url ->
+                    repository.dispatch(AppCommand.ConnectLiveBackend(url))
+                },
                 onEnterDemoPortfolio = {
-                    repository.dispatch(AppCommand.SetOnboardingStage(OnboardingStage.DEMO_PORTFOLIO))
+                    repository.dispatch(AppCommand.EnterDemoMode)
                 },
                 onWatchOnlyAddress = { addr ->
                     repository.dispatch(AppCommand.SetWatchOnlyAddress(addr))
@@ -203,28 +233,32 @@ fun GlacierAppShell(
                     repository.dispatch(AppCommand.SetOnboardingStage(stage))
                 },
                 onOpenQrPairing = { showHpmLinkSheet = true },
-                onPeerDiscovered = { name, host, port, sas ->
-                    repository.dispatch(AppCommand.RegisterHpmLinkPeer(name, "Desktop LAN Peer", host, port, sas))
-                },
             )
         }
         if (showHpmLinkSheet) {
             HpmLinkSheet(
                 sessions = shell.hpmLinkSessions,
-                expectedDigestHex = review.unsignedTx.approvalDigestHex,
-                onPeerDiscovered = { name, platform, host, port, sas ->
-                    repository.dispatch(AppCommand.RegisterHpmLinkPeer(name, platform, host, port, sas))
+                nowUnixMs = shell.nowUnixMs,
+                onDeriveVisualSas = repository::deriveHpmLinkSas,
+                onPairFromQr = { peerName, platform, host, port, sas6, qrJson, responderPkHex ->
+                    repository.dispatch(
+                        AppCommand.RegisterHpmLinkPeer(
+                            peerName = peerName,
+                            platform = platform,
+                            host = host,
+                            port = port,
+                            sasCode6 = sas6,
+                            qrJson = qrJson,
+                            responderPkHex = responderPkHex,
+                        ),
+                    )
                 },
                 onConfirmSas = { id ->
                     repository.dispatch(AppCommand.ConfirmHpmLinkSas(id))
                     repository.dispatch(AppCommand.SetOnboardingStage(OnboardingStage.PAIRED_READY))
                 },
-                onTamperRejected = { id, code -> repository.dispatch(AppCommand.RejectHpmLinkTamper(id, code)) },
-                onVerifyEnvelope = { key, env, digest -> repository.verifyHpmLinkEnvelope(key, env, digest) },
-                onOpenSigningSheet = {
-                    showHpmLinkSheet = false
-                    repository.dispatch(AppCommand.SetOnboardingStage(OnboardingStage.PAIRED_READY))
-                    signingViewModel.openSheet()
+                onRevokeSession = { id, code ->
+                    repository.dispatch(AppCommand.RejectHpmLinkTamper(id, code))
                 },
                 onDismiss = { showHpmLinkSheet = false },
             )
@@ -232,12 +266,15 @@ fun GlacierAppShell(
         return
     }
 
-    // Predictive Back navigation: close search sheet or step cleanly back to Review Desk
-    BackHandler(enabled = showSearchSheet || shell.activeRoute != AppRoute.REVIEW) {
-        if (showSearchSheet) {
-            showSearchSheet = false
-        } else {
-            repository.dispatch(AppCommand.Navigate(AppRoute.REVIEW))
+    // Real Predictive Back stack: close sheets first, then pop visited routes cleanly
+    BackHandler(enabled = showSearchSheet || showHpmLinkSheet || backStack.isNotEmpty()) {
+        when {
+            showHpmLinkSheet -> showHpmLinkSheet = false
+            showSearchSheet -> showSearchSheet = false
+            backStack.isNotEmpty() -> {
+                val previous = backStack.removeAt(backStack.lastIndex)
+                repository.dispatch(AppCommand.Navigate(previous))
+            }
         }
     }
 
@@ -253,8 +290,6 @@ fun GlacierAppShell(
         shell.localeTag,
     )
 
-    // Calm zero-pill top bar (<= 4 items: Brand, Snapshot Pin, Privacy toggle, Continuity)
-    // Uses ProvideDarkFieldGlacierColors over dark glacierField so semantic pin inks pass AAA in Light mode!
     val topBar: @Composable () -> Unit = {
         val barBody: @Composable () -> Unit = {
             Column(modifier = Modifier.background(topBarBg)) {
@@ -318,13 +353,12 @@ fun GlacierAppShell(
                         }
                     },
                 )
-                // Zero-pill editorial underline sub-route switcher for grouped destinations
                 if (activeDest.routes.size > 1) {
                     SubRouteUnderlineBar(
                         routes = activeDest.routes,
                         activeRoute = shell.activeRoute,
                         onDarkField = usesDarkHeroTopBar,
-                        onSelect = { repository.dispatch(AppCommand.Navigate(it)) },
+                        onSelect = ::navigateTo,
                     )
                 }
                 if (!usesDarkHeroTopBar) {
@@ -340,127 +374,238 @@ fun GlacierAppShell(
     }
 
     val routeContent: @Composable (Modifier) -> Unit = { contentModifier ->
-        Box(
+        Column(
             modifier = contentModifier
                 .fillMaxSize()
                 .background(colors.canvas),
         ) {
-            when (shell.activeRoute) {
-                AppRoute.REVIEW -> {
-                    val reviewSlice by repository.review.collectAsStateWithLifecycle()
-                    ReviewScreen(
-                        slice = reviewSlice,
-                        pinnedBlockDisplay = pinnedBlockDisplay,
-                        pinnedChainLabel = shell.snapshotPin.chainLabel,
-                        privacyRedacted = isPrivacyRedacted,
-                        localeTag = shell.localeTag,
-                        logExitGapPositionBps = repository::logExitGapPositionBps,
-                        onOpenSigningHandoff = { signingViewModel.openSheet() },
-                        onToggleHazardPreview = { repository.dispatch(AppCommand.ToggleHazardPreview) },
-                        onSimulate = { repository.dispatch(AppCommand.SimulateReview) },
-                        onDigestInputChange = { repository.dispatch(AppCommand.UpdateDigestInput(it)) },
-                        onOpenStepInScore = { line -> repository.dispatch(AppCommand.FocusScoreLine(line)) },
-                        onOpenRailMap = { repository.dispatch(AppCommand.Navigate(AppRoute.RAIL_MAP)) },
+            // Operating-mode / safety banners (P0-01 Read-Only Demo, P0-05 Journal error)
+            if (shell.operatingMode == OperatingMode.DEMO_LOCKED) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .glacierTestTag("hpm.shell.demo-banner", "Read-Only Demo mode, signing permanently locked")
+                        .background(colors.saffronWash)
+                        .border(1.dp, colors.saffronInk)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Read-Only Demo \u2014 Signing Locked",
+                        style = type.label,
+                        color = colors.saffronInk,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        onClick = { repository.dispatch(AppCommand.ExitDemoMode) },
+                        border = BorderStroke(1.dp, colors.saffronInk),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .glacierMinTouchTarget()
+                            .glacierTestTag("hpm.shell.exit-demo-btn", "Exit read-only demo"),
+                    ) {
+                        Text("Exit Demo", style = type.axisTick, color = colors.saffronInk)
+                    }
+                }
+            } else if (shell.operatingMode == OperatingMode.WATCH_ONLY) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .glacierTestTag("hpm.shell.watch-only-banner", "Watch-only mode, signing disabled")
+                        .background(colors.signalWash)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Watch-Only (${shell.watchOnlyAddress?.take(10) ?: "address"}\u2026) \u2014 Signing Disabled",
+                        style = type.axisTick,
+                        color = colors.signalInk,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        onClick = { repository.dispatch(AppCommand.SetOnboardingStage(OnboardingStage.WELCOME)) },
+                        border = BorderStroke(1.dp, colors.signalInk),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.glacierMinTouchTarget(),
+                    ) {
+                        Text("Connect node", style = type.axisTick, color = colors.signalInk)
+                    }
+                }
+            }
+
+            journalError?.let { jErr ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .glacierTestTag("hpm.shell.journal-error-banner", "Signing journal error")
+                        .background(colors.emberWash)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Signing journal fail-closed: $jErr",
+                        style = type.axisTick,
+                        color = colors.emberInk,
                     )
                 }
-                AppRoute.RAIL_MAP -> {
-                    val railSlice by repository.railMap.collectAsStateWithLifecycle()
-                    RailMapScreen(
-                        slice = railSlice,
-                        onSelectStep = { repository.dispatch(AppCommand.SelectRailStep(it)) },
-                    )
+            }
+
+            shell.statusBanner?.takeIf { it.isNotBlank() }?.let { notice ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.signalWash)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(notice, style = type.axisTick, color = colors.signalInk, modifier = Modifier.weight(1f))
+                    OutlinedButton(
+                        onClick = { repository.dispatch(AppCommand.ClearStatusBanner) },
+                        border = BorderStroke(1.dp, colors.signalInk),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.glacierMinTouchTarget(),
+                    ) {
+                        Text("Dismiss", style = type.axisTick, color = colors.signalInk)
+                    }
                 }
-                AppRoute.STRATA -> {
-                    val strataSlice by repository.strata.collectAsStateWithLifecycle()
-                    StrataScreen(
-                        slice = strataSlice,
-                        privacyRedacted = isPrivacyRedacted,
-                        onToggleNode = { repository.dispatch(AppCommand.ToggleStrataNode(it)) },
-                    )
-                }
-                AppRoute.FLEET -> {
-                    val fleetSlice by repository.fleet.collectAsStateWithLifecycle()
-                    FleetScreen(
-                        slice = fleetSlice,
-                        privacyRedacted = isPrivacyRedacted,
-                        localeTag = shell.localeTag,
-                        logExitGapPositionBps = repository::logExitGapPositionBps,
-                        onFilterChange = { q, chain, sort ->
-                            repository.dispatch(AppCommand.UpdateFleetFilter(q, chain, sort))
-                        },
-                        onTogglePin = { repository.dispatch(AppCommand.ToggleFleetPin(it)) },
-                        onInspectStrata = { repository.dispatch(AppCommand.Navigate(AppRoute.STRATA)) },
-                    )
-                }
-                AppRoute.HISTORY -> {
-                    val historySlice by repository.history.collectAsStateWithLifecycle()
-                    HistoryScreen(
-                        slice = historySlice,
-                        privacyRedacted = isPrivacyRedacted,
-                        localeTag = shell.localeTag,
-                        onSelectPoint = { repository.dispatch(AppCommand.SelectHistoryPoint(it)) },
-                        onQueryAddress = { repository.dispatch(AppCommand.QueryHistoryAddress(it)) },
-                    )
-                }
-                AppRoute.SCORE -> {
-                    val scoreSlice by repository.score.collectAsStateWithLifecycle()
-                    ScoreScreen(
-                        slice = scoreSlice,
-                        onCompile = { repository.analyzeHclSync(scoreSlice.sourceHcl) },
-                        onSimulate = {
-                            repository.dispatch(AppCommand.SimulateReview)
-                            repository.dispatch(AppCommand.Navigate(AppRoute.REVIEW))
-                        },
-                        onOpenHpmLink = { showHpmLinkSheet = true },
-                    )
-                }
-                AppRoute.SENTINEL -> {
-                    val sentinelSlice by repository.sentinel.collectAsStateWithLifecycle()
-                    val hbStatus = repository.evaluatePipelineHeartbeat(
-                        sentinelSlice.pipelineHeartbeat,
-                        shell.nowUnixMs,
-                    )
-                    SentinelShieldScreen(
-                        slice = sentinelSlice,
-                        nowUnixMs = shell.nowUnixMs,
-                        heartbeatStatus = hbStatus,
-                        privacyRedacted = isPrivacyRedacted,
-                        localeTag = shell.localeTag,
-                        onAcknowledge = { repository.dispatch(AppCommand.AcknowledgeSentinelAlert(it)) },
-                        onSilence = { repository.dispatch(AppCommand.SilenceSentinelAlert(it, 60)) },
-                        onPausePolicy = { policyId, posId ->
-                            repository.dispatch(AppCommand.PauseSentinelPolicy(policyId, posId))
-                        },
-                        onToggleWakeOnHandled = {
-                            repository.dispatch(AppCommand.ToggleWakeOnHandledGuardian)
-                        },
-                        onCheckHeartbeat = { silenceSecs ->
-                            repository.dispatch(AppCommand.SimulateHeartbeatSilence(silenceSecs))
-                        },
-                        onOpenReviewUnwind = {
-                            repository.dispatch(AppCommand.Navigate(AppRoute.REVIEW))
-                            signingViewModel.openSheet()
-                        },
-                    )
-                }
-                AppRoute.SAGAS -> {
-                    val sagaSlice by repository.sagas.collectAsStateWithLifecycle()
-                    SagaTrackerScreen(
-                        slice = sagaSlice,
-                        nowUnixMs = shell.nowUnixMs,
-                        privacyRedacted = isPrivacyRedacted,
-                        classifyHorizon = repository::classifySagaHorizon,
-                        onAdvanceDemo = { repository.dispatch(AppCommand.AdvanceSagaDemo(it)) },
-                        onSimulateReorg = { repository.dispatch(AppCommand.SimulateSagaReorg(it)) },
-                        onResimulateWave1 = { repository.dispatch(AppCommand.ResimulateSagaWave1(it)) },
-                        onTransitionOpStack = { id, phase ->
-                            repository.dispatch(AppCommand.TransitionOpStackPhase(id, phase))
-                        },
-                        onApproveWave1 = {
-                            repository.dispatch(AppCommand.Navigate(AppRoute.REVIEW))
-                            signingViewModel.openSheet()
-                        },
-                    )
+            }
+
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                when (shell.activeRoute) {
+                    AppRoute.REVIEW -> {
+                        val reviewSlice by repository.review.collectAsStateWithLifecycle()
+                        ReviewScreen(
+                            slice = reviewSlice,
+                            operatingMode = shell.operatingMode,
+                            pinnedBlockDisplay = pinnedBlockDisplay,
+                            pinnedChainLabel = shell.snapshotPin.chainLabel,
+                            privacyRedacted = isPrivacyRedacted,
+                            localeTag = shell.localeTag,
+                            logExitGapPositionBps = repository::logExitGapPositionBps,
+                            onOpenSigningHandoff = { signingViewModel.openSheet() },
+                            onToggleHazardPreview = { repository.dispatch(AppCommand.ToggleHazardPreview) },
+                            onSimulate = { repository.dispatch(AppCommand.SimulateReview) },
+                            onDigestInputChange = { repository.dispatch(AppCommand.UpdateDigestInput(it)) },
+                            onOpenStepInScore = { line ->
+                                repository.dispatch(AppCommand.FocusScoreLine(line))
+                                navigateTo(AppRoute.SCORE)
+                            },
+                            onOpenRailMap = { navigateTo(AppRoute.RAIL_MAP) },
+                        )
+                    }
+                    AppRoute.RAIL_MAP -> {
+                        val railSlice by repository.railMap.collectAsStateWithLifecycle()
+                        RailMapScreen(
+                            slice = railSlice,
+                            onSelectStep = { repository.dispatch(AppCommand.SelectRailStep(it)) },
+                        )
+                    }
+                    AppRoute.STRATA -> {
+                        val strataSlice by repository.strata.collectAsStateWithLifecycle()
+                        StrataScreen(
+                            slice = strataSlice,
+                            privacyRedacted = isPrivacyRedacted,
+                            onToggleNode = { repository.dispatch(AppCommand.ToggleStrataNode(it)) },
+                            onSelectNode = { repository.dispatch(AppCommand.SelectStrataNode(it)) },
+                        )
+                    }
+                    AppRoute.FLEET -> {
+                        val fleetSlice by repository.fleet.collectAsStateWithLifecycle()
+                        FleetScreen(
+                            slice = fleetSlice,
+                            privacyRedacted = isPrivacyRedacted,
+                            localeTag = shell.localeTag,
+                            logExitGapPositionBps = repository::logExitGapPositionBps,
+                            onFilterChange = { q, chain, sort ->
+                                repository.dispatch(AppCommand.UpdateFleetFilter(q, chain, sort))
+                            },
+                            onTogglePin = { repository.dispatch(AppCommand.ToggleFleetPin(it)) },
+                            onInspectStrata = { posId ->
+                                repository.dispatch(AppCommand.SelectStrataNode(posId))
+                                navigateTo(AppRoute.STRATA)
+                            },
+                        )
+                    }
+                    AppRoute.HISTORY -> {
+                        val historySlice by repository.history.collectAsStateWithLifecycle()
+                        HistoryScreen(
+                            slice = historySlice,
+                            privacyRedacted = isPrivacyRedacted,
+                            localeTag = shell.localeTag,
+                            onSelectPoint = { repository.dispatch(AppCommand.SelectHistoryPoint(it)) },
+                            onQueryAddress = { repository.dispatch(AppCommand.QueryHistoryAddress(it)) },
+                        )
+                    }
+                    AppRoute.SCORE -> {
+                        val scoreSlice by repository.score.collectAsStateWithLifecycle()
+                        ScoreScreen(
+                            slice = scoreSlice,
+                            onCompile = { repository.analyzeHclSync(scoreSlice.sourceHcl) },
+                            onSimulate = {
+                                repository.dispatch(AppCommand.SimulateReview)
+                                navigateTo(AppRoute.REVIEW)
+                            },
+                            onOpenHpmLink = { showHpmLinkSheet = true },
+                        )
+                    }
+                    AppRoute.SENTINEL -> {
+                        val sentinelSlice by repository.sentinel.collectAsStateWithLifecycle()
+                        val hbStatus = repository.evaluatePipelineHeartbeat(
+                            sentinelSlice.pipelineHeartbeat,
+                            shell.nowUnixMs,
+                        )
+                        SentinelShieldScreen(
+                            slice = sentinelSlice,
+                            operatingMode = shell.operatingMode,
+                            nowUnixMs = shell.nowUnixMs,
+                            heartbeatStatus = hbStatus,
+                            privacyRedacted = isPrivacyRedacted,
+                            localeTag = shell.localeTag,
+                            notificationsPermissionGranted = notificationsPermissionGranted,
+                            onRequestNotificationPermission = onRequestNotificationPermission,
+                            onAcknowledge = { repository.dispatch(AppCommand.AcknowledgeSentinelAlert(it)) },
+                            onResolveAlert = { repository.dispatch(AppCommand.ResolveSentinelAlert(it)) },
+                            onSilence = { repository.dispatch(AppCommand.SilenceSentinelAlert(it, 60)) },
+                            onPausePolicy = { policyId, posId ->
+                                repository.dispatch(AppCommand.PauseSentinelPolicy(policyId, posId))
+                            },
+                            onToggleWakeOnHandled = {
+                                repository.dispatch(AppCommand.ToggleWakeOnHandledGuardian)
+                            },
+                            onCheckHeartbeat = { silenceSecs ->
+                                if (shell.operatingMode == OperatingMode.DEMO_LOCKED) {
+                                    repository.dispatch(AppCommand.SimulateHeartbeatSilence(silenceSecs))
+                                } else {
+                                    repository.dispatch(AppCommand.RefreshSnapshot)
+                                }
+                            },
+                            onPrepareSentinelExit = { eventId ->
+                                repository.dispatch(AppCommand.PrepareSentinelExit(eventId))
+                            },
+                        )
+                    }
+                    AppRoute.SAGAS -> {
+                        val sagaSlice by repository.sagas.collectAsStateWithLifecycle()
+                        SagaTrackerScreen(
+                            slice = sagaSlice,
+                            operatingMode = shell.operatingMode,
+                            nowUnixMs = shell.nowUnixMs,
+                            privacyRedacted = isPrivacyRedacted,
+                            classifyHorizon = repository::classifySagaHorizon,
+                            onAdvanceDemo = { repository.dispatch(AppCommand.AdvanceSagaDemo(it)) },
+                            onSimulateReorg = { repository.dispatch(AppCommand.SimulateSagaReorg(it)) },
+                            onResimulateWave1 = { repository.dispatch(AppCommand.ResimulateSagaWave1(it)) },
+                            onTransitionOpStack = { id, phase ->
+                                repository.dispatch(AppCommand.TransitionOpStackPhase(id, phase))
+                            },
+                            onPrepareWave1Review = { sagaId ->
+                                repository.dispatch(AppCommand.PrepareSagaWave1Review(sagaId))
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -508,9 +653,7 @@ fun GlacierAppShell(
                                     val selected = activeDest == dest
                                     NavigationDrawerItem(
                                         selected = selected,
-                                        onClick = {
-                                            repository.dispatch(AppCommand.Navigate(dest.defaultRoute))
-                                        },
+                                        onClick = { navigateTo(dest.defaultRoute) },
                                         icon = {
                                             Icon(dest.icon, contentDescription = null, modifier = Modifier.size(18.dp))
                                         },
@@ -563,7 +706,7 @@ fun GlacierAppShell(
                             val selected = activeDest == dest
                             NavigationRailItem(
                                 selected = selected,
-                                onClick = { repository.dispatch(AppCommand.Navigate(dest.defaultRoute)) },
+                                onClick = { navigateTo(dest.defaultRoute) },
                                 icon = { Icon(dest.icon, contentDescription = dest.label, modifier = Modifier.size(20.dp)) },
                                 label = { Text(dest.label, style = type.axisTick) },
                                 colors = NavigationRailItemDefaults.colors(
@@ -609,7 +752,6 @@ fun GlacierAppShell(
             }
 
             else -> {
-                // Single bottom dock (zero stacked floating bars above NavigationBar!)
                 Scaffold(
                     containerColor = colors.canvas,
                     topBar = topBar,
@@ -628,7 +770,7 @@ fun GlacierAppShell(
                                         selected = selected,
                                         onClick = {
                                             showSearchSheet = false
-                                            repository.dispatch(AppCommand.Navigate(dest.defaultRoute))
+                                            navigateTo(dest.defaultRoute)
                                         },
                                         icon = { Icon(dest.icon, contentDescription = null, modifier = Modifier.size(20.dp)) },
                                         label = { Text(dest.label, style = type.axisTick) },
@@ -677,7 +819,7 @@ fun GlacierAppShell(
             backendKind = repository.backendKind,
             onNavigateRoute = { route ->
                 showSearchSheet = false
-                repository.dispatch(AppCommand.Navigate(route))
+                navigateTo(route)
             },
             onOpenHpmLink = {
                 showSearchSheet = false
@@ -697,12 +839,11 @@ fun GlacierAppShell(
             review = review,
             handoff = handoff,
             nowUnixMs = shell.nowUnixMs,
+            privacyRedacted = isPrivacyRedacted,
             onSelectWallet = { wallet, transport -> signingViewModel.selectWallet(wallet, transport) },
+            onUpdateDigestInput = { typed -> repository.dispatch(AppCommand.UpdateDigestInput(typed)) },
             onInitiateHandoff = { wallet, transport -> signingViewModel.initiateHandoff(wallet, transport) },
-            onReconcile = { id, obs -> signingViewModel.reconcileWithObservation(id, obs) },
-            onRecordMultisigProgress = { id, signed, threshold, label, signerShort ->
-                signingViewModel.recordMultisigProgress(id, signed, threshold, label, signerShort)
-            },
+            onRequestReconciliation = { id -> signingViewModel.requestReconciliation(id) },
             onReplaceAtSameNonce = { id -> signingViewModel.replaceAtSameNonce(id) },
             onShareCoSignerBrief = { brief -> signingViewModel.shareCoSignerBrief(context, brief) },
             onClearIntent = { signingViewModel.clearActiveIntent() },
@@ -713,17 +854,23 @@ fun GlacierAppShell(
     if (showHpmLinkSheet) {
         HpmLinkSheet(
             sessions = shell.hpmLinkSessions,
-            expectedDigestHex = review.unsignedTx.approvalDigestHex,
-            onPeerDiscovered = { name, platform, host, port, sas ->
-                repository.dispatch(AppCommand.RegisterHpmLinkPeer(name, platform, host, port, sas))
+            nowUnixMs = shell.nowUnixMs,
+            onDeriveVisualSas = repository::deriveHpmLinkSas,
+            onPairFromQr = { peerName, platform, host, port, sas6, qrJson, responderPkHex ->
+                repository.dispatch(
+                    AppCommand.RegisterHpmLinkPeer(
+                        peerName = peerName,
+                        platform = platform,
+                        host = host,
+                        port = port,
+                        sasCode6 = sas6,
+                        qrJson = qrJson,
+                        responderPkHex = responderPkHex,
+                    ),
+                )
             },
             onConfirmSas = { id -> repository.dispatch(AppCommand.ConfirmHpmLinkSas(id)) },
-            onTamperRejected = { id, code -> repository.dispatch(AppCommand.RejectHpmLinkTamper(id, code)) },
-            onVerifyEnvelope = { key, env, digest -> repository.verifyHpmLinkEnvelope(key, env, digest) },
-            onOpenSigningSheet = {
-                showHpmLinkSheet = false
-                signingViewModel.openSheet()
-            },
+            onRevokeSession = { id, code -> repository.dispatch(AppCommand.RejectHpmLinkTamper(id, code)) },
             onDismiss = { showHpmLinkSheet = false },
         )
     }
@@ -961,20 +1108,47 @@ private fun SearchAndSettingsSheet(
                 ) {
                     Text("Node / setup flow", style = type.label, color = colors.ink2)
                 }
-                val isOff = shell.connectivity == ConnectivityState.OFFLINE_503
-                OutlinedButton(
-                    onClick = {
-                        onCommand(AppCommand.SetConnectivity(if (isOff) ConnectivityState.ONLINE else ConnectivityState.OFFLINE_503))
-                    },
-                    border = BorderStroke(1.dp, if (isOff) colors.garnetInk else colors.lineHair),
-                    modifier = Modifier.glacierMinTouchTarget(),
-                ) {
-                    Text(if (isOff) "Go online" else "Test offline lock", style = type.label, color = if (isOff) colors.garnetInk else colors.ink2)
+                when (shell.operatingMode) {
+                    OperatingMode.DEMO_LOCKED -> {
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onCommand(AppCommand.ExitDemoMode)
+                            },
+                            border = BorderStroke(1.dp, colors.saffronInk),
+                            modifier = Modifier.glacierMinTouchTarget(),
+                        ) {
+                            Text("Exit Demo", style = type.label, color = colors.saffronInk)
+                        }
+                        val isOff = shell.connectivity == ConnectivityState.OFFLINE_503
+                        OutlinedButton(
+                            onClick = {
+                                onCommand(AppCommand.SetConnectivity(if (isOff) ConnectivityState.ONLINE else ConnectivityState.OFFLINE_503))
+                            },
+                            border = BorderStroke(1.dp, if (isOff) colors.garnetInk else colors.lineHair),
+                            modifier = Modifier.glacierMinTouchTarget(),
+                        ) {
+                            Text(if (isOff) "Go online" else "Test offline lock", style = type.label, color = if (isOff) colors.garnetInk else colors.ink2)
+                        }
+                    }
+                    OperatingMode.LIVE -> {
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onCommand(AppCommand.DisconnectBackend("Operator disconnected"))
+                            },
+                            border = BorderStroke(1.dp, colors.emberInk),
+                            modifier = Modifier.glacierMinTouchTarget(),
+                        ) {
+                            Text("Disconnect node", style = type.label, color = colors.emberInk)
+                        }
+                    }
+                    else -> Unit
                 }
             }
 
             Text(
-                text = "Bridge $backendKind \u00b7 ${shell.backendEndpointLabel} \u00b7 Zero custody (INV-CLI-06)",
+                text = "${shell.operatingMode.label} \u00b7 Bridge $backendKind \u00b7 ${shell.backendEndpointLabel} \u00b7 Zero custody (INV-CLI-06)",
                 style = type.axisTick,
                 color = colors.ink3,
             )

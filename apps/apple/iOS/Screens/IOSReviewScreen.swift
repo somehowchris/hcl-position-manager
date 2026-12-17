@@ -18,20 +18,42 @@ struct IOSReviewScreen: View {
     var onOpenSettings: (() -> Void)? = nil
 
     @State private var isExportDockFocused: Bool = false
+    @State private var showCertificateSheet: Bool = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
+                if let banner = store.shell.handoffMismatchBanner {
+                    HStack(spacing: GlacierSpacing.xs) {
+                        GlacierStatusGlyphView(.caution, size: 14, color: theme.saffronInk)
+                        Text(banner)
+                            .glacierText(.axisTick)
+                            .foregroundStyle(theme.ink)
+                        Spacer()
+                        Button("Dismiss") {
+                            store.dispatch(.setHandoffMismatchBanner(nil))
+                        }
+                        .glacierText(.axisTick)
+                        .foregroundStyle(theme.signalInk)
+                        .buttonStyle(.plain)
+                    }
+                    .padding(GlacierSpacing.sm)
+                    .background(theme.saffronWash)
+                }
+
                 // Top-level Panoramic Verdict Hero OR Garnet Hazard Slab (NEVER nested inside a card!)
                 if let hazard = store.review.blockingHazard {
-                    HazardSlabView(hazard: hazard) {
+                    HazardSlabView(hazard: hazard, redacted: store.shell.privacyMode.isRedacted) {
                         store.dispatch(.focusHclLine(hazard.scoreFocusLine))
                         store.dispatch(.selectRoute(.score))
                     }
                     .padding(GlacierSpacing.md)
                 } else if store.review.verdictKind == .expired {
-                    HazardSlabView(expiredExecutionId: store.review.executionId) {
-                        store.dispatch(.runLocalSimulation)
+                    HazardSlabView(
+                        expiredExecutionId: store.review.executionId,
+                        redacted: store.shell.privacyMode.isRedacted
+                    ) {
+                        store.dispatch(.requestSimulation)
                     }
                     .padding(GlacierSpacing.md)
                 } else {
@@ -43,9 +65,9 @@ struct IOSReviewScreen: View {
                         compact: true,
                         heroCtaAccessibilityId: "hpm.review.hero-export-cta",
                         onDigestInputChanged: { store.dispatch(.updateTypedDigest($0)) },
-                        onResimulate: { store.dispatch(.runLocalSimulation) },
+                        onResimulate: { store.dispatch(.requestSimulation) },
                         onExportUnsigned: { store.dispatch(.presentSigningSheet(true)) },
-                        onViewCertificate: { isExportDockFocused.toggle() }
+                        onViewCertificate: { showCertificateSheet = true }
                     )
                 }
 
@@ -61,18 +83,27 @@ struct IOSReviewScreen: View {
 
                     // Inline Certificate TTL & single authoritative Hold-to-Arm CTA (`hpm.review.sign-rail`)
                     VStack(alignment: .leading, spacing: GlacierSpacing.sm) {
-                        HStack(spacing: GlacierSpacing.sm) {
-                            TheLatchRingView(
-                                sealSequence: store.review.sealSequence,
-                                remainingSeconds: store.review.certRemainingSecs,
-                                totalSeconds: store.review.certTotalDurationSecs,
-                                size: 34
-                            )
-                            TtlMeterView(
-                                remainingSeconds: store.review.certRemainingSecs,
-                                totalSeconds: store.review.certTotalDurationSecs,
-                                label: "Simulation certificate TTL"
-                            )
+                        if store.review.hasActiveTtl {
+                            HStack(spacing: GlacierSpacing.sm) {
+                                TheLatchRingView(
+                                    sealSequence: store.review.sealSequence,
+                                    remainingSeconds: store.review.certRemainingSecs,
+                                    totalSeconds: store.review.certTotalDurationSecs,
+                                    size: 34
+                                )
+                                TtlMeterView(
+                                    remainingSeconds: store.review.certRemainingSecs,
+                                    totalSeconds: store.review.certTotalDurationSecs,
+                                    label: "Simulation certificate TTL"
+                                )
+                            }
+                        } else {
+                            HStack(spacing: GlacierSpacing.xs) {
+                                GlacierStatusGlyphView(.incomplete, size: 15, color: theme.ink3)
+                                Text(store.review.simulationError ?? store.review.signGate.recoverySentence)
+                                    .glacierText(.axisTick)
+                                    .foregroundStyle(theme.ink2)
+                            }
                         }
 
                         if !isExportDockFocused {
@@ -101,6 +132,11 @@ struct IOSReviewScreen: View {
                         let shelfRem = intent.shelfLifeUnixMs > store.shell.nowUnixMs
                             ? Int((intent.shelfLifeUnixMs - store.shell.nowUnixMs) / 1000)
                             : 0
+                        #if DEBUG || HPM_ALLOW_TEST_HARNESS
+                        let debugCoSign: (() -> Void)? = { store.dispatch(.recordMultiSigSignature) }
+                        #else
+                        let debugCoSign: (() -> Void)? = nil
+                        #endif
                         CollectingSignaturesView(
                             signedCount: intent.signedCount,
                             threshold: intent.signatureThreshold,
@@ -108,15 +144,16 @@ struct IOSReviewScreen: View {
                             shelfLifeRemainingSecs: shelfRem,
                             signers: intent.signers,
                             brief: brief,
+                            canShareBrief: store.review.exportAuthorization.canShareCosignerBrief,
+                            canReplace: intent.canReplace,
                             onCopyBrief: { text in
+                                guard store.review.exportAuthorization.canShareCosignerBrief else { return }
                                 UIPasteboard.general.string = text
                             },
                             onReplaceAtSameNonce: {
                                 store.dispatch(.replaceMultiSigAtSameNonce)
                             },
-                            onSimulateCoSign: {
-                                store.dispatch(.recordMultiSigSignature)
-                            }
+                            onSimulateCoSign: debugCoSign
                         )
                     }
 
@@ -190,7 +227,8 @@ struct IOSReviewScreen: View {
                     // Side-by-side "What your wallet will show" card
                     WalletVerificationCardView(
                         verification: store.review.walletVerification,
-                        planIdHex6: store.review.approvalDigestHex6,
+                        planIdHex6: store.review.planId,
+                        approvalDigestHex6: store.review.approvalDigestHex6,
                         chainLabel: store.review.chainLabel,
                         maxFeeCeilingDisplay: store.review.maxFeeCeilingDisplay
                     )
@@ -237,6 +275,7 @@ struct IOSReviewScreen: View {
 
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
+                    #if DEBUG || HPM_ALLOW_TEST_HARNESS
                     Picker(
                         "Scenario",
                         selection: Binding(
@@ -250,6 +289,7 @@ struct IOSReviewScreen: View {
                     }
                     .pickerStyle(.inline)
                     Divider()
+                    #endif
                     Button(isExportDockFocused ? "Exit focus export dock" : "Focus export dock") {
                         isExportDockFocused.toggle()
                     }
@@ -265,19 +305,56 @@ struct IOSReviewScreen: View {
                 .accessibilityLabel("Review options")
             }
         }
+        .sheet(isPresented: $showCertificateSheet) {
+            NavigationStack {
+                List {
+                    Section("Simulation certificate provenance") {
+                        LabeledContent("Operating mode", value: store.shell.operatingMode.badgeLabel)
+                        LabeledContent("Origin", value: store.review.reviewOrigin.badgeLabel)
+                        LabeledContent("Plan ID", value: store.review.planId.isEmpty ? "—" : store.review.planId)
+                        LabeledContent("Execution ID", value: store.review.executionId.isEmpty ? "—" : store.review.executionId)
+                        LabeledContent("Approval digest", value: store.review.approvalDigestHex6.isEmpty ? "—" : store.review.approvalDigestHex6)
+                        LabeledContent("Pinned block", value: "\(store.review.chainLabel) \(GlacierNumberFormatter.formatBlockPin(store.review.pinnedBlock, locale: store.shell.locale))")
+                        LabeledContent("Block hash", value: store.review.pinnedBlockHashShort)
+                    }
+                    Section("Wallet-visible fields") {
+                        WalletVerificationCardView(
+                            verification: store.review.walletVerification,
+                            planIdHex6: store.review.planId,
+                            approvalDigestHex6: store.review.approvalDigestHex6,
+                            chainLabel: store.review.chainLabel,
+                            maxFeeCeilingDisplay: store.review.maxFeeCeilingDisplay,
+                            compact: true
+                        )
+                        .listRowInsets(EdgeInsets())
+                    }
+                }
+                .navigationTitle("Certificate")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Done") { showCertificateSheet = false }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
     }
 
     /// Sole bottom dock shown ONLY when `isExportDockFocused == true` (TabBar hidden — zero stacked bars!).
+    /// Always displays certified Solo execution proceeds (NEVER Joint portfolio total, `P1-09`).
     private var focusedSingleBottomExportDock: some View {
         HStack(spacing: GlacierSpacing.sm) {
             VStack(alignment: .leading, spacing: 1) {
-                Text("Plan \(store.review.approvalDigestHex6) · #\(store.review.nonce)")
+                Text("Digest \(store.review.approvalDigestHex6) · #\(store.review.nonce) · Solo")
                     .glacierText(.axisTick)
                     .foregroundStyle(theme.ink3)
                 FormattedAmountText(
-                    rawUnits: store.review.activeValuation.realizableUnits,
-                    scale: store.review.activeValuation.scale,
-                    symbol: store.review.activeValuation.symbol,
+                    rawUnits: store.review.soloValuation.realizableUnits,
+                    scale: store.review.soloValuation.scale,
+                    symbol: store.review.soloValuation.symbol,
+                    availability: store.review.soloValuation.availability,
                     locale: store.shell.locale,
                     redacted: store.shell.privacyMode.isRedacted,
                     role: .bodySemibold

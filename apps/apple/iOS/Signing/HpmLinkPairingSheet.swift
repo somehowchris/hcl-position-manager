@@ -1,14 +1,21 @@
 import HpmGlacierKit
 import SwiftUI
+import UIKit
 
-/// `HPM-LINK/1` QR pairing sheet for Linux & Windows GPUI desktop continuity (NAT-009 / SPEC-17 §4.2).
-/// Uses mutual Noise `XX` handshake over zero-cloud local mDNS LAN (`_hpm-link._tcp.local`)
-/// with a 6-character visual BLAKE3 Short Authentication String (SAS) — strictly transport-auth only,
-/// NEVER raw EVM keys!
+/// `HPM-LINK/1` QR pairing sheet for Linux & Windows GPUI desktop continuity (`NAT-009` / `P0-09`).
+/// Uses real `CoreImage` (`GlacierQrCodeView`) for `PairingQrPayload` JSON and derives the 6-hex
+/// visual Short Authentication String (SAS) strictly from exchanged public keys and pairing nonce
+/// — NEVER hardcoded SAS strings or fake peer names!
 struct HpmLinkPairingSheet: View {
     @Environment(\.glacierTheme) private var theme
     @Environment(\.dismiss) private var dismiss
     let store: HpmCoreStore
+
+    @State private var peerQrInput: String = ""
+
+    private var hasDerivedSas: Bool {
+        store.handoff.hpmLink.remotePubkeyHex != nil && !store.handoff.hpmLink.sasCodeHex6.isEmpty
+    }
 
     var body: some View {
         NavigationStack {
@@ -21,55 +28,105 @@ struct HpmLinkPairingSheet: View {
                         .glacierText(.body)
                         .foregroundStyle(theme.ink2)
 
+                    // Local device pairing QR (real CIQRCodeGenerator encoding PairingQrPayload JSON)
                     VStack(spacing: GlacierSpacing.sm) {
-                        AirGapQrCanvas(payload: store.handoff.hpmLink.qrPairingPayload)
-                            .frame(width: 176, height: 176)
-                            .accessibilityIdentifier("hpm.signing.qr-code")
+                        GlacierQrCodeView(
+                            payload: store.handoff.hpmLink.qrPairingPayload,
+                            isAuthorized: !store.handoff.hpmLink.qrPairingPayload.isEmpty,
+                            lockedMessage: "Generating HPM-LINK/1 pairing session…",
+                            size: 176,
+                            accessibilityLabelText: "HPM-LINK/1 pairing QR payload"
+                        )
+                        .accessibilityIdentifier("hpm.signing.qr-code")
 
                         Text(store.handoff.hpmLink.transportLabel)
                             .glacierText(.axisTick)
                             .foregroundStyle(theme.ink3)
+
+                        Button("Rotate pairing nonce") {
+                            store.dispatch(.startHpmLinkPairing(localDeviceName: UIDevice.current.name))
+                        }
+                        .glacierText(.axisTick)
+                        .foregroundStyle(theme.signalInk)
+                        .buttonStyle(.plain)
                     }
                     .padding(GlacierSpacing.md)
                     .frame(maxWidth: .infinity)
                     .glacierDataSurface(.e1SeatedFocalCard, cornerRadius: GlacierRadius.card)
 
-                    // Visual 6-char BLAKE3 Short Authentication String (SAS)
+                    // Register peer's HPM-LINK/1 QR payload to derive authentic visual SAS
+                    VStack(alignment: .leading, spacing: GlacierSpacing.xs) {
+                        Text("Register peer QR payload")
+                            .glacierText(.labelSemibold)
+                            .foregroundStyle(theme.ink)
+                        HStack(spacing: GlacierSpacing.xs) {
+                            TextField("Paste desktop HPM-LINK/1 QR JSON", text: $peerQrInput)
+                                .glacierText(.code)
+                                .textFieldStyle(.plain)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(RoundedRectangle(cornerRadius: GlacierRadius.input).fill(theme.well))
+                            Button("Derive SAS") {
+                                store.dispatch(.registerHpmLinkPeer(qrPayloadJson: peerQrInput))
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(peerQrInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        if let err = store.handoff.hpmLink.lastErrorCode {
+                            Text(err)
+                                .glacierText(.axisTick)
+                                .foregroundStyle(theme.garnetInk)
+                        }
+                    }
+
+                    // Derived 6-char visual Short Authentication String (SAS)
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Visual Short Authentication String (SAS)")
                             .glacierText(.label)
                             .foregroundStyle(theme.ink2)
                         HStack {
-                            Text(store.handoff.hpmLink.sasCodeHex6.uppercased())
+                            Text(hasDerivedSas ? store.handoff.hpmLink.sasCodeHex6.uppercased() : "------")
                                 .font(.system(size: 28, weight: .semibold, design: .monospaced))
                                 .monospacedDigit()
-                                .foregroundStyle(theme.ink)
+                                .foregroundStyle(hasDerivedSas ? theme.ink : theme.ink3)
                             Spacer()
                             StatusPillView(
                                 symbol: store.handoff.hpmLink.isPaired ? .succeeded : .awaitingApproval,
-                                label: store.handoff.hpmLink.isPaired ? "Paired" : "Confirm SAS",
+                                label: store.handoff.hpmLink.isPaired ? "Paired" : (hasDerivedSas ? "Confirm SAS" : "Awaiting peer"),
                                 compact: false
                             )
                         }
-                        Text("Confirm \(store.handoff.hpmLink.sasCodeHex6.uppercased()) matches the desktop screen on \(store.handoff.hpmLink.peerDeviceName) before pairing.")
+                        Text(hasDerivedSas
+                            ? "Confirm \(store.handoff.hpmLink.sasCodeHex6.uppercased()) matches the desktop screen on \(store.handoff.hpmLink.peerDeviceName) before pairing."
+                            : "Scan or paste your desktop peer's HPM-LINK/1 QR payload to derive the mutual Noise XX visual SAS.")
                             .glacierText(.axisTick)
                             .foregroundStyle(theme.ink3)
                     }
                     .padding(GlacierSpacing.md)
                     .background(RoundedRectangle(cornerRadius: GlacierRadius.card).fill(theme.well))
 
-                    Button {
-                        store.dispatch(.confirmHpmLinkSas)
-                        GlacierHaptics.shared.play(.confirm, disabled: store.testConfig.disableMotion)
-                    } label: {
-                        Text(store.handoff.hpmLink.isPaired ? "Paired with \(store.handoff.hpmLink.peerDeviceName)" : "Confirm Matching SAS & Pair")
-                            .glacierText(.bodySemibold)
-                            .foregroundStyle(store.handoff.hpmLink.isPaired ? theme.onGlacier : theme.onAction)
-                            .frame(maxWidth: .infinity, minHeight: GlacierTouchTargets.iosPt)
-                            .background(RoundedRectangle(cornerRadius: GlacierRadius.input).fill(store.handoff.hpmLink.isPaired ? theme.lagoonInk : theme.action))
+                    if store.handoff.hpmLink.isPaired {
+                        Button("Unpair \(store.handoff.hpmLink.peerDeviceName)") {
+                            store.dispatch(.unpairHpmLink)
+                        }
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity, minHeight: GlacierTouchTargets.iosPt)
+                    } else {
+                        Button {
+                            store.dispatch(.confirmHpmLinkSas)
+                            GlacierHaptics.shared.play(.confirm, disabled: store.testConfig.disableMotion)
+                        } label: {
+                            Text("Confirm Matching SAS & Pair")
+                                .glacierText(.bodySemibold)
+                                .foregroundStyle(hasDerivedSas ? theme.onAction : theme.ink3)
+                                .frame(maxWidth: .infinity, minHeight: GlacierTouchTargets.iosPt)
+                                .background(RoundedRectangle(cornerRadius: GlacierRadius.input).fill(hasDerivedSas ? theme.action : theme.well))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!hasDerivedSas)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(store.handoff.hpmLink.isPaired)
                 }
                 .padding(GlacierSpacing.md)
             }
@@ -79,6 +136,11 @@ struct HpmLinkPairingSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
+                }
+            }
+            .onAppear {
+                if store.handoff.hpmLink.qrPairingPayload.isEmpty {
+                    store.dispatch(.startHpmLinkPairing(localDeviceName: UIDevice.current.name))
                 }
             }
         }

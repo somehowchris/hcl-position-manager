@@ -17,14 +17,14 @@ use hpm_app_core::{
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol};
 use hpm_desktop_ui::{
     BadgeTone, DEFAULT_MANDATE_CAP_BPS, GapMapDot, font_display, font_mono, font_sans,
-    font_sans_medium, gap_map_canvas, log_exit_gap_ruler_inline, status_badge, status_glyph,
-    to_iced,
+    font_sans_medium, gap_map_canvas_with_privacy, log_exit_gap_ruler_inline, status_badge,
+    status_glyph, to_iced,
 };
 use iced::widget::{button, column, container, row, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
 use crate::store::{DEFAULT_FLEET_WINDOW_ROWS, DesktopMessage, HpmDesktopApp};
-use crate::views::{dark_sub_bar, ghost_chip_button, section_rule};
+use crate::views::{dark_sub_bar, ghost_chip_button, ghost_chip_button_opt, section_rule};
 
 /// Render the Portfolio Fleet virtualized Ledger Wall (`ui-v3/fleet-1440.png` parity).
 #[must_use]
@@ -88,7 +88,12 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
 
     // Full-bleed dark panorama header band (`ui-v3/fleet-1440.png`)
     let locale = app.snapshot.shell.locale;
-    let chain_chips = collect_chain_chips(fl);
+    let visible_rows = app.visible_fleet_rows();
+    let chain_chips = if app.all_known_chains.is_empty() {
+        collect_chain_chips(fl)
+    } else {
+        app.all_known_chains.clone()
+    };
     let distinct_chains = chain_chips.len().max(1);
     let pos_noun = if fl.total_count == 1 {
         "position"
@@ -229,7 +234,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     let mut crit_count = 0_usize;
     let mut caut_count = 0_usize;
     let mut nom_count = 0_usize;
-    for r in &fl.rows {
+    for r in visible_rows {
         if r.tone == StatusTone::Garnet || r.exit_gap_bps >= DEFAULT_MANDATE_CAP_BPS {
             crit_count += 1;
         } else if r.needs_attention {
@@ -242,12 +247,11 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     let selected_row = app
         .fleet_selected_row_id
         .as_deref()
-        .and_then(|id| fl.rows.iter().find(|r| r.id == id))
-        .or_else(|| fl.rows.first());
+        .and_then(|id| visible_rows.iter().find(|r| r.id == id))
+        .or_else(|| visible_rows.first());
 
     // True whole-USDC realizable sizes for shared `log10` scatter plot (`hpm.fleet.gap-map`)
-    let dots: Vec<GapMapDot> = fl
-        .rows
+    let dots: Vec<GapMapDot> = visible_rows
         .iter()
         .map(|r| {
             let unit_div = 10_i128.saturating_pow(u32::from(r.ice_realizable.decimals));
@@ -286,17 +290,18 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     .spacing(18)
     .align_y(Alignment::Center);
 
+    let privacy_redacted = app.snapshot.shell.privacy == PrivacyMode::Redacted;
     let mut scatter_col = column![
         text("Exit friction across positions")
             .size(16.5)
             .font(font_sans_medium())
             .color(ink_c),
         section_rule(theme),
-        gap_map_canvas(&dots, theme),
+        gap_map_canvas_with_privacy(&dots, privacy_redacted, theme),
         legend,
         text(format!(
             "Positions plotted · {}  Realizable size on a log scale against exit friction; outliers above the 250 bps cap are labeled directly.",
-            fl.rows.len()
+            visible_rows.len()
         ))
         .size(11.5)
         .font(font_sans())
@@ -586,7 +591,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         ));
     }
 
-    let matching_noun = if fl.rows.len() == 1 {
+    let matching_noun = if visible_rows.len() == 1 {
         "position"
     } else {
         "positions"
@@ -600,10 +605,13 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             underlined_search,
             container(text("")).width(Length::Fill),
             still_water_btn,
-            text(format!("{} {matching_noun} matching filter", fl.rows.len()))
-                .size(11.8)
-                .font(font_sans())
-                .color(ink3_c),
+            text(format!(
+                "{} {matching_noun} matching filter",
+                visible_rows.len()
+            ))
+            .size(11.8)
+            .font(font_sans())
+            .color(ink3_c),
         ]
         .spacing(16)
         .align_y(Alignment::Center),
@@ -612,12 +620,15 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     .spacing(7);
 
     // Virtualized Still Water Ledger Wall (`hpm.fleet.table`) with shared Log Exit-Gap Ruler!
-    let total_visible = fl.rows.len();
-    let start = app
-        .fleet_window_start
-        .min(total_visible.saturating_sub(DEFAULT_FLEET_WINDOW_ROWS));
+    let total_visible = visible_rows.len();
+    let max_page_start = if total_visible == 0 {
+        0
+    } else {
+        ((total_visible - 1) / DEFAULT_FLEET_WINDOW_ROWS) * DEFAULT_FLEET_WINDOW_ROWS
+    };
+    let start = app.fleet_window_start.min(max_page_start);
     let end = (start + DEFAULT_FLEET_WINDOW_ROWS).min(total_visible);
-    let slice = fl.rows.get(start..end).unwrap_or(&[]);
+    let slice = visible_rows.get(start..end).unwrap_or(&[]);
 
     let sort_header = |label: &'static str,
                        active: bool,
@@ -811,6 +822,8 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         table = table.push(row_btn).push(section_rule(theme));
     }
 
+    let can_prev = start > 0;
+    let can_next = end < total_visible;
     let window_footer = row![
         text(format!(
             "Showing rows {}–{} of {} filtered ({} total) · shared log exit-gap scale 1 bps–100%",
@@ -823,20 +836,20 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         .font(font_mono())
         .color(ink3_c),
         container(text("")).width(Length::Fill),
-        ghost_chip_button(
+        ghost_chip_button_opt(
             "Prev",
             false,
-            DesktopMessage::FleetWindowStep(
+            can_prev.then_some(DesktopMessage::FleetWindowStep(
                 -isize::try_from(DEFAULT_FLEET_WINDOW_ROWS).unwrap_or(20)
-            ),
+            )),
             theme,
         ),
-        ghost_chip_button(
+        ghost_chip_button_opt(
             "Next",
             false,
-            DesktopMessage::FleetWindowStep(
+            can_next.then_some(DesktopMessage::FleetWindowStep(
                 isize::try_from(DEFAULT_FLEET_WINDOW_ROWS).unwrap_or(20)
-            ),
+            )),
             theme,
         ),
     ]

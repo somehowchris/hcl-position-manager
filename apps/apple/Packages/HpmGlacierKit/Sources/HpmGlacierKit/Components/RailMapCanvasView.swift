@@ -11,9 +11,11 @@ public struct RailMapCanvasView: View {
     @Environment(\.glacierTheme) private var theme
 
     public let slice: RailMapSlice
+    public let redacted: Bool
     public let onSelectNode: (String) -> Void
 
     @State private var zoomScale: CGFloat = 1.0
+    @State private var baseZoomScale: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
     @State private var dragStartOffset: CGSize = .zero
 
@@ -24,9 +26,17 @@ public struct RailMapCanvasView: View {
     private let originX: CGFloat = 116
     private let originY: CGFloat = 34
 
-    public init(slice: RailMapSlice, onSelectNode: @escaping (String) -> Void) {
+    public init(slice: RailMapSlice, redacted: Bool = false, onSelectNode: @escaping (String) -> Void) {
         self.slice = slice
+        self.redacted = redacted
         self.onSelectNode = onSelectNode
+    }
+
+    private func displayAmount(for node: RailMapNode) -> String {
+        if redacted && !node.isAsyncBoundary {
+            return "••••"
+        }
+        return node.amountSummary
     }
 
     private func center(for node: RailMapNode) -> CGPoint {
@@ -101,8 +111,10 @@ public struct RailMapCanvasView: View {
                         ctx.draw(resolvedLabel, at: CGPoint(x: 16, y: y + 18), anchor: .leading)
                     }
 
-                    // 2. Atomic bundle corner-tick brackets
-                    for bundle in slice.bundles {
+                    // 2. Atomic bundle corner-tick brackets (filtered to visible nodes)
+                    let visibleIds = Set(visibleNodes.map(\.id))
+                    let visibleBundleIds = Set(visibleNodes.compactMap(\.bundleId))
+                    for bundle in slice.bundles where slice.chainFilter == "All" || visibleBundleIds.contains(bundle.id) {
                         let x0 = originX + CGFloat(bundle.startColumn) * columnSpacing - 12
                         let x1 = originX + CGFloat(bundle.endColumn) * columnSpacing + nodeWidth + 12
                         let y0 = originY + CGFloat(bundle.laneIndex) * laneHeight + 12
@@ -130,10 +142,10 @@ public struct RailMapCanvasView: View {
                         }
                     }
 
-                    // 3. Orthogonal 90/45 edges + circular port dots
-                    for edge in slice.edges {
-                        guard let fromNode = slice.nodes.first(where: { $0.id == edge.fromNodeId }),
-                              let toNode = slice.nodes.first(where: { $0.id == edge.toNodeId }) else {
+                    // 3. Orthogonal 90/45 edges + circular port dots (filtered to visible endpoints)
+                    for edge in slice.edges where visibleIds.contains(edge.fromNodeId) && visibleIds.contains(edge.toNodeId) {
+                        guard let fromNode = visibleNodes.first(where: { $0.id == edge.fromNodeId }),
+                              let toNode = visibleNodes.first(where: { $0.id == edge.toNodeId }) else {
                             continue
                         }
                         let p1 = CGPoint(x: center(for: fromNode).x + (fromNode.isAsyncBoundary ? 24 : nodeWidth * 0.5), y: center(for: fromNode).y)
@@ -209,7 +221,7 @@ public struct RailMapCanvasView: View {
                             }
                             if zoomScale >= 0.80 {
                                 let subText = ctx.resolve(
-                                    Text("\(node.protocolName) · \(node.amountSummary)")
+                                    Text("\(node.protocolName) · \(displayAmount(for: node))")
                                         .font(.system(size: 11, weight: .regular, design: .monospaced))
                                         .foregroundStyle(theme.ink2)
                                 )
@@ -234,7 +246,10 @@ public struct RailMapCanvasView: View {
                 .gesture(
                     MagnifyGesture()
                         .onChanged { value in
-                            zoomScale = min(max(value.magnification, 0.45), 1.6)
+                            zoomScale = min(max(baseZoomScale * value.magnification, 0.45), 1.6)
+                        }
+                        .onEnded { _ in
+                            baseZoomScale = zoomScale
                         }
                 )
                 #endif
@@ -294,7 +309,7 @@ public struct RailMapCanvasView: View {
                                     .background(RoundedRectangle(cornerRadius: 4).fill(theme.well))
                                     .accessibilityIdentifier("hpm.railmap.bundle.\(bundleId)")
                             }
-                            Text(node.amountSummary)
+                            Text(displayAmount(for: node))
                                 .glacierText(.hash)
                                 .foregroundStyle(theme.ink)
                             Text(node.gasEstimate)

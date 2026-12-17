@@ -425,6 +425,22 @@ private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt8: FfiConverterPrimitive {
+    typealias FfiType = UInt8
+    typealias SwiftType = UInt8
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt8 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: UInt8, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt16: FfiConverterPrimitive {
     typealias FfiType = UInt16
     typealias SwiftType = UInt16
@@ -580,6 +596,15 @@ public protocol HpmCoreHandleProtocol: AnyObject, Sendable {
     func analyzeHclJson(source: String) throws  -> String
     
     /**
+     * Installs the 32-byte non-EVM HMAC session key used to authenticate Watch pause capabilities.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::InvalidArgument`] if `key_bytes.len() != 32`.
+     */
+    func configurePauseVerifierKey(keyBytes: Data) throws 
+    
+    /**
      * Returns the current monotonic global `ViewModelSnapshot.revision` for lightweight polling.
      */
     func currentRevision()  -> UInt64
@@ -596,6 +621,15 @@ public protocol HpmCoreHandleProtocol: AnyObject, Sendable {
      * or [`HpmFfiError::Serialization`] if encoding emitted effects or dirty slices fails.
      */
     func dispatchJson(commandJson: String) throws  -> FfiDispatchResult
+    
+    /**
+     * Serializes the single authoritative `ExportAuthorization` predicate as compact JSON.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::Serialization`] on JSON encoding failure.
+     */
+    func exportAuthorizationJson() throws  -> String
     
     /**
      * Projects and exports bounded `WatchSnapshotV1` bytes (`<= 16,384` bytes, `NAT-007`).
@@ -725,7 +759,7 @@ open class HpmCoreHandle: HpmCoreHandleProtocol, @unchecked Sendable {
 
     
     /**
-     * Constructs a deterministic Glacier Ledger demo/fixture core instance.
+     * Constructs a deterministic Glacier Ledger demo/fixture core instance (`OperatingMode::DemoLocked`).
      *
      * Accepts `""`, `"{}"`, a partial `TestHarnessConfig` JSON object (merged onto
      * `TestHarnessConfig::fixture_default()`), or a full serialized `TestHarnessConfig`.
@@ -756,6 +790,23 @@ public static func newFromEnv()throws  -> HpmCoreHandle  {
 })
 }
     
+    /**
+     * Constructs a production [`HpmCoreHandle`] bound to a live self-hosted `hpm-api` backend
+     * (`OperatingMode::Live`, `fixture_mode = false`, zero synthetic demo state).
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::InvalidConfig`] if `config_json` is malformed or `api_base_url` is empty.
+     */
+public static func newLive(configJson: String, apiBaseUrl: String)throws  -> HpmCoreHandle  {
+    return try  FfiConverterTypeHpmCoreHandle_lift(try rustCallWithError(FfiConverterTypeHpmFfiError_lift) {
+    uniffi_hpm_app_ffi_fn_constructor_hpmcorehandle_new_live(
+        FfiConverterString.lower(configJson),
+        FfiConverterString.lower(apiBaseUrl),$0
+    )
+})
+}
+    
 
     
     /**
@@ -773,6 +824,21 @@ open func analyzeHclJson(source: String)throws  -> String  {
         FfiConverterString.lower(source),$0
     )
 })
+}
+    
+    /**
+     * Installs the 32-byte non-EVM HMAC session key used to authenticate Watch pause capabilities.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::InvalidArgument`] if `key_bytes.len() != 32`.
+     */
+open func configurePauseVerifierKey(keyBytes: Data)throws   {try rustCallWithError(FfiConverterTypeHpmFfiError_lift) {
+    uniffi_hpm_app_ffi_fn_method_hpmcorehandle_configure_pause_verifier_key(
+            self.uniffiCloneHandle(),
+        FfiConverterData.lower(keyBytes),$0
+    )
+}
 }
     
     /**
@@ -802,6 +868,21 @@ open func dispatchJson(commandJson: String)throws  -> FfiDispatchResult  {
     uniffi_hpm_app_ffi_fn_method_hpmcorehandle_dispatch_json(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(commandJson),$0
+    )
+})
+}
+    
+    /**
+     * Serializes the single authoritative `ExportAuthorization` predicate as compact JSON.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::Serialization`] on JSON encoding failure.
+     */
+open func exportAuthorizationJson()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeHpmFfiError_lift) {
+    uniffi_hpm_app_ffi_fn_method_hpmcorehandle_export_authorization_json(
+            self.uniffiCloneHandle(),$0
     )
 })
 }
@@ -1061,6 +1142,18 @@ public protocol HpmJournalHandleProtocol: AnyObject, Sendable {
     func recordHandoff(intentId: String, nowUnixMs: UInt64) throws  -> String
     
     /**
+     * Records verified Safe multi-sig signature progress (`CollectingSignatures` / `ThresholdMet`)
+     * with `Durability::Immediate`.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::JournalNotFound`], [`HpmFfiError::JournalInvalidTransition`],
+     * [`HpmFfiError::JournalInvalidRecord`], [`HpmFfiError::JournalStorage`], or
+     * [`HpmFfiError::Serialization`].
+     */
+    func recordMultisigProgress(intentId: String, signedCount: UInt8, threshold: UInt8, shelfLifeUnixMs: UInt64, nowUnixMs: UInt64) throws  -> String
+    
+    /**
      * Persists a newly prepared unsigned `SigningIntentRecord` JSON with `Durability::Immediate`.
      *
      * Fails closed with [`HpmFfiError::DoubleBroadcastBlocked`] when any other intent for the same
@@ -1288,6 +1381,29 @@ open func recordHandoff(intentId: String, nowUnixMs: UInt64)throws  -> String  {
     uniffi_hpm_app_ffi_fn_method_hpmjournalhandle_record_handoff(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(intentId),
+        FfiConverterUInt64.lower(nowUnixMs),$0
+    )
+})
+}
+    
+    /**
+     * Records verified Safe multi-sig signature progress (`CollectingSignatures` / `ThresholdMet`)
+     * with `Durability::Immediate`.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::JournalNotFound`], [`HpmFfiError::JournalInvalidTransition`],
+     * [`HpmFfiError::JournalInvalidRecord`], [`HpmFfiError::JournalStorage`], or
+     * [`HpmFfiError::Serialization`].
+     */
+open func recordMultisigProgress(intentId: String, signedCount: UInt8, threshold: UInt8, shelfLifeUnixMs: UInt64, nowUnixMs: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeHpmFfiError_lift) {
+    uniffi_hpm_app_ffi_fn_method_hpmjournalhandle_record_multisig_progress(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(intentId),
+        FfiConverterUInt8.lower(signedCount),
+        FfiConverterUInt8.lower(threshold),
+        FfiConverterUInt64.lower(shelfLifeUnixMs),
         FfiConverterUInt64.lower(nowUnixMs),$0
     )
 })
@@ -2242,6 +2358,32 @@ public func ffiAbiVersion() -> String  {
 })
 }
 /**
+ * Formats an arbitrary fixed-point signed decimal integer string using the canonical zero-float
+ * Rust formatter, returning serialized `FormattedAmount` JSON (`P1-09`, `P3-05`).
+ *
+ * `locale_json`, `sign_display_json`, and `privacy_mode_json` accept the serialized JSON strings
+ * for `Locale` (`"en-US"` / `"de-CH"` / `"pseudo"`), `SignDisplay` (`"standard"` / `"explicit_plus"`),
+ * and `PrivacyMode` (`"visible"` / `"redacted"`).
+ *
+ * # Errors
+ *
+ * Returns [`HpmFfiError::InvalidArgument`] if `raw_signed_str` is not a valid `i128`, or
+ * [`HpmFfiError::Serialization`] if any enum JSON fails parsing or encoding fails.
+ */
+public func formatMonetaryAmountJson(rawSignedStr: String, rawDecimals: UInt8, displayDecimals: UInt8, unit: String, localeJson: String, signDisplayJson: String, privacyModeJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeHpmFfiError_lift) {
+    uniffi_hpm_app_ffi_fn_func_format_monetary_amount_json(
+        FfiConverterString.lower(rawSignedStr),
+        FfiConverterUInt8.lower(rawDecimals),
+        FfiConverterUInt8.lower(displayDecimals),
+        FfiConverterString.lower(unit),
+        FfiConverterString.lower(localeJson),
+        FfiConverterString.lower(signDisplayJson),
+        FfiConverterString.lower(privacyModeJson),$0
+    )
+})
+}
+/**
  * Opens or creates a durable `redb` `SigningIntentJournal` handle at `path` (`NAT-004`).
  *
  * # Errors
@@ -2301,6 +2443,16 @@ public func sealHpmLinkEnvelope(sharedKey: Data, nonce: Data, seq: UInt64, aad: 
         FfiConverterUInt64.lower(seq),
         FfiConverterData.lower(aad),
         FfiConverterString.lower(payloadJson),$0
+    )
+})
+}
+/**
+ * Validates whether `address` is a canonical `0x` + 40-hex public EVM address (`ADR-010`).
+ */
+public func validateEvmAddress(address: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_hpm_app_ffi_fn_func_validate_evm_address(
+        FfiConverterString.lower(address),$0
     )
 })
 }
@@ -2403,6 +2555,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_hpm_app_ffi_checksum_func_ffi_abi_version() != 49828) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_hpm_app_ffi_checksum_func_format_monetary_amount_json() != 64803) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_hpm_app_ffi_checksum_func_journal_open() != 32060) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2413,6 +2568,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hpm_app_ffi_checksum_func_seal_hpm_link_envelope() != 24546) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_hpm_app_ffi_checksum_func_validate_evm_address() != 40930) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hpm_app_ffi_checksum_func_validate_zero_pii_push_json() != 22477) {
@@ -2430,10 +2588,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_analyze_hcl_json() != 41668) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_configure_pause_verifier_key() != 61009) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_current_revision() != 55568) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_dispatch_json() != 42355) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_export_authorization_json() != 45047) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_export_watch_snapshot_v1() != 15174) {
@@ -2484,16 +2648,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_hpm_app_ffi_checksum_method_hpmjournalhandle_record_handoff() != 3663) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_hpm_app_ffi_checksum_method_hpmjournalhandle_record_multisig_progress() != 50839) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_hpm_app_ffi_checksum_method_hpmjournalhandle_record_prepared_json() != 34974) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hpm_app_ffi_checksum_method_hpmjournalhandle_record_wallet_rejected() != 42753) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_hpm_app_ffi_checksum_constructor_hpmcorehandle_new_fixture_demo() != 19751) {
+    if (uniffi_hpm_app_ffi_checksum_constructor_hpmcorehandle_new_fixture_demo() != 12211) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hpm_app_ffi_checksum_constructor_hpmcorehandle_new_from_env() != 424) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_hpm_app_ffi_checksum_constructor_hpmcorehandle_new_live() != 58487) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_hpm_app_ffi_checksum_constructor_hpmjournalhandle_open() != 19121) {

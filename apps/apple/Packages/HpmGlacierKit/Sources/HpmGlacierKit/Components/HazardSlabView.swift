@@ -14,10 +14,12 @@ public struct HazardSlabView: View {
     public let targetDisplay: String?
     public let counterfactualLoss: String?
     public let actionLabel: String
+    public let redacted: Bool
     public let onPrimaryAction: () -> Void
 
     public init(
         hazard: HazardDetail,
+        redacted: Bool = false,
         onOpenStepInScore: @escaping () -> Void
     ) {
         self.headline = "Do not sign."
@@ -27,11 +29,13 @@ public struct HazardSlabView: View {
         self.targetDisplay = hazard.targetAddressDisplay
         self.counterfactualLoss = hazard.counterfactualLossDisplay
         self.actionLabel = "Open step in Score"
+        self.redacted = redacted
         self.onPrimaryAction = onOpenStepInScore
     }
 
     public init(
         expiredExecutionId: String,
+        redacted: Bool = false,
         onResimulate: @escaping () -> Void
     ) {
         self.headline = "Expired — Do not sign."
@@ -41,6 +45,7 @@ public struct HazardSlabView: View {
         self.targetDisplay = nil
         self.counterfactualLoss = "Stale calldata can settle at unbounded slippage or revert on-chain."
         self.actionLabel = "Run fresh REVM simulation"
+        self.redacted = redacted
         self.onPrimaryAction = onResimulate
     }
 
@@ -103,11 +108,12 @@ public struct HazardSlabView: View {
                         Text("If signed, you lose:")
                             .glacierText(.bodyMedium)
                             .foregroundStyle(theme.garnetInk)
-                        Text(counterfactualLoss)
-                            .glacierText(.title)
-                            .monospacedDigit()
-                            .foregroundStyle(theme.ink)
-                            .environment(\.layoutDirection, .leftToRight)
+                        PrivacyRedactedText(
+                            counterfactualLoss,
+                            redacted: redacted,
+                            role: .title,
+                            color: theme.ink
+                        )
                     }
                 }
 

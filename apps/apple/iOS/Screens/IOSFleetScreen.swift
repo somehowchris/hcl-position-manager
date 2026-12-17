@@ -83,6 +83,7 @@ struct IOSFleetScreen: View {
                         rawUnits: store.fleet.totalRealizableUnits,
                         scale: 2,
                         symbol: store.fleet.baseCurrency,
+                        availability: store.fleet.isPartialTotal ? .incomplete : .priced,
                         locale: store.shell.locale,
                         redacted: store.shell.privacyMode.isRedacted,
                         role: .figure
@@ -367,26 +368,64 @@ struct IOSFleetScreen: View {
     private var historyList: some View {
         List {
             Section("Arbitrary wallet (local eRPC)") {
-                TextField(
-                    "Any EVM address (0x…) or ENS",
-                    text: Binding(
-                        get: { store.history.queryAddress },
-                        set: { store.dispatch(.updateHistoryAddress($0)) }
+                HStack(spacing: GlacierSpacing.xs) {
+                    TextField(
+                        "Any EVM address (0x…)",
+                        text: Binding(
+                            get: { store.history.queryAddress },
+                            set: { store.dispatch(.updateHistoryAddress($0)) }
+                        )
                     )
-                )
-                .glacierText(.code)
-                .accessibilityIdentifier("hpm.history.address-bar")
+                    .glacierText(.code)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .onSubmit {
+                        store.dispatch(.submitHistoryQuery(address: store.history.queryAddress))
+                    }
+                    .accessibilityIdentifier("hpm.history.address-bar")
+
+                    Button("Analyze") {
+                        store.dispatch(.submitHistoryQuery(address: store.history.queryAddress))
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(store.history.queryStatus.isLoading)
+                }
                 .listRowBackground(theme.surface)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    ProgressView(
-                        value: Double(store.history.backfillCompleted),
-                        total: Double(max(1, store.history.backfillTotal))
-                    )
-                    .tint(theme.signalInk)
-                    Text("Backfill \(store.history.backfillCompleted)/\(store.history.backfillTotal) · \(store.history.backfillEtaLabel)")
+                if let err = store.history.addressValidationError {
+                    Text(err)
+                        .glacierText(.axisTick)
+                        .foregroundStyle(theme.emberInk)
+                        .listRowBackground(theme.surface)
+                } else if case let .error(msg) = store.history.queryStatus {
+                    Text(msg)
+                        .glacierText(.axisTick)
+                        .foregroundStyle(theme.emberInk)
+                        .listRowBackground(theme.surface)
+                } else if let completed = store.history.completedAddress {
+                    Text("Showing results for \(HpmAddressValidator.shortened(completed))")
                         .glacierText(.axisTick)
                         .foregroundStyle(theme.ink3)
+                        .listRowBackground(theme.surface)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    if store.history.queryStatus.isLoading {
+                        ProgressView()
+                            .tint(theme.signalInk)
+                        Text("Querying local eRPC…")
+                            .glacierText(.axisTick)
+                            .foregroundStyle(theme.ink3)
+                    } else {
+                        ProgressView(
+                            value: Double(store.history.backfillCompleted),
+                            total: Double(max(1, store.history.backfillTotal))
+                        )
+                        .tint(theme.signalInk)
+                        Text("Backfill \(store.history.backfillCompleted)/\(store.history.backfillTotal) · \(store.history.backfillEtaLabel)")
+                            .glacierText(.axisTick)
+                            .foregroundStyle(theme.ink3)
+                    }
                 }
                 .accessibilityIdentifier("hpm.history.fraction-progress")
                 .listRowBackground(theme.surface)
@@ -452,7 +491,7 @@ private struct IOSStrataDetailSheet: View {
                     .padding(.top, GlacierSpacing.xs)
                     .glacierHairlineTop()
 
-                ForEach(store.strata.nodes) { node in
+                ForEach(store.strata.visibleNodes) { node in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(node.name)

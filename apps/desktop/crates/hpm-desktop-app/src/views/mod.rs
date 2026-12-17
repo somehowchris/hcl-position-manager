@@ -220,41 +220,56 @@ pub fn ghost_chip_button<'a>(
     msg: DesktopMessage,
     theme: &DesktopTheme,
 ) -> Element<'a, DesktopMessage> {
+    ghost_chip_button_opt(label, active, Some(msg), theme)
+}
+
+/// Quiet flat borderless tonal chip button supporting genuine disabled state (`msg == None`).
+#[must_use]
+pub fn ghost_chip_button_opt<'a>(
+    label: impl Into<String>,
+    active: bool,
+    msg: Option<DesktopMessage>,
+    theme: &DesktopTheme,
+) -> Element<'a, DesktopMessage> {
     let p = &theme.palette;
-    let bg = if active {
+    let enabled = msg.is_some();
+    let bg = if !enabled {
+        to_iced(p.well).scale_alpha(0.55)
+    } else if active {
         to_iced(p.signal_wash)
     } else {
         to_iced(p.well)
     };
-    let fg = if active {
+    let fg = if !enabled {
+        to_iced(p.ink_3)
+    } else if active {
         to_iced(p.ink)
     } else {
         to_iced(p.ink_2)
     };
     let hover_bg = to_iced(p.surface);
-    let border_c = if active {
+    let border_c = if active && enabled {
         to_iced(p.signal_ink)
     } else {
         iced::Color::TRANSPARENT
     };
-    let bw = if active { 1.0 } else { 0.0 };
+    let bw = if active && enabled { 1.0 } else { 0.0 };
 
-    button(
+    let btn = button(
         text(label.into())
             .size(12.0)
-            .font(if active {
+            .font(if active && enabled {
                 font_sans_medium()
             } else {
                 font_sans()
             })
             .color(fg),
     )
-    .on_press(msg)
     .padding([5, 10])
     .style(move |_t, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
-            background: Some(Background::Color(if hovered && !active {
+            background: Some(Background::Color(if hovered && !active && enabled {
                 hover_bg
             } else {
                 bg
@@ -267,8 +282,13 @@ pub fn ghost_chip_button<'a>(
             },
             ..button::Style::default()
         }
-    })
-    .into()
+    });
+
+    if let Some(m) = msg {
+        btn.on_press(m).into()
+    } else {
+        btn.into()
+    }
 }
 
 /// Minimal flat primary editorial button styled with canonical `action` / `on_action` tokens

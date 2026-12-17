@@ -8,9 +8,10 @@
 //! - RPC-only `ArrivalVerifier` depth (`k/N`), destination reorg rollback, and mandatory Wave-1 gate.
 
 use hpm_app_core::{
-    AmountFormatSpec, BridgeSagaState, LiveActivityHorizon, OpStackWithdrawalPhase, Route,
-    SignDisplay, TruncateMode, abbreviate_hex_id, classify_live_activity_horizon,
-    format_amount_i128, format_grouped_u128,
+    AmountFormatSpec, BridgeSagaRecord, BridgeSagaState, LiveActivityHorizon,
+    OP_STACK_CHALLENGE_WINDOW_SECS, OpStackWithdrawalPhase, OperatingMode, Route, SignDisplay,
+    TruncateMode, abbreviate_hex_id, classify_live_activity_horizon, format_amount_i128,
+    format_grouped_u128,
 };
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol, radius};
 use hpm_desktop_ui::{
@@ -22,7 +23,8 @@ use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::store::{DesktopMessage, HpmDesktopApp};
 use crate::views::{
-    dark_sub_bar, ghost_chip_button, hairline_kv_row, operate_hero_band, page_body,
+    dark_sub_bar, ghost_chip_button, ghost_chip_button_opt, hairline_kv_row, operate_hero_band,
+    page_body, primary_action_button,
 };
 
 /// Render the Cross-Chain Saga tracker route.
@@ -189,8 +191,13 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             _ => (GlacierSymbol::BridgePending, BadgeTone::Neutral),
         };
 
+        let horizon_start_ms = if saga.started_at_unix_ms > 0 {
+            saga.started_at_unix_ms
+        } else {
+            saga.updated_at_unix_ms
+        };
         let horizon_label = format_horizon_label(&classify_live_activity_horizon(
-            saga.updated_at_unix_ms,
+            horizon_start_ms,
             now_ms,
             saga.eta_p95_secs,
         ));
@@ -208,6 +215,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         .align_y(Alignment::Center);
 
         if let Some(op) = saga.op_stack_phase {
+            let is_completed = saga.state == BridgeSagaState::Completed;
             let (op_sym, op_lbl, op_tone) = match op {
                 OpStackWithdrawalPhase::Initiate => (
                     GlacierSymbol::AtomicBundle,
@@ -219,11 +227,21 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     "OP 2/3 Prove",
                     BadgeTone::Signal,
                 ),
-                OpStackWithdrawalPhase::Finalize => (
-                    GlacierSymbol::FinalSealed,
-                    "OP 3/3 Finalize",
-                    BadgeTone::Lagoon,
-                ),
+                OpStackWithdrawalPhase::Finalize => {
+                    if is_completed {
+                        (
+                            GlacierSymbol::FinalSealed,
+                            "OP 3/3 Finalized",
+                            BadgeTone::Lagoon,
+                        )
+                    } else {
+                        (
+                            GlacierSymbol::Live,
+                            "OP 3/3 Ready to finalize",
+                            BadgeTone::Signal,
+                        )
+                    }
+                }
                 OpStackWithdrawalPhase::ProofInvalidated => (
                     GlacierSymbol::Critical,
                     "Proof invalidated",
@@ -233,33 +251,35 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             badges = badges.push(status_badge(op_sym, op_lbl, op_tone, theme));
         }
 
+        let is_demo = app.snapshot.shell.operating_mode == OperatingMode::DemoLocked;
+        let is_selected = sg.selected_saga_id.as_deref() == Some(saga.saga_id.as_str());
+        let elig = saga.wave1_approval_eligibility(now_ms);
         let mut controls = row![].spacing(8).align_y(Alignment::Center);
         match saga.state {
-            BridgeSagaState::Wave0Pending => {
+            BridgeSagaState::Wave0Pending if is_demo => {
                 controls = controls.push(ghost_chip_button(
-                    "Confirm source",
+                    "Demo: Confirm source",
                     false,
                     DesktopMessage::SagaConfirmSource(saga.saga_id.clone()),
                     theme,
                 ));
             }
-            BridgeSagaState::SourceConfirmed => {
+            BridgeSagaState::SourceConfirmed if is_demo && saga.op_stack_phase.is_none() => {
                 controls = controls.push(ghost_chip_button(
-                    "Observe destination fill",
+                    "Demo: Observe destination fill",
                     false,
                     DesktopMessage::SagaObserveFill(saga.saga_id.clone()),
                     theme,
                 ));
             }
-            BridgeSagaState::DestObservedUnfinalized => {
+            BridgeSagaState::DestObservedUnfinalized if is_demo => {
                 controls = controls
                     .push(ghost_chip_button(
-                        "Finalize confirmations",
+                        "Demo: Finalize confirmations",
                         true,
                         DesktopMessage::SagaFinalizeDest(saga.saga_id.clone()),
                         theme,
                     ))
-                    .push(container(text("")).width(Length::Fill))
                     .push(ghost_chip_button(
                         if app.saga_show_reorg_drill {
                             "Hide test drill"
@@ -279,24 +299,47 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     ));
                 }
             }
-            BridgeSagaState::SettledReserved => {
-                controls = controls.push(ghost_chip_button(
-                    "Run fresh Wave-1 re-sim",
-                    true,
-                    DesktopMessage::SagaRecordWave1Resim(saga.saga_id.clone()),
+            BridgeSagaState::SettledReserved | BridgeSagaState::Wave1ResimRequired => {
+                controls = controls.push(ghost_chip_button_opt(
+                    "Re-simulate Wave 1",
+                    !elig.eligible,
+                    elig.can_request_resim
+                        .then_some(DesktopMessage::ResimulateSagaWave1(saga.saga_id.clone())),
                     theme,
                 ));
-            }
-            BridgeSagaState::Wave1ResimRequired => {
-                controls = controls.push(ghost_chip_button(
-                    "Approve Wave 1 (delivered amount)",
-                    true,
-                    DesktopMessage::SagaApproveWave1(saga.saga_id.clone()),
-                    theme,
-                ));
+                if elig.eligible {
+                    controls = controls.push(primary_action_button(
+                        "Review Wave 1",
+                        DesktopMessage::PrepareSagaWave1Review(saga.saga_id.clone()),
+                        theme,
+                    ));
+                    if is_demo {
+                        controls = controls.push(ghost_chip_button(
+                            "Demo: Mark Wave 1 approved",
+                            false,
+                            DesktopMessage::SagaApproveWave1(saga.saga_id.clone()),
+                            theme,
+                        ));
+                    }
+                } else {
+                    controls = controls.push(ghost_chip_button_opt(
+                        "Review Wave 1 (re-sim required)",
+                        false,
+                        None,
+                        theme,
+                    ));
+                }
             }
             _ => {}
         }
+        controls = controls
+            .push(container(text("")).width(Length::Fill))
+            .push(ghost_chip_button(
+                if is_selected { "Selected" } else { "Inspect" },
+                is_selected,
+                DesktopMessage::SelectSaga(Some(saga.saga_id.clone())),
+                theme,
+            ));
 
         let delivered_str = saga.actual_delivered_amount_raw.map_or_else(
             || "Awaiting arrival".to_owned(),
@@ -359,7 +402,23 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         .spacing(8);
 
         if let Some(op_phase) = saga.op_stack_phase {
-            card_col = card_col.push(op_stack_withdrawal_tracker(op_phase, theme));
+            card_col = card_col.push(op_stack_withdrawal_tracker(
+                saga, op_phase, now_ms, is_demo, theme,
+            ));
+        }
+
+        if let Some(reason) = elig.block_reason.as_deref()
+            && matches!(
+                saga.state,
+                BridgeSagaState::SettledReserved | BridgeSagaState::Wave1ResimRequired
+            )
+        {
+            card_col = card_col.push(
+                text(format!("Wave-1 gate: {reason}"))
+                    .size(11.6)
+                    .font(font_sans_medium())
+                    .color(to_iced(p.saffron_ink)),
+            );
         }
 
         card_col = card_col
@@ -402,14 +461,19 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             ))
             .push(controls);
 
+        let card_border = if is_selected {
+            to_iced(p.signal_ink)
+        } else {
+            rule
+        };
         let card = container(card_col)
             .width(Length::Fill)
             .padding([16, 20])
             .style(move |_t| container::Style {
                 background: Some(Background::Color(surface)),
                 border: Border {
-                    color: rule,
-                    width: bw,
+                    color: card_border,
+                    width: if is_selected { 1.5 } else { bw },
                     radius: radius::CARD.into(),
                 },
                 ..container::Style::default()
@@ -471,11 +535,15 @@ fn format_duration_human(secs: u64) -> String {
 }
 
 fn op_stack_withdrawal_tracker<'a>(
+    saga: &BridgeSagaRecord,
     phase: OpStackWithdrawalPhase,
+    now_ms: u64,
+    is_demo: bool,
     theme: &DesktopTheme,
 ) -> Element<'a, DesktopMessage> {
     let p = &theme.palette;
     let is_invalidated = matches!(phase, OpStackWithdrawalPhase::ProofInvalidated);
+    let is_completed = saga.state == BridgeSagaState::Completed;
     let bg = if is_invalidated {
         to_iced(p.garnet_wash)
     } else {
@@ -487,6 +555,13 @@ fn op_stack_withdrawal_tracker<'a>(
         to_iced(p.line_hair)
     };
     let arrow_c = to_iced(p.ink_3);
+
+    let challenge_window_ms = OP_STACK_CHALLENGE_WINDOW_SECS.saturating_mul(1_000);
+    let challenge_remaining_secs = saga.op_stack_proven_at_unix_ms.map(|proven_ms| {
+        let elapsed_ms = now_ms.saturating_sub(proven_ms);
+        challenge_window_ms.saturating_sub(elapsed_ms) / 1_000
+    });
+    let challenge_elapsed = challenge_remaining_secs.is_some_and(|rem| rem == 0);
 
     let (s1_sym, s1_tone) = match phase {
         OpStackWithdrawalPhase::Initiate => (GlacierSymbol::Live, BadgeTone::Signal),
@@ -509,11 +584,91 @@ fn op_stack_withdrawal_tracker<'a>(
         ),
     };
     let (s3_sym, s3_tone) = match phase {
-        OpStackWithdrawalPhase::Finalize => (GlacierSymbol::FinalSealed, BadgeTone::Lagoon),
+        OpStackWithdrawalPhase::Finalize if is_completed => {
+            (GlacierSymbol::FinalSealed, BadgeTone::Lagoon)
+        }
+        OpStackWithdrawalPhase::Finalize => (GlacierSymbol::Live, BadgeTone::Signal),
         OpStackWithdrawalPhase::Initiate
         | OpStackWithdrawalPhase::Prove
         | OpStackWithdrawalPhase::ProofInvalidated => (GlacierSymbol::Queued, BadgeTone::Neutral),
     };
+
+    let countdown_txt = match (phase, challenge_remaining_secs) {
+        (OpStackWithdrawalPhase::Prove, Some(rem)) if rem > 0 => {
+            format!(
+                "Challenge window: {} remaining of 7d",
+                format_duration_human(rem)
+            )
+        }
+        (OpStackWithdrawalPhase::Prove, Some(0)) => {
+            "7-day challenge window elapsed — eligible for Step 3 (Finalize)".to_owned()
+        }
+        (OpStackWithdrawalPhase::Finalize, _) if is_completed => {
+            "Withdrawal finalized on Ethereum L1".to_owned()
+        }
+        _ => phase.label().to_owned(),
+    };
+
+    let mut op_actions = row![].spacing(8).align_y(Alignment::Center);
+    match phase {
+        OpStackWithdrawalPhase::Initiate => {
+            op_actions = op_actions.push(ghost_chip_button(
+                "Submit Step 2: Prove (L1)",
+                true,
+                DesktopMessage::TransitionOpStackPhase {
+                    saga_id: saga.saga_id.clone(),
+                    next_phase: OpStackWithdrawalPhase::Prove,
+                    tx_hash: is_demo.then(|| saga.src_tx_hash.clone()),
+                    evidence_block: saga.src_confirmed_block,
+                },
+                theme,
+            ));
+        }
+        OpStackWithdrawalPhase::Prove => {
+            op_actions = op_actions.push(ghost_chip_button_opt(
+                if challenge_elapsed {
+                    "Submit Step 3: Finalize (L1)"
+                } else {
+                    "Finalize locked (7d challenge active)"
+                },
+                challenge_elapsed,
+                challenge_elapsed.then_some(DesktopMessage::TransitionOpStackPhase {
+                    saga_id: saga.saga_id.clone(),
+                    next_phase: OpStackWithdrawalPhase::Finalize,
+                    tx_hash: is_demo.then(|| saga.src_tx_hash.clone()),
+                    evidence_block: saga.src_confirmed_block,
+                }),
+                theme,
+            ));
+            if is_demo {
+                op_actions = op_actions.push(ghost_chip_button(
+                    "Demo: Simulate proof invalidation",
+                    false,
+                    DesktopMessage::TransitionOpStackPhase {
+                        saga_id: saga.saga_id.clone(),
+                        next_phase: OpStackWithdrawalPhase::ProofInvalidated,
+                        tx_hash: None,
+                        evidence_block: saga.src_confirmed_block,
+                    },
+                    theme,
+                ));
+            }
+        }
+        OpStackWithdrawalPhase::ProofInvalidated => {
+            op_actions = op_actions.push(ghost_chip_button(
+                "Re-prove withdrawal on L1",
+                true,
+                DesktopMessage::TransitionOpStackPhase {
+                    saga_id: saga.saga_id.clone(),
+                    next_phase: OpStackWithdrawalPhase::Prove,
+                    tx_hash: is_demo.then(|| saga.src_tx_hash.clone()),
+                    evidence_block: saga.src_confirmed_block,
+                },
+                theme,
+            ));
+        }
+        OpStackWithdrawalPhase::Finalize => {}
+    }
 
     let mut tracker_col = column![
         row![
@@ -526,7 +681,7 @@ fn op_stack_withdrawal_tracker<'a>(
                     to_iced(p.ink)
                 }),
             container(text("")).width(Length::Fill),
-            text(phase.label())
+            text(countdown_txt)
                 .size(11.2)
                 .font(font_mono())
                 .color(if is_invalidated {
@@ -546,6 +701,7 @@ fn op_stack_withdrawal_tracker<'a>(
         ]
         .spacing(8)
         .align_y(Alignment::Center),
+        op_actions,
     ]
     .spacing(8);
 

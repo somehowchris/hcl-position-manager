@@ -2,17 +2,33 @@ package dev.hpm.glacier.bridge
 
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
+/** Fail-closed exception thrown when durable signing-intent journal I/O fails (`P0-05`, `NAT-004`). */
+open class SigningJournalException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+/** Thrown when the durable signing-intent journal on disk cannot be parsed cleanly (never silently wiped!). */
+class SigningJournalCorruptionException(message: String, cause: Throwable? = null) :
+    SigningJournalException(message, cause)
+
 /**
- * File-backed atomic `SigningIntentJournalStore` fallback used on Android before/alongside
- * Rust `redb` `HpmJournalHandle` so `NAT-004` intent persistence survives process death.
+ * File-backed fail-closed atomic [SigningIntentJournalStore] (`NAT-004`, `P0-05`).
  *
- * Stores strictly unsigned `SigningIntent` JSON records (zero private keys or secrets).
+ * Writes strictly unsigned [SigningIntent] JSON records (zero private keys or secrets) using
+ * write-temp -> `fsync` (`FileDescriptor.sync()`) -> `ATOMIC_MOVE` rename. Never silently
+ * swallows write errors or journal corruption!
  */
 class AtomicFileSigningIntentStore(
     private val journalFile: File,
@@ -43,32 +59,158 @@ class AtomicFileSigningIntentStore(
 
     private fun loadAllLocked(): List<SigningIntent> {
         if (!journalFile.exists()) return emptyList()
+        val raw = try {
+            journalFile.readText(StandardCharsets.UTF_8)
+        } catch (err: IOException) {
+            throw SigningJournalException("Failed to read signing journal ${journalFile.name}: ${err.message}", err)
+        }
+        if (raw.isBlank()) return emptyList()
         return try {
-            val raw = journalFile.readText(StandardCharsets.UTF_8)
-            if (raw.isBlank()) emptyList() else json.decodeFromString<List<SigningIntent>>(raw)
-        } catch (_: Exception) {
-            emptyList()
+            json.decodeFromString<List<SigningIntent>>(raw)
+        } catch (err: Exception) {
+            throw SigningJournalCorruptionException(
+                "Durable signing journal is corrupt and cannot be parsed safely (${err.message}).",
+                err,
+            )
         }
     }
 
     private fun writeAllLocked(intents: List<SigningIntent>) {
-        journalFile.parentFile?.mkdirs()
-        val tmp = File(journalFile.parentFile, "${journalFile.name}.tmp")
-        tmp.writeText(json.encodeToString(intents), StandardCharsets.UTF_8)
-        if (!tmp.renameTo(journalFile)) {
-            journalFile.writeText(json.encodeToString(intents), StandardCharsets.UTF_8)
-            tmp.delete()
+        val parent = journalFile.parentFile
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            throw SigningJournalException("Unable to create signing journal directory: ${parent.absolutePath}")
+        }
+        val bytes = json.encodeToString(intents).toByteArray(StandardCharsets.UTF_8)
+        val tmp = File(parent ?: File("."), "${journalFile.name}.tmp")
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                fos.fd.sync()
+            }
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    journalFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tmp.toPath(),
+                    journalFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } catch (err: Exception) {
+            runCatching { tmp.delete() }
+            if (err is SigningJournalException) throw err
+            throw SigningJournalException("Durable signing journal commit failed: ${err.message}", err)
+        }
+    }
+}
+
+/**
+ * Rust `redb` (`Durability::Immediate`) journal store backed by [HpmJournalBridge] (`NAT-004`).
+ */
+class UniFfiSigningIntentStore(
+    private val journalBridge: HpmJournalBridge,
+    private val json: Json = DefaultBridgeJson,
+) : SigningIntentJournalStore, AutoCloseable {
+    private val lock = Any()
+
+    override fun saveIntent(intent: SigningIntent) {
+        synchronized(lock) {
+            try {
+                val recordJson = RustWireAdapter.encodeSigningIntentRecord(intent).toString()
+                journalBridge.recordPreparedJson(recordJson)
+                when (intent.status) {
+                    SigningIntentStatus.HANDED_OFF_TO_EXTERNAL_WALLET -> {
+                        journalBridge.recordHandoff(intent.intentId, intent.updatedAtUnixMs.coerceAtLeast(1L))
+                    }
+                    SigningIntentStatus.WALLET_REJECTED -> {
+                        journalBridge.recordWalletRejected(
+                            intent.intentId,
+                            intent.updatedAtUnixMs.coerceAtLeast(1L),
+                            intent.note ?: "Rejected in external wallet",
+                        )
+                    }
+                    SigningIntentStatus.RECONCILING_ON_CHAIN -> {
+                        journalBridge.beginReconciliation(intent.intentId, intent.updatedAtUnixMs.coerceAtLeast(1L))
+                    }
+                    SigningIntentStatus.EXPIRED -> {
+                        journalBridge.markExpired(
+                            intent.intentId,
+                            intent.updatedAtUnixMs.coerceAtLeast(1L),
+                            intent.note ?: "Expired",
+                        )
+                    }
+                    else -> Unit
+                }
+            } catch (err: Exception) {
+                throw SigningJournalException("Rust redb journal persist failed: ${err.message}", err)
+            }
+        }
+    }
+
+    override fun loadIntent(intentId: String): SigningIntent? = synchronized(lock) {
+        try {
+            val raw = journalBridge.getIntentJson(intentId) ?: return@synchronized null
+            val obj = json.parseToJsonElement(raw) as? JsonObject
+                ?: throw SigningJournalCorruptionException("Malformed intent JSON in redb journal for $intentId")
+            RustWireAdapter.decodeSigningIntentRecord(obj)
+        } catch (err: SigningJournalException) {
+            throw err
+        } catch (err: Exception) {
+            throw SigningJournalCorruptionException("Failed to load intent $intentId from redb journal: ${err.message}", err)
+        }
+    }
+
+    override fun loadAll(): List<SigningIntent> = synchronized(lock) {
+        decodeIntentArray(journalBridge.listAllIntentsJson())
+    }
+
+    override fun loadPending(): List<SigningIntent> = synchronized(lock) {
+        decodeIntentArray(journalBridge.listPendingIntentsJson())
+    }
+
+    override fun deleteIntent(intentId: String) {
+        // Durable redb audit log is append-only; terminal intents remain archived safely.
+    }
+
+    override fun close() {
+        journalBridge.close()
+    }
+
+    private fun decodeIntentArray(rawJson: String): List<SigningIntent> {
+        return try {
+            val arr = json.parseToJsonElement(rawJson) as? JsonArray
+                ?: throw SigningJournalCorruptionException("Expected JSON array from redb journal")
+            arr.mapNotNull { el ->
+                (el as? JsonObject)?.let { RustWireAdapter.decodeSigningIntentRecord(it) }
+            }
+        } catch (err: SigningJournalException) {
+            throw err
+        } catch (err: Exception) {
+            throw SigningJournalCorruptionException("Failed to decode redb journal list: ${err.message}", err)
         }
     }
 }
 
 /** In-memory journal store for JVM unit tests and Compose `@Preview`s. */
-class InMemorySigningIntentStore : SigningIntentJournalStore {
+class InMemorySigningIntentStore(
+    private val failWritesWithMessage: String? = null,
+) : SigningIntentJournalStore {
     private val lock = Any()
     private val items = LinkedHashMap<String, SigningIntent>()
 
     override fun saveIntent(intent: SigningIntent) {
-        synchronized(lock) { items[intent.intentId] = intent }
+        synchronized(lock) {
+            if (failWritesWithMessage != null) {
+                throw SigningJournalException(failWritesWithMessage)
+            }
+            items[intent.intentId] = intent
+        }
     }
 
     override fun loadIntent(intentId: String): SigningIntent? =
@@ -84,8 +226,8 @@ class InMemorySigningIntentStore : SigningIntentJournalStore {
 
 /**
  * Pure Kotlin authenticated envelope verifier implementing constant-time HMAC-SHA256
- * verification (`E8100` fail-closed on 1-byte tamper) for `HPM-LINK/1` envelopes when
- * running under [FixtureHpmCoreClient] or offline tests.
+ * verification (`E8100` fail-closed on 1-byte tamper) and canonical BLAKE3 SAS derivation
+ * for `HPM-LINK/1` envelopes when running in stub/offline tests.
  *
  * Frame layout: `32-byte MAC || UTF-8 payload JSON`.
  */
@@ -100,14 +242,17 @@ object HpmLinkEnvelopeAuth {
         return mac + payloadBytes
     }
 
+    /** Canonical 6-char BLAKE3 visual SAS matching `hpm_app_core::link::derive_visual_sas`. */
+    fun deriveVisualSas(
+        initiatorPk: ByteArray,
+        responderPk: ByteArray,
+        sasSalt: ByteArray,
+    ): String = Blake3.deriveVisualSas(initiatorPk, responderPk, sasSalt)
+
+    /** Deterministic 6-char lowercase hex SAS over arbitrary handshake bytes using BLAKE3. */
     fun deriveSas6(handshakeBytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(handshakeBytes)
-        return buildString(6) {
-            for (i in 0 until 3) {
-                val b = digest[i].toInt() and 0xFF
-                append(b.toString(16).padStart(2, '0'))
-            }
-        }
+        val digest = Blake3.hash(handshakeBytes)
+        return Blake3.toLowerHex(digest.copyOfRange(0, 3))
     }
 
     fun verify(
@@ -127,21 +272,45 @@ object HpmLinkEnvelopeAuth {
         if (!MessageDigest.isEqual(receivedMac, expectedMac)) {
             return HpmLinkVerifyResult.Rejected(
                 errorCode = ERROR_CODE_TAMPER,
-                reason = "Authentication tag mismatch — envelope rejected fail-closed.",
+                reason = "Authentication tag mismatch \u2014 envelope rejected fail-closed.",
             )
         }
         val payloadText = String(payloadBytes, StandardCharsets.UTF_8)
+        val parsed = try {
+            DefaultBridgeJson.parseToJsonElement(payloadText) as? JsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return HpmLinkVerifyResult.Rejected(
+            errorCode = ERROR_CODE_TAMPER,
+            reason = "Envelope payload is not a valid JSON object.",
+        )
+
+        val actualExecutionId = (parsed["execution_id"] as? JsonPrimitive)
+            ?.takeIf { it.isString }?.content?.trim().orEmpty()
+        val actualDigest = (parsed["approval_digest"] as? JsonPrimitive)
+            ?.takeIf { it.isString }?.content?.trim().orEmpty()
+        if (actualExecutionId.isEmpty() || actualDigest.isEmpty()) {
+            return HpmLinkVerifyResult.Rejected(
+                errorCode = ERROR_CODE_TAMPER,
+                reason = "Envelope payload missing required execution_id or approval_digest.",
+            )
+        }
+
+        val cleanActual = actualDigest.removePrefix("0x").removePrefix("0X").lowercase()
         val cleanExpected = expectedDigestHex.trim().removePrefix("0x").removePrefix("0X").lowercase()
-        if (cleanExpected.isNotEmpty() && !payloadText.lowercase().contains(cleanExpected)) {
+        val digestMatches = cleanExpected.isEmpty() ||
+            cleanActual == cleanExpected ||
+            (cleanExpected.length == 6 && cleanActual.endsWith(cleanExpected))
+        if (!digestMatches) {
             return HpmLinkVerifyResult.Rejected(
                 errorCode = ERROR_CODE_TAMPER,
                 reason = "Independent approval_digest check failed.",
             )
         }
-        val fp6 = cleanExpected.takeLast(6).ifEmpty { "39b4f2" }
+        val fp6 = cleanActual.takeLast(6)
         return HpmLinkVerifyResult.Verified(
-            executionId = "exec_8a12",
-            approvalDigestHex = if (cleanExpected.isNotEmpty()) "0x$cleanExpected" else "0x39b4f2",
+            executionId = actualExecutionId,
+            approvalDigestHex = "0x$cleanActual",
             digestFingerprint6 = fp6,
             payloadJson = payloadText,
         )

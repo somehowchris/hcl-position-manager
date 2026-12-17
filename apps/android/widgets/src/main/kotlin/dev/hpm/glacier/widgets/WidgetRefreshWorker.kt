@@ -16,8 +16,12 @@ import java.util.concurrent.TimeUnit
 
 /**
  * WorkManager worker refreshing all three Jetpack Glance widgets strictly within the
- * `SPEC-17 §3.2` battery/session budget (`>= 15 min` periodic, constrained to connected network,
- * `60 s` debounce gate) and enforcing the `2 min` auto-rehide privacy timer.
+ * `SPEC-17 §3.2` battery/session budget (`>= 15 min` periodic, `60 s` debounce gate)
+ * and enforcing the `2 min` auto-rehide privacy timer.
+ *
+ * **`P2-14` Honest staleness guarantee:** `WidgetRefreshWorker` NEVER fabricates a fresh
+ * `updatedAtUnixMs` / `staleAfterUnixMs` / `"as of now"` timestamp without real backend data.
+ * It preserves the real data observation timestamp so aged snapshots display honest staleness.
  */
 class WidgetRefreshWorker(
     appContext: Context,
@@ -34,12 +38,11 @@ class WidgetRefreshWorker(
             }
             return Result.success()
         }
+
+        // Preserve real observation timestamp & staleAfterUnixMs — NEVER overwrite with nowMs (P2-14)!
         val current = WidgetSnapshotStore.read(applicationContext, nowMs)
-        val refreshed = current.copy(
-            updatedAtUnixMs = nowMs,
-            staleAfterUnixMs = nowMs + GlacierWidgetSnapshot.DEFAULT_STALE_WINDOW_MS,
-            asOfLabel = "as of now",
-        )
+        val honestLabel = current.honestFreshnessLabel(nowMs)
+        val refreshed = current.copy(asOfLabel = honestLabel)
         val shouldPush = WidgetSnapshotStore.write(
             context = applicationContext,
             snapshot = refreshed,
@@ -76,6 +79,7 @@ class WidgetRefreshWorker(
 
         fun enqueueImmediate(context: Context) {
             val request = OneTimeWorkRequestBuilder<WidgetRefreshWorker>()
+                .setInputData(workDataOf(KEY_FORCE_IMMEDIATE to true))
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
                 IMMEDIATE_WORK_NAME,

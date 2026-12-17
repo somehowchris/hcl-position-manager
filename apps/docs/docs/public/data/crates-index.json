@@ -149,12 +149,12 @@
         "apply_reconciliation_outcome",
         "block_keyword_completions",
         "build_a11y_id",
+        "canonical_approval_digest_tail",
         "classify_live_activity_horizon",
         "compute_rearm_threshold_bps",
         "contains_currency_amount",
         "contains_evm_address",
-        "critical_unhandled_realert_schedule",
-        "default_snooze_secs"
+        "critical_unhandled_realert_schedule"
       ],
       "key_structs": [
         "AmountFormatSpec",
@@ -167,15 +167,15 @@
         "CoSignerBrief",
         "DirtySlices",
         "DispatchOutput",
-        "FleetRowView",
-        "FleetSlice"
+        "ExportAuthInput",
+        "ExportAuthorization"
       ],
       "name": "hpm-app-core",
       "public_api_counts": {
-        "consts": 75,
-        "enums": 66,
-        "functions": 40,
-        "structs": 80,
+        "consts": 78,
+        "enums": 70,
+        "functions": 46,
+        "structs": 91,
         "traits": 0,
         "type_aliases": 2
       },

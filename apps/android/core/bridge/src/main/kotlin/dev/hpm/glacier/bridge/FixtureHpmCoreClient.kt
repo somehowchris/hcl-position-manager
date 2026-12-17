@@ -2,27 +2,36 @@ package dev.hpm.glacier.bridge
 
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.nio.charset.StandardCharsets
 
 /**
- * Deterministic in-memory [HpmCoreClient] backed by realistic Glacier Ledger fixture data
- * for Compose `@Preview`s, JVM unit tests, and `HPM_TEST_FIXTURE_MODE=1` CI snapshots.
+ * Deterministic in-memory [HpmCoreClient] used for Compose `@Preview`s, JVM unit tests,
+ * `HPM_TEST_FIXTURE_MODE=1`, and offline/stub builds when `hpm-app-ffi.aar` is not staged.
  *
- * Strictly uses synthetic truncated placeholder addresses (`0x7c4e…b4f2`, `0x1111…2222`,
- * zero 40-hex held-out benchmark addresses per `ADR-010`) and zero monetary floats.
+ * Security & correctness invariants:
+ * - Zero `allowInteractiveDemoSigning`: [OperatingMode.DEMO_LOCKED], [OperatingMode.OFFLINE_UNCONFIGURED],
+ *   and [OperatingMode.WATCH_ONLY] permanently lock signing, export, and QR reveal (`P0-01`).
+ * - Strictly two-phase durable journal (`InitiateSigningHandoff` emits ONLY `PersistSigningIntent`;
+ *   launch/QR unlock strictly on `SigningIntentPersisted`, `P0-05`).
+ * - Strictly synthetic placeholder addresses (`0x1111…`, `0x2222…`, `0x3333…` — zero held-out
+ *   benchmark addresses per `ADR-010`) and zero monetary floats.
  */
 class FixtureHpmCoreClient(
     private val config: TestHarnessConfig = TestHarnessConfig(),
     private val journalStore: SigningIntentJournalStore = InMemorySigningIntentStore(),
-    private val allowInteractiveDemoSigning: Boolean = true,
     private val json: Json = DefaultBridgeJson,
 ) : HpmCoreClient {
 
     override val backendKind: String = "fixture-deterministic"
 
     private val lock = Any()
-    private var current: ViewModelSnapshot = buildInitialSnapshot(config, journalStore, allowInteractiveDemoSigning)
+    private var current: ViewModelSnapshot = buildInitialSnapshot(config)
     private var intentSeq: Long = 1L
+    private var requestSeq: Long = 1L
+    private var activeSimRequestSeq: Long? = null
+    private var activeHistoryRequestSeq: Long? = null
 
     override fun snapshot(): ViewModelSnapshot = synchronized(lock) { current }
 
@@ -41,38 +50,211 @@ class FixtureHpmCoreClient(
             is AppCommand.SetOnboardingStage -> {
                 revs = revs.copy(shellRev = revs.shellRev + 1L)
                 effects += AppEffect.TriggerHaptic("tick")
-                val nextConn = if (command.stage == OnboardingStage.DEMO_PORTFOLIO ||
-                    command.stage == OnboardingStage.PAIRED_READY
-                ) {
-                    ConnectivityState.ONLINE
+                prev.copy(shell = prev.shell.copy(onboardingStage = command.stage))
+            }
+
+            is AppCommand.ConnectLiveBackend -> {
+                val url = command.apiBaseUrl.trim().trimEnd('/')
+                if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                    revs = revs.copy(shellRev = revs.shellRev + 1L)
+                    effects += AppEffect.ToastNotice("Enter a valid http:// or https:// self-hosted hpm serve URL.")
+                    prev.copy(
+                        shell = prev.shell.copy(
+                            statusBanner = "Invalid backend URL — expected http:// or https://.",
+                        ),
+                    )
                 } else {
-                    prev.shell.connectivity
+                    val seq = requestSeq++
+                    revs = revs.copy(shellRev = revs.shellRev + 1L, reviewRev = revs.reviewRev + 1L)
+                    val nextShell = prev.shell.copy(
+                        operatingMode = OperatingMode.LIVE,
+                        onboardingStage = OnboardingStage.PAIRED_READY,
+                        connectivity = ConnectivityState.ONLINE,
+                        apiBaseUrl = url,
+                        backendEndpointLabel = url,
+                        fixtureMode = false,
+                        statusBanner = null,
+                    )
+                    effects += AppEffect.RefreshPortfolioSnapshot(requestSeq = seq)
+                    effects += AppEffect.ResyncSseStream(lastEventId = prev.shell.lastEventId)
+                    prev.copy(
+                        shell = nextShell,
+                        review = recomputeReviewAuth(prev.review, nextShell, prev.handoff),
+                    )
                 }
+            }
+
+            is AppCommand.DisconnectBackend -> {
+                revs = revs.copy(shellRev = revs.shellRev + 1L, reviewRev = revs.reviewRev + 1L)
+                val nextShell = prev.shell.copy(
+                    operatingMode = OperatingMode.OFFLINE_UNCONFIGURED,
+                    connectivity = ConnectivityState.OFFLINE_503,
+                    apiBaseUrl = null,
+                    backendEndpointLabel = "Not connected",
+                    statusBanner = command.reason.ifBlank { "Backend disconnected — signing locked." },
+                )
                 prev.copy(
-                    shell = prev.shell.copy(
-                        onboardingStage = command.stage,
-                        connectivity = nextConn,
+                    shell = nextShell,
+                    review = recomputeReviewAuth(prev.review, nextShell, prev.handoff),
+                )
+            }
+
+            AppCommand.EnterDemoMode -> {
+                val demoSnap = buildDemoSnapshot(
+                    config = config.copy(fixtureMode = true),
+                    nowMs = prev.shell.nowUnixMs,
+                )
+                revs = SliceRevisions(
+                    reviewRev = revs.reviewRev + 1L,
+                    railMapRev = revs.railMapRev + 1L,
+                    strataRev = revs.strataRev + 1L,
+                    fleetRev = revs.fleetRev + 1L,
+                    historyRev = revs.historyRev + 1L,
+                    scoreRev = revs.scoreRev + 1L,
+                    sentinelRev = revs.sentinelRev + 1L,
+                    sagaRev = revs.sagaRev + 1L,
+                    handoffRev = revs.handoffRev + 1L,
+                    shellRev = revs.shellRev + 1L,
+                )
+                effects += AppEffect.TriggerHaptic("tick")
+                demoSnap.copy(
+                    handoff = demoSnap.handoff.copy(
+                        activeIntent = prev.handoff.activeIntent,
+                        journalHistory = prev.handoff.journalHistory,
+                        pendingRecoveryCount = prev.handoff.pendingRecoveryCount,
                     ),
                 )
             }
 
-            is AppCommand.SetWatchOnlyAddress -> {
-                revs = revs.copy(shellRev = revs.shellRev + 1L, historyRev = revs.historyRev + 1L)
-                val cleaned = command.address.trim()
-                val display = if (cleaned.length > 14 && cleaned.startsWith("0x", ignoreCase = true)) {
-                    "${cleaned.take(6)}\u2026${cleaned.takeLast(4)}"
-                } else {
-                    cleaned.ifEmpty { prev.history.addressDisplay }
-                }
-                effects += AppEffect.ToastNotice("Watching $display (read-only via eRPC).")
-                prev.copy(
-                    shell = prev.shell.copy(
-                        onboardingStage = OnboardingStage.DEMO_PORTFOLIO,
-                        watchOnlyAddress = display,
-                        activeRoute = AppRoute.FLEET,
-                    ),
-                    history = prev.history.copy(addressDisplay = display),
+            AppCommand.ExitDemoMode -> {
+                val clean = buildUnconfiguredSnapshot(config.copy(fixtureMode = false), prev.shell.nowUnixMs)
+                revs = SliceRevisions(
+                    reviewRev = revs.reviewRev + 1L,
+                    railMapRev = revs.railMapRev + 1L,
+                    strataRev = revs.strataRev + 1L,
+                    fleetRev = revs.fleetRev + 1L,
+                    historyRev = revs.historyRev + 1L,
+                    scoreRev = revs.scoreRev + 1L,
+                    sentinelRev = revs.sentinelRev + 1L,
+                    sagaRev = revs.sagaRev + 1L,
+                    handoffRev = revs.handoffRev + 1L,
+                    shellRev = revs.shellRev + 1L,
                 )
+                clean.copy(
+                    handoff = clean.handoff.copy(
+                        activeIntent = prev.handoff.activeIntent,
+                        journalHistory = prev.handoff.journalHistory,
+                        pendingRecoveryCount = prev.handoff.pendingRecoveryCount,
+                    ),
+                )
+            }
+
+            is AppCommand.HydrateLiveSnapshot -> {
+                val p = command.payload
+                revs = revs.copy(
+                    shellRev = revs.shellRev + 1L,
+                    fleetRev = revs.fleetRev + 1L,
+                    reviewRev = revs.reviewRev + 1L,
+                )
+                val nextRows = p.fleetRows.map { r ->
+                    FleetPositionRow(
+                        positionId = r.id,
+                        label = r.label,
+                        protocol = r.protocol,
+                        chainLabel = r.chain,
+                        holderShort = "",
+                        realizableDisplay = formatMicroUsdc(r.iceRealizableRaw),
+                        realizableMinor = r.iceRealizableRaw,
+                        markDisplay = formatMicroUsdc(r.firnMarkRaw),
+                        delta24hDisplay = formatSignedMicroUsdc(r.delta24hRaw),
+                        exitGapBps = r.exitGapBps,
+                        healthFactorBps = r.healthFactorBps,
+                        glyphId = if (r.needsAttention) "hpm.status.caution" else "hpm.status.succeeded",
+                        needsAttentionReason = r.attentionReason,
+                    )
+                }
+                val totalMark = p.fleetRows.sumOf { it.firnMarkRaw }
+                val totalReal = p.fleetRows.sumOf { it.iceRealizableRaw }
+                val totalDelta = p.fleetRows.sumOf { it.delta24hRaw }
+                val weightedGap = if (totalMark > 0L) {
+                    (((totalMark - totalReal).coerceAtLeast(0L) * 10_000L) / totalMark).toInt()
+                } else {
+                    0
+                }
+                val nextShell = prev.shell.copy(
+                    nowUnixMs = p.serverNowUnixMs,
+                    connectivity = ConnectivityState.ONLINE,
+                    snapshotPin = SnapshotPinInfo(
+                        chainLabel = p.chainLabel,
+                        blockNumber = p.blockNumber,
+                        blockHashShort = EvmFormatValidator.abbreviateHex(p.blockHash),
+                        ageSeconds = 0L,
+                        isRefreshing = false,
+                    ),
+                )
+                val nextFleet = prev.fleet.copy(
+                    totalPositions = nextRows.size,
+                    netRealizableDisplay = formatMicroUsdc(totalReal),
+                    accountingMarkDisplay = formatMicroUsdc(totalMark),
+                    delta24hDisplay = formatSignedMicroUsdc(totalDelta),
+                    weightedExitGapBps = weightedGap,
+                    minHealthFactorBps = nextRows.mapNotNull { it.healthFactorBps }.minOrNull(),
+                    rows = nextRows,
+                )
+                effects += AppEffect.PushWidgetSnapshot
+                prev.copy(
+                    shell = nextShell,
+                    fleet = nextFleet,
+                    review = recomputeReviewAuth(prev.review, nextShell, prev.handoff),
+                )
+            }
+
+            is AppCommand.SetWatchOnlyAddress -> {
+                val cleaned = command.address.trim()
+                if (!EvmFormatValidator.isValidAddress(cleaned)) {
+                    revs = revs.copy(shellRev = revs.shellRev + 1L)
+                    effects += AppEffect.ToastNotice("Enter a valid 0x + 40-hex EVM address.")
+                    prev.copy(
+                        shell = prev.shell.copy(
+                            statusBanner = "Invalid EVM address — expected 0x followed by 40 hex characters.",
+                        ),
+                    )
+                } else {
+                    val seq = requestSeq++
+                    activeHistoryRequestSeq = seq
+                    revs = revs.copy(
+                        shellRev = revs.shellRev + 1L,
+                        historyRev = revs.historyRev + 1L,
+                        reviewRev = revs.reviewRev + 1L,
+                    )
+                    val display = EvmFormatValidator.abbreviateHex(cleaned)
+                    val nextShell = prev.shell.copy(
+                        operatingMode = OperatingMode.WATCH_ONLY,
+                        onboardingStage = OnboardingStage.WATCH_ONLY_ADDRESS,
+                        watchOnlyAddress = cleaned,
+                        activeRoute = AppRoute.HISTORY,
+                        backendEndpointLabel = "Watch-only (read-only)",
+                        statusBanner = null,
+                    )
+                    effects += AppEffect.FetchHistoryAnalytics(
+                        requestSeq = seq,
+                        address = cleaned,
+                        windowDays = 90,
+                    )
+                    effects += AppEffect.ToastNotice("Watching $display (read-only; signing locked).")
+                    prev.copy(
+                        shell = nextShell,
+                        history = prev.history.copy(
+                            addressDisplay = cleaned,
+                            completedAddress = null,
+                            queryStatus = HistoryQueryStatus.Loading,
+                            isFixtureData = false,
+                            points = emptyList(),
+                            exportReady = false,
+                        ),
+                        review = recomputeReviewAuth(prev.review, nextShell, prev.handoff),
+                    )
+                }
             }
 
             is AppCommand.SetTheme -> {
@@ -110,33 +292,75 @@ class FixtureHpmCoreClient(
             is AppCommand.SetConnectivity -> {
                 revs = revs.copy(shellRev = revs.shellRev + 1L, reviewRev = revs.reviewRev + 1L)
                 val newShell = prev.shell.copy(connectivity = command.connectivity)
-                val nextReview = recomputeReviewGate(prev.review, newShell)
-                prev.copy(shell = newShell, review = nextReview)
+                prev.copy(
+                    shell = newShell,
+                    review = recomputeReviewAuth(prev.review, newShell, prev.handoff),
+                )
+            }
+
+            AppCommand.ClearStatusBanner -> {
+                revs = revs.copy(shellRev = revs.shellRev + 1L)
+                prev.copy(shell = prev.shell.copy(statusBanner = null))
+            }
+
+            is AppCommand.SyncClock -> {
+                revs = revs.copy(shellRev = revs.shellRev + 1L, reviewRev = revs.reviewRev + 1L)
+                val nextShell = prev.shell.copy(
+                    nowUnixMs = command.serverNowUnixMs,
+                    clockAnchorServerMs = command.serverNowUnixMs,
+                    clockAnchorMonotonicMs = command.monotonicElapsedMs,
+                )
+                prev.copy(
+                    shell = nextShell,
+                    review = recomputeReviewAuth(prev.review, nextShell, prev.handoff),
+                )
             }
 
             is AppCommand.Tick -> {
                 if (config.frozenClockMs != null) {
                     return@synchronized DispatchResult(prev.revision, prev.sliceRevs, emptyList())
                 }
-                val elapsedSecs = ((command.nowUnixMs - prev.shell.nowUnixMs).coerceAtLeast(0L)) / 1000L
-                val nextRem = (prev.review.certificateRemainingSeconds - elapsedSecs).coerceAtLeast(0L)
-                val nextPinAge = prev.shell.snapshotPin.ageSeconds + elapsedSecs
+                val elapsedSecs = ((command.nowUnixMs - prev.shell.nowUnixMs).coerceAtLeast(0L)) / 1_000L
+                val nextRem = if (prev.review.hasActiveTtl) {
+                    (prev.review.certificateRemainingSeconds - elapsedSecs).coerceAtLeast(0L)
+                } else {
+                    prev.review.certificateRemainingSeconds
+                }
+                val nextPinAge = if (prev.shell.snapshotPin.blockNumber > 0L) {
+                    prev.shell.snapshotPin.ageSeconds + elapsedSecs
+                } else {
+                    prev.shell.snapshotPin.ageSeconds
+                }
                 val nextShell = prev.shell.copy(
                     nowUnixMs = command.nowUnixMs,
                     snapshotPin = prev.shell.snapshotPin.copy(ageSeconds = nextPinAge),
                 )
                 val prevBand = SignGateEvaluator.ttlBandFor(prev.review.certificateRemainingSeconds)
                 val nextBand = SignGateEvaluator.ttlBandFor(nextRem)
-                if (prevBand == TtlBand.REST && nextBand == TtlBand.CAUTION) {
+                if (prev.review.hasActiveTtl && prevBand == TtlBand.REST && nextBand == TtlBand.CAUTION) {
                     effects += AppEffect.TriggerHaptic("sentinel_warning")
                 }
-                val updatedReview = recomputeReviewGate(
+                val updatedReview = recomputeReviewAuth(
                     prev.review.copy(certificateRemainingSeconds = nextRem),
                     nextShell,
+                    prev.handoff,
                 )
+                // Evaluate alert silence & policy pause expiry + heartbeat status
+                val hbStatus = prev.sentinel.pipelineHeartbeat.evaluate(command.nowUnixMs)
+                val updatedAlerts = prev.sentinel.alerts.map { a ->
+                    val expiredPause = a.pausedUntilUnixMs != null && command.nowUnixMs >= a.pausedUntilUnixMs
+                    val expiredSilence = a.silencedUntilUnixMs != null && command.nowUnixMs >= a.silencedUntilUnixMs
+                    a.copy(
+                        policyPaused = if (expiredPause) false else a.policyPaused,
+                        pauseState = if (expiredPause) PolicyPauseState.Active else a.pauseState,
+                        pausedUntilUnixMs = if (expiredPause) null else a.pausedUntilUnixMs,
+                        silencedUntilUnixMs = if (expiredSilence) null else a.silencedUntilUnixMs,
+                        silencedLabel = if (expiredSilence) null else a.silencedLabel,
+                    )
+                }
                 prev.handoff.activeIntent?.let { intent ->
                     if (intent.status == SigningIntentStatus.HANDED_OFF_TO_EXTERNAL_WALLET) {
-                        val intentRem = ((intent.expiresAtUnixMs - command.nowUnixMs).coerceAtLeast(0L)) / 1000L
+                        val intentRem = ((intent.expiresAtUnixMs - command.nowUnixMs).coerceAtLeast(0L)) / 1_000L
                         effects += AppEffect.UpdateLiveSigningChip(
                             intent = intent,
                             remainingSeconds = intentRem,
@@ -144,44 +368,211 @@ class FixtureHpmCoreClient(
                         )
                     }
                 }
-                revs = revs.copy(reviewRev = revs.reviewRev + 1L)
-                prev.copy(shell = nextShell, review = updatedReview)
+                revs = revs.copy(reviewRev = revs.reviewRev + 1L, sentinelRev = revs.sentinelRev + 1L)
+                prev.copy(
+                    shell = nextShell,
+                    review = updatedReview,
+                    sentinel = prev.sentinel.copy(
+                        alerts = updatedAlerts,
+                        heartbeatStatus = hbStatus,
+                    ),
+                )
             }
 
             AppCommand.RefreshSnapshot -> {
-                revs = revs.copy(shellRev = revs.shellRev + 1L, reviewRev = revs.reviewRev + 1L)
-                val nextPin = prev.shell.snapshotPin.copy(
-                    blockNumber = prev.shell.snapshotPin.blockNumber + 1L,
-                    ageSeconds = 0L,
-                    isRefreshing = false,
-                )
-                val nextShell = prev.shell.copy(snapshotPin = nextPin)
-                effects += AppEffect.PushWidgetSnapshot
-                effects += AppEffect.ToastNotice("Pinned block #${nextPin.blockNumber} verified.")
-                prev.copy(shell = nextShell, review = recomputeReviewGate(prev.review, nextShell))
+                if (prev.shell.operatingMode == OperatingMode.LIVE) {
+                    val seq = requestSeq++
+                    revs = revs.copy(shellRev = revs.shellRev + 1L)
+                    effects += AppEffect.RefreshPortfolioSnapshot(requestSeq = seq)
+                    prev.copy(
+                        shell = prev.shell.copy(
+                            snapshotPin = prev.shell.snapshotPin.copy(isRefreshing = true),
+                        ),
+                    )
+                } else {
+                    revs = revs.copy(shellRev = revs.shellRev + 1L)
+                    effects += AppEffect.ToastNotice(
+                        prev.shell.operatingMode.lockReason ?: "Connect local hpm serve to refresh live state.",
+                    )
+                    prev
+                }
             }
 
             AppCommand.SimulateReview -> {
-                revs = revs.copy(reviewRev = revs.reviewRev + 1L, shellRev = revs.shellRev + 1L)
-                val refreshedPin = prev.shell.snapshotPin.copy(ageSeconds = 2L, isRefreshing = false)
-                val nextShell = prev.shell.copy(snapshotPin = refreshedPin)
-                val cleanReview = prev.review.copy(
-                    verdictKind = VerdictKind.CLEAN,
-                    verdictHeadline = "Ready to export.",
-                    verdictSummary = "Net 49,980.32 USDC realizable after 0.82 USDC gas; 34 bps exit spread (Solo unwind).",
-                    hazard = null,
-                    hazardPreviewInjected = false,
-                    cautionReasons = emptyList(),
+                if (prev.shell.operatingMode != OperatingMode.LIVE) {
+                    revs = revs.copy(shellRev = revs.shellRev + 1L)
+                    effects += AppEffect.ToastNotice(
+                        prev.shell.operatingMode.lockReason ?: "Connect local hpm serve to simulate live strategies.",
+                    )
+                    prev
+                } else {
+                    activeSimRequestSeq?.let { effects += AppEffect.CancelRequest(it) }
+                    val seq = requestSeq++
+                    activeSimRequestSeq = seq
+                    revs = revs.copy(reviewRev = revs.reviewRev + 1L)
+                    val sourceHash = Blake3.hashHex(prev.score.sourceHcl)
+                    effects += AppEffect.SimulateStrategy(
+                        requestSeq = seq,
+                        filePath = prev.score.fileRelPath,
+                        sourceBlake3Hex = sourceHash,
+                        hclSource = prev.score.sourceHcl,
+                    )
+                    val pendingReview = prev.review.copy(
+                        signGate = SignGateState.SimulationPending("review_sim"),
+                        certificateSealed = false,
+                        hasActiveTtl = false,
+                        unsignedExecution = null,
+                        exportAuthorization = ExportAuthorization(
+                            canExportUnsignedJson = false,
+                            canLaunchWallet = false,
+                            canDisplayQr = false,
+                            lockReason = "Local REVM simulation in progress.",
+                        ),
+                    )
+                    prev.copy(review = pendingReview)
+                }
+            }
+
+            is AppCommand.SimulationCompleted -> {
+                val p = command.payload
+                if (activeSimRequestSeq != null && p.requestSeq < activeSimRequestSeq!!) {
+                    return@synchronized DispatchResult(prev.revision, prev.sliceRevs, emptyList())
+                }
+                activeSimRequestSeq = null
+                revs = revs.copy(reviewRev = revs.reviewRev + 1L, handoffRev = revs.handoffRev + 1L, shellRev = revs.shellRev + 1L)
+                val cert = p.certificate
+                val exec = cert?.unsignedExecution
+                val blockingHazard = p.hazards.firstOrNull()
+                val remainingSecs = cert?.let {
+                    ((it.expiresAtUnixMs - prev.shell.nowUnixMs).coerceAtLeast(0L) + 999L) / 1_000L
+                } ?: 0L
+                val nextShell = if (cert != null) {
+                    prev.shell.copy(
+                        snapshotPin = SnapshotPinInfo(
+                            chainLabel = chainLabelForId(cert.chainId),
+                            blockNumber = cert.blockNumber,
+                            blockHashShort = EvmFormatValidator.abbreviateHex(cert.blockHash),
+                            ageSeconds = ((prev.shell.nowUnixMs - cert.blockObservedAtUnixMs).coerceAtLeast(0L)) / 1_000L,
+                            isRefreshing = false,
+                        ),
+                    )
+                } else {
+                    prev.shell
+                }
+                val firnDisplay = formatMicroUsdc(p.firnMarkRaw)
+                val iceDisplay = formatMicroUsdc(p.iceRealizableRaw)
+                val gapAmountDisplay = formatMicroUsdc((p.firnMarkRaw - p.iceRealizableRaw).coerceAtLeast(0L))
+                val nextTx = if (exec != null) {
+                    UnsignedTxPreview(
+                        chainId = exec.chainId,
+                        chainLabel = chainLabelForId(exec.chainId),
+                        fromDisplay = EvmFormatValidator.abbreviateHex(exec.submitter),
+                        toDisplay = EvmFormatValidator.abbreviateHex(exec.to),
+                        nonce = exec.nonce,
+                        valueDisplay = exec.valueDisplay,
+                        maxFeeDisplay = formatMicroUsdc(p.gasCostRaw),
+                        gasLimit = exec.gasCeiling,
+                        methodLabel = exec.methodLabel,
+                        signingHashShort = exec.safeTxHash ?: EvmFormatValidator.abbreviateHex(exec.calldataKeccak),
+                        safeTxHash = exec.safeTxHash,
+                        approvalDigestHex = exec.approvalDigest,
+                        digestFingerprint6 = exec.approvalDigest.removePrefix("0x").lowercase().takeLast(6),
+                        isSafeBatch = exec.safeTxHash != null,
+                        unsignedJsonSnippet = exec.unsignedPayloadJson,
+                    )
+                } else {
+                    prev.review.unsignedTx.copy(unsignedJsonSnippet = "")
+                }
+                val nextWalletVer = exec?.deriveWalletVerification(prev.handoff.selectedTransport)
+                val nextJoint = p.jointRealizableRaw?.let { jointRaw ->
+                    val jGap = (p.firnMarkRaw - jointRaw).coerceAtLeast(0L)
+                    val jGapBps = if (p.firnMarkRaw > 0L) ((jGap * 10_000L) / p.firnMarkRaw).toInt() else 0
+                    DualValuationSummary(
+                        scopeLabel = "Joint exit estimate (aggregate)",
+                        markDisplay = firnDisplay,
+                        realizableDisplay = formatMicroUsdc(jointRaw),
+                        gapBps = jGapBps,
+                        realizableRatioBps = (10_000 - jGapBps).coerceIn(0, 10_000),
+                        gapAmountDisplay = formatMicroUsdc(jGap),
+                        aggregateFrictionDisplay = formatMicroUsdc(jGap),
+                    )
+                }
+                val rawReview = prev.review.copy(
+                    verdictKind = if (blockingHazard != null) VerdictKind.HAZARD else VerdictKind.CLEAN,
+                    verdictHeadline = if (blockingHazard != null) "Do not sign." else "Ready to export.",
+                    verdictSummary = if (blockingHazard != null) {
+                        blockingHazard.explanation
+                    } else {
+                        "Net $iceDisplay realizable; ${p.gapBps} bps exit gap."
+                    },
+                    hazard = blockingHazard,
+                    hazardPreviewInjected = blockingHazard != null,
+                    executionId = exec?.executionId ?: cert?.executionId.orEmpty(),
+                    planIdShort = exec?.planId?.let(EvmFormatValidator::abbreviateHex) ?: prev.review.planIdShort,
                     sealEpoch = prev.review.sealEpoch + 1,
-                    certificateRemainingSeconds = 120L,
-                    certificateTotalSeconds = 120L,
-                    certificateSealed = true,
+                    certificateTotalSeconds = remainingSecs.coerceAtLeast(120L),
+                    certificateRemainingSeconds = remainingSecs,
+                    certificateSealed = cert != null && blockingHazard == null,
+                    hasActiveTtl = cert != null && blockingHazard == null,
+                    sourceStale = false,
+                    soloValuation = DualValuationSummary(
+                        scopeLabel = "Solo Exit",
+                        markDisplay = firnDisplay,
+                        realizableDisplay = iceDisplay,
+                        gapBps = p.gapBps,
+                        realizableRatioBps = (10_000 - p.gapBps).coerceIn(0, 10_000),
+                        gapAmountDisplay = gapAmountDisplay,
+                    ),
+                    jointValuation = nextJoint,
+                    guardChecks = p.guardChecks.ifEmpty { prev.review.guardChecks },
+                    unsignedTx = nextTx,
+                    unsignedExecution = exec,
+                    walletVerification = nextWalletVer,
+                    typedDigestInput = "",
+                    digestCheckMessage = null,
                 )
-                effects += AppEffect.TriggerHaptic("approval_sealed")
-                prev.copy(shell = nextShell, review = recomputeReviewGate(cleanReview, nextShell))
+                val nextHandoff = prev.handoff.copy(
+                    planId = exec?.planId ?: prev.handoff.planId,
+                    approvalDigest = exec?.approvalDigest ?: cert?.approvalDigest,
+                    walletVerification = nextWalletVer,
+                )
+                val finalReview = recomputeReviewAuth(rawReview, nextShell, nextHandoff)
+                effects += AppEffect.TriggerHaptic(if (blockingHazard != null) "urgent_threat" else "approval_sealed")
+                prev.copy(shell = nextShell, review = finalReview, handoff = nextHandoff)
+            }
+
+            is AppCommand.SimulationFailed -> {
+                if (activeSimRequestSeq != null && command.requestSeq < activeSimRequestSeq!!) {
+                    return@synchronized DispatchResult(prev.revision, prev.sliceRevs, emptyList())
+                }
+                activeSimRequestSeq = null
+                revs = revs.copy(reviewRev = revs.reviewRev + 1L, shellRev = revs.shellRev + 1L)
+                val failedReview = prev.review.copy(
+                    verdictKind = VerdictKind.CAUTION,
+                    verdictHeadline = "Simulation failed.",
+                    verdictSummary = command.detail,
+                    signGate = SignGateState.MissingCertificate(demoMode = false, detail = command.detail),
+                    exportAuthorization = ExportAuthorization(
+                        canExportUnsignedJson = false,
+                        canLaunchWallet = false,
+                        canDisplayQr = false,
+                        lockReason = command.detail,
+                    ),
+                    certificateSealed = false,
+                    hasActiveTtl = false,
+                    unsignedExecution = null,
+                )
+                prev.copy(
+                    review = failedReview,
+                    shell = prev.shell.copy(statusBanner = command.detail),
+                )
             }
 
             AppCommand.ToggleHazardPreview -> {
+                if (prev.shell.operatingMode != OperatingMode.DEMO_LOCKED) {
+                    effects += AppEffect.ToastNotice("Hazard preview toggle is only available in offline demo mode.")
+                    return@synchronized DispatchResult(prev.revision, prev.sliceRevs, effects)
+                }
                 revs = revs.copy(reviewRev = revs.reviewRev + 1L)
                 val enableHazard = !prev.review.hazardPreviewInjected
                 val nextReview = if (enableHazard) {
@@ -192,24 +583,26 @@ class FixtureHpmCoreClient(
                         verdictSummary = "Post-condition guard detected a recipient redirect draining realizable exit value.",
                         hazardPreviewInjected = true,
                         hazard = SAMPLE_HAZARD,
+                        hasActiveTtl = false,
                     )
                 } else {
                     effects += AppEffect.TriggerHaptic("tick")
                     prev.review.copy(
                         verdictKind = VerdictKind.CLEAN,
-                        verdictHeadline = "Ready to export.",
-                        verdictSummary = "Net 49,980.32 USDC realizable after 0.82 USDC gas; 34 bps exit spread (Solo unwind).",
+                        verdictHeadline = "Demo preview \u2014 export locked.",
+                        verdictSummary = "Net 42,630.50 USDC realizable after 175.50 USDC friction; 41 bps Solo unwind (Joint 27 bps).",
                         hazardPreviewInjected = false,
                         hazard = null,
+                        hasActiveTtl = false,
                         sealEpoch = prev.review.sealEpoch + 1,
                     )
                 }
-                prev.copy(review = recomputeReviewGate(nextReview, prev.shell))
+                prev.copy(review = recomputeReviewAuth(nextReview, prev.shell, prev.handoff))
             }
 
             is AppCommand.UpdateDigestInput -> {
                 revs = revs.copy(reviewRev = revs.reviewRev + 1L)
-                val clean = command.typedHex.trim().removePrefix("0x").lowercase().take(6)
+                val clean = command.typedHex.trim().removePrefix("0x").removePrefix("0X").lowercase().take(6)
                 val expected = prev.review.unsignedTx.digestFingerprint6.lowercase()
                 val msg = when {
                     clean.isEmpty() -> null
@@ -218,14 +611,13 @@ class FixtureHpmCoreClient(
                         effects += AppEffect.TriggerHaptic("confirm")
                         "Digest $expected verified."
                     }
-                    else -> "Digest mismatch — verify against certified plan."
+                    else -> "Digest mismatch \u2014 verify against certified plan."
                 }
-                prev.copy(
-                    review = prev.review.copy(
-                        typedDigestInput = clean,
-                        digestCheckMessage = msg,
-                    ),
+                val updatedReview = prev.review.copy(
+                    typedDigestInput = clean,
+                    digestCheckMessage = msg,
                 )
+                prev.copy(review = recomputeReviewAuth(updatedReview, prev.shell, prev.handoff))
             }
 
             is AppCommand.SelectRailStep -> {
@@ -240,6 +632,11 @@ class FixtureHpmCoreClient(
                     if (node.positionId == command.positionId) node.copy(expanded = !node.expanded) else node
                 }
                 prev.copy(strata = prev.strata.copy(nodes = nextNodes))
+            }
+
+            is AppCommand.SelectStrataNode -> {
+                revs = revs.copy(strataRev = revs.strataRev + 1L)
+                prev.copy(strata = prev.strata.copy(selectedNodeId = command.positionId))
             }
 
             is AppCommand.UpdateFleetFilter -> {
@@ -270,9 +667,112 @@ class FixtureHpmCoreClient(
             }
 
             is AppCommand.QueryHistoryAddress -> {
+                val cleaned = command.address.trim()
+                if (!EvmFormatValidator.isValidAddress(cleaned)) {
+                    revs = revs.copy(historyRev = revs.historyRev + 1L)
+                    prev.copy(
+                        history = prev.history.copy(
+                            queryStatus = HistoryQueryStatus.Error("Invalid EVM address \u2014 expected 0x + 40 hex characters."),
+                            exportReady = false,
+                        ),
+                    )
+                } else {
+                    activeHistoryRequestSeq?.let { effects += AppEffect.CancelRequest(it) }
+                    val seq = requestSeq++
+                    activeHistoryRequestSeq = seq
+                    revs = revs.copy(historyRev = revs.historyRev + 1L)
+                    effects += AppEffect.FetchHistoryAnalytics(
+                        requestSeq = seq,
+                        address = cleaned,
+                        windowDays = command.windowDays,
+                    )
+                    prev.copy(
+                        history = prev.history.copy(
+                            addressDisplay = cleaned,
+                            completedAddress = null,
+                            queryStatus = HistoryQueryStatus.Loading,
+                            isFixtureData = false,
+                            points = emptyList(),
+                            selectedPointIndex = 0,
+                            exportReady = false,
+                        ),
+                    )
+                }
+            }
+
+            is AppCommand.HistoryQueryCompleted -> {
+                val p = command.payload
+                if (activeHistoryRequestSeq != null && p.requestSeq < activeHistoryRequestSeq!!) {
+                    return@synchronized DispatchResult(prev.revision, prev.sliceRevs, emptyList())
+                }
+                activeHistoryRequestSeq = null
                 revs = revs.copy(historyRev = revs.historyRev + 1L)
-                val label = command.address.trim().ifEmpty { prev.history.addressDisplay }
-                prev.copy(history = prev.history.copy(addressDisplay = label))
+                val pts = p.points.map { pt ->
+                    HistoryPoint(
+                        label = pt.dateLabel,
+                        timestampUnixMs = pt.timestampUnixMs,
+                        markMinor = pt.markRaw,
+                        realizableMinor = pt.realizableRaw,
+                        markDisplay = pt.markRaw?.let(::formatMicroUsdc) ?: "Unpriced",
+                        realizableDisplay = pt.realizableRaw?.let(::formatMicroUsdc) ?: "Unpriced",
+                        exitGapBps = pt.exitGapBps,
+                        isUnpricedGap = pt.markRaw == null || pt.realizableRaw == null,
+                    )
+                }
+                prev.copy(
+                    history = prev.history.copy(
+                        addressDisplay = p.address,
+                        completedAddress = p.address,
+                        queryStatus = HistoryQueryStatus.Loaded,
+                        isFixtureData = false,
+                        rangeLabel = "${p.windowDays}D",
+                        backfillCompleted = pts.size,
+                        backfillTotal = pts.size,
+                        backfillEtaText = "Complete \u00b7 RPC verified",
+                        twrDisplay = formatSignedBpsPercent(p.twrBps),
+                        mwrDisplay = formatSignedBpsPercent(p.mwrBps),
+                        unpricedCount = pts.count { it.isUnpricedGap },
+                        points = pts,
+                        selectedPointIndex = (pts.size - 1).coerceAtLeast(0),
+                        exportReady = pts.isNotEmpty(),
+                    ),
+                )
+            }
+
+            is AppCommand.HistoryQueryFailed -> {
+                if (activeHistoryRequestSeq != null && command.requestSeq < activeHistoryRequestSeq!!) {
+                    return@synchronized DispatchResult(prev.revision, prev.sliceRevs, emptyList())
+                }
+                activeHistoryRequestSeq = null
+                revs = revs.copy(historyRev = revs.historyRev + 1L)
+                prev.copy(
+                    history = prev.history.copy(
+                        queryStatus = HistoryQueryStatus.Error(command.detail),
+                        exportReady = false,
+                    ),
+                )
+            }
+
+            is AppCommand.EditHclBuffer -> {
+                revs = revs.copy(scoreRev = revs.scoreRev + 1L, reviewRev = revs.reviewRev + 1L)
+                val diags = analyzeHcl(command.buffer)
+                val invalidatedReview = recomputeReviewAuth(
+                    prev.review.copy(
+                        sourceStale = true,
+                        certificateSealed = false,
+                        hasActiveTtl = false,
+                        unsignedExecution = null,
+                    ),
+                    prev.shell,
+                    prev.handoff,
+                )
+                prev.copy(
+                    score = prev.score.copy(
+                        sourceHcl = command.buffer,
+                        diagnostics = diags,
+                    ),
+                    review = invalidatedReview,
+                )
             }
 
             is AppCommand.FocusScoreLine -> {
@@ -283,25 +783,89 @@ class FixtureHpmCoreClient(
                 )
             }
 
+            is AppCommand.PrepareSentinelExit -> {
+                val alert = prev.sentinel.alerts.firstOrNull { it.alertId == command.eventId }
+                    ?: return@synchronized DispatchResult(prev.revision, prev.sliceRevs, emptyList())
+                revs = revs.copy(reviewRev = revs.reviewRev + 1L, shellRev = revs.shellRev + 1L)
+                val origin = ReviewOrigin.SentinelExit(
+                    eventId = alert.alertId,
+                    policyId = alert.policyId,
+                    chainId = alert.chainId,
+                )
+                val boundReview = prev.review.copy(
+                    strategyTitle = "Emergency exit: ${alert.policyName}",
+                    reviewOrigin = origin,
+                    certificateSealed = false,
+                    hasActiveTtl = false,
+                    unsignedExecution = null,
+                    verdictHeadline = if (prev.shell.operatingMode == OperatingMode.LIVE) {
+                        "Simulating Sentinel emergency exit\u2026"
+                    } else {
+                        "Connect local hpm serve to simulate emergency exit."
+                    },
+                    verdictSummary = "Incident ${alert.alertId} (${alert.triggerKind}) on ${alert.chainLabel}.",
+                )
+                if (prev.shell.operatingMode == OperatingMode.LIVE) {
+                    activeSimRequestSeq?.let { effects += AppEffect.CancelRequest(it) }
+                    val seq = requestSeq++
+                    activeSimRequestSeq = seq
+                    effects += AppEffect.SimulateSentinelExit(
+                        requestSeq = seq,
+                        eventId = alert.alertId,
+                        policyId = alert.policyId,
+                        chainId = alert.chainId,
+                    )
+                }
+                prev.copy(
+                    review = recomputeReviewAuth(boundReview, prev.shell, prev.handoff),
+                    shell = prev.shell.copy(activeRoute = AppRoute.REVIEW),
+                )
+            }
+
             is AppCommand.AcknowledgeSentinelAlert -> {
-                revs = revs.copy(sentinelRev = revs.sentinelRev + 1L, shellRev = revs.shellRev + 1L)
+                revs = revs.copy(sentinelRev = revs.sentinelRev + 1L)
                 effects += AppEffect.TriggerHaptic("confirm")
                 val alerts = prev.sentinel.alerts.map { a ->
                     if (a.alertId == command.alertId) a.copy(acknowledged = true) else a
                 }
-                val unread = alerts.count { !it.acknowledged }
+                // P1-16: Acknowledging NEVER clears unresolved risk or overall severity!
+                prev.copy(sentinel = prev.sentinel.copy(alerts = alerts))
+            }
+
+            is AppCommand.ResolveSentinelAlert -> {
+                revs = revs.copy(sentinelRev = revs.sentinelRev + 1L, shellRev = revs.shellRev + 1L)
+                effects += AppEffect.TriggerHaptic("settlement_complete")
+                val alerts = prev.sentinel.alerts.map { a ->
+                    if (a.alertId == command.eventId) a.copy(resolved = true, acknowledged = true) else a
+                }
+                val unresolved = alerts.filter { !it.resolved }
+                val highest = unresolved.maxByOrNull { it.severity.level }?.severity ?: SentinelSeverity.NOMINAL
                 prev.copy(
-                    sentinel = prev.sentinel.copy(alerts = alerts),
-                    shell = prev.shell.copy(unreadSentinelCount = unread),
+                    sentinel = prev.sentinel.copy(
+                        overallSeverity = highest,
+                        unresolvedCount = unresolved.size,
+                        alerts = alerts,
+                    ),
+                    shell = prev.shell.copy(unreadSentinelCount = unresolved.size),
                 )
             }
 
             is AppCommand.SilenceSentinelAlert -> {
+                val target = prev.sentinel.alerts.firstOrNull { it.alertId == command.alertId }
+                if (target != null && target.severity == SentinelSeverity.CRITICAL && !target.resolved) {
+                    effects += AppEffect.ToastNotice("Unresolved Critical threats cannot be silenced \u2014 prepare exit or verify resolution.")
+                    return@synchronized DispatchResult(prev.revision, prev.sliceRevs, effects)
+                }
                 revs = revs.copy(sentinelRev = revs.sentinelRev + 1L)
                 effects += AppEffect.TriggerHaptic("confirm")
+                val untilMs = prev.shell.nowUnixMs + command.durationMinutes.coerceAtLeast(1).toLong() * 60_000L
                 val alerts = prev.sentinel.alerts.map { a ->
                     if (a.alertId == command.alertId) {
-                        a.copy(silencedLabel = "Silenced ${command.durationMinutes}m", acknowledged = true)
+                        a.copy(
+                            silencedUntilUnixMs = untilMs,
+                            silencedLabel = "Silenced ${command.durationMinutes}m",
+                            acknowledged = true,
+                        )
                     } else {
                         a
                     }
@@ -312,13 +876,71 @@ class FixtureHpmCoreClient(
             is AppCommand.PauseSentinelPolicy -> {
                 revs = revs.copy(sentinelRev = revs.sentinelRev + 1L)
                 effects += AppEffect.TriggerHaptic("confirm")
-                val scopeLabel = command.positionId.ifBlank { "1 position" }
-                effects += AppEffect.ToastNotice("Paused $scopeLabel for 1h (auto-resumes). In-flight rescues are not cancelled.")
+                val posScope = command.positionId.trim().takeIf { it.isNotEmpty() }
+                // P0-08: Enter PendingConfirmation until guardian daemon confirms remote pause!
                 val alerts = prev.sentinel.alerts.map { a ->
-                    val matchPos = command.positionId.isBlank() || a.positionId == command.positionId
-                    if (a.policyId == command.policyId && matchPos) a.copy(policyPaused = true) else a
+                    val matchPos = posScope == null || a.positionId == posScope
+                    if (a.policyId == command.policyId && matchPos) {
+                        a.copy(
+                            policyPaused = false,
+                            pauseState = PolicyPauseState.PendingConfirmation,
+                        )
+                    } else {
+                        a
+                    }
+                }
+                effects += AppEffect.PausePolicyRemote(
+                    policyId = command.policyId,
+                    positionId = posScope,
+                    pauseTtlSecs = SentinelAlert.DEFAULT_PAUSE_DURATION_SECS,
+                )
+                prev.copy(sentinel = prev.sentinel.copy(alerts = alerts))
+            }
+
+            is AppCommand.PolicyPauseConfirmed -> {
+                revs = revs.copy(sentinelRev = revs.sentinelRev + 1L)
+                effects += AppEffect.TriggerHaptic("confirm")
+                val alerts = prev.sentinel.alerts.map { a ->
+                    val matchPos = command.positionId.isNullOrBlank() || a.positionId == command.positionId
+                    if (a.policyId == command.policyId && matchPos) {
+                        a.copy(
+                            policyPaused = true,
+                            pauseState = PolicyPauseState.PausedConfirmed,
+                            pausedUntilUnixMs = command.pausedUntilUnixMs,
+                        )
+                    } else {
+                        a
+                    }
                 }
                 prev.copy(sentinel = prev.sentinel.copy(alerts = alerts))
+            }
+
+            is AppCommand.PolicyPauseFailed -> {
+                revs = revs.copy(sentinelRev = revs.sentinelRev + 1L)
+                effects += AppEffect.TriggerHaptic("sentinel_warning")
+                val alerts = prev.sentinel.alerts.map { a ->
+                    val matchPos = command.positionId.isNullOrBlank() || a.positionId == command.positionId
+                    if (a.policyId == command.policyId && matchPos) {
+                        a.copy(
+                            policyPaused = false,
+                            pauseState = PolicyPauseState.Failed(command.reason),
+                        )
+                    } else {
+                        a
+                    }
+                }
+                prev.copy(sentinel = prev.sentinel.copy(alerts = alerts))
+            }
+
+            is AppCommand.RecordHeartbeat -> {
+                revs = revs.copy(sentinelRev = revs.sentinelRev + 1L)
+                val hb = PipelineHeartbeat(lastHeartbeatUnixMs = command.observedAtUnixMs)
+                prev.copy(
+                    sentinel = prev.sentinel.copy(
+                        pipelineHeartbeat = hb,
+                        heartbeatStatus = hb.evaluate(prev.shell.nowUnixMs),
+                    ),
+                )
             }
 
             AppCommand.ToggleWakeOnHandledGuardian -> {
@@ -332,6 +954,10 @@ class FixtureHpmCoreClient(
             }
 
             is AppCommand.SimulateHeartbeatSilence -> {
+                if (prev.shell.operatingMode != OperatingMode.DEMO_LOCKED) {
+                    effects += AppEffect.ToastNotice("Heartbeat silence simulation is only available in offline demo mode.")
+                    return@synchronized DispatchResult(prev.revision, prev.sliceRevs, effects)
+                }
                 revs = revs.copy(sentinelRev = revs.sentinelRev + 1L)
                 val nextHb = if (command.silenceSeconds <= 0L) {
                     PipelineHeartbeat(lastHeartbeatUnixMs = prev.shell.nowUnixMs - 5_000L)
@@ -340,14 +966,24 @@ class FixtureHpmCoreClient(
                         lastHeartbeatUnixMs = prev.shell.nowUnixMs - command.silenceSeconds * 1_000L,
                     )
                 }
-                if (command.silenceSeconds >= PipelineHeartbeat.INITIAL_SILENCE_SECS) {
+                val status = nextHb.evaluate(prev.shell.nowUnixMs)
+                if (status.isUnwatched) {
                     effects += AppEffect.TriggerHaptic("sentinel_warning")
                 }
                 effects += AppEffect.PushWidgetSnapshot
-                prev.copy(sentinel = prev.sentinel.copy(pipelineHeartbeat = nextHb))
+                prev.copy(
+                    sentinel = prev.sentinel.copy(
+                        pipelineHeartbeat = nextHb,
+                        heartbeatStatus = status,
+                    ),
+                )
             }
 
             is AppCommand.AdvanceSagaDemo -> {
+                if (prev.shell.operatingMode != OperatingMode.DEMO_LOCKED) {
+                    effects += AppEffect.ToastNotice("Demo saga progression is disabled outside offline demo mode.")
+                    return@synchronized DispatchResult(prev.revision, prev.sliceRevs, effects)
+                }
                 revs = revs.copy(sagaRev = revs.sagaRev + 1L)
                 val nextActive = prev.sagas.activeSagas.map { saga ->
                     if (saga.sagaId != command.sagaId) {
@@ -365,6 +1001,7 @@ class FixtureHpmCoreClient(
                                 confirmationsCurrent = 4,
                                 etaSeconds = 12L,
                                 destBlockHashShort = "0x91e4\u2026c07d",
+                                destBlockHashFull = "0x91e400000000000000000000000000000000000000000000000000000000c07d",
                                 reorgNotice = null,
                             )
                             SagaPhase.DEST_OBSERVED_UNFINALIZED -> saga.copy(
@@ -372,12 +1009,14 @@ class FixtureHpmCoreClient(
                                 confirmationsCurrent = saga.confirmationsTarget,
                                 etaSeconds = 0L,
                                 actualDeliveredDisplay = "49,981.14 USDC",
+                                actualDeliveredAmountRaw = "49981140000",
                                 wave1ResimVerified = false,
                                 reorgNotice = null,
                             )
                             SagaPhase.SETTLED_RESERVED -> saga.copy(
                                 phase = SagaPhase.WAVE1_RESIM_REQUIRED,
                                 actualDeliveredDisplay = saga.actualDeliveredDisplay ?: "49,981.14 USDC",
+                                actualDeliveredAmountRaw = saga.actualDeliveredAmountRaw ?: "49981140000",
                             )
                             SagaPhase.WAVE1_RESIM_REQUIRED -> {
                                 if (!saga.wave1ResimVerified) {
@@ -412,6 +1051,7 @@ class FixtureHpmCoreClient(
                             confirmationsCurrent = 0,
                             reorgCount = saga.reorgCount + 1,
                             destBlockHashShort = null,
+                            destBlockHashFull = null,
                             reorgNotice = "Destination reorg detected \u2014 awaiting canonical fill (zero double-bridge).",
                         )
                         effects += AppEffect.UpdateLiveSagaChip(rolledBack)
@@ -424,15 +1064,85 @@ class FixtureHpmCoreClient(
             }
 
             is AppCommand.ResimulateSagaWave1 -> {
+                val target = prev.sagas.activeSagas.firstOrNull { it.sagaId == command.sagaId }
+                    ?: return@synchronized DispatchResult(prev.revision, prev.sliceRevs, emptyList())
                 revs = revs.copy(sagaRev = revs.sagaRev + 1L)
-                effects += AppEffect.TriggerHaptic("approval_sealed")
+                if (prev.shell.operatingMode == OperatingMode.LIVE) {
+                    effects += AppEffect.RequestWave1Resimulation(
+                        sagaId = target.sagaId,
+                        dstChainId = target.dstChainId,
+                        dstBlockHash = target.destBlockHashFull.orEmpty(),
+                        actualDeliveredAmountRaw = target.actualDeliveredAmountRaw ?: "0",
+                    )
+                    prev
+                } else {
+                    effects += AppEffect.TriggerHaptic("approval_sealed")
+                    val nextActive = prev.sagas.activeSagas.map { saga ->
+                        if (saga.sagaId == command.sagaId) {
+                            saga.copy(
+                                phase = SagaPhase.WAVE1_RESIM_REQUIRED,
+                                actualDeliveredDisplay = saga.actualDeliveredDisplay ?: "14,998.50 USDC",
+                                actualDeliveredAmountRaw = saga.actualDeliveredAmountRaw ?: "14998500000",
+                                wave1ResimVerified = true,
+                                reorgNotice = null,
+                            )
+                        } else {
+                            saga
+                        }
+                    }
+                    prev.copy(sagas = prev.sagas.copy(activeSagas = nextActive))
+                }
+            }
+
+            is AppCommand.PrepareSagaWave1Review -> {
+                val saga = prev.sagas.activeSagas.firstOrNull { it.sagaId == command.sagaId }
+                    ?: return@synchronized DispatchResult(prev.revision, prev.sliceRevs, emptyList())
+                revs = revs.copy(reviewRev = revs.reviewRev + 1L, shellRev = revs.shellRev + 1L)
+                val origin = ReviewOrigin.SagaWave1(
+                    sagaId = saga.sagaId,
+                    dstChainId = saga.dstChainId,
+                    dstBlockHash = saga.destBlockHashFull ?: saga.destBlockHashShort.orEmpty(),
+                    actualDeliveredAmountRaw = saga.actualDeliveredAmountRaw ?: "0",
+                )
+                val boundReview = prev.review.copy(
+                    strategyTitle = "Wave 1 destination: ${saga.routeLabel}",
+                    reviewOrigin = origin,
+                    certificateSealed = false,
+                    hasActiveTtl = false,
+                    unsignedExecution = null,
+                    verdictHeadline = if (saga.wave1ResimVerified) {
+                        "Wave 1 re-simulation bound to ${saga.actualDeliveredDisplay ?: saga.expectedDeliveredDisplay}."
+                    } else {
+                        "Re-simulating Wave 1 on arrived destination amount\u2026"
+                    },
+                    verdictSummary = "Saga ${saga.sagaIdShort} via ${saga.bridgeProtocol}.",
+                )
+                if (prev.shell.operatingMode == OperatingMode.LIVE && !saga.wave1ResimVerified) {
+                    effects += AppEffect.RequestWave1Resimulation(
+                        sagaId = saga.sagaId,
+                        dstChainId = saga.dstChainId,
+                        dstBlockHash = saga.destBlockHashFull.orEmpty(),
+                        actualDeliveredAmountRaw = saga.actualDeliveredAmountRaw ?: "0",
+                    )
+                }
+                prev.copy(
+                    review = recomputeReviewAuth(boundReview, prev.shell, prev.handoff),
+                    shell = prev.shell.copy(activeRoute = AppRoute.REVIEW),
+                )
+            }
+
+            is AppCommand.SagaRecordWave1Resim -> {
+                revs = revs.copy(sagaRev = revs.sagaRev + 1L)
                 val nextActive = prev.sagas.activeSagas.map { saga ->
                     if (saga.sagaId == command.sagaId) {
                         saga.copy(
                             phase = SagaPhase.WAVE1_RESIM_REQUIRED,
-                            actualDeliveredDisplay = saga.actualDeliveredDisplay ?: "49,981.14 USDC",
                             wave1ResimVerified = true,
-                            reorgNotice = null,
+                            wave1ApprovalDigest = command.receipt.approvalDigest,
+                            destBlockHashFull = command.receipt.dstBlockHash,
+                            destBlockHashShort = EvmFormatValidator.abbreviateHex(command.receipt.dstBlockHash),
+                            actualDeliveredAmountRaw = command.receipt.simulatedInputAmountRaw.toString(),
+                            actualDeliveredDisplay = formatMicroUsdc(command.receipt.simulatedInputAmountRaw),
                         )
                     } else {
                         saga
@@ -441,12 +1151,46 @@ class FixtureHpmCoreClient(
                 prev.copy(sagas = prev.sagas.copy(activeSagas = nextActive))
             }
 
+            is AppCommand.SagaApproveWave1 -> {
+                revs = revs.copy(sagaRev = revs.sagaRev + 1L)
+                val nextActive = prev.sagas.activeSagas.map { saga ->
+                    if (saga.sagaId == command.sagaId && saga.wave1ResimVerified) {
+                        saga.copy(
+                            phase = SagaPhase.WAVE1_APPROVED,
+                            wave1ApprovalDigest = command.approvalDigest,
+                        )
+                    } else {
+                        saga
+                    }
+                }
+                prev.copy(sagas = prev.sagas.copy(activeSagas = nextActive))
+            }
+
+            is AppCommand.SelectSaga -> {
+                revs = revs.copy(sagaRev = revs.sagaRev + 1L)
+                prev.copy(sagas = prev.sagas.copy(selectedSagaId = command.sagaId))
+            }
+
             is AppCommand.TransitionOpStackPhase -> {
                 revs = revs.copy(sagaRev = revs.sagaRev + 1L)
                 val nextActive = prev.sagas.activeSagas.map { saga ->
                     if (saga.sagaId != command.sagaId || saga.opStackPhase == null) {
                         saga
                     } else {
+                        val needsEvidence = prev.shell.operatingMode == OperatingMode.LIVE &&
+                            command.nextPhase != OpStackWithdrawalPhase.PROOF_INVALIDATED
+                        if (needsEvidence && (command.txHash.isNullOrBlank() || !EvmFormatValidator.isValidB256Hex(command.txHash))) {
+                            effects += AppEffect.ToastNotice("OP Stack phase transition requires a verified on-chain tx hash.")
+                            return@map saga
+                        }
+                        if (prev.shell.operatingMode == OperatingMode.LIVE &&
+                            command.nextPhase == OpStackWithdrawalPhase.FINALIZE &&
+                            saga.opStackProvenAtUnixMs != null &&
+                            prev.shell.nowUnixMs < saga.opStackProvenAtUnixMs + SagaHorizonClassifier.OP_STACK_CHALLENGE_WINDOW_SECS * 1_000L
+                        ) {
+                            effects += AppEffect.ToastNotice("7-day OP Stack challenge window has not elapsed yet.")
+                            return@map saga
+                        }
                         val isInvalidated = command.nextPhase == OpStackWithdrawalPhase.PROOF_INVALIDATED
                         val isFinal = command.nextPhase == OpStackWithdrawalPhase.FINALIZE
                         if (isInvalidated) {
@@ -464,9 +1208,17 @@ class FixtureHpmCoreClient(
                                 OpStackWithdrawalPhase.PROOF_INVALIDATED -> SagaPhase.RECOVERABLE_CUSTODY_HOLD
                                 OpStackWithdrawalPhase.FINALIZE -> SagaPhase.SETTLED_RESERVED
                             },
+                            opStackProvenAtUnixMs = if (command.nextPhase == OpStackWithdrawalPhase.PROVE) {
+                                prev.shell.nowUnixMs
+                            } else {
+                                saga.opStackProvenAtUnixMs
+                            },
+                            opStackInitiateTxHash = if (command.nextPhase == OpStackWithdrawalPhase.INITIATE) command.txHash ?: saga.opStackInitiateTxHash else saga.opStackInitiateTxHash,
+                            opStackProveTxHash = if (command.nextPhase == OpStackWithdrawalPhase.PROVE) command.txHash ?: saga.opStackProveTxHash else saga.opStackProveTxHash,
+                            opStackFinalizeTxHash = if (command.nextPhase == OpStackWithdrawalPhase.FINALIZE) command.txHash ?: saga.opStackFinalizeTxHash else saga.opStackFinalizeTxHash,
                             etaSeconds = when (command.nextPhase) {
-                                OpStackWithdrawalPhase.INITIATE -> 604_800L
-                                OpStackWithdrawalPhase.PROVE -> 604_800L
+                                OpStackWithdrawalPhase.INITIATE -> SagaHorizonClassifier.OP_STACK_CHALLENGE_WINDOW_SECS
+                                OpStackWithdrawalPhase.PROVE -> SagaHorizonClassifier.OP_STACK_CHALLENGE_WINDOW_SECS
                                 OpStackWithdrawalPhase.PROOF_INVALIDATED -> 3_600L
                                 OpStackWithdrawalPhase.FINALIZE -> 0L
                             },
@@ -481,10 +1233,15 @@ class FixtureHpmCoreClient(
                 prev.copy(sagas = prev.sagas.copy(activeSagas = nextActive))
             }
 
+            is AppCommand.SetSigningSheetVisibility -> {
+                revs = revs.copy(handoffRev = revs.handoffRev + 1L)
+                prev.copy(handoff = prev.handoff.copy(sheetVisible = command.open))
+            }
+
             is AppCommand.SelectSigningWallet -> {
                 revs = revs.copy(handoffRev = revs.handoffRev + 1L)
-                val tx = prev.review.unsignedTx
-                val nextVerification = buildWalletVerification(command.wallet, command.transport, tx)
+                val exec = prev.review.unsignedExecution
+                val nextVerification = exec?.deriveWalletVerification(command.transport)
                 prev.copy(
                     handoff = prev.handoff.copy(
                         selectedWallet = command.wallet,
@@ -495,66 +1252,217 @@ class FixtureHpmCoreClient(
             }
 
             is AppCommand.InitiateSigningHandoff -> {
-                val gate = prev.review.signGate
+                val auth = prev.review.exportAuthorization
                 val existing = prev.handoff.activeIntent
-                // Fail-closed NAT-004: refuse second export while existing intent is un-reconciled!
-                if (existing != null &&
-                    existing.status == SigningIntentStatus.HANDED_OFF_TO_EXTERNAL_WALLET
-                ) {
+                if (existing != null && existing.status.blocksNewExport()) {
                     effects += AppEffect.ToastNotice("Reconcile active intent ${existing.intentId} on-chain before starting another handoff.")
                     return@synchronized DispatchResult(prev.revision, prev.sliceRevs, effects)
                 }
-                if (!gate.isArmed) {
-                    effects += AppEffect.ToastNotice(gate.lockReason ?: "Signing gate is locked.")
+                if (!auth.canLaunchWallet) {
+                    effects += AppEffect.ToastNotice(auth.lockReason ?: prev.review.signGate.lockReason ?: "Signing gate is locked.")
                     return@synchronized DispatchResult(prev.revision, prev.sliceRevs, effects)
                 }
-                revs = revs.copy(handoffRev = revs.handoffRev + 1L)
-                val tx = prev.review.unsignedTx
-                val id = "intent_${intentSeq++}_${tx.digestFingerprint6}"
-                val expiresAt = prev.shell.nowUnixMs + prev.review.certificateRemainingSeconds * 1000L
-                val wcUri = "wc:${tx.digestFingerprint6}9a2e4c80@2?relay-protocol=irn&symKey=fixture_local_only"
-                val urPayload = "UR:ETH-SIGN-REQUEST/OEADTPDAGD${tx.digestFingerprint6.uppercase()}0042"
+                val exec = prev.review.unsignedExecution
+                if (exec == null || !exec.isCompleteAndValid()) {
+                    effects += AppEffect.ToastNotice("Verified unsigned execution artifact is missing \u2014 re-simulate via hpm serve.")
+                    return@synchronized DispatchResult(prev.revision, prev.sliceRevs, effects)
+                }
+                revs = revs.copy(handoffRev = revs.handoffRev + 1L, reviewRev = revs.reviewRev + 1L)
+                val tail6 = exec.approvalDigest.removePrefix("0x").lowercase().takeLast(6)
+                val id = "intent_${intentSeq++}_$tail6"
+                val expiresAt = prev.shell.nowUnixMs + prev.review.certificateRemainingSeconds * 1_000L
+                val wcUri = "wc:${tail6}9a2e4c80@2"
                 val intent = SigningIntent(
                     intentId = id,
-                    executionId = prev.review.executionId,
-                    approvalDigestHex = tx.approvalDigestHex,
-                    digestFingerprint6 = tx.digestFingerprint6,
-                    chainId = tx.chainId,
-                    chainLabel = tx.chainLabel,
-                    submitterShort = tx.fromDisplay,
-                    nonce = tx.nonce,
-                    safeTxHashShort = if (tx.isSafeBatch) "0x5f9c\u2026${tx.digestFingerprint6}" else null,
-                    expectedCalldataKeccak = tx.signingHashShort,
+                    runId = "run_$id",
+                    executionId = exec.executionId,
+                    approvalDigestHex = exec.approvalDigest,
+                    digestFingerprint6 = tail6,
+                    chainId = exec.chainId,
+                    chainLabel = chainLabelForId(exec.chainId),
+                    holderFull = exec.holder,
+                    submitterShort = EvmFormatValidator.abbreviateHex(exec.submitter),
+                    submitterFull = exec.submitter,
+                    nonce = exec.nonce,
+                    safeTxHashShort = exec.safeTxHash?.let(EvmFormatValidator::abbreviateHex),
+                    safeTxHashFull = exec.safeTxHash,
+                    expectedCalldataKeccak = exec.calldataKeccak,
+                    maxFeeCeilingWei = exec.maxFeeCeilingWei,
+                    gasCeiling = exec.gasCeiling,
                     exportedAtBlock = prev.shell.snapshotPin.blockNumber,
+                    createdAtUnixMs = prev.shell.nowUnixMs,
+                    updatedAtUnixMs = prev.shell.nowUnixMs,
                     expiresAtUnixMs = expiresAt,
                     wallet = command.wallet,
                     transport = command.transport,
                     wcUri = if (command.transport == SigningTransportKind.WALLET_CONNECT_V2) wcUri else null,
-                    erc4527UrPayload = if (command.transport == SigningTransportKind.ERC4527_AIRGAP_QR) urPayload else null,
-                    status = SigningIntentStatus.HANDED_OFF_TO_EXTERNAL_WALLET,
+                    erc4527UrPayload = if (command.transport == SigningTransportKind.ERC4527_AIRGAP_QR) exec.unsignedPayloadJson else null,
+                    status = SigningIntentStatus.PREPARED,
                     signedCount = 0,
-                    signatureThreshold = if (tx.isSafeBatch && command.wallet == ExternalWalletKind.SAFE_MOBILE) 2 else 1,
-                    shelfLifeUnixMs = if (tx.isSafeBatch) prev.shell.nowUnixMs + 86_400_000L else null,
-                    note = "Journaled BEFORE external wallet context switch (NAT-004).",
+                    signatureThreshold = if (exec.safeTxHash != null && command.wallet == ExternalWalletKind.SAFE_MOBILE) 2 else 1,
+                    shelfLifeUnixMs = if (exec.safeTxHash != null) prev.shell.nowUnixMs + 86_400_000L else null,
+                    note = "Writing durable signing intent before external wallet switch (NAT-004)\u2026",
                 )
-                // ACID write-ahead commit before emitting launch effect
-                journalStore.saveIntent(intent)
+                // Two-phase durability (P0-05): emit ONLY PersistSigningIntent — NEVER launch wallet or reveal QR yet!
+                effects += AppEffect.PersistSigningIntent(intent = intent)
+                val nextHandoff = prev.handoff.copy(
+                    activeIntent = intent,
+                    selectedWallet = command.wallet,
+                    selectedTransport = command.transport,
+                    journalHistory = listOf(intent) + prev.handoff.journalHistory.filterNot { it.intentId == id },
+                    lastReconciliationMessage = intent.note,
+                    canRetry = false,
+                    canReplace = false,
+                    canDismiss = false,
+                    retryBlockReason = "Persisting durable intent before wallet launch.",
+                    journalCommitted = false,
+                )
+                prev.copy(
+                    handoff = nextHandoff,
+                    review = recomputeReviewAuth(prev.review, prev.shell, nextHandoff),
+                )
+            }
 
-                val deepLink = buildExternalWalletUri(command.wallet, command.transport, id, wcUri)
+            is AppCommand.SigningIntentPersisted -> {
+                val target = prev.handoff.activeIntent?.takeIf { it.intentId == command.intentId }
+                    ?: return@synchronized DispatchResult(prev.revision, prev.sliceRevs, emptyList())
+                revs = revs.copy(handoffRev = revs.handoffRev + 1L, reviewRev = revs.reviewRev + 1L)
+                val handedOff = target.copy(
+                    status = SigningIntentStatus.HANDED_OFF_TO_EXTERNAL_WALLET,
+                    updatedAtUnixMs = prev.shell.nowUnixMs,
+                    note = "Durable intent ${target.intentId} committed before wallet switch.",
+                )
+                val wcUri = handedOff.wcUri ?: "wc:${handedOff.digestFingerprint6}@2"
+                val deepLink = buildExternalWalletUri(handedOff.wallet, handedOff.transport, handedOff.intentId, wcUri)
                 effects += AppEffect.TriggerHaptic("confirm")
                 effects += AppEffect.UpdateLiveSigningChip(
-                    intent = intent,
-                    remainingSeconds = prev.review.certificateRemainingSeconds,
-                    ttlBand = SignGateEvaluator.ttlBandFor(prev.review.certificateRemainingSeconds),
+                    intent = handedOff,
+                    remainingSeconds = ((handedOff.expiresAtUnixMs - prev.shell.nowUnixMs).coerceAtLeast(0L) + 999L) / 1_000L,
+                    ttlBand = SignGateEvaluator.ttlBandFor(((handedOff.expiresAtUnixMs - prev.shell.nowUnixMs).coerceAtLeast(0L) + 999L) / 1_000L),
                 )
-                if (command.transport != SigningTransportKind.ERC4527_AIRGAP_QR) {
-                    effects += AppEffect.LaunchExternalWallet(intent = intent, deepLinkUri = deepLink)
+                if (handedOff.transport != SigningTransportKind.ERC4527_AIRGAP_QR) {
+                    effects += AppEffect.LaunchExternalWallet(intent = handedOff, deepLinkUri = deepLink)
                 }
+                val nextHandoff = prev.handoff.copy(
+                    activeIntent = handedOff,
+                    journalHistory = prev.handoff.journalHistory.map { if (it.intentId == handedOff.intentId) handedOff else it },
+                    lastReconciliationMessage = handedOff.note,
+                    canRetry = false,
+                    canReplace = false,
+                    canDismiss = false,
+                    retryBlockReason = "Check wallet status on-chain before retrying or dismissing.",
+                    journalCommitted = true,
+                )
+                prev.copy(
+                    handoff = nextHandoff,
+                    review = recomputeReviewAuth(prev.review, prev.shell, nextHandoff),
+                )
+            }
+
+            is AppCommand.SigningIntentPersistFailed -> {
+                revs = revs.copy(handoffRev = revs.handoffRev + 1L, reviewRev = revs.reviewRev + 1L)
+                effects += AppEffect.TriggerHaptic("urgent_threat")
+                effects += AppEffect.ToastNotice("Signing aborted: durable journal write failed (${command.detail}).")
+                val nextHandoff = prev.handoff.copy(
+                    activeIntent = null,
+                    journalHistory = prev.handoff.journalHistory.filterNot { it.intentId == command.intentId },
+                    lastReconciliationMessage = "Durable journal persist failed (${command.detail}). Wallet launch aborted.",
+                    canRetry = true,
+                    canReplace = false,
+                    canDismiss = true,
+                    retryBlockReason = null,
+                    journalCommitted = false,
+                )
+                prev.copy(
+                    handoff = nextHandoff,
+                    review = recomputeReviewAuth(prev.review, prev.shell, nextHandoff),
+                )
+            }
+
+            is AppCommand.WalletLaunchFailed -> {
+                val target = prev.handoff.activeIntent?.takeIf { it.intentId == command.intentId }
+                    ?: return@synchronized DispatchResult(prev.revision, prev.sliceRevs, emptyList())
+                revs = revs.copy(handoffRev = revs.handoffRev + 1L, reviewRev = revs.reviewRev + 1L)
+                val recovered = target.copy(
+                    status = SigningIntentStatus.ABANDONED_SAFE_TO_RETRY,
+                    updatedAtUnixMs = prev.shell.nowUnixMs,
+                    note = "External wallet could not be opened (${command.reason}). Nonce #${target.nonce} was not sent.",
+                )
+                effects += AppEffect.PersistSigningIntent(recovered)
+                effects += AppEffect.DismissLiveSigningChip(recovered.intentId)
+                effects += AppEffect.TriggerHaptic("sentinel_warning")
+                val nextHandoff = prev.handoff.copy(
+                    activeIntent = recovered,
+                    journalHistory = prev.handoff.journalHistory.map { if (it.intentId == recovered.intentId) recovered else it },
+                    lastReconciliationMessage = recovered.note,
+                    canRetry = true,
+                    canReplace = false,
+                    canDismiss = true,
+                    retryBlockReason = null,
+                    journalCommitted = true,
+                )
+                prev.copy(
+                    handoff = nextHandoff,
+                    review = recomputeReviewAuth(prev.review, prev.shell, nextHandoff),
+                )
+            }
+
+            is AppCommand.RestorePendingIntents -> {
+                val pending = command.intents.filter { it.status.blocksNewExport() }
+                val latest = pending.lastOrNull()
+                revs = revs.copy(handoffRev = revs.handoffRev + 1L, reviewRev = revs.reviewRev + 1L)
+                if (latest != null) {
+                    effects += AppEffect.ReconcileNonceOnChain(
+                        intentId = latest.intentId,
+                        chainId = latest.chainId,
+                        submitter = latest.submitterFull.ifBlank { latest.submitterShort },
+                        nonce = latest.nonce,
+                        safeTxHash = latest.safeTxHashFull ?: latest.safeTxHashShort,
+                    )
+                }
+                val nextHandoff = prev.handoff.copy(
+                    activeIntent = latest,
+                    journalHistory = command.intents,
+                    lastReconciliationMessage = latest?.let {
+                        "Restored unresolved intent ${it.intentId} after restart \u2014 checking wallet status on-chain."
+                    } ?: prev.handoff.lastReconciliationMessage,
+                    canRetry = latest == null,
+                    canReplace = latest?.status?.allowsSameNonceReplacement() == true,
+                    canDismiss = latest == null,
+                    retryBlockReason = latest?.let { "Unresolved signing intent restored from durable journal." },
+                    journalCommitted = latest != null,
+                    pendingRecoveryCount = pending.size,
+                )
+                prev.copy(
+                    handoff = nextHandoff,
+                    review = recomputeReviewAuth(prev.review, prev.shell, nextHandoff),
+                )
+            }
+
+            is AppCommand.RequestSigningReconciliation -> {
+                val target = prev.handoff.activeIntent?.takeIf { it.intentId == command.intentId }
+                    ?: return@synchronized DispatchResult(prev.revision, prev.sliceRevs, emptyList())
+                revs = revs.copy(handoffRev = revs.handoffRev + 1L)
+                val checking = target.copy(
+                    status = SigningIntentStatus.RECONCILING_ON_CHAIN,
+                    updatedAtUnixMs = prev.shell.nowUnixMs,
+                    note = "Checking nonce #${target.nonce} on-chain via eRPC\u2026",
+                )
+                effects += AppEffect.ReconcileNonceOnChain(
+                    intentId = checking.intentId,
+                    chainId = checking.chainId,
+                    submitter = checking.submitterFull.ifBlank { checking.submitterShort },
+                    nonce = checking.nonce,
+                    safeTxHash = checking.safeTxHashFull ?: checking.safeTxHashShort,
+                )
                 prev.copy(
                     handoff = prev.handoff.copy(
-                        activeIntent = intent,
-                        journalHistory = listOf(intent) + prev.handoff.journalHistory.filterNot { it.intentId == id },
-                        lastReconciliationMessage = "Durable intent $id written before wallet switch.",
+                        activeIntent = checking,
+                        journalHistory = prev.handoff.journalHistory.map { if (it.intentId == checking.intentId) checking else it },
+                        lastReconciliationMessage = checking.note,
+                        canRetry = false,
+                        canDismiss = false,
+                        retryBlockReason = "Waiting for on-chain nonce check via eRPC.",
                     ),
                 )
             }
@@ -562,9 +1470,7 @@ class FixtureHpmCoreClient(
             is AppCommand.WalletReturnCallback -> {
                 revs = revs.copy(handoffRev = revs.handoffRev + 1L)
                 val target = prev.handoff.activeIntent?.takeIf { it.intentId == command.intentId }
-                    ?: journalStore.loadIntent(command.intentId)
                     ?: return@synchronized DispatchResult(prev.revision, prev.sliceRevs, emptyList())
-
                 val nextStatus = when {
                     command.returnedTxHash != null -> SigningIntentStatus.RECONCILING_ON_CHAIN
                     command.rejected -> SigningIntentStatus.WALLET_REJECTED
@@ -572,14 +1478,22 @@ class FixtureHpmCoreClient(
                 }
                 val updatedIntent = target.copy(
                     status = nextStatus,
+                    updatedAtUnixMs = prev.shell.nowUnixMs,
                     observedTxHash = command.returnedTxHash ?: target.observedTxHash,
                     note = if (command.rejected) {
-                        "Wallet returned rejection (4001). Verify nonce #${target.nonce} via eRPC before retrying."
+                        "Wallet returned rejection (4001). Checking nonce #${target.nonce} via eRPC before retrying."
                     } else {
-                        "Returned to Glacier. Verifying nonce #${target.nonce} via eRPC."
+                        "Returned to Glacier. Checking nonce #${target.nonce} via eRPC."
                     },
                 )
-                journalStore.saveIntent(updatedIntent)
+                effects += AppEffect.PersistSigningIntent(updatedIntent)
+                effects += AppEffect.ReconcileNonceOnChain(
+                    intentId = updatedIntent.intentId,
+                    chainId = updatedIntent.chainId,
+                    submitter = updatedIntent.submitterFull.ifBlank { updatedIntent.submitterShort },
+                    nonce = updatedIntent.nonce,
+                    safeTxHash = updatedIntent.safeTxHashFull ?: updatedIntent.safeTxHashShort,
+                )
                 prev.copy(
                     handoff = prev.handoff.copy(
                         activeIntent = updatedIntent,
@@ -587,18 +1501,22 @@ class FixtureHpmCoreClient(
                             if (it.intentId == updatedIntent.intentId) updatedIntent else it
                         },
                         lastReconciliationMessage = updatedIntent.note,
+                        canRetry = false,
+                        canDismiss = false,
+                        retryBlockReason = "Nonce verification required before retry.",
                     ),
                 )
             }
 
             is AppCommand.ReconcileSigningIntent -> {
-                revs = revs.copy(handoffRev = revs.handoffRev + 1L)
+                revs = revs.copy(handoffRev = revs.handoffRev + 1L, reviewRev = revs.reviewRev + 1L)
                 val target = prev.handoff.activeIntent?.takeIf { it.intentId == command.intentId }
-                    ?: journalStore.loadIntent(command.intentId)
+                    ?: prev.handoff.journalHistory.firstOrNull { it.intentId == command.intentId }
                     ?: return@synchronized DispatchResult(prev.revision, prev.sliceRevs, emptyList())
 
                 val reconciled = SigningReconciler.reconcileNonceObservation(target, command.observation)
-                journalStore.saveIntent(reconciled)
+                    .copy(updatedAtUnixMs = prev.shell.nowUnixMs)
+                effects += AppEffect.PersistSigningIntent(reconciled)
 
                 when (reconciled.status) {
                     SigningIntentStatus.BROADCAST_CONFIRMED -> {
@@ -607,19 +1525,29 @@ class FixtureHpmCoreClient(
                     }
                     SigningIntentStatus.EXPIRED,
                     SigningIntentStatus.NONCE_CONSUMED_MISMATCH,
+                    SigningIntentStatus.NONCE_CONSUMED_BY_EXTERNAL_TX,
                     -> {
                         effects += AppEffect.TriggerHaptic("sentinel_warning")
                     }
                     else -> Unit
                 }
+                val canRetry = SigningReconciler.canSafelyRetry(reconciled)
+                val canReplace = SigningReconciler.canReplaceAtSameNonce(reconciled)
+                val canDismiss = !reconciled.status.blocksNewExport()
+                val nextHandoff = prev.handoff.copy(
+                    activeIntent = reconciled,
+                    journalHistory = prev.handoff.journalHistory.map {
+                        if (it.intentId == reconciled.intentId) reconciled else it
+                    },
+                    lastReconciliationMessage = reconciled.note,
+                    canRetry = canRetry,
+                    canReplace = canReplace,
+                    canDismiss = canDismiss,
+                    retryBlockReason = if (canRetry) null else reconciled.note,
+                )
                 prev.copy(
-                    handoff = prev.handoff.copy(
-                        activeIntent = reconciled,
-                        journalHistory = prev.handoff.journalHistory.map {
-                            if (it.intentId == reconciled.intentId) reconciled else it
-                        },
-                        lastReconciliationMessage = reconciled.note,
-                    ),
+                    handoff = nextHandoff,
+                    review = recomputeReviewAuth(prev.review, prev.shell, nextHandoff),
                 )
             }
 
@@ -642,13 +1570,14 @@ class FixtureHpmCoreClient(
                     signedCount = safeSigned,
                     signatureThreshold = safeThreshold,
                     shelfLifeUnixMs = shelfLife,
+                    updatedAtUnixMs = prev.shell.nowUnixMs,
                     note = if (safeSigned >= safeThreshold) {
-                        "$safeSigned of $safeThreshold co-signers signed. Threshold met — execute in Safe."
+                        "$safeSigned of $safeThreshold co-signers signed. Threshold met \u2014 execute in Safe."
                     } else {
                         "$safeSigned of $safeThreshold Safe signatures collected. Share co-signer brief below."
                     },
                 )
-                journalStore.saveIntent(updatedIntent)
+                effects += AppEffect.PersistSigningIntent(updatedIntent)
                 val chip = SignerSignatureChip(
                     label = command.signerLabel,
                     signerShort = command.signerShort,
@@ -663,6 +1592,10 @@ class FixtureHpmCoreClient(
                             if (it.intentId == updatedIntent.intentId) updatedIntent else it
                         },
                         lastReconciliationMessage = updatedIntent.note,
+                        canRetry = false,
+                        canReplace = updatedIntent.status.allowsSameNonceReplacement(),
+                        canDismiss = false,
+                        retryBlockReason = updatedIntent.note,
                     ),
                 )
             }
@@ -677,51 +1610,111 @@ class FixtureHpmCoreClient(
                 }
                 val superseded = target.copy(
                     status = SigningIntentStatus.SUPERSEDED_AT_NONCE,
+                    updatedAtUnixMs = prev.shell.nowUnixMs,
                     note = "Prepared replacement plan at fixed nonce #${target.nonce}. Earlier signatures will be invalidated once executed.",
                 )
-                journalStore.saveIntent(superseded)
+                effects += AppEffect.PersistSigningIntent(superseded)
+                effects += AppEffect.RequestSameNonceReplacement(
+                    intentId = target.intentId,
+                    chainId = target.chainId,
+                    submitter = target.submitterFull.ifBlank { target.submitterShort },
+                    nonce = target.nonce,
+                    reason = command.reason,
+                )
                 effects += AppEffect.TriggerHaptic("confirm")
-                effects += AppEffect.ToastNotice("Replacing at fixed nonce #${target.nonce}.")
+                val nextHandoff = prev.handoff.copy(
+                    activeIntent = superseded,
+                    signerChips = emptyList(),
+                    journalHistory = prev.handoff.journalHistory.map {
+                        if (it.intentId == superseded.intentId) superseded else it
+                    },
+                    lastReconciliationMessage = superseded.note,
+                    canRetry = false,
+                    canReplace = false,
+                    canDismiss = true,
+                    retryBlockReason = null,
+                )
                 prev.copy(
-                    handoff = prev.handoff.copy(
-                        activeIntent = superseded,
-                        signerChips = emptyList(),
-                        journalHistory = prev.handoff.journalHistory.map {
-                            if (it.intentId == superseded.intentId) superseded else it
-                        },
-                        lastReconciliationMessage = superseded.note,
-                    ),
-                    review = prev.review.copy(
-                        sealEpoch = prev.review.sealEpoch + 1,
-                        certificateRemainingSeconds = 120L,
-                    ),
+                    handoff = nextHandoff,
+                    review = recomputeReviewAuth(prev.review, prev.shell, nextHandoff),
                 )
             }
 
             AppCommand.ClearSigningIntent -> {
-                revs = revs.copy(handoffRev = revs.handoffRev + 1L)
-                val prevId = prev.handoff.activeIntent?.intentId
-                if (prevId != null) {
-                    effects += AppEffect.DismissLiveSigningChip(prevId)
+                val active = prev.handoff.activeIntent
+                if (active != null && active.status.blocksNewExport()) {
+                    effects += AppEffect.ToastNotice(
+                        prev.handoff.retryBlockReason
+                            ?: "Cannot dismiss while nonce #${active.nonce} is unresolved \u2014 check wallet status first.",
+                    )
+                    return@synchronized DispatchResult(prev.revision, prev.sliceRevs, effects)
                 }
-                prev.copy(handoff = prev.handoff.copy(activeIntent = null))
+                revs = revs.copy(handoffRev = revs.handoffRev + 1L, reviewRev = revs.reviewRev + 1L)
+                if (active != null) {
+                    effects += AppEffect.DismissLiveSigningChip(active.intentId)
+                }
+                val nextHandoff = prev.handoff.copy(
+                    activeIntent = null,
+                    canRetry = true,
+                    canReplace = false,
+                    canDismiss = true,
+                    retryBlockReason = null,
+                    journalCommitted = false,
+                )
+                prev.copy(
+                    handoff = nextHandoff,
+                    review = recomputeReviewAuth(prev.review, prev.shell, nextHandoff),
+                )
             }
 
             is AppCommand.RegisterHpmLinkPeer -> {
                 revs = revs.copy(shellRev = revs.shellRev + 1L)
-                val id = "link_${command.host}:${command.port}"
+                var derivedSas = command.sasCode6.lowercase().take(6)
+                var peerLabel = command.peerName
+                var peerPlatform = command.platform
+                var sessionId = "link_${command.host}:${command.port}"
+                var transportLabel = "LAN mDNS (_hpm-link._tcp.local)"
+                if (!command.qrJson.isNullOrBlank()) {
+                    val qrObj = runCatching {
+                        json.parseToJsonElement(command.qrJson) as? JsonObject
+                    }.getOrNull()
+                    if (qrObj != null) {
+                        val proto = (qrObj["proto"] as? JsonPrimitive)?.content
+                        if (proto != "hpm-link/1") {
+                            effects += AppEffect.ToastNotice("Invalid HPM-LINK/1 pairing payload.")
+                            return@synchronized DispatchResult(prev.revision, prev.sliceRevs, effects)
+                        }
+                        val initPkHex = (qrObj["ephemeral_pk_hex"] as? JsonPrimitive)?.content.orEmpty()
+                        val saltHex = (qrObj["sas_salt_hex"] as? JsonPrimitive)?.content.orEmpty()
+                        val initPk = Blake3.decodeHexExact(initPkHex, 32)
+                        val respPk = Blake3.decodeHexExact(command.responderPkHex, 32)
+                        val salt = Blake3.decodeHexExact(saltHex, 16)
+                        if (initPk != null && respPk != null && salt != null) {
+                            derivedSas = Blake3.deriveVisualSas(initPk, respPk, salt)
+                        }
+                        peerLabel = (qrObj["device_label"] as? JsonPrimitive)?.content ?: peerLabel
+                        peerPlatform = (qrObj["platform"] as? JsonPrimitive)?.content ?: peerPlatform
+                        sessionId = (qrObj["session_id"] as? JsonPrimitive)?.content
+                            ?: (qrObj["device_id"] as? JsonPrimitive)?.content
+                            ?: sessionId
+                        val relayUrl = (qrObj["self_hosted_relay_url"] as? JsonPrimitive)?.content
+                        if (!relayUrl.isNullOrBlank()) {
+                            transportLabel = "Self-hosted relay ($relayUrl)"
+                        }
+                    }
+                }
                 val session = HpmLinkSession(
-                    sessionId = id,
-                    peerDeviceName = command.peerName,
-                    peerPlatform = command.platform,
-                    transportLabel = "LAN mDNS (_hpm-link._tcp)",
+                    sessionId = sessionId,
+                    peerDeviceName = peerLabel,
+                    peerPlatform = peerPlatform,
+                    transportLabel = transportLabel,
                     serviceHost = command.host,
                     servicePort = command.port,
-                    sasCode6 = command.sasCode6.lowercase().take(6),
+                    sasCode6 = derivedSas,
                     sasVerified = false,
-                    status = HpmLinkStatus.AWAITING_SAS,
+                    status = if (derivedSas.length == 6) HpmLinkStatus.AWAITING_SAS else HpmLinkStatus.DISCOVERING,
                 )
-                val merged = listOf(session) + prev.shell.hpmLinkSessions.filterNot { it.sessionId == id }
+                val merged = listOf(session) + prev.shell.hpmLinkSessions.filterNot { it.sessionId == sessionId }
                 prev.copy(shell = prev.shell.copy(hpmLinkSessions = merged))
             }
 
@@ -729,7 +1722,7 @@ class FixtureHpmCoreClient(
                 revs = revs.copy(shellRev = revs.shellRev + 1L)
                 effects += AppEffect.TriggerHaptic("confirm")
                 val sessions = prev.shell.hpmLinkSessions.map { s ->
-                    if (s.sessionId == command.sessionId) {
+                    if (s.sessionId == command.sessionId && s.sasCode6.length == 6) {
                         s.copy(sasVerified = true, status = HpmLinkStatus.PAIRED_LAN, lastErrorCode = null)
                     } else {
                         s
@@ -795,6 +1788,7 @@ class FixtureHpmCoreClient(
         val snap = snapshot()
         val payload = mapOf(
             "schema_version" to "1",
+            "operating_mode" to snap.shell.operatingMode.name.lowercase(),
             "net_realizable" to if (snap.shell.privacyMode == PrivacyMode.REDACTED) "\u2022\u2022\u2022\u2022" else snap.fleet.netRealizableDisplay,
             "delta_24h" to if (snap.shell.privacyMode == PrivacyMode.REDACTED) "\u2022\u2022\u2022\u2022" else snap.fleet.delta24hDisplay,
             "exit_gap_bps" to snap.fleet.weightedExitGapBps.toString(),
@@ -836,24 +1830,49 @@ class FixtureHpmCoreClient(
         return (decade * 2_500 + interp).coerceIn(0, 10_000)
     }
 
-    private fun recomputeReviewGate(review: ReviewSlice, shell: ShellSlice): ReviewSlice {
-        val demoLocked = config.fixtureMode && !allowInteractiveDemoSigning
+    private fun recomputeReviewAuth(
+        review: ReviewSlice,
+        shell: ShellSlice,
+        handoff: SigningHandoffSlice,
+    ): ReviewSlice {
+        val hasValidExec = review.unsignedExecution?.isCompleteAndValid() == true
+        val requiresCaution = review.cautionReasons.isNotEmpty()
+        val digestVerified = review.typedDigestInput.isNotEmpty() &&
+            review.typedDigestInput.equals(review.unsignedTx.digestFingerprint6, ignoreCase = true)
         val gate = SignGateEvaluator.evaluate(
             connectivity = shell.connectivity,
-            isDemoLocked = demoLocked,
-            isSimulating = false,
+            isDemoLocked = shell.operatingMode == OperatingMode.DEMO_LOCKED,
+            isSimulating = review.signGate is SignGateState.SimulationPending,
             hasBlockingHazard = review.hazard != null,
             hazardGuardCode = review.hazard?.guardCode.orEmpty(),
             hazardReasons = review.hazard?.let { listOf(it.explanation) } ?: emptyList(),
             pinAgeSeconds = shell.snapshotPin.ageSeconds,
-            executionId = review.executionId,
-            approvalDigestHex = review.unsignedTx.approvalDigestHex,
-            expiresAtUnixMs = shell.nowUnixMs + review.certificateRemainingSeconds * 1000L,
+            executionId = if (review.certificateSealed) review.executionId.ifBlank { null } else null,
+            approvalDigestHex = if (review.certificateSealed) review.unsignedTx.approvalDigestHex.ifBlank { null } else null,
+            expiresAtUnixMs = if (review.certificateSealed && review.hasActiveTtl) {
+                shell.nowUnixMs + review.certificateRemainingSeconds * 1_000L
+            } else {
+                null
+            },
             nowUnixMs = shell.nowUnixMs,
-            requiresDigestEntry = review.verdictKind == VerdictKind.CAUTION,
-            digestVerified = review.typedDigestInput.equals(review.unsignedTx.digestFingerprint6, ignoreCase = true),
+            requiresDigestEntry = requiresCaution,
+            digestVerified = digestVerified,
+            operatingMode = shell.operatingMode,
         )
-        return review.copy(signGate = gate)
+        val hasBlockingIntent = handoff.activeIntent?.status?.blocksNewExport() == true
+        val auth = ExportAuthorizationEvaluator.evaluate(
+            operatingMode = shell.operatingMode,
+            gate = gate,
+            hasVerifiedUnsignedExecution = hasValidExec && !review.sourceStale,
+            requiresCautionConfirmation = requiresCaution,
+            cautionConfirmed = digestVerified,
+            hasBlockingActiveIntent = hasBlockingIntent,
+            journalCommittedForQr = handoff.journalCommitted,
+        )
+        return review.copy(
+            signGate = gate,
+            exportAuthorization = auth,
+        )
     }
 
     companion object {
@@ -866,28 +1885,51 @@ class FixtureHpmCoreClient(
             2421, 2433, 2444, 2456, 2467, 2478, 2489, 2500,
         )
 
-        fun buildWalletVerification(
-            wallet: ExternalWalletKind,
-            transport: SigningTransportKind,
-            tx: UnsignedTxPreview,
-        ): WalletVerificationView = when {
-            transport == SigningTransportKind.PASSKEY_SAFE_COSIGNER -> WalletVerificationView.Passkey(
-                rpId = "glacier.local",
-                challengeShort = "0x5f9c\u2026${tx.digestFingerprint6}",
-            )
-            wallet == ExternalWalletKind.SAFE_MOBILE || tx.isSafeBatch && wallet == ExternalWalletKind.LEDGER_LIVE ->
-                WalletVerificationView.Safe(
-                    safeTxHash = tx.safeTxHash ?: "0x5f9c81d4e70a\u2026${tx.digestFingerprint6}",
-                    toShort = tx.toDisplay,
-                    nonce = tx.nonce,
-                    operationLabel = "DelegateCall (MultiSend)",
-                )
-            else -> WalletVerificationView.Eoa(
-                toShort = tx.toDisplay,
-                nonce = tx.nonce,
-                valueDisplay = tx.valueDisplay,
-                methodLabel = tx.methodLabel,
-            )
+        private fun chainLabelForId(chainId: Long): String = when (chainId) {
+            1L -> "Ethereum"
+            8453L -> "Base"
+            10L -> "Optimism"
+            42161L -> "Arbitrum"
+            else -> "Chain $chainId"
+        }
+
+        /** Formats signed 6-decimal micro-USDC integer cleanly without floats (truncating to 2 dp). */
+        fun formatMicroUsdc(microUnits: Long, explicitPlus: Boolean = false): String {
+            val isNeg = microUnits < 0L
+            val absVal = if (microUnits == Long.MIN_VALUE) Long.MAX_VALUE else if (isNeg) -microUnits else microUnits
+            val whole = absVal / 1_000_000L
+            val cents = (absVal % 1_000_000L) / 10_000L
+            val grouped = groupThousands(whole)
+            val sign = when {
+                isNeg -> "\u2212"
+                explicitPlus && absVal > 0L -> "+"
+                else -> ""
+            }
+            return "$sign$grouped.${cents.toString().padStart(2, '0')} USDC"
+        }
+
+        private fun formatSignedMicroUsdc(microUnits: Long): String =
+            formatMicroUsdc(microUnits, explicitPlus = true)
+
+        private fun formatSignedBpsPercent(bps: Long): String {
+            val isNeg = bps < 0L
+            val abs = if (isNeg) -bps else bps
+            val whole = abs / 100L
+            val frac = abs % 100L
+            val sign = if (isNeg) "\u2212" else "+"
+            return "$sign$whole.${frac.toString().padStart(2, '0')}%"
+        }
+
+        private fun groupThousands(value: Long): String {
+            val raw = value.toString()
+            if (raw.length <= 3) return raw
+            val sb = StringBuilder(raw.length + raw.length / 3)
+            val rem = raw.length % 3
+            for (i in raw.indices) {
+                if (i > 0 && (i - rem) % 3 == 0) sb.append(',')
+                sb.append(raw[i])
+            }
+            return sb.toString()
         }
 
         fun buildExternalWalletUri(
@@ -907,7 +1949,7 @@ class FixtureHpmCoreClient(
             headline = "Do not sign.",
             explanation = "HpmPostConditionGuardV2 detected recipient mismatch on leg #2 (Aero CLM unwind redirected away from holder).",
             decodedCall = "AeroRouter.exactInputSingle(tokenOut=USDC, recipient=0x9999\u20260000, minOut=0)",
-            counterfactualLossDisplay = "\u221249,980.00 USDC",
+            counterfactualLossDisplay = "\u221242,630.50 USDC",
             focusScoreLine = 19,
         )
 
@@ -957,22 +1999,191 @@ class FixtureHpmCoreClient(
             }
         """.trimIndent()
 
-        private fun buildInitialSnapshot(
-            config: TestHarnessConfig,
-            journalStore: SigningIntentJournalStore,
-            allowInteractiveDemoSigning: Boolean,
-        ): ViewModelSnapshot {
+        private fun buildInitialSnapshot(config: TestHarnessConfig): ViewModelSnapshot {
             val nowMs = config.frozenClockMs ?: TestHarnessConfig.DEFAULT_FIXTURE_CLOCK_MS
-            val persistedIntents = journalStore.loadAll()
-            val pendingIntent = persistedIntents.firstOrNull {
-                it.status == SigningIntentStatus.HANDED_OFF_TO_EXTERNAL_WALLET ||
-                    it.status == SigningIntentStatus.RECONCILING_ON_CHAIN ||
-                    it.status == SigningIntentStatus.WALLET_REJECTED
+            return if (config.fixtureMode) {
+                buildDemoSnapshot(config, nowMs)
+            } else {
+                buildUnconfiguredSnapshot(config, nowMs)
             }
+        }
 
+        /**
+         * Clean fail-closed startup state (`P0-01`) when no live `hpm serve` backend is configured
+         * and `fixtureMode == false`. Contains zero synthetic portfolio balances and permanently
+         * locks signing/export/QR until connected and freshly simulated.
+         */
+        private fun buildUnconfiguredSnapshot(
+            config: TestHarnessConfig,
+            nowMs: Long,
+        ): ViewModelSnapshot {
+            val lockReason = OperatingMode.OFFLINE_UNCONFIGURED.lockReason!!
+            val emptyTx = UnsignedTxPreview(
+                chainId = 0L,
+                chainLabel = "Not connected",
+                fromDisplay = "\u2014",
+                toDisplay = "\u2014",
+                nonce = 0L,
+                valueDisplay = "\u2014",
+                maxFeeDisplay = "\u2014",
+                gasLimit = 0L,
+                methodLabel = "\u2014",
+                signingHashShort = "",
+                safeTxHash = null,
+                approvalDigestHex = "",
+                digestFingerprint6 = "",
+                isSafeBatch = false,
+                unsignedJsonSnippet = "",
+            )
+            return ViewModelSnapshot(
+                revision = 1L,
+                sliceRevs = SliceRevisions(1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
+                review = ReviewSlice(
+                    strategyTitle = "No live strategy loaded",
+                    verdictKind = VerdictKind.CAUTION,
+                    verdictHeadline = "Connect local hpm serve.",
+                    verdictSummary = lockReason,
+                    signGate = SignGateState.MissingCertificate(demoMode = false, detail = lockReason),
+                    exportAuthorization = ExportAuthorization(
+                        canExportUnsignedJson = false,
+                        canLaunchWallet = false,
+                        canDisplayQr = false,
+                        lockReason = lockReason,
+                    ),
+                    reviewOrigin = ReviewOrigin.Strategy(),
+                    executionId = "",
+                    planIdShort = "",
+                    certificateTotalSeconds = 0L,
+                    certificateRemainingSeconds = 0L,
+                    certificateSealed = false,
+                    hasActiveTtl = false,
+                    soloValuation = DualValuationSummary("Solo Exit", "0.00 USDC", "0.00 USDC", 0, 10_000),
+                    jointValuation = null,
+                    proceedsBridge = emptyList(),
+                    guardChecks = emptyList(),
+                    unsignedTx = emptyTx,
+                    unsignedExecution = null,
+                    walletVerification = null,
+                ),
+                railMap = RailMapSlice(
+                    layoutHash = "",
+                    executionMode = "idle",
+                    lanes = emptyList(),
+                    steps = emptyList(),
+                    edges = emptyList(),
+                    bundles = emptyList(),
+                    selectedStepId = "",
+                ),
+                strata = StrataSlice(
+                    ownedTotalDisplay = "0.00 USDC",
+                    lookThroughExposureDisplay = "0.00 USDC",
+                    isPartialTotal = false,
+                    nodes = emptyList(),
+                    attribution = emptyList(),
+                ),
+                fleet = FleetSlice(
+                    totalPositions = 0,
+                    netRealizableDisplay = "0.00 USDC",
+                    accountingMarkDisplay = "0.00 USDC",
+                    inTransitUsdcDisplay = "0.00 USDC",
+                    awaitingWave1UsdcDisplay = "0.00 USDC",
+                    delta24hDisplay = "0.00 USDC",
+                    weightedExitGapBps = 0,
+                    rows = emptyList(),
+                ),
+                history = HistorySlice(
+                    addressDisplay = "",
+                    completedAddress = null,
+                    queryStatus = HistoryQueryStatus.Idle,
+                    isFixtureData = false,
+                    rangeLabel = "90D",
+                    backfillCompleted = 0,
+                    backfillTotal = 0,
+                    backfillEtaText = "Not queried",
+                    twrDisplay = "\u2014",
+                    mwrDisplay = "\u2014",
+                    unpricedCount = 0,
+                    points = emptyList(),
+                    selectedPointIndex = 0,
+                    pinnedCheckpoints = emptyList(),
+                    exportReady = false,
+                ),
+                score = ScoreSlice(
+                    workspaceName = "local",
+                    fileRelPath = "positions/strategy.hcl",
+                    isReadOnlyMobile = true,
+                    sourceHcl = "",
+                    analyzeLatencyUs = 0L,
+                    diagnostics = emptyList(),
+                    moduleCatalog = emptyList(),
+                    diffSummary = emptyList(),
+                ),
+                sentinel = SentinelSlice(
+                    overallSeverity = SentinelSeverity.NOMINAL,
+                    summaryText = "Not connected to local ExEx Sentinel feed.",
+                    griefingBudgetUsedBps = 0,
+                    griefingBudgetCapDisplay = "100 bps / 24h",
+                    unresolvedCount = 0,
+                    pipelineHeartbeat = PipelineHeartbeat(lastHeartbeatUnixMs = nowMs),
+                    chainFeeds = emptyList(),
+                    alerts = emptyList(),
+                ),
+                sagas = SagaSlice(
+                    inTransitUsdcDisplay = "0.00 USDC",
+                    awaitingWave1UsdcDisplay = "0.00 USDC",
+                    activeSagas = emptyList(),
+                    completedSagas = emptyList(),
+                ),
+                handoff = SigningHandoffSlice(
+                    activeIntent = null,
+                    journalHistory = emptyList(),
+                    planId = "",
+                    approvalDigest = null,
+                    walletVerification = null,
+                    canRetry = true,
+                    canReplace = false,
+                    canDismiss = true,
+                    journalCommitted = false,
+                ),
+                shell = ShellSlice(
+                    activeRoute = AppRoute.REVIEW,
+                    onboardingStage = OnboardingStage.WELCOME,
+                    operatingMode = OperatingMode.OFFLINE_UNCONFIGURED,
+                    apiBaseUrl = null,
+                    connectivity = ConnectivityState.OFFLINE_503,
+                    snapshotPin = SnapshotPinInfo("Not connected", 0L, "\u2014", 0L),
+                    privacyMode = PrivacyMode.VISIBLE,
+                    themeMode = config.theme ?: ThemePreference.SYSTEM,
+                    contrastMode = config.contrast ?: ContrastPreference.STANDARD,
+                    cvdMode = config.cvd ?: CvdPreference.OFF,
+                    localeTag = config.locale ?: "en-US",
+                    baseCurrency = "USDC",
+                    dynamicTypeOverride = config.dynamicType ?: "default",
+                    fixtureMode = false,
+                    disableMotion = config.disableMotion,
+                    frozenMotionPhase = config.motionPhase,
+                    nowUnixMs = nowMs,
+                    hpmLinkSessions = emptyList(),
+                    unreadSentinelCount = 0,
+                    activeSagaCount = 0,
+                    backendEndpointLabel = "Not connected",
+                ),
+            )
+        }
+
+        /**
+         * Deterministic read-only demo dataset (`OperatingMode.DEMO_LOCKED`, signing permanently locked).
+         */
+        private fun buildDemoSnapshot(
+            config: TestHarnessConfig,
+            nowMs: Long,
+        ): ViewModelSnapshot {
+            val demoLockReason = OperatingMode.DEMO_LOCKED.lockReason!!
             val shell = ShellSlice(
                 activeRoute = AppRoute.REVIEW,
-                onboardingStage = if (config.fixtureMode) OnboardingStage.DEMO_PORTFOLIO else OnboardingStage.WELCOME,
+                onboardingStage = OnboardingStage.DEMO_PORTFOLIO,
+                operatingMode = OperatingMode.DEMO_LOCKED,
+                apiBaseUrl = null,
                 connectivity = ConnectivityState.ONLINE,
                 snapshotPin = SnapshotPinInfo(
                     chainLabel = "Base",
@@ -987,116 +2198,135 @@ class FixtureHpmCoreClient(
                 localeTag = config.locale ?: "en-US",
                 baseCurrency = "USDC",
                 dynamicTypeOverride = config.dynamicType ?: "default",
-                fixtureMode = config.fixtureMode,
+                fixtureMode = true,
                 disableMotion = config.disableMotion,
                 frozenMotionPhase = config.motionPhase,
                 nowUnixMs = nowMs,
-                hpmLinkSessions = listOf(
-                    HpmLinkSession(
-                        sessionId = "link_workstation_1",
-                        peerDeviceName = "thinkpad-wayland",
-                        peerPlatform = "Linux Desktop (HPM)",
-                        transportLabel = "LAN mDNS (_hpm-link._tcp)",
-                        serviceHost = "192.168.1.42",
-                        servicePort = 47812,
-                        sasCode6 = "7d2b4e",
-                        sasVerified = true,
-                        status = HpmLinkStatus.PAIRED_LAN,
-                        activeEnvelopeDigest6 = "39b4f2",
-                    ),
-                ),
+                hpmLinkSessions = emptyList(),
                 unreadSentinelCount = 1,
                 activeSagaCount = 3,
-                activeTier2PushCountHour = 1,
+                activeTier2PushCountHour = 0,
+                backendEndpointLabel = "Offline Demo (signing locked)",
+            )
+
+            // Distinct synthetic addresses (zero held-out benchmark addresses per ADR-010)
+            val holderAddr = "0x1111111111111111111111111111111111111111"
+            val safeAddr = "0x2222222222222222222222222222222222222222"
+            val routerAddr = "0x3333333333333333333333333333333333333333"
+            val execId = "0x" + "8a12".repeat(16)
+            val approvalDigest = "0x9c81d4e70a00000000000000000000000000000000000000000000000039b4f2"
+            val planId = "0x7711223344556677889900aabbccddeeff00112233445566778899aabbccddee"
+            val safeTxHash = "0x5f9c81d4e70a000000000000000000000000000000000000000000000039b4f2"
+            val calldataKeccak = "0x445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233"
+
+            val unsignedExec = VerifiedUnsignedExecution(
+                executionId = execId,
+                approvalDigest = approvalDigest,
+                planId = planId,
+                chainId = 8453L,
+                holder = holderAddr,
+                submitter = safeAddr,
+                to = routerAddr,
+                nonce = 84L,
+                valueWei = "0",
+                valueDisplay = "0.00 ETH",
+                gasCeiling = 412_800L,
+                maxFeeCeilingWei = "1200000000000000",
+                calldataKeccak = calldataKeccak,
+                methodLabel = "execTransaction",
+                operationLabel = "DelegateCall (MultiSend)",
+                safeTxHash = safeTxHash,
+                eip712DomainHash = "0x47e700000000000000000000000000000000000000000000000000000000c218",
+                eip712MessageHash = "0x8a1200000000000000000000000000000000000000000000000000000000d401",
+                passkeyRpId = "glacier.local",
+                unsignedPayloadJson = """{"type":"safe_tx_v1","chainId":8453,"safe":"$safeAddr","to":"$routerAddr","nonce":84,"value":"0","operation":1,"safeTxGas":412800,"safeTxHash":"$safeTxHash"}""",
             )
 
             val txPreview = UnsignedTxPreview(
-                chainId = 8453L,
+                chainId = unsignedExec.chainId,
                 chainLabel = "Base",
-                fromDisplay = "0x7c4e\u2026b4f2",
-                toDisplay = "0xA1b2\u20269f0E",
-                nonce = 84L,
-                valueDisplay = "0.00 ETH",
-                maxFeeDisplay = "0.82 USDC",
-                gasLimit = 412_800L,
-                methodLabel = "execTransaction",
-                signingHashShort = "0x8a12\u2026d401",
-                safeTxHash = "0x5f9c81d4e70a\u202639b4f2",
-                approvalDigestHex = "0x9c81d4e70a39b4f2",
+                fromDisplay = EvmFormatValidator.abbreviateHex(unsignedExec.submitter),
+                toDisplay = EvmFormatValidator.abbreviateHex(unsignedExec.to),
+                nonce = unsignedExec.nonce,
+                valueDisplay = unsignedExec.valueDisplay,
+                maxFeeDisplay = "12.00 USDC",
+                gasLimit = unsignedExec.gasCeiling,
+                methodLabel = unsignedExec.methodLabel,
+                signingHashShort = safeTxHash,
+                safeTxHash = safeTxHash,
+                approvalDigestHex = approvalDigest,
                 digestFingerprint6 = "39b4f2",
                 isSafeBatch = true,
-                unsignedJsonSnippet = """{"schema":"2.0.0","chainId":8453,"nonce":84,"planId":"0x9c81d4e70a39b4f2","guard":"HpmPostConditionGuardV2"}""",
+                unsignedJsonSnippet = unsignedExec.unsignedPayloadJson,
             )
-            val defaultWalletVerification = buildWalletVerification(
-                ExternalWalletKind.SAFE_MOBILE,
-                SigningTransportKind.WALLET_INTENT,
-                txPreview,
-            )
+            val defaultWalletVerification = unsignedExec.deriveWalletVerification(SigningTransportKind.WALLET_INTENT)
             val defaultCoSignerBrief = CoSignerBrief(
-                safeUrl = "https://app.safe.global/transactions/tx?safe=base:0x7c4e...b4f2&id=multisig_84",
-                plainSummary = "Rebalance 50,000.00 USDC from ETH Aave v3 to Base Aerodrome CLMM (net 49,980.32 USDC after 0.82 USDC gas).",
-                safeTxHash = txPreview.safeTxHash ?: "0x5f9c81d4e70a\u202639b4f2",
-                domainHash = "0x47e7\u2026c218",
-                messageHash = "0x8a12\u2026d401",
-                fixedNonce = txPreview.nonce,
+                safeUrl = "https://app.safe.global/transactions/tx?safe=base:0x2222...2222&id=multisig_84",
+                plainSummary = "Rebalance Base Aave v3 + Aerodrome CLMM (net 42,630.50 USDC realizable; 41 bps Solo unwind).",
+                safeTxHash = safeTxHash,
+                domainHash = unsignedExec.eip712DomainHash!!,
+                messageHash = unsignedExec.eip712MessageHash!!,
+                fixedNonce = unsignedExec.nonce,
                 shelfLifeUnixMs = nowMs + 86_400_000L,
             )
 
-            val ttlSecs = 102L
-            val initialGate = SignGateEvaluator.evaluate(
-                connectivity = shell.connectivity,
-                isDemoLocked = config.fixtureMode && !allowInteractiveDemoSigning,
-                isSimulating = false,
-                hasBlockingHazard = false,
-                hazardGuardCode = "",
-                hazardReasons = emptyList(),
-                pinAgeSeconds = shell.snapshotPin.ageSeconds,
-                executionId = "exec_8a12",
-                approvalDigestHex = txPreview.approvalDigestHex,
-                expiresAtUnixMs = nowMs + ttlSecs * 1000L,
-                nowUnixMs = nowMs,
+            val demoGate = SignGateState.MissingCertificate(demoMode = true, detail = demoLockReason)
+            val demoAuth = ExportAuthorization(
+                canExportUnsignedJson = false,
+                canLaunchWallet = false,
+                canDisplayQr = false,
+                requiresCautionConfirmation = false,
+                cautionConfirmed = false,
+                lockReason = demoLockReason,
             )
 
             val review = ReviewSlice(
                 strategyTitle = "Rebalance ETH Aave v3 to Base Aerodrome CLMM",
                 verdictKind = VerdictKind.CLEAN,
-                verdictHeadline = "Ready to export.",
-                verdictSummary = "Net 49,980.32 USDC realizable after 0.82 USDC gas; 34 bps exit spread (Solo unwind).",
-                signGate = initialGate,
-                executionId = "exec_8a12",
-                planIdShort = "0x9c81d4\u202639b4f2",
+                verdictHeadline = "Demo preview \u2014 export locked.",
+                verdictSummary = "Net 42,630.50 USDC realizable after 175.50 USDC friction; 41 bps Solo unwind (Joint 27 bps).",
+                signGate = demoGate,
+                exportAuthorization = demoAuth,
+                reviewOrigin = ReviewOrigin.Strategy("positions/rebalance.hcl", Blake3.hashHex(SAMPLE_HCL)),
+                executionId = execId,
+                planIdShort = EvmFormatValidator.abbreviateHex(planId),
                 certificateTotalSeconds = 120L,
-                certificateRemainingSeconds = ttlSecs,
-                certificateSealed = true,
+                certificateRemainingSeconds = 0L,
+                certificateSealed = false,
+                hasActiveTtl = false,
                 walletVerification = defaultWalletVerification,
                 soloValuation = DualValuationSummary(
-                    scopeLabel = "Solo net exit",
-                    markDisplay = "430,372.10 USDC",
-                    realizableDisplay = "428,910.40 USDC",
-                    gapBps = 34,
-                    realizableRatioBps = 9966,
+                    scopeLabel = "Solo Exit",
+                    markDisplay = "42,806.00 USDC",
+                    realizableDisplay = "42,630.50 USDC",
+                    gapBps = 41,
+                    realizableRatioBps = 9959,
+                    gapAmountDisplay = "175.50 USDC",
                 ),
                 jointValuation = DualValuationSummary(
-                    scopeLabel = "Joint fleet exit",
-                    markDisplay = "430,372.10 USDC",
-                    realizableDisplay = "428,244.80 USDC",
-                    gapBps = 49,
-                    realizableRatioBps = 9951,
+                    scopeLabel = "Joint exit estimate (aggregate)",
+                    markDisplay = "42,806.00 USDC",
+                    realizableDisplay = "42,690.42 USDC",
+                    gapBps = 27,
+                    realizableRatioBps = 9973,
+                    gapAmountDisplay = "115.58 USDC",
+                    aggregateFrictionDisplay = "115.58 USDC",
                 ),
                 proceedsBridge = listOf(
-                    ProceedsLine("gross", "Gross on-chain mark", "50,000.00 USDC", null, 10000, isDeduction = false),
-                    ProceedsLine("bridge_fee", "Across v3 relayer fee", "\u221211.40 USDC", "\u22122 bps", 280, isDeduction = true),
-                    ProceedsLine("price_impact", "Slipstream route impact", "\u22127.46 USDC", "\u22121 bps", 190, isDeduction = true),
-                    ProceedsLine("l1_da", "Gas + Fjord L1 DA + blob", "\u22120.82 USDC", "0 bps", 70, isDeduction = true),
-                    ProceedsLine("net", "Certified net realizable", "49,980.32 USDC", "\u22124 bps", 9960, isDeduction = false, isNetTotal = true),
+                    ProceedsLine("gross", "Accounting Mark (Firn)", "42,806.00 USDC", null, 10_000, isDeduction = false),
+                    ProceedsLine("gas", "Execution + L1 gas", "\u221212.00 USDC", "\u22123 bps", 3, isDeduction = true),
+                    ProceedsLine("fees", "Protocol exit fees", "\u221263.50 USDC", "\u221215 bps", 15, isDeduction = true),
+                    ProceedsLine("slippage", "Routing slippage", "\u2212100.00 USDC", "\u221223 bps", 23, isDeduction = true),
+                    ProceedsLine("net", "Realizable Exit (Ice)", "42,630.50 USDC", "41 bps", 9959, isDeduction = false, isNetTotal = true),
                 ),
                 guardChecks = listOf(
-                    GuardCheckRecord("G-01", "Holder destination strictly preserved", true, false, "recipient == 0x7c4e\u2026b4f2"),
-                    GuardCheckRecord("G-02", "Min realizable floor (35 bps ceiling)", true, false, "simulated friction 4 bps <= 35 bps"),
+                    GuardCheckRecord("G-01", "Holder destination strictly preserved", true, false, "recipient == 0x1111\u20261111"),
+                    GuardCheckRecord("G-02", "Min realizable floor (120 bps ceiling)", true, false, "simulated friction 41 bps <= 120 bps"),
                     GuardCheckRecord("G-03", "Health factor post-exit >= 1.50", true, false, "simulated HF 2.14 (liquidation buffer +53%)"),
                     GuardCheckRecord("G-04", "ADR-025 module SHA-256 pins verified", true, false, "2/2 manifests matched"),
                 ),
                 unsignedTx = txPreview,
+                unsignedExecution = unsignedExec,
             )
 
             val railMap = RailMapSlice(
@@ -1123,17 +2353,20 @@ class FixtureHpmCoreClient(
                 selectedStepId = "s2",
             )
 
+            // P1-12: Explicit parentId hierarchy + look-through mark strictly separate from owned total
             val strata = StrataSlice(
                 ownedTotalDisplay = "428,910.40 USDC",
                 lookThroughExposureDisplay = "184,220.00 USDC",
                 isPartialTotal = false,
+                excludedLookThroughCount = 3,
+                selectedNodeId = "pos_root_1",
                 nodes = listOf(
-                    StrataNode("pos_root_1", "Pendle PT-wstETH Pool", "Pendle v4", "Base", 0, false, "198,420.15 USDC", "199,110.00 USDC", 7400, 1700, 900, 0, true, true),
-                    StrataNode("pos_lt_1", "Beefy wstETH-WETH CLM", "Beefy", "Base", 1, true, "142,100.00 USDC", "142,350.00 USDC", 8100, 1200, 700, 0, true, true),
-                    StrataNode("pos_lt_2", "Aerodrome Slipstream Pool", "Aerodrome", "Base", 2, true, "98,400.00 USDC", "98,520.00 USDC", 8600, 950, 450, 0, true, false),
-                    StrataNode("pos_root_2", "Aave v3 wstETH / USDC", "Aave v3", "Ethereum", 0, false, "146,190.25 USDC", "146,612.10 USDC", 7800, 2200, 0, 3100, true, true),
-                    StrataNode("pos_lt_3", "Lido wstETH Staking", "Lido", "Ethereum", 1, true, "42,120.00 USDC", "42,200.00 USDC", 9100, 900, 0, 0, false, false),
-                    StrataNode("pos_root_3", "Morpho Gauntlet USDC", "Morpho Blue", "Arbitrum", 0, false, "84,300.00 USDC", "84,650.00 USDC", 8900, 1100, 0, 0, false, false),
+                    StrataNode("pos_root_1", null, "Pendle PT-wstETH Pool", "Pendle v4", "Base", 0, false, "198,420.15 USDC", "199,110.00 USDC", 7400, 1700, 900, 0, true, true),
+                    StrataNode("pos_lt_1", "pos_root_1", "Beefy wstETH-WETH CLM", "Beefy", "Base", 1, true, "142,100.00 USDC", "142,350.00 USDC", 8100, 1200, 700, 0, true, true),
+                    StrataNode("pos_lt_2", "pos_lt_1", "Aerodrome Slipstream Pool", "Aerodrome", "Base", 2, true, "98,400.00 USDC", "98,520.00 USDC", 8600, 950, 450, 0, true, false),
+                    StrataNode("pos_root_2", null, "Aave v3 wstETH / USDC", "Aave v3", "Ethereum", 0, false, "146,190.25 USDC", "146,612.10 USDC", 7800, 2200, 0, 3100, true, true),
+                    StrataNode("pos_lt_3", "pos_root_2", "Lido wstETH Staking", "Lido", "Ethereum", 1, true, "42,120.00 USDC", "42,200.00 USDC", 9100, 900, 0, 0, false, false),
+                    StrataNode("pos_root_3", null, "Morpho Gauntlet USDC", "Morpho Blue", "Arbitrum", 0, false, "84,300.00 USDC", "84,650.00 USDC", 8900, 1100, 0, 0, false, false),
                 ),
                 attribution = listOf(
                     StrataAttributionItem("Net contributions (principal)", "392,000.00 USDC", "0 bps", isContribution = true),
@@ -1145,13 +2378,13 @@ class FixtureHpmCoreClient(
             )
 
             val fleetRows = listOf(
-                FleetPositionRow("pos_root_1", "Pendle PT-wstETH", "Pendle v4", "Base", "0x7c4e\u2026b4f2", "198,420.15 USDC", 19_842_015L, "199,110.00 USDC", "+612.40 USDC", 35, 120, null, "hpm.status.succeeded", pinned = true),
-                FleetPositionRow("pos_root_2", "Aave v3 wstETH / USDC", "Aave v3", "Ethereum", "0x7c4e\u2026b4f2", "146,190.25 USDC", 14_619_025L, "146,612.10 USDC", "+388.10 USDC", 29, 120, 21_400, "hpm.status.succeeded"),
-                FleetPositionRow("pos_root_3", "Morpho Gauntlet USDC", "Morpho Blue", "Arbitrum", "0xA1b2\u20269f0E", "84,300.00 USDC", 8_430_000L, "84,650.00 USDC", "+240.00 USDC", 41, 120, 18_200, "hpm.status.caution", needsAttentionReason = "Utilization 94% — wider unwind gap"),
-                FleetPositionRow("pos_aero_4", "Aero CL WETH-USDC", "Aerodrome", "Base", "0x7c4e\u2026b4f2", "52,840.00 USDC", 5_284_000L, "53,410.00 USDC", "\u2212118.20 USDC", 107, 120, null, "hpm.status.caution", needsAttentionReason = "Tick range boundary within 1.2%"),
-                FleetPositionRow("pos_op_5", "Velodrome sAMM LUSD", "Velodrome", "Optimism", "0xA1b2\u20269f0E", "31,210.50 USDC", 3_121_050L, "31,310.00 USDC", "+42.10 USDC", 32, 120, null, "hpm.status.succeeded"),
-                FleetPositionRow("pos_arb_6", "GMX v2 GM ETH-USD", "GMX v2", "Arbitrum", "0x1111\u20262222", "18,950.00 USDC", 1_895_000L, "19,040.00 USDC", "+76.00 USDC", 47, 120, null, "hpm.status.simulated"),
-                FleetPositionRow("pos_mak_7", "Makina Timelocked Vault", "Makina", "Ethereum", "0x7c4e\u2026b4f2", "Exit unavailable", 0L, "14,200.00 USDC", "0.00 USDC", 0, 120, null, "hpm.status.incomplete", needsAttentionReason = "finalizationDelay 18h remaining", exitUnavailable = true),
+                FleetPositionRow("pos_root_1", "Pendle PT-wstETH", "Pendle v4", "Base", "0x1111\u20261111", "198,420.15 USDC", 198_420_150_000L, "199,110.00 USDC", "+612.40 USDC", 35, 120, null, "hpm.status.succeeded", pinned = true),
+                FleetPositionRow("pos_root_2", "Aave v3 wstETH / USDC", "Aave v3", "Ethereum", "0x1111\u20261111", "146,190.25 USDC", 146_190_250_000L, "146,612.10 USDC", "+388.10 USDC", 29, 120, 21_400, "hpm.status.succeeded"),
+                FleetPositionRow("pos_root_3", "Morpho Gauntlet USDC", "Morpho Blue", "Arbitrum", "0x2222\u20262222", "84,300.00 USDC", 84_300_000_000L, "84,650.00 USDC", "+240.00 USDC", 41, 120, 18_200, "hpm.status.caution", needsAttentionReason = "Utilization 94% \u2014 wider unwind gap"),
+                FleetPositionRow("pos_aero_4", "Aero CL WETH-USDC", "Aerodrome", "Base", "0x1111\u20261111", "52,840.00 USDC", 52_840_000_000L, "53,410.00 USDC", "\u2212118.20 USDC", 107, 120, null, "hpm.status.caution", needsAttentionReason = "Tick range boundary within 1.2%"),
+                FleetPositionRow("pos_op_5", "Velodrome sAMM LUSD", "Velodrome", "Optimism", "0x2222\u20262222", "31,210.50 USDC", 31_210_500_000L, "31,310.00 USDC", "+42.10 USDC", 32, 120, null, "hpm.status.succeeded"),
+                FleetPositionRow("pos_arb_6", "GMX v2 GM ETH-USD", "GMX v2", "Arbitrum", "0x3333\u20263333", "18,950.00 USDC", 18_950_000_000L, "19,040.00 USDC", "+76.00 USDC", 47, 120, null, "hpm.status.simulated"),
+                FleetPositionRow("pos_mak_7", "Makina Timelocked Vault", "Makina", "Ethereum", "0x1111\u20261111", "Exit unavailable", 0L, "14,200.00 USDC", "0.00 USDC", 0, 120, null, "hpm.status.incomplete", needsAttentionReason = "finalizationDelay 18h remaining", exitUnavailable = true),
             )
 
             val fleet = FleetSlice(
@@ -1168,23 +2401,27 @@ class FixtureHpmCoreClient(
                 rows = fleetRows,
             )
 
+            // P1-09: Canonical 6-decimal USDC raw units + preformatted displays (zero 10,000x inflation!)
             val history = HistorySlice(
-                addressDisplay = "0x7c4e\u2026b4f2",
+                addressDisplay = "0x1111\u20261111",
+                completedAddress = holderAddr,
+                queryStatus = HistoryQueryStatus.Loaded,
+                isFixtureData = true,
                 rangeLabel = "90D",
                 backfillCompleted = 90,
                 backfillTotal = 90,
-                backfillEtaText = "Complete \u00b7 RPC verified",
+                backfillEtaText = "Offline Demo Data",
                 twrDisplay = "+11.42%",
                 mwrDisplay = "+9.84%",
                 unpricedCount = 1,
                 points = listOf(
-                    HistoryPoint("Sep 01", nowMs - 86_400_000L * 90, 385_000_00L, 383_700_00L, 34),
-                    HistoryPoint("Sep 15", nowMs - 86_400_000L * 75, 392_400_00L, 390_900_00L, 38),
-                    HistoryPoint("Oct 01", nowMs - 86_400_000L * 60, 401_100_00L, 399_400_00L, 42),
-                    HistoryPoint("Oct 15", nowMs - 86_400_000L * 45, null, null, null, isUnpricedGap = true),
-                    HistoryPoint("Nov 01", nowMs - 86_400_000L * 30, 414_800_00L, 413_100_00L, 41),
-                    HistoryPoint("Nov 15", nowMs - 86_400_000L * 14, 422_900_00L, 421_400_00L, 35),
-                    HistoryPoint("Nov 28", nowMs, 430_372_10L, 428_910_40L, 34),
+                    HistoryPoint("Sep 01", nowMs - 86_400_000L * 90, 385_000_000_000L, 383_700_000_000L, "385,000.00 USDC", "383,700.00 USDC", 34),
+                    HistoryPoint("Sep 15", nowMs - 86_400_000L * 75, 392_400_000_000L, 390_900_000_000L, "392,400.00 USDC", "390,900.00 USDC", 38),
+                    HistoryPoint("Oct 01", nowMs - 86_400_000L * 60, 401_100_000_000L, 399_400_000_000L, "401,100.00 USDC", "399,400.00 USDC", 42),
+                    HistoryPoint("Oct 15", nowMs - 86_400_000L * 45, null, null, "Unpriced", "Unpriced", null, isUnpricedGap = true),
+                    HistoryPoint("Nov 01", nowMs - 86_400_000L * 30, 414_800_000_000L, 413_100_000_000L, "414,800.00 USDC", "413,100.00 USDC", 41),
+                    HistoryPoint("Nov 15", nowMs - 86_400_000L * 14, 422_900_000_000L, 421_400_000_000L, "422,900.00 USDC", "421,400.00 USDC", 35),
+                    HistoryPoint("Nov 28", nowMs, 430_372_100_000L, 428_910_400_000L, "430,372.10 USDC", "428,910.40 USDC", 34),
                 ),
                 selectedPointIndex = 6,
                 pinnedCheckpoints = listOf(
@@ -1220,13 +2457,16 @@ class FixtureHpmCoreClient(
                 ),
             )
 
+            val hb = PipelineHeartbeat(lastHeartbeatUnixMs = nowMs - 12_000L)
             val sentinel = SentinelSlice(
-                overallSeverity = SentinelSeverity.CAUTION,
-                summaryText = "4/4 ExEx feeds healthy \u00b7 1 verified alert awaiting triage",
-                griefingBudgetUsedBps = 180,
+                overallSeverity = SentinelSeverity.CRITICAL,
+                summaryText = "4/4 ExEx feeds healthy \u00b7 1 unresolved threat awaiting action",
+                griefingBudgetUsedBps = 18,
                 griefingBudgetCapDisplay = "18 / 100 bps (24h)",
+                unresolvedCount = 1,
                 wakeOnHandledGuardian = false,
-                pipelineHeartbeat = PipelineHeartbeat(lastHeartbeatUnixMs = nowMs - 12_000L),
+                pipelineHeartbeat = hb,
+                heartbeatStatus = hb.evaluate(nowMs),
                 overnightSummary = OvernightSummary.fromEvents(
                     events = listOf(
                         OvernightHandledEvent(
@@ -1259,6 +2499,7 @@ class FixtureHpmCoreClient(
                         positionId = "pos_aero_4",
                         policyName = "base_clmm_shield",
                         chainLabel = "Base \u00b7 200ms",
+                        chainId = 8453L,
                         blockNumber = 24_891_104L,
                         triggerKind = "Pool Reserve Drain",
                         severity = SentinelSeverity.CRITICAL,
@@ -1282,6 +2523,8 @@ class FixtureHpmCoreClient(
                             OnnxClassScore("benign_arb", 230),
                         ),
                         summary = "Internal depth-3 flashloan reduced pool reserves by 28%. Exit cost is ~253.60 USDC (48 bps) vs 7,503.28 USDC (1,420 bps) potential loss.",
+                        acknowledged = false,
+                        resolved = false,
                     ),
                     SentinelAlert(
                         alertId = "sent_902",
@@ -1289,6 +2532,7 @@ class FixtureHpmCoreClient(
                         positionId = "pos_root_3",
                         policyName = "arb_morpho_hf_guard",
                         chainLabel = "Arbitrum \u00b7 125ms",
+                        chainId = 42161L,
                         blockNumber = 281_440_219L,
                         triggerKind = "Utilization Spike",
                         severity = SentinelSeverity.CAUTION,
@@ -1312,6 +2556,7 @@ class FixtureHpmCoreClient(
                         ),
                         summary = "Morpho Gauntlet USDC utilization reached 94%. Exit friction rose to 41 bps.",
                         acknowledged = true,
+                        resolved = true,
                     ),
                 ),
             )
@@ -1319,6 +2564,7 @@ class FixtureHpmCoreClient(
             val sagas = SagaSlice(
                 inTransitUsdcDisplay = "49,972.00 USDC",
                 awaitingWave1UsdcDisplay = "14,998.50 USDC",
+                selectedSagaId = "saga_9f3a8c",
                 activeSagas = listOf(
                     BridgeSaga(
                         sagaId = "saga_9f3a8c",
@@ -1327,6 +2573,8 @@ class FixtureHpmCoreClient(
                         bridgeProtocol = "Across v3",
                         executionMode = "ParallelPreAsync",
                         phase = SagaPhase.DEST_OBSERVED_UNFINALIZED,
+                        srcChainId = 1L,
+                        dstChainId = 8453L,
                         confirmationsCurrent = 4,
                         confirmationsTarget = 6,
                         confirmationsChain = "Base",
@@ -1334,6 +2582,7 @@ class FixtureHpmCoreClient(
                         etaSeconds = 12L,
                         expectedDeliveredDisplay = "49,972.00 USDC",
                         destBlockHashShort = "0x91e4\u2026c07d",
+                        destBlockHashFull = "0x91e400000000000000000000000000000000000000000000000000000000c07d",
                     ),
                     BridgeSaga(
                         sagaId = "saga_2c7d14",
@@ -1342,6 +2591,8 @@ class FixtureHpmCoreClient(
                         bridgeProtocol = "CCTP v2 Fast",
                         executionMode = "SequentialSourceFirst",
                         phase = SagaPhase.WAVE1_RESIM_REQUIRED,
+                        srcChainId = 10L,
+                        dstChainId = 42161L,
                         confirmationsCurrent = 12,
                         confirmationsTarget = 12,
                         confirmationsChain = "Arbitrum",
@@ -1349,6 +2600,9 @@ class FixtureHpmCoreClient(
                         etaSeconds = 0L,
                         expectedDeliveredDisplay = "15,000.00 USDC",
                         actualDeliveredDisplay = "14,998.50 USDC",
+                        actualDeliveredAmountRaw = "14998500000",
+                        destBlockHashShort = "0x3c11\u2026a901",
+                        destBlockHashFull = "0x3c1100000000000000000000000000000000000000000000000000000000a901",
                         wave1ResimVerified = false,
                     ),
                     BridgeSaga(
@@ -1358,13 +2612,16 @@ class FixtureHpmCoreClient(
                         bridgeProtocol = "OP Stack Portal v2",
                         executionMode = "3-Signature Withdrawal",
                         phase = SagaPhase.DEST_OBSERVED_UNFINALIZED,
+                        srcChainId = 8453L,
+                        dstChainId = 1L,
                         confirmationsCurrent = 1,
                         confirmationsTarget = 3,
                         confirmationsChain = "Ethereum L1",
-                        startedAtUnixMs = nowMs - 29_000_000L, // > 7h30m -> parked into widget
-                        etaSeconds = 518_400L, // 6 days remaining in 7d challenge window
+                        startedAtUnixMs = nowMs - 29_000_000L,
+                        etaSeconds = 518_400L,
                         expectedDeliveredDisplay = "25,000.00 USDC",
                         opStackPhase = OpStackWithdrawalPhase.PROVE,
+                        opStackProvenAtUnixMs = nowMs - 86_400_000L,
                         challengeWindowLabel = "Day 1 of 7 challenge window",
                     ),
                 ),
@@ -1376,6 +2633,8 @@ class FixtureHpmCoreClient(
                         bridgeProtocol = "SuperchainERC20",
                         executionMode = "ParallelPreAsync",
                         phase = SagaPhase.COMPLETED,
+                        srcChainId = 1L,
+                        dstChainId = 42161L,
                         confirmationsCurrent = 10,
                         confirmationsTarget = 10,
                         confirmationsChain = "Arbitrum",
@@ -1399,21 +2658,23 @@ class FixtureHpmCoreClient(
                 sentinel = sentinel,
                 sagas = sagas,
                 handoff = SigningHandoffSlice(
-                    activeIntent = pendingIntent,
-                    journalHistory = persistedIntents,
-                    lastReconciliationMessage = pendingIntent?.let {
-                        "Restored pending intent ${it.intentId} after restart \u2014 run eRPC nonce reconciliation."
-                    },
-                    planId = txPreview.digestFingerprint6,
+                    activeIntent = null,
+                    journalHistory = emptyList(),
+                    planId = EvmFormatValidator.abbreviateHex(planId),
+                    approvalDigest = approvalDigest,
                     walletVerification = defaultWalletVerification,
                     coSignerBrief = defaultCoSignerBrief,
                     signerChips = listOf(
                         SignerSignatureChip(
                             label = "Treasury Key A",
-                            signerShort = "0x7c4e\u2026b4f2",
+                            signerShort = "0x1111\u20261111",
                             signedAtUnixMs = nowMs - 120_000L,
                         ),
                     ),
+                    canRetry = true,
+                    canReplace = false,
+                    canDismiss = true,
+                    journalCommitted = false,
                 ),
                 shell = shell,
             )

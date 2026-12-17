@@ -6,6 +6,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
+import androidx.glance.LocalContext
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
@@ -53,12 +54,15 @@ private fun GlacierHealthWidgetContent(
     snapshot: GlacierWidgetSnapshot,
     nowUnixMs: Long,
 ) {
+    val context = LocalContext.current
     val stale = snapshot.isStale(nowUnixMs)
+    val freshness = snapshot.honestFreshnessLabel(nowUnixMs)
     val hfBps = snapshot.minHealthFactorBps
     val hfDisplay = GlacierAmountFormatter.formatHealthFactorBps(hfBps)
     val mandateDisplay = GlacierAmountFormatter.formatHealthFactorBps(snapshot.policyFloorBps)
 
     val (riskLabel, barColor, badgeBg, badgeFg) = when {
+        !snapshot.isConnected && !snapshot.isDemoMode -> HealthVisual("Offline", GlanceGlacierColors.ink3, GlanceGlacierColors.well, GlanceGlacierColors.ink2)
         hfBps == null -> HealthVisual("Unlevered", GlanceGlacierColors.ink3, GlanceGlacierColors.well, GlanceGlacierColors.ink2)
         hfBps < 11_000 -> HealthVisual("Critical", GlanceGlacierColors.garnetMark, GlanceGlacierColors.garnetWash, GlanceGlacierColors.garnetInk)
         hfBps < snapshot.policyFloorBps -> HealthVisual("Watch", GlanceGlacierColors.saffronMark, GlanceGlacierColors.saffronWash, GlanceGlacierColors.saffronInk)
@@ -70,9 +74,9 @@ private fun GlacierHealthWidgetContent(
             .fillMaxSize()
             .cornerRadius(16.dp)
             .background(GlanceGlacierColors.surface)
-            .clickable(GlacierWidgetDeepLinks.openRoute("fleet"))
+            .clickable(GlacierWidgetDeepLinks.openRoute(context, "fleet"))
             .semantics {
-                contentDescription = "hpm.widget.health Minimum health factor $hfDisplay, status $riskLabel, ${snapshot.liqDistanceLabel}"
+                contentDescription = "hpm.widget.health Minimum health factor $hfDisplay, status $riskLabel, ${if (stale) freshness else snapshot.liqDistanceLabel}"
             }
             .padding(14.dp),
     ) {
@@ -110,14 +114,13 @@ private fun GlacierHealthWidgetContent(
                 ),
             )
             Text(
-                text = if (stale) snapshot.asOfLabel else snapshot.liqDistanceLabel,
+                text = if (stale) freshness else snapshot.liqDistanceLabel,
                 style = TextStyle(color = GlanceGlacierColors.ink2, fontSize = 11.sp),
                 maxLines = 1,
             )
 
             Spacer(modifier = GlanceModifier.defaultWeight())
 
-            // Threshold bar (1.5dp saffronInk border frame on Watch state for Light-mode legibility)
             val isWatch = hfBps != null && hfBps >= 11_000 && hfBps < snapshot.policyFloorBps
             Box(
                 modifier = GlanceModifier

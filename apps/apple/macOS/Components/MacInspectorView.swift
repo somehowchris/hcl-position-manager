@@ -65,30 +65,50 @@ struct MacInspectorView: View {
         VStack(alignment: .leading, spacing: GlacierSpacing.sm) {
             WalletVerificationCardView(
                 verification: store.review.walletVerification,
-                planIdHex6: store.review.approvalDigestHex6,
+                planIdHex6: store.review.planId,
+                approvalDigestHex6: store.review.approvalDigestHex6,
                 chainLabel: store.review.chainLabel,
                 maxFeeCeilingDisplay: store.review.maxFeeCeilingDisplay,
                 compact: true
             )
 
             inspectorCard(title: "Certificate provenance") {
-                kvRow("Execution ID", store.review.executionId)
-                kvRow("Plan ID (internal)", store.review.approvalDigestHex6)
+                kvRow("Mode", store.shell.operatingMode.badgeLabel)
+                kvRow("Origin", store.review.reviewOrigin.badgeLabel)
+                kvRow("Execution ID", store.review.executionId.isEmpty ? "—" : store.review.executionId)
+                kvRow("Plan ID (internal)", store.review.planId.isEmpty ? "—" : store.review.planId)
+                kvRow("Approval digest", store.review.approvalDigestHex6.isEmpty ? "—" : store.review.approvalDigestHex6)
                 kvRow("Holder", store.review.holderDisplay)
                 kvRow("Recipient", store.review.recipientDisplay)
                 kvRow("Nonce", "#\(store.review.nonce)")
-                kvRow("Pinned block", GlacierNumberFormatter.formatBlockPin(store.review.pinnedBlock, locale: store.shell.locale))
+                kvRow(
+                    "Pinned block",
+                    store.review.pinnedBlock > 0
+                        ? GlacierNumberFormatter.formatBlockPin(store.review.pinnedBlock, locale: store.shell.locale)
+                        : "—"
+                )
                 kvRow("Block hash", store.review.pinnedBlockHashShort)
             }
 
+            // Strictly gate unsigned payload JSON on `exportAuthorization.canExportUnsignedJson` (`P1-03`).
             inspectorCard(title: "Unsigned EIP-1559 / SafeTx JSON") {
-                Text(store.review.unsignedPayloadJson)
-                    .glacierText(.hash)
-                    .foregroundStyle(theme.ink)
-                    .textSelection(.enabled)
-                    .padding(GlacierSpacing.xs)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(theme.well))
+                if store.review.exportAuthorization.canExportUnsignedJson && !store.review.unsignedPayloadJson.isEmpty {
+                    Text(store.review.unsignedPayloadJson)
+                        .glacierText(.hash)
+                        .foregroundStyle(theme.ink)
+                        .textSelection(.enabled)
+                        .padding(GlacierSpacing.xs)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(theme.well))
+                } else {
+                    Text(store.review.exportAuthorization.blockReason ?? "Unsigned payload locked until certified in live mode.")
+                        .glacierText(.axisTick)
+                        .foregroundStyle(theme.ink3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(GlacierSpacing.xs)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(theme.well))
+                }
             }
         }
     }

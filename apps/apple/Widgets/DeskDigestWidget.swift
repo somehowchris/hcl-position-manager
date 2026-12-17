@@ -68,15 +68,24 @@ private struct DeskDigestWidgetView: View {
                 }
                 Spacer()
                 HStack(spacing: 6) {
-                    Button(intent: SwitchBaseCurrencyIntent()) {
+                    if entry.snapshot.netRealizableByCurrency.count > 1 {
+                        Button(intent: SwitchBaseCurrencyIntent()) {
+                            Text(entry.snapshot.baseCurrency)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(ink)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(well))
+                        }
+                        .buttonStyle(.plain)
+                    } else {
                         Text(entry.snapshot.baseCurrency)
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(ink)
+                            .foregroundStyle(ink2)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
                             .background(Capsule().fill(well))
                     }
-                    .buttonStyle(.plain)
 
                     Button(intent: TogglePrivacyRedactionIntent()) {
                         Image(systemName: entry.snapshot.privacyRedacted ? "eye.slash" : "eye")
@@ -97,6 +106,19 @@ private struct DeskDigestWidgetView: View {
                 .foregroundStyle(ink3)
 
             VStack(spacing: 8) {
+                if !entry.snapshot.isAvailable {
+                    Text("Open Glacier Ledger and connect a local hpm serve node to populate live portfolio telemetry.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(ink3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 12)
+                } else if entry.snapshot.digestItems.isEmpty {
+                    Text("No active sagas or exceptions requiring attention.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(ink3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 12)
+                }
                 ForEach(entry.snapshot.digestItems.prefix(3)) { item in
                     let toneColor = HpmAmbientColors.toneColor(item.tone, scheme: scheme)
                     HStack(spacing: 8) {
@@ -157,15 +179,19 @@ private struct DeskDigestWidgetView: View {
                     }
                 }
                 Spacer()
-                Text(entry.isStale
-                    ? HpmAmbientColors.asOfLabel(unixMs: entry.snapshot.generatedAtUnixMs)
-                    : entry.snapshot.pinnedBlockLabel)
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(ink3)
+                Text(
+                    !entry.snapshot.isAvailable
+                        ? "Not connected"
+                        : (entry.isStale
+                            ? HpmAmbientColors.asOfLabel(unixMs: entry.snapshot.generatedAtUnixMs)
+                            : entry.snapshot.pinnedBlockLabel)
+                )
+                .font(.system(size: 9.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(ink2)
             }
         }
-        .opacity(entry.isStale ? 0.62 : 1.0)
+        .opacity(entry.isStale ? 0.78 : 1.0)
         .accessibilityIdentifier("hpm.widget.desk-digest")
     }
 }

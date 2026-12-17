@@ -8,7 +8,6 @@ import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -25,9 +24,12 @@ class GlacierUiAutomatorTest {
     val composeRule = createAndroidComposeRule<MainActivity>()
 
     @Test
-    fun uiautomatorResolvesCanonicalResourceIdsAndHazardLockState() {
+    fun uiautomatorResolvesCanonicalResourceIdsAndReadOnlyDemoAndHazardLocks() {
         val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
         val timeoutMs = 5_000L
+
+        val demoBtn = device.wait(Until.findObject(By.res("hpm.onboarding.demo-btn")), timeoutMs)
+        demoBtn?.click()
 
         val heading = device.wait(Until.findObject(By.res("hpm.review.verdict-heading")), timeoutMs)
         assertNotNull("Expected hpm.review.verdict-heading in uiautomator XML tree", heading)
@@ -37,7 +39,7 @@ class GlacierUiAutomatorTest {
 
         val handoffBtn = device.wait(Until.findObject(By.res("hpm.review.handoff-wallet-btn")), timeoutMs)
         assertNotNull("Expected hpm.review.handoff-wallet-btn in uiautomator XML tree", handoffBtn)
-        assertTrue("Signing CTA must be enabled under clean certified verdict", handoffBtn.isEnabled)
+        assertFalse("Signing CTA MUST stay locked in Read-Only Demo (P0-01)", handoffBtn.isEnabled)
 
         val inspectHazard = device.wait(Until.findObject(By.res("hpm.review.inspect-hazard-btn")), timeoutMs)
         assertNotNull("Expected hpm.review.inspect-hazard-btn", inspectHazard)

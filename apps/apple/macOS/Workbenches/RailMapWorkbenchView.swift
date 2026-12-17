@@ -44,7 +44,10 @@ struct RailMapWorkbenchView: View {
                     Spacer()
                 }
 
-                RailMapCanvasView(slice: store.railMap) { nodeId in
+                RailMapCanvasView(
+                    slice: store.railMap,
+                    redacted: store.shell.privacyMode.isRedacted
+                ) { nodeId in
                     store.dispatch(.selectRailNode(nodeId))
                     GlacierHaptics.shared.play(.tick, disabled: store.testConfig.disableMotion)
                 }

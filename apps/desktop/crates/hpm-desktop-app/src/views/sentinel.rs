@@ -11,7 +11,10 @@
 //! Technical `ExEx` feed liveness, ONNX Tier B `top_frame_indices`, `GuardV2` selector, rolling
 //! 24h griefing budget, and full policy pause list sit calmly below the primary triage fold.
 
-use hpm_app_core::{Locale, Route, SentinelSeverity, WhoMustAct, format_grouped_u128};
+use hpm_app_core::{
+    HeartbeatStatus, Locale, PolicyPauseState, Route, SentinelSeverity, WhoMustAct,
+    format_grouped_u128,
+};
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol, radius};
 use hpm_desktop_ui::{
     BadgeTone, font_mono, font_sans, font_sans_medium, map_status_tone, status_badge, to_iced,
@@ -21,8 +24,8 @@ use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::store::{DesktopMessage, HpmDesktopApp};
 use crate::views::{
-    dark_sub_bar, ghost_chip_button, operate_hero_band, page_body, primary_action_button,
-    section_rule,
+    dark_sub_bar, ghost_chip_button, ghost_chip_button_opt, operate_hero_band, page_body,
+    primary_action_button, section_rule,
 };
 
 fn who_must_act_badge_props(
@@ -81,22 +84,138 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         theme,
     );
 
-    let overall_sym = match se.overall_severity {
+    let now_ms = app.snapshot.shell.now_unix_ms;
+    // P0-07: Never show nominal green while unresolved_count > 0!
+    let effective_severity =
+        if se.unresolved_count > 0 && se.overall_severity == SentinelSeverity::Nominal {
+            SentinelSeverity::Caution
+        } else {
+            se.overall_severity
+        };
+    let overall_sym = match effective_severity {
         SentinelSeverity::Nominal => GlacierSymbol::FinalSealed,
         SentinelSeverity::Caution => GlacierSymbol::Caution,
         SentinelSeverity::High | SentinelSeverity::Critical => GlacierSymbol::Critical,
+    };
+    let hero_badge_label = if se.unresolved_count > 0 {
+        format!(
+            "{} unresolved · {} unack",
+            se.unresolved_count, se.unacknowledged_count
+        )
+    } else if se.unacknowledged_count > 0 {
+        format!("{} unacknowledged", se.unacknowledged_count)
+    } else {
+        "All resolved".to_owned()
     };
     let header = operate_hero_band(
         "Sentinel Shield",
         se.summary.clone(),
         Some(status_badge(
             overall_sym,
-            format!("{} unacknowledged", se.unacknowledged_count),
-            map_status_tone(se.overall_severity.tone()),
+            hero_badge_label,
+            map_status_tone(effective_severity.tone()),
             theme,
         )),
         theme,
     );
+
+    // P0-07 / P1-17: Alert-pipeline heartbeat banner — silence never masquerades as safety!
+    let heartbeat_banner: Option<Element<'a, DesktopMessage>> = match &se.heartbeat_status {
+        Some(
+            HeartbeatStatus::EmitAlert {
+                label,
+                silence_secs,
+                ..
+            }
+            | HeartbeatStatus::SilentUnwatched {
+                label,
+                silence_secs,
+                ..
+            },
+        ) => {
+            let warn_bg = to_iced(p.garnet_wash);
+            let warn_ink = to_iced(p.garnet_ink);
+            Some(
+                container(
+                    row![
+                        status_badge(
+                            GlacierSymbol::Critical,
+                            label.clone(),
+                            BadgeTone::Critical,
+                            theme,
+                        ),
+                        text(format!(
+                            "Sentinel alert pipeline has been silent for {}s. Positions are not actively monitored until heartbeat recovers.",
+                            format_grouped_u128(u128::from(*silence_secs), locale)
+                        ))
+                        .size(12.2)
+                        .font(font_sans_medium())
+                        .color(warn_ink)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([12, 16])
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(warn_bg)),
+                    border: Border {
+                        color: warn_ink,
+                        width: 1.5,
+                        radius: radius::CARD.into(),
+                    },
+                    ..container::Style::default()
+                })
+                .into(),
+            )
+        }
+        _ => None,
+    };
+
+    // Calm overnight morning summary + wake preference toggle
+    let overnight_row: Option<Element<'a, DesktopMessage>> =
+        se.overnight_summary.as_ref().map(|ov| {
+            container(
+                row![
+                    status_badge(
+                        GlacierSymbol::Succeeded,
+                        format!("{} handled overnight", ov.handled_count),
+                        BadgeTone::Lagoon,
+                        theme,
+                    ),
+                    text(ov.headline.clone())
+                        .size(12.5)
+                        .font(font_sans())
+                        .color(ink2_c)
+                        .width(Length::Fill),
+                    ghost_chip_button(
+                        if se.wake_on_handled_guardian {
+                            "Wake on Guardian saves: On"
+                        } else {
+                            "Wake on Guardian saves: Off"
+                        },
+                        se.wake_on_handled_guardian,
+                        DesktopMessage::ToggleWakeOnHandledGuardian,
+                        theme,
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([10, 14])
+            .style(move |_t| container::Style {
+                background: Some(Background::Color(surface)),
+                border: Border {
+                    color: rule,
+                    width: bw,
+                    radius: radius::INPUT.into(),
+                },
+                ..container::Style::default()
+            })
+            .into()
+        });
 
     // 1. Primary 3:14 AM Triage Lead (`<= 4` calm chunks above the fold!)
     let lead_card: Element<'a, DesktopMessage> = if let Some(lead) = se.alerts.first() {
@@ -134,16 +253,19 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             .find(|pol| pol.policy_id == lead.policy_id);
 
         let mut action_row = row![].spacing(10).align_y(Alignment::Center);
-        if matches!(
-            lead.who_must_act,
-            WhoMustAct::UserActionRequired | WhoMustAct::MultiSigCoSignNeeded
-        ) {
+        if !lead.resolved
+            && matches!(
+                lead.who_must_act,
+                WhoMustAct::UserActionRequired | WhoMustAct::MultiSigCoSignNeeded
+            )
+        {
             action_row = action_row.push(primary_action_button(
-                "Review exit in Review Desk",
-                DesktopMessage::Navigate(Route::Review),
+                "Prepare emergency exit",
+                DesktopMessage::PrepareSentinelExit(lead.event_id.clone()),
                 theme,
             ));
         }
+        let can_snooze_lead = lead.resolved || !matches!(lead.severity, SentinelSeverity::Critical);
         action_row = action_row
             .push(ghost_chip_button(
                 if lead.acknowledged {
@@ -155,14 +277,28 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 DesktopMessage::AckSentinelAlert(lead.event_id.clone()),
                 theme,
             ))
-            .push(ghost_chip_button(
-                if lead.silenced_until_unix_ms.is_some() {
+            .push(ghost_chip_button_opt(
+                if lead.resolved {
+                    "Resolved"
+                } else {
+                    "Mark resolved"
+                },
+                lead.resolved,
+                (!lead.resolved)
+                    .then_some(DesktopMessage::ResolveSentinelAlert(lead.event_id.clone())),
+                theme,
+            ))
+            .push(ghost_chip_button_opt(
+                if !can_snooze_lead {
+                    "Critical (no snooze)"
+                } else if lead.silenced_until_unix_ms.is_some() {
                     "Snoozed 1h"
                 } else {
                     "Snooze 1h"
                 },
                 lead.silenced_until_unix_ms.is_some(),
-                DesktopMessage::SilenceSentinelAlert(lead.event_id.clone()),
+                can_snooze_lead
+                    .then_some(DesktopMessage::SilenceSentinelAlert(lead.event_id.clone())),
                 theme,
             ))
             .push(ghost_chip_button(
@@ -176,16 +312,16 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 theme,
             ));
         if let Some(pol) = matching_pol {
+            let (pause_lbl, pause_active, pause_enabled) = policy_pause_button_state(pol, now_ms);
             action_row = action_row
                 .push(container(text("")).width(Length::Fill))
-                .push(ghost_chip_button(
-                    if pol.paused {
-                        "Paused · 1h auto-resume"
-                    } else {
-                        "Pause · 1 position · 1h auto-resume"
-                    },
-                    pol.paused,
-                    DesktopMessage::PausePolicy(pol.policy_id.clone()),
+                .push(ghost_chip_button_opt(
+                    pause_lbl,
+                    pause_active,
+                    pause_enabled.then_some(DesktopMessage::PausePolicy {
+                        policy_id: pol.policy_id.clone(),
+                        position_id: pol.position_id.clone(),
+                    }),
                     theme,
                 ));
         }
@@ -401,6 +537,59 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             );
         }
 
+        let can_snooze = alert.resolved || !matches!(alert.severity, SentinelSeverity::Critical);
+        let mut alert_btns = row![
+            ghost_chip_button(
+                if expanded { "Hide details" } else { "Details" },
+                expanded,
+                DesktopMessage::ToggleSentinelDetails(alert.event_id.clone()),
+                theme,
+            ),
+            ghost_chip_button(
+                if alert.acknowledged { "Ack'd" } else { "Ack" },
+                alert.acknowledged,
+                DesktopMessage::AckSentinelAlert(alert.event_id.clone()),
+                theme,
+            ),
+            ghost_chip_button_opt(
+                if alert.resolved {
+                    "Resolved"
+                } else {
+                    "Resolve"
+                },
+                alert.resolved,
+                (!alert.resolved)
+                    .then_some(DesktopMessage::ResolveSentinelAlert(alert.event_id.clone(),)),
+                theme,
+            ),
+            ghost_chip_button_opt(
+                if !can_snooze {
+                    "No snooze"
+                } else if alert.silenced_until_unix_ms.is_some() {
+                    "Snoozed"
+                } else {
+                    "Snooze 1h"
+                },
+                alert.silenced_until_unix_ms.is_some(),
+                can_snooze.then_some(DesktopMessage::SilenceSentinelAlert(alert.event_id.clone())),
+                theme,
+            ),
+        ]
+        .spacing(6);
+        if !alert.resolved
+            && matches!(
+                alert.who_must_act,
+                WhoMustAct::UserActionRequired | WhoMustAct::MultiSigCoSignNeeded
+            )
+        {
+            alert_btns = alert_btns.push(ghost_chip_button(
+                "Prepare exit",
+                true,
+                DesktopMessage::PrepareSentinelExit(alert.event_id.clone()),
+                theme,
+            ));
+        }
+
         alerts_list = alerts_list
             .push(
                 row![
@@ -414,31 +603,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                         .size(13.5)
                         .font(font_mono())
                         .color(ink_c),
-                        row![
-                            ghost_chip_button(
-                                if expanded { "Hide details" } else { "Details" },
-                                expanded,
-                                DesktopMessage::ToggleSentinelDetails(alert.event_id.clone()),
-                                theme,
-                            ),
-                            ghost_chip_button(
-                                if alert.acknowledged { "Ack'd" } else { "Ack" },
-                                alert.acknowledged,
-                                DesktopMessage::AckSentinelAlert(alert.event_id.clone()),
-                                theme,
-                            ),
-                            ghost_chip_button(
-                                if alert.silenced_until_unix_ms.is_some() {
-                                    "Snoozed"
-                                } else {
-                                    "Snooze 1h"
-                                },
-                                alert.silenced_until_unix_ms.is_some(),
-                                DesktopMessage::SilenceSentinelAlert(alert.event_id.clone()),
-                                theme,
-                            ),
-                        ]
-                        .spacing(6),
+                        alert_btns,
                     ]
                     .spacing(6)
                     .align_x(Alignment::End),
@@ -574,43 +739,63 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             .map_or_else(|| "1 position".to_owned(), humanize_position_id);
         let policy_title = humanize_policy_id(&pol.policy_id);
         let policy_kind = humanize_policy_kind(&pol.kind);
+        let (pol_sym, pol_badge_lbl, pol_tone, pol_sub) = match &pol.pause_state {
+            PolicyPauseState::Active => (
+                GlacierSymbol::Succeeded,
+                "Armed".to_owned(),
+                BadgeTone::Lagoon,
+                format!("Scope: {scope_txt} · 1h auto-resume"),
+            ),
+            PolicyPauseState::PendingConfirmation => (
+                GlacierSymbol::Live,
+                "Pause pending…".to_owned(),
+                BadgeTone::Signal,
+                format!("Scope: {scope_txt} · awaiting guardian confirmation"),
+            ),
+            PolicyPauseState::PausedConfirmed => {
+                let rem_min = pol
+                    .paused_until_unix_ms
+                    .map_or(60, |u| u.saturating_sub(now_ms) / 60_000);
+                (
+                    GlacierSymbol::AwaitingApproval,
+                    format!("Paused · {rem_min}m left"),
+                    BadgeTone::Saffron,
+                    format!("Scope: {scope_txt} · confirmed paused ({rem_min}m until auto-resume)"),
+                )
+            }
+            PolicyPauseState::Failed { reason } => (
+                GlacierSymbol::Critical,
+                "Pause failed".to_owned(),
+                BadgeTone::Critical,
+                format!("Scope: {scope_txt} · {reason}"),
+            ),
+        };
+        let (btn_lbl, btn_active, btn_enabled) = policy_pause_button_state(pol, now_ms);
+        let sub_color = if matches!(pol.pause_state, PolicyPauseState::Failed { .. }) {
+            to_iced(p.garnet_ink)
+        } else {
+            ink3_c
+        };
         pol_col = pol_col
             .push(
                 row![
-                    status_badge(
-                        if pol.paused {
-                            GlacierSymbol::AwaitingApproval
-                        } else {
-                            GlacierSymbol::Succeeded
-                        },
-                        if pol.paused { "Paused" } else { "Armed" },
-                        if pol.paused {
-                            BadgeTone::Saffron
-                        } else {
-                            BadgeTone::Lagoon
-                        },
-                        theme,
-                    ),
+                    status_badge(pol_sym, pol_badge_lbl, pol_tone, theme),
                     column![
                         text(format!("{policy_title} · {policy_kind}"))
                             .size(13.0)
                             .font(font_sans_medium())
                             .color(ink_c),
-                        text(format!("Scope: {scope_txt} · 1h auto-resume"))
-                            .size(11.2)
-                            .font(font_sans())
-                            .color(ink3_c),
+                        text(pol_sub).size(11.2).font(font_sans()).color(sub_color),
                     ]
                     .spacing(1)
                     .width(Length::Fill),
-                    ghost_chip_button(
-                        if pol.paused {
-                            "Paused · 1h auto-resume"
-                        } else {
-                            "Pause · 1 pos · 1h"
-                        },
-                        pol.paused,
-                        DesktopMessage::PausePolicy(pol.policy_id.clone()),
+                    ghost_chip_button_opt(
+                        btn_lbl,
+                        btn_active,
+                        btn_enabled.then_some(DesktopMessage::PausePolicy {
+                            policy_id: pol.policy_id.clone(),
+                            position_id: pol.position_id.clone(),
+                        }),
                         theme,
                     ),
                 ]
@@ -620,19 +805,45 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             .push(section_rule(theme));
     }
 
+    let mut page_col = column![].spacing(22).max_width(1_240.0).width(Length::Fill);
+    if let Some(hb) = heartbeat_banner {
+        page_col = page_col.push(hb);
+    }
+    if let Some(ov) = overnight_row {
+        page_col = page_col.push(ov);
+    }
+    page_col = page_col
+        .push(lead_card)
+        .push(alerts_list)
+        .push(feeds_row)
+        .push(budget_section)
+        .push(pol_col);
+
     let body = page_body(
-        container(
-            column![lead_card, alerts_list, feeds_row, budget_section, pol_col]
-                .spacing(22)
-                .max_width(1_240.0)
-                .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .align_x(Alignment::Center)
-        .into(),
+        container(page_col)
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .into(),
     );
 
     column![sub_bar, header, body].width(Length::Fill).into()
+}
+
+fn policy_pause_button_state(
+    pol: &hpm_app_core::PolicyStatusView,
+    now_ms: u64,
+) -> (String, bool, bool) {
+    match &pol.pause_state {
+        PolicyPauseState::Active => ("Pause · 1 pos · 1h".to_owned(), false, true),
+        PolicyPauseState::PendingConfirmation => ("Confirming pause…".to_owned(), true, false),
+        PolicyPauseState::PausedConfirmed => {
+            let rem_min = pol
+                .paused_until_unix_ms
+                .map_or(60, |u| u.saturating_sub(now_ms) / 60_000);
+            (format!("Paused ({rem_min}m)"), true, false)
+        }
+        PolicyPauseState::Failed { .. } => ("Retry pause · 1h".to_owned(), false, true),
+    }
 }
 
 fn format_grouped_block(block_number: u64, locale: Locale) -> String {

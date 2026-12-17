@@ -120,13 +120,17 @@ struct IOSShellView: View {
             OnboardingSheetView(
                 stage: store.shell.onboardingStage,
                 hpmLink: store.handoff.hpmLink,
+                initialNodeUrl: store.shell.apiBaseUrl ?? "http://127.0.0.1:8080",
                 onSelectStage: { store.dispatch(.setOnboardingStage($0)) },
                 onSubmitWatchAddress: { addr in
-                    store.dispatch(.updateHistoryAddress(addr))
-                    store.dispatch(.selectRoute(.history))
+                    store.dispatch(.setWatchOnlyAddress(addr))
+                    store.dispatch(.selectRoute(.fleet))
+                },
+                onConnectNode: { url in
+                    store.dispatch(.connectLiveBackend(apiBaseUrl: url, sessionToken: nil))
                 },
                 onCompleteDemo: {
-                    store.dispatch(.setOnboardingPresented(false))
+                    store.dispatch(.enterDemoMode)
                     store.dispatch(.selectRoute(.review))
                 },
                 onOpenQrPairing: {
@@ -289,22 +293,34 @@ struct IOSShellView: View {
 
                     WalletVerificationCardView(
                         verification: store.review.walletVerification,
-                        planIdHex6: store.review.approvalDigestHex6,
+                        planIdHex6: store.review.planId,
+                        approvalDigestHex6: store.review.approvalDigestHex6,
                         chainLabel: store.review.chainLabel,
                         maxFeeCeilingDisplay: store.review.maxFeeCeilingDisplay,
                         compact: true
                     )
 
+                    // Gate Unsigned JSON strictly on authoritative `ExportAuthorization` (`P1-03`)!
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Unsigned JSON")
                             .glacierText(.label)
                             .foregroundStyle(theme.ink2)
-                        Text(store.review.unsignedPayloadJson)
-                            .glacierText(.hash)
-                            .foregroundStyle(theme.ink)
-                            .padding(GlacierSpacing.xs)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.well))
+                        if store.review.exportAuthorization.canExportUnsignedJson,
+                           !store.review.unsignedPayloadJson.isEmpty {
+                            Text(store.review.unsignedPayloadJson)
+                                .glacierText(.hash)
+                                .foregroundStyle(theme.ink)
+                                .padding(GlacierSpacing.xs)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.well))
+                        } else {
+                            Text(store.review.exportAuthorization.blockReason ?? "Unsigned JSON is locked until live-fork REVM simulation certifies this execution.")
+                                .glacierText(.axisTick)
+                                .foregroundStyle(theme.ink3)
+                                .padding(GlacierSpacing.xs)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(RoundedRectangle(cornerRadius: GlacierRadius.badge).fill(theme.well))
+                        }
                     }
                     .padding(.top, GlacierSpacing.xs)
                     .glacierHairlineTop()

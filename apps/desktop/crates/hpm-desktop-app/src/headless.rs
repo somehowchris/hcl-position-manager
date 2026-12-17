@@ -15,15 +15,17 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 
+use hpm_app_core::engine::SimulationResultPayload;
 use hpm_app_core::fixtures::{
     DEMO_BASE_BLOCK_HASH, DEMO_CLEAN_APPROVAL_DIGEST, DEMO_CLEAN_EXECUTION_ID, DEMO_HOLDER_ADDRESS,
     DEMO_SUBMITTER_ADDRESS,
 };
 use hpm_app_core::{
-    AppCommand, BridgeSagaRecord, BridgeSagaState, CoSignerBrief, ContrastMode, CvdMode,
-    DemoScenario, ExternalSignerTransport, OP_STACK_CHALLENGE_WINDOW_SECS, OpStackWithdrawalPhase,
-    PanelVisibility, Route, SignerSignatureChip, SigningIntentRecord, SigningIntentStatus,
-    StatusTone, TestHarnessConfig, ThemeMode, WalletVerificationView,
+    AppCommand, AppEffect, BridgeSagaRecord, BridgeSagaState, CoSignerBrief, ContrastMode, CvdMode,
+    DemoScenario, ExternalSignerTransport, GuardCheckView, OP_STACK_CHALLENGE_WINDOW_SECS,
+    OpStackWithdrawalPhase, PanelVisibility, Route, SignerSignatureChip, SigningIntentRecord,
+    SigningIntentStatus, SimulationCertificateMeta, StatusTone, TestHarnessConfig, ThemeMode,
+    WalletVerificationView,
 };
 use hpm_desktop_theme::bundled_font_blobs;
 use hpm_desktop_ui::{
@@ -301,21 +303,38 @@ pub fn run_headless_snapshots(opts: &SnapshotOptions) -> Result<SnapshotManifest
             cfg.contrast = Some(ct);
         }
 
-        let mut app = HpmDesktopApp::from_config(cfg, DEFAULT_API_BASE_URL.to_owned(), false);
+        let mut app = match spec.preset {
+            CapturePreset::LiveArmed | CapturePreset::MultisigCollecting => {
+                cfg.fixture_mode = false;
+                HpmDesktopApp::with_live_backend(cfg, DEFAULT_API_BASE_URL.to_owned(), false)
+            }
+            CapturePreset::Standard | CapturePreset::OpStackProve => {
+                cfg.fixture_mode = true;
+                HpmDesktopApp::from_config(cfg, None, false)
+            }
+        };
+        app.set_journal_path(opts.out_dir.join(".headless-signing-intents.redb"));
         app.viewport_width_px =
             f32::from(u16::try_from(opts.width.clamp(640, 3840)).unwrap_or(1280));
-        app.dispatch_core(AppCommand::LoadDemoScenario {
-            scenario: spec.scenario,
-        });
-        app.dispatch_core(AppCommand::Navigate { route: spec.route });
+        app.viewport_height_px =
+            f32::from(u16::try_from(opts.height.clamp(480, 2160)).unwrap_or(800));
+        if matches!(
+            spec.preset,
+            CapturePreset::Standard | CapturePreset::OpStackProve
+        ) {
+            let _ = app.dispatch_core(AppCommand::LoadDemoScenario {
+                scenario: spec.scenario,
+            });
+        }
+        let _ = app.dispatch_core(AppCommand::Navigate { route: spec.route });
         app.show_onboarding = spec.show_onboarding;
         if spec.open_handoff {
-            app.dispatch_core(AppCommand::SetSigningSheetVisibility {
+            let _ = app.dispatch_core(AppCommand::SetSigningSheetVisibility {
                 visibility: PanelVisibility::Open,
             });
         }
         if spec.open_palette {
-            app.dispatch_core(AppCommand::SetCommandPalette {
+            let _ = app.dispatch_core(AppCommand::SetCommandPalette {
                 visibility: PanelVisibility::Open,
             });
         }
@@ -386,17 +405,82 @@ impl CaptureSpec {
     }
 }
 
+fn certify_live_review_for_capture(app: &mut HpmDesktopApp, nonce: u64) {
+    let now_ms = app.snapshot.shell.now_unix_ms;
+    let _ = app.dispatch_core(AppCommand::RequestSimulation);
+    let req_seq = app
+        .recorded_effects
+        .iter()
+        .find_map(|eff| match eff {
+            AppEffect::SimulateStrategy { request_seq, .. } => Some(*request_seq),
+            _ => None,
+        })
+        .unwrap_or(1);
+    let source_hash = app.snapshot.score.analysis.source_blake3_hex.clone();
+    let unsigned_exec = HpmDesktopApp::build_verified_unsigned_execution(
+        DEMO_CLEAN_EXECUTION_ID,
+        DEMO_CLEAN_APPROVAL_DIGEST,
+        DEMO_CLEAN_APPROVAL_DIGEST,
+        8453,
+        DEMO_HOLDER_ADDRESS,
+        DEMO_SUBMITTER_ADDRESS,
+        "0x3333333333333333333333333333333333333333",
+        nonce,
+    );
+    let cert = SimulationCertificateMeta {
+        execution_id: DEMO_CLEAN_EXECUTION_ID.to_owned(),
+        approval_digest: DEMO_CLEAN_APPROVAL_DIGEST.to_owned(),
+        chain_id: 8453,
+        block_number: 54_218_400,
+        block_hash: DEMO_BASE_BLOCK_HASH.to_owned(),
+        block_observed_at_unix_ms: now_ms.saturating_sub(4_000),
+        expires_at_unix_ms: now_ms.saturating_add(116_000),
+        guard_verified: true,
+        source_blake3_hex: if source_hash.is_empty() {
+            None
+        } else {
+            Some(source_hash)
+        },
+        unsigned_execution: Some(unsigned_exec),
+    };
+    let _ = app.dispatch_core(AppCommand::SimulationCompleted(Box::new(
+        SimulationResultPayload {
+            request_seq: req_seq,
+            certificate: Some(cert),
+            guard_checks: vec![GuardCheckView {
+                label: "HpmPostConditionGuardV2 (Base)".to_owned(),
+                guard_address: "0x4444…4444".to_owned(),
+                status: "Verified".to_owned(),
+                tone: StatusTone::Lagoon,
+                codehash_pin_count: 3,
+                min_output_check_count: 2,
+                health_check_count: 1,
+            }],
+            hazards: Vec::new(),
+            firn_mark_raw: 42_806_000_000,
+            ice_realizable_raw: 42_630_500_000,
+            joint_realizable_raw: None,
+            gap_bps: 41,
+            gas_cost_raw: 28_500_000,
+            protocol_exit_fees_raw: 64_000_000,
+            slippage_raw: 83_000_000,
+            unexplained_leak_raw: 0,
+        },
+    )));
+}
+
 fn apply_capture_preset(app: &mut HpmDesktopApp, preset: CapturePreset) {
     let now_ms = app.snapshot.shell.now_unix_ms;
     match preset {
         CapturePreset::Standard => {}
         CapturePreset::LiveArmed => {
-            // `SignGateState::Ready` + `fixture_mode = false` activates `GlowClaimant::ArmedSign`
-            // and live export eligibility; `arming_revealed = true` renders the Hold-to-Arm state.
-            app.snapshot.shell.fixture_mode = false;
+            // Genuine Live mode + certified SimulationCompleted activates `GlowClaimant::ArmedSign`
+            // and `export_authorization.can_launch_wallet == true` legitimately (zero fixture hacks!).
+            certify_live_review_for_capture(app, 7);
             app.arming_revealed = true;
         }
         CapturePreset::MultisigCollecting => {
+            certify_live_review_for_capture(app, 84);
             // 3h remaining inside the 4h shelf-life progress bar (`75%` filled).
             let shelf_life_unix_ms = now_ms.saturating_add(10_800_000);
             let status = SigningIntentStatus::CollectingSignatures {
@@ -404,7 +488,6 @@ fn apply_capture_preset(app: &mut HpmDesktopApp, preset: CapturePreset) {
                 threshold: 2,
                 shelf_life_unix_ms,
             };
-            app.snapshot.shell.fixture_mode = false;
             let ho = &mut app.snapshot.signing_handoff;
             ho.preferred_transport = ExternalSignerTransport::WalletConnectV2;
             ho.active_digest_short = Some("bc8299".to_owned());
@@ -497,7 +580,7 @@ fn apply_capture_preset(app: &mut HpmDesktopApp, preset: CapturePreset) {
                 op_stack_prove_tx_hash: None,
                 op_stack_finalize_tx_hash: None,
             };
-            app.dispatch_core(AppCommand::TrackBridgeSaga(Box::new(op_saga)));
+            let _ = app.dispatch_core(AppCommand::TrackBridgeSaga(Box::new(op_saga)));
             // Keep the OP Stack 7-day withdrawal first so it sits above the fold and feeds
             // `hpm.saga.bridge-checkpoint` in `saga-opstack.a11y.json`.
             if app.snapshot.saga.sagas.len() > 1 {

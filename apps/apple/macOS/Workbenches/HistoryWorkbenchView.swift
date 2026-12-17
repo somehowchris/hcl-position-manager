@@ -40,24 +40,50 @@ struct HistoryWorkbenchView: View {
                     .frame(width: 220)
                 }
 
-                // Arbitrary-address bar (`hpm.history.address-bar`)
-                HStack(spacing: GlacierSpacing.sm) {
-                    TextField(
-                        "Any EVM address (0x…) or ENS resolved via local RPC",
-                        text: Binding(
-                            get: { store.history.queryAddress },
-                            set: { store.dispatch(.updateHistoryAddress($0)) }
+                // Arbitrary-address bar (`hpm.history.address-bar`, validated & submitted explicitly, `P1-11`)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: GlacierSpacing.sm) {
+                        TextField(
+                            "Any 42-char EVM address (0x…) reconstructed strictly via local RPC",
+                            text: Binding(
+                                get: { store.history.queryAddress },
+                                set: { store.dispatch(.updateHistoryAddress($0)) }
+                            )
                         )
-                    )
-                    .glacierText(.code)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityIdentifier("hpm.history.address-bar")
+                        .glacierText(.code)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit {
+                            store.dispatch(.submitHistoryQuery(address: store.history.queryAddress))
+                        }
+                        .accessibilityIdentifier("hpm.history.address-bar")
 
-                    Button(store.history.showReconcileTab ? "Show chart" : "Reconcile ledger") {
-                        store.dispatch(.toggleHistoryReconcile(!store.history.showReconcileTab))
+                        Button(store.history.queryStatus.isLoading ? "Loading…" : "Analyze") {
+                            store.dispatch(.submitHistoryQuery(address: store.history.queryAddress))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(store.history.queryStatus.isLoading)
+                        .accessibilityIdentifier("hpm.history.analyze-btn")
+
+                        Button(store.history.showReconcileTab ? "Show chart" : "Reconcile ledger") {
+                            store.dispatch(.toggleHistoryReconcile(!store.history.showReconcileTab))
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("hpm.history.reconcile-tab")
                     }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("hpm.history.reconcile-tab")
+
+                    if let validationError = store.history.addressValidationError {
+                        Text(validationError)
+                            .glacierText(.axisTick)
+                            .foregroundStyle(theme.garnetInk)
+                    } else if case let .error(message) = store.history.queryStatus {
+                        Text(message)
+                            .glacierText(.axisTick)
+                            .foregroundStyle(theme.garnetInk)
+                    } else if let completed = store.history.completedAddress {
+                        Text("Showing verified eRPC checkpoints for \(HpmAddressValidator.shortened(completed)) · Window \(store.history.windowLabel)")
+                            .glacierText(.axisTick)
+                            .foregroundStyle(theme.ink3)
+                    }
                 }
 
                 // Determinate archive backfill progress bar (`hpm.history.fraction-progress`)
@@ -79,7 +105,19 @@ struct HistoryWorkbenchView: View {
                 }
                 .accessibilityIdentifier("hpm.history.fraction-progress")
 
-                if store.history.showReconcileTab {
+                if store.history.points.isEmpty {
+                    Text(
+                        store.history.queryStatus.isLoading
+                            ? "Reconstructing checkpoints via local eRPC…"
+                            : "Enter an arbitrary 0x EVM address and select Analyze to reconstruct dual-valuation checkpoints."
+                    )
+                    .glacierText(.body)
+                    .foregroundStyle(theme.ink3)
+                    .padding(GlacierSpacing.lg)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: GlacierRadius.card).fill(theme.surface))
+                    .overlay(RoundedRectangle(cornerRadius: GlacierRadius.card).strokeBorder(theme.lineHair, lineWidth: 1))
+                } else if store.history.showReconcileTab {
                     reconcileTable
                 } else {
                     equityCurveSection

@@ -143,6 +143,7 @@ fun ScoreScreen(
     val spacing = LocalGlacierSpacing.current
     var liveDiagnostics by remember(slice.diagnostics) { mutableStateOf(slice.diagnostics) }
     var compileNotice by remember { mutableStateOf<String?>(null) }
+    var compileNoticeSeverity by remember { mutableStateOf<DiagnosticSeverity?>(null) }
 
     val diagByLine = remember(liveDiagnostics) {
         liveDiagnostics.groupBy { it.line }.mapValues { (_, list) ->
@@ -194,8 +195,23 @@ fun ScoreScreen(
             OutlinedButton(
                 onClick = {
                     val checked = onCompile()
-                    liveDiagnostics = if (checked.isEmpty()) slice.diagnostics else checked
-                    compileNotice = "Offline hpm-hcl check passed (${liveDiagnostics.size} diagnostics, $latencyMsText)."
+                    liveDiagnostics = checked
+                    val errorCount = checked.count { it.severity == DiagnosticSeverity.ERROR }
+                    val warnCount = checked.count { it.severity == DiagnosticSeverity.WARNING }
+                    when {
+                        errorCount > 0 -> {
+                            compileNoticeSeverity = DiagnosticSeverity.ERROR
+                            compileNotice = "Offline hpm-hcl check failed ($errorCount errors, $warnCount warnings, $latencyMsText)."
+                        }
+                        warnCount > 0 -> {
+                            compileNoticeSeverity = DiagnosticSeverity.WARNING
+                            compileNotice = "Offline hpm-hcl check passed with $warnCount warnings ($latencyMsText)."
+                        }
+                        else -> {
+                            compileNoticeSeverity = DiagnosticSeverity.INFO
+                            compileNotice = "Offline hpm-hcl check passed (0 errors, $latencyMsText)."
+                        }
+                    }
                 },
                 border = BorderStroke(1.dp, colors.lineControl),
                 modifier = Modifier
@@ -228,7 +244,12 @@ fun ScoreScreen(
         }
 
         compileNotice?.let {
-            Text(text = it, style = type.label, color = colors.lagoonInk)
+            val noticeColor = when (compileNoticeSeverity) {
+                DiagnosticSeverity.ERROR -> colors.emberInk
+                DiagnosticSeverity.WARNING -> colors.saffronInk
+                else -> colors.lagoonInk
+            }
+            Text(text = it, style = type.label, color = noticeColor)
         }
 
         // Opaque Layer-B code viewer (ZERO translucency behind code per SPEC-16 §4.4!)

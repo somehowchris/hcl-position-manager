@@ -3,13 +3,13 @@ import HpmGlacierKit
 import SwiftUI
 import UIKit
 
-/// Tier-3 External-Wallet Signing Handoff Detent Sheet (`hpm.signing.handoff-sheet`, NAT-004 / NAT-005).
+/// External-Wallet Signing Handoff Detent Sheet (`hpm.signing.handoff-sheet`, `NAT-004` / `NAT-005` / `P0-05`–`P0-09`).
 /// Zero raw EVM private keys ever enter Glacier Ledger (`INV-CLI-06`):
-/// - Safe{Mobile}, Rabby, MetaMask, Rainbow, Coinbase Wallet, Ledger Live deep links + WalletConnect v2 URI
-/// - ERC-4527 air-gapped animated/static BC-UR QR (`ur:eth-sign-request`) for Keystone / offline signers
-/// - Passkey Safe co-signer (`RIP-7212` `P-256` WebAuthn assertion over `safeTxHash` via `ASAuthorizationController`)
-/// - Commits durable `SigningIntentJournal` AND starts `HpmSigningHandoffActivityAttributes` Dynamic Island countdown
-///   BEFORE calling `UIApplication.shared.open(...)`!
+/// - Two-phase durable journal commit (`PersistSigningIntent` -> `SigningIntentPersisted`) BEFORE any wallet
+///   launch or QR display (`P0-06`, `P0-08`).
+/// - Real ISO QR rendered via `GlacierQrCodeView` (`CIQRCodeGenerator`), revealed ONLY when authorized + committed (`P0-09`).
+/// - Single honest `"Check transaction status"` action (`RequestSigningReconciliation`) — zero fabricated reconcile buttons (`P0-07`)!
+/// - Authentic RIP-7212 WebAuthn Passkey challenge derived strictly from `VerifiedUnsignedExecution.safeTxHashBytes()` (`P0-05`).
 struct SigningHandoffSheet: View {
     @Environment(\.glacierTheme) private var theme
     @Environment(\.openURL) private var openURL
@@ -22,6 +22,7 @@ struct SigningHandoffSheet: View {
 
     @State private var passkeyStatus: String?
     @State private var copiedFeedback: String?
+    @State private var activePasskeyCoordinator: PasskeyAssertionCoordinator?
 
     var body: some View {
         NavigationStack {
@@ -30,17 +31,19 @@ struct SigningHandoffSheet: View {
                     // Wallet-visible hash + The Latch ring + live TTL meter
                     VStack(alignment: .leading, spacing: GlacierSpacing.xs) {
                         HStack(alignment: .center, spacing: GlacierSpacing.sm) {
-                            TheLatchRingView(
-                                sealSequence: store.review.sealSequence,
-                                remainingSeconds: store.review.certRemainingSecs,
-                                totalSeconds: store.review.certTotalDurationSecs,
-                                size: 38
-                            )
+                            if store.review.hasActiveTtl {
+                                TheLatchRingView(
+                                    sealSequence: store.review.sealSequence,
+                                    remainingSeconds: store.review.certRemainingSecs,
+                                    totalSeconds: store.review.certTotalDurationSecs,
+                                    size: 38
+                                )
+                            }
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Wallet-visible hash (\(store.review.walletVerification.kindBadge))")
+                                Text("Wallet-visible fields (\(store.review.walletVerification.kindBadge))")
                                     .glacierText(.axisTick)
                                     .foregroundStyle(theme.ink3)
-                                Text(store.review.walletVerification.watchGroupedHash)
+                                Text(store.review.walletVerification.watchGroupedHashOptional ?? "Unavailable")
                                     .font(.system(size: 19, weight: .semibold, design: .monospaced))
                                     .monospacedDigit()
                                     .foregroundStyle(theme.ink)
@@ -56,35 +59,52 @@ struct SigningHandoffSheet: View {
                             )
                         }
 
-                        TtlMeterView(
-                            remainingSeconds: store.review.certRemainingSecs,
-                            totalSeconds: store.review.certTotalDurationSecs,
-                            label: "Export gate TTL",
-                            compact: true
-                        )
+                        if store.review.hasActiveTtl {
+                            TtlMeterView(
+                                remainingSeconds: store.review.certRemainingSecs,
+                                totalSeconds: store.review.certTotalDurationSecs,
+                                label: "Export gate TTL",
+                                compact: true
+                            )
+                        }
 
-                        Text("Dynamic Island morphs smoothly over \(store.handoff.selectedWallet.rawValue) (Signing → Signed ✓ → Confirming → Bridging → Sealed) — returning via the iOS breadcrumb is optional. Apple Watch mirrors this hash side by side.")
+                        Text("Dynamic Island tracks handoff over \(store.handoff.selectedWallet.rawValue). Durable journal commits BEFORE wallet switch so double-broadcast is structurally impossible.")
                             .glacierText(.axisTick)
                             .foregroundStyle(theme.ink2)
                     }
                     .padding(GlacierSpacing.md)
                     .glacierDataSurface(.e1SeatedFocalCard, cornerRadius: GlacierRadius.card)
 
-                    // "What your wallet will show" card (demotes BLAKE3 to internal Plan ID)
+                    // "What your wallet will show" card (derived strictly from VerifiedUnsignedExecution, `P0-05` / `P1-06`)
                     WalletVerificationCardView(
                         verification: store.review.walletVerification,
-                        planIdHex6: store.review.approvalDigestHex6,
+                        planIdHex6: store.review.planId,
+                        approvalDigestHex6: store.review.approvalDigestHex6,
                         chainLabel: store.review.chainLabel,
                         maxFeeCeilingDisplay: store.review.maxFeeCeilingDisplay
                     )
 
-                    // Multi-sig `CollectingSignatures` waiting view (when Safe threshold > 1)
+                    if let journalErr = store.handoff.journalError {
+                        Text(journalErr)
+                            .glacierText(.label)
+                            .foregroundStyle(theme.garnetInk)
+                            .padding(GlacierSpacing.sm)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: GlacierRadius.input).fill(theme.garnetWash))
+                    }
+
+                    // Multi-sig `CollectingSignatures` waiting view (when Safe threshold > 1 & verified brief exists)
                     if let active = store.handoff.activeIntent,
                        let brief = active.coSignerBrief,
                        active.signatureThreshold > 1 {
                         let shelfRem = active.shelfLifeUnixMs > store.shell.nowUnixMs
                             ? Int((active.shelfLifeUnixMs - store.shell.nowUnixMs) / 1000)
                             : 0
+                        #if DEBUG || HPM_ALLOW_TEST_HARNESS
+                        let debugCoSign: (() -> Void)? = { store.dispatch(.recordMultiSigSignature) }
+                        #else
+                        let debugCoSign: (() -> Void)? = nil
+                        #endif
                         CollectingSignaturesView(
                             signedCount: active.signedCount,
                             threshold: active.signatureThreshold,
@@ -92,24 +112,27 @@ struct SigningHandoffSheet: View {
                             shelfLifeRemainingSecs: shelfRem,
                             signers: active.signers,
                             brief: brief,
+                            canShareBrief: store.review.exportAuthorization.canShareCosignerBrief,
+                            canReplace: active.canReplace,
                             onCopyBrief: { text in
+                                guard store.review.exportAuthorization.canShareCosignerBrief else { return }
                                 UIPasteboard.general.string = text
                             },
                             onReplaceAtSameNonce: {
                                 store.dispatch(.replaceMultiSigAtSameNonce)
                             },
-                            onSimulateCoSign: {
-                                store.dispatch(.recordMultiSigSignature)
-                            }
+                            onSimulateCoSign: debugCoSign
                         )
                     }
 
-                    // Active journal & zero double-broadcast reconciliation status (NAT-004)
+                    // Active journal & honest on-chain nonce reconciliation (`P0-07`, `P0-08`)
                     if let active = store.handoff.activeIntent {
                         VStack(alignment: .leading, spacing: GlacierSpacing.xs) {
                             HStack {
                                 GlacierStatusGlyphView(
-                                    active.status == .broadcastTracked ? .succeeded : (active.status == .expiredLocked ? .critical : .caution),
+                                    active.status == .includedConfirmed || active.status == .broadcastTracked
+                                        ? .succeeded
+                                        : (active.status == .expiredLocked || active.status == .nonceConsumedByExternalTx ? .critical : .caution),
                                     size: 16
                                 )
                                 Text(active.status.rawValue)
@@ -123,30 +146,29 @@ struct SigningHandoffSheet: View {
                             Text(active.note)
                                 .glacierText(.axisTick)
                                 .foregroundStyle(theme.ink2)
+                            if let blockReason = active.retryBlockReason {
+                                Text(blockReason)
+                                    .glacierText(.axisTick)
+                                    .foregroundStyle(theme.ink3)
+                            }
                             if let hash = active.observedTxHashShort {
-                                Text("Verified tx: \(hash)")
+                                Text("Observed tx: \(hash)")
                                     .glacierText(.hash)
                                     .foregroundStyle(theme.lagoonInk)
                             }
-                            if active.status == .inExternalWallet || active.status == .reconcilingOnChain {
-                                HStack(spacing: GlacierSpacing.xs) {
-                                    Button("Reconcile: Nonce Unused") {
-                                        store.dispatch(.reconcileActiveSigningIntent(nonceUnused: true, matchingTxHash: nil))
-                                        liveActivities.endSigningHandoff(finalLabel: "Nonce unused — safe to retry")
+                            HStack(spacing: GlacierSpacing.xs) {
+                                if active.status.blocksRetry {
+                                    Button("Check transaction status") {
+                                        store.dispatch(.requestSigningReconciliation(intentId: active.id))
                                     }
                                     .buttonStyle(.bordered)
                                     .frame(minHeight: GlacierTouchTargets.iosPt)
-
-                                    Button("Attach Observed Tx") {
-                                        store.dispatch(.reconcileActiveSigningIntent(nonceUnused: false, matchingTxHash: "0x7c4e…39b4f2"))
-                                        liveActivities.morphExecutionSignedAndConfirming(
-                                            chainShort: "BASE",
-                                            walletHashGrouped: active.walletVerification.watchGroupedHash,
-                                            planIdHex6: active.approvalDigestHex6,
-                                            nonce: active.nonce,
-                                            currentConfirmations: 1,
-                                            targetConfirmations: 6
-                                        )
+                                    .accessibilityIdentifier("hpm.signing.reconcile-status-btn")
+                                }
+                                if active.canDismiss {
+                                    Button("Dismiss") {
+                                        store.dispatch(.dismissSigningIntent(intentId: active.id))
+                                        liveActivities.endSigningHandoff(entityId: active.id, finalLabel: "Intent closed")
                                     }
                                     .buttonStyle(.bordered)
                                     .frame(minHeight: GlacierTouchTargets.iosPt)
@@ -196,16 +218,28 @@ struct SigningHandoffSheet: View {
                         }
                     }
 
-                    // ERC-4527 Keystone air-gapped BC-UR QR card
+                    // ERC-4527 Keystone air-gapped BC-UR QR card — real CIQRCodeGenerator gated on durable journal commit (`P0-09`)!
                     if store.handoff.selectedWallet == .keystoneErc4527 {
+                        let qrAuthorized = store.review.exportAuthorization.canDisplayQr
+                            && store.handoff.activeIntent?.journalCommitted == true
+                        let urPayload = store.handoff.activeIntent?.erc4527UrPayload
+                            ?? store.review.unsignedExecution?.erc4527UrPayload
+                            ?? ""
                         VStack(spacing: GlacierSpacing.xs) {
-                            AirGapQrCanvas(payload: "ur:eth-sign-request/glacier/\(store.review.approvalDigestHex6)/\(store.review.nonce)")
-                                .frame(width: 180, height: 180)
-                                .accessibilityIdentifier("hpm.signing.qr-code")
+                            GlacierQrCodeView(
+                                payload: urPayload,
+                                isAuthorized: qrAuthorized,
+                                lockedMessage: store.review.exportAuthorization.blockReason
+                                    ?? "Commit the durable signing journal below to unlock the ERC-4527 QR payload.",
+                                size: 180,
+                                accessibilityLabelText: "ERC-4527 unsigned air-gapped signing QR"
+                            )
+                            .accessibilityIdentifier("hpm.signing.qr-code")
+
                             Text("ERC-4527 ur:eth-sign-request · Digest \(store.review.approvalDigestHex6)")
                                 .glacierText(.hash)
                                 .foregroundStyle(theme.ink2)
-                            Text("Scan with Keystone / AirGap Vault, then scan back ur:eth-signature for simulate_signed verification.")
+                            Text("Scan with Keystone / AirGap Vault after journal commit.")
                                 .glacierText(.axisTick)
                                 .foregroundStyle(theme.ink3)
                                 .multilineTextAlignment(.center)
@@ -216,9 +250,11 @@ struct SigningHandoffSheet: View {
                         .overlay(RoundedRectangle(cornerRadius: GlacierRadius.card).strokeBorder(theme.lineHair, lineWidth: 1))
                     }
 
-                    // Primary fail-closed Hold-to-Arm CTA (720ms continuous press illuminating 6 fingerprint chars!)
+                    // Primary fail-closed Hold-to-Arm CTA bound strictly to SignGateState & ExportAuthorization
                     HoldToArmButton(
-                        state: store.review.signGate,
+                        state: store.review.exportAuthorization.canLaunchWallet
+                            ? store.review.signGate
+                            : .lockedOffline(reason: store.review.exportAuthorization.blockReason ?? store.review.signGate.recoverySentence),
                         title: primaryButtonLabel,
                         fingerprintHex6: store.review.walletVerification.shortFingerprintHex6(fallback: store.review.approvalDigestHex6),
                         walletVisibleSummary: store.review.walletVerification.voiceOverSummary,
@@ -235,17 +271,20 @@ struct SigningHandoffSheet: View {
                             .foregroundStyle(theme.signalInk)
                     }
 
-                    // Secondary actions: Copy WC URI / Pair Linux-Windows Desktop via HPM-LINK/1
+                    // Secondary actions: Copy verified WC URI (ONLY if real URI present + authorized!) / Pair via HPM-LINK/1
+                    let verifiedWcUri = store.handoff.activeIntent?.wcUri ?? store.review.unsignedExecution?.walletConnectUri ?? ""
+                    let canCopyWc = store.review.exportAuthorization.canCopy
+                        && store.handoff.activeIntent?.journalCommitted == true
+                        && !verifiedWcUri.isEmpty
                     HStack(spacing: GlacierSpacing.xs) {
                         Button(copiedFeedback ?? "Copy WC v2 URI") {
-                            let uri = store.handoff.activeIntent?.wcUri
-                                ?? "wc:9f3a8c71e2b44f0a9c8d7e6f5a4b3c2d@2?relay-protocol=irn&symKey=00000000000000000000000000000000"
-                            UIPasteboard.general.string = uri
+                            guard canCopyWc else { return }
+                            UIPasteboard.general.string = verifiedWcUri
                             copiedFeedback = "Copied URI"
                             GlacierHaptics.shared.play(.confirm, disabled: store.testConfig.disableMotion)
                         }
                         .buttonStyle(.bordered)
-                        .disabled(!store.review.signGate.isArmed)
+                        .disabled(!canCopyWc)
                         .frame(maxWidth: .infinity, minHeight: GlacierTouchTargets.iosPt)
 
                         Button("HPM-LINK/1 QR") {
@@ -271,14 +310,18 @@ struct SigningHandoffSheet: View {
 
     private var primaryButtonLabel: String {
         switch store.handoff.selectedWallet {
-        case .keystoneErc4527: return "Commit journal & lock QR"
+        case .keystoneErc4527: return "Commit journal & unlock QR"
         case .passkeySafeCosigner: return "Co-sign SafeTx via Passkey"
         default: return "Open in \(store.handoff.selectedWallet.rawValue)"
         }
     }
 
     private func launchSelectedExternalSigner() async {
-        // Protect initial relay publish handshake before iOS suspends app (SPEC-17 §2.3.2).
+        guard store.review.exportAuthorization.canLaunchWallet,
+              store.review.signGate.isArmed else {
+            return
+        }
+
         let bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "org.hpm.glacier.wc-publish")
         defer {
             if bgTaskId != .invalid {
@@ -286,86 +329,92 @@ struct SigningHandoffSheet: View {
             }
         }
 
-        // 1. Write-ahead durable SigningIntentJournal commit BEFORE switching apps (NAT-004).
+        // Phase 1: Initiate prepared intent and await durable atomic write-ahead journal commit BEFORE launch (`P0-06`).
         await store.send(.initiateExternalSigningHandoff)
-        guard let active = store.handoff.activeIntent else { return }
-        journalCoordinator.persistIntent(active)
+        // Wait up to 1s for the async journal commit effect to complete on `@MainActor`.
+        for _ in 0..<20 {
+            if store.handoff.activeIntent?.journalCommitted == true || store.handoff.journalError != nil {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+
+        // Fail closed if durable commit did NOT succeed!
+        guard let active = store.handoff.activeIntent, active.journalCommitted else {
+            return
+        }
         journalCoordinator.scheduleSigningReconcileTask()
 
-        // 2. Start ONE morphing HpmExecutionActivity (Signing -> Signed ✓ -> Confirming -> Bridging -> Sealed)
-        //    with explicit T-20s / T+0s scheduled state updates (ActivityKit timer tint caveat F13!).
+        // Phase 2: Start entity-keyed morphing Dynamic Island activity AFTER journal commit.
         liveActivities.startOrMorphExecutionSigning(
             intent: active,
             remainingSeconds: store.review.certRemainingSecs
         )
         GlacierHaptics.shared.play(.confirm, disabled: store.testConfig.disableMotion)
 
-        // 3. Dispatch external transport (strictly zero raw EVM keys!).
+        // Phase 3: Dispatch external signer transport (strictly zero raw EVM keys!).
         switch store.handoff.selectedWallet {
         case .keystoneErc4527:
             return
         case .passkeySafeCosigner:
-            let challenge = Data(store.review.approvalDigestFull.utf8)
-            let provider = ASAuthorizationPlatformPublicKeyCredentialProvider(relyingPartyIdentifier: "glacier.local")
-            let request = provider.createCredentialAssertionRequest(challenge: challenge)
-            _ = request
-            passkeyStatus = "Prepared RIP-7212 P-256 Safe co-signer WebAuthn assertion over safeTxHash \(active.approvalDigestHex6)."
+            // Authentic 32-byte safeTxHash challenge ONLY — never UTF-8 of internal approvalDigest (`P0-05`)!
+            guard let verified = store.review.unsignedExecution,
+                  let challengeBytes = verified.safeTxHashBytes(),
+                  let rpId = verified.passkeyRpId, !rpId.isEmpty else {
+                passkeyStatus = "Passkey co-signing unavailable: verified 32-byte safeTxHash and RP ID required."
+                return
+            }
+            let provider = ASAuthorizationPlatformPublicKeyCredentialProvider(relyingPartyIdentifier: rpId)
+            let request = provider.createCredentialAssertionRequest(challenge: challengeBytes)
+            let coordinator = PasskeyAssertionCoordinator { outcome in
+                Task { @MainActor in
+                    self.passkeyStatus = outcome
+                    self.activePasskeyCoordinator = nil
+                }
+            }
+            self.activePasskeyCoordinator = coordinator
+            let controller = ASAuthorizationController(authorizationRequests: [request])
+            controller.delegate = coordinator
+            controller.presentationContextProvider = coordinator
+            passkeyStatus = "Requesting WebAuthn P-256 Passkey assertion over 32-byte safeTxHash…"
+            controller.performRequests()
         default:
             if let url = store.handoff.selectedWallet.buildDeepLinkURL(wcUri: active.wcUri, intentId: active.id) {
                 openURL(url)
+            } else {
+                passkeyStatus = "No live WalletConnect URI attached to this unsigned execution — copy JSON or use air-gapped QR."
             }
-        }
-    }
-
-    private func fieldRow(_ key: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(key).glacierText(.axisTick).foregroundStyle(theme.ink3)
-            Spacer()
-            Text(value)
-                .glacierText(.hash)
-                .foregroundStyle(theme.ink)
-                .textSelection(.enabled)
         }
     }
 }
 
-/// Deterministic high-contrast vector QR matrix for ERC-4527 & HPM-LINK/1 pairing sheets.
-struct AirGapQrCanvas: View {
-    let payload: String
+/// Real `ASAuthorizationController` delegate executing P-256 WebAuthn Passkey Safe co-sign assertions (`P0-05`).
+@MainActor
+private final class PasskeyAssertionCoordinator: NSObject, ASAuthorizationControllerDelegate, ASAuthorizationControllerPresentationContextProviding {
+    private let onComplete: @Sendable (String) -> Void
 
-    var body: some View {
-        Canvas { ctx, size in
-            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
-            let grid = 17
-            let cell = min(size.width, size.height) / CGFloat(grid + 2)
-            let bytes = Array(payload.utf8)
+    init(onComplete: @escaping @Sendable (String) -> Void) {
+        self.onComplete = onComplete
+    }
 
-            func finder(_ gx: Int, _ gy: Int) {
-                for dy in 0..<5 {
-                    for dx in 0..<5 {
-                        if dx == 0 || dx == 4 || dy == 0 || dy == 4 || (dx == 2 && dy == 2) {
-                            let r = CGRect(x: CGFloat(gx + dx + 1) * cell, y: CGFloat(gy + dy + 1) * cell, width: cell, height: cell)
-                            ctx.fill(Path(r), with: .color(.black))
-                        }
-                    }
-                }
-            }
-            finder(0, 0)
-            finder(grid - 5, 0)
-            finder(0, grid - 5)
+    func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)
+            ?? ASPresentationAnchor()
+    }
 
-            for y in 0..<grid {
-                for x in 0..<grid {
-                    if (x < 6 && y < 6) || (x >= grid - 6 && y < 6) || (x < 6 && y >= grid - 6) { continue }
-                    let byte = Int(bytes[(y * grid + x) % max(1, bytes.count)])
-                    if ((byte &+ x * 13 &+ y * 29) & 1) == 0 {
-                        let r = CGRect(x: CGFloat(x + 1) * cell, y: CGFloat(y + 1) * cell, width: cell, height: cell)
-                        ctx.fill(Path(r), with: .color(.black))
-                    }
-                }
-            }
+    nonisolated func authorizationController(controller: ASAuthorizationController, didCompleteWithAuthorization authorization: ASAuthorization) {
+        if let assertion = authorization.credential as? ASAuthorizationPlatformPublicKeyCredentialAssertion {
+            let sigLen = assertion.signature.count
+            onComplete("Passkey P-256 assertion captured (\(sigLen) bytes) over 32-byte safeTxHash.")
+        } else {
+            onComplete("WebAuthn assertion completed.")
         }
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .accessibilityLabel("Air-gapped zero-custody QR payload")
+    }
+
+    nonisolated func authorizationController(controller: ASAuthorizationController, didCompleteWithError error: any Error) {
+        onComplete("Passkey assertion cancelled or failed: \(error.localizedDescription)")
     }
 }

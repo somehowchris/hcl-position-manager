@@ -670,6 +670,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_hpm_app_ffi_checksum_func_ffi_abi_version(
     ): Int
+    external fun uniffi_hpm_app_ffi_checksum_func_format_monetary_amount_json(
+    ): Int
     external fun uniffi_hpm_app_ffi_checksum_func_journal_open(
     ): Int
     external fun uniffi_hpm_app_ffi_checksum_func_log_exit_gap_position_bps(
@@ -677,6 +679,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_hpm_app_ffi_checksum_func_overnight_summary_json(
     ): Int
     external fun uniffi_hpm_app_ffi_checksum_func_seal_hpm_link_envelope(
+    ): Int
+    external fun uniffi_hpm_app_ffi_checksum_func_validate_evm_address(
     ): Int
     external fun uniffi_hpm_app_ffi_checksum_func_validate_zero_pii_push_json(
     ): Int
@@ -688,9 +692,13 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_analyze_hcl_json(
     ): Int
+    external fun uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_configure_pause_verifier_key(
+    ): Int
     external fun uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_current_revision(
     ): Int
     external fun uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_dispatch_json(
+    ): Int
+    external fun uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_export_authorization_json(
     ): Int
     external fun uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_export_watch_snapshot_v1(
     ): Int
@@ -724,6 +732,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_hpm_app_ffi_checksum_method_hpmjournalhandle_record_handoff(
     ): Int
+    external fun uniffi_hpm_app_ffi_checksum_method_hpmjournalhandle_record_multisig_progress(
+    ): Int
     external fun uniffi_hpm_app_ffi_checksum_method_hpmjournalhandle_record_prepared_json(
     ): Int
     external fun uniffi_hpm_app_ffi_checksum_method_hpmjournalhandle_record_wallet_rejected(
@@ -731,6 +741,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_hpm_app_ffi_checksum_constructor_hpmcorehandle_new_fixture_demo(
     ): Int
     external fun uniffi_hpm_app_ffi_checksum_constructor_hpmcorehandle_new_from_env(
+    ): Int
+    external fun uniffi_hpm_app_ffi_checksum_constructor_hpmcorehandle_new_live(
     ): Int
     external fun uniffi_hpm_app_ffi_checksum_constructor_hpmjournalhandle_open(
     ): Int
@@ -763,11 +775,17 @@ external fun uniffi_hpm_app_ffi_fn_constructor_hpmcorehandle_new_fixture_demo(`c
 ): Long
 external fun uniffi_hpm_app_ffi_fn_constructor_hpmcorehandle_new_from_env(uniffi_out_err: UniffiRustCallStatus, 
 ): Long
+external fun uniffi_hpm_app_ffi_fn_constructor_hpmcorehandle_new_live(`configJson`: RustBuffer.ByValue,`apiBaseUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Long
 external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_analyze_hcl_json(`ptr`: Long,`source`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_configure_pause_verifier_key(`ptr`: Long,`keyBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
 external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_current_revision(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Long
 external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_dispatch_json(`ptr`: Long,`commandJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_export_authorization_json(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_export_watch_snapshot_v1(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -807,6 +825,8 @@ external fun uniffi_hpm_app_ffi_fn_method_hpmjournalhandle_reconcile_nonce_obser
 ): RustBuffer.ByValue
 external fun uniffi_hpm_app_ffi_fn_method_hpmjournalhandle_record_handoff(`ptr`: Long,`intentId`: RustBuffer.ByValue,`nowUnixMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+external fun uniffi_hpm_app_ffi_fn_method_hpmjournalhandle_record_multisig_progress(`ptr`: Long,`intentId`: RustBuffer.ByValue,`signedCount`: Byte,`threshold`: Byte,`shelfLifeUnixMs`: Long,`nowUnixMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 external fun uniffi_hpm_app_ffi_fn_method_hpmjournalhandle_record_prepared_json(`ptr`: Long,`recordJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 external fun uniffi_hpm_app_ffi_fn_method_hpmjournalhandle_record_wallet_rejected(`ptr`: Long,`intentId`: RustBuffer.ByValue,`nowUnixMs`: Long,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -825,6 +845,8 @@ external fun uniffi_hpm_app_ffi_fn_func_evaluate_pipeline_heartbeat_json(`lastHe
 ): RustBuffer.ByValue
 external fun uniffi_hpm_app_ffi_fn_func_ffi_abi_version(uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+external fun uniffi_hpm_app_ffi_fn_func_format_monetary_amount_json(`rawSignedStr`: RustBuffer.ByValue,`rawDecimals`: Byte,`displayDecimals`: Byte,`unit`: RustBuffer.ByValue,`localeJson`: RustBuffer.ByValue,`signDisplayJson`: RustBuffer.ByValue,`privacyModeJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 external fun uniffi_hpm_app_ffi_fn_func_journal_open(`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Long
 external fun uniffi_hpm_app_ffi_fn_func_log_exit_gap_position_bps(`gapBps`: Int,uniffi_out_err: UniffiRustCallStatus, 
@@ -833,6 +855,8 @@ external fun uniffi_hpm_app_ffi_fn_func_overnight_summary_json(`eventsJson`: Rus
 ): RustBuffer.ByValue
 external fun uniffi_hpm_app_ffi_fn_func_seal_hpm_link_envelope(`sharedKey`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,`seq`: Long,`aad`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+external fun uniffi_hpm_app_ffi_fn_func_validate_evm_address(`address`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Byte
 external fun uniffi_hpm_app_ffi_fn_func_validate_zero_pii_push_json(`payloadJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 external fun uniffi_hpm_app_ffi_fn_func_verify_hpm_link_envelope(`sharedKey`: RustBuffer.ByValue,`envelopeBytes`: RustBuffer.ByValue,`expectedDigestHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -978,6 +1002,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_hpm_app_ffi_checksum_func_ffi_abi_version() != 49828) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_hpm_app_ffi_checksum_func_format_monetary_amount_json() != 64803) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_hpm_app_ffi_checksum_func_journal_open() != 32060) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -988,6 +1015,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_hpm_app_ffi_checksum_func_seal_hpm_link_envelope() != 24546) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_hpm_app_ffi_checksum_func_validate_evm_address() != 40930) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_hpm_app_ffi_checksum_func_validate_zero_pii_push_json() != 22477) {
@@ -1005,10 +1035,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_analyze_hcl_json() != 41668) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_configure_pause_verifier_key() != 61009) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_current_revision() != 55568) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_dispatch_json() != 42355) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_export_authorization_json() != 45047) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_export_watch_snapshot_v1() != 15174) {
@@ -1059,16 +1095,22 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_hpm_app_ffi_checksum_method_hpmjournalhandle_record_handoff() != 3663) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_hpm_app_ffi_checksum_method_hpmjournalhandle_record_multisig_progress() != 50839) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_hpm_app_ffi_checksum_method_hpmjournalhandle_record_prepared_json() != 34974) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_hpm_app_ffi_checksum_method_hpmjournalhandle_record_wallet_rejected() != 42753) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_hpm_app_ffi_checksum_constructor_hpmcorehandle_new_fixture_demo() != 19751) {
+    if (lib.uniffi_hpm_app_ffi_checksum_constructor_hpmcorehandle_new_fixture_demo() != 12211) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_hpm_app_ffi_checksum_constructor_hpmcorehandle_new_from_env() != 424) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_hpm_app_ffi_checksum_constructor_hpmcorehandle_new_live() != 58487) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_hpm_app_ffi_checksum_constructor_hpmjournalhandle_open() != 19121) {
@@ -1263,6 +1305,33 @@ private class JavaLangRefCleanable(
     val cleanable: java.lang.ref.Cleaner.Cleanable
 ) : UniffiCleaner.Cleanable {
     override fun clean() = cleanable.clean()
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterUByte: FfiConverter<UByte, Byte> {
+    override fun lift(value: Byte): UByte {
+        return value.toUByte()
+    }
+
+    fun lift(value: Int): UByte {
+        return value.toUByte()
+    }
+
+    override fun read(buf: ByteBuffer): UByte {
+        return lift(buf.get())
+    }
+
+    override fun lower(value: UByte): Byte {
+        return value.toByte()
+    }
+
+    override fun allocationSize(value: UByte) = 1UL
+
+    override fun write(value: UByte, buf: ByteBuffer) {
+        buf.put(value.toByte())
+    }
 }
 
 /**
@@ -1552,6 +1621,15 @@ public interface HpmCoreHandleInterface {
     fun `analyzeHclJson`(`source`: kotlin.String): kotlin.String
     
     /**
+     * Installs the 32-byte non-EVM HMAC session key used to authenticate Watch pause capabilities.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::InvalidArgument`] if `key_bytes.len() != 32`.
+     */
+    fun `configurePauseVerifierKey`(`keyBytes`: kotlin.ByteArray)
+    
+    /**
      * Returns the current monotonic global `ViewModelSnapshot.revision` for lightweight polling.
      */
     fun `currentRevision`(): kotlin.ULong
@@ -1568,6 +1646,15 @@ public interface HpmCoreHandleInterface {
      * or [`HpmFfiError::Serialization`] if encoding emitted effects or dirty slices fails.
      */
     fun `dispatchJson`(`commandJson`: kotlin.String): FfiDispatchResult
+    
+    /**
+     * Serializes the single authoritative `ExportAuthorization` predicate as compact JSON.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::Serialization`] on JSON encoding failure.
+     */
+    fun `exportAuthorizationJson`(): kotlin.String
     
     /**
      * Projects and exports bounded `WatchSnapshotV1` bytes (`<= 16,384` bytes, `NAT-007`).
@@ -1767,6 +1854,26 @@ open class HpmCoreHandle: Disposable, AutoCloseable, HpmCoreHandleInterface
 
     
     /**
+     * Installs the 32-byte non-EVM HMAC session key used to authenticate Watch pause capabilities.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::InvalidArgument`] if `key_bytes.len() != 32`.
+     */
+    @Throws(HpmFfiException::class)override fun `configurePauseVerifierKey`(`keyBytes`: kotlin.ByteArray)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(HpmFfiException) { _status ->
+    UniffiLib.uniffi_hpm_app_ffi_fn_method_hpmcorehandle_configure_pause_verifier_key(
+        it,
+        FfiConverterByteArray.lower(`keyBytes`),_status)
+}
+    }
+    
+    
+
+    
+    /**
      * Returns the current monotonic global `ViewModelSnapshot.revision` for lightweight polling.
      */override fun `currentRevision`(): kotlin.ULong {
             return FfiConverterULong.lift(
@@ -1800,6 +1907,27 @@ open class HpmCoreHandle: Disposable, AutoCloseable, HpmCoreHandleInterface
     UniffiLib.uniffi_hpm_app_ffi_fn_method_hpmcorehandle_dispatch_json(
         it,
         FfiConverterString.lower(`commandJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Serializes the single authoritative `ExportAuthorization` predicate as compact JSON.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::Serialization`] on JSON encoding failure.
+     */
+    @Throws(HpmFfiException::class)override fun `exportAuthorizationJson`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(HpmFfiException) { _status ->
+    UniffiLib.uniffi_hpm_app_ffi_fn_method_hpmcorehandle_export_authorization_json(
+        it,
+        _status)
 }
     }
     )
@@ -1978,7 +2106,7 @@ open class HpmCoreHandle: Disposable, AutoCloseable, HpmCoreHandleInterface
     companion object {
         
     /**
-     * Constructs a deterministic Glacier Ledger demo/fixture core instance.
+     * Constructs a deterministic Glacier Ledger demo/fixture core instance (`OperatingMode::DemoLocked`).
      *
      * Accepts `""`, `"{}"`, a partial `TestHarnessConfig` JSON object (merged onto
      * `TestHarnessConfig::fixture_default()`), or a full serialized `TestHarnessConfig`.
@@ -2012,6 +2140,26 @@ open class HpmCoreHandle: Disposable, AutoCloseable, HpmCoreHandleInterface
     UniffiLib.uniffi_hpm_app_ffi_fn_constructor_hpmcorehandle_new_from_env(
     
         _status)
+}
+    )
+    }
+    
+
+        
+    /**
+     * Constructs a production [`HpmCoreHandle`] bound to a live self-hosted `hpm-api` backend
+     * (`OperatingMode::Live`, `fixture_mode = false`, zero synthetic demo state).
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::InvalidConfig`] if `config_json` is malformed or `api_base_url` is empty.
+     */
+    @Throws(HpmFfiException::class) fun `newLive`(`configJson`: kotlin.String, `apiBaseUrl`: kotlin.String): HpmCoreHandle {
+            return FfiConverterTypeHpmCoreHandle.lift(
+    uniffiRustCallWithError(HpmFfiException) { _status ->
+    UniffiLib.uniffi_hpm_app_ffi_fn_constructor_hpmcorehandle_new_live(
+    
+        FfiConverterString.lower(`configJson`),FfiConverterString.lower(`apiBaseUrl`),_status)
 }
     )
     }
@@ -2224,6 +2372,18 @@ public interface HpmJournalHandleInterface {
      * [`HpmFfiError::JournalStorage`], or [`HpmFfiError::Serialization`].
      */
     fun `recordHandoff`(`intentId`: kotlin.String, `nowUnixMs`: kotlin.ULong): kotlin.String
+    
+    /**
+     * Records verified Safe multi-sig signature progress (`CollectingSignatures` / `ThresholdMet`)
+     * with `Durability::Immediate`.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::JournalNotFound`], [`HpmFfiError::JournalInvalidTransition`],
+     * [`HpmFfiError::JournalInvalidRecord`], [`HpmFfiError::JournalStorage`], or
+     * [`HpmFfiError::Serialization`].
+     */
+    fun `recordMultisigProgress`(`intentId`: kotlin.String, `signedCount`: kotlin.UByte, `threshold`: kotlin.UByte, `shelfLifeUnixMs`: kotlin.ULong, `nowUnixMs`: kotlin.ULong): kotlin.String
     
     /**
      * Persists a newly prepared unsigned `SigningIntentRecord` JSON with `Durability::Immediate`.
@@ -2519,6 +2679,30 @@ open class HpmJournalHandle: Disposable, AutoCloseable, HpmJournalHandleInterfac
     UniffiLib.uniffi_hpm_app_ffi_fn_method_hpmjournalhandle_record_handoff(
         it,
         FfiConverterString.lower(`intentId`),FfiConverterULong.lower(`nowUnixMs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Records verified Safe multi-sig signature progress (`CollectingSignatures` / `ThresholdMet`)
+     * with `Durability::Immediate`.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::JournalNotFound`], [`HpmFfiError::JournalInvalidTransition`],
+     * [`HpmFfiError::JournalInvalidRecord`], [`HpmFfiError::JournalStorage`], or
+     * [`HpmFfiError::Serialization`].
+     */
+    @Throws(HpmFfiException::class)override fun `recordMultisigProgress`(`intentId`: kotlin.String, `signedCount`: kotlin.UByte, `threshold`: kotlin.UByte, `shelfLifeUnixMs`: kotlin.ULong, `nowUnixMs`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(HpmFfiException) { _status ->
+    UniffiLib.uniffi_hpm_app_ffi_fn_method_hpmjournalhandle_record_multisig_progress(
+        it,
+        FfiConverterString.lower(`intentId`),FfiConverterUByte.lower(`signedCount`),FfiConverterUByte.lower(`threshold`),FfiConverterULong.lower(`shelfLifeUnixMs`),FfiConverterULong.lower(`nowUnixMs`),_status)
 }
     }
     )
@@ -3535,6 +3719,30 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
     
 
         /**
+         * Formats an arbitrary fixed-point signed decimal integer string using the canonical zero-float
+         * Rust formatter, returning serialized `FormattedAmount` JSON (`P1-09`, `P3-05`).
+         *
+         * `locale_json`, `sign_display_json`, and `privacy_mode_json` accept the serialized JSON strings
+         * for `Locale` (`"en-US"` / `"de-CH"` / `"pseudo"`), `SignDisplay` (`"standard"` / `"explicit_plus"`),
+         * and `PrivacyMode` (`"visible"` / `"redacted"`).
+         *
+         * # Errors
+         *
+         * Returns [`HpmFfiError::InvalidArgument`] if `raw_signed_str` is not a valid `i128`, or
+         * [`HpmFfiError::Serialization`] if any enum JSON fails parsing or encoding fails.
+         */
+    @Throws(HpmFfiException::class) fun `formatMonetaryAmountJson`(`rawSignedStr`: kotlin.String, `rawDecimals`: kotlin.UByte, `displayDecimals`: kotlin.UByte, `unit`: kotlin.String, `localeJson`: kotlin.String, `signDisplayJson`: kotlin.String, `privacyModeJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(HpmFfiException) { _status ->
+    UniffiLib.uniffi_hpm_app_ffi_fn_func_format_monetary_amount_json(
+    
+        FfiConverterString.lower(`rawSignedStr`),FfiConverterUByte.lower(`rawDecimals`),FfiConverterUByte.lower(`displayDecimals`),FfiConverterString.lower(`unit`),FfiConverterString.lower(`localeJson`),FfiConverterString.lower(`signDisplayJson`),FfiConverterString.lower(`privacyModeJson`),_status)
+}
+    )
+    }
+    
+
+        /**
          * Opens or creates a durable `redb` `SigningIntentJournal` handle at `path` (`NAT-004`).
          *
          * # Errors
@@ -3602,6 +3810,19 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
     UniffiLib.uniffi_hpm_app_ffi_fn_func_seal_hpm_link_envelope(
     
         FfiConverterByteArray.lower(`sharedKey`),FfiConverterByteArray.lower(`nonce`),FfiConverterULong.lower(`seq`),FfiConverterByteArray.lower(`aad`),FfiConverterString.lower(`payloadJson`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Validates whether `address` is a canonical `0x` + 40-hex public EVM address (`ADR-010`).
+         */ fun `validateEvmAddress`(`address`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_hpm_app_ffi_fn_func_validate_evm_address(
+    
+        FfiConverterString.lower(`address`),_status)
 }
     )
     }

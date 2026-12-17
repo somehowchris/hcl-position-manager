@@ -1,6 +1,7 @@
 package dev.hpm.glacier.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +18,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -35,6 +38,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
+import dev.hpm.glacier.bridge.EvmFormatValidator
+import dev.hpm.glacier.bridge.OperatingMode
+import dev.hpm.glacier.bridge.ReviewOrigin
 import dev.hpm.glacier.bridge.ReviewSlice
 import dev.hpm.glacier.bridge.SignGateState
 import dev.hpm.glacier.bridge.VerdictKind
@@ -64,23 +70,19 @@ import dev.hpm.glacier.design.glacierTestTag
 import kotlinx.coroutines.launch
 
 /**
- * Review Desk — Primary Pre-Execution Safety Gate (`ui-v3` panorama + Fable 5.2 upgrades).
+ * Review Desk — Primary Pre-Execution Safety Gate (`P0-01`, `P0-06`, `P0-07`, `P1-11`).
  *
- * - Full-bleed dark `glacierField` [VerdictBand] (`#211120` Light / `#381e31` Dark w/ 1.dp poppy rules),
- *   [TheLatchRing] (`340ms` draw + `120ms` pulse -> counterclockwise TTL), centered verdict lead,
- *   `HoldToArmButton` (`colors.action`/`colors.onAction`) + `"View certificate"`, seamless
- *   `review_contour_field.webp` monolith horizon, and protocol provenance strip.
- * - **One-Card Ceiling:** ONE centered seated `Unsigned export` focal card (`e1`, `12.dp` radius)
- *   with subtle diagonal hairline connectors (`Pinned <chain> #<block>` / `Gas & L1 · <fee>`).
- * - **Clean verdict has ZERO 6-hex input box** (Fable 5.2 C2: external wallets never compute BLAKE3!).
- * - When `hazard != null` (`blocks_approval == true`), the 4-sided Garnet [HazardSlab]
- *   **replaces** [VerdictBand] at top level and locks every signing/export CTA.
- * - **Single bottom dock:** zero floating bottom bars stacked inside this screen.
+ * - Strictly governed by [ReviewSlice.exportAuthorization] for every export/signing CTA.
+ * - Surfaces typed [ReviewOrigin] (`Strategy`, `SentinelExit`, `SagaWave1`, `OpStackStep`).
+ * - Renders `jointValuation` (`27 bps`) distinctly from Solo (`41 bps`) without mixing Solo's
+ *   itemized proceeds waterfall into Joint (`P1-11`).
+ * - Hides `TtlMeter` when `!slice.hasActiveTtl` and hides `"Inspect hazard"` outside `DEMO_LOCKED`.
  */
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun ReviewScreen(
     slice: ReviewSlice,
+    operatingMode: OperatingMode,
     pinnedBlockDisplay: String,
     pinnedChainLabel: String,
     privacyRedacted: Boolean,
@@ -98,15 +100,30 @@ fun ReviewScreen(
     val spacing = LocalGlacierSpacing.current
     val radii = LocalGlacierRadii.current
     val scrollState = rememberScrollState()
+    val certBringIntoView = remember { BringIntoViewRequester() }
     val scope = rememberCoroutineScope()
 
     var showJoint by remember { mutableStateOf(false) }
     var showCertificateDetails by remember { mutableStateOf(false) }
     val activeValuation = if (showJoint) slice.jointValuation ?: slice.soloValuation else slice.soloValuation
-    val gateUi = slice.signGate.toUiModel(slice.unsignedTx.digestFingerprint6)
+    val auth = slice.exportAuthorization
+    val gateUi = slice.signGate.toUiModel(
+        fallbackDigest6 = slice.unsignedTx.digestFingerprint6,
+        authCanLaunch = auth.canLaunchWallet,
+        authLockReason = auth.lockReason,
+    )
 
     val ttlShort = GlacierAmountFormatter.formatCountdownSeconds(slice.certificateRemainingSeconds)
-    val provenanceLine = "Plan ${slice.planIdShort}  \u00b7  expires in $ttlShort  \u00b7  Pinned $pinnedChainLabel $pinnedBlockDisplay"
+    val provenanceLine = buildString {
+        if (slice.planIdShort.isNotBlank()) {
+            append("Plan ${slice.planIdShort}")
+            append("  \u00b7  ")
+        }
+        if (slice.hasActiveTtl) {
+            append("expires in $ttlShort  \u00b7  ")
+        }
+        append("Pinned $pinnedChainLabel $pinnedBlockDisplay")
+    }
     val passedGuards = slice.guardChecks.count { it.passed }
 
     Column(
@@ -114,7 +131,6 @@ fun ReviewScreen(
             .fillMaxSize()
             .verticalScroll(scrollState),
     ) {
-        // Top-level full-bleed Verdict Panorama OR 4-sided Garnet Hazard Slab (never nested!)
         val hazard = slice.hazard
         if (slice.verdictKind == VerdictKind.HAZARD && hazard != null) {
             HazardSlab(
@@ -142,23 +158,23 @@ fun ReviewScreen(
                 remainingSeconds = slice.certificateRemainingSeconds,
                 totalSeconds = slice.certificateTotalSeconds,
                 sealEpoch = slice.sealEpoch,
-                primaryCtaLabel = if (slice.signGate.isArmed) "Export unsigned payload" else gateUi.primaryLabel,
+                primaryCtaLabel = if (auth.canLaunchWallet) "Export unsigned payload" else gateUi.primaryLabel,
                 fingerprint6 = slice.unsignedTx.digestFingerprint6,
-                primaryCtaEnabled = slice.signGate.isArmed,
+                primaryCtaEnabled = auth.canLaunchWallet,
                 isGarnetLocked = slice.signGate.isGarnetAuthority,
-                lockReason = slice.signGate.lockReason,
+                lockReason = auth.lockReason ?: slice.signGate.lockReason,
                 recoveryHint = slice.signGate.recoveryHint,
                 onArmPrimaryCta = onOpenSigningHandoff,
                 onViewCertificate = {
                     showCertificateDetails = true
-                    scope.launch { scrollState.animateScrollTo(480) }
+                    scope.launch { certBringIntoView.bringIntoView() }
                 },
                 showContourHorizon = true,
                 showProvenanceStrip = true,
+                privacyRedacted = privacyRedacted,
             )
         }
 
-        // Subtle hairline connectors flanking the centered seated Unsigned export focal card
         Spacer(modifier = Modifier.height(spacing.xs))
         SeatedCardConnectorRules(
             leftLabel = "Pinned $pinnedChainLabel $pinnedBlockDisplay",
@@ -190,6 +206,30 @@ fun ReviewScreen(
                     modifier = Modifier.padding(spacing.md),
                     verticalArrangement = Arrangement.spacedBy(spacing.md),
                 ) {
+                    // Typed ReviewOrigin provenance badge (P0-07)
+                    val originBadge = when (val origin = slice.reviewOrigin) {
+                        is ReviewOrigin.SentinelExit -> "Sentinel incident exit \u00b7 ${origin.eventId} (${origin.policyId})"
+                        is ReviewOrigin.SagaWave1 -> "Saga Wave-1 destination \u00b7 ${origin.sagaId}"
+                        is ReviewOrigin.OpStackStep -> "OP Stack ${origin.phase.label} \u00b7 ${origin.sagaId}"
+                        is ReviewOrigin.Strategy -> null
+                    }
+                    if (originBadge != null) {
+                        StatusPill(
+                            glyph = GlacierStatusGlyph.LIVE,
+                            label = originBadge,
+                            tone = GlacierPillTone.ACTIVE,
+                            testTagId = "hpm.review.origin-badge",
+                        )
+                    }
+                    if (slice.sourceStale) {
+                        StatusPill(
+                            glyph = GlacierStatusGlyph.CAUTION,
+                            label = "HCL edited since last simulation \u2014 re-simulate required",
+                            tone = GlacierPillTone.CAUTION,
+                            testTagId = "hpm.review.source-stale-badge",
+                        )
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -222,22 +262,24 @@ fun ReviewScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            TheLatchRing(
-                                certificateSealed = slice.certificateSealed,
-                                remainingSeconds = slice.certificateRemainingSeconds,
-                                totalSeconds = slice.certificateTotalSeconds,
-                                sealEpoch = slice.sealEpoch,
-                                size = 24.dp,
-                            )
+                            if (slice.hasActiveTtl) {
+                                TheLatchRing(
+                                    certificateSealed = slice.certificateSealed,
+                                    remainingSeconds = slice.certificateRemainingSeconds,
+                                    totalSeconds = slice.certificateTotalSeconds,
+                                    sealEpoch = slice.sealEpoch,
+                                    size = 24.dp,
+                                )
+                            }
                             StatusPill(
                                 glyph = when {
-                                    slice.signGate.isArmed -> GlacierStatusGlyph.FINAL_SEALED
+                                    auth.canLaunchWallet -> GlacierStatusGlyph.FINAL_SEALED
                                     slice.signGate.isGarnetAuthority -> GlacierStatusGlyph.CRITICAL
                                     else -> GlacierStatusGlyph.CAUTION
                                 },
-                                label = slice.signGate.stateLabel,
+                                label = if (operatingMode == OperatingMode.DEMO_LOCKED) "Demo locked" else slice.signGate.stateLabel,
                                 tone = when {
-                                    slice.signGate.isArmed -> GlacierPillTone.SEALED
+                                    auth.canLaunchWallet -> GlacierPillTone.SEALED
                                     slice.signGate.isGarnetAuthority -> GlacierPillTone.CRITICAL
                                     else -> GlacierPillTone.CAUTION
                                 },
@@ -254,7 +296,7 @@ fun ReviewScreen(
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = "Plan ID ${slice.planIdShort} \u00b7 $pinnedChainLabel $pinnedBlockDisplay",
+                                text = "Plan ID ${slice.planIdShort.ifBlank { "\u2014" }} \u00b7 $pinnedChainLabel $pinnedBlockDisplay",
                                 style = type.hash,
                                 color = colors.ink3,
                             )
@@ -272,16 +314,21 @@ fun ReviewScreen(
                         )
                     }
 
-                    TtlMeter(
-                        remainingSeconds = slice.certificateRemainingSeconds,
-                        totalSeconds = slice.certificateTotalSeconds,
-                    )
+                    // Show TTL countdown ONLY when a live certificate countdown is active (P2-08)
+                    if (slice.hasActiveTtl) {
+                        TtlMeter(
+                            remainingSeconds = slice.certificateRemainingSeconds,
+                            totalSeconds = slice.certificateTotalSeconds,
+                        )
+                    }
 
-                    // Collapsible certificate & wallet-visible verification preview (Fable 5.2 C2)
+                    // Collapsible certificate & wallet-visible verification preview (P0-06 + BringIntoViewRequester)
                     if (showCertificateDetails) {
+                        val exec = slice.unsignedExecution
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .bringIntoViewRequester(certBringIntoView)
                                 .clip(RoundedCornerShape(radii.concentricInner(radii.card, 4.dp)))
                                 .background(colors.well)
                                 .border(1.dp, colors.lineHair, RoundedCornerShape(radii.concentricInner(radii.card, 4.dp)))
@@ -290,59 +337,69 @@ fun ReviewScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text("What your wallet will show", style = type.label, color = colors.ink)
-                            when (val view = slice.walletVerification) {
-                                is WalletVerificationView.Safe -> {
-                                    CertKeyValue("safeTxHash", view.safeTxHash)
-                                    CertKeyValue("To", view.toShort)
-                                    CertKeyValue("Nonce", "#${view.nonce}")
-                                    CertKeyValue("Operation", view.operationLabel)
+                            if (exec == null || !exec.isCompleteAndValid()) {
+                                Text(
+                                    text = "No verified unsigned execution artifact attached. Run local simulation against hpm serve.",
+                                    style = type.body,
+                                    color = colors.ink2,
+                                )
+                            } else {
+                                when (val view = slice.walletVerification) {
+                                    is WalletVerificationView.Safe -> {
+                                        CertKeyValue("safeTxHash", EvmFormatValidator.abbreviateHex(view.safeTxHash))
+                                        CertKeyValue("To", view.toShort)
+                                        CertKeyValue("Nonce", "#${view.nonce}")
+                                        CertKeyValue("Operation", view.operationLabel)
+                                    }
+                                    is WalletVerificationView.Eoa -> {
+                                        CertKeyValue("To", view.toShort)
+                                        CertKeyValue("Nonce", "#${view.nonce}")
+                                        CertKeyValue("Value", if (privacyRedacted) GlacierAmountFormatter.PRIVACY_MASK else view.valueDisplay)
+                                        CertKeyValue("Method", view.methodLabel)
+                                    }
+                                    is WalletVerificationView.Eip712 -> {
+                                        CertKeyValue("domainHash", EvmFormatValidator.abbreviateHex(view.domainHash))
+                                        CertKeyValue("messageHash", EvmFormatValidator.abbreviateHex(view.messageHash))
+                                    }
+                                    is WalletVerificationView.Passkey -> {
+                                        CertKeyValue("RP ID", view.rpId)
+                                        CertKeyValue("Challenge", view.challengeShort)
+                                    }
+                                    null -> {
+                                        CertKeyValue("To", EvmFormatValidator.abbreviateHex(exec.to))
+                                        CertKeyValue("Nonce", "#${exec.nonce}")
+                                        CertKeyValue("Method", exec.methodLabel)
+                                    }
                                 }
-                                is WalletVerificationView.Eoa -> {
-                                    CertKeyValue("To", view.toShort)
-                                    CertKeyValue("Nonce", "#${view.nonce}")
-                                    CertKeyValue("Value", view.valueDisplay)
-                                    CertKeyValue("Method", view.methodLabel)
-                                }
-                                is WalletVerificationView.Eip712 -> {
-                                    CertKeyValue("domainHash", view.domainHash)
-                                    CertKeyValue("messageHash", view.messageHash)
-                                }
-                                is WalletVerificationView.Passkey -> {
-                                    CertKeyValue("RP ID", view.rpId)
-                                    CertKeyValue("Challenge", view.challengeShort)
-                                }
-                                null -> {
-                                    CertKeyValue("To", slice.unsignedTx.toDisplay)
-                                    CertKeyValue("Nonce", "#${slice.unsignedTx.nonce}")
-                                    CertKeyValue("Method", slice.unsignedTx.methodLabel)
-                                }
+                                CertKeyValue("From (submitter)", EvmFormatValidator.abbreviateHex(exec.submitter))
+                                CertKeyValue("Gas ceiling", exec.gasCeiling.toString())
                             }
                             HorizontalDivider(color = colors.lineHair)
-                            CertKeyValue("Plan ID (internal BLAKE3)", slice.unsignedTx.digestFingerprint6)
+                            CertKeyValue("Plan ID (HPM)", slice.planIdShort.ifBlank { "\u2014" })
+                            CertKeyValue("Approval digest tail", slice.unsignedTx.digestFingerprint6.ifBlank { "\u2014" })
                             Text(
-                                text = "External wallets verify the native fields above, not HPM's internal Plan ID.",
+                                text = "External wallets verify the native fields above, not HPM's internal Plan ID or Approval Digest.",
                                 style = type.axisTick,
                                 color = colors.ink3,
                             )
                         }
                     }
 
-                    // Clean verdict has NO 6-hex input box — shown strictly on Caution verdicts
-                    if (slice.verdictKind == VerdictKind.CAUTION) {
+                    // Advisory caution confirmation input (only when required by core)
+                    if (auth.requiresCautionConfirmation) {
                         OutlinedTextField(
                             value = slice.typedDigestInput,
                             onValueChange = onDigestInputChange,
-                            label = { Text("Confirm Caution Plan ID (${slice.unsignedTx.digestFingerprint6})") },
+                            label = { Text("Confirm Caution digest tail (${slice.unsignedTx.digestFingerprint6})") },
                             singleLine = true,
                             textStyle = type.code,
                             supportingText = slice.digestCheckMessage?.let { msg -> { Text(msg) } },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .glacierTestTag("hpm.review.digest-input", "Caution plan ID confirmation input"),
+                                .glacierTestTag("hpm.review.digest-input", "Caution digest confirmation input"),
                         )
                     }
 
-                    // Primary external-wallet handoff Hold-to-Arm CTA (canonical hpm.review.handoff-wallet-btn)
                     SignGateButton(
                         gate = gateUi,
                         onClick = onOpenSigningHandoff,
@@ -356,14 +413,18 @@ fun ReviewScreen(
                     ) {
                         OutlinedButton(
                             onClick = onOpenSigningHandoff,
-                            enabled = slice.signGate.isArmed,
+                            enabled = auth.canExportUnsignedJson || auth.canLaunchWallet,
                             border = BorderStroke(1.dp, colors.lineControl),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .glacierMinTouchTarget()
                                 .glacierTestTag("hpm.review.export-cta", "Export unsigned payload"),
                         ) {
-                            Text("Export unsigned", style = type.label, color = if (slice.signGate.isArmed) colors.ink else colors.ink3)
+                            Text(
+                                text = "Export unsigned",
+                                style = type.label,
+                                color = if (auth.canExportUnsignedJson || auth.canLaunchWallet) colors.ink else colors.ink3,
+                            )
                         }
                         OutlinedButton(
                             onClick = { showCertificateDetails = !showCertificateDetails },
@@ -373,36 +434,39 @@ fun ReviewScreen(
                         ) {
                             Text(if (showCertificateDetails) "Hide wallet fields" else "Wallet fields", style = type.label, color = colors.ink2)
                         }
-                        OutlinedButton(
-                            onClick = onSimulate,
-                            border = BorderStroke(1.dp, colors.lineControl),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                            modifier = Modifier
-                                .glacierMinTouchTarget()
-                                .glacierTestTag("hpm.review.resimulate-btn", "Re-simulate locally"),
-                        ) {
-                            Text("Re-simulate", style = type.label, color = colors.ink)
+                        if (operatingMode == OperatingMode.LIVE) {
+                            OutlinedButton(
+                                onClick = onSimulate,
+                                border = BorderStroke(1.dp, colors.lineControl),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .glacierMinTouchTarget()
+                                    .glacierTestTag("hpm.review.resimulate-btn", "Re-simulate locally"),
+                            ) {
+                                Text("Re-simulate", style = type.label, color = colors.ink)
+                            }
                         }
-                        OutlinedButton(
-                            onClick = onToggleHazardPreview,
-                            border = BorderStroke(1.dp, if (slice.hazardPreviewInjected) colors.garnetInk else colors.lineHair),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                            modifier = Modifier
-                                .glacierMinTouchTarget()
-                                .glacierTestTag("hpm.review.inspect-hazard-btn", "Inspect Hazard"),
-                        ) {
-                            Text(
-                                text = if (slice.hazardPreviewInjected) "Dismiss hazard" else "Inspect hazard",
-                                style = type.label,
-                                color = if (slice.hazardPreviewInjected) colors.garnetInk else colors.ink2,
-                            )
+                        if (operatingMode == OperatingMode.DEMO_LOCKED) {
+                            OutlinedButton(
+                                onClick = onToggleHazardPreview,
+                                border = BorderStroke(1.dp, if (slice.hazardPreviewInjected) colors.garnetInk else colors.lineHair),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .glacierMinTouchTarget()
+                                    .glacierTestTag("hpm.review.inspect-hazard-btn", "Inspect Hazard"),
+                            ) {
+                                Text(
+                                    text = if (slice.hazardPreviewInjected) "Dismiss hazard" else "Inspect hazard",
+                                    style = type.label,
+                                    color = if (slice.hazardPreviewInjected) colors.garnetInk else colors.ink2,
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Open editorial evidence sections sitting flat on canvas (e0 + 1.dp lineHair rules)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -415,7 +479,7 @@ fun ReviewScreen(
                 color = colors.ink,
             )
 
-            // Evidence Section 1: Dual Valuation + Shared Log Exit-Gap Ruler (1bp - 100%)
+            // Evidence Section 1: Dual Valuation (Solo vs Joint cleanly separated — P1-11!)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -434,16 +498,20 @@ fun ReviewScreen(
                             OutlinedButton(
                                 onClick = { showJoint = false },
                                 border = BorderStroke(if (!showJoint) 1.5.dp else 1.dp, if (!showJoint) colors.signalInk else colors.lineHair),
-                                modifier = Modifier.glacierMinTouchTarget(minWidth = 56.dp),
+                                modifier = Modifier
+                                    .glacierMinTouchTarget(minWidth = 56.dp)
+                                    .glacierTestTag("hpm.review.valuation-solo-btn", "Solo valuation (${slice.soloValuation.gapBps} bps)"),
                             ) {
-                                Text("Solo", style = type.label, color = colors.ink)
+                                Text("Solo (${slice.soloValuation.gapBps} bps)", style = type.label, color = colors.ink)
                             }
                             OutlinedButton(
                                 onClick = { showJoint = true },
                                 border = BorderStroke(if (showJoint) 1.5.dp else 1.dp, if (showJoint) colors.signalInk else colors.lineHair),
-                                modifier = Modifier.glacierMinTouchTarget(minWidth = 56.dp),
+                                modifier = Modifier
+                                    .glacierMinTouchTarget(minWidth = 56.dp)
+                                    .glacierTestTag("hpm.review.valuation-joint-btn", "Joint valuation (${slice.jointValuation.gapBps} bps)"),
                             ) {
-                                Text("Joint", style = type.label, color = colors.ink)
+                                Text("Joint (${slice.jointValuation.gapBps} bps)", style = type.label, color = colors.ink)
                             }
                         }
                     }
@@ -461,9 +529,36 @@ fun ReviewScreen(
                     localeTag = localeTag,
                     title = activeValuation.scopeLabel,
                 )
+
+                // Separate reconciled Joint comparison readout (P1-11)
+                val joint = slice.jointValuation
+                if (showJoint && joint != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(colors.well, RoundedCornerShape(8.dp))
+                            .border(1.dp, colors.lineHair, RoundedCornerShape(8.dp))
+                            .glacierTestTag("hpm.review.joint-summary", "Joint exit aggregate friction ${joint.gapBps} bps")
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Aggregate joint friction (${joint.gapBps} bps vs Solo ${slice.soloValuation.gapBps} bps)",
+                            style = type.axisTick,
+                            color = colors.ink2,
+                            modifier = Modifier.weight(1f),
+                        )
+                        PrivacyRedactedText(
+                            value = joint.aggregateFrictionDisplay ?: joint.gapAmountDisplay ?: "\u2014",
+                            redacted = privacyRedacted,
+                            style = type.hash,
+                        )
+                    }
+                }
             }
 
-            // Evidence Section 2: Proceeds Bridge Waterfall (flat e0)
+            // Evidence Section 2: Solo Proceeds Bridge Waterfall (flat e0)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -477,7 +572,7 @@ fun ReviewScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(text = "Proceeds bridge", style = type.title, color = colors.ink)
+                    Text(text = "Proceeds bridge (Solo plan)", style = type.title, color = colors.ink)
                     OutlinedButton(
                         onClick = onOpenRailMap,
                         border = BorderStroke(1.dp, colors.lineHair),
@@ -550,12 +645,16 @@ private fun CertKeyValue(label: String, value: String) {
     }
 }
 
-private fun SignGateState.toUiModel(fallbackDigest6: String): SignGateUiModel = when (this) {
+private fun SignGateState.toUiModel(
+    fallbackDigest6: String,
+    authCanLaunch: Boolean,
+    authLockReason: String?,
+): SignGateUiModel = when (this) {
     is SignGateState.Ready -> SignGateUiModel(
-        isArmed = isArmed,
+        isArmed = isArmed && authCanLaunch,
         stateName = stateLabel,
-        primaryLabel = "Hold to arm wallet export",
-        lockReason = lockReason,
+        primaryLabel = if (authCanLaunch) "Hold to arm wallet export" else "Confirmation required",
+        lockReason = authLockReason ?: lockReason,
         recoveryHint = recoveryHint,
         digestFingerprint6 = digestFingerprint6.ifBlank { fallbackDigest6 },
         isGarnetAuthority = false,
@@ -588,7 +687,7 @@ private fun SignGateState.toUiModel(fallbackDigest6: String): SignGateUiModel = 
         isArmed = false,
         stateName = stateLabel,
         primaryLabel = if (demoMode) "Demo preview \u2014 Export locked" else "Simulation required",
-        lockReason = lockReason,
+        lockReason = authLockReason ?: lockReason,
         recoveryHint = recoveryHint,
         isGarnetAuthority = false,
     )
