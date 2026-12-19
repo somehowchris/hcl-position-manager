@@ -46,23 +46,23 @@
   /* The optional night editor needs its own scheme even on a light canvas. */
   [data-night="true"] { color-scheme: dark; }
   [data-night="true"], :root {
-    /* Parchment and pure paper by day, slate and warm ink by night. */
-    --canvas: light-dark(oklch(0.957 0.020 85), oklch(0.165 0.017 258));
-    --surface: light-dark(oklch(1 0 0), oklch(0.205 0.019 259));
-    --raised: light-dark(oklch(1 0 0), oklch(0.239 0.021 258));
-    --well: light-dark(oklch(0.929 0.026 82), oklch(0.134 0.014 258));
-    --ink: light-dark(oklch(0.166 0.020 260), oklch(0.983 0.010 84));
-    --ink-2: light-dark(oklch(0.387 0.022 257), oklch(0.806 0.017 250));
-    --ink-3: light-dark(oklch(0.484 0.018 257), oklch(0.674 0.018 249));
-    --line-hair: light-dark(oklch(0.854 0.018 82), oklch(0.325 0.020 258));
-    --line-control: light-dark(oklch(0.548 0.021 257), oklch(0.566 0.019 257));
-    --glacier: light-dark(oklch(0.376 0.1635 264.57), oklch(0.766 0.117 265));
-    --glacier-field: light-dark(oklch(0.376 0.1635 264.57), oklch(0.376 0.1635 264.57));
+    /* Sunlit parchment and crisp paper by day, velvet obsidian-plum and warm ivory by night. */
+    --canvas: light-dark(oklch(0.957 0.018 82), oklch(0.165 0.019 334));
+    --surface: light-dark(oklch(1 0 0), oklch(0.205 0.022 334));
+    --raised: light-dark(oklch(1 0 0), oklch(0.239 0.024 334));
+    --well: light-dark(oklch(0.929 0.022 78), oklch(0.134 0.016 334));
+    --ink: light-dark(oklch(0.166 0.020 332), oklch(0.983 0.010 84));
+    --ink-2: light-dark(oklch(0.387 0.022 336), oklch(0.806 0.016 350));
+    --ink-3: light-dark(oklch(0.484 0.018 338), oklch(0.674 0.016 346));
+    --line-hair: light-dark(oklch(0.854 0.018 76), oklch(0.325 0.022 336));
+    --line-control: light-dark(oklch(0.548 0.021 336), oklch(0.566 0.021 340));
+    --glacier: light-dark(oklch(0.200 0.050 327), oklch(0.765 0.145 304));
+    --glacier-field: light-dark(oklch(0.200 0.050 327), oklch(0.236 0.042 338));
     --on-glacier: light-dark(oklch(1 0 0), oklch(1 0 0));
-    --field-dim: light-dark(oklch(0.897 0.043 259), oklch(0.897 0.043 259));
-    --field-stroke: light-dark(oklch(0.755 0.080 259), oklch(0.755 0.080 259));
-    --art-sand: light-dark(oklch(0.905 0.0338 82), oklch(0.905 0.0338 82));
-    --action: light-dark(oklch(0.240 0.136 265), oklch(0.983 0.010 84));
+    --field-dim: light-dark(oklch(0.895 0.022 334), oklch(0.895 0.022 336));
+    --field-stroke: light-dark(oklch(0.750 0.042 334), oklch(0.750 0.042 336));
+    --art-sand: light-dark(oklch(0.915 0.028 76), oklch(0.915 0.028 76));
+    --action: light-dark(oklch(0.355 0.130 320), oklch(0.983 0.010 84));
 
     --hairline: var(--line-hair);
     --brand: var(--glacier);
@@ -72,7 +72,7 @@
     --on-signal: light-dark(var(--ink), var(--well));
 
     /* Borders and solids retain their identity when label ink changes. */
-    --tone-cobalt-bg: light-dark(oklch(0.941 0.026 264), oklch(0.261 0.061 265));
+    --tone-cobalt-bg: light-dark(oklch(0.941 0.022 326), oklch(0.261 0.048 326));
     --tone-cobalt-border: var(--brand);
     --tone-cobalt-fg: var(--brand);
     --tone-cobalt-solid: var(--brand);
@@ -90,16 +90,16 @@
     --tone-saffron-solid: light-dark(oklch(0.803 0.155 84), oklch(0.880 0.155 92));
     --tone-ember-bg: light-dark(oklch(0.948 0.026 50), oklch(0.264 0.047 45));
     --tone-ember-border: var(--tone-ember-solid);
-    --tone-ember-fg: light-dark(oklch(0.425 0.126 42), oklch(0.814 0.117 51));
-    --tone-ember-solid: light-dark(oklch(0.584 0.163 42), oklch(0.786 0.126 49));
+    --tone-ember-fg: light-dark(oklch(0.495 0.122 52), oklch(0.814 0.117 51));
+    --tone-ember-solid: light-dark(oklch(0.605 0.165 44), oklch(0.786 0.126 49));
     --tone-garnet-bg: light-dark(oklch(0.942 0.028 12), oklch(0.244 0.064 12));
-    --tone-garnet-border: light-dark(oklch(0.298 0.115 13), oklch(0.680 0.204 12));
+    --tone-garnet-border: light-dark(oklch(0.365 0.145 14), oklch(0.680 0.204 12));
     --tone-garnet-fg: var(--tone-garnet-border);
-    --tone-garnet-solid: light-dark(oklch(0.307 0.120 13), var(--tone-garnet-border));
-    --tone-slate-bg: light-dark(oklch(0.943 0.010 254), oklch(0.268 0.015 254));
+    --tone-garnet-solid: light-dark(oklch(0.365 0.145 14), var(--tone-garnet-border));
+    --tone-slate-bg: light-dark(oklch(0.943 0.010 336), oklch(0.268 0.015 336));
     --tone-slate-border: var(--tone-slate-solid);
     --tone-slate-fg: var(--ink-2);
-    --tone-slate-solid: light-dark(oklch(0.537 0.024 254), oklch(0.640 0.025 250));
+    --tone-slate-solid: light-dark(oklch(0.537 0.024 336), oklch(0.640 0.024 338));
     --tone-lilac-bg: light-dark(oklch(0.944 0.025 311), oklch(0.262 0.045 312));
     --tone-lilac-border: var(--tone-lilac-solid);
     --tone-lilac-fg: light-dark(oklch(0.418 0.125 312), oklch(0.800 0.095 312));
@@ -155,8 +155,8 @@
     --glow-stroke: 0 0 0 2px var(--tone-signal-border);
     --glow-halo: 0 0 0 4px var(--tone-signal-bg);
     --glow-shadow: var(--glow-stroke), var(--glow-halo);
-    --dot-grid-ink: oklch(0.376 0.1635 264.57 / 0.085);
-    --lane-tint-a: oklch(0.376 0.1635 264.57 / 0.038);
+    --dot-grid-ink: oklch(0.200 0.050 327 / 0.085);
+    --lane-tint-a: oklch(0.355 0.130 320 / 0.038);
     --lane-tint-b: oklch(0.572 0.118 166 / 0.036);
 
     /* shadcn / Base UI semantic bridge */
@@ -174,7 +174,7 @@
     --cta-bg:        var(--ink);
     --cta-fg:        var(--canvas);
     --dot-grid-ink: oklch(0.983 0.010 84 / 0.075);
-    --lane-tint-a: oklch(0.766 0.117 265 / 0.055);
+    --lane-tint-a: oklch(0.765 0.145 304 / 0.055);
     --lane-tint-b: oklch(0.595 0.107 170 / 0.048);
   }
 

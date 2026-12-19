@@ -5,9 +5,9 @@
         "color-space": "display-p3",
         "components": {
           "alpha": "1.000",
-          "blue": "0.8722",
-          "green": "0.6907",
-          "red": "0.5937"
+          "blue": "0.7207",
+          "green": "0.6488",
+          "red": "0.7327"
         }
       },
       "display-gamut": "display-P3",
@@ -18,9 +18,9 @@
         "color-space": "srgb",
         "components": {
           "alpha": "1.000",
-          "blue": "0.8902",
-          "green": "0.6941",
-          "red": "0.5686"
+          "blue": "0.7255",
+          "green": "0.6431",
+          "red": "0.7490"
         }
       },
       "display-gamut": "sRGB",
@@ -37,9 +37,9 @@
         "color-space": "display-p3",
         "components": {
           "alpha": "1.000",
-          "blue": "0.8722",
-          "green": "0.6907",
-          "red": "0.5937"
+          "blue": "0.7175",
+          "green": "0.6484",
+          "red": "0.7347"
         }
       },
       "display-gamut": "display-P3",
@@ -56,9 +56,9 @@
         "color-space": "srgb",
         "components": {
           "alpha": "1.000",
-          "blue": "0.8902",
-          "green": "0.6941",
-          "red": "0.5686"
+          "blue": "0.7216",
+          "green": "0.6431",
+          "red": "0.7529"
         }
       },
       "display-gamut": "sRGB",
@@ -75,9 +75,9 @@
         "color-space": "display-p3",
         "components": {
           "alpha": "1.000",
-          "blue": "0.8722",
-          "green": "0.6907",
-          "red": "0.5937"
+          "blue": "0.7207",
+          "green": "0.6488",
+          "red": "0.7327"
         }
       },
       "display-gamut": "display-P3",
@@ -94,9 +94,9 @@
         "color-space": "srgb",
         "components": {
           "alpha": "1.000",
-          "blue": "0.8902",
-          "green": "0.6941",
-          "red": "0.5686"
+          "blue": "0.7255",
+          "green": "0.6431",
+          "red": "0.7490"
         }
       },
       "display-gamut": "sRGB",
@@ -117,9 +117,9 @@
         "color-space": "display-p3",
         "components": {
           "alpha": "1.000",
-          "blue": "0.8722",
-          "green": "0.6907",
-          "red": "0.5937"
+          "blue": "0.7175",
+          "green": "0.6484",
+          "red": "0.7347"
         }
       },
       "display-gamut": "display-P3",
@@ -140,9 +140,9 @@
         "color-space": "srgb",
         "components": {
           "alpha": "1.000",
-          "blue": "0.8902",
-          "green": "0.6941",
-          "red": "0.5686"
+          "blue": "0.7216",
+          "green": "0.6431",
+          "red": "0.7529"
         }
       },
       "display-gamut": "sRGB",

@@ -1778,6 +1778,7 @@ def render_desktop_rust(doc: dict[str, Any]) -> str:
         "//! Works directly with GPUI (`gpui::hsla(c.h, c.s, c.l, c.a)`) or Iced (`rgba` / `srgb_u8`).",
         "",
         "#![forbid(unsafe_code)]",
+        "#![allow(clippy::approx_constant)]",
         "",
         "/// Canonical token schema version.",
         f'pub const SCHEMA_VERSION: &str = "{doc["schema_version"]}";',

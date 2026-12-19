@@ -5,9 +5,9 @@
         "color-space": "display-p3",
         "components": {
           "alpha": "1.000",
-          "blue": "0.1150",
-          "green": "0.0538",
-          "red": "0.3170"
+          "blue": "0.1559",
+          "green": "0.0749",
+          "red": "0.4295"
         }
       },
       "display-gamut": "display-P3",
@@ -18,9 +18,9 @@
         "color-space": "srgb",
         "components": {
           "alpha": "1.000",
-          "blue": "0.1098",
-          "green": "0.0118",
-          "red": "0.3490"
+          "blue": "0.1490",
+          "green": "0.0039",
+          "red": "0.4706"
         }
       },
       "display-gamut": "sRGB",
@@ -75,9 +75,9 @@
         "color-space": "display-p3",
         "components": {
           "alpha": "1.000",
-          "blue": "0.0884",
-          "green": "0.0570",
-          "red": "0.0411"
+          "blue": "0.0705",
+          "green": "0.0457",
+          "red": "0.0723"
         }
       },
       "display-gamut": "display-P3",
@@ -94,9 +94,9 @@
         "color-space": "srgb",
         "components": {
           "alpha": "1.000",
-          "blue": "0.0902",
-          "green": "0.0588",
-          "red": "0.0353"
+          "blue": "0.0706",
+          "green": "0.0431",
+          "red": "0.0784"
         }
       },
       "display-gamut": "sRGB",
