@@ -16,8 +16,8 @@ use super::{
     ErpcClient, HYDRATION_MULTICALL_CONCURRENCY, HashMap, HydratedPoolData, HydrationStrictness,
     I256Bytes, IndexerError, PmmFlavor, PoolAdmission, PoolId, PoolKindTag, PoolSeed, PoolSnapshot,
     RangeU32, SnapshotHeader, SolCall, TokenId, TokenTables, U256Bytes, WooFiSecondBase,
-    WrapperMode, append_pass1_calls, balancer_ext, decode_pass1_pool, hydrate_clmm_tick_pages,
-    hydrate_discrete_bin_pages_checked, is_native_clmm, mc_allow,
+    WrapperMode, append_pass1_calls, balancer_ext, decode_pass1_pool, hydrate_pass2_pages,
+    is_native_clmm, mc_allow,
 };
 use super::{native, solidly_v2_ext, univ3_ext};
 use crate::abi_ext::{pmm_ext, shifted_cp_ext};
@@ -1954,9 +1954,7 @@ pub(crate) async fn prefetch_extended_pools(
             }
         }
     }
-    let mut failed_pages = hydrate_clmm_tick_pages(client, header, &mut refreshed).await?;
-    failed_pages
-        .extend(hydrate_discrete_bin_pages_checked(client, header, &mut refreshed, true).await?);
+    let failed_pages = hydrate_pass2_pages(client, header, &mut refreshed, true).await?;
     let mut entries = Vec::with_capacity(refreshed_ids.len());
     for (idx, (pool, data)) in refreshed_ids.into_iter().zip(refreshed).enumerate() {
         let page_failed = failed_pages.contains_key(&idx);
