@@ -32,9 +32,10 @@ use hpm_protocols::discovery::{
     build_chain_discovery_spec, probe_clmm_position, probe_erc20_balance,
 };
 use hpm_registry::ContractRegistry;
+use hpm_rpc::multicall::getEthBalanceCall;
 use hpm_rpc::{
-    DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, LogScanRequest, MulticallFailurePolicy,
-    MulticallRequest, MulticallResult, RpcError, SnapshotHeader,
+    DEFAULT_PUBLIC_LOG_CHUNK_BLOCKS, ErpcClient, LogScanRequest, MULTICALL3_ADDRESS,
+    MulticallFailurePolicy, MulticallRequest, MulticallResult, RpcError, SnapshotHeader,
 };
 
 use crate::abi_ext::{balancer_ext, curve_ng_ext, rewards_ext, univ2_ext};
@@ -489,6 +490,110 @@ impl WalletLogFootprint {
             dex_swaps: BTreeMap::new(),
         }
     }
+
+    /// Filters this footprint in place to retain only events observed within the inclusive block
+    /// interval `[from_block, to_block]`, rebuilding `touched_contracts` and `nft_holdings`
+    /// causally without allocating duplicate map entries.
+    pub(crate) fn retain_block_range(&mut self, from_block: u64, to_block: u64) {
+        self.interactions
+            .retain(|inter| inter.block_number >= from_block && inter.block_number <= to_block);
+        self.touched_contracts.clear();
+        for inter in &self.interactions {
+            if inter.token_id.is_some() || is_dex_swap_event_name(inter.event_name) {
+                continue;
+            }
+            self.touched_contracts
+                .entry(inter.emitter)
+                .and_modify(|entry| {
+                    entry.1 = entry.1.min(inter.block_number);
+                    entry.2 = entry.2.max(inter.block_number);
+                })
+                .or_insert((inter.protocol, inter.block_number, inter.block_number));
+        }
+
+        self.nft_transfers
+            .retain(|ev| ev.block_number >= from_block && ev.block_number <= to_block);
+        self.nft_holdings.clear();
+        for &ev in &self.nft_transfers {
+            self.nft_holdings
+                .entry((ev.nfpm, ev.token_id))
+                .and_modify(|entry| {
+                    entry.1 = ev.held_after;
+                    entry.2 = entry.2.min(ev.block_number);
+                    entry.3 = entry.3.max(ev.block_number);
+                })
+                .or_insert((ev.protocol, ev.held_after, ev.block_number, ev.block_number));
+        }
+
+        self.erc20_transfer_meta
+            .retain(|&(blk, _, _), _| blk >= from_block && blk <= to_block);
+        self.protocol_legs
+            .retain(|&(blk, _, _), _| blk >= from_block && blk <= to_block);
+        self.dex_swaps
+            .retain(|&(blk, _, _), _| blk >= from_block && blk <= to_block);
+    }
+
+    /// Extracts the discovery-relevant slice (`interactions`, `touched_contracts`, `nft_holdings`,
+    /// `nft_transfers`) for `[from_block, to_block]` without duplicating cashflow matching tables.
+    pub(crate) fn for_discovery_range(&self, from_block: u64, to_block: u64) -> Self {
+        let mut interactions = Vec::new();
+        let mut touched_contracts: BTreeMap<Address, (ProtocolId, u64, u64)> = BTreeMap::new();
+        for inter in &self.interactions {
+            if inter.block_number < from_block || inter.block_number > to_block {
+                continue;
+            }
+            if inter.token_id.is_none() && !is_dex_swap_event_name(inter.event_name) {
+                touched_contracts
+                    .entry(inter.emitter)
+                    .and_modify(|entry| {
+                        entry.1 = entry.1.min(inter.block_number);
+                        entry.2 = entry.2.max(inter.block_number);
+                    })
+                    .or_insert((inter.protocol, inter.block_number, inter.block_number));
+            }
+            interactions.push(DiscoveredInteraction {
+                block_number: inter.block_number,
+                tx_hash: inter.tx_hash,
+                tx_index: inter.tx_index,
+                log_index: inter.log_index,
+                emitter: inter.emitter,
+                protocol: inter.protocol,
+                event_name: inter.event_name,
+                direction: inter.direction,
+                asset: inter.asset,
+                amount: inter.amount,
+                token_id: inter.token_id,
+            });
+        }
+
+        let mut nft_transfers = Vec::new();
+        let mut nft_holdings: BTreeMap<(Address, U256), (ProtocolId, bool, u64, u64)> =
+            BTreeMap::new();
+        for &ev in &self.nft_transfers {
+            if ev.block_number < from_block || ev.block_number > to_block {
+                continue;
+            }
+            nft_transfers.push(ev);
+            nft_holdings
+                .entry((ev.nfpm, ev.token_id))
+                .and_modify(|entry| {
+                    entry.1 = ev.held_after;
+                    entry.2 = entry.2.min(ev.block_number);
+                    entry.3 = entry.3.max(ev.block_number);
+                })
+                .or_insert((ev.protocol, ev.held_after, ev.block_number, ev.block_number));
+        }
+
+        Self {
+            interactions,
+            touched_contracts,
+            nft_holdings,
+            nft_transfers,
+            erc20_transfer_meta: BTreeMap::new(),
+            protocol_legs: BTreeMap::new(),
+            dex_swaps: BTreeMap::new(),
+        }
+    }
 }
 
 /// Runs generalized, 100% RPC-only arbitrary-wallet position discovery across Top-50 protocols
@@ -819,11 +924,27 @@ pub(crate) async fn scan_wallet_log_footprint(
     Ok(footprint)
 }
 
-/// Executes batched EIP-1898-pinned `Multicall3` probes + `eth_getBalance` for `spec.owner` at
-/// `header`, expanding manifest probes with log-discovered contracts and CLMM NFTs.
+async fn fetch_native_balance_pinned(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    owner: Address,
+) -> Result<Known<U256>, IndexerError> {
+    match client.get_balance_pinned(header, owner).await {
+        Ok(bal) => Ok(Known::Known(bal)),
+        Err(err @ RpcError::ReorgDetected { .. }) => Err(IndexerError::Rpc(err)),
+        Err(err) => Ok(Known::Unavailable(
+            err.unavailable_reason()
+                .unwrap_or(UnavailableReason::RpcTimeout),
+        )),
+    }
+}
+
+/// Executes batched EIP-1898-pinned `Multicall3` probes (with `Multicall3.getEthBalance(owner)`
+/// folded into the batch and automatic `eth_getBalance` fallback when unavailable) for `spec.owner`
+/// at `header`, expanding manifest probes with log-discovered contracts and CLMM NFTs.
 #[expect(
     clippy::too_many_lines,
-    reason = "merges manifest probes with log-discovered tokens/NFTs, enforces transferred-out NFT guard, and decodes every ProbeKind"
+    reason = "merges manifest probes with log-discovered tokens/NFTs, folds Multicall3.getEthBalance, enforces transferred-out NFT guard, and decodes every ProbeKind"
 )]
 pub(crate) async fn execute_pinned_discovery_probes(
     client: &ErpcClient,
@@ -832,18 +953,7 @@ pub(crate) async fn execute_pinned_discovery_probes(
     footprint: &WalletLogFootprint,
     extra_tokens: &[Address],
 ) -> Result<(Known<U256>, Vec<DiscoveredPosition>, usize), IndexerError> {
-    // 1. Fetch native gas balance pinned to `header` (propagate explicit reorg detection;
-    //    surface archive/transport failures honestly via `Known::Unavailable`!).
-    let native_balance = match client.get_balance_pinned(header, spec.owner).await {
-        Ok(bal) => Known::Known(bal),
-        Err(err @ RpcError::ReorgDetected { .. }) => return Err(IndexerError::Rpc(err)),
-        Err(err) => Known::Unavailable(
-            err.unavailable_reason()
-                .unwrap_or(UnavailableReason::RpcTimeout),
-        ),
-    };
-
-    // 2. Combine manifest probes + log-discovered ERC-20/vault contracts + extra tokens + NFTs.
+    // 1. Combine manifest probes + log-discovered ERC-20/vault contracts + extra tokens + NFTs.
     let mut probes: Vec<MulticallProbeCall> = Vec::with_capacity(
         spec.multicall_probes
             .len()
@@ -904,12 +1014,15 @@ pub(crate) async fn execute_pinned_discovery_probes(
     }
 
     if probes.is_empty() {
+        let native_balance = fetch_native_balance_pinned(client, header, spec.owner).await?;
         return Ok((native_balance, closed_nfts, 0));
     }
 
-    let mc_requests: Vec<MulticallRequest> = probes
-        .iter()
-        .map(|p| MulticallRequest {
+    // 2. Fold `Multicall3.getEthBalance(spec.owner)` into the pinned `Multicall3.aggregate3`
+    //    batch to eliminate a separate `eth_getBalance` RPC round-trip on every checkpoint/probe.
+    let mut mc_requests: Vec<MulticallRequest> = Vec::with_capacity(probes.len().saturating_add(1));
+    for p in &probes {
+        mc_requests.push(MulticallRequest {
             target: p.target,
             call_data: bytes::Bytes::clone(&p.calldata),
             failure_policy: if p.allow_failure {
@@ -917,15 +1030,23 @@ pub(crate) async fn execute_pinned_discovery_probes(
             } else {
                 MulticallFailurePolicy::RevertOnFailure
             },
-        })
-        .collect();
+        });
+    }
+    let eth_bal_idx = mc_requests.len();
+    mc_requests.push(MulticallRequest {
+        target: MULTICALL3_ADDRESS,
+        call_data: bytes::Bytes::from(getEthBalanceCall { addr: spec.owner }.abi_encode()),
+        failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+    });
 
     let results = match client.multicall3_pinned(header, &mc_requests).await {
         Ok(res) => res,
         Err(err @ RpcError::ReorgDetected { .. }) => return Err(IndexerError::Rpc(err)),
         Err(err) => {
-            // Whole-batch failure (e.g., archive state unavailable at historical block):
-            // return honest Known::Unavailable for every tracked position instead of fabricating 0!
+            // Whole-batch failure (e.g., archive state unavailable or pre-Multicall3 block):
+            // fall back to `eth_getBalance` for native balance and return honest
+            // `Known::Unavailable` for every tracked contract position instead of fabricating 0!
+            let native_balance = fetch_native_balance_pinned(client, header, spec.owner).await?;
             let reason = err
                 .unavailable_reason()
                 .unwrap_or(UnavailableReason::RpcTimeout);
@@ -935,11 +1056,24 @@ pub(crate) async fn execute_pinned_discovery_probes(
         }
     };
 
+    let native_balance = match results
+        .get(eth_bal_idx)
+        .filter(|r| r.succeeded)
+        .and_then(|r| getEthBalanceCall::abi_decode_returns(r.return_data.as_ref()).ok())
+    {
+        Some(bal) => Known::Known(bal),
+        None => fetch_native_balance_pinned(client, header, spec.owner).await?,
+    };
+
     // 3. Aggregate decoded probe results per (contract, optional_token_id) key.
     let mut acc_map: BTreeMap<(Address, Option<U256>), PositionAccumulator> = BTreeMap::new();
     let mut failed_probe_count: usize = 0;
 
-    for (idx, (probe, res)) in probes.iter().zip(results.iter()).enumerate() {
+    for (idx, (probe, res)) in probes
+        .iter()
+        .zip(results.iter().take(probes.len()))
+        .enumerate()
+    {
         let token_id_opt = nft_probe_token_ids.get(&idx).copied();
         let seen_bounds = token_id_opt.map_or_else(
             || {
@@ -3162,41 +3296,82 @@ fn extract_aave_v4_legs(
     }
 }
 
-async fn run_bounded_indexed<F, T>(
+struct BoundedIndexed<F, T> {
+    queued: std::collections::VecDeque<(usize, std::pin::Pin<Box<F>>)>,
+    active: Vec<(usize, std::pin::Pin<Box<F>>)>,
+    completed: Vec<(usize, T)>,
+}
+
+impl<F, T> Future for BoundedIndexed<F, T>
+where
+    T: Unpin,
+    F: Future<Output = Result<T, IndexerError>>,
+{
+    type Output = Result<Vec<T>, IndexerError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        loop {
+            let mut ready_item: Option<(usize, Result<T, IndexerError>)> = None;
+            for (pos, (_, fut)) in this.active.iter_mut().enumerate() {
+                if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
+                    ready_item = Some((pos, res));
+                    break;
+                }
+            }
+            let Some((pos, res)) = ready_item else {
+                if this.active.is_empty() {
+                    let mut done = std::mem::take(&mut this.completed);
+                    done.sort_unstable_by_key(|(idx, _)| *idx);
+                    return std::task::Poll::Ready(Ok(done
+                        .into_iter()
+                        .map(|(_, val)| val)
+                        .collect()));
+                }
+                return std::task::Poll::Pending;
+            };
+            let (idx, _) = this.active.swap_remove(pos);
+            match res {
+                Ok(val) => this.completed.push((idx, val)),
+                Err(err) => return std::task::Poll::Ready(Err(err)),
+            }
+            if let Some(next_item) = this.queued.pop_front() {
+                this.active.push(next_item);
+            }
+        }
+    }
+}
+
+pub(crate) fn run_bounded_indexed<F, T>(
     concurrency: usize,
     futures: impl IntoIterator<Item = F>,
-) -> Result<Vec<T>, IndexerError>
+) -> impl Future<Output = Result<Vec<T>, IndexerError>>
 where
+    T: Unpin,
     F: Future<Output = Result<T, IndexerError>>,
 {
     let limit = concurrency.max(1);
-    let mut queued = futures.into_iter().enumerate();
-    let mut active: Vec<(usize, std::pin::Pin<Box<F>>)> = queued
-        .by_ref()
-        .take(limit)
+    let mut queued: std::collections::VecDeque<(usize, std::pin::Pin<Box<F>>)> = futures
+        .into_iter()
+        .enumerate()
         .map(|(idx, fut)| (idx, Box::pin(fut)))
         .collect();
-    let mut completed: Vec<(usize, T)> = Vec::new();
-
-    while !active.is_empty() {
-        let (pos, res) = std::future::poll_fn(|cx| {
-            for (pos, (_, fut)) in active.iter_mut().enumerate() {
-                if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
-                    return std::task::Poll::Ready((pos, res));
-                }
-            }
-            std::task::Poll::Pending
-        })
-        .await;
-        let (idx, _) = active.swap_remove(pos);
-        completed.push((idx, res?));
-        if let Some((next_idx, next_fut)) = queued.next() {
-            active.push((next_idx, Box::pin(next_fut)));
+    let active_cap = limit.min(queued.len());
+    let mut active: Vec<(usize, std::pin::Pin<Box<F>>)> = Vec::with_capacity(active_cap);
+    for _ in 0..active_cap {
+        if let Some(item) = queued.pop_front() {
+            active.push(item);
         }
     }
-
-    completed.sort_unstable_by_key(|(idx, _)| *idx);
-    Ok(completed.into_iter().map(|(_, val)| val).collect())
+    let total = active.len().saturating_add(queued.len());
+    BoundedIndexed {
+        queued,
+        active,
+        completed: Vec::with_capacity(total),
+    }
 }
 
 #[cfg(test)]

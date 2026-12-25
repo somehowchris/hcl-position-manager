@@ -1714,8 +1714,10 @@ pub async fn discover_chain_pools(
     let mut newly_persisted: Vec<PersistedDiscoveredPool> = Vec::new();
     let mut watermarks_to_save = Vec::new();
 
-    // 3. Enumerate verified venues via pinned Multicall3 views + bounded eth_getLogs.
-    let mut passes = Vec::new();
+    // 3. Collect active venue scan plans and coalesce creation `eth_getLogs` across factories
+    //    sharing `(scan_from, topic0)` (and singleton topics sharing `scan_from`) into multi-address
+    //    `LogScanRequest`s, routing returned logs strictly by `(log.address(), topic0)`!
+    let mut venue_plans: Vec<ActiveVenuePlan<'_>> = Vec::with_capacity(venues.len());
     for venue in &venues {
         if matches!(
             venue.discovery_adapter,
@@ -1759,41 +1761,75 @@ pub async fn discover_chain_pools(
                 .filter(|(block, _)| *block <= header.block_number)
                 .map(|(_, next)| next)
         };
-        passes.push(async move {
-            let mut index_scan = FactoryIndexScan {
-                start: index_start,
-                ..FactoryIndexScan::default()
-            };
-            let discovered = discover_from_venue(
-                client,
-                header,
-                venue,
-                FactoryScanParams {
-                    pair_scope: None,
-                    chain,
-                    scan_from,
-                    max_per_factory,
-                    tick_window,
-                    bin_window: DEFAULT_ACTIVE_BIN_WINDOW,
-                    initial_log_chunk_size: config.initial_log_chunk_size,
-                    state_view_addr: venue.lens_or_quoter.or(state_view_addr),
-                    pendle_router_addr,
-                    curve_meta_registry,
-                    has_persisted_watermark: persisted_wm.is_some() && !config.full_rescan,
-                    allowlisted_v4_hooks,
-                },
-                &mut index_scan,
-            )
-            .await?;
-            let watermark = (!index_scan.event_scan_failed)
-                .then(|| index_scan.events_through.unwrap_or(header.block_number));
-            Ok((venue, discovered, index_scan.next, watermark))
+        let effective_state_view = venue.lens_or_quoter.or(state_view_addr);
+        venue_plans.push(ActiveVenuePlan {
+            venue,
+            persisted_wm,
+            scan_from,
+            index_start,
+            effective_state_view,
         });
     }
 
-    // Overlap factory venue scanning and manifest direct pool discovery concurrently.
+    // Overlap coalesced creation-log pre-scan + venue probing with manifest direct pool discovery.
     let (venue_results, manifest_seeds) = tokio::try_join!(
-        scan_venues(passes),
+        async {
+            let mut prefetched_by_key = prefetch_coalesced_factory_logs(
+                client,
+                chain,
+                header.block_number,
+                config.initial_log_chunk_size,
+                &venue_plans,
+            )
+            .await?;
+
+            let mut passes = Vec::with_capacity(venue_plans.len());
+            for plan in venue_plans {
+                let venue = plan.venue;
+                let topics = venue_creation_log_topics(venue, plan.effective_state_view);
+                let mut venue_logs: BTreeMap<B256, Result<Vec<alloy_rpc_types_eth::Log>, ()>> =
+                    BTreeMap::new();
+                for &topic in topics.iter().flatten() {
+                    if let Some(res) = prefetched_by_key.remove(&(venue.factory_or_vault, topic)) {
+                        let _ = venue_logs.insert(topic, res);
+                    }
+                }
+                let prefetched_opt = (!venue_logs.is_empty()).then_some(venue_logs);
+                passes.push(async move {
+                    let mut index_scan = FactoryIndexScan {
+                        start: plan.index_start,
+                        prefetched_logs: prefetched_opt,
+                        ..FactoryIndexScan::default()
+                    };
+                    let discovered = discover_from_venue(
+                        client,
+                        header,
+                        venue,
+                        FactoryScanParams {
+                            pair_scope: None,
+                            chain,
+                            scan_from: plan.scan_from,
+                            max_per_factory,
+                            tick_window,
+                            bin_window: DEFAULT_ACTIVE_BIN_WINDOW,
+                            initial_log_chunk_size: config.initial_log_chunk_size,
+                            state_view_addr: plan.effective_state_view,
+                            pendle_router_addr,
+                            curve_meta_registry,
+                            has_persisted_watermark: plan.persisted_wm.is_some()
+                                && !config.full_rescan,
+                            allowlisted_v4_hooks,
+                        },
+                        &mut index_scan,
+                    )
+                    .await?;
+                    let watermark = (!index_scan.event_scan_failed)
+                        .then(|| index_scan.events_through.unwrap_or(header.block_number));
+                    Ok((venue, discovered, index_scan.next, watermark))
+                });
+            }
+            scan_venues(passes).await
+        },
         discover_manifest_direct_pools(
             client,
             header,
@@ -2223,12 +2259,256 @@ pub(crate) async fn expand_dynamic_registries(
     Ok(())
 }
 
+struct ActiveVenuePlan<'a> {
+    venue: &'a ComposedDiscoveryVenue,
+    persisted_wm: Option<u64>,
+    scan_from: u64,
+    index_start: Option<u64>,
+    effective_state_view: Option<Address>,
+}
+
+/// Returns the creation event `topic0`(s) scanned via `eth_getLogs` for `venue` (stack-allocated,
+/// zero heap allocation).
+fn venue_creation_log_topics(
+    venue: &ComposedDiscoveryVenue,
+    state_view_addr: Option<Address>,
+) -> [Option<B256>; 2] {
+    match venue.wire_abi {
+        SwapWireAbi::PancakeInfinity => {
+            return [
+                Some(singleton_ext::infinity_cl::Initialize::SIGNATURE_HASH),
+                None,
+            ];
+        }
+        SwapWireAbi::PancakeInfinityBin => {
+            return [
+                Some(singleton_ext::infinity_bin::Initialize::SIGNATURE_HASH),
+                None,
+            ];
+        }
+        _ => {}
+    }
+    match venue.pool_kind {
+        PoolKindTag::UniV2 => [Some(uni_v2_abi::PairCreated::SIGNATURE_HASH), None],
+        PoolKindTag::AeroV2 => [Some(solidly_v2_abi::PoolCreated::SIGNATURE_HASH), None],
+        PoolKindTag::UniV3 => match venue.discovery_adapter {
+            DiscoveryAdapterKind::AlgebraFactory => [Some(algebra_ext::Pool::SIGNATURE_HASH), None],
+            DiscoveryAdapterKind::AmbientSingleton => [None, None],
+            DiscoveryAdapterKind::EkuboSingleton => {
+                [Some(singleton_ext::PoolInitialized::SIGNATURE_HASH), None]
+            }
+            _ => [Some(uni_v3_abi::PoolCreated::SIGNATURE_HASH), None],
+        },
+        PoolKindTag::AeroCl => [Some(solidly_cl_abi::PoolCreated::SIGNATURE_HASH), None],
+        PoolKindTag::UniV4 if state_view_addr.is_some() => {
+            [Some(uni_v4_abi::Initialize::SIGNATURE_HASH), None]
+        }
+        PoolKindTag::Balancer => match venue.discovery_adapter {
+            DiscoveryAdapterKind::BalancerV2Vault => {
+                [Some(balancer_ext::PoolRegistered::SIGNATURE_HASH), None]
+            }
+            DiscoveryAdapterKind::CowAmmFactory => {
+                [Some(balancer_ext::LOG_NEW_POOL::SIGNATURE_HASH), None]
+            }
+            _ => [Some(balancer_ext::PoolInitialized::SIGNATURE_HASH), None],
+        },
+        PoolKindTag::GyroElliptic => [Some(balancer_ext::PoolInitialized::SIGNATURE_HASH), None],
+        PoolKindTag::Pendle => [Some(pendle_abi::CreateNewMarket::SIGNATURE_HASH), None],
+        PoolKindTag::ProactivePmm
+            if venue.discovery_adapter == DiscoveryAdapterKind::DodoFactory =>
+        {
+            [
+                Some(pmm_ext::NewDVM::SIGNATURE_HASH),
+                Some(pmm_ext::NewDSP::SIGNATURE_HASH),
+            ]
+        }
+        _ => [None, None],
+    }
+}
+
+struct CoalescedLogGroup {
+    scan_from: u64,
+    addresses: Vec<Address>,
+    topics: Vec<B256>,
+    members: Vec<(Address, B256)>,
+}
+
+/// Coalesces factory creation `eth_getLogs` scans across venues sharing the same `(scan_from,
+/// topic0)` (and low-volume singleton topics sharing the same `scan_from`), routing returned logs
+/// strictly by `(log.address(), log.topics()[0])`. If any multi-factory batch returns
+/// `RpcCallFailed`, automatically falls back to individual per-factory scans so one failing
+/// factory never blocks healthy siblings' watermarks.
+#[expect(
+    clippy::too_many_lines,
+    reason = "groups factories by (scan_from, topic0), executes bounded coalesced eth_getLogs with automatic per-factory fallback, and routes logs cleanly"
+)]
+async fn prefetch_coalesced_factory_logs(
+    client: &ErpcClient,
+    chain: Chain,
+    head_block: u64,
+    initial_chunk_size: u64,
+    plans: &[ActiveVenuePlan<'_>],
+) -> Result<BTreeMap<(Address, B256), Result<Vec<alloy_rpc_types_eth::Log>, ()>>, IndexerError> {
+    const MAX_FACTORIES_PER_GROUP: usize = 32;
+    const MAX_TOPICS_PER_GROUP: usize = 16;
+    const COALESCED_LOG_SCAN_CONCURRENCY: usize = 6;
+
+    // 1. Deduplicate `(scan_from, topic0) -> BTreeSet<factory>`.
+    let mut by_range_topic: BTreeMap<(u64, B256), BTreeSet<Address>> = BTreeMap::new();
+    for plan in plans {
+        if plan.scan_from > head_block {
+            continue;
+        }
+        let topics = venue_creation_log_topics(plan.venue, plan.effective_state_view);
+        for &topic in topics.iter().flatten() {
+            by_range_topic
+                .entry((plan.scan_from, topic))
+                .or_default()
+                .insert(plan.venue.factory_or_vault);
+        }
+    }
+    if by_range_topic.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    // 2. Pack `(factory, topic0)` entries sharing the same `scan_from` into bounded multi-address
+    //    / multi-topic0 `LogScanRequest` batches (up to `MAX_FACTORIES_PER_GROUP` addresses and
+    //    `MAX_TOPICS_PER_GROUP` topics per batch), routing returned logs strictly by
+    //    `(log.address(), topic0)` and falling back per-factory on `RpcCallFailed`.
+    let mut pairs_by_from: BTreeMap<u64, Vec<(Address, B256)>> = BTreeMap::new();
+    for ((scan_from, topic), factories) in by_range_topic {
+        let entry = pairs_by_from.entry(scan_from).or_default();
+        for factory in factories {
+            entry.push((factory, topic));
+        }
+    }
+
+    let mut groups: Vec<CoalescedLogGroup> = Vec::new();
+    for (scan_from, pairs) in pairs_by_from {
+        let mut cur_addrs: BTreeSet<Address> = BTreeSet::new();
+        let mut cur_topics: BTreeSet<B256> = BTreeSet::new();
+        let mut cur_members: Vec<(Address, B256)> = Vec::new();
+        for (factory, topic) in pairs {
+            let would_exceed_addrs =
+                !cur_addrs.contains(&factory) && cur_addrs.len() >= MAX_FACTORIES_PER_GROUP;
+            let would_exceed_topics =
+                !cur_topics.contains(&topic) && cur_topics.len() >= MAX_TOPICS_PER_GROUP;
+            if !cur_members.is_empty() && (would_exceed_addrs || would_exceed_topics) {
+                groups.push(CoalescedLogGroup {
+                    scan_from,
+                    addresses: cur_addrs.into_iter().collect(),
+                    topics: cur_topics.into_iter().collect(),
+                    members: cur_members,
+                });
+                cur_addrs = BTreeSet::new();
+                cur_topics = BTreeSet::new();
+                cur_members = Vec::new();
+            }
+            cur_addrs.insert(factory);
+            cur_topics.insert(topic);
+            cur_members.push((factory, topic));
+        }
+        if !cur_members.is_empty() {
+            groups.push(CoalescedLogGroup {
+                scan_from,
+                addresses: cur_addrs.into_iter().collect(),
+                topics: cur_topics.into_iter().collect(),
+                members: cur_members,
+            });
+        }
+    }
+
+    // 3. Execute all coalesced `eth_getLogs` groups concurrently with bounded concurrency.
+    let group_results = crate::discovery::run_bounded_indexed(
+        COALESCED_LOG_SCAN_CONCURRENCY,
+        groups.into_iter().map(|group| async move {
+            let mut req = LogScanRequest::new(chain, group.scan_from, head_block);
+            req.initial_chunk_size = initial_chunk_size.max(1);
+            req.addresses = group.addresses;
+            req.topics[0] = Some(group.topics);
+
+            let mut routed: BTreeMap<(Address, B256), Result<Vec<alloy_rpc_types_eth::Log>, ()>> =
+                BTreeMap::new();
+            match client.get_logs_adaptive(&req).await {
+                Ok(logs) => {
+                    for &member in &group.members {
+                        let _ = routed.insert(member, Ok(Vec::new()));
+                    }
+                    for log in logs {
+                        if log.removed {
+                            continue;
+                        }
+                        if let Some(&topic0) = log.topics().first()
+                            && let Some(Ok(bucket)) = routed.get_mut(&(log.address(), topic0))
+                        {
+                            bucket.push(log);
+                        }
+                    }
+                    Ok(routed)
+                }
+                Err(hpm_rpc::RpcError::RpcCallFailed { .. }) => {
+                    if group.members.len() == 1 {
+                        if let Some(&member) = group.members.first() {
+                            let _ = routed.insert(member, Err(()));
+                        }
+                        return Ok(routed);
+                    }
+                    // Multi-factory fallback: scan each member individually so a single failing
+                    // factory never taints healthy factories in the coalesced group.
+                    let singles = crate::discovery::run_bounded_indexed(
+                        COALESCED_LOG_SCAN_CONCURRENCY,
+                        group
+                            .members
+                            .into_iter()
+                            .map(|(factory, topic)| async move {
+                                match scan_factory_logs(
+                                    client,
+                                    chain,
+                                    factory,
+                                    topic,
+                                    group.scan_from,
+                                    head_block,
+                                    initial_chunk_size,
+                                )
+                                .await
+                                {
+                                    Ok(logs) => Ok(((factory, topic), Ok(logs))),
+                                    Err(IndexerError::Rpc(hpm_rpc::RpcError::RpcCallFailed {
+                                        ..
+                                    })) => Ok(((factory, topic), Err(()))),
+                                    Err(err) => Err(err),
+                                }
+                            }),
+                    )
+                    .await?;
+                    for (key, res) in singles {
+                        let _ = routed.insert(key, res);
+                    }
+                    Ok(routed)
+                }
+                Err(err) => Err(IndexerError::Rpc(err)),
+            }
+        }),
+    )
+    .await?;
+
+    let mut merged: BTreeMap<(Address, B256), Result<Vec<alloy_rpc_types_eth::Log>, ()>> =
+        BTreeMap::new();
+    for part in group_results {
+        for (key, res) in part {
+            let _ = merged.insert(key, res);
+        }
+    }
+    Ok(merged)
+}
+
 #[derive(Default)]
 struct FactoryIndexScan {
     start: Option<u64>,
     next: Option<u64>,
     events_through: Option<u64>,
     event_scan_failed: bool,
+    prefetched_logs: Option<BTreeMap<B256, Result<Vec<alloy_rpc_types_eth::Log>, ()>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -2293,23 +2573,36 @@ impl FactoryIndexScan {
         topic: B256,
         params: FactoryScanParams<'_>,
     ) -> Result<Vec<alloy_rpc_types_eth::Log>, IndexerError> {
-        let mut logs = match scan_factory_logs(
-            client,
-            params.chain,
-            factory,
-            topic,
-            params.scan_from,
-            header.block_number,
-            params.initial_log_chunk_size,
-        )
-        .await
+        let mut logs = if let Some(prefetched) = self
+            .prefetched_logs
+            .as_mut()
+            .and_then(|map| map.remove(&topic))
         {
-            Ok(logs) => logs,
-            Err(IndexerError::Rpc(hpm_rpc::RpcError::RpcCallFailed { .. })) => {
+            if let Ok(logs) = prefetched {
+                logs
+            } else {
                 self.event_scan_failed = true;
                 return Ok(Vec::new());
             }
-            Err(error) => return Err(error),
+        } else {
+            match scan_factory_logs(
+                client,
+                params.chain,
+                factory,
+                topic,
+                params.scan_from,
+                header.block_number,
+                params.initial_log_chunk_size,
+            )
+            .await
+            {
+                Ok(logs) => logs,
+                Err(IndexerError::Rpc(hpm_rpc::RpcError::RpcCallFailed { .. })) => {
+                    self.event_scan_failed = true;
+                    return Ok(Vec::new());
+                }
+                Err(error) => return Err(error),
+            }
         };
         if params.pair_scope.is_none() {
             let through =
@@ -5893,6 +6186,10 @@ pub(crate) async fn probe_factory_creations_to_seeds(
         }
     }
 
+    let probe_conc = DISCOVERY_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY);
+
+    let mut univ2_items: Vec<(Address, Vec<Address>, u16)> =
+        Vec::with_capacity(univ2_by_factory.len());
     for (factory, pairs) in univ2_by_factory {
         let fee_ppm = venues
             .iter()
@@ -5902,92 +6199,166 @@ pub(crate) async fn probe_factory_creations_to_seeds(
             .unwrap_or(3_000);
         let fee_bps =
             u16::try_from(fee_ppm / 100).map_err(|_| IndexerError::Overflow("factory fee bps"))?;
-        out.extend(probe_univ2_pairs_with_fee(client, header, factory, &pairs, fee_bps).await?);
+        univ2_items.push((factory, pairs, fee_bps));
     }
-    for (factory, pools) in aerov2_by_factory {
-        out.extend(probe_solidly_v2_pools(client, header, factory, &pools).await?);
-    }
-    for (factory, pools) in univ3_by_factory {
-        out.extend(
-            probe_clmm_pools(
-                client,
-                header,
-                factory,
-                PoolKindTag::UniV3,
-                &pools,
-                effective_window,
-            )
-            .await?,
-        );
-    }
-    for (factory, pools) in aerocl_by_factory {
-        out.extend(
-            probe_clmm_pools(
-                client,
-                header,
-                factory,
-                PoolKindTag::AeroCl,
-                &pools,
-                effective_window,
-            )
-            .await?,
-        );
-    }
-    for (factory, events_in_block) in curve_factory_event_counts {
-        // CurveNG deploy events omit the new pool address; read strictly the last
-        // `events_in_block` tail entries (`pool_count - events_in_block .. pool_count`) pinned at
-        // `header.block_hash` — ONLY the current block's creation slots, so an older previously-
-        // unindexed pool can NEVER be counted toward this block's creation quota!
-        let count_res = client
-            .multicall3_pinned(
-                header,
-                &[mc_allow(
+    let univ2_fut = crate::discovery::run_bounded_indexed(
+        probe_conc,
+        univ2_items
+            .into_iter()
+            .map(|(factory, pairs, fee_bps)| async move {
+                probe_univ2_pairs_with_fee(client, header, factory, &pairs, fee_bps).await
+            }),
+    );
+    let aerov2_fut = crate::discovery::run_bounded_indexed(
+        probe_conc,
+        aerov2_by_factory
+            .into_iter()
+            .map(|(factory, pools)| async move {
+                probe_solidly_v2_pools(client, header, factory, &pools).await
+            }),
+    );
+    let univ3_fut = crate::discovery::run_bounded_indexed(
+        probe_conc,
+        univ3_by_factory
+            .into_iter()
+            .map(|(factory, pools)| async move {
+                probe_clmm_pools(
+                    client,
+                    header,
                     factory,
-                    curve_ng_ext::pool_countCall {}.abi_encode(),
-                )],
-            )
-            .await?;
-        let total = count_res
-            .first()
-            .filter(|r| r.succeeded)
-            .and_then(|r| curve_ng_ext::pool_countCall::abi_decode_returns(&r.return_data).ok())
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(0);
-        if total > 0 && events_in_block > 0 {
-            let start = total.saturating_sub(events_in_block);
-            let reqs: Vec<MulticallRequest> = (start..total)
-                .map(|idx| {
-                    mc_allow(
-                        factory,
-                        curve_ng_ext::pool_listCall {
-                            index: U256::from(idx),
-                        }
-                        .abi_encode(),
+                    PoolKindTag::UniV3,
+                    &pools,
+                    effective_window,
+                )
+                .await
+            }),
+    );
+    let aerocl_fut = crate::discovery::run_bounded_indexed(
+        probe_conc,
+        aerocl_by_factory
+            .into_iter()
+            .map(|(factory, pools)| async move {
+                probe_clmm_pools(
+                    client,
+                    header,
+                    factory,
+                    PoolKindTag::AeroCl,
+                    &pools,
+                    effective_window,
+                )
+                .await
+            }),
+    );
+    let curve_fut = crate::discovery::run_bounded_indexed(
+        probe_conc,
+        curve_factory_event_counts
+            .into_iter()
+            .map(|(factory, events_in_block)| async move {
+                // CurveNG deploy events omit the new pool address; read strictly the last
+                // `events_in_block` tail entries (`pool_count - events_in_block .. pool_count`)
+                // pinned at `header.block_hash` — ONLY the current block's creation slots, so an
+                // older previously-unindexed pool can NEVER be counted toward this block's quota!
+                let count_res = client
+                    .multicall3_pinned(
+                        header,
+                        &[mc_allow(
+                            factory,
+                            curve_ng_ext::pool_countCall {}.abi_encode(),
+                        )],
                     )
-                })
-                .collect();
-            let list_res = client.multicall3_pinned(header, &reqs).await?;
-            let curve_pools: Vec<Address> = list_res
-                .iter()
-                .filter_map(|r| decode_addr_result(Some(r)))
-                .filter(|a| !a.is_zero())
-                .collect();
-            out.extend(probe_curve_ng_pools(client, header, factory, &curve_pools).await?);
-        }
-    }
-    for (factory, pools) in cow_by_factory {
-        out.extend(probe_cow_amm_pools(client, header, factory, &pools).await?);
-    }
-    for (vault, pools) in bal_v2_by_vault {
-        out.extend(probe_balancer_v2_pools(client, header, vault, &pools).await?);
-    }
-    for (vault, pools) in bal_v3_by_vault {
-        out.extend(probe_balancer_v3_pools(client, header, vault, &pools).await?);
-    }
-    for (factory, markets) in pendle_by_factory {
-        out.extend(
-            probe_pendle_markets(client, header, factory, pendle_router_addr, &markets).await?,
-        );
+                    .await?;
+                let total = count_res
+                    .first()
+                    .filter(|r| r.succeeded)
+                    .and_then(|r| {
+                        curve_ng_ext::pool_countCall::abi_decode_returns(&r.return_data).ok()
+                    })
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(0);
+                if total == 0 || events_in_block == 0 {
+                    return Ok(Vec::new());
+                }
+                let start = total.saturating_sub(events_in_block);
+                let reqs: Vec<MulticallRequest> = (start..total)
+                    .map(|idx| {
+                        mc_allow(
+                            factory,
+                            curve_ng_ext::pool_listCall {
+                                index: U256::from(idx),
+                            }
+                            .abi_encode(),
+                        )
+                    })
+                    .collect();
+                let list_res = client.multicall3_pinned(header, &reqs).await?;
+                let curve_pools: Vec<Address> = list_res
+                    .iter()
+                    .filter_map(|r| decode_addr_result(Some(r)))
+                    .filter(|a| !a.is_zero())
+                    .collect();
+                probe_curve_ng_pools(client, header, factory, &curve_pools).await
+            }),
+    );
+    let cow_fut = crate::discovery::run_bounded_indexed(
+        probe_conc,
+        cow_by_factory
+            .into_iter()
+            .map(|(factory, pools)| async move {
+                probe_cow_amm_pools(client, header, factory, &pools).await
+            }),
+    );
+    let bal_v2_fut = crate::discovery::run_bounded_indexed(
+        probe_conc,
+        bal_v2_by_vault
+            .into_iter()
+            .map(|(vault, pools)| async move {
+                probe_balancer_v2_pools(client, header, vault, &pools).await
+            }),
+    );
+    let bal_v3_fut = crate::discovery::run_bounded_indexed(
+        probe_conc,
+        bal_v3_by_vault
+            .into_iter()
+            .map(|(vault, pools)| async move {
+                probe_balancer_v3_pools(client, header, vault, &pools).await
+            }),
+    );
+    let pendle_fut = crate::discovery::run_bounded_indexed(
+        probe_conc,
+        pendle_by_factory
+            .into_iter()
+            .map(|(factory, markets)| async move {
+                probe_pendle_markets(client, header, factory, pendle_router_addr, &markets).await
+            }),
+    );
+
+    let (
+        univ2_res,
+        aerov2_res,
+        univ3_res,
+        aerocl_res,
+        curve_res,
+        cow_res,
+        bal_v2_res,
+        bal_v3_res,
+        pendle_res,
+    ) = tokio::try_join!(
+        univ2_fut, aerov2_fut, univ3_fut, aerocl_fut, curve_fut, cow_fut, bal_v2_fut, bal_v3_fut,
+        pendle_fut,
+    )?;
+
+    for batch in univ2_res
+        .into_iter()
+        .chain(aerov2_res)
+        .chain(univ3_res)
+        .chain(aerocl_res)
+        .chain(curve_res)
+        .chain(cow_res)
+        .chain(bal_v2_res)
+        .chain(bal_v3_res)
+        .chain(pendle_res)
+    {
+        out.extend(batch);
     }
 
     Ok(out)
@@ -7199,5 +7570,236 @@ mod tests {
                 "zero-alloc seed_touches_pair diverged from reference for {payload:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "loopback JSON-RPC test validating multi-factory log coalescing and per-factory fallback isolation"
+    )]
+    async fn coalesced_factory_log_scan_batches_same_topic0_and_falls_back_on_error() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use super::{ActiveVenuePlan, prefetch_coalesced_factory_logs};
+
+        let f1 = address!("000000000000000000000000000000000000F101");
+        let f2 = address!("000000000000000000000000000000000000F102");
+        let f_bad = address!("000000000000000000000000000000000000F103");
+        let pair1 = address!("000000000000000000000000000000000000A101");
+        let pair2 = address!("000000000000000000000000000000000000A102");
+        let topic = uni_v2_abi::PairCreated::SIGNATURE_HASH;
+        let bh = B256::repeat_byte(0x77);
+
+        let log_calls = Arc::new(AtomicUsize::new(0));
+        let reject_bad = Arc::new(AtomicBool::new(false));
+
+        let ev1 = uni_v2_abi::PairCreated {
+            token0: BASE_WETH,
+            token1: BASE_USDC,
+            pair: pair1,
+            _3: U256::from(1u64),
+        }
+        .encode_log_data();
+        let ev2 = uni_v2_abi::PairCreated {
+            token0: BASE_WETH,
+            token1: BASE_USDC,
+            pair: pair2,
+            _3: U256::from(2u64),
+        }
+        .encode_log_data();
+
+        let seeded = Arc::new(vec![
+            (50_000u64, f1, ev1.topics().to_vec(), ev1.data.to_vec()),
+            (50_000u64, f2, ev2.topics().to_vec(), ev2.data.to_vec()),
+        ]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log_calls_srv = Arc::clone(&log_calls);
+        let reject_bad_srv = Arc::clone(&reject_bad);
+        let seeded_srv = Arc::clone(&seeded);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let lc = Arc::clone(&log_calls_srv);
+                let rb = Arc::clone(&reject_bad_srv);
+                let logs = Arc::clone(&seeded_srv);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let body = loop {
+                        let Ok(read) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(buf.get(..read).unwrap_or(&[]));
+                        let txt = String::from_utf8_lossy(&req).into_owned();
+                        if let Some((head, b)) = txt.split_once("\r\n\r\n") {
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if b.len() >= len {
+                                break b.get(..len).unwrap_or("").to_owned();
+                            }
+                        }
+                    };
+                    let call: Value = serde_json::from_str(&body).unwrap();
+                    let id = call.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let params = call
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    lc.fetch_add(1, Ordering::SeqCst);
+                    let flt = params.first().cloned().unwrap_or_else(|| json!({}));
+                    let addrs: Vec<Address> = match flt.get("address") {
+                        Some(Value::String(s)) => s.parse().ok().into_iter().collect(),
+                        Some(Value::Array(arr)) => arr
+                            .iter()
+                            .filter_map(|v| v.as_str().and_then(|s| s.parse().ok()))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let reply = if rb.load(Ordering::SeqCst) && addrs.contains(&f_bad) {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "factory filter rejected" }
+                        })
+                    } else {
+                        let matched: Vec<Value> = logs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (_, addr, _, _))| addrs.is_empty() || addrs.contains(addr))
+                            .map(|(idx, (blk, addr, topics, data))| {
+                                json!({
+                                    "address": format!("{addr:#x}"),
+                                    "topics": topics.iter().map(|t| format!("{t:#x}")).collect::<Vec<_>>(),
+                                    "data": format!("{}", AlloyBytes::from(data.clone())),
+                                    "blockNumber": format!("{blk:#x}"),
+                                    "blockHash": format!("{bh:#x}"),
+                                    "transactionHash": format!("{:#x}", B256::repeat_byte(0xBB)),
+                                    "transactionIndex": "0x0",
+                                    "logIndex": format!("{idx:#x}"),
+                                    "removed": false
+                                })
+                            })
+                            .collect();
+                        json!({ "jsonrpc": "2.0", "id": id, "result": matched })
+                    }
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = url::Url::parse(&format!(
+            "http://127.0.0.1:{port}/main/evm/{}",
+            Chain::Base.chain_id().0
+        ))
+        .unwrap();
+        let client = ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                BTreeMap::from([(Chain::Base, url)]),
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::RequireErpcChainPath,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mk_venue = |factory: Address| super::ComposedDiscoveryVenue {
+            protocol_id: hpm_domain::ProtocolId::UniswapV2,
+            version: hpm_domain::ProtocolVersion::V2,
+            chain: Chain::Base,
+            pool_kind: PoolKindTag::UniV2,
+            wire_abi: hpm_domain::SwapWireAbi::UniV2,
+            discovery_adapter: hpm_protocols::amm_registry::DiscoveryAdapterKind::UniV2Factory,
+            factory_or_vault: factory,
+            registry_parent: None,
+            router: None,
+            lens_or_quoter: None,
+            aux_address: None,
+            fee_tiers: &[],
+            default_fee_ppm: 3_000,
+            base_gas_units: 90_000,
+            per_step_gas_units: 0,
+            singleton_group: 0,
+            manifest_pinned: true,
+        };
+        let v1 = mk_venue(f1);
+        let v2 = mk_venue(f2);
+        let v_bad = mk_venue(f_bad);
+        let plans = vec![
+            ActiveVenuePlan {
+                venue: &v1,
+                persisted_wm: None,
+                scan_from: 49_500,
+                index_start: None,
+                effective_state_view: None,
+            },
+            ActiveVenuePlan {
+                venue: &v2,
+                persisted_wm: None,
+                scan_from: 49_500,
+                index_start: None,
+                effective_state_view: None,
+            },
+            ActiveVenuePlan {
+                venue: &v_bad,
+                persisted_wm: None,
+                scan_from: 49_500,
+                index_start: None,
+                effective_state_view: None,
+            },
+        ];
+
+        // 1. Happy path: all 3 UniV2 factories coalesce into ONE eth_getLogs request and route
+        //    each log strictly back to its emitting factory!
+        let routed = prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1_000, &plans)
+            .await
+            .unwrap();
+        assert_eq!(
+            log_calls.load(Ordering::SeqCst),
+            1,
+            "3 factories sharing (scan_from, topic0) must coalesce into 1 eth_getLogs call"
+        );
+        assert_eq!(routed.get(&(f1, topic)).unwrap().as_ref().unwrap().len(), 1);
+        assert_eq!(routed.get(&(f2, topic)).unwrap().as_ref().unwrap().len(), 1);
+        assert_eq!(
+            routed.get(&(f_bad, topic)).unwrap().as_ref().unwrap().len(),
+            0
+        );
+
+        // 2. Partial failure path: when `f_bad` triggers `RpcCallFailed` in the coalesced request,
+        //    per-factory fallback isolates `f_bad` (`Err(())`) while `f1` and `f2` still succeed!
+        log_calls.store(0, Ordering::SeqCst);
+        reject_bad.store(true, Ordering::SeqCst);
+        let routed_fb =
+            prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1_000, &plans)
+                .await
+                .unwrap();
+        assert_eq!(
+            routed_fb.get(&(f1, topic)).unwrap().as_ref().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            routed_fb.get(&(f2, topic)).unwrap().as_ref().unwrap().len(),
+            1
+        );
+        assert!(
+            routed_fb.get(&(f_bad, topic)).unwrap().is_err(),
+            "failing factory must remain isolated as Err(()) without poisoning healthy siblings"
+        );
     }
 }

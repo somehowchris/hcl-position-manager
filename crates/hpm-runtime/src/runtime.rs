@@ -57,8 +57,8 @@ use hpm_hcl::{CompileOptions, CompileOutcome, CompiledProgram, compile_str};
 use hpm_indexer::{
     CashflowDirection, DEFAULT_ACTIVE_BIN_WINDOW, DEFAULT_ACTIVE_TICK_WINDOW_WORDS,
     DeltaSyncEngine, DeltaSyncReport, IndexerStore, LazyPageCache, WalletDiscoveryReport,
-    WalletDiscoveryRequest, WalletHistoryReport, WalletHistoryRequest, discover_wallet_positions,
-    hydrate_candidate_pages_for_snapshot, reconstruct_wallet_history,
+    WalletDiscoveryRequest, WalletHistoryReport, WalletHistoryRequest,
+    hydrate_candidate_pages_for_snapshot,
 };
 use hpm_lowering::{
     CANONICAL_PERMIT2_ADDRESS, CurveLiquidityAbi, CurveSelectorKind, LoweringPolicy,
@@ -1752,11 +1752,10 @@ impl HpmRuntime {
             .as_deref()
             .ok_or(RuntimeError::MissingComponent("indexer_store"))?;
 
-        let discovery =
-            discover_wallet_positions(erpc, self.registry.as_ref(), Some(store), &req.discovery)
-                .await?;
-        let history =
-            reconstruct_wallet_history(erpc, self.registry.as_ref(), store, &req.history).await?;
+        let (discovery, history) = req
+            .history
+            .reconstruct_with_discovery(erpc, self.registry.as_ref(), store, &req.discovery)
+            .await?;
 
         let max_stale_blocks = req.max_stale_blocks.unwrap_or(self.config.max_stale_blocks);
         let accounting_checkpoints = history.to_accounting_checkpoints(max_stale_blocks);
