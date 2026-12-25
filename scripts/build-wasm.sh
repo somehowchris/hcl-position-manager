@@ -3,7 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${ROOT_DIR}/apps/web/public/wasm"
-WASM_TARGET="${ROOT_DIR}/target/wasm32-unknown-unknown/wasm-release/hpm_wasm.wasm"
+TARGET_BASE="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
+WASM_TARGET="${TARGET_BASE}/wasm32-unknown-unknown/wasm-release/hpm_wasm.wasm"
 
 mkdir -p "${OUT_DIR}"
 
@@ -39,16 +40,25 @@ if grep -En '(dangerouslySetInnerHTML|\beval\s*\(|new\s+Function\s*\(|api\.llama
   exit 1
 fi
 
-echo "[build-wasm] Packing deterministic gzip-9 catalog bundle..."
-python3 - "${ROOT_DIR}" "${OUT_DIR}/hpm-catalog.gz.bin" <<'PY'
+echo "[build-wasm] Emitting deterministic gzip-9 pre-compressed WASM & HPMCAT1 catalog..."
+python3 - "${ROOT_DIR}" "${OUT_DIR}/hpm_wasm_bg.wasm" "${OUT_DIR}/hpm_wasm_bg.wasm.gz" "${OUT_DIR}/hpm-catalog.gz.bin" <<'PY'
 import gzip
 import json
 import pathlib
 import sys
 
 root = pathlib.Path(sys.argv[1])
-out_path = pathlib.Path(sys.argv[2])
+wasm_path = pathlib.Path(sys.argv[2])
+wasm_gz_path = pathlib.Path(sys.argv[3])
+cat_out_path = pathlib.Path(sys.argv[4])
 
+# 1. Deterministic gzip-9 pre-compressed WASM binary for DecompressionStream + instantiateStreaming.
+wasm_raw = wasm_path.read_bytes()
+with wasm_gz_path.open("wb") as fh:
+    with gzip.GzipFile(filename="", mode="wb", fileobj=fh, compresslevel=9, mtime=0) as gz:
+        gz.write(wasm_raw)
+
+# 2. Deterministic zero-escape HPMCAT1 UTF-8 framed catalog bundle (verbatim manifest, ABIs, modules).
 manifest_path = root / "contracts" / "manifest.json"
 manifest_raw = manifest_path.read_text(encoding="utf-8")
 manifest = json.loads(manifest_raw)
@@ -69,29 +79,47 @@ for hcl_file in sorted(protocols_dir.rglob("*.hcl")):
     rel = hcl_file.relative_to(root).as_posix()
     modules[rel] = hcl_file.read_text(encoding="utf-8")
 
-bundle = {
-    "manifest_json": manifest_raw,
-    "abis": abis,
-    "modules": modules,
-}
-payload = json.dumps(bundle, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+parts = ["HPMCAT1\n"]
+manifest_bytes = manifest_raw.encode("utf-8")
+parts.append(f"M {len(manifest_bytes)}\n")
+parts.append(manifest_raw)
+parts.append("\n")
 
-with out_path.open("wb") as fh:
+for rel, text in sorted(abis.items()):
+    kb = rel.encode("utf-8")
+    vb = text.encode("utf-8")
+    parts.append(f"A {len(kb)} {len(vb)}\n")
+    parts.append(rel)
+    parts.append(text)
+    parts.append("\n")
+
+for rel, text in sorted(modules.items()):
+    kb = rel.encode("utf-8")
+    vb = text.encode("utf-8")
+    parts.append(f"P {len(kb)} {len(vb)}\n")
+    parts.append(rel)
+    parts.append(text)
+    parts.append("\n")
+
+payload = "".join(parts).encode("utf-8")
+
+with cat_out_path.open("wb") as fh:
     with gzip.GzipFile(filename="", mode="wb", fileobj=fh, compresslevel=9, mtime=0) as gz:
         gz.write(payload)
 
 print(
-    f"[build-wasm] Catalog packed: {len(abis)} unique ABIs, {len(modules)} HCL modules, "
-    f"raw={len(payload)} B, gzip={out_path.stat().st_size} B"
+    f"[build-wasm] Catalog packed (HPMCAT1): {len(abis)} unique ABIs, {len(modules)} HCL modules, "
+    f"raw={len(payload)} B, gzip={cat_out_path.stat().st_size} B"
 )
 PY
 
 WASM_RAW_BYTES="$(wc -c < "${OUT_DIR}/hpm_wasm_bg.wasm")"
-WASM_GZ_BYTES="$(gzip -9 -c "${OUT_DIR}/hpm_wasm_bg.wasm" | wc -c)"
+WASM_GZ_BYTES="$(wc -c < "${OUT_DIR}/hpm_wasm_bg.wasm.gz")"
 CAT_GZ_BYTES="$(wc -c < "${OUT_DIR}/hpm-catalog.gz.bin")"
 JS_RAW_BYTES="$(wc -c < "${OUT_DIR}/hpm_wasm.js")"
 
 echo "[build-wasm] Emitted static assets in ${OUT_DIR}:"
-echo "  hpm_wasm.js        : ${JS_RAW_BYTES} B"
-echo "  hpm_wasm_bg.wasm   : ${WASM_RAW_BYTES} B (gzip-9: ${WASM_GZ_BYTES} B)"
-echo "  hpm-catalog.gz.bin : ${CAT_GZ_BYTES} B (gzip-9)"
+echo "  hpm_wasm.js           : ${JS_RAW_BYTES} B"
+echo "  hpm_wasm_bg.wasm      : ${WASM_RAW_BYTES} B"
+echo "  hpm_wasm_bg.wasm.gz   : ${WASM_GZ_BYTES} B (gzip-9)"
+echo "  hpm-catalog.gz.bin    : ${CAT_GZ_BYTES} B (gzip-9 HPMCAT1)"
