@@ -620,16 +620,14 @@ pub(crate) async fn scan_wallet_log_footprint(
 
     // Deduplicate logs across overlapping topic scans by (block, tx_idx, log_idx).
     // Dispatch independent topic batches concurrently (bounded by client-wide RPC semaphore)
-    // instead of sequentially.
+    // instead of sequentially, falling back to halved topic0 lists on single-block limit
+    // exhaustion so merging 5->3 scans never fails where narrower topic scans succeed.
     let mut deduped: BTreeMap<(u64, u64, u64), Log> = BTreeMap::new();
     let scan_results = run_bounded_indexed(
         4,
-        scan_batches.into_iter().map(|scan| async move {
-            client
-                .get_logs_adaptive(&scan)
-                .await
-                .map_err(IndexerError::Rpc)
-        }),
+        scan_batches
+            .into_iter()
+            .map(|scan| execute_wallet_log_scan_batch(client, scan)),
     )
     .await?;
     for logs in scan_results {
@@ -784,6 +782,139 @@ pub(crate) async fn scan_wallet_log_footprint(
     Ok(footprint)
 }
 
+struct WalletLogScanBatch {
+    request: LogScanRequest,
+    owner_slot: usize,
+    owner_topic: B256,
+}
+
+fn make_wallet_log_request(
+    chain: Chain,
+    from_block: u64,
+    to_block: u64,
+    initial_chunk_size: u64,
+    topic0s: Vec<B256>,
+    owner_slot: usize,
+    owner_topic: B256,
+) -> WalletLogScanBatch {
+    let mut request = LogScanRequest::new(chain, from_block, to_block);
+    request.initial_chunk_size = initial_chunk_size;
+    request.topics[0] = Some(topic0s);
+    if let Some(slot) = request.topics.get_mut(owner_slot) {
+        *slot = Some(vec![owner_topic]);
+    }
+    WalletLogScanBatch {
+        request,
+        owner_slot,
+        owner_topic,
+    }
+}
+
+/// Executes a wallet-scoped [`WalletLogScanBatch`] via [`ErpcClient::get_logs_adaptive`].
+///
+/// If a single block exceeds the upstream per-response log limit while querying a merged
+/// `topics[0]` OR-list (`RpcError::ChunkLimitExhausted`), isolates that block (preserving full
+/// merged-topic scans before and after it) and iteratively halves `topics[0]` down to individual
+/// signatures so the 5->3 topic collapse never aborts where narrower topic filters succeed.
+async fn execute_wallet_log_scan_batch(
+    client: &ErpcClient,
+    initial: WalletLogScanBatch,
+) -> Result<Vec<Log>, IndexerError> {
+    let mut stack: Vec<WalletLogScanBatch> = vec![initial];
+    let mut out: Vec<Log> = Vec::new();
+
+    while let Some(batch) = stack.pop() {
+        match client.get_logs_adaptive(&batch.request).await {
+            Ok(mut logs) => out.append(&mut logs),
+            Err(RpcError::ChunkLimitExhausted { block, detail }) => {
+                let topic0s = batch.request.topics[0].as_deref().unwrap_or_default();
+                if topic0s.len() <= 1 {
+                    return Err(IndexerError::Rpc(RpcError::ChunkLimitExhausted {
+                        block,
+                        detail,
+                    }));
+                }
+
+                let chain = batch.request.chain;
+                let from_block = batch.request.from_block;
+                let to_block = batch.request.to_block;
+                let chunk_size = batch.request.initial_chunk_size;
+                let owner_slot = batch.owner_slot;
+                let owner_topic = batch.owner_topic;
+                let mid = topic0s.len() / 2;
+                let (left_topics, right_topics) = topic0s.split_at(mid);
+
+                // Push in reverse chronological order so LIFO evaluates from low to high block.
+                if block < from_block || block > to_block {
+                    stack.push(make_wallet_log_request(
+                        chain,
+                        from_block,
+                        to_block,
+                        chunk_size,
+                        right_topics.to_vec(),
+                        owner_slot,
+                        owner_topic,
+                    ));
+                    stack.push(make_wallet_log_request(
+                        chain,
+                        from_block,
+                        to_block,
+                        chunk_size,
+                        left_topics.to_vec(),
+                        owner_slot,
+                        owner_topic,
+                    ));
+                    continue;
+                }
+
+                if block < to_block {
+                    stack.push(make_wallet_log_request(
+                        chain,
+                        block.saturating_add(1),
+                        to_block,
+                        chunk_size,
+                        topic0s.to_vec(),
+                        owner_slot,
+                        owner_topic,
+                    ));
+                }
+                stack.push(make_wallet_log_request(
+                    chain,
+                    block,
+                    block,
+                    1,
+                    right_topics.to_vec(),
+                    owner_slot,
+                    owner_topic,
+                ));
+                stack.push(make_wallet_log_request(
+                    chain,
+                    block,
+                    block,
+                    1,
+                    left_topics.to_vec(),
+                    owner_slot,
+                    owner_topic,
+                ));
+                if block > from_block {
+                    stack.push(make_wallet_log_request(
+                        chain,
+                        from_block,
+                        block.saturating_sub(1),
+                        chunk_size,
+                        topic0s.to_vec(),
+                        owner_slot,
+                        owner_topic,
+                    ));
+                }
+            }
+            Err(err) => return Err(IndexerError::Rpc(err)),
+        }
+    }
+
+    Ok(out)
+}
+
 /// Partitions wallet-scoped [`LogTopicFilterSpec`]s by indexed owner slot, merging
 /// [`OwnerTopicSlot::Topic1OrTopic2`] into the deduplicated `topics[1]` and `topics[2]` OR-lists
 /// (collapsing 5 full-chain `eth_getLogs` scans to 3 while preserving bit-identical log coverage).
@@ -795,7 +926,7 @@ fn build_wallet_log_scan_batches(
     owner: Address,
     filters: &[LogTopicFilterSpec],
 ) -> (
-    Vec<LogScanRequest>,
+    Vec<WalletLogScanBatch>,
     BTreeMap<B256, (ProtocolId, &'static str)>,
 ) {
     let owner_topic = B256::left_padding_from(owner.as_slice());
@@ -824,20 +955,22 @@ fn build_wallet_log_scan_batches(
         }
     }
 
-    let mut scan_batches: Vec<LogScanRequest> = Vec::with_capacity(3);
+    let mut scan_batches: Vec<WalletLogScanBatch> = Vec::with_capacity(3);
     for (slot_idx, topic0_list) in [
         (1_usize, &topic1_list),
         (2_usize, &topic2_list),
         (3_usize, &topic3_list),
     ] {
         for chunk in topic0_list.chunks(MAX_WALLET_LOG_TOPIC0_OR_LEN) {
-            let mut req = LogScanRequest::new(chain, from_block, to_block);
-            req.initial_chunk_size = initial_chunk_size;
-            req.topics[0] = Some(chunk.to_vec());
-            if let Some(slot) = req.topics.get_mut(slot_idx) {
-                *slot = Some(vec![owner_topic]);
-            }
-            scan_batches.push(req);
+            scan_batches.push(make_wallet_log_request(
+                chain,
+                from_block,
+                to_block,
+                initial_chunk_size,
+                chunk.to_vec(),
+                slot_idx,
+                owner_topic,
+            ));
         }
     }
 
@@ -2301,8 +2434,37 @@ struct TxTransferEndpoints {
     inflows: Vec<(Address, Address)>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct CounterpartySwapBatch {
+    request: LogScanRequest,
+    members: Vec<(u64, Address)>,
+}
+
+fn build_counterparty_batch_from_members(
+    chain: Chain,
+    span_cap: u64,
+    members: Vec<(u64, Address)>,
+) -> CounterpartySwapBatch {
+    let mut min_blk = u64::MAX;
+    let mut max_blk = 0_u64;
+    let mut addr_set: BTreeSet<Address> = BTreeSet::new();
+    for &(blk, cp) in &members {
+        min_blk = min_blk.min(blk);
+        max_blk = max_blk.max(blk);
+        addr_set.insert(cp);
+    }
+    let addresses: Vec<Address> = addr_set.into_iter().collect();
+    let span_len = max_blk.saturating_sub(min_blk).saturating_add(1);
+    let mut request = LogScanRequest::new(chain, min_blk, max_blk);
+    request.initial_chunk_size = span_len.clamp(1, span_cap);
+    request.addresses = addresses;
+    request.topics[0] = Some(all_dex_swap_topic0s());
+    CounterpartySwapBatch { request, members }
+}
+
 /// Coalesces `(block, counterparty)` DEX swap corroboration lookups into disjoint, compact
-/// `(block_range, address_subset)` [`LogScanRequest`] batches.
+/// `(block_range, address_subset)` batches while retaining exact `members` for lossless
+/// single-block fallback on [`RpcError::ChunkLimitExhausted`].
 ///
 /// Consecutive sorted lookup blocks are grouped into spans of at most `max_span_blocks` (capped
 /// at [`MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS`]), never bridging wide gaps. Within each span, distinct
@@ -2314,45 +2476,51 @@ fn build_counterparty_swap_scan_batches(
     chain: Chain,
     max_span_blocks: u64,
     lookups: &BTreeMap<(u64, Address), BTreeSet<TxLogKey>>,
-) -> Vec<LogScanRequest> {
+) -> Vec<CounterpartySwapBatch> {
     if lookups.is_empty() {
         return Vec::new();
     }
 
     let span_cap = max_span_blocks.clamp(1, MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS);
-    let swap_topic0s = all_dex_swap_topic0s();
 
     let mut span_start: Option<u64> = None;
-    let mut span_addr_bounds: BTreeMap<Address, (u64, u64)> = BTreeMap::new();
-    let mut batches: Vec<LogScanRequest> = Vec::new();
+    let mut span_addr_blocks: BTreeMap<Address, Vec<u64>> = BTreeMap::new();
+    let mut batches: Vec<CounterpartySwapBatch> = Vec::new();
 
-    let flush_span = |addr_bounds: &mut BTreeMap<Address, (u64, u64)>,
-                      out: &mut Vec<LogScanRequest>| {
-        if addr_bounds.is_empty() {
+    let flush_span = |addr_blocks: &mut BTreeMap<Address, Vec<u64>>,
+                      out: &mut Vec<CounterpartySwapBatch>| {
+        if addr_blocks.is_empty() {
             return;
         }
         // Order counterparties by `(min_block, max_block, address)` so intra-span address chunks
         // keep tightly clustered block bounds while preserving disjoint address sets.
-        let mut entries: Vec<(Address, (u64, u64))> =
-            core::mem::take(addr_bounds).into_iter().collect();
-        entries.sort_unstable_by_key(|&(addr, (lo, hi))| (lo, hi, addr));
+        let mut entries: Vec<(u64, u64, Address, Vec<u64>)> = core::mem::take(addr_blocks)
+            .into_iter()
+            .filter_map(|(addr, blks)| {
+                let lo = *blks.first()?;
+                let hi = *blks.last()?;
+                Some((lo, hi, addr, blks))
+            })
+            .collect();
+        entries.sort_unstable_by_key(|&(lo, hi, addr, _)| (lo, hi, addr));
 
-        for chunk in entries.chunks(MAX_COUNTERPARTY_ADDRESSES_PER_BATCH) {
-            let mut min_blk = u64::MAX;
-            let mut max_blk = 0_u64;
-            let mut addresses = Vec::with_capacity(chunk.len());
-            for &(addr, (lo, hi)) in chunk {
-                min_blk = min_blk.min(lo);
-                max_blk = max_blk.max(hi);
-                addresses.push(addr);
+        let mut iter = entries.into_iter();
+        loop {
+            let mut members: Vec<(u64, Address)> = Vec::new();
+            let mut count: usize = 0;
+            for (_, _, addr, blks) in iter.by_ref().take(MAX_COUNTERPARTY_ADDRESSES_PER_BATCH) {
+                count = count.saturating_add(1);
+                for blk in blks {
+                    members.push((blk, addr));
+                }
             }
-            addresses.sort_unstable();
-            let span_len = max_blk.saturating_sub(min_blk).saturating_add(1);
-            let mut req = LogScanRequest::new(chain, min_blk, max_blk);
-            req.initial_chunk_size = span_len.clamp(1, span_cap);
-            req.addresses = addresses;
-            req.topics[0] = Some(swap_topic0s.clone());
-            out.push(req);
+            if count == 0 {
+                break;
+            }
+            members.sort_unstable();
+            out.push(build_counterparty_batch_from_members(
+                chain, span_cap, members,
+            ));
         }
     };
 
@@ -2360,23 +2528,111 @@ fn build_counterparty_swap_scan_batches(
         if let Some(start) = span_start
             && blk.saturating_sub(start).saturating_add(1) > span_cap
         {
-            flush_span(&mut span_addr_bounds, &mut batches);
+            flush_span(&mut span_addr_blocks, &mut batches);
             span_start = None;
         }
         if span_start.is_none() {
             span_start = Some(blk);
         }
-        span_addr_bounds
-            .entry(cp)
-            .and_modify(|bounds| {
-                bounds.0 = bounds.0.min(blk);
-                bounds.1 = bounds.1.max(blk);
-            })
-            .or_insert((blk, blk));
+        span_addr_blocks.entry(cp).or_default().push(blk);
     }
-    flush_span(&mut span_addr_bounds, &mut batches);
+    flush_span(&mut span_addr_blocks, &mut batches);
 
     batches
+}
+
+/// Executes a coalesced [`CounterpartySwapBatch`] via [`ErpcClient::get_logs_adaptive`], falling
+/// back cleanly whenever a single block exceeds the upstream per-response log limit
+/// ([`RpcError::ChunkLimitExhausted`]):
+/// - Excludes intervening unrequested blocks by partitioning `members` strictly around `block`.
+/// - Splits multi-counterparty sets at `block` by halving addresses down to exact `(block, cp)`
+///   queries so coalescing NEVER fails where individual `(block, counterparty)` lookups succeed.
+async fn execute_counterparty_swap_batch(
+    client: &ErpcClient,
+    chain: Chain,
+    span_cap: u64,
+    initial: CounterpartySwapBatch,
+) -> Result<Vec<(Option<u64>, Vec<Log>)>, IndexerError> {
+    let mut stack: Vec<CounterpartySwapBatch> = vec![initial];
+    let mut out: Vec<(Option<u64>, Vec<Log>)> = Vec::new();
+
+    while let Some(batch) = stack.pop() {
+        let single_block = (batch.request.from_block == batch.request.to_block)
+            .then_some(batch.request.from_block);
+        match client.get_logs_adaptive(&batch.request).await {
+            Ok(logs) => out.push((single_block, logs)),
+            Err(RpcError::ChunkLimitExhausted { block, detail }) => {
+                let req_addr_count = batch.request.addresses.len();
+                if batch.members.len() <= 1 {
+                    return Err(IndexerError::Rpc(RpcError::ChunkLimitExhausted {
+                        block,
+                        detail,
+                    }));
+                }
+
+                let mut left: Vec<(u64, Address)> = Vec::new();
+                let mut at_hot: Vec<(u64, Address)> = Vec::new();
+                let mut right: Vec<(u64, Address)> = Vec::new();
+                for pair in batch.members {
+                    match pair.0.cmp(&block) {
+                        std::cmp::Ordering::Less => left.push(pair),
+                        std::cmp::Ordering::Equal => at_hot.push(pair),
+                        std::cmp::Ordering::Greater => right.push(pair),
+                    }
+                }
+
+                // If `block` has only 1 counterparty and this request already queried ONLY that
+                // single counterparty, the exact `(block, cp)` lookup itself exceeds the limit.
+                if at_hot.len() == 1 && req_addr_count == 1 {
+                    return Err(IndexerError::Rpc(RpcError::ChunkLimitExhausted {
+                        block,
+                        detail,
+                    }));
+                }
+
+                // Strict progress guard: if `block` fell outside `[from_block, to_block]` (so all
+                // members landed on one side), fall back directly to exact `(blk, cp)` pairs.
+                if at_hot.is_empty() && (left.is_empty() || right.is_empty()) {
+                    let all = if left.is_empty() { right } else { left };
+                    for pair in all.into_iter().rev() {
+                        stack.push(build_counterparty_batch_from_members(
+                            chain,
+                            span_cap,
+                            vec![pair],
+                        ));
+                    }
+                    continue;
+                }
+
+                // Push right -> at_hot -> left so LIFO stack evaluates chronologically.
+                if !right.is_empty() {
+                    stack.push(build_counterparty_batch_from_members(
+                        chain, span_cap, right,
+                    ));
+                }
+                if !at_hot.is_empty() {
+                    if at_hot.len() > 1 && at_hot.len() >= req_addr_count {
+                        let mid = at_hot.len() / 2;
+                        let second_half = at_hot.split_off(mid);
+                        stack.push(build_counterparty_batch_from_members(
+                            chain,
+                            span_cap,
+                            second_half,
+                        ));
+                    }
+                    stack.push(build_counterparty_batch_from_members(
+                        chain, span_cap, at_hot,
+                    ));
+                }
+                if !left.is_empty() {
+                    stack.push(build_counterparty_batch_from_members(chain, span_cap, left));
+                }
+            }
+            Err(err) => return Err(IndexerError::Rpc(err)),
+        }
+    }
+
+    Ok(out)
 }
 
 struct MatchedCounterpartyLog {
@@ -2456,23 +2712,19 @@ async fn fetch_corroborating_counterparty_swaps(
         return Ok(());
     }
 
-    let scan_batches = build_counterparty_swap_scan_batches(chain, max_span_blocks, &lookups);
+    let span_cap = max_span_blocks.clamp(1, MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS);
+    let scan_batches = build_counterparty_swap_scan_batches(chain, span_cap, &lookups);
     let batch_results = run_bounded_indexed(
         8,
-        scan_batches.into_iter().map(|req| async move {
-            let single_block = (req.from_block == req.to_block).then_some(req.from_block);
-            let logs = client
-                .get_logs_adaptive(&req)
-                .await
-                .map_err(IndexerError::Rpc)?;
-            Ok((single_block, logs))
-        }),
+        scan_batches
+            .into_iter()
+            .map(|batch| execute_counterparty_swap_batch(client, chain, span_cap, batch)),
     )
     .await?;
 
     let mut seen_log_ids: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
     let mut matched_logs: Vec<MatchedCounterpartyLog> = Vec::new();
-    for (single_block, logs) in batch_results {
+    for (single_block, logs) in batch_results.into_iter().flatten() {
         for log in logs {
             if log.removed {
                 continue;
@@ -3432,21 +3684,30 @@ mod tests {
             return;
         };
 
-        assert_eq!(t1_batch.topics[1].as_deref(), Some(&[owner_topic][..]));
-        assert!(t1_batch.topics[2].is_none());
-        assert!(t1_batch.topics[3].is_none());
+        assert_eq!(
+            t1_batch.request.topics[1].as_deref(),
+            Some(&[owner_topic][..])
+        );
+        assert!(t1_batch.request.topics[2].is_none());
+        assert!(t1_batch.request.topics[3].is_none());
 
-        assert!(t2_batch.topics[1].is_none());
-        assert_eq!(t2_batch.topics[2].as_deref(), Some(&[owner_topic][..]));
-        assert!(t2_batch.topics[3].is_none());
+        assert!(t2_batch.request.topics[1].is_none());
+        assert_eq!(
+            t2_batch.request.topics[2].as_deref(),
+            Some(&[owner_topic][..])
+        );
+        assert!(t2_batch.request.topics[3].is_none());
 
-        assert!(t3_batch.topics[1].is_none());
-        assert!(t3_batch.topics[2].is_none());
-        assert_eq!(t3_batch.topics[3].as_deref(), Some(&[owner_topic][..]));
+        assert!(t3_batch.request.topics[1].is_none());
+        assert!(t3_batch.request.topics[2].is_none());
+        assert_eq!(
+            t3_batch.request.topics[3].as_deref(),
+            Some(&[owner_topic][..])
+        );
 
-        let t1_topics = t1_batch.topics[0].as_ref().unwrap();
-        let t2_topics = t2_batch.topics[0].as_ref().unwrap();
-        let t3_topics = t3_batch.topics[0].as_ref().unwrap();
+        let t1_topics = t1_batch.request.topics[0].as_ref().unwrap();
+        let t2_topics = t2_batch.request.topics[0].as_ref().unwrap();
+        let t3_topics = t3_batch.request.topics[0].as_ref().unwrap();
 
         // Every OR-list must be strictly deduplicated and within the RPC cap.
         for list in [t1_topics, t2_topics, t3_topics] {
@@ -3498,12 +3759,16 @@ mod tests {
         assert_eq!(chunked.len(), 3);
         let lengths: Vec<usize> = chunked
             .iter()
-            .map(|r| r.topics[0].as_ref().unwrap().len())
+            .map(|r| r.request.topics[0].as_ref().unwrap().len())
             .collect();
         assert_eq!(lengths, vec![64, 64, 2]);
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers empty, dense 1k, wide sparse gap, 130-address chunking, and max_span clamping in one table"
+    )]
     fn counterparty_swap_scan_batches_coalesce_spans_chunk_addresses_and_preserve_disjoint_coverage()
      {
         let make_addr = |idx: u64| -> Address {
@@ -3538,10 +3803,11 @@ mod tests {
         let batches_1k = build_counterparty_swap_scan_batches(Chain::Base, 1_000, &dense_1k);
         assert_eq!(batches_1k.len(), 1);
         let only = batches_1k.first().unwrap();
-        assert_eq!(only.from_block, 10_000);
-        assert_eq!(only.to_block, 10_990);
-        assert_eq!(only.initial_chunk_size, 991);
-        assert_eq!(only.addresses.len(), 10);
+        assert_eq!(only.request.from_block, 10_000);
+        assert_eq!(only.request.to_block, 10_990);
+        assert_eq!(only.request.initial_chunk_size, 991);
+        assert_eq!(only.request.addresses.len(), 10);
+        assert_eq!(only.members.len(), 100);
 
         // 3. Wide sparse gap (blocks 100..=105 and 500_100..=500_105) -> 2 tight batches, zero gap scan.
         let mut sparse: BTreeMap<(u64, Address), BTreeSet<TxLogKey>> = BTreeMap::new();
@@ -3556,15 +3822,15 @@ mod tests {
         assert_eq!(sparse_batches.len(), 2);
         assert_eq!(
             (
-                sparse_batches.first().unwrap().from_block,
-                sparse_batches.first().unwrap().to_block
+                sparse_batches.first().unwrap().request.from_block,
+                sparse_batches.first().unwrap().request.to_block
             ),
             (100, 105)
         );
         assert_eq!(
             (
-                sparse_batches.get(1).unwrap().from_block,
-                sparse_batches.get(1).unwrap().to_block
+                sparse_batches.get(1).unwrap().request.from_block,
+                sparse_batches.get(1).unwrap().request.to_block
             ),
             (500_100, 500_105)
         );
@@ -3587,14 +3853,26 @@ mod tests {
             .insert(make_tx(200, 999));
         let cp_batches = build_counterparty_swap_scan_batches(Chain::Base, 1_000, &many_cps);
         assert_eq!(cp_batches.len(), 3);
-        let addr_lens: Vec<usize> = cp_batches.iter().map(|b| b.addresses.len()).collect();
+        let addr_lens: Vec<usize> = cp_batches
+            .iter()
+            .map(|b| b.request.addresses.len())
+            .collect();
         assert_eq!(addr_lens, vec![64, 64, 2]);
         for &(blk, cp) in many_cps.keys() {
             let cover_count = cp_batches
                 .iter()
-                .filter(|b| blk >= b.from_block && blk <= b.to_block && b.addresses.contains(&cp))
+                .filter(|b| {
+                    blk >= b.request.from_block
+                        && blk <= b.request.to_block
+                        && b.request.addresses.contains(&cp)
+                })
                 .count();
             assert_eq!(cover_count, 1);
+            let member_count = cp_batches
+                .iter()
+                .filter(|b| b.members.contains(&(blk, cp)))
+                .count();
+            assert_eq!(member_count, 1);
         }
 
         // 5. Large caller `max_span_blocks` (10_000) clamps to `MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS` (1_000).
@@ -3610,7 +3888,10 @@ mod tests {
         assert_eq!(clamped_batches.len(), 10);
         for b in &clamped_batches {
             assert!(
-                b.to_block.saturating_sub(b.from_block).saturating_add(1)
+                b.request
+                    .to_block
+                    .saturating_sub(b.request.from_block)
+                    .saturating_add(1)
                     <= MAX_COUNTERPARTY_SWAP_SPAN_BLOCKS
             );
         }

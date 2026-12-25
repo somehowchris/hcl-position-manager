@@ -1186,3 +1186,295 @@ async fn pinned_discovery_probes_folds_get_eth_balance_into_multicall3_and_falls
         IndexerError::Rpc(RpcError::ReorgDetected { .. })
     ));
 }
+
+fn push_noise_balancer_swaps(
+    mock: &mut DiscoveryOptMockRpc,
+    blk: u64,
+    cp: Address,
+    count: u64,
+    base_log_idx: u64,
+) {
+    let bh = keccak256(blk.to_be_bytes());
+    for i in 0..count {
+        let swap_ev = balancer_ext::Swap {
+            poolId: B256::repeat_byte(0x77),
+            tokenIn: BASE_USDC,
+            tokenOut: BASE_DAI,
+            amountIn: U256::from(1_000_u64 + i),
+            amountOut: U256::from(990_u64 + i),
+        }
+        .encode_log_data();
+        mock.logs.push(MockLog {
+            block_number: blk,
+            block_hash: bh,
+            tx_hash: keccak256((blk, cp.0[19], i).0.to_be_bytes()),
+            tx_index: 1_000 + i,
+            log_index: base_log_idx + i,
+            address: cp,
+            topics: swap_ev.topics().to_vec(),
+            data: swap_ev.data.to_vec(),
+        });
+    }
+}
+
+#[tokio::test]
+async fn coalesced_counterparty_swaps_falls_back_on_single_block_and_intervening_block_exhaustion()
+{
+    let registry = load_registry();
+
+    // ---- Case 1: Two counterparties in the SAME single block exceed per-response limit together,
+    //      while each counterparty individually fits under the limit! ----
+    {
+        let mut mock = DiscoveryOptMockRpc::new();
+        let from = 60_000_u64;
+        let to = 60_040_u64;
+        let hot_blk = 60_020_u64;
+        mock.add_block(from, block_ts(from));
+        mock.add_block(to, block_ts(to));
+        // Per-response cap = 25 logs: each counterparty has 1 wallet swap + 18 unrelated swaps
+        // (= 19 <= 25 individually), but together in `hot_blk` they produce 38 > 25 logs!
+        mock.max_logs_per_response = Some(25);
+
+        let cp_a = make_counterparty(1);
+        let cp_b = make_counterparty(2);
+        add_balancer_swap_tx(
+            &mut mock,
+            hot_blk,
+            0,
+            0,
+            cp_a,
+            U256::from(10_000_u64),
+            U256::from(9_950_u64),
+        );
+        add_balancer_swap_tx(
+            &mut mock,
+            hot_blk,
+            1,
+            3,
+            cp_b,
+            U256::from(20_000_u64),
+            U256::from(19_900_u64),
+        );
+        push_noise_balancer_swaps(&mut mock, hot_blk, cp_a, 18, 100);
+        push_noise_balancer_swaps(&mut mock, hot_blk, cp_b, 18, 200);
+        mock.logs
+            .sort_by_key(|l| (l.block_number, l.tx_index, l.log_index));
+
+        let rpc = Arc::new(mock);
+        let client = spawn_mock(Arc::clone(&rpc)).await;
+        let tmp = TempDir::new().unwrap();
+        let store = IndexerStore::open(tmp.path()).unwrap();
+        let mut req = WalletHistoryRequest::new(
+            Chain::Base,
+            WALLET,
+            block_ts(from),
+            block_ts(to),
+            CheckpointCadence::CustomIntervalSecs(block_ts(to) - block_ts(from)),
+            from..=to,
+            AssetId::erc20(Chain::Base, BASE_USDC),
+        );
+        req.protocols = vec![ProtocolId::Weth];
+        req.pricing = default_history_pricing();
+
+        let rep = reconstruct_wallet_history(&client, &registry, &store, &req)
+            .await
+            .unwrap();
+        // Initial coalesced `(hot_blk, [cp_a, cp_b])` hit -32005 -> ChunkLimitExhausted ->
+        // fallback split `[cp_a]` and `[cp_b]` succeeded and corroborated BOTH swaps!
+        assert!(rpc.get_logs_limit_errors.load(Ordering::SeqCst) >= 1);
+        assert_eq!(rpc.counterparty_get_logs_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(rep.all_cashflows.len(), 0);
+    }
+
+    // ---- Case 2: Intervening UNREQUESTED block inside a coalesced span exceeds single-block
+    //      per-response limit -> fallback excludes the intervening block while keeping left/right
+    //      spans coalesced! ----
+    {
+        let mut mock = DiscoveryOptMockRpc::new();
+        let from = 70_000_u64;
+        let to = 70_250_u64;
+        mock.add_block(from, block_ts(from));
+        mock.add_block(to, block_ts(to));
+        mock.max_logs_per_response = Some(25);
+
+        let cp = make_counterparty(1);
+        // 5 wallet swaps before hot intervening block (70_010..=70_014) and 5 after (70_200..=70_204).
+        for i in 0_u64..5 {
+            add_balancer_swap_tx(
+                &mut mock,
+                70_010 + i,
+                i,
+                i * 3,
+                cp,
+                U256::from(1_000_u64 + i),
+                U256::from(990_u64 + i),
+            );
+            add_balancer_swap_tx(
+                &mut mock,
+                70_200 + i,
+                10 + i,
+                100 + i * 3,
+                cp,
+                U256::from(2_000_u64 + i),
+                U256::from(1_990_u64 + i),
+            );
+        }
+        // Intervening unrequested block 70_100 has 40 unrelated swaps (> 25 single-block cap)!
+        push_noise_balancer_swaps(&mut mock, 70_100, cp, 40, 500);
+        mock.logs
+            .sort_by_key(|l| (l.block_number, l.tx_index, l.log_index));
+
+        let rpc = Arc::new(mock);
+        let client = spawn_mock(Arc::clone(&rpc)).await;
+        let tmp = TempDir::new().unwrap();
+        let store = IndexerStore::open(tmp.path()).unwrap();
+        let mut req = WalletHistoryRequest::new(
+            Chain::Base,
+            WALLET,
+            block_ts(from),
+            block_ts(to),
+            CheckpointCadence::CustomIntervalSecs(block_ts(to) - block_ts(from)),
+            from..=to,
+            AssetId::erc20(Chain::Base, BASE_USDC),
+        );
+        req.protocols = vec![ProtocolId::Weth];
+        req.pricing = default_history_pricing();
+
+        let rep = reconstruct_wallet_history(&client, &registry, &store, &req)
+            .await
+            .unwrap();
+        assert!(rpc.get_logs_limit_errors.load(Ordering::SeqCst) >= 1);
+        // All 10 wallet swaps corroborated with zero residual external cashflows!
+        assert_eq!(rep.all_cashflows.len(), 0);
+        // Fallback re-queried tight coalesced `[70_010, 70_014]` and `[70_200, 70_204]` excluding 70_100!
+        let ranges = rpc.recorded_cp_ranges.read().clone();
+        assert!(ranges.contains(&(70_010, 70_014, 1)));
+        assert!(ranges.contains(&(70_200, 70_204, 1)));
+    }
+
+    // ---- Case 3: Irreducible single `(block, counterparty)` exceeding the limit STILL fails
+    //      closed with `ChunkLimitExhausted` (never silently drops logs!). ----
+    {
+        let mut mock = DiscoveryOptMockRpc::new();
+        let from = 80_000_u64;
+        let to = 80_040_u64;
+        let hot_blk = 80_020_u64;
+        mock.add_block(from, block_ts(from));
+        mock.add_block(to, block_ts(to));
+        mock.max_logs_per_response = Some(10);
+
+        let cp = make_counterparty(1);
+        add_balancer_swap_tx(
+            &mut mock,
+            hot_blk,
+            0,
+            0,
+            cp,
+            U256::from(500_u64),
+            U256::from(495_u64),
+        );
+        push_noise_balancer_swaps(&mut mock, hot_blk, cp, 15, 100);
+        mock.logs
+            .sort_by_key(|l| (l.block_number, l.tx_index, l.log_index));
+
+        let rpc = Arc::new(mock);
+        let client = spawn_mock(Arc::clone(&rpc)).await;
+        let req = WalletDiscoveryRequest::new(Chain::Base, WALLET, from, to);
+        let err = discover_wallet_positions(&client, &registry, None, &req)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            IndexerError::Rpc(RpcError::ChunkLimitExhausted { block, .. }) if block == hot_blk
+        ));
+    }
+}
+
+#[tokio::test]
+async fn merged_wallet_log_scan_falls_back_by_halving_topic0s_on_single_block_limit_exhaustion() {
+    let registry = load_registry();
+    let mut mock = DiscoveryOptMockRpc::new();
+    let from = 90_000_u64;
+    let to = 90_010_u64;
+    let hot_blk = 90_005_u64;
+    mock.add_block(from, block_ts(from));
+    mock.add_block(to, block_ts(to));
+    // Cap = 25 logs: 18 outbound ERC20.Transfers + 18 WETH9.Deposits in the SAME single block
+    // both share `topics[1] = owner` (combined = 36 > 25, while each signature alone = 18 <= 25).
+    mock.max_logs_per_response = Some(25);
+    mock.balances
+        .insert(WALLET, U256::from(1_000_000_000_000_000_000_u128));
+
+    let owner_t = B256::left_padding_from(WALLET.as_slice());
+    let ext_t = B256::left_padding_from(EXTERNAL.as_slice());
+    let bh = keccak256(hot_blk.to_be_bytes());
+    for i in 0_u64..18 {
+        mock.logs.push(MockLog {
+            block_number: hot_blk,
+            block_hash: bh,
+            tx_hash: keccak256((0x11_u64, i).1.to_be_bytes()),
+            tx_index: i,
+            log_index: i * 2,
+            address: BASE_USDC,
+            topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, owner_t, ext_t],
+            data: U256::from(100_u64 + i).to_be_bytes::<32>().to_vec(),
+        });
+        mock.logs.push(MockLog {
+            block_number: hot_blk,
+            block_hash: bh,
+            tx_hash: keccak256((0x22_u64, i).1.to_be_bytes()),
+            tx_index: 100 + i,
+            log_index: i * 2 + 1,
+            address: BASE_WETH,
+            topics: vec![weth_abi::Deposit::SIGNATURE_HASH, owner_t],
+            data: U256::from(200_u64 + i).to_be_bytes::<32>().to_vec(),
+        });
+    }
+    // Also add 1 event before and 1 event after `hot_blk` to verify prefix/suffix spans survive intact.
+    mock.logs.push(MockLog {
+        block_number: from,
+        block_hash: keccak256(from.to_be_bytes()),
+        tx_hash: keccak256(b"before-hot"),
+        tx_index: 0,
+        log_index: 0,
+        address: BASE_WETH,
+        topics: vec![weth_abi::Deposit::SIGNATURE_HASH, owner_t],
+        data: U256::from(1_u64).to_be_bytes::<32>().to_vec(),
+    });
+    mock.logs.push(MockLog {
+        block_number: to,
+        block_hash: keccak256(to.to_be_bytes()),
+        tx_hash: keccak256(b"after-hot"),
+        tx_index: 0,
+        log_index: 0,
+        address: BASE_WETH,
+        topics: vec![weth_abi::Deposit::SIGNATURE_HASH, owner_t],
+        data: U256::from(2_u64).to_be_bytes::<32>().to_vec(),
+    });
+    mock.logs
+        .sort_by_key(|l| (l.block_number, l.tx_index, l.log_index));
+
+    let rpc = Arc::new(mock);
+    let client = spawn_mock(Arc::clone(&rpc)).await;
+    let mut req = WalletDiscoveryRequest::new(Chain::Base, WALLET, from, to);
+    req.protocols = vec![ProtocolId::Weth];
+
+    let rep = discover_wallet_positions(&client, &registry, None, &req)
+        .await
+        .unwrap();
+    assert!(rpc.get_logs_limit_errors.load(Ordering::SeqCst) >= 1);
+    // Exact 1 (prefix) + 18 (ERC20.Transfer) + 18 (WETH9.Deposit) + 1 (suffix) = 38 interactions!
+    assert_eq!(rep.interactions.len(), 38);
+    let transfer_count = rep
+        .interactions
+        .iter()
+        .filter(|i| i.event_name == "ERC20.Transfer")
+        .count();
+    let weth_dep_count = rep
+        .interactions
+        .iter()
+        .filter(|i| i.event_name == "WETH9.Deposit")
+        .count();
+    assert_eq!(transfer_count, 18);
+    assert_eq!(weth_dep_count, 20);
+}
