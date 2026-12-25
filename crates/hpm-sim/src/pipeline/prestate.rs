@@ -440,7 +440,9 @@ fn sealed_proxy_to_verification_mode<D: SimStateRead>(
     }
 }
 
-const fn expected_sealed_impl_address(proxy: &SealedProxyExpectation) -> Option<Address> {
+pub(super) const fn expected_sealed_impl_address(
+    proxy: &SealedProxyExpectation,
+) -> Option<Address> {
     match proxy {
         SealedProxyExpectation::Eip1967 {
             expected_impl_address,
@@ -1028,7 +1030,7 @@ struct ProxyProbeResult {
     diamond_facets: Vec<ObservedDiamondFacet>,
 }
 
-const fn encode_facet_address_calldata(selector: [u8; 4]) -> [u8; 36] {
+pub(super) const fn encode_facet_address_calldata(selector: [u8; 4]) -> [u8; 36] {
     let [a0, a1, a2, a3] = FACET_ADDRESS_SELECTOR;
     let [s0, s1, s2, s3] = selector;
     [
