@@ -327,6 +327,21 @@ struct CachedFirnCanvasState {
     last_key: Cell<Option<u64>>,
 }
 
+fn hash_firn_palette(p: &GlacierPalette, h: &mut DefaultHasher) {
+    p.config.hash(h);
+    p.canvas.hex.hash(h);
+    p.well.hex.hash(h);
+    p.ink_2.hex.hash(h);
+    p.ink_3.hex.hash(h);
+    p.line_control.hex.hash(h);
+    p.lagoon_mark.hex.hash(h);
+    p.lagoon_ink.hex.hash(h);
+    p.saffron_mark.hex.hash(h);
+    p.saffron_ink.hex.hash(h);
+    p.garnet_mark.hex.hash(h);
+    p.garnet_ink.hex.hash(h);
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LogGapRulerProgram {
     palette: GlacierPalette,
@@ -334,6 +349,18 @@ struct LogGapRulerProgram {
     mandate_cap_bps: u32,
     compact: bool,
     dimmed: bool,
+}
+
+impl LogGapRulerProgram {
+    fn cache_key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.gap_bps.hash(&mut h);
+        self.mandate_cap_bps.hash(&mut h);
+        self.compact.hash(&mut h);
+        self.dimmed.hash(&mut h);
+        hash_firn_palette(&self.palette, &mut h);
+        h.finish()
+    }
 }
 
 impl<Message> canvas::Program<Message> for LogGapRulerProgram {
@@ -347,17 +374,7 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut h = DefaultHasher::new();
-        self.gap_bps.hash(&mut h);
-        self.mandate_cap_bps.hash(&mut h);
-        self.compact.hash(&mut h);
-        self.dimmed.hash(&mut h);
-        self.palette.canvas.hex.hash(&mut h);
-        self.palette.line_control.hex.hash(&mut h);
-        self.palette.lagoon_mark.hex.hash(&mut h);
-        self.palette.saffron_ink.hex.hash(&mut h);
-        self.palette.garnet_mark.hex.hash(&mut h);
-        let key = h.finish();
+        let key = self.cache_key();
         if state.last_key.get() != Some(key) {
             state.cache.clear();
             state.last_key.set(Some(key));
@@ -515,6 +532,18 @@ struct FirnIceCanvasProgram {
     dimmed: bool,
 }
 
+impl FirnIceCanvasProgram {
+    fn cache_key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.is_dark.hash(&mut h);
+        self.gap_bps.hash(&mut h);
+        self.exit_available.hash(&mut h);
+        self.dimmed.hash(&mut h);
+        hash_firn_palette(&self.palette, &mut h);
+        h.finish()
+    }
+}
+
 impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
     type State = CachedFirnCanvasState;
 
@@ -526,17 +555,7 @@ impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut h = DefaultHasher::new();
-        self.is_dark.hash(&mut h);
-        self.gap_bps.hash(&mut h);
-        self.exit_available.hash(&mut h);
-        self.dimmed.hash(&mut h);
-        self.palette.canvas.hex.hash(&mut h);
-        self.palette.ink_2.hex.hash(&mut h);
-        self.palette.ink_3.hex.hash(&mut h);
-        self.palette.lagoon_mark.hex.hash(&mut h);
-        self.palette.line_control.hex.hash(&mut h);
-        let key = h.finish();
+        let key = self.cache_key();
         if state.last_key.get() != Some(key) {
             state.cache.clear();
             state.last_key.set(Some(key));
@@ -672,5 +691,93 @@ impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
         });
 
         vec![geometry]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hpm_desktop_theme::{
+        ContrastPreference, CvdPreference, GlacierAppearance, GlacierPalette, ThemeConfig,
+    };
+
+    use super::{FirnIceCanvasProgram, LogGapRulerProgram};
+
+    #[test]
+    fn firn_ice_and_log_ruler_cache_keys_invalidate_on_cvd_and_contrast_toggles() {
+        for appearance in [GlacierAppearance::Light, GlacierAppearance::Dark] {
+            let is_dark = appearance == GlacierAppearance::Dark;
+            let base_cfg = ThemeConfig {
+                appearance,
+                contrast: ContrastPreference::Standard,
+                cvd: CvdPreference::Off,
+                ..ThemeConfig::LIGHT
+            };
+            let cvd_cfg = ThemeConfig {
+                cvd: CvdPreference::Plus,
+                ..base_cfg
+            };
+            let hc_cfg = ThemeConfig {
+                contrast: ContrastPreference::More,
+                ..base_cfg
+            };
+
+            let base_p = GlacierPalette::resolve(base_cfg);
+            let cvd_p = GlacierPalette::resolve(cvd_cfg);
+            let hc_p = GlacierPalette::resolve(hc_cfg);
+
+            let bar_base = FirnIceCanvasProgram {
+                palette: base_p,
+                is_dark,
+                gap_bps: 120,
+                exit_available: true,
+                dimmed: false,
+            }
+            .cache_key();
+            let bar_cvd = FirnIceCanvasProgram {
+                palette: cvd_p,
+                is_dark,
+                gap_bps: 120,
+                exit_available: true,
+                dimmed: false,
+            }
+            .cache_key();
+            let bar_hc = FirnIceCanvasProgram {
+                palette: hc_p,
+                is_dark,
+                gap_bps: 120,
+                exit_available: true,
+                dimmed: false,
+            }
+            .cache_key();
+            assert_ne!(bar_base, bar_cvd);
+            assert_ne!(bar_base, bar_hc);
+
+            let ruler_base = LogGapRulerProgram {
+                palette: base_p,
+                gap_bps: 120,
+                mandate_cap_bps: 250,
+                compact: false,
+                dimmed: false,
+            }
+            .cache_key();
+            let ruler_cvd = LogGapRulerProgram {
+                palette: cvd_p,
+                gap_bps: 120,
+                mandate_cap_bps: 250,
+                compact: false,
+                dimmed: false,
+            }
+            .cache_key();
+            let ruler_hc = LogGapRulerProgram {
+                palette: hc_p,
+                gap_bps: 120,
+                mandate_cap_bps: 250,
+                compact: false,
+                dimmed: false,
+            }
+            .cache_key();
+            assert_ne!(ruler_base, ruler_cvd);
+            assert_ne!(ruler_base, ruler_hc);
+        }
     }
 }

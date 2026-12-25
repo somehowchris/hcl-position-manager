@@ -20,8 +20,8 @@ use iced::widget::{Id, button, column, container, row, scrollable, text};
 use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::store::{
-    DesktopMessage, HpmDesktopApp, STRATA_ROW_HEIGHT_PX, STRATA_SCROLL_ID,
-    VIRTUAL_TABLE_VIEWPORT_HEIGHT_PX, VIRTUALIZE_TABLE_THRESHOLD, compute_virtual_window,
+    DesktopMessage, HpmDesktopApp, STRATA_SCROLL_ID, VIRTUAL_TABLE_VIEWPORT_HEIGHT_PX,
+    VIRTUALIZE_TABLE_THRESHOLD, compute_virtual_window, strata_virtual_row_metrics,
 };
 use crate::views::{
     dark_sub_bar, ghost_chip_button_opt, operate_hero_band, page_body, section_rule,
@@ -116,12 +116,13 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     let shared_max_bps = index.shared_max_bps;
     let visible_total = index.visible_indices.len();
     let virtualized = visible_total > VIRTUALIZE_TABLE_THRESHOLD;
+    let (row_slot_h, row_stride) = strata_virtual_row_metrics(theme);
     let (win_start, win_end, top_spacer_px, bottom_spacer_px) = if virtualized {
         compute_virtual_window(
             visible_total,
             app.strata_scroll_y,
             app.strata_viewport_height,
-            STRATA_ROW_HEIGHT_PX,
+            row_stride,
         )
     } else {
         (0, visible_total, 0.0, 0.0)
@@ -269,64 +270,65 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         let share_pct_tenths = u32::from(node.share_bps) / 10;
         let share_str = format!("{}.{}%", share_pct_tenths / 10, share_pct_tenths % 10);
 
-        let r = button(
+        let mut row_content = row![
+            name_row,
+            container(strata_microbar_scaled(micro, shared_max_bps, theme, 172.0))
+                .width(Length::Fixed(192.0)),
+            text(share_str)
+                .size(11.2)
+                .font(font_mono())
+                .color(ink2_c)
+                .width(Length::Fixed(58.0)),
+            text(node.firn_mark.display.clone())
+                .size(12.2)
+                .font(font_mono())
+                .color(text_color)
+                .width(Length::FillPortion(2)),
+            text(node.ice_realizable.display.clone())
+                .size(12.2)
+                .font(font_mono())
+                .color(text_color)
+                .width(Length::FillPortion(2)),
             row![
-                name_row,
-                container(strata_microbar_scaled(micro, shared_max_bps, theme, 172.0))
-                    .width(Length::Fixed(192.0)),
-                text(share_str)
-                    .size(11.2)
-                    .font(font_mono())
-                    .color(ink2_c)
-                    .width(Length::Fixed(58.0)),
-                text(node.firn_mark.display.clone())
-                    .size(12.2)
-                    .font(font_mono())
-                    .color(text_color)
-                    .width(Length::FillPortion(2)),
-                text(node.ice_realizable.display.clone())
-                    .size(12.2)
-                    .font(font_mono())
-                    .color(text_color)
-                    .width(Length::FillPortion(2)),
-                row![
-                    log_exit_gap_ruler_inline(
-                        node.exit_gap_bps,
-                        DEFAULT_MANDATE_CAP_BPS,
-                        theme,
-                        84.0
-                    ),
-                    text(format!(
-                        "{} bps",
-                        format_grouped_u128(u128::from(node.exit_gap_bps), locale)
-                    ))
-                    .size(11.2)
-                    .font(font_mono())
-                    .color(ink2_c),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .width(Length::Fixed(156.0)),
+                log_exit_gap_ruler_inline(node.exit_gap_bps, DEFAULT_MANDATE_CAP_BPS, theme, 84.0),
+                text(format!(
+                    "{} bps",
+                    format_grouped_u128(u128::from(node.exit_gap_bps), locale)
+                ))
+                .size(11.2)
+                .font(font_mono())
+                .color(ink2_c),
             ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .on_press(DesktopMessage::SelectStrataNode(node.id.clone()))
-        .width(Length::Fill)
-        .padding([8, 6])
-        .style(move |_t, status| {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: if selected || hovered {
-                    Some(Background::Color(sig_wash.scale_alpha(0.55)))
-                } else {
-                    None
-                },
-                text_color,
-                border: Border::default(),
-                ..button::Style::default()
-            }
-        });
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Length::Fixed(156.0)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if virtualized {
+            row_content = row_content.height(Length::Fill);
+        }
+
+        let mut r = button(row_content)
+            .on_press(DesktopMessage::SelectStrataNode(node.id.clone()))
+            .width(Length::Fill)
+            .padding([8, 6])
+            .style(move |_t, status| {
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: if selected || hovered {
+                        Some(Background::Color(sig_wash.scale_alpha(0.55)))
+                    } else {
+                        None
+                    },
+                    text_color,
+                    border: Border::default(),
+                    ..button::Style::default()
+                }
+            });
+        if virtualized {
+            r = r.height(Length::Fixed(row_slot_h));
+        }
 
         rows_col = rows_col.push(r).push(section_rule(theme));
     }
