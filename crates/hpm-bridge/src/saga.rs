@@ -18,6 +18,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use alloy_consensus::{Signed, TxEip1559};
 use alloy_eips::BlockNumberOrTag;
@@ -912,11 +913,13 @@ pub struct ApprovePostAsyncRequest {
 /// Durable ACID `redb` cross-chain settlement saga store (`FC-07`, `CrossChainSaga.tla`).
 pub struct CrossChainSagaStore {
     db: Database,
+    write_epoch: AtomicU64,
 }
 
 impl fmt::Debug for CrossChainSagaStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CrossChainSagaStore")
+            .field("write_epoch", &self.write_epoch())
             .finish_non_exhaustive()
     }
 }
@@ -952,7 +955,24 @@ impl CrossChainSagaStore {
                 .commit()
                 .map_err(|e| BridgeError::Storage(format!("initial saga commit failed: {e}")))?;
         }
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            write_epoch: AtomicU64::new(1),
+        })
+    }
+
+    /// Returns the monotonic write-epoch counter bumped after every committed write transaction
+    /// on this store.
+    ///
+    /// Because `redb::Database::create` acquires an exclusive OS file lock for the lifetime of
+    /// [`CrossChainSagaStore`], no external `redb` handle can mutate the underlying file while
+    /// this store is open; every write method commits through `commit_write`, advancing
+    /// this counter with `AcqRel` ordering AFTER `redb::WriteTransaction::commit` so readers
+    /// observing an epoch with `Acquire` are guaranteed to see the committed MVCC snapshot in
+    /// subsequent read transactions.
+    #[must_use]
+    pub fn write_epoch(&self) -> u64 {
+        self.write_epoch.load(Ordering::Acquire)
     }
 
     /// Creates a new durable saga in [`SagaState::Created`].
@@ -1033,7 +1053,7 @@ impl CrossChainSagaStore {
                 .map_err(|e| BridgeError::Storage(format!("saga_meta count insert failed: {e}")))?;
             rec
         };
-        commit_write(write_txn)?;
+        self.commit_write(write_txn)?;
         Ok(record)
     }
 
@@ -1550,7 +1570,7 @@ impl CrossChainSagaStore {
             }
         };
 
-        commit_write(write_txn)?;
+        self.commit_write(write_txn)?;
         Ok(outcome)
     }
 
@@ -1865,7 +1885,7 @@ impl CrossChainSagaStore {
             )
         };
 
-        commit_write(write_txn)?;
+        self.commit_write(write_txn)?;
         Ok(proof)
     }
 
@@ -2044,7 +2064,7 @@ impl CrossChainSagaStore {
                 })?;
             BoundarySubmissionClaim { inner: record }
         };
-        commit_write(write_txn)?;
+        self.commit_write(write_txn)?;
         Ok(claim)
     }
 
@@ -2163,7 +2183,7 @@ impl CrossChainSagaStore {
             !staged.is_empty()
         };
         if pending_writes {
-            commit_write(write_txn)?;
+            self.commit_write(write_txn)?;
         }
         Ok(())
     }
@@ -2293,7 +2313,7 @@ impl CrossChainSagaStore {
             !staged.is_empty()
         };
         if has_writes {
-            commit_write(write_txn)?;
+            self.commit_write(write_txn)?;
         }
         Ok(())
     }
@@ -2441,7 +2461,7 @@ impl CrossChainSagaStore {
             !staged.is_empty()
         };
         if has_writes {
-            commit_write(write_txn)?;
+            self.commit_write(write_txn)?;
         }
         Ok(replacement_tx_hash)
     }
@@ -2550,7 +2570,7 @@ impl CrossChainSagaStore {
             !staged.is_empty()
         };
         if pending_writes {
-            commit_write(write_txn)?;
+            self.commit_write(write_txn)?;
         }
         Ok(())
     }
@@ -2617,7 +2637,7 @@ impl CrossChainSagaStore {
             }
         };
         if should_commit {
-            commit_write(write_txn)?;
+            self.commit_write(write_txn)?;
         }
         Ok(())
     }
@@ -2790,7 +2810,7 @@ impl CrossChainSagaStore {
                 })?;
             }
         }
-        commit_write(write_txn)
+        self.commit_write(write_txn)
     }
 
     /// Loads the currently persisted [`ActiveSubmissionClaimRecord`] for `saga_id`, if any.
@@ -2887,7 +2907,7 @@ impl CrossChainSagaStore {
             )?;
             rec
         };
-        commit_write(write_txn)?;
+        self.commit_write(write_txn)?;
         Ok(updated)
     }
 
@@ -3034,7 +3054,7 @@ impl CrossChainSagaStore {
             saga
         };
 
-        commit_write(write_txn)?;
+        self.commit_write(write_txn)?;
         Ok(updated)
     }
 
@@ -3110,7 +3130,7 @@ impl CrossChainSagaStore {
             })?;
             saga
         };
-        commit_write(write_txn)?;
+        self.commit_write(write_txn)?;
         Ok(updated)
     }
 
@@ -3369,7 +3389,7 @@ impl CrossChainSagaStore {
             )?;
             rec
         };
-        commit_write(write_txn)?;
+        self.commit_write(write_txn)?;
         Ok(updated)
     }
 
@@ -3381,6 +3401,14 @@ impl CrossChainSagaStore {
         txn.set_durability(Durability::Immediate)
             .map_err(|e| BridgeError::Storage(format!("set_durability failed: {e}")))?;
         Ok(txn)
+    }
+
+    fn commit_write(&self, txn: redb::WriteTransaction) -> Result<(), BridgeError> {
+        let res = txn
+            .commit()
+            .map_err(|e| BridgeError::Storage(format!("redb commit failed: {e}")));
+        let _ = self.write_epoch.fetch_add(1, Ordering::AcqRel);
+        res
     }
 }
 
@@ -3796,11 +3824,6 @@ where
     }
 
     Ok(())
-}
-
-fn commit_write(txn: redb::WriteTransaction) -> Result<(), BridgeError> {
-    txn.commit()
-        .map_err(|e| BridgeError::Storage(format!("redb commit failed: {e}")))
 }
 
 fn serialize_json<T: Serialize>(val: &T) -> Result<Vec<u8>, BridgeError> {
@@ -5309,4 +5332,118 @@ fn audit_saga_row(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod write_epoch_tests {
+    use alloy_primitives::{B256, U256, address};
+    use hpm_domain::{AssetId, AsyncExecutionStrategy, BoundaryId, Chain, ExecutionId};
+    use tempfile::TempDir;
+
+    use super::{CreateSagaRequest, CrossChainSagaStore, SourceBroadcastRecord};
+    use crate::adapters::BridgeProtocol;
+
+    fn sample_create_req(saga_id: B256) -> CreateSagaRequest {
+        let wallet = address!("0x1111111111111111111111111111111111111111");
+        let emitter = address!("0x2222222222222222222222222222222222222222");
+        let usdc = AssetId::erc20(
+            Chain::Base,
+            address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+        );
+        CreateSagaRequest {
+            saga_id,
+            boundary_id: BoundaryId(1),
+            protocol: BridgeProtocol::AcrossV3,
+            strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            sender: wallet,
+            recipient: wallet,
+            expected_src_emitter: emitter,
+            expected_dst_asset: usdc,
+            expected_dst_emitter: emitter,
+            expected_source_bridge_id: None,
+            amount_in: U256::from(10_000u64),
+            min_amount_out: U256::from(9_900u64),
+            fill_deadline_unix_secs: 1_800_000_000,
+            sla_timeout_unix_secs: 1_800_003_600,
+            now_unix_secs: 1_795_000_000,
+        }
+    }
+
+    #[test]
+    fn write_epoch_advances_monotonically_on_mutations_and_is_stable_across_reads() {
+        let tmp = TempDir::new().expect("temp dir");
+        let store = CrossChainSagaStore::open(tmp.path().join("epoch.redb")).expect("open store");
+        let e0 = store.write_epoch();
+        assert!(e0 >= 1, "initial write_epoch must be non-zero");
+
+        assert!(
+            store.verify_store_invariants().is_ok(),
+            "empty store invariants must pass"
+        );
+        assert!(
+            store.list_active_sagas().expect("list active").is_empty(),
+            "empty store must list 0 active sagas"
+        );
+        assert_eq!(
+            store.write_epoch(),
+            e0,
+            "read-only operations must leave write_epoch unchanged"
+        );
+
+        let saga_id = B256::repeat_byte(0xAA);
+        let _ = store
+            .create_saga(sample_create_req(saga_id))
+            .expect("create saga");
+        let e1 = store.write_epoch();
+        assert!(e1 > e0, "create_saga must bump write_epoch");
+
+        assert!(
+            store.create_saga(sample_create_req(saga_id)).is_err(),
+            "duplicate saga creation must fail"
+        );
+        assert_eq!(
+            store.write_epoch(),
+            e1,
+            "aborted write transaction must not advance write_epoch"
+        );
+
+        let _ = store
+            .record_source_broadcasted(
+                saga_id,
+                SourceBroadcastRecord {
+                    source_exec_id: ExecutionId(B256::repeat_byte(0x11)),
+                    approval_expires_at_unix_secs: 1_800_000_000,
+                    source_nonce_lease_digest: B256::repeat_byte(0x22),
+                    source_tx_hash: B256::repeat_byte(0x33),
+                    now_unix_secs: 1_795_000_100,
+                },
+            )
+            .expect("record broadcast");
+        let e2 = store.write_epoch();
+        assert!(e2 > e1, "record_source_broadcasted must bump write_epoch");
+
+        let _ = store
+            .record_source_failed(saga_id, "reverted onchain", 1_795_000_200)
+            .expect("record failed");
+        let e3 = store.write_epoch();
+        assert!(e3 > e2, "record_source_failed must bump write_epoch");
+        assert!(
+            store
+                .list_active_sagas()
+                .expect("list after fail")
+                .is_empty(),
+            "terminal SourceFailed saga must no longer appear in active sagas"
+        );
+        assert!(
+            store.load_saga(saga_id).expect("load saga").is_some(),
+            "load_saga must still return terminal saga"
+        );
+        assert_eq!(
+            store.write_epoch(),
+            e3,
+            "subsequent reads must keep write_epoch constant"
+        );
+    }
 }

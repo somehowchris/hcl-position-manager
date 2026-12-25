@@ -7,7 +7,8 @@
 //!   `approval_digest`, and unexpired `SimulationCertificate`; rejects ANY private key/mnemonic/
 //!   passphrase fields; returns strictly **unsigned EIP-1559 transaction payloads**!).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -59,9 +60,9 @@ use crate::config::RpcOverridePolicy;
 use crate::dto::{
     ClaimGraphSummaryDto, CompileRequest, CompileResponse, DiagnosticEnvelopeDto, DiffRequest,
     DiffResponse, DualValuationDto, ExecuteRequest, ExecuteUnsignedResponse, GuardPinReceiptDto,
-    LatestReviewResponse, PlanApiResponse, PlanRequest, PositionDiffEntryDto, SimulateRequest,
-    SimulateResponse, SimulationCertificateDto, SimulationReportDto, UnsignedEip1559TxDto,
-    parse_chain_param, parse_execution_target_label,
+    LatestReviewResponse, ObservedPositionInput, PlanApiResponse, PlanRequest,
+    PositionDiffEntryDto, SimulateRequest, SimulateResponse, SimulationCertificateDto,
+    SimulationReportDto, UnsignedEip1559TxDto, parse_chain_param, parse_execution_target_label,
 };
 use crate::error::{
     ApiError, CustodyScanOutcome, ProblemDetailsDto, has_json_content_type, map_runtime_error,
@@ -1547,13 +1548,13 @@ pub async fn get_latest_review(
 )]
 #[expect(
     clippy::too_many_lines,
-    reason = "compiles desired HCL positions, resolves observed state, runs hpm_flow::reconcile_positions, and formats Terraform-style deltas"
+    reason = "compiles desired HCL positions, resolves pre-indexed or explicit observed state, runs hpm_flow::reconcile_positions, and serializes Terraform-style deltas"
 )]
 pub async fn post_diff(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
     Json(req): Json<DiffRequest>,
-) -> Result<Json<DiffResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let trace_id = extract_trace_id(ext.as_ref());
     let instance = String::from("/v1/diff");
 
@@ -1567,144 +1568,272 @@ pub async fn post_diff(
         });
     }
 
-    let path = req.path.as_deref().unwrap_or("strategy.hcl");
-    let outcome = if req.input_bindings.is_empty() {
-        compile_str(
-            path,
-            req.source.as_str(),
-            Some(state.runtime().registry()),
-            state.base_compile_options(CompileMode::Check),
-        )
-    } else {
-        let opts = state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
-        compile_str(
-            path,
-            req.source.as_str(),
-            Some(state.runtime().registry()),
-            &opts,
-        )
-    };
-    if outcome.diagnostics.has_errors() {
-        return Err(ApiError::Unprocessable {
-            diag_code: outcome
-                .diagnostics
-                .diagnostics
-                .first()
-                .map_or(DiagCode::E0001, |d| d.code),
-            title: "HCL Compilation Failed During Diff",
-            detail: format!(
-                "target strategy failed compilation with {} diagnostic(s)",
-                outcome.diagnostics.diagnostics.len()
-            ),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
-    }
-    let Some(program) = outcome.program else {
-        return Err(ApiError::Unprocessable {
-            diag_code: DiagCode::E0001,
-            title: "HCL Compilation Produced No Program",
-            detail: String::from("compiler returned no CompiledProgram"),
-            instance,
-            trace_id,
-            diagnostics: outcome.diagnostics.diagnostics,
-        });
-    };
-
-    // Build observed lookup map from explicit input OR server's active PortfolioSnapshot.
-    let mut observed_specs: Vec<ObservedPositionState> = Vec::new();
-    let mut observed_meta: BTreeMap<String, (String, String, String, U256)> = BTreeMap::new();
-
-    if let Some(explicit) = &req.observed_positions {
-        for item in explicit {
-            let Ok(pos_id) = PositionId::new(item.position_id.as_str()) else {
-                continue;
-            };
-            let amount =
-                U256::from_str_radix(item.receipt_amount_raw.trim(), 10).unwrap_or(U256::ZERO);
-            let _ = observed_meta.insert(
-                String::from(item.position_id.as_str()),
-                (
-                    String::from(item.chain.as_str()),
-                    String::from(item.protocol.as_str()),
-                    String::from(item.receipt_asset.as_str()),
-                    amount,
-                ),
-            );
-            observed_specs.push(ObservedPositionState {
-                position_id: pos_id,
-                observed_amount: Known::Known(amount),
-                params_hash: B256::ZERO,
-            });
-        }
-    } else {
-        let portfolio = state.portfolio();
-        for pos in &portfolio.positions {
-            let Ok(pos_id) = PositionId::new(pos.position_id.as_str()) else {
-                continue;
-            };
-            let amount =
-                U256::from_str_radix(pos.receipt_quantity_raw.trim(), 10).unwrap_or(U256::ZERO);
-            let _ = observed_meta.insert(
-                String::from(pos.position_id.as_str()),
-                (
-                    String::from(pos.chain.as_str()),
-                    String::from(pos.protocol.as_str()),
-                    String::from(pos.receipt_asset.as_str()),
-                    amount,
-                ),
-            );
-            observed_specs.push(ObservedPositionState {
-                position_id: pos_id,
-                observed_amount: Known::Known(amount),
-                params_hash: B256::ZERO,
-            });
-        }
-    }
-
-    let desired_targets = derive_desired_position_targets(&program);
-    let mut desired_specs: Vec<DesiredPositionSpec> = Vec::with_capacity(program.positions.len());
-    let mut desired_ids: BTreeSet<String> = BTreeSet::new();
-    let mut desired_meta: BTreeMap<String, (String, String)> = BTreeMap::new();
-
-    for pos in &program.positions {
-        let proto = pos.protocol.unwrap_or(ProtocolId::Weth);
-        let proto_label = pos
-            .protocol_slug
-            .as_deref()
-            .map_or_else(|| format!("{proto}"), String::from);
-        let Ok(pid) = PositionId::new(pos.id.as_str()) else {
-            continue;
+    let permit = state
+        .acquire_cpu_permit()
+        .await
+        .ok_or_else(|| ApiError::Internal {
+            diag_code: DiagCode::E8001,
+            detail: String::from("API CPU work queue unavailable"),
+            instance: String::from(instance.as_str()),
+            trace_id: String::from(trace_id.as_str()),
+        })?;
+    let worker_state = state.share();
+    let err_instance = String::from(instance.as_str());
+    let err_trace_id = String::from(trace_id.as_str());
+    let body = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+        let _permit = permit;
+        let path = req.path.as_deref().unwrap_or("strategy.hcl");
+        let outcome = if req.input_bindings.is_empty() {
+            compile_str(
+                path,
+                req.source.as_str(),
+                Some(worker_state.runtime().registry()),
+                worker_state.base_compile_options(CompileMode::Check),
+            )
+        } else {
+            let opts =
+                worker_state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+            compile_str(
+                path,
+                req.source.as_str(),
+                Some(worker_state.runtime().registry()),
+                &opts,
+            )
         };
-        let target_amount = desired_targets
-            .get(pos.id.as_str())
-            .copied()
-            .unwrap_or(U256::ZERO);
-        let _ = desired_ids.insert(String::from(pos.id.as_str()));
-        let _ = desired_meta.insert(
-            String::from(pos.id.as_str()),
-            (proto_label, format!("{}", pos.receipt_asset)),
-        );
-        desired_specs.push(DesiredPositionSpec {
-            position_id: pid,
-            chain: pos.chain,
-            protocol: proto,
-            asset: pos.receipt_asset,
-            target_amount,
-            hysteresis_amount: U256::ZERO,
-            params_hash: B256::ZERO,
-        });
-    }
+        if outcome.diagnostics.has_errors() {
+            return Err(ApiError::Unprocessable {
+                diag_code: outcome
+                    .diagnostics
+                    .diagnostics
+                    .first()
+                    .map_or(DiagCode::E0001, |d| d.code),
+                title: "HCL Compilation Failed During Diff",
+                detail: format!(
+                    "target strategy failed compilation with {} diagnostic(s)",
+                    outcome.diagnostics.diagnostics.len()
+                ),
+                instance,
+                trace_id,
+                diagnostics: outcome.diagnostics.diagnostics,
+            });
+        }
+        let Some(program) = outcome.program else {
+            return Err(ApiError::Unprocessable {
+                diag_code: DiagCode::E0001,
+                title: "HCL Compilation Produced No Program",
+                detail: String::from("compiler returned no CompiledProgram"),
+                instance,
+                trace_id,
+                diagnostics: outcome.diagnostics.diagnostics,
+            });
+        };
 
-    let report = reconcile_positions(&desired_specs, &observed_specs, 0);
-    let mut entries = Vec::with_capacity(report.diffs.len().saturating_add(observed_meta.len()));
-    let mut to_create = 0usize;
-    let mut to_update = 0usize;
-    let mut to_destroy = 0usize;
-    let mut unchanged = 0usize;
+        let desired_targets = derive_desired_position_targets(&program);
+        let mut desired_specs: Vec<DesiredPositionSpec> =
+            Vec::with_capacity(program.positions.len());
+        let mut desired_ids: HashSet<&str> = HashSet::with_capacity(program.positions.len());
+        let mut desired_meta: BTreeMap<&str, (String, String)> = BTreeMap::new();
 
-    for diff in &report.diffs {
+        for pos in &program.positions {
+            let proto = pos.protocol.unwrap_or(ProtocolId::Weth);
+            let proto_label = pos
+                .protocol_slug
+                .as_deref()
+                .map_or_else(|| format!("{proto}"), String::from);
+            let Ok(pid) = PositionId::new(pos.id.as_str()) else {
+                continue;
+            };
+            let target_amount = desired_targets
+                .get(pos.id.as_str())
+                .copied()
+                .unwrap_or(U256::ZERO);
+            let _ = desired_ids.insert(pos.id.as_str());
+            let _ = desired_meta.insert(
+                pos.id.as_str(),
+                (proto_label, format!("{}", pos.receipt_asset)),
+            );
+            desired_specs.push(DesiredPositionSpec {
+                position_id: pid,
+                chain: pos.chain,
+                protocol: proto,
+                asset: pos.receipt_asset,
+                target_amount,
+                hysteresis_amount: U256::ZERO,
+                params_hash: B256::ZERO,
+            });
+        }
+
+        let program_id = format!("{:#x}", program.program_id.0);
+        let diagnostics =
+            DiagnosticEnvelopeDto::from_domain(&outcome.diagnostics, Some(req.source.as_str()));
+
+        if let Some(explicit) = req.observed_positions.as_deref() {
+            let mut explicit_dedup: BTreeMap<&str, (&ObservedPositionInput, U256)> =
+                BTreeMap::new();
+            for item in explicit {
+                if PositionId::new(item.position_id.as_str()).is_err() {
+                    continue;
+                }
+                let amount =
+                    U256::from_str_radix(item.receipt_amount_raw.trim(), 10).unwrap_or(U256::ZERO);
+                let _ = explicit_dedup.insert(item.position_id.as_str(), (item, amount));
+            }
+            let mut matched_observed = Vec::with_capacity(desired_specs.len());
+            for spec in &desired_specs {
+                if let Some(&(_, amount)) = explicit_dedup.get(spec.position_id.as_str())
+                    && let Ok(pos_id) = PositionId::new(spec.position_id.as_str())
+                {
+                    matched_observed.push(ObservedPositionState {
+                        position_id: pos_id,
+                        observed_amount: Known::Known(amount),
+                        params_hash: B256::ZERO,
+                    });
+                }
+            }
+            let report = reconcile_positions(&desired_specs, &matched_observed, 0);
+            let mut entries =
+                Vec::with_capacity(report.diffs.len().saturating_add(explicit_dedup.len()));
+            let mut counts = DiffSummaryCounts::default();
+            append_reconciled_diff_entries(&report.diffs, &desired_meta, &mut entries, &mut counts);
+            for (obs_id, (item, obs_val)) in &explicit_dedup {
+                if !desired_ids.contains(obs_id) && !obs_val.is_zero() {
+                    counts.to_destroy = counts.to_destroy.saturating_add(1);
+                    entries.push(PositionDiffEntryDto {
+                        position_id: String::from(*obs_id),
+                        symbol: String::from("-"),
+                        change_kind: String::from("destroy"),
+                        chain: String::from(item.chain.as_str()),
+                        protocol: String::from(item.protocol.as_str()),
+                        receipt_asset: String::from(item.receipt_asset.as_str()),
+                        observed_raw: format!("{obs_val}"),
+                        desired_raw: String::from("0"),
+                        delta_raw_signed: format!("-{obs_val}"),
+                    });
+                }
+            }
+            serde_json::to_vec(&DiffResponse {
+                schema_version: String::from(SCHEMA_VERSION),
+                program_id,
+                to_create: counts.to_create,
+                to_update: counts.to_update,
+                to_destroy: counts.to_destroy,
+                unchanged: counts.unchanged,
+                entries,
+                diagnostics,
+            })
+            .map_err(|err| ApiError::Internal {
+                diag_code: DiagCode::E8001,
+                detail: format!("failed serializing diff response: {err}"),
+                instance,
+                trace_id,
+            })
+        } else {
+            let observed_index = worker_state.observed_position_index();
+            let mut matched_observed = Vec::with_capacity(desired_specs.len());
+            let mut excluded_non_zero_slots = Vec::with_capacity(desired_specs.len());
+            for spec in &desired_specs {
+                if let Some(&idx) = observed_index.by_id.get(spec.position_id.as_str())
+                    && let Some(obs) = observed_index.sorted_entries.get(idx)
+                    && let Ok(pos_id) = PositionId::new(obs.position_id.as_ref())
+                {
+                    if let Some(slot) = obs.non_zero_slot {
+                        excluded_non_zero_slots.push(slot);
+                    }
+                    matched_observed.push(ObservedPositionState {
+                        position_id: pos_id,
+                        observed_amount: Known::Known(obs.amount),
+                        params_hash: B256::ZERO,
+                    });
+                }
+            }
+            let report = reconcile_positions(&desired_specs, &matched_observed, 0);
+            let mut desired_entries = Vec::with_capacity(report.diffs.len());
+            let mut counts = DiffSummaryCounts::default();
+            append_reconciled_diff_entries(
+                &report.diffs,
+                &desired_meta,
+                &mut desired_entries,
+                &mut counts,
+            );
+
+            // Collect contiguous non-zero destroy JSON ranges in O(D log D) instead of scanning
+            // all N observed positions (`<= D + 1` bulk `memcpy` chunks!).
+            excluded_non_zero_slots.sort_unstable();
+            excluded_non_zero_slots.dedup();
+            let total_non_zero = observed_index.non_zero_len();
+            let mut destroyed_ranges: Vec<&[u8]> =
+                Vec::with_capacity(excluded_non_zero_slots.len().saturating_add(1));
+            let mut destroyed_bytes = 0usize;
+            let mut cursor = 0usize;
+            for &skip_slot in &excluded_non_zero_slots {
+                if skip_slot > cursor
+                    && let Some(chunk) = observed_index.destroy_json_range(cursor, skip_slot)
+                {
+                    counts.to_destroy = counts
+                        .to_destroy
+                        .saturating_add(skip_slot.saturating_sub(cursor));
+                    destroyed_bytes = destroyed_bytes.saturating_add(chunk.len());
+                    destroyed_ranges.push(chunk);
+                }
+                cursor = skip_slot.saturating_add(1);
+            }
+            if total_non_zero > cursor
+                && let Some(chunk) = observed_index.destroy_json_range(cursor, total_non_zero)
+            {
+                counts.to_destroy = counts
+                    .to_destroy
+                    .saturating_add(total_non_zero.saturating_sub(cursor));
+                destroyed_bytes = destroyed_bytes.saturating_add(chunk.len());
+                destroyed_ranges.push(chunk);
+            }
+
+            encode_diff_response_json(
+                program_id.as_str(),
+                counts,
+                &desired_entries,
+                &destroyed_ranges,
+                destroyed_bytes,
+                &diagnostics,
+            )
+            .map_err(|err| ApiError::Internal {
+                diag_code: DiagCode::E8001,
+                detail: format!("failed serializing diff response: {err}"),
+                instance,
+                trace_id,
+            })
+        }
+    })
+    .await
+    .map_err(|err| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: format!("strategy diff worker failed: {err}"),
+        instance: err_instance,
+        trace_id: err_trace_id,
+    })??;
+
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(resp)
+}
+
+#[derive(Clone, Copy, Default)]
+struct DiffSummaryCounts {
+    to_create: usize,
+    to_update: usize,
+    to_destroy: usize,
+    unchanged: usize,
+}
+
+fn append_reconciled_diff_entries(
+    diffs: &[hpm_flow::PositionDiff],
+    desired_meta: &BTreeMap<&str, (String, String)>,
+    entries: &mut Vec<PositionDiffEntryDto>,
+    counts: &mut DiffSummaryCounts,
+) {
+    for diff in diffs {
         let obs_val = diff.observed_amount.unwrap_or(U256::ZERO);
         let des_val = diff.target_amount;
         let delta_raw_signed = if des_val >= obs_val {
@@ -1714,27 +1843,27 @@ pub async fn post_diff(
         };
         let (symbol, kind) = match diff.change {
             PositionChangeKind::Create => {
-                to_create = to_create.saturating_add(1);
+                counts.to_create = counts.to_create.saturating_add(1);
                 ("+", "create")
             }
             PositionChangeKind::Increase => {
-                to_update = to_update.saturating_add(1);
+                counts.to_update = counts.to_update.saturating_add(1);
                 ("~", "increase")
             }
             PositionChangeKind::Decrease => {
-                to_update = to_update.saturating_add(1);
+                counts.to_update = counts.to_update.saturating_add(1);
                 ("~", "decrease")
             }
             PositionChangeKind::UpdateInPlace => {
-                to_update = to_update.saturating_add(1);
+                counts.to_update = counts.to_update.saturating_add(1);
                 ("~", "update_in_place")
             }
             PositionChangeKind::Destroy => {
-                to_destroy = to_destroy.saturating_add(1);
+                counts.to_destroy = counts.to_destroy.saturating_add(1);
                 ("-", "destroy")
             }
             PositionChangeKind::NoOp => {
-                unchanged = unchanged.saturating_add(1);
+                counts.unchanged = counts.unchanged.saturating_add(1);
                 ("=", "unchanged")
             }
         };
@@ -1754,38 +1883,50 @@ pub async fn post_diff(
             delta_raw_signed,
         });
     }
+}
 
-    // Any observed position no longer present in desired HCL is classified as `-` destroy.
-    for (obs_id, (chain, proto, asset, obs_val)) in &observed_meta {
-        if !desired_ids.contains(obs_id.as_str()) && !obs_val.is_zero() {
-            to_destroy = to_destroy.saturating_add(1);
-            entries.push(PositionDiffEntryDto {
-                position_id: String::from(obs_id.as_str()),
-                symbol: String::from("-"),
-                change_kind: String::from("destroy"),
-                chain: String::from(chain.as_str()),
-                protocol: String::from(proto.as_str()),
-                receipt_asset: String::from(asset.as_str()),
-                observed_raw: format!("{obs_val}"),
-                desired_raw: String::from("0"),
-                delta_raw_signed: format!("-{obs_val}"),
-            });
+fn encode_diff_response_json(
+    program_id: &str,
+    counts: DiffSummaryCounts,
+    desired_entries: &[PositionDiffEntryDto],
+    destroyed_ranges: &[&[u8]],
+    destroyed_bytes: usize,
+    diagnostics: &DiagnosticEnvelopeDto,
+) -> Result<Vec<u8>, std::io::Error> {
+    let cap = 256usize
+        .saturating_add(desired_entries.len().saturating_mul(256))
+        .saturating_add(destroyed_bytes);
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(br#"{"schema_version":"#);
+    serde_json::to_writer(&mut out, SCHEMA_VERSION).map_err(std::io::Error::other)?;
+    out.extend_from_slice(br#","program_id":"#);
+    serde_json::to_writer(&mut out, program_id).map_err(std::io::Error::other)?;
+    write!(
+        &mut out,
+        r#","to_create":{},"to_update":{},"to_destroy":{},"unchanged":{},"entries":["#,
+        counts.to_create, counts.to_update, counts.to_destroy, counts.unchanged
+    )?;
+    let mut wrote_any = false;
+    for entry in desired_entries {
+        if wrote_any {
+            out.push(b',');
         }
+        serde_json::to_writer(&mut out, entry).map_err(std::io::Error::other)?;
+        wrote_any = true;
     }
-
-    Ok(Json(DiffResponse {
-        schema_version: String::from(SCHEMA_VERSION),
-        program_id: format!("{:#x}", program.program_id.0),
-        to_create,
-        to_update,
-        to_destroy,
-        unchanged,
-        entries,
-        diagnostics: DiagnosticEnvelopeDto::from_domain(
-            &outcome.diagnostics,
-            Some(req.source.as_str()),
-        ),
-    }))
+    for chunk in destroyed_ranges {
+        // Every chunk in `destroy_json_arena` starts with a leading `b','` byte.
+        if wrote_any {
+            out.extend_from_slice(chunk);
+        } else if let Some(without_leading_comma) = chunk.strip_prefix(b",") {
+            out.extend_from_slice(without_leading_comma);
+        }
+        wrote_any = true;
+    }
+    out.extend_from_slice(br#"],"diagnostics":"#);
+    serde_json::to_writer(&mut out, diagnostics).map_err(std::io::Error::other)?;
+    out.push(b'}');
+    Ok(out)
 }
 
 /// Canonical client-side unsigned-only signing guidance echoed by `POST /v1/execute`.
