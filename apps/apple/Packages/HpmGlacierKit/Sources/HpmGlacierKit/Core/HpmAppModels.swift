@@ -454,7 +454,7 @@ public enum SignGateState: Codable, Equatable, Hashable, Sendable {
     }
 }
 
-// MARK: - Slice Revisions (10 Coarse Immutable Slices, ADR-031 §4)
+// MARK: - Slice Revisions (10 Coarse Immutable Slices + Isolated Clock, ADR-031 §4)
 
 public struct SliceRevisions: Codable, Equatable, Sendable {
     public var reviewRev: UInt64 = 1
@@ -467,8 +467,66 @@ public struct SliceRevisions: Codable, Equatable, Sendable {
     public var sagaRev: UInt64 = 1
     public var handoffRev: UInt64 = 1
     public var shellRev: UInt64 = 1
+    public var clockRev: UInt64 = 1
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case reviewRev
+        case railMapRev
+        case strataRev
+        case fleetRev
+        case historyRev
+        case scoreRev
+        case sentinelRev
+        case sagaRev
+        case handoffRev
+        case shellRev
+        case clockRev
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.reviewRev = try c.decodeIfPresent(UInt64.self, forKey: .reviewRev) ?? 1
+        self.railMapRev = try c.decodeIfPresent(UInt64.self, forKey: .railMapRev) ?? 1
+        self.strataRev = try c.decodeIfPresent(UInt64.self, forKey: .strataRev) ?? 1
+        self.fleetRev = try c.decodeIfPresent(UInt64.self, forKey: .fleetRev) ?? 1
+        self.historyRev = try c.decodeIfPresent(UInt64.self, forKey: .historyRev) ?? 1
+        self.scoreRev = try c.decodeIfPresent(UInt64.self, forKey: .scoreRev) ?? 1
+        self.sentinelRev = try c.decodeIfPresent(UInt64.self, forKey: .sentinelRev) ?? 1
+        self.sagaRev = try c.decodeIfPresent(UInt64.self, forKey: .sagaRev) ?? 1
+        self.handoffRev = try c.decodeIfPresent(UInt64.self, forKey: .handoffRev) ?? 1
+        self.shellRev = try c.decodeIfPresent(UInt64.self, forKey: .shellRev) ?? 1
+        self.clockRev = try c.decodeIfPresent(UInt64.self, forKey: .clockRev) ?? 1
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(reviewRev, forKey: .reviewRev)
+        try c.encode(railMapRev, forKey: .railMapRev)
+        try c.encode(strataRev, forKey: .strataRev)
+        try c.encode(fleetRev, forKey: .fleetRev)
+        try c.encode(historyRev, forKey: .historyRev)
+        try c.encode(scoreRev, forKey: .scoreRev)
+        try c.encode(sentinelRev, forKey: .sentinelRev)
+        try c.encode(sagaRev, forKey: .sagaRev)
+        try c.encode(handoffRev, forKey: .handoffRev)
+        try c.encode(shellRev, forKey: .shellRev)
+        try c.encode(clockRev, forKey: .clockRev)
+    }
+}
+
+/// Dedicated 1 Hz clock slice observed strictly by countdown and freshness-age leaf views.
+/// Keeps `store.shell` (`locale`, `privacyMode`, `operatingMode`, etc.) immutable on idle 1 Hz ticks
+/// so 5,000-row Fleet/Strata/History workbenches perform zero body diffs while idle.
+public struct ClockSlice: Codable, Equatable, Sendable {
+    public var nowUnixMs: UInt64
+    public var pinnedBlockAgeSecs: Int
+
+    public init(nowUnixMs: UInt64, pinnedBlockAgeSecs: Int) {
+        self.nowUnixMs = nowUnixMs
+        self.pinnedBlockAgeSecs = pinnedBlockAgeSecs
+    }
 }
 
 // MARK: - 1. ReviewSlice
@@ -901,28 +959,213 @@ public struct StrataSlice: Codable, Equatable, Sendable {
     public var hasIncompleteLeaf: Bool
     public var isPartialTotal: Bool
     public var isFixtureData: Bool
-    public var nodes: [StrataPositionNode]
-    public var expandedIds: Set<String>
+    public var nodes: [StrataPositionNode] {
+        didSet { rebuildIndexes() }
+    }
+    public var expandedIds: Set<String> {
+        didSet { rebuildVisibleNodes() }
+    }
     public var selectedNodeId: String?
     public var attribution: [AttributionRow]
+
+    /// Precomputed O(1) parent membership set (`id -> has any child node`).
+    public private(set) var parentIds: Set<String>
+    /// Precomputed O(N) memoized visible tree rows in canonical order.
+    public private(set) var visibleNodes: [StrataPositionNode]
+    private var nodesById: [String: StrataPositionNode]
+
+    private enum CodingKeys: String, CodingKey {
+        case ownedTotalUnits
+        case lookThroughExposureUnits
+        case baseCurrency
+        case hasIncompleteLeaf
+        case isPartialTotal
+        case isFixtureData
+        case nodes
+        case expandedIds
+        case selectedNodeId
+        case attribution
+    }
+
+    public init(
+        ownedTotalUnits: Int64,
+        lookThroughExposureUnits: Int64,
+        baseCurrency: String,
+        hasIncompleteLeaf: Bool,
+        isPartialTotal: Bool,
+        isFixtureData: Bool,
+        nodes: [StrataPositionNode],
+        expandedIds: Set<String>,
+        selectedNodeId: String?,
+        attribution: [AttributionRow]
+    ) {
+        self.ownedTotalUnits = ownedTotalUnits
+        self.lookThroughExposureUnits = lookThroughExposureUnits
+        self.baseCurrency = baseCurrency
+        self.hasIncompleteLeaf = hasIncompleteLeaf
+        self.isPartialTotal = isPartialTotal
+        self.isFixtureData = isFixtureData
+        self.nodes = nodes
+        self.expandedIds = expandedIds
+        self.selectedNodeId = selectedNodeId
+        self.attribution = attribution
+        let (byId, parents) = Self.buildNodeIndexes(nodes: nodes)
+        self.nodesById = byId
+        self.parentIds = parents
+        self.visibleNodes = Self.computeVisibleNodes(nodes: nodes, nodesById: byId, expandedIds: expandedIds)
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let ownedTotalUnits = try c.decode(Int64.self, forKey: .ownedTotalUnits)
+        let lookThroughExposureUnits = try c.decode(Int64.self, forKey: .lookThroughExposureUnits)
+        let baseCurrency = try c.decode(String.self, forKey: .baseCurrency)
+        let hasIncompleteLeaf = try c.decode(Bool.self, forKey: .hasIncompleteLeaf)
+        let isPartialTotal = try c.decode(Bool.self, forKey: .isPartialTotal)
+        let isFixtureData = try c.decode(Bool.self, forKey: .isFixtureData)
+        let nodes = try c.decode([StrataPositionNode].self, forKey: .nodes)
+        let expandedIds = try c.decode(Set<String>.self, forKey: .expandedIds)
+        let selectedNodeId = try c.decodeIfPresent(String.self, forKey: .selectedNodeId)
+        let attribution = try c.decode([AttributionRow].self, forKey: .attribution)
+        self.init(
+            ownedTotalUnits: ownedTotalUnits,
+            lookThroughExposureUnits: lookThroughExposureUnits,
+            baseCurrency: baseCurrency,
+            hasIncompleteLeaf: hasIncompleteLeaf,
+            isPartialTotal: isPartialTotal,
+            isFixtureData: isFixtureData,
+            nodes: nodes,
+            expandedIds: expandedIds,
+            selectedNodeId: selectedNodeId,
+            attribution: attribution
+        )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(ownedTotalUnits, forKey: .ownedTotalUnits)
+        try c.encode(lookThroughExposureUnits, forKey: .lookThroughExposureUnits)
+        try c.encode(baseCurrency, forKey: .baseCurrency)
+        try c.encode(hasIncompleteLeaf, forKey: .hasIncompleteLeaf)
+        try c.encode(isPartialTotal, forKey: .isPartialTotal)
+        try c.encode(isFixtureData, forKey: .isFixtureData)
+        try c.encode(nodes, forKey: .nodes)
+        try c.encode(expandedIds, forKey: .expandedIds)
+        try c.encodeIfPresent(selectedNodeId, forKey: .selectedNodeId)
+        try c.encode(attribution, forKey: .attribution)
+    }
+
+    public static func == (lhs: StrataSlice, rhs: StrataSlice) -> Bool {
+        lhs.ownedTotalUnits == rhs.ownedTotalUnits
+            && lhs.lookThroughExposureUnits == rhs.lookThroughExposureUnits
+            && lhs.baseCurrency == rhs.baseCurrency
+            && lhs.hasIncompleteLeaf == rhs.hasIncompleteLeaf
+            && lhs.isPartialTotal == rhs.isPartialTotal
+            && lhs.isFixtureData == rhs.isFixtureData
+            && lhs.nodes == rhs.nodes
+            && lhs.expandedIds == rhs.expandedIds
+            && lhs.selectedNodeId == rhs.selectedNodeId
+            && lhs.attribution == rhs.attribution
+    }
 
     /// Alias matching Rust `look_through_total_mark` while preserving `lookThroughExposureUnits`.
     public var lookThroughTotalMark: Int64 { lookThroughExposureUnits }
 
-    public var visibleNodes: [StrataPositionNode] {
-        nodes.filter { node in
-            guard let parentId = node.parentId else { return true }
-            var cursor: String? = parentId
-            while let pid = cursor {
-                if !expandedIds.contains(pid) { return false }
-                cursor = nodes.first(where: { $0.id == pid })?.parentId
-            }
-            return true
-        }
+    /// O(1) child existence lookup backed by precomputed `parentIds`.
+    public func hasChildren(_ id: String) -> Bool {
+        parentIds.contains(id)
     }
 
+    /// O(1) selected node lookup backed by `nodesById`.
     public var selectedNode: StrataPositionNode? {
-        nodes.first(where: { $0.id == selectedNodeId })
+        selectedNodeId.flatMap { nodesById[$0] }
+    }
+
+    private mutating func rebuildIndexes() {
+        let (byId, parents) = Self.buildNodeIndexes(nodes: nodes)
+        self.nodesById = byId
+        self.parentIds = parents
+        self.visibleNodes = Self.computeVisibleNodes(nodes: nodes, nodesById: byId, expandedIds: expandedIds)
+    }
+
+    private mutating func rebuildVisibleNodes() {
+        self.visibleNodes = Self.computeVisibleNodes(nodes: nodes, nodesById: nodesById, expandedIds: expandedIds)
+    }
+
+    private static func buildNodeIndexes(
+        nodes: [StrataPositionNode]
+    ) -> (nodesById: [String: StrataPositionNode], parentIds: Set<String>) {
+        var byId: [String: StrataPositionNode] = [:]
+        byId.reserveCapacity(nodes.count)
+        var parents: Set<String> = []
+        for node in nodes {
+            if byId[node.id] == nil {
+                byId[node.id] = node
+            }
+            if let pid = node.parentId {
+                parents.insert(pid)
+            }
+        }
+        return (byId, parents)
+    }
+
+    /// O(N) memoized tree visibility pass with defensive cycle guard (replaces O(N^2 * depth) linear parent walk).
+    public static func computeVisibleNodes(
+        nodes: [StrataPositionNode],
+        nodesById: [String: StrataPositionNode],
+        expandedIds: Set<String>
+    ) -> [StrataPositionNode] {
+        guard !nodes.isEmpty else { return [] }
+        // Maps ancestor node ID `pid` -> whether `pid` AND all of `pid`'s ancestors are expanded.
+        var ancestorsExpandedMemo: [String: Bool] = [:]
+        ancestorsExpandedMemo.reserveCapacity(nodes.count)
+        var path: [String] = []
+        var visiting: Set<String> = []
+
+        var result: [StrataPositionNode] = []
+        result.reserveCapacity(nodes.count)
+
+        for node in nodes {
+            guard let parentId = node.parentId else {
+                result.append(node)
+                continue
+            }
+            if let cached = ancestorsExpandedMemo[parentId] {
+                if cached {
+                    result.append(node)
+                }
+                continue
+            }
+            path.removeAll(keepingCapacity: true)
+            visiting.removeAll(keepingCapacity: true)
+            var cursor: String? = parentId
+            var visible = true
+            while let pid = cursor {
+                if let cached = ancestorsExpandedMemo[pid] {
+                    visible = cached
+                    break
+                }
+                if !expandedIds.contains(pid) {
+                    visible = false
+                    path.append(pid)
+                    break
+                }
+                if !visiting.insert(pid).inserted {
+                    // Defensive cycle guard: never hang on malformed cyclic parent links.
+                    visible = false
+                    break
+                }
+                path.append(pid)
+                cursor = nodesById[pid]?.parentId
+            }
+            for visitedId in path {
+                ancestorsExpandedMemo[visitedId] = visible
+            }
+            if visible {
+                result.append(node)
+            }
+        }
+        return result
     }
 }
 
@@ -1002,15 +1245,169 @@ public struct FleetSlice: Codable, Equatable, Sendable {
     public var fleetGapBps: Int64
     public var minHealthFactorBps: Int64
     public var baseCurrency: String
-    public var searchQuery: String
-    public var chainFilter: String
-    public var rows: [FleetPositionRow]
+    public var searchQuery: String {
+        didSet {
+            if searchQuery != oldValue {
+                rebuildFilteredRows()
+            }
+        }
+    }
+    public var chainFilter: String {
+        didSet {
+            if chainFilter != oldValue {
+                rebuildFilteredRows()
+            }
+        }
+    }
+    public var rows: [FleetPositionRow] {
+        didSet {
+            rebuildRowCaches()
+        }
+    }
     public var selectedRowId: String?
-    public var silencedRowIds: Set<String>
+    public var silencedRowIds: Set<String> {
+        didSet {
+            if silencedRowIds != oldValue {
+                rebuildNeedsYouRows()
+            }
+        }
+    }
     public var silencedRowExpiries: [String: UInt64]
     public var isPartialTotal: Bool
     public var isFixtureData: Bool
     public var lastObservedAtUnixMs: UInt64?
+
+    /// Memoized filtered positions recomputed strictly when `rows`, `searchQuery`, or `chainFilter` change.
+    public private(set) var filteredRows: [FleetPositionRow]
+    /// Memoized un-silenced attention queue recomputed strictly when `rows` or `silencedRowIds` change.
+    public private(set) var needsYouRows: [FleetPositionRow]
+    /// Precomputed distinct chain count across `rows` (avoids per-render `Set` allocations in Fleet header).
+    public private(set) var distinctChainCount: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case totalMarkUnits
+        case totalRealizableUnits
+        case inTransitUnits
+        case awaitingWave1Units
+        case totalDelta24hUnits
+        case fleetGapBps
+        case minHealthFactorBps
+        case baseCurrency
+        case searchQuery
+        case chainFilter
+        case rows
+        case selectedRowId
+        case silencedRowIds
+        case silencedRowExpiries
+        case isPartialTotal
+        case isFixtureData
+        case lastObservedAtUnixMs
+    }
+
+    public init(
+        totalMarkUnits: Int64,
+        totalRealizableUnits: Int64,
+        inTransitUnits: Int64,
+        awaitingWave1Units: Int64,
+        totalDelta24hUnits: Int64,
+        fleetGapBps: Int64,
+        minHealthFactorBps: Int64,
+        baseCurrency: String,
+        searchQuery: String,
+        chainFilter: String,
+        rows: [FleetPositionRow],
+        selectedRowId: String?,
+        silencedRowIds: Set<String>,
+        silencedRowExpiries: [String: UInt64],
+        isPartialTotal: Bool,
+        isFixtureData: Bool,
+        lastObservedAtUnixMs: UInt64?
+    ) {
+        self.totalMarkUnits = totalMarkUnits
+        self.totalRealizableUnits = totalRealizableUnits
+        self.inTransitUnits = inTransitUnits
+        self.awaitingWave1Units = awaitingWave1Units
+        self.totalDelta24hUnits = totalDelta24hUnits
+        self.fleetGapBps = fleetGapBps
+        self.minHealthFactorBps = minHealthFactorBps
+        self.baseCurrency = baseCurrency
+        self.searchQuery = searchQuery
+        self.chainFilter = chainFilter
+        self.rows = rows
+        self.selectedRowId = selectedRowId
+        self.silencedRowIds = silencedRowIds
+        self.silencedRowExpiries = silencedRowExpiries
+        self.isPartialTotal = isPartialTotal
+        self.isFixtureData = isFixtureData
+        self.lastObservedAtUnixMs = lastObservedAtUnixMs
+        self.filteredRows = Self.computeFilteredRows(rows: rows, searchQuery: searchQuery, chainFilter: chainFilter)
+        self.needsYouRows = Self.computeNeedsYouRows(rows: rows, silencedRowIds: silencedRowIds)
+        self.distinctChainCount = Self.computeDistinctChainCount(rows: rows)
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            totalMarkUnits: try c.decode(Int64.self, forKey: .totalMarkUnits),
+            totalRealizableUnits: try c.decode(Int64.self, forKey: .totalRealizableUnits),
+            inTransitUnits: try c.decode(Int64.self, forKey: .inTransitUnits),
+            awaitingWave1Units: try c.decode(Int64.self, forKey: .awaitingWave1Units),
+            totalDelta24hUnits: try c.decode(Int64.self, forKey: .totalDelta24hUnits),
+            fleetGapBps: try c.decode(Int64.self, forKey: .fleetGapBps),
+            minHealthFactorBps: try c.decode(Int64.self, forKey: .minHealthFactorBps),
+            baseCurrency: try c.decode(String.self, forKey: .baseCurrency),
+            searchQuery: try c.decode(String.self, forKey: .searchQuery),
+            chainFilter: try c.decode(String.self, forKey: .chainFilter),
+            rows: try c.decode([FleetPositionRow].self, forKey: .rows),
+            selectedRowId: try c.decodeIfPresent(String.self, forKey: .selectedRowId),
+            silencedRowIds: try c.decode(Set<String>.self, forKey: .silencedRowIds),
+            silencedRowExpiries: try c.decode([String: UInt64].self, forKey: .silencedRowExpiries),
+            isPartialTotal: try c.decode(Bool.self, forKey: .isPartialTotal),
+            isFixtureData: try c.decode(Bool.self, forKey: .isFixtureData),
+            lastObservedAtUnixMs: try c.decodeIfPresent(UInt64.self, forKey: .lastObservedAtUnixMs)
+        )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(totalMarkUnits, forKey: .totalMarkUnits)
+        try c.encode(totalRealizableUnits, forKey: .totalRealizableUnits)
+        try c.encode(inTransitUnits, forKey: .inTransitUnits)
+        try c.encode(awaitingWave1Units, forKey: .awaitingWave1Units)
+        try c.encode(totalDelta24hUnits, forKey: .totalDelta24hUnits)
+        try c.encode(fleetGapBps, forKey: .fleetGapBps)
+        try c.encode(minHealthFactorBps, forKey: .minHealthFactorBps)
+        try c.encode(baseCurrency, forKey: .baseCurrency)
+        try c.encode(searchQuery, forKey: .searchQuery)
+        try c.encode(chainFilter, forKey: .chainFilter)
+        try c.encode(rows, forKey: .rows)
+        try c.encodeIfPresent(selectedRowId, forKey: .selectedRowId)
+        try c.encode(silencedRowIds, forKey: .silencedRowIds)
+        try c.encode(silencedRowExpiries, forKey: .silencedRowExpiries)
+        try c.encode(isPartialTotal, forKey: .isPartialTotal)
+        try c.encode(isFixtureData, forKey: .isFixtureData)
+        try c.encodeIfPresent(lastObservedAtUnixMs, forKey: .lastObservedAtUnixMs)
+    }
+
+    public static func == (lhs: FleetSlice, rhs: FleetSlice) -> Bool {
+        lhs.totalMarkUnits == rhs.totalMarkUnits
+            && lhs.totalRealizableUnits == rhs.totalRealizableUnits
+            && lhs.inTransitUnits == rhs.inTransitUnits
+            && lhs.awaitingWave1Units == rhs.awaitingWave1Units
+            && lhs.totalDelta24hUnits == rhs.totalDelta24hUnits
+            && lhs.fleetGapBps == rhs.fleetGapBps
+            && lhs.minHealthFactorBps == rhs.minHealthFactorBps
+            && lhs.baseCurrency == rhs.baseCurrency
+            && lhs.searchQuery == rhs.searchQuery
+            && lhs.chainFilter == rhs.chainFilter
+            && lhs.rows == rhs.rows
+            && lhs.selectedRowId == rhs.selectedRowId
+            && lhs.silencedRowIds == rhs.silencedRowIds
+            && lhs.silencedRowExpiries == rhs.silencedRowExpiries
+            && lhs.isPartialTotal == rhs.isPartialTotal
+            && lhs.isFixtureData == rhs.isFixtureData
+            && lhs.lastObservedAtUnixMs == rhs.lastObservedAtUnixMs
+    }
 
     public var inTransitUsdcDisplay: String {
         GlacierNumberFormatter.formatSignedScaled(inTransitUnits, scale: 2, symbol: baseCurrency)
@@ -1024,21 +1421,57 @@ public struct FleetSlice: Codable, Equatable, Sendable {
         totalRealizableUnits + inTransitUnits + awaitingWave1Units
     }
 
-    public var filteredRows: [FleetPositionRow] {
-        rows.filter { row in
-            let chainOk = chainFilter == "All" || row.chainName.caseInsensitiveCompare(chainFilter) == .orderedSame
-            guard chainOk else { return false }
-            let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if q.isEmpty { return true }
-            return row.name.lowercased().contains(q)
-                || row.protocolName.lowercased().contains(q)
-                || row.chainName.lowercased().contains(q)
-                || row.statusLabel.lowercased().contains(q)
+    private mutating func rebuildFilteredRows() {
+        self.filteredRows = Self.computeFilteredRows(rows: rows, searchQuery: searchQuery, chainFilter: chainFilter)
+    }
+
+    private mutating func rebuildNeedsYouRows() {
+        self.needsYouRows = Self.computeNeedsYouRows(rows: rows, silencedRowIds: silencedRowIds)
+    }
+
+    private mutating func rebuildRowCaches() {
+        self.filteredRows = Self.computeFilteredRows(rows: rows, searchQuery: searchQuery, chainFilter: chainFilter)
+        self.needsYouRows = Self.computeNeedsYouRows(rows: rows, silencedRowIds: silencedRowIds)
+        self.distinctChainCount = Self.computeDistinctChainCount(rows: rows)
+    }
+
+    /// Hoists query trimming/lowercasing outside `.filter` and uses zero-allocation case-insensitive
+    /// substring matching (eliminates ~30k–90k temporary `String` allocations per 5,000-row pass).
+    public static func computeFilteredRows(
+        rows: [FleetPositionRow],
+        searchQuery: String,
+        chainFilter: String
+    ) -> [FleetPositionRow] {
+        let filterAllChains = (chainFilter == "All")
+        let normalizedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if filterAllChains && normalizedQuery.isEmpty {
+            return rows
+        }
+        return rows.filter { row in
+            if !filterAllChains && row.chainName.caseInsensitiveCompare(chainFilter) != .orderedSame {
+                return false
+            }
+            if normalizedQuery.isEmpty { return true }
+            return row.name.range(of: normalizedQuery, options: .caseInsensitive) != nil
+                || row.protocolName.range(of: normalizedQuery, options: .caseInsensitive) != nil
+                || row.chainName.range(of: normalizedQuery, options: .caseInsensitive) != nil
+                || row.statusLabel.range(of: normalizedQuery, options: .caseInsensitive) != nil
         }
     }
 
-    public var needsYouRows: [FleetPositionRow] {
+    private static func computeNeedsYouRows(
+        rows: [FleetPositionRow],
+        silencedRowIds: Set<String>
+    ) -> [FleetPositionRow] {
         rows.filter { $0.needsAttention && !silencedRowIds.contains($0.id) }
+    }
+
+    private static func computeDistinctChainCount(rows: [FleetPositionRow]) -> Int {
+        var seen: Set<String> = []
+        for row in rows {
+            seen.insert(row.chainName)
+        }
+        return seen.count
     }
 
     /// Recomputes reconciled integer totals strictly from `rows` (`P1-10`).
@@ -1123,13 +1556,139 @@ public struct HistorySlice: Codable, Equatable, Sendable {
     public var backfillCompleted: Int
     public var backfillTotal: Int
     public var backfillEtaLabel: String
-    public var points: [HistoryPoint]
+    public var points: [HistoryPoint] {
+        didSet {
+            self.pointIndexById = Self.buildPointIndex(points)
+        }
+    }
     public var pinnedPointId: String?
     public var showReconcileTab: Bool
     public var twrIndexBps: Int64
 
+    private var pointIndexById: [String: Int]
+
+    private enum CodingKeys: String, CodingKey {
+        case queryAddress
+        case completedAddress
+        case queryStatus
+        case addressValidationError
+        case isFixtureData
+        case windowLabel
+        case backfillCompleted
+        case backfillTotal
+        case backfillEtaLabel
+        case points
+        case pinnedPointId
+        case showReconcileTab
+        case twrIndexBps
+    }
+
+    public init(
+        queryAddress: String,
+        completedAddress: String?,
+        queryStatus: HistoryQueryStatus,
+        addressValidationError: String?,
+        isFixtureData: Bool,
+        windowLabel: String,
+        backfillCompleted: Int,
+        backfillTotal: Int,
+        backfillEtaLabel: String,
+        points: [HistoryPoint],
+        pinnedPointId: String?,
+        showReconcileTab: Bool,
+        twrIndexBps: Int64
+    ) {
+        self.queryAddress = queryAddress
+        self.completedAddress = completedAddress
+        self.queryStatus = queryStatus
+        self.addressValidationError = addressValidationError
+        self.isFixtureData = isFixtureData
+        self.windowLabel = windowLabel
+        self.backfillCompleted = backfillCompleted
+        self.backfillTotal = backfillTotal
+        self.backfillEtaLabel = backfillEtaLabel
+        self.points = points
+        self.pinnedPointId = pinnedPointId
+        self.showReconcileTab = showReconcileTab
+        self.twrIndexBps = twrIndexBps
+        self.pointIndexById = Self.buildPointIndex(points)
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            queryAddress: try c.decode(String.self, forKey: .queryAddress),
+            completedAddress: try c.decodeIfPresent(String.self, forKey: .completedAddress),
+            queryStatus: try c.decode(HistoryQueryStatus.self, forKey: .queryStatus),
+            addressValidationError: try c.decodeIfPresent(String.self, forKey: .addressValidationError),
+            isFixtureData: try c.decode(Bool.self, forKey: .isFixtureData),
+            windowLabel: try c.decode(String.self, forKey: .windowLabel),
+            backfillCompleted: try c.decode(Int.self, forKey: .backfillCompleted),
+            backfillTotal: try c.decode(Int.self, forKey: .backfillTotal),
+            backfillEtaLabel: try c.decode(String.self, forKey: .backfillEtaLabel),
+            points: try c.decode([HistoryPoint].self, forKey: .points),
+            pinnedPointId: try c.decodeIfPresent(String.self, forKey: .pinnedPointId),
+            showReconcileTab: try c.decode(Bool.self, forKey: .showReconcileTab),
+            twrIndexBps: try c.decode(Int64.self, forKey: .twrIndexBps)
+        )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(queryAddress, forKey: .queryAddress)
+        try c.encodeIfPresent(completedAddress, forKey: .completedAddress)
+        try c.encode(queryStatus, forKey: .queryStatus)
+        try c.encodeIfPresent(addressValidationError, forKey: .addressValidationError)
+        try c.encode(isFixtureData, forKey: .isFixtureData)
+        try c.encode(windowLabel, forKey: .windowLabel)
+        try c.encode(backfillCompleted, forKey: .backfillCompleted)
+        try c.encode(backfillTotal, forKey: .backfillTotal)
+        try c.encode(backfillEtaLabel, forKey: .backfillEtaLabel)
+        try c.encode(points, forKey: .points)
+        try c.encodeIfPresent(pinnedPointId, forKey: .pinnedPointId)
+        try c.encode(showReconcileTab, forKey: .showReconcileTab)
+        try c.encode(twrIndexBps, forKey: .twrIndexBps)
+    }
+
+    public static func == (lhs: HistorySlice, rhs: HistorySlice) -> Bool {
+        lhs.queryAddress == rhs.queryAddress
+            && lhs.completedAddress == rhs.completedAddress
+            && lhs.queryStatus == rhs.queryStatus
+            && lhs.addressValidationError == rhs.addressValidationError
+            && lhs.isFixtureData == rhs.isFixtureData
+            && lhs.windowLabel == rhs.windowLabel
+            && lhs.backfillCompleted == rhs.backfillCompleted
+            && lhs.backfillTotal == rhs.backfillTotal
+            && lhs.backfillEtaLabel == rhs.backfillEtaLabel
+            && lhs.points == rhs.points
+            && lhs.pinnedPointId == rhs.pinnedPointId
+            && lhs.showReconcileTab == rhs.showReconcileTab
+            && lhs.twrIndexBps == rhs.twrIndexBps
+    }
+
+    /// O(1) pinned checkpoint lookup backed by `pointIndexById`.
     public var pinnedPoint: HistoryPoint? {
-        points.first(where: { $0.id == pinnedPointId }) ?? points.last
+        if let id = pinnedPointId, let idx = pointIndexById[id], idx < points.count {
+            return points[idx]
+        }
+        return points.last
+    }
+
+    /// O(1) resolved pinned checkpoint identifier (explicit pin if present, else last point).
+    public var resolvedPinnedPointId: String? {
+        if let id = pinnedPointId, pointIndexById[id] != nil {
+            return id
+        }
+        return points.last?.id
+    }
+
+    private static func buildPointIndex(_ points: [HistoryPoint]) -> [String: Int] {
+        var index: [String: Int] = [:]
+        index.reserveCapacity(points.count)
+        for (idx, point) in points.enumerated() where index[point.id] == nil {
+            index[point.id] = idx
+        }
+        return index
     }
 }
 
@@ -1758,4 +2317,158 @@ public struct HpmViewModelSnapshot: Codable, Equatable, Sendable {
     public var sagas: SagaSlice
     public var handoff: SigningHandoffSlice
     public var shell: ShellSlice
+}
+
+// MARK: - Ambient Sync Content Digest (Excludes Volatile Wall-Clock Timestamps & UI Chrome)
+
+/// Equatable content digest capturing every non-volatile field that actually affects WidgetKit
+/// and watchOS ambient snapshots. Explicitly excludes `shell.nowUnixMs`, `shell.pinnedBlockAgeSecs`,
+/// UI navigation/chrome flags, and table filter/selection state so idle 1 Hz ticks and local UI
+/// interactions NEVER trigger App Group disk writes or WatchConnectivity transfers.
+public struct AmbientSyncDigest: Equatable, Sendable {
+    public struct NeedsYouDigest: Equatable, Sendable {
+        public let id: String
+        public let name: String
+        public let attentionReason: String?
+        public let statusLabel: String
+        public let statusSymbol: GlacierSymbol
+        public let exitGapBps: Int64
+        public let availability: ValuationAvailability
+    }
+
+    public struct ThreatDigest: Equatable, Sendable {
+        public let id: String
+        public let triggerKind: String
+        public let chainName: String
+        public let severity: UInt8
+        public let deltaLossBps: Int64
+        public let policyId: String
+        public let acknowledged: Bool
+        public let silenced: Bool
+        public let resolved: Bool
+    }
+
+    public struct SagaDigest: Equatable, Sendable {
+        public let id: String
+        public let compactRoute: String
+        public let bridgeProtocol: String
+        public let phase: SagaPhase
+        public let currentConfirmations: Int
+        public let targetConfirmations: Int
+        public let dstChainLabel: String
+        public let etaP50Secs: Int
+        public let checkpoints: [String]
+        public let isParked: Bool
+        public let dayRingCurrentDay: Int?
+        public let dayRingTotalDays: Int?
+    }
+
+    public let operatingMode: OperatingMode
+    public let privacyRedacted: Bool
+    public let locale: GlacierLocale
+    public let baseCurrency: String
+    public let pinnedChainLabel: String
+    public let pinnedBlock: UInt64
+    public let fleetRowCount: Int
+    public let fleetTotalRealizableUnits: Int64
+    public let fleetTotalDelta24hUnits: Int64
+    public let fleetGapBps: Int64
+    public let fleetMinHealthFactorBps: Int64
+    public let fleetIsPartialTotal: Bool
+    public let fleetLastObservedAtUnixMs: UInt64?
+    public let needsYouTop: [NeedsYouDigest]
+    public let sentinelHighestSeverity: UInt8
+    public let sentinelFeedsTop: [ChainFeedHealth]
+    public let sentinelThreatsTop: [ThreatDigest]
+    public let activeSagaCount: Int
+    public let sagasTop: [SagaDigest]
+    public let parkedSaga: SagaDigest?
+    public let liveActivityActive: Bool
+    public let activeSigningDigestTail: String?
+    public let activeSigningWalletHash: String?
+    public let activeSigningToShort: String?
+    public let activeSigningNonce: UInt64?
+    public let activeSigningWalletName: String?
+
+    public init(snapshot: HpmViewModelSnapshot) {
+        self.operatingMode = snapshot.shell.operatingMode
+        self.privacyRedacted = snapshot.shell.privacyMode.isRedacted
+        self.locale = snapshot.shell.locale
+        self.baseCurrency = snapshot.fleet.baseCurrency
+        self.pinnedChainLabel = snapshot.shell.pinnedChainLabel
+        self.pinnedBlock = snapshot.shell.pinnedBlock
+        self.fleetRowCount = snapshot.fleet.rows.count
+        self.fleetTotalRealizableUnits = snapshot.fleet.totalRealizableUnits
+        self.fleetTotalDelta24hUnits = snapshot.fleet.totalDelta24hUnits
+        self.fleetGapBps = snapshot.fleet.fleetGapBps
+        self.fleetMinHealthFactorBps = snapshot.fleet.minHealthFactorBps
+        self.fleetIsPartialTotal = snapshot.fleet.isPartialTotal
+        self.fleetLastObservedAtUnixMs = snapshot.fleet.lastObservedAtUnixMs
+        self.needsYouTop = snapshot.fleet.needsYouRows.prefix(3).map { row in
+            NeedsYouDigest(
+                id: row.id,
+                name: row.name,
+                attentionReason: row.attentionReason,
+                statusLabel: row.statusLabel,
+                statusSymbol: row.statusSymbol,
+                exitGapBps: row.exitGapBps,
+                availability: row.availability
+            )
+        }
+        self.sentinelHighestSeverity = snapshot.sentinel.highestSeverity
+        self.sentinelFeedsTop = Array(snapshot.sentinel.feeds.prefix(4))
+        self.sentinelThreatsTop = snapshot.sentinel.threats.prefix(4).map { t in
+            ThreatDigest(
+                id: t.id,
+                triggerKind: t.triggerKind,
+                chainName: t.chainName,
+                severity: t.severity,
+                deltaLossBps: t.deltaLossBps,
+                policyId: t.policyId,
+                acknowledged: t.acknowledged,
+                silenced: t.silenced,
+                resolved: t.resolved
+            )
+        }
+        self.activeSagaCount = snapshot.sagas.activeSagas.count
+        let mappedSagas: [SagaDigest] = snapshot.sagas.activeSagas.prefix(3).map { s in
+            SagaDigest(
+                id: s.id,
+                compactRoute: s.compactRoute,
+                bridgeProtocol: s.bridgeProtocol,
+                phase: s.phase,
+                currentConfirmations: s.currentConfirmations,
+                targetConfirmations: s.targetConfirmations,
+                dstChainLabel: s.dstChainLabel,
+                etaP50Secs: s.etaP50Secs,
+                checkpoints: s.checkpoints,
+                isParked: s.horizon.isParked,
+                dayRingCurrentDay: s.dayRingCurrentDay,
+                dayRingTotalDays: s.dayRingTotalDays
+            )
+        }
+        self.sagasTop = mappedSagas
+        self.parkedSaga = snapshot.sagas.activeSagas.first(where: { $0.horizon.isParked }).map { s in
+            SagaDigest(
+                id: s.id,
+                compactRoute: s.compactRoute,
+                bridgeProtocol: s.bridgeProtocol,
+                phase: s.phase,
+                currentConfirmations: s.currentConfirmations,
+                targetConfirmations: s.targetConfirmations,
+                dstChainLabel: s.dstChainLabel,
+                etaP50Secs: s.etaP50Secs,
+                checkpoints: s.checkpoints,
+                isParked: true,
+                dayRingCurrentDay: s.dayRingCurrentDay,
+                dayRingTotalDays: s.dayRingTotalDays
+            )
+        }
+        self.liveActivityActive = snapshot.handoff.liveActivityActive
+        self.activeSigningDigestTail = snapshot.handoff.liveActivityActive ? snapshot.review.approvalDigestHex6 : nil
+        self.activeSigningWalletHash = snapshot.handoff.liveActivityActive ? snapshot.review.walletVerification.watchGroupedHashOptional : nil
+        self.activeSigningToShort = snapshot.handoff.liveActivityActive ? snapshot.review.recipientDisplay : nil
+        self.activeSigningNonce = snapshot.handoff.liveActivityActive ? snapshot.review.nonce : nil
+        self.activeSigningWalletName = snapshot.handoff.liveActivityActive ? snapshot.handoff.selectedWallet.rawValue : nil
+    }
 }

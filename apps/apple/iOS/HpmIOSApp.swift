@@ -44,7 +44,7 @@ struct HpmIOSApp: App {
                 store.startLiveClockIfUnfrozen()
             }
             .onChange(of: store.shell.privacyMode) { _, mode in
-                HpmAppGroupStore.syncPrivacyRedacted(mode.isRedacted)
+                HpmAppGroupStore.syncPrivacyRedactedAsync(mode.isRedacted)
                 liveActivities.refreshPrivacy(redacted: mode.isRedacted)
             }
             .onChange(of: scenePhase) { _, newPhase in
@@ -126,7 +126,7 @@ struct HpmIOSApp: App {
                     await store.send(.pauseAutomationPolicy(policyId: policyId, positionId: posId, durationSecs: pauseTtlSecs))
                     // Wait briefly for remote confirmation or failure from `HpmApiEffectExecutor` (`P1-22`).
                     try? await Task.sleep(for: .milliseconds(350))
-                    let state = store.sentinel.pauseState(for: policyId, nowUnixMs: store.shell.nowUnixMs)
+                    let state = store.sentinel.pauseState(for: policyId, nowUnixMs: store.clockUnixMs)
                     let ack: WatchActionAck
                     switch state {
                     case let .pausedConfirmed(until):
@@ -160,7 +160,7 @@ struct HpmIOSApp: App {
         #endif
 
         store.onAmbientSync = { snapshot in
-            HpmAppGroupStore.syncPrivacyRedacted(snapshot.shell.privacyMode.isRedacted)
+            HpmAppGroupStore.syncPrivacyRedactedAsync(snapshot.shell.privacyMode.isRedacted)
 
             let isAvailable = snapshot.shell.operatingMode == .live || snapshot.shell.operatingMode == .demoLocked
             let observedMs = snapshot.fleet.lastObservedAtUnixMs ?? snapshot.shell.nowUnixMs
@@ -252,7 +252,7 @@ struct HpmIOSApp: App {
                 parkedSagaDayCurrent: parkedSaga?.dayRingCurrentDay,
                 parkedSagaDayTotal: parkedSaga?.dayRingTotalDays
             )
-            HpmAppGroupStore.writeWidgetSnapshot(widgetSnapshot)
+            HpmAppGroupStore.writeWidgetSnapshotIfChangedAsync(widgetSnapshot)
 
             let watchSummary: String = {
                 if !isAvailable { return "Open Glacier on iPhone to connect" }
@@ -309,7 +309,7 @@ struct HpmIOSApp: App {
                 activeSigningWalletName: snapshot.handoff.liveActivityActive ? snapshot.handoff.selectedWallet.rawValue : nil,
                 pauseCapabilityNonce: isAvailable ? 17 : nil
             )
-            HpmAppGroupStore.writeWatchSnapshot(watchSnapshot)
+            HpmAppGroupStore.writeWatchSnapshotIfChangedAsync(watchSnapshot)
             #if canImport(WatchConnectivity)
             IOSWatchSessionRelay.shared.pushSnapshot(watchSnapshot, urgent: sev >= 3)
             #endif
@@ -368,16 +368,48 @@ private final class WatchReplyBox: @unchecked Sendable {
 final class IOSWatchSessionRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
     static let shared = IOSWatchSessionRelay()
 
+    private let syncQueue = DispatchQueue(label: "org.hpm.glacier.watch-relay", qos: .utility)
+    private var lastPushedDigest: WatchSnapshotV1.ContentDigest?
+    private var lastUrgentCriticalSignature: (UInt8, [String])?
+
     var onReceiveActionIntent: (@Sendable (WatchActionIntent, @escaping @Sendable (WatchActionAck?) -> Void) -> Void)?
 
+    /// Diffs `WatchSnapshotV1.ContentDigest` off `@MainActor` before encoding or transmitting over
+    /// `WCSession`, and only spends watchOS's 50/day `transferCurrentComplicationUserInfo` budget
+    /// when a critical (`severity >= 3`) alert newly escalates or changes.
     func pushSnapshot(_ snapshot: WatchSnapshotV1, urgent: Bool) {
-        guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
-        guard let data = snapshot.encodedBoundedData() else { return }
-        let payload: [String: Any] = ["watch_snapshot_v1": data]
-        if urgent && WCSession.default.isComplicationEnabled && WCSession.default.remainingComplicationUserInfoTransfers > 2 {
-            WCSession.default.transferCurrentComplicationUserInfo(payload)
-        } else {
-            try? WCSession.default.updateApplicationContext(payload)
+        let digest = snapshot.contentDigest
+        let severity = snapshot.sentinelSeverity
+        let criticalAlertIds = snapshot.activeAlerts.filter { $0.severity >= 3 }.map(\.id)
+        syncQueue.async { [self] in
+            guard lastPushedDigest != digest else { return }
+            lastPushedDigest = digest
+
+            let shouldUseComplicationTransfer: Bool
+            if urgent {
+                let escalated: Bool
+                if let prev = lastUrgentCriticalSignature {
+                    escalated = (prev.0 != severity || prev.1 != criticalAlertIds)
+                } else {
+                    escalated = true
+                }
+                shouldUseComplicationTransfer = escalated
+                lastUrgentCriticalSignature = (severity, criticalAlertIds)
+            } else {
+                shouldUseComplicationTransfer = false
+                lastUrgentCriticalSignature = nil
+            }
+
+            guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+            guard let data = snapshot.encodedBoundedData() else { return }
+            let payload: [String: Any] = ["watch_snapshot_v1": data]
+            if shouldUseComplicationTransfer
+                && WCSession.default.isComplicationEnabled
+                && WCSession.default.remainingComplicationUserInfoTransfers > 2 {
+                WCSession.default.transferCurrentComplicationUserInfo(payload)
+            } else {
+                try? WCSession.default.updateApplicationContext(payload)
+            }
         }
     }
 

@@ -63,19 +63,203 @@ public struct HpmRemotePauseResult: Equatable, Sendable {
     public let errorReason: String?
 }
 
+/// Snapshot of the REST and SSE `URLSession` transport policies exposed as a `Sendable` value type
+/// for diagnostics and unit testing (avoids passing non-`Sendable` `URLSessionConfiguration` across actors).
+public struct HpmSessionTransportProfile: Equatable, Sendable {
+    public let restTimeoutForRequest: TimeInterval
+    public let restTimeoutForResource: TimeInterval
+    public let restHasUrlCache: Bool
+    public let restCachePolicyRawValue: UInt
+    public let sseTimeoutForRequest: TimeInterval
+    public let sseTimeoutForResource: TimeInterval
+    public let sseCachePolicyRawValue: UInt
+    public let analyzeRequestTimeout: TimeInterval
+
+    public init(
+        restTimeoutForRequest: TimeInterval,
+        restTimeoutForResource: TimeInterval,
+        restHasUrlCache: Bool,
+        restCachePolicyRawValue: UInt,
+        sseTimeoutForRequest: TimeInterval,
+        sseTimeoutForResource: TimeInterval,
+        sseCachePolicyRawValue: UInt,
+        analyzeRequestTimeout: TimeInterval
+    ) {
+        self.restTimeoutForRequest = restTimeoutForRequest
+        self.restTimeoutForResource = restTimeoutForResource
+        self.restHasUrlCache = restHasUrlCache
+        self.restCachePolicyRawValue = restCachePolicyRawValue
+        self.sseTimeoutForRequest = sseTimeoutForRequest
+        self.sseTimeoutForResource = sseTimeoutForResource
+        self.sseCachePolicyRawValue = sseCachePolicyRawValue
+        self.analyzeRequestTimeout = analyzeRequestTimeout
+    }
+}
+
+/// Incremental WHATWG Server-Sent Events line parser tracking `event:`, `id:`, `data:`, and `retry:`
+/// fields while preserving `lastEventId` for resumable `Last-Event-ID` reconnects.
+public struct HpmSseLineParser: Sendable {
+    public private(set) var lastEventId: String?
+    public private(set) var serverRetryMs: UInt64?
+    private var currentEvent: String = "message"
+
+    public init(initialLastEventId: String? = nil) {
+        if let initialLastEventId, !initialLastEventId.isEmpty {
+            self.lastEventId = initialLastEventId
+        } else {
+            self.lastEventId = nil
+        }
+    }
+
+    /// Processes a single SSE line and returns `(event, data)` when a `data:` payload line arrives.
+    public mutating func ingest(line: String) -> (event: String, data: String)? {
+        if line.isEmpty {
+            currentEvent = "message"
+            return nil
+        }
+        if line.hasPrefix(":") {
+            return nil
+        }
+        if line.hasPrefix("id:") {
+            let rawId = line.dropFirst(3).trimmingCharacters(in: .whitespaces)
+            if !rawId.contains("\0") {
+                lastEventId = rawId
+            }
+            return nil
+        }
+        if line.hasPrefix("event:") {
+            let name = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
+            currentEvent = name.isEmpty ? "message" : name
+            return nil
+        }
+        if line.hasPrefix("retry:") {
+            let rawMs = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
+            if let ms = UInt64(rawMs) {
+                serverRetryMs = ms
+            }
+            return nil
+        }
+        if line.hasPrefix("data:") {
+            let dataStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            let eventName = currentEvent
+            currentEvent = "message"
+            return (eventName, dataStr)
+        }
+        return nil
+    }
+}
+
+/// Thread-safe cached date formatter avoiding repeated ICU `DateFormatter` allocations per
+/// `/v1/analyze` response (Swift 6 complete concurrency safe via `NSLock`).
+private final class CachedHistoryDateFormatter: @unchecked Sendable {
+    static let shared = CachedHistoryDateFormatter()
+
+    private let lock = NSLock()
+    private let monthDayFormatter: DateFormatter
+
+    private init() {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone(secondsFromGMT: 0)
+        df.dateFormat = "MMM d"
+        self.monthDayFormatter = df
+    }
+
+    func formatMonthDay(unixSecs: UInt64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(unixSecs))
+        lock.lock()
+        defer { lock.unlock() }
+        return monthDayFormatter.string(from: date)
+    }
+}
+
 /// Real `URLSession` HTTP + SSE effect executor talking STRICTLY to the user-configured self-hosted
 /// `hpm serve` node (`apiBaseUrl`) — ZERO third-party indexer, analytics, or simulation APIs (`ADR-001` / `P0-04`).
 public actor HpmApiEffectExecutor {
+    public static let analyzeTimeoutSeconds: TimeInterval = 120
+    public static let maxSseBackoffMs: UInt64 = 30_000
+
     private let session: URLSession
+    private let sseSession: URLSession
+    public nonisolated let transportProfile: HpmSessionTransportProfile
     private var inFlightTasks: [UInt64: Task<Void, Never>] = [:]
     private var sseTask: Task<Void, Never>?
+    private var lastSseEventId: String?
 
-    public init(configuration: URLSessionConfiguration = .ephemeral) {
-        let cfg = configuration
+    public init(
+        configuration: URLSessionConfiguration? = nil,
+        sseConfiguration: URLSessionConfiguration? = nil
+    ) {
+        let restCfg = Self.makeRestSessionConfiguration(base: configuration)
+        let sseCfg = Self.makeSseSessionConfiguration(base: sseConfiguration ?? configuration)
+        self.session = URLSession(configuration: restCfg)
+        self.sseSession = URLSession(configuration: sseCfg)
+        self.transportProfile = HpmSessionTransportProfile(
+            restTimeoutForRequest: restCfg.timeoutIntervalForRequest,
+            restTimeoutForResource: restCfg.timeoutIntervalForResource,
+            restHasUrlCache: restCfg.urlCache != nil,
+            restCachePolicyRawValue: restCfg.requestCachePolicy.rawValue,
+            sseTimeoutForRequest: sseCfg.timeoutIntervalForRequest,
+            sseTimeoutForResource: sseCfg.timeoutIntervalForResource,
+            sseCachePolicyRawValue: sseCfg.requestCachePolicy.rawValue,
+            analyzeRequestTimeout: Self.analyzeTimeoutSeconds
+        )
+    }
+
+    /// REST session configuration with in-memory `URLCache` for `ETag` / `304 Not Modified`
+    /// (zero disk PII cache) and a `120s` resource ceiling accommodating `/v1/analyze`.
+    public static func makeRestSessionConfiguration(base: URLSessionConfiguration? = nil) -> URLSessionConfiguration {
+        let cfg = (base?.copy() as? URLSessionConfiguration) ?? .default
         cfg.timeoutIntervalForRequest = 20
-        cfg.timeoutIntervalForResource = 45
+        cfg.timeoutIntervalForResource = analyzeTimeoutSeconds
+        cfg.requestCachePolicy = .useProtocolCachePolicy
+        if cfg.urlCache == nil {
+            cfg.urlCache = URLCache(memoryCapacity: 16 * 1024 * 1024, diskCapacity: 0)
+        }
         cfg.waitsForConnectivity = false
-        self.session = URLSession(configuration: cfg)
+        return cfg
+    }
+
+    /// Dedicated long-lived SSE session configuration (`timeoutIntervalForResource = .infinity`,
+    /// `timeoutIntervalForRequest = .infinity`, cache disabled) so streams never die at 45s.
+    public static func makeSseSessionConfiguration(base: URLSessionConfiguration? = nil) -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.ephemeral
+        if let base {
+            cfg.protocolClasses = base.protocolClasses
+        }
+        cfg.timeoutIntervalForRequest = .infinity
+        cfg.timeoutIntervalForResource = .infinity
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        cfg.waitsForConnectivity = true
+        return cfg
+    }
+
+    /// Computes capped exponential reconnect backoff in milliseconds (`1s -> 2s -> 4s -> ... -> 30s`).
+    public static func sseReconnectDelayMs(
+        attempt: Int,
+        serverRetryMs: UInt64? = nil,
+        initialBackoffMs: UInt64 = 1_000
+    ) -> UInt64 {
+        let baseRaw = serverRetryMs ?? initialBackoffMs
+        let base = max(1, min(baseRaw, maxSseBackoffMs))
+        let shift = min(max(0, attempt), 10)
+        let multiplier = UInt64(1) << shift
+        let (product, overflow) = base.multipliedReportingOverflow(by: multiplier)
+        if overflow {
+            return maxSseBackoffMs
+        }
+        return min(maxSseBackoffMs, product)
+    }
+
+    public func currentLastSseEventId() -> String? {
+        lastSseEventId
+    }
+
+    private func recordLastSseEventId(_ id: String?) {
+        if let id, !id.isEmpty {
+            lastSseEventId = id
+        }
     }
 
     public func registerTask(_ task: Task<Void, Never>, requestSeq: UInt64) {
@@ -341,14 +525,20 @@ public actor HpmApiEffectExecutor {
             return .failure(.invalidEndpoint("Failed to construct /v1/positions URL"))
         }
 
+        // Fetch GET /v1/positions and GET /v1/sagas in parallel via `async let` (~2x latency win).
+        let sagasUrl = base.appendingPathComponent("v1/sagas")
+        async let posDataTask = performJsonGet(url: posUrl, sessionToken: sessionToken)
+        async let sagaDataTask = performJsonGetOptional(url: sagasUrl, sessionToken: sessionToken)
+
         let posData: Data
         do {
-            posData = try await performJsonGet(url: posUrl, sessionToken: sessionToken)
+            posData = try await posDataTask
         } catch let err as HpmApiError {
             return .failure(err)
         } catch {
             return .failure(.network(error.localizedDescription))
         }
+        let sagaData = await sagaDataTask
 
         guard let posJson = try? JSONSerialization.jsonObject(with: posData) as? [String: Any] else {
             return .failure(.decoding("Invalid JSON from GET /v1/positions"))
@@ -424,10 +614,8 @@ public actor HpmApiEffectExecutor {
             walkPosition(root, parentId: nil)
         }
 
-        // Also fetch GET /v1/sagas (best-effort alongside positions)
         var parsedSagas: [BridgeSagaRecord] = []
-        let sagasUrl = base.appendingPathComponent("v1/sagas")
-        if let sagaData = try? await performJsonGet(url: sagasUrl, sessionToken: sessionToken),
+        if let sagaData,
            let sagaJson = try? JSONSerialization.jsonObject(with: sagaData) as? [String: Any],
            let sagaList = sagaJson["sagas"] as? [[String: Any]] {
             parsedSagas = sagaList.map { Self.parseSagaRecord($0, nowMs: observedMs) }
@@ -477,7 +665,12 @@ public actor HpmApiEffectExecutor {
         let endpoint = base.appendingPathComponent("v1/analyze")
         let data: Data
         do {
-            data = try await performJsonPost(url: endpoint, body: body, sessionToken: sessionToken)
+            data = try await performJsonPost(
+                url: endpoint,
+                body: body,
+                sessionToken: sessionToken,
+                timeoutInterval: Self.analyzeTimeoutSeconds
+            )
         } catch let err as HpmApiError {
             return .failure(err)
         } catch {
@@ -493,8 +686,6 @@ public actor HpmApiEffectExecutor {
         let warnings = json["lot_accounting_warnings"] as? [String] ?? []
         let rawSeries = export["series"] as? [[String: Any]] ?? []
 
-        let formatter = DateFormatter()
-        formatter.dateFormat = "MMM d"
         let points: [HistoryPoint] = rawSeries.enumerated().map { idx, row in
             let tsSecs = (row["timestamp_unix_secs"] as? NSNumber)?.uint64Value ?? 0
             let markRaw = row["onchain_mark_base_raw"] as? String
@@ -504,7 +695,7 @@ public actor HpmApiEffectExecutor {
             let chainName = (row["chain"] as? String ?? chain).uppercased()
             let blockNum = (row["block_number"] as? NSNumber)?.uint64Value ?? 0
             let blockHash = HpmAddressValidator.shortenedHex(row["block_hash"] as? String ?? "")
-            let label = formatter.string(from: Date(timeIntervalSince1970: TimeInterval(tsSecs)))
+            let label = CachedHistoryDateFormatter.shared.formatMonthDay(unixSecs: tsSecs)
             return HistoryPoint(
                 id: "pt-\(idx)-\(tsSecs)",
                 timestampLabel: label,
@@ -588,51 +779,98 @@ public actor HpmApiEffectExecutor {
         }
     }
 
-    /// Opens a long-lived SSE stream to `GET /v1/events` with `Last-Event-ID` support (`ADR-001`).
+    /// Opens a long-lived SSE stream to `GET /v1/events` on the dedicated unbounded-timeout
+    /// `sseSession` with exponential-backoff reconnects and automatic `Last-Event-ID` tracking (`ADR-001`).
     public func startSseStream(
         apiBaseUrl: String,
         sessionToken: String?,
         lastEventId: String?,
+        initialBackoffMs: UInt64 = 1_000,
         onEvent: @escaping @Sendable (String, String) -> Void
     ) {
         sseTask?.cancel()
         guard let base = Self.validateBaseURL(apiBaseUrl) else { return }
+        if let lastEventId, !lastEventId.isEmpty {
+            self.lastSseEventId = lastEventId
+        }
+        let initialCursor = self.lastSseEventId
         let endpoint = base.appendingPathComponent("v1/events")
-        let capturedSession = session
-        sseTask = Task {
-            var req = URLRequest(url: endpoint)
-            req.httpMethod = "GET"
-            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            if let token = sessionToken, !token.isEmpty {
-                req.setValue(token, forHTTPHeaderField: "X-HPM-Session")
-            }
-            if let lastEventId, !lastEventId.isEmpty {
-                req.setValue(lastEventId, forHTTPHeaderField: "Last-Event-ID")
-            }
-            do {
-                let (bytes, response) = try await capturedSession.bytes(for: req)
-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                    return
+        let capturedSseSession = sseSession
+
+        sseTask = Task.detached(priority: .utility) { [weak self, capturedSseSession] in
+            var parser = HpmSseLineParser(initialLastEventId: initialCursor)
+            var consecutiveFailures = 0
+
+            while !Task.isCancelled {
+                var req = URLRequest(url: endpoint)
+                req.httpMethod = "GET"
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+                req.timeoutInterval = .infinity
+                req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+                if let token = sessionToken, !token.isEmpty {
+                    req.setValue(token, forHTTPHeaderField: "X-HPM-Session")
                 }
-                var currentEvent = "message"
-                for try await line in bytes.lines {
-                    if Task.isCancelled { break }
-                    if line.hasPrefix("event:") {
-                        currentEvent = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
-                    } else if line.hasPrefix("data:") {
-                        let dataStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                        onEvent(currentEvent, dataStr)
+                if let cursor = parser.lastEventId, !cursor.isEmpty {
+                    req.setValue(cursor, forHTTPHeaderField: "Last-Event-ID")
+                }
+
+                do {
+                    let (bytes, response) = try await capturedSseSession.bytes(for: req)
+                    guard let http = response as? HTTPURLResponse else {
+                        consecutiveFailures += 1
+                        let delayMs = Self.sseReconnectDelayMs(
+                            attempt: max(0, consecutiveFailures - 1),
+                            serverRetryMs: parser.serverRetryMs,
+                            initialBackoffMs: initialBackoffMs
+                        )
+                        try? await Task.sleep(for: .milliseconds(Int(delayMs)))
+                        continue
                     }
+
+                    if http.statusCode == 401 || http.statusCode == 403 {
+                        // Auth rejected — stop reconnecting fail-closed until user updates session token.
+                        return
+                    }
+
+                    if (200..<300).contains(http.statusCode) {
+                        consecutiveFailures = 0
+                        for try await line in bytes.lines {
+                            if Task.isCancelled { return }
+                            let previousId = parser.lastEventId
+                            let emitted = parser.ingest(line: line)
+                            if parser.lastEventId != previousId {
+                                await self?.recordLastSseEventId(parser.lastEventId)
+                            }
+                            if let (eventName, dataStr) = emitted {
+                                onEvent(eventName, dataStr)
+                            }
+                        }
+                        if Task.isCancelled { return }
+                        // Clean EOF — reconnect after backoff with latest `Last-Event-ID`.
+                        consecutiveFailures = 1
+                    } else {
+                        consecutiveFailures += 1
+                    }
+                } catch {
+                    if Task.isCancelled { return }
+                    consecutiveFailures += 1
                 }
-            } catch {
-                // Stream closed or unreachable; caller reconnects on next resync.
+
+                if Task.isCancelled { return }
+                let delayMs = Self.sseReconnectDelayMs(
+                    attempt: max(0, consecutiveFailures - 1),
+                    serverRetryMs: parser.serverRetryMs,
+                    initialBackoffMs: initialBackoffMs
+                )
+                try? await Task.sleep(for: .milliseconds(Int(delayMs)))
             }
         }
     }
 
     // MARK: - Private HTTP Helpers
 
-    private func performJsonGet(url: URL, sessionToken: String?) async throws -> Data {
+    private nonisolated func performJsonGet(url: URL, sessionToken: String?) async throws -> Data {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -650,9 +888,21 @@ public actor HpmApiEffectExecutor {
         return data
     }
 
-    private func performJsonPost(url: URL, body: [String: Any], sessionToken: String?) async throws -> Data {
+    private nonisolated func performJsonGetOptional(url: URL, sessionToken: String?) async -> Data? {
+        try? await performJsonGet(url: url, sessionToken: sessionToken)
+    }
+
+    private func performJsonPost(
+        url: URL,
+        body: [String: Any],
+        sessionToken: String?,
+        timeoutInterval: TimeInterval? = nil
+    ) async throws -> Data {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        if let timeoutInterval {
+            req.timeoutInterval = timeoutInterval
+        }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token = sessionToken, !token.isEmpty {

@@ -227,7 +227,8 @@ final class HpmGlacierKitTests: XCTestCase {
         XCTAssertTrue(initial.review.exportAuthorization.canExportUnsignedJson)
 
         let (midAck, midSnap) = await bridge.dispatch(.tick(nowUnixMs: startMs + 10_000))
-        XCTAssertGreaterThan(midAck.sliceRevs.shellRev, initial.sliceRevs.shellRev)
+        XCTAssertGreaterThan(midAck.sliceRevs.clockRev, initial.sliceRevs.clockRev)
+        XCTAssertEqual(midAck.sliceRevs.shellRev, initial.sliceRevs.shellRev)
         XCTAssertEqual(midSnap.shell.nowUnixMs, startMs + 10_000)
         XCTAssertLessThan(midSnap.review.certRemainingSecs, initial.review.certRemainingSecs)
 
@@ -606,4 +607,652 @@ final class HpmGlacierKitTests: XCTestCase {
         XCTAssertTrue(confirmedSnap.sentinel.pauseState(for: "base_clmm_shield", nowUnixMs: startMs + 1_000).isPausedConfirmed(at: startMs + 1_000))
         XCTAssertFalse(confirmedSnap.sentinel.pauseState(for: "base_clmm_shield", nowUnixMs: untilMs + 1).isPausedConfirmed(at: untilMs + 1))
     }
+
+    // MARK: - 10WH Performance & Concurrency Regression Tests (Ranks #4, #5, #9)
+
+    @MainActor
+    func testIdleTicksIsolateShellRevAndPreventRedundantAmbientSync() async {
+        // 1. Unconfigured idle store: 60 1 Hz ticks must advance `clockRev`/`clockUnixMs`
+        //    without touching `shellRev` or firing `onAmbientSync` once.
+        let idleStore = HpmCoreStore(
+            config: TestHarnessConfig(frozenClockMs: nil, fixtureMode: false),
+            journalStore: HpmSigningJournalStore(inMemoryOnly: true)
+        )
+        let idleSyncCalls = LockedBox<Int>(0)
+        idleStore.onAmbientSync = { _ in
+            idleSyncCalls.withLock { $0 += 1 }
+        }
+        let initialShellRev = idleStore.sliceRevs.shellRev
+        let initialClockRev = idleStore.sliceRevs.clockRev
+        let initialClockMs = idleStore.clockUnixMs
+
+        for step in 1...60 {
+            let tickMs = initialClockMs + UInt64(step) * 1_000
+            let ack = await idleStore.send(.tick(nowUnixMs: tickMs))
+            XCTAssertEqual(ack.sliceRevs.shellRev, initialShellRev, "Idle 1 Hz tick must never bump shellRev")
+            XCTAssertEqual(ack.sliceRevs.clockRev, initialClockRev + UInt64(step))
+        }
+        XCTAssertEqual(idleStore.clockUnixMs, initialClockMs + 60_000)
+        XCTAssertEqual(idleSyncCalls.withLock { $0 }, 0, "Idle 1 Hz ticks must never trigger ambient disk/Watch writes")
+
+        // 2. Non-ambient UI chrome mutations bump `shellRev` but keep `AmbientSyncDigest` unchanged -> 0 ambient writes.
+        _ = await idleStore.send(.toggleInspector)
+        _ = await idleStore.send(.selectRoute(.fleet))
+        _ = await idleStore.send(.setCommandPalette(true))
+        XCTAssertGreaterThan(idleStore.sliceRevs.shellRev, initialShellRev)
+        XCTAssertEqual(idleSyncCalls.withLock { $0 }, 0, "UI-only shell mutations must not trigger redundant ambient writes")
+
+        // 3. Real ambient mutation (privacy mode) changes `AmbientSyncDigest` -> exactly 1 ambient sync.
+        _ = await idleStore.send(.togglePrivacy)
+        XCTAssertEqual(idleSyncCalls.withLock { $0 }, 1)
+
+        // 4. Subsequent non-ambient toggle produces 0 additional ambient writes.
+        _ = await idleStore.send(.toggleInspector)
+        XCTAssertEqual(idleSyncCalls.withLock { $0 }, 1)
+
+        // 5. Fixture demo store: 30 ticks while TTL counts down must keep `shellRev` constant and 0 ambient syncs,
+        //    and `AmbientSyncDigest` ignores volatile wall-clock timestamps.
+        let demoStore = HpmCoreStore(
+            config: TestHarnessConfig(frozenClockMs: nil, fixtureMode: true),
+            journalStore: HpmSigningJournalStore(inMemoryOnly: true)
+        )
+        let demoSyncCalls = LockedBox<Int>(0)
+        demoStore.onAmbientSync = { _ in
+            demoSyncCalls.withLock { $0 += 1 }
+        }
+        let demoShellRev = demoStore.sliceRevs.shellRev
+        let demoStartMs = demoStore.clockUnixMs
+        let demoInitialAge = demoStore.clock.pinnedBlockAgeSecs
+        for step in 1...30 {
+            let ack = await demoStore.send(.tick(nowUnixMs: demoStartMs + UInt64(step) * 1_000))
+            XCTAssertEqual(ack.sliceRevs.shellRev, demoShellRev)
+        }
+        XCTAssertEqual(demoStore.clock.pinnedBlockAgeSecs, demoInitialAge + 30)
+        XCTAssertEqual(demoSyncCalls.withLock { $0 }, 0)
+
+        var snapA = await demoStore.bridge.initialSnapshot()
+        var snapB = snapA
+        snapB.shell.nowUnixMs &+= 55_000
+        snapB.shell.pinnedBlockAgeSecs += 55
+        XCTAssertEqual(AmbientSyncDigest(snapshot: snapA), AmbientSyncDigest(snapshot: snapB))
+        snapA.shell.privacyMode = .redacted
+        XCTAssertNotEqual(AmbientSyncDigest(snapshot: snapA), AmbientSyncDigest(snapshot: snapB))
+    }
+
+    func testStrataSliceVisibleNodesAndHasChildrenParityAnd5000NodeScale() throws {
+        func makeNode(id: String, parentId: String?, depth: Int) -> StrataPositionNode {
+            StrataPositionNode(
+                id: id,
+                name: "Node \(id)",
+                protocolName: "Pendle",
+                chainName: "Base",
+                depth: depth,
+                isLookThroughOnly: depth > 0,
+                ownedUnits: depth == 0 ? 100_000 : 0,
+                markUnits: 100_000,
+                exitGapBps: 25,
+                symbol: .succeeded,
+                composition: [],
+                parentId: parentId
+            )
+        }
+
+        func naiveVisibleNodes(nodes: [StrataPositionNode], expandedIds: Set<String>) -> [StrataPositionNode] {
+            nodes.filter { node in
+                guard let parentId = node.parentId else { return true }
+                var cursor: String? = parentId
+                while let pid = cursor {
+                    if !expandedIds.contains(pid) { return false }
+                    cursor = nodes.first(where: { $0.id == pid })?.parentId
+                }
+                return true
+            }
+        }
+
+        // 1. Parity on tricky tree: out-of-order descendants, collapsed ancestor with expanded child, orphan parentId.
+        let trickyNodes: [StrataPositionNode] = [
+            makeNode(id: "g1", parentId: "c1", depth: 2),
+            makeNode(id: "r1", parentId: nil, depth: 0),
+            makeNode(id: "c1", parentId: "r1", depth: 1),
+            makeNode(id: "r2", parentId: nil, depth: 0),
+            makeNode(id: "c2", parentId: "r2", depth: 1),
+            makeNode(id: "g2", parentId: "c2", depth: 2),
+            makeNode(id: "orphan-hidden", parentId: "missing-collapsed", depth: 1),
+            makeNode(id: "orphan-shown", parentId: "missing-expanded", depth: 1),
+        ]
+        let trickyExpanded: Set<String> = ["r1", "c1", "c2", "missing-expanded"]
+        var trickySlice = StrataSlice(
+            ownedTotalUnits: 200_000,
+            lookThroughExposureUnits: 400_000,
+            baseCurrency: "USDC",
+            hasIncompleteLeaf: false,
+            isPartialTotal: false,
+            isFixtureData: true,
+            nodes: trickyNodes,
+            expandedIds: trickyExpanded,
+            selectedNodeId: "g1",
+            attribution: []
+        )
+
+        XCTAssertEqual(trickySlice.visibleNodes, naiveVisibleNodes(nodes: trickyNodes, expandedIds: trickyExpanded))
+        XCTAssertEqual(trickySlice.selectedNode?.id, "g1")
+        for node in trickyNodes {
+            XCTAssertEqual(
+                trickySlice.hasChildren(node.id),
+                trickyNodes.contains(where: { $0.parentId == node.id })
+            )
+        }
+
+        // Expanding `r2` reveals `c2` and `g2` in exact canonical order.
+        trickySlice.expandedIds.insert("r2")
+        XCTAssertEqual(trickySlice.visibleNodes, naiveVisibleNodes(nodes: trickyNodes, expandedIds: trickySlice.expandedIds))
+
+        // Codable round-trip rebuilds `visibleNodes`, `parentIds`, and `selectedNode`.
+        let encoded = try JSONEncoder().encode(trickySlice)
+        let decoded = try JSONDecoder().decode(StrataSlice.self, from: encoded)
+        XCTAssertEqual(decoded, trickySlice)
+        XCTAssertEqual(decoded.visibleNodes, trickySlice.visibleNodes)
+        XCTAssertEqual(decoded.parentIds, trickySlice.parentIds)
+        XCTAssertEqual(decoded.selectedNode?.id, "g1")
+
+        // 2. Defensive cycle guard: cyclic parent links never hang.
+        let cyclicNodes = [
+            makeNode(id: "cyc-a", parentId: "cyc-b", depth: 1),
+            makeNode(id: "cyc-b", parentId: "cyc-a", depth: 1),
+        ]
+        let cyclicSlice = StrataSlice(
+            ownedTotalUnits: 0,
+            lookThroughExposureUnits: 0,
+            baseCurrency: "USDC",
+            hasIncompleteLeaf: false,
+            isPartialTotal: false,
+            isFixtureData: true,
+            nodes: cyclicNodes,
+            expandedIds: ["cyc-a", "cyc-b"],
+            selectedNodeId: nil,
+            attribution: []
+        )
+        XCTAssertTrue(cyclicSlice.visibleNodes.isEmpty)
+
+        // 3. 5,000-node 4-layer hierarchy (1,250 roots x depth 4 = 5,000 nodes).
+        var largeNodes: [StrataPositionNode] = []
+        largeNodes.reserveCapacity(5_000)
+        var largeExpanded: Set<String> = []
+        for rootIdx in 0..<1_250 {
+            let rId = "r-\(rootIdx)"
+            let l1Id = "l1-\(rootIdx)"
+            let l2Id = "l2-\(rootIdx)"
+            let l3Id = "l3-\(rootIdx)"
+            largeNodes.append(makeNode(id: rId, parentId: nil, depth: 0))
+            largeNodes.append(makeNode(id: l1Id, parentId: rId, depth: 1))
+            largeNodes.append(makeNode(id: l2Id, parentId: l1Id, depth: 2))
+            largeNodes.append(makeNode(id: l3Id, parentId: l2Id, depth: 3))
+            if rootIdx % 2 == 0 {
+                largeExpanded.insert(rId)
+                largeExpanded.insert(l1Id)
+                largeExpanded.insert(l2Id)
+            }
+        }
+        let largeSlice = StrataSlice(
+            ownedTotalUnits: 0,
+            lookThroughExposureUnits: 0,
+            baseCurrency: "USDC",
+            hasIncompleteLeaf: false,
+            isPartialTotal: false,
+            isFixtureData: true,
+            nodes: largeNodes,
+            expandedIds: largeExpanded,
+            selectedNodeId: "l3-1248",
+            attribution: []
+        )
+        // 625 expanded trees x 4 nodes + 625 collapsed roots x 1 node = 3,125 visible nodes.
+        XCTAssertEqual(largeSlice.visibleNodes.count, 3_125)
+        XCTAssertTrue(largeSlice.hasChildren("r-0"))
+        XCTAssertTrue(largeSlice.hasChildren("l2-1249"))
+        XCTAssertFalse(largeSlice.hasChildren("l3-1249"))
+        XCTAssertEqual(largeSlice.selectedNode?.id, "l3-1248")
+    }
+
+    func testFleetSliceFilteredRowsMemoizationAndExactParity() throws {
+        func naiveFilteredRows(rows: [FleetPositionRow], searchQuery: String, chainFilter: String) -> [FleetPositionRow] {
+            rows.filter { row in
+                let chainOk = chainFilter == "All" || row.chainName.caseInsensitiveCompare(chainFilter) == .orderedSame
+                guard chainOk else { return false }
+                let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if q.isEmpty { return true }
+                return row.name.lowercased().contains(q)
+                    || row.protocolName.lowercased().contains(q)
+                    || row.chainName.lowercased().contains(q)
+                    || row.statusLabel.lowercased().contains(q)
+            }
+        }
+
+        let chains = ["Ethereum", "Base", "Optimism", "Arbitrum"]
+        let protocols = ["Aave v3", "Aerodrome", "Morpho Blue", "Pendle v2", "Velodrome"]
+        var rows: [FleetPositionRow] = []
+        rows.reserveCapacity(5_000)
+        for i in 0..<5_000 {
+            let chain = chains[i % chains.count]
+            let proto = protocols[i % protocols.count]
+            let attention = (i % 50 == 0)
+            rows.append(FleetPositionRow(
+                id: "row-\(i)",
+                name: "\(proto) Pool #\(i)",
+                protocolName: proto,
+                chainName: chain,
+                holderShort: "0x1111…0001",
+                markUnits: Int64(100_000 + i),
+                realizableUnits: Int64(99_500 + i),
+                delta24hUnits: Int64(i % 200),
+                exitGapBps: Int64((i % 90) + 5),
+                healthFactorBps: i % 3 == 0 ? 16_200 : 0,
+                statusSymbol: attention ? .caution : .succeeded,
+                statusLabel: i % 3 == 0 ? "HF 1.62" : "Verified",
+                needsAttention: attention,
+                attentionReason: attention ? "Review threshold" : nil
+            ))
+        }
+
+        var fleet = FleetSlice(
+            totalMarkUnits: 0,
+            totalRealizableUnits: 0,
+            inTransitUnits: 0,
+            awaitingWave1Units: 0,
+            totalDelta24hUnits: 0,
+            fleetGapBps: 0,
+            minHealthFactorBps: 16_200,
+            baseCurrency: "USDC",
+            searchQuery: "",
+            chainFilter: "All",
+            rows: rows,
+            selectedRowId: nil,
+            silencedRowIds: [],
+            silencedRowExpiries: [:],
+            isPartialTotal: false,
+            isFixtureData: true,
+            lastObservedAtUnixMs: nil
+        )
+
+        XCTAssertEqual(fleet.filteredRows.count, 5_000)
+        XCTAssertEqual(fleet.distinctChainCount, 4)
+        XCTAssertEqual(fleet.needsYouRows.count, 100)
+
+        let cases: [(query: String, chain: String)] = [
+            ("  AaVe  ", "All"),
+            ("slipstream", "Base"),
+            ("aero", "base"),
+            ("HF 1.62", "Arbitrum"),
+            ("Pool #4999", "All"),
+            ("   ", "Optimism"),
+        ]
+        for testCase in cases {
+            fleet.searchQuery = testCase.query
+            fleet.chainFilter = testCase.chain
+            XCTAssertEqual(
+                fleet.filteredRows,
+                naiveFilteredRows(rows: rows, searchQuery: testCase.query, chainFilter: testCase.chain),
+                "Parity mismatch for query=\(testCase.query) chain=\(testCase.chain)"
+            )
+        }
+
+        fleet.silencedRowIds.insert("row-0")
+        XCTAssertEqual(fleet.needsYouRows.count, 99)
+
+        let encoded = try JSONEncoder().encode(fleet)
+        let decoded = try JSONDecoder().decode(FleetSlice.self, from: encoded)
+        XCTAssertEqual(decoded.filteredRows, fleet.filteredRows)
+        XCTAssertEqual(decoded.needsYouRows, fleet.needsYouRows)
+        XCTAssertEqual(decoded.distinctChainCount, 4)
+    }
+
+    func testRailMapCanvasResolveVisibleGraphParityAnd200Node400EdgeScale() {
+        let chains = ["Ethereum L1", "Base L2"]
+        var nodes: [RailMapNode] = []
+        nodes.reserveCapacity(200)
+        for i in 0..<200 {
+            let chain = chains[i % 2]
+            nodes.append(RailMapNode(
+                id: "n-\(i)",
+                title: "Step \(i)",
+                protocolName: i % 10 == 0 ? "Across v3" : "Aave v3",
+                chainId: i % 2 == 0 ? 1 : 8453,
+                chainName: chain,
+                laneIndex: i % 2,
+                columnIndex: i / 2,
+                symbol: .succeeded,
+                bundleId: i % 4 == 0 ? "B-\(i / 4)" : nil,
+                isAsyncBoundary: i % 10 == 0,
+                amountSummary: "10,000 USDC",
+                gasEstimate: "120k gas",
+                selectorHex: "0x69328dec",
+                targetContractShort: "0x8787…4134",
+                loweredCalldataPreview: "0x69328dec",
+                focusLine: i + 1
+            ))
+        }
+        var edges: [RailMapEdge] = []
+        edges.reserveCapacity(400)
+        for i in 0..<200 {
+            edges.append(RailMapEdge(
+                id: "e-next-\(i)",
+                fromNodeId: "n-\(i)",
+                toNodeId: "n-\((i + 1) % 200)",
+                assetLabel: "USDC",
+                isAsync: (i % 2) != ((i + 1) % 2)
+            ))
+            edges.append(RailMapEdge(
+                id: "e-skip-\(i)",
+                fromNodeId: "n-\(i)",
+                toNodeId: "n-\((i + 2) % 200)",
+                assetLabel: "USDC",
+                isAsync: false
+            ))
+        }
+
+        for filter in ["All", "Base L2", "Ethereum L1"] {
+            let slice = RailMapSlice(
+                layoutHash: "blake3:test200",
+                orderingMode: "ParallelPreAsync",
+                lanes: chains,
+                nodes: nodes,
+                edges: edges,
+                bundles: [],
+                selectedNodeId: "n-0",
+                chainFilter: filter,
+                isFixtureData: true
+            )
+            let graph = RailMapCanvasView.resolveVisibleGraph(for: slice)
+
+            let expectedVisible = filter == "All"
+                ? nodes
+                : nodes.filter { $0.chainName.caseInsensitiveCompare(filter) == .orderedSame }
+            let expectedIds = Set(expectedVisible.map(\.id))
+            let expectedEdges = edges.compactMap { edge -> RailMapResolvedEdge? in
+                guard expectedIds.contains(edge.fromNodeId),
+                      expectedIds.contains(edge.toNodeId),
+                      let from = expectedVisible.first(where: { $0.id == edge.fromNodeId }),
+                      let to = expectedVisible.first(where: { $0.id == edge.toNodeId }) else {
+                    return nil
+                }
+                return RailMapResolvedEdge(edge: edge, fromNode: from, toNode: to)
+            }
+
+            XCTAssertEqual(graph.visibleNodes, expectedVisible)
+            XCTAssertEqual(graph.resolvedEdges, expectedEdges)
+            XCTAssertEqual(graph.nodesById.count, expectedVisible.count)
+            XCTAssertEqual(graph.maxColumnIndex, 99)
+        }
+    }
+
+    func testHistorySlicePinnedPointO1LookupAndCodableParity() throws {
+        let points: [HistoryPoint] = (0..<2_000).map { i in
+            HistoryPoint(
+                id: "pt-\(i)",
+                timestampLabel: "Day \(i)",
+                unixMs: 1_795_000_000_000 + UInt64(i) * 86_400_000,
+                markUnits: Int64(10_000_000 + i * 1_000),
+                realizableUnits: Int64(9_950_000 + i * 1_000),
+                exitGapBps: 50,
+                blockPins: ["BASE": "#\(i)"],
+                isIncomplete: false
+            )
+        }
+        var slice = HistorySlice(
+            queryAddress: "0x1111000000000000000000000000000000000001",
+            completedAddress: "0x1111000000000000000000000000000000000001",
+            queryStatus: .loaded,
+            addressValidationError: nil,
+            isFixtureData: true,
+            windowLabel: "90d",
+            backfillCompleted: 2_000,
+            backfillTotal: 2_000,
+            backfillEtaLabel: "Complete",
+            points: points,
+            pinnedPointId: "pt-1234",
+            showReconcileTab: false,
+            twrIndexBps: 10_200
+        )
+
+        XCTAssertEqual(slice.pinnedPoint?.id, "pt-1234")
+        XCTAssertEqual(slice.resolvedPinnedPointId, "pt-1234")
+
+        slice.pinnedPointId = "non-existent"
+        XCTAssertEqual(slice.pinnedPoint?.id, "pt-1999")
+        XCTAssertEqual(slice.resolvedPinnedPointId, "pt-1999")
+
+        slice.pinnedPointId = nil
+        XCTAssertEqual(slice.pinnedPoint?.id, "pt-1999")
+
+        let encoded = try JSONEncoder().encode(slice)
+        var decoded = try JSONDecoder().decode(HistorySlice.self, from: encoded)
+        decoded.pinnedPointId = "pt-42"
+        XCTAssertEqual(decoded.pinnedPoint?.id, "pt-42")
+
+        decoded.points = []
+        XCTAssertNil(decoded.pinnedPoint)
+        XCTAssertNil(decoded.resolvedPinnedPointId)
+    }
+
+    func testApiExecutorTransportProfileSseParserBackoffAndLiveMockReconnect() async throws {
+        // 1. Verify dedicated SSE session (unbounded resource/request timeout + no cache) vs REST session (URLCache + 120s).
+        let defaultExecutor = HpmApiEffectExecutor()
+        let profile = defaultExecutor.transportProfile
+        XCTAssertTrue(profile.sseTimeoutForResource.isInfinite, "SSE resource timeout must be unbounded (.infinity)")
+        XCTAssertTrue(profile.sseTimeoutForRequest.isInfinite, "SSE request timeout must be unbounded (.infinity)")
+        XCTAssertEqual(profile.sseCachePolicyRawValue, URLRequest.CachePolicy.reloadIgnoringLocalCacheData.rawValue)
+        XCTAssertTrue(profile.restHasUrlCache, "REST session must enable URLCache for ETag / 304")
+        XCTAssertEqual(profile.restCachePolicyRawValue, URLRequest.CachePolicy.useProtocolCachePolicy.rawValue)
+        XCTAssertEqual(profile.restTimeoutForResource, 120)
+        XCTAssertEqual(profile.analyzeRequestTimeout, 120)
+
+        // 2. Verify SSE line parser (`id:`, `event:`, `data:`, `retry:`, comments, NUL id guard).
+        var parser = HpmSseLineParser()
+        XCTAssertNil(parser.ingest(line: ": heartbeat"))
+        XCTAssertNil(parser.ingest(line: "retry: 2500"))
+        XCTAssertEqual(parser.serverRetryMs, 2_500)
+        XCTAssertNil(parser.ingest(line: "id: 42"))
+        XCTAssertNil(parser.ingest(line: "event: portfolio_updated"))
+        let emitted1 = parser.ingest(line: "data: {\"seq\":42}")
+        XCTAssertEqual(emitted1?.event, "portfolio_updated")
+        XCTAssertEqual(emitted1?.data, "{\"seq\":42}")
+        XCTAssertEqual(parser.lastEventId, "42")
+        XCTAssertNil(parser.ingest(line: "id: bad\0value"))
+        XCTAssertEqual(parser.lastEventId, "42")
+        let emitted2 = parser.ingest(line: "data: {\"seq\":43}")
+        XCTAssertEqual(emitted2?.event, "message")
+
+        // 3. Verify exponential reconnect backoff with 30s cap.
+        XCTAssertEqual(HpmApiEffectExecutor.sseReconnectDelayMs(attempt: 0), 1_000)
+        XCTAssertEqual(HpmApiEffectExecutor.sseReconnectDelayMs(attempt: 1), 2_000)
+        XCTAssertEqual(HpmApiEffectExecutor.sseReconnectDelayMs(attempt: 2), 4_000)
+        XCTAssertEqual(HpmApiEffectExecutor.sseReconnectDelayMs(attempt: 3), 8_000)
+        XCTAssertEqual(HpmApiEffectExecutor.sseReconnectDelayMs(attempt: 4), 16_000)
+        XCTAssertEqual(HpmApiEffectExecutor.sseReconnectDelayMs(attempt: 5), 30_000)
+        XCTAssertEqual(HpmApiEffectExecutor.sseReconnectDelayMs(attempt: 12), 30_000)
+        XCTAssertEqual(HpmApiEffectExecutor.sseReconnectDelayMs(attempt: 1, serverRetryMs: 2_500), 5_000)
+
+        // 4. End-to-end mock URLProtocol test: SSE reconnect + Last-Event-ID + parallel portfolio + analyze 120s timeout.
+        let mockCfg = URLSessionConfiguration.ephemeral
+        mockCfg.protocolClasses = [MockHpmURLProtocol.self]
+        let mockExecutor = HpmApiEffectExecutor(configuration: mockCfg)
+        defer {
+            MockHpmURLProtocol.handlerBox.withLock { $0 = nil }
+        }
+
+        let sseLastEventHeaders = LockedBox<[String?]>([])
+        let receivedEvents = LockedBox<[(String, String)]>([])
+        let sseAttempts = LockedBox<Int>(0)
+        let analyzeTimeouts = LockedBox<[TimeInterval]>([])
+        let seenPortfolioPaths = LockedBox<Set<String>>([])
+
+        MockHpmURLProtocol.handlerBox.withLock { handler in
+            handler = { request in
+                guard let url = request.url else { throw URLError(.badURL) }
+                switch url.path {
+                case "/v1/events":
+                    let attempt = sseAttempts.withLock { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    sseLastEventHeaders.withLock { $0.append(request.value(forHTTPHeaderField: "Last-Event-ID")) }
+                    let body: String
+                    if attempt == 1 {
+                        body = "id: 42\nevent: portfolio_updated\ndata: {\"seq\":42}\n\n"
+                    } else if attempt == 2 {
+                        body = "id: 43\nevent: saga_updated\ndata: {\"seq\":43}\n\n"
+                    } else {
+                        guard let resp = HTTPURLResponse(url: url, statusCode: 403, httpVersion: "HTTP/1.1", headerFields: nil) else {
+                            throw URLError(.badServerResponse)
+                        }
+                        return (resp, Data())
+                    }
+                    guard let resp = HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Content-Type": "text/event-stream"]
+                    ) else {
+                        throw URLError(.badServerResponse)
+                    }
+                    return (resp, Data(body.utf8))
+
+                case "/v1/positions":
+                    seenPortfolioPaths.withLock { _ = $0.insert(url.path) }
+                    let json = """
+                    {"observed_unix_ms":1795789800000,"owner":"0x1111000000000000000000000000000000000001","block_refs":[{"chain":"base","number":54218400,"hash":"0x7c4e00000000000000000000000000000000b4f2"}],"positions":[]}
+                    """
+                    guard let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"]) else {
+                        throw URLError(.badServerResponse)
+                    }
+                    return (resp, Data(json.utf8))
+
+                case "/v1/sagas":
+                    seenPortfolioPaths.withLock { _ = $0.insert(url.path) }
+                    let json = """
+                    {"sagas":[{"saga_id":"0x9f3a8c00","src_chain":"eth","dst_chain":"base","protocol":"Across v3","state":"dest_fill_observed","dst_block_number":54218398,"dst_block_hash":"0x5c11000000000000000000000000000000009a02"}]}
+                    """
+                    guard let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"]) else {
+                        throw URLError(.badServerResponse)
+                    }
+                    return (resp, Data(json.utf8))
+
+                case "/v1/analyze":
+                    analyzeTimeouts.withLock { $0.append(request.timeoutInterval) }
+                    let json = """
+                    {"address":"0x1111000000000000000000000000000000000001","lot_accounting_warnings":[],"export":{"summary":{"cumulative_twr_bps":10120},"series":[{"timestamp_unix_secs":1795789800,"onchain_mark_base_raw":"50000000000","swap_realizable_base_raw":"49810000000","inefficiency_gap_bps":38,"completeness":"complete","chain":"base","block_number":54218400,"block_hash":"0x7c4e00000000000000000000000000000000b4f2"}]}}
+                    """
+                    guard let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"]) else {
+                        throw URLError(.badServerResponse)
+                    }
+                    return (resp, Data(json.utf8))
+
+                default:
+                    throw URLError(.unsupportedURL)
+                }
+            }
+        }
+
+        // Start SSE stream; attempt 1 yields id=42 then EOF -> reconnects with Last-Event-ID: 42 -> attempt 2 yields id=43.
+        await mockExecutor.startSseStream(
+            apiBaseUrl: "http://127.0.0.1:8787",
+            sessionToken: "tok_test",
+            lastEventId: nil,
+            initialBackoffMs: 15
+        ) { eventName, dataStr in
+            receivedEvents.withLock { $0.append((eventName, dataStr)) }
+        }
+
+        for _ in 0..<100 {
+            if receivedEvents.withLock({ $0.count }) >= 2 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        await mockExecutor.cancelAll()
+
+        let headers = sseLastEventHeaders.withLock { $0 }
+        let events = receivedEvents.withLock { $0 }
+        XCTAssertGreaterThanOrEqual(headers.count, 2)
+        XCTAssertNil(headers[0])
+        XCTAssertEqual(headers[1], "42", "SSE reconnect MUST forward Last-Event-ID from prior stream")
+        XCTAssertEqual(events.count, 2)
+        XCTAssertEqual(events[0].0, "portfolio_updated")
+        XCTAssertEqual(events[1].0, "saga_updated")
+        let trackedId = await mockExecutor.currentLastSseEventId()
+        XCTAssertEqual(trackedId, "43")
+
+        // Parallel refreshPortfolioSnapshot hits both /v1/positions and /v1/sagas.
+        let portfolioRes = await mockExecutor.refreshPortfolioSnapshot(
+            apiBaseUrl: "http://127.0.0.1:8787",
+            sessionToken: nil,
+            ownerAddress: "0x1111000000000000000000000000000000000001"
+        )
+        switch portfolioRes {
+        case let .success(portfolio):
+            XCTAssertEqual(portfolio.pinnedBlock, 54_218_400)
+            XCTAssertEqual(portfolio.sagas.count, 1)
+            XCTAssertEqual(portfolio.sagas.first?.id, "9f3a8c00")
+        case let .failure(err):
+            XCTFail("Unexpected portfolio failure: \(err)")
+        }
+        XCTAssertEqual(seenPortfolioPaths.withLock { $0 }, ["/v1/positions", "/v1/sagas"])
+
+        // fetchHistoryAnalytics applies 120s timeout and formats UTC month-day via cached formatter.
+        let histRes = await mockExecutor.fetchHistoryAnalytics(
+            apiBaseUrl: "http://127.0.0.1:8787",
+            sessionToken: nil,
+            address: "0x1111000000000000000000000000000000000001",
+            windowLabel: "7d"
+        )
+        switch histRes {
+        case let .success(hist):
+            XCTAssertEqual(hist.points.count, 1)
+            XCTAssertEqual(hist.points.first?.timestampLabel, "Nov 27")
+            XCTAssertEqual(hist.twrIndexBps, 10_120)
+        case let .failure(err):
+            XCTFail("Unexpected history failure: \(err)")
+        }
+        XCTAssertEqual(analyzeTimeouts.withLock { $0 }, [120])
+    }
+}
+
+private final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ initial: Value) {
+        self.value = initial
+    }
+
+    func withLock<R>(_ body: (inout Value) -> R) -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&value)
+    }
+}
+
+private final class MockHpmURLProtocol: URLProtocol {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+    static let handlerBox = LockedBox<Handler?>(nil)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handlerBox.withLock({ $0 }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }

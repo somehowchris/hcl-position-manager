@@ -352,3 +352,53 @@ public struct CollectingSignaturesView: View {
         .accessibilityLabel("Multi-sig queue: \(signedCount) of \(threshold) signatures collected at nonce \(brief.fixedNonce)")
     }
 }
+
+/// Clock-isolated leaf wrapper around `CollectingSignaturesView` so 1 Hz shelf-life countdowns
+/// never invalidate parent Review Desk or Handoff sheet views.
+public struct LiveCollectingSignaturesView: View {
+    public let store: HpmCoreStore
+    public let intent: SigningIntentRecord
+    public let brief: CoSignerBrief
+    public let canShareBrief: Bool
+    public let onCopyBrief: (String) -> Void
+    public let onReplaceAtSameNonce: () -> Void
+    public let onSimulateCoSign: (() -> Void)?
+
+    public init(
+        store: HpmCoreStore,
+        intent: SigningIntentRecord,
+        brief: CoSignerBrief,
+        canShareBrief: Bool = true,
+        onCopyBrief: @escaping (String) -> Void,
+        onReplaceAtSameNonce: @escaping () -> Void,
+        onSimulateCoSign: (() -> Void)? = nil
+    ) {
+        self.store = store
+        self.intent = intent
+        self.brief = brief
+        self.canShareBrief = canShareBrief
+        self.onCopyBrief = onCopyBrief
+        self.onReplaceAtSameNonce = onReplaceAtSameNonce
+        self.onSimulateCoSign = onSimulateCoSign
+    }
+
+    public var body: some View {
+        let nowMs = store.clockUnixMs
+        let shelfRem = intent.shelfLifeUnixMs > nowMs
+            ? Int((intent.shelfLifeUnixMs - nowMs) / 1_000)
+            : 0
+        CollectingSignaturesView(
+            signedCount: intent.signedCount,
+            threshold: intent.signatureThreshold,
+            totalOwners: max(intent.signatureThreshold, intent.signers.count),
+            shelfLifeRemainingSecs: shelfRem,
+            signers: intent.signers,
+            brief: brief,
+            canShareBrief: canShareBrief,
+            canReplace: intent.canReplace,
+            onCopyBrief: onCopyBrief,
+            onReplaceAtSameNonce: onReplaceAtSameNonce,
+            onSimulateCoSign: onSimulateCoSign
+        )
+    }
+}

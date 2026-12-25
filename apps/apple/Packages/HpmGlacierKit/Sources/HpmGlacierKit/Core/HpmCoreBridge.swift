@@ -261,7 +261,11 @@ public actor HpmCoreBridge {
     #endif
 
     public init(config: TestHarnessConfig) {
-        self.reducer = HpmStateReducer(config: config)
+        self.init(config: config, reducer: HpmStateReducer(config: config))
+    }
+
+    internal init(config: TestHarnessConfig, reducer: HpmStateReducer) {
+        self.reducer = reducer
         #if canImport(HpmAppFfi)
         self.ffiHandleBox = NativeFfiHandleAdapter.tryCreate(config: config)
         self.usesNativeFfi = (self.ffiHandleBox != nil)
@@ -647,26 +651,35 @@ public struct HpmStateReducer: Sendable {
             if snapshot.shell.operatingMode == .live || snapshot.shell.operatingMode == .demoLocked {
                 snapshot.shell.pinnedBlockAgeSecs = min(snapshot.shell.pinnedBlockAgeSecs + max(1, deltaSecs), 99_999)
             }
-            // ALWAYS bump shellRev so `HpmCoreStore` sees advancing clock (`P0-02`)!
-            snapshot.sliceRevs.shellRev &+= 1
+            // Isolate 1 Hz clock tick onto `clockRev` — NEVER bump `shellRev` on idle ticks so
+            // `store.shell` (`locale`, `privacyMode`, `operatingMode`, etc.) stays unchanged and
+            // heavy Fleet/Strata/History workbenches perform zero body diffs or ambient disk writes!
+            snapshot.sliceRevs.clockRev &+= 1
 
             // 1. Certificate TTL countdown
             if snapshot.review.hasActiveTtl && snapshot.review.certExpiresAtUnixMs > 0 {
-                if snapshot.review.certExpiresAtUnixMs > nowUnixMs {
-                    snapshot.review.certRemainingSecs = Int((snapshot.review.certExpiresAtUnixMs - nowUnixMs) / 1_000)
-                } else {
-                    snapshot.review.certRemainingSecs = 0
+                let nextRemaining = snapshot.review.certExpiresAtUnixMs > nowUnixMs
+                    ? Int((snapshot.review.certExpiresAtUnixMs - nowUnixMs) / 1_000)
+                    : 0
+                let nextBand = TtlBand.from(remainingSeconds: nextRemaining)
+                let shouldExpire = (nextRemaining == 0 && snapshot.review.blockingHazard == nil && snapshot.review.verdictKind != .expired)
+                if nextRemaining != snapshot.review.certRemainingSecs || nextBand != snapshot.review.ttlBand || shouldExpire {
+                    snapshot.review.certRemainingSecs = nextRemaining
+                    snapshot.review.ttlBand = nextBand
+                    if shouldExpire {
+                        snapshot.review.verdictKind = .expired
+                        snapshot.review.verdictHeadline = "Expired — Do not sign."
+                        snapshot.review.verdictSubtitle = "Simulation certificate expired. Re-simulate at the current block pin."
+                        snapshot.review.unsignedExecution = nil
+                        snapshot.review.unsignedPayloadJson = ""
+                    }
+                    let prevGlow = snapshot.shell.activeGlowWinner
+                    recomputeSignGateAndExport()
+                    if snapshot.shell.activeGlowWinner != prevGlow {
+                        snapshot.sliceRevs.shellRev &+= 1
+                    }
+                    snapshot.sliceRevs.reviewRev &+= 1
                 }
-                snapshot.review.ttlBand = TtlBand.from(remainingSeconds: snapshot.review.certRemainingSecs)
-                if snapshot.review.certRemainingSecs == 0 && snapshot.review.blockingHazard == nil {
-                    snapshot.review.verdictKind = .expired
-                    snapshot.review.verdictHeadline = "Expired — Do not sign."
-                    snapshot.review.verdictSubtitle = "Simulation certificate expired. Re-simulate at the current block pin."
-                    snapshot.review.unsignedExecution = nil
-                    snapshot.review.unsignedPayloadJson = ""
-                }
-                recomputeSignGateAndExport()
-                snapshot.sliceRevs.reviewRev &+= 1
             }
 
             // 2. Expire 1h Fleet row silences (`P1-08`)
@@ -712,7 +725,11 @@ public struct HpmStateReducer: Sendable {
                 active.note = "SafeTx shelf life expired — re-simulate and replace at nonce #\(active.nonce)."
                 snapshot.handoff.activeIntent = active
                 syncJournalHistory(active)
+                let prevGlow = snapshot.shell.activeGlowWinner
                 recomputeSignGateAndExport()
+                if snapshot.shell.activeGlowWinner != prevGlow {
+                    snapshot.sliceRevs.shellRev &+= 1
+                }
                 snapshot.sliceRevs.handoffRev &+= 1
                 snapshot.sliceRevs.reviewRev &+= 1
             }
@@ -961,6 +978,7 @@ public struct HpmStateReducer: Sendable {
             recomputeSignGateAndExport()
             snapshot.sliceRevs.reviewRev &+= 1
             snapshot.sliceRevs.shellRev &+= 1
+            snapshot.sliceRevs.clockRev &+= 1
 
         case let .applySimulationFailure(reason):
             snapshot.review.isSimulating = false
@@ -994,6 +1012,7 @@ public struct HpmStateReducer: Sendable {
             snapshot.sentinel.lastHeartbeatUnixMs = res.observedUnixMs
             snapshot.sentinel.pipelineHeartbeat = .healthy(lastSeenSecs: 0)
             snapshot.sliceRevs.shellRev &+= 1
+            snapshot.sliceRevs.clockRev &+= 1
             snapshot.sliceRevs.fleetRev &+= 1
             snapshot.sliceRevs.strataRev &+= 1
             snapshot.sliceRevs.sagaRev &+= 1
@@ -1845,6 +1864,7 @@ public struct HpmStateReducer: Sendable {
         snapshot.sliceRevs.sagaRev &+= 1
         snapshot.sliceRevs.handoffRev &+= 1
         snapshot.sliceRevs.shellRev &+= 1
+        snapshot.sliceRevs.clockRev &+= 1
     }
 
     private mutating func invalidateReviewCertification(reason: String) {
