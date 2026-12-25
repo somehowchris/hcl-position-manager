@@ -1117,6 +1117,27 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         )
     }
 
+    fn state_view_with_prior<'s>(
+        &'s self,
+        prior_overlay: Option<&'s CoWStateDelta>,
+    ) -> LayeredOverlayDb<'s, B> {
+        match (self.l1, self.l2, prior_overlay) {
+            (None, None, Some(prior)) => LayeredOverlayDb::with_layers(
+                self.base.as_ref(),
+                Some(prior),
+                None,
+                Some(&self.committed_delta),
+            ),
+            (Some(l1), None, Some(prior)) => LayeredOverlayDb::with_layers(
+                self.base.as_ref(),
+                Some(l1),
+                Some(prior),
+                Some(&self.committed_delta),
+            ),
+            _ => self.state_view(),
+        }
+    }
+
     /// Returns a reference to the accumulated committed [`CoWStateDelta`] of this session.
     #[must_use]
     pub const fn committed_delta(&self) -> &CoWStateDelta {
@@ -1137,6 +1158,19 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
             return;
         }
         self.committed_delta.merge(delta);
+        self.apply_delta_to_evm(delta);
+        self.bump_overlay_epoch();
+    }
+
+    /// Synchronizes the warm internal `CacheDB` with an externally held [`CoWStateDelta`]
+    /// without duplicating entries into [`Self::committed_delta`].
+    ///
+    /// Used alongside [`Self::replay_subblock_delta`] when the caller owns cumulative Layer-1
+    /// state across contiguous Flashblocks and only wants incremental per-subblock deltas.
+    pub fn sync_warm_cache_with_overlay(&mut self, delta: &CoWStateDelta) {
+        if delta.is_empty() {
+            return;
+        }
         self.apply_delta_to_evm(delta);
         self.bump_overlay_epoch();
     }
@@ -1403,7 +1437,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         opts: ReplayOptions,
     ) -> Result<ReplayTxOutcome, SimError> {
         if raw_tx.first() == Some(&DEPOSIT_TX_TYPE_ID) {
-            return self.execute_op_deposit_tx(raw_tx, sender_override, opts);
+            return self.execute_op_deposit_tx(raw_tx, sender_override, None, opts);
         }
         let envelope = EthereumTxEnvelope::<TxEip4844>::decode_2718_exact(raw_tx)
             .map_err(|err| SimError::InvalidTxEnv(format!("malformed EIP-2718 tx: {err}")))?;
@@ -1423,30 +1457,166 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         }
     }
 
-    /// Fast-path uninspected raw EIP-2718 execution streaming committed mutations directly into
-    /// [`Self::committed_delta`] without constructing a per-tx [`ReplayTxOutcome`],
+    /// Replays a subblock's transactions on this warm session and returns ONLY this subblock's
+    /// incremental [`CoWStateDelta`] while keeping the internal `CacheDB`, analyzed
+    /// `cache.contracts`, and warm pools synchronized for the next contiguous subblock.
+    ///
+    /// Pass `prior_overlay` (the cumulative delta of prior subblocks `0..k`) when this session's
+    /// `committed_delta` was already extracted so Arbitrum posting-fee checks, OP `0x7e` deposits,
+    /// and Base B20 fallback calls observe the full prior subblock state with zero cloning.
+    ///
+    /// On any error mid-subblock, atomically clears partial writes and restores the warm
+    /// `CacheDB` to `prior_overlay` while preserving `cache.contracts` and pools (`TMPO19-24`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError`] if `pre_recovered_senders` length mismatches `raw_txs`, block-start
+    /// system transitions fail, or any transaction fails decode, recovery, validation, resource
+    /// limits, or base state reads.
+    pub fn replay_subblock_delta(
+        &mut self,
+        prior_overlay: Option<&CoWStateDelta>,
+        raw_txs: &[Bytes],
+        pre_recovered_senders: Option<&[Address]>,
+        memory_limit_bytes: u64,
+        sys_ctx: Option<BlockStartSystemContext>,
+    ) -> Result<CoWStateDelta, SimError> {
+        if !self.committed_delta.is_empty() {
+            self.committed_delta.clear();
+        }
+        match self.replay_subblock_txs_into_committed(
+            prior_overlay,
+            raw_txs,
+            pre_recovered_senders,
+            memory_limit_bytes,
+            sys_ctx,
+        ) {
+            Ok(()) => Ok(core::mem::take(&mut self.committed_delta)),
+            Err(err) => {
+                self.committed_delta.clear();
+                self.invalidate_cached_reads();
+                if let Some(prior) = prior_overlay {
+                    self.apply_delta_to_evm(prior);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn replay_subblock_txs_into_committed(
+        &mut self,
+        prior_overlay: Option<&CoWStateDelta>,
+        raw_txs: &[Bytes],
+        pre_recovered_senders: Option<&[Address]>,
+        memory_limit_bytes: u64,
+        sys_ctx: Option<BlockStartSystemContext>,
+    ) -> Result<(), SimError> {
+        if let Some(senders) = pre_recovered_senders
+            && senders.len() != raw_txs.len()
+        {
+            return Err(SimError::InvalidTxEnv(format!(
+                "pre_recovered_senders length {} does not match raw_txs length {}",
+                senders.len(),
+                raw_txs.len()
+            )));
+        }
+        let effective_limit = if memory_limit_bytes == 0 {
+            self.chain_sim.memory_limit_bytes()
+        } else {
+            memory_limit_bytes
+        };
+        if let Some(ctx) = sys_ctx {
+            self.apply_block_start_system_transitions(ctx)?;
+        }
+        if raw_txs.is_empty() {
+            return Ok(());
+        }
+        let opts = ReplayOptions::fast_uninspected(effective_limit);
+
+        if let Some(senders) = pre_recovered_senders {
+            for (raw_tx, &sender) in raw_txs.iter().zip(senders.iter()) {
+                let prepared = decode_and_recover_subblock_tx(raw_tx, Some(sender))?;
+                self.execute_prepared_subblock_tx_fast_commit(prepared, prior_overlay, opts)?;
+            }
+            return Ok(());
+        }
+
+        let non_deposit_count = raw_txs
+            .iter()
+            .filter(|tx| tx.first() != Some(&DEPOSIT_TX_TYPE_ID))
+            .count();
+        if non_deposit_count < PARALLEL_RECOVER_MIN_TXS {
+            for raw_tx in raw_txs {
+                let prepared = decode_and_recover_subblock_tx(raw_tx, None)?;
+                self.execute_prepared_subblock_tx_fast_commit(prepared, prior_overlay, opts)?;
+            }
+            return Ok(());
+        }
+
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_RECOVERY_WORKERS)
+            .min(raw_txs.len());
+        if workers <= 1 {
+            for raw_tx in raw_txs {
+                let prepared = decode_and_recover_subblock_tx(raw_tx, None)?;
+                self.execute_prepared_subblock_tx_fast_commit(prepared, prior_overlay, opts)?;
+            }
+            return Ok(());
+        }
+
+        let chunk_size = raw_txs.len().div_ceil(workers);
+        let mut slots: Vec<Option<Result<PreparedSubblockTx<'_>, SimError>>> =
+            (0..raw_txs.len()).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let mut tx_chunks = raw_txs.chunks(chunk_size);
+            let mut slot_chunks = slots.chunks_mut(chunk_size);
+            let first_pair = tx_chunks.next().zip(slot_chunks.next());
+            for (tx_chunk, slot_chunk) in tx_chunks.zip(slot_chunks) {
+                scope.spawn(move || {
+                    for (raw_tx, out_slot) in tx_chunk.iter().zip(slot_chunk.iter_mut()) {
+                        *out_slot = Some(decode_and_recover_subblock_tx(raw_tx, None));
+                    }
+                });
+            }
+            if let Some((tx_chunk, slot_chunk)) = first_pair {
+                for (raw_tx, out_slot) in tx_chunk.iter().zip(slot_chunk.iter_mut()) {
+                    *out_slot = Some(decode_and_recover_subblock_tx(raw_tx, None));
+                }
+            }
+        });
+
+        for prepared_res in slots.into_iter().flatten() {
+            let prepared = prepared_res?;
+            self.execute_prepared_subblock_tx_fast_commit(prepared, prior_overlay, opts)?;
+        }
+        Ok(())
+    }
+
+    /// Fast-path uninspected prepared transaction execution streaming committed mutations directly
+    /// into [`Self::committed_delta`] without constructing a per-tx [`ReplayTxOutcome`],
     /// `diff_summary`, or intermediate [`CoWStateDelta`].
     #[expect(
         clippy::too_many_lines,
         reason = "fast-path direct commit across Ethereum, Arbitrum Nitro, OP/Base, and Base B20 fallback"
     )]
-    fn execute_raw_eip2718_fast_commit(
+    fn execute_prepared_subblock_tx_fast_commit(
         &mut self,
-        raw_tx: &Bytes,
+        prepared: PreparedSubblockTx<'_>,
+        prior_overlay: Option<&CoWStateDelta>,
         opts: ReplayOptions,
     ) -> Result<(), SimError> {
-        let raw_slice = raw_tx.as_ref();
-        if raw_slice.first() == Some(&DEPOSIT_TX_TYPE_ID) {
-            let _ = self.execute_op_deposit_tx(raw_slice, None, opts)?;
-            return Ok(());
-        }
-        let envelope = EthereumTxEnvelope::<TxEip4844>::decode_2718_exact(raw_slice)
-            .map_err(|err| SimError::InvalidTxEnv(format!("malformed EIP-2718 tx: {err}")))?;
-        let sender = envelope.recover_signer().map_err(|err| {
-            SimError::InvalidTxEnv(format!("failed to recover EIP-2718 tx signer: {err}"))
-        })?;
-        let evm2_tx = Evm2TxEnvelope::from(envelope);
-        let recovered = Recovered::new_unchecked(evm2_tx, sender);
+        let (recovered, raw_tx) = match prepared {
+            PreparedSubblockTx::Deposit {
+                raw_slice,
+                sender_override,
+            } => {
+                let _ =
+                    self.execute_op_deposit_tx(raw_slice, sender_override, prior_overlay, opts)?;
+                return Ok(());
+            }
+            PreparedSubblockTx::Eip2718 { recovered, raw_tx } => (recovered, raw_tx),
+        };
 
         if matches!(
             self.chain_sim,
@@ -1465,8 +1635,13 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
             && let TxKind::Call(to) = recovered.inner().kind()
             && is_base_native_precompile_address(base_ctx.upgrade, to)
         {
-            let _ =
-                self.run_base_b20_fallback(recovered, Some(Bytes::clone(raw_tx)), None, opts)?;
+            let _ = self.run_base_b20_fallback(
+                recovered,
+                Some(Bytes::clone(raw_tx)),
+                None,
+                prior_overlay,
+                opts,
+            )?;
             return Ok(());
         }
 
@@ -1474,7 +1649,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
             tx: active_tx,
             posting_fee: _,
             saved_sender: nitro_saved_sender,
-        } = self.prepare_arbitrum_tx(recovered, Some(raw_tx))?;
+        } = self.prepare_arbitrum_tx(recovered, Some(raw_tx), prior_overlay)?;
 
         self.clear_last_db_error();
         let mut mem_insp = MemoryLimitOogInspector::default();
@@ -1570,6 +1745,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                     *fallback_tx,
                     Some(Bytes::clone(raw_tx)),
                     fastlz_size,
+                    prior_overlay,
                     opts,
                 )?;
                 Ok(())
@@ -1864,7 +2040,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                 || placeholder_envelope_for_evm2_tx(&tx, base_ctx.header.chain.chain_id().0),
                 Bytes::clone,
             );
-            return self.run_base_b20_fallback(tx, Some(raw_owned), None, opts);
+            return self.run_base_b20_fallback(tx, Some(raw_owned), None, None, opts);
         }
 
         let b20_detection = self.base_b20_detection();
@@ -1872,7 +2048,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
             tx: active_tx,
             posting_fee: nitro_posting_fee,
             saved_sender: nitro_saved_sender,
-        } = self.prepare_arbitrum_tx(tx, raw_eip2718)?;
+        } = self.prepare_arbitrum_tx(tx, raw_eip2718, None)?;
 
         let collect_al = matches!(opts.access_list, AccessListMode::Enabled);
         let auth_exclusions = if collect_al {
@@ -1957,7 +2133,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
             }
             Ok(NativeRunOutcome::B20FallbackRequired) => {
                 let (fallback_tx, fallback_raw, fastlz_size) = fallback_tx_raw_and_flz;
-                self.run_base_b20_fallback(fallback_tx, fallback_raw, fastlz_size, opts)
+                self.run_base_b20_fallback(fallback_tx, fallback_raw, fastlz_size, None, opts)
             }
             Ok(NativeRunOutcome::ResourceBudgetExceeded) => Err(SimError::ResourceBudgetExceeded),
             Err(handler_err) => Err(SimError::from_evm2_handler_error(
@@ -1971,6 +2147,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         &mut self,
         tx: Recovered<Evm2TxEnvelope>,
         raw_eip2718: Option<&Bytes>,
+        prior_overlay: Option<&CoWStateDelta>,
     ) -> Result<PreparedArbitrumTx, SimError> {
         let ChainSimulator::ArbitrumOne(ref nitro) = self.chain_sim else {
             return Ok(PreparedArbitrumTx {
@@ -1995,7 +2172,9 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
                 SimError::InvalidTxEnv("Nitro posting gas exceeds the transaction limit".to_owned())
             })?;
         let caller = tx.signer();
-        let current_sender = self.state_view().basic_account(caller)?;
+        let current_sender = self
+            .state_view_with_prior(prior_overlay)
+            .basic_account(caller)?;
         let current_balance = current_sender.as_ref().map_or(U256::ZERO, |a| a.balance);
         let post_balance = current_balance.checked_sub(posting_fee).ok_or_else(|| {
             SimError::InvalidTxEnv("sender cannot pay the Nitro posting fee".to_owned())
@@ -2026,6 +2205,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         &mut self,
         raw_tx: &[u8],
         sender_override: Option<Address>,
+        prior_overlay: Option<&CoWStateDelta>,
         opts: ReplayOptions,
     ) -> Result<ReplayTxOutcome, SimError> {
         let ctx = match &self.chain_sim {
@@ -2048,7 +2228,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         let raw_owned = Bytes::copy_from_slice(raw_tx);
         let b20_outcome = execute_base_deposit_tx(
             ctx,
-            &self.state_view(),
+            &self.state_view_with_prior(prior_overlay),
             &deposit,
             caller,
             raw_owned,
@@ -2237,6 +2417,7 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
         tx: Recovered<Evm2TxEnvelope>,
         raw_eip2718: Option<Bytes>,
         fastlz_size: Option<u32>,
+        prior_overlay: Option<&CoWStateDelta>,
         opts: ReplayOptions,
     ) -> Result<ReplayTxOutcome, SimError> {
         let ChainSimulator::BaseMainnet(ref ctx) = self.chain_sim else {
@@ -2255,7 +2436,8 @@ impl<'a, B: SimStateRead> Evm2ReplaySession<'a, B> {
             opts.max_call_frames,
             opts.memory_limit_bytes,
         )?;
-        let b20_outcome = execute_base_b20_fallback_tx(ctx, &self.state_view(), req)?;
+        let b20_outcome =
+            execute_base_b20_fallback_tx(ctx, &self.state_view_with_prior(prior_overlay), req)?;
         let outcome = convert_b20_outcome(b20_outcome, opts);
         if matches!(opts.commit_mode, ReplayCommitMode::Commit) {
             self.committed_delta.merge(&outcome.state_delta);
@@ -2340,13 +2522,61 @@ pub struct BlockStartSystemContext {
     pub parent_block_hash: Option<B256>,
 }
 
+/// Minimum number of non-deposit transactions required to fan out pure-Rust `k256` ECDSA
+/// signer recovery across `std::thread::scope` workers.
+const PARALLEL_RECOVER_MIN_TXS: usize = 4;
+
+/// Maximum worker threads spawned for parallel batch `k256` signer recovery.
+const MAX_RECOVERY_WORKERS: usize = 16;
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Eip2718 is the dominant hot-path variant (>99% of subblock txs) and avoids per-tx Box allocation"
+)]
+enum PreparedSubblockTx<'a> {
+    Deposit {
+        raw_slice: &'a [u8],
+        sender_override: Option<Address>,
+    },
+    Eip2718 {
+        recovered: Recovered<Evm2TxEnvelope>,
+        raw_tx: &'a Bytes,
+    },
+}
+
+fn decode_and_recover_subblock_tx(
+    raw_tx: &Bytes,
+    sender_override: Option<Address>,
+) -> Result<PreparedSubblockTx<'_>, SimError> {
+    let raw_slice = raw_tx.as_ref();
+    if raw_slice.first() == Some(&DEPOSIT_TX_TYPE_ID) {
+        return Ok(PreparedSubblockTx::Deposit {
+            raw_slice,
+            sender_override,
+        });
+    }
+    let envelope = EthereumTxEnvelope::<TxEip4844>::decode_2718_exact(raw_slice)
+        .map_err(|err| SimError::InvalidTxEnv(format!("malformed EIP-2718 tx: {err}")))?;
+    let sender = match sender_override {
+        Some(addr) => addr,
+        None => envelope.recover_signer().map_err(|err| {
+            SimError::InvalidTxEnv(format!("failed to recover EIP-2718 tx signer: {err}"))
+        })?,
+    };
+    let evm2_tx = Evm2TxEnvelope::from(envelope);
+    Ok(PreparedSubblockTx::Eip2718 {
+        recovered: Recovered::new_unchecked(evm2_tx, sender),
+        raw_tx,
+    })
+}
+
 /// Fast-path sequential overlay derivation over raw EIP-2718 transactions (`SPEC-14` / `SPEC-15`,
 /// OP 200ms Flashblocks Layer-1 derivation).
 ///
 /// Applies block-start system transitions (`EIP-2935`, `EIP-4788`, and OP Stack / Base fork
 /// transitions including Denim `BaseTime`) before replaying `raw_txs` through a single warm
-/// uninspected [`Evm2ReplaySession`] with `LOG_COLLECTION` disabled and returns the accumulated
-/// [`CoWStateDelta`] (including system writes) with zero cloning.
+/// uninspected [`Evm2ReplaySession`] with `LOG_COLLECTION` disabled and parallelized `k256` signer
+/// recovery (`>= 4` transactions), returning the accumulated [`CoWStateDelta`] with zero cloning.
 ///
 /// # Errors
 ///
@@ -2381,6 +2611,35 @@ pub fn derive_subblock_overlay_with_system_context<B: SimStateRead>(
     memory_limit_bytes: u64,
     sys_ctx: BlockStartSystemContext,
 ) -> Result<CoWStateDelta, SimError> {
+    derive_subblock_overlay_with_senders(
+        chain_sim,
+        base,
+        raw_txs,
+        None,
+        memory_limit_bytes,
+        sys_ctx,
+    )
+}
+
+/// Derives a subblock [`CoWStateDelta`] with optional pre-recovered sender addresses.
+///
+/// When `pre_recovered_senders` is `Some`, skips `k256` ECDSA recovery for upstream-verified
+/// senders. When `None`, batches `k256` signer recovery in parallel across `std::thread::scope`
+/// workers whenever 4 or more non-deposit transactions are present.
+///
+/// # Errors
+///
+/// Returns [`SimError`] if `pre_recovered_senders` length mismatches `raw_txs`, block-start
+/// system transitions fail, or any transaction fails decoding, recovery, validation, resource
+/// limits, or base state reads.
+pub fn derive_subblock_overlay_with_senders<B: SimStateRead>(
+    chain_sim: &ChainSimulator,
+    base: &B,
+    raw_txs: &[Bytes],
+    pre_recovered_senders: Option<&[Address]>,
+    memory_limit_bytes: u64,
+    sys_ctx: BlockStartSystemContext,
+) -> Result<CoWStateDelta, SimError> {
     let effective_limit = if memory_limit_bytes == 0 {
         chain_sim.memory_limit_bytes()
     } else {
@@ -2388,12 +2647,47 @@ pub fn derive_subblock_overlay_with_system_context<B: SimStateRead>(
     };
     let sim = chain_sim.share().with_memory_limit_bytes(effective_limit);
     let mut session = Evm2ReplaySession::new(sim, base);
-    session.apply_block_start_system_transitions(sys_ctx)?;
-    let opts = ReplayOptions::fast_uninspected(effective_limit);
-    for raw_tx in raw_txs {
-        session.execute_raw_eip2718_fast_commit(raw_tx, opts)?;
-    }
+    derive_subblock_overlay_with_session(
+        &mut session,
+        raw_txs,
+        pre_recovered_senders,
+        effective_limit,
+        Some(sys_ctx),
+    )?;
     Ok(session.into_delta())
+}
+
+/// Appends a subblock's raw EIP-2718 / OP deposit transactions onto a warm [`Evm2ReplaySession`].
+///
+/// Preserves `InterpreterPool`, `StoragePool`, `CacheDB`, and analyzed `cache.contracts` across
+/// contiguous 200ms Flashblocks (`SPEC-14` / `SPEC-15`). Pass `sys_ctx = Some(...)` on Flashblock
+/// 0 to run block-start system transitions (`EIP-2935`, `EIP-4788`, OP/Base fork transitions) and
+/// `sys_ctx = None` on subsequent contiguous subblocks `1..10`. Pass
+/// `pre_recovered_senders = Some(senders)` to skip `k256` ECDSA signer recovery, or `None` to
+/// automatically parallelize `k256` recovery across `std::thread::scope` when `>= 4` non-deposit
+/// transactions are present.
+///
+/// Mutations accumulate directly into [`Evm2ReplaySession::committed_delta`].
+///
+/// # Errors
+///
+/// Returns [`SimError`] if `pre_recovered_senders` length mismatches `raw_txs`, block-start
+/// system transitions fail, or any transaction fails decoding, recovery, validation, resource
+/// limits, or base state reads.
+pub fn derive_subblock_overlay_with_session<B: SimStateRead>(
+    session: &mut Evm2ReplaySession<'_, B>,
+    raw_txs: &[Bytes],
+    pre_recovered_senders: Option<&[Address]>,
+    memory_limit_bytes: u64,
+    sys_ctx: Option<BlockStartSystemContext>,
+) -> Result<(), SimError> {
+    session.replay_subblock_txs_into_committed(
+        None,
+        raw_txs,
+        pre_recovered_senders,
+        memory_limit_bytes,
+        sys_ctx,
+    )
 }
 
 /// Zero-step-overhead `evm2` inspector capturing nested `InstrStop::MemoryLimitOOG` halts even
@@ -4223,6 +4517,184 @@ mod tests {
         assert!(
             overlay.accounts.contains_key(&base_time_impl_addr),
             "overlay must include installed BaseTime implementation account"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "regression test verifies parallel ECDSA recovery, pre-recovered senders, warm session reuse, error precedence, and atomic rollback"
+    )]
+    fn derive_subblock_overlay_warm_session_parallel_recovery_and_rollback_match_bit_for_bit() {
+        let hdr = base_denim_header();
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        snap.insert_empty_account(COINBASE);
+        snap.insert_contract(CONTRACT, &counter_contract_bytecode(), U256::ZERO, 1);
+        snap.insert_storage(CONTRACT, U256::ZERO, U256::ZERO);
+
+        let r_gx = U256::from_be_bytes(
+            b256!("0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").0,
+        );
+        let mut all_txs = Vec::with_capacity(12);
+        let mut all_senders = Vec::with_capacity(12);
+        for idx in 0u64..12 {
+            let inner_tx = TxEip1559 {
+                chain_id: Chain::Base.chain_id().0,
+                nonce: 0,
+                gas_limit: 200_000,
+                max_fee_per_gas: 100,
+                max_priority_fee_per_gas: 1,
+                to: TxKind::Call(CONTRACT),
+                value: U256::ZERO,
+                access_list: AccessList::default(),
+                input: Bytes::from(U256::from(idx + 1).to_be_bytes::<32>()),
+            };
+            let sig = Signature::new(r_gx, U256::from(idx + 1), false);
+            let raw = Bytes::from(inner_tx.into_signed(sig).encoded_2718());
+            let env = EthereumTxEnvelope::<TxEip4844>::decode_2718_exact(raw.as_ref())
+                .expect("valid signed tx");
+            let sender = env.recover_signer().expect("recoverable signer");
+            snap.insert_eoa(sender, U256::from(10_000_000_000_000_000_000u128), 0);
+            all_txs.push(raw);
+            all_senders.push(sender);
+        }
+
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+        let sim = ChainSimulator::for_header(
+            hdr,
+            SimulationBlockMode::HistoricalReplay,
+            COINBASE,
+            BaseL1FeeConfig::explicit(BaseL1BlockInfo::zero(hdr.block_number)),
+        )
+        .expect("base denim sim")
+        .with_prevrandao(hdr.prevrandao.expect("prevrandao"));
+
+        // 1. Standalone parallel ECDSA recovery (12 txs >= 4).
+        let delta_parallel = derive_subblock_overlay_with_system_context(
+            &sim,
+            &db,
+            &all_txs,
+            DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            BlockStartSystemContext::default(),
+        )
+        .expect("parallel recovery overlay");
+
+        // 2. Standalone pre-recovered senders.
+        let delta_pre = derive_subblock_overlay_with_senders(
+            &sim,
+            &db,
+            &all_txs,
+            Some(&all_senders),
+            DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            BlockStartSystemContext::default(),
+        )
+        .expect("pre-recovered senders overlay");
+
+        // 3. Warm session across 2 Flashblocks (6 + 6) with pre-recovered senders.
+        let (txs_fb0, txs_fb1) = all_txs.split_at(6);
+        let (senders_fb0, senders_fb1) = all_senders.split_at(6);
+        let mut warm_session = Evm2ReplaySession::new(sim.share(), &db);
+        derive_subblock_overlay_with_session(
+            &mut warm_session,
+            txs_fb0,
+            Some(senders_fb0),
+            DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            Some(BlockStartSystemContext::default()),
+        )
+        .expect("flashblock 0");
+        derive_subblock_overlay_with_session(
+            &mut warm_session,
+            txs_fb1,
+            Some(senders_fb1),
+            DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            None,
+        )
+        .expect("flashblock 1");
+        let delta_warm = warm_session.into_delta();
+
+        // Counter contract writes the last calldata value (12), and every sender nonce == 1.
+        for delta in [&delta_parallel, &delta_pre, &delta_warm] {
+            let view = LayeredOverlayDb::with_active(&db, delta);
+            assert_eq!(
+                view.storage_at(CONTRACT, U256::ZERO).expect("slot 0"),
+                U256::from(12u64)
+            );
+            for &sender in &all_senders {
+                assert_eq!(
+                    view.basic_account(sender)
+                        .expect("sender read")
+                        .expect("sender exists")
+                        .nonce,
+                    1
+                );
+            }
+        }
+        assert_eq!(delta_parallel.accounts, delta_pre.accounts);
+        assert_eq!(delta_parallel.storage, delta_pre.storage);
+        assert_eq!(delta_parallel.accounts, delta_warm.accounts);
+        assert_eq!(delta_parallel.storage, delta_warm.storage);
+
+        // 4. Mismatched pre_recovered_senders length fails closed with InvalidTxEnv.
+        let (short_senders, _) = senders_fb0.split_at(5);
+        let mut err_session = Evm2ReplaySession::new(sim.share(), &db);
+        let len_err = derive_subblock_overlay_with_session(
+            &mut err_session,
+            txs_fb0,
+            Some(short_senders),
+            DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            None,
+        )
+        .expect_err("mismatched senders slice must fail closed");
+        assert!(matches!(len_err, SimError::InvalidTxEnv(_)));
+
+        // 5. Atomic rollback on replay_subblock_delta error mid-subblock:
+        // Flashblock 0 succeeds (writes slot 0 = 1), Flashblock 1 has valid tx 1 then malformed tx 2.
+        let (tx0_slice, rest_txs) = all_txs.split_at(1);
+        let (sender0_slice, rest_senders) = all_senders.split_at(1);
+        let (tx1_slice, _) = rest_txs.split_at(1);
+        let (sender1_slice, _) = rest_senders.split_at(1);
+        let tx1_bytes = tx1_slice.first().expect("tx1");
+
+        let mut inc_session = Evm2ReplaySession::new(sim.share(), &db);
+        let fb0 = inc_session
+            .replay_subblock_delta(
+                None,
+                tx0_slice,
+                Some(sender0_slice),
+                DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+                Some(BlockStartSystemContext::default()),
+            )
+            .expect("fb0 succeeds");
+        let bad_subblock = vec![Bytes::clone(tx1_bytes), Bytes::from_static(&[0x02, 0xff])];
+        let fail_err = inc_session
+            .replay_subblock_delta(
+                Some(&fb0),
+                &bad_subblock,
+                None,
+                DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+                None,
+            )
+            .expect_err("malformed second tx must fail subblock");
+        assert!(matches!(fail_err, SimError::InvalidTxEnv(_)));
+
+        // Warm session CacheDB must NOT have leaked tx 1's mutation (nonce 1 / slot 0 = 2);
+        // replaying tx 1 cleanly afterwards must succeed with nonce 0!
+        let fb1_retry = inc_session
+            .replay_subblock_delta(
+                Some(&fb0),
+                tx1_slice,
+                Some(sender1_slice),
+                DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+                None,
+            )
+            .expect("retry after atomic rollback succeeds cleanly");
+        assert_eq!(
+            fb1_retry
+                .storage
+                .get(&CONTRACT)
+                .and_then(|s| s.slots.get(&U256::ZERO))
+                .copied(),
+            Some(U256::from(2u64))
         );
     }
 

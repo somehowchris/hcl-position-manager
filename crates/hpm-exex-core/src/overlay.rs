@@ -12,17 +12,18 @@
 //! - **`TMPO19-29`:** Account headers returned from [`SimStateRead::basic_account`] strip inline
 //!   `code` to `None`; runtime bytecode is always loaded through [`SimStateRead::code_by_hash`].
 
+use core::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
 use hpm_domain::{BlockRef, Chain, DiagCode};
 use hpm_sim::{
-    ChainSimulator, CoWStateDelta, ErpcForkDb, Evm2ReplaySession, LayeredOverlayDb,
-    OfflineWitnessDb, ReplayCommitMode, ReplayOptions, ReplayTxOutcome, SimAccountInfo,
-    SimBytecode, SimError, SimStateRead, derive_subblock_overlay,
+    BlockStartSystemContext, ChainSimulator, CoWStateDelta, ErpcForkDb, Evm2ReplaySession,
+    LayeredOverlayDb, OfflineWitnessDb, ReplayCommitMode, ReplayOptions, ReplayTxOutcome,
+    SimAccountInfo, SimBytecode, SimError, SimStateRead,
 };
 use parking_lot::{Mutex, RwLock};
 
@@ -732,6 +733,100 @@ pub enum PreconfApplyOutcome {
     },
 }
 
+static NEXT_OVERLAY_STACK_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Non-owning [`SimStateRead`] adapter backed by `Weak<CanonicalStateReader>` so thread-local warm
+/// [`Evm2ReplaySession`] instances never keep canonical channel senders (`MdbxSnapshotHandle` /
+/// `NitroStateHandle`) alive after the owning [`StateOverlayStack`] is dropped on any thread.
+struct WeakCanonicalStateReader {
+    inner: Weak<CanonicalStateReader>,
+    chain: Chain,
+    block_hash: B256,
+}
+
+impl WeakCanonicalStateReader {
+    fn upgraded(&self) -> Result<Arc<CanonicalStateReader>, SimError> {
+        self.inner
+            .upgrade()
+            .ok_or_else(|| SimError::RpcUnavailable {
+                chain: self.chain,
+                block_hash: self.block_hash,
+                reason: "canonical state reader anchor dropped".to_owned(),
+            })
+    }
+}
+
+impl SimStateRead for WeakCanonicalStateReader {
+    #[inline]
+    fn basic_account(&self, address: Address) -> Result<Option<SimAccountInfo>, SimError> {
+        self.upgraded()?.basic_account(address)
+    }
+
+    #[inline]
+    fn code_by_hash(&self, code_hash: B256) -> Result<SimBytecode, SimError> {
+        self.upgraded()?.code_by_hash(code_hash)
+    }
+
+    #[inline]
+    fn storage_at(&self, address: Address, slot: U256) -> Result<U256, SimError> {
+        self.upgraded()?.storage_at(address, slot)
+    }
+
+    #[inline]
+    fn block_hash(&self, number: u64) -> Result<B256, SimError> {
+        self.upgraded()?.block_hash(number)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeltaFingerprint {
+    accounts: usize,
+    storage: usize,
+    contracts: usize,
+    block_hashes: usize,
+    storage_writes: usize,
+}
+
+impl DeltaFingerprint {
+    #[inline]
+    fn of(delta: &CoWStateDelta) -> Self {
+        Self {
+            accounts: delta.accounts.len(),
+            storage: delta.storage.len(),
+            contracts: delta.contracts.len(),
+            block_hashes: delta.block_hashes.len(),
+            storage_writes: delta.storage_write_count(),
+        }
+    }
+}
+
+struct WarmPreconfSession {
+    stack_id: u64,
+    anchor: Weak<CanonicalStateReader>,
+    canonical_block_hash: B256,
+    reorg_epoch: u64,
+    preconf_gen: u64,
+    payload_id: Option<B256>,
+    preconf_fp: Option<DeltaFingerprint>,
+    session: Evm2ReplaySession<'static, WeakCanonicalStateReader>,
+}
+
+struct WarmPendingSession {
+    stack_id: u64,
+    anchor: Weak<CanonicalStateReader>,
+    canonical_block_hash: B256,
+    reorg_epoch: u64,
+    pending_gen: u64,
+    preconf_fp: Option<DeltaFingerprint>,
+    mempool_fp: Option<DeltaFingerprint>,
+    session: Evm2ReplaySession<'static, WeakCanonicalStateReader>,
+}
+
+thread_local! {
+    static WARM_PRECONF_SESSION: RefCell<Option<WarmPreconfSession>> = const { RefCell::new(None) };
+    static WARM_PENDING_SESSION: RefCell<Option<WarmPendingSession>> = const { RefCell::new(None) };
+}
+
 /// Shared 3-layer Copy-on-Write state overlay stack (`SPEC-14 §2.2 & §5.2`, `SPEC-15 §5.2`), read
 /// zero-clone through [`LayeredOverlayDb`] (`L2 mempool -> L1 preconf -> L0 canonical`).
 #[derive(Debug)]
@@ -740,14 +835,41 @@ pub struct StateOverlayStack {
     pub pin: OverlayPin,
     /// Layer 0: Canonical block-hash-pinned state reader (`hpm_sim::SimStateRead`).
     pub canonical: CanonicalStateReader,
-    /// Layer 1: Ephemeral subblock overlay derived via [`derive_subblock_overlay`] (Optimism
-    /// 200 ms Flashblocks `index 0..10` or Arbitrum Fast Feed; `None` / pass-through on Base
-    /// post-Denim 200 ms canonical blocks and Ethereum L1).
+    /// Layer 1: Ephemeral subblock overlay derived via [`hpm_sim::derive_subblock_overlay`]
+    /// (Optimism 200 ms Flashblocks `index 0..10` or Arbitrum Fast Feed; `None` / pass-through on
+    /// Base post-Denim 200 ms canonical blocks and Ethereum L1).
     pub preconf: Option<CoWStateDelta>,
     /// Layer 2: Pending mempool speculative overlay (Ethereum L1 mempool candidates).
     pub mempool: Option<CoWStateDelta>,
     active_preconf_payload_id: Option<B256>,
     pending_tx_hashes: Vec<B256>,
+    stack_id: u64,
+    preconf_gen: u64,
+    pending_gen: u64,
+    warm_canonical_anchor: Option<Arc<CanonicalStateReader>>,
+}
+
+impl Drop for StateOverlayStack {
+    fn drop(&mut self) {
+        if self.stack_id == 0 {
+            return;
+        }
+        let id = self.stack_id;
+        let _ = WARM_PRECONF_SESSION.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.as_ref().is_some_and(|w| w.stack_id == id)
+            {
+                *slot = None;
+            }
+        });
+        let _ = WARM_PENDING_SESSION.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.as_ref().is_some_and(|w| w.stack_id == id)
+            {
+                *slot = None;
+            }
+        });
+    }
 }
 
 impl StateOverlayStack {
@@ -762,7 +884,27 @@ impl StateOverlayStack {
             mempool: None,
             active_preconf_payload_id: None,
             pending_tx_hashes: Vec::new(),
+            stack_id: 0,
+            preconf_gen: 0,
+            pending_gen: 0,
+            warm_canonical_anchor: None,
         }
+    }
+
+    fn ensure_stack_id_and_anchor(
+        &mut self,
+    ) -> (u64, Weak<CanonicalStateReader>, Weak<CanonicalStateReader>) {
+        if self.stack_id == 0 {
+            self.stack_id = NEXT_OVERLAY_STACK_ID.fetch_add(1, Ordering::Relaxed);
+        }
+        let anchor = self
+            .warm_canonical_anchor
+            .get_or_insert_with(|| Arc::new(self.canonical.share()));
+        (
+            self.stack_id,
+            Arc::downgrade(anchor),
+            Arc::downgrade(anchor),
+        )
     }
 
     /// Returns the active `FC-08` [`OverlayPin`].
@@ -866,13 +1008,17 @@ impl StateOverlayStack {
         self.active_preconf_payload_id = None;
         self.mempool = None;
         self.pending_tx_hashes.clear();
+        self.warm_canonical_anchor = None;
+        self.preconf_gen = self.preconf_gen.wrapping_add(1);
+        self.pending_gen = self.pending_gen.wrapping_add(1);
         self.pin = OverlayPin::from_block_frame(frame, reorg_epoch);
         Ok(self.pin)
     }
 
-    /// Ingests an Optimism 200 ms Flashblock or Arbitrum Fast Feed subblock delta into Layer 1 via
-    /// [`derive_subblock_overlay`], validating canonical parent hash continuity and contiguous
-    /// `(payload_id, index 0..10)` sequencing (`SPEC-14 §2.2 & §2.4`).
+    /// Ingests an Optimism 200 ms Flashblock or Arbitrum Fast Feed subblock delta into Layer 1,
+    /// reusing a warm [`Evm2ReplaySession`] across contiguous subblocks `0..10` while validating
+    /// canonical parent hash continuity and `(payload_id, index 0..10)` sequencing
+    /// (`SPEC-14 §2.2 & §2.4`).
     ///
     /// On parent-hash mismatch, out-of-range index (`>= 10`), payload switch mid-block, or
     /// non-contiguous index gap, returns [`PreconfApplyOutcome::Discontinuity`] carrying
@@ -886,6 +1032,28 @@ impl StateOverlayStack {
         &mut self,
         chain_sim: &ChainSimulator,
         subblock: PreconfSubblock<'_>,
+        memory_limit_bytes: u64,
+    ) -> Result<PreconfApplyOutcome, ExExCoreError> {
+        self.apply_preconf_subblock_with_senders(chain_sim, subblock, None, memory_limit_bytes)
+    }
+
+    /// Variant of [`Self::apply_preconf_subblock`] accepting optional pre-recovered transaction
+    /// sender addresses to bypass `k256` ECDSA recovery when senders are already known upstream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExExCoreError::Simulation`] if `pre_recovered_senders` length mismatches
+    /// `subblock.txs_raw_rlp`, or if local `evm2` derivation fails on transaction execution or
+    /// missing canonical state witnesses.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates Flashblock continuity and drives thread-local warm Evm2ReplaySession reuse across index 0 and 1..10"
+    )]
+    pub fn apply_preconf_subblock_with_senders(
+        &mut self,
+        chain_sim: &ChainSimulator,
+        subblock: PreconfSubblock<'_>,
+        pre_recovered_senders: Option<&[Address]>,
         memory_limit_bytes: u64,
     ) -> Result<PreconfApplyOutcome, ExExCoreError> {
         if subblock.parent_block_hash != self.pin.canonical_block_hash {
@@ -917,13 +1085,82 @@ impl StateOverlayStack {
             });
         }
 
+        let effective_limit = if memory_limit_bytes == 0 {
+            chain_sim.memory_limit_bytes()
+        } else {
+            memory_limit_bytes
+        };
+        let sim = chain_sim.share().with_memory_limit_bytes(effective_limit);
+
         if subblock.preconf_index == 0 {
-            let derived = derive_subblock_overlay(
-                chain_sim,
-                &self.canonical,
-                subblock.txs_raw_rlp,
-                memory_limit_bytes,
-            )?;
+            let (stack_id, anchor_weak, reader_weak) = self.ensure_stack_id_and_anchor();
+            let pin_hash = self.pin.canonical_block_hash;
+            let pin_chain = self.pin.chain;
+            let reorg_epoch = self.pin.reorg_epoch;
+            let preconf_gen = self.preconf_gen;
+
+            let derived = WARM_PRECONF_SESSION.with(|cell| -> Result<CoWStateDelta, SimError> {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    let mut fallback = Evm2ReplaySession::new(sim.share(), &self.canonical);
+                    return fallback.replay_subblock_delta(
+                        None,
+                        subblock.txs_raw_rlp,
+                        pre_recovered_senders,
+                        effective_limit,
+                        Some(BlockStartSystemContext::default()),
+                    );
+                };
+                let can_reuse = guard.as_ref().is_some_and(|w| {
+                    w.stack_id == stack_id
+                        && w.canonical_block_hash == pin_hash
+                        && w.reorg_epoch == reorg_epoch
+                        && Weak::ptr_eq(&w.anchor, &anchor_weak)
+                });
+                if can_reuse && let Some(warm) = guard.as_mut() {
+                    warm.session.reset_for_chain_sim(sim);
+                    warm.session.invalidate_cached_reads();
+                    warm.payload_id = None;
+                    warm.preconf_fp = None;
+                    warm.preconf_gen = preconf_gen;
+                    let delta = warm.session.replay_subblock_delta(
+                        None,
+                        subblock.txs_raw_rlp,
+                        pre_recovered_senders,
+                        effective_limit,
+                        Some(BlockStartSystemContext::default()),
+                    )?;
+                    warm.payload_id = Some(subblock.payload_id);
+                    warm.preconf_fp = Some(DeltaFingerprint::of(&delta));
+                    Ok(delta)
+                } else {
+                    let weak_reader = WeakCanonicalStateReader {
+                        inner: reader_weak,
+                        chain: pin_chain,
+                        block_hash: pin_hash,
+                    };
+                    let mut session = Evm2ReplaySession::new_owned(sim, Arc::new(weak_reader));
+                    let delta = session.replay_subblock_delta(
+                        None,
+                        subblock.txs_raw_rlp,
+                        pre_recovered_senders,
+                        effective_limit,
+                        Some(BlockStartSystemContext::default()),
+                    )?;
+                    let fp = DeltaFingerprint::of(&delta);
+                    *guard = Some(WarmPreconfSession {
+                        stack_id,
+                        anchor: anchor_weak,
+                        canonical_block_hash: pin_hash,
+                        reorg_epoch,
+                        preconf_gen,
+                        payload_id: Some(subblock.payload_id),
+                        preconf_fp: Some(fp),
+                        session,
+                    });
+                    Ok(delta)
+                }
+            })?;
+
             self.preconf = Some(derived);
             self.active_preconf_payload_id = Some(subblock.payload_id);
             self.pin.preconf_index = Some(0);
@@ -960,15 +1197,100 @@ impl StateOverlayStack {
             });
         }
 
-        let derived = {
-            let base =
-                LayeredOverlayDb::with_layers(&self.canonical, self.preconf.as_ref(), None, None);
-            derive_subblock_overlay(chain_sim, &base, subblock.txs_raw_rlp, memory_limit_bytes)?
-        };
-        if let Some(existing) = self.preconf.as_mut() {
-            existing.merge_owned(derived);
-        } else {
-            self.preconf = Some(derived);
+        if !subblock.txs_raw_rlp.is_empty() {
+            let (stack_id, anchor_weak, reader_weak) = self.ensure_stack_id_and_anchor();
+            let pin_hash = self.pin.canonical_block_hash;
+            let pin_chain = self.pin.chain;
+            let reorg_epoch = self.pin.reorg_epoch;
+            let preconf_gen = self.preconf_gen;
+            let cur_fp = self.preconf.as_ref().map(DeltaFingerprint::of);
+
+            let derived = WARM_PRECONF_SESSION.with(|cell| -> Result<CoWStateDelta, SimError> {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    let base = LayeredOverlayDb::with_layers(
+                        &self.canonical,
+                        self.preconf.as_ref(),
+                        None,
+                        None,
+                    );
+                    let mut fallback = Evm2ReplaySession::new(sim.share(), &base);
+                    return fallback.replay_subblock_delta(
+                        None,
+                        subblock.txs_raw_rlp,
+                        pre_recovered_senders,
+                        effective_limit,
+                        None,
+                    );
+                };
+                let can_reuse = guard.as_ref().is_some_and(|w| {
+                    w.stack_id == stack_id
+                        && w.canonical_block_hash == pin_hash
+                        && w.reorg_epoch == reorg_epoch
+                        && Weak::ptr_eq(&w.anchor, &anchor_weak)
+                });
+                let warm = if can_reuse && let Some(warm) = guard.as_mut() {
+                    let need_resync = if warm.session.chain_sim().same_execution_env(&sim) {
+                        warm.preconf_gen != preconf_gen
+                            || warm.payload_id != Some(subblock.payload_id)
+                            || warm.preconf_fp != cur_fp
+                    } else {
+                        warm.session.reset_for_chain_sim(sim);
+                        true
+                    };
+                    if need_resync {
+                        warm.session.invalidate_cached_reads();
+                        if let Some(ref existing) = self.preconf {
+                            warm.session.sync_warm_cache_with_overlay(existing);
+                        }
+                        warm.preconf_gen = preconf_gen;
+                        warm.payload_id = Some(subblock.payload_id);
+                        warm.preconf_fp = cur_fp;
+                    }
+                    warm
+                } else {
+                    let weak_reader = WeakCanonicalStateReader {
+                        inner: reader_weak,
+                        chain: pin_chain,
+                        block_hash: pin_hash,
+                    };
+                    let mut session = Evm2ReplaySession::new_owned(sim, Arc::new(weak_reader));
+                    if let Some(ref existing) = self.preconf {
+                        session.sync_warm_cache_with_overlay(existing);
+                    }
+                    guard.insert(WarmPreconfSession {
+                        stack_id,
+                        anchor: anchor_weak,
+                        canonical_block_hash: pin_hash,
+                        reorg_epoch,
+                        preconf_gen,
+                        payload_id: Some(subblock.payload_id),
+                        preconf_fp: cur_fp,
+                        session,
+                    })
+                };
+                warm.session.replay_subblock_delta(
+                    self.preconf.as_ref(),
+                    subblock.txs_raw_rlp,
+                    pre_recovered_senders,
+                    effective_limit,
+                    None,
+                )
+            })?;
+
+            if let Some(existing) = self.preconf.as_mut() {
+                existing.merge_owned(derived);
+            } else {
+                self.preconf = Some(derived);
+            }
+            let updated_fp = self.preconf.as_ref().map(DeltaFingerprint::of);
+            WARM_PRECONF_SESSION.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(warm) = guard.as_mut()
+                    && warm.stack_id == stack_id
+                {
+                    warm.preconf_fp = updated_fp;
+                }
+            });
         }
         self.pin.preconf_index = Some(subblock.preconf_index);
         self.pin.effective_timestamp_ms = Some(subblock.timestamp_ms);
@@ -983,9 +1305,15 @@ impl StateOverlayStack {
     }
 
     /// Executes a pending mempool EIP-2718 transaction against the active 3-layer stack (`L2 -> L1
-    /// -> L0`). When `opts.commit_mode == ReplayCommitMode::Commit`, merges the resulting
-    /// [`CoWStateDelta`] into Layer 2 and records `tx_hash` in [`Self::pending_tx_hashes`]; when
-    /// `ReplayCommitMode::Discard`, runs strictly counterfactually without mutating Layer 2.
+    /// -> L0`), reusing a thread-local warm [`Evm2ReplaySession`] across sequential pending
+    /// transactions to preserve `InterpreterPool`, `StoragePool`, and analyzed `cache.contracts`
+    /// while keeping [`StateOverlayStack`] `Send + Sync`.
+    ///
+    /// When `opts.commit_mode == ReplayCommitMode::Commit`, moves the resulting [`CoWStateDelta`]
+    /// into Layer 2 via [`CoWStateDelta::merge_owned`] (preserving `outcome.diff_summary`) and
+    /// records `tx_hash` in [`Self::pending_tx_hashes`]; when `ReplayCommitMode::Discard`, runs
+    /// strictly counterfactually without mutating Layer 2 and returns `outcome.state_delta`
+    /// intact.
     ///
     /// # Errors
     ///
@@ -999,15 +1327,92 @@ impl StateOverlayStack {
         sender_override: Option<Address>,
         opts: ReplayOptions,
     ) -> Result<ReplayTxOutcome, ExExCoreError> {
-        let outcome = {
-            let mut session = self.replay_session(chain_sim);
-            session.execute_raw_eip2718_tx(raw_eip2718, sender_override, opts)?
-        };
+        let (stack_id, anchor_weak, reader_weak) = self.ensure_stack_id_and_anchor();
+        let pin_hash = self.pin.canonical_block_hash;
+        let pin_chain = self.pin.chain;
+        let reorg_epoch = self.pin.reorg_epoch;
+        let pending_gen = self.pending_gen;
+        let preconf_fp = self.preconf.as_ref().map(DeltaFingerprint::of);
+        let mempool_fp = self.mempool.as_ref().map(DeltaFingerprint::of);
+
+        let mut outcome =
+            WARM_PENDING_SESSION.with(|cell| -> Result<ReplayTxOutcome, SimError> {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    let mut fallback = self.replay_session(chain_sim);
+                    return fallback.execute_raw_eip2718_tx(raw_eip2718, sender_override, opts);
+                };
+                let can_reuse = guard.as_ref().is_some_and(|w| {
+                    w.stack_id == stack_id
+                        && w.canonical_block_hash == pin_hash
+                        && w.reorg_epoch == reorg_epoch
+                        && Weak::ptr_eq(&w.anchor, &anchor_weak)
+                });
+                let warm = if can_reuse && let Some(warm) = guard.as_mut() {
+                    let need_resync = if warm.session.chain_sim().same_execution_env(&chain_sim) {
+                        warm.pending_gen != pending_gen
+                            || warm.preconf_fp != preconf_fp
+                            || warm.mempool_fp != mempool_fp
+                    } else {
+                        warm.session.reset_for_chain_sim(chain_sim);
+                        true
+                    };
+                    if need_resync {
+                        warm.session.reset_candidate_overlay();
+                        if let Some(ref l1) = self.preconf {
+                            warm.session.apply_overlay_delta(l1);
+                        }
+                        if let Some(ref l2) = self.mempool {
+                            warm.session.apply_overlay_delta(l2);
+                        }
+                        warm.pending_gen = pending_gen;
+                        warm.preconf_fp = preconf_fp;
+                        warm.mempool_fp = mempool_fp;
+                    }
+                    warm
+                } else {
+                    let weak_reader = WeakCanonicalStateReader {
+                        inner: reader_weak,
+                        chain: pin_chain,
+                        block_hash: pin_hash,
+                    };
+                    let mut session =
+                        Evm2ReplaySession::new_owned(chain_sim, Arc::new(weak_reader));
+                    if let Some(ref l1) = self.preconf {
+                        session.apply_overlay_delta(l1);
+                    }
+                    if let Some(ref l2) = self.mempool {
+                        session.apply_overlay_delta(l2);
+                    }
+                    guard.insert(WarmPendingSession {
+                        stack_id,
+                        anchor: anchor_weak,
+                        canonical_block_hash: pin_hash,
+                        reorg_epoch,
+                        pending_gen,
+                        preconf_fp,
+                        mempool_fp,
+                        session,
+                    })
+                };
+                warm.session
+                    .execute_raw_eip2718_tx(raw_eip2718, sender_override, opts)
+            })?;
+
         if matches!(opts.commit_mode, ReplayCommitMode::Commit) {
+            let tx_delta = core::mem::take(&mut outcome.state_delta);
             self.mempool
                 .get_or_insert_with(CoWStateDelta::new)
-                .merge(&outcome.state_delta);
+                .merge_owned(tx_delta);
             self.pending_tx_hashes.push(tx_hash);
+            let updated_fp = self.mempool.as_ref().map(DeltaFingerprint::of);
+            WARM_PENDING_SESSION.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(warm) = guard.as_mut()
+                    && warm.stack_id == stack_id
+                {
+                    warm.mempool_fp = updated_fp;
+                }
+            });
         }
         Ok(outcome)
     }
@@ -1020,6 +1425,7 @@ impl StateOverlayStack {
         } else {
             self.mempool = Some(delta);
         }
+        self.pending_gen = self.pending_gen.wrapping_add(1);
         self.pending_tx_hashes.push(tx_hash);
     }
 
@@ -1028,12 +1434,15 @@ impl StateOverlayStack {
         self.preconf = None;
         self.active_preconf_payload_id = None;
         self.pin.preconf_index = None;
+        self.preconf_gen = self.preconf_gen.wrapping_add(1);
+        self.pending_gen = self.pending_gen.wrapping_add(1);
     }
 
     /// Evicts Layer 2 speculative pending mempool overlay state and clears tracked pending hashes.
     pub fn evict_pending_mempool(&mut self) {
         self.mempool = None;
         self.pending_tx_hashes.clear();
+        self.pending_gen = self.pending_gen.wrapping_add(1);
     }
 
     /// Atomically handles a canonical chain reorg or revert (`SPEC-14 §2.4`):
@@ -1073,6 +1482,9 @@ impl StateOverlayStack {
         self.active_preconf_payload_id = None;
         self.mempool = None;
         self.pending_tx_hashes.clear();
+        self.warm_canonical_anchor = None;
+        self.preconf_gen = self.preconf_gen.wrapping_add(1);
+        self.pending_gen = self.pending_gen.wrapping_add(1);
         self.pin =
             OverlayPin::from_block_ref(reverted_to, effective_base_fee_wei, prevrandao, next_epoch);
         Ok(self.pin)
@@ -1727,5 +2139,181 @@ mod tests {
             1,
             "4 concurrent cold reads on the same key must coalesce into exactly 1 worker request"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end regression test covering warm preconf Flashblocks, payload switch isolation, warm pending Commit/Discard, and L2 eviction rollback"
+    )]
+    fn warm_preconf_and_pending_sessions_preserve_tmpo19_isolation_and_rollback() {
+        let sender = Address::repeat_byte(0xA1);
+        let recipient = Address::repeat_byte(0xB2);
+        let recipient_2 = Address::repeat_byte(0xB3);
+        let mut snap = OfflineWitnessSnapshot::new();
+        snap.insert_eoa(sender, U256::from(10_000_000_000_000_000_000u128), 0);
+        snap.insert_eoa(recipient, U256::ZERO, 0);
+        snap.insert_eoa(recipient_2, U256::ZERO, 0);
+
+        let frame = sample_frame(Chain::EthereumMainnet, 100, 0x10, 0x09);
+        let pin = OverlayPin::from_block_frame(&frame, 0);
+        let base_db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+        let mut stack =
+            StateOverlayStack::new(pin, CanonicalStateReader::InMemoryFixture(base_db.share()));
+
+        let sim = ChainSimulator::for_header(
+            frame.to_snapshot_header(),
+            SimulationBlockMode::HypotheticalChildBlock {
+                next_block_number: frame.header.number.saturating_add(1),
+                next_timestamp: frame.header.timestamp.saturating_add(12),
+                next_base_fee: Some(1_000_000_000),
+            },
+            Address::repeat_byte(0xCC),
+            BaseL1FeeConfig::zero(frame.header.timestamp),
+        )
+        .expect("construct mainnet simulator");
+
+        // 1. Contiguous preconf Flashblocks 0 + 1 with pre-recovered senders reuse warm session.
+        let tx0 = dummy_signed_eip1559_tx(1, 0, recipient, U256::from(500u64));
+        let tx1 = dummy_signed_eip1559_tx(1, 1, recipient, U256::from(700u64));
+        let payload_a = B256::repeat_byte(0xA1);
+        let payload_b = B256::repeat_byte(0xB2);
+
+        let res0 = stack
+            .apply_preconf_subblock_with_senders(
+                &sim,
+                PreconfSubblock {
+                    parent_block_hash: pin.canonical_block_hash,
+                    payload_id: payload_a,
+                    preconf_index: 0,
+                    timestamp_ms: 1_793_901_800_200,
+                    txs_raw_rlp: &[Bytes::clone(&tx0)],
+                },
+                Some(&[sender]),
+                DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            )
+            .expect("preconf 0");
+        assert!(matches!(
+            res0,
+            PreconfApplyOutcome::Applied {
+                preconf_index: 0,
+                ..
+            }
+        ));
+
+        let res1 = stack
+            .apply_preconf_subblock_with_senders(
+                &sim,
+                PreconfSubblock {
+                    parent_block_hash: pin.canonical_block_hash,
+                    payload_id: payload_a,
+                    preconf_index: 1,
+                    timestamp_ms: 1_793_901_800_400,
+                    txs_raw_rlp: &[Bytes::clone(&tx1)],
+                },
+                Some(&[sender]),
+                DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            )
+            .expect("preconf 1");
+        assert!(matches!(
+            res1,
+            PreconfApplyOutcome::Applied {
+                preconf_index: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            stack.basic_account(recipient).unwrap().unwrap().balance,
+            U256::from(1_200u64)
+        );
+
+        // 2. Starting a new payload at preconf_index 0 on the same block must NOT leak payload A!
+        let tx0_b = dummy_signed_eip1559_tx(1, 0, recipient_2, U256::from(300u64));
+        let res_b = stack
+            .apply_preconf_subblock_with_senders(
+                &sim,
+                PreconfSubblock {
+                    parent_block_hash: pin.canonical_block_hash,
+                    payload_id: payload_b,
+                    preconf_index: 0,
+                    timestamp_ms: 1_793_901_800_200,
+                    txs_raw_rlp: &[Bytes::clone(&tx0_b)],
+                },
+                Some(&[sender]),
+                DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            )
+            .expect("payload B preconf 0");
+        assert!(matches!(
+            res_b,
+            PreconfApplyOutcome::Applied {
+                preconf_index: 0,
+                ..
+            }
+        ));
+        assert_eq!(
+            stack.basic_account(recipient).unwrap().unwrap().balance,
+            U256::ZERO,
+            "new payload at index 0 must not leak old payload A state from warm session"
+        );
+        assert_eq!(
+            stack.basic_account(recipient_2).unwrap().unwrap().balance,
+            U256::from(300u64)
+        );
+
+        // 3. Sequential pending txs (Commit, Commit, evict, Discard) keep warm pending session
+        // coherent with L1 + L2 and roll back cleanly on eviction.
+        let p_tx1 = dummy_signed_eip1559_tx(1, 1, recipient, U256::from(400u64));
+        let p_tx2 = dummy_signed_eip1559_tx(1, 2, recipient, U256::from(600u64));
+        let commit_opts = ReplayOptions::candidate_screening(256, DEFAULT_SIM_MEMORY_LIMIT_BYTES);
+        let discard_opts = ReplayOptions::counterfactual(256, DEFAULT_SIM_MEMORY_LIMIT_BYTES);
+
+        let out1 = stack
+            .apply_pending_tx(
+                sim.share(),
+                keccak256(&p_tx1),
+                p_tx1.as_ref(),
+                Some(sender),
+                commit_opts,
+            )
+            .expect("commit p_tx1");
+        assert!(out1.is_success());
+        let out2 = stack
+            .apply_pending_tx(
+                sim.share(),
+                keccak256(&p_tx2),
+                p_tx2.as_ref(),
+                Some(sender),
+                commit_opts,
+            )
+            .expect("commit p_tx2");
+        assert!(out2.is_success());
+        assert_eq!(
+            stack.basic_account(recipient).unwrap().unwrap().balance,
+            U256::from(1_000u64)
+        );
+
+        // Evicting L2 must restore sender nonce to 1 (from L1 payload B) and recipient balance to 0.
+        stack.evict_pending_mempool();
+        let out_after_evict = stack
+            .apply_pending_tx(
+                sim.share(),
+                keccak256(&p_tx1),
+                p_tx1.as_ref(),
+                Some(sender),
+                discard_opts,
+            )
+            .expect("p_tx1 with nonce 1 must succeed again after L2 eviction");
+        assert!(out_after_evict.is_success());
+        assert_eq!(
+            stack.basic_account(recipient).unwrap().unwrap().balance,
+            U256::ZERO,
+            "Discard replay must not mutate Layer 2"
+        );
+    }
+
+    #[test]
+    fn state_overlay_stack_is_send_and_sync() {
+        const fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<StateOverlayStack>();
     }
 }
