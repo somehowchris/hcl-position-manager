@@ -733,3 +733,121 @@ async fn rate_limit_429_and_transient_timeouts_recover_and_single_block_limit_fa
         );
     }
 }
+
+async fn verify_dense_upward_probe_pocket_recovers_to_50k(
+    dense_end_excl: u64,
+) -> Result<(), String> {
+    let chain = Chain::EthereumMainnet;
+    let end_block = 1_299_999_u64;
+    let post_dense_max_span = Arc::new(AtomicU64::new(0));
+    let http_posts = Arc::new(AtomicUsize::new(0));
+
+    let url = spawn_batch_capable_mock(chain, {
+        let post_dense_max_span = Arc::clone(&post_dense_max_span);
+        let http_posts = Arc::clone(&http_posts);
+        move |req| {
+            let post_dense_max_span = Arc::clone(&post_dense_max_span);
+            let http_posts = Arc::clone(&http_posts);
+            async move {
+                http_posts.fetch_add(1, Ordering::SeqCst);
+                let eval_one = |item: &Value| -> Value {
+                    let id = item.get("id").cloned().unwrap_or(Value::Null);
+                    let (from, to) = extract_filter_range(item);
+                    let span = to.saturating_sub(from).saturating_add(1);
+
+                    // Dense pocket emits 1 log every 10 blocks (200 logs / 2k blocks => Dense,
+                    // capped at 200 logs/call) while sparse tail emits 1 log every 50_000 blocks.
+                    let mut out = Vec::new();
+                    if from < dense_end_excl && to >= 1_000 {
+                        let lo = from.max(1_000);
+                        let hi = to.min(dense_end_excl - 1);
+                        let first = if lo.is_multiple_of(10) {
+                            lo
+                        } else {
+                            lo + (10 - (lo % 10))
+                        };
+                        let mut blk = first;
+                        while blk <= hi {
+                            out.push(synthetic_log(blk, 0));
+                            blk = blk.saturating_add(10);
+                        }
+                    }
+                    if to >= dense_end_excl {
+                        let lo = from.max(dense_end_excl);
+                        let first = if lo.is_multiple_of(50_000) {
+                            lo
+                        } else {
+                            lo + (50_000 - (lo % 50_000))
+                        };
+                        let mut blk = first;
+                        while blk <= to {
+                            out.push(synthetic_log(blk, 0));
+                            blk = blk.saturating_add(50_000);
+                        }
+                    }
+                    if out.len() > 200 {
+                        return rpc_err(&id, -32005, "Log response size exceeded");
+                    }
+                    if from >= dense_end_excl {
+                        post_dense_max_span.fetch_max(span, Ordering::SeqCst);
+                    }
+                    rpc_ok(&id, &Value::Array(out))
+                };
+                req.as_array().map_or_else(
+                    || eval_one(&req),
+                    |arr| Value::Array(arr.iter().map(eval_one).collect()),
+                )
+            }
+        }
+    })
+    .await?;
+
+    let client = test_client(chain, url).map_err(|err| err.to_string())?;
+    let scan = LogScanRequest::new(chain, 0, end_block);
+    let logs = client
+        .get_logs_adaptive(&scan)
+        .await
+        .map_err(|err| format!("dense upward-probe pocket failed: {err}"))?;
+
+    let mut expected = Vec::new();
+    let mut blk = 1_000_u64;
+    while blk < dense_end_excl {
+        expected.push((blk, 0));
+        blk += 10;
+    }
+    let mut sblk = if dense_end_excl.is_multiple_of(50_000) {
+        dense_end_excl
+    } else {
+        dense_end_excl + (50_000 - (dense_end_excl % 50_000))
+    };
+    while sblk <= end_block {
+        expected.push((sblk, 0));
+        sblk += 50_000;
+    }
+    assert_exact_log_pairs(&logs, &expected);
+
+    let max_span = post_dense_max_span.load(Ordering::SeqCst);
+    assert_eq!(
+        max_span, 50_000,
+        "sparse tail after [1_000..{dense_end_excl}) must recover to 50_000-block chunks, got {max_span}"
+    );
+    let posts = http_posts.load(Ordering::SeqCst);
+    assert!(
+        posts <= 60,
+        "expected <= 60 HTTP POSTs across 1.3M blocks after recovery, got {posts}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sparse_prefix_then_dense_upward_probe_pocket_recovers_to_50k_over_1_3m_blocks() {
+    // Reproduces the exact Codex review scenario: 1.3M blocks with sparse [0..1_000), a dense
+    // pocket at [1_000..63_000) (plus an extended [1_000..120_000) variant where even the 50k
+    // ladder probe fails with generic -32005), and a sparse tail up to 1.3M blocks.
+    verify_dense_upward_probe_pocket_recovers_to_50k(63_000)
+        .await
+        .unwrap();
+    verify_dense_upward_probe_pocket_recovers_to_50k(120_000)
+        .await
+        .unwrap();
+}

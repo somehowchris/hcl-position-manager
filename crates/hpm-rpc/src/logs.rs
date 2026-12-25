@@ -499,13 +499,14 @@ pub(crate) struct LogScanScheduler {
     current_chunk: u64,
     max_chunk_size: u64,
     max_confirmed_span: u64,
+    max_observed_ok_logs: u64,
     soft_cap: Option<u64>,
     observed_hard_cap: Option<u64>,
 
     clean_streak: u32,
     sparse_streak: u32,
     cap_probe_cooldown: u32,
-    cap_probe_failures: u32,
+    dense_cap_probe_failures: u32,
 
     ladder_wave_inflight: usize,
     cap_probe_state: CapProbeState,
@@ -564,12 +565,13 @@ impl LogScanScheduler {
             current_chunk: start_chunk,
             max_chunk_size: ceiling,
             max_confirmed_span: 0,
+            max_observed_ok_logs: 0,
             soft_cap: None,
             observed_hard_cap: None,
             clean_streak: 0,
             sparse_streak: 0,
             cap_probe_cooldown: 8,
-            cap_probe_failures: 0,
+            dense_cap_probe_failures: 0,
             ladder_wave_inflight: 0,
             cap_probe_state: CapProbeState::Idle,
             downward_wave_inflight: 0,
@@ -665,7 +667,19 @@ impl LogScanScheduler {
             return None;
         }
 
-        let can_pull_new = self.ladder_wave_inflight == 0 && self.next_unassigned.is_some();
+        // Defense-in-depth: if all probes, retries, and in-flight units have drained, any
+        // remaining evidence entries cannot receive further updates and must not block progress.
+        if self.in_flight_units == 0
+            && self.probe_queue.is_empty()
+            && self.retry_queue.is_empty()
+            && !self.pending_cap_evidence.is_empty()
+        {
+            self.pending_cap_evidence.clear();
+        }
+
+        let can_pull_new = self.ladder_wave_inflight == 0
+            && self.pending_cap_evidence.is_empty()
+            && self.next_unassigned.is_some();
         if self.retry_queue.is_empty() && !can_pull_new {
             return None;
         }
@@ -678,15 +692,13 @@ impl LogScanScheduler {
             .saturating_sub(self.in_flight_units)
             .max(1);
 
-        let est_new_windows = if can_pull_new {
-            let rem = self.remaining_unassigned_blocks();
-            usize::try_from(rem.div_ceil(bulk_chunk)).unwrap_or(usize::MAX)
-        } else {
-            0
-        };
+        let rem_blocks = self.remaining_unassigned_blocks();
+        let est_new_windows =
+            usize::try_from(rem_blocks.div_ceil(bulk_chunk)).unwrap_or(usize::MAX);
         let est_total_windows = self.retry_queue.len().saturating_add(est_new_windows);
-        // Distribute queued windows across idle concurrency slots before packing larger batches so
-        // small ranges and scan tails enjoy full parallelism without batch serialization drag.
+        // Distribute queued windows across idle concurrency slots only near the true scan tail
+        // (when total remaining windows fit comfortably across slots), while packing full batches
+        // during mid-scan retries so we minimize HTTP POSTs without tail serialization drag.
         let target_batch = est_total_windows.div_ceil(free_slots).clamp(1, batch_cap);
 
         let mut windows = Vec::with_capacity(target_batch);
@@ -730,8 +742,17 @@ impl LogScanScheduler {
 
     pub(crate) fn on_window_ok(&mut self, window: BlockWindow, log_count: usize) {
         let span = window.span();
-        self.record_cap_evidence(window.from, window.to, log_count);
+        let logs_u64 = u64::try_from(log_count).unwrap_or(u64::MAX);
         self.max_confirmed_span = self.max_confirmed_span.max(span);
+        self.max_observed_ok_logs = self.max_observed_ok_logs.max(logs_u64);
+        // A directly observed successful window of width `span` disproves any smaller cap.
+        if self.soft_cap.is_some_and(|sc| sc < span) {
+            self.soft_cap = None;
+        }
+        if self.observed_hard_cap.is_some_and(|hc| hc < span) {
+            self.observed_hard_cap = None;
+        }
+        self.record_cap_evidence(window.from, window.to, log_count);
 
         if matches!(self.phase, ScanPhase::InitialProbe) {
             self.handle_initial_probe_ok(window, log_count);
@@ -747,7 +768,7 @@ impl LogScanScheduler {
                 if span > self.current_chunk {
                     self.current_chunk = span.min(ceiling).max(1);
                 }
-                self.cap_probe_failures = 0;
+                self.dense_cap_probe_failures = 0;
                 self.clean_streak = 0;
                 if sparse {
                     self.sparse_streak = self.sparse_streak.saturating_add(1);
@@ -770,10 +791,24 @@ impl LogScanScheduler {
                 if span > self.current_chunk {
                     self.current_chunk = span.min(ceiling).max(1);
                 }
-                self.cap_probe_failures = 0;
+                self.dense_cap_probe_failures = 0;
                 self.clean_streak = 0;
                 if sparse {
                     self.sparse_streak = self.sparse_streak.saturating_add(1);
+                    if self.observed_hard_cap.is_none()
+                        && self.soft_cap.is_some()
+                        && self.pending_cap_evidence.is_empty()
+                        && self.ladder_wave_inflight == 0
+                    {
+                        self.soft_cap = None;
+                        self.cap_probe_cooldown = 8;
+                        if self.current_chunk < self.max_chunk_size
+                            && self.remaining_unassigned_blocks()
+                                >= self.current_chunk.saturating_mul(2)
+                        {
+                            self.schedule_upward_ladder();
+                        }
+                    }
                 } else {
                     self.sparse_streak = 0;
                 }
@@ -827,19 +862,21 @@ impl LogScanScheduler {
             self.sparse_streak = 0;
         }
 
-        if self.ladder_wave_inflight > 0 || matches!(self.cap_probe_state, CapProbeState::InFlight)
-        {
+        if self.ladder_wave_inflight > 0 {
             return;
         }
 
-        // If a prior density-induced `soft_cap` throttled us and we are now solidly in a sparse
-        // region with no proven hard block-range cap, release `soft_cap` and ramp back up fast.
+        // If a prior density-induced `soft_cap` throttled us and all pending split-evidence checks
+        // have settled without proving a hard block-range cap, release `soft_cap` once we are
+        // solidly back in a sparse region and ramp up via an upward ladder.
         if self.observed_hard_cap.is_none()
             && self.soft_cap.is_some()
+            && self.pending_cap_evidence.is_empty()
             && self.sparse_streak >= Self::SPARSE_RECOVERY_STREAK
-            && self.cap_probe_failures < 2
         {
             self.soft_cap = None;
+            self.dense_cap_probe_failures = 0;
+            self.cap_probe_cooldown = 8;
             self.clean_streak = 0;
             if self.current_chunk < self.max_chunk_size
                 && self.remaining_unassigned_blocks() >= self.current_chunk.saturating_mul(2)
@@ -847,6 +884,10 @@ impl LogScanScheduler {
                 self.schedule_upward_ladder();
                 return;
             }
+        }
+
+        if matches!(self.cap_probe_state, CapProbeState::InFlight) {
+            return;
         }
 
         let ceiling = self.effective_ceiling();
@@ -863,12 +904,14 @@ impl LogScanScheduler {
             return;
         }
 
-        // Refine beneath a learned cap via ONE unbatched binary-search `CapProbe` so bulk windows
-        // NEVER overshoot `max_confirmed_span` en masse, stopping once within ~6% of the ceiling
-        // or when the scan is already near completion.
+        // Refine beneath a proven hard block-range cap via ONE unbatched binary-search `CapProbe`
+        // so bulk windows NEVER overshoot `max_confirmed_span` en masse, stopping once within ~6%
+        // of the ceiling or when the scan is already near completion.
         let gap = ceiling.saturating_sub(self.current_chunk);
         let tolerance = (self.current_chunk / 16).max(1);
-        if gap > tolerance
+        if self.observed_hard_cap.is_some()
+            && self.pending_cap_evidence.is_empty()
+            && gap > tolerance
             && self.clean_streak >= Self::CAP_REFINE_CLEAN_STREAK
             && self.remaining_unassigned_blocks() >= ceiling.saturating_mul(16)
         {
@@ -883,12 +926,14 @@ impl LogScanScheduler {
             }
         }
 
-        // Rare probe above `soft_cap` when no hard cap is proven yet (exponentially backed off).
+        // Rare probe above `soft_cap` while still in a non-sparse region with no hard cap proven
+        // yet (exponentially backed off so uniform dense ranges do not thrash).
         if self.observed_hard_cap.is_none()
+            && self.pending_cap_evidence.is_empty()
             && let Some(sc) = self.soft_cap
             && self.current_chunk >= sc
             && sc < self.max_chunk_size
-            && self.cap_probe_failures < 2
+            && self.dense_cap_probe_failures < 2
             && self.clean_streak >= self.cap_probe_cooldown
         {
             let probe_span = sc.saturating_add((sc / 4).max(1)).min(self.max_chunk_size);
@@ -935,14 +980,20 @@ impl LogScanScheduler {
                     self.ladder_wave_inflight = self.ladder_wave_inflight.saturating_sub(1);
                 } else {
                     self.cap_probe_state = CapProbeState::Idle;
-                }
-                self.tighten_soft_cap(upper);
-                if matches!(cap_kind, LimitCapKind::GenericOrDensity) {
-                    self.track_cap_evidence(window);
-                    self.cap_probe_failures = self.cap_probe_failures.saturating_add(1);
-                    if self.cap_probe_failures >= 2 {
-                        self.tighten_hard_cap(upper);
+                    if matches!(cap_kind, LimitCapKind::GenericOrDensity) {
+                        self.dense_cap_probe_failures =
+                            self.dense_cap_probe_failures.saturating_add(1);
                     }
+                }
+                // Only promote generic `-32005` failures to `observed_hard_cap` once split-child
+                // evidence proves the failed span returned sparse logs (not a local dense pocket).
+                if matches!(cap_kind, LimitCapKind::GenericOrDensity) {
+                    if span > self.max_confirmed_span {
+                        self.tighten_soft_cap(upper);
+                        self.track_cap_evidence(window);
+                    }
+                } else {
+                    self.tighten_soft_cap(upper);
                 }
                 let ceiling = self.effective_ceiling();
                 self.current_chunk = self.current_chunk.min(ceiling).max(1);
@@ -1236,13 +1287,16 @@ impl LogScanScheduler {
     }
 
     fn track_cap_evidence(&mut self, window: BlockWindow) {
-        if self.pending_cap_evidence.len() >= Self::MAX_CAP_EVIDENCE_ENTRIES {
+        let span = window.span();
+        if span <= self.max_confirmed_span
+            || self.pending_cap_evidence.len() >= Self::MAX_CAP_EVIDENCE_ENTRIES
+        {
             return;
         }
         self.pending_cap_evidence.push(PendingCapEvidence {
             from: window.from,
             to: window.to,
-            span: window.span(),
+            span,
             covered_blocks: 0,
             observed_logs: 0,
         });
@@ -1254,14 +1308,24 @@ impl LogScanScheduler {
         }
         let span = to.saturating_sub(from).saturating_add(1);
         let logs = u64::try_from(log_count).unwrap_or(u64::MAX);
+        let max_confirmed = self.max_confirmed_span;
+        let half_max_ok_logs = self.max_observed_ok_logs / 2;
         let mut newly_proven_hard_cap: Option<u64> = None;
 
         self.pending_cap_evidence.retain_mut(|ev| {
+            // If a larger or equal span has already succeeded elsewhere, this failure cannot be a
+            // global provider block-range hard cap.
+            if ev.span <= max_confirmed {
+                return false;
+            }
             if from >= ev.from && to <= ev.to {
                 ev.covered_blocks = ev.covered_blocks.saturating_add(span);
                 ev.observed_logs = ev.observed_logs.saturating_add(logs);
                 if ev.covered_blocks >= ev.span {
-                    if ev.observed_logs <= 16 || ev.observed_logs.saturating_mul(64) < ev.span {
+                    // Only promote to `observed_hard_cap` when the complete disjoint split cover
+                    // returned strictly fewer logs than any density limit (<= 16 logs, or <= half
+                    // of a previously succeeded single-response log count).
+                    if ev.observed_logs <= 16 || ev.observed_logs <= half_max_ok_logs {
                         let cap = ev.span.saturating_sub(1).max(1);
                         newly_proven_hard_cap =
                             Some(newly_proven_hard_cap.map_or(cap, |p| p.min(cap)));
@@ -1276,6 +1340,11 @@ impl LogScanScheduler {
             self.tighten_hard_cap(cap);
             self.current_chunk = self.current_chunk.min(self.effective_ceiling()).max(1);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn observed_hard_cap(&self) -> Option<u64> {
+        self.observed_hard_cap
     }
 }
 
@@ -1460,5 +1529,89 @@ mod tests {
             limit_errors <= 12,
             "expected minimal -32005 probes across 1.3M blocks, got {limit_errors}"
         );
+        assert!(
+            sched.observed_hard_cap().is_some(),
+            "sparse split evidence must prove and lock observed_hard_cap"
+        );
+    }
+
+    #[test]
+    fn upward_probe_dense_pocket_does_not_lock_hard_cap_and_recovers_to_50k() {
+        // Reproduces both `[1_000..63_000)` (multiple upward ladder probes hit a dense pocket)
+        // and `[1_000..120_000)` (every upward ladder probe including 50k fails in the dense
+        // pocket) across 1.3M blocks with a sparse `[0..1_000)` prefix and sparse tail.
+        for dense_end_exclusive in [63_000_u64, 120_000_u64] {
+            let mut sched = LogScanScheduler::new(0, 1_299_999, 1_000, 50_000, 16, 16);
+            let mut covered: Vec<(u64, u64)> = Vec::new();
+            let mut post_dense_max_span = 0_u64;
+            let mut post_dense_windows = 0_usize;
+
+            while !sched.is_done() {
+                let mut batch_units = Vec::new();
+                while let Some(unit) = sched.next_work_unit(BatchSupport::Enabled) {
+                    batch_units.push(unit);
+                }
+                assert_ne!(batch_units.len(), 0, "scheduler stalled before completion");
+                for unit in batch_units {
+                    let mut had_err = UnitErrorFlag::Clean;
+                    for w in unit.windows {
+                        let dense_overlap = if w.from < dense_end_exclusive && w.to >= 1_000 {
+                            let lo = w.from.max(1_000);
+                            let hi = w.to.min(dense_end_exclusive - 1);
+                            hi.saturating_sub(lo).saturating_add(1)
+                        } else {
+                            0
+                        };
+                        // 1 log per dense block, generic response-size cap = 2_000 logs (no
+                        // block-range cap!).
+                        if dense_overlap > 2_000 {
+                            had_err = UnitErrorFlag::HadError;
+                            sched
+                                .on_window_limit_exceeded(
+                                    w,
+                                    "-32005 Log response size exceeded".to_owned(),
+                                )
+                                .unwrap();
+                        } else {
+                            let logs = usize::try_from(dense_overlap).unwrap();
+                            if w.from >= dense_end_exclusive {
+                                post_dense_max_span = post_dense_max_span.max(w.span());
+                                post_dense_windows = post_dense_windows.saturating_add(1);
+                            }
+                            covered.push((w.from, w.to));
+                            sched.on_window_ok(w, logs);
+                        }
+                    }
+                    sched.on_unit_finished(had_err);
+                }
+            }
+
+            covered.sort_unstable_by_key(|&(from, _)| from);
+            assert_eq!(covered.first().map(|&(f, _)| f), Some(0));
+            assert_eq!(covered.last().map(|&(_, t)| t), Some(1_299_999));
+            for pair in covered.windows(2) {
+                let a = pair.first().unwrap();
+                let b = pair.get(1).unwrap();
+                assert_eq!(a.1 + 1, b.0, "range gap or overlap");
+            }
+            assert_eq!(
+                sched.observed_hard_cap(),
+                None,
+                "dense pocket [1_000..{dense_end_exclusive}) must NOT permanently set observed_hard_cap"
+            );
+            assert_eq!(
+                post_dense_max_span, 50_000,
+                "sparse tail after dense pocket [1_000..{dense_end_exclusive}) must recover to 50_000"
+            );
+            let max_expected_windows = if dense_end_exclusive <= 63_000 {
+                35
+            } else {
+                280
+            };
+            assert!(
+                post_dense_windows <= max_expected_windows,
+                "sparse tail after [1_000..{dense_end_exclusive}) must recover to 50k chunks (<= {max_expected_windows} windows, not ~600 stuck at ~2k); saw {post_dense_windows} windows"
+            );
+        }
     }
 }
