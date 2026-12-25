@@ -46,6 +46,7 @@ impl CachedCanvasState {
 }
 
 fn hash_palette(p: &GlacierPalette, h: &mut DefaultHasher) {
+    p.config.hash(h);
     p.canvas.hex.hash(h);
     p.well.hex.hash(h);
     p.surface.hex.hash(h);
@@ -55,10 +56,16 @@ fn hash_palette(p: &GlacierPalette, h: &mut DefaultHasher) {
     p.line_hair.hex.hash(h);
     p.line_control.hex.hash(h);
     p.lagoon_mark.hex.hash(h);
+    p.lagoon_ink.hex.hash(h);
     p.ember_mark.hex.hash(h);
+    p.ember_wash.hex.hash(h);
+    p.ember_ink.hex.hash(h);
     p.garnet_mark.hex.hash(h);
+    p.saffron_mark.hex.hash(h);
     p.saffron_ink.hex.hash(h);
+    p.signal_core.hex.hash(h);
     p.signal_ink.hex.hash(h);
+    p.slate_mark.hex.hash(h);
     p.lilac_ink.hex.hash(h);
 }
 
@@ -225,6 +232,18 @@ struct StrataMicrobarProgram {
     palette: GlacierPalette,
 }
 
+impl StrataMicrobarProgram {
+    fn cache_key(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.data.cost_bps.hash(&mut hasher);
+        self.data.earned_bps.hash(&mut hasher);
+        self.data.incentive_bps.hash(&mut hasher);
+        self.shared_scale_bps.hash(&mut hasher);
+        hash_palette(&self.palette, &mut hasher);
+        hasher.finish()
+    }
+}
+
 impl<Message> canvas::Program<Message> for StrataMicrobarProgram {
     type State = CachedCanvasState;
 
@@ -236,13 +255,7 @@ impl<Message> canvas::Program<Message> for StrataMicrobarProgram {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut hasher = DefaultHasher::new();
-        self.data.cost_bps.hash(&mut hasher);
-        self.data.earned_bps.hash(&mut hasher);
-        self.data.incentive_bps.hash(&mut hasher);
-        self.shared_scale_bps.hash(&mut hasher);
-        hash_palette(&self.palette, &mut hasher);
-        let key = hasher.finish();
+        let key = self.cache_key();
 
         vec![state.draw_cached(key, renderer, bounds.size(), |frame| {
             let p = &self.palette;
@@ -431,17 +444,8 @@ struct EquityCurveProgram {
     palette: GlacierPalette,
 }
 
-impl<Message> canvas::Program<Message> for EquityCurveProgram {
-    type State = CachedCanvasState;
-
-    fn draw(
-        &self,
-        state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
+impl EquityCurveProgram {
+    fn cache_key(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.points.len().hash(&mut hasher);
         for pt in &self.points {
@@ -461,7 +465,22 @@ impl<Message> canvas::Program<Message> for EquityCurveProgram {
             y.min_label.hash(&mut hasher);
         }
         hash_palette(&self.palette, &mut hasher);
-        let key = hasher.finish();
+        hasher.finish()
+    }
+}
+
+impl<Message> canvas::Program<Message> for EquityCurveProgram {
+    type State = CachedCanvasState;
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let key = self.cache_key();
 
         vec![state.draw_cached(key, renderer, bounds.size(), |frame| {
             let p = &self.palette;
@@ -651,6 +670,18 @@ struct ExitGapStripProgram {
     palette: GlacierPalette,
 }
 
+impl ExitGapStripProgram {
+    fn cache_key(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.gaps.len().hash(&mut hasher);
+        for gap in &self.gaps {
+            gap.hash(&mut hasher);
+        }
+        hash_palette(&self.palette, &mut hasher);
+        hasher.finish()
+    }
+}
+
 impl<Message> canvas::Program<Message> for ExitGapStripProgram {
     type State = CachedCanvasState;
 
@@ -662,13 +693,7 @@ impl<Message> canvas::Program<Message> for ExitGapStripProgram {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut hasher = DefaultHasher::new();
-        self.gaps.len().hash(&mut hasher);
-        for gap in &self.gaps {
-            gap.hash(&mut hasher);
-        }
-        hash_palette(&self.palette, &mut hasher);
-        let key = hasher.finish();
+        let key = self.cache_key();
 
         vec![state.draw_cached(key, renderer, bounds.size(), |frame| {
             let p = &self.palette;
@@ -900,6 +925,20 @@ struct PearlChainProgram {
     palette: GlacierPalette,
 }
 
+impl PearlChainProgram {
+    fn cache_key(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.stages.len().hash(&mut hasher);
+        for st in &self.stages {
+            st.label.hash(&mut hasher);
+            st.state.hash(&mut hasher);
+            st.is_diamond.hash(&mut hasher);
+        }
+        hash_palette(&self.palette, &mut hasher);
+        hasher.finish()
+    }
+}
+
 impl<Message> canvas::Program<Message> for PearlChainProgram {
     type State = CachedCanvasState;
 
@@ -911,15 +950,7 @@ impl<Message> canvas::Program<Message> for PearlChainProgram {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut hasher = DefaultHasher::new();
-        self.stages.len().hash(&mut hasher);
-        for st in &self.stages {
-            st.label.hash(&mut hasher);
-            st.state.hash(&mut hasher);
-            st.is_diamond.hash(&mut hasher);
-        }
-        hash_palette(&self.palette, &mut hasher);
-        let key = hasher.finish();
+        let key = self.cache_key();
 
         vec![state.draw_cached(key, renderer, bounds.size(), |frame| {
             let p = &self.palette;
@@ -1071,14 +1102,11 @@ struct CompactGapDot {
     is_selected: bool,
 }
 
-/// Render the Fleet Exit Friction scatter plot with optional [`hpm_app_core::PrivacyMode`]
-/// redaction hiding all dollar X-axis scale labels (`P1-12`).
-#[must_use]
-pub fn gap_map_canvas_with_privacy<'a, Message: 'a>(
+fn build_gap_map_program(
     dots: &[GapMapDot],
     privacy_redacted: bool,
-    theme: &DesktopTheme,
-) -> Element<'a, Message> {
+    palette: &GlacierPalette,
+) -> GapMapProgram {
     let mut compact = Vec::with_capacity(dots.len());
     let mut outliers: Vec<(u64, u32, String)> = Vec::with_capacity(2);
     let mut hasher = DefaultHasher::new();
@@ -1107,16 +1135,31 @@ pub fn gap_map_canvas_with_privacy<'a, Message: 'a>(
             is_selected: d.is_selected,
         });
     }
-    hash_palette(&theme.palette, &mut hasher);
+    hash_palette(palette, &mut hasher);
     let cache_key = hasher.finish();
 
-    Canvas::new(GapMapProgram {
+    GapMapProgram {
         dots: compact,
         outliers,
         cache_key,
         privacy_redacted,
-        palette: theme.palette,
-    })
+        palette: *palette,
+    }
+}
+
+/// Render the Fleet Exit Friction scatter plot with optional [`hpm_app_core::PrivacyMode`]
+/// redaction hiding all dollar X-axis scale labels (`P1-12`).
+#[must_use]
+pub fn gap_map_canvas_with_privacy<'a, Message: 'a>(
+    dots: &[GapMapDot],
+    privacy_redacted: bool,
+    theme: &DesktopTheme,
+) -> Element<'a, Message> {
+    Canvas::new(build_gap_map_program(
+        dots,
+        privacy_redacted,
+        &theme.palette,
+    ))
     .width(Length::Fill)
     .height(Length::Fixed(184.0))
     .into()
@@ -1534,5 +1577,159 @@ mod tests {
         };
         let (_zb, _cb, eb, ib) = compute_strata_microbar_px_scaled(balanced, 172.0, shared_max);
         assert!((eb - ib).abs() < 0.05);
+    }
+
+    #[test]
+    fn all_chart_canvas_cache_keys_invalidate_on_cvd_and_contrast_toggles() {
+        use hpm_desktop_theme::{
+            ContrastPreference, CvdPreference, GlacierAppearance, ThemeConfig,
+        };
+
+        let sample_points = vec![
+            HistoryChartPoint {
+                label: "11-20".to_owned(),
+                mark_scaled: Some(4_000),
+                realizable_scaled: Some(3_900),
+                gap_bps: Some(80),
+                pinned: false,
+            },
+            HistoryChartPoint {
+                label: "11-21".to_owned(),
+                mark_scaled: Some(6_500),
+                realizable_scaled: Some(6_300),
+                gap_bps: Some(120),
+                pinned: true,
+            },
+        ];
+        let sample_stages = vec![
+            PearlStage {
+                label: "Wave 0".to_owned(),
+                state: 2,
+                is_diamond: false,
+            },
+            PearlStage {
+                label: "Transit".to_owned(),
+                state: 1,
+                is_diamond: true,
+            },
+        ];
+        let sample_dots = vec![GapMapDot {
+            label: "ETH/USDC".to_owned(),
+            size_usd_whole: 120_000,
+            gap_bps: 280,
+            needs_attention: true,
+            is_critical: true,
+            is_selected: false,
+        }];
+        let sample_micro = StrataMicrobarData {
+            cost_bps: 45,
+            earned_bps: 420,
+            incentive_bps: 180,
+        };
+
+        for appearance in [GlacierAppearance::Light, GlacierAppearance::Dark] {
+            let base_cfg = ThemeConfig {
+                appearance,
+                contrast: ContrastPreference::Standard,
+                cvd: CvdPreference::Off,
+                ..ThemeConfig::LIGHT
+            };
+            let cvd_cfg = ThemeConfig {
+                cvd: CvdPreference::Plus,
+                ..base_cfg
+            };
+            let hc_cfg = ThemeConfig {
+                contrast: ContrastPreference::More,
+                ..base_cfg
+            };
+
+            let base_p = GlacierPalette::resolve(base_cfg);
+            let cvd_p = GlacierPalette::resolve(cvd_cfg);
+            let hc_p = GlacierPalette::resolve(hc_cfg);
+
+            let micro_base = StrataMicrobarProgram {
+                data: sample_micro,
+                shared_scale_bps: Some(1_000),
+                palette: base_p,
+            }
+            .cache_key();
+            let micro_cvd = StrataMicrobarProgram {
+                data: sample_micro,
+                shared_scale_bps: Some(1_000),
+                palette: cvd_p,
+            }
+            .cache_key();
+            let micro_hc = StrataMicrobarProgram {
+                data: sample_micro,
+                shared_scale_bps: Some(1_000),
+                palette: hc_p,
+            }
+            .cache_key();
+            assert_ne!(micro_base, micro_cvd);
+            assert_ne!(micro_base, micro_hc);
+
+            let eq_base = EquityCurveProgram {
+                points: sample_points.clone(),
+                y_axis: None,
+                palette: base_p,
+            }
+            .cache_key();
+            let eq_cvd = EquityCurveProgram {
+                points: sample_points.clone(),
+                y_axis: None,
+                palette: cvd_p,
+            }
+            .cache_key();
+            let eq_hc = EquityCurveProgram {
+                points: sample_points.clone(),
+                y_axis: None,
+                palette: hc_p,
+            }
+            .cache_key();
+            assert_ne!(eq_base, eq_cvd);
+            assert_ne!(eq_base, eq_hc);
+
+            let gap_strip_base = ExitGapStripProgram {
+                gaps: vec![Some(80), Some(120)],
+                palette: base_p,
+            }
+            .cache_key();
+            let gap_strip_cvd = ExitGapStripProgram {
+                gaps: vec![Some(80), Some(120)],
+                palette: cvd_p,
+            }
+            .cache_key();
+            let gap_strip_hc = ExitGapStripProgram {
+                gaps: vec![Some(80), Some(120)],
+                palette: hc_p,
+            }
+            .cache_key();
+            assert_ne!(gap_strip_base, gap_strip_cvd);
+            assert_ne!(gap_strip_base, gap_strip_hc);
+
+            let pearl_base = PearlChainProgram {
+                stages: sample_stages.clone(),
+                palette: base_p,
+            }
+            .cache_key();
+            let pearl_cvd = PearlChainProgram {
+                stages: sample_stages.clone(),
+                palette: cvd_p,
+            }
+            .cache_key();
+            let pearl_hc = PearlChainProgram {
+                stages: sample_stages.clone(),
+                palette: hc_p,
+            }
+            .cache_key();
+            assert_ne!(pearl_base, pearl_cvd);
+            assert_ne!(pearl_base, pearl_hc);
+
+            let map_base = build_gap_map_program(&sample_dots, false, &base_p).cache_key;
+            let map_cvd = build_gap_map_program(&sample_dots, false, &cvd_p).cache_key;
+            let map_hc = build_gap_map_program(&sample_dots, false, &hc_p).cache_key;
+            assert_ne!(map_base, map_cvd);
+            assert_ne!(map_base, map_hc);
+        }
     }
 }

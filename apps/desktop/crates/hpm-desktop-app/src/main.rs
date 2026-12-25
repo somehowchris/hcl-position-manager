@@ -1432,8 +1432,11 @@ mod tests {
     #[test]
     fn virtual_window_math_and_strata_index_are_exact_without_as_casts() {
         use crate::store::{
-            STRATA_ROW_HEIGHT_PX, compute_virtual_window, non_negative_f32_to_usize_floor,
+            compute_virtual_window, non_negative_f32_to_usize_floor, strata_virtual_row_metrics,
             usize_to_f32,
+        };
+        use hpm_desktop_theme::{
+            DesktopPlatform, DesktopTheme, MotionPolicy, ThemeConfig, TypeScalePreset,
         };
 
         assert_eq!(non_negative_f32_to_usize_floor(-10.0), 0);
@@ -1445,7 +1448,16 @@ mod tests {
         assert_eq!(non_negative_f32_to_usize_floor(f32::NAN), 0);
         assert!((usize_to_f32(100_000) - 100_000.0).abs() < 1.0);
 
-        let (s0, e0, top0, bot0) = compute_virtual_window(2_000, 0.0, 520.0, STRATA_ROW_HEIGHT_PX);
+        let default_theme = DesktopTheme::resolve(
+            ThemeConfig::LIGHT,
+            DesktopPlatform::Linux,
+            false,
+            TypeScalePreset::Default,
+            MotionPolicy::default(),
+        );
+        let (_, strata_stride) = strata_virtual_row_metrics(&default_theme);
+
+        let (s0, e0, top0, bot0) = compute_virtual_window(2_000, 0.0, 520.0, strata_stride);
         assert_eq!(s0, 0);
         assert!(
             e0 < 30,
@@ -1454,14 +1466,270 @@ mod tests {
         assert!((top0 - 0.0).abs() < f32::EPSILON);
         assert!(bot0 > 80_000.0);
 
-        let (sm, em, topm, botm) = compute_virtual_window(
-            2_000,
-            500.0 * STRATA_ROW_HEIGHT_PX,
-            520.0,
-            STRATA_ROW_HEIGHT_PX,
-        );
+        let (sm, em, topm, botm) =
+            compute_virtual_window(2_000, 500.0 * strata_stride, 520.0, strata_stride);
         assert!((490..=500).contains(&sm));
         assert!(em > sm && em - sm <= 30);
         assert!(topm > 20_000.0 && botm > 60_000.0);
+    }
+
+    #[test]
+    fn history_and_strata_virtual_row_metrics_scale_with_dynamic_type_and_cvd() {
+        use crate::store::{history_virtual_row_metrics, strata_virtual_row_metrics};
+        use hpm_desktop_theme::{
+            ContrastPreference, CvdPreference, DesktopPlatform, DesktopTheme, GlacierAppearance,
+            MotionPolicy, ThemeConfig, TypeScalePreset,
+        };
+
+        let resolve = |preset: TypeScalePreset,
+                       contrast: ContrastPreference,
+                       cvd: CvdPreference|
+         -> DesktopTheme {
+            DesktopTheme::resolve(
+                ThemeConfig {
+                    appearance: GlacierAppearance::Light,
+                    contrast,
+                    cvd,
+                    ..ThemeConfig::LIGHT
+                },
+                DesktopPlatform::Linux,
+                false,
+                preset,
+                MotionPolicy::default(),
+            )
+        };
+
+        let t_xs = resolve(
+            TypeScalePreset::XSmall,
+            ContrastPreference::Standard,
+            CvdPreference::Off,
+        );
+        let t_def = resolve(
+            TypeScalePreset::Default,
+            ContrastPreference::Standard,
+            CvdPreference::Off,
+        );
+        let t_hc = resolve(
+            TypeScalePreset::Default,
+            ContrastPreference::More,
+            CvdPreference::Off,
+        );
+        let t_cvd = resolve(
+            TypeScalePreset::Default,
+            ContrastPreference::Standard,
+            CvdPreference::Plus,
+        );
+        let t_ax3 = resolve(
+            TypeScalePreset::Ax3,
+            ContrastPreference::Standard,
+            CvdPreference::Off,
+        );
+        let t_ax5 = resolve(
+            TypeScalePreset::Ax5,
+            ContrastPreference::Standard,
+            CvdPreference::Off,
+        );
+        let t_ax5_cvd = resolve(
+            TypeScalePreset::Ax5,
+            ContrastPreference::Standard,
+            CvdPreference::Plus,
+        );
+
+        let all_themes = vec![t_xs, t_def, t_hc, t_cvd, t_ax3, t_ax5, t_ax5_cvd];
+        for theme in &all_themes {
+            let (slot_h, stride) = history_virtual_row_metrics(theme);
+            let border = theme.materials.tokens.control_border_px;
+            assert!(
+                (stride - (slot_h + border)).abs() < f32::EPSILON,
+                "virtual History stride must equal pinned row height + section_rule border"
+            );
+            // Must comfortably exceed status_badge height (glyph/text + 8px pad + 2*border) + 12px button pad
+            let glyph_px = if theme.palette.is_cvd_plus() {
+                theme.palette.status_glyph_size_px()
+            } else {
+                15.0
+            };
+            let min_rendered_h = glyph_px
+                .max(theme.type_scale.label_px * 1.3)
+                .max(theme.type_scale.hash_px * 1.3)
+                + 8.0
+                + border * 2.0
+                + 12.0;
+            assert!(
+                slot_h >= min_rendered_h,
+                "pinned History row height {slot_h} must comfortably fit rendered contents ({min_rendered_h})"
+            );
+            assert!(
+                slot_h > 34.0,
+                "History row height must exceed the old 34px underestimate (got {slot_h})"
+            );
+
+            let (strata_slot, strata_stride) = strata_virtual_row_metrics(theme);
+            assert!((strata_stride - (strata_slot + border)).abs() < f32::EPSILON);
+            assert!(strata_slot >= 52.0);
+        }
+
+        let t_ax5_hc = resolve(
+            TypeScalePreset::Ax5,
+            ContrastPreference::More,
+            CvdPreference::Off,
+        );
+
+        // Strictly monotonic stride scaling across the Dynamic Type ladder (`XSmall < Default < Ax3 < Ax5`)
+        let type_ladder_strides = [
+            history_virtual_row_metrics(&t_xs).1,
+            history_virtual_row_metrics(&t_def).1,
+            history_virtual_row_metrics(&t_ax3).1,
+            history_virtual_row_metrics(&t_ax5).1,
+        ];
+        for pair in type_ladder_strides.windows(2) {
+            if let [prev, next] = *pair {
+                assert!(
+                    prev < next,
+                    "History virtual row stride must grow monotonically across Dynamic Type presets: {type_ladder_strides:?}"
+                );
+            }
+        }
+
+        // CVD+ expands default row stride to fit the 20px CVD+ status glyph floor;
+        // High Contrast (`2px` borders + dividers) strictly expands stride at every scale.
+        assert!(
+            history_virtual_row_metrics(&t_cvd).1 > history_virtual_row_metrics(&t_def).1,
+            "CVD+ 20px status glyph must expand default History row stride"
+        );
+        assert!(
+            history_virtual_row_metrics(&t_hc).1 > history_virtual_row_metrics(&t_def).1,
+            "ContrastPreference::More borders must expand default History row stride"
+        );
+        assert!(
+            history_virtual_row_metrics(&t_ax5_hc).1 > history_virtual_row_metrics(&t_ax5).1,
+            "ContrastPreference::More borders must expand Ax5 History row stride"
+        );
+        assert!(
+            history_virtual_row_metrics(&t_ax5_cvd).1 >= history_virtual_row_metrics(&t_ax5).1,
+            "Ax5 + CVD+ stride must remain >= Ax5 baseline"
+        );
+    }
+
+    #[test]
+    fn strata_scroll_syncs_accesskit_only_when_visible_window_changes() {
+        use crate::store::strata_virtual_row_metrics;
+
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        send(&mut app, DesktopMessage::Navigate(Route::Strata));
+        let template = app
+            .snapshot
+            .strata
+            .nodes
+            .first()
+            .cloned()
+            .expect("demo strata has at least one template node");
+        let large_nodes: Vec<_> = (0_usize..200)
+            .map(|idx| {
+                let mut node = template.clone();
+                node.id = format!("node-{idx:03}");
+                node.parent_id = None;
+                node.depth = 0;
+                node.expanded = true;
+                node.label = format!("Position Layer {idx}");
+                node
+            })
+            .collect();
+        app.snapshot.strata.nodes = large_nodes;
+        app.snapshot.slice_revs.strata_rev = app.snapshot.slice_revs.strata_rev.saturating_add(1);
+        app.strata_scroll_y = 0.0;
+        app.strata_viewport_height = 520.0;
+        app.sync_live_accesskit();
+
+        let initial_window = app.strata_a11y_window;
+        assert_eq!(initial_window.0, 0);
+        assert!(initial_window.1 > 0 && initial_window.1 < 40);
+        assert!(
+            app.accesskit_bridge
+                .node_id_for_author("hpm.strata.row.node-000")
+                .is_some(),
+            "row 0 must be exposed in AccessKit at scroll top"
+        );
+        assert!(
+            app.accesskit_bridge
+                .node_id_for_author("hpm.strata.row.node-100")
+                .is_none(),
+            "row 100 must not yet be mounted at scroll top"
+        );
+
+        let rev_after_initial = app.accesskit_bridge.revision();
+
+        // 1. Sub-row scroll staying within the exact same visible window MUST NOT rebuild AccessKit.
+        send(
+            &mut app,
+            DesktopMessage::StrataScrolled {
+                offset_y: 12.0,
+                viewport_h: 520.0,
+            },
+        );
+        assert_eq!(app.strata_a11y_window, initial_window);
+        assert_eq!(
+            app.accesskit_bridge.revision(),
+            rev_after_initial,
+            "sub-row scroll within the same virtual window must skip AccessKit rebuild"
+        );
+
+        // 2. Pure 1 Hz ClockTick MUST NOT rebuild AccessKit.
+        let now_before = app.snapshot.shell.now_unix_ms;
+        let _ = app.dispatch_core(AppCommand::Tick {
+            now_unix_ms: now_before.saturating_add(1_000),
+        });
+        assert_eq!(
+            app.accesskit_bridge.revision(),
+            rev_after_initial,
+            "pure 1 Hz ClockTick must skip AccessKit rebuild on Strata route"
+        );
+
+        // 3. Scrolling down past the current window (to row 100) MUST refresh AccessKitBridge!
+        let (_, row_stride) = strata_virtual_row_metrics(&app.desktop_theme());
+        let scroll_to_100 = 100.0 * row_stride;
+        send(
+            &mut app,
+            DesktopMessage::StrataScrolled {
+                offset_y: scroll_to_100,
+                viewport_h: 520.0,
+            },
+        );
+        let rev_after_scroll = app.accesskit_bridge.revision();
+        assert!(
+            rev_after_scroll > rev_after_initial,
+            "scrolling past the current virtual window must refresh AccessKitBridge"
+        );
+        assert!(
+            app.strata_a11y_window.0 <= 100 && 100 < app.strata_a11y_window.1,
+            "updated strata_a11y_window {:?} must include row 100",
+            app.strata_a11y_window
+        );
+        assert!(
+            app.accesskit_bridge
+                .node_id_for_author("hpm.strata.row.node-000")
+                .is_none(),
+            "stale row 0 must be removed from AccessKitBridge after scrolling to row 100"
+        );
+        assert!(
+            app.accesskit_bridge
+                .node_id_for_author("hpm.strata.row.node-100")
+                .is_some(),
+            "newly visible row 100 must be exposed in AccessKitBridge after scrolling"
+        );
+
+        // 4. Subsequent sub-row scroll (+8px) inside the new window MUST NOT rebuild AccessKit again!
+        send(
+            &mut app,
+            DesktopMessage::StrataScrolled {
+                offset_y: scroll_to_100 + 8.0,
+                viewport_h: 520.0,
+            },
+        );
+        assert_eq!(
+            app.accesskit_bridge.revision(),
+            rev_after_scroll,
+            "sub-row scroll inside scrolled window must not trigger redundant AccessKit rebuild"
+        );
     }
 }

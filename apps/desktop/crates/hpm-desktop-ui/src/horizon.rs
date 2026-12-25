@@ -576,6 +576,24 @@ struct LatchRingProgram {
     on_field: bool,
 }
 
+impl LatchRingProgram {
+    fn cache_key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.is_sealing_cw.hash(&mut h);
+        self.arc_frac.to_bits().hash(&mut h);
+        self.is_caution.hash(&mut h);
+        self.is_expired.hash(&mut h);
+        self.on_field.hash(&mut h);
+        self.palette.config.hash(&mut h);
+        self.palette.on_glacier.hex.hash(&mut h);
+        self.palette.lagoon_ink.hex.hash(&mut h);
+        self.palette.saffron_ink.hex.hash(&mut h);
+        self.palette.garnet_mark.hex.hash(&mut h);
+        self.palette.line_hair.hex.hash(&mut h);
+        h.finish()
+    }
+}
+
 impl<Message> canvas::Program<Message> for LatchRingProgram {
     type State = CachedHorizonState;
 
@@ -587,17 +605,7 @@ impl<Message> canvas::Program<Message> for LatchRingProgram {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut h = DefaultHasher::new();
-        self.is_sealing_cw.hash(&mut h);
-        self.arc_frac.to_bits().hash(&mut h);
-        self.is_caution.hash(&mut h);
-        self.is_expired.hash(&mut h);
-        self.on_field.hash(&mut h);
-        self.palette.lagoon_ink.hex.hash(&mut h);
-        self.palette.saffron_ink.hex.hash(&mut h);
-        self.palette.garnet_mark.hex.hash(&mut h);
-        self.palette.line_hair.hex.hash(&mut h);
-        let key = h.finish();
+        let key = self.cache_key();
         if state.last_key.get() != Some(key) {
             state.cache.clear();
             state.last_key.set(Some(key));
@@ -682,5 +690,49 @@ impl<Message> canvas::Program<Message> for LatchRingProgram {
                 frame.fill(&Path::circle(center, 3.0 * s), ring_color);
             }
         })]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hpm_desktop_theme::{
+        ContrastPreference, CvdPreference, GlacierAppearance, GlacierPalette, ThemeConfig,
+    };
+
+    use super::LatchRingProgram;
+
+    #[test]
+    fn latch_ring_cache_key_invalidates_on_cvd_and_contrast_toggles() {
+        for appearance in [GlacierAppearance::Light, GlacierAppearance::Dark] {
+            let base_cfg = ThemeConfig {
+                appearance,
+                contrast: ContrastPreference::Standard,
+                cvd: CvdPreference::Off,
+                ..ThemeConfig::LIGHT
+            };
+            let cvd_cfg = ThemeConfig {
+                cvd: CvdPreference::Plus,
+                ..base_cfg
+            };
+            let hc_cfg = ThemeConfig {
+                contrast: ContrastPreference::More,
+                ..base_cfg
+            };
+
+            let make_key = |cfg: ThemeConfig| {
+                LatchRingProgram {
+                    palette: GlacierPalette::resolve(cfg),
+                    is_sealing_cw: false,
+                    arc_frac: 0.72,
+                    is_caution: false,
+                    is_expired: false,
+                    on_field: false,
+                }
+                .cache_key()
+            };
+
+            assert_ne!(make_key(base_cfg), make_key(cvd_cfg));
+            assert_ne!(make_key(base_cfg), make_key(hc_cfg));
+        }
     }
 }

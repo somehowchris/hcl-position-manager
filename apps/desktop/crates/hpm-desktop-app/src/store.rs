@@ -73,11 +73,35 @@ pub const DEFAULT_FLEET_WINDOW_ROWS: usize = 20;
 /// and deterministic headless snapshots); larger tables switch to scroll-windowed virtualization.
 pub const VIRTUALIZE_TABLE_THRESHOLD: usize = 80;
 
-/// Fixed logical row height (including divider) for virtualized Strata claim-graph rows (`px`).
-pub const STRATA_ROW_HEIGHT_PX: f32 = 46.0;
+/// Exact virtualized History row layout metrics `(row_button_height_px, total_stride_px)`
+/// derived from the active [`DesktopTheme`] (dynamic type scale, `CVD+` glyph floor, and
+/// hairline divider thickness) so virtual scroll spacers match rendered row heights 1:1.
+#[must_use]
+pub fn history_virtual_row_metrics(theme: &DesktopTheme) -> (f32, f32) {
+    let glyph_px = if theme.palette.is_cvd_plus() {
+        theme.palette.status_glyph_size_px()
+    } else {
+        15.0
+    };
+    let text_line_px = (theme.type_scale.label_px.max(theme.type_scale.hash_px) * 1.45).ceil();
+    let border_px = theme.materials.tokens.control_border_px;
+    let badge_h = glyph_px.max(text_line_px) + 8.0 + border_px * 2.0;
+    // Row button uses `[6, 4]` vertical padding (12px) plus 2px breathing room so badge never clips.
+    let row_slot_h = (badge_h + 14.0).ceil();
+    let total_stride = row_slot_h + border_px;
+    (row_slot_h, total_stride)
+}
 
-/// Fixed logical row height (including divider) for virtualized History checkpoint rows (`px`).
-pub const HISTORY_ROW_HEIGHT_PX: f32 = 34.0;
+/// Exact virtualized Strata row layout metrics `(row_button_height_px, total_stride_px)`
+/// derived from the active [`DesktopTheme`] so virtual scroll spacers match rendered row
+/// heights 1:1 (`13px + 11px` stacked labels + `1px` spacing + `[8, 6]` padding + rule).
+#[must_use]
+pub fn strata_virtual_row_metrics(theme: &DesktopTheme) -> (f32, f32) {
+    let border_px = theme.materials.tokens.control_border_px;
+    let row_slot_h = 52.0;
+    let total_stride = row_slot_h + border_px;
+    (row_slot_h, total_stride)
+}
 
 /// Viewport height (`px`) for virtualized Strata and History tables when row count exceeds
 /// [`VIRTUALIZE_TABLE_THRESHOLD`].
@@ -541,6 +565,8 @@ pub struct HpmDesktopApp {
     pub strata_scroll_y: f32,
     /// Last measured viewport height (`px`) for virtualized Strata tables.
     pub strata_viewport_height: f32,
+    /// Rendered Strata visible row range `(start_idx, end_idx)` last synchronized to [`AccessKitBridge`].
+    pub strata_a11y_window: (usize, usize),
     /// Current vertical scroll offset (`px`) for virtualized History tables (`> 80` rows).
     pub history_scroll_y: f32,
     /// Last measured viewport height (`px`) for virtualized History tables.
@@ -691,6 +717,7 @@ impl HpmDesktopApp {
             strata_index_cache,
             strata_scroll_y: 0.0,
             strata_viewport_height: VIRTUAL_TABLE_VIEWPORT_HEIGHT_PX,
+            strata_a11y_window: (0, 0),
             history_scroll_y: 0.0,
             history_viewport_height: VIRTUAL_TABLE_VIEWPORT_HEIGHT_PX,
             history_address_input,
@@ -772,6 +799,31 @@ impl HpmDesktopApp {
         self.journal_path = path;
     }
 
+    /// Compute the rendered Strata visible row window `(start_idx, end_idx)` for `theme`.
+    fn strata_a11y_window_for(&self, theme: &DesktopTheme) -> (usize, usize) {
+        let visible_total = self.strata_index().visible_indices.len();
+        if visible_total > VIRTUALIZE_TABLE_THRESHOLD {
+            let (_, row_stride) = strata_virtual_row_metrics(theme);
+            let (start, end, _, _) = compute_virtual_window(
+                visible_total,
+                self.strata_scroll_y,
+                self.strata_viewport_height,
+                row_stride,
+            );
+            (start, end)
+        } else {
+            (0, visible_total)
+        }
+    }
+
+    /// Compute the current Strata visible row range `(start_idx, end_idx)` shared by
+    /// [`crate::views::strata::view`] and [`Self::build_a11y_snapshot`].
+    #[must_use]
+    pub fn current_strata_a11y_window(&self) -> (usize, usize) {
+        let theme = self.desktop_theme();
+        self.strata_a11y_window_for(&theme)
+    }
+
     /// Synchronize the live [`AccessKitBridge`] with the current desktop semantic tree (`P0-09`).
     pub fn sync_live_accesskit(&mut self) {
         let snap_id = format!("live{:08}", self.snapshot.revision);
@@ -779,6 +831,12 @@ impl HpmDesktopApp {
         let h = f64::from(self.viewport_height_px.max(480.0));
         let (tree, update) = self.build_a11y_snapshot(&snap_id, w, h);
         self.accesskit_bridge.sync_tree(&tree, update);
+        self.strata_a11y_window =
+            if !self.show_onboarding && self.snapshot.shell.route == Route::Strata {
+                self.current_strata_a11y_window()
+            } else {
+                (0, 0)
+            };
     }
 
     /// Route an incoming [`accesskit::ActionRequest`] from Orca / NVDA / Narrator to the
@@ -904,6 +962,7 @@ impl HpmDesktopApp {
         let is_tick = matches!(cmd, AppCommand::Tick { .. });
         let prev_shell_sig = shell_a11y_signature(&self.snapshot.shell);
         let prev_review_sig = review_a11y_signature(&self.snapshot.review);
+        let prev_sentinel_sig = sentinel_a11y_signature(&self.snapshot.sentinel);
 
         let output = {
             let mut guard = self.core.lock();
@@ -919,9 +978,15 @@ impl HpmDesktopApp {
                 &self.snapshot.strata.nodes,
                 self.snapshot.slice_revs.strata_rev,
             );
+            let (_, strata_stride) = strata_virtual_row_metrics(&self.desktop_theme());
+            let max_y = usize_to_f32(self.strata_index_cache.visible_indices.len()) * strata_stride;
+            if self.strata_scroll_y > max_y {
+                self.strata_scroll_y = 0.0;
+            }
         }
         if output.dirty.contains(DirtySlices::HISTORY) {
-            let max_y = usize_to_f32(self.snapshot.history.points.len()) * HISTORY_ROW_HEIGHT_PX;
+            let (_, history_stride) = history_virtual_row_metrics(&self.desktop_theme());
+            let max_y = usize_to_f32(self.snapshot.history.points.len()) * history_stride;
             if self.history_scroll_y > max_y {
                 self.history_scroll_y = 0.0;
             }
@@ -943,16 +1008,22 @@ impl HpmDesktopApp {
         if !output.dirty.is_empty() {
             let skip_a11y = if is_tick {
                 let non_clock_dirty = output.dirty.mask
-                    & !(DirtySlices::SHELL | DirtySlices::REVIEW | DirtySlices::SIGNING_HANDOFF);
+                    & !(DirtySlices::SHELL
+                        | DirtySlices::REVIEW
+                        | DirtySlices::SIGNING_HANDOFF
+                        | DirtySlices::SENTINEL);
                 let shell_struct_changed =
                     shell_a11y_signature(&self.snapshot.shell) != prev_shell_sig;
                 let review_struct_changed = output.dirty.contains(DirtySlices::REVIEW)
                     && review_a11y_signature(&self.snapshot.review) != prev_review_sig;
+                let sentinel_struct_changed = output.dirty.contains(DirtySlices::SENTINEL)
+                    && sentinel_a11y_signature(&self.snapshot.sentinel) != prev_sentinel_sig;
                 let handoff_open_dirty = output.dirty.contains(DirtySlices::SIGNING_HANDOFF)
                     && self.snapshot.signing_handoff.sheet_visibility == PanelVisibility::Open;
                 non_clock_dirty == 0
                     && !shell_struct_changed
                     && !review_struct_changed
+                    && !sentinel_struct_changed
                     && !handoff_open_dirty
             } else {
                 false
@@ -2532,19 +2603,31 @@ impl HpmDesktopApp {
                 if viewport_h > 0.0 {
                     self.strata_viewport_height = viewport_h;
                 }
+                if !self.show_onboarding
+                    && self.snapshot.shell.route == Route::Strata
+                    && self.current_strata_a11y_window() != self.strata_a11y_window
+                {
+                    self.sync_live_accesskit();
+                }
                 Task::none()
             }
             DesktopMessage::StrataWindowStep(delta) => {
                 let total = self.strata_index().visible_indices.len();
-                let max_y = usize_to_f32(total.saturating_sub(1)) * STRATA_ROW_HEIGHT_PX;
-                let step_px = usize_to_f32(delta.unsigned_abs()) * STRATA_ROW_HEIGHT_PX;
+                let (_, row_stride) = strata_virtual_row_metrics(&self.desktop_theme());
+                let max_y = usize_to_f32(total.saturating_sub(1)) * row_stride;
+                let step_px = usize_to_f32(delta.unsigned_abs()) * row_stride;
                 let next_y = if delta < 0 {
                     (self.strata_scroll_y - step_px).max(0.0)
                 } else {
                     (self.strata_scroll_y + step_px).min(max_y)
                 };
                 self.strata_scroll_y = next_y;
-                self.sync_live_accesskit();
+                if !self.show_onboarding
+                    && self.snapshot.shell.route == Route::Strata
+                    && self.current_strata_a11y_window() != self.strata_a11y_window
+                {
+                    self.sync_live_accesskit();
+                }
                 operation::scroll_to(
                     Id::new(STRATA_SCROLL_ID),
                     operation::AbsoluteOffset {
@@ -2682,8 +2765,9 @@ impl HpmDesktopApp {
             }
             DesktopMessage::HistoryWindowStep(delta) => {
                 let total = self.snapshot.history.points.len();
-                let max_y = usize_to_f32(total.saturating_sub(1)) * HISTORY_ROW_HEIGHT_PX;
-                let step_px = usize_to_f32(delta.unsigned_abs()) * HISTORY_ROW_HEIGHT_PX;
+                let (_, row_stride) = history_virtual_row_metrics(&self.desktop_theme());
+                let max_y = usize_to_f32(total.saturating_sub(1)) * row_stride;
+                let step_px = usize_to_f32(delta.unsigned_abs()) * row_stride;
                 let next_y = if delta < 0 {
                     (self.history_scroll_y - step_px).max(0.0)
                 } else {
@@ -4037,17 +4121,7 @@ impl HpmDesktopApp {
                 // Collapsed subtree filtering parity (`P1-16`): emit visible non-collapsed nodes,
                 // windowed identically to `Route::Fleet` when `visible_total > 80` so 5k-node accounts
                 // stay sub-millisecond while small tables (<= 80) emit every visible row directly.
-                let (win_start, win_end) = if visible_total > VIRTUALIZE_TABLE_THRESHOLD {
-                    let (s, e, _, _) = compute_virtual_window(
-                        visible_total,
-                        self.strata_scroll_y,
-                        self.strata_viewport_height,
-                        STRATA_ROW_HEIGHT_PX,
-                    );
-                    (s, e)
-                } else {
-                    (0, visible_total)
-                };
+                let (win_start, win_end) = self.strata_a11y_window_for(theme);
                 for (i, &node_idx) in index
                     .visible_indices
                     .get(win_start..win_end)
@@ -4794,6 +4868,46 @@ const fn review_a11y_signature(rev: &hpm_app_core::ReviewSlice) -> ReviewA11ySig
         sign_gate_ready: rev.sign_gate.is_ready(),
         can_launch_wallet: rev.export_authorization.can_launch_wallet,
         requires_caution: rev.export_authorization.requires_caution_confirmation,
+    }
+}
+
+/// Structural signature of [`hpm_app_core::SentinelSlice`] fields that change Sentinel A11y nodes
+/// (excludes 1 Hz `HeartbeatStatus::Healthy { silence_secs }` ticking while heartbeat remains
+/// in the same healthy/alert stage).
+#[derive(PartialEq, Eq)]
+struct SentinelA11ySignature {
+    unresolved_count: u32,
+    alerts_len: usize,
+    paused_policy_count: usize,
+    silenced_alert_count: usize,
+    heartbeat_stage: u8,
+}
+
+fn sentinel_a11y_signature(se: &hpm_app_core::SentinelSlice) -> SentinelA11ySignature {
+    use hpm_app_core::notify::{HeartbeatSilenceStage, HeartbeatStatus};
+
+    let heartbeat_stage = match &se.heartbeat_status {
+        None => 0,
+        Some(HeartbeatStatus::Healthy { .. }) => 1,
+        Some(HeartbeatStatus::EmitAlert { stage, .. }) => match stage {
+            HeartbeatSilenceStage::TenMinutes => 2,
+            HeartbeatSilenceStage::TwentyFourHours => 3,
+        },
+        Some(HeartbeatStatus::SilentUnwatched { stage, .. }) => match stage {
+            HeartbeatSilenceStage::TenMinutes => 4,
+            HeartbeatSilenceStage::TwentyFourHours => 5,
+        },
+    };
+    SentinelA11ySignature {
+        unresolved_count: se.unresolved_count,
+        alerts_len: se.alerts.len(),
+        paused_policy_count: se.policies.iter().filter(|p| p.paused).count(),
+        silenced_alert_count: se
+            .alerts
+            .iter()
+            .filter(|a| a.silenced_until_unix_ms.is_some())
+            .count(),
+        heartbeat_stage,
     }
 }
 

@@ -19,8 +19,8 @@ use iced::widget::{Id, button, column, container, row, scrollable, text, text_in
 use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::store::{
-    DesktopMessage, HISTORY_ROW_HEIGHT_PX, HISTORY_SCROLL_ID, HpmDesktopApp,
-    VIRTUAL_TABLE_VIEWPORT_HEIGHT_PX, VIRTUALIZE_TABLE_THRESHOLD, compute_virtual_window,
+    DesktopMessage, HISTORY_SCROLL_ID, HpmDesktopApp, VIRTUAL_TABLE_VIEWPORT_HEIGHT_PX,
+    VIRTUALIZE_TABLE_THRESHOLD, compute_virtual_window, history_virtual_row_metrics,
 };
 use crate::views::{
     dark_sub_bar, ghost_chip_button, ghost_chip_button_opt, operate_hero_band, page_body,
@@ -357,12 +357,21 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     // snapshots); larger series use scroll-windowed virtualization (`120 Hz` budget).
     let total_points = hi.points.len();
     let virtualized = total_points > VIRTUALIZE_TABLE_THRESHOLD;
+    let (row_slot_h, row_stride) = history_virtual_row_metrics(theme);
+    let col_scale = if virtualized && theme.type_scale.preset.requires_vertical_reflow() {
+        theme.type_scale.preset.multiplier()
+    } else {
+        1.0
+    };
+    let date_col_w = (116.0 * col_scale).ceil();
+    let gap_col_w = (96.0 * col_scale).ceil();
+    let status_col_w = (112.0 * col_scale).ceil();
     let (win_start, win_end, top_spacer_px, bottom_spacer_px) = if virtualized {
         compute_virtual_window(
             total_points,
             app.history_scroll_y,
             app.history_viewport_height,
-            HISTORY_ROW_HEIGHT_PX,
+            row_stride,
         )
     } else {
         (0, total_points, 0.0, 0.0)
@@ -380,7 +389,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     .size(11.6)
                     .font(font_sans_medium())
                     .color(ink2_c)
-                    .width(Length::Fixed(116.0)),
+                    .width(Length::Fixed(date_col_w)),
                 text("Mark (USDC)")
                     .size(11.6)
                     .font(font_sans_medium())
@@ -395,12 +404,12 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     .size(11.6)
                     .font(font_sans_medium())
                     .color(ink2_c)
-                    .width(Length::Fixed(96.0)),
+                    .width(Length::Fixed(gap_col_w)),
                 text("Status")
                     .size(11.6)
                     .font(font_sans_medium())
                     .color(ink2_c)
-                    .width(Length::Fixed(112.0)),
+                    .width(Length::Fixed(status_col_w)),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -445,59 +454,63 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 theme,
             )
         };
-        rows_body = rows_body
-            .push(
-                button(
-                    row![
-                        text(pt.date_label.clone())
-                            .size(theme.type_scale.hash_px)
-                            .font(font_mono())
-                            .color(ink2_c)
-                            .width(Length::Fixed(116.0)),
-                        text(pt.mark_display.clone())
-                            .size(theme.type_scale.hash_px)
-                            .font(font_mono())
-                            .color(if is_priced { ink_c } else { ink3_c })
-                            .width(Length::FillPortion(2)),
-                        text(pt.realizable_display.clone())
-                            .size(theme.type_scale.hash_px)
-                            .font(font_mono())
-                            .color(if is_priced { ink_c } else { ink3_c })
-                            .width(Length::FillPortion(2)),
-                        text(gap_txt)
-                            .size(theme.type_scale.axis_tick_px)
-                            .font(font_mono())
-                            .color(if pt.exit_gap_bps.is_none() {
-                                ink3_c
-                            } else {
-                                ink2_c
-                            })
-                            .width(Length::Fixed(96.0)),
-                        container(status_el).width(Length::Fixed(112.0)),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(DesktopMessage::SelectHistoryPoint(Some(idx)))
-                .width(Length::Fill)
-                .padding([6, 4])
-                .style(move |_t, status| {
-                    let hov = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                    button::Style {
-                        background: if is_selected {
-                            Some(Background::Color(sel_wash))
-                        } else if hov {
-                            Some(Background::Color(well_hover))
-                        } else {
-                            None
-                        },
-                        text_color: ink_c,
-                        border: Border::default(),
-                        ..button::Style::default()
-                    }
-                }),
-            )
-            .push(section_rule(theme));
+        let mut row_content = row![
+            text(pt.date_label.clone())
+                .size(theme.type_scale.hash_px)
+                .font(font_mono())
+                .color(ink2_c)
+                .width(Length::Fixed(date_col_w)),
+            text(pt.mark_display.clone())
+                .size(theme.type_scale.hash_px)
+                .font(font_mono())
+                .color(if is_priced { ink_c } else { ink3_c })
+                .width(Length::FillPortion(2)),
+            text(pt.realizable_display.clone())
+                .size(theme.type_scale.hash_px)
+                .font(font_mono())
+                .color(if is_priced { ink_c } else { ink3_c })
+                .width(Length::FillPortion(2)),
+            text(gap_txt)
+                .size(theme.type_scale.axis_tick_px)
+                .font(font_mono())
+                .color(if pt.exit_gap_bps.is_none() {
+                    ink3_c
+                } else {
+                    ink2_c
+                })
+                .width(Length::Fixed(gap_col_w)),
+            container(status_el).width(Length::Fixed(status_col_w)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if virtualized {
+            row_content = row_content.height(Length::Fill);
+        }
+
+        let mut row_btn = button(row_content)
+            .on_press(DesktopMessage::SelectHistoryPoint(Some(idx)))
+            .width(Length::Fill)
+            .padding([6, 4])
+            .style(move |_t, status| {
+                let hov = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: if is_selected {
+                        Some(Background::Color(sel_wash))
+                    } else if hov {
+                        Some(Background::Color(well_hover))
+                    } else {
+                        None
+                    },
+                    text_color: ink_c,
+                    border: Border::default(),
+                    ..button::Style::default()
+                }
+            });
+        if virtualized {
+            row_btn = row_btn.height(Length::Fixed(row_slot_h));
+        }
+
+        rows_body = rows_body.push(row_btn).push(section_rule(theme));
     }
 
     if virtualized && bottom_spacer_px > 0.0 {

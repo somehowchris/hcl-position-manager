@@ -121,6 +121,8 @@ impl<Message> RailMapProgram<Message> {
         self.props.edges.len().hash(&mut h);
         for node in &self.props.nodes {
             node.id.hash(&mut h);
+            node.title.hash(&mut h);
+            node.subtitle.hash(&mut h);
             node.lane.hash(&mut h);
             node.column.hash(&mut h);
             node.is_bridge.hash(&mut h);
@@ -131,15 +133,35 @@ impl<Message> RailMapProgram<Message> {
         for edge in &self.props.edges {
             edge.from_id.hash(&mut h);
             edge.to_id.hash(&mut h);
+            edge.label.hash(&mut h);
             edge.is_async.hash(&mut h);
         }
-        self.palette.surface.hex.hash(&mut h);
-        self.palette.raised.hex.hash(&mut h);
-        self.palette.ink.hex.hash(&mut h);
-        self.palette.signal_ink.hex.hash(&mut h);
-        self.palette.lane_tint_a.hex.hash(&mut h);
+        hash_rail_map_palette(&self.palette, &mut h);
         h.finish()
     }
+}
+
+fn hash_rail_map_palette(p: &GlacierPalette, h: &mut DefaultHasher) {
+    p.config.hash(h);
+    p.surface.hex.hash(h);
+    p.raised.hex.hash(h);
+    p.lane_tint_a.hex.hash(h);
+    p.lane_tint_b.hex.hash(h);
+    p.ink.hex.hash(h);
+    p.ink_2.hex.hash(h);
+    p.ink_3.hex.hash(h);
+    p.line_hair.hex.hash(h);
+    p.line_control.hex.hash(h);
+    p.glacier.hex.hash(h);
+    p.signal_core.hex.hash(h);
+    p.signal_ink.hex.hash(h);
+    p.signal_wash.hex.hash(h);
+    p.lagoon_mark.hex.hash(h);
+    p.saffron_mark.hex.hash(h);
+    p.ember_mark.hex.hash(h);
+    p.garnet_mark.hex.hash(h);
+    p.garnet_wash.hex.hash(h);
+    p.garnet_ink.hex.hash(h);
 }
 
 fn intersects_viewport(min_x: f32, min_y: f32, max_x: f32, max_y: f32, w: f32, h: f32) -> bool {
@@ -666,7 +688,15 @@ fn truncate_label(raw: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Rectangle, chars_for_width, compute_node_rect};
+    use hpm_desktop_theme::{
+        ContrastPreference, CvdPreference, GlacierAppearance, GlacierPalette, GlacierSymbol,
+        ThemeConfig,
+    };
+
+    use super::{
+        RailEdgeItem, RailMapProgram, RailMapProps, RailNodeItem, Rectangle, chars_for_width,
+        compute_node_rect,
+    };
 
     #[test]
     fn node_rects_fill_wide_canvas_proportionally_without_overlap() {
@@ -688,5 +718,85 @@ mod tests {
         assert!(c2.x - (c1.x + c1.width) >= 40.0);
         assert!(c2.x + c2.width <= bounds.width - 20.0);
         assert!(c2.x + c2.width >= bounds.width - 40.0);
+    }
+
+    #[test]
+    fn rail_map_cache_key_invalidates_on_cvd_and_contrast_toggles() {
+        let props = RailMapProps {
+            lanes: vec!["Ethereum".to_owned(), "Base".to_owned()],
+            nodes: vec![
+                RailNodeItem {
+                    id: "n0".to_owned(),
+                    title: "Approve USDC".to_owned(),
+                    subtitle: "0x1234".to_owned(),
+                    chain: "Ethereum".to_owned(),
+                    lane: 0,
+                    column: 0,
+                    symbol: GlacierSymbol::Succeeded,
+                    is_bridge: false,
+                    is_live_glow: false,
+                    bundle_id: Some("b0".to_owned()),
+                },
+                RailNodeItem {
+                    id: "n1".to_owned(),
+                    title: "Bridge Across".to_owned(),
+                    subtitle: "0x5678".to_owned(),
+                    chain: "Base".to_owned(),
+                    lane: 1,
+                    column: 1,
+                    symbol: GlacierSymbol::Failed,
+                    is_bridge: true,
+                    is_live_glow: false,
+                    bundle_id: None,
+                },
+            ],
+            edges: vec![RailEdgeItem {
+                from_id: "n0".to_owned(),
+                to_id: "n1".to_owned(),
+                label: "Across v3".to_owned(),
+                is_async: true,
+            }],
+            selected_id: None,
+            zoom: 1.0,
+            layout_hash: "abc123def456".to_owned(),
+        };
+
+        let make_key = |cfg: ThemeConfig| {
+            let program = RailMapProgram {
+                props: props.clone(),
+                palette: GlacierPalette::resolve(cfg),
+                on_select: |id: String| id,
+            };
+            program.cache_key()
+        };
+
+        for appearance in [GlacierAppearance::Light, GlacierAppearance::Dark] {
+            let base_cfg = ThemeConfig {
+                appearance,
+                contrast: ContrastPreference::Standard,
+                cvd: CvdPreference::Off,
+                ..ThemeConfig::LIGHT
+            };
+            let cvd_cfg = ThemeConfig {
+                cvd: CvdPreference::Plus,
+                ..base_cfg
+            };
+            let hc_cfg = ThemeConfig {
+                contrast: ContrastPreference::More,
+                ..base_cfg
+            };
+
+            let base_key = make_key(base_cfg);
+            let cvd_key = make_key(cvd_cfg);
+            let hc_key = make_key(hc_cfg);
+            assert_ne!(
+                base_key, cvd_key,
+                "toggling CVD+ must invalidate RailMap canvas::Cache in {appearance:?}"
+            );
+            assert_ne!(
+                base_key, hc_key,
+                "toggling ContrastPreference::More must invalidate RailMap canvas::Cache in {appearance:?}"
+            );
+        }
     }
 }
