@@ -20,6 +20,14 @@ pub const DEFAULT_ERPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default per-request HTTP timeout applied to hardened `erpc` HTTP clients.
 pub const DEFAULT_ERPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum duration an idle HTTP keep-alive connection remains pooled (`45s`), strictly below
+/// standard `60s` reverse-proxy / ALB / nginx / eRPC idle timeouts to avoid stale half-closed
+/// socket races.
+pub const DEFAULT_ERPC_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// TCP keep-alive probe interval (`30s`) applied to pooled `erpc` HTTP sockets.
+pub const DEFAULT_ERPC_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
 /// Maximum number of `(tokio_runtime_id, connect_timeout, request_timeout, skip_cache_read)`
 /// `reqwest::Client` pools retained process-wide (bounded LRU eviction prevents unbounded memory
 /// growth under arbitrary caller timeouts or short-lived Tokio runtimes).
@@ -151,8 +159,9 @@ fn construct_strict_erpc_http_client(
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .tcp_nodelay(true)
+        .tcp_keepalive(Some(DEFAULT_ERPC_TCP_KEEPALIVE))
         .pool_max_idle_per_host(64)
-        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_idle_timeout(DEFAULT_ERPC_POOL_IDLE_TIMEOUT)
         .connect_timeout(connect_timeout)
         .timeout(request_timeout);
     if cache_mode == CacheReadMode::SkipCacheRead {
