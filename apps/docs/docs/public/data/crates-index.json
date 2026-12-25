@@ -74,6 +74,7 @@
       "key_functions": [
         "async_boundary_status_str",
         "async_strategy_str",
+        "build_conditional_json_response",
         "build_openapi",
         "build_openapi_json",
         "build_problem",
@@ -82,8 +83,7 @@
         "byte_offset_to_line_col",
         "canonical_usdc_for_chain",
         "completeness_str",
-        "cost_basis_str",
-        "default_allowed_origins"
+        "cost_basis_str"
       ],
       "key_structs": [
         "AnalyzeRequest",
@@ -103,8 +103,8 @@
       "public_api_counts": {
         "consts": 15,
         "enums": 10,
-        "functions": 70,
-        "structs": 84,
+        "functions": 79,
+        "structs": 87,
         "traits": 0,
         "type_aliases": 0
       },
