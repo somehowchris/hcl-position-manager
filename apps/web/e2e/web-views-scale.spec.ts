@@ -2,6 +2,7 @@ import { expect, test } from "@playwright/test";
 import {
   buildFleetPositionsFixture,
   buildHistoricalAnalyzeFixture,
+  buildReviewLatestFixture,
   buildStrataPositionsFixture,
   FROZEN_ISO,
   HISTORY_FIXTURE_ADDRESS,
@@ -99,7 +100,7 @@ function buildLargeHistoryFixture(checkpointCount: number, lotCount: number): Js
   const lots: JsonRecord[] = [];
   for (let i = 0; i < lotCount; i += 1) {
     const lot = structuredClone(lotTemplate);
-    lot.lot_id = `lot_scale_${i}`;
+    lot.lot_id = i + 1;
     lots.push(lot);
   }
   base.lots = lots;
@@ -254,4 +255,113 @@ test("Fleet uses canvas scatter for dense portfolios and coalesces rapid SSE bur
   const burstFetches = fetchCount - fetchesBeforeBurst;
   expect(burstFetches).toBeGreaterThanOrEqual(1);
   expect(burstFetches).toBeLessThanOrEqual(2);
+});
+
+test("History virtualized lots measure multi-line rows on narrow screens and re-measure on resize", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installFixtureRoutes(page);
+  const dense = buildLargeHistoryFixture(120, 160);
+  const exp = dense.export as JsonRecord;
+  const fromDate = new Date(Number(exp.from_unix_secs) * 1000).toISOString().slice(0, 10);
+  const toDate = new Date(Number(exp.to_unix_secs) * 1000).toISOString().slice(0, 10);
+  await page.route("**/api/hpm/v1/analyze", (route) => route.fulfill({ json: dense }));
+
+  await page.goto("/analytics/history", { waitUntil: "domcontentloaded" });
+  await page.locator('[data-app-ready="true"]').waitFor();
+  await page.getByTestId("history-address-input").fill(HISTORY_FIXTURE_ADDRESS);
+  await page.locator("#history-from").fill(fromDate);
+  await page.locator("#history-to").fill(toDate);
+  await page.getByTestId("history-run-btn").click();
+
+  const panel = page.locator("#history-panel-lots");
+  await expect(panel).toBeVisible();
+  await expect(panel.locator("tbody tr[data-index]").first()).toBeVisible();
+
+  const compactMetrics = await page.evaluate(() => {
+    const scroller = document.getElementById("history-panel-lots")!;
+    const firstRow = scroller.querySelector<HTMLElement>("tbody tr[data-index]")!;
+    return {
+      rowHeight: firstRow.getBoundingClientRect().height,
+      scrollHeight: scroller.scrollHeight,
+      mountedDataRows: scroller.querySelectorAll("tbody tr[data-index]").length,
+    };
+  });
+  // Narrow `@container history (max-width: 42rem)` stacks each lot into a multi-line grid (>100px),
+  // so total measured virtual scrollHeight must far exceed the fixed desktop 44px * 160 = 7,040px.
+  expect(compactMetrics.rowHeight).toBeGreaterThan(100);
+  expect(compactMetrics.scrollHeight).toBeGreaterThan(160 * 100);
+  expect(compactMetrics.mountedDataRows).toBeLessThan(60);
+
+  await panel.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+  await expect(panel).toContainText("LOT-160");
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await expect
+    .poll(async () => {
+      return panel.evaluate((el) => el.scrollHeight);
+    })
+    .toBeLessThan(160 * 80);
+});
+
+test("Strata virtualizer matches 48px coarse-pointer row height at >=48rem", async ({ browser }) => {
+  const context = await browser.newContext({
+    hasTouch: true,
+    viewport: { width: 1024, height: 900 },
+  });
+  const page = await context.newPage();
+  try {
+    await installFixtureRoutes(page);
+    const large = buildLargeStrataFixture(220);
+    await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({ json: large }));
+
+    await page.goto("/positions", { waitUntil: "domcontentloaded" });
+    await page.locator('[data-app-ready="true"]').waitFor();
+    const grid = page.getByTestId("strata-treegrid");
+    await expect(grid).toBeVisible();
+
+    const metrics = await page.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>(".strata-claim-scroll")!;
+      const firstRow = scroller.querySelector<HTMLElement>('tbody tr[role="row"][data-index]')!;
+      return {
+        isCoarse: window.matchMedia("(pointer: coarse)").matches,
+        rowHeight: firstRow.getBoundingClientRect().height,
+        scrollHeight: scroller.scrollHeight,
+      };
+    });
+    expect(metrics.isCoarse).toBe(true);
+    expect(metrics.rowHeight).toBeGreaterThanOrEqual(48);
+    // 220 rows * 48px = 10,560px (plus thead/tfoot), well above the fine-pointer 40px * 220 = 8,800px.
+    expect(metrics.scrollHeight).toBeGreaterThanOrEqual(220 * 48);
+
+    const firstSelect = grid.locator('[data-testid^="strata-select-"][tabindex="0"]');
+    await firstSelect.focus();
+    await firstSelect.press("End");
+    await expect(grid.locator('tbody tr[role="row"][aria-selected="true"]')).toHaveAttribute(
+      "aria-rowindex",
+      "221",
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test("Review clock stays fail-closed until timed sync and expires certificates that elapsed during load", async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date(FROZEN_ISO) });
+  await installFixtureRoutes(page);
+  await page.route("**/api/hpm/v1/review/latest", async (route) => {
+    await page.clock.fastForward(4_500);
+    await route.fulfill({ json: buildReviewLatestFixture("expiring", { ttlRemainingSecs: 4 }) });
+  });
+
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  await page.locator('[data-app-ready="true"]').waitFor();
+  await expect(page.getByRole("heading", { level: 1 })).toContainText(/expired/i);
+  await expect(page.getByTestId("sign-execute-btn")).toBeDisabled();
+  await expect(page.getByTestId("download-unsigned-btn")).toBeDisabled();
 });

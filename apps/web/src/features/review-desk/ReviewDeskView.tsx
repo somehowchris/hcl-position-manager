@@ -311,7 +311,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   const [ttlPhase, setTtlPhase] = useState<TtlPhase>(() =>
     computeTtlPhase(initialServerSecs, initialExpiresAt),
   );
-  const [synced, setSynced] = useState(() => initialResult.ok && initialResult.source === "live");
+  const [synced, setSynced] = useState(false);
   const clock = useRef<{ start: ClockSample; serverMs: number; key: string | null } | null>(null);
   const expiresAtRef = useRef<number | null>(initialExpiresAt);
   const generation = useRef(0);
@@ -362,29 +362,16 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       setExportNotice(null);
       void refreshReview();
     };
-    // Skip redundant mount refetch when SSR already delivered a live snapshot (matches ScoreEditorView).
-    if (initialResult.ok && initialResult.source === "live") {
-      const liveReview = selectReview(initialResult, expectedReview);
-      const liveKey = liveReview ? exportCacheKey(liveReview) : null;
-      const liveExpiry = liveReview?.certificateExpiresAtUnixSecs ?? null;
-      expiresAtRef.current = liveExpiry;
-      if (!clock.current || clock.current.key !== liveKey) {
-        const now = clockSample();
-        clock.current = { start: now, serverMs: initialResult.data.serverUnixSecs * 1000, key: liveKey };
-        clockStore.setNowUnixSecs(initialResult.data.serverUnixSecs);
-        const phase = computeTtlPhase(initialResult.data.serverUnixSecs, liveExpiry);
-        setTtlPhase((prev) => (prev === phase ? prev : phase));
-      }
-      setSynced(true);
-    } else {
-      invalidate();
-    }
+    // Always perform a timed client clock sync on mount even after live SSR so SSR transit
+    // and hydration latency never extend certificate validity; export stays fail-closed
+    // (`synced === false`) while the SSR snapshot renders immediately with zero flash.
+    invalidate();
     const unsubscribe = onWorkbenchEvent("simulation.completed", invalidate);
     return () => {
       refreshId.current++;
       unsubscribe();
     };
-  }, [refreshReview, initialResult, expectedReview, clockStore]);
+  }, [refreshReview, initialResult]);
 
   const review = selectReview(result, expectedReview);
   const currentExportKey = review ? exportCacheKey(review) : null;

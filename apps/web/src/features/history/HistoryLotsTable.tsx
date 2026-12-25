@@ -1,24 +1,32 @@
 "use client";
 
-import React, { memo, useRef } from "react";
+import React, { memo, useEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Amount } from "@/components/glacier/FinancialPrimitives";
 import type { CostBasisLotRow } from "@/lib/api/types";
 import type { MessageKey } from "@/lib/i18n/messages";
 
 const VIRTUALIZE_LOTS_THRESHOLD = 80;
+/** Matches `@container history (max-width: 42rem)` in `history.css`. */
+const COMPACT_LOTS_REM = 42;
+const DESKTOP_LOT_ROW_ESTIMATE_PX = 44;
+const COMPACT_LOT_ROW_ESTIMATE_PX = 184;
 
 const LotRow = memo(function LotRow({
   lot,
   ccy,
   t,
+  rowIndex,
+  measureRef,
 }: {
   readonly lot: CostBasisLotRow;
   readonly ccy: string;
   readonly t: (key: MessageKey) => string;
+  readonly rowIndex?: number;
+  readonly measureRef?: (el: HTMLTableRowElement | null) => void;
 }) {
   return (
-    <tr>
+    <tr ref={measureRef} data-index={rowIndex}>
       <td className="py-3 pe-3 type-hash text-ink whitespace-nowrap">
         <span className="history-lot-label">{t("history.lots.col.lot")}</span>
         <span>{lot.lotId}</span>
@@ -79,14 +87,54 @@ export const HistoryLotsTable = memo(function HistoryLotsTable({
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const shouldVirtualize = lots.length > VIRTUALIZE_LOTS_THRESHOLD;
+  const [containerLayout, setContainerLayout] = useState<{
+    readonly width: number;
+    readonly isCompact: boolean;
+  }>({ width: 0, isCompact: false });
+
+  useEffect(() => {
+    if (!shouldVirtualize) return;
+    const scrollEl = scrollRef.current;
+    if (!scrollEl) return;
+    const containerEl = scrollEl.closest<HTMLElement>(".history-body") ?? scrollEl;
+    const updateWidth = (rawWidth: number) => {
+      const width = Math.round(rawWidth);
+      if (width <= 0) return;
+      const rootFontPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      const isCompact = width <= COMPACT_LOTS_REM * rootFontPx;
+      setContainerLayout((prev) =>
+        prev.width === width && prev.isCompact === isCompact ? prev : { width, isCompact },
+      );
+    };
+    updateWidth(containerEl.getBoundingClientRect().width);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        updateWidth(entry.contentRect.width);
+      }
+    });
+    observer.observe(containerEl);
+    return () => observer.disconnect();
+  }, [shouldVirtualize]);
 
   const virtualizer = useVirtualizer({
     count: shouldVirtualize ? lots.length : 0,
     getScrollElement: () => scrollRef.current,
-    getItemKey: (i) => lots[i]?.lotId ?? i,
-    estimateSize: () => 44,
+    getItemKey: (i) => `${lots[i]?.lotId ?? "lot"}-${i}`,
+    estimateSize: () =>
+      containerLayout.isCompact ? COMPACT_LOT_ROW_ESTIMATE_PX : DESKTOP_LOT_ROW_ESTIMATE_PX,
     overscan: 8,
   });
+
+  useEffect(() => {
+    if (!shouldVirtualize || containerLayout.width <= 0) return;
+    virtualizer.measure();
+    const scrollEl = scrollRef.current;
+    if (!scrollEl) return;
+    for (const rowEl of scrollEl.querySelectorAll<HTMLElement>("tbody tr[data-index]")) {
+      virtualizer.measureElement(rowEl);
+    }
+  }, [containerLayout, shouldVirtualize, virtualizer]);
 
   const virtualItems = shouldVirtualize ? virtualizer.getVirtualItems() : [];
   const topPad = shouldVirtualize && virtualItems.length > 0 ? virtualItems[0]!.start : 0;
@@ -130,23 +178,40 @@ export const HistoryLotsTable = memo(function HistoryLotsTable({
           ) : shouldVirtualize ? (
             <>
               {topPad > 0 && (
-                <tr aria-hidden="true" style={{ border: 0 }}>
+                <tr
+                  aria-hidden="true"
+                  data-virtual-spacer="true"
+                  style={{ height: `${topPad}px`, padding: 0, border: 0, gap: 0 }}
+                >
                   <td colSpan={7} style={{ height: `${topPad}px`, padding: 0, border: 0 }} />
                 </tr>
               )}
               {virtualItems.map((vRow) => {
                 const lot = lots[vRow.index];
                 if (!lot) return null;
-                return <LotRow key={lot.lotId} lot={lot} ccy={ccy} t={t} />;
+                return (
+                  <LotRow
+                    key={`${lot.lotId}-${vRow.index}`}
+                    lot={lot}
+                    ccy={ccy}
+                    t={t}
+                    rowIndex={vRow.index}
+                    measureRef={virtualizer.measureElement}
+                  />
+                );
               })}
               {bottomPad > 0 && (
-                <tr aria-hidden="true" style={{ border: 0 }}>
+                <tr
+                  aria-hidden="true"
+                  data-virtual-spacer="true"
+                  style={{ height: `${bottomPad}px`, padding: 0, border: 0, gap: 0 }}
+                >
                   <td colSpan={7} style={{ height: `${bottomPad}px`, padding: 0, border: 0 }} />
                 </tr>
               )}
             </>
           ) : (
-            lots.map((lot) => <LotRow key={lot.lotId} lot={lot} ccy={ccy} t={t} />)
+            lots.map((lot, idx) => <LotRow key={`${lot.lotId}-${idx}`} lot={lot} ccy={ccy} t={t} />)
           )}
         </tbody>
       </table>
