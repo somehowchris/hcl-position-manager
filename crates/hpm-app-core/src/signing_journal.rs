@@ -1685,7 +1685,7 @@ impl SigningIntentJournal {
     }
 
     /// Lists all pending (non-terminal) signing intents ordered by `(created_at_unix_ms, intent_id)`
-    /// ascending in `O(K_pending * log N)` via [`PENDING_INDEX_TABLE`].
+    /// ascending in `O(K_pending * log N)` via `PENDING_INDEX_TABLE`.
     ///
     /// # Errors
     ///
