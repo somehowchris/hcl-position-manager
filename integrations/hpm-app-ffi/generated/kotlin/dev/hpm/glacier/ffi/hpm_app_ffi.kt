@@ -696,6 +696,10 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_current_revision(
     ): Int
+    external fun uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_dirty_slices_if_changed_json(
+    ): Int
+    external fun uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_dirty_slices_payload_json(
+    ): Int
     external fun uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_dispatch_json(
     ): Int
     external fun uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_export_authorization_json(
@@ -783,6 +787,10 @@ external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_configure_pause_verifier
 ): Unit
 external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_current_revision(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Long
+external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_dirty_slices_if_changed_json(`ptr`: Long,`sinceRevision`: Long,`sinceSliceRevsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_dirty_slices_payload_json(`ptr`: Long,`dirtyMask`: Short,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_dispatch_json(`ptr`: Long,`commandJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_export_authorization_json(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -1039,6 +1047,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_current_revision() != 55568) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_dirty_slices_if_changed_json() != 3022) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_dirty_slices_payload_json() != 31274) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_dispatch_json() != 42355) {
@@ -1635,6 +1649,29 @@ public interface HpmCoreHandleInterface {
     fun `currentRevision`(): kotlin.ULong
     
     /**
+     * Pull-by-revision incremental sync returning `None` when `revision == since_revision`, or
+     * `Some(json)` containing `revision`, `slice_revs`, and ONLY slices whose per-slice revision
+     * advanced since `since_slice_revs_json` (falling back to all 10 slices on revision reset).
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::InvalidArgument`] if `since_slice_revs_json` fails `SliceRevisions`
+     * deserialization, or [`HpmFfiError::Serialization`] on JSON encoding failure.
+     */
+    fun `dirtySlicesIfChangedJson`(`sinceRevision`: kotlin.ULong, `sinceSliceRevsJson`: kotlin.String): kotlin.String?
+    
+    /**
+     * Atomically serializes `revision`, `slice_revs`, and ONLY the coarse slices selected by
+     * `dirty_mask` in a single lock acquisition and single FFI round-trip, avoiding full-snapshot
+     * serialization of unchanged slices (such as large `fleet` tables) on high-frequency ticks.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::Serialization`] if JSON serialization fails.
+     */
+    fun `dirtySlicesPayloadJson`(`dirtyMask`: kotlin.UShort): kotlin.String
+    
+    /**
      * Parses and dispatches a tagged `AppCommand` JSON payload (`{"cmd":"...", ...}`).
      *
      * Notifies registered [`RevisionListener`] observers after dropping all internal locks whenever
@@ -1882,6 +1919,53 @@ open class HpmCoreHandle: Disposable, AutoCloseable, HpmCoreHandleInterface
     UniffiLib.uniffi_hpm_app_ffi_fn_method_hpmcorehandle_current_revision(
         it,
         _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Pull-by-revision incremental sync returning `None` when `revision == since_revision`, or
+     * `Some(json)` containing `revision`, `slice_revs`, and ONLY slices whose per-slice revision
+     * advanced since `since_slice_revs_json` (falling back to all 10 slices on revision reset).
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::InvalidArgument`] if `since_slice_revs_json` fails `SliceRevisions`
+     * deserialization, or [`HpmFfiError::Serialization`] on JSON encoding failure.
+     */
+    @Throws(HpmFfiException::class)override fun `dirtySlicesIfChangedJson`(`sinceRevision`: kotlin.ULong, `sinceSliceRevsJson`: kotlin.String): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(HpmFfiException) { _status ->
+    UniffiLib.uniffi_hpm_app_ffi_fn_method_hpmcorehandle_dirty_slices_if_changed_json(
+        it,
+        FfiConverterULong.lower(`sinceRevision`),FfiConverterString.lower(`sinceSliceRevsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Atomically serializes `revision`, `slice_revs`, and ONLY the coarse slices selected by
+     * `dirty_mask` in a single lock acquisition and single FFI round-trip, avoiding full-snapshot
+     * serialization of unchanged slices (such as large `fleet` tables) on high-frequency ticks.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::Serialization`] if JSON serialization fails.
+     */
+    @Throws(HpmFfiException::class)override fun `dirtySlicesPayloadJson`(`dirtyMask`: kotlin.UShort): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(HpmFfiException) { _status ->
+    UniffiLib.uniffi_hpm_app_ffi_fn_method_hpmcorehandle_dirty_slices_payload_json(
+        it,
+        FfiConverterUShort.lower(`dirtyMask`),_status)
 }
     }
     )

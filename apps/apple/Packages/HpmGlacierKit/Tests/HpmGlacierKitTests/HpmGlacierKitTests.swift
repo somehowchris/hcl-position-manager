@@ -606,4 +606,93 @@ final class HpmGlacierKitTests: XCTestCase {
         XCTAssertTrue(confirmedSnap.sentinel.pauseState(for: "base_clmm_shield", nowUnixMs: startMs + 1_000).isPausedConfirmed(at: startMs + 1_000))
         XCTAssertFalse(confirmedSnap.sentinel.pauseState(for: "base_clmm_shield", nowUnixMs: untilMs + 1).isPausedConfirmed(at: untilMs + 1))
     }
+
+    func testDecodeRustHclAnalysisJsonMapsDiagnosticsAndOutlineWithoutDoubleParsing() throws {
+        let rustJson = """
+        {
+          "version": 3,
+          "ok": false,
+          "source_blake3_hex": "deadbeef",
+          "error_count": 1,
+          "warning_count": 1,
+          "diagnostics": [
+            {
+              "id": "E1002:4:9:0",
+              "code": "E1002",
+              "hpm_code": "HPM-E1002",
+              "severity": "error",
+              "line": 4,
+              "col": 9,
+              "end_line": 4,
+              "end_col": 18,
+              "message": "Unknown chain slug",
+              "help": "Use base, ethereum, optimism, or arbitrum",
+              "quick_fix_count": 1
+            },
+            {
+              "id": "W4012:12:3:1",
+              "code": "W4012",
+              "hpm_code": "HPM-W4012",
+              "severity": "warning",
+              "line": 12,
+              "col": 3,
+              "end_line": 12,
+              "end_col": 22,
+              "message": "Slippage ceiling exceeds soft guideline",
+              "help": null,
+              "quick_fix_count": 0
+            }
+          ],
+          "symbols": [
+            {
+              "kind": "workspace",
+              "name": "glacier_desk",
+              "secondary_label": null,
+              "depth": 0,
+              "line": 1,
+              "col": 1,
+              "end_line": 3
+            },
+            {
+              "kind": "resource",
+              "name": "aave_v3_supply",
+              "secondary_label": "base_usdc",
+              "depth": 0,
+              "line": 5,
+              "col": 1,
+              "end_line": 14
+            }
+          ],
+          "completions": [],
+          "flow_summary": {
+            "mode": "ast_fallback",
+            "schema_generation": "v2",
+            "program_id": null,
+            "node_count": 1,
+            "edge_count": 0,
+            "position_count": 1,
+            "action_count": 0,
+            "chains": ["base"]
+          }
+        }
+        """
+
+        let decoded = try XCTUnwrap(HpmCoreBridge.decodeRustHclAnalysisJson(rustJson, latencyUs: 420))
+        XCTAssertEqual(decoded.latencyUs, 420)
+        XCTAssertEqual(decoded.diagnostics.count, 2)
+        XCTAssertEqual(decoded.diagnostics[0].id, "E1002:4:9:0")
+        XCTAssertEqual(decoded.diagnostics[0].code, "E1002")
+        XCTAssertEqual(decoded.diagnostics[0].severity, .error)
+        XCTAssertEqual(decoded.diagnostics[0].line, 4)
+        XCTAssertEqual(decoded.diagnostics[0].column, 9)
+        XCTAssertEqual(decoded.diagnostics[0].quickFixLabel, "Use base, ethereum, optimism, or arbitrum")
+        XCTAssertEqual(decoded.diagnostics[1].severity, .warning)
+        XCTAssertEqual(decoded.outline, [
+            "L1 · workspace \"glacier_desk\"",
+            "L5 · resource \"aave_v3_supply\" \"base_usdc\"",
+        ])
+
+        // Malformed JSON returns nil so analyzeHcl falls back safely to HpmStateReducer.analyzeHclOffline.
+        XCTAssertNil(HpmCoreBridge.decodeRustHclAnalysisJson("{not-json", latencyUs: 10))
+    }
 }

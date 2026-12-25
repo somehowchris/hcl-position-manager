@@ -770,9 +770,12 @@ fn fable52_ffi_helpers_and_onboarding_round_trip() {
             r#"{"cmd":"connect_live_backend","api_base_url":"http://127.0.0.1:8080"}"#,
         ))
         .expect("connect_live_backend");
-    let live_shell: Value =
-        serde_json::from_str(&live_handle.slice_json(String::from("shell")).expect("shell"))
-            .expect("json");
+    let live_shell: Value = serde_json::from_str(
+        &live_handle
+            .slice_json(String::from("shell"))
+            .expect("shell"),
+    )
+    .expect("json");
     assert_eq!(
         live_shell.get("onboarding_stage").and_then(Value::as_str),
         Some("paired_ready")
@@ -954,10 +957,219 @@ fn stage_a_ffi_live_provenance_formatter_journal_and_command_parity() {
     ];
     for cmd_json in parity_commands {
         let res = demo.dispatch_json(String::from(cmd_json));
-        assert!(res.is_ok(), "command `{cmd_json}` must parse cleanly: {res:?}");
+        assert!(
+            res.is_ok(),
+            "command `{cmd_json}` must parse cleanly: {res:?}"
+        );
         if let Ok(dispatch_res) = res {
-            let _: Value = serde_json::from_str(&dispatch_res.effects_json)
-                .expect("effects json array");
+            let _: Value =
+                serde_json::from_str(&dispatch_res.effects_json).expect("effects json array");
         }
     }
+}
+
+fn build_hydrate_live_snapshot_json(row_count: usize) -> String {
+    let chains = ["base", "ethereum", "optimism", "arbitrum"];
+    let mut rows = Vec::with_capacity(row_count);
+    for i in 0..row_count {
+        let chain = chains.get(i % chains.len()).copied().expect("chain slug");
+        let mark = 10_000_000_000_i64 + i64::try_from(i).expect("idx") * 123_456;
+        let real = mark - 41_000_000;
+        let delta = if i % 2 == 0 {
+            142_100_000_i64
+        } else {
+            -85_300_000_i64
+        };
+        rows.push(serde_json::json!({
+            "id": format!("pos_{chain}_aero_{i:05}"),
+            "label": format!("Aerodrome CLM Pool #{i:05}"),
+            "protocol": "Aerodrome",
+            "chain": chain,
+            "firn_mark_raw": mark,
+            "ice_realizable_raw": real,
+            "delta_24h_raw": delta,
+            "exit_gap_bps": 41,
+            "health_factor_bps": if i % 3 == 0 { Some(21_400_u32) } else { None },
+            "needs_attention": i % 20 == 0,
+            "attention_reason": if i % 20 == 0 { Some("Elevated exit friction") } else { None },
+            "tone": if i % 20 == 0 { "saffron" } else { "lagoon" }
+        }));
+    }
+    serde_json::json!({
+        "cmd": "hydrate_live_snapshot",
+        "server_now_unix_ms": 1_795_876_200_000_u64,
+        "chain_id": 8453,
+        "chain_label": "Base",
+        "block_number": 54_218_400,
+        "block_hash": "0x8f4c0000000000000000000000000000000000000000000000000000000057e3",
+        "fleet_rows": rows,
+        "sagas": []
+    })
+    .to_string()
+}
+
+#[test]
+fn dispatch_json_hydrate_live_snapshot_succeeds_for_1_and_5000_rows_and_wide_strings() {
+    // 1. Single row via dispatch_json (previously failed with "i128 is not supported")
+    let live_one = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1:8787"))
+        .expect("new_live");
+    let res_one = live_one
+        .dispatch_json(build_hydrate_live_snapshot_json(1))
+        .expect("dispatch_json(HydrateLiveSnapshot) with 1 row must succeed");
+    assert!(res_one.dirty_slices_json.contains("fleet"));
+    let fleet_one: Value =
+        serde_json::from_str(&live_one.slice_json(String::from("fleet")).expect("fleet"))
+            .expect("valid fleet json");
+    assert_eq!(
+        fleet_one.get("total_count").and_then(Value::as_u64),
+        Some(1)
+    );
+
+    // 2. String-encoded >64-bit i128 and negative i128 values also parse cleanly
+    let wide_json = serde_json::json!({
+        "cmd": "hydrate_live_snapshot",
+        "server_now_unix_ms": 1_795_876_201_000_u64,
+        "chain_id": 1,
+        "chain_label": "Ethereum",
+        "block_number": 21_402_881,
+        "block_hash": "0x6f7a000000000000000000000000000000000000000000000000000000004b5c",
+        "fleet_rows": [{
+            "id": "pos_eth_wide",
+            "label": "Wide 128-bit Vault",
+            "protocol": "Aave v3",
+            "chain": "ethereum",
+            "firn_mark_raw": "123456789012345678901234",
+            "ice_realizable_raw": "123456789012345678900000",
+            "delta_24h_raw": "-99999999999999999999",
+            "exit_gap_bps": 1,
+            "health_factor_bps": null,
+            "needs_attention": false,
+            "attention_reason": null,
+            "tone": "lagoon"
+        }],
+        "sagas": []
+    })
+    .to_string();
+    live_one
+        .dispatch_json(wide_json)
+        .expect("string-encoded 128-bit i128 must succeed");
+
+    // 3. 5,000 rows via dispatch_json + incremental dirty-slice sync verification
+    let live_5k = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1:8787"))
+        .expect("new_live 5k");
+    let hydrate_res = live_5k
+        .dispatch_json(build_hydrate_live_snapshot_json(5_000))
+        .expect("dispatch_json(HydrateLiveSnapshot) with 5,000 rows must succeed");
+    assert!(hydrate_res.dirty_slices_json.contains("fleet"));
+
+    let full_snap = live_5k.snapshot_json().expect("full snapshot");
+    assert!(
+        full_snap.len() > 2_000_000,
+        "5,000-row full snapshot should exceed 2 MiB (got {} B)",
+        full_snap.len()
+    );
+}
+
+#[test]
+fn dirty_slices_incremental_sync_and_reset_recovery_on_5000_rows() {
+    let live_5k = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1:8787"))
+        .expect("new_live 5k");
+    let _ = live_5k
+        .dispatch_json(build_hydrate_live_snapshot_json(5_000))
+        .expect("hydrate 5,000 rows");
+
+    // 1 Hz Tick marks ONLY `shell` dirty: dirty_slices_payload_json omits the 5,000-row fleet!
+    let prev_rev = live_5k.current_revision();
+    let prev_slice_revs = live_5k.slice_revisions_json().expect("slice_revs");
+    let tick_res = live_5k
+        .dispatch_json(String::from(
+            r#"{"cmd":"tick","now_unix_ms":1795876201000}"#,
+        ))
+        .expect("tick on 5,000-row live handle");
+    assert_eq!(tick_res.dirty_slices_json, r#"["shell"]"#);
+
+    let delta_json = live_5k
+        .dirty_slices_payload_json(tick_res.dirty_mask)
+        .expect("dirty_slices_payload_json");
+    assert!(
+        delta_json.len() < 4_096,
+        "incremental shell-only tick delta must stay < 4 KiB (got {} B)",
+        delta_json.len()
+    );
+    let delta: Value = serde_json::from_str(&delta_json).expect("valid delta json");
+    assert_eq!(
+        delta.get("revision").and_then(Value::as_u64),
+        Some(tick_res.revision)
+    );
+    let slices_obj = delta
+        .get("slices")
+        .and_then(Value::as_object)
+        .expect("slices object");
+    assert!(slices_obj.contains_key("shell"));
+    assert!(
+        !slices_obj.contains_key("fleet"),
+        "unchanged 5,000-row fleet MUST NOT be serialized on shell-only Tick"
+    );
+
+    // 5. dirty_slices_if_changed_json returns None when caught up, shell-only when behind, and
+    //    all 10 slices on revision regression / reset recovery!
+    assert!(
+        live_5k
+            .dirty_slices_if_changed_json(
+                tick_res.revision,
+                live_5k.slice_revisions_json().expect("curr revs"),
+            )
+            .expect("caught up poll")
+            .is_none()
+    );
+
+    let pulled = live_5k
+        .dirty_slices_if_changed_json(prev_rev, prev_slice_revs)
+        .expect("poll since prev_rev")
+        .expect("must return Some delta");
+    assert!(pulled.len() < 4_096);
+    let pulled_val: Value = serde_json::from_str(&pulled).expect("valid pulled delta");
+    let pulled_slices = pulled_val
+        .get("slices")
+        .and_then(Value::as_object)
+        .expect("slices object");
+    assert_eq!(pulled_slices.len(), 1);
+    assert!(pulled_slices.contains_key("shell"));
+
+    // Simulate client holding a higher revision (reset recovery -> returns all 10 slices).
+    let reset_recovery = live_5k
+        .dirty_slices_if_changed_json(tick_res.revision + 99, String::from("{}"))
+        .expect("reset recovery")
+        .expect("must return full 10-slice payload on revision regression");
+    let reset_val: Value = serde_json::from_str(&reset_recovery).expect("valid reset payload");
+    assert_eq!(
+        reset_val
+            .get("slices")
+            .and_then(Value::as_object)
+            .map(serde_json::Map::len),
+        Some(10),
+        "revision regression must return all 10 slices cleanly"
+    );
+
+    // Malformed since_slice_revs_json fails closed with InvalidArgument.
+    let bad_revs = live_5k.dirty_slices_if_changed_json(0, String::from("{not-valid"));
+    assert!(matches!(bad_revs, Err(HpmFfiError::InvalidArgument { .. })));
+
+    // Offline / stale backend resilience: DisconnectBackend locks signing fail-closed.
+    let disc = live_5k
+        .dispatch_json(String::from(
+            r#"{"cmd":"disconnect_backend","reason":"dropped connection"}"#,
+        ))
+        .expect("disconnect_backend");
+    assert!(disc.dirty_slices_json.contains("shell"));
+    let auth: Value = serde_json::from_str(
+        &live_5k
+            .export_authorization_json()
+            .expect("export_auth offline"),
+    )
+    .expect("json");
+    assert_eq!(
+        auth.get("can_launch_wallet").and_then(Value::as_bool),
+        Some(false)
+    );
 }

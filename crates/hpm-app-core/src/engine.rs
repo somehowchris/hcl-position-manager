@@ -4,15 +4,17 @@
 //! every external side effect is returned as a typed [`AppEffect`] for the platform shell
 //! (GPUI / `UniFFI` Tokio effect driver / `SwiftUI` / Compose) to execute!
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
 use crate::fixtures::{
     HistoryDataOrigin, RawFleetRow, RawHistoryPoint, RawReviewAmounts, RawStrataRow,
-    ReviewProjectionFlags, SagaTransitTotals, build_demo_bundle, build_demo_rail_map,
-    build_empty_snapshot, compute_ttl_display, format_sentinel_at_risk_usdc, project_fleet_slice,
-    project_history_slice, project_review_slice, project_strata_slice, scenario_payload,
+    ReviewProjectionFlags, SagaTransitTotals, apply_fleet_filter_in_place, build_demo_bundle,
+    build_demo_rail_map, build_empty_snapshot, compute_ttl_display, format_sentinel_at_risk_usdc,
+    project_fleet_slice_partitioned, project_history_slice, project_review_slice,
+    project_strata_slice, scenario_payload,
 };
 use crate::format::{
     abbreviate_hex_id, format_grouped_u128, format_ttl_clock, is_valid_evm_address,
@@ -21,8 +23,8 @@ use crate::intel::{HclAnalysis, HclIntelCache};
 use crate::link::{PairingQrPayload, PairingSession, PairingSessionState, PairingStartParams};
 use crate::model::{
     BaseCurrency, ConnectivityState, ContrastMode, CvdMode, DemoScenario, DynamicTypeSize,
-    ExportAuthInput, ExternalSignerTransport, FleetSortBy, GuardCheckView, HazardItem,
-    HistoryQueryStatus, Locale, MAX_GATE_PIN_AGE_SECS, OnboardingStage, OperatingMode,
+    ExportAuthInput, ExternalSignerTransport, FleetRowView, FleetSortBy, GuardCheckView,
+    HazardItem, HistoryQueryStatus, Locale, MAX_GATE_PIN_AGE_SECS, OnboardingStage, OperatingMode,
     PairedDeviceView, PanelVisibility, PolicyPauseState, PrivacyMode, ReviewOrigin, Route,
     SentinelSeverity, SignGateInput, SignGateState, SimulationCertificateMeta, SimulationStatus,
     StatusTone, ThemeMode, TtlBand, ViewModelSnapshot, derive_verdict_for_mode,
@@ -140,20 +142,27 @@ pub struct SimulationResultPayload {
     /// Hazard items (any `blocks_approval == true` triggers Garnet `HazardSlab`).
     pub hazards: Vec<HazardItem>,
     /// Accounting Mark (`Firn`) raw smallest units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub firn_mark_raw: i128,
     /// Realizable Exit (`Ice`) raw smallest units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub ice_realizable_raw: i128,
     /// Optional joint realizable exit raw smallest units.
+    #[serde(default, with = "crate::serde_int128::opt_i128_flex")]
     pub joint_realizable_raw: Option<i128>,
     /// Integer exit friction gap in bps.
     pub gap_bps: u32,
     /// Gas cost in base units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub gas_cost_raw: i128,
     /// Protocol exit fee in base units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub protocol_exit_fees_raw: i128,
     /// Slippage cost in base units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub slippage_raw: i128,
     /// Unexplained leak in base units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub unexplained_leak_raw: i128,
 }
 
@@ -165,8 +174,10 @@ pub struct HistoryPointInput {
     /// Short UTC date label (e.g., `"2026-11-28"`).
     pub date_label: String,
     /// Accounting Mark (`Firn`) raw smallest units, or `None` for honest `Unpriced` break.
+    #[serde(default, with = "crate::serde_int128::opt_i128_flex")]
     pub mark_raw: Option<i128>,
     /// Realizable Exit (`Ice`) raw smallest units, or `None` for honest `Unpriced` break.
+    #[serde(default, with = "crate::serde_int128::opt_i128_flex")]
     pub realizable_raw: Option<i128>,
     /// Exit friction gap in bps, or `None` when unpriced.
     pub exit_gap_bps: Option<u32>,
@@ -203,10 +214,13 @@ pub struct LiveFleetRowInput {
     /// Chain slug.
     pub chain: String,
     /// Accounting Mark (`Firn`) raw smallest units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub firn_mark_raw: i128,
     /// Realizable Exit (`Ice`) raw smallest units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub ice_realizable_raw: i128,
     /// 24h delta raw smallest units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub delta_24h_raw: i128,
     /// Integer exit friction gap in bps.
     pub exit_gap_bps: u32,
@@ -640,6 +654,7 @@ pub enum AppCommand {
         /// Destination block hash (`0x...`).
         dst_block_hash: String,
         /// Observed delivered amount in raw smallest units.
+        #[serde(with = "crate::serde_int128::u128_flex")]
         actual_delivered_amount_raw: u128,
         /// Observed confirmation count.
         confirmations: u32,
@@ -658,6 +673,7 @@ pub enum AppCommand {
         /// Finalized destination block hash (`0x...`).
         dst_block_hash: String,
         /// Exact delivered destination amount in raw smallest units.
+        #[serde(with = "crate::serde_int128::u128_flex")]
         actual_delivered_amount_raw: u128,
         /// Verified confirmation count (`>= target_confirmations`).
         confirmations: u32,
@@ -989,7 +1005,9 @@ pub struct AppCore {
     snapshot: ViewModelSnapshot,
     raw_review: RawReviewAmounts,
     raw_fleet: Vec<RawFleetRow>,
+    hidden_fleet_rows: Vec<FleetRowView>,
     raw_strata: Vec<RawStrataRow>,
+    strata_index: HashMap<String, usize>,
     raw_history: Vec<RawHistoryPoint>,
     intel_cache: HclIntelCache,
     link_session: Option<PairingSession>,
@@ -1014,7 +1032,9 @@ impl AppCore {
             snapshot,
             raw_review: RawReviewAmounts::empty(),
             raw_fleet: Vec::new(),
+            hidden_fleet_rows: Vec::new(),
             raw_strata: Vec::new(),
+            strata_index: HashMap::new(),
             raw_history: Vec::new(),
             intel_cache: HclIntelCache::new(),
             link_session: None,
@@ -1064,11 +1084,14 @@ impl AppCore {
         let mut intel_cache = HclIntelCache::new();
         let (snapshot, raw_review, raw_fleet, raw_strata, raw_history) =
             build_demo_bundle(&config, &mut intel_cache);
+        let strata_index = rebuild_strata_index(&raw_strata);
         Self {
             snapshot,
             raw_review,
             raw_fleet,
+            hidden_fleet_rows: Vec::new(),
             raw_strata,
+            strata_index,
             raw_history,
             intel_cache,
             link_session: None,
@@ -1379,27 +1402,40 @@ impl AppCore {
                 }
             }
             AppCommand::ToggleStrataNode { node_id } => {
-                let mut toggled = false;
-                for row in &mut self.raw_strata {
-                    if row.id == node_id {
-                        row.expanded = !row.expanded;
-                        toggled = true;
-                        break;
+                let found_idx = self
+                    .strata_index
+                    .get(node_id.as_str())
+                    .copied()
+                    .filter(|&idx| {
+                        self.raw_strata
+                            .get(idx)
+                            .is_some_and(|row| row.id == node_id)
+                    });
+                let found_idx = found_idx.or_else(|| {
+                    if self.strata_index.len() < self.raw_strata.len() {
+                        self.raw_strata.iter().position(|row| row.id == node_id)
+                    } else {
+                        None
                     }
-                }
-                if toggled {
-                    let selected = self
-                        .snapshot
-                        .strata
-                        .selected_node_id
-                        .as_deref()
-                        .map(String::from);
-                    self.snapshot.strata = project_strata_slice(
-                        &self.raw_strata,
-                        selected.as_deref(),
-                        self.snapshot.shell.locale,
-                        self.snapshot.shell.privacy,
-                    );
+                });
+                if let Some(idx) = found_idx
+                    && let Some(raw) = self.raw_strata.get_mut(idx)
+                {
+                    let next_expanded = !raw.expanded;
+                    raw.expanded = next_expanded;
+                    if let Some(view) = self.snapshot.strata.nodes.get_mut(idx)
+                        && view.id == raw.id
+                    {
+                        view.expanded = next_expanded;
+                    } else {
+                        let selected = self.snapshot.strata.selected_node_id.take();
+                        self.snapshot.strata = project_strata_slice(
+                            &self.raw_strata,
+                            selected.as_deref(),
+                            self.snapshot.shell.locale,
+                            self.snapshot.shell.privacy,
+                        );
+                    }
                     dirty.mark(DirtySlices::STRATA);
                 }
             }
@@ -1414,23 +1450,12 @@ impl AppCore {
                 chain_filter,
                 sort_by,
             } => {
-                let transit = SagaTransitTotals::from_sagas(&self.snapshot.saga.sagas);
-                let pinned: Vec<String> = self
-                    .snapshot
-                    .fleet
-                    .pinned_ids
-                    .iter()
-                    .map(|s| String::from(s.as_str()))
-                    .collect();
-                self.snapshot.fleet = project_fleet_slice(
-                    &self.raw_fleet,
-                    &search_query,
-                    chain_filter.as_deref(),
+                apply_fleet_filter_in_place(
+                    &mut self.snapshot.fleet,
+                    &mut self.hidden_fleet_rows,
+                    search_query,
+                    chain_filter,
                     sort_by,
-                    &pinned,
-                    transit,
-                    self.snapshot.shell.locale,
-                    self.snapshot.shell.privacy,
                 );
                 dirty.mark(DirtySlices::FLEET);
             }
@@ -2325,6 +2350,8 @@ impl AppCore {
         self.snapshot = snap;
         self.raw_review = raw_review;
         self.raw_fleet = raw_fleet;
+        self.hidden_fleet_rows.clear();
+        self.strata_index = rebuild_strata_index(&raw_strata);
         self.raw_strata = raw_strata;
         self.raw_history = raw_history;
         self.active_sim_seq = None;
@@ -2370,7 +2397,9 @@ impl AppCore {
         self.snapshot = empty;
         self.raw_review = RawReviewAmounts::empty();
         self.raw_fleet.clear();
+        self.hidden_fleet_rows.clear();
         self.raw_strata.clear();
+        self.strata_index.clear();
         self.raw_history.clear();
         self.active_sim_seq = None;
         self.active_sim_source_hash = None;
@@ -2430,32 +2459,23 @@ impl AppCore {
             self.refresh_saga_counters();
             dirty.mark(DirtySlices::SAGA);
         }
-        let query = String::from(self.snapshot.fleet.search_query.as_str());
-        let chain_filter = self
-            .snapshot
-            .fleet
-            .chain_filter
-            .as_deref()
-            .map(String::from);
+        let query = std::mem::take(&mut self.snapshot.fleet.search_query);
+        let chain_filter = self.snapshot.fleet.chain_filter.take();
         let sort_by = self.snapshot.fleet.sort_by;
-        let pinned: Vec<String> = self
-            .snapshot
-            .fleet
-            .pinned_ids
-            .iter()
-            .map(|s| String::from(s.as_str()))
-            .collect();
+        let pinned = std::mem::take(&mut self.snapshot.fleet.pinned_ids);
         let transit = SagaTransitTotals::from_sagas(&self.snapshot.saga.sagas);
-        self.snapshot.fleet = project_fleet_slice(
+        let (fleet, hidden_rows) = project_fleet_slice_partitioned(
             &self.raw_fleet,
-            &query,
-            chain_filter.as_deref(),
+            query,
+            chain_filter,
             sort_by,
-            &pinned,
+            pinned,
             transit,
             self.snapshot.shell.locale,
             self.snapshot.shell.privacy,
         );
+        self.snapshot.fleet = fleet;
+        self.hidden_fleet_rows = hidden_rows;
         self.recompute_review_gate(dirty);
         dirty.mark(DirtySlices::FLEET | DirtySlices::SHELL);
         effects.push(AppEffect::PushWatchSnapshot(Box::new(
@@ -2687,32 +2707,23 @@ impl AppCore {
             locale,
             privacy,
         );
-        let query = String::from(self.snapshot.fleet.search_query.as_str());
-        let chain_filter = self
-            .snapshot
-            .fleet
-            .chain_filter
-            .as_deref()
-            .map(String::from);
+        let query = std::mem::take(&mut self.snapshot.fleet.search_query);
+        let chain_filter = self.snapshot.fleet.chain_filter.take();
         let sort_by = self.snapshot.fleet.sort_by;
-        let pinned: Vec<String> = self
-            .snapshot
-            .fleet
-            .pinned_ids
-            .iter()
-            .map(|s| String::from(s.as_str()))
-            .collect();
+        let pinned = std::mem::take(&mut self.snapshot.fleet.pinned_ids);
         let transit = SagaTransitTotals::from_sagas(&self.snapshot.saga.sagas);
-        self.snapshot.fleet = project_fleet_slice(
+        let (fleet, hidden_rows) = project_fleet_slice_partitioned(
             &self.raw_fleet,
-            &query,
-            chain_filter.as_deref(),
+            query,
+            chain_filter,
             sort_by,
-            &pinned,
+            pinned,
             transit,
             locale,
             privacy,
         );
+        self.snapshot.fleet = fleet;
+        self.hidden_fleet_rows = hidden_rows;
         let (saga_in_transit, saga_awaiting) = transit.format_displays(locale, privacy);
         self.snapshot.saga.in_transit_usdc_display = saga_in_transit;
         self.snapshot.saga.awaiting_wave1_usdc_display = saga_awaiting;
@@ -4628,4 +4639,12 @@ impl AppCore {
             }
         }
     }
+}
+
+fn rebuild_strata_index(raw_strata: &[RawStrataRow]) -> HashMap<String, usize> {
+    let mut index = HashMap::with_capacity(raw_strata.len());
+    for (idx, row) in raw_strata.iter().enumerate() {
+        index.entry(String::from(row.id.as_str())).or_insert(idx);
+    }
+    index
 }

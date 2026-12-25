@@ -327,13 +327,95 @@ public actor HpmCoreBridge {
     }
 
     /// Synchronous-latency offline HCL analysis (`< 5 ms`, mirroring `hpm-app-core::intel`).
+    ///
+    /// Decodes and returns the authoritative Rust `HclAnalysis` JSON directly when the UniFFI handle
+    /// is active, avoiding duplicate Swift parsing and falling back to `HpmStateReducer.analyzeHclOffline`
+    /// only when no native handle is present or JSON decoding fails.
     public func analyzeHcl(_ source: String) -> (diagnostics: [HclDiagnosticItem], outline: [String], latencyUs: UInt64) {
         #if canImport(HpmAppFfi)
-        if let adapter = ffiHandleBox, let _ = try? adapter.handle.analyzeHclJson(source: source) {
-            return HpmStateReducer.analyzeHclOffline(source)
+        if let adapter = ffiHandleBox {
+            let start = DispatchTime.now().uptimeNanoseconds
+            if let rawJson = try? adapter.handle.analyzeHclJson(source: source) {
+                let elapsedUs = max(1, (DispatchTime.now().uptimeNanoseconds - start) / 1_000)
+                if let decoded = Self.decodeRustHclAnalysisJson(rawJson, latencyUs: elapsedUs) {
+                    return decoded
+                }
+            }
         }
         #endif
         return HpmStateReducer.analyzeHclOffline(source)
+    }
+
+    /// Decodes canonical Rust `hpm_app_core::intel::HclAnalysis` JSON returned by
+    /// `HpmCoreHandle.analyzeHclJson(source:)` into Apple presentation models.
+    public static func decodeRustHclAnalysisJson(
+        _ rawJson: String,
+        latencyUs: UInt64
+    ) -> (diagnostics: [HclDiagnosticItem], outline: [String], latencyUs: UInt64)? {
+        struct RustHclDiagnosticDTO: Decodable, Sendable {
+            let id: String
+            let code: String
+            let severity: String
+            let line: Int
+            let col: Int
+            let message: String
+            let help: String?
+        }
+
+        struct RustHclSymbolDTO: Decodable, Sendable {
+            let kind: String
+            let name: String
+            let secondaryLabel: String?
+            let line: Int
+
+            enum CodingKeys: String, CodingKey {
+                case kind
+                case name
+                case secondaryLabel = "secondary_label"
+                case line
+            }
+        }
+
+        struct RustHclAnalysisDTO: Decodable, Sendable {
+            let diagnostics: [RustHclDiagnosticDTO]
+            let symbols: [RustHclSymbolDTO]
+        }
+
+        guard let data = rawJson.data(using: .utf8),
+              let parsed = try? JSONDecoder().decode(RustHclAnalysisDTO.self, from: data) else {
+            return nil
+        }
+
+        let diagnostics: [HclDiagnosticItem] = parsed.diagnostics.map { dto in
+            let severity: HclDiagnosticItem.Severity
+            switch dto.severity {
+            case "error": severity = .error
+            case "warning": severity = .warning
+            default: severity = .info
+            }
+            return HclDiagnosticItem(
+                id: dto.id,
+                code: dto.code,
+                severity: severity,
+                line: max(1, dto.line),
+                column: max(1, dto.col),
+                message: dto.message,
+                quickFixLabel: dto.help,
+                quickFixReplacement: nil
+            )
+        }
+
+        let outline: [String] = parsed.symbols.map { sym in
+            if sym.name == sym.kind || sym.name.isEmpty {
+                return "L\(sym.line) · \(sym.kind)"
+            } else if let secondary = sym.secondaryLabel, !secondary.isEmpty {
+                return "L\(sym.line) · \(sym.kind) \"\(sym.name)\" \"\(secondary)\""
+            } else {
+                return "L\(sym.line) · \(sym.kind) \"\(sym.name)\""
+            }
+        }
+
+        return (diagnostics, outline, latencyUs)
     }
 
     /// Verifies an authenticated HPM-LINK/1 envelope (1-byte tamper fails closed with `E8100`, NAT-009).

@@ -16,7 +16,8 @@ use hpm_app_core::{
     ConnectivityState, ContrastMode, CriticalShieldOptIn, CvdMode, DE_CH_GROUP_SEP,
     DEFAULT_FROZEN_CLOCK_MS, DemoScenario, DirtySlices, DynamicTypeSize, EXPIRED_SIGN_LABEL,
     ExternalSignerTransport, FleetSortBy, FocusPolicy, HazardItem, HclDiagSeverity,
-    InitiateHandoffParams, JournalError, LinkError, LinkPeerHandshakeParams, LinkSharedKey, Locale,
+    HistoryPointInput, HistoryQueryResultPayload, InitiateHandoffParams, JournalError, LinkError,
+    LinkPeerHandshakeParams, LinkSharedKey, LiveFleetRowInput, LiveSnapshotPayload, Locale,
     MAX_GATE_PIN_AGE_SECS, MotionMode, NonceObservation, NotificationCandidate,
     NotificationDecision, NotificationRateLimiter, NotificationTier, NotifyError,
     ObservedOnChainTx, OperatingMode, PairingSession, PairingSessionState, PairingStartParams,
@@ -3158,4 +3159,275 @@ fn simulation_responses_rejected_unless_request_is_still_active() {
     assert_eq!(late_fail.dirty.mask, 0);
     assert!(core.sign_gate().is_ready());
     assert!(core.snapshot().review.certificate.is_some());
+}
+
+#[test]
+fn app_command_i128_and_u128_round_trip_numbers_strings_and_reject_floats() {
+    // 1. HydrateLiveSnapshot with JSON integers, negative i128, and >i64::MAX string-encoded i128.
+    let huge_positive: i128 = 123_456_789_012_345_678_901_234_567_i128;
+    let huge_negative: i128 = -98_765_432_109_876_543_210_123_i128;
+    let payload = LiveSnapshotPayload {
+        server_now_unix_ms: 1_795_876_200_000,
+        chain_id: 8453,
+        chain_label: String::from("Base"),
+        block_number: 54_218_400,
+        block_hash: String::from(
+            "0x8f4c0000000000000000000000000000000000000000000000000000000057e3",
+        ),
+        fleet_rows: vec![
+            LiveFleetRowInput {
+                id: String::from("pos_1"),
+                label: String::from("Aerodrome CLM"),
+                protocol: String::from("Aerodrome"),
+                chain: String::from("base"),
+                firn_mark_raw: 42_804_010_000,
+                ice_realizable_raw: 42_630_500_000,
+                delta_24h_raw: -142_100_000,
+                exit_gap_bps: 41,
+                health_factor_bps: Some(21_400),
+                needs_attention: false,
+                attention_reason: None,
+                tone: StatusTone::Lagoon,
+            },
+            LiveFleetRowInput {
+                id: String::from("pos_wide"),
+                label: String::from("18-dec ETH Vault"),
+                protocol: String::from("Aave v3"),
+                chain: String::from("ethereum"),
+                firn_mark_raw: huge_positive,
+                ice_realizable_raw: huge_positive - 1_000_000_000_000_000,
+                delta_24h_raw: huge_negative,
+                exit_gap_bps: 12,
+                health_factor_bps: None,
+                needs_attention: false,
+                attention_reason: None,
+                tone: StatusTone::Lagoon,
+            },
+        ],
+        sagas: Vec::new(),
+    };
+
+    let cmd = AppCommand::HydrateLiveSnapshot(Box::new(payload));
+    let json = serde_json::to_string(&cmd).expect("serialize HydrateLiveSnapshot");
+    assert!(
+        json.contains("42804010000"),
+        "64-bit i128 must serialize as exact JSON integer"
+    );
+    assert!(
+        json.contains("\"123456789012345678901234567\""),
+        "wider 128-bit i128 must serialize as lossless decimal string"
+    );
+    let decoded: AppCommand =
+        serde_json::from_str(&json).expect("deserialize tagged HydrateLiveSnapshot");
+    assert_eq!(decoded, cmd);
+
+    // 2. Also accepts string-encoded 64-bit integers and rejects floats fail-closed.
+    let string_encoded_json = r#"{
+        "cmd": "hydrate_live_snapshot",
+        "server_now_unix_ms": 1795876200000,
+        "chain_id": 8453,
+        "chain_label": "Base",
+        "block_number": 54218400,
+        "block_hash": "0x8f4c0000000000000000000000000000000000000000000000000000000057e3",
+        "fleet_rows": [{
+            "id": "pos_str",
+            "label": "String Encoded",
+            "protocol": "Morpho",
+            "chain": "base",
+            "firn_mark_raw": "50000000000",
+            "ice_realizable_raw": "49900000000",
+            "delta_24h_raw": "-25000000",
+            "exit_gap_bps": 20,
+            "health_factor_bps": null,
+            "needs_attention": false,
+            "attention_reason": null,
+            "tone": "lagoon"
+        }],
+        "sagas": []
+    }"#;
+    let parsed_str: AppCommand =
+        serde_json::from_str(string_encoded_json).expect("string-encoded i128 parses");
+    assert!(matches!(parsed_str, AppCommand::HydrateLiveSnapshot(_)));
+
+    let float_json = string_encoded_json.replace("\"50000000000\"", "50000.25");
+    assert!(
+        serde_json::from_str::<AppCommand>(&float_json).is_err(),
+        "floating-point monetary inputs MUST fail closed"
+    );
+}
+
+#[test]
+fn app_command_sim_history_and_saga_128bit_fields_round_trip() {
+    let sim_cmd = AppCommand::SimulationCompleted(Box::new(SimulationResultPayload {
+        request_seq: 1,
+        certificate: None,
+        guard_checks: Vec::new(),
+        hazards: Vec::new(),
+        firn_mark_raw: 1_000_000,
+        ice_realizable_raw: 995_000,
+        joint_realizable_raw: Some(997_000),
+        gap_bps: 50,
+        gas_cost_raw: 1_000,
+        protocol_exit_fees_raw: 2_000,
+        slippage_raw: 2_000,
+        unexplained_leak_raw: 0,
+    }));
+    let sim_json = serde_json::to_string(&sim_cmd).expect("encode SimulationCompleted");
+    assert_eq!(
+        serde_json::from_str::<AppCommand>(&sim_json).expect("decode SimulationCompleted"),
+        sim_cmd
+    );
+
+    let hist_cmd = AppCommand::HistoryQueryCompleted(Box::new(HistoryQueryResultPayload {
+        request_seq: 2,
+        address: String::from("0x1111111111111111111111111111111111111111"),
+        window_days: 7,
+        twr_bps: 120,
+        mwr_bps: 115,
+        snapshot_pin_label: String::from("base#54218400"),
+        points: vec![
+            HistoryPointInput {
+                timestamp_unix_ms: 1_795_876_200_000,
+                date_label: String::from("2026-11-28"),
+                mark_raw: Some(42_804_010_000),
+                realizable_raw: Some(42_630_500_000),
+                exit_gap_bps: Some(41),
+            },
+            HistoryPointInput {
+                timestamp_unix_ms: 1_795_876_300_000,
+                date_label: String::from("2026-11-29"),
+                mark_raw: None,
+                realizable_raw: None,
+                exit_gap_bps: None,
+            },
+        ],
+    }));
+    let hist_json = serde_json::to_string(&hist_cmd).expect("encode HistoryQueryCompleted");
+    assert_eq!(
+        serde_json::from_str::<AppCommand>(&hist_json).expect("decode HistoryQueryCompleted"),
+        hist_cmd
+    );
+
+    let saga_settle = AppCommand::SagaSettleReserved {
+        saga_id: String::from("saga_1"),
+        dst_block_hash: String::from("0x1111"),
+        actual_delivered_amount_raw: 250_000_000_000_000_000_000_000_u128,
+        confirmations: 6,
+    };
+    let saga_json = serde_json::to_string(&saga_settle).expect("encode SagaSettleReserved");
+    assert_eq!(
+        serde_json::from_str::<AppCommand>(&saga_json).expect("decode SagaSettleReserved"),
+        saga_settle
+    );
+}
+
+#[test]
+fn in_place_fleet_filter_partition_and_o1_strata_toggle_preserve_exact_semantics() {
+    let mut core = AppCore::with_fixture_demo(TestHarnessConfig::fixture_default());
+    let total_rows = core.snapshot().fleet.total_count;
+    assert!(total_rows >= 4);
+
+    // 1. Filter to 0 hits, then partial hits (case-insensitive), then restore all, then sort.
+    let out_zero = core.dispatch(AppCommand::UpdateFleetFilter {
+        search_query: String::from("ZZZ_NO_MATCH"),
+        chain_filter: None,
+        sort_by: FleetSortBy::RealizableDesc,
+    });
+    assert!(out_zero.dirty.contains(DirtySlices::FLEET));
+    assert_eq!(core.snapshot().fleet.rows.len(), 0);
+    assert_eq!(core.snapshot().fleet.total_count, total_rows);
+
+    let _ = core.dispatch(AppCommand::UpdateFleetFilter {
+        search_query: String::from("  aErO  "),
+        chain_filter: Some(String::from("BASE")),
+        sort_by: FleetSortBy::ExitGapDesc,
+    });
+    assert!(
+        !core.snapshot().fleet.rows.is_empty(),
+        "case-insensitive ASCII filter must match Aerodrome row on Base"
+    );
+    assert!(
+        core.snapshot()
+            .fleet
+            .rows
+            .iter()
+            .all(|r| r.chain.eq_ignore_ascii_case("base"))
+    );
+
+    // Changing locale/privacy while filtered must re-format BOTH visible and hidden rows!
+    let _ = core.dispatch(AppCommand::SetPrivacyMode {
+        privacy: PrivacyMode::Redacted,
+    });
+    assert!(
+        core.snapshot()
+            .fleet
+            .rows
+            .iter()
+            .all(|r| r.firn_mark.display.contains('\u{2022}'))
+    );
+    let _ = core.dispatch(AppCommand::UpdateFleetFilter {
+        search_query: String::new(),
+        chain_filter: None,
+        sort_by: FleetSortBy::LabelAsc,
+    });
+    assert_eq!(core.snapshot().fleet.rows.len(), total_rows);
+    assert!(
+        core.snapshot()
+            .fleet
+            .rows
+            .iter()
+            .all(|r| r.firn_mark.display.contains('\u{2022}')),
+        "previously hidden rows restored after privacy toggle must also be redacted"
+    );
+
+    // 2. O(1) ToggleStrataNode flips `expanded` in place and preserves it across locale reformat.
+    let initial_strata_rev = core.snapshot().slice_revs.strata_rev;
+    let first_node = core
+        .snapshot()
+        .strata
+        .nodes
+        .first()
+        .expect("demo strata node");
+    let first_id = first_node.id.clone();
+    let initial_expanded = first_node.expanded;
+
+    let toggle1 = core.dispatch(AppCommand::ToggleStrataNode { node_id: first_id });
+    assert_eq!(toggle1.dirty.mask, DirtySlices::STRATA);
+    assert_eq!(
+        core.snapshot().slice_revs.strata_rev,
+        initial_strata_rev + 1
+    );
+    assert_eq!(
+        core.snapshot()
+            .strata
+            .nodes
+            .first()
+            .expect("first node")
+            .expanded,
+        !initial_expanded
+    );
+
+    // Unknown node is a clean no-op without bumping strata_rev.
+    let unknown = core.dispatch(AppCommand::ToggleStrataNode {
+        node_id: String::from("does_not_exist"),
+    });
+    assert_eq!(unknown.dirty.mask, 0);
+    assert_eq!(
+        core.snapshot().slice_revs.strata_rev,
+        initial_strata_rev + 1
+    );
+
+    // Locale switch re-projects from raw_strata, preserving the toggled `expanded` flag.
+    let _ = core.dispatch(AppCommand::SetLocale {
+        locale: Locale::DeCh,
+    });
+    assert_eq!(
+        core.snapshot()
+            .strata
+            .nodes
+            .first()
+            .expect("first node")
+            .expanded,
+        !initial_expanded
+    );
 }

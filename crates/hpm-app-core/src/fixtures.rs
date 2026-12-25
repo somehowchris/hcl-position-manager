@@ -6,8 +6,9 @@
 //! `fixtures/ui/manifest.json` (`frozen_clock = 2026-11-28T14:30:00Z`).
 
 use crate::format::{
-    AmountFormatSpec, SignDisplay, abbreviate_hex_id, format_amount_i128, format_bps,
-    format_grouped_u128, format_health_factor_bps, format_ttl_clock, redact_if_needed,
+    AmountFormatSpec, SignDisplay, abbreviate_hex_id, format_amount_display_i128,
+    format_amount_i128, format_bps, format_grouped_u128, format_health_factor_bps,
+    format_ttl_clock, redact_if_needed,
 };
 use crate::intel::HclIntelCache;
 use crate::model::{
@@ -159,8 +160,8 @@ impl SagaTransitTotals {
         let in_transit_i128 = i128::try_from(self.in_transit_usdc_raw).unwrap_or(i128::MAX);
         let awaiting_i128 = i128::try_from(self.awaiting_wave1_usdc_raw).unwrap_or(i128::MAX);
         (
-            format_amount_i128(in_transit_i128, spec).display,
-            format_amount_i128(awaiting_i128, spec).display,
+            format_amount_display_i128(in_transit_i128, spec),
+            format_amount_display_i128(awaiting_i128, spec),
         )
     }
 }
@@ -1153,42 +1154,178 @@ fn clean_guard_check() -> GuardCheckView {
     }
 }
 
+pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_bytes.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_bytes))
+}
+
+fn matches_fleet_fields(
+    id: &str,
+    label: &str,
+    protocol: &str,
+    chain: &str,
+    needle: &str,
+    chain_filter: Option<&str>,
+) -> bool {
+    if let Some(cf) = chain_filter
+        && !chain.eq_ignore_ascii_case(cf)
+    {
+        return false;
+    }
+    if needle.is_empty() {
+        return true;
+    }
+    contains_ascii_case_insensitive(label, needle)
+        || contains_ascii_case_insensitive(protocol, needle)
+        || contains_ascii_case_insensitive(chain, needle)
+        || contains_ascii_case_insensitive(id, needle)
+}
+
+fn matches_fleet_filter_view(row: &FleetRowView, needle: &str, chain_filter: Option<&str>) -> bool {
+    matches_fleet_fields(
+        &row.id,
+        &row.label,
+        &row.protocol,
+        &row.chain,
+        needle,
+        chain_filter,
+    )
+}
+
 fn sort_fleet_rows(rows: &mut [FleetRowView], sort_by: FleetSortBy) {
     match sort_by {
-        FleetSortBy::RealizableDesc => rows.sort_by(|a, b| {
+        FleetSortBy::RealizableDesc => rows.sort_unstable_by(|a, b| {
             b.realizable_raw
                 .cmp(&a.realizable_raw)
                 .then_with(|| a.id.cmp(&b.id))
         }),
-        FleetSortBy::ExitGapDesc => rows.sort_by(|a, b| {
+        FleetSortBy::ExitGapDesc => rows.sort_unstable_by(|a, b| {
             b.exit_gap_bps
                 .cmp(&a.exit_gap_bps)
                 .then_with(|| a.id.cmp(&b.id))
         }),
-        FleetSortBy::HealthFactorAsc => rows.sort_by(|a, b| {
+        FleetSortBy::HealthFactorAsc => rows.sort_unstable_by(|a, b| {
             let lhs = a.health_factor_bps.unwrap_or(u32::MAX);
             let rhs = b.health_factor_bps.unwrap_or(u32::MAX);
             lhs.cmp(&rhs).then_with(|| a.id.cmp(&b.id))
         }),
-        FleetSortBy::LabelAsc => rows.sort_by(|a, b| a.label.cmp(&b.label)),
+        FleetSortBy::LabelAsc => {
+            rows.sort_unstable_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
+        }
     }
+}
+
+fn format_fleet_row_view(
+    row: &RawFleetRow,
+    spec: AmountFormatSpec<'_>,
+    delta_spec: AmountFormatSpec<'_>,
+    locale: Locale,
+) -> FleetRowView {
+    FleetRowView {
+        id: String::from(row.id.as_str()),
+        label: String::from(row.label.as_str()),
+        protocol: String::from(row.protocol.as_str()),
+        chain: String::from(row.chain.as_str()),
+        firn_mark: format_amount_i128(row.firn_mark_raw, spec),
+        ice_realizable: format_amount_i128(row.ice_realizable_raw, spec),
+        realizable_raw: row.ice_realizable_raw,
+        delta_24h_display: format_amount_display_i128(row.delta_24h_raw, delta_spec),
+        exit_gap_bps: row.exit_gap_bps,
+        health_factor_bps: row.health_factor_bps,
+        health_factor_display: row.health_factor_bps.map_or_else(
+            || String::from("\u{2014}"),
+            |hf| format_health_factor_bps(hf, locale),
+        ),
+        needs_attention: row.needs_attention,
+        attention_reason: row.attention_reason.as_deref().map(String::from),
+        tone: row.tone,
+    }
+}
+
+/// Filters and sorts pre-formatted [`FleetRowView`] rows in place by partitioning between
+/// `fleet.rows` (visible) and `hidden_rows` (filtered out), avoiding all per-keystroke
+/// string lowercasing and monetary re-formatting allocations.
+pub(crate) fn apply_fleet_filter_in_place(
+    fleet: &mut FleetSlice,
+    hidden_rows: &mut Vec<FleetRowView>,
+    search_query: String,
+    chain_filter: Option<String>,
+    sort_by: FleetSortBy,
+) {
+    let filter_changed = fleet.search_query != search_query || fleet.chain_filter != chain_filter;
+    let sort_changed = fleet.sort_by != sort_by;
+    let mut rows_mutated = false;
+
+    if filter_changed {
+        let needle = search_query.trim();
+        let chain = chain_filter.as_deref();
+        let prev_hidden_len = hidden_rows.len();
+
+        let mut i = 0usize;
+        while i < fleet.rows.len() {
+            let keep = fleet
+                .rows
+                .get(i)
+                .is_some_and(|row| matches_fleet_filter_view(row, needle, chain));
+            if keep {
+                i = i.saturating_add(1);
+            } else {
+                let moved = fleet.rows.swap_remove(i);
+                hidden_rows.push(moved);
+                rows_mutated = true;
+            }
+        }
+
+        let mut j = 0usize;
+        let mut scan_end = prev_hidden_len;
+        while j < scan_end {
+            let restore = hidden_rows
+                .get(j)
+                .is_some_and(|row| matches_fleet_filter_view(row, needle, chain));
+            if restore {
+                let last = scan_end.saturating_sub(1);
+                hidden_rows.swap(j, last);
+                let moved = hidden_rows.swap_remove(last);
+                fleet.rows.push(moved);
+                scan_end = last;
+                rows_mutated = true;
+            } else {
+                j = j.saturating_add(1);
+            }
+        }
+    }
+
+    if rows_mutated || sort_changed {
+        sort_fleet_rows(&mut fleet.rows, sort_by);
+    }
+
+    fleet.search_query = search_query;
+    fleet.chain_filter = chain_filter;
+    fleet.sort_by = sort_by;
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal slice projector taking borrowed filter, pin, transit, and formatting inputs"
+    reason = "internal slice projector taking owned filter, pin, transit, and formatting inputs"
 )]
-pub(crate) fn project_fleet_slice(
+pub(crate) fn project_fleet_slice_partitioned(
     raw_rows: &[RawFleetRow],
-    search_query: &str,
-    chain_filter: Option<&str>,
+    search_query: String,
+    chain_filter: Option<String>,
     sort_by: FleetSortBy,
-    pinned_ids: &[String],
+    pinned_ids: Vec<String>,
     transit: SagaTransitTotals,
     locale: Locale,
     privacy: PrivacyMode,
-) -> FleetSlice {
-    let needle = search_query.trim().to_ascii_lowercase();
+) -> (FleetSlice, Vec<FleetRowView>) {
+    let needle = search_query.trim();
+    let chain = chain_filter.as_deref();
     let mut total_mark: i128 = 0;
     let mut total_real: i128 = 0;
     let mut total_delta: i128 = 0;
@@ -1219,67 +1356,71 @@ pub(crate) fn project_fleet_slice(
     let spec = AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy);
     let delta_spec = AmountFormatSpec::usdc(locale, SignDisplay::ExplicitPlus, privacy);
 
-    let mut rows: Vec<FleetRowView> = raw_rows
-        .iter()
-        .filter(|row| {
-            if let Some(chain) = chain_filter
-                && !row.chain.eq_ignore_ascii_case(chain)
-            {
-                return false;
-            }
-            if needle.is_empty() {
-                return true;
-            }
-            row.label.to_ascii_lowercase().contains(&needle)
-                || row.protocol.to_ascii_lowercase().contains(&needle)
-                || row.chain.to_ascii_lowercase().contains(&needle)
-                || row.id.to_ascii_lowercase().contains(&needle)
-        })
-        .map(|row| FleetRowView {
-            id: String::from(row.id.as_str()),
-            label: String::from(row.label.as_str()),
-            protocol: String::from(row.protocol.as_str()),
-            chain: String::from(row.chain.as_str()),
-            firn_mark: format_amount_i128(row.firn_mark_raw, spec),
-            ice_realizable: format_amount_i128(row.ice_realizable_raw, spec),
-            realizable_raw: row.ice_realizable_raw,
-            delta_24h_display: format_amount_i128(row.delta_24h_raw, delta_spec).display,
-            exit_gap_bps: row.exit_gap_bps,
-            health_factor_bps: row.health_factor_bps,
-            health_factor_display: row.health_factor_bps.map_or_else(
-                || String::from("\u{2014}"),
-                |hf| format_health_factor_bps(hf, locale),
-            ),
-            needs_attention: row.needs_attention,
-            attention_reason: row.attention_reason.as_deref().map(String::from),
-            tone: row.tone,
-        })
-        .collect();
+    let unfiltered = needle.is_empty() && chain.is_none();
+    let mut rows = Vec::with_capacity(if unfiltered { raw_rows.len() } else { 0 });
+    let mut hidden_rows = Vec::new();
+
+    for row in raw_rows {
+        let view = format_fleet_row_view(row, spec, delta_spec, locale);
+        if unfiltered || matches_fleet_filter_view(&view, needle, chain) {
+            rows.push(view);
+        } else {
+            hidden_rows.push(view);
+        }
+    }
 
     sort_fleet_rows(&mut rows, sort_by);
 
     let (in_transit_usdc_display, awaiting_wave1_usdc_display) =
         transit.format_displays(locale, privacy);
 
-    FleetSlice {
-        search_query: String::from(search_query),
-        chain_filter: chain_filter.map(String::from),
+    let slice = FleetSlice {
+        search_query,
+        chain_filter,
         sort_by,
         total_count: raw_rows.len(),
         needs_attention_count,
         total_firn_mark: format_amount_i128(total_mark, spec),
         total_ice_realizable: format_amount_i128(total_real, spec),
-        delta_24h_display: format_amount_i128(total_delta, delta_spec).display,
+        delta_24h_display: format_amount_display_i128(total_delta, delta_spec),
         aggregate_exit_gap_bps: aggregate_gap_bps,
         min_health_factor_bps: min_hf,
         in_transit_usdc_display,
         awaiting_wave1_usdc_display,
-        pinned_ids: pinned_ids
+        pinned_ids,
+        rows,
+    };
+    (slice, hidden_rows)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal slice projector taking borrowed filter, pin, transit, and formatting inputs"
+)]
+pub(crate) fn project_fleet_slice(
+    raw_rows: &[RawFleetRow],
+    search_query: &str,
+    chain_filter: Option<&str>,
+    sort_by: FleetSortBy,
+    pinned_ids: &[String],
+    transit: SagaTransitTotals,
+    locale: Locale,
+    privacy: PrivacyMode,
+) -> FleetSlice {
+    project_fleet_slice_partitioned(
+        raw_rows,
+        String::from(search_query),
+        chain_filter.map(String::from),
+        sort_by,
+        pinned_ids
             .iter()
             .map(|s| String::from(s.as_str()))
             .collect(),
-        rows,
-    }
+        transit,
+        locale,
+        privacy,
+    )
+    .0
 }
 
 pub(crate) fn project_strata_slice(
@@ -1374,11 +1515,11 @@ pub(crate) fn project_history_slice(
             realizable_raw: pt.realizable_raw,
             mark_display: pt.mark_raw.map_or_else(
                 || String::from("Unpriced"),
-                |v| format_amount_i128(v, spec).display,
+                |v| format_amount_display_i128(v, spec),
             ),
             realizable_display: pt.realizable_raw.map_or_else(
                 || String::from("Unpriced"),
-                |v| format_amount_i128(v, spec).display,
+                |v| format_amount_display_i128(v, spec),
             ),
             exit_gap_bps: pt.exit_gap_bps,
         })
@@ -1530,11 +1671,10 @@ pub(crate) fn format_sentinel_at_risk_usdc(
     locale: Locale,
     privacy: PrivacyMode,
 ) -> String {
-    format_amount_i128(
+    format_amount_display_i128(
         raw_usdc,
         AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy),
     )
-    .display
 }
 
 #[expect(

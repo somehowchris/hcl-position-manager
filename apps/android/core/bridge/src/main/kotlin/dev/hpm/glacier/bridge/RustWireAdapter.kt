@@ -66,7 +66,7 @@ object RustWireAdapter {
             operatingMode = operatingMode,
             nowUnixMs = nowUnixMs,
             fixtureMode = fixtureMode,
-            handoffObj = handoffObj,
+            linkSessions = decodeLinkSessions(handoffObj),
             unreadSentinelCount = sentinelObj.optInt(
                 "unresolved_count",
                 sentinelObj.optInt("unacknowledged_count", sentinel.alerts.count { !it.resolved }),
@@ -96,6 +96,263 @@ object RustWireAdapter {
             sagas = sagas,
             handoff = handoff,
             shell = shell,
+        )
+    }
+
+    /**
+     * Decodes a canonical Rust `SliceRevisions` JSON object (`slice_revisions_json`).
+     *
+     * @throws SerializationException when any required revision counter is missing or invalid.
+     */
+    fun decodeSliceRevisionsJson(
+        rawJson: String,
+        json: Json = DefaultBridgeJson,
+    ): SliceRevisions = decodeSliceRevisions(parseObject(rawJson, json, "SliceRevisions"))
+
+    /**
+     * Encodes Kotlin [SliceRevisions] into canonical Rust `snake_case` `SliceRevisions` JSON
+     * for pull-by-revision incremental delta queries (`dirty_slices_if_changed_json`).
+     */
+    fun encodeSliceRevisionsJson(revs: SliceRevisions): String = buildJsonObject {
+        put("review_rev", revs.reviewRev)
+        put("rail_map_rev", revs.railMapRev)
+        put("strata_rev", revs.strataRev)
+        put("fleet_rev", revs.fleetRev)
+        put("history_rev", revs.historyRev)
+        put("score_rev", revs.scoreRev)
+        put("sentinel_rev", revs.sentinelRev)
+        put("saga_rev", revs.sagaRev)
+        put("handoff_rev", revs.handoffRev)
+        put("shell_rev", revs.shellRev)
+    }.toString()
+
+    /**
+     * Decodes `FfiDispatchResult.dirty_slices_json` (a JSON array of canonical `snake_case` slice names).
+     */
+    fun decodeDirtySliceNamesJson(
+        rawJson: String,
+        json: Json = DefaultBridgeJson,
+    ): List<String> {
+        val el = json.parseToJsonElement(rawJson)
+        val arr = el as? JsonArray
+            ?: throw SerializationException("Expected JSON array for dirty_slices_json, got ${el::class.simpleName}")
+        val out = ArrayList<String>(arr.size)
+        for (item in arr) {
+            val prim = item as? JsonPrimitive
+                ?: throw SerializationException("Expected string element in dirty_slices_json")
+            if (!prim.isString) {
+                throw SerializationException("Expected string element in dirty_slices_json")
+            }
+            out += prim.content
+        }
+        return out
+    }
+
+    /**
+     * Expands a 10-bit Rust `DirtySlices.mask` into canonical `snake_case` slice names.
+     */
+    fun sliceNamesFromMask(dirtyMask: Int): List<String> {
+        val out = ArrayList<String>(4)
+        for (bit in HpmCoreBridge.CANONICAL_SLICE_NAMES.indices) {
+            if ((dirtyMask and (1 shl bit)) != 0) {
+                out += HpmCoreBridge.CANONICAL_SLICE_NAMES[bit]
+            }
+        }
+        return out
+    }
+
+    /**
+     * Returns canonical `snake_case` slice names whose counter advanced between [prev] and [curr],
+     * or `null` if any slice counter regressed (signaling a handle reset that requires full resync).
+     */
+    fun diffDirtySliceNames(prev: SliceRevisions, curr: SliceRevisions): List<String>? {
+        val pairs = arrayOf(
+            Triple("review", prev.reviewRev, curr.reviewRev),
+            Triple("rail_map", prev.railMapRev, curr.railMapRev),
+            Triple("strata", prev.strataRev, curr.strataRev),
+            Triple("fleet", prev.fleetRev, curr.fleetRev),
+            Triple("history", prev.historyRev, curr.historyRev),
+            Triple("score", prev.scoreRev, curr.scoreRev),
+            Triple("sentinel", prev.sentinelRev, curr.sentinelRev),
+            Triple("saga", prev.sagaRev, curr.sagaRev),
+            Triple("signing_handoff", prev.handoffRev, curr.handoffRev),
+            Triple("shell", prev.shellRev, curr.shellRev),
+        )
+        val dirty = ArrayList<String>(4)
+        for ((name, oldRev, newRev) in pairs) {
+            if (newRev < oldRev) return null
+            if (newRev != oldRev) dirty += name
+        }
+        return dirty
+    }
+
+    /**
+     * Decodes a single-call `HpmCoreHandle.dirty_slices_payload_json` / `dirty_slices_if_changed_json`
+     * response (`{"revision":N,"slice_revs":{...},"slices":{...}}`) and merges only the dirty slices
+     * into [base], leaving unchanged slices untouched by reference.
+     */
+    fun decodeDirtySlicesPayload(
+        rawJson: String,
+        base: ViewModelSnapshot,
+        json: Json = DefaultBridgeJson,
+        selectedWalletOverride: ExternalWalletKind? = null,
+    ): ViewModelSnapshot {
+        val root = parseObject(rawJson, json, "DirtySlicesPayload")
+        val revision = root.reqLong("revision")
+        val sliceRevs = decodeSliceRevisions(root.reqObj("slice_revs"))
+        val slicesRoot = root.reqObj("slices")
+        val sliceObjects = LinkedHashMap<String, JsonObject>(slicesRoot.size)
+        for ((name, el) in slicesRoot) {
+            val obj = el as? JsonObject
+                ?: throw SerializationException("Expected object for dirty slice '$name'")
+            sliceObjects[name] = obj
+        }
+        return mergeDirtySliceObjects(
+            revision = revision,
+            sliceRevs = sliceRevs,
+            sliceObjects = sliceObjects,
+            base = base,
+            json = json,
+            selectedWalletOverride = selectedWalletOverride,
+        )
+    }
+
+    /**
+     * Merges individual per-slice JSON payloads fetched via `HpmCoreBridge.sliceJson(name)` into
+     * [base], leaving all unchanged slices untouched by reference.
+     */
+    fun mergeDirtySliceJsonMap(
+        revision: Long,
+        sliceRevs: SliceRevisions,
+        dirtySliceJsonByName: Map<String, String>,
+        base: ViewModelSnapshot,
+        json: Json = DefaultBridgeJson,
+        selectedWalletOverride: ExternalWalletKind? = null,
+    ): ViewModelSnapshot {
+        val sliceObjects = LinkedHashMap<String, JsonObject>(dirtySliceJsonByName.size)
+        for ((name, raw) in dirtySliceJsonByName) {
+            sliceObjects[name] = parseObject(raw, json, "Slice($name)")
+        }
+        return mergeDirtySliceObjects(
+            revision = revision,
+            sliceRevs = sliceRevs,
+            sliceObjects = sliceObjects,
+            base = base,
+            json = json,
+            selectedWalletOverride = selectedWalletOverride,
+        )
+    }
+
+    private fun mergeDirtySliceObjects(
+        revision: Long,
+        sliceRevs: SliceRevisions,
+        sliceObjects: Map<String, JsonObject>,
+        base: ViewModelSnapshot,
+        json: Json,
+        selectedWalletOverride: ExternalWalletKind?,
+    ): ViewModelSnapshot {
+        val shellObj = sliceObjects["shell"]
+        val handoffObj = sliceObjects["signing_handoff"]
+        val sagaObj = sliceObjects["saga"]
+        val sentinelObj = sliceObjects["sentinel"]
+        val reviewObj = sliceObjects["review"]
+
+        val connectivity = shellObj?.let { decodeConnectivity(it.reqStr("connectivity")) }
+            ?: base.shell.connectivity
+        val nowUnixMs = shellObj?.reqLong("now_unix_ms") ?: base.shell.nowUnixMs
+        val fixtureMode = shellObj?.optBool("fixture_mode", default = false) ?: base.shell.fixtureMode
+        val operatingMode = if (shellObj != null) {
+            shellObj.optStrOrNull("operating_mode")?.let(::decodeOperatingMode)
+                ?: if (fixtureMode) OperatingMode.DEMO_LOCKED else OperatingMode.OFFLINE_UNCONFIGURED
+        } else {
+            base.shell.operatingMode
+        }
+
+        val nextHandoff = if (handoffObj != null) {
+            decodeSigningHandoffSlice(handoffObj, json, selectedWalletOverride)
+        } else if (selectedWalletOverride != null && base.handoff.selectedWallet != selectedWalletOverride) {
+            base.handoff.copy(selectedWallet = selectedWalletOverride)
+        } else {
+            base.handoff
+        }
+        val nextLinkSessions = if (handoffObj != null) {
+            decodeLinkSessions(handoffObj)
+        } else {
+            base.shell.hpmLinkSessions
+        }
+
+        val nextSagas = if (sagaObj != null) {
+            decodeSagaSlice(sagaObj, nowUnixMs)
+        } else {
+            base.sagas
+        }
+        val nextActiveSagaCount = if (sagaObj != null) {
+            sagaObj.optInt("active_count", nextSagas.activeSagas.size)
+        } else {
+            base.shell.activeSagaCount
+        }
+
+        val nextSentinel = if (sentinelObj != null) {
+            decodeSentinelSlice(sentinelObj, nowUnixMs, json)
+        } else {
+            base.sentinel
+        }
+        val nextUnreadSentinelCount = if (sentinelObj != null) {
+            sentinelObj.optInt(
+                "unresolved_count",
+                sentinelObj.optInt("unacknowledged_count", nextSentinel.alerts.count { !it.resolved }),
+            )
+        } else {
+            base.shell.unreadSentinelCount
+        }
+
+        val nextShell = when {
+            shellObj != null -> decodeShellSlice(
+                obj = shellObj,
+                connectivity = connectivity,
+                operatingMode = operatingMode,
+                nowUnixMs = nowUnixMs,
+                fixtureMode = fixtureMode,
+                linkSessions = nextLinkSessions,
+                unreadSentinelCount = nextUnreadSentinelCount,
+                activeSagaCount = nextActiveSagaCount,
+            )
+            handoffObj != null || sentinelObj != null || sagaObj != null -> base.shell.copy(
+                hpmLinkSessions = nextLinkSessions,
+                unreadSentinelCount = nextUnreadSentinelCount,
+                activeSagaCount = nextActiveSagaCount,
+            )
+            else -> base.shell
+        }
+
+        val nextReview = when {
+            reviewObj != null -> decodeReviewSlice(
+                obj = reviewObj,
+                connectivity = connectivity,
+                operatingMode = operatingMode,
+                fixtureMode = fixtureMode,
+                nowUnixMs = nowUnixMs,
+                walletVerification = nextHandoff.walletVerification,
+                json = json,
+            )
+            handoffObj != null && base.review.walletVerification != nextHandoff.walletVerification ->
+                base.review.copy(walletVerification = nextHandoff.walletVerification)
+            else -> base.review
+        }
+
+        return ViewModelSnapshot(
+            revision = revision,
+            sliceRevs = sliceRevs,
+            review = nextReview,
+            railMap = sliceObjects["rail_map"]?.let(::decodeRailMapSlice) ?: base.railMap,
+            strata = sliceObjects["strata"]?.let(::decodeStrataSlice) ?: base.strata,
+            fleet = sliceObjects["fleet"]?.let(::decodeFleetSlice) ?: base.fleet,
+            history = sliceObjects["history"]?.let(::decodeHistorySlice) ?: base.history,
+            score = sliceObjects["score"]?.let(::decodeScoreSlice) ?: base.score,
+            sentinel = nextSentinel,
+            sagas = nextSagas,
+            handoff = nextHandoff,
+            shell = nextShell,
         )
     }
 
@@ -1841,24 +2098,8 @@ object RustWireAdapter {
         )
     }
 
-    private fun decodeShellSlice(
-        obj: JsonObject,
-        connectivity: ConnectivityState,
-        operatingMode: OperatingMode,
-        nowUnixMs: Long,
-        fixtureMode: Boolean,
-        handoffObj: JsonObject,
-        unreadSentinelCount: Int,
-        activeSagaCount: Int,
-    ): ShellSlice {
-        val pinObj = obj.reqObj("block_pin")
-        val pin = SnapshotPinInfo(
-            chainLabel = pinObj.reqStr("chain_label"),
-            blockNumber = pinObj.reqLong("block_number"),
-            blockHashShort = pinObj.reqStr("block_hash_short"),
-            ageSeconds = pinObj.reqLong("age_secs"),
-        )
-        val linkSessions = handoffObj.optObjOrNull("link_session")?.let { ls ->
+    private fun decodeLinkSessions(handoffObj: JsonObject): List<HpmLinkSession> =
+        handoffObj.optObjOrNull("link_session")?.let { ls ->
             val linkStatus = when (ls.reqStr("state")) {
                 "awaiting_peer_scan" -> HpmLinkStatus.DISCOVERING
                 "awaiting_sas_confirm" -> HpmLinkStatus.AWAITING_SAS
@@ -1880,6 +2121,24 @@ object RustWireAdapter {
                 ),
             )
         } ?: emptyList()
+
+    private fun decodeShellSlice(
+        obj: JsonObject,
+        connectivity: ConnectivityState,
+        operatingMode: OperatingMode,
+        nowUnixMs: Long,
+        fixtureMode: Boolean,
+        linkSessions: List<HpmLinkSession>,
+        unreadSentinelCount: Int,
+        activeSagaCount: Int,
+    ): ShellSlice {
+        val pinObj = obj.reqObj("block_pin")
+        val pin = SnapshotPinInfo(
+            chainLabel = pinObj.reqStr("chain_label"),
+            blockNumber = pinObj.reqLong("block_number"),
+            blockHashShort = pinObj.reqStr("block_hash_short"),
+            ageSeconds = pinObj.reqLong("age_secs"),
+        )
 
         val apiBaseUrl = obj.optStrOrNull("api_base_url")
         val backendLabel = when (operatingMode) {

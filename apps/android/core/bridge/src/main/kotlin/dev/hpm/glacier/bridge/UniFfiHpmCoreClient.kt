@@ -20,6 +20,19 @@ interface HpmCoreBridge : AutoCloseable {
     fun snapshotIfChangedJson(sinceRevision: Long): String?
     fun sliceRevisionsJson(): String
     fun sliceJson(sliceName: String): String
+
+    /**
+     * Single-lock atomic incremental fetch returning `{"revision","slice_revs","slices":{...}}`
+     * containing only slices selected by [dirtyMask], or `null` when unsupported by a bridge mock.
+     */
+    fun dirtySlicesPayloadJson(dirtyMask: Int): String? = null
+
+    /**
+     * Single-lock atomic incremental poll returning `{"revision","slice_revs","slices":{...}}`
+     * when revision differs from [sinceRevision], or `null` when unchanged or unsupported.
+     */
+    fun dirtySlicesIfChangedJson(sinceRevision: Long, sinceSliceRevsJson: String): String? = null
+
     fun signGateJson(): String
     fun analyzeHclJson(source: String): String
     fun exportWatchSnapshotV1(): ByteArray
@@ -119,39 +132,263 @@ class UniFfiHpmCoreClient(
 
     override val backendKind: String = "uniffi-native (${bridge.abiVersion})"
 
+    private val stateLock = Any()
+
     /** Preserves concrete Android wallet app choice across Rust transport-only updates (`P0-10`). */
     @Volatile
     private var selectedWalletOverride: ExternalWalletKind? = null
 
-    override fun snapshot(): ViewModelSnapshot {
-        val raw = bridge.snapshotJson()
-        return RustWireAdapter.decodeSnapshot(raw, json, selectedWalletOverride)
+    /** Cached snapshot kept fresh via incremental dirty-slice merges (full fetch only on bootstrap/gap). */
+    private var cachedSnapshot: ViewModelSnapshot? = null
+
+    /** Active native revision subscriptions cleaned up on [close]. */
+    private val activeSubscriptions = mutableListOf<Long>()
+
+    override fun snapshot(): ViewModelSnapshot = synchronized(stateLock) {
+        val cached = cachedSnapshot ?: return@synchronized loadFullSnapshotLocked()
+        val currentRev = bridge.currentRevision()
+        when {
+            currentRev == cached.revision -> applyWalletOverrideLocked(cached)
+            currentRev == cached.revision + 1L -> syncIncrementalStepLocked(cached, currentRev)
+            else -> loadFullSnapshotLocked()
+        }
     }
 
-    override fun snapshotIfChanged(sinceRevision: Long): ViewModelSnapshot? {
-        val raw = bridge.snapshotIfChangedJson(sinceRevision) ?: return null
-        return RustWireAdapter.decodeSnapshot(raw, json, selectedWalletOverride)
+    override fun snapshotIfChanged(sinceRevision: Long): ViewModelSnapshot? = synchronized(stateLock) {
+        val currentRev = bridge.currentRevision()
+        if (currentRev <= sinceRevision) return@synchronized null
+        val cached = cachedSnapshot ?: return@synchronized loadFullSnapshotLocked()
+        when {
+            cached.revision == currentRev -> applyWalletOverrideLocked(cached)
+            currentRev == cached.revision + 1L -> syncIncrementalStepLocked(cached, currentRev)
+            else -> loadFullSnapshotLocked()
+        }
     }
 
-    override fun dispatch(command: AppCommand): DispatchResult {
+    override fun dispatch(command: AppCommand): DispatchResult = synchronized(stateLock) {
         when (command) {
             is AppCommand.SelectSigningWallet -> selectedWalletOverride = command.wallet
             is AppCommand.InitiateSigningHandoff -> selectedWalletOverride = command.wallet
             else -> Unit
         }
-        val current = if (needsCurrentSnapshot(command)) snapshot() else null
+        // Eliminate redundant pre-dispatch `snapshotJson()` on the 7 delta commands by reading
+        // directly from the incrementally maintained cache (bootstrapping only if uninitialized).
+        val current = if (needsCurrentSnapshot(command)) {
+            cachedSnapshot ?: loadFullSnapshotLocked()
+        } else {
+            null
+        }
         val cmdJson = RustWireAdapter.encodeCommand(command, current, json)
         val out = bridge.dispatchJson(cmdJson)
-        val snap = snapshot()
+        val snap = applyDispatchDeltaLocked(out)
         val effects = RustWireAdapter.decodeEffects(out.effectsJson, snap, json)
         // Two-phase durability (`P0-05`): `PersistSigningIntent` is returned in `effects` for
         // `HpmEffectCoordinator` to commit atomically via `journalStore` and acknowledge with
         // `SigningIntentPersisted` / `SigningIntentPersistFailed` BEFORE any wallet launch!
-        return DispatchResult(
+        DispatchResult(
             revision = out.revision,
             sliceRevs = snap.sliceRevs,
             effects = effects,
         )
+    }
+
+    /**
+     * Observer wakeup refresh path: merges ONLY dirty slices into the cached [ViewModelSnapshot]
+     * when [revision] advances contiguously, falling back to full `snapshotJson()` only on initial
+     * bootstrap, revision gap, or revision reset.
+     */
+    fun refreshFromRevisionEvent(
+        revision: Long,
+        dirtyMask: Int,
+        dirtySlicesJson: String,
+    ): ViewModelSnapshot = synchronized(stateLock) {
+        val prev = cachedSnapshot ?: return@synchronized loadFullSnapshotLocked()
+        when {
+            revision == prev.revision -> applyWalletOverrideLocked(prev)
+            revision == prev.revision + 1L -> syncDirtySlicesLocked(prev, revision, dirtyMask, dirtySlicesJson)
+            else -> loadFullSnapshotLocked()
+        }
+    }
+
+    /**
+     * Registers a native revision wakeup listener that delivers incrementally merged snapshots
+     * without serializing unchanged slices across UniFFI.
+     */
+    fun observeRevisions(onSnapshot: (ViewModelSnapshot) -> Unit): AutoCloseable {
+        val subId = bridge.subscribeRevisions { revision, dirtyMask, dirtySlicesJson ->
+            val updated = refreshFromRevisionEvent(revision, dirtyMask, dirtySlicesJson)
+            onSnapshot(updated)
+        }
+        synchronized(stateLock) {
+            activeSubscriptions += subId
+        }
+        return AutoCloseable {
+            synchronized(stateLock) {
+                activeSubscriptions.remove(subId)
+            }
+            bridge.unsubscribeRevisions(subId)
+        }
+    }
+
+    private fun loadFullSnapshotLocked(): ViewModelSnapshot {
+        val raw = bridge.snapshotJson()
+        val decoded = RustWireAdapter.decodeSnapshot(raw, json, selectedWalletOverride)
+        cachedSnapshot = decoded
+        return decoded
+    }
+
+    private fun applyWalletOverrideLocked(snapshot: ViewModelSnapshot): ViewModelSnapshot {
+        val override = selectedWalletOverride ?: return snapshot
+        if (snapshot.handoff.selectedWallet == override) return snapshot
+        val updated = snapshot.copy(handoff = snapshot.handoff.copy(selectedWallet = override))
+        cachedSnapshot = updated
+        return updated
+    }
+
+    private fun applyDispatchDeltaLocked(out: NativeDispatchOutput): ViewModelSnapshot {
+        val prev = cachedSnapshot ?: return loadFullSnapshotLocked()
+        if (out.revision == prev.revision && out.dirtyMask == 0) {
+            return applyWalletOverrideLocked(prev)
+        }
+        if (out.revision == prev.revision + 1L) {
+            return syncDirtySlicesLocked(prev, out.revision, out.dirtyMask, out.dirtySlicesJson)
+        }
+        // Revision gap or reset: fall back cleanly to full snapshot resync.
+        return loadFullSnapshotLocked()
+    }
+
+    private fun syncDirtySlicesLocked(
+        prev: ViewModelSnapshot,
+        expectedRevision: Long,
+        dirtyMask: Int,
+        dirtySlicesJson: String,
+    ): ViewModelSnapshot {
+        // Fast path: single atomic FFI call returning revision + slice_revs + dirty slices only.
+        val payloadRaw = runCatching { bridge.dirtySlicesPayloadJson(dirtyMask) }.getOrNull()
+        if (payloadRaw != null) {
+            val merged = runCatching {
+                RustWireAdapter.decodeDirtySlicesPayload(
+                    rawJson = payloadRaw,
+                    base = prev,
+                    json = json,
+                    selectedWalletOverride = selectedWalletOverride,
+                )
+            }.getOrNull()
+            if (merged != null &&
+                merged.revision == expectedRevision &&
+                RustWireAdapter.diffDirtySliceNames(prev.sliceRevs, merged.sliceRevs) != null
+            ) {
+                cachedSnapshot = merged
+                return merged
+            }
+            return loadFullSnapshotLocked()
+        }
+
+        // Standard UniFFI path: fetch `sliceRevisionsJson()` + ONLY dirty slices via `sliceJson(name)`.
+        val sliceRevs = runCatching {
+            RustWireAdapter.decodeSliceRevisionsJson(bridge.sliceRevisionsJson(), json)
+        }.getOrNull() ?: return loadFullSnapshotLocked()
+
+        val revDiffNames = RustWireAdapter.diffDirtySliceNames(prev.sliceRevs, sliceRevs)
+            ?: return loadFullSnapshotLocked()
+
+        val reportedNames = runCatching {
+            RustWireAdapter.decodeDirtySliceNamesJson(dirtySlicesJson, json)
+        }.getOrElse { RustWireAdapter.sliceNamesFromMask(dirtyMask) }
+
+        val dirtyNames = LinkedHashSet<String>(reportedNames.size + revDiffNames.size)
+        for (name in reportedNames) {
+            if (name in HpmCoreBridge.CANONICAL_SLICE_NAMES) dirtyNames += name
+        }
+        for (name in revDiffNames) {
+            dirtyNames += name
+        }
+
+        val fetchedByName = LinkedHashMap<String, String>(dirtyNames.size)
+        for (sliceName in dirtyNames) {
+            val rawSlice = runCatching { bridge.sliceJson(sliceName) }.getOrNull()
+                ?: return loadFullSnapshotLocked()
+            fetchedByName[sliceName] = rawSlice
+        }
+
+        val merged = runCatching {
+            RustWireAdapter.mergeDirtySliceJsonMap(
+                revision = expectedRevision,
+                sliceRevs = sliceRevs,
+                dirtySliceJsonByName = fetchedByName,
+                base = prev,
+                json = json,
+                selectedWalletOverride = selectedWalletOverride,
+            )
+        }.getOrNull() ?: return loadFullSnapshotLocked()
+
+        // Guard against concurrent mutation advancing the core while individual slices were fetched.
+        if (bridge.currentRevision() != expectedRevision) {
+            return loadFullSnapshotLocked()
+        }
+        cachedSnapshot = merged
+        return merged
+    }
+
+    private fun syncIncrementalStepLocked(
+        prev: ViewModelSnapshot,
+        expectedRevision: Long,
+    ): ViewModelSnapshot {
+        val deltaRaw = runCatching {
+            bridge.dirtySlicesIfChangedJson(
+                sinceRevision = prev.revision,
+                sinceSliceRevsJson = RustWireAdapter.encodeSliceRevisionsJson(prev.sliceRevs),
+            )
+        }.getOrNull()
+        if (deltaRaw != null) {
+            val merged = runCatching {
+                RustWireAdapter.decodeDirtySlicesPayload(
+                    rawJson = deltaRaw,
+                    base = prev,
+                    json = json,
+                    selectedWalletOverride = selectedWalletOverride,
+                )
+            }.getOrNull()
+            if (merged != null &&
+                merged.revision == expectedRevision &&
+                RustWireAdapter.diffDirtySliceNames(prev.sliceRevs, merged.sliceRevs) != null
+            ) {
+                cachedSnapshot = merged
+                return merged
+            }
+            return loadFullSnapshotLocked()
+        }
+
+        val sliceRevs = runCatching {
+            RustWireAdapter.decodeSliceRevisionsJson(bridge.sliceRevisionsJson(), json)
+        }.getOrNull() ?: return loadFullSnapshotLocked()
+
+        val dirtyNames = RustWireAdapter.diffDirtySliceNames(prev.sliceRevs, sliceRevs)
+            ?: return loadFullSnapshotLocked()
+
+        val fetchedByName = LinkedHashMap<String, String>(dirtyNames.size)
+        for (sliceName in dirtyNames) {
+            val rawSlice = runCatching { bridge.sliceJson(sliceName) }.getOrNull()
+                ?: return loadFullSnapshotLocked()
+            fetchedByName[sliceName] = rawSlice
+        }
+
+        val merged = runCatching {
+            RustWireAdapter.mergeDirtySliceJsonMap(
+                revision = expectedRevision,
+                sliceRevs = sliceRevs,
+                dirtySliceJsonByName = fetchedByName,
+                base = prev,
+                json = json,
+                selectedWalletOverride = selectedWalletOverride,
+            )
+        }.getOrNull() ?: return loadFullSnapshotLocked()
+
+        if (bridge.currentRevision() != expectedRevision) {
+            return loadFullSnapshotLocked()
+        }
+        cachedSnapshot = merged
+        return merged
     }
 
     private fun needsCurrentSnapshot(command: AppCommand): Boolean = when (command) {
@@ -238,6 +475,15 @@ class UniFfiHpmCoreClient(
     }
 
     override fun close() {
+        val subs = synchronized(stateLock) {
+            val copy = activeSubscriptions.toList()
+            activeSubscriptions.clear()
+            cachedSnapshot = null
+            copy
+        }
+        for (subId in subs) {
+            runCatching { bridge.unsubscribeRevisions(subId) }
+        }
         bridge.close()
     }
 
