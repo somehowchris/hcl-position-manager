@@ -13,10 +13,11 @@ use tokio::sync::watch;
 
 use hpm_onnx_sidecar::{
     ArchivedSidecarErrorResponse, BPS_TOTAL, BYTE_VOCAB_SIZE, HPMX_FLAG_ERROR, HPMX_FLAG_REQUEST,
-    HPMX_FLAG_RESPONSE, HPMX_WIRE_VERSION, HpmxHeader, InferenceRuntime, ONNX_LANE_TIER_A,
-    SidecarClient, SidecarError, SidecarServer, SidecarServerConfig, TierAInferenceRequest,
-    TierBInferenceRequest, crc32c, current_effective_uid, diag_code, dual_window_encode_into,
-    load_and_verify_manifest, max_abs_bps_drift, read_hpmx_frame, write_hpmx_frame,
+    HPMX_FLAG_RESPONSE, HPMX_WIRE_VERSION, HpmxHeader, InferenceRuntime, MAX_TIER_A_BATCH_SIZE,
+    ONNX_LANE_TIER_A, ONNX_LANE_TIER_A_BATCH, SidecarClient, SidecarError, SidecarServer,
+    SidecarServerConfig, TierABatchInferenceRequest, TierAInferenceRequest, TierBInferenceRequest,
+    crc32c, current_effective_uid, diag_code, dual_window_encode_into, load_and_verify_manifest,
+    max_abs_bps_drift, read_hpmx_frame, write_hpmx_frame,
 };
 
 fn repo_root() -> PathBuf {
@@ -694,5 +695,244 @@ async fn d1_20_sidecar_reaps_completed_connections_and_preserves_files_and_live_
     drop(replacement);
     assert!(!swap_sock.exists());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn batched_tier_a_matches_single_calls_bit_for_bit_across_all_bucket_sizes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bundle = load_and_verify_manifest(&manifest_path(), &repo_root())?;
+    let runtime = Arc::new(InferenceRuntime::from_verified_manifest(&bundle)?);
+
+    let mut golden_reqs = Vec::with_capacity(bundle.golden_vectors.tier_a.len());
+    let mut expected_verdicts = Vec::with_capacity(bundle.golden_vectors.tier_a.len());
+    for gv in &bundle.golden_vectors.tier_a {
+        let req = gv.to_request()?;
+        let single = runtime.infer_tier_a(&req)?;
+        assert_eq!(
+            max_abs_bps_drift(&single.class_probs_bps, &gv.expected_class_probs_bps),
+            0,
+            "golden Tier A '{}' must stay 0 bps drift",
+            gv.name
+        );
+        golden_reqs.push(*req);
+        expected_verdicts.push(single);
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let sock_path = tmp.path().join("batch-parity.sock");
+    let (shutdown_tx, handle) = spawn_test_server(
+        SidecarServerConfig::same_uid(&sock_path),
+        Arc::clone(&runtime),
+    )?;
+    let mut client = SidecarClient::connect(&sock_path).await?;
+
+    // Cover every static bucket boundary (1, 4, 8, 16, 32) plus padded intermediate sizes.
+    for batch_size in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32] {
+        let mut requests = Vec::with_capacity(batch_size);
+        for idx in 0..batch_size {
+            let src_idx = idx % golden_reqs.len();
+            if let Some(item) = golden_reqs.get(src_idx) {
+                requests.push(item.clone());
+            }
+        }
+        let batch_req = TierABatchInferenceRequest { requests };
+
+        let inproc = runtime.infer_tier_a_batch(&batch_req)?;
+        let uds = client.infer_tier_a_batch(&batch_req).await?;
+        assert_eq!(inproc.verdicts.len(), batch_size);
+        assert_eq!(uds.verdicts.len(), batch_size);
+
+        for idx in 0..batch_size {
+            let exp_idx = idx % expected_verdicts.len();
+            let Some(exp) = expected_verdicts.get(exp_idx) else {
+                return Err("missing expected verdict".into());
+            };
+            let Some(v_inproc) = inproc.verdicts.get(idx) else {
+                return Err("missing inproc batch verdict".into());
+            };
+            let Some(v_uds) = uds.verdicts.get(idx) else {
+                return Err("missing uds batch verdict".into());
+            };
+            assert_eq!(
+                v_inproc.class_probs_bps, exp.class_probs_bps,
+                "inproc batch_size={batch_size} item={idx} probs drifted vs single"
+            );
+            assert_eq!(
+                v_inproc.uncertainty_bps, exp.uncertainty_bps,
+                "inproc batch_size={batch_size} item={idx} uncertainty drifted vs single"
+            );
+            assert_eq!(
+                v_uds.class_probs_bps, exp.class_probs_bps,
+                "uds batch_size={batch_size} item={idx} probs drifted vs single"
+            );
+            assert_eq!(
+                v_uds.uncertainty_bps, exp.uncertainty_bps,
+                "uds batch_size={batch_size} item={idx} uncertainty drifted vs single"
+            );
+            assert_eq!(v_uds.top_frame_indices, [0, 0, 0, 0]);
+            assert_eq!(v_uds.model_sha256, bundle.tier_a.onnx_sha256);
+        }
+    }
+
+    // Reject empty batch (0), oversized batch (33), and out-of-vocab token fail-closed with E9120.
+    assert_batch_error_cases(&mut client).await?;
+
+    // Unknown/bad lane still works cleanly after error frames; verify batch lane id constant.
+    assert_eq!(ONNX_LANE_TIER_A_BATCH, 3);
+    let _ = client.health_check(777).await?;
+
+    drop(client);
+    let _ = shutdown_tx.send(true);
+    handle.await??;
+    Ok(())
+}
+
+async fn assert_batch_error_cases(
+    client: &mut SidecarClient,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let empty_req = TierABatchInferenceRequest {
+        requests: Vec::new(),
+    };
+    let empty_err = client
+        .infer_tier_a_batch(&empty_req)
+        .await
+        .err()
+        .ok_or("expected empty batch refusal")?;
+    assert_eq!(empty_err.diag_code(), diag_code::E9120_ONNX_PROTOCOL_ERROR);
+
+    let mut oversized_reqs = Vec::with_capacity(MAX_TIER_A_BATCH_SIZE + 1);
+    for _ in 0..=MAX_TIER_A_BATCH_SIZE {
+        oversized_reqs.push(*TierAInferenceRequest::boxed_empty());
+    }
+    let oversized_err = client
+        .infer_tier_a_batch(&TierABatchInferenceRequest {
+            requests: oversized_reqs,
+        })
+        .await
+        .err()
+        .ok_or("expected oversized batch refusal")?;
+    assert_eq!(
+        oversized_err.diag_code(),
+        diag_code::E9120_ONNX_PROTOCOL_ERROR
+    );
+
+    let mut bad_tok_item = *TierAInferenceRequest::boxed_empty();
+    bad_tok_item.target_code_tokens[0] = BYTE_VOCAB_SIZE;
+    let bad_tok_err = client
+        .infer_tier_a_batch(&TierABatchInferenceRequest {
+            requests: vec![*TierAInferenceRequest::boxed_empty(), bad_tok_item],
+        })
+        .await
+        .err()
+        .ok_or("expected bad vocab batch refusal")?;
+    assert_eq!(
+        bad_tok_err.diag_code(),
+        diag_code::E9120_ONNX_PROTOCOL_ERROR
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn spawn_blocking_keeps_concurrent_health_probes_responsive_under_tier_b_load()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bundle = load_and_verify_manifest(&manifest_path(), &repo_root())?;
+    let runtime = Arc::new(InferenceRuntime::from_verified_manifest(&bundle)?);
+
+    let tmp = tempfile::tempdir()?;
+    let sock_path = tmp.path().join("concurrent-health.sock");
+    let server = SidecarServer::bind(
+        SidecarServerConfig::same_uid(&sock_path),
+        Arc::clone(&runtime),
+    )?;
+    let accepted_counter = server.accepted_connection_counter();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { server.serve(shutdown_rx).await });
+
+    let req_b = Arc::new(
+        *bundle
+            .golden_vectors
+            .tier_b
+            .get(1)
+            .ok_or("missing tier_b vector 1")?
+            .to_request()?,
+    );
+    let expected_probs = bundle
+        .golden_vectors
+        .tier_b
+        .get(1)
+        .ok_or("missing tier_b vector 1")?
+        .expected_class_probs_bps;
+
+    let stop_health = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop_health);
+    let health_sock = sock_path.clone();
+    let expected_a = bundle.tier_a.onnx_sha256;
+    let expected_b = bundle.tier_b.onnx_sha256;
+    let health_task = tokio::spawn(async move {
+        let mut client = SidecarClient::connect(&health_sock).await?;
+        let mut rtts_us = Vec::with_capacity(64);
+        let mut seq = 1u64;
+        while !stop_clone.load(std::sync::atomic::Ordering::Relaxed) || rtts_us.len() < 10 {
+            let t0 = Instant::now();
+            let resp = client.health_check(seq).await?;
+            let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            assert_eq!(resp.nonce, seq);
+            assert_eq!(resp.tier_a_model_sha256, expected_a);
+            assert_eq!(resp.tier_b_model_sha256, expected_b);
+            rtts_us.push(us);
+            seq = seq.saturating_add(1);
+            if rtts_us.len() >= 100 {
+                break;
+            }
+        }
+        Ok::<Vec<u64>, SidecarError>(rtts_us)
+    });
+
+    let mut workers = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let s_path = sock_path.clone();
+        let req = Arc::clone(&req_b);
+        workers.push(tokio::spawn(async move {
+            let mut client = SidecarClient::connect(&s_path).await?;
+            for _ in 0..8 {
+                let verdict = client.infer_tier_b(&req).await?;
+                assert_eq!(
+                    max_abs_bps_drift(&verdict.class_probs_bps, &expected_probs),
+                    0
+                );
+            }
+            Ok::<(), SidecarError>(())
+        }));
+    }
+    for w in workers {
+        w.await??;
+    }
+
+    stop_health.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut health_rtts = health_task.await??;
+    assert_ne!(health_rtts.len(), 0);
+    health_rtts.sort_unstable();
+    let p50 = health_rtts
+        .get(health_rtts.len() / 2)
+        .copied()
+        .unwrap_or(u64::MAX);
+    let max_budget_us = if cfg!(debug_assertions) {
+        25_000
+    } else {
+        1_000
+    };
+    assert!(
+        p50 < max_budget_us,
+        "concurrent /health p50={p50}us exceeded budget {max_budget_us}us"
+    );
+    assert_eq!(
+        accepted_counter.load(std::sync::atomic::Ordering::Relaxed),
+        17,
+        "16 persistent Tier-B clients + 1 health client = 17 accepted connections"
+    );
+
+    let _ = shutdown_tx.send(true);
+    handle.await??;
     Ok(())
 }

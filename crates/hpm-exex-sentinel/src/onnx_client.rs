@@ -27,14 +27,15 @@ use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use hashbrown::{HashMap, HashSet};
 use hpm_domain::{CanonicalWriter, Chain};
 use hpm_exex_core::{
-    DEFAULT_ONNX_SOCKET_PATH, ExExCoreError, HPMX_FLAG_ERROR, HPMX_FLAG_REQUEST, HpmxAlignedBuf,
-    HpmxHeader, MAX_ONNX_FRAME_BYTES, ONNX_LANE_HEALTH, ONNX_LANE_TIER_A, ONNX_LANE_TIER_B,
-    OnnxVerdict, PeerUidAllowlist, SidecarHealthRequest, SidecarHealthResponse,
-    TIER_A_CALLDATA_HEAD, TIER_A_CALLDATA_TAIL, TIER_A_CODE_HEAD, TIER_A_CODE_LEN,
-    TIER_A_CODE_TAIL, TIER_B_FRAME_CALLDATA_HEAD, TIER_B_FRAME_CALLDATA_TAIL, TIER_B_MAX_FRAMES,
-    TierAInferenceRequest, TierBInferenceRequest, decode_onnx_verdict,
-    decode_sidecar_error_response, decode_sidecar_health_response, encode_head_tail_into,
-    read_hpmx_frame_into, rkyv_to_aligned_bytes, verify_peer_cred, write_hpmx_frame_vectored,
+    DEFAULT_ONNX_SOCKET_PATH, ExExCoreError, HPMX_FLAG_ERROR, HPMX_FLAG_REQUEST, HpmxFrameReader,
+    HpmxHeader, MAX_ONNX_FRAME_BYTES, MAX_TIER_A_BATCH_SIZE, ONNX_LANE_HEALTH, ONNX_LANE_TIER_A,
+    ONNX_LANE_TIER_A_BATCH, ONNX_LANE_TIER_B, OnnxVerdict, PeerUidAllowlist, SidecarHealthRequest,
+    SidecarHealthResponse, TIER_A_CALLDATA_HEAD, TIER_A_CALLDATA_TAIL, TIER_A_CODE_HEAD,
+    TIER_A_CODE_LEN, TIER_A_CODE_TAIL, TIER_B_FRAME_CALLDATA_HEAD, TIER_B_FRAME_CALLDATA_TAIL,
+    TIER_B_MAX_FRAMES, TierABatchInferenceRequest, TierAInferenceRequest, TierBInferenceRequest,
+    decode_onnx_tier_a_batch_verdicts_slice, decode_onnx_verdict_slice,
+    decode_sidecar_error_response_slice, decode_sidecar_health_response_slice,
+    encode_head_tail_into, rkyv_to_aligned_bytes, verify_peer_cred, write_hpmx_frame_with_buf,
 };
 use hpm_sim::{CallFrame, CallFrameKind};
 use tokio::net::UnixStream;
@@ -54,6 +55,23 @@ pub const DEFAULT_TIER_B_TIMEOUT: Duration = Duration::from_micros(3_000);
 
 /// Default hard wall-clock deadline for sidecar health/manifest verification probes (`50 ms`).
 pub const DEFAULT_ONNX_HEALTH_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Default bounded LIFO idle UDS connection pool capacity on [`OnnxSidecarClient`].
+///
+/// Sized safely below `hpm-onnx-sidecar`'s `DEFAULT_MAX_CONCURRENT_CONNS = 64` so concurrent
+/// callers reuse warm sockets without triggering connect/close storms or peer drops while
+/// leaving dedicated headroom for `/health` probes and graceful peer drains.
+pub const DEFAULT_ONNX_POOL_CAPACITY: usize = 48;
+
+/// Default maximum concurrent in-flight inference requests permitted by [`OnnxSidecarClient`].
+///
+/// Enforces client-side backpressure under 64+ caller spikes so slow waiters degrade cleanly at
+/// their per-request deadline instead of saturating the sidecar's 64-connection ceiling.
+pub const DEFAULT_ONNX_MAX_CONCURRENT_REQUESTS: usize = 48;
+
+/// Dedicated concurrency ceiling for sidecar `/health` probes so liveness checks never queue
+/// behind saturated inference permits while keeping total open sockets strictly below `64`.
+const DEFAULT_ONNX_MAX_CONCURRENT_HEALTH: usize = 4;
 
 /// Pinned SHA-256 digest of `models/fixtures/tier_a_sentinel_v1.onnx` from `models/manifest.toml`.
 pub const PINNED_TIER_A_MODEL_SHA256: [u8; 32] = [
@@ -1110,37 +1128,82 @@ pub enum OnnxCallOutcome {
     Degraded(SentinelWarning),
 }
 
+/// Non-blocking outcome of a batched Tier-A ONNX sidecar inference call (`ONNX_LANE_TIER_A_BATCH`).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-outcome fail-safe batched ONNX call result (Verdicts vs Degraded W9151)"
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OnnxBatchCallOutcome {
+    /// Ordered validated (`sum == 10_000`) ONNX verdicts matching request indices 1:1.
+    Verdicts(Vec<OnnxVerdict>),
+    /// Sidecar timed out, refused connection, or closed pipe; degraded cleanly via `W9151`.
+    Degraded(SentinelWarning),
+}
+
 struct PooledOnnxConn {
     stream: UnixStream,
-    read_buf: HpmxAlignedBuf,
+    reader: HpmxFrameReader,
+    write_buf: Vec<u8>,
 }
 
 impl std::fmt::Debug for PooledOnnxConn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PooledOnnxConn")
-            .field("read_buf_cap", &self.read_buf.capacity())
+            .field("read_buf_cap", &self.reader.capacity())
+            .field("write_buf_cap", &self.write_buf.capacity())
             .finish_non_exhaustive()
     }
 }
 
-/// Safe-Rust fail-safe UDS client streaming `HPMX` Tier-A / Tier-B / Health requests to
-/// `integrations/hpm-onnx-sidecar` (`SPEC-14 §4.1`).
+/// Safe-Rust fail-safe UDS client streaming `HPMX` Tier-A / Tier-A Batch / Tier-B / Health
+/// requests to `integrations/hpm-onnx-sidecar` (`SPEC-14 §4.1`).
 ///
-/// Maintains a persistent `SO_PEERCRED`-verified [`UnixStream`] + reusable 16-byte-aligned read
-/// buffer with transparent single-retry reconnect when a peer closes an idle socket.
+/// Maintains a bounded LIFO pool of `SO_PEERCRED`-verified [`UnixStream`] connections paired
+/// with reusable 16-byte-aligned read buffers, reusable coalesced write buffers, and a bounded
+/// concurrency semaphore so concurrent callers avoid connect/close storms and server peer drops
+/// while preserving hard per-request deadlines and single transparent reconnect on stale sockets.
 #[derive(Clone, Debug)]
 pub struct OnnxSidecarClient {
     config: OnnxClientConfig,
-    pool: Arc<tokio::sync::Mutex<Option<PooledOnnxConn>>>,
+    pool: Arc<tokio::sync::Mutex<Vec<PooledOnnxConn>>>,
+    permits: Arc<tokio::sync::Semaphore>,
+    health_permits: Arc<tokio::sync::Semaphore>,
+    max_pool_size: usize,
+    max_concurrent_requests: usize,
 }
 
 impl OnnxSidecarClient {
-    /// Creates an [`OnnxSidecarClient`] with `config`.
+    /// Creates an [`OnnxSidecarClient`] with `config` and default bounded pool & concurrency
+    /// limits ([`DEFAULT_ONNX_POOL_CAPACITY`], [`DEFAULT_ONNX_MAX_CONCURRENT_REQUESTS`]).
     #[must_use]
     pub fn new(config: OnnxClientConfig) -> Self {
+        Self::with_pool_limits(
+            config,
+            DEFAULT_ONNX_POOL_CAPACITY,
+            DEFAULT_ONNX_MAX_CONCURRENT_REQUESTS,
+        )
+    }
+
+    /// Creates an [`OnnxSidecarClient`] with explicit LIFO idle pool capacity and maximum
+    /// concurrent in-flight inference permits (both clamped to `>= 1`).
+    #[must_use]
+    pub fn with_pool_limits(
+        config: OnnxClientConfig,
+        max_pool_size: usize,
+        max_concurrent_requests: usize,
+    ) -> Self {
+        let clamped_pool = max_pool_size.max(1);
+        let clamped_concurrency = max_concurrent_requests.max(1);
         Self {
             config,
-            pool: Arc::new(tokio::sync::Mutex::new(None)),
+            pool: Arc::new(tokio::sync::Mutex::new(Vec::with_capacity(clamped_pool))),
+            permits: Arc::new(tokio::sync::Semaphore::new(clamped_concurrency)),
+            health_permits: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_ONNX_MAX_CONCURRENT_HEALTH,
+            )),
+            max_pool_size: clamped_pool,
+            max_concurrent_requests: clamped_concurrency,
         }
     }
 
@@ -1148,6 +1211,23 @@ impl OnnxSidecarClient {
     #[must_use]
     pub const fn config(&self) -> &OnnxClientConfig {
         &self.config
+    }
+
+    /// Returns the bounded LIFO idle connection pool capacity.
+    #[must_use]
+    pub const fn max_pool_size(&self) -> usize {
+        self.max_pool_size
+    }
+
+    /// Returns the maximum concurrent in-flight inference requests allowed by this client.
+    #[must_use]
+    pub const fn max_concurrent_requests(&self) -> usize {
+        self.max_concurrent_requests
+    }
+
+    /// Returns the current number of idle warm UDS connections retained in the LIFO pool.
+    pub async fn idle_connection_count(&self) -> usize {
+        self.pool.lock().await.len()
     }
 
     /// Executes a Tier-A pre-execution inference call with hard `tier_a_timeout` (`1.0 ms` default).
@@ -1192,6 +1272,120 @@ impl OnnxSidecarClient {
             self.config.expected_tier_a_sha256,
         )
         .await
+    }
+
+    /// Executes a batched Tier-A pre-execution inference call (`1..=32` requests in one `HPMX`
+    /// UDS frame on `ONNX_LANE_TIER_A_BATCH`) with hard `tier_a_timeout`.
+    ///
+    /// Validates batch bounds and token vocabulary (`0..=257`) before transmitting. Timeouts and
+    /// transport disconnects degrade cleanly to `Ok(OnnxBatchCallOutcome::Degraded(W9151))`.
+    /// Malformed verdicts (`E9122`), manifest digest mismatches (`E9121`), or protocol errors
+    /// (`E9120`) fail closed as `Err(SentinelError)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::OnnxInvalidVerdict`] (`E9122`),
+    /// [`SentinelError::OnnxManifestMismatch`] (`E9121`), or
+    /// [`SentinelError::OnnxSidecarProtocol`] (`E9120`).
+    pub async fn infer_tier_a_batch(
+        &self,
+        request: &TierABatchInferenceRequest,
+    ) -> Result<OnnxBatchCallOutcome, SentinelError> {
+        request.validate_vocab().map_err(map_core_onnx_error)?;
+        self.infer_tier_a_batch_encoded(request).await
+    }
+
+    /// Fast path for internally encoded [`TierABatchInferenceRequest`]s where token vocabulary
+    /// (`0..=257`) is guaranteed by construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SentinelError::OnnxInvalidVerdict`] (`E9122`),
+    /// [`SentinelError::OnnxManifestMismatch`] (`E9121`), or
+    /// [`SentinelError::OnnxSidecarProtocol`] (`E9120`).
+    pub async fn infer_tier_a_batch_encoded(
+        &self,
+        request: &TierABatchInferenceRequest,
+    ) -> Result<OnnxBatchCallOutcome, SentinelError> {
+        let batch_len = request.requests.len();
+        if batch_len == 0 || batch_len > MAX_TIER_A_BATCH_SIZE {
+            return Err(SentinelError::OnnxSidecarProtocol(format!(
+                "ONNX tier_a batch length {batch_len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
+            )));
+        }
+        let expected = match self.config.expected_tier_a_sha256 {
+            Some(digest) if !is_zero_sha256(digest) => digest,
+            _ => {
+                return Err(SentinelError::OnnxManifestMismatch(
+                    "ONNX tier_a active batch inference requires non-zero pinned model_sha256"
+                        .to_owned(),
+                ));
+            }
+        };
+        if self.config.allowed_peer_uids.is_none() {
+            return Err(SentinelError::OnnxSidecarProtocol(
+                "ONNX client requires SO_PEERCRED allowed_peer_uids".to_owned(),
+            ));
+        }
+
+        let payload = request.to_rkyv_bytes()?;
+        let deadline = self.config.tier_a_timeout;
+        let outcome = self
+            .exchange_inference_with_deadline(
+                OnnxTierLabel::TierA,
+                ONNX_LANE_TIER_A_BATCH,
+                payload.as_slice(),
+                deadline,
+            )
+            .await?;
+        let (permit, conn, header) = match outcome {
+            Ok(triple) => triple,
+            Err(warning) => return Ok(OnnxBatchCallOutcome::Degraded(warning)),
+        };
+
+        if (header.flags & HPMX_FLAG_ERROR) != 0 {
+            let err_resp = decode_sidecar_error_response_slice(conn.reader.current_payload())?;
+            drop(conn);
+            drop(permit);
+            return Err(map_core_onnx_error(err_resp.into_error()));
+        }
+        if header.lane_id != ONNX_LANE_TIER_A_BATCH {
+            drop(conn);
+            drop(permit);
+            return Err(SentinelError::OnnxSidecarProtocol(format!(
+                "sidecar response lane {} != requested batch lane {ONNX_LANE_TIER_A_BATCH}",
+                header.lane_id
+            )));
+        }
+
+        let batch = match decode_onnx_tier_a_batch_verdicts_slice(conn.reader.current_payload()) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                drop(conn);
+                drop(permit);
+                return Err(map_core_onnx_error(err));
+            }
+        };
+        // Return warm connection to the LIFO pool BEFORE releasing the concurrency permit so
+        // waiting callers immediately reuse it instead of dialing duplicate sockets.
+        self.return_to_pool(conn).await;
+        drop(permit);
+
+        if batch.verdicts.len() != batch_len {
+            return Err(SentinelError::OnnxSidecarProtocol(format!(
+                "ONNX tier_a batch returned {} verdicts for {batch_len} requests",
+                batch.verdicts.len()
+            )));
+        }
+        for verdict in &batch.verdicts {
+            if verdict.model_sha256 != expected {
+                return Err(SentinelError::OnnxManifestMismatch(
+                    "ONNX tier_a batch verdict model_sha256 mismatch".to_owned(),
+                ));
+            }
+        }
+
+        Ok(OnnxBatchCallOutcome::Verdicts(batch.verdicts))
     }
 
     /// Executes a Tier-B post-`evm2` inference call with hard `tier_b_timeout` (`3.0 ms` default).
@@ -1248,15 +1442,54 @@ impl OnnxSidecarClient {
         lane_id: u8,
         payload: &[u8],
     ) -> Result<HpmxHeader, ExExCoreError> {
-        write_hpmx_frame_vectored(
+        write_hpmx_frame_with_buf(
             &mut conn.stream,
+            &mut conn.write_buf,
             lane_id,
             HPMX_FLAG_REQUEST,
             payload,
             MAX_ONNX_FRAME_BYTES,
         )
         .await?;
-        read_hpmx_frame_into(&mut conn.stream, &mut conn.read_buf, MAX_ONNX_FRAME_BYTES).await
+        conn.reader
+            .read_next(&mut conn.stream, MAX_ONNX_FRAME_BYTES)
+            .await
+    }
+
+    async fn return_to_pool(&self, mut conn: PooledOnnxConn) {
+        conn.reader.reset();
+        conn.write_buf.clear();
+        let evicted = {
+            let mut guard = self.pool.lock().await;
+            if guard.len() < self.max_pool_size {
+                guard.push(conn);
+                None
+            } else {
+                Some(conn)
+            }
+        };
+        drop(evicted);
+    }
+
+    async fn acquire_and_exchange_pooled(
+        &self,
+        semaphore: &Arc<tokio::sync::Semaphore>,
+        lane_id: u8,
+        payload: &[u8],
+    ) -> Result<
+        (
+            tokio::sync::OwnedSemaphorePermit,
+            PooledOnnxConn,
+            HpmxHeader,
+        ),
+        ExExCoreError,
+    > {
+        let permit = Arc::clone(semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| ExExCoreError::OnnxProtocol("ONNX client semaphore closed".to_owned()))?;
+        let (conn, header) = self.exchange_pooled(lane_id, payload).await?;
+        Ok((permit, conn, header))
     }
 
     async fn exchange_pooled(
@@ -1264,15 +1497,25 @@ impl OnnxSidecarClient {
         lane_id: u8,
         payload: &[u8],
     ) -> Result<(PooledOnnxConn, HpmxHeader), ExExCoreError> {
-        let mut pooled = self.pool.lock().await.take();
-        if let Some(mut existing) = pooled.take() {
+        let pooled = self.pool.lock().await.pop();
+        if let Some(mut existing) = pooled {
             match Self::exchange_once(&mut existing, lane_id, payload).await {
                 Ok(hdr) => Ok((existing, hdr)),
                 Err(err) if is_retryable_stale_onnx_conn(&err) => {
+                    // Close the dead peer stream before dialing a replacement so we never
+                    // temporarily hold two fds against the server's max_concurrent_conns limit.
+                    let PooledOnnxConn {
+                        stream: dead_stream,
+                        mut reader,
+                        write_buf,
+                    } = existing;
+                    drop(dead_stream);
+                    reader.reset();
                     let stream = self.connect_verified_stream().await?;
                     let mut fresh = PooledOnnxConn {
                         stream,
-                        read_buf: existing.read_buf,
+                        reader,
+                        write_buf,
                     };
                     let hdr = Self::exchange_once(&mut fresh, lane_id, payload).await?;
                     Ok((fresh, hdr))
@@ -1283,7 +1526,8 @@ impl OnnxSidecarClient {
             let stream = self.connect_verified_stream().await?;
             let mut fresh = PooledOnnxConn {
                 stream,
-                read_buf: HpmxAlignedBuf::with_capacity(256),
+                reader: HpmxFrameReader::with_read_window(2_048),
+                write_buf: Vec::with_capacity(256),
             };
             let hdr = Self::exchange_once(&mut fresh, lane_id, payload).await?;
             Ok((fresh, hdr))
@@ -1291,6 +1535,9 @@ impl OnnxSidecarClient {
     }
 
     /// Queries sidecar health and pinned Tier-A/Tier-B SHA-256 digests (`ONNX_LANE_HEALTH`).
+    ///
+    /// Uses a dedicated lightweight permit pool so liveness probes stay responsive even when
+    /// inference permits are saturated, while still reusing warm LIFO pool sockets when idle.
     ///
     /// # Errors
     ///
@@ -1307,23 +1554,38 @@ impl OnnxSidecarClient {
         let req = SidecarHealthRequest { nonce };
         let payload = rkyv_to_aligned_bytes(&req)?;
         let fut = async {
-            let (mut conn, header) = self
-                .exchange_pooled(ONNX_LANE_HEALTH, payload.as_slice())
+            let (permit, conn, header) = self
+                .acquire_and_exchange_pooled(
+                    &self.health_permits,
+                    ONNX_LANE_HEALTH,
+                    payload.as_slice(),
+                )
                 .await
                 .map_err(map_core_onnx_error)?;
             if (header.flags & HPMX_FLAG_ERROR) != 0 {
-                let err_resp = decode_sidecar_error_response(&conn.read_buf)?;
+                let err_resp = decode_sidecar_error_response_slice(conn.reader.current_payload())?;
+                drop(conn);
+                drop(permit);
                 return Err(map_core_onnx_error(err_resp.into_error()));
             }
             if header.lane_id != ONNX_LANE_HEALTH {
+                drop(conn);
+                drop(permit);
                 return Err(SentinelError::OnnxSidecarProtocol(format!(
                     "expected health lane {ONNX_LANE_HEALTH}, got {}",
                     header.lane_id
                 )));
             }
-            let resp = decode_sidecar_health_response(&conn.read_buf)?;
-            conn.read_buf.clear();
-            *self.pool.lock().await = Some(conn);
+            let resp = match decode_sidecar_health_response_slice(conn.reader.current_payload()) {
+                Ok(decoded) => decoded,
+                Err(err) => {
+                    drop(conn);
+                    drop(permit);
+                    return Err(map_core_onnx_error(err));
+                }
+            };
+            self.return_to_pool(conn).await;
+            drop(permit);
             if resp.nonce != nonce {
                 return Err(SentinelError::OnnxSidecarProtocol(format!(
                     "sidecar health nonce mismatch: expected {nonce}, got {}",
@@ -1350,6 +1612,49 @@ impl OnnxSidecarClient {
             })?
     }
 
+    async fn exchange_inference_with_deadline(
+        &self,
+        tier: OnnxTierLabel,
+        lane_id: u8,
+        payload: &[u8],
+        deadline: Duration,
+    ) -> Result<
+        Result<
+            (
+                tokio::sync::OwnedSemaphorePermit,
+                PooledOnnxConn,
+                HpmxHeader,
+            ),
+            SentinelWarning,
+        >,
+        SentinelError,
+    > {
+        match tokio::time::timeout(
+            deadline,
+            self.acquire_and_exchange_pooled(&self.permits, lane_id, payload),
+        )
+        .await
+        {
+            Err(_) => Ok(Err(SentinelWarning::OnnxSidecarDegraded {
+                tier,
+                reason: format!(
+                    "inference exceeded hard {} us deadline",
+                    deadline.as_micros()
+                ),
+            })),
+            Ok(Err(ExExCoreError::Io(err))) => Ok(Err(SentinelWarning::OnnxSidecarDegraded {
+                tier,
+                reason: format!("sidecar UDS transport unavailable: {err}"),
+            })),
+            Ok(Err(ExExCoreError::PeerClosed)) => Ok(Err(SentinelWarning::OnnxSidecarDegraded {
+                tier,
+                reason: "sidecar closed connection before returning verdict".to_owned(),
+            })),
+            Ok(Err(other)) => Err(map_core_onnx_error(other)),
+            Ok(Ok(triple)) => Ok(Ok(triple)),
+        }
+    }
+
     async fn infer_raw_verdict(
         &self,
         tier: OnnxTierLabel,
@@ -1373,53 +1678,41 @@ impl OnnxSidecarClient {
             ));
         }
 
-        let (mut conn, header) =
-            match tokio::time::timeout(deadline, self.exchange_pooled(lane_id, payload)).await {
-                Err(_) => {
-                    return Ok(OnnxCallOutcome::Degraded(
-                        SentinelWarning::OnnxSidecarDegraded {
-                            tier,
-                            reason: format!(
-                                "inference exceeded hard {} us deadline",
-                                deadline.as_micros()
-                            ),
-                        },
-                    ));
-                }
-                Ok(Err(ExExCoreError::Io(err))) => {
-                    return Ok(OnnxCallOutcome::Degraded(
-                        SentinelWarning::OnnxSidecarDegraded {
-                            tier,
-                            reason: format!("sidecar UDS transport unavailable: {err}"),
-                        },
-                    ));
-                }
-                Ok(Err(ExExCoreError::PeerClosed)) => {
-                    return Ok(OnnxCallOutcome::Degraded(
-                        SentinelWarning::OnnxSidecarDegraded {
-                            tier,
-                            reason: "sidecar closed connection before returning verdict".to_owned(),
-                        },
-                    ));
-                }
-                Ok(Err(other)) => return Err(map_core_onnx_error(other)),
-                Ok(Ok(pair)) => pair,
-            };
+        let outcome = self
+            .exchange_inference_with_deadline(tier, lane_id, payload, deadline)
+            .await?;
+        let (permit, conn, header) = match outcome {
+            Ok(triple) => triple,
+            Err(warning) => return Ok(OnnxCallOutcome::Degraded(warning)),
+        };
 
         if (header.flags & HPMX_FLAG_ERROR) != 0 {
-            let err_resp = decode_sidecar_error_response(&conn.read_buf)?;
+            let err_resp = decode_sidecar_error_response_slice(conn.reader.current_payload())?;
+            drop(conn);
+            drop(permit);
             return Err(map_core_onnx_error(err_resp.into_error()));
         }
         if header.lane_id != lane_id {
+            drop(conn);
+            drop(permit);
             return Err(SentinelError::OnnxSidecarProtocol(format!(
                 "sidecar response lane {} != requested lane {lane_id}",
                 header.lane_id
             )));
         }
 
-        let verdict = decode_onnx_verdict(&conn.read_buf).map_err(map_core_onnx_error)?;
-        conn.read_buf.clear();
-        *self.pool.lock().await = Some(conn);
+        let verdict = match decode_onnx_verdict_slice(conn.reader.current_payload()) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                drop(conn);
+                drop(permit);
+                return Err(map_core_onnx_error(err));
+            }
+        };
+        // Return warm connection to the LIFO pool BEFORE releasing the concurrency permit so
+        // waiting callers immediately reuse it instead of dialing duplicate sockets.
+        self.return_to_pool(conn).await;
+        drop(permit);
 
         if verdict.model_sha256 != expected {
             return Err(SentinelError::OnnxManifestMismatch(format!(
@@ -2092,5 +2385,416 @@ mod tests {
             ),
             OnnxAssistMode::Shadow
         );
+    }
+
+    fn spawn_capped_verdict_mock_server(
+        listener: SecureUdsListener,
+        max_conns: usize,
+        sha: [u8; 32],
+    ) -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let rejected = Arc::new(AtomicUsize::new(0));
+        let acc_srv = Arc::clone(&accepted);
+        let rej_srv = Arc::clone(&rejected);
+        let sem = Arc::new(tokio::sync::Semaphore::new(max_conns));
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept_verified().await else {
+                    break;
+                };
+                let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                    rej_srv.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                acc_srv.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let mut reader = HpmxFrameReader::with_read_window(8_192);
+                    let mut write_buf = Vec::with_capacity(256);
+                    let verdict = OnnxVerdict {
+                        class_probs_bps: [2_000, 8_000, 0, 0, 0, 0, 0, 0],
+                        uncertainty_bps: 120,
+                        top_frame_indices: [0; 4],
+                        model_sha256: sha,
+                        inference_us: 25,
+                    };
+                    let payload = verdict.to_rkyv_bytes().expect("verdict rkyv");
+                    while let Ok(header) = reader.read_next(&mut stream, MAX_ONNX_FRAME_BYTES).await
+                    {
+                        if write_hpmx_frame_with_buf(
+                            &mut stream,
+                            &mut write_buf,
+                            header.lane_id,
+                            HPMX_FLAG_RESPONSE,
+                            payload.as_slice(),
+                            MAX_ONNX_FRAME_BYTES,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (accepted, rejected, handle)
+    }
+
+    #[tokio::test]
+    async fn lifo_pool_reuses_connections_across_32_concurrent_waves_and_64_callers_zero_drops() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("onnx-lifo-pool.sock");
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+        let listener =
+            SecureUdsListener::bind(&sock_path, allowlist.clone()).expect("bind lifo mock");
+        let (accepted_count, rejected_over_64, server) =
+            spawn_capped_verdict_mock_server(listener, 64, [0x55; 32]);
+
+        let client = Arc::new(OnnxSidecarClient::new(OnnxClientConfig {
+            socket_path: sock_path,
+            tier_a_timeout: Duration::from_millis(200),
+            tier_b_timeout: Duration::from_millis(200),
+            health_timeout: Duration::from_millis(200),
+            allowed_peer_uids: Some(allowlist),
+            expected_tier_a_sha256: Some([0x55; 32]),
+            expected_tier_b_sha256: Some([0x55; 32]),
+        }));
+
+        // Phase 1: 32 concurrent callers x 8 synchronized waves = 256 requests -> at most 32 connects!
+        let req_a = Arc::new(TierAInferenceRequest::boxed_empty());
+        let barrier = Arc::new(tokio::sync::Barrier::new(32));
+        let mut wave_handles = Vec::with_capacity(32);
+        for _ in 0..32 {
+            let c = Arc::clone(&client);
+            let r = Arc::clone(&req_a);
+            let bar = Arc::clone(&barrier);
+            wave_handles.push(tokio::spawn(async move {
+                for _ in 0..8 {
+                    bar.wait().await;
+                    let out = c.infer_tier_a_encoded(&r).await.expect("wave call ok");
+                    assert!(
+                        matches!(out, OnnxCallOutcome::Verdict(v) if v.malicious_prob_bps() == 8_000),
+                        "expected valid verdict on wave call"
+                    );
+                }
+            }));
+        }
+        for h in wave_handles {
+            h.await.expect("wave join");
+        }
+        let connects_after_waves = accepted_count.load(Ordering::Relaxed);
+        assert!(
+            connects_after_waves <= 32,
+            "LIFO pool must retain warm sockets across 32-wide waves: observed {connects_after_waves} connects"
+        );
+        assert!(
+            client.idle_connection_count().await <= client.max_pool_size(),
+            "idle pool must stay within bounded capacity"
+        );
+
+        // Phase 2: 64 concurrent callers x 4 requests = 256 requests against a 64-conn server cap.
+        let mut burst_handles = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let c = Arc::clone(&client);
+            let r = Arc::clone(&req_a);
+            burst_handles.push(tokio::spawn(async move {
+                for _ in 0..4 {
+                    let out = c.infer_tier_a_encoded(&r).await.expect("64-conc call ok");
+                    assert!(
+                        matches!(out, OnnxCallOutcome::Verdict(_)),
+                        "64 concurrent callers must experience ZERO peer drops or degradations"
+                    );
+                }
+            }));
+        }
+        for h in burst_handles {
+            h.await.expect("64-conc join");
+        }
+        assert_eq!(
+            rejected_over_64.load(Ordering::Relaxed),
+            0,
+            "client semaphore backpressure must never exceed server 64-conn ceiling"
+        );
+        assert!(
+            accepted_count.load(Ordering::Relaxed) <= client.max_concurrent_requests(),
+            "total connects must stay bounded by max_concurrent_requests"
+        );
+
+        server.abort();
+    }
+
+    fn spawn_broken_pipe_and_slow_mock(
+        listener: SecureUdsListener,
+        conn_seq: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> tokio::task::JoinHandle<()> {
+        use std::sync::atomic::Ordering;
+        tokio::spawn(async move {
+            let ok_verdict = OnnxVerdict {
+                class_probs_bps: [1_000, 9_000, 0, 0, 0, 0, 0, 0],
+                uncertainty_bps: 100,
+                top_frame_indices: [0; 4],
+                model_sha256: [0x66; 32],
+                inference_us: 10,
+            };
+            // Conn 1: serves 1 response then closes so next pooled checkout hits EOF/broken pipe.
+            let (mut s1, _) = listener.accept_verified().await.expect("accept 1");
+            conn_seq.fetch_add(1, Ordering::Relaxed);
+            let _ = read_hpmx_frame(&mut s1, MAX_ONNX_FRAME_BYTES)
+                .await
+                .expect("read 1");
+            write_hpmx_rkyv(
+                &mut s1,
+                ONNX_LANE_TIER_A,
+                HPMX_FLAG_RESPONSE,
+                &ok_verdict,
+                MAX_ONNX_FRAME_BYTES,
+            )
+            .await
+            .expect("write 1");
+            drop(s1);
+
+            // Conn 2: serves 1st call cleanly, then stalls 90ms on 2nd call to test waiter deadline.
+            let (mut s2, _) = listener.accept_verified().await.expect("accept 2");
+            conn_seq.fetch_add(1, Ordering::Relaxed);
+            let _ = read_hpmx_frame(&mut s2, MAX_ONNX_FRAME_BYTES)
+                .await
+                .expect("read 2a");
+            write_hpmx_rkyv(
+                &mut s2,
+                ONNX_LANE_TIER_A,
+                HPMX_FLAG_RESPONSE,
+                &ok_verdict,
+                MAX_ONNX_FRAME_BYTES,
+            )
+            .await
+            .expect("write 2a");
+            let _ = read_hpmx_frame(&mut s2, MAX_ONNX_FRAME_BYTES)
+                .await
+                .expect("read 2b");
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            let _ = write_hpmx_rkyv(
+                &mut s2,
+                ONNX_LANE_TIER_A,
+                HPMX_FLAG_RESPONSE,
+                &ok_verdict,
+                MAX_ONNX_FRAME_BYTES,
+            )
+            .await;
+        })
+    }
+
+    #[tokio::test]
+    async fn concurrency_backpressure_waiters_respect_deadline_and_broken_pipe_recovers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("onnx-backpressure-broken.sock");
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+        let listener = SecureUdsListener::bind(&sock_path, allowlist.clone()).expect("bind mock");
+        let conn_seq = Arc::new(AtomicUsize::new(0));
+        let server = spawn_broken_pipe_and_slow_mock(listener, Arc::clone(&conn_seq));
+
+        let client = Arc::new(OnnxSidecarClient::with_pool_limits(
+            OnnxClientConfig {
+                socket_path: sock_path,
+                tier_a_timeout: Duration::from_millis(120),
+                tier_b_timeout: Duration::from_millis(120),
+                health_timeout: Duration::from_millis(100),
+                allowed_peer_uids: Some(allowlist),
+                expected_tier_a_sha256: Some([0x66; 32]),
+                expected_tier_b_sha256: Some([0x66; 32]),
+            },
+            1,
+            1,
+        ));
+        let req = Arc::new(TierAInferenceRequest::boxed_empty());
+
+        let out1 = client.infer_tier_a_encoded(&req).await.expect("call 1 ok");
+        assert!(
+            matches!(out1, OnnxCallOutcome::Verdict(_)),
+            "call 1 verdict"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Call 2 transparently recovers from closed Conn 1 by reconnecting on Conn 2.
+        let out2 = client.infer_tier_a_encoded(&req).await.expect("call 2 ok");
+        assert!(
+            matches!(out2, OnnxCallOutcome::Verdict(_)),
+            "call 2 must transparently recover from stale/closed pooled socket"
+        );
+        assert_eq!(conn_seq.load(Ordering::Relaxed), 2);
+
+        // Occupy the single permit with a 90ms call; a 20ms-deadline waiter degrades cleanly.
+        let c_slow = Arc::clone(&client);
+        let r_slow = Arc::clone(&req);
+        let slow_holder = tokio::spawn(async move { c_slow.infer_tier_a_encoded(&r_slow).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let waiter_client = OnnxSidecarClient {
+            config: OnnxClientConfig {
+                tier_a_timeout: Duration::from_millis(20),
+                ..client.config().clone()
+            },
+            ..(*client).clone()
+        };
+        let t0 = std::time::Instant::now();
+        let waiter_out = waiter_client
+            .infer_tier_a_encoded(&req)
+            .await
+            .expect("waiter degrades cleanly");
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(waiter_out, OnnxCallOutcome::Degraded(w) if w.diag_code() == DiagCode::W9151),
+            "slow permit waiter must degrade via W9151"
+        );
+        assert!(
+            elapsed < Duration::from_millis(75),
+            "permit waiter must respect 20ms deadline instead of waiting 90ms (elapsed={elapsed:?})"
+        );
+
+        let slow_out = slow_holder.await.expect("slow join").expect("slow ok");
+        assert!(
+            matches!(slow_out, OnnxCallOutcome::Verdict(_)),
+            "in-flight holder completes cleanly"
+        );
+        server.await.expect("mock server exit");
+    }
+
+    fn spawn_batch_mock_server(listener: SecureUdsListener) -> tokio::task::JoinHandle<()> {
+        use hpm_exex_core::{
+            ONNX_LANE_TIER_A_BATCH, TierABatchVerdictResponse, access_tier_a_batch_request,
+        };
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept_verified().await.expect("accept batch");
+            let f1 = read_hpmx_frame(&mut stream, MAX_ONNX_FRAME_BYTES)
+                .await
+                .expect("read batch 1");
+            assert_eq!(f1.header.lane_id, ONNX_LANE_TIER_A_BATCH);
+            let archived = access_tier_a_batch_request(&f1.payload).expect("valid batch req");
+            assert_eq!(archived.requests.len(), 3);
+            let verdicts: Vec<OnnxVerdict> = (0u16..3)
+                .map(|idx| OnnxVerdict {
+                    class_probs_bps: [
+                        9_000u16.saturating_sub(idx.saturating_mul(1_000)),
+                        1_000u16.saturating_add(idx.saturating_mul(1_000)),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                    uncertainty_bps: 100,
+                    top_frame_indices: [0; 4],
+                    model_sha256: [0x88; 32],
+                    inference_us: 55,
+                })
+                .collect();
+            write_hpmx_rkyv(
+                &mut stream,
+                ONNX_LANE_TIER_A_BATCH,
+                HPMX_FLAG_RESPONSE,
+                &TierABatchVerdictResponse { verdicts },
+                MAX_ONNX_FRAME_BYTES,
+            )
+            .await
+            .expect("write batch 1");
+
+            let _ = read_hpmx_frame(&mut stream, MAX_ONNX_FRAME_BYTES)
+                .await
+                .expect("read batch 2");
+            let bad_sha = TierABatchVerdictResponse {
+                verdicts: vec![OnnxVerdict {
+                    class_probs_bps: [10_000, 0, 0, 0, 0, 0, 0, 0],
+                    uncertainty_bps: 0,
+                    top_frame_indices: [0; 4],
+                    model_sha256: [0x99; 32],
+                    inference_us: 10,
+                }],
+            };
+            write_hpmx_rkyv(
+                &mut stream,
+                ONNX_LANE_TIER_A_BATCH,
+                HPMX_FLAG_RESPONSE,
+                &bad_sha,
+                MAX_ONNX_FRAME_BYTES,
+            )
+            .await
+            .expect("write batch 2");
+        })
+    }
+
+    #[tokio::test]
+    async fn uds_onnx_client_batched_tier_a_roundtrip_and_fail_closed_checks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("onnx-batch.sock");
+        let allowlist = PeerUidAllowlist::same_effective_uid().expect("euid");
+        let listener =
+            SecureUdsListener::bind(&sock_path, allowlist.clone()).expect("bind batch mock");
+        let server = spawn_batch_mock_server(listener);
+
+        let client = OnnxSidecarClient::new(OnnxClientConfig {
+            socket_path: sock_path,
+            tier_a_timeout: Duration::from_millis(100),
+            tier_b_timeout: Duration::from_millis(100),
+            health_timeout: Duration::from_millis(100),
+            allowed_peer_uids: Some(allowlist),
+            expected_tier_a_sha256: Some([0x88; 32]),
+            expected_tier_b_sha256: Some([0x88; 32]),
+        });
+
+        let req3 = TierABatchInferenceRequest {
+            requests: vec![
+                *TierAInferenceRequest::boxed_empty(),
+                *TierAInferenceRequest::boxed_empty(),
+                *TierAInferenceRequest::boxed_empty(),
+            ],
+        };
+        let out = client.infer_tier_a_batch(&req3).await.expect("batch 3 ok");
+        assert!(
+            matches!(out, OnnxBatchCallOutcome::Verdicts(_)),
+            "expected batch verdicts outcome"
+        );
+        if let OnnxBatchCallOutcome::Verdicts(verdicts) = out {
+            assert_eq!(verdicts.len(), 3);
+            assert_eq!(
+                verdicts.first().map(OnnxVerdict::malicious_prob_bps),
+                Some(1_000)
+            );
+            assert_eq!(
+                verdicts.get(2).map(OnnxVerdict::malicious_prob_bps),
+                Some(3_000)
+            );
+        }
+
+        // Wrong SHA-256 fails closed with E9121.
+        let req1 = TierABatchInferenceRequest {
+            requests: vec![*TierAInferenceRequest::boxed_empty()],
+        };
+        let err_sha = client
+            .infer_tier_a_batch(&req1)
+            .await
+            .expect_err("wrong sha must fail closed");
+        assert_eq!(err_sha.diag_code(), DiagCode::E9121);
+
+        // Empty batch fails closed locally with E9120.
+        let err_empty = client
+            .infer_tier_a_batch(&TierABatchInferenceRequest {
+                requests: Vec::new(),
+            })
+            .await
+            .expect_err("empty batch must fail closed");
+        assert_eq!(err_empty.diag_code(), DiagCode::E9120);
+
+        server.await.expect("batch mock exit");
     }
 }
