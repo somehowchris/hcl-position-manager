@@ -43,6 +43,9 @@ import {
 } from "@/lib/format/amount";
 import type { MessageKey } from "@/lib/i18n/messages";
 import { usePlotWidth } from "@/lib/usePlotWidth";
+import { computeChartMinMax, computeMaxGapBps, computePeriodBars } from "./historyMath";
+import { HistoryLotsPanel } from "./HistoryLotsPanel";
+import { HistoryReconcilePanel, type HistoryReconcileDraft } from "./HistoryReconcilePanel";
 import "./history.css";
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -110,19 +113,6 @@ function buildCsv(payload: HistoricalAnalyticsPayload): string {
   return [header, ...rows].join("\r\n");
 }
 
-interface ReconcileRow {
-  readonly dateLabel: string;
-  readonly hpmExit: number;
-  readonly externalVal: number;
-  readonly deltaBps: number;
-  readonly inBand: boolean;
-}
-
-interface SkippedRow {
-  readonly dateLabel: string;
-  readonly reason: "noCheckpoint" | "invalidValue";
-}
-
 /** Plain "—" for values the backend did not report (never an "unpriced" pill, never 0.00). */
 function NotReported() {
   const { t } = usePreferences();
@@ -180,8 +170,10 @@ export function HistoricalAnalyticsView({
   const [pinnedIdx, setPinnedIdx] = useState<number>(0);
   const pinnedCardRef = useRef<HTMLElement>(null);
 
-  const [toleranceBps, setToleranceBps] = useState(25);
-  const [externalCsvText, setExternalCsvText] = useState("date,nav_usdc\n");
+  const reconcileDraftRef = useRef<HistoryReconcileDraft>({
+    csvText: "date,nav_usdc\n",
+    toleranceBps: 25,
+  });
   const [exportNotice, setExportNotice] = useState<string | null>(null);
 
   const trimmedAddress = address.trim();
@@ -316,21 +308,11 @@ export function HistoricalAnalyticsView({
     const barInset = 10;
     const innerW = Math.max(1, plotW - barInset * 2);
 
-    const valuedNums: number[] = [];
-    for (const c of pts) {
-      if (curveMode === "value") {
-        if (c.onchainMarkBase !== null) valuedNums.push(c.onchainMarkBase);
-        if (c.swapRealizableBase !== null) valuedNums.push(c.swapRealizableBase);
-      } else if (c.twrIndex !== null) {
-        valuedNums.push(c.twrIndex);
-      }
-    }
     // Clean rounded Y ticks (e.g. 50k / 65k / 80k or 40k / 60k / 80k) that strictly bound the data.
-    const rawMin = valuedNums.length > 0 ? Math.min(...valuedNums) : 0;
-    const rawMax = valuedNums.length > 0 ? Math.max(...valuedNums) : 100;
+    const { hasValued, rawMin, rawMax } = computeChartMinMax(pts, curveMode);
     let minVal = rawMin * 0.985;
     let maxVal = rawMax * 1.015;
-    if (curveMode === "value" && valuedNums.length > 0) {
+    if (curveMode === "value" && hasValued) {
       const unit = rawMax >= 10_000 ? 5_000 : rawMax >= 1_000 ? 500 : 50;
       const snappedLo = Math.floor(rawMin / unit) * unit;
       let snappedHi = Math.ceil(rawMax / unit) * unit;
@@ -367,7 +349,7 @@ export function HistoricalAnalyticsView({
       return Math.max(2.5, Math.min(maxW, Number.isFinite(room) ? room : maxW));
     };
     const yForVal = (v: number) => chartBottom - ((v - minVal) / span) * (chartBottom - chartTop);
-    const maxBps = Math.max(80, ...pts.map((c) => c.exitGapBps ?? 0));
+    const maxBps = computeMaxGapBps(pts, 80);
     const yForBps = (bps: number) => 64 - (Math.min(maxBps, bps) / maxBps) * 46;
 
     const buildSegments = (selector: (c: HistoricalCheckpoint) => number | null) => {
@@ -517,69 +499,9 @@ export function HistoricalAnalyticsView({
     };
   }, [payload]);
 
-  // Per-period increments derived from consecutive cumulative checkpoints.
-  const periodBars = useMemo(() => {
-    const pts = payload?.checkpoints ?? [];
-    const rows = pts.map((c, idx) => {
-      const prev = idx > 0 ? pts[idx - 1] : undefined;
-      if (!prev) return null;
-      const dYield = c.nativeYieldBase - prev.nativeYieldBase;
-      const dSwap = c.swapFeesBase - prev.swapFeesBase;
-      const dInc = c.incentivesBase - prev.incentivesBase;
-      const dCost =
-        c.protocolFeesBase -
-        prev.protocolFeesBase +
-        (c.gasFeesBase - prev.gasFeesBase) +
-        ((c.borrowInterestBase ?? 0) - (prev.borrowInterestBase ?? 0));
-      return { idx, unpriced: c.completeness === "unpriced", dYield, dSwap, dInc, dCost };
-    });
-    const valid = rows.filter((r): r is NonNullable<typeof r> => r !== null);
-    const scale = Math.max(
-      1,
-      ...valid.map((r) => Math.max(0, r.dYield) + Math.max(0, r.dSwap) + Math.max(0, r.dInc)),
-      ...valid.map((r) => Math.abs(Math.min(0, r.dCost))),
-    );
-    return { rows: valid, scale };
-  }, [payload]);
+  // Per-period increments derived from consecutive cumulative checkpoints (O(N), stack-safe at 100k+ rows).
+  const periodBars = useMemo(() => computePeriodBars(payload?.checkpoints ?? []), [payload]);
 
-  const reconcile = useMemo(() => {
-    const rows: ReconcileRow[] = [];
-    const skipped: SkippedRow[] = [];
-    if (!payload) return { rows, skipped };
-    const byDate = new Map<string, number>();
-    for (const c of payload.checkpoints) {
-      if (c.swapRealizableBase !== null) byDate.set(c.dateLabel, c.swapRealizableBase);
-    }
-    const lines = externalCsvText.trim().split(/\r?\n/).slice(1);
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      const [rawDate = "", rawVal = ""] = line.split(",");
-      const dateLabel = rawDate.trim();
-      if (!dateLabel) continue;
-      const ext = Number(rawVal.trim());
-      if (!rawVal.trim() || !Number.isFinite(ext)) {
-        skipped.push({ dateLabel, reason: "invalidValue" });
-        continue;
-      }
-      const hpm = byDate.get(dateLabel);
-      if (hpm === undefined) {
-        skipped.push({ dateLabel, reason: "noCheckpoint" });
-        continue;
-      }
-      const deltaBps = Math.round(((hpm - ext) / Math.max(1, ext)) * 10000);
-      rows.push({
-        dateLabel,
-        hpmExit: hpm,
-        externalVal: ext,
-        deltaBps,
-        inBand: Math.abs(deltaBps) <= toleranceBps,
-      });
-    }
-    return { rows, skipped };
-  }, [externalCsvText, payload, toleranceBps]);
-
-  const inBandCount = reconcile.rows.filter((r) => r.inBand).length;
-  const outBandCount = reconcile.rows.length - inBandCount;
   const cursorIdx = keyboardIdx ?? pointerIdx ?? pinnedIdx;
   const activeCheckpoint = payload
     ? (payload.checkpoints[cursorIdx] ?? payload.checkpoints[0] ?? null)
@@ -1708,194 +1630,12 @@ export function HistoricalAnalyticsView({
             </div>
 
             {bottomTab === "lots" ? (
-              <div
-                id="history-panel-lots"
-                role="tabpanel"
-                aria-labelledby="history-tab-lots"
-                tabIndex={0}
-                className="relative overflow-x-auto firn-scroll-x-cue"
-              >
-                <table className="history-lots-table w-full border-collapse text-start md:min-w-160" aria-label={t("history.lots.aria")}>
-                  <thead>
-                    <tr className="border-b border-rule">
-                      <th className="py-2.5 pe-3 type-th text-start">{t("history.lots.col.lot")}</th>
-                      <th className="py-2.5 pe-3 type-th text-start">{t("history.lots.col.asset")}</th>
-                      <th className="py-2.5 pe-3 type-th text-start">{t("history.lots.col.acquired")}</th>
-                      <th className="py-2.5 pe-3 type-th text-end">{t("history.lots.col.qty")}</th>
-                      <th className="py-2.5 pe-3 type-th text-end">{t("history.lots.col.cost")}</th>
-                      <th className="py-2.5 pe-3 type-th text-end">{t("history.lots.col.realized")}</th>
-                      <th className="py-2.5 type-th text-end">{t("history.lots.col.unrealized")}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-rule">
-                    {payload.lots.length === 0 ? (
-                      <tr>
-                        <td colSpan={7} className="py-6 text-center type-body-sm text-ink-2">
-                          {t("history.lots.empty")}
-                        </td>
-                      </tr>
-                    ) : (
-                      payload.lots.map((lot) => (
-                        <tr key={lot.lotId}>
-                          <td className="py-3 pe-3 type-hash text-ink whitespace-nowrap">
-                            <span className="history-lot-label">{t("history.lots.col.lot")}</span>
-                            <span>{lot.lotId}</span>
-                          </td>
-                          <td className="py-3 pe-3 type-body-sm">
-                            <span className="history-lot-label">{t("history.lots.col.asset")}</span>
-                            <span>
-                              <span className="font-medium text-ink">{lot.asset}</span>
-                              {lot.protocol && (
-                                <span className="type-caption text-ink-3"> · {lot.protocol}</span>
-                              )}
-                            </span>
-                          </td>
-                          <td className="py-3 pe-3 type-caption text-ink-2" data-ui-number="true">
-                            <span className="history-lot-label">{t("history.lots.col.acquired")}</span>
-                            <span>{lot.acquiredUtc}</span>
-                          </td>
-                          <td className="py-3 pe-3 text-end type-body-sm text-ink" data-ui-number="true">
-                            <span className="history-lot-label">{t("history.lots.col.qty")}</span>
-                            <bdi dir="ltr">{lot.qty}</bdi>
-                          </td>
-                          <td className="py-3 pe-3 text-end">
-                            <span className="history-lot-label">{t("history.lots.col.cost")}</span>
-                            <Amount value={lot.costBasisBase.toFixed(2)} denom={ccy} className="type-body-sm" />
-                          </td>
-                          <td className="py-3 pe-3 text-end">
-                            <span className="history-lot-label">{t("history.lots.col.realized")}</span>
-                            {lot.realizedPnlBase === null || lot.realizedPnlBase === undefined ? (
-                              <NotReported />
-                            ) : (
-                              <Amount value={lot.realizedPnlBase.toFixed(2)} signed className="type-body-sm" />
-                            )}
-                          </td>
-                          <td className="py-3 text-end">
-                            <span className="history-lot-label">{t("history.lots.col.unrealized")}</span>
-                            {lot.unrealizedPnlBase === null || lot.unrealizedPnlBase === undefined ? (
-                              <NotReported />
-                            ) : (
-                              <Amount value={lot.unrealizedPnlBase.toFixed(2)} signed className="type-body-sm" />
-                            )}
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
+              <HistoryLotsPanel lots={payload.lots} ccy={ccy} />
             ) : (
-              <div
-                id="history-panel-reconcile"
-                role="tabpanel"
-                aria-labelledby="history-tab-reconcile"
-                className="space-y-4"
-              >
-                <p className="type-body-sm text-ink-2 max-w-prose">{t("history.reconcileHint")}</p>
-                <div className="grid grid-cols-1 gap-x-8 gap-y-4 md:grid-cols-12">
-                  <div className="md:col-span-5 space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label htmlFor="reconcile-csv" className="type-caption font-medium text-ink">
-                        {t("history.reconcile.csvLabel")}
-                      </label>
-                      <label className="type-caption text-ink-2 flex items-center gap-1.5">
-                        <span>{t("history.reconcile.tolerance")}</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={500}
-                          value={toleranceBps}
-                          onChange={(ev) => setToleranceBps(Number(ev.target.value) || 25)}
-                          className="w-16 rounded-lg border border-line-control bg-sheet px-2 py-0.5 type-hash text-ink"
-                        />
-                        <span>bps</span>
-                      </label>
-                    </div>
-                    <textarea
-                      id="reconcile-csv"
-                      rows={6}
-                      value={externalCsvText}
-                      onChange={(ev) => setExternalCsvText(ev.target.value)}
-                      placeholder={"date,nav_usdc\n2026-11-28,69510.00"}
-                      className="w-full rounded-xl border border-line-control bg-sheet p-3 type-code text-ink"
-                    />
-                  </div>
-
-                  <div className="md:col-span-7 space-y-2.5">
-                    <div
-                      data-testid="history-reconcile-summary"
-                      className="type-body-sm font-medium text-ink"
-                      data-ui-number="true"
-                      role="status"
-                    >
-                      {formatInteger(inBandCount, locale)} {t("history.reconcile.withinShort")} ·{" "}
-                      {formatInteger(outBandCount, locale)} {t("history.reconcile.outsideShort")} ·{" "}
-                      {formatInteger(reconcile.skipped.length, locale)}{" "}
-                      {t("history.reconcile.skippedShort")} (±{toleranceBps} bps)
-                    </div>
-                    {reconcile.skipped.length > 0 && (
-                      <div
-                        data-testid="history-reconcile-skipped"
-                        className="flex items-start gap-1.5 type-caption text-saffron-ink"
-                      >
-                        <StatusGlyph state="caution" size={14} decorative className="mt-0.5" />
-                        <div>
-                          <span className="font-medium">
-                            {t("history.reconcile.skipped")}: {formatInteger(reconcile.skipped.length, locale)}
-                          </span>
-                          <ul>
-                            {reconcile.skipped.map((s, idx) => (
-                              <li key={`${s.dateLabel}-${idx}`} data-ui-number="true">
-                                {s.dateLabel}{" "}
-                                {s.reason === "noCheckpoint"
-                                  ? t("history.reconcile.noCheckpoint")
-                                  : t("history.reconcile.invalidValue")}
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      </div>
-                    )}
-                    <div tabIndex={0} role="region" aria-label={t("history.reconcile.aria")} className="relative overflow-x-auto firn-scroll-x-cue">
-                      <table className="w-full border-collapse text-start">
-                        <thead>
-                          <tr className="border-b border-rule">
-                            <th className="py-2 pe-2 type-th text-start">{t("history.reconcile.col.date")}</th>
-                            <th className="py-2 pe-2 type-th text-end">{t("history.reconcile.col.hpm")}</th>
-                            <th className="py-2 pe-2 type-th text-end">{t("history.reconcile.col.external")}</th>
-                            <th className="py-2 pe-2 type-th text-end">{t("history.reconcile.col.delta")}</th>
-                            <th className="py-2 type-th text-end">{t("history.reconcile.col.band")}</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-rule">
-                          {reconcile.rows.map((r) => (
-                            <tr key={r.dateLabel}>
-                              <td className="py-2.5 pe-2 type-caption text-ink" data-ui-number="true">
-                                {r.dateLabel}
-                              </td>
-                              <td className="py-2.5 pe-2 text-end">
-                                <Amount value={r.hpmExit.toFixed(2)} className="type-caption" />
-                              </td>
-                              <td className="py-2.5 pe-2 text-end">
-                                <Amount value={r.externalVal.toFixed(2)} className="type-caption" />
-                              </td>
-                              <td className="py-2.5 pe-2 text-end type-caption text-ink" data-ui-number="true">
-                                {formatBps(r.deltaBps, locale, { signed: true, decimals: 0 })}
-                              </td>
-                              <td className="py-2.5 text-end">
-                                <StatusGlyph state={r.inBand ? "succeeded" : "caution"} decorative />
-                                <span className="sr-only">
-                                  {r.inBand ? t("history.reconcile.inBand") : t("history.reconcile.outBand")}
-                                </span>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                </div>
-              </div>
+              <HistoryReconcilePanel
+                checkpoints={payload.checkpoints}
+                draftRef={reconcileDraftRef}
+              />
             )}
           </EditorialSheet>
         </>

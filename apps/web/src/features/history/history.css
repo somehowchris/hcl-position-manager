@@ -256,6 +256,7 @@
   overflow: visible;
   background: transparent;
   box-shadow: none;
+  contain: layout style;
 }
 
 .history-equity-plot {
@@ -495,6 +496,18 @@
     grid-column: 1 / -1;
   }
 
+  .history-lots-table tbody tr[data-virtual-spacer="true"] {
+    display: block;
+    padding-block: 0;
+    border: 0;
+  }
+
+  .history-lots-table tbody tr[data-virtual-spacer="true"] td {
+    display: block;
+    position: static;
+    background: transparent;
+  }
+
   .history-lot-label {
     display: block;
     font-size: .75rem;
@@ -567,8 +580,9 @@
 }
 .history-timeline-figure { padding: clamp(.5rem, 1.5vw, 1.25rem); }
 .history-workbench th { background: var(--well); }
-@container history (min-width: 48rem) { .history-workbench tbody tr { height: 2.5rem; } }
+@container history (min-width: 48rem) { .history-workbench tbody tr:not([data-virtual-spacer="true"]) { height: 2.5rem; } }
 .history-workbench :is(th, td):first-child { position: sticky; left: 0; background: var(--surface); }
+.history-workbench tbody tr[data-virtual-spacer="true"] td:first-child { position: static; background: transparent; }
 
 .history-body.workbench-route-content { padding-block-start: 1rem; gap: 1rem; }
 .viz-workbench .history-body [data-slot="figure-strip"] { margin-block: 0; }

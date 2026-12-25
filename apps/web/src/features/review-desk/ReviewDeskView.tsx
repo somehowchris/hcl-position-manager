@@ -22,10 +22,9 @@
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { SegmentedControl } from "@/components/affectui/segmented-control-clean";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { useGlowClaim } from "@/components/glacier/GlowProvider";
-import { StatusBadge, StatusGlyph } from "@/components/glacier/StatusGlyph";
+import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import {
   AlpineBrandMark,
   DemoModeBanner,
@@ -33,21 +32,12 @@ import {
   OfflineStateCard,
 } from "@/components/glacier/BrandArt";
 import {
-  DimensionLine,
   EditorialSheet,
-  HairlineRows,
-  HairlineWaterfall,
-  HazardSlab,
-  MuseumLabel,
-  QuietToggleGroup,
   StepStrip,
-  ToggleDivider,
   VerdictHeroBand,
-  type HairlineRow,
   type StepItem,
-  type WaterfallStep,
 } from "@/components/glacier/Surfaces";
-import { AddressChip, Amount, SvgPatternsDefs } from "@/components/glacier/FinancialPrimitives";
+import { AddressChip, Amount } from "@/components/glacier/FinancialPrimitives";
 import {
   fetchLatestReview,
   requestUnsignedExecution,
@@ -56,10 +46,7 @@ import {
 import type {
   ApiResult,
   LatestReviewPayload,
-  ProceedsBridgeStep,
   ReviewDeskData,
-  RiskAlertItem,
-  SafetyGuardCheck,
 } from "@/lib/api/types";
 import { advanceClock, clockSample, hasCertificate, hasVerifiedEvidence, type ClockSample } from "@/lib/domain/certificate";
 import { onWorkbenchEvent } from "@/lib/api/sse-store";
@@ -72,25 +59,31 @@ import {
   formatChainLabelFromId,
   formatWeiToEth,
   formatWeiToGwei,
-  toChecksumAddress,
 } from "@/lib/evm/eip1559Hash";
 import {
   formatBlockPinList,
   formatBps,
   formatDecimalString,
-  formatDurationMinSec,
   formatInteger,
-  formatUtcTimeOnly,
   truncateAddress,
-  type ValuationOutcomeKind,
 } from "@/lib/format/amount";
-import {
-  humanizeIdentifier,
-  humanizeUint256Max,
-  isUint256Max,
-  splitDecodedCall,
-} from "@/lib/format/evm";
 import type { MessageKey } from "@/lib/i18n/messages";
+import {
+  ReviewDigestConfirmInput,
+  ReviewHeroExpiryPill,
+  ReviewMobileExpiryCue,
+  ReviewPanoramaExpiryBox,
+  ReviewStandardExpiryBox,
+  createReviewClockStore,
+} from "./ReviewDeskClock";
+import {
+  ReviewComparatorSection,
+  ReviewFlowsSection,
+  ReviewGuardsAndGasSection,
+  ReviewHazardOpening,
+  collectAlertAddresses,
+  normalizeAddressesEip55,
+} from "./ReviewDeskSections";
 
 interface ReviewIdentity {
   readonly planId: string;
@@ -144,146 +137,17 @@ function digestGroups(digest: string): { readonly prefix: string; readonly group
   return { prefix, groups };
 }
 
-/** State-diff keys such as `0x8b4e…48a2[allowance][0x9c1f…]` soft-wrap only after each `]`. */
-function wrapAtBrackets(key: string): React.ReactNode {
-  const parts = key.split("]");
-  return parts.map((part, idx) => (
-    <React.Fragment key={`${idx}-${part}`}>
-      {part}
-      {idx < parts.length - 1 && (
-        <>
-          ]<wbr />
-        </>
-      )}
-    </React.Fragment>
-  ));
-}
-
-/** Normalizes every full EVM address to canonical EIP-55 and aligns matching truncated forms. */
-function normalizeAddressesEip55(text: string, knownFullAddresses: readonly string[]): string {
-  const checksumMap = new Map<string, string>();
-  for (const addr of knownFullAddresses) {
-    if (/^0x[0-9a-fA-F]{40}$/.test(addr)) {
-      const c = toChecksumAddress(addr);
-      checksumMap.set(`${c.slice(0, 6).toLowerCase()}…${c.slice(-4).toLowerCase()}`, `${c.slice(0, 6)}…${c.slice(-4)}`);
-    }
-  }
-  const withFull = text.replace(/0x[0-9a-fA-F]{40}\b/g, (m) => toChecksumAddress(m));
-  return withFull.replace(/0x[0-9a-fA-F]{4}(?:…|\.\.\.)[0-9a-fA-F]{4}\b/g, (m) => {
-    const key = m.replace("...", "…").toLowerCase();
-    return checksumMap.get(key) ?? m.replace("...", "…");
-  });
-}
-
-function collectAlertAddresses(alert: RiskAlertItem): string[] {
-  const pool = [
-    alert.summary,
-    alert.counterfactual ?? "",
-    alert.decodedCall ?? "",
-    alert.stateDiff ?? "",
-    ...alert.evidence.map((e) => e.value),
-  ].join(" ");
-  return pool.match(/0x[0-9a-fA-F]{40}\b/g) ?? [];
-}
-
-interface LensGeometry {
-  readonly useLens: boolean;
-  readonly markPct: number;
-  readonly exitPct: number | null;
-  readonly breakPct: number;
-  readonly windowLo: number;
-  readonly cautionTickPct: number | null;
-  readonly capTickPct: number | null;
-}
-
-/**
- * Gap Lens geometry in ONE percentage coordinate system shared by the Firn bar, Ice bar, hatched
- * gap, policy reference ticks (100 bps caution / 250 bps cap), and <DimensionLine>.
- */
-function computeLens(mark: number, exit: number | null, capBps: number): LensGeometry {
-  if (exit === null || !(mark > 0)) {
-    return {
-      useLens: false,
-      markPct: mark > 0 ? 100 : 0,
-      exitPct: null,
-      breakPct: 0,
-      windowLo: 0,
-      cautionTickPct: null,
-      capTickPct: null,
-    };
-  }
-  const gap = mark - exit;
-  const ratio = gap / mark;
-  if (gap > 0 && ratio < 0.15) {
-    const spreadBps = ratio * 10_000;
-    const windowBps = Math.max(capBps + 100, spreadBps <= 400 ? 500 : Math.ceil(spreadBps * 1.25));
-    const lo = Math.max(0, mark * (1 - windowBps / 10_000));
-    const breakPct = 6;
-    const toPct = (v: number) => breakPct + ((v - lo) / (mark - lo)) * (100 - breakPct);
-    const cautionVal = mark * (1 - RISK_THRESHOLDS.spreadCautionBps / 10_000);
-    const capVal = mark * (1 - capBps / 10_000);
-    const cautionTickPct = cautionVal > lo ? toPct(cautionVal) : null;
-    const capTickPct = capVal > lo ? toPct(capVal) : null;
-    return {
-      useLens: true,
-      markPct: 100,
-      exitPct: toPct(exit),
-      breakPct,
-      windowLo: lo,
-      cautionTickPct,
-      capTickPct,
-    };
-  }
-  const max = Math.max(mark, exit, 1);
-  return {
-    useLens: false,
-    markPct: (mark / max) * 100,
-    exitPct: (Math.max(0, exit) / max) * 100,
-    breakPct: 0,
-    windowLo: 0,
-    cautionTickPct: null,
-    capTickPct: null,
-  };
-}
-
-function AxisBreak({ atPct }: { readonly atPct: number }) {
-  return (
-    <span
-      aria-hidden="true"
-      className="absolute inset-y-0 flex w-3 items-center justify-center bg-paper"
-      style={{ insetInlineStart: `calc(${atPct}% - 6px)` }}
-    >
-      <svg width="12" height="28" viewBox="0 0 12 28" fill="none">
-        <path d="M2 24L7 4M6 24L11 4" stroke="var(--ink-3)" strokeWidth="1.25" />
-      </svg>
-    </span>
-  );
-}
-
-const OUTCOME_KEYS: Record<ValuationOutcomeKind, MessageKey> = {
-  valued: "review.outcome.valued",
-  locked: "review.outcome.locked",
-  unpriced: "fin.unpriced",
-  no_executable_route: "review.outcome.noRoute",
-  incomplete: "review.outcome.incomplete",
-};
-
 export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskViewProps) {
   const { locale, t } = usePreferences();
   const mobileDockRef = useRef<HTMLDivElement>(null);
   const [result, setResult] = useState<ApiResult<LatestReviewPayload>>(initialResult);
   const [comparatorTab, setComparatorTab] = useState<"bridge" | "sankey">("bridge");
   const [unwindMode, setUnwindMode] = useState<"solo" | "joint">("solo");
-  const [digestInput, setDigestInput] = useState("");
-  const [digestRejected, setDigestRejected] = useState(false);
-  const editDigest = (value: string) => {
-    const invalid = !/^[a-f0-9]{0,6}$/i.test(value);
-    setDigestRejected(invalid);
-    setDigestInput(invalid ? "" : value);
-  };
-  const [hoveredSankeyNode, setHoveredSankeyNode] = useState<string | null>(null);
-  const [focusedSankeyNode, setFocusedSankeyNode] = useState<string | null>(null);
-  const highlightedSankeyNode = focusedSankeyNode ?? hoveredSankeyNode;
+  const [digestMatched, setDigestMatched] = useState(false);
+  const digestSuffixRef = useRef("");
+  const handleDigestMatchedChange = useCallback((matched: boolean) => {
+    setDigestMatched(matched);
+  }, []);
   const [exportState, setExportState] = useState<ExportState>({ kind: "idle" });
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [jsonOpen, setJsonOpen] = useState(true);
@@ -299,9 +163,13 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   });
 
   const initialServerSecs = initialResult.ok ? initialResult.data.serverUnixSecs : 0;
-  const [nowUnixSecs, setNowUnixSecs] = useState(initialServerSecs);
+  const [clockStore] = useState(() => createReviewClockStore(initialServerSecs));
+  const [, setExpiryTick] = useState(0);
   const [synced, setSynced] = useState(false);
   const clock = useRef<{ start: ClockSample; serverMs: number; key: string | null } | null>(null);
+  const expiresAtRef = useRef<number | null>(null);
+  const lastClockExpiredRef = useRef(false);
+  const rescheduleClockRef = useRef<(() => void) | null>(null);
   const generation = useRef(0);
   const refreshId = useRef(0);
 
@@ -311,15 +179,34 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   }, [initialServerSecs]);
   const getCurrentAnchoredUnixSecs = useCallback(() => Math.floor(readClock() / 1000), [readClock]);
 
+  const syncClockStore = useCallback(
+    (nowSecs: number, targetExpiresAt?: number | null) => {
+      clockStore.setNowUnixSecs(nowSecs);
+      const exp = targetExpiresAt !== undefined ? targetExpiresAt : expiresAtRef.current;
+      const nextExpired = exp !== null && nowSecs >= exp;
+      if (nextExpired !== lastClockExpiredRef.current) {
+        lastClockExpiredRef.current = nextExpired;
+        setExpiryTick((n) => n + 1);
+      }
+    },
+    [clockStore],
+  );
+
   // Never give time back to a previously observed certificate, even after a
   // refresh or a longer Execute response. Keep sub-second transit time intact.
-  const observeClock = useCallback((key: string | null, serverSecs: number, start: ClockSample) => {
-    const now = clockSample();
-    const serverMs = Math.max(advanceClock(serverSecs, start, now),
-      key && clock.current?.key === key ? readClock() : 0);
-    clock.current = { start: now, serverMs, key };
-    setNowUnixSecs(Math.floor(serverMs / 1000));
-  }, [readClock]);
+  const observeClock = useCallback(
+    (key: string | null, serverSecs: number, start: ClockSample, nextExpiresAt?: number | null) => {
+      const now = clockSample();
+      const serverMs = Math.max(
+        advanceClock(serverSecs, start, now),
+        key && clock.current?.key === key ? readClock() : 0,
+      );
+      clock.current = { start: now, serverMs, key };
+      syncClockStore(Math.floor(serverMs / 1000), nextExpiresAt);
+      rescheduleClockRef.current?.();
+    },
+    [readClock, syncClockStore],
+  );
 
   const refreshReview = useCallback(async () => {
     const id = ++refreshId.current;
@@ -328,7 +215,9 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     if (id !== refreshId.current) return;
     const next = selectReview(fresh, expectedReview);
     const key = next ? exportCacheKey(next) : null;
-    if (fresh.ok) observeClock(key, fresh.data.serverUnixSecs, start);
+    const nextExpiry = next?.certificateExpiresAtUnixSecs ?? null;
+    expiresAtRef.current = nextExpiry;
+    if (fresh.ok) observeClock(key, fresh.data.serverUnixSecs, start, nextExpiry);
     setResult(fresh);
     setSynced(true);
   }, [expectedReview, observeClock]);
@@ -355,37 +244,48 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   const evidenceReady = review !== null && result.ok && result.source === "live" &&
     result.data.status === "ready" && result.data.passed && result.data.signable && hasVerifiedEvidence(review);
 
+  const clockExpired = expiresAt !== null && clockStore.getSnapshot() >= expiresAt;
+  expiresAtRef.current = expiresAt;
+  lastClockExpiredRef.current = clockExpired;
+
   useLayoutEffect(() => {
     setExportState({ kind: "idle" });
     setExportNotice(null);
-    setDigestInput("");
-    setDigestRejected(false);
+    setDigestMatched(false);
+    digestSuffixRef.current = "";
   }, [currentExportKey, evidenceReady]);
 
   // Schedule the next *server* second boundary, not a 1s tick from receipt.
+  // Leaf countdown components subscribe to `clockStore`; parent re-renders ONLY on expiry.
   useEffect(() => {
-    if (!synced || expiresAt === null) return;
+    if (!synced || expiresAt === null) {
+      rescheduleClockRef.current = null;
+      return;
+    }
     let timer: number;
     const syncClock = () => {
       window.clearTimeout(timer);
       const now = readClock();
-      setNowUnixSecs(Math.floor(now / 1000));
+      syncClockStore(Math.floor(now / 1000), expiresAt);
       if (now < expiresAt * 1000) timer = window.setTimeout(syncClock, Math.ceil(1000 - now % 1000));
     };
+    rescheduleClockRef.current = syncClock;
     syncClock();
     document.addEventListener("visibilitychange", syncClock);
     window.addEventListener("pageshow", syncClock);
     return () => {
+      rescheduleClockRef.current = null;
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", syncClock);
       window.removeEventListener("pageshow", syncClock);
     };
-  }, [synced, expiresAt, readClock, result]);
+  }, [synced, expiresAt, readClock, syncClockStore, result]);
 
   const isDemo = result.ok && result.source === "demo";
   const isPreviewOffline = result.ok && result.data.status === "preview_offline";
   const isPreviewOnly = isDemo || isPreviewOffline;
 
+  const verdictClockSecs = expiresAt === null ? 0 : clockExpired ? expiresAt : expiresAt - 1;
   const verdict = useMemo(
     () =>
       deriveVerdict(
@@ -411,21 +311,15 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
               markOutcome: "unpriced",
               certificateExpiresAtUnixSecs: null,
             },
-        nowUnixSecs,
+        verdictClockSecs,
       ),
-    [review, evidenceReady, isPreviewOnly, nowUnixSecs],
+    [review, evidenceReady, isPreviewOnly, verdictClockSecs],
   );
 
-  const remainingSecs = expiresAt !== null ? Math.max(0, expiresAt - nowUnixSecs) : null;
   const totalTtlSecs =
     expiresAt !== null && review ? Math.max(1, expiresAt - review.certificateIssuedAtUnixSecs) : 120;
-  const ttlVisible = !verdict.isHazardSlab && !!review?.rawCertificate && remainingSecs !== null;
-  const remainingRatio =
-    ttlVisible && remainingSecs !== null ? Math.min(1, Math.max(0, remainingSecs / totalTtlSecs)) : 0;
-  const isExpiringSoon =
-    ttlVisible && remainingSecs !== null && remainingSecs > 0 && remainingSecs <= 20;
-  const isExpired =
-    verdict.code === "certificate_expired" || (remainingSecs !== null && remainingSecs <= 0);
+  const ttlVisible = !verdict.isHazardSlab && !!review?.rawCertificate && expiresAt !== null;
+  const isExpired = verdict.code === "certificate_expired" || clockExpired;
 
   // ---------------------------------------------------------------------------------------------
   // ONE unified export gate (Sign · Copy · Download · mobile CTA)
@@ -433,8 +327,6 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   const requiresDigestConfirmation =
     verdict.requiresDigestSuffix || review?.verdictTier === "tier_2_caution_digest";
   const expectedSuffix = review?.approvalDigestSuffix ?? "";
-  const typedSuffix = digestInput.toLowerCase();
-  const digestMatched = expectedSuffix.length === 6 && typedSuffix === expectedSuffix;
   const exportUnlocked =
     review !== null &&
     !isPreviewOnly &&
@@ -517,12 +409,12 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       if (gate.expiresAtUnixSecs === null) return false;
       const liveNow = getCurrentAnchoredUnixSecs();
       if (liveNow >= gate.expiresAtUnixSecs) {
-        setNowUnixSecs(liveNow);
+        syncClockStore(liveNow, gate.expiresAtUnixSecs);
         return false;
       }
       return true;
     },
-    [getCurrentAnchoredUnixSecs],
+    [getCurrentAnchoredUnixSecs, syncClockStore],
   );
 
   /**
@@ -538,7 +430,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     }
     const preNow = getCurrentAnchoredUnixSecs();
     if (preNow >= expectedExpiresAt) {
-      setNowUnixSecs(preNow);
+      syncClockStore(preNow, expectedExpiresAt);
       return null;
     }
     const key = currentExportKey;
@@ -553,7 +445,14 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       const fresh = await fetchLatestReview();
       if (!gateStillOpenFor(key, attempt)) return null;
       const latest = selectReview(fresh, expectedReview);
-      if (fresh.ok) observeClock(latest ? exportCacheKey(latest) : null, fresh.data.serverUnixSecs, started);
+      if (fresh.ok) {
+        observeClock(
+          latest ? exportCacheKey(latest) : null,
+          fresh.data.serverUnixSecs,
+          started,
+          latest?.certificateExpiresAtUnixSecs ?? null,
+        );
+      }
       if (!fresh.ok || fresh.source !== "live" || fresh.data.status !== "ready" ||
           !fresh.data.passed || !fresh.data.signable || !latest || exportCacheKey(latest) !== key ||
           !hasVerifiedEvidence(latest) || latest.verdictTier !== review.verdictTier ||
@@ -581,13 +480,13 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       approvalDigest: review.approvalDigest,
       certificate: review.rawCertificate,
       expectedExpiresAtUnixSecs: expectedExpiresAt,
-      digestConfirmationSuffix: requiresDigestConfirmation ? typedSuffix : undefined,
+      digestConfirmationSuffix: requiresDigestConfirmation ? digestSuffixRef.current : undefined,
       getCurrentAnchoredUnixSecs,
       nowUnixSecs: preNow,
     });
     if (!gateStillOpenFor(key, attempt)) return null;
     if (res.ok && res.data.remainingValiditySecs !== undefined) {
-      observeClock(key, expectedExpiresAt - res.data.remainingValiditySecs, started);
+      observeClock(key, expectedExpiresAt - res.data.remainingValiditySecs, started, expectedExpiresAt);
       if (!gateStillOpenFor(key, attempt)) return null;
     }
     if (!res.ok) {
@@ -615,8 +514,8 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     expectedReview,
     observeClock,
     requiresDigestConfirmation,
-    typedSuffix,
     getCurrentAnchoredUnixSecs,
+    syncClockStore,
     gateStillOpenFor,
     t,
   ]);
@@ -726,6 +625,23 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     }
   }, [currentExportKey, gateStillOpenFor]);
 
+  const blockingAlerts = useMemo(
+    () => (review ? review.riskAlerts.filter((a) => a.blocks_approval) : []),
+    [review],
+  );
+  const blockingAlert = blockingAlerts[0];
+  const blockingAlertSummary = useMemo(
+    () =>
+      blockingAlert
+        ? normalizeAddressesEip55(blockingAlert.summary, collectAlertAddresses(blockingAlert))
+        : null,
+    [blockingAlert],
+  );
+  const guardsPassed = useMemo(
+    () => (review ? review.guards.filter((g) => g.status === "pass").length : 0),
+    [review],
+  );
+
   // Fail-Closed HTTP 503 Offline State
   if (!result.ok) {
     return (
@@ -822,12 +738,6 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
         ? review.inefficiencyGapBps
         : computeCeilBpsFromDecimals(review.onchainMarkBase, activeRealizableBase)
       : null;
-  const effectiveCapBps = review.mandateCapBps ?? RISK_THRESHOLDS.spreadCapBps;
-  const effectiveCapLabel =
-    review.mandateCapBps != null
-      ? `${formatInteger(effectiveCapBps, locale)} ${t("review.gapPolicyMandateCap")}`
-      : t("review.gapPolicyCap");
-  const lens = computeLens(markNum, exitNum, effectiveCapBps);
 
   const pinnedBlocksDisplay =
     review.pinnedBlocks.length > 0
@@ -932,84 +842,6 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     }
   }
 
-  const bridgeLabelFor = (step: ProceedsBridgeStep): string => {
-    switch (step.kind) {
-      case "gross":
-        return t("review.bridge.gross");
-      case "slippage":
-        return t("review.bridge.slippage");
-      case "protocol_fees":
-        return t("review.bridge.protocolFees");
-      case "bridge_fee":
-        return t("review.bridge.bridgeFee");
-      case "gas":
-        return t("review.bridge.gas");
-      case "net":
-        return t("review.bridge.net");
-      case "leak":
-        return t("review.bridge.leak");
-    }
-  };
-
-  const costSteps = review.bridgeSteps.filter(
-    (s) => s.kind !== "gross" && s.kind !== "net" && Math.abs(s.deltaBase) > 0,
-  );
-  const waterfallSteps: WaterfallStep[] = costSteps.map((step) => ({
-    id: step.id,
-    label: bridgeLabelFor(step),
-    delta: step.deltaBase,
-    tone: "cost",
-    value: <Amount value={preciseStr(step.deltaBase)} signed className="type-body-sm" />,
-  }));
-  if (review.onchainMarkBase !== null && review.swapRealizableBase !== null) {
-    const attributed = markNum + costSteps.reduce((acc, s) => acc + s.deltaBase, 0);
-    const residual = Number(review.swapRealizableBase) - attributed;
-    if (Math.abs(residual) >= 1e-6) {
-      waterfallSteps.push({
-        id: "residual",
-        label: t("review.bridge.residual"),
-        delta: residual,
-        tone: "residual",
-        value: <Amount value={preciseStr(residual)} signed className="type-body-sm" />,
-      });
-    }
-  }
-  if (unwindMode === "joint" && Math.abs(jointDelta) >= 1e-6) {
-    waterfallSteps.push({
-      id: "joint-netting",
-      label: t("review.bridge.jointNetting"),
-      note: `${t("review.bridge.jointNettingNote")} ${formatDecimalString(preciseStr(jointDelta), { locale, signed: true })} ${ccy}`,
-      delta: jointDelta,
-      tone: jointDelta > 0 ? "gain" : "cost",
-      testId: "bridge-joint-netting-row",
-      value: <Amount value={preciseStr(jointDelta)} signed className="type-body-sm" />,
-    });
-  }
-
-  // Reconcile Sankey values with active basis (Solo vs. Joint)
-  const activeFriction = exitNum !== null ? Math.max(0, markNum - exitNum) : 0;
-  const activeSankeyNodes = review.sankeyNodes.map((n) => {
-    if (n.kind === "leakage") {
-      return { ...n, markValue: activeFriction, exitValue: activeFriction };
-    }
-    if (n.kind === "intermediate" || n.kind === "output") {
-      return { ...n, exitValue: exitNum !== null ? Math.max(0, exitNum) : n.exitValue };
-    }
-    return n;
-  });
-  const activeSankeyLinks = review.sankeyLinks.map((link) => {
-    if (link.isLeakage) {
-      return { ...link, markValue: activeFriction, exitValue: activeFriction };
-    }
-    if (link.target === "sk-out") {
-      return { ...link, exitValue: exitNum !== null ? Math.max(0, exitNum) : link.exitValue };
-    }
-    return link;
-  });
-
-  const blockingAlerts = review.riskAlerts.filter((a) => a.blocks_approval);
-  const blockingAlert = blockingAlerts[0];
-  const blockingAlertAddrs = blockingAlert ? collectAlertAddresses(blockingAlert) : [];
   const consequenceSentence = `Exports unsigned ExecutionId ${truncateAddress(review.executionId)} for plan ${truncateAddress(review.planId)} (${review.swapRealizableBase ?? "exit unavailable"} ${ccy} realizable) after a verified POST /v1/execute.`;
 
   const railStatus: { state: StatusGlyphState; key: MessageKey } = sealed
@@ -1025,127 +857,6 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
             : requiresDigestConfirmation && !digestMatched
               ? { state: "caution", key: "review.cert.caution" }
               : { state: "final-sealed", key: "review.cert.certified" };
-
-  const ttlAnnouncement = verdict.isHazardSlab
-    ? ""
-    : isExpired && expiresAt !== null
-      ? t("review.ttlExpiredAnnounce")
-      : isExpiringSoon
-        ? t("review.ttlWarnAnnounce")
-        : "";
-
-  const countdownText =
-    !ttlVisible || remainingSecs === null
-      ? "—"
-      : isExpired
-        ? t("review.expiredLabel")
-        : `${t("review.expiresIn")} ${formatDurationMinSec(remainingSecs)}`;
-
-  const guardTitle = (g: SafetyGuardCheck): string => {
-    switch (g.id) {
-      case "g-revm":
-        return t("review.guard.revm");
-      case "g-approvals":
-        return t("review.guard.approvals");
-      case "g-postcond":
-        return t("review.guard.postcond");
-      case "g-friction":
-        return t("review.guard.friction");
-    }
-  };
-  const guardDetail = (g: SafetyGuardCheck): string => {
-    switch (g.detailKind) {
-      case "revm_pass":
-        return t("review.guard.revmPass");
-      case "revm_fail":
-        return t("review.guard.revmFail");
-      case "approvals_count":
-        return `${t("review.guard.approvalsCount")} ${formatInteger(g.count ?? 0, locale)}`;
-      case "approvals_none":
-        return t("review.guard.approvalsNone");
-      case "approvals_blocked":
-        return t("review.guard.approvalsBlocked");
-      case "postcond_verified":
-        return `${t("review.guard.postcondVerified")} ${formatInteger(g.count ?? 0, locale)}`;
-      case "postcond_missing":
-        return t("review.guard.postcondMissing");
-      case "postcond_failed":
-        return t("review.guard.postcondFailed");
-      case "friction_spread":
-        return `${t("review.guard.frictionSpread")} ${formatBps(g.bps ?? 0, locale, { decimals: 0 })}`;
-      case "friction_outcome": {
-        const outcome = (g.outcome ?? "valued") as ValuationOutcomeKind;
-        return `${t("review.guard.frictionOutcome")}: ${t(OUTCOME_KEYS[outcome] ?? "review.outcome.valued")}`;
-      }
-    }
-  };
-  const guardsPassed = review.guards.filter((g) => g.status === "pass").length;
-
-  const unlimitedLabel = t("review.hazard.unlimited");
-  const evidenceValue = (raw: string, knownAddrs: readonly string[] = []): string => {
-    if (isUint256Max(raw)) return unlimitedLabel;
-    if (raw === "true") return t("review.hazard.yes");
-    if (raw === "false") return t("review.hazard.no");
-    return normalizeAddressesEip55(
-      humanizeUint256Max(raw, unlimitedLabel).replace(/\s->\s/g, " → "),
-      knownAddrs,
-    );
-  };
-
-  const decodedCallRows = (alert: RiskAlertItem): HairlineRow[] => {
-    if (!alert.decodedCall) return [];
-    const addrs = collectAlertAddresses(alert);
-    const parts = splitDecodedCall(alert.decodedCall);
-    if (!parts) {
-      return [{ id: "call", term: t("review.hazard.function"), detail: evidenceValue(alert.decodedCall, addrs), mono: true }];
-    }
-    return [
-      { id: "fn", term: t("review.hazard.function"), detail: parts.fn, mono: true },
-      ...parts.args.map((arg, idx) => ({
-        id: `arg-${idx}`,
-        term: arg.key ?? `${t("review.hazard.argument")} ${idx + 1}`,
-        detail: evidenceValue(arg.value, addrs),
-        mono: !isUint256Max(arg.value),
-        tone: isUint256Max(arg.value) ? ("garnet" as const) : ("default" as const),
-      })),
-    ];
-  };
-
-  const stateDiffRows = (alert: RiskAlertItem): HairlineRow[] => {
-    if (!alert.stateDiff) return [];
-    const addrs = collectAlertAddresses(alert);
-    return alert.stateDiff
-      .split(/\n|;\s*/)
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((line, idx) => {
-        const sep = line.lastIndexOf("]: ") >= 0 ? line.lastIndexOf("]: ") + 1 : line.indexOf(": ");
-        const rawTerm = sep > 0 ? line.slice(0, sep) : `${t("review.hazard.stateDiff")} ${idx + 1}`;
-        const term = normalizeAddressesEip55(rawTerm, addrs);
-        const detail = sep > 0 ? line.slice(sep + 1).replace(/^:\s*/, "") : line;
-        return {
-          id: `diff-${idx}`,
-          term: (
-            <span className="type-hash" title={term}>
-              {wrapAtBrackets(term)}
-            </span>
-          ),
-          detail: evidenceValue(detail, addrs),
-          tone: "garnet" as const,
-        };
-      });
-  };
-
-  const evidenceRows = (alert: RiskAlertItem): HairlineRow[] => {
-    const addrs = collectAlertAddresses(alert);
-    return alert.evidence.map((row) => ({
-      id: row.key,
-      term: humanizeIdentifier(row.key),
-      detail: evidenceValue(row.value, addrs),
-      mono: !isUint256Max(row.value) && /^0x|^\d{6,}|:/.test(row.value),
-      tone: isUint256Max(row.value) ? ("garnet" as const) : ("default" as const),
-    }));
-  };
 
   const scoreStepHref = blockingAlert
     ? `/score?step=${encodeURIComponent(blockingAlert.stepRef)}`
@@ -1189,80 +900,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
 
       <div className={hasPanorama ? "review-opening" : "workbench-content workbench-route-content"}>
         {verdict.isHazardSlab && blockingAlert ? (
-          <HazardSlab
-            title={t("review.verdict.critical")}
-            summary={normalizeAddressesEip55(blockingAlert.summary, blockingAlertAddrs)}
-            counterfactualLabel={t("review.hazardCounterfactual")}
-            counterfactualDetail={normalizeAddressesEip55(
-              blockingAlert.counterfactual ?? t("review.hazard.fallbackCounterfactual"),
-              blockingAlertAddrs,
-            )}
-          >
-            {(() => {
-              const callRows = decodedCallRows(blockingAlert);
-              const diffRows = stateDiffRows(blockingAlert);
-              const fallbackRows =
-                callRows.length === 0 && diffRows.length === 0 ? evidenceRows(blockingAlert) : [];
-              if (callRows.length === 0 && diffRows.length === 0 && fallbackRows.length === 0) {
-                return null;
-              }
-              return (
-                <div className="grid gap-x-10 gap-y-5 md:grid-cols-2 border-t border-garnet-ink/30 pt-4">
-                  {callRows.length > 0 && (
-                    <section aria-labelledby="hazard-decoded-call" className="min-w-0">
-                      <h2 id="hazard-decoded-call" className="type-body-medium text-ink">
-                        {t("review.hazard.decodedCall")}
-                      </h2>
-                      <HairlineRows layout="stack" rows={callRows} className="mt-1.5" />
-                    </section>
-                  )}
-                  {diffRows.length > 0 && (
-                    <section aria-labelledby="hazard-state-diff" className="min-w-0">
-                      <h2 id="hazard-state-diff" className="type-body-medium text-ink">
-                        {t("review.hazard.stateDiff")}
-                      </h2>
-                      <HairlineRows layout="stack" rows={diffRows} className="mt-1.5" />
-                    </section>
-                  )}
-                  {fallbackRows.length > 0 && (
-                    <section aria-labelledby="hazard-evidence" className="min-w-0 md:col-span-2">
-                      <h2 id="hazard-evidence" className="type-body-medium text-ink">
-                        {t("review.hazard.evidence")}
-                      </h2>
-                      <HairlineRows layout="stack" rows={fallbackRows} className="mt-1.5" />
-                    </section>
-                  )}
-                </div>
-              );
-            })()}
-
-            {blockingAlerts.length > 1 && (
-              <div className="border-t border-garnet-ink/30 pt-4">
-                <h2 className="type-body-medium text-ink">{t("review.hazard.alsoBlocking")}</h2>
-                <ul className="mt-1.5 divide-y divide-garnet-ink/20">
-                  {blockingAlerts.slice(1).map((alert) => (
-                    <li key={alert.alert_id} className="flex items-start gap-2.5 py-2.5">
-                      <StatusGlyph state="critical" size={14} decorative className="mt-1" />
-                      <span className="type-body-sm text-ink">{alert.summary}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            <div className="flex flex-col gap-3 border-t border-garnet-ink/30 pt-4 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex flex-wrap items-center gap-2.5" data-ui-actions="hazard-actions">
-                <Link
-                  href={scoreStepHref}
-                  data-testid="hazard-open-step-link"
-                  className="firn-pill-cta px-5 py-2.5 type-body-sm min-h-11"
-                >
-                  {t("review.hazard.openStep")}
-                </Link>
-              </div>
-              <p className="type-caption text-ink-2 max-w-sm">{t("review.hazard.nonOverridable")}</p>
-            </div>
-          </HazardSlab>
+          <ReviewHazardOpening blockingAlerts={blockingAlerts} scoreStepHref={scoreStepHref} />
         ) : (
           <VerdictHeroBand
             tone={hasPanorama ? "glacier" : "caution"}
@@ -1310,12 +948,15 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                   <span>{t("review.planLabel")}</span>
                   <span className="type-hash">{truncateAddress(review.planId, 6, 4)}</span>
                 </span>
-                {hasPanorama && ttlVisible && remainingSecs !== null && (
+                {hasPanorama && ttlVisible && (
                   <>
                     <span aria-hidden="true" className="opacity-50">·</span>
-                    <span className="review-verdict-expiry tabular-nums" data-warning={isExpiringSoon}>
-                      {countdownText}
-                    </span>
+                    <ReviewHeroExpiryPill
+                      clockStore={clockStore}
+                      expiresAt={expiresAt}
+                      totalTtlSecs={totalTtlSecs}
+                      forceExpired={isExpired}
+                    />
                   </>
                 )}
                 {hasPanorama && <span aria-hidden="true" className="opacity-50">·</span>}
@@ -1485,49 +1126,15 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                 </dl>
                 <div className="review-chamber-inset">
                   {!verdict.isHazardSlab && hasPanorama && !verifiedPayloadPanel && (
-                    <div
-                      data-testid="certificate-expiry-box"
-                      className={`review-chamber-expiry ${
-                        isExpired && ttlVisible
-                          ? "border-t border-garnet-ink pt-2.5"
-                          : isExpiringSoon
-                            ? "border-t border-saffron-ink pt-2.5"
-                            : ""
-                      }`.trim()}
-                    >
-                      <div className="review-chamber-pill" data-warning={isExpiringSoon}>
-                        <StatusGlyph state={railStatus.state} size={12} decorative />
-                        <span>{t("review.certificate")}</span>
-                        <time
-                          data-testid="certificate-countdown-time"
-                          dateTime={expiresAt && ttlVisible ? new Date(expiresAt * 1000).toISOString() : undefined}
-                          className="tabular-nums"
-                        >
-                          {countdownText}
-                        </time>
-                      </div>
-                      {ttlVisible && remainingSecs !== null && !isPreviewOnly && (
-                        <div
-                          role="meter"
-                          data-testid="certificate-ttl-meter"
-                          aria-label={t("review.cert.ttlLabel")}
-                          aria-valuemin={0}
-                          aria-valuemax={totalTtlSecs}
-                          aria-valuenow={remainingSecs}
-                          aria-valuetext={countdownText}
-                          className="firn-ttl-track"
-                        >
-                          <div
-                            className="firn-ttl-fill"
-                            data-tone={isExpired ? "expired" : isExpiringSoon ? "warn" : "rest"}
-                            style={{ width: `${Math.round(remainingRatio * 100)}%` }}
-                          />
-                        </div>
-                      )}
-                      <p className="sr-only" role="status" aria-live="polite" data-testid="ttl-live-region">
-                        {ttlAnnouncement}
-                      </p>
-                    </div>
+                    <ReviewPanoramaExpiryBox
+                      clockStore={clockStore}
+                      expiresAt={expiresAt}
+                      totalTtlSecs={totalTtlSecs}
+                      ttlVisible={ttlVisible}
+                      isPreviewOnly={isPreviewOnly}
+                      forceExpired={isExpired}
+                      railStatusState={railStatus.state}
+                    />
                   )}
                   <dl className="review-chamber-kvs type-body-sm">
                     <div className="review-chamber-kv">
@@ -1556,61 +1163,14 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                   </dl>
                 </div>
                 {ttlVisible && !(hasPanorama && !verifiedPayloadPanel) && (
-                  <div
-                    data-testid="certificate-expiry-box"
-                    className={`review-decision-certificate space-y-2 border-t pt-3.5 ${
-                      isExpired && ttlVisible
-                        ? "border-garnet-ink"
-                        : isExpiringSoon
-                          ? "border-saffron-ink"
-                          : "border-rule"
-                    }`}
-                  >
-                    <dl>
-                      <div className="flex items-baseline justify-between gap-2">
-                        <dt className="type-body-sm text-ink-2">{t("review.certificate")}</dt>
-                        <dd>
-                          <time
-                            data-testid="certificate-countdown-time"
-                            dateTime={expiresAt && ttlVisible ? new Date(expiresAt * 1000).toISOString() : undefined}
-                            className={`type-body-sm tabular-nums font-medium ${
-                              isExpired && ttlVisible ? "text-garnet-ink" : isExpiringSoon ? "text-saffron-ink" : "text-ink-2"
-                            }`}
-                          >
-                            {countdownText}
-                          </time>
-                        </dd>
-                      </div>
-                    </dl>
-                    {ttlVisible && remainingSecs !== null && !isPreviewOnly && (
-                      <div
-                        role="meter"
-                        data-testid="certificate-ttl-meter"
-                        aria-label={t("review.cert.ttlLabel")}
-                        aria-valuemin={0}
-                        aria-valuemax={totalTtlSecs}
-                        aria-valuenow={remainingSecs}
-                        aria-valuetext={countdownText}
-                        className="firn-ttl-track"
-                      >
-                        <div
-                          className="firn-ttl-fill"
-                          data-tone={isExpired ? "expired" : isExpiringSoon ? "warn" : "rest"}
-                          style={{ width: `${Math.round(remainingRatio * 100)}%` }}
-                        />
-                      </div>
-                    )}
-                    {ttlVisible && expiresAt !== null && !isExpired && (
-                      <p className={`type-caption ${isExpiringSoon ? "text-saffron-ink" : "text-ink-3"}`}>
-                        {isExpiringSoon
-                          ? t("review.expirySoonWarning")
-                          : `${t("review.expiresAt")} ${formatUtcTimeOnly(expiresAt)}`}
-                      </p>
-                    )}
-                    <p className="sr-only" role="status" aria-live="polite" data-testid="ttl-live-region">
-                      {ttlAnnouncement}
-                    </p>
-                  </div>
+                  <ReviewStandardExpiryBox
+                    clockStore={clockStore}
+                    expiresAt={expiresAt}
+                    totalTtlSecs={totalTtlSecs}
+                    ttlVisible={ttlVisible}
+                    isPreviewOnly={isPreviewOnly}
+                    forceExpired={isExpired}
+                  />
                 )}
               </div>
               {verdict.isHazardSlab ? (
@@ -1618,10 +1178,8 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                   <p id="export-lock-reason" data-testid="export-lock-reason" className="type-body-sm font-medium text-garnet-ink">
                     {t("review.disabled.hazard")}
                   </p>
-                  {blockingAlert && (
-                    <p className="type-caption text-ink-2">
-                      {normalizeAddressesEip55(blockingAlert.summary, blockingAlertAddrs)}
-                    </p>
+                  {blockingAlertSummary && (
+                    <p className="type-caption text-ink-2">{blockingAlertSummary}</p>
                   )}
                   <Link
                     href={scoreStepHref}
@@ -2050,38 +1608,12 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
 
                 {/* Tier-2 digest confirmation (paste allowed per WCAG 3.3.8; answer never printed here) */}
                 {requiresDigestConfirmation && !isExpired && (
-                  <div className="space-y-2 border-t-2 firn-caution-border pt-3">
-                    <label htmlFor="approval-digest-input" className="block type-body-sm font-medium text-ink">
-                      {t("review.verifyDigest")}
-                    </label>
-                    <input
-                      id="approval-digest-input"
-                      data-testid="approval-digest-input"
-                      type="text"
-                      autoComplete="off"
-                      autoCapitalize="off"
-                      spellCheck={false}
-                      value={digestInput}
-                      onChange={(ev) => editDigest(ev.target.value)}
-                      onPaste={(ev) => {
-                        const raw = ev.clipboardData.getData("text/plain");
-                        if (!/^[a-f0-9]{1,6}$/i.test(raw)) {
-                          ev.preventDefault();
-                          editDigest(raw);
-                        }
-                      }}
-                      placeholder={t("review.digestPlaceholder")}
-                      aria-describedby="approval-digest-hint"
-                      aria-invalid={digestRejected || (typedSuffix.length === 6 && !digestMatched)}
-                      className={`w-full rounded-lg border bg-sheet px-3 py-2 type-hash text-ink min-h-10 ${
-                        digestMatched ? "border-lagoon-ink" : "border-line-control"
-                      }`}
-                    />
-                    <p role="status" id="approval-digest-hint" className="flex items-center gap-1.5 type-caption text-ink-2">
-                      {digestMatched && <StatusGlyph state="succeeded" size={14} decorative />}
-                      {digestRejected ? t("review.digestRejected") : digestMatched ? t("review.digestMatched") : t("review.digestMismatch")}
-                    </p>
-                  </div>
+                  <ReviewDigestConfirmInput
+                    key={`${currentExportKey ?? "none"}-${evidenceReady ? "1" : "0"}`}
+                    expectedSuffix={expectedSuffix}
+                    digestSuffixRef={digestSuffixRef}
+                    onMatchedChange={handleDigestMatchedChange}
+                  />
                 )}
               </div>
             )}
@@ -2175,580 +1707,32 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
         </div>
 
         <div className="review-analysis space-y-10 min-w-0">
-          {/* Dual valuation: Firn & Ice comparator + Gap Lens + Proceeds Bridge */}
-          <figure className="m-0">
-            <EditorialSheet as="section" aria-labelledby="review-zone2" className="space-y-6">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-                <h2 id="review-zone2" className="type-title text-ink review-anchor" tabIndex={-1}>
-                  {t("review.zone2")}
-                </h2>
-                <div className="flex flex-wrap items-center gap-4">
-                  <QuietToggleGroup
-                    label={t("review.unwindBasis")}
-                    value={unwindMode}
-                    onChange={setUnwindMode}
-                    options={[
-                      { value: "solo", label: t("review.viewModeMark"), testId: "unwind-solo-btn" },
-                      { value: "joint", label: t("review.viewModeJoint"), testId: "unwind-joint-btn" },
-                    ]}
-                  />
-                  <ToggleDivider />
-                  <SegmentedControl<"bridge" | "sankey">
-                    aria-label={t("review.viewLabel")}
-                    kind="tabs"
-                    variant="underline"
-                    size="sm"
-                    value={comparatorTab}
-                    onChange={setComparatorTab}
-                    options={[
-                      { value: "bridge", label: t("review.tab.comparator"), controls: "review-evidence-bridge" },
-                      { value: "sankey", label: t("review.tab.sankey"), controls: "review-evidence-sankey" },
-                    ]}
-                  />
-                </div>
-              </div>
+          <ReviewComparatorSection
+            review={review}
+            unwindMode={unwindMode}
+            onUnwindModeChange={setUnwindMode}
+            comparatorTab={comparatorTab}
+            onComparatorTabChange={setComparatorTab}
+            pinnedBlocksDisplay={pinnedBlocksDisplay}
+            activeRealizableBase={activeRealizableBase}
+            activeBasisLabel={activeBasisLabel}
+            jointUnavailable={jointUnavailable}
+            markNum={markNum}
+            exitNum={exitNum}
+            jointDelta={jointDelta}
+            activeGapBase={activeGapBase}
+            activeGapBps={activeGapBps}
+          />
 
-              {comparatorTab === "bridge" ? (
-                <div id="review-evidence-sankey" role="tabpanel" aria-label={t("review.tab.sankey")} hidden />
-              ) : (
-                <div id="review-evidence-bridge" role="tabpanel" aria-label={t("review.tab.comparator")} hidden />
-              )}
-              {comparatorTab === "bridge" ? (
-                <div id="review-evidence-bridge" role="tabpanel" aria-label={t("review.tab.comparator")} tabIndex={0} className="space-y-8">
-                  <div className="space-y-4" data-testid="ghost-solid-comparator">
-                    {lens.useLens && (
-                      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 type-caption text-ink-2">
-                        <span>{t("review.gapLensNote")}</span>
-                        <span data-ui-number="true" className="text-ink-3">
-                          {t("review.gapLensWindow")}{" "}
-                          {formatDecimalString(lens.windowLo.toFixed(2), { locale })} –{" "}
-                          {formatDecimalString(review.onchainMarkBase ?? "0", { locale })} {ccy}
-                        </span>
-                      </div>
-                    )}
+          <ReviewFlowsSection flows={review.flows} ccy={ccy} />
 
-                    {/* Firn row: accounting mark (stippled) */}
-                    <div className="space-y-1.5" data-slot="dual-val-row">
-                      <div className="flex items-baseline justify-between gap-2">
-                        <span className="type-body-sm font-medium text-ink-2">{t("review.firnMarkLabel")}</span>
-                        <Amount
-                          value={review.onchainMarkBase}
-                          denom={ccy}
-                          outcome={review.markOutcome}
-                          data-testid="mark-amount-figure"
-                          className="type-body-medium"
-                          provenance={{
-                            source: t("review.markProvSource"),
-                            block: pinnedBlocksDisplay,
-                            method: t("review.markProvMethod"),
-                            freshness: t("review.provFreshness"),
-                          }}
-                        />
-                      </div>
-                      <div
-                        className="relative h-7"
-                        role="img"
-                        aria-label={`${t("review.accountingMark")}: ${review.onchainMarkBase ?? t("fin.unpriced")} ${ccy}`}
-                      >
-                        <span
-                          className="absolute inset-y-0.5 start-0 rounded-md border border-dashed border-ink-2 firn-fill-firn"
-                          style={{ width: `${lens.markPct}%`, minWidth: "4px" }}
-                        />
-                        {lens.useLens && <AxisBreak atPct={lens.breakPct} />}
-                      </div>
-                    </div>
-
-                    {/* Ice row: realizable unwind + hatched exit gap + policy reference ticks (same coordinates) */}
-                    <div className="space-y-1.5" data-slot="dual-val-row">
-                      <div className="flex flex-wrap items-baseline justify-between gap-2">
-                        <span className="inline-flex items-baseline gap-2">
-                          <span className="type-body-sm font-medium text-ink">
-                            {t("review.iceExitLabel")}
-                          </span>
-                          <span
-                            data-testid="active-basis-badge"
-                            className="rounded bg-well px-1.5 py-0.5 type-caption text-ink-2"
-                          >
-                            {activeBasisLabel}
-                          </span>
-                        </span>
-                        <Amount
-                          value={activeRealizableBase}
-                          denom={ccy}
-                          outcome={review.unwindOutcome}
-                          data-testid="net-exit-figure"
-                          className="type-body-medium"
-                          provenance={{
-                            source: t("review.exitProvSource"),
-                            block: pinnedBlocksDisplay,
-                            method: t("review.exitProvMethod"),
-                            freshness: t("review.provFreshness"),
-                          }}
-                        />
-                      </div>
-                      <div
-                        className="relative h-7"
-                        role="img"
-                        aria-label={`${t("review.realizableExit")} (${activeBasisLabel}): ${activeRealizableBase ?? t("fin.exitUnavailable")}`}
-                      >
-                        {lens.exitPct !== null ? (
-                          <>
-                            <span
-                              className="absolute inset-y-0.5 start-0 rounded-md border border-lagoon-ink firn-fill-ice"
-                              style={{ width: `${lens.exitPct}%`, minWidth: "4px" }}
-                            />
-                            {lens.markPct > lens.exitPct && (
-                              <span
-                                className="absolute inset-y-0.5 rounded-sm border border-ink-3 firn-fill-gap"
-                                style={{
-                                  insetInlineStart: `${lens.exitPct}%`,
-                                  width: `${lens.markPct - lens.exitPct}%`,
-                                  minWidth: "2px",
-                                }}
-                              />
-                            )}
-                            {lens.capTickPct !== null && (
-                              <span
-                                aria-hidden="true"
-                                title={effectiveCapLabel}
-                                className="absolute inset-y-0 w-px border-s border-dashed border-garnet-ink pointer-events-none"
-                                style={{ insetInlineStart: `${lens.capTickPct}%` }}
-                              />
-                            )}
-                            {lens.cautionTickPct !== null && (
-                              <span
-                                aria-hidden="true"
-                                title={t("review.gapPolicyCaution")}
-                                className="absolute inset-y-0 w-px border-s border-dashed border-saffron-ink pointer-events-none"
-                                style={{ insetInlineStart: `${lens.cautionTickPct}%` }}
-                              />
-                            )}
-                            {lens.useLens && <AxisBreak atPct={lens.breakPct} />}
-                          </>
-                        ) : (
-                          <span className="absolute inset-y-0.5 inset-x-0 flex items-center justify-center rounded-md border border-line-control firn-fill-gap">
-                            <span className="rounded bg-paper px-2 type-caption font-medium text-ink">
-                              {t("fin.exitUnavailable")}
-                            </span>
-                          </span>
-                        )}
-                      </div>
-                      {lens.useLens && (lens.cautionTickPct !== null || lens.capTickPct !== null) && (
-                        <div
-                          data-testid="gap-policy-ticks"
-                          className="flex flex-wrap justify-end gap-x-4 gap-y-1 type-caption"
-                        >
-                          {lens.capTickPct !== null && (
-                            <span className="inline-flex items-center gap-1.5 text-garnet-ink">
-                              <span aria-hidden="true" className="h-3 border-s border-dashed border-current" />
-                              {effectiveCapLabel}
-                            </span>
-                          )}
-                          {lens.cautionTickPct !== null && (
-                            <span className="inline-flex items-center gap-1.5 text-saffron-ink">
-                              <span aria-hidden="true" className="h-3 border-s border-dashed border-current" />
-                              {t("review.gapPolicyCaution")}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      {jointUnavailable && (
-                        <p className="type-caption text-ink-2" data-testid="joint-unavailable-note">
-                          {t("review.jointUnavailableNote")}
-                        </p>
-                      )}
-                    </div>
-
-                    <DimensionLine
-                      startPct={lens.exitPct ?? 0}
-                      endPct={lens.markPct}
-                      label={
-                        activeGapBase && activeGapBps !== null
-                          ? `${t("review.inefficiencyGap")} (${activeBasisLabel}): ${formatDecimalString(activeGapBase, { locale, signed: true })} ${ccy} (${formatBps(activeGapBps, locale, { decimals: 0 })})`
-                          : `${t("review.inefficiencyGap")}: ${t("fin.exitUnavailable")}`
-                      }
-                    />
-                  </div>
-
-                  {/* Proceeds Bridge: signed floating waterfall on hairline rows, always closing to active exit */}
-                  <section aria-labelledby="review-bridge" className="space-y-3">
-                    <div className="flex items-baseline justify-between gap-2">
-                      <h3 id="review-bridge" className="type-body-medium text-ink">
-                        {t("review.proceedsBridge")}
-                      </h3>
-                      <span className="type-caption text-ink-3">
-                        {ccy} · {activeBasisLabel} · {t("review.localRevm")}
-                      </span>
-                    </div>
-                    <HairlineWaterfall
-                      testId="proceeds-bridge"
-                      openLabel={t("review.bridge.gross")}
-                      openValue={
-                        <Amount
-                          value={review.onchainMarkBase}
-                          denom={ccy}
-                          outcome={review.markOutcome}
-                          className="type-body-sm font-medium"
-                        />
-                      }
-                      steps={waterfallSteps}
-                      closeLabel={`${t("review.bridge.net")} (${activeBasisLabel})`}
-                      closeValue={
-                        <Amount
-                          value={activeRealizableBase}
-                          denom={ccy}
-                          outcome={review.unwindOutcome}
-                          data-testid="bridge-close-amount"
-                          className="type-body-medium"
-                        />
-                      }
-                    />
-                  </section>
-                </div>
-              ) : (
-                <div
-                  id="review-evidence-sankey"
-                  className="viz-stage viz-series-stage viz-flow-scroll"
-                  role="tabpanel"
-                  aria-label={t("review.tab.sankey")}
-                  tabIndex={0}
-                  data-testid="dual-band-sankey"
-                >
-                  <svg
-                    viewBox="0 0 760 264"
-                    className="w-full h-auto block"
-                    role="group"
-                    aria-label={t("review.sankey.aria")}
-                  >
-                    <SvgPatternsDefs idPrefix="sk" />
-                    <text x="24" y="24" fill="var(--ink-2)" fontSize="14" fontWeight="500">
-                      {t("review.sankey.inbound")}
-                    </text>
-                    <text x="292" y="24" fill="var(--ink-2)" fontSize="14" fontWeight="500">
-                      {t("review.sankey.routing")}
-                    </text>
-                    <text x="556" y="24" fill="var(--ink-2)" fontSize="14" fontWeight="500">
-                      {t("review.sankey.outputs")}
-                    </text>
-                    {(() => {
-                      const colX = { 0: 24, 1: 290, 2: 556 } as const;
-                      const nodeRects = new Map<string, { x: number; y: number; w: number; h: number }>();
-                      const byCol: Record<0 | 1 | 2, (typeof activeSankeyNodes)[number][]> = {
-                        0: [],
-                        1: [],
-                        2: [],
-                      };
-                      for (const n of activeSankeyNodes) byCol[n.column].push(n);
-                      ([0, 1, 2] as const).forEach((col) => {
-                        let cursorY = 44;
-                        byCol[col].forEach((n) => {
-                          const h =
-                            n.kind === "leakage"
-                              ? 62
-                              : Math.max(66, Math.min(92, (n.markValue / Math.max(markNum, 1)) * 100));
-                          nodeRects.set(n.id, { x: colX[col], y: cursorY, w: 184, h });
-                          cursorY += h + 18;
-                        });
-                      });
-                      const nodeLabel = (id: string, fallback: string): string =>
-                        id === "sk-route"
-                          ? `${review.gasBreakdown.chain} · ${t("review.localRevm")}`
-                          : id === "sk-leak"
-                            ? t("review.sankey.friction")
-                            : fallback;
-                      return (
-                        <>
-                          {activeSankeyLinks.map((link) => {
-                            const src = nodeRects.get(link.source);
-                            const dst = nodeRects.get(link.target);
-                            if (!src || !dst) return null;
-                            const x1 = src.x + src.w;
-                            const y1 = src.y + src.h / 2;
-                            const x2 = dst.x;
-                            const y2 = dst.y + dst.h / 2;
-                            const midX = (x1 + x2) / 2;
-                            const isDimmed =
-                              highlightedSankeyNode !== null &&
-                              highlightedSankeyNode !== link.source &&
-                              highlightedSankeyNode !== link.target;
-                            const outerStrokeW = Math.max(
-                              8,
-                              Math.min(24, (link.markValue / Math.max(markNum, 1)) * 24),
-                            );
-                            const innerStrokeW = Math.max(
-                              4,
-                              outerStrokeW * (link.exitValue / Math.max(link.markValue, 1)),
-                            );
-                            const d = `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
-                            return (
-                              <g key={link.id} opacity={isDimmed ? 0.25 : 1} className="transition-opacity transition-quick">
-                                <path d={d} fill="none" stroke={link.isLeakage ? "var(--ember-wash)" : "var(--well)"} strokeWidth={outerStrokeW} />
-                                <path
-                                  d={d}
-                                  fill="none"
-                                  stroke={link.isLeakage ? "var(--ember-mark)" : "var(--lagoon-mark)"}
-                                  strokeWidth={innerStrokeW}
-                                  strokeDasharray={link.isLeakage ? "6 4" : undefined}
-                                />
-                              </g>
-                            );
-                          })}
-                          {activeSankeyNodes.map((n) => {
-                            const r = nodeRects.get(n.id);
-                            if (!r) return null;
-                            const midY = r.y + r.h / 2;
-                            const isLeakage = n.kind === "leakage";
-                            const isOutput = n.kind === "output";
-                            const textOffsetX = isOutput ? 18 : 14;
-                            return (
-                              <g
-                                key={n.id}
-                                onMouseEnter={() => setHoveredSankeyNode(n.id)}
-                                onMouseLeave={() => setHoveredSankeyNode(null)}
-                                onFocus={() => setFocusedSankeyNode(n.id)}
-                                onBlur={() => setFocusedSankeyNode(null)}
-                                className="viz-flow-node"
-                                role="img"
-                                aria-label={`${nodeLabel(n.id, n.label)} · ${formatDecimalString(preciseStr(n.exitValue), { locale })} ${ccy}`}
-                                tabIndex={0}
-                              >
-                                <title>{nodeLabel(n.id, n.label)}</title>
-                                <rect
-                                  x={r.x}
-                                  y={r.y}
-                                  width={r.w}
-                                  height={r.h}
-                                  rx="10"
-                                  fill={isLeakage ? "var(--ember-wash)" : "var(--sheet)"}
-                                  stroke={
-                                    isLeakage
-                                      ? "var(--ember-ink)"
-                                      : highlightedSankeyNode === n.id
-                                        ? "var(--glacier)"
-                                        : isOutput
-                                          ? "var(--lagoon-ink)"
-                                          : "var(--line-control)"
-                                  }
-                                  strokeWidth="1.25"
-                                />
-                                {/* Clean accent strips keep hatched/color cues strictly separate from text interiors */}
-                                {isLeakage && (
-                                  <rect
-                                    x={r.x + 1}
-                                    y={r.y + 1}
-                                    width={r.w - 2}
-                                    height={6}
-                                    rx="4"
-                                    fill="url(#sk-costs)"
-                                  />
-                                )}
-                                {isOutput && (
-                                  <rect
-                                    x={r.x + 2}
-                                    y={r.y + 8}
-                                    width={4}
-                                    height={r.h - 16}
-                                    rx="2"
-                                    fill="var(--lagoon-mark)"
-                                  />
-                                )}
-                                <text
-                                  x={r.x + textOffsetX}
-                                  y={isLeakage ? midY - 1 : midY - 4}
-                                  fill="var(--ink)"
-                                  fontSize="13"
-                                  fontWeight="500"
-                                >
-                                  {nodeLabel(n.id, n.label).slice(0, 22)}
-                                </text>
-                                <text
-                                  x={r.x + textOffsetX}
-                                  y={isLeakage ? midY + 18 : midY + 16}
-                                  fill={isLeakage ? "var(--ember-ink)" : "var(--ink-2)"}
-                                  fontSize="13"
-                                  fontWeight={isLeakage ? "500" : "400"}
-                                >
-                                  {formatDecimalString(preciseStr(n.exitValue), { locale })} {ccy}
-                                </text>
-                              </g>
-                            );
-                          })}
-                        </>
-                      );
-                    })()}
-                  </svg>
-                </div>
-              )}
-            </EditorialSheet>
-            <MuseumLabel
-              finding={
-                comparatorTab === "sankey"
-                  ? t("review.sankeyCaptionLead")
-                  : `${t("review.firnCaptionLead")} (${activeBasisLabel}${activeGapBase && activeGapBps !== null ? ` · ${formatDecimalString(activeGapBase, { locale, signed: true })} ${ccy} / ${formatBps(activeGapBps, locale, { decimals: 0 })}` : ""})`
-              }
-              detail={comparatorTab === "sankey" ? t("review.sankeyCaptionBody") : t("review.firnCaptionBody")}
-            />
-          </figure>
-
-          {/* Net asset flows */}
-          <EditorialSheet as="section" aria-labelledby="review-zone1" className="space-y-3">
-            <h2 id="review-zone1" className="type-title text-ink review-anchor" tabIndex={-1}>
-              {t("review.zone1")}
-            </h2>
-            <div tabIndex={0} role="region" aria-label={t("review.zone1")} className="overflow-x-auto">
-              <table className="w-full border-collapse text-start">
-                <thead>
-                  <tr className="border-b border-rule">
-                    <th className="py-2.5 pe-3 type-th text-start">{t("review.colDirection")}</th>
-                    <th className="py-2.5 pe-3 type-th text-start">{t("review.colChain")}</th>
-                    <th className="py-2.5 pe-3 type-th text-start">{t("review.colAsset")}</th>
-                    <th className="py-2.5 pe-3 type-th text-end">{t("review.colQty")}</th>
-                    <th className="py-2.5 pe-3 type-th text-end">{t("review.accountingMark")}</th>
-                    <th className="py-2.5 type-th text-end">{t("review.realizableExit")}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-rule">
-                  {review.flows.map((row) => (
-                    <tr key={row.id} className="hover:bg-well/60 transition-colors transition-quick">
-                      <td className="py-3 pe-3">
-                        <StatusBadge
-                          state={row.direction === "out" ? "queued" : "succeeded"}
-                          label={row.direction === "out" ? t("review.flowOut") : t("review.flowIn")}
-                          tone={row.direction === "out" ? "neutral" : "lagoon"}
-                        />
-                      </td>
-                      <td className="py-3 pe-3 type-body-sm text-ink-2 whitespace-nowrap">{row.chain}</td>
-                      <td className="py-3 pe-3 type-body-sm font-medium text-ink">{row.asset}</td>
-                      <td className="py-3 pe-3 text-end type-body-sm text-ink whitespace-nowrap" data-ui-number="true">
-                        <bdi dir="ltr">{row.formattedQty}</bdi>
-                      </td>
-                      <td className="py-3 pe-3 text-end whitespace-nowrap">
-                        <Amount
-                          value={row.markBase}
-                          denom={ccy}
-                          signed={row.direction === "out"}
-                          outcome={row.markOutcome}
-                          className="type-body-sm"
-                        />
-                      </td>
-                      <td className="py-3 text-end whitespace-nowrap">
-                        <Amount
-                          value={row.exitBase}
-                          denom={ccy}
-                          signed={row.direction === "out"}
-                          outcome={row.unwindOutcome}
-                          className="type-body-sm"
-                        />
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </EditorialSheet>
-
-          {/* Safety & invariant guard (post-condition balance guards merged in) + gas */}
-          <div className="grid grid-cols-1 gap-x-10 gap-y-10 md:grid-cols-12">
-            <EditorialSheet as="section" aria-labelledby="review-zone3" className="space-y-2 md:col-span-7">
-              <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <h2 id="review-zone3" className="type-title text-ink review-anchor" tabIndex={-1}>
-                  {t("review.zone3")}
-                </h2>
-                <span className="type-caption text-ink-2" data-ui-number="true" data-testid="guards-summary">
-                  {guardsPassed}/{review.guards.length} {t("review.guardsPassed")}
-                </span>
-              </div>
-              <ul className="divide-y divide-rule">
-                {review.guards.map((g) => (
-                  <li key={g.id} className="py-3">
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      <StatusGlyph
-                        state={g.status === "critical" ? "critical" : g.status === "warning" ? "caution" : "succeeded"}
-                        className="mt-0.5"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="type-body-sm font-medium text-ink">{guardTitle(g)}</div>
-                        <p className="type-caption text-ink-2">{guardDetail(g)}</p>
-                      </div>
-                    </div>
-                    {g.id === "g-postcond" && review.postConditionPins.length > 0 && (
-                      <ul className="mt-2 ms-7 divide-y divide-rule border-t border-rule">
-                        {review.postConditionPins.map((pin) => (
-                          <li
-                            key={`${pin.index}-${pin.guardAddress}`}
-                            className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 py-2"
-                          >
-                            <span className="type-caption text-ink-2" data-ui-number="true">
-                              {t("review.guard.pinLabel")} {pin.index} · {formatInteger(pin.minOutChecks, locale)}{" "}
-                              {t("review.guard.minOut")} · {formatInteger(pin.codehashPins, locale)}{" "}
-                              {t("review.guard.codehash")}
-                            </span>
-                            <AddressChip address={pin.guardAddress} />
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </li>
-                ))}
-              </ul>
-              <Link
-                href="/rails"
-                className="inline-flex min-h-6 items-center gap-1 rounded-md px-1 py-0.5 type-caption font-medium text-glacier hover:underline max-lg:min-h-11"
-              >
-                {t("nav.railMap")} →
-              </Link>
-            </EditorialSheet>
-
-            <EditorialSheet as="section" aria-labelledby="review-zone5" className="space-y-2 md:col-span-5">
-              <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <h2 id="review-zone5" className="type-title text-ink">
-                  {t("review.zone5")}
-                </h2>
-                <span className="type-caption text-ink-3">
-                  {review.gasBreakdown.label === "simulated" ? t("review.gas.simulated") : t("review.gas.predicted")}
-                </span>
-              </div>
-              <HairlineRows
-                rows={[
-                  {
-                    id: "used",
-                    term: t("review.gas.usedLimit"),
-                    detail: (
-                      <span data-ui-number="true">
-                        {formatInteger(review.gasBreakdown.txGasUsed, locale)} /{" "}
-                        {formatInteger(review.gasBreakdown.gasLimit, locale)}
-                      </span>
-                    ),
-                  },
-                  {
-                    id: "exec",
-                    term: t("review.gas.execution"),
-                    detail: <Amount value={review.gasBreakdown.executionFeeBase} denom={ccy} className="type-body-sm" />,
-                  },
-                  {
-                    id: "l1",
-                    term: t("review.gas.l1"),
-                    detail: <Amount value={review.gasBreakdown.l1DataFeeBase} denom={ccy} className="type-body-sm" />,
-                  },
-                  {
-                    id: "op",
-                    term: t("review.gas.operator"),
-                    detail: <Amount value={review.gasBreakdown.operatorFeeBase} denom={ccy} className="type-body-sm" />,
-                  },
-                  {
-                    id: "blob",
-                    term: t("review.gas.blob"),
-                    detail: <Amount value={review.gasBreakdown.blobFeeBase} denom={ccy} className="type-body-sm" />,
-                  },
-                  {
-                    id: "total",
-                    term: <span className="font-medium text-ink">{t("review.gas.total")}</span>,
-                    detail: <Amount value={review.gasBreakdown.totalFeeBase} denom={ccy} className="type-body-medium" />,
-                  },
-                ]}
-              />
-            </EditorialSheet>
-          </div>
+          <ReviewGuardsAndGasSection
+            guards={review.guards}
+            guardsPassed={guardsPassed}
+            postConditionPins={review.postConditionPins}
+            gasBreakdown={review.gasBreakdown}
+            ccy={ccy}
+          />
         </div>
       </div>
 
@@ -2773,20 +1757,15 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
             <div className="min-w-0 space-y-0.5">
               <div className="flex items-center gap-2 type-caption text-ink-2">
                 <span className="type-hash text-ink">{truncateAddress(review.planId, 4, 4)}</span>
-                {ttlVisible && remainingSecs !== null && (
+                {ttlVisible && (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span
-                      className={
-                        isExpired
-                          ? "text-garnet-ink font-medium"
-                          : isExpiringSoon
-                            ? "text-saffron-ink font-medium tabular-nums"
-                            : "tabular-nums"
-                      }
-                    >
-                      {countdownText}
-                    </span>
+                    <ReviewMobileExpiryCue
+                      clockStore={clockStore}
+                      expiresAt={expiresAt}
+                      totalTtlSecs={totalTtlSecs}
+                      forceExpired={isExpired}
+                    />
                   </>
                 )}
               </div>

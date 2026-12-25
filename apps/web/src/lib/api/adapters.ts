@@ -124,14 +124,36 @@ function normalizeOutcome(raw: unknown): ValuationOutcomeKind {
   return "valued";
 }
 
-function formatTokenQtyFromRaw(raw: string, decimals: number, fixedFractionDigits?: number): string {
+const MAX_QTY_FORMATTER_CACHE = 64;
+const QTY_FORMATTER_CACHE = new Map<number, Intl.NumberFormat>();
+
+function getCachedQtyFormatter(
+  minimumFractionDigits: number,
+  maximumFractionDigits: number,
+): Intl.NumberFormat {
+  const key = (minimumFractionDigits << 8) | maximumFractionDigits;
+  let formatter = QTY_FORMATTER_CACHE.get(key);
+  if (formatter === undefined) {
+    if (QTY_FORMATTER_CACHE.size >= MAX_QTY_FORMATTER_CACHE) {
+      const oldestKey = QTY_FORMATTER_CACHE.keys().next().value;
+      if (oldestKey !== undefined) QTY_FORMATTER_CACHE.delete(oldestKey);
+    }
+    formatter = new Intl.NumberFormat("en-US", {
+      minimumFractionDigits,
+      maximumFractionDigits,
+    });
+    QTY_FORMATTER_CACHE.set(key, formatter);
+  }
+  return formatter;
+}
+
+export function formatTokenQtyFromRaw(raw: string, decimals: number, fixedFractionDigits?: number): string {
   const dec = scaleRawToDecimalString(raw, decimals);
   if (dec.startsWith("0.0000")) return dec;
+  const minFrac = fixedFractionDigits ?? (Number(dec) < 10 ? 4 : 2);
+  const maxFrac = fixedFractionDigits ?? 4;
   // Intl accepts decimal strings losslessly, even beyond MAX_SAFE_INTEGER.
-  return new Intl.NumberFormat("en-US", {
-    minimumFractionDigits: fixedFractionDigits ?? (Number(dec) < 10 ? 4 : 2),
-    maximumFractionDigits: fixedFractionDigits ?? 4,
-  }).format(dec as unknown as number);
+  return getCachedQtyFormatter(minFrac, maxFrac).format(dec as unknown as number);
 }
 
 /** Lot Ledger quantities share ONE fixed precision down the column (`11.6000`, `7.1200`). */
