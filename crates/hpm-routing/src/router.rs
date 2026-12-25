@@ -43,9 +43,10 @@ use crate::replay::{
     tie_first_index, widen,
 };
 use crate::subgraph::{
-    CandidatePath, CandidateSubgraph, DirectScreenContext, MAX_CANDIDATE_PATHS, RoutingScratchpad,
-    Stage1PrefixCache, TradeSubgraphRequest, extract_candidate_subgraph_for_trade_with_cache,
-    extract_hydration_subgraph, filter_eligible_pools_for_request, retain_executable_venues,
+    CandidatePath, CandidateSubgraph, CurveBasePoolIndex, DirectScreenContext, MAX_CANDIDATE_PATHS,
+    RoutingScratchpad, Stage1PrefixCache, TradeSubgraphRequest,
+    extract_candidate_subgraph_for_trade_with_cache, extract_hydration_subgraph,
+    filter_eligible_pools_for_request, retain_executable_venues,
 };
 use crate::types::{
     ConvexBackendUsed, FinalistLimit, NettingMode, PortfolioFinalist, RevmVerificationState,
@@ -733,31 +734,20 @@ fn build_prefix_overlay<'a>(
 
 fn collect_prefix_mutated_pools(
     snapshot: &PoolSnapshot,
+    curve_base_index: &CurveBasePoolIndex,
     prior_lists: &[PrefixStepList<'_>],
 ) -> SmallVec<[PoolId; 64]> {
     let mut mutated: SmallVec<[PoolId; 64]> = SmallVec::new();
-    let mut push_unique = |pid: PoolId| {
-        if !mutated.contains(&pid) {
-            mutated.push(pid);
-        }
-    };
     for priors in prior_lists {
         for &(_, prior) in priors {
             for leg in &prior.legs {
-                push_unique(leg.pool_id);
-                if let Some(loc) = snapshot.csr.locator(leg.pool_id)
-                    && loc.protocol_tag == PoolKindTag::CurveNg
-                    && let Ok(row) = usize::try_from(loc.row_index)
-                    && let Some(base_pool) = snapshot
-                        .curve_ng
-                        .base_pool_id_at(row)
-                        .filter(|&bp| bp != leg.pool_id)
-                {
-                    push_unique(base_pool);
+                if !mutated.contains(&leg.pool_id) {
+                    mutated.push(leg.pool_id);
                 }
             }
         }
     }
+    curve_base_index.expand_mutated(snapshot, &mut mutated);
     mutated
 }
 
@@ -924,6 +914,7 @@ fn search_portfolio(
             None
         };
     let mut workers: Vec<Option<PortfolioWorker>> = Vec::new();
+    let curve_base_index = CurveBasePoolIndex::build(snapshot);
 
     for trade in trades {
         let mut next = Vec::new();
@@ -935,7 +926,8 @@ fn search_portfolio(
                 .iter()
                 .map(|prefix| search.route_steps(prefix).collect())
                 .collect();
-            let mutated_union = collect_prefix_mutated_pools(snapshot, &prior_lists);
+            let mutated_union =
+                collect_prefix_mutated_pools(snapshot, &curve_base_index, &prior_lists);
             let mut base_pricer = ResolvedGasPricer::new(ctx.pricing_snapshot);
             let screen = DirectScreenContext {
                 amount_in: trade.amount_in,
@@ -952,6 +944,7 @@ fn search_portfolio(
                     screen: Some(screen),
                 },
                 &mutated_union,
+                Some(&curve_base_index),
                 Some(&mut base_pricer),
                 scratch,
             )
@@ -4262,24 +4255,25 @@ mod tests {
                 telemetry: SolverTelemetry::default(),
             })
         };
+        let base_index = CurveBasePoolIndex::build(&orig);
         let t0 = make_trade_for(PoolId(0));
         let mut p0: PrefixStepList<'_> = SmallVec::new();
         p0.push((0, &t0));
-        let mutated0 = collect_prefix_mutated_pools(&orig, &[p0]);
+        let mutated0 = collect_prefix_mutated_pools(&orig, &base_index, &[p0]);
         assert_eq!(
             mutated0.as_slice(),
-            &[PoolId(0), PoolId(1)],
-            "collecting PoolId(0) must include pool 0 and immediate base pool 1 without overflowing"
+            &[PoolId(0), PoolId(1), PoolId(2)],
+            "collecting PoolId(0) must close over base and dependent metapools without cycling"
         );
 
         let t2 = make_trade_for(PoolId(2));
         let mut p2: PrefixStepList<'_> = SmallVec::new();
         p2.push((0, &t2));
-        let mutated2 = collect_prefix_mutated_pools(&orig, &[p2]);
+        let mutated2 = collect_prefix_mutated_pools(&orig, &base_index, &[p2]);
         assert_eq!(
             mutated2.as_slice(),
-            &[PoolId(2), PoolId(0)],
-            "mutated pool collection must bound CurveNg traversal to selected row + immediate base only"
+            &[PoolId(2), PoolId(0), PoolId(1)],
+            "collecting PoolId(2) must close over cyclic CurveNg links cleanly without overflowing"
         );
     }
 
@@ -5301,6 +5295,337 @@ mod tests {
                 "trade {idx} gas"
             );
             assert_eq!(opt_trade.legs, ref_trade.legs, "trade {idx} legs");
+        }
+        assert_eq!(opt_res.finalists.len(), ref_prefixes.len());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end portfolio beam search regression test where Trade 1 mutates a Curve base pool and Trade 2 routes through a linked Curve metapool"
+    )]
+    fn beam_search_invalidates_linked_curve_metapool_cache_when_trade1_mutates_base_pool() {
+        use hpm_pool_state::{CurveStableFlavor, NO_LINKED_POOL, RangeU32};
+        use hpm_protocols::math::{apply_pool_swap, fixed::WAD};
+
+        let make_addr = |id: u32| -> Address {
+            let mut b = [0u8; 20];
+            b[0] = 0xBB;
+            b[16..20].copy_from_slice(&id.to_le_bytes());
+            Address::new(b)
+        };
+        let wad = 1_000_000_000_000_000_000u128;
+        // Tokens ordered so `flow_only_residuals` strictly executes Trade 1 (0 -> 1) BEFORE
+        // Trade 2 (2 -> 0):
+        //   0 = base_a, 1 = base_b, 2 = meta_coin, 3 = Native ETH (gas pricing)
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(make_addr(1)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: wad,
+            },
+            TokenMeta {
+                address: AddressBytes::from(make_addr(2)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: wad,
+            },
+            TokenMeta {
+                address: AddressBytes::from(make_addr(3)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: wad,
+            },
+            TokenMeta {
+                address: AddressBytes::from(Address::ZERO),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::Native,
+                base_price_hint_e18: 3_000 * wad,
+            },
+        ];
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+
+        // Pool 0: Curve base pool (base_a=0, base_b=1)
+        // Pool 1: Alt UniV2 (base_a=0, base_b=1) so Trade 1 produces >= 2 beam prefixes!
+        // Pool 2: Linked Curve metapool (meta_coin=2, base_a=0, base_b=1, base_pool_id = 0)
+        // Pools 3..18: 16 competing direct UniV2s (meta_coin=2, base_a=0) deeper than Pool 2!
+        let mut pairs: Vec<Vec<TokenId>> = vec![
+            vec![TokenId(0), TokenId(1)],
+            vec![TokenId(0), TokenId(1)],
+            vec![TokenId(2), TokenId(0), TokenId(1)],
+        ];
+        let mut locators = vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::CurveNg,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::CurveNg,
+                flags,
+                row_index: 1,
+            },
+        ];
+        for (v2_row, idx) in (1u32..).zip(0u32..16u32) {
+            let _ = idx;
+            pairs.push(vec![TokenId(2), TokenId(0)]);
+            locators.push(PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: v2_row,
+            });
+        }
+        let slices: Vec<&[TokenId]> = pairs.iter().map(Vec::as_slice).collect();
+        let num_pools = u32::try_from(pairs.len()).unwrap();
+        let csr = PoolGraphCsr::build(4, &slices, locators).unwrap();
+        let mut bitmaps = PoolBitmaps::from_csr(&csr);
+        bitmaps.liquid_tier_pools.insert_range(0..num_pools);
+        bitmaps.touching_hubs.insert_range(0..num_pools);
+
+        let block_ref = BlockRef {
+            chain: Chain::Base,
+            number: 63_500_000,
+            hash: B256::repeat_byte(0x72),
+            parent_hash: B256::repeat_byte(0x71),
+            state_root: B256::repeat_byte(0x70),
+            timestamp: 1_795_100_000,
+        };
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader::from_block_ref(block_ref),
+            tokens,
+            csr,
+            bitmaps,
+        );
+
+        let depth = U256::from(1_000_000u64) * WAD;
+        // Row 0: Curve base pool (PoolId(0), base_a=0 / base_b=1) initially skewed light-base_a /
+        // heavy-base_b so metapool PoolId(2)'s meta_coin->base_a rate starts WORSE than all 16
+        // UniV2s (pruned from both Top-16 depth and Top-12 rate on the base snapshot!). Trade 1
+        // sells base_a->base_b into PoolId(0), replenishing base_a and flipping PoolId(2) to the
+        // #1 best rate for Trade 2!
+        snap.curve_ng.pool_ids.push(PoolId(0));
+        snap.curve_ng
+            .addresses
+            .push(AddressBytes::from(make_addr(20_000)));
+        snap.curve_ng.coin_range.push(RangeU32 { start: 0, len: 2 });
+        snap.curve_ng
+            .balances
+            .push(U256Bytes::from(U256::from(150_000u64) * WAD));
+        snap.curve_ng
+            .balances
+            .push(U256Bytes::from(U256::from(1_850_000u64) * WAD));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(WAD));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(WAD));
+        snap.curve_ng.initial_a.push(10_000);
+        snap.curve_ng.future_a.push(10_000);
+        snap.curve_ng.initial_a_time.push(0);
+        snap.curve_ng.future_a_time.push(0);
+        snap.curve_ng.fee.push(4_000_000);
+        snap.curve_ng.offpeg_fee_multiplier.push(0);
+        snap.curve_ng.admin_fee.push(0);
+        snap.curve_ng.flavor.push(CurveStableFlavor::StableNg);
+        snap.curve_ng.a_precision.push(100);
+        snap.curve_ng
+            .base_virtual_price
+            .push(U256Bytes::from(U256::ZERO));
+        snap.curve_ng.base_pool_id.push(NO_LINKED_POOL);
+        snap.curve_ng
+            .lp_total_supply
+            .push(U256Bytes::from(depth + depth));
+
+        // Row 1: Curve metapool (PoolId(2)) linked to base pool 0 (depth smaller than all 16 UniV2s!)
+        let meta_depth = U256::from(500_000u64) * WAD;
+        snap.curve_ng.pool_ids.push(PoolId(2));
+        snap.curve_ng
+            .addresses
+            .push(AddressBytes::from(make_addr(20_002)));
+        snap.curve_ng.coin_range.push(RangeU32 { start: 2, len: 2 });
+        snap.curve_ng.balances.push(U256Bytes::from(meta_depth));
+        snap.curve_ng.balances.push(U256Bytes::from(meta_depth));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(WAD));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(WAD));
+        snap.curve_ng.initial_a.push(10_000);
+        snap.curve_ng.future_a.push(10_000);
+        snap.curve_ng.initial_a_time.push(0);
+        snap.curve_ng.future_a_time.push(0);
+        snap.curve_ng.fee.push(4_000_000);
+        snap.curve_ng.offpeg_fee_multiplier.push(0);
+        snap.curve_ng.admin_fee.push(0);
+        snap.curve_ng.flavor.push(CurveStableFlavor::MetaPool);
+        snap.curve_ng.a_precision.push(100);
+        snap.curve_ng.base_virtual_price.push(U256Bytes::from(WAD));
+        snap.curve_ng.base_pool_id.push(0);
+        snap.curve_ng
+            .lp_total_supply
+            .push(U256Bytes::from(U256::ZERO));
+
+        // Pool 1: Alt UniV2 (base_a -> base_b) so Trade 1 produces >= 2 beam prefixes
+        snap.uni_v2.pool_ids.push(PoolId(1));
+        snap.uni_v2
+            .addresses
+            .push(AddressBytes::from(make_addr(20_001)));
+        snap.uni_v2.reserve0.push(1_000_000 * wad);
+        snap.uni_v2.reserve1.push(1_000_000 * wad);
+        snap.uni_v2.fee_bps.push(30);
+        snap.uni_v2.gas_overhead.push(95_000);
+
+        // Pools 3..18: 16 competing UniV2s (meta_coin -> base_a) with deeper reserves than PoolId(2)
+        // and ~0.95 rate (better than PoolId(2) before Trade 1, worse than PoolId(2) after Trade 1!)
+        for idx in 0u32..16u32 {
+            let pid = PoolId(3 + idx);
+            let r0 = (2_000_000 + u128::from(idx) * 100_000) * wad;
+            let r1 = (1_900_000 + u128::from(idx) * 95_000) * wad;
+            snap.uni_v2.pool_ids.push(pid);
+            snap.uni_v2
+                .addresses
+                .push(AddressBytes::from(make_addr(20_000 + pid.0)));
+            snap.uni_v2.reserve0.push(r0);
+            snap.uni_v2.reserve1.push(r1);
+            snap.uni_v2.fee_bps.push(30);
+            snap.uni_v2.gas_overhead.push(95_000);
+        }
+
+        let base_a = AssetId::erc20(Chain::Base, make_addr(1));
+        let base_b = AssetId::erc20(Chain::Base, make_addr(2));
+        let meta_coin = AssetId::erc20(Chain::Base, make_addr(3));
+
+        // Trade 1 (0 -> 1): sells base_a -> base_b through base pool 0 (replenishing base_a);
+        // Trade 2 (2 -> 0): routes meta_coin -> base_a competing between metapool 2 and 16 UniV2s!
+        let mut req = RouteRequest::single_swap(
+            block_ref,
+            TokenDemand::simple(base_a, base_b, U256::from(1_200_000 * wad), U256::ZERO),
+            base_a,
+            50_000_000,
+        );
+        req.netting = NettingMode::FlowOnly;
+        req.budget = SolveBudget::DETERMINISTIC;
+        req.demands.push(TokenDemand::simple(
+            meta_coin,
+            base_a,
+            U256::from(100_000 * wad),
+            U256::ZERO,
+        ));
+
+        let mut router = ConvexRouter::new();
+        let opt_res = router.route_v2(&snap, &req).expect("route_v2");
+        assert!(
+            opt_res.finalists.len() >= 2,
+            "Trade 1 must produce >= 2 beam prefixes so Stage1PrefixCache runs on Trade 2"
+        );
+
+        // Compare against explicit cloned-PoolSnapshot + uncached Stage-1 reference beam search.
+        let residuals = flow_only_residuals(&snap, &req.demands).expect("residuals");
+        let eligible = filter_eligible_pools_for_request(
+            &snap,
+            req.exclude_protocols,
+            req.exclude_protocol_ids,
+            req.filter_flags,
+            req.allowed_pools.as_ref(),
+        );
+        let clock = SolveClock::default();
+        let gate = BudgetGate::new(req.budget, &clock);
+        let ctx = SolveCtx {
+            gate: &gate,
+            chain: Chain::Base,
+            request: &req,
+            eligible: &eligible,
+            pricing_snapshot: &snap,
+            policy: router.policy,
+        };
+        let progress = Progress {
+            bitmap_us: 0,
+            cow_pairs: 0,
+            total_start: 0,
+        };
+        let mut ref_scratch = RoutingScratchpad::new();
+        let limit = usize::from(req.top_m_candidates);
+        let mut ref_prefixes: Vec<(PoolSnapshot, Vec<Arc<RoutedTrade>>, usize, usize)> =
+            vec![(snap.clone(), Vec::new(), 0, 0)];
+        for trade in &residuals.trades {
+            let mut next = Vec::new();
+            for (prefix_snap, prior_trades, routed_count, rank_sum) in ref_prefixes {
+                let finalists = route_trade_finalists(
+                    &mut ref_scratch,
+                    &ctx,
+                    SnapshotView::base(&prefix_snap),
+                    trade,
+                    progress,
+                    PortfolioFloors::Reference,
+                    None,
+                )
+                .expect("ref finalists");
+                for (rank, routed) in finalists.into_iter().enumerate() {
+                    let mut child_snap = prefix_snap.clone();
+                    for leg in &routed.legs {
+                        let tin_addr = match leg.token_in.kind {
+                            hpm_domain::AssetKind::Native => Address::ZERO,
+                            hpm_domain::AssetKind::Erc20(a) => a,
+                        };
+                        let tout_addr = match leg.token_out.kind {
+                            hpm_domain::AssetKind::Native => Address::ZERO,
+                            hpm_domain::AssetKind::Erc20(a) => a,
+                        };
+                        let tin = child_snap.token_id(tin_addr).expect("tin");
+                        let tout = child_snap.token_id(tout_addr).expect("tout");
+                        let q =
+                            apply_pool_swap(&mut child_snap, leg.pool_id, tin, tout, leg.amount_in)
+                                .expect("ref apply");
+                        assert_eq!(q.amount_out, leg.expected_amount_out);
+                    }
+                    let mut trades = prior_trades.clone();
+                    trades.push(Arc::new(routed));
+                    next.push((child_snap, trades, routed_count + 1, rank_sum + rank));
+                }
+            }
+            next.sort_by_key(|(_, _, rc, rs)| (core::cmp::Reverse(*rc), *rs));
+            next.truncate(limit);
+            ref_prefixes = next;
+        }
+
+        let ref_best = &ref_prefixes.first().expect("winning ref prefix").1;
+        assert_eq!(opt_res.trades.len(), ref_best.len());
+        for (idx, (opt_outcome, ref_trade)) in
+            opt_res.trades.iter().zip(ref_best.iter()).enumerate()
+        {
+            let TradeOutcome::Routed(opt_trade) = opt_outcome else {
+                assert!(
+                    matches!(opt_outcome, TradeOutcome::Routed(_)),
+                    "trade {idx} must be Routed"
+                );
+                continue;
+            };
+            assert_eq!(opt_trade.amount_in, ref_trade.amount_in, "trade {idx} in");
+            assert_eq!(
+                opt_trade.amount_out, ref_trade.amount_out,
+                "trade {idx} out"
+            );
+            assert_eq!(
+                opt_trade.min_amount_out, ref_trade.min_amount_out,
+                "trade {idx} min_out"
+            );
+            assert_eq!(
+                opt_trade.gas_cost_out_token, ref_trade.gas_cost_out_token,
+                "trade {idx} gas"
+            );
+            assert_eq!(opt_trade.legs, ref_trade.legs, "trade {idx} legs");
+        }
+        if let Some(TradeOutcome::Routed(trade2)) = opt_res.trades.get(1) {
+            assert!(
+                trade2.legs.iter().any(|leg| leg.pool_id == PoolId(2)),
+                "Trade 2 must route through linked metapool PoolId(2) after Trade 1 replenishes base PoolId(0): legs={:?}",
+                trade2.legs
+            );
         }
         assert_eq!(opt_res.finalists.len(), ref_prefixes.len());
     }

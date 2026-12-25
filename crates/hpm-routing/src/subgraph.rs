@@ -9,10 +9,11 @@
 use alloy_primitives::{U256, U512};
 use bumpalo::Bump;
 use bumpalo::collections::Vec as BumpVec;
+use hashbrown::HashMap;
 use hpm_domain::{Chain, ProtocolId, ProtocolIdMask, ProtocolVersion, SwapWireAbi};
 use hpm_pool_state::{
-    AddressBytes, ClmmFlavor, ClmmSoA, PoolFlags, PoolId, PoolKindTag, PoolSnapshot,
-    SubgraphFilterFlags, TokenId,
+    AddressBytes, ClmmFlavor, ClmmSoA, NO_LINKED_POOL, PoolFlags, PoolId, PoolKindTag,
+    PoolSnapshot, SubgraphFilterFlags, TokenId,
 };
 use roaring::RoaringBitmap;
 use smallvec::SmallVec;
@@ -477,6 +478,87 @@ struct CachedHop2Entry {
     pools_scanned: u32,
 }
 
+/// Reverse index from Curve base-pool [`PoolId`] to every dependent Curve metapool [`PoolId`].
+///
+/// Zero heap allocations when the snapshot has no linked Curve metapools (`base_pool_id` empty or
+/// all [`NO_LINKED_POOL`]). Used by portfolio beam search and [`Stage1PrefixCache`] so mutating a
+/// Curve base pool also invalidates every metapool whose underlying swaps read that base pool's
+/// balances and LP supply through [`hpm_protocols::math::PoolOverlay`].
+#[derive(Debug, Default)]
+pub(crate) struct CurveBasePoolIndex {
+    base_to_metapools: HashMap<PoolId, SmallVec<[PoolId; 4]>>,
+}
+
+impl CurveBasePoolIndex {
+    /// Builds the reverse `base_pool -> dependent metapools` index once per portfolio solve.
+    #[must_use]
+    pub(crate) fn build(snapshot: &PoolSnapshot) -> Self {
+        let mut base_to_metapools: HashMap<PoolId, SmallVec<[PoolId; 4]>> = HashMap::new();
+        for (row, &raw_base) in snapshot.curve_ng.base_pool_id.iter().enumerate() {
+            if raw_base == NO_LINKED_POOL {
+                continue;
+            }
+            let Some(&meta_pid) = snapshot.curve_ng.pool_ids.get(row) else {
+                continue;
+            };
+            let base_pid = PoolId(raw_base);
+            if meta_pid == base_pid {
+                continue;
+            }
+            let dependents = base_to_metapools.entry(base_pid).or_default();
+            if !dependents.contains(&meta_pid) {
+                dependents.push(meta_pid);
+            }
+        }
+        Self { base_to_metapools }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.base_to_metapools.is_empty()
+    }
+
+    /// Expands `mutated` in-place to its full Curve metapool / base-pool dependency closure:
+    /// - Forward edge: mutating a metapool also mutates its linked `base_pool_id`.
+    /// - Reverse edge: mutating a base pool invalidates every linked metapool (and any sibling
+    ///   metapools sharing the same base pool).
+    ///
+    /// Uses an explicit visited-checked BFS cursor so cyclic `base_pool_id` links terminate in
+    /// bounded steps with zero recursion.
+    pub(crate) fn expand_mutated(
+        &self,
+        snapshot: &PoolSnapshot,
+        mutated: &mut SmallVec<[PoolId; 64]>,
+    ) {
+        if mutated.is_empty() || self.is_empty() {
+            return;
+        }
+        let mut cursor = 0usize;
+        while let Some(&pid) = mutated.get(cursor) {
+            cursor = cursor.saturating_add(1);
+            if let Some(loc) = snapshot.csr.locator(pid)
+                && loc.protocol_tag == PoolKindTag::CurveNg
+                && let Ok(row) = usize::try_from(loc.row_index)
+                && let Some(base_pid) = snapshot
+                    .curve_ng
+                    .base_pool_id_at(row)
+                    .filter(|&bp| bp != pid)
+                && !mutated.contains(&base_pid)
+            {
+                mutated.push(base_pid);
+            }
+            if let Some(dependents) = self.base_to_metapools.get(&pid) {
+                for &meta_pid in dependents {
+                    if !mutated.contains(&meta_pid) {
+                        mutated.push(meta_pid);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Immutable per-trade Stage-1 topology & score cache shared read-only (`Sync`) across all
 /// portfolio beam prefixes at the same trade level.
 ///
@@ -511,6 +593,7 @@ impl Stage1PrefixCache {
         eligible: &RoaringBitmap,
         req: TradeSubgraphRequest,
         mutated_union: &[PoolId],
+        curve_base_index: Option<&CurveBasePoolIndex>,
         mut pricer: Option<&mut ResolvedGasPricer<'_>>,
         scratch: &mut RoutingScratchpad,
     ) -> Option<Self> {
@@ -527,6 +610,36 @@ impl Stage1PrefixCache {
         {
             return None;
         }
+
+        // Defensively close `mutated_union` over Curve base-pool -> metapool dependencies so
+        // callers passing only base-pool mutations never cache stale metapool underlying quotes.
+        let mut expanded_storage: SmallVec<[PoolId; 64]> = SmallVec::new();
+        let mutated_union: &[PoolId] = if let Some(idx) = curve_base_index {
+            if !mutated_union.is_empty() && !idx.is_empty() {
+                expanded_storage.extend_from_slice(mutated_union);
+                idx.expand_mutated(snapshot, &mut expanded_storage);
+                expanded_storage.as_slice()
+            } else {
+                mutated_union
+            }
+        } else if !mutated_union.is_empty()
+            && snapshot
+                .curve_ng
+                .base_pool_id
+                .iter()
+                .any(|&id| id != NO_LINKED_POOL)
+        {
+            let local_idx = CurveBasePoolIndex::build(snapshot);
+            if local_idx.is_empty() {
+                mutated_union
+            } else {
+                expanded_storage.extend_from_slice(mutated_union);
+                local_idx.expand_mutated(snapshot, &mut expanded_storage);
+                expanded_storage.as_slice()
+            }
+        } else {
+            mutated_union
+        };
 
         scratch.reset();
         let view = SnapshotView::base(snapshot);
@@ -4235,6 +4348,7 @@ mod tests {
                     &eligible,
                     req,
                     &mutated_union,
+                    None,
                     Some(&mut pricer_build),
                     &mut scratch_build,
                 )
@@ -4287,6 +4401,268 @@ mod tests {
                     screen.is_some()
                 );
             }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "regression test verifying Stage1PrefixCache invalidates linked Curve metapools when only their base pool mutates"
+    )]
+    fn stage1_prefix_cache_invalidates_linked_curve_metapool_when_base_pool_mutates() {
+        use hpm_pool_state::{CurveStableFlavor, RangeU32, U256Bytes};
+
+        let make_addr = |i: u32| -> AddressBytes {
+            let mut raw = [0u8; 20];
+            raw[0] = 0x62;
+            raw[16..20].copy_from_slice(&i.to_be_bytes());
+            AddressBytes::from(Address::new(raw))
+        };
+        let wad = 1_000_000_000_000_000_000u128;
+        let wad_u256 = U256::from(wad);
+        // Tokens: 0 = FRAX, 1 = USDC, 2 = USDT, 3 = DAI (mid)
+        let tokens: Vec<TokenMeta> = (0..4u32)
+            .map(|i| TokenMeta {
+                address: make_addr(i + 1),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: wad,
+            })
+            .collect();
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+
+        // Pool 0: Curve base pool (USDC=1, USDT=2)
+        // Pool 1: Curve metapool linked to base pool 0 (FRAX=0, USDC=1, USDT=2)
+        // Pool 2: Competing direct UniV2 (FRAX=0, USDT=2)
+        // Pool 3: Feeder UniV2 (DAI=3, FRAX=0) so metapool also appears in (mid -> dst) scan
+        let csr = PoolGraphCsr::build(
+            4,
+            &[
+                &[TokenId(1), TokenId(2)],
+                &[TokenId(0), TokenId(1), TokenId(2)],
+                &[TokenId(0), TokenId(2)],
+                &[TokenId(3), TokenId(0)],
+            ],
+            vec![
+                PoolLocator {
+                    protocol_tag: PoolKindTag::CurveNg,
+                    flags,
+                    row_index: 0,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::CurveNg,
+                    flags,
+                    row_index: 1,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags,
+                    row_index: 0,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags,
+                    row_index: 1,
+                },
+            ],
+        )
+        .unwrap();
+        let mut bitmaps = PoolBitmaps::from_csr(&csr);
+        bitmaps.liquid_tier_pools.insert_range(0..4);
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: 1,
+            hash: B256::repeat_byte(0x71),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_795_000_000,
+        });
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+
+        let depth = U256::from(1_000_000u64) * wad_u256;
+        // Row 0: Curve base pool (PoolId(0))
+        snap.curve_ng.pool_ids.push(PoolId(0));
+        snap.curve_ng.addresses.push(make_addr(10_000));
+        snap.curve_ng.coin_range.push(RangeU32 { start: 0, len: 2 });
+        snap.curve_ng.balances.push(U256Bytes::from(depth));
+        snap.curve_ng.balances.push(U256Bytes::from(depth));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(wad_u256));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(wad_u256));
+        snap.curve_ng.initial_a.push(10_000);
+        snap.curve_ng.future_a.push(10_000);
+        snap.curve_ng.initial_a_time.push(0);
+        snap.curve_ng.future_a_time.push(0);
+        snap.curve_ng.fee.push(4_000_000);
+        snap.curve_ng.offpeg_fee_multiplier.push(0);
+        snap.curve_ng.admin_fee.push(0);
+        snap.curve_ng.flavor.push(CurveStableFlavor::StableNg);
+        snap.curve_ng.a_precision.push(100);
+        snap.curve_ng
+            .base_virtual_price
+            .push(U256Bytes::from(U256::ZERO));
+        snap.curve_ng.base_pool_id.push(NO_LINKED_POOL);
+        snap.curve_ng
+            .lp_total_supply
+            .push(U256Bytes::from(depth + depth));
+
+        // Row 1: Curve metapool (PoolId(1)) linked to PoolId(0)
+        snap.curve_ng.pool_ids.push(PoolId(1));
+        snap.curve_ng.addresses.push(make_addr(10_001));
+        snap.curve_ng.coin_range.push(RangeU32 { start: 2, len: 2 });
+        snap.curve_ng.balances.push(U256Bytes::from(depth));
+        snap.curve_ng.balances.push(U256Bytes::from(depth));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(wad_u256));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(wad_u256));
+        snap.curve_ng.initial_a.push(10_000);
+        snap.curve_ng.future_a.push(10_000);
+        snap.curve_ng.initial_a_time.push(0);
+        snap.curve_ng.future_a_time.push(0);
+        snap.curve_ng.fee.push(4_000_000);
+        snap.curve_ng.offpeg_fee_multiplier.push(0);
+        snap.curve_ng.admin_fee.push(0);
+        snap.curve_ng.flavor.push(CurveStableFlavor::MetaPool);
+        snap.curve_ng.a_precision.push(100);
+        snap.curve_ng
+            .base_virtual_price
+            .push(U256Bytes::from(wad_u256));
+        snap.curve_ng.base_pool_id.push(0);
+        snap.curve_ng
+            .lp_total_supply
+            .push(U256Bytes::from(U256::ZERO));
+
+        // Pool 2 (direct UniV2 FRAX->USDT) & Pool 3 (feeder DAI->FRAX)
+        for &(pid, r0, r1) in &[
+            (PoolId(2), 1_000_000 * wad, 995_000 * wad),
+            (PoolId(3), 1_000_000 * wad, 1_000_000 * wad),
+        ] {
+            snap.uni_v2.pool_ids.push(pid);
+            snap.uni_v2.addresses.push(make_addr(10_000 + pid.0));
+            snap.uni_v2.reserve0.push(r0);
+            snap.uni_v2.reserve1.push(r1);
+            snap.uni_v2.fee_bps.push(30);
+            snap.uni_v2.gas_overhead.push(95_000);
+        }
+
+        // Mutate ONLY the base pool (PoolId(0)) via a large USDC->USDT swap; never touch PoolId(1)!
+        let swap_dx = U256::from(850_000u64) * wad_u256;
+        let mut overlay = hpm_protocols::math::PoolOverlay::for_execution(&snap);
+        let mut mutated_snap = snap.clone();
+        let q_ov = overlay
+            .apply_swap(PoolId(0), TokenId(1), TokenId(2), swap_dx)
+            .unwrap();
+        let q_snap = hpm_protocols::math::apply_pool_swap(
+            &mut mutated_snap,
+            PoolId(0),
+            TokenId(1),
+            TokenId(2),
+            swap_dx,
+        )
+        .unwrap();
+        assert_eq!(q_ov, q_snap);
+        assert!(!overlay.has_override(PoolId(1)));
+
+        // Confirm metapool underlying quote (FRAX -> USDT) actually shifted due to base-pool mutation!
+        let probe_dx = U256::from(50_000u64) * wad_u256;
+        let meta_before = hpm_protocols::math::quote_pool_swap_for_execution(
+            &snap,
+            PoolId(1),
+            TokenId(0),
+            TokenId(2),
+            probe_dx,
+        )
+        .unwrap();
+        let meta_after = hpm_protocols::math::quote_pool_swap_for_execution(
+            &mutated_snap,
+            PoolId(1),
+            TokenId(0),
+            TokenId(2),
+            probe_dx,
+        )
+        .unwrap();
+        assert_ne!(
+            meta_before.amount_out, meta_after.amount_out,
+            "mutating base pool must change linked metapool underlying quote"
+        );
+
+        let eligible = filter_eligible_pools(
+            &snap,
+            ProtocolMask::NONE,
+            SubgraphFilterFlags::DEFAULT_ROUTING,
+            None,
+        );
+        let gas = GasContext::new(
+            0,
+            None,
+            hpm_domain::AssetId::erc20(Chain::Base, make_addr(3).to_address()),
+            TokenId(2),
+        );
+        let screen = DirectScreenContext {
+            amount_in: probe_dx,
+            gas,
+        };
+        let base_idx = CurveBasePoolIndex::build(&snap);
+        assert!(!base_idx.is_empty());
+
+        // Test BOTH direct (FRAX->USDT) and multi-hop (DAI->USDT through FRAX->metapool->USDT)
+        // passing ONLY `[PoolId(0)]` as mutated_union: Stage1PrefixCache must mark PoolId(1) dirty!
+        for (src, dst) in [(TokenId(0), TokenId(2)), (TokenId(3), TokenId(2))] {
+            let req = TradeSubgraphRequest {
+                src,
+                dst,
+                max_hops: 2,
+                families: PathFamilies::Mixed,
+                screen: Some(screen),
+            };
+            let mut scratch_b = RoutingScratchpad::new();
+            let mut pricer_b = ResolvedGasPricer::new(&snap);
+            let cache = Stage1PrefixCache::build(
+                &snap,
+                &eligible,
+                req,
+                &[PoolId(0)],
+                Some(&base_idx),
+                Some(&mut pricer_b),
+                &mut scratch_b,
+            )
+            .expect("prefix cache");
+            assert!(
+                cache.mutated_union.contains(&PoolId(1)),
+                "linked Curve metapool PoolId(1) must be marked dirty when base PoolId(0) mutates"
+            );
+
+            let mut scratch_c = RoutingScratchpad::new();
+            let mut pricer_c = ResolvedGasPricer::new(&snap);
+            let mut hop_c =
+                PreparedHopQuoteCache::new_with_view(SnapshotView::with_overlay(&overlay));
+            let sub_cached = extract_candidate_subgraph_for_trade_with_cache(
+                SnapshotView::with_overlay(&overlay),
+                &eligible,
+                req,
+                &mut scratch_c,
+                Some(&mut pricer_c),
+                Some(&mut hop_c),
+                Some(&cache),
+            )
+            .unwrap();
+
+            let mut scratch_r = RoutingScratchpad::new();
+            let mut pricer_r = ResolvedGasPricer::new(&snap);
+            let mut hop_r = PreparedHopQuoteCache::new(&mutated_snap);
+            let sub_ref = extract_candidate_subgraph_for_trade_with_pricer(
+                SnapshotView::base(&mutated_snap),
+                &eligible,
+                req,
+                &mut scratch_r,
+                Some(&mut pricer_r),
+                Some(&mut hop_r),
+            )
+            .unwrap();
+
+            assert_eq!(sub_cached.pools, sub_ref.pools);
+            assert_eq!(sub_cached.paths, sub_ref.paths);
+            assert_eq!(sub_cached.pools_scanned, sub_ref.pools_scanned);
         }
     }
 }
