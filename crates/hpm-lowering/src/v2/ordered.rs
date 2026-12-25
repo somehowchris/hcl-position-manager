@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, Keccak256, U256, b256, keccak256};
 use alloy_sol_types::{SolCall, SolValue, sol};
@@ -179,12 +179,15 @@ fn try_validate_identity_order(req: &RoundLoweringRequest<'_>) -> Result<bool, R
             }
         }
     }
-    if req.call_shapes.keys().any(|&k| usize::from(k) >= n)
+    if req
+        .call_shapes
+        .last_key_value()
+        .is_some_and(|(&k, _)| usize::from(k) >= n)
         || req
             .classes
             .by_call
-            .keys()
-            .any(|&(k, _)| usize::from(k) >= n)
+            .last_key_value()
+            .is_some_and(|(&(k, _), _)| usize::from(k) >= n)
     {
         return Ok(false);
     }
@@ -231,6 +234,7 @@ fn prepare_round(req: &RoundLoweringRequest<'_>) -> Result<PreparedRound, RoundL
         calls: Vec::with_capacity(order.len()),
         ..PreparedRound::default()
     };
+    let mut latest_approvals: HashMap<(Address, Address), u16> = HashMap::new();
     for (position, unit) in order.iter().enumerate() {
         let step = index(position)?;
         let call = match *unit {
@@ -253,6 +257,9 @@ fn prepare_round(req: &RoundLoweringRequest<'_>) -> Result<PreparedRound, RoundL
                             .ok_or(RoundLoweringError::InvalidUnitOrder)?;
                     }
                 }
+                if let Some(spec) = &call.approval {
+                    latest_approvals.insert((spec.token, spec.spender), call.index);
+                }
                 call
             }
             RoundUnit::SwapBatch(batch) => {
@@ -261,7 +268,7 @@ fn prepare_round(req: &RoundLoweringRequest<'_>) -> Result<PreparedRound, RoundL
                     .get(usize::from(batch))
                     .ok_or(RoundLoweringError::InvalidUnitOrder)?;
                 let (call, bounds, intents) =
-                    bind_packed_swap(req, batch, step, spec, &prepared.calls)?;
+                    bind_packed_swap(req, batch, step, spec, &latest_approvals)?;
                 prepared.routed_bounds.insert(step, bounds);
                 prepared.routed_intents.insert(step, intents);
                 call
@@ -317,7 +324,7 @@ fn bind_packed_swap(
     batch: u16,
     step: u16,
     spec: &SwapBatchSpec,
-    earlier: &[BoundCall],
+    latest_approvals: &HashMap<(Address, Address), u16>,
 ) -> Result<(BoundCall, Vec<StepBound>, Vec<IntentIndex>), RoundLoweringError> {
     let invalid = |why| batch_error(batch, why);
     let VenueKind::CommandBatch(venue) = &spec.venue.kind else {
@@ -363,20 +370,12 @@ fn bind_packed_swap(
     let mut packed = pack_legs(req, batch, spec, venue)?;
     let mut bounds = Vec::new();
     for (&asset, &amount) in &packed.spends {
-        let approval = earlier
-            .iter()
-            .rev()
-            .find(|call| {
-                call.approval.as_ref().is_some_and(|approval| {
-                    approval.token == addr(asset) && approval.spender == venue.target
-                })
-            })
+        let approval_call = *latest_approvals
+            .get(&(addr(asset), venue.target))
             .ok_or_else(|| invalid("an ERC-20 input requires its preceding exact approval"))?;
         bounds.push(StepBound {
             bound: BoundKind::MaxSpent { asset, amount },
-            mode: EnforcementMode::Allowance {
-                approval_call: approval.index,
-            },
+            mode: EnforcementMode::Allowance { approval_call },
         });
     }
     if !layout_is(
