@@ -3278,7 +3278,7 @@ async fn fetch_contiguous_headers(
     let mut expected_parent = initial_parent;
     let mut parent_mismatch: Option<(u64, B256, B256)> = None;
 
-    let batch_width = u64::try_from(HEADER_FETCH_CONCURRENCY).unwrap_or(8);
+    let batch_width = u64::try_from(HEADER_FETCH_CONCURRENCY).unwrap_or(16);
     let mut batch_start = from_block;
     while batch_start <= target_block && parent_mismatch.is_none() {
         let batch_end = batch_start
