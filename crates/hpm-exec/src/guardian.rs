@@ -45,6 +45,7 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -104,7 +105,11 @@ use tokio::task::JoinSet;
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::broadcaster::BroadcastClock;
+use crate::broadcaster::{
+    BATCH_CAPABILITY_SUPPORTED, BATCH_CAPABILITY_UNKNOWN, BATCH_CAPABILITY_UNSUPPORTED,
+    BatchProbeOutcome, BatchSupport, BroadcastClock, CHAIN_SLOT_COUNT, chain_slot,
+    probe_json_rpc_batch_support,
+};
 use crate::error::ExecError;
 use crate::gate::{PendingPbsRetryPolicy, verify_executable_gate_with_pbs_policy};
 use crate::journal::{
@@ -4976,6 +4981,7 @@ pub struct GuardianBroadcaster {
     client: reqwest::Client,
     config: GuardianBroadcasterConfig,
     flashbots_signer: Option<ExecutionSigner>,
+    l2_batch_capability: [AtomicU8; CHAIN_SLOT_COUNT],
 }
 
 impl GuardianBroadcaster {
@@ -4999,6 +5005,8 @@ impl GuardianBroadcaster {
             client,
             config,
             flashbots_signer: None,
+            l2_batch_capability: [const { AtomicU8::new(BATCH_CAPABILITY_UNKNOWN) };
+                CHAIN_SLOT_COUNT],
         })
     }
 
@@ -5527,6 +5535,29 @@ impl GuardianBroadcaster {
                 .await;
             return Ok(vec![outcome]);
         }
+        match self.resolve_l2_batch_support(chain, rpc_url).await {
+            Ok(BatchSupport::Supported) => {}
+            Ok(BatchSupport::Unsupported) => {
+                // Gateway rejects JSON-RPC arrays: dispatch singleton `eth_sendRawTransaction`
+                // objects concurrently over the keep-alive pool with strict non-retry semantics.
+                let mut tasks = Vec::with_capacity(txs.len());
+                for &(expected_tx_hash, raw_eip2718) in txs {
+                    tasks.push(self.submit_l2_raw_bytes(chain, expected_tx_hash, raw_eip2718));
+                }
+                return Ok(join_all_bounded(tasks, MAX_CONCURRENT_BUILDER_REQUESTS).await);
+            }
+            Err(detail) => {
+                let detail_str = detail.as_str();
+                return Ok((0..txs.len())
+                    .map(|_| {
+                        Err(GuardianError::SequencerBroadcastFailed {
+                            chain,
+                            detail: String::from(detail_str),
+                        })
+                    })
+                    .collect());
+            }
+        }
         if txs.len() <= MAX_L2_CANCEL_BATCH_SIZE {
             return self
                 .submit_l2_raw_bytes_batch_chunk(chain, rpc_url, txs)
@@ -5550,6 +5581,42 @@ impl GuardianBroadcaster {
             all_outcomes.append(&mut batch_res);
         }
         Ok(all_outcomes)
+    }
+
+    async fn resolve_l2_batch_support(
+        &self,
+        chain: Chain,
+        rpc_url: &Url,
+    ) -> Result<BatchSupport, String> {
+        let slot = self.l2_batch_capability.get(chain_slot(chain));
+        if let Some(flag) = slot {
+            match flag.load(Ordering::Acquire) {
+                BATCH_CAPABILITY_SUPPORTED => return Ok(BatchSupport::Supported),
+                BATCH_CAPABILITY_UNSUPPORTED => return Ok(BatchSupport::Unsupported),
+                _ => {}
+            }
+        }
+        match probe_json_rpc_batch_support(&self.client, rpc_url).await {
+            BatchProbeOutcome::Supported => {
+                if let Some(flag) = slot {
+                    flag.store(BATCH_CAPABILITY_SUPPORTED, Ordering::Release);
+                }
+                Ok(BatchSupport::Supported)
+            }
+            BatchProbeOutcome::Unsupported => {
+                if let Some(flag) = slot {
+                    flag.store(BATCH_CAPABILITY_UNSUPPORTED, Ordering::Release);
+                }
+                tracing::debug!(
+                    %chain,
+                    "L2 sequencer RPC rejected read-only JSON-RPC batch probe; falling back to concurrent singleton eth_sendRawTransaction calls"
+                );
+                Ok(BatchSupport::Unsupported)
+            }
+            BatchProbeOutcome::TransientFailure(detail) => Err(format!(
+                "pre-cancel JSON-RPC batch capability probe failed: {detail}"
+            )),
+        }
     }
 
     async fn submit_l2_raw_bytes_batch_chunk(

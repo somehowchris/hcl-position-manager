@@ -5495,17 +5495,20 @@ async fn c2_23_stalled_builder_does_not_block_accepts_concurrent_cancel_or_shutd
 enum L2BatchMockMode {
     Healthy,
     FailBatchPosition(usize),
-    Http500,
+    Http500OnSend,
     OutOfOrderResponses,
     DuplicateId(u64),
     MissingId(u64),
+    RejectArraysHttp400,
+    RejectArraysJsonRpc32600,
 }
 
 struct L2BatchMockState {
     mode: AsyncMutex<L2BatchMockMode>,
-    http_posts: AtomicUsize,
-    saw_batch_array: AtomicBool,
-    saw_single_object: AtomicBool,
+    probe_http_posts: AtomicUsize,
+    send_http_posts: AtomicUsize,
+    saw_send_batch_array: AtomicBool,
+    saw_send_single_object: AtomicBool,
     submitted_tx_hashes: AsyncMutex<Vec<B256>>,
 }
 
@@ -5513,12 +5516,146 @@ impl Default for L2BatchMockState {
     fn default() -> Self {
         Self {
             mode: AsyncMutex::new(L2BatchMockMode::Healthy),
-            http_posts: AtomicUsize::new(0),
-            saw_batch_array: AtomicBool::new(false),
-            saw_single_object: AtomicBool::new(false),
+            probe_http_posts: AtomicUsize::new(0),
+            send_http_posts: AtomicUsize::new(0),
+            saw_send_batch_array: AtomicBool::new(false),
+            saw_send_single_object: AtomicBool::new(false),
             submitted_tx_hashes: AsyncMutex::new(Vec::new()),
         }
     }
+}
+
+async fn handle_l2_batch_mock_request(
+    parsed: &Value,
+    mode: L2BatchMockMode,
+    st: &L2BatchMockState,
+) -> (&'static str, String) {
+    let is_send = parsed.as_array().map_or_else(
+        || parsed.get("method").and_then(Value::as_str) == Some("eth_sendRawTransaction"),
+        |arr| {
+            arr.iter().any(|item| {
+                item.get("method").and_then(Value::as_str) == Some("eth_sendRawTransaction")
+            })
+        },
+    );
+    let is_probe = parsed.as_array().is_some_and(|arr| {
+        !arr.is_empty()
+            && arr
+                .iter()
+                .all(|item| item.get("method").and_then(Value::as_str) == Some("eth_chainId"))
+    });
+    if is_probe {
+        st.probe_http_posts.fetch_add(1, Ordering::SeqCst);
+    }
+    if is_send {
+        st.send_http_posts.fetch_add(1, Ordering::SeqCst);
+    }
+
+    if is_send && matches!(mode, L2BatchMockMode::Http500OnSend) {
+        return (
+            "500 Internal Server Error",
+            r#"{"error":"sequencer overloaded"}"#.to_owned(),
+        );
+    }
+
+    if parsed.is_array() {
+        if is_send {
+            st.saw_send_batch_array.store(true, Ordering::SeqCst);
+        }
+        match mode {
+            L2BatchMockMode::RejectArraysHttp400 => {
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"batch requests not supported"}"#.to_owned(),
+                );
+            }
+            L2BatchMockMode::RejectArraysJsonRpc32600 => {
+                return (
+                    "200 OK",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32600, "message": "Invalid Request: batch disabled" }
+                    })
+                    .to_string(),
+                );
+            }
+            _ => {}
+        }
+    } else if is_send {
+        st.saw_send_single_object.store(true, Ordering::SeqCst);
+    }
+
+    let make_ok = |id: &Value, item: &Value| -> (Value, Option<B256>) {
+        let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+        if method == "eth_chainId" {
+            return (
+                json!({ "jsonrpc": "2.0", "id": id, "result": "0x2105" }),
+                None,
+            );
+        }
+        let hex_str = item
+            .get("params")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .unwrap_or("0x");
+        let raw = hex::decode(hex_str.strip_prefix("0x").unwrap_or(hex_str)).unwrap_or_default();
+        let hash = keccak256(&raw);
+        (
+            json!({ "jsonrpc": "2.0", "id": id, "result": format!("{hash:#x}") }),
+            Some(hash),
+        )
+    };
+
+    let resp_val = if let Some(arr) = parsed.as_array() {
+        let mut out = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let id = item.get("id").cloned().unwrap_or_else(|| json!(1));
+            let id_u64 = id.as_u64().unwrap_or(0);
+            if is_send
+                && let L2BatchMockMode::MissingId(skip_id) = mode
+                && id_u64 == skip_id
+            {
+                continue;
+            }
+            if is_send
+                && let L2BatchMockMode::FailBatchPosition(fail_pos) = mode
+                && idx == fail_pos
+            {
+                out.push(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": "replacement tx rejected" }
+                }));
+                continue;
+            }
+            let (ok_val, maybe_hash) = make_ok(&id, item);
+            if let Some(hash) = maybe_hash {
+                st.submitted_tx_hashes.lock().await.push(hash);
+            }
+            out.push(ok_val.clone());
+            if is_send
+                && let L2BatchMockMode::DuplicateId(dup_id) = mode
+                && id_u64 == dup_id
+            {
+                out.push(ok_val);
+            }
+        }
+        if is_send && matches!(mode, L2BatchMockMode::OutOfOrderResponses) {
+            out.reverse();
+        }
+        Value::Array(out)
+    } else {
+        let id = parsed.get("id").cloned().unwrap_or_else(|| json!(1));
+        let (ok_val, maybe_hash) = make_ok(&id, parsed);
+        if let Some(hash) = maybe_hash {
+            st.submitted_tx_hashes.lock().await.push(hash);
+        }
+        ok_val
+    };
+
+    ("200 OK", resp_val.to_string())
 }
 
 async fn spawn_l2_batch_mock_rpc(state: Arc<L2BatchMockState>) -> Result<Url, String> {
@@ -5556,80 +5693,12 @@ async fn spawn_l2_batch_mock_rpc(state: Arc<L2BatchMockState>) -> Result<Url, St
                 if reader.read_exact(&mut body).await.is_err() {
                     return;
                 }
-                st.http_posts.fetch_add(1, Ordering::SeqCst);
-                let mode = *st.mode.lock().await;
-                if matches!(mode, L2BatchMockMode::Http500) {
-                    let payload = r#"{"error":"sequencer overloaded"}"#;
-                    let http = format!(
-                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                        payload.len()
-                    );
-                    let _ = stream.write_all(http.as_bytes()).await;
-                    return;
-                }
-
                 let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-                let make_ok = |id: &Value, item: &Value| -> (Value, B256) {
-                    let hex_str = item
-                        .get("params")
-                        .and_then(Value::as_array)
-                        .and_then(|arr| arr.first())
-                        .and_then(Value::as_str)
-                        .unwrap_or("0x");
-                    let raw = hex::decode(hex_str.strip_prefix("0x").unwrap_or(hex_str))
-                        .unwrap_or_default();
-                    let hash = keccak256(&raw);
-                    (
-                        json!({ "jsonrpc": "2.0", "id": id, "result": format!("{hash:#x}") }),
-                        hash,
-                    )
-                };
-
-                let resp_val = if let Some(arr) = parsed.as_array() {
-                    st.saw_batch_array.store(true, Ordering::SeqCst);
-                    let mut out = Vec::with_capacity(arr.len());
-                    for (idx, item) in arr.iter().enumerate() {
-                        let id = item.get("id").cloned().unwrap_or_else(|| json!(1));
-                        let id_u64 = id.as_u64().unwrap_or(0);
-                        if let L2BatchMockMode::MissingId(skip_id) = mode
-                            && id_u64 == skip_id
-                        {
-                            continue;
-                        }
-                        if let L2BatchMockMode::FailBatchPosition(fail_pos) = mode
-                            && idx == fail_pos
-                        {
-                            out.push(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": { "code": -32000, "message": "replacement tx rejected" }
-                            }));
-                            continue;
-                        }
-                        let (ok_val, hash) = make_ok(&id, item);
-                        st.submitted_tx_hashes.lock().await.push(hash);
-                        out.push(ok_val.clone());
-                        if let L2BatchMockMode::DuplicateId(dup_id) = mode
-                            && id_u64 == dup_id
-                        {
-                            out.push(ok_val);
-                        }
-                    }
-                    if matches!(mode, L2BatchMockMode::OutOfOrderResponses) {
-                        out.reverse();
-                    }
-                    Value::Array(out)
-                } else {
-                    st.saw_single_object.store(true, Ordering::SeqCst);
-                    let id = parsed.get("id").cloned().unwrap_or_else(|| json!(1));
-                    let (ok_val, hash) = make_ok(&id, &parsed);
-                    st.submitted_tx_hashes.lock().await.push(hash);
-                    ok_val
-                };
-
-                let resp_body = resp_val.to_string();
+                let mode = *st.mode.lock().await;
+                let (status_line, resp_body) =
+                    handle_l2_batch_mock_request(&parsed, mode, &st).await;
                 let http = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                     resp_body.len()
                 );
                 let _ = stream.write_all(http.as_bytes()).await;
@@ -5785,8 +5854,11 @@ async fn l2_reorg_cancel_batch_partial_failure_commits_succeeded_atomically_and_
     let ok_exe_2 = *sorted_exe_ids.get(2).expect("third exe id");
 
     // Inject partial batch failure on batch position 1 (position 0 & 2 succeed, position 1 fails).
-    rpc_state.http_posts.store(0, Ordering::SeqCst);
-    rpc_state.saw_batch_array.store(false, Ordering::SeqCst);
+    rpc_state.probe_http_posts.store(0, Ordering::SeqCst);
+    rpc_state.send_http_posts.store(0, Ordering::SeqCst);
+    rpc_state
+        .saw_send_batch_array
+        .store(false, Ordering::SeqCst);
     *rpc_state.mode.lock().await = L2BatchMockMode::FailBatchPosition(1);
 
     let mut partial_cancel = ProtectionIntentCancel {
@@ -5811,12 +5883,17 @@ async fn l2_reorg_cancel_batch_partial_failure_commits_succeeded_atomically_and_
         partial_ack.detail
     );
     assert_eq!(
-        rpc_state.http_posts.load(Ordering::SeqCst),
+        rpc_state.probe_http_posts.load(Ordering::SeqCst),
+        1,
+        "cold guardian probes batch capability once via read-only eth_chainId"
+    );
+    assert_eq!(
+        rpc_state.send_http_posts.load(Ordering::SeqCst),
         1,
         "all 3 cancels sent in 1 JSON-RPC batch HTTP POST with ZERO retry"
     );
     assert!(
-        rpc_state.saw_batch_array.load(Ordering::SeqCst),
+        rpc_state.saw_send_batch_array.load(Ordering::SeqCst),
         "3 L2 cancels must use JSON-RPC batch array"
     );
 
@@ -5859,9 +5936,14 @@ async fn l2_reorg_cancel_batch_partial_failure_commits_succeeded_atomically_and_
     assert_eq!(failed_lease.status, LeaseStatus::Active);
 
     // Flip sequencer healthy and retry cancel -> submits ONLY the 1 remaining exit (single JSON-RPC object)!
-    rpc_state.http_posts.store(0, Ordering::SeqCst);
-    rpc_state.saw_batch_array.store(false, Ordering::SeqCst);
-    rpc_state.saw_single_object.store(false, Ordering::SeqCst);
+    rpc_state.probe_http_posts.store(0, Ordering::SeqCst);
+    rpc_state.send_http_posts.store(0, Ordering::SeqCst);
+    rpc_state
+        .saw_send_batch_array
+        .store(false, Ordering::SeqCst);
+    rpc_state
+        .saw_send_single_object
+        .store(false, Ordering::SeqCst);
     *rpc_state.mode.lock().await = L2BatchMockMode::Healthy;
 
     let mut retry_cancel = ProtectionIntentCancel {
@@ -5880,12 +5962,13 @@ async fn l2_reorg_cancel_batch_partial_failure_commits_succeeded_atomically_and_
         GuardianIntentStatus::Cancelled,
         "{retry_ack:?}"
     );
-    assert_eq!(rpc_state.http_posts.load(Ordering::SeqCst), 1);
+    assert_eq!(rpc_state.probe_http_posts.load(Ordering::SeqCst), 0);
+    assert_eq!(rpc_state.send_http_posts.load(Ordering::SeqCst), 1);
     assert!(
-        rpc_state.saw_single_object.load(Ordering::SeqCst),
+        rpc_state.saw_send_single_object.load(Ordering::SeqCst),
         "remaining 1 exit retry must send standard single JSON-RPC object"
     );
-    assert!(!rpc_state.saw_batch_array.load(Ordering::SeqCst));
+    assert!(!rpc_state.saw_send_batch_array.load(Ordering::SeqCst));
 
     // Drop daemon and reopen journal from disk to confirm durable persistence across restart!
     drop(daemon);
@@ -5965,8 +6048,9 @@ async fn l2_reorg_cancel_batch_ambiguous_http_500_never_resends_and_preserves_c2
         exe_ids.push(exe_id);
     }
 
-    rpc_state.http_posts.store(0, Ordering::SeqCst);
-    *rpc_state.mode.lock().await = L2BatchMockMode::Http500;
+    rpc_state.probe_http_posts.store(0, Ordering::SeqCst);
+    rpc_state.send_http_posts.store(0, Ordering::SeqCst);
+    *rpc_state.mode.lock().await = L2BatchMockMode::Http500OnSend;
     let mut fail_cancel = ProtectionIntentCancel {
         intent_seq: 4,
         chain_id: Chain::Base.chain_id().0,
@@ -5980,9 +6064,9 @@ async fn l2_reorg_cancel_batch_ambiguous_http_500_never_resends_and_preserves_c2
     let fail_ack = daemon.handle_intent_cancel(&fail_cancel).await;
     assert_ne!(fail_ack.status, GuardianIntentStatus::Cancelled);
     assert_eq!(
-        rpc_state.http_posts.load(Ordering::SeqCst),
+        rpc_state.send_http_posts.load(Ordering::SeqCst),
         1,
-        "ZERO auto-retry on ambiguous HTTP 500"
+        "ZERO auto-retry on ambiguous HTTP 500 during eth_sendRawTransaction"
     );
 
     for exe_id in &exe_ids {
@@ -5999,8 +6083,9 @@ async fn l2_reorg_cancel_batch_ambiguous_http_500_never_resends_and_preserves_c2
         );
     }
 
-    // Subsequent explicit retry succeeds in 1 batch HTTP call and replaces all 3 atomically!
-    rpc_state.http_posts.store(0, Ordering::SeqCst);
+    // Subsequent explicit retry succeeds with 0 extra probes and 1 batch HTTP call!
+    rpc_state.probe_http_posts.store(0, Ordering::SeqCst);
+    rpc_state.send_http_posts.store(0, Ordering::SeqCst);
     *rpc_state.mode.lock().await = L2BatchMockMode::Healthy;
     let mut ok_cancel = ProtectionIntentCancel {
         intent_seq: 5,
@@ -6014,7 +6099,8 @@ async fn l2_reorg_cancel_batch_ambiguous_http_500_never_resends_and_preserves_c2
     sign_intent_cancel(&TEST_HMAC_KEY, &mut ok_cancel).expect("sign");
     let ok_ack = daemon.handle_intent_cancel(&ok_cancel).await;
     assert_eq!(ok_ack.status, GuardianIntentStatus::Cancelled, "{ok_ack:?}");
-    assert_eq!(rpc_state.http_posts.load(Ordering::SeqCst), 1);
+    assert_eq!(rpc_state.probe_http_posts.load(Ordering::SeqCst), 0);
+    assert_eq!(rpc_state.send_http_posts.load(Ordering::SeqCst), 1);
 
     drop(daemon);
     let journal = ExecutionJournal::open(&db_path).expect("reopen");
@@ -6108,4 +6194,263 @@ async fn submit_l2_raw_bytes_batch_handles_out_of_order_duplicate_and_missing_id
         missing.get(2).expect("2").is_err(),
         "missing id 3 must fail closed"
     );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies HTTP 400 and JSON-RPC -32600 non-batch L2 gateways with cached singleton fallback across two reorg cancel waves"
+)]
+#[tokio::test]
+async fn l2_reorg_cancel_non_batch_gateway_falls_back_to_singletons_without_retrying_txs() {
+    struct TwoPinNonceReplay {
+        pin1: OverlayPin,
+        pin2: OverlayPin,
+        holder: Address,
+        nonce: Arc<AtomicU64>,
+        inner: OfflineWitnessDb,
+    }
+    impl GuardianReplayState for TwoPinNonceReplay {
+        type BoundDb<'a> = MultiNonceL2BoundDb<'a>;
+        fn resolve_for_pin<'a>(
+            &'a self,
+            pin: &OverlayPin,
+        ) -> Result<Self::BoundDb<'a>, GuardianError> {
+            if *pin != self.pin1 && *pin != self.pin2 {
+                return Err(GuardianError::IntentMismatch("pin mismatch".to_owned()));
+            }
+            Ok(MultiNonceL2BoundDb {
+                holder: self.holder,
+                nonce: self.nonce.load(Ordering::SeqCst),
+                inner: &self.inner,
+            })
+        }
+    }
+
+    for (tag, reject_mode) in [
+        ("http400", L2BatchMockMode::RejectArraysHttp400),
+        ("rpc32600", L2BatchMockMode::RejectArraysJsonRpc32600),
+    ] {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join(format!("l2_nonbatch_{tag}.redb"));
+        let holder_signer = LocalPrivateKeySigner::random_ephemeral().expect("holder");
+        let holder = holder_signer.address();
+        let pin1 = pin_for_chain(Chain::Base, BASE_NOW);
+        let mut pin2 = pin1;
+        pin2.canonical_block_number = pin1.canonical_block_number.saturating_add(1);
+        pin2.canonical_block_hash = B256::repeat_byte(0xAD);
+        pin2.reorg_epoch = 2;
+
+        let rpc_state = Arc::new(L2BatchMockState::default());
+        *rpc_state.mode.lock().await = reject_mode;
+        let rpc_url = spawn_l2_batch_mock_rpc(Arc::clone(&rpc_state))
+            .await
+            .expect("spawn non-batch mock");
+
+        let nonce_atom = Arc::new(AtomicU64::new(0));
+        let replay = TwoPinNonceReplay {
+            pin1,
+            pin2,
+            holder,
+            nonce: Arc::clone(&nonce_atom),
+            inner: make_witness_db(holder, TARGET_EXIT_CONTRACT, STOP_RUNTIME_CODE),
+        };
+        let mut daemon = GuardianDaemon::new(
+            test_daemon_config(Chain::Base),
+            test_hmac_key(),
+            ExecutionJournal::open(&db_path).expect("open"),
+            GuardianCustodyPolicy::EoaNativeArgOnly,
+            replay,
+            GuardianBroadcaster::new(GuardianBroadcasterConfig {
+                sequencer_rpcs: BTreeMap::from([(Chain::Base, rpc_url)]),
+                ..GuardianBroadcasterConfig::default()
+            })
+            .expect("bc"),
+        )
+        .expect("daemon")
+        .with_signer(ExecutionSigner::LocalPrivateKey(holder_signer))
+        .with_clock(BroadcastClock::Deterministic(Arc::new(AtomicU64::new(
+            BASE_NOW,
+        ))));
+
+        // Wave 1: 3 active Base exits on pin1 -> cancel falls back to singletons after 1 probe!
+        let mut wave1_ids = Vec::new();
+        for nonce in 0..3u64 {
+            let plan = make_l2_plan_with_nonce(holder, nonce);
+            let exe_id = plan.outer_executable.id;
+            let digest = plan.exit_plan_digest;
+            daemon.register_exit_plan(plan).expect("reg");
+            nonce_atom.store(nonce, Ordering::SeqCst);
+            let intent = make_trigger_intent_with_digest(
+                nonce.saturating_add(1),
+                pin1,
+                holder,
+                GuardianCustodyTier::Tier2EoaGuardian,
+                BundleConditioningMode::L2SequencerPga,
+                BASE_NOW + 10,
+                200_000_000_000_000,
+                digest,
+            );
+            let ack = daemon.handle_trigger_intent(&intent).await;
+            assert_eq!(ack.status, GuardianIntentStatus::Submitted, "{ack:?}");
+            wave1_ids.push(exe_id);
+        }
+
+        rpc_state.probe_http_posts.store(0, Ordering::SeqCst);
+        rpc_state.send_http_posts.store(0, Ordering::SeqCst);
+        rpc_state
+            .saw_send_batch_array
+            .store(false, Ordering::SeqCst);
+        rpc_state
+            .saw_send_single_object
+            .store(false, Ordering::SeqCst);
+
+        let mut cancel1 = ProtectionIntentCancel {
+            intent_seq: 4,
+            chain_id: Chain::Base.chain_id().0,
+            reorg_epoch: 2,
+            orphaned_block_hash: B256Bytes::from(pin1.canonical_block_hash),
+            replacement_uuids: Vec::new(),
+            expires_at_unix_secs: BASE_NOW + 8,
+            ipc_auth_hmac: [0u8; 32],
+        };
+        sign_intent_cancel(&TEST_HMAC_KEY, &mut cancel1).expect("sign cancel1");
+        let ack1 = daemon.handle_intent_cancel(&cancel1).await;
+        assert_eq!(
+            ack1.status,
+            GuardianIntentStatus::Cancelled,
+            "{tag}: wave 1 cancel failed: {ack1:?}"
+        );
+        assert_eq!(
+            rpc_state.probe_http_posts.load(Ordering::SeqCst),
+            1,
+            "{tag}: 1 read-only probe on first multi-cancel wave"
+        );
+        assert_eq!(
+            rpc_state.send_http_posts.load(Ordering::SeqCst),
+            3,
+            "{tag}: 3 singleton replacement POSTs with ZERO retries"
+        );
+        assert!(
+            !rpc_state.saw_send_batch_array.load(Ordering::SeqCst),
+            "{tag}: eth_sendRawTransaction must NEVER be sent as array on non-batch gateway"
+        );
+        assert!(rpc_state.saw_send_single_object.load(Ordering::SeqCst));
+        for exe_id in &wave1_ids {
+            let (row_id, row_idx) = executable_row(*exe_id);
+            let entry = daemon
+                .journal()
+                .load_entry(row_id, row_idx)
+                .expect("load")
+                .expect("exists");
+            assert!(matches!(entry.state, TxJournalState::Replaced { .. }));
+        }
+
+        // Wave 2: 2 active Base exits on pin2 -> cached Unsupported -> 0 probes, 2 singletons!
+        let mut wave2_ids = Vec::new();
+        for nonce in 3..5u64 {
+            let plan = make_l2_plan_with_nonce(holder, nonce);
+            let exe_id = plan.outer_executable.id;
+            let digest = plan.exit_plan_digest;
+            daemon.register_exit_plan(plan).expect("reg");
+            nonce_atom.store(nonce, Ordering::SeqCst);
+            let intent = make_trigger_intent_with_digest(
+                nonce.saturating_add(2),
+                pin2,
+                holder,
+                GuardianCustodyTier::Tier2EoaGuardian,
+                BundleConditioningMode::L2SequencerPga,
+                BASE_NOW + 10,
+                200_000_000_000_000,
+                digest,
+            );
+            let ack = daemon.handle_trigger_intent(&intent).await;
+            assert_eq!(ack.status, GuardianIntentStatus::Submitted, "{ack:?}");
+            wave2_ids.push(exe_id);
+        }
+
+        rpc_state.probe_http_posts.store(0, Ordering::SeqCst);
+        rpc_state.send_http_posts.store(0, Ordering::SeqCst);
+        let mut cancel2 = ProtectionIntentCancel {
+            intent_seq: 7,
+            chain_id: Chain::Base.chain_id().0,
+            reorg_epoch: 3,
+            orphaned_block_hash: B256Bytes::from(pin2.canonical_block_hash),
+            replacement_uuids: Vec::new(),
+            expires_at_unix_secs: BASE_NOW + 8,
+            ipc_auth_hmac: [0u8; 32],
+        };
+        sign_intent_cancel(&TEST_HMAC_KEY, &mut cancel2).expect("sign cancel2");
+        let ack2 = daemon.handle_intent_cancel(&cancel2).await;
+        assert_eq!(
+            ack2.status,
+            GuardianIntentStatus::Cancelled,
+            "{tag}: wave 2 cancel failed: {ack2:?}"
+        );
+        assert_eq!(
+            rpc_state.probe_http_posts.load(Ordering::SeqCst),
+            0,
+            "{tag}: cached Unsupported incurs 0 probe RTTs on subsequent cancel waves"
+        );
+        assert_eq!(rpc_state.send_http_posts.load(Ordering::SeqCst), 2);
+        assert!(!rpc_state.saw_send_batch_array.load(Ordering::SeqCst));
+        for exe_id in &wave2_ids {
+            let (row_id, row_idx) = executable_row(*exe_id);
+            let entry = daemon
+                .journal()
+                .load_entry(row_id, row_idx)
+                .expect("load")
+                .expect("exists");
+            assert!(matches!(entry.state, TxJournalState::Replaced { .. }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn submit_l2_raw_bytes_batch_caches_supported_for_zero_probe_subsequent_batches() {
+    let rpc_state = Arc::new(L2BatchMockState::default());
+    let rpc_url = spawn_l2_batch_mock_rpc(Arc::clone(&rpc_state))
+        .await
+        .expect("spawn batch mock");
+    let bc = GuardianBroadcaster::new(GuardianBroadcasterConfig {
+        sequencer_rpcs: BTreeMap::from([(Chain::Base, rpc_url)]),
+        ..GuardianBroadcasterConfig::default()
+    })
+    .expect("bc");
+
+    let raw0 = [0x02u8, 0x11, 0x22, 0x33];
+    let raw1 = [0x02u8, 0x44, 0x55, 0x66];
+    let h0 = keccak256(raw0);
+    let h1 = keccak256(raw1);
+    let items: [(B256, &[u8]); 2] = [(h0, &raw0), (h1, &raw1)];
+
+    // 1st call (cold): 1 read-only probe + 1 batch send.
+    let r1 = bc
+        .submit_l2_raw_bytes_batch(Chain::Base, &items)
+        .await
+        .expect("cold batch ok");
+    assert_eq!(r1.len(), 2);
+    assert!(r1.iter().all(Result::is_ok));
+    assert_eq!(rpc_state.probe_http_posts.load(Ordering::SeqCst), 1);
+    assert_eq!(rpc_state.send_http_posts.load(Ordering::SeqCst), 1);
+    assert!(rpc_state.saw_send_batch_array.load(Ordering::SeqCst));
+
+    // 2nd call (warm): 0 probes + 1 batch send!
+    rpc_state.probe_http_posts.store(0, Ordering::SeqCst);
+    rpc_state.send_http_posts.store(0, Ordering::SeqCst);
+    rpc_state
+        .saw_send_batch_array
+        .store(false, Ordering::SeqCst);
+    let r2 = bc
+        .submit_l2_raw_bytes_batch(Chain::Base, &items)
+        .await
+        .expect("warm batch ok");
+    assert_eq!(r2.len(), 2);
+    assert!(r2.iter().all(Result::is_ok));
+    assert_eq!(
+        rpc_state.probe_http_posts.load(Ordering::SeqCst),
+        0,
+        "cached Supported must incur 0 extra probe RTTs"
+    );
+    assert_eq!(rpc_state.send_http_posts.load(Ordering::SeqCst), 1);
+    assert!(rpc_state.saw_send_batch_array.load(Ordering::SeqCst));
 }

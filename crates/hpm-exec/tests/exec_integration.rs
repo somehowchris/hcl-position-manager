@@ -6849,14 +6849,17 @@ mod wave3_batch_broadcast_tests {
         Healthy,
         FailIndex(usize),
         MismatchHashAtIndex(usize),
-        Http503Ambiguous,
+        Http503AmbiguousOnSend,
+        RejectArraysHttp400,
+        RejectArraysJsonRpc32600,
     }
 
     struct BatchBroadcastMockState {
         mode: AsyncMutex<BatchSendMode>,
-        http_posts: AtomicUsize,
-        saw_array_payload: AtomicBool,
-        saw_object_payload: AtomicBool,
+        probe_http_posts: AtomicUsize,
+        send_http_posts: AtomicUsize,
+        saw_send_array_payload: AtomicBool,
+        saw_send_object_payload: AtomicBool,
         submitted_raw_txs: AsyncMutex<Vec<String>>,
     }
 
@@ -6864,9 +6867,10 @@ mod wave3_batch_broadcast_tests {
         fn default() -> Self {
             Self {
                 mode: AsyncMutex::new(BatchSendMode::Healthy),
-                http_posts: AtomicUsize::new(0),
-                saw_array_payload: AtomicBool::new(false),
-                saw_object_payload: AtomicBool::new(false),
+                probe_http_posts: AtomicUsize::new(0),
+                send_http_posts: AtomicUsize::new(0),
+                saw_send_array_payload: AtomicBool::new(false),
+                saw_send_object_payload: AtomicBool::new(false),
                 submitted_raw_txs: AsyncMutex::new(Vec::new()),
             }
         }
@@ -6881,6 +6885,7 @@ mod wave3_batch_broadcast_tests {
         let id = item.get("id").cloned().unwrap_or_else(|| json!(1));
         let method = item.get("method").and_then(Value::as_str).unwrap_or("");
         match method {
+            "eth_chainId" => json!({ "jsonrpc": "2.0", "id": id, "result": "0x2105" }),
             "eth_sendRawTransaction" => {
                 if let BatchSendMode::FailIndex(fail_idx) = mode
                     && idx == fail_idx
@@ -6910,12 +6915,111 @@ mod wave3_batch_broadcast_tests {
             "eth_getTransactionCount" => {
                 json!({ "jsonrpc": "2.0", "id": id, "result": "0x0" })
             }
+            "eth_getBalance" => {
+                json!({ "jsonrpc": "2.0", "id": id, "result": "0x1000" })
+            }
+            "eth_getCode" => {
+                json!({ "jsonrpc": "2.0", "id": id, "result": "0x" })
+            }
             _ => json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "error": { "code": -32601, "message": format!("unsupported {method}") }
             }),
         }
+    }
+
+    async fn handle_batch_broadcast_request(
+        parsed: &Value,
+        mode: BatchSendMode,
+        st: &BatchBroadcastMockState,
+    ) -> (&'static str, String) {
+        let is_send = parsed.as_array().map_or_else(
+            || parsed.get("method").and_then(Value::as_str) == Some("eth_sendRawTransaction"),
+            |arr| {
+                arr.iter().any(|item| {
+                    item.get("method").and_then(Value::as_str) == Some("eth_sendRawTransaction")
+                })
+            },
+        );
+        let is_probe = parsed.as_array().is_some_and(|arr| {
+            !arr.is_empty()
+                && arr
+                    .iter()
+                    .all(|item| item.get("method").and_then(Value::as_str) == Some("eth_chainId"))
+        });
+        if is_probe {
+            st.probe_http_posts.fetch_add(1, Ordering::SeqCst);
+        }
+        if is_send {
+            st.send_http_posts.fetch_add(1, Ordering::SeqCst);
+        }
+
+        if is_send && matches!(mode, BatchSendMode::Http503AmbiguousOnSend) {
+            return (
+                "503 Service Unavailable",
+                r#"{"error":"upstream gateway timeout"}"#.to_owned(),
+            );
+        }
+
+        if parsed.is_array() {
+            if is_send {
+                st.saw_send_array_payload.store(true, Ordering::SeqCst);
+            }
+            match mode {
+                BatchSendMode::RejectArraysHttp400 => {
+                    return (
+                        "400 Bad Request",
+                        r#"{"error":"batch requests are not allowed on this endpoint"}"#.to_owned(),
+                    );
+                }
+                BatchSendMode::RejectArraysJsonRpc32600 => {
+                    return (
+                        "200 OK",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32600, "message": "Invalid Request: batch not supported" }
+                        })
+                        .to_string(),
+                    );
+                }
+                _ => {}
+            }
+        } else if is_send {
+            st.saw_send_object_payload.store(true, Ordering::SeqCst);
+        }
+
+        let resp_val = if let Some(arr) = parsed.as_array() {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let raw_hex = item
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .and_then(|p| p.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if item.get("method").and_then(Value::as_str) == Some("eth_sendRawTransaction") {
+                    st.submitted_raw_txs.lock().await.push(raw_hex.clone());
+                }
+                out.push(respond_batch_broadcast_item(item, idx, &raw_hex, mode));
+            }
+            Value::Array(out)
+        } else {
+            let raw_hex = parsed
+                .get("params")
+                .and_then(Value::as_array)
+                .and_then(|p| p.first())
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if parsed.get("method").and_then(Value::as_str) == Some("eth_sendRawTransaction") {
+                st.submitted_raw_txs.lock().await.push(raw_hex.clone());
+            }
+            respond_batch_broadcast_item(parsed, 0, &raw_hex, mode)
+        };
+        ("200 OK", resp_val.to_string())
     }
 
     async fn spawn_batch_broadcast_mock(
@@ -6955,59 +7059,12 @@ mod wave3_batch_broadcast_tests {
                     if reader.read_exact(&mut body).await.is_err() {
                         return;
                     }
-                    st.http_posts.fetch_add(1, Ordering::SeqCst);
                     let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
                     let mode = *st.mode.lock().await;
-
-                    if matches!(mode, BatchSendMode::Http503Ambiguous) {
-                        let payload = r#"{"error":"upstream gateway timeout"}"#;
-                        let http = format!(
-                            "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
-                            payload.len()
-                        );
-                        let _ = stream.write_all(http.as_bytes()).await;
-                        return;
-                    }
-
-                    let resp_val = if let Some(arr) = parsed.as_array() {
-                        st.saw_array_payload.store(true, Ordering::SeqCst);
-                        let mut out = Vec::with_capacity(arr.len());
-                        for (idx, item) in arr.iter().enumerate() {
-                            let raw_hex = item
-                                .get("params")
-                                .and_then(Value::as_array)
-                                .and_then(|p| p.first())
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            if item.get("method").and_then(Value::as_str)
-                                == Some("eth_sendRawTransaction")
-                            {
-                                st.submitted_raw_txs.lock().await.push(raw_hex.clone());
-                            }
-                            out.push(respond_batch_broadcast_item(item, idx, &raw_hex, mode));
-                        }
-                        Value::Array(out)
-                    } else {
-                        st.saw_object_payload.store(true, Ordering::SeqCst);
-                        let raw_hex = parsed
-                            .get("params")
-                            .and_then(Value::as_array)
-                            .and_then(|p| p.first())
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        if parsed.get("method").and_then(Value::as_str)
-                            == Some("eth_sendRawTransaction")
-                        {
-                            st.submitted_raw_txs.lock().await.push(raw_hex.clone());
-                        }
-                        respond_batch_broadcast_item(&parsed, 0, &raw_hex, mode)
-                    };
-
-                    let payload = resp_val.to_string();
+                    let (status_line, payload) =
+                        handle_batch_broadcast_request(&parsed, mode, &st).await;
                     let http = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                        "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
                         payload.len()
                     );
                     let _ = stream.write_all(http.as_bytes()).await;
@@ -7100,12 +7157,17 @@ mod wave3_batch_broadcast_tests {
             "expected BroadcastFailed for tx #2, got {err:?}"
         );
         assert_eq!(
-            mock_state.http_posts.load(Ordering::SeqCst),
+            mock_state.probe_http_posts.load(Ordering::SeqCst),
             1,
-            "strict non-retry: exactly 1 batched HTTP POST issued"
+            "cold broadcaster probes batch capability once via read-only eth_chainId"
+        );
+        assert_eq!(
+            mock_state.send_http_posts.load(Ordering::SeqCst),
+            1,
+            "strict non-retry: exactly 1 batched eth_sendRawTransaction HTTP POST issued"
         );
         assert!(
-            mock_state.saw_array_payload.load(Ordering::SeqCst),
+            mock_state.saw_send_array_payload.load(Ordering::SeqCst),
             "multi-tx bundle must use ordered JSON-RPC batch array"
         );
 
@@ -7160,7 +7222,7 @@ mod wave3_batch_broadcast_tests {
     async fn ambiguous_http_failure_never_resends_and_leaves_all_rows_pending() {
         let dir = TempDir::new().expect("tempdir");
         let mock_state = Arc::new(BatchBroadcastMockState::default());
-        *mock_state.mode.lock().await = BatchSendMode::Http503Ambiguous;
+        *mock_state.mode.lock().await = BatchSendMode::Http503AmbiguousOnSend;
         let url = spawn_batch_broadcast_mock(Arc::clone(&mock_state))
             .await
             .expect("spawn batch mock");
@@ -7193,9 +7255,9 @@ mod wave3_batch_broadcast_tests {
             .expect_err("HTTP 503 must fail closed");
         assert!(matches!(err, ExecError::BroadcastFailed { .. }), "{err:?}");
         assert_eq!(
-            mock_state.http_posts.load(Ordering::SeqCst),
+            mock_state.send_http_posts.load(Ordering::SeqCst),
             1,
-            "ZERO blind resend on ambiguous HTTP 503 failure"
+            "ZERO blind resend on ambiguous HTTP 503 failure during eth_sendRawTransaction"
         );
 
         let entries = broadcaster
@@ -7253,7 +7315,7 @@ mod wave3_batch_broadcast_tests {
             matches!(err, ExecError::BroadcastFailed { tx_index: 1, .. }),
             "expected BroadcastFailed for tx #1, got {err:?}"
         );
-        assert_eq!(mock_state.http_posts.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_state.send_http_posts.load(Ordering::SeqCst), 1);
 
         let e0 = broadcaster
             .journal()
@@ -7371,8 +7433,8 @@ mod wave3_batch_broadcast_tests {
             .await
             .expect("broadcast 5-tx keystore bundle");
         assert_eq!(receipt.transactions.len(), 5);
-        assert_eq!(mock_state.http_posts.load(Ordering::SeqCst), 1);
-        assert!(mock_state.saw_array_payload.load(Ordering::SeqCst));
+        assert_eq!(mock_state.send_http_posts.load(Ordering::SeqCst), 1);
+        assert!(mock_state.saw_send_array_payload.load(Ordering::SeqCst));
         for (idx, (tx, expected)) in receipt
             .transactions
             .iter()
@@ -7429,13 +7491,14 @@ mod wave3_batch_broadcast_tests {
             .await
             .expect("single-tx broadcast succeeds");
         assert_eq!(receipt.transactions.len(), 1);
-        assert_eq!(mock_state.http_posts.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_state.probe_http_posts.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_state.send_http_posts.load(Ordering::SeqCst), 1);
         assert!(
-            mock_state.saw_object_payload.load(Ordering::SeqCst),
+            mock_state.saw_send_object_payload.load(Ordering::SeqCst),
             "1-tx bundle must send standard single JSON-RPC object"
         );
         assert!(
-            !mock_state.saw_array_payload.load(Ordering::SeqCst),
+            !mock_state.saw_send_array_payload.load(Ordering::SeqCst),
             "1-tx bundle must not wrap in batch array"
         );
         let row = broadcaster
@@ -7455,7 +7518,7 @@ mod wave3_batch_broadcast_tests {
     async fn mark_broadcasted_batch_atomic_commit_idempotency_and_rollback_on_mismatch() {
         let dir = TempDir::new().expect("tempdir");
         let mock_state = Arc::new(BatchBroadcastMockState::default());
-        *mock_state.mode.lock().await = BatchSendMode::Http503Ambiguous;
+        *mock_state.mode.lock().await = BatchSendMode::Http503AmbiguousOnSend;
         let url = spawn_batch_broadcast_mock(Arc::clone(&mock_state))
             .await
             .expect("spawn batch mock");
@@ -7539,5 +7602,227 @@ mod wave3_batch_broadcast_tests {
                 }
             );
         }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies HTTP 400 and JSON-RPC -32600 non-batch gateways, cached fallback, and ErpcClient capability inheritance"
+    )]
+    #[tokio::test]
+    async fn non_batch_gateway_http_400_and_rpc_32600_fall_back_to_singletons_without_retrying_txs()
+    {
+        let now = 1_764_370_500;
+        let signer = deterministic_signer(76).expect("signer");
+
+        for (tag, reject_mode) in [
+            ("http400", BatchSendMode::RejectArraysHttp400),
+            ("rpc32600", BatchSendMode::RejectArraysJsonRpc32600),
+        ] {
+            let dir = TempDir::new().expect("tempdir");
+            let mock_state = Arc::new(BatchBroadcastMockState::default());
+            *mock_state.mode.lock().await = reject_mode;
+            let url = spawn_batch_broadcast_mock(Arc::clone(&mock_state))
+                .await
+                .expect("spawn non-batch mock");
+
+            let broadcaster = Broadcaster::with_clock(
+                build_test_erpc(Chain::Base, url).expect("erpc"),
+                ExecutionJournal::open(dir.path().join(format!("{tag}.redb"))).expect("journal"),
+                BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+            )
+            .expect("broadcaster");
+
+            // Bundle 1 (4 txs): probes once via read-only eth_chainId, detects Unsupported,
+            // sends 4 singleton eth_sendRawTransaction objects with ZERO array sends or retries!
+            let b1 = sample_n_tx_bundle(Chain::Base, signer.address(), 100, 4, now + 120);
+            let c1 = issue_valid_certificate(&b1);
+            let a1 = BroadcastAuthorization {
+                bundle: &b1,
+                certificate: Some(&c1),
+                expected_approval_digest: c1.approval_digest,
+                now_unix_secs: now,
+                saga_store: None,
+                boundary_claims: &[],
+                mode: ExecutionMode::LiveBroadcast,
+            };
+            let r1 = broadcaster
+                .broadcast_bundle(&a1, &signer)
+                .await
+                .expect("4-tx bundle succeeds on non-batch gateway via singleton fallback");
+            assert_eq!(r1.transactions.len(), 4);
+            assert_eq!(
+                mock_state.probe_http_posts.load(Ordering::SeqCst),
+                1,
+                "{tag}: 1 read-only probe on first multi-tx bundle"
+            );
+            assert_eq!(
+                mock_state.send_http_posts.load(Ordering::SeqCst),
+                4,
+                "{tag}: 4 singleton eth_sendRawTransaction POSTs"
+            );
+            assert!(
+                !mock_state.saw_send_array_payload.load(Ordering::SeqCst),
+                "{tag}: eth_sendRawTransaction must NEVER be attempted as an array on non-batch gateway"
+            );
+            assert!(mock_state.saw_send_object_payload.load(Ordering::SeqCst));
+
+            // Bundle 2 (4 txs) on SAME Broadcaster: cached Unsupported -> 0 probes, 4 singletons!
+            mock_state.probe_http_posts.store(0, Ordering::SeqCst);
+            mock_state.send_http_posts.store(0, Ordering::SeqCst);
+            let b2 = sample_n_tx_bundle(Chain::Base, signer.address(), 110, 4, now + 120);
+            let c2 = issue_valid_certificate(&b2);
+            let a2 = BroadcastAuthorization {
+                bundle: &b2,
+                certificate: Some(&c2),
+                expected_approval_digest: c2.approval_digest,
+                now_unix_secs: now,
+                saga_store: None,
+                boundary_claims: &[],
+                mode: ExecutionMode::LiveBroadcast,
+            };
+            let r2 = broadcaster
+                .broadcast_bundle(&a2, &signer)
+                .await
+                .expect("second 4-tx bundle uses cached singleton fallback");
+            assert_eq!(r2.transactions.len(), 4);
+            assert_eq!(
+                mock_state.probe_http_posts.load(Ordering::SeqCst),
+                0,
+                "{tag}: cached Unsupported incurs 0 probe RTTs"
+            );
+            assert_eq!(mock_state.send_http_posts.load(Ordering::SeqCst), 4);
+            assert!(!mock_state.saw_send_array_payload.load(Ordering::SeqCst));
+        }
+
+        // Also prove Broadcaster honors `ErpcClient::is_json_rpc_batch_supported == false` with 0 probes!
+        let dir = TempDir::new().expect("tempdir");
+        let mock_state = Arc::new(BatchBroadcastMockState::default());
+        *mock_state.mode.lock().await = BatchSendMode::RejectArraysHttp400;
+        let url = spawn_batch_broadcast_mock(Arc::clone(&mock_state))
+            .await
+            .expect("spawn erpc-detected mock");
+        let erpc = build_test_erpc(Chain::Base, url).expect("erpc");
+        let hdr = SnapshotHeader {
+            chain: Chain::Base,
+            block_number: 26_514_800,
+            block_hash: B256::repeat_byte(0x11),
+            parent_hash: B256::repeat_byte(0x22),
+            state_root: B256::repeat_byte(0x33),
+            timestamp: now,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: Some(0),
+            prevrandao: Some(B256::repeat_byte(0x44)),
+        };
+        let _ = erpc
+            .get_account_state_pinned(&hdr, signer.address())
+            .await
+            .expect("ErpcClient detects non-batch gateway and falls back");
+        assert!(!erpc.is_json_rpc_batch_supported(Chain::Base));
+
+        mock_state.probe_http_posts.store(0, Ordering::SeqCst);
+        mock_state.send_http_posts.store(0, Ordering::SeqCst);
+        let broadcaster = Broadcaster::with_clock(
+            erpc,
+            ExecutionJournal::open(dir.path().join("erpc_hint.redb")).expect("journal"),
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+        )
+        .expect("broadcaster");
+        let bundle = sample_n_tx_bundle(Chain::Base, signer.address(), 120, 3, now + 120);
+        let cert = issue_valid_certificate(&bundle);
+        let auth = BroadcastAuthorization {
+            bundle: &bundle,
+            certificate: Some(&cert),
+            expected_approval_digest: cert.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+        let receipt = broadcaster
+            .broadcast_bundle(&auth, &signer)
+            .await
+            .expect("inherits ErpcClient non-batch flag directly");
+        assert_eq!(receipt.transactions.len(), 3);
+        assert_eq!(
+            mock_state.probe_http_posts.load(Ordering::SeqCst),
+            0,
+            "0 extra probes when ErpcClient already detected non-batch gateway"
+        );
+        assert_eq!(mock_state.send_http_posts.load(Ordering::SeqCst), 3);
+        assert!(!mock_state.saw_send_array_payload.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn batch_capable_gateway_caches_supported_and_uses_one_http_batch_on_subsequent_bundles()
+    {
+        let dir = TempDir::new().expect("tempdir");
+        let mock_state = Arc::new(BatchBroadcastMockState::default());
+        let url = spawn_batch_broadcast_mock(Arc::clone(&mock_state))
+            .await
+            .expect("spawn batch mock");
+        let signer = deterministic_signer(77).expect("signer");
+        let now = 1_764_370_500;
+
+        let broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url).expect("erpc"),
+            ExecutionJournal::open(dir.path().join("cached_batch.redb")).expect("journal"),
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+        )
+        .expect("broadcaster");
+
+        // Bundle 1 (cold): 1 read-only probe + 1 ordered JSON-RPC batch HTTP POST.
+        let b1 = sample_n_tx_bundle(Chain::Base, signer.address(), 200, 4, now + 120);
+        let c1 = issue_valid_certificate(&b1);
+        let a1 = BroadcastAuthorization {
+            bundle: &b1,
+            certificate: Some(&c1),
+            expected_approval_digest: c1.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+        let r1 = broadcaster
+            .broadcast_bundle(&a1, &signer)
+            .await
+            .expect("first 4-tx bundle succeeds");
+        assert_eq!(r1.transactions.len(), 4);
+        assert_eq!(mock_state.probe_http_posts.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_state.send_http_posts.load(Ordering::SeqCst), 1);
+        assert!(mock_state.saw_send_array_payload.load(Ordering::SeqCst));
+
+        // Bundle 2 (warm): 0 probe RTTs + 1 ordered JSON-RPC batch HTTP POST!
+        mock_state.probe_http_posts.store(0, Ordering::SeqCst);
+        mock_state.send_http_posts.store(0, Ordering::SeqCst);
+        mock_state
+            .saw_send_array_payload
+            .store(false, Ordering::SeqCst);
+        let b2 = sample_n_tx_bundle(Chain::Base, signer.address(), 210, 4, now + 120);
+        let c2 = issue_valid_certificate(&b2);
+        let a2 = BroadcastAuthorization {
+            bundle: &b2,
+            certificate: Some(&c2),
+            expected_approval_digest: c2.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+        let r2 = broadcaster
+            .broadcast_bundle(&a2, &signer)
+            .await
+            .expect("second 4-tx bundle succeeds with cached Supported");
+        assert_eq!(r2.transactions.len(), 4);
+        assert_eq!(
+            mock_state.probe_http_posts.load(Ordering::SeqCst),
+            0,
+            "cached Supported must incur 0 probe RTTs"
+        );
+        assert_eq!(
+            mock_state.send_http_posts.load(Ordering::SeqCst),
+            1,
+            "warm multi-tx bundle uses 1 JSON-RPC batch HTTP POST"
+        );
+        assert!(mock_state.saw_send_array_payload.load(Ordering::SeqCst));
     }
 }
