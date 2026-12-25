@@ -11,7 +11,8 @@
 //! 4. Deterministic pro-rata attribution (`hpm_kernel::pro_rata_allocate_u128`) passes
 //!    `hpm_kernel::verify_flow_rewrite`.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use alloy_primitives::U256;
 use hpm_domain::{
@@ -20,7 +21,9 @@ use hpm_domain::{
 use hpm_kernel::{Rounding, checked_mul_div_u128, pro_rata_allocate_u128, verify_flow_rewrite};
 use smallvec::{SmallVec, smallvec};
 
-use crate::dag::{FlowDagArena, FlowNodePayload, FlowVertex, MakinaLockStatus};
+use crate::dag::{
+    FlowDagArena, FlowNodePayload, FlowVertex, MakinaLockStatus, ReachabilityScratch,
+};
 use crate::error::FlowGraphError;
 use crate::passes::{
     AvailabilityKey, CustodyKeyRef, FlowPlannerConfig, OptimizationAccumulator, SwapConsolidation,
@@ -52,6 +55,64 @@ struct SwapGroupBucket {
     members: Vec<GraphIdx>,
 }
 
+fn collect_swap_groups(arena: &FlowDagArena) -> Vec<SwapGroupBucket> {
+    type SwapKey<'a> = (
+        Chain,
+        CustodyKeyRef<'a>,
+        u16,
+        AvailabilityKey,
+        AssetId,
+        AssetId,
+        u32,
+    );
+
+    let mut groups: BTreeMap<SwapKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
+
+    for vertex in arena.vertices() {
+        if !vertex.is_active() || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf {
+            continue;
+        }
+        if let FlowNodePayload::SwapLeg {
+            asset_in,
+            asset_out,
+            amount_in,
+            exact_min_amount_out,
+            max_slippage_bps,
+            ..
+        } = vertex.payload
+        {
+            if amount_in == 0 || exact_min_amount_out.is_some_and(|v| u128::try_from(v).is_err()) {
+                continue;
+            }
+            let key = (
+                vertex.chain,
+                CustodyKeyRef::from_vertex(vertex),
+                vertex.wave,
+                AvailabilityKey::from(vertex.availability),
+                asset_in,
+                asset_out,
+                max_slippage_bps,
+            );
+            groups.entry(key).or_default().push(vertex.idx);
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|(_, members)| members.len() >= 2)
+        .map(
+            |((chain, _custody, _wave, _avail, asset_in, asset_out, max_slippage_bps), members)| {
+                SwapGroupBucket {
+                    chain,
+                    asset_in,
+                    asset_out,
+                    max_slippage_bps,
+                    members,
+                }
+            },
+        )
+        .collect()
+}
+
 /// Runs Pass 3 while reusing and maintaining `cached_topo`, recomputing topological order and
 /// forward adjacency only when a swap group actually consolidates.
 pub(crate) fn run_pass3_swap_merge_with_topo(
@@ -60,95 +121,36 @@ pub(crate) fn run_pass3_swap_merge_with_topo(
     acc: &mut OptimizationAccumulator,
     cached_topo: &mut Option<Vec<GraphIdx>>,
 ) -> Result<(), FlowGraphError> {
-    let grouped: Vec<SwapGroupBucket> = {
-        type SwapKey<'a> = (
-            Chain,
-            CustodyKeyRef<'a>,
-            u16,
-            AvailabilityKey,
-            AssetId,
-            AssetId,
-            u32,
-        );
-
-        let mut groups: BTreeMap<SwapKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
-
-        for vertex in arena.vertices() {
-            if !vertex.is_active() || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf {
-                continue;
-            }
-            if let FlowNodePayload::SwapLeg {
-                asset_in,
-                asset_out,
-                amount_in,
-                exact_min_amount_out,
-                max_slippage_bps,
-                ..
-            } = vertex.payload
-            {
-                if amount_in == 0
-                    || exact_min_amount_out.is_some_and(|v| u128::try_from(v).is_err())
-                {
-                    continue;
-                }
-                let key = (
-                    vertex.chain,
-                    CustodyKeyRef::from_vertex(vertex),
-                    vertex.wave,
-                    AvailabilityKey::from(vertex.availability),
-                    asset_in,
-                    asset_out,
-                    max_slippage_bps,
-                );
-                groups.entry(key).or_default().push(vertex.idx);
-            }
-        }
-        groups
-            .into_iter()
-            .filter(|(_, members)| members.len() >= 2)
-            .map(
-                |(
-                    (chain, _custody, _wave, _avail, asset_in, asset_out, max_slippage_bps),
-                    members,
-                )| {
-                    SwapGroupBucket {
-                        chain,
-                        asset_in,
-                        asset_out,
-                        max_slippage_bps,
-                        members,
-                    }
-                },
-            )
-            .collect()
-    };
+    let grouped = collect_swap_groups(arena);
 
     if grouped.is_empty() {
         return Ok(());
     }
 
-    let mut cached_out_adj: Option<Vec<SmallVec<[usize; 4]>>> = None;
+    if cached_topo.is_none() {
+        match arena.topo_order_verified() {
+            Ok(topo) => *cached_topo = Some(topo),
+            Err(_) => return Ok(()),
+        }
+    }
+    let Some(initial_topo) = cached_topo.as_deref() else {
+        return Ok(());
+    };
+
+    let initial_n = arena.node_count();
+    let mut state = SwapContractionState::new(arena, initial_topo, grouped.len());
+    let mut replacements: Vec<Option<GraphIdx>> = vec![None; initial_n];
+    let mut mutated = TopologyChange::Unchanged;
+    let mut eval_scratch = SwapEvalScratch::default();
 
     for mut group in grouped {
         group.members.sort_unstable();
 
-        // Populate verified topological order & out-adjacency once, refreshing only after a merge.
-        if cached_topo.is_none() {
-            match arena.topo_order_verified() {
-                Ok(topo) => *cached_topo = Some(topo),
-                Err(_) => continue,
-            }
-        }
-        let Some(topo) = cached_topo.as_deref() else {
+        let Some((min_lvl, max_lvl)) = state.check_group_merge_cycle_safe(&group.members) else {
             continue;
         };
-        let out_adj = cached_out_adj.get_or_insert_with(|| arena.build_out_adjacency());
 
-        if !is_group_merge_cycle_safe(arena.node_count(), topo, out_adj, &group.members) {
-            continue;
-        }
-
-        if try_consolidate_group(
+        if let Some(consolidated_idx) = try_consolidate_group(
             arena,
             config,
             acc,
@@ -157,14 +159,264 @@ pub(crate) fn run_pass3_swap_merge_with_topo(
             group.asset_out,
             group.max_slippage_bps,
             &group.members,
-        )? == TopologyChange::Mutated
-        {
-            *cached_topo = None;
-            cached_out_adj = None;
+            &mut eval_scratch,
+        )? {
+            mutated = TopologyChange::Mutated;
+            for &m_idx in &group.members {
+                if let Ok(m_i) = usize::try_from(m_idx.0)
+                    && let Some(slot) = replacements.get_mut(m_i)
+                {
+                    *slot = Some(consolidated_idx);
+                }
+            }
+            state.record_group_contraction(consolidated_idx, &group.members, min_lvl, max_lvl);
         }
     }
 
+    if mutated == TopologyChange::Mutated {
+        arena.redirect_edges_table(&replacements);
+        *cached_topo = None;
+    }
+
     Ok(())
+}
+
+#[derive(Default)]
+struct SwapEvalScratch {
+    weights: Vec<u128>,
+    child_mins: Vec<u128>,
+    floor_allocs: Vec<u128>,
+}
+
+/// Incremental contracted DAG state for Pass 3: maintains symmetric `out_adj`/`in_adj` and a
+/// valid strict topological level (`levels[u] < levels[v]` for every edge `u -> v`), avoiding
+/// per-group full topo rebuilds and full-edge deduplications.
+struct SwapContractionState {
+    out_adj: Vec<SmallVec<[usize; 4]>>,
+    in_adj: Vec<SmallVec<[usize; 4]>>,
+    levels: Vec<u32>,
+    scratch: ReachabilityScratch,
+    level_heap: BinaryHeap<Reverse<(u32, usize)>>,
+}
+
+impl SwapContractionState {
+    fn new(arena: &FlowDagArena, topo: &[GraphIdx], max_extra_groups: usize) -> Self {
+        let n = arena.node_count();
+        let total_cap = n.saturating_add(max_extra_groups);
+        let mut out_adj = arena.build_out_adjacency();
+        let mut in_adj = arena.build_in_adjacency();
+        out_adj.reserve(max_extra_groups);
+        in_adj.reserve(max_extra_groups);
+
+        let mut levels = Vec::with_capacity(total_cap);
+        levels.resize(n, 0u32);
+        for &u in topo {
+            if let Ok(u_i) = usize::try_from(u.0)
+                && let Some(&u_lvl) = levels.get(u_i)
+                && let Some(nbrs) = out_adj.get(u_i)
+            {
+                let next_lvl = u_lvl.saturating_add(1);
+                for &v in nbrs {
+                    if let Some(slot) = levels.get_mut(v)
+                        && *slot < next_lvl
+                    {
+                        *slot = next_lvl;
+                    }
+                }
+            }
+        }
+
+        Self {
+            out_adj,
+            in_adj,
+            levels,
+            scratch: ReachabilityScratch::with_nodes(total_cap),
+            level_heap: BinaryHeap::new(),
+        }
+    }
+
+    /// Returns `Some((min_lvl, max_lvl))` iff NO directed path (length `>= 1`) connects any two
+    /// distinct vertices in `members` in the live contracted DAG.
+    fn check_group_merge_cycle_safe(&mut self, members: &[GraphIdx]) -> Option<(u32, u32)> {
+        if members.len() < 2 {
+            return None;
+        }
+        let mut min_lvl = u32::MAX;
+        let mut max_lvl = 0u32;
+        let mut out_active: usize = 0;
+        let mut in_active: usize = 0;
+        let mut single_out: Option<usize> = None;
+        let mut single_in: Option<usize> = None;
+
+        for &m in members {
+            let Ok(m_i) = usize::try_from(m.0) else {
+                return None;
+            };
+            let lvl = self.levels.get(m_i).copied()?;
+            min_lvl = min_lvl.min(lvl);
+            max_lvl = max_lvl.max(lvl);
+            if self.out_adj.get(m_i).is_some_and(|n| !n.is_empty()) {
+                out_active = out_active.saturating_add(1);
+                single_out = Some(m_i);
+            }
+            if self.in_adj.get(m_i).is_some_and(|n| !n.is_empty()) {
+                in_active = in_active.saturating_add(1);
+                single_in = Some(m_i);
+            }
+        }
+
+        // Strict topological level invariant: if all members share the same level, no directed
+        // path can exist between any pair of members.
+        if min_lvl == max_lvl
+            || out_active == 0
+            || in_active == 0
+            || (out_active == 1 && in_active == 1 && single_out == single_in)
+        {
+            return Some((min_lvl, max_lvl));
+        }
+
+        if self.scratch.has_inter_member_path_bounded(
+            &self.out_adj,
+            &self.levels,
+            members,
+            min_lvl,
+            max_lvl,
+        ) {
+            None
+        } else {
+            Some((min_lvl, max_lvl))
+        }
+    }
+
+    /// Contracts every member in `members` onto the newly pushed `consolidated_idx`, preserving
+    /// adjacency symmetry and the strict `levels[u] < levels[v]` DAG invariant.
+    fn record_group_contraction(
+        &mut self,
+        consolidated_idx: GraphIdx,
+        members: &[GraphIdx],
+        min_lvl: u32,
+        max_lvl: u32,
+    ) {
+        let Ok(c_i) = usize::try_from(consolidated_idx.0) else {
+            return;
+        };
+        while self.out_adj.len() <= c_i {
+            self.out_adj.push(SmallVec::new());
+        }
+        while self.in_adj.len() <= c_i {
+            self.in_adj.push(SmallVec::new());
+        }
+        while self.levels.len() <= c_i {
+            self.levels.push(0);
+        }
+        if let Some(slot) = self.levels.get_mut(c_i) {
+            *slot = max_lvl;
+        }
+
+        for &m in members {
+            let Ok(m_i) = usize::try_from(m.0) else {
+                continue;
+            };
+            if m_i == c_i || m_i >= self.out_adj.len() {
+                continue;
+            }
+            self.redirect_member_into_consolidated(c_i, m_i);
+        }
+
+        if min_lvl < max_lvl {
+            self.propagate_levels_from(c_i);
+        }
+    }
+
+    fn redirect_member_into_consolidated(&mut self, c_i: usize, m_i: usize) {
+        let m_outs: SmallVec<[usize; 4]> =
+            self.out_adj.get_mut(m_i).map_or_default(core::mem::take);
+        let m_ins: SmallVec<[usize; 4]> = self.in_adj.get_mut(m_i).map_or_default(core::mem::take);
+
+        for dst in m_outs {
+            if dst == m_i || dst == c_i {
+                continue;
+            }
+            let mut already_has_c = false;
+            if let Some(dst_in) = self.in_adj.get_mut(dst) {
+                dst_in.retain(|u| {
+                    if *u == c_i {
+                        already_has_c = true;
+                    }
+                    *u != m_i
+                });
+                if !already_has_c {
+                    dst_in.push(c_i);
+                }
+            }
+            if !already_has_c && let Some(c_out) = self.out_adj.get_mut(c_i) {
+                c_out.push(dst);
+            }
+        }
+
+        for src in m_ins {
+            if src == m_i || src == c_i {
+                continue;
+            }
+            let mut already_has_c = false;
+            if let Some(src_out) = self.out_adj.get_mut(src) {
+                src_out.retain(|v| {
+                    if *v == c_i {
+                        already_has_c = true;
+                    }
+                    *v != m_i
+                });
+                if !already_has_c {
+                    src_out.push(c_i);
+                }
+            }
+            if !already_has_c && let Some(c_in) = self.in_adj.get_mut(c_i) {
+                c_in.push(src);
+            }
+        }
+    }
+
+    /// Restores `levels[u] < levels[v]` across descendants of `c_i` whose old level was `<= c_lvl`.
+    /// Processing vertices in ascending order of their pre-contraction `old_level` ensures every
+    /// affected vertex is popped at most once.
+    fn propagate_levels_from(&mut self, c_i: usize) {
+        let c_lvl = self.levels.get(c_i).copied().unwrap_or(0);
+        self.scratch.begin_marks(self.out_adj.len());
+        self.level_heap.clear();
+
+        if let Some(nbrs) = self.out_adj.get(c_i) {
+            let next_lvl = c_lvl.saturating_add(1);
+            for &w in nbrs {
+                if let Some(slot) = self.levels.get_mut(w)
+                    && *slot < next_lvl
+                {
+                    let old_w = *slot;
+                    *slot = next_lvl;
+                    if self.scratch.try_mark(w) {
+                        self.level_heap.push(Reverse((old_w, w)));
+                    }
+                }
+            }
+        }
+
+        while let Some(Reverse((_, u))) = self.level_heap.pop() {
+            let u_lvl = self.levels.get(u).copied().unwrap_or(0);
+            let next_lvl = u_lvl.saturating_add(1);
+            if let Some(nbrs) = self.out_adj.get(u) {
+                for &v in nbrs {
+                    if let Some(slot) = self.levels.get_mut(v)
+                        && *slot < next_lvl
+                    {
+                        let old_v = *slot;
+                        *slot = next_lvl;
+                        if self.scratch.try_mark(v) {
+                            self.level_heap.push(Reverse((old_v, v)));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Computes the exact strongest-child aggregate floor `R_min` under pro-rata floor allocation.
@@ -204,6 +456,10 @@ pub fn compute_strongest_child_aggregate_floor(
     Ok(sum_mins.max(strongest_req))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper passing quote comparison slices and reusable floor buffer"
+)]
 fn evaluate_quote_optimality_and_floor(
     quote: SwapGroupQuote,
     overhead: SwapGroupFeeDelta,
@@ -212,6 +468,7 @@ fn evaluate_quote_optimality_and_floor(
     weights: &[u128],
     child_mins: &[u128],
     total_in: u128,
+    floor_allocs: &mut Vec<u128>,
 ) -> Result<Option<(u128, Vec<u128>, u128)>, FlowGraphError> {
     let isolated_gas_cost = checked_mul_div_u128(
         u128::from(isolated_gas_sum.saturating_add(overhead.isolated_approval_gas_units)),
@@ -247,8 +504,9 @@ fn evaluate_quote_optimality_and_floor(
     if sealed_aggregate_floor > quote.merged_expected_out {
         return Ok(None);
     }
-    let mut floor_allocs = vec![0u128; weights.len()];
-    let _ = pro_rata_allocate_u128(sealed_aggregate_floor, weights, &mut floor_allocs)?;
+    floor_allocs.clear();
+    floor_allocs.resize(weights.len(), 0u128);
+    let _ = pro_rata_allocate_u128(sealed_aggregate_floor, weights, floor_allocs)?;
     if floor_allocs
         .iter()
         .zip(child_mins.iter())
@@ -290,9 +548,10 @@ fn try_consolidate_group(
     asset_out: AssetId,
     max_slippage_bps: u32,
     members: &[GraphIdx],
-) -> Result<TopologyChange, FlowGraphError> {
-    let mut weights: Vec<u128> = Vec::with_capacity(members.len());
-    let mut child_mins: Vec<u128> = Vec::with_capacity(members.len());
+    eval_scratch: &mut SwapEvalScratch,
+) -> Result<Option<GraphIdx>, FlowGraphError> {
+    eval_scratch.weights.clear();
+    eval_scratch.child_mins.clear();
     let mut total_in: u128 = 0;
     let mut isolated_out_sum: u128 = 0;
     let mut isolated_gas_sum: u64 = 0;
@@ -316,7 +575,7 @@ fn try_consolidate_group(
         let effective_min_out = match exact_min_amount_out {
             Some(exact) => {
                 let Ok(exact_u128) = u128::try_from(exact) else {
-                    return Ok(TopologyChange::Unchanged);
+                    return Ok(None);
                 };
                 min_amount_out.max(exact_u128)
             }
@@ -330,12 +589,12 @@ fn try_consolidate_group(
             .ok_or(FlowGraphError::CapacityExceeded)?;
         isolated_gas_sum = isolated_gas_sum.saturating_add(isolated_gas_units);
         max_single_gas = max_single_gas.max(isolated_gas_units);
-        weights.push(amount_in);
-        child_mins.push(effective_min_out);
+        eval_scratch.weights.push(amount_in);
+        eval_scratch.child_mins.push(effective_min_out);
     }
 
-    if weights.len() < 2 || total_in == 0 {
-        return Ok(TopologyChange::Unchanged);
+    if eval_scratch.weights.len() < 2 || total_in == 0 {
+        return Ok(None);
     }
 
     // 1. Require pinned joint quote (never silently execute isolated-sum estimates!).
@@ -348,9 +607,9 @@ fn try_consolidate_group(
         isolated_out_sum,
         isolated_gas_sum,
         max_single_gas,
-        weights.len(),
+        eval_scratch.weights.len(),
     ) else {
-        return Ok(TopologyChange::Unchanged);
+        return Ok(None);
     };
 
     let Some((sealed_aggregate_floor, allocations, remainder)) =
@@ -359,12 +618,13 @@ fn try_consolidate_group(
             overhead,
             isolated_out_sum,
             isolated_gas_sum,
-            &weights,
-            &child_mins,
+            &eval_scratch.weights,
+            &eval_scratch.child_mins,
             total_in,
+            &mut eval_scratch.floor_allocs,
         )?
     else {
-        return Ok(TopologyChange::Unchanged);
+        return Ok(None);
     };
 
     let gas_saved = isolated_gas_sum
@@ -492,27 +752,24 @@ fn materialize_consolidated_swap(
     arena: &mut FlowDagArena,
     acc: &mut OptimizationAccumulator,
     spec: ConsolidatedSwapSpec<'_>,
-) -> Result<TopologyChange, FlowGraphError> {
+) -> Result<Option<GraphIdx>, FlowGraphError> {
     let Some(&rep_idx) = spec.members.first() else {
-        return Ok(TopologyChange::Unchanged);
+        return Ok(None);
     };
     let group_num = acc.merged_swap_groups;
     let consolidated_vertex = {
         let Some(rep) = arena.get(rep_idx) else {
-            return Ok(TopologyChange::Unchanged);
+            return Ok(None);
         };
         build_consolidated_swap_vertex(arena, rep, group_num, &spec)
     };
     let consolidated_idx = arena.push_vertex(consolidated_vertex)?;
 
-    let mut replacements: BTreeMap<GraphIdx, GraphIdx> = BTreeMap::new();
     for &m_idx in spec.members {
         if let Some(node) = arena.get_mut(m_idx) {
             node.state = NodeStateDto::OptimizedAway;
         }
-        replacements.insert(m_idx, consolidated_idx);
     }
-    arena.redirect_edges_batch(&replacements);
 
     acc.merged_swap_groups = acc.merged_swap_groups.saturating_add(1);
     acc.estimated_gas_saved_units = acc.estimated_gas_saved_units.saturating_add(spec.gas_saved);
@@ -541,48 +798,7 @@ fn materialize_consolidated_swap(
         quote_provenance: spec.quote_provenance,
     });
 
-    Ok(TopologyChange::Mutated)
-}
-
-/// Linear `O(V + E)` cycle-freedom guard verifying no directed path connects any two distinct
-/// members in `members`.
-fn is_group_merge_cycle_safe(
-    node_count: usize,
-    topo: &[GraphIdx],
-    out_adj: &[SmallVec<[usize; 4]>],
-    members: &[GraphIdx],
-) -> bool {
-    let mut is_member = vec![false; node_count];
-    for &m in members {
-        if let Ok(i) = usize::try_from(m.0)
-            && let Some(slot) = is_member.get_mut(i)
-        {
-            *slot = true;
-        }
-    }
-
-    let mut reached_from_member = vec![false; node_count];
-
-    for &u in topo {
-        let Ok(u_i) = usize::try_from(u.0) else {
-            continue;
-        };
-        let u_is_member = is_member.get(u_i).copied().unwrap_or(false);
-        let u_reached = reached_from_member.get(u_i).copied().unwrap_or(false);
-        if u_is_member && u_reached {
-            return false;
-        }
-        if (u_is_member || u_reached)
-            && let Some(nbrs) = out_adj.get(u_i)
-        {
-            for &v in nbrs {
-                if let Some(slot) = reached_from_member.get_mut(v) {
-                    *slot = true;
-                }
-            }
-        }
-    }
-    true
+    Ok(Some(consolidated_idx))
 }
 
 #[expect(
@@ -683,6 +899,7 @@ mod tests {
             gas_price_out_den: 1_000,
         };
         let evaluate = |overhead| {
+            let mut floor_allocs = Vec::new();
             evaluate_quote_optimality_and_floor(
                 quote,
                 overhead,
@@ -691,6 +908,7 @@ mod tests {
                 &[10, 10],
                 &[95, 95],
                 20,
+                &mut floor_allocs,
             )
             .expect("comparison")
         };
