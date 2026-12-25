@@ -414,6 +414,184 @@ impl RpcError {
     }
 }
 
+/// Classification of a transient transport or rate-limit fault eligible for bounded retry on
+/// strictly idempotent read-only RPC methods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransientRetryKind {
+    /// Stale keep-alive socket drop / abrupt TCP EOF or RST: retry immediately once (`0 ms`) so
+    /// dropped idle sockets recover in a single RTT on a fresh connection, then apply capped
+    /// backoff on subsequent failures.
+    ImmediateFirstEof,
+    /// Transient HTTP `429`/`502`/`503`/`504`, connect-phase failure, or upstream rate-limit:
+    /// retry with capped deterministic jittered backoff.
+    BackedOff,
+}
+
+/// Closed allowlist of strictly idempotent read-only JSON-RPC methods eligible for bounded
+/// transport-fault retry. State-mutating methods (such as `eth_sendRawTransaction` and
+/// `eth_sendTransaction`) and unknown methods always return `false`.
+#[must_use]
+pub(crate) fn is_idempotent_read_method(method: &str) -> bool {
+    matches!(
+        method,
+        "eth_blockNumber"
+            | "eth_chainId"
+            | "eth_call"
+            | "eth_estimateGas"
+            | "eth_feeHistory"
+            | "eth_gasPrice"
+            | "eth_getBalance"
+            | "eth_getBlockByHash"
+            | "eth_getBlockByNumber"
+            | "eth_getBlockReceipts"
+            | "eth_getCode"
+            | "eth_getLogs"
+            | "eth_getProof"
+            | "eth_getStorageAt"
+            | "eth_getTransactionByHash"
+            | "eth_getTransactionCount"
+            | "eth_getTransactionReceipt"
+            | "eth_maxPriorityFeePerGas"
+            | "eth_blobBaseFee"
+            | "net_version"
+            | "web3_clientVersion"
+    )
+}
+
+/// Formats an error together with its nested `.source()` display chain so underlying `hyper` /
+/// OS TCP EOF, reset, and connect-phase diagnostics are preserved for classification and logs.
+pub(crate) fn format_error_chain(err: &impl std::error::Error) -> String {
+    use core::fmt::Write as _;
+
+    let mut out = err.to_string();
+    let mut current = err.source();
+    while let Some(source) = current {
+        let _ = write!(out, ": {source}");
+        current = source.source();
+    }
+    out
+}
+
+/// Whether an upstream failure occurred in the HTTP/TCP transport layer or in a decoded
+/// JSON-RPC protocol response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RpcFailureLayer {
+    /// Socket/HTTP transport failure (EOF, reset, connect timeout, HTTP 4xx/5xx).
+    Transport,
+    /// Decoded JSON-RPC error payload or deserialization error.
+    Protocol,
+}
+
+impl RpcFailureLayer {
+    /// Classifies an Alloy JSON-RPC error into its failure layer.
+    #[must_use]
+    pub(crate) const fn from_alloy_error<E, ErrResp>(
+        err: &alloy_json_rpc::RpcError<E, ErrResp>,
+    ) -> Self {
+        if err.is_transport_error() {
+            Self::Transport
+        } else {
+            Self::Protocol
+        }
+    }
+}
+
+/// Classifies whether an RPC failure string represents a transient transport drop or upstream
+/// HTTP `429`/`502`/`503`/`504` / rate-limit fault that is safe to retry for an idempotent
+/// read-only RPC method.
+///
+/// Fail-closed invariants:
+/// - Canonicality/reorg failures, block-lookup misses, execution reverts, and payload/range size
+///   limits ALWAYS return `None`.
+/// - Transport-layer socket/HTTP classifiers ONLY match when `layer == RpcFailureLayer::Transport`,
+///   so a contract revert string or JSON-RPC error payload can never masquerade as a socket EOF or
+///   5xx.
+#[must_use]
+pub(crate) fn classify_transient_transport_detail(
+    layer: RpcFailureLayer,
+    detail: &str,
+) -> Option<TransientRetryKind> {
+    let lower = detail.to_ascii_lowercase();
+    if is_canonicality_failure(&lower)
+        || is_block_lookup_failure(&lower)
+        || lower.contains("execution reverted")
+        || lower.contains("revert")
+    {
+        return None;
+    }
+
+    if matches!(layer, RpcFailureLayer::Transport) {
+        if [
+            "connection closed before message completed",
+            "incomplete message",
+            "unexpected eof",
+            "early eof",
+            "unexpected end of file",
+            "connection reset",
+            "broken pipe",
+            "connection aborted",
+            "channel closed",
+            "dispatch task is gone",
+            "error reading a body from connection",
+            "error writing a body to connection",
+            "error shutting down connection",
+            "user body write aborted",
+            "connection error",
+            "http2 error",
+            "stream reset",
+            "goaway",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+        {
+            return Some(TransientRetryKind::ImmediateFirstEof);
+        }
+
+        if [
+            "http error 429",
+            "http error 502",
+            "http error 503",
+            "http error 504",
+            "429 too many requests",
+            "502 bad gateway",
+            "503 service unavailable",
+            "504 gateway timeout",
+            "client error (connect)",
+            "tcp connect error",
+            "connect timeout",
+            "error trying to connect",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+        {
+            return Some(TransientRetryKind::BackedOff);
+        }
+
+        return None;
+    }
+
+    if is_json_rpc_rate_limit_detail(&lower) {
+        return Some(TransientRetryKind::BackedOff);
+    }
+
+    None
+}
+
+fn is_json_rpc_rate_limit_detail(lower: &str) -> bool {
+    [
+        "rate-limit",
+        "rate limit",
+        "ratelimit",
+        "too many requests",
+        "error code 429",
+        "code: 429",
+        "http 429",
+        "status 429",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
 fn is_block_lookup_failure(lower: &str) -> bool {
     is_canonicality_failure(lower)
         || ["unknown block", "header not found", "block not found"]
@@ -430,4 +608,137 @@ fn is_canonicality_failure(lower: &str) -> bool {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        RpcFailureLayer, TransientRetryKind, classify_transient_transport_detail,
+        is_idempotent_read_method,
+    };
+
+    #[test]
+    fn idempotent_read_allowlist_permits_reads_and_forbids_mutating_or_unknown_methods() {
+        for allowed in [
+            "eth_call",
+            "eth_getBlockByNumber",
+            "eth_getBlockByHash",
+            "eth_getCode",
+            "eth_getBalance",
+            "eth_getStorageAt",
+            "eth_getLogs",
+            "eth_getTransactionCount",
+            "eth_getTransactionReceipt",
+            "eth_maxPriorityFeePerGas",
+            "eth_feeHistory",
+        ] {
+            assert!(
+                is_idempotent_read_method(allowed),
+                "expected read method `{allowed}` to be allowlisted"
+            );
+        }
+
+        for forbidden in [
+            "eth_sendRawTransaction",
+            "eth_sendTransaction",
+            "eth_sendBundle",
+            "eth_newFilter",
+            "eth_uninstallFilter",
+            "evm_mine",
+            "evm_increaseTime",
+            "",
+            "custom_unknownMethod",
+        ] {
+            assert!(
+                !is_idempotent_read_method(forbidden),
+                "mutating/unknown method `{forbidden}` MUST NOT be retryable"
+            );
+        }
+    }
+
+    #[test]
+    fn transient_classifier_separates_transport_drops_http_5xx_429_and_fail_closed_errors() {
+        // Stale keep-alive EOF / TCP reset -> immediate 1st retry.
+        for eof_msg in [
+            "error sending request for url (http://127.0.0.1:4000): client error (SendRequest): connection closed before message completed",
+            "request or response body error: Connection reset by peer (os error 104)",
+            "error sending request: broken pipe",
+            "client error (SendRequest): channel closed",
+            "client error (SendRequest): dispatch task is gone",
+            "unexpected EOF while reading body",
+        ] {
+            assert_eq!(
+                classify_transient_transport_detail(RpcFailureLayer::Transport, eof_msg),
+                Some(TransientRetryKind::ImmediateFirstEof),
+                "expected immediate EOF retry for: {eof_msg}"
+            );
+        }
+
+        // Transient HTTP 429/502/503/504 and connect-phase failures -> backed-off retry.
+        for transient_msg in [
+            "HTTP error 429 with body: Too Many Requests",
+            "HTTP error 502 with body: 502 Bad Gateway",
+            "HTTP error 503 with empty body",
+            "HTTP error 504 with body: Gateway Timeout",
+            "error sending request: client error (Connect): tcp connect error: timed out",
+        ] {
+            assert_eq!(
+                classify_transient_transport_detail(RpcFailureLayer::Transport, transient_msg),
+                Some(TransientRetryKind::BackedOff),
+                "expected backed-off retry for: {transient_msg}"
+            );
+        }
+
+        // Non-retryable transport errors (redirects, 400/404/413/500, explicit request timeout).
+        for non_retry_transport in [
+            "HTTP error 302 with empty body",
+            "HTTP error 400 with body: bad request",
+            "HTTP error 404 with empty body",
+            "HTTP error 413 with body: payload too large",
+            "HTTP error 500 with body: internal server error",
+            "error sending request for url (http://127.0.0.1:4000): operation timed out",
+        ] {
+            assert_eq!(
+                classify_transient_transport_detail(
+                    RpcFailureLayer::Transport,
+                    non_retry_transport
+                ),
+                None,
+                "must NOT retry transport error: {non_retry_transport}"
+            );
+        }
+
+        // Protocol-layer rate-limits retry; reverts, canonicality, header-lag, and spoofed
+        // transport strings inside JSON-RPC errors MUST NOT retry!
+        assert_eq!(
+            classify_transient_transport_detail(
+                RpcFailureLayer::Protocol,
+                "server returned an error response: error code -32005: rate-limit exceeded",
+            ),
+            Some(TransientRetryKind::BackedOff)
+        );
+        assert_eq!(
+            classify_transient_transport_detail(
+                RpcFailureLayer::Protocol,
+                "server returned an error response: error code 429: Too Many Requests",
+            ),
+            Some(TransientRetryKind::BackedOff)
+        );
+
+        for non_retry_protocol in [
+            "server returned an error response: error code 3: execution reverted: HTTP error 502",
+            "server returned an error response: error code -32000: connection reset by peer",
+            "server returned an error response: error code -32000: block is not canonical",
+            "server returned an error response: error code -32000: header not found",
+            "server returned an error response: error code -32000: upstream unavailable",
+            "server returned an error response: error code -32005: Log response size exceeded",
+            "server returned an error response: error code -32602: invalid address 0x429",
+        ] {
+            assert_eq!(
+                classify_transient_transport_detail(RpcFailureLayer::Protocol, non_retry_protocol),
+                None,
+                "must NOT retry protocol error: {non_retry_protocol}"
+            );
+        }
+    }
 }

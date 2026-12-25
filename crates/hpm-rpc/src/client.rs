@@ -3,7 +3,7 @@
 //! Provides EIP-1898 block-hash pinning, `scc` async-safe coalescing & code caching, `Multicall3`
 //! batching, adaptive `eth_getLogs`, and archive-tier historical reads.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::{fmt, future::Future};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
@@ -23,13 +23,12 @@ use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
 use hpm_domain::Chain;
 use serde::Deserialize;
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::{OnceCell, Semaphore, watch};
 
 use crate::fees::{self, GAS_PRICE_ORACLE, getL1FeeCall};
 use crate::guard::{ErpcConfig, build_strict_erpc_http_client_with_timeouts};
 use crate::logs::{
     AdaptiveRangeCursor, DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS, LogScanRequest, is_log_limit_error,
-    is_log_rate_limit_error,
 };
 use crate::multicall::{
     MULTICALL3_ADDRESS, MulticallRequest, MulticallResult, block_context_calls,
@@ -37,7 +36,9 @@ use crate::multicall::{
     verify_block_context,
 };
 use crate::types::{
-    CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, RollupDaModel, RpcError, SnapshotHeader,
+    CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, RollupDaModel, RpcError, RpcFailureLayer,
+    SnapshotHeader, TransientRetryKind, classify_transient_transport_detail, format_error_chain,
+    is_idempotent_read_method,
 };
 
 #[derive(Debug, Deserialize)]
@@ -81,6 +82,22 @@ const MAX_JSON_RPC_BATCH_ITEMS: usize = 100;
 
 /// Upper bound on concurrent `eth_getCode` misses issued by [`ErpcClient::get_codes_pinned_batch`].
 pub const MAX_CODE_BATCH_CONCURRENCY: usize = 32;
+
+/// Maximum `eth_getCode` calls packed into a single JSON-RPC array batch HTTP request.
+const MAX_CODE_JSON_RPC_BATCH_SIZE: usize = 100;
+
+/// Maximum `eth_getBlockByNumber` calls packed into a single JSON-RPC array batch HTTP request.
+const MAX_HEADER_JSON_RPC_BATCH_SIZE: usize = 100;
+
+/// Bounded concurrent JSON-RPC array batch HTTP requests issued by
+/// [`ErpcClient::fetch_snapshot_headers_batch`].
+const DEFAULT_HEADER_BATCH_CONCURRENCY: usize = 8;
+
+/// Maximum transient transport / HTTP 429 / 5xx retries for strictly idempotent read-only RPCs.
+const MAX_TRANSIENT_READ_RETRIES: u32 = 3;
+
+/// Hard ceiling (milliseconds) on per-attempt deterministic backoff during transient read retries.
+const MAX_TRANSIENT_BACKOFF_MS: u64 = 500;
 
 /// Default bounded concurrency for partitioned `Multicall3` sub-batches when the caller uses the
 /// standard [`ErpcClient::multicall3_pinned`] / [`ErpcClient::multicall3_pinned_checked`] APIs.
@@ -206,23 +223,64 @@ impl Drop for CoalesceCleanupGuard<'_> {
     }
 }
 
-/// Drop guard removing an in-flight `code_coalescer` singleflight entry if the leader future is
-/// cancelled before normal async cleanup runs, comparing `Arc::ptr_eq` to prevent ABA deletion of
-/// a newer leader's cell.
-struct CodeCoalesceCleanupGuard<'a> {
-    map: &'a scc::HashMap<CodeCacheKey, Arc<OnceCell<Bytes>>>,
-    key: Option<CodeCacheKey>,
-    cell: Arc<OnceCell<Bytes>>,
+/// Singleflight coordination state for in-flight `eth_getCode` fetches (both single and
+/// JSON-RPC batched).
+enum CodeFlightState {
+    Pending,
+    Ready(Bytes),
+    Failed,
 }
 
-impl Drop for CodeCoalesceCleanupGuard<'_> {
-    fn drop(&mut self) {
+/// Drop guard removing an in-flight `code_coalescer` singleflight entry and waking any waiting
+/// followers if the leader future fails or is cancelled, comparing `Arc::ptr_eq` to prevent ABA
+/// deletion of a newer leader's channel.
+struct CodeCoalesceCleanupGuard {
+    map: Arc<scc::HashMap<CodeCacheKey, Arc<watch::Sender<CodeFlightState>>>>,
+    key: Option<CodeCacheKey>,
+    tx: Arc<watch::Sender<CodeFlightState>>,
+}
+
+impl CodeCoalesceCleanupGuard {
+    async fn finish_ready(mut self, code: Bytes) {
+        let _ = self.tx.send_replace(CodeFlightState::Ready(code));
         if let Some(key) = self.key.take() {
             let _ = self
                 .map
-                .remove_if_sync(&key, |v| Arc::ptr_eq(v, &self.cell));
+                .remove_if_async(&key, |v| Arc::ptr_eq(v, &self.tx))
+                .await;
         }
     }
+
+    async fn finish_failed(mut self) {
+        let _ = self.tx.send_replace(CodeFlightState::Failed);
+        if let Some(key) = self.key.take() {
+            let _ = self
+                .map
+                .remove_if_async(&key, |v| Arc::ptr_eq(v, &self.tx))
+                .await;
+        }
+    }
+}
+
+impl Drop for CodeCoalesceCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let _ = self.tx.send_replace(CodeFlightState::Failed);
+            let _ = self.map.remove_if_sync(&key, |v| Arc::ptr_eq(v, &self.tx));
+        }
+    }
+}
+
+enum CodeFlightClaim {
+    Cached(Bytes),
+    Leader(CodeCoalesceCleanupGuard),
+    Follower(watch::Receiver<CodeFlightState>),
+}
+
+#[derive(Clone, Copy)]
+enum PermitTier {
+    Standard,
+    LogScan,
 }
 
 /// Cache value for block-hash-pinned `eth_getCode` responses with lock-free LRU sequence tracking.
@@ -251,11 +309,12 @@ pub struct ErpcClient {
     code_cache_seq: AtomicU64,
     code_cache_evicting: AtomicBool,
     max_code_cache_entries: usize,
-    code_coalescer: scc::HashMap<CodeCacheKey, Arc<OnceCell<Bytes>>>,
+    code_coalescer: Arc<scc::HashMap<CodeCacheKey, Arc<watch::Sender<CodeFlightState>>>>,
     read_coalescer: scc::HashMap<CoalesceReadKey, Arc<OnceCell<Bytes>>>,
     rpc_semaphore: Arc<Semaphore>,
     log_scan_semaphore: Arc<Semaphore>,
     batch_supported: [AtomicBool; CHAIN_SLOT_COUNT],
+    retry_jitter_seq: AtomicU64,
     telemetry: ClientTelemetryCounters,
 }
 
@@ -301,11 +360,12 @@ impl ErpcClient {
             code_cache_seq: AtomicU64::new(1),
             code_cache_evicting: AtomicBool::new(false),
             max_code_cache_entries: MAX_CODE_CACHE_ENTRIES,
-            code_coalescer: scc::HashMap::new(),
+            code_coalescer: Arc::new(scc::HashMap::new()),
             read_coalescer: scc::HashMap::new(),
             rpc_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_RPCS)),
             log_scan_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_LOG_SCANS)),
             batch_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
+            retry_jitter_seq: AtomicU64::new(0),
             telemetry: ClientTelemetryCounters::default(),
         })
     }
@@ -343,30 +403,110 @@ impl ErpcClient {
             .ok_or(RpcError::UnconfiguredChain(chain))
     }
 
+    fn transient_retry_delay(&self, kind: TransientRetryKind, retry_idx: u32) -> Duration {
+        match kind {
+            TransientRetryKind::ImmediateFirstEof if retry_idx == 0 => Duration::ZERO,
+            TransientRetryKind::ImmediateFirstEof | TransientRetryKind::BackedOff => {
+                let shift = if matches!(kind, TransientRetryKind::ImmediateFirstEof) {
+                    retry_idx.saturating_sub(1).min(4)
+                } else {
+                    retry_idx.min(4)
+                };
+                let base_ms = 40_u64.saturating_mul(1_u64 << shift);
+                let jitter_span = (base_ms / 2).max(1);
+                let seq = self.retry_jitter_seq.fetch_add(1, Ordering::Relaxed);
+                let jitter_ms = seq % jitter_span;
+                Duration::from_millis(
+                    base_ms
+                        .saturating_add(jitter_ms)
+                        .min(MAX_TRANSIENT_BACKOFF_MS),
+                )
+            }
+        }
+    }
+
     async fn request<P: RpcSend, R: RpcRecv>(
         &self,
         chain: Chain,
         method: &'static str,
         params: P,
     ) -> Result<R, RpcError> {
+        self.request_with_permit(chain, method, params, PermitTier::Standard)
+            .await
+    }
+
+    async fn request_with_permit<P: RpcSend, R: RpcRecv>(
+        &self,
+        chain: Chain,
+        method: &'static str,
+        params: P,
+        tier: PermitTier,
+    ) -> Result<R, RpcError> {
         let client = self.client_for(chain)?;
-        let _permit = self
-            .rpc_semaphore
-            .acquire()
-            .await
-            .map_err(|e| RpcError::RpcCallFailed {
-                chain,
-                method,
-                detail: format!("rpc concurrency semaphore closed: {e}"),
-            })?;
-        client
-            .request(method, params)
-            .await
-            .map_err(|error| RpcError::RpcCallFailed {
-                chain,
-                method,
-                detail: error.to_string(),
-            })
+        let allow_retry = is_idempotent_read_method(method);
+        for attempt in 0_u32..=MAX_TRANSIENT_READ_RETRIES {
+            let log_permit = if matches!(tier, PermitTier::LogScan) {
+                Some(self.log_scan_semaphore.acquire().await.map_err(|err| {
+                    RpcError::RpcCallFailed {
+                        chain,
+                        method,
+                        detail: format!("log scan semaphore closed: {err}"),
+                    }
+                })?)
+            } else {
+                None
+            };
+            let rpc_permit =
+                self.rpc_semaphore
+                    .acquire()
+                    .await
+                    .map_err(|e| RpcError::RpcCallFailed {
+                        chain,
+                        method,
+                        detail: format!("rpc concurrency semaphore closed: {e}"),
+                    })?;
+            let result = client.request::<_, R>(method, &params).await;
+            drop(rpc_permit);
+            drop(log_permit);
+            match result {
+                Ok(val) => return Ok(val),
+                Err(error) => {
+                    let detail = format_error_chain(&error);
+                    if allow_retry
+                        && attempt < MAX_TRANSIENT_READ_RETRIES
+                        && let Some(kind) = classify_transient_transport_detail(
+                            RpcFailureLayer::from_alloy_error(&error),
+                            &detail,
+                        )
+                    {
+                        let delay = self.transient_retry_delay(kind, attempt);
+                        tracing::debug!(
+                            %chain,
+                            method,
+                            attempt = attempt + 1,
+                            delay_ms = delay.as_millis(),
+                            ?kind,
+                            reason = %detail,
+                            "retrying idempotent read-only RPC after transient transport fault"
+                        );
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        continue;
+                    }
+                    return Err(RpcError::RpcCallFailed {
+                        chain,
+                        method,
+                        detail,
+                    });
+                }
+            }
+        }
+        Err(RpcError::RpcCallFailed {
+            chain,
+            method,
+            detail: String::from("transient RPC retry loop exhausted"),
+        })
     }
 
     /// Fetches and pins a [`SnapshotHeader`] via `eth_getBlockByNumber(block, false)`.
@@ -388,6 +528,304 @@ impl ErpcClient {
             selector: format!("{block:?}"),
         })?;
         Ok(snapshot_header(chain, &blk.header))
+    }
+
+    /// Fetches [`SnapshotHeader`]s for every unique block number in `blocks` using bounded
+    /// JSON-RPC array batches of `eth_getBlockByNumber(block, false)`, falling back automatically
+    /// to concurrent single RPC calls if the upstream endpoint rejects JSON-RPC array batches.
+    ///
+    /// - Returns an empty [`BTreeMap`] with zero RPC traffic when `blocks` is empty.
+    /// - Deduplicates `blocks` deterministically and validates that every returned header matches
+    ///   its requested height.
+    /// - Retries transient TCP EOF / reset / HTTP `429`/`502`/`503`/`504` transport faults cleanly
+    ///   without prematurely disabling JSON-RPC batching.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::UnconfiguredChain`], [`RpcError::BlockNotFound`],
+    /// [`RpcError::BlockContextMismatch`], or [`RpcError::RpcCallFailed`].
+    pub async fn fetch_snapshot_headers_batch(
+        &self,
+        chain: Chain,
+        blocks: &[u64],
+    ) -> Result<BTreeMap<u64, SnapshotHeader>, RpcError> {
+        if blocks.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let _ = self.client_for(chain)?;
+
+        let unique: Vec<u64> = blocks
+            .iter()
+            .copied()
+            .collect::<BTreeSet<u64>>()
+            .into_iter()
+            .collect();
+
+        if unique.len() == 1
+            && let Some(&block) = unique.first()
+        {
+            let hdr = self
+                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(block))
+                .await?;
+            if hdr.block_number != block {
+                return Err(RpcError::BlockContextMismatch {
+                    chain,
+                    block,
+                    detail: "batch block header number",
+                });
+            }
+            return Ok(BTreeMap::from([(block, hdr)]));
+        }
+
+        if !self.is_json_rpc_batch_supported(chain) {
+            let pairs = self.fetch_headers_single_concurrent(chain, &unique).await?;
+            return Ok(pairs.into_iter().collect());
+        }
+
+        let unique_ref = unique.as_slice();
+        let chunk_count = unique_ref.len().div_ceil(MAX_HEADER_JSON_RPC_BATCH_SIZE);
+        let mut results = BTreeMap::new();
+        let mut chunk_stream = stream::iter(0..chunk_count)
+            .map(|chunk_idx| async move {
+                let start = chunk_idx.saturating_mul(MAX_HEADER_JSON_RPC_BATCH_SIZE);
+                let end = start
+                    .saturating_add(MAX_HEADER_JSON_RPC_BATCH_SIZE)
+                    .min(unique_ref.len());
+                let chunk = unique_ref.get(start..end).unwrap_or_default();
+                self.fetch_header_batch_chunk(chain, chunk).await
+            })
+            .buffer_unordered(DEFAULT_HEADER_BATCH_CONCURRENCY);
+
+        while let Some(chunk_res) = chunk_stream.next().await {
+            match chunk_res {
+                Ok(pairs) => {
+                    for (block, hdr) in pairs {
+                        results.insert(block, hdr);
+                    }
+                }
+                Err(err) => {
+                    drop(chunk_stream);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    async fn fetch_header_batch_chunk(
+        &self,
+        chain: Chain,
+        initial_chunk: &[u64],
+    ) -> Result<Vec<(u64, SnapshotHeader)>, RpcError> {
+        let mut out = Vec::with_capacity(initial_chunk.len());
+        let mut pending: Vec<&[u64]> = vec![initial_chunk];
+
+        while let Some(slice) = pending.pop() {
+            if slice.is_empty() {
+                continue;
+            }
+            if !self.is_json_rpc_batch_supported(chain) || slice.len() == 1 {
+                let mut pairs = self.fetch_headers_single_concurrent(chain, slice).await?;
+                out.append(&mut pairs);
+                continue;
+            }
+
+            match self.send_header_json_rpc_batch(chain, slice).await {
+                Ok(mut pairs) => out.append(&mut pairs),
+                Err(BatchChunkError::BatchUnsupported) => {
+                    self.disable_json_rpc_batch(chain);
+                    let mut pairs = self.fetch_headers_single_concurrent(chain, slice).await?;
+                    out.append(&mut pairs);
+                }
+                Err(BatchChunkError::PayloadTooLarge) if slice.len() > 1 => {
+                    let mid = slice.len() / 2;
+                    if let Some((left, right)) = slice.split_at_checked(mid) {
+                        pending.push(right);
+                        pending.push(left);
+                    }
+                }
+                Err(BatchChunkError::PayloadTooLarge) => {
+                    let mut pairs = self.fetch_headers_single_concurrent(chain, slice).await?;
+                    out.append(&mut pairs);
+                }
+                Err(BatchChunkError::Rpc(err)) => return Err(err),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn send_header_json_rpc_batch(
+        &self,
+        chain: Chain,
+        blocks: &[u64],
+    ) -> Result<Vec<(u64, SnapshotHeader)>, BatchChunkError> {
+        const METHOD: &str = "eth_getBlockByNumber";
+        let client = self.client_for(chain).map_err(BatchChunkError::Rpc)?;
+
+        for attempt in 0_u32..=MAX_TRANSIENT_READ_RETRIES {
+            let mut batch = client.new_batch();
+            let mut waiters = Vec::with_capacity(blocks.len());
+            for &block in blocks {
+                let params = (BlockNumberOrTag::Number(block), false);
+                let waiter = batch
+                    .add_call::<_, Option<Block>>(METHOD, &params)
+                    .map_err(|err| {
+                        BatchChunkError::Rpc(RpcError::RpcCallFailed {
+                            chain,
+                            method: METHOD,
+                            detail: format_error_chain(&err),
+                        })
+                    })?;
+                waiters.push((block, waiter));
+            }
+
+            let send_res = {
+                let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+                    BatchChunkError::Rpc(RpcError::RpcCallFailed {
+                        chain,
+                        method: METHOD,
+                        detail: format!("rpc concurrency semaphore closed: {e}"),
+                    })
+                })?;
+                batch.send().await
+            };
+
+            if let Err(err) = send_res {
+                let detail = format_error_chain(&err);
+                if let Some(kind) = classify_transient_transport_detail(
+                    RpcFailureLayer::from_alloy_error(&err),
+                    &detail,
+                ) {
+                    if attempt < MAX_TRANSIENT_READ_RETRIES {
+                        let delay = self.transient_retry_delay(kind, attempt);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        continue;
+                    }
+                    if matches!(kind, TransientRetryKind::ImmediateFirstEof) {
+                        // Repeated immediate socket drops on fresh connections for a JSON-RPC
+                        // array batch indicate an upstream/proxy that closes connections on array
+                        // payloads; fall back to single requests (which still fail closed if the
+                        // upstream is genuinely unreachable).
+                        return Err(BatchChunkError::BatchUnsupported);
+                    }
+                }
+                return Err(classify_batch_send_error(chain, METHOD, detail));
+            }
+
+            return self.collect_header_batch_waiters(chain, waiters).await;
+        }
+
+        Err(BatchChunkError::Rpc(RpcError::RpcCallFailed {
+            chain,
+            method: METHOD,
+            detail: String::from("transient RPC batch retry loop exhausted"),
+        }))
+    }
+
+    async fn collect_header_batch_waiters(
+        &self,
+        chain: Chain,
+        waiters: Vec<(u64, alloy_rpc_client::Waiter<Option<Block>>)>,
+    ) -> Result<Vec<(u64, SnapshotHeader)>, BatchChunkError> {
+        const METHOD: &str = "eth_getBlockByNumber";
+        let mut resolved = Vec::with_capacity(waiters.len());
+        let mut retry_blocks = Vec::new();
+        let mut iter = waiters.into_iter();
+
+        while let Some((block, waiter)) = iter.next() {
+            match waiter.await {
+                Ok(Some(blk)) => {
+                    let hdr = snapshot_header(chain, &blk.header);
+                    if hdr.block_number != block {
+                        return Err(BatchChunkError::Rpc(RpcError::BlockContextMismatch {
+                            chain,
+                            block,
+                            detail: "batch block header number",
+                        }));
+                    }
+                    resolved.push((block, hdr));
+                }
+                Ok(None) => {
+                    return Err(BatchChunkError::Rpc(RpcError::BlockNotFound {
+                        chain,
+                        selector: block.to_string(),
+                    }));
+                }
+                Err(err) => {
+                    let detail = format_error_chain(&err);
+                    if is_batch_payload_limit(&detail) && resolved.is_empty() {
+                        return Err(BatchChunkError::PayloadTooLarge);
+                    }
+                    if is_json_rpc_batch_unsupported_error(&detail) {
+                        self.disable_json_rpc_batch(chain);
+                        retry_blocks.push(block);
+                        for (rem_block, _) in iter {
+                            retry_blocks.push(rem_block);
+                        }
+                        break;
+                    }
+                    if classify_transient_transport_detail(
+                        RpcFailureLayer::from_alloy_error(&err),
+                        &detail,
+                    )
+                    .is_some()
+                    {
+                        retry_blocks.push(block);
+                        continue;
+                    }
+                    return Err(BatchChunkError::Rpc(RpcError::RpcCallFailed {
+                        chain,
+                        method: METHOD,
+                        detail,
+                    }));
+                }
+            }
+        }
+
+        if !retry_blocks.is_empty() {
+            let mut recovered = self
+                .fetch_headers_single_concurrent(chain, &retry_blocks)
+                .await
+                .map_err(BatchChunkError::Rpc)?;
+            resolved.append(&mut recovered);
+        }
+        Ok(resolved)
+    }
+
+    async fn fetch_headers_single_concurrent(
+        &self,
+        chain: Chain,
+        blocks: &[u64],
+    ) -> Result<Vec<(u64, SnapshotHeader)>, RpcError> {
+        let mut out = Vec::with_capacity(blocks.len());
+        let mut fetches = stream::iter(blocks.iter().copied())
+            .map(|block| async move {
+                let hdr = self
+                    .fetch_snapshot_header(chain, BlockNumberOrTag::Number(block))
+                    .await?;
+                if hdr.block_number != block {
+                    return Err(RpcError::BlockContextMismatch {
+                        chain,
+                        block,
+                        detail: "batch block header number",
+                    });
+                }
+                Ok::<(u64, SnapshotHeader), RpcError>((block, hdr))
+            })
+            .buffer_unordered(DEFAULT_CODE_BATCH_CONCURRENCY);
+
+        while let Some(item) = fetches.next().await {
+            match item {
+                Ok(pair) => out.push(pair),
+                Err(err) => {
+                    drop(fetches);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Quotes execution gas and rollup DA inputs for `header` using chain RPC.
@@ -469,34 +907,63 @@ impl ErpcClient {
         const METHOD: &str = "eth_maxPriorityFeePerGas";
         let chain = header.chain;
         let client = self.client_for(chain)?;
-        match client.request::<_, U256>(METHOD, [(); 0]).await {
-            Ok(tip) => {
-                return u128::try_from(tip).map_err(|err| RpcError::RpcCallFailed {
-                    chain,
-                    method: METHOD,
-                    detail: err.to_string(),
-                });
-            }
-            Err(err)
-                if err.as_error_resp().is_some_and(|error| {
-                    let message = error.message.to_ascii_lowercase();
-                    matches!(error.code, -32601 | -32004)
-                        || [
-                            "method not supported",
-                            "method is not supported",
-                            "method not available",
-                            "method is not available",
-                            "method not found",
-                        ]
-                        .iter()
-                        .any(|marker| message.contains(marker))
-                }) => {}
-            Err(err) => {
-                return Err(RpcError::RpcCallFailed {
-                    chain,
-                    method: METHOD,
-                    detail: err.to_string(),
-                });
+        for attempt in 0_u32..=MAX_TRANSIENT_READ_RETRIES {
+            let permit =
+                self.rpc_semaphore
+                    .acquire()
+                    .await
+                    .map_err(|e| RpcError::RpcCallFailed {
+                        chain,
+                        method: METHOD,
+                        detail: format!("rpc concurrency semaphore closed: {e}"),
+                    })?;
+            let response = client.request::<_, U256>(METHOD, [(); 0]).await;
+            drop(permit);
+            match response {
+                Ok(tip) => {
+                    return u128::try_from(tip).map_err(|err| RpcError::RpcCallFailed {
+                        chain,
+                        method: METHOD,
+                        detail: err.to_string(),
+                    });
+                }
+                Err(err)
+                    if err.as_error_resp().is_some_and(|error| {
+                        let message = error.message.to_ascii_lowercase();
+                        matches!(error.code, -32601 | -32004)
+                            || [
+                                "method not supported",
+                                "method is not supported",
+                                "method not available",
+                                "method is not available",
+                                "method not found",
+                            ]
+                            .iter()
+                            .any(|marker| message.contains(marker))
+                    }) =>
+                {
+                    break;
+                }
+                Err(err) => {
+                    let detail = format_error_chain(&err);
+                    if attempt < MAX_TRANSIENT_READ_RETRIES
+                        && let Some(kind) = classify_transient_transport_detail(
+                            RpcFailureLayer::from_alloy_error(&err),
+                            &detail,
+                        )
+                    {
+                        let delay = self.transient_retry_delay(kind, attempt);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        continue;
+                    }
+                    return Err(RpcError::RpcCallFailed {
+                        chain,
+                        method: METHOD,
+                        detail,
+                    });
+                }
             }
         }
 
@@ -1634,16 +2101,18 @@ impl ErpcClient {
 
     /// Fetches runtime bytecode for every unique address in `addresses` strictly pinned to
     /// `header`'s EIP-1898 `block_hash` (`requireCanonical: true`), verifying canonicality ONCE
-    /// at the start of the batch pass and fanning out cache misses concurrently.
+    /// at the start of the batch pass and issuing bounded JSON-RPC array batches of `eth_getCode`
+    /// when supported (with automatic fallback to concurrent single calls when unsupported).
     ///
     /// - Returns an empty [`BTreeMap`] with zero RPC traffic when `addresses` is empty.
     /// - Calls [`Self::verify_header_canonical`] **once** up front (failing closed with
     ///   [`RpcError::ReorgDetected`] and purging the block's cache on reorg).
     /// - Deduplicates `addresses` deterministically and serves cache hits directly from
     ///   `code_cache` without extra RPC calls or repeated canonicality checks.
-    /// - Fetches cache misses concurrently up to
-    ///   `max_concurrency.clamp(1, MAX_CODE_BATCH_CONCURRENCY)` in-flight requests with
-    ///   singleflight coalescing and fail-closed error propagation.
+    /// - Packs cache misses into bounded JSON-RPC array batches (up to 100 calls per HTTP batch)
+    ///   dispatched up to `max_concurrency.clamp(1, MAX_CODE_BATCH_CONCURRENCY)` in flight,
+    ///   preserving singleflight coalescing across concurrent overlapping callers and falling back
+    ///   cleanly if the upstream rejects JSON-RPC array batches.
     ///
     /// # Errors
     ///
@@ -1663,7 +2132,8 @@ impl ErpcClient {
 
         let unique: BTreeSet<Address> = addresses.iter().copied().collect();
         let mut results = BTreeMap::new();
-        let mut misses = Vec::new();
+        let mut leaders = Vec::new();
+        let mut followers = Vec::new();
 
         for address in unique {
             let key = CodeCacheKey {
@@ -1671,43 +2141,404 @@ impl ErpcClient {
                 block_hash: header.block_hash,
                 address,
             };
-            if let Some(code) = self.read_cached_code(&key).await {
-                self.telemetry.inc_code_cache_hits();
-                results.insert(address, code);
-            } else {
-                misses.push(key);
+            match self.claim_code_flight(key).await {
+                CodeFlightClaim::Cached(code) => {
+                    results.insert(address, code);
+                }
+                CodeFlightClaim::Leader(guard) => {
+                    leaders.push((key, guard));
+                }
+                CodeFlightClaim::Follower(rx) => {
+                    followers.push((key, rx));
+                }
             }
         }
 
-        if misses.is_empty() {
+        if leaders.is_empty() && followers.is_empty() {
             return Ok(results);
         }
 
         let concurrency = max_concurrency.clamp(1, MAX_CODE_BATCH_CONCURRENCY);
-        let mut fetches = stream::iter(misses)
-            .map(|key| async move {
-                let code = self.fetch_and_cache_code_coalesced(header, key).await?;
+        let leaders_fut = self.fetch_code_leaders(header, leaders, concurrency);
+        let followers_fut = self.await_code_followers(header, followers, concurrency);
+
+        match tokio::try_join!(leaders_fut, followers_fut) {
+            Ok((leader_pairs, follower_pairs)) => {
+                for (address, code) in leader_pairs.into_iter().chain(follower_pairs) {
+                    results.insert(address, code);
+                }
+                Ok(results)
+            }
+            Err(err) => {
+                if matches!(err, RpcError::ReorgDetected { .. }) {
+                    self.invalidate_block_cache(header.chain, header.block_hash)
+                        .await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn claim_code_flight(&self, key: CodeCacheKey) -> CodeFlightClaim {
+        loop {
+            if let Some(code) = self.read_cached_code(&key).await {
+                self.telemetry.inc_code_cache_hits();
+                return CodeFlightClaim::Cached(code);
+            }
+            if let Some(rx) = self
+                .code_coalescer
+                .read_async(&key, |_, tx| tx.subscribe())
+                .await
+            {
+                return CodeFlightClaim::Follower(rx);
+            }
+            let (tx, _rx) = watch::channel(CodeFlightState::Pending);
+            let tx = Arc::new(tx);
+            if self
+                .code_coalescer
+                .insert_async(key, Arc::clone(&tx))
+                .await
+                .is_ok()
+            {
+                let guard = CodeCoalesceCleanupGuard {
+                    map: Arc::clone(&self.code_coalescer),
+                    key: Some(key),
+                    tx,
+                };
+                if let Some(code) = self.read_cached_code(&key).await {
+                    guard.finish_ready(Bytes::clone(&code)).await;
+                    self.telemetry.inc_code_cache_hits();
+                    return CodeFlightClaim::Cached(code);
+                }
+                return CodeFlightClaim::Leader(guard);
+            }
+            if let Some(rx) = self
+                .code_coalescer
+                .read_async(&key, |_, existing| existing.subscribe())
+                .await
+            {
+                return CodeFlightClaim::Follower(rx);
+            }
+        }
+    }
+
+    async fn fetch_code_leaders(
+        &self,
+        header: &SnapshotHeader,
+        leaders: Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
+        concurrency: usize,
+    ) -> Result<Vec<(Address, Bytes)>, RpcError> {
+        if leaders.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.is_json_rpc_batch_supported(header.chain) || leaders.len() <= 1 {
+            return self
+                .fetch_code_leaders_single(header, leaders, concurrency)
+                .await;
+        }
+
+        let chunks = split_owned_chunks(leaders, MAX_CODE_JSON_RPC_BATCH_SIZE);
+        let mut out = Vec::new();
+        let mut chunk_stream = stream::iter(chunks)
+            .map(|chunk| self.fetch_code_batch_chunk(header, chunk, concurrency))
+            .buffer_unordered(concurrency);
+
+        while let Some(chunk_res) = chunk_stream.next().await {
+            match chunk_res {
+                Ok(mut pairs) => out.append(&mut pairs),
+                Err(err) => {
+                    drop(chunk_stream);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn fetch_code_batch_chunk(
+        &self,
+        header: &SnapshotHeader,
+        initial_chunk: Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
+        fallback_concurrency: usize,
+    ) -> Result<Vec<(Address, Bytes)>, RpcError> {
+        let mut out = Vec::with_capacity(initial_chunk.len());
+        let mut pending = vec![initial_chunk];
+
+        while let Some(mut chunk) = pending.pop() {
+            if chunk.is_empty() {
+                continue;
+            }
+            if !self.is_json_rpc_batch_supported(header.chain) || chunk.len() <= 1 {
+                let mut pairs = self
+                    .fetch_code_leaders_single(header, chunk, fallback_concurrency)
+                    .await?;
+                out.append(&mut pairs);
+                continue;
+            }
+
+            match self
+                .send_code_json_rpc_batch(header, &mut chunk, fallback_concurrency)
+                .await
+            {
+                Ok(mut pairs) => out.append(&mut pairs),
+                Err(BatchChunkError::BatchUnsupported) => {
+                    self.disable_json_rpc_batch(header.chain);
+                    let mut pairs = self
+                        .fetch_code_leaders_single(header, chunk, fallback_concurrency)
+                        .await?;
+                    out.append(&mut pairs);
+                }
+                Err(BatchChunkError::PayloadTooLarge) if chunk.len() > 1 => {
+                    let mid = chunk.len() / 2;
+                    let right = chunk.split_off(mid);
+                    pending.push(right);
+                    pending.push(chunk);
+                }
+                Err(BatchChunkError::PayloadTooLarge) => {
+                    let mut pairs = self
+                        .fetch_code_leaders_single(header, chunk, fallback_concurrency)
+                        .await?;
+                    out.append(&mut pairs);
+                }
+                Err(BatchChunkError::Rpc(err)) => return Err(err),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn send_code_json_rpc_batch(
+        &self,
+        header: &SnapshotHeader,
+        chunk: &mut Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
+        fallback_concurrency: usize,
+    ) -> Result<Vec<(Address, Bytes)>, BatchChunkError> {
+        const METHOD: &str = "eth_getCode";
+        let chain = header.chain;
+        let client = self.client_for(chain).map_err(BatchChunkError::Rpc)?;
+        let block_id = header.eip1898_block_id();
+
+        for attempt in 0_u32..=MAX_TRANSIENT_READ_RETRIES {
+            let mut batch = client.new_batch();
+            let mut waiters = Vec::with_capacity(chunk.len());
+            for (key, _) in chunk.iter() {
+                let params = (key.address, block_id);
+                let waiter = batch
+                    .add_call::<_, AlloyBytes>(METHOD, &params)
+                    .map_err(|err| {
+                        BatchChunkError::Rpc(RpcError::RpcCallFailed {
+                            chain,
+                            method: METHOD,
+                            detail: format_error_chain(&err),
+                        })
+                    })?;
+                waiters.push(waiter);
+            }
+
+            let send_res = {
+                let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+                    BatchChunkError::Rpc(RpcError::RpcCallFailed {
+                        chain,
+                        method: METHOD,
+                        detail: format!("rpc concurrency semaphore closed: {e}"),
+                    })
+                })?;
+                batch.send().await
+            };
+
+            if let Err(err) = send_res {
+                let detail = format_error_chain(&err);
+                if let Some(kind) = classify_transient_transport_detail(
+                    RpcFailureLayer::from_alloy_error(&err),
+                    &detail,
+                ) {
+                    if attempt < MAX_TRANSIENT_READ_RETRIES {
+                        let delay = self.transient_retry_delay(kind, attempt);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        continue;
+                    }
+                    if matches!(kind, TransientRetryKind::ImmediateFirstEof) {
+                        return Err(BatchChunkError::BatchUnsupported);
+                    }
+                }
+                let classified = classify_batch_send_error(chain, METHOD, detail);
+                return Err(match classified {
+                    BatchChunkError::Rpc(rpc_err) => BatchChunkError::Rpc(
+                        rpc_err.map_pinned_canonicality(chain, header.block_hash),
+                    ),
+                    other => other,
+                });
+            }
+
+            return self
+                .collect_code_batch_waiters(header, chunk, waiters, fallback_concurrency)
+                .await;
+        }
+
+        Err(BatchChunkError::Rpc(RpcError::RpcCallFailed {
+            chain,
+            method: METHOD,
+            detail: String::from("transient RPC batch retry loop exhausted"),
+        }))
+    }
+
+    async fn collect_code_batch_waiters(
+        &self,
+        header: &SnapshotHeader,
+        chunk: &mut Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
+        waiters: Vec<alloy_rpc_client::Waiter<AlloyBytes>>,
+        fallback_concurrency: usize,
+    ) -> Result<Vec<(Address, Bytes)>, BatchChunkError> {
+        const METHOD: &str = "eth_getCode";
+        let chain = header.chain;
+        let owned_chunk = core::mem::take(chunk);
+        let mut resolved = Vec::with_capacity(owned_chunk.len());
+        let mut single_fallbacks = Vec::new();
+        let mut pairs = owned_chunk.into_iter().zip(waiters);
+
+        while let Some(((key, guard), waiter)) = pairs.next() {
+            match waiter.await {
+                Ok(code_bytes) => {
+                    let bytes = code_bytes.0;
+                    self.telemetry.inc_code_cache_misses();
+                    self.insert_cached_code(key, Bytes::clone(&bytes)).await;
+                    guard.finish_ready(Bytes::clone(&bytes)).await;
+                    resolved.push((key.address, bytes));
+                }
+                Err(err) => {
+                    let detail = format_error_chain(&err);
+                    if is_batch_payload_limit(&detail) && resolved.is_empty() {
+                        chunk.push((key, guard));
+                        for (rem_entry, _) in pairs {
+                            chunk.push(rem_entry);
+                        }
+                        return Err(BatchChunkError::PayloadTooLarge);
+                    }
+                    if is_json_rpc_batch_unsupported_error(&detail) {
+                        self.disable_json_rpc_batch(chain);
+                        single_fallbacks.push((key, guard));
+                        for (rem_entry, _) in pairs {
+                            single_fallbacks.push(rem_entry);
+                        }
+                        break;
+                    }
+                    let is_transient = classify_transient_transport_detail(
+                        RpcFailureLayer::from_alloy_error(&err),
+                        &detail,
+                    )
+                    .is_some();
+                    let rpc_err = RpcError::RpcCallFailed {
+                        chain,
+                        method: METHOD,
+                        detail,
+                    };
+                    if rpc_err.can_retry_pinned_read() || is_transient {
+                        single_fallbacks.push((key, guard));
+                        continue;
+                    }
+                    let mapped = rpc_err.map_pinned_canonicality(chain, header.block_hash);
+                    guard.finish_failed().await;
+                    return Err(BatchChunkError::Rpc(mapped));
+                }
+            }
+        }
+
+        if !single_fallbacks.is_empty() {
+            let mut recovered = self
+                .fetch_code_leaders_single(header, single_fallbacks, fallback_concurrency)
+                .await
+                .map_err(BatchChunkError::Rpc)?;
+            resolved.append(&mut recovered);
+        }
+        Ok(resolved)
+    }
+
+    async fn fetch_code_leaders_single(
+        &self,
+        header: &SnapshotHeader,
+        leaders: Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
+        concurrency: usize,
+    ) -> Result<Vec<(Address, Bytes)>, RpcError> {
+        let mut out = Vec::with_capacity(leaders.len());
+        let mut fetches = stream::iter(leaders)
+            .map(|(key, guard)| async move {
+                let code = self.resolve_code_leader(header, key, guard).await?;
                 Ok::<(Address, Bytes), RpcError>((key.address, code))
             })
             .buffer_unordered(concurrency);
 
         while let Some(item) = fetches.next().await {
             match item {
-                Ok((address, code)) => {
-                    results.insert(address, code);
-                }
+                Ok(pair) => out.push(pair),
                 Err(err) => {
                     drop(fetches);
-                    if matches!(err, RpcError::ReorgDetected { .. }) {
-                        self.invalidate_block_cache(header.chain, header.block_hash)
-                            .await;
-                    }
                     return Err(err);
                 }
             }
         }
+        Ok(out)
+    }
 
-        Ok(results)
+    async fn await_code_followers(
+        &self,
+        header: &SnapshotHeader,
+        followers: Vec<(CodeCacheKey, watch::Receiver<CodeFlightState>)>,
+        concurrency: usize,
+    ) -> Result<Vec<(Address, Bytes)>, RpcError> {
+        if followers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(followers.len());
+        let mut waits = stream::iter(followers)
+            .map(|(key, mut rx)| async move {
+                if let Ok(state_ref) = rx
+                    .wait_for(|state| !matches!(state, CodeFlightState::Pending))
+                    .await
+                    && let CodeFlightState::Ready(ref bytes) = *state_ref
+                {
+                    return Ok::<(Address, Bytes), RpcError>((key.address, Bytes::clone(bytes)));
+                }
+                let code = self.fetch_and_cache_code_coalesced(header, key).await?;
+                Ok((key.address, code))
+            })
+            .buffer_unordered(concurrency);
+
+        while let Some(item) = waits.next().await {
+            match item {
+                Ok(pair) => out.push(pair),
+                Err(err) => {
+                    drop(waits);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn resolve_code_leader(
+        &self,
+        header: &SnapshotHeader,
+        key: CodeCacheKey,
+        guard: CodeCoalesceCleanupGuard,
+    ) -> Result<Bytes, RpcError> {
+        match self.get_code_pinned_uncached(header, key.address).await {
+            Ok(bytes) => {
+                self.insert_cached_code(key, Bytes::clone(&bytes)).await;
+                guard.finish_ready(Bytes::clone(&bytes)).await;
+                Ok(bytes)
+            }
+            Err(err @ RpcError::ReorgDetected { .. }) => {
+                self.invalidate_block_cache(header.chain, header.block_hash)
+                    .await;
+                guard.finish_failed().await;
+                Err(err)
+            }
+            Err(err) => {
+                guard.finish_failed().await;
+                Err(err)
+            }
+        }
     }
 
     async fn fetch_and_cache_code_coalesced(
@@ -1715,77 +2546,26 @@ impl ErpcClient {
         header: &SnapshotHeader,
         key: CodeCacheKey,
     ) -> Result<Bytes, RpcError> {
-        let (cell, mut cleanup_guard) = if let Some(existing) = self
-            .code_coalescer
-            .read_async(&key, |_, v| Arc::clone(v))
-            .await
-        {
-            (existing, None)
-        } else {
-            let fresh = Arc::new(OnceCell::new());
-            if self
-                .code_coalescer
-                .insert_async(key, Arc::clone(&fresh))
-                .await
-                .is_ok()
-            {
-                let guard = CodeCoalesceCleanupGuard {
-                    map: &self.code_coalescer,
-                    key: Some(key),
-                    cell: Arc::clone(&fresh),
-                };
-                (fresh, Some(guard))
-            } else {
-                let cell = self
-                    .code_coalescer
-                    .read_async(&key, |_, v| Arc::clone(v))
-                    .await
-                    .unwrap_or(fresh);
-                (cell, None)
-            }
-        };
-
-        let result = cell
-            .get_or_try_init(|| async {
-                if let Some(cached) = self.read_cached_code(&key).await {
-                    self.telemetry.inc_code_cache_hits();
-                    return Ok(cached);
+        for _ in 0_u8..2 {
+            match self.claim_code_flight(key).await {
+                CodeFlightClaim::Cached(code) => return Ok(code),
+                CodeFlightClaim::Leader(guard) => {
+                    return self.resolve_code_leader(header, key, guard).await;
                 }
-                match self.get_code_pinned_uncached(header, key.address).await {
-                    Ok(bytes) => {
-                        self.insert_cached_code(key, Bytes::clone(&bytes)).await;
-                        Ok(bytes)
+                CodeFlightClaim::Follower(mut rx) => {
+                    if let Ok(state_ref) = rx
+                        .wait_for(|state| !matches!(state, CodeFlightState::Pending))
+                        .await
+                        && let CodeFlightState::Ready(ref bytes) = *state_ref
+                    {
+                        return Ok(Bytes::clone(bytes));
                     }
-                    Err(err @ RpcError::ReorgDetected { .. }) => {
-                        self.invalidate_block_cache(header.chain, header.block_hash)
-                            .await;
-                        Err(err)
-                    }
-                    Err(err) => Err(err),
                 }
-            })
-            .await;
-
-        if let Some(guard) = cleanup_guard.as_mut() {
-            let _ = guard.key.take();
-            let _ = self
-                .code_coalescer
-                .remove_if_async(&key, |v| Arc::ptr_eq(v, &cell))
-                .await;
-        }
-
-        match result {
-            Ok(bytes) => Ok(Bytes::clone(bytes)),
-            Err(err) => {
-                if cleanup_guard.is_none() {
-                    let _ = self
-                        .code_coalescer
-                        .remove_if_async(&key, |v| Arc::ptr_eq(v, &cell))
-                        .await;
-                }
-                Err(err)
             }
         }
+        let bytes = self.get_code_pinned_uncached(header, key.address).await?;
+        self.insert_cached_code(key, Bytes::clone(&bytes)).await;
+        Ok(bytes)
     }
 
     /// Reads storage slot `slot` of `address` strictly pinned to `header`'s EIP-1898 `block_hash`.
@@ -2034,78 +2814,61 @@ impl ErpcClient {
         let params = (address, header.eip1898_block_id());
 
         for attempt in 1_u64..=4 {
-            let mut batch = client.new_batch();
-            let bal_waiter = batch
-                .add_call::<_, U256>("eth_getBalance", &params)
-                .map_err(|err| {
-                    BatchAccountError::Rpc(RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getBalance",
-                        detail: err.to_string(),
-                    })
-                })?;
-            let code_waiter = batch
-                .add_call::<_, AlloyBytes>("eth_getCode", &params)
-                .map_err(|err| {
-                    BatchAccountError::Rpc(RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getCode",
-                        detail: err.to_string(),
-                    })
-                })?;
-            let nonce_waiter = batch
-                .add_call::<_, U64>("eth_getTransactionCount", &params)
-                .map_err(|err| {
-                    BatchAccountError::Rpc(RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getTransactionCount",
-                        detail: err.to_string(),
-                    })
-                })?;
-
-            let send_res = {
-                let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
-                    BatchAccountError::Rpc(RpcError::RpcCallFailed {
+            let (bal_waiter, code_waiter, nonce_waiter) = match self
+                .dispatch_account_state_batch(client, chain, &params)
+                .await?
+            {
+                AccountStateBatchOutcome::Sent {
+                    bal_waiter,
+                    code_waiter,
+                    nonce_waiter,
+                } => (bal_waiter, code_waiter, nonce_waiter),
+                AccountStateBatchOutcome::SendFailed { layer, detail } => {
+                    if let Some(kind) = classify_transient_transport_detail(layer, &detail) {
+                        if attempt <= 3 {
+                            let retry_idx = u32::try_from(attempt.saturating_sub(1)).unwrap_or(0);
+                            let delay = self.transient_retry_delay(kind, retry_idx);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+                        if matches!(kind, TransientRetryKind::ImmediateFirstEof) {
+                            return Err(BatchAccountError::BatchUnsupported);
+                        }
+                    }
+                    if is_json_rpc_batch_unsupported_error(&detail) {
+                        return Err(BatchAccountError::BatchUnsupported);
+                    }
+                    let rpc_err = RpcError::RpcCallFailed {
                         chain,
                         method: "eth_getBalance+eth_getCode+eth_getTransactionCount",
-                        detail: format!("rpc concurrency semaphore closed: {e}"),
-                    })
-                })?;
-                batch.send().await
+                        detail,
+                    };
+                    if attempt <= 3 && rpc_err.can_retry_pinned_read() {
+                        tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
+                        continue;
+                    }
+                    return Err(BatchAccountError::Rpc(
+                        rpc_err.map_pinned_canonicality(chain, header.block_hash),
+                    ));
+                }
             };
-            if let Err(err) = send_res {
-                let detail = err.to_string();
-                if is_json_rpc_batch_unsupported_error(&detail) {
-                    return Err(BatchAccountError::BatchUnsupported);
-                }
-                let rpc_err = RpcError::RpcCallFailed {
-                    chain,
-                    method: "eth_getBalance+eth_getCode+eth_getTransactionCount",
-                    detail,
-                };
-                if attempt <= 3 && rpc_err.can_retry_pinned_read() {
-                    tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
-                    continue;
-                }
-                return Err(BatchAccountError::Rpc(
-                    rpc_err.map_pinned_canonicality(chain, header.block_hash),
-                ));
-            }
 
             let bal_res = bal_waiter.await.map_err(|err| RpcError::RpcCallFailed {
                 chain,
                 method: "eth_getBalance",
-                detail: err.to_string(),
+                detail: format_error_chain(&err),
             });
             let code_res = code_waiter.await.map_err(|err| RpcError::RpcCallFailed {
                 chain,
                 method: "eth_getCode",
-                detail: err.to_string(),
+                detail: format_error_chain(&err),
             });
             let nonce_res = nonce_waiter.await.map_err(|err| RpcError::RpcCallFailed {
                 chain,
                 method: "eth_getTransactionCount",
-                detail: err.to_string(),
+                detail: format_error_chain(&err),
             });
 
             match (bal_res, code_res, nonce_res) {
@@ -2130,6 +2893,61 @@ impl ErpcClient {
             }
         }
         Err(BatchAccountError::BatchUnsupported)
+    }
+
+    async fn dispatch_account_state_batch(
+        &self,
+        client: &RpcClient,
+        chain: Chain,
+        params: &(Address, BlockId),
+    ) -> Result<AccountStateBatchOutcome, BatchAccountError> {
+        let mut batch = client.new_batch();
+        let bal_waiter = batch
+            .add_call::<_, U256>("eth_getBalance", params)
+            .map_err(|err| {
+                BatchAccountError::Rpc(RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getBalance",
+                    detail: format_error_chain(&err),
+                })
+            })?;
+        let code_waiter = batch
+            .add_call::<_, AlloyBytes>("eth_getCode", params)
+            .map_err(|err| {
+                BatchAccountError::Rpc(RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getCode",
+                    detail: format_error_chain(&err),
+                })
+            })?;
+        let nonce_waiter = batch
+            .add_call::<_, U64>("eth_getTransactionCount", params)
+            .map_err(|err| {
+                BatchAccountError::Rpc(RpcError::RpcCallFailed {
+                    chain,
+                    method: "eth_getTransactionCount",
+                    detail: format_error_chain(&err),
+                })
+            })?;
+
+        let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+            BatchAccountError::Rpc(RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getBalance+eth_getCode+eth_getTransactionCount",
+                detail: format!("rpc concurrency semaphore closed: {e}"),
+            })
+        })?;
+        match batch.send().await {
+            Ok(()) => Ok(AccountStateBatchOutcome::Sent {
+                bal_waiter,
+                code_waiter,
+                nonce_waiter,
+            }),
+            Err(err) => Ok(AccountStateBatchOutcome::SendFailed {
+                layer: RpcFailureLayer::from_alloy_error(&err),
+                detail: format_error_chain(&err),
+            }),
+        }
     }
 
     /// Executes an EIP-1898 block-hash-pinned `eth_call` with async-safe `scc::HashMap` in-flight
@@ -2232,39 +3050,60 @@ impl ErpcClient {
         let client = self.client_for(chain)?;
         let params = (request, block);
         retry_pinned_read(|| async {
-            let _permit =
-                self.rpc_semaphore
-                    .acquire()
-                    .await
-                    .map_err(|e| RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_call",
-                        detail: format!("rpc concurrency semaphore closed: {e}"),
-                    })?;
-            let result: Result<AlloyBytes, _> = client.request("eth_call", &params).await;
-            match result {
-                Ok(bytes) => Ok(PinnedCallOutcome::Success(bytes.0)),
-                Err(error) => {
-                    if let Some(response) = error.as_error_resp()
-                        && (response.code == 3
-                            || response
-                                .message
-                                .to_ascii_lowercase()
-                                .contains("execution reverted"))
-                    {
-                        let data = response
-                            .try_data_as::<AlloyBytes>()
-                            .and_then(Result::ok)
-                            .unwrap_or_default();
-                        return Ok(PinnedCallOutcome::Reverted(data.0));
+            for attempt in 0_u32..=MAX_TRANSIENT_READ_RETRIES {
+                let permit =
+                    self.rpc_semaphore
+                        .acquire()
+                        .await
+                        .map_err(|e| RpcError::RpcCallFailed {
+                            chain,
+                            method: "eth_call",
+                            detail: format!("rpc concurrency semaphore closed: {e}"),
+                        })?;
+                let result: Result<AlloyBytes, _> = client.request("eth_call", &params).await;
+                drop(permit);
+                match result {
+                    Ok(bytes) => return Ok(PinnedCallOutcome::Success(bytes.0)),
+                    Err(error) => {
+                        if let Some(response) = error.as_error_resp()
+                            && (response.code == 3
+                                || response
+                                    .message
+                                    .to_ascii_lowercase()
+                                    .contains("execution reverted"))
+                        {
+                            let data = response
+                                .try_data_as::<AlloyBytes>()
+                                .and_then(Result::ok)
+                                .unwrap_or_default();
+                            return Ok(PinnedCallOutcome::Reverted(data.0));
+                        }
+                        let detail = format_error_chain(&error);
+                        if attempt < MAX_TRANSIENT_READ_RETRIES
+                            && let Some(kind) = classify_transient_transport_detail(
+                                RpcFailureLayer::from_alloy_error(&error),
+                                &detail,
+                            )
+                        {
+                            let delay = self.transient_retry_delay(kind, attempt);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+                        return Err(RpcError::RpcCallFailed {
+                            chain,
+                            method: "eth_call",
+                            detail,
+                        });
                     }
-                    Err(RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_call",
-                        detail: error.to_string(),
-                    })
                 }
             }
+            Err(RpcError::RpcCallFailed {
+                chain,
+                method: "eth_call",
+                detail: String::from("transient RPC retry loop exhausted"),
+            })
         })
         .await
         .map_err(|err| err.map_pinned_canonicality(chain, block_hash))
@@ -2424,110 +3263,153 @@ impl ErpcClient {
         let batches = partition_with_suffix(calls, suffix);
         let concurrency = max_concurrency.clamp(1, MAX_MULTICALL_CONCURRENCY);
 
-        if batches.len() <= 1 || concurrency <= 1 {
-            let mut all_results = Vec::with_capacity(calls.len());
-            for batch in batches {
-                let mut batch_res = self
-                    .execute_multicall_slice(chain, block_id, batch, context, suffix)
-                    .await?;
-                all_results.append(&mut batch_res);
-            }
-            return Ok(all_results);
+        let mut current_wave: Vec<(usize, usize)> = Vec::with_capacity(batches.len());
+        let mut cursor = 0_usize;
+        for batch in batches {
+            current_wave.push((cursor, batch.len()));
+            cursor = cursor.saturating_add(batch.len());
         }
 
-        // Unordered bounded completion eliminates head-of-line blocking when an early chunk is
-        // slow or splits, while indexed output slots restore exact deterministic input order.
-        let batch_count = batches.len();
-        let batches_ref = batches.as_slice();
-        let mut ordered_slots: Vec<Option<Vec<MulticallResult>>> =
-            (0..batch_count).map(|_| None).collect();
-        let mut chunk_stream = stream::iter(0..batch_count)
-            .map(|idx| async move {
-                let batch = batches_ref.get(idx).copied().unwrap_or_default();
-                let res = self
-                    .execute_multicall_slice(chain, block_id, batch, context, suffix)
-                    .await?;
-                Ok::<(usize, Vec<MulticallResult>), RpcError>((idx, res))
-            })
-            .buffer_unordered(concurrency);
+        let learned_max_calls = AtomicUsize::new(usize::MAX);
+        let mut completed: Vec<(usize, Vec<MulticallResult>)> =
+            Vec::with_capacity(current_wave.len());
 
-        while let Some(chunk_res) = chunk_stream.next().await {
-            match chunk_res {
-                Ok((idx, batch_res)) => {
-                    if let Some(slot) = ordered_slots.get_mut(idx) {
-                        *slot = Some(batch_res);
+        // Breadth-first concurrent wave executor (zero recursion, zero `Box::pin`):
+        // every split wave dispatches `(offset, len)` ranges concurrently via `buffer_unordered`,
+        // shares a learned safe chunk ceiling across sibling slices so later chunks pre-split
+        // without repeating doomed RPCs, and restores exact 1:1 input ordering via slice offsets.
+        while !current_wave.is_empty() {
+            let cap = learned_max_calls.load(Ordering::Acquire);
+            let mut dispatch_wave: Vec<(usize, usize)> = Vec::with_capacity(current_wave.len());
+            for (offset, len) in current_wave {
+                if len == 0 {
+                    continue;
+                }
+                if len > cap {
+                    push_balanced_multicall_splits(offset, len, cap, &mut dispatch_wave);
+                } else {
+                    dispatch_wave.push((offset, len));
+                }
+            }
+
+            let mut next_wave: Vec<(usize, usize)> = Vec::new();
+            let learned_ref = &learned_max_calls;
+            let mut wave_stream = stream::iter(dispatch_wave)
+                .map(|(offset, len)| async move {
+                    let observed_cap = learned_ref.load(Ordering::Acquire);
+                    if len > observed_cap {
+                        return Ok::<MulticallWaveOutcome, RpcError>(
+                            MulticallWaveOutcome::PreSplit { offset, len },
+                        );
+                    }
+                    let slice = calls
+                        .get(offset..offset.saturating_add(len))
+                        .unwrap_or_default();
+                    self.execute_multicall_wave_item(
+                        chain,
+                        block_id,
+                        offset,
+                        slice,
+                        context,
+                        suffix,
+                        learned_ref,
+                    )
+                    .await
+                })
+                .buffer_unordered(concurrency);
+
+            while let Some(item) = wave_stream.next().await {
+                match item {
+                    Ok(MulticallWaveOutcome::Completed { offset, results }) => {
+                        completed.push((offset, results));
+                    }
+                    Ok(MulticallWaveOutcome::Split { offset, len }) => {
+                        let mid = len / 2;
+                        let right_len = len.saturating_sub(mid);
+                        if mid > 0 {
+                            next_wave.push((offset, mid));
+                        }
+                        if right_len > 0 {
+                            next_wave.push((offset.saturating_add(mid), right_len));
+                        }
+                    }
+                    Ok(MulticallWaveOutcome::PreSplit { offset, len }) => {
+                        next_wave.push((offset, len));
+                    }
+                    Err(err) => {
+                        drop(wave_stream);
+                        return Err(err);
                     }
                 }
-                Err(err) => {
-                    drop(chunk_stream);
-                    return Err(err);
-                }
             }
+
+            next_wave.sort_unstable_by_key(|&(offset, _)| offset);
+            current_wave = next_wave;
         }
 
+        if completed.len() == 1
+            && let Some((_, single)) = completed.pop()
+        {
+            return Ok(single);
+        }
+        completed.sort_unstable_by_key(|&(offset, _)| offset);
         let mut all_results = Vec::with_capacity(calls.len());
-        for mut batch_res in ordered_slots.into_iter().flatten() {
+        for (_, mut batch_res) in completed {
             all_results.append(&mut batch_res);
         }
         Ok(all_results)
     }
 
-    /// Iterative stack-based halving executor (zero async recursion / zero `Box::pin`).
-    async fn execute_multicall_slice(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal Multicall3 wave executor threading borrowed slice, context probes, and shared learned cap"
+    )]
+    async fn execute_multicall_wave_item(
         &self,
         chain: Chain,
         block_id: BlockId,
-        initial: &[MulticallRequest],
+        offset: usize,
+        slice: &[MulticallRequest],
         context: Option<&SnapshotHeader>,
         suffix: &[MulticallRequest],
-    ) -> Result<Vec<MulticallResult>, RpcError> {
-        let mut stack: Vec<&[MulticallRequest]> = vec![initial];
-        let mut results = Vec::with_capacity(initial.len());
-
-        while let Some(slice) = stack.pop() {
-            if slice.is_empty() {
-                continue;
-            }
-            let calldata = encode_with_suffix(slice, suffix);
-            self.telemetry.inc_multicall_chunks();
-            match self
-                .raw_eth_call(chain, MULTICALL3_ADDRESS, calldata, block_id)
-                .await
-            {
-                Ok(raw) => {
-                    let mut decoded =
-                        decode_aggregate3_output_bytes(&raw, slice.len() + suffix.len())?;
-                    if let Some(header) = context {
-                        verify_block_context(
-                            header,
-                            decoded.get(slice.len()..).unwrap_or_default(),
-                        )?;
-                        decoded.truncate(slice.len());
-                    }
-                    self.telemetry.add_multicall_calls(slice.len());
-                    results.append(&mut decoded);
+        learned_max_calls: &AtomicUsize,
+    ) -> Result<MulticallWaveOutcome, RpcError> {
+        let calldata = encode_with_suffix(slice, suffix);
+        self.telemetry.inc_multicall_chunks();
+        match self
+            .raw_eth_call(chain, MULTICALL3_ADDRESS, calldata, block_id)
+            .await
+        {
+            Ok(raw) => {
+                let mut decoded = decode_aggregate3_output_bytes(&raw, slice.len() + suffix.len())?;
+                if let Some(header) = context {
+                    verify_block_context(header, decoded.get(slice.len()..).unwrap_or_default())?;
+                    decoded.truncate(slice.len());
                 }
-                Err(err) if slice.len() > 1 && err.is_multicall_splittable() => {
-                    self.telemetry.inc_multicall_splits();
-                    let mid = slice.len() / 2;
-                    let (left, right) = slice.split_at(mid);
-                    // Push right first so LIFO stack evaluates left before right (preserves order!).
-                    stack.push(right);
-                    stack.push(left);
-                    tracing::debug!(
-                        %chain,
-                        split_from = slice.len(),
-                        left_len = left.len(),
-                        right_len = right.len(),
-                        reason = %err,
-                        "splitting Multicall3 batch after upstream size limit"
-                    );
-                }
-                Err(err) => return Err(err),
+                self.telemetry.add_multicall_calls(slice.len());
+                Ok(MulticallWaveOutcome::Completed {
+                    offset,
+                    results: decoded,
+                })
             }
+            Err(err) if slice.len() > 1 && err.is_multicall_splittable() => {
+                self.telemetry.inc_multicall_splits();
+                let next_cap = slice.len().div_ceil(2).max(1);
+                learned_max_calls.fetch_min(next_cap, Ordering::AcqRel);
+                tracing::debug!(
+                    %chain,
+                    split_from = slice.len(),
+                    learned_cap = next_cap,
+                    reason = %err,
+                    "splitting Multicall3 batch after upstream size limit"
+                );
+                Ok(MulticallWaveOutcome::Split {
+                    offset,
+                    len: slice.len(),
+                })
+            }
+            Err(err) => Err(err),
         }
-
-        Ok(results)
     }
 
     /// Scans `eth_getLogs` across `[req.from_block, req.to_block]` using adaptive chunk halving
@@ -2672,40 +3554,7 @@ impl ErpcClient {
     }
 
     async fn request_eth_logs(&self, chain: Chain, filter: &Filter) -> Result<Vec<Log>, RpcError> {
-        for attempt in 0_u32..4 {
-            let permit =
-                self.log_scan_semaphore
-                    .acquire()
-                    .await
-                    .map_err(|err| RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getLogs",
-                        detail: format!("log scan semaphore closed: {err}"),
-                    })?;
-            let result = self
-                .request::<_, Vec<Log>>(chain, "eth_getLogs", (filter,))
-                .await;
-            drop(permit);
-            match result {
-                Err(RpcError::RpcCallFailed { ref detail, .. })
-                    if is_log_rate_limit_error(detail) && attempt < 3 =>
-                {
-                    let backoff_ms = 200_u64.saturating_mul(1_u64 << attempt);
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                }
-                other => return other,
-            }
-        }
-        let _permit =
-            self.log_scan_semaphore
-                .acquire()
-                .await
-                .map_err(|err| RpcError::RpcCallFailed {
-                    chain,
-                    method: "eth_getLogs",
-                    detail: format!("log scan semaphore closed: {err}"),
-                })?;
-        self.request::<_, Vec<Log>>(chain, "eth_getLogs", (filter,))
+        self.request_with_permit(chain, "eth_getLogs", (filter,), PermitTier::LogScan)
             .await
     }
 
@@ -3093,8 +3942,122 @@ enum BatchAccountError {
     Rpc(RpcError),
 }
 
+enum AccountStateBatchOutcome {
+    Sent {
+        bal_waiter: alloy_rpc_client::Waiter<U256>,
+        code_waiter: alloy_rpc_client::Waiter<AlloyBytes>,
+        nonce_waiter: alloy_rpc_client::Waiter<U64>,
+    },
+    SendFailed {
+        layer: RpcFailureLayer,
+        detail: String,
+    },
+}
+
+enum BatchChunkError {
+    BatchUnsupported,
+    PayloadTooLarge,
+    Rpc(RpcError),
+}
+
+enum MulticallWaveOutcome {
+    Completed {
+        offset: usize,
+        results: Vec<MulticallResult>,
+    },
+    Split {
+        offset: usize,
+        len: usize,
+    },
+    PreSplit {
+        offset: usize,
+        len: usize,
+    },
+}
+
+fn split_owned_chunks<T>(mut items: Vec<T>, chunk_size: usize) -> Vec<Vec<T>> {
+    let cap = chunk_size.max(1);
+    let mut chunks = Vec::with_capacity(items.len().div_ceil(cap));
+    while !items.is_empty() {
+        let take = items.len().min(cap);
+        let tail = items.split_off(take);
+        chunks.push(items);
+        items = tail;
+    }
+    chunks
+}
+
+fn push_balanced_multicall_splits(
+    mut offset: usize,
+    len: usize,
+    max_calls: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    if len == 0 {
+        return;
+    }
+    let cap = max_calls.max(1);
+    let parts = len.div_ceil(cap).max(1);
+    let base = len / parts;
+    let extra = len % parts;
+    for idx in 0..parts {
+        let take = base.saturating_add(usize::from(idx < extra));
+        if take > 0 {
+            out.push((offset, take));
+            offset = offset.saturating_add(take);
+        }
+    }
+}
+
+fn is_batch_payload_limit(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    [
+        "batch too large",
+        "max batch size",
+        "too many requests in batch",
+        "-32005",
+        "payload too large",
+        "entity too large",
+        "request too large",
+        "response size exceeded",
+        "response too large",
+        "http error 413",
+        "status code 413",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn classify_batch_send_error(
+    chain: Chain,
+    method: &'static str,
+    detail: String,
+) -> BatchChunkError {
+    if is_batch_payload_limit(&detail) {
+        return BatchChunkError::PayloadTooLarge;
+    }
+    let rpc_err = RpcError::RpcCallFailed {
+        chain,
+        method,
+        detail,
+    };
+    if rpc_err.is_payload_limit() {
+        return BatchChunkError::PayloadTooLarge;
+    }
+    if let RpcError::RpcCallFailed { ref detail, .. } = rpc_err
+        && is_json_rpc_batch_unsupported_error(detail)
+    {
+        return BatchChunkError::BatchUnsupported;
+    }
+    BatchChunkError::Rpc(rpc_err)
+}
+
 fn is_json_rpc_batch_unsupported_error(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
+    // Includes `-32601` / `method not found`: single-request-only proxies/servers that parse a
+    // JSON-RPC array `[...]` as an object with empty `method` and default `id: 1` return `-32601`
+    // for the first waiter. Falling back to single calls recovers seamlessly on such endpoints,
+    // while genuinely unsupported methods still fail closed with the same `-32601` on fallback.
     [
         "expected a sequence",
         "invalid type: map",
@@ -3105,7 +4068,11 @@ fn is_json_rpc_batch_unsupported_error(detail: &str) -> bool {
         "incorrect call context",
         "invalid request",
         "-32600",
+        "-32601",
         "-32602",
+        "method not found",
+        "http error 400",
+        "http error 405",
         "400 bad request",
         "405 method not allowed",
     ]
@@ -3294,8 +4261,73 @@ mod tests {
     use hpm_domain::Chain;
     use url::Url;
 
-    use super::{CodeCacheKey, ErpcClient, TimestampProbeStrategy, next_timestamp_probe};
+    use super::{
+        CodeCacheKey, ErpcClient, TimestampProbeStrategy, next_timestamp_probe,
+        push_balanced_multicall_splits,
+    };
     use crate::guard::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+
+    #[test]
+    fn balanced_multicall_splits_preserve_contiguous_ranges_and_bound_chunk_len() {
+        let mut out = Vec::new();
+        push_balanced_multicall_splits(100, 250, 63, &mut out);
+        assert_eq!(out, vec![(100, 63), (163, 63), (226, 62), (288, 62)]);
+
+        out.clear();
+        push_balanced_multicall_splits(0, 0, 10, &mut out);
+        assert_eq!(out, Vec::new());
+
+        out.clear();
+        push_balanced_multicall_splits(5, 3, 0, &mut out);
+        assert_eq!(out, vec![(5, 1), (6, 1), (7, 1)]);
+    }
+
+    #[tokio::test]
+    async fn internal_request_never_retries_eth_send_raw_transaction_on_http_502() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let counter = Arc::clone(&attempts_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4_096];
+                    let _ = stream.read(&mut buf).await;
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 15\r\nConnection: close\r\n\r\n502 Bad Gateway";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/main/evm/1")).unwrap();
+        let config = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::EthereumMainnet, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap();
+        let client = ErpcClient::new(config).unwrap();
+        let res = client
+            .request::<_, B256>(
+                Chain::EthereumMainnet,
+                "eth_sendRawTransaction",
+                (alloy_primitives::Bytes::from_static(&[0x02, 0xc0]),),
+            )
+            .await;
+        assert!(res.is_err());
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "eth_sendRawTransaction MUST NEVER be retried inside ErpcClient::request"
+        );
+    }
 
     #[test]
     fn secant_timestamp_probe_interpolates_clamps_and_handles_edge_cases() {
