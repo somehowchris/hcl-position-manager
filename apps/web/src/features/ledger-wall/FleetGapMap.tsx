@@ -1,0 +1,748 @@
+"use client";
+
+import React, { memo, useCallback, useEffect, useMemo, useRef } from "react";
+import { usePreferences } from "@/components/providers/PreferencesProvider";
+import { MuseumLabel } from "@/components/glacier/Surfaces";
+import type { FleetPositionRow } from "@/lib/api/types";
+import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
+import { formatBps, formatInteger, type AppLocale } from "@/lib/format/amount";
+import type { MessageKey } from "@/lib/i18n/messages";
+import { usePlotWidth } from "@/lib/usePlotWidth";
+
+type RiskBand = FleetPositionRow["riskBand"];
+
+/** Switch scatter marks from per-point SVG nodes to a DPR-scaled HTML5 canvas above this count. */
+const CANVAS_SCATTER_THRESHOLD = 150;
+const HIT_RADIUS_PX = 14;
+const HIT_CELL_PX = 14;
+
+const SEVERITY_RANK: Record<RiskBand, number> = {
+  critical: 0,
+  elevated: 1,
+  caution: 2,
+  nominal: 3,
+  unassessed: 4,
+};
+
+const BAND_KEYS: Record<RiskBand, MessageKey> = {
+  nominal: "fleet.band.nominal",
+  caution: "fleet.band.caution",
+  elevated: "fleet.band.elevated",
+  critical: "fleet.band.critical",
+  unassessed: "fleet.band.unassessed",
+};
+
+interface PlottedPoint {
+  readonly row: FleetPositionRow & { readonly exitBase: number; readonly gapBps: number };
+  readonly cx: number;
+  readonly cy: number;
+}
+
+interface OutlierLabel extends PlottedPoint {
+  readonly anchor: "start" | "end";
+  readonly below: boolean;
+  readonly lx: number;
+  readonly ly: number;
+}
+
+interface GapMapGeometry {
+  readonly W: number;
+  readonly H: number;
+  readonly padL: number;
+  readonly padR: number;
+  readonly top: number;
+  readonly base: number;
+  readonly yMax: number;
+  readonly xFor: (size: number) => number;
+  readonly yFor: (bps: number) => number;
+  readonly xTicks: readonly number[];
+  readonly yTicks: readonly number[];
+  readonly points: readonly PlottedPoint[];
+  readonly nonOutlierPoints: readonly PlottedPoint[];
+  readonly pointById: ReadonlyMap<string, PlottedPoint>;
+  readonly spatialGrid: ReadonlyMap<number, readonly PlottedPoint[]>;
+  readonly labels: readonly OutlierLabel[];
+  readonly bandCounts: Record<RiskBand, number>;
+  readonly visibleBands: readonly ("nominal" | "caution" | "elevated" | "critical")[];
+  readonly plottedCount: number;
+  readonly unplotted: number;
+}
+
+function cellKey(gx: number, gy: number): number {
+  return ((gx + 2048) << 12) | (gy + 2048);
+}
+
+function formatSizeTick(value: number): string {
+  if (value >= 1_000_000_000) {
+    const n = value / 1_000_000_000;
+    return `${Number.isInteger(n) ? n : n.toFixed(1)}B`;
+  }
+  if (value >= 1_000_000) {
+    const n = value / 1_000_000;
+    return `${Number.isInteger(n) ? n : n.toFixed(1)}M`;
+  }
+  if (value >= 1_000) {
+    const n = value / 1_000;
+    return `${Number.isInteger(n) ? n : n.toFixed(1)}k`;
+  }
+  return String(value);
+}
+
+/** Band glyph used by the Gap Map (for <= 150 points) and its legend. */
+function BandMark({
+  band,
+  cx,
+  cy,
+}: {
+  readonly band: RiskBand;
+  readonly cx: number;
+  readonly cy: number;
+}) {
+  switch (band) {
+    case "critical":
+      return (
+        <polygon
+          points={`${cx},${cy - 5} ${cx + 5},${cy} ${cx},${cy + 5} ${cx - 5},${cy}`}
+          fill="var(--garnet-mark)"
+          stroke="var(--garnet-ink)"
+          strokeWidth="1.25"
+        />
+      );
+    case "elevated":
+      return (
+        <polygon
+          points={`${cx},${cy - 4.75} ${cx + 4.75},${cy + 3.75} ${cx - 4.75},${cy + 3.75}`}
+          fill="var(--ember-mark)"
+          stroke="var(--ember-ink)"
+          strokeWidth="1.25"
+        />
+      );
+    case "caution":
+      return (
+        <polygon
+          points={`${cx},${cy - 4.5} ${cx + 4.5},${cy + 3.5} ${cx - 4.5},${cy + 3.5}`}
+          fill="var(--saffron-wash)"
+          stroke="var(--saffron-ink)"
+          strokeWidth="1.25"
+        />
+      );
+    default:
+      return (
+        <circle
+          cx={cx}
+          cy={cy}
+          r="3"
+          fill="var(--lagoon-mark)"
+          stroke="var(--lagoon-ink)"
+          strokeWidth="0.75"
+        />
+      );
+  }
+}
+
+function buildGapMapGeometry(allRows: readonly FleetPositionRow[], W: number): GapMapGeometry {
+  const padL = 44;
+  const padR = 16;
+  const top = 48;
+  const base = W > 640 ? 184 : 212;
+  const H = base + 36;
+
+  const plotted: (FleetPositionRow & { readonly exitBase: number; readonly gapBps: number })[] = [];
+  let minSize = Number.POSITIVE_INFINITY;
+  let maxSize = Number.NEGATIVE_INFINITY;
+  let maxGap = 0;
+
+  for (let i = 0; i < allRows.length; i += 1) {
+    const row = allRows[i]!;
+    if (row.exitBase !== null && row.exitBase > 0 && row.gapBps !== null) {
+      plotted.push(row as FleetPositionRow & { readonly exitBase: number; readonly gapBps: number });
+      if (row.exitBase < minSize) minSize = row.exitBase;
+      if (row.exitBase > maxSize) maxSize = row.exitBase;
+      if (row.gapBps > maxGap) maxGap = row.gapBps;
+    }
+  }
+
+  const unplotted = allRows.length - plotted.length;
+  if (plotted.length === 0) {
+    minSize = 1_000;
+    maxSize = 100_000;
+  }
+
+  const loLog = Math.log10(Math.max(Number.MIN_VALUE, minSize * 0.85));
+  const hiLog = Math.max(loLog + 0.25, Math.log10(maxSize) + Math.log10(1.15));
+  const logSpan = hiLog - loLog;
+  const yMax = Math.max(300, Math.ceil((maxGap * 1.1) / 50) * 50);
+
+  const round2 = (v: number) => Math.round(v * 100) / 100;
+  const xFor = (size: number) =>
+    round2(padL + ((Math.log10(size) - loLog) / logSpan) * (W - padL - padR));
+  const yFor = (bps: number) =>
+    round2(base - (Math.max(0, Math.min(yMax, bps)) / yMax) * (base - top));
+
+  const xTicks: number[] = [];
+  let lastTickX = -Infinity;
+  for (let decade = Math.floor(loLog); decade <= Math.ceil(hiLog); decade += 1) {
+    for (const mantissa of [1, 2.5, 5]) {
+      const val = Number((mantissa * 10 ** decade).toPrecision(3));
+      const log = Math.log10(val);
+      if (!Number.isFinite(log) || log < loLog || log > hiLog) continue;
+      const tx = xFor(val);
+      if (tx - lastTickX < 52) continue;
+      xTicks.push(val);
+      lastTickX = tx;
+    }
+  }
+  if (xTicks.length < 2) {
+    xTicks.splice(
+      0,
+      xTicks.length,
+      10 ** (loLog + 0.1 * logSpan),
+      10 ** (hiLog - 0.1 * logSpan),
+    );
+  }
+  const yTicks = Array.from(
+    new Set([0, RISK_THRESHOLDS.spreadCautionBps, RISK_THRESHOLDS.spreadCapBps, yMax]),
+  ).filter((v) => v <= yMax);
+
+  const bandCounts: Record<RiskBand, number> = {
+    nominal: 0,
+    caution: 0,
+    elevated: 0,
+    critical: 0,
+    unassessed: 0,
+  };
+  for (const r of plotted) bandCounts[r.riskBand] += 1;
+  const visibleBands = (["nominal", "caution", "elevated", "critical"] as const).filter(
+    (b) => bandCounts[b] > 0,
+  );
+
+  plotted.sort((a, b) => SEVERITY_RANK[b.riskBand] - SEVERITY_RANK[a.riskBand]);
+
+  const points: PlottedPoint[] = [];
+  const pointById = new Map<string, PlottedPoint>();
+  const spatialGrid = new Map<number, PlottedPoint[]>();
+
+  for (let i = 0; i < plotted.length; i += 1) {
+    const row = plotted[i]!;
+    const cx = xFor(row.exitBase);
+    const cy = yFor(row.gapBps);
+    const pt: PlottedPoint = { row, cx, cy };
+    points.push(pt);
+    pointById.set(row.positionId, pt);
+    const gx = Math.floor(cx / HIT_CELL_PX);
+    const gy = Math.floor(cy / HIT_CELL_PX);
+    const key = cellKey(gx, gy);
+    let bucket = spatialGrid.get(key);
+    if (!bucket) {
+      bucket = [];
+      spatialGrid.set(key, bucket);
+    }
+    bucket.push(pt);
+  }
+
+  const outliers = plotted
+    .filter((r) => r.gapBps > RISK_THRESHOLDS.spreadCapBps)
+    .sort((a, b) => b.gapBps - a.gapBps || b.exitBase - a.exitBase)
+    .slice(0, W < 480 ? 1 : 2)
+    .map((r) => pointById.get(r.positionId)!);
+
+  const placed: { cx: number; ly: number }[] = [];
+  const labels: OutlierLabel[] = outliers.map((o) => {
+    const anchor: "start" | "end" = o.cx > W - 210 ? "end" : "start";
+    let ly = Math.max(14, o.cy - 16);
+    for (const p of placed) {
+      if (Math.abs(p.cx - o.cx) < 240 && Math.abs(p.ly - ly) < 16) {
+        ly = Math.max(14, Math.min(ly, p.ly) - 16);
+      }
+    }
+    placed.push({ cx: o.cx, ly });
+    return { ...o, anchor, below: false, lx: anchor === "end" ? o.cx + 3 : o.cx - 3, ly };
+  });
+
+  const outlierIds = new Set(outliers.map((o) => o.row.positionId));
+  const nonOutlierPoints = points.filter((pt) => !outlierIds.has(pt.row.positionId));
+
+  return {
+    W,
+    H,
+    padL,
+    padR,
+    top,
+    base,
+    yMax,
+    xFor,
+    yFor,
+    xTicks,
+    yTicks,
+    points,
+    nonOutlierPoints,
+    pointById,
+    spatialGrid,
+    labels,
+    bandCounts,
+    visibleBands,
+    plottedCount: plotted.length,
+    unplotted,
+  };
+}
+
+/**
+ * DPR-scaled HTML5 canvas scatter layer for dense fleets (> 150 positions).
+ * Reads resolved OKLCH/system colors strictly from CSS palette custom properties at draw time
+ * (zero hardcoded color literals) and redraws automatically on theme/CVD/contrast changes.
+ */
+const CanvasScatterLayer = memo(function CanvasScatterLayer({
+  width,
+  height,
+  points,
+  scheme,
+  cvd,
+  contrast,
+}: {
+  readonly width: number;
+  readonly height: number;
+  readonly points: readonly PlottedPoint[];
+  readonly scheme: string;
+  readonly cvd: string;
+  readonly contrast: string;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const draw = () => {
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      const pixelW = Math.max(1, Math.round(width * dpr));
+      const pixelH = Math.max(1, Math.round(height * dpr));
+      if (canvas.width !== pixelW || canvas.height !== pixelH) {
+        canvas.width = pixelW;
+        canvas.height = pixelH;
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+
+      // Resolve CSS custom properties (including `light-dark(oklch(...))`, `[data-cvd="plus"]`,
+      // `[data-contrast="more"]`, and `forced-colors: active`) via a single offscreen probe so
+      // Canvas 2D receives computed colors rather than raw `light-dark(...)` strings.
+      const host = canvas.parentElement ?? document.body;
+      const probe = document.createElement("span");
+      probe.style.position = "absolute";
+      probe.style.visibility = "hidden";
+      probe.style.pointerEvents = "none";
+      host.appendChild(probe);
+      const readToken = (name: string): string => {
+        probe.style.color = `var(${name})`;
+        return getComputedStyle(probe).color;
+      };
+      const palette: Record<RiskBand, { fill: string; stroke: string; lineWidth: number }> = {
+        critical: {
+          fill: readToken("--garnet-mark"),
+          stroke: readToken("--garnet-ink"),
+          lineWidth: 1.25,
+        },
+        elevated: {
+          fill: readToken("--ember-mark"),
+          stroke: readToken("--ember-ink"),
+          lineWidth: 1.25,
+        },
+        caution: {
+          fill: readToken("--saffron-wash"),
+          stroke: readToken("--saffron-ink"),
+          lineWidth: 1.25,
+        },
+        nominal: {
+          fill: readToken("--lagoon-mark"),
+          stroke: readToken("--lagoon-ink"),
+          lineWidth: 0.75,
+        },
+        unassessed: {
+          fill: readToken("--lagoon-mark"),
+          stroke: readToken("--lagoon-ink"),
+          lineWidth: 0.75,
+        },
+      };
+      probe.remove();
+
+      // Batch paths by risk band in ascending severity order so severe points draw on top.
+      const order: readonly RiskBand[] = ["unassessed", "nominal", "caution", "elevated", "critical"];
+      for (const band of order) {
+        const style = palette[band];
+        ctx.fillStyle = style.fill;
+        ctx.strokeStyle = style.stroke;
+        ctx.lineWidth = style.lineWidth;
+        ctx.beginPath();
+        let count = 0;
+        for (let i = 0; i < points.length; i += 1) {
+          const pt = points[i]!;
+          if (pt.row.riskBand !== band) continue;
+          const { cx, cy } = pt;
+          count += 1;
+          if (band === "critical") {
+            ctx.moveTo(cx, cy - 5);
+            ctx.lineTo(cx + 5, cy);
+            ctx.lineTo(cx, cy + 5);
+            ctx.lineTo(cx - 5, cy);
+            ctx.closePath();
+          } else if (band === "elevated") {
+            ctx.moveTo(cx, cy - 4.75);
+            ctx.lineTo(cx + 4.75, cy + 3.75);
+            ctx.lineTo(cx - 4.75, cy + 3.75);
+            ctx.closePath();
+          } else if (band === "caution") {
+            ctx.moveTo(cx, cy - 4.5);
+            ctx.lineTo(cx + 4.5, cy + 3.5);
+            ctx.lineTo(cx - 4.5, cy + 3.5);
+            ctx.closePath();
+          } else {
+            ctx.moveTo(cx + 3, cy);
+            ctx.arc(cx, cy, 3, 0, Math.PI * 2);
+          }
+        }
+        if (count > 0) {
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+    };
+
+    draw();
+    const forcedColorsMedia = window.matchMedia("(forced-colors: active)");
+    forcedColorsMedia.addEventListener("change", draw);
+    const attrObserver = new MutationObserver(draw);
+    attrObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-scheme", "data-cvd", "data-contrast"],
+    });
+    return () => {
+      forcedColorsMedia.removeEventListener("change", draw);
+      attrObserver.disconnect();
+    };
+  }, [width, height, points, scheme, cvd, contrast]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      aria-hidden="true"
+      className="fleet-gap-canvas pointer-events-none absolute inset-0 h-full w-full"
+    />
+  );
+});
+
+/** Memoized static SVG layer (axes, ticks, cap line, outlier buttons, and SVG marks for small fleets). */
+const GapMapStaticSvgContent = memo(function GapMapStaticSvgContent({
+  gapMap,
+  useCanvas,
+  baseCurrency,
+  locale,
+  onLocatePosition,
+  t,
+}: {
+  readonly gapMap: GapMapGeometry;
+  readonly useCanvas: boolean;
+  readonly baseCurrency: string;
+  readonly locale: AppLocale;
+  readonly onLocatePosition: (positionId: string) => void;
+  readonly t: (key: MessageKey) => string;
+}) {
+  return (
+    <>
+      {/* Y grid, 100 bps guide and 250 bps mandate cap */}
+      {gapMap.yTicks.map((tick) => (
+        <g key={`y-${tick}`}>
+          <line
+            x1={gapMap.padL}
+            y1={gapMap.yFor(tick)}
+            x2={gapMap.W - gapMap.padR}
+            y2={gapMap.yFor(tick)}
+            stroke={tick === RISK_THRESHOLDS.spreadCapBps ? "var(--saffron-ink)" : "var(--rule)"}
+            strokeDasharray={
+              tick === 0 ? undefined : tick === RISK_THRESHOLDS.spreadCapBps ? "4 3" : "3 3"
+            }
+          />
+          <text
+            x={gapMap.padL - 8}
+            y={gapMap.yFor(tick) + 4}
+            textAnchor="end"
+            fill="var(--ink-3)"
+            fontSize="11"
+            fontFamily="var(--font-mono)"
+          >
+            {tick}
+          </text>
+        </g>
+      ))}
+      <text
+        x={gapMap.padL + 6}
+        y={gapMap.yFor(RISK_THRESHOLDS.spreadCapBps) - 5}
+        textAnchor="start"
+        fill="var(--saffron-ink)"
+        stroke="var(--paper)"
+        strokeWidth="4"
+        strokeLinejoin="round"
+        paintOrder="stroke"
+        fontSize="11"
+        fontFamily="var(--font-mono)"
+      >
+        {t("fleet.gapMap.cap")}
+      </text>
+
+      {/* Axes */}
+      <line
+        x1={gapMap.padL}
+        y1={gapMap.base}
+        x2={gapMap.W - gapMap.padR}
+        y2={gapMap.base}
+        stroke="var(--line-control)"
+      />
+      <line
+        x1={gapMap.padL}
+        y1={gapMap.top}
+        x2={gapMap.padL}
+        y2={gapMap.base}
+        stroke="var(--line-control)"
+      />
+
+      {/* Data-fitted log x ticks */}
+      {gapMap.xTicks.map((val) => {
+        const tx = gapMap.xFor(val);
+        return (
+          <g key={`x-${val}`}>
+            <line
+              x1={tx}
+              y1={gapMap.base}
+              x2={tx}
+              y2={gapMap.base + 5}
+              stroke="var(--line-control)"
+            />
+            <text
+              x={tx}
+              y={gapMap.base + 17}
+              textAnchor="middle"
+              fill="var(--ink-3)"
+              fontSize="11"
+              fontFamily="var(--font-mono)"
+            >
+              {formatSizeTick(val)}
+            </text>
+          </g>
+        );
+      })}
+      <text
+        x={(gapMap.W + gapMap.padL) / 2}
+        y={gapMap.base + 32}
+        textAnchor="middle"
+        fill="var(--ink-3)"
+        fontSize="11"
+      >
+        {`${t("fleet.gapMap.axisX")} (${baseCurrency}, ${t("fleet.gapMap.logScale")}) · ${t("fleet.gapMap.axisY")}`}
+      </text>
+
+      {/* Small fleets (<= 150 points) keep direct SVG marks with data-position-id for touch/DOM parity */}
+      {!useCanvas && (
+        <g>
+          {gapMap.nonOutlierPoints.map((pt) => (
+            <g key={pt.row.positionId} data-position-id={pt.row.positionId}>
+              <BandMark band={pt.row.riskBand} cx={pt.cx} cy={pt.cy} />
+            </g>
+          ))}
+        </g>
+      )}
+
+      {/* Outliers at full strength with position name anchored at mark */}
+      {gapMap.labels.map((o) => {
+        const fullLabel = `${o.row.label} · ${formatBps(o.row.gapBps, locale, { decimals: 0 })}`;
+        const labelLimit = Math.floor(
+          (o.anchor === "end" ? o.lx - 6 : gapMap.W - o.lx - 6) / 6.5,
+        );
+        const visibleLabel =
+          fullLabel.length <= labelLimit
+            ? fullLabel
+            : `${fullLabel.slice(0, Math.max(1, labelLimit - 1))}…`;
+        return (
+          <g
+            key={`out-${o.row.positionId}`}
+            className="viz-scatter-outlier"
+            role="button"
+            tabIndex={0}
+            aria-label={`${o.row.label} · ${t("fleet.gapMap.locate")}`}
+            onClick={() => onLocatePosition(o.row.positionId)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                onLocatePosition(o.row.positionId);
+              }
+            }}
+          >
+            <title>{fullLabel}</title>
+            <circle className="viz-scatter-halo" cx={o.cx} cy={o.cy} r="10" fill="transparent" />
+            <BandMark band={o.row.riskBand} cx={o.cx} cy={o.cy} />
+            <line
+              x1={o.cx}
+              y1={o.below ? o.cy + 6 : o.cy - 6}
+              x2={o.cx}
+              y2={o.below ? o.ly - 10 : o.ly + 3}
+              stroke="var(--ink-2)"
+              strokeWidth="1"
+            />
+            <text
+              x={o.lx}
+              y={o.ly}
+              textAnchor={o.anchor}
+              fill="var(--ink)"
+              stroke="var(--paper)"
+              strokeWidth="4"
+              strokeLinejoin="round"
+              paintOrder="stroke"
+              fontSize="11"
+              fontWeight="500"
+            >
+              {visibleLabel}
+            </text>
+          </g>
+        );
+      })}
+    </>
+  );
+});
+
+export interface FleetGapMapProps {
+  readonly allRows: readonly FleetPositionRow[];
+  readonly baseCurrency: string;
+  readonly locale: AppLocale;
+  readonly selectedPositionId: string | null;
+  readonly onSelectPosition: (positionId: string) => void;
+  readonly onLocatePosition: (positionId: string) => void;
+  readonly t: (key: MessageKey) => string;
+}
+
+export const FleetGapMap = memo(function FleetGapMap({
+  allRows,
+  baseCurrency,
+  locale,
+  selectedPositionId,
+  onSelectPosition,
+  onLocatePosition,
+  t,
+}: FleetGapMapProps) {
+  const { scheme, cvd, contrast } = usePreferences();
+  const plot = usePlotWidth(560);
+
+  const gapMap = useMemo(() => buildGapMapGeometry(allRows, plot.width), [allRows, plot.width]);
+  const useCanvas = gapMap.plottedCount > CANVAS_SCATTER_THRESHOLD;
+  const selectedPlotPoint = selectedPositionId
+    ? gapMap.pointById.get(selectedPositionId)
+    : undefined;
+
+  const pickPlotPoint = useCallback(
+    (event: React.MouseEvent<SVGSVGElement>) => {
+      if ((event.target as Element).closest('[role="button"]')) return;
+      const bounds = event.currentTarget.getBoundingClientRect();
+      if (bounds.width <= 0 || bounds.height <= 0) return;
+      const px = ((event.clientX - bounds.left) / bounds.width) * gapMap.W;
+      const py = ((event.clientY - bounds.top) / bounds.height) * gapMap.H;
+      const gx = Math.floor(px / HIT_CELL_PX);
+      const gy = Math.floor(py / HIT_CELL_PX);
+
+      let nearest: PlottedPoint | undefined;
+      let nearestDistance = HIT_RADIUS_PX * HIT_RADIUS_PX;
+      for (let dx = -1; dx <= 1; dx += 1) {
+        for (let dy = -1; dy <= 1; dy += 1) {
+          const bucket = gapMap.spatialGrid.get(cellKey(gx + dx, gy + dy));
+          if (!bucket) continue;
+          for (let i = 0; i < bucket.length; i += 1) {
+            const pt = bucket[i]!;
+            const distSq = (pt.cx - px) ** 2 + (pt.cy - py) ** 2;
+            if (distSq > nearestDistance) continue;
+            nearest = pt;
+            nearestDistance = distSq;
+          }
+        }
+      }
+      if (nearest) onSelectPosition(nearest.row.positionId);
+    },
+    [gapMap, onSelectPosition],
+  );
+
+  return (
+    <figure ref={plot.ref} className="m-0">
+      {gapMap.plottedCount === 0 ? (
+        <p data-testid="fleet-plot-empty" className="fleet-plot-empty px-4 py-8 type-body-sm text-ink-2">
+          {t("fleet.gapMap.empty")}
+        </p>
+      ) : (
+        <>
+          <div className="relative">
+            {useCanvas && (
+              <CanvasScatterLayer
+                width={gapMap.W}
+                height={gapMap.H}
+                points={gapMap.nonOutlierPoints}
+                scheme={scheme}
+                cvd={cvd}
+                contrast={contrast}
+              />
+            )}
+            <svg
+              viewBox={`0 0 ${gapMap.W} ${gapMap.H}`}
+              className="fleet-gap-plot relative z-10 w-full h-auto block"
+              onClick={pickPlotPoint}
+              role="group"
+              aria-label={t("fleet.gapMap.aria")}
+            >
+              <GapMapStaticSvgContent
+                gapMap={gapMap}
+                useCanvas={useCanvas}
+                baseCurrency={baseCurrency}
+                locale={locale}
+                onLocatePosition={onLocatePosition}
+                t={t}
+              />
+              {selectedPlotPoint && (
+                <g className="fleet-plot-selection" aria-hidden="true" pointerEvents="none">
+                  <line
+                    x1={selectedPlotPoint.cx}
+                    x2={selectedPlotPoint.cx}
+                    y1={selectedPlotPoint.cy}
+                    y2={gapMap.base}
+                  />
+                  <circle cx={selectedPlotPoint.cx} cy={selectedPlotPoint.cy} r="9" />
+                </g>
+              )}
+            </svg>
+          </div>
+
+          {/* Shape legend: only non-zero risk bands shown with counts */}
+          <ul
+            data-testid="fleet-gapmap-legend"
+            className="mt-1.5 flex flex-wrap items-center gap-x-5 gap-y-1 type-caption text-ink-2"
+          >
+            {gapMap.visibleBands.map((band) => (
+              <li key={band} className="inline-flex items-center gap-1.5">
+                <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                  <BandMark band={band} cx={6} cy={6.5} />
+                </svg>
+                <span data-ui-number="true">
+                  {t(BAND_KEYS[band])} ({formatInteger(gapMap.bandCounts[band], locale)})
+                </span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+
+      <MuseumLabel
+        className="fleet-chart-note mt-1"
+        finding={`${t("fleet.gapMap.plotted")} · ${formatInteger(gapMap.plottedCount, locale)}`}
+        detail={
+          gapMap.unplotted > 0
+            ? `${t("fleet.gapMap.detail")} ${t("fleet.gapMap.unplotted")} · ${formatInteger(gapMap.unplotted, locale)}`
+            : t("fleet.gapMap.detail")
+        }
+      />
+    </figure>
+  );
+});
