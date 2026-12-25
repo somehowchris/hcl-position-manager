@@ -335,6 +335,80 @@ class UniFfiHpmCoreClientTest {
         assertEquals(9, diags[0].column)
     }
 
+    @Test
+    fun incrementalDispatchSkipsFullSnapshotAndPreDispatchPullAndRecoversOnGap() {
+        val sliceBridge = SliceAwareFakeBridge(baseNowMs)
+        val journal = InMemorySigningIntentStore()
+        val client = UniFfiHpmCoreClient(
+            bridge = sliceBridge,
+            fallbackDelegate = FixtureHpmCoreClient(TestHarnessConfig(fixtureMode = true, frozenClockMs = baseNowMs), journal),
+            journalStore = journal,
+        )
+
+        // 1. Initial bootstrap pulls full snapshot ONCE.
+        val initial = client.snapshot()
+        assertEquals(1, sliceBridge.fullSnapshotCalls)
+        assertEquals(1L, initial.revision)
+
+        // 2. Repeated snapshot() & snapshotIfChanged() at same rev make ZERO FFI JSON reads.
+        assertEquals(initial, client.snapshot())
+        assertNull(client.snapshotIfChanged(initial.revision))
+        assertEquals(1, sliceBridge.fullSnapshotCalls)
+
+        // 3. 1 Hz Tick uses single-call dirtySlicesPayloadJson (shell only) and NEVER calls snapshotJson()!
+        val tickRes = client.dispatch(AppCommand.Tick(baseNowMs + 1_000L))
+        assertEquals(2L, tickRes.revision)
+        assertEquals(1, sliceBridge.fullSnapshotCalls)
+        assertEquals(1, sliceBridge.dirtyPayloadCalls)
+        assertEquals(baseNowMs + 1_000L, client.snapshot().shell.nowUnixMs)
+        assertEquals(initial.fleet, client.snapshot().fleet)
+        // HpmCoreRepository post-dispatch snapshotIfChanged hits cache with 0 FFI reads.
+        assertEquals(2L, client.snapshotIfChanged(1L)?.revision)
+        assertEquals(1, sliceBridge.fullSnapshotCalls)
+
+        // 4. UpdateFleetFilter (one of the 7 delta commands) skips pre-dispatch snapshotJson()!
+        val filterRes = client.dispatch(AppCommand.UpdateFleetFilter(query = "aero"))
+        assertEquals(3L, filterRes.revision)
+        assertEquals(1, sliceBridge.fullSnapshotCalls)
+        assertEquals(2, sliceBridge.dirtyPayloadCalls)
+        assertEquals("aero", client.snapshot().fleet.searchQuery)
+
+        // 5. Fallback to per-slice sliceRevisionsJson() + sliceJson(name) when dirtySlicesPayloadJson returns null.
+        sliceBridge.enableAtomicPayload = false
+        val navRes = client.dispatch(AppCommand.Navigate(AppRoute.SENTINEL))
+        assertEquals(4L, navRes.revision)
+        assertEquals(1, sliceBridge.fullSnapshotCalls)
+        assertEquals(listOf("shell"), sliceBridge.fetchedSlices)
+        assertEquals(AppRoute.SENTINEL, client.snapshot().shell.activeRoute)
+
+        // 6. Contiguous observer wakeup merges only dirty slices; revision gap falls back to full snapshotJson().
+        sliceBridge.fetchedSlices.clear()
+        sliceBridge.revision = 5L
+        sliceBridge.shellRev = 5L
+        sliceBridge.route = "history"
+        val obsSnap = client.refreshFromRevisionEvent(
+            revision = 5L,
+            dirtyMask = 1 shl 9,
+            dirtySlicesJson = """["shell"]""",
+        )
+        assertEquals(AppRoute.HISTORY, obsSnap.shell.activeRoute)
+        assertEquals(1, sliceBridge.fullSnapshotCalls)
+        assertEquals(listOf("shell"), sliceBridge.fetchedSlices)
+
+        // Revision gap (jump 5 -> 9) must fall back cleanly to full snapshotJson().
+        sliceBridge.revision = 9L
+        sliceBridge.shellRev = 9L
+        sliceBridge.route = "sagas"
+        val recovered = client.refreshFromRevisionEvent(
+            revision = 9L,
+            dirtyMask = 1 shl 9,
+            dirtySlicesJson = """["shell"]""",
+        )
+        assertEquals(9L, recovered.revision)
+        assertEquals(AppRoute.SAGAS, recovered.shell.activeRoute)
+        assertEquals(2, sliceBridge.fullSnapshotCalls)
+    }
+
     private fun sampleRustSnapshotJson(
         revision: Long,
         route: String,
@@ -752,6 +826,218 @@ class UniFfiHpmCoreClientTest {
             responderPk: ByteArray,
             sasSalt: ByteArray,
         ): String = Blake3.deriveVisualSas(initiatorPk, responderPk, sasSalt)
+        override fun verifyHpmLinkEnvelope(
+            sharedKey: ByteArray,
+            envelopeBytes: ByteArray,
+            expectedDigestHex: String,
+        ): HpmLinkVerifyResult = HpmLinkVerifyResult.Rejected("E8100", "unused")
+        override fun validateZeroPiiPushJson(payloadJson: String): Result<String> = Result.success(payloadJson)
+        override fun logExitGapPositionBps(gapBps: Int): Int = gapBps
+        override fun classifySagaHorizonJson(startedAtUnixMs: Long, nowUnixMs: Long, remainingEtaSecs: Long): String =
+            """{"horizon":"active_island"}"""
+        override fun evaluatePipelineHeartbeatJson(
+            lastHeartbeatUnixMs: Long,
+            nowUnixMs: Long,
+            priorWarnedStageJson: String?,
+        ): String = """{"status":"healthy","silence_secs":0}"""
+        override fun overnightSummaryJson(eventsJson: String, generatedAtUnixMs: Long): String =
+            """{"event_count":0,"handled_count":0,"generated_at_unix_ms":$generatedAtUnixMs,"headline":"quiet","events":[]}"""
+        override fun close() = Unit
+    }
+
+    private inner class SliceAwareFakeBridge(
+        initialNowMs: Long,
+    ) : HpmCoreBridge {
+        var revision: Long = 1L
+        var shellRev: Long = 1L
+        var fleetRev: Long = 1L
+        var route: String = "review"
+        var nowUnixMs: Long = initialNowMs
+        var fleetQuery: String = ""
+        var enableAtomicPayload: Boolean = true
+        var fullSnapshotCalls: Int = 0
+        var dirtyPayloadCalls: Int = 0
+        val fetchedSlices: MutableList<String> = mutableListOf()
+
+        override val abiVersion: String = "test-incremental-0.1"
+        override val watchSnapshotMaxBytes: Int = HpmCoreBridge.WATCH_SNAPSHOT_MAX_BYTES
+
+        override fun currentRevision(): Long = revision
+
+        private fun currentSliceRevsJson(): String = """
+            {
+              "review_rev": 2,
+              "rail_map_rev": 4,
+              "strata_rev": 1,
+              "fleet_rev": $fleetRev,
+              "history_rev": 1,
+              "score_rev": 1,
+              "sentinel_rev": 1,
+              "saga_rev": 5,
+              "handoff_rev": 6,
+              "shell_rev": $shellRev
+            }
+        """.trimIndent()
+
+        private fun currentShellSliceJson(): String = """
+            {
+              "route": "$route",
+              "now_unix_ms": $nowUnixMs,
+              "operating_mode": "live",
+              "api_base_url": "http://127.0.0.1:8787",
+              "connectivity": "online",
+              "theme": "light",
+              "cvd": "off",
+              "contrast": "standard",
+              "dynamic_type": "default",
+              "locale": "en-US",
+              "privacy": "visible",
+              "base_currency": "USDC",
+              "command_palette": "closed",
+              "command_palette_query": "",
+              "inspector": "closed",
+              "block_pin": {
+                "chain_id": 8453,
+                "chain_label": "Base",
+                "block_number": 54218400,
+                "block_display": "#54,218,400",
+                "block_hash_short": "0x8f4c…57e3",
+                "observed_at_unix_ms": ${nowUnixMs - 4_000L},
+                "age_secs": 4,
+                "tone": "neutral"
+              },
+              "motion_disabled": false,
+              "motion_phase_bps": null,
+              "fixture_mode": false,
+              "active_glow_target": "hpm.review.sign-rail",
+              "unread_notifications": 0,
+              "last_event_id": null,
+              "status_banner": null,
+              "onboarding_stage": "paired_ready"
+            }
+        """.trimIndent()
+
+        private fun currentFleetSliceJson(): String = """
+            {
+              "search_query": "$fleetQuery",
+              "chain_filter": null,
+              "sort_by": "realizable_desc",
+              "total_count": 1,
+              "needs_attention_count": 0,
+              "total_firn_mark": {"raw_signed": "42806000000", "display": "42,806.00", "unit": "USDC", "decimals": 6, "locale": "en-US", "privacy": "visible"},
+              "total_ice_realizable": {"raw_signed": "42630500000", "display": "42,630.50", "unit": "USDC", "decimals": 6, "locale": "en-US", "privacy": "visible"},
+              "delta_24h_display": "+142.10 USDC",
+              "aggregate_exit_gap_bps": 41,
+              "min_health_factor_bps": 21400,
+              "in_transit_usdc_display": "5,000.00 USDC",
+              "awaiting_wave1_usdc_display": "0.00 USDC",
+              "rows": [
+                {
+                  "id": "pos_1",
+                  "label": "Aave v3 USDC",
+                  "protocol": "Aave v3",
+                  "chain": "base",
+                  "firn_mark": {"raw_signed": "42806000000", "display": "42,806.00", "unit": "USDC", "decimals": 6, "locale": "en-US", "privacy": "visible"},
+                  "ice_realizable": {"raw_signed": "42630500000", "display": "42,630.50", "unit": "USDC", "decimals": 6, "locale": "en-US", "privacy": "visible"},
+                  "realizable_raw": 42630500000,
+                  "delta_24h_display": "+142.10 USDC",
+                  "exit_gap_bps": 41,
+                  "health_factor_bps": 21400,
+                  "health_factor_display": "2.14",
+                  "needs_attention": false,
+                  "attention_reason": null,
+                  "tone": "lagoon"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        override fun dispatchJson(commandJson: String): NativeDispatchOutput {
+            revision += 1L
+            return when {
+                "\"cmd\":\"tick\"" in commandJson -> {
+                    nowUnixMs += 1_000L
+                    shellRev += 1L
+                    NativeDispatchOutput(
+                        revision = revision,
+                        dirtyMask = 1 shl 9,
+                        dirtySlicesJson = """["shell"]""",
+                        effectsJson = "[]",
+                    )
+                }
+                "\"cmd\":\"update_fleet_filter\"" in commandJson -> {
+                    fleetQuery = if ("\"search_query\":\"aero\"" in commandJson) "aero" else ""
+                    fleetRev += 1L
+                    NativeDispatchOutput(
+                        revision = revision,
+                        dirtyMask = 1 shl 3,
+                        dirtySlicesJson = """["fleet"]""",
+                        effectsJson = "[]",
+                    )
+                }
+                "\"cmd\":\"navigate\"" in commandJson -> {
+                    route = if ("\"route\":\"sentinel\"" in commandJson) "sentinel" else "fleet"
+                    shellRev += 1L
+                    NativeDispatchOutput(
+                        revision = revision,
+                        dirtyMask = 1 shl 9,
+                        dirtySlicesJson = """["shell"]""",
+                        effectsJson = "[]",
+                    )
+                }
+                else -> {
+                    shellRev += 1L
+                    NativeDispatchOutput(
+                        revision = revision,
+                        dirtyMask = 1 shl 9,
+                        dirtySlicesJson = """["shell"]""",
+                        effectsJson = "[]",
+                    )
+                }
+            }
+        }
+
+        override fun snapshotJson(): String {
+            fullSnapshotCalls += 1
+            val base = sampleRustSnapshotJson(revision, route, "light", "visible")
+            return base
+                .replace("\"fleet_rev\": 3,", "\"fleet_rev\": $fleetRev,")
+                .replace("\"shell_rev\": $revision", "\"shell_rev\": $shellRev")
+                .replace("\"now_unix_ms\": $baseNowMs,", "\"now_unix_ms\": $nowUnixMs,")
+                .replace("\"search_query\": \"\",", "\"search_query\": \"$fleetQuery\",")
+        }
+
+        override fun snapshotIfChangedJson(sinceRevision: Long): String? =
+            if (revision > sinceRevision) snapshotJson() else null
+
+        override fun sliceRevisionsJson(): String = currentSliceRevsJson()
+
+        override fun sliceJson(sliceName: String): String {
+            fetchedSlices += sliceName
+            return when (sliceName) {
+                "shell" -> currentShellSliceJson()
+                "fleet" -> currentFleetSliceJson()
+                else -> error("unexpected slice fetch: $sliceName")
+            }
+        }
+
+        override fun dirtySlicesPayloadJson(dirtyMask: Int): String? {
+            if (!enableAtomicPayload) return null
+            dirtyPayloadCalls += 1
+            val entries = mutableListOf<String>()
+            if ((dirtyMask and (1 shl 3)) != 0) entries += "\"fleet\":${currentFleetSliceJson()}"
+            if ((dirtyMask and (1 shl 9)) != 0) entries += "\"shell\":${currentShellSliceJson()}"
+            return """{"revision":$revision,"slice_revs":${currentSliceRevsJson()},"slices":{${entries.joinToString(",")}}}"""
+        }
+
+        override fun signGateJson(): String = "{}"
+        override fun analyzeHclJson(source: String): String = """{"diagnostics":[]}"""
+        override fun exportWatchSnapshotV1(): ByteArray = byteArrayOf()
+        override fun subscribeRevisions(
+            onRevision: (revision: Long, dirtyMask: Int, dirtySlicesJson: String) -> Unit,
+        ): Long = 1L
+        override fun unsubscribeRevisions(subscriptionId: Long): Boolean = true
+        override fun openJournal(path: String): HpmJournalBridge = error("unused in unit test")
         override fun verifyHpmLinkEnvelope(
             sharedKey: ByteArray,
             envelopeBytes: ByteArray,
