@@ -24,9 +24,9 @@ import {
 import { AddressChip } from "@/components/glacier/FinancialPrimitives";
 import { fetchLatestReview } from "@/lib/api/client";
 import {
-  getCachedLatestReview,
   getReviewCacheVersion,
   hydrateLatestReviewCache,
+  reconcileInitialLatestReview,
   subscribeReviewInvalidation,
 } from "@/lib/api/workbenchCache";
 import { advanceClock, clockSample } from "@/lib/domain/certificate";
@@ -2304,13 +2304,10 @@ export interface RailMapViewProps {
 
 export function RailMapView({ initialResult }: RailMapViewProps) {
   const { locale, t } = usePreferences();
-  const [result, setResult] = useState<ApiResult<LatestReviewPayload> | null>(() => {
-    if (initialResult) {
-      hydrateLatestReviewCache(initialResult);
-      return initialResult;
-    }
-    return getCachedLatestReview();
-  });
+  const [initialResolved] = useState(() => reconcileInitialLatestReview(initialResult));
+  const [result, setResult] = useState<ApiResult<LatestReviewPayload> | null>(
+    initialResolved.result,
+  );
   const [strategyOverride, setStrategyOverride] = useState<{ planId: string; strategy: AsyncStrategy } | null>(null);
   const compactRail = useSyncExternalStore(subscribeCompactRail, compactRailSnapshot, desktopRailSnapshot);
   const [viewOverride, setViewOverride] = useState<RailViewMode | null>(null);
@@ -2455,13 +2452,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
   // Skip redundant client-side fetch when SSR already delivered live review data.
   useEffect(() => {
-    if (initialResult) {
-      hydrateLatestReviewCache(initialResult);
-    }
-    const warmLive =
-      (initialResult !== null && initialResult.ok && initialResult.source === "live") ||
-      (initialResult === null && getCachedLatestReview() !== null);
-    if (!warmLive) {
+    if (initialResolved.shouldFetch) {
       void refresh();
     }
     const unsubscribe = subscribeReviewInvalidation(() => {
@@ -2471,7 +2462,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       requestId.current++;
       unsubscribe();
     };
-  }, [initialResult, refresh]);
+  }, [initialResolved.shouldFetch, refresh]);
 
   const isDemo = Boolean(result?.ok && result.source === "demo");
   const dag: RailDagData | null = result?.ok ? result.data.railDag : null;

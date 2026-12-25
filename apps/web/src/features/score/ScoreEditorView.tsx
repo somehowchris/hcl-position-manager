@@ -46,8 +46,7 @@ import {
 } from "@/lib/api/client";
 import {
   fetchProtocolCatalogCached,
-  getCachedProtocolCatalog,
-  hydrateProtocolCatalogCache,
+  reconcileInitialProtocolCatalog,
 } from "@/lib/api/workbenchCache";
 import type { ApiResult, HclDiagnosticItem, ProtocolModuleEntry } from "@/lib/api/types";
 import { formatBps, formatInteger } from "@/lib/format/amount";
@@ -216,15 +215,10 @@ const BUSY_LABEL: Record<CheckAction, MessageKey> = {
 
 export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: ScoreEditorViewProps) {
   const { locale, t } = usePreferences();
+  const [initialResolved] = useState(() => reconcileInitialProtocolCatalog(initialResult));
   const [catalogResult, setCatalogResult] = useState<
     ApiResult<readonly ProtocolModuleEntry[]> | null
-  >(() => {
-    if (initialResult) {
-      hydrateProtocolCatalogCache(initialResult);
-      return initialResult;
-    }
-    return getCachedProtocolCatalog();
-  });
+  >(initialResolved.result);
 
   const [hclSource, setHclSource] = useState(() =>
     buildStarterHcl(catalogResult?.ok ? sortModulesCanonically(catalogResult.data) : []),
@@ -427,15 +421,9 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
     }
   }, [invalidateChecks, applyExternalSource]);
 
-  // Only refresh client-side if SSR failed/mocked or client cache was cold (preserves CLS = 0.0000!)
+  // Only refresh client-side if SSR failed/mocked, SSE degraded, or cache was cold/invalidated.
   useEffect(() => {
-    if (initialResult) {
-      hydrateProtocolCatalogCache(initialResult);
-    }
-    const warmLive =
-      (initialResult !== null && initialResult.ok && initialResult.source === "live") ||
-      (initialResult === null && getCachedProtocolCatalog() !== null);
-    if (warmLive) return undefined;
+    if (!initialResolved.shouldFetch) return undefined;
     let mounted = true;
     void fetchProtocolCatalogCached(fetchProtocolCatalog).then((fresh) => {
       if (!mounted) return;
@@ -454,7 +442,7 @@ export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: S
     return () => {
       mounted = false;
     };
-  }, [initialResult, invalidateChecks, applyExternalSource]);
+  }, [initialResolved.shouldFetch, invalidateChecks, applyExternalSource]);
 
   const modules = useMemo(
     () => (catalogResult?.ok ? sortModulesCanonically(catalogResult.data) : []),

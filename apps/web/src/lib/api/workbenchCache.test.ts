@@ -1,65 +1,147 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ApiResult, LatestReviewPayload, PortfolioData } from "./types";
+import {
+  SSE_INITIAL_RECONNECT_MS,
+  resetWorkbenchSseForTest,
+  subscribeWorkbenchSse,
+} from "./sse-store";
+import type { ApiResult, LatestReviewPayload, PortfolioData, ProtocolModuleEntry } from "./types";
 import {
   fetchPortfolioCached,
+  fetchProtocolCatalogCached,
   getCachedLatestReviewEntry,
   getCachedPortfolio,
+  getCachedProtocolCatalog,
   hydrateLatestReviewCache,
   hydratePortfolioCache,
   invalidateLatestReviewCache,
   invalidatePortfolioCache,
+  invalidateProtocolCatalogCache,
+  isWorkbenchCacheSseDegraded,
+  reconcileInitialLatestReview,
+  reconcileInitialPortfolio,
+  reconcileInitialProtocolCatalog,
   resetWorkbenchCache,
   subscribePortfolioInvalidation,
   subscribeReviewInvalidation,
 } from "./workbenchCache";
 
-const SAMPLE_PORTFOLIO: PortfolioData = {
-  owner: "0x0000000000000000000000000000000000000001",
-  baseCurrency: "USDC",
-  completeness: "complete",
-  blockRefs: [],
-  valuation: { markBase: "100.00", exitBase: "99.50", gapBps: 50, unvaluedCount: 0 },
-  strataTree: [],
-  fleetRows: [],
-};
+function makePortfolio(markBase: string): PortfolioData {
+  return {
+    owner: "0x0000000000000000000000000000000000000001",
+    baseCurrency: "USDC",
+    completeness: "complete",
+    blockRefs: [],
+    valuation: { markBase, exitBase: markBase, gapBps: 50, unvaluedCount: 0 },
+    strataTree: [],
+    fleetRows: [],
+  };
+}
 
-const SAMPLE_REVIEW: LatestReviewPayload = {
-  status: "ready",
-  passed: true,
-  signable: true,
-  serverUnixSecs: 1_795_876_200,
-  review: null,
-  railDag: null,
-};
+function makeReview(serverUnixSecs: number): LatestReviewPayload {
+  return {
+    status: "ready",
+    passed: true,
+    signable: true,
+    serverUnixSecs,
+    review: null,
+    railDag: null,
+  };
+}
+
+function makeCatalog(version: string): readonly ProtocolModuleEntry[] {
+  return [
+    {
+      id: "weth",
+      kind: "protocol",
+      path: "protocols/weth/protocol.hcl",
+      version,
+      sha256: "a".repeat(64),
+      dependsOn: [],
+      protocols: ["weth"],
+    },
+  ];
+}
+
+class MockEventSource {
+  public static instances: MockEventSource[] = [];
+  public readonly url: string;
+  public closed = false;
+  public onopen: (() => void) | null = null;
+  public onerror: (() => void) | null = null;
+  public onmessage: ((ev: MessageEvent<string>) => void) | null = null;
+  private readonly listeners = new Map<string, Set<(ev: Event) => void>>();
+
+  public constructor(url: string) {
+    this.url = url;
+    MockEventSource.instances.push(this);
+  }
+
+  public addEventListener(topic: string, listener: (ev: Event) => void): void {
+    const set = this.listeners.get(topic) ?? new Set<(ev: Event) => void>();
+    this.listeners.set(topic, set);
+    set.add(listener);
+  }
+
+  public close(): void {
+    this.closed = true;
+  }
+
+  public emitOpen(): void {
+    this.onopen?.();
+  }
+
+  public emitError(): void {
+    this.onerror?.();
+  }
+}
 
 function withBrowserWindow(fn: () => void | Promise<void>): Promise<void> {
-  const prev = (globalThis as { window?: unknown }).window;
-  (globalThis as { window?: unknown }).window = {};
+  const g = globalThis as { window?: unknown; EventSource?: unknown };
+  const prevWindow = g.window;
+  const prevEventSource = g.EventSource;
+  MockEventSource.instances = [];
+  g.window = {};
+  g.EventSource = MockEventSource;
   return Promise.resolve()
     .then(fn)
     .finally(() => {
       resetWorkbenchCache();
-      if (prev === undefined) {
-        delete (globalThis as { window?: unknown }).window;
+      resetWorkbenchSseForTest();
+      MockEventSource.instances = [];
+      if (prevWindow === undefined) {
+        delete g.window;
       } else {
-        (globalThis as { window?: unknown }).window = prev;
+        g.window = prevWindow;
+      }
+      if (prevEventSource === undefined) {
+        delete g.EventSource;
+      } else {
+        g.EventSource = prevEventSource;
       }
     });
 }
 
 test("workbenchCache never caches on SSR (typeof window === undefined)", () => {
   resetWorkbenchCache();
-  hydratePortfolioCache({ ok: true, source: "live", data: SAMPLE_PORTFOLIO });
+  const sample: ApiResult<PortfolioData> = {
+    ok: true,
+    source: "live",
+    data: makePortfolio("100.00"),
+  };
+  hydratePortfolioCache(sample);
   assert.equal(getCachedPortfolio(), null);
+  assert.deepEqual(reconcileInitialPortfolio(sample), { result: sample, shouldFetch: false });
 });
 
 test("workbenchCache caches live snapshots only, notifies subscribers, and rejects stale in-flight writes", async () => {
   await withBrowserWindow(async () => {
     resetWorkbenchCache();
+    resetWorkbenchSseForTest();
 
+    const samplePortfolio = makePortfolio("100.00");
     // Demo & offline error results are never cached
-    hydratePortfolioCache({ ok: true, source: "demo", data: SAMPLE_PORTFOLIO });
+    hydratePortfolioCache({ ok: true, source: "demo", data: samplePortfolio });
     assert.equal(getCachedPortfolio(), null);
     hydratePortfolioCache({
       ok: false,
@@ -75,7 +157,7 @@ test("workbenchCache caches live snapshots only, notifies subscribers, and rejec
     const livePortfolio: ApiResult<PortfolioData> = {
       ok: true,
       source: "live",
-      data: SAMPLE_PORTFOLIO,
+      data: samplePortfolio,
     };
     hydratePortfolioCache(livePortfolio);
     assert.equal(getCachedPortfolio(), livePortfolio);
@@ -106,7 +188,7 @@ test("workbenchCache caches live snapshots only, notifies subscribers, and rejec
     const liveReview: ApiResult<LatestReviewPayload> = {
       ok: true,
       source: "live",
-      data: SAMPLE_REVIEW,
+      data: makeReview(1_795_876_200),
     };
     const anchor = { start: { wall: 1000, monotonic: 10 }, serverMs: 1_795_876_200_000, key: null };
     hydrateLatestReviewCache(liveReview, anchor);
@@ -121,5 +203,184 @@ test("workbenchCache caches live snapshots only, notifies subscribers, and rejec
     assert.equal(getCachedLatestReviewEntry(), null);
     assert.equal(reviewInvalidations, 1);
     unsubReview();
+  });
+});
+
+test("Finding 1: SSE onerror invalidates warm snapshots, bypasses cache while disconnected, and reconnects with exponential backoff", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(async () => {
+    resetWorkbenchCache();
+    resetWorkbenchSseForTest();
+
+    const unsubSse = subscribeWorkbenchSse(() => {});
+    assert.equal(MockEventSource.instances.length, 1);
+    MockEventSource.instances[0]!.emitOpen();
+
+    const p1: ApiResult<PortfolioData> = { ok: true, source: "live", data: makePortfolio("100.00") };
+    const r1: ApiResult<LatestReviewPayload> = { ok: true, source: "live", data: makeReview(1000) };
+    const c1: ApiResult<readonly ProtocolModuleEntry[]> = {
+      ok: true,
+      source: "live",
+      data: makeCatalog("1.0.0"),
+    };
+
+    assert.deepEqual(reconcileInitialPortfolio(p1), { result: p1, shouldFetch: false });
+    hydrateLatestReviewCache(r1, { start: { wall: 10, monotonic: 1 }, serverMs: 1_000_000, key: null });
+    assert.deepEqual(reconcileInitialProtocolCatalog(c1), { result: c1, shouldFetch: false });
+    assert.equal(isWorkbenchCacheSseDegraded(), false);
+    assert.equal(getCachedPortfolio(), p1);
+    assert.equal(getCachedLatestReviewEntry()?.result, r1);
+    assert.equal(getCachedProtocolCatalog(), c1);
+
+    let portfolioReconnectNotifies = 0;
+    let reviewReconnectNotifies = 0;
+    const unsubP = subscribePortfolioInvalidation(() => {
+      portfolioReconnectNotifies += 1;
+    });
+    const unsubR = subscribeReviewInvalidation(() => {
+      reviewReconnectNotifies += 1;
+    });
+
+    // Transient SSE error closes EventSource, evicts ALL warm snapshots, and enters degraded mode.
+    MockEventSource.instances[0]!.emitError();
+    assert.equal(MockEventSource.instances[0]!.closed, true);
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+    assert.equal(getCachedPortfolio(), null);
+    assert.equal(getCachedLatestReviewEntry(), null);
+    assert.equal(getCachedProtocolCatalog(), null);
+    // Disconnect itself must not trigger an immediate refetch storm while backend is down.
+    assert.equal(portfolioReconnectNotifies, 0);
+    assert.equal(reviewReconnectNotifies, 0);
+
+    // While disconnected, client navigations bypass cache and even freshly fetched data stays uncached.
+    assert.deepEqual(reconcileInitialPortfolio(null), { result: null, shouldFetch: true });
+    assert.deepEqual(reconcileInitialPortfolio(p1), { result: null, shouldFetch: true });
+    const p2: ApiResult<PortfolioData> = { ok: true, source: "live", data: makePortfolio("200.00") };
+    const fetchedWhileDown = await fetchPortfolioCached(async () => p2);
+    assert.equal(fetchedWhileDown, p2);
+    assert.equal(getCachedPortfolio(), null);
+    assert.deepEqual(reconcileInitialPortfolio(null), { result: null, shouldFetch: true });
+
+    // First reconnect attempt fires after initial 1s backoff.
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS - 1);
+    assert.equal(MockEventSource.instances.length, 1);
+    t.mock.timers.tick(1);
+    assert.equal(MockEventSource.instances.length, 2);
+
+    // Second failure doubles backoff to 2s.
+    MockEventSource.instances[1]!.emitError();
+    assert.equal(MockEventSource.instances[1]!.closed, true);
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS);
+    assert.equal(MockEventSource.instances.length, 2);
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS);
+    assert.equal(MockEventSource.instances.length, 3);
+
+    // Recovery: EventSource opens -> clears degraded mode and notifies active views to refresh.
+    MockEventSource.instances[2]!.emitOpen();
+    assert.equal(isWorkbenchCacheSseDegraded(), false);
+    assert.equal(portfolioReconnectNotifies, 1);
+    assert.equal(reviewReconnectNotifies, 1);
+
+    // Warm caching resumes cleanly once SSE is healthy again.
+    const p3: ApiResult<PortfolioData> = { ok: true, source: "live", data: makePortfolio("300.00") };
+    await fetchPortfolioCached(async () => p3);
+    assert.equal(getCachedPortfolio(), p3);
+    assert.deepEqual(reconcileInitialPortfolio(null), { result: p3, shouldFetch: false });
+
+    unsubP();
+    unsubR();
+    unsubSse();
+    assert.equal(MockEventSource.instances[2]!.closed, true);
+  });
+});
+
+test("Finding 2A: restored SSR props on Back navigation never overwrite a newer browser-cached snapshot", async () => {
+  await withBrowserWindow(async () => {
+    resetWorkbenchCache();
+    resetWorkbenchSseForTest();
+
+    // Portfolio: cold SSR v1 -> SSE invalidation + fetch v2 -> Back restores old SSR v1
+    const p1: ApiResult<PortfolioData> = { ok: true, source: "live", data: makePortfolio("100.00") };
+    const p2: ApiResult<PortfolioData> = { ok: true, source: "live", data: makePortfolio("250.00") };
+    assert.deepEqual(reconcileInitialPortfolio(p1), { result: p1, shouldFetch: false });
+    invalidatePortfolioCache();
+    await fetchPortfolioCached(async () => p2);
+    assert.deepEqual(reconcileInitialPortfolio(p1), { result: p2, shouldFetch: false });
+    assert.equal(getCachedPortfolio(), p2);
+
+    // Review: cold SSR r1 -> SSE invalidation + clocked fetch r2 -> Back restores old SSR r1
+    const r1: ApiResult<LatestReviewPayload> = { ok: true, source: "live", data: makeReview(1000) };
+    const r2: ApiResult<LatestReviewPayload> = { ok: true, source: "live", data: makeReview(2000) };
+    const anchor2 = { start: { wall: 2000, monotonic: 20 }, serverMs: 2_000_000, key: "k2" };
+    assert.deepEqual(reconcileInitialLatestReview(r1), {
+      result: r1,
+      clockAnchor: null,
+      shouldFetch: false,
+    });
+    invalidateLatestReviewCache();
+    hydrateLatestReviewCache(r2, anchor2);
+    assert.deepEqual(reconcileInitialLatestReview(r1), {
+      result: r2,
+      clockAnchor: anchor2,
+      shouldFetch: false,
+    });
+    assert.equal(getCachedLatestReviewEntry()?.result, r2);
+
+    // Protocol catalog: cold SSR c1 -> invalidation + fetch c2 -> Back restores old SSR c1
+    const c1: ApiResult<readonly ProtocolModuleEntry[]> = {
+      ok: true,
+      source: "live",
+      data: makeCatalog("1.0.0"),
+    };
+    const c2: ApiResult<readonly ProtocolModuleEntry[]> = {
+      ok: true,
+      source: "live",
+      data: makeCatalog("2.0.0"),
+    };
+    assert.deepEqual(reconcileInitialProtocolCatalog(c1), { result: c1, shouldFetch: false });
+    invalidateProtocolCatalogCache();
+    await fetchProtocolCatalogCached(async () => c2);
+    assert.deepEqual(reconcileInitialProtocolCatalog(c1), { result: c2, shouldFetch: false });
+    assert.equal(getCachedProtocolCatalog(), c2);
+  });
+});
+
+test("Finding 2B: restored SSR props after invalidation (empty slot, version > 0) are rejected and force a fresh fetch", async () => {
+  await withBrowserWindow(async () => {
+    resetWorkbenchCache();
+    resetWorkbenchSseForTest();
+
+    // Portfolio: cold SSR p1 -> invalidated while on another route -> Back restores p1
+    const p1: ApiResult<PortfolioData> = { ok: true, source: "live", data: makePortfolio("100.00") };
+    assert.deepEqual(reconcileInitialPortfolio(p1), { result: p1, shouldFetch: false });
+    invalidatePortfolioCache();
+    assert.deepEqual(reconcileInitialPortfolio(p1), { result: null, shouldFetch: true });
+    assert.equal(getCachedPortfolio(), null);
+
+    // Review: cold SSR r1 -> invalidated by new simulation -> Back restores r1
+    const r1: ApiResult<LatestReviewPayload> = { ok: true, source: "live", data: makeReview(1000) };
+    assert.deepEqual(reconcileInitialLatestReview(r1), {
+      result: r1,
+      clockAnchor: null,
+      shouldFetch: false,
+    });
+    invalidateLatestReviewCache();
+    assert.deepEqual(reconcileInitialLatestReview(r1), {
+      result: null,
+      clockAnchor: null,
+      shouldFetch: true,
+    });
+    assert.equal(getCachedLatestReviewEntry(), null);
+
+    // Catalog: cold SSR c1 -> invalidated by stream.resync_required -> Back restores c1
+    const c1: ApiResult<readonly ProtocolModuleEntry[]> = {
+      ok: true,
+      source: "live",
+      data: makeCatalog("1.0.0"),
+    };
+    assert.deepEqual(reconcileInitialProtocolCatalog(c1), { result: c1, shouldFetch: false });
+    invalidateProtocolCatalogCache();
+    assert.deepEqual(reconcileInitialProtocolCatalog(c1), { result: null, shouldFetch: true });
+    assert.equal(getCachedProtocolCatalog(), null);
   });
 });
