@@ -139,6 +139,18 @@
   -webkit-tap-highlight-color: transparent;
 }
 
+.rail-world-layer {
+  will-change: transform;
+}
+
+.rail-lane-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 20;
+  will-change: transform;
+}
+
 .rail-lane {
   border-block-end: 1px solid var(--rail-line);
 }
@@ -149,8 +161,10 @@
 
 .rail-lane-name {
   color: var(--ink-2);
+  inset-inline-start: 0;
 }
 
+.rail-lane-name[data-active="true"],
 .rail-lane[data-active="true"] .rail-lane-name {
   color: var(--glacier);
   font-weight: 600;
@@ -193,6 +207,7 @@
   border-radius: var(--radius-pill);
   background: var(--surface);
   color: var(--ink);
+  contain: layout style;
   transition: border-color 120ms var(--ease-enter), background-color 120ms var(--ease-enter);
 }
 .rail-node[data-tier="full"] { border-radius: 2rem; padding-inline: 1.25rem; }
