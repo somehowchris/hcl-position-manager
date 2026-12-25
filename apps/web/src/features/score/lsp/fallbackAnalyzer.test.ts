@@ -8,6 +8,7 @@ import {
   formatBigIntScaled,
   hoverFallback,
 } from "./fallbackAnalyzer";
+import { spanFromUtf16 } from "./utf16";
 
 const SAMPLE_CATALOG: readonly ProtocolModuleEntry[] = [
   {
@@ -198,4 +199,276 @@ action "arb_supply" {
   assert.ok(res.graph.edges.some((e) => e.kind === "async_bridge"));
   const arbNode = res.graph.nodes.find((n) => n.label === "arb_supply");
   assert.equal(arbNode?.wave, 1);
+});
+
+test("formatBigIntScaled matches exact BigInt decimal scaling across edge cases", () => {
+  const cases: readonly [string, number][] = [
+    ["0", 18],
+    ["0000", 6],
+    ["1", 18],
+    ["500", 6],
+    ["1000000", 6],
+    ["1500000", 6],
+    ["001500000", 6],
+    ["1_000_000_000_000_000_000", 18],
+    ["123456789012345678901234567890", 18],
+    ["999999999999999999999999999999999999", 36],
+  ];
+  for (const [raw, dec] of cases) {
+    const clean = raw.replace(/_/g, "");
+    const value = BigInt(clean);
+    const scale = 10n ** BigInt(dec);
+    const whole = value / scale;
+    const frac = value % scale;
+    const expected =
+      frac === 0n
+        ? `${whole.toString()}.0`
+        : `${whole.toString()}.${frac.toString().padStart(dec, "0").replace(/0+$/, "")}`;
+    assert.equal(formatBigIntScaled(raw, dec), expected, `mismatch for ${raw} / 10^${dec}`);
+  }
+  assert.equal(formatBigIntScaled("not-a-num", 18), "not-a-num");
+  assert.equal(formatBigIntScaled("100", 0), "100");
+  assert.equal(formatBigIntScaled("100", 78), "100");
+});
+
+/**
+ * Reference unindexed verifier: recomputes every diagnostic/node SpanDto with standalone O(N)
+ * `spanFromUtf16` and recomputes per-node diagnostic counts/severities via naive O(B * D) filtering,
+ * guaranteeing 100% bit-exact parity of the O(N) `LineByteIndex` + `Uint8Array` mask + O(B + D) bucketing.
+ */
+function assertReferenceParity(
+  source: string,
+  res: ReturnType<typeof analyzeFallback>,
+  label: string,
+): void {
+  // 1. Every diagnostic span and quick-fix edit span matches standalone O(N) spanFromUtf16 bit-for-bit
+  for (const d of res.diagnostics) {
+    const expectedSpan = spanFromUtf16(source, d.span.start_utf16, d.span.end_utf16);
+    assert.deepEqual(d.span, expectedSpan, `${label}: diagnostic ${d.id} span mismatch`);
+    for (const qf of d.quick_fixes) {
+      for (const edit of qf.edits) {
+        const expectedEditSpan = spanFromUtf16(
+          source,
+          edit.span.start_utf16,
+          edit.span.end_utf16,
+        );
+        assert.deepEqual(edit.span, expectedEditSpan, `${label}: quick-fix edit span mismatch`);
+      }
+    }
+  }
+
+  // 2. Every graph node span and diagnostic attribution matches naive O(N) span + O(B * D) filter
+  let expectedPos = 0;
+  let expectedAct = 0;
+  let maxWave = -1;
+  for (const node of res.graph.nodes) {
+    assert.ok(node.span, `${label}: node ${node.id} missing span`);
+    const expectedSpan = spanFromUtf16(source, node.span.start_utf16, node.span.end_utf16);
+    assert.deepEqual(node.span, expectedSpan, `${label}: node ${node.id} span mismatch`);
+
+    const matchingDiags = res.diagnostics.filter(
+      (d) =>
+        d.span.start_utf16 >= node.span!.start_utf16 && d.span.start_utf16 <= node.span!.end_utf16,
+    );
+    const hasError = matchingDiags.some((d) => d.severity === "error");
+    const hasWarn = matchingDiags.some((d) => d.severity === "warning");
+    assert.equal(
+      node.diagnostic_count,
+      matchingDiags.length,
+      `${label}: node ${node.id} diagnostic_count mismatch`,
+    );
+    assert.equal(
+      node.diagnostic_severity,
+      hasError ? "error" : hasWarn ? "warning" : null,
+      `${label}: node ${node.id} diagnostic_severity mismatch`,
+    );
+    assert.equal(
+      node.state,
+      hasError ? "failed" : "ready",
+      `${label}: node ${node.id} state mismatch`,
+    );
+
+    if (node.category === "position") expectedPos += 1;
+    else expectedAct += 1;
+    if (node.wave > maxWave) maxWave = node.wave;
+  }
+
+  // 3. Summary invariants match exact node/edge counts
+  assert.equal(res.graph.summary.node_count, res.graph.nodes.length);
+  assert.equal(res.graph.summary.edge_count, res.graph.edges.length);
+  assert.equal(res.graph.summary.position_count, expectedPos);
+  assert.equal(res.graph.summary.action_count, expectedAct);
+  assert.equal(res.graph.summary.wave_count, res.graph.nodes.length === 0 ? 0 : maxWave + 1);
+  assert.equal(res.ok, res.diagnostics.every((d) => d.severity !== "error"));
+}
+
+function generateScaledStrategy(actionCount: number, withErrors: boolean, withUnicode: boolean): string {
+  const lines = [
+    `workspace "scale_${actionCount}" {`,
+    `  schema_version  = "1.0.0"`,
+    `  default_backend = "multicall3"`,
+    `  async_strategy  = "parallel_pre_async"`,
+    `  base_currency   = asset.usdc_base`,
+    withUnicode ? `  # Prüfung EIP\u20111559 🧊 owner = "0x…" Zürich` : `  # owner`,
+    `}`,
+    `module "weth" {`,
+    `  source  = "protocols/weth/protocol.hcl"`,
+    `  version = "1.0.0"`,
+    `  sha256  = "${withErrors ? "sha256:0000" : "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"`,
+    `}`,
+    `asset "eth_base" {`,
+    `  chain    = "base"`,
+    `  native   = true`,
+    `  decimals = 18`,
+    `}`,
+    `asset "weth_base" {`,
+    `  chain    = "base"`,
+    `  address  = "0x4200000000000000000000000000000000000006"`,
+    `  decimals = 18`,
+    `}`,
+    `asset "usdc_base" {`,
+    `  chain    = "base"`,
+    `  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"`,
+    `  decimals = 6`,
+    `}`,
+    `position "eth_root" {`,
+    `  chain            = "base"`,
+    `  receipt_standard = "native"`,
+    `  receipt_asset    = asset.eth_base`,
+    `  base_currency    = asset.usdc_base`,
+    `  layer_kind       = "funding_root"`,
+    `}`,
+  ];
+  for (let i = 0; i < actionCount; i++) {
+    if (withUnicode && i % 4 === 0) {
+      lines.push(`/* block comment 🧊 #${i} — Prüfung café */`);
+    }
+    if (i % 20 === 19) {
+      lines.push(
+        `action "bridge_${i}" {`,
+        `  chain = "base"`,
+        `  dest_chain = "arbitrum"`,
+        `  protocol = "stargate"`,
+        `  amount = 500000000000000000`,
+        `}`,
+      );
+    } else if (i % 20 === 18) {
+      lines.push(
+        `action "arb_leg_${i}" {`,
+        `  chain = "arbitrum"`,
+        `  protocol = "aave_v3"`,
+        `  amount = 500000000000000000`,
+        `}`,
+      );
+    } else {
+      lines.push(
+        `use "step_${i}" {`,
+        `  template = "weth.wrap_base"`,
+        withErrors && i % 5 === 0 ? `  chian = "badnet"` : `  chain = "base"`,
+        `  params = {`,
+        `    amount = ${1000000000000000000n + BigInt(i)}`,
+        `  }`,
+        withErrors && i % 5 === 0 ? `  target = asset.weth_baze` : `  # target = asset.weth_base`,
+        `}`,
+      );
+    }
+  }
+  return lines.join(withUnicode ? "\r\n" : "\n");
+}
+
+test("differential parity: O(N) indexed analyzer matches reference spans, UTF-8 offsets, diagnostics, and graph across Unicode, syntax errors, and 300/1000-action strategies", () => {
+  // 1. Valid starter HCL (contains multi-byte U+2026 ellipsis)
+  const starterRes = analyzeFallback({ version: 1, source: STARTER_HCL, cursor_utf16: 40 }, SAMPLE_CATALOG);
+  assertReferenceParity(STARTER_HCL, starterRes, "starter");
+
+  // 2. Unicode, emoji surrogate pairs, CRLF, NBSP whitespace, escaped quotes, comments, touching blocks, semantic errors
+  const unicodeRich = [
+    `# Top comment 🧊 Prüfung EIP\u20111559 "0x…"`,
+    `// Slash comment café 日本語`,
+    `/* multi-line`,
+    `   comment 🧊 with "quotes" and {braces} */`,
+    `workspace "uni" {`,
+    `  schema_version = "1.0.0"`,
+    `  default_backend = "multicall3"`,
+    `  base_currency = asset.usdc_base`,
+    `  mandate = "escaped \\"quote\\" \\\\ slash 🧊"`,
+    `}`,
+    `asset "usdc_base" {`,
+    `  chain = "base"`,
+    `  address = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"`,
+    `  decimals = 6`,
+    `}`,
+    `position "p1" {\u00a0`,
+    `  chain = "base"`,
+    `  receipt_asset = asset.usdc_base`,
+    `  base_currency = asset.usdc_base`,
+    `}`,
+    `action "a1" {}action "a2" {`,
+    `  chian = "mars"`,
+    `  address = "0xbad"`,
+    `  asset = asset.missing_one`,
+    `}`,
+    `unknownblk "u" {`,
+    `  foo = "bar"`,
+    `}`,
+  ].join("\r\n");
+  const unicodeRes = analyzeFallback(
+    { version: 2, source: unicodeRich, cursor_utf16: unicodeRich.indexOf('action "a2"') + 4 },
+    SAMPLE_CATALOG,
+  );
+  assertReferenceParity(unicodeRich, unicodeRes, "unicodeRich");
+  assert.equal(unicodeRes.active_node_id, "ast:action:a2");
+  assert.ok(unicodeRes.diagnostics.some((d) => d.code === "E1001"));
+  assert.ok(unicodeRes.diagnostics.some((d) => d.code === "E1002"));
+  assert.ok(unicodeRes.diagnostics.some((d) => d.code === "E1005"));
+  assert.ok(unicodeRes.diagnostics.some((d) => d.code === "E2001"));
+
+  // Verify UTF-8 byte offsets are strictly ahead of UTF-16 offsets after multi-byte characters & emoji
+  const a2Node = unicodeRes.graph.nodes.find((n) => n.label === "a2");
+  assert.ok(a2Node?.span);
+  assert.ok(a2Node.span.start_byte > a2Node.span.start_utf16);
+  assert.equal(a2Node.diagnostic_count, 4);
+  assert.equal(a2Node.diagnostic_severity, "error");
+  assert.equal(a2Node.state, "failed");
+
+  // 3. Syntax errors: unterminated string, unexpected closers, unclosed brace, unterminated block comment
+  const syntaxBroken = [
+    `workspace "broken" {`,
+    `  schema_version = "1.0.0`,
+    `  default_backend = "multicall3")`,
+    `  ]`,
+    `}`,
+    `asset "a" {`,
+    `  chain = "base"`,
+    `  /* unterminated block comment 🧊`,
+  ].join("\n");
+  const syntaxRes = analyzeFallback({ version: 3, source: syntaxBroken }, SAMPLE_CATALOG);
+  assertReferenceParity(syntaxBroken, syntaxRes, "syntaxBroken");
+  assert.equal(syntaxRes.ok, false);
+  assert.ok(syntaxRes.diagnostics.filter((d) => d.code === "E0001").length >= 4);
+
+  // 4. 300-action strategy with mixed errors + Unicode/CRLF
+  const strat300 = generateScaledStrategy(300, true, true);
+  const res300 = analyzeFallback(
+    { version: 4, source: strat300, cursor_utf16: strat300.indexOf('use "step_150"') + 3 },
+    SAMPLE_CATALOG,
+  );
+  assertReferenceParity(strat300, res300, "scale300");
+  assert.equal(res300.graph.nodes.length, 301);
+  assert.equal(res300.active_node_id, "ast:use:step_150");
+  assert.ok(res300.diagnostics.length > 100);
+  assert.equal(res300.graph.boundaries.length, 15);
+  assert.ok(res300.graph.edges.some((e) => e.kind === "async_bridge"));
+
+  // 5. 1,000-action valid strategy
+  const strat1000 = generateScaledStrategy(1000, false, false);
+  const res1000 = analyzeFallback(
+    { version: 5, source: strat1000, cursor_utf16: strat1000.indexOf('use "step_777"') + 3 },
+    SAMPLE_CATALOG,
+  );
+  assertReferenceParity(strat1000, res1000, "scale1000");
+  assert.equal(res1000.ok, true);
+  assert.equal(res1000.diagnostics.length, 0);
+  assert.equal(res1000.graph.nodes.length, 1001);
+  assert.equal(res1000.active_node_id, "ast:use:step_777");
 });

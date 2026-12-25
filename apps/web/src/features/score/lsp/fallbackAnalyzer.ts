@@ -27,7 +27,7 @@ import type {
   LiveGraphNodeDto,
   QuickFixDto,
 } from "./types";
-import { spanFromUtf16 } from "./utf16";
+import { LineByteIndex, spanFromUtf16 } from "./utf16";
 
 export interface BuiltinMeta {
   readonly name: string;
@@ -264,6 +264,10 @@ const BLOCK_ATTRS: Readonly<Record<string, readonly string[]>> = {
 
 const TOP_LEVEL_BLOCKS = Object.keys(BLOCK_ATTRS);
 
+const BLOCK_ATTR_SETS: Readonly<Record<string, ReadonlySet<string>>> = Object.fromEntries(
+  Object.entries(BLOCK_ATTRS).map(([k, v]) => [k, new Set(v)]),
+);
+
 const ENUM_VALUES: Readonly<Record<string, readonly string[]>> = {
   chain: ["mainnet", "base", "optimism", "arbitrum"],
   dest_chain: ["mainnet", "base", "optimism", "arbitrum"],
@@ -285,6 +289,10 @@ const ENUM_VALUES: Readonly<Record<string, readonly string[]>> = {
   ],
   receipt_standard: ["native", "erc20", "erc4626", "erc721", "erc1155", "debt", "custom"],
 };
+
+const ENUM_VALUE_SETS: Readonly<Record<string, ReadonlySet<string>>> = Object.fromEntries(
+  Object.entries(ENUM_VALUES).map(([k, v]) => [k, new Set(v)]),
+);
 
 interface TemplateSpec {
   readonly name: string;
@@ -420,6 +428,94 @@ const KNOWN_TEMPLATES: readonly TemplateSpec[] = [
   },
 ];
 
+const KNOWN_TEMPLATES_BY_NAME: ReadonlyMap<string, TemplateSpec> = new Map(
+  KNOWN_TEMPLATES.map((t) => [t.name, t]),
+);
+
+const BODY_REF_RE = /\b(asset|position|action|use|read|call)\.([a-zA-Z_][a-zA-Z0-9_]*)\b/g;
+const UNRESOLVED_REF_RE = /\b(asset|position)\.([a-zA-Z_][a-zA-Z0-9_]*)\b/g;
+const BRIDGE_NAME_RE = /bridge|stargate|cctp|across|layerzero/i;
+const CHAIN_SUFFIX_RE = /_(base|mainnet|optimism|arbitrum)$/i;
+const DIGITS_ONLY_RE = /^\d+$/;
+const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+
+const MAX_LEVENSHTEIN_LEN = 64;
+const MAX_SCALED_DECIMALS = 77;
+const LEV_PREV = new Int32Array(MAX_LEVENSHTEIN_LEN + 1);
+const LEV_CURR = new Int32Array(MAX_LEVENSHTEIN_LEN + 1);
+
+const CH_TAB = 0x09;
+const CH_LF = 0x0a;
+const CH_VT = 0x0b;
+const CH_FF = 0x0c;
+const CH_CR = 0x0d;
+const CH_SPACE = 0x20;
+const CH_QUOTE = 0x22;
+const CH_HASH = 0x23;
+const CH_LPAREN = 0x28;
+const CH_RPAREN = 0x29;
+const CH_STAR = 0x2a;
+const CH_MINUS = 0x2d;
+const CH_DOT = 0x2e;
+const CH_SLASH = 0x2f;
+const CH_EQ = 0x3d;
+const CH_LBRACKET = 0x5b;
+const CH_BACKSLASH = 0x5c;
+const CH_RBRACKET = 0x5d;
+const CH_UNDERSCORE = 0x5f;
+const CH_LBRACE = 0x7b;
+const CH_RBRACE = 0x7d;
+const MASK_NON_ASCII = 0x80;
+
+function isIdentStartCode(c: number): boolean {
+  return (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === CH_UNDERSCORE;
+}
+
+function isIdentContCode(c: number): boolean {
+  return (
+    (c >= 0x41 && c <= 0x5a) ||
+    (c >= 0x61 && c <= 0x7a) ||
+    (c >= 0x30 && c <= 0x39) ||
+    c === CH_UNDERSCORE ||
+    c === CH_MINUS
+  );
+}
+
+function isTokenCharCode(c: number): boolean {
+  return (
+    (c >= 0x41 && c <= 0x5a) ||
+    (c >= 0x61 && c <= 0x7a) ||
+    (c >= 0x30 && c <= 0x39) ||
+    c === CH_UNDERSCORE ||
+    c === CH_DOT
+  );
+}
+
+function isAsciiWsCode(c: number): boolean {
+  return (
+    c === CH_SPACE ||
+    c === CH_TAB ||
+    c === CH_LF ||
+    c === CH_CR ||
+    c === CH_FF ||
+    c === CH_VT
+  );
+}
+
+function isUnicodeWsCode(c: number): boolean {
+  return (
+    c === 0x00a0 ||
+    c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    c === 0x202f ||
+    c === 0x205f ||
+    c === 0x3000 ||
+    c === 0xfeff
+  );
+}
+
 interface ParsedAttr {
   readonly key: string;
   readonly keyStart: number;
@@ -450,16 +546,21 @@ function levenshtein(a: string, b: string): number {
   const n = b.length;
   if (m === 0) return n;
   if (n === 0) return m;
-  let prev: number[] = Array.from({ length: n + 1 }, (_, j) => j);
-  let curr: number[] = Array.from({ length: n + 1 }, () => 0);
+  let prev: Int32Array = n <= MAX_LEVENSHTEIN_LEN ? LEV_PREV : new Int32Array(n + 1);
+  let curr: Int32Array = n <= MAX_LEVENSHTEIN_LEN ? LEV_CURR : new Int32Array(n + 1);
+  for (let j = 0; j <= n; j++) {
+    prev[j] = j;
+  }
   for (let i = 1; i <= m; i++) {
     curr[0] = i;
+    const ac = a.charCodeAt(i - 1);
     for (let j = 1; j <= n; j++) {
-      const cost = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1;
+      const cost = ac === b.charCodeAt(j - 1) ? 0 : 1;
       const del = (prev[j] ?? 0) + 1;
       const ins = (curr[j - 1] ?? 0) + 1;
       const sub = (prev[j - 1] ?? 0) + cost;
-      curr[j] = Math.min(del, ins, sub);
+      const minDelIns = del < ins ? del : ins;
+      curr[j] = minDelIns < sub ? minDelIns : sub;
     }
     const tmp = prev;
     prev = curr;
@@ -467,9 +568,6 @@ function levenshtein(a: string, b: string): number {
   }
   return prev[n] ?? Math.max(m, n);
 }
-
-const MAX_LEVENSHTEIN_LEN = 64;
-const MAX_SCALED_DECIMALS = 77;
 
 function findClosest(target: string, candidates: readonly string[], maxDist = 2): string | null {
   if (target.length > MAX_LEVENSHTEIN_LEN) {
@@ -499,59 +597,66 @@ function unquote(raw: string): string | null {
 }
 
 /**
- * Strips comments and scans balanced delimiters, collecting syntax errors.
+ * Strips comments and scans balanced delimiters into a flat `Uint8Array` structural mask,
+ * collecting syntax diagnostics via `lineIndex` in O(N + D log L).
  */
-function scanSyntaxAndBlocks(source: string): {
+function scanSyntaxAndBlocks(
+  source: string,
+  lineIndex?: LineByteIndex,
+): {
   readonly blocks: readonly ParsedBlock[];
   readonly syntaxDiagnostics: readonly IntelDiagnosticDto[];
 } {
   const syntaxDiagnostics: IntelDiagnosticDto[] = [];
-  const stack: { readonly ch: string; readonly pos: number }[] = [];
-  const matchingClose: Record<string, string> = { "{": "}", "(": ")", "[": "]" };
-  const expectedOpen: Record<string, string> = { "}": "{", ")": "(", "]": "[" };
+  const collectDiags = lineIndex !== undefined;
+  const stackCh: number[] = [];
+  const stackPos: number[] = [];
 
-  // Build masked source (comments & string interiors preserved in length) for clean structural scanning
-  const chars: string[] = Array.from({ length: source.length }, () => " ");
+  const len = source.length;
+  // Flat byte mask: comments -> 0x20 (newlines preserved as 0x0a), string interiors -> 0x5f ('_'),
+  // non-ASCII whitespace -> 0x20, other non-ASCII -> 0x80, ASCII code chars preserved verbatim.
+  const mask = new Uint8Array(len);
   let i = 0;
   let diagIdx = 0;
 
-  while (i < source.length) {
-    const ch = source[i] ?? "";
-    const next = source[i + 1] ?? "";
+  while (i < len) {
+    const c = source.charCodeAt(i);
+    const next = i + 1 < len ? source.charCodeAt(i + 1) : 0;
 
     // Line comments (# or //)
-    if (ch === "#" || (ch === "/" && next === "/")) {
-      while (i < source.length && source[i] !== "\n") {
-        chars[i] = " ";
+    if (c === CH_HASH || (c === CH_SLASH && next === CH_SLASH)) {
+      while (i < len && source.charCodeAt(i) !== CH_LF) {
+        mask[i] = CH_SPACE;
         i += 1;
       }
-      if (i < source.length) {
-        chars[i] = "\n";
+      if (i < len) {
+        mask[i] = CH_LF;
         i += 1;
       }
       continue;
     }
 
     // Block comment /* ... */
-    if (ch === "/" && next === "*") {
+    if (c === CH_SLASH && next === CH_STAR) {
       const start = i;
-      chars[i] = " ";
-      chars[i + 1] = " ";
+      mask[i] = CH_SPACE;
+      mask[i + 1] = CH_SPACE;
       i += 2;
       let closed = false;
-      while (i < source.length) {
-        if (source[i] === "*" && source[i + 1] === "/") {
-          chars[i] = " ";
-          chars[i + 1] = " ";
+      while (i < len) {
+        const bc = source.charCodeAt(i);
+        if (bc === CH_STAR && i + 1 < len && source.charCodeAt(i + 1) === CH_SLASH) {
+          mask[i] = CH_SPACE;
+          mask[i + 1] = CH_SPACE;
           i += 2;
           closed = true;
           break;
         }
-        chars[i] = source[i] === "\n" ? "\n" : " ";
+        mask[i] = bc === CH_LF ? CH_LF : CH_SPACE;
         i += 1;
       }
-      if (!closed) {
-        const span = spanFromUtf16(source, start, Math.min(start + 2, source.length));
+      if (!closed && collectDiags) {
+        const span = lineIndex.spanFromUtf16(start, Math.min(start + 2, len));
         syntaxDiagnostics.push({
           id: `E0001:${span.line}:${span.col}:${diagIdx++}`,
           code: "E0001",
@@ -564,7 +669,7 @@ function scanSyntaxAndBlocks(source: string): {
             {
               title: "Close block comment with `*/`",
               applicability: "machine_applicable",
-              edits: [{ span: spanFromUtf16(source, source.length, source.length), replacement: " */" }],
+              edits: [{ span: lineIndex.spanFromUtf16(len, len), replacement: " */" }],
             },
           ],
         });
@@ -573,41 +678,41 @@ function scanSyntaxAndBlocks(source: string): {
     }
 
     // String literal "..."
-    if (ch === '"') {
+    if (c === CH_QUOTE) {
       const start = i;
-      chars[i] = '"';
+      mask[i] = CH_QUOTE;
       i += 1;
       let escaped = false;
       let closed = false;
-      while (i < source.length) {
-        const sc = source[i] ?? "";
-        if (sc === "\n") {
+      while (i < len) {
+        const sc = source.charCodeAt(i);
+        if (sc === CH_LF) {
           break;
         }
         if (escaped) {
-          chars[i] = "_";
+          mask[i] = CH_UNDERSCORE;
           escaped = false;
           i += 1;
           continue;
         }
-        if (sc === "\\") {
-          chars[i] = "_";
+        if (sc === CH_BACKSLASH) {
+          mask[i] = CH_UNDERSCORE;
           escaped = true;
           i += 1;
           continue;
         }
-        if (sc === '"') {
-          chars[i] = '"';
+        if (sc === CH_QUOTE) {
+          mask[i] = CH_QUOTE;
           i += 1;
           closed = true;
           break;
         }
-        chars[i] = "_";
+        mask[i] = CH_UNDERSCORE;
         i += 1;
       }
-      if (!closed) {
+      if (!closed && collectDiags) {
         const endPos = i;
-        const span = spanFromUtf16(source, start, Math.max(start + 1, endPos));
+        const span = lineIndex.spanFromUtf16(start, Math.max(start + 1, endPos));
         syntaxDiagnostics.push({
           id: `E0001:${span.line}:${span.col}:${diagIdx++}`,
           code: "E0001",
@@ -620,7 +725,7 @@ function scanSyntaxAndBlocks(source: string): {
             {
               title: 'Close string literal with `"`',
               applicability: "machine_applicable",
-              edits: [{ span: spanFromUtf16(source, endPos, endPos), replacement: '"' }],
+              edits: [{ span: lineIndex.spanFromUtf16(endPos, endPos), replacement: '"' }],
             },
           ],
         });
@@ -628,113 +733,141 @@ function scanSyntaxAndBlocks(source: string): {
       continue;
     }
 
-    chars[i] = ch;
-    if (ch === "{" || ch === "(" || ch === "[") {
-      stack.push({ ch, pos: i });
-    } else if (ch === "}" || ch === ")" || ch === "]") {
-      const top = stack[stack.length - 1];
-      if (top && top.ch === expectedOpen[ch]) {
-        stack.pop();
-      } else {
-        const span = spanFromUtf16(source, i, i + 1);
-        syntaxDiagnostics.push({
-          id: `E0001:${span.line}:${span.col}:${diagIdx++}`,
-          code: "E0001",
-          hpm_code: "HPM-E0001",
-          severity: "error",
-          span,
-          message: `Unexpected closing delimiter \`${ch}\`.`,
-          help: `Remove the extra \`${ch}\` or add a matching opening delimiter.`,
-          quick_fixes: [
-            {
-              title: `Remove unexpected \`${ch}\``,
-              applicability: "maybe_incorrect",
-              edits: [{ span, replacement: "" }],
-            },
-          ],
-        });
+    if (c <= 0x7f) {
+      mask[i] = c;
+      if (collectDiags) {
+        if (c === CH_LBRACE || c === CH_LPAREN || c === CH_LBRACKET) {
+          stackCh.push(c);
+          stackPos.push(i);
+        } else if (c === CH_RBRACE || c === CH_RPAREN || c === CH_RBRACKET) {
+          const expected =
+            c === CH_RBRACE ? CH_LBRACE : c === CH_RPAREN ? CH_LPAREN : CH_LBRACKET;
+          const topIdx = stackCh.length - 1;
+          if (topIdx >= 0 && stackCh[topIdx] === expected) {
+            stackCh.pop();
+            stackPos.pop();
+          } else {
+            const ch = c === CH_RBRACE ? "}" : c === CH_RPAREN ? ")" : "]";
+            const span = lineIndex.spanFromUtf16(i, i + 1);
+            syntaxDiagnostics.push({
+              id: `E0001:${span.line}:${span.col}:${diagIdx++}`,
+              code: "E0001",
+              hpm_code: "HPM-E0001",
+              severity: "error",
+              span,
+              message: `Unexpected closing delimiter \`${ch}\`.`,
+              help: `Remove the extra \`${ch}\` or add a matching opening delimiter.`,
+              quick_fixes: [
+                {
+                  title: `Remove unexpected \`${ch}\``,
+                  applicability: "maybe_incorrect",
+                  edits: [{ span, replacement: "" }],
+                },
+              ],
+            });
+          }
+        }
       }
+    } else {
+      mask[i] = isUnicodeWsCode(c) ? CH_SPACE : MASK_NON_ASCII;
     }
     i += 1;
   }
 
-  for (let s = stack.length - 1; s >= 0; s--) {
-    const unclosed = stack[s];
-    if (!unclosed) continue;
-    const closer = matchingClose[unclosed.ch] ?? "}";
-    const span = spanFromUtf16(source, unclosed.pos, unclosed.pos + 1);
-    syntaxDiagnostics.push({
-      id: `E0001:${span.line}:${span.col}:${diagIdx++}`,
-      code: "E0001",
-      hpm_code: "HPM-E0001",
-      severity: "error",
-      span,
-      message: `Unclosed delimiter \`${unclosed.ch}\` — expected matching \`${closer}\`.`,
-      help: `Insert \`${closer}\` to close the block or expression.`,
-      quick_fixes: [
-        {
-          title: `Insert missing \`${closer}\``,
-          applicability: "machine_applicable",
-          edits: [
-            {
-              span: spanFromUtf16(source, source.length, source.length),
-              replacement: `\n${closer}`,
-            },
-          ],
-        },
-      ],
-    });
+  if (collectDiags) {
+    for (let s = stackCh.length - 1; s >= 0; s--) {
+      const openCode = stackCh[s];
+      const openPos = stackPos[s];
+      if (openCode === undefined || openPos === undefined) continue;
+      const openCh = openCode === CH_LBRACE ? "{" : openCode === CH_LPAREN ? "(" : "[";
+      const closer = openCode === CH_LBRACE ? "}" : openCode === CH_LPAREN ? ")" : "]";
+      const span = lineIndex.spanFromUtf16(openPos, openPos + 1);
+      syntaxDiagnostics.push({
+        id: `E0001:${span.line}:${span.col}:${diagIdx++}`,
+        code: "E0001",
+        hpm_code: "HPM-E0001",
+        severity: "error",
+        span,
+        message: `Unclosed delimiter \`${openCh}\` — expected matching \`${closer}\`.`,
+        help: `Insert \`${closer}\` to close the block or expression.`,
+        quick_fixes: [
+          {
+            title: `Insert missing \`${closer}\``,
+            applicability: "machine_applicable",
+            edits: [
+              {
+                span: lineIndex.spanFromUtf16(len, len),
+                replacement: `\n${closer}`,
+              },
+            ],
+          },
+        ],
+      });
+    }
   }
 
-  const masked = chars.join("");
-  const blocks = parseTopLevelBlocks(source, masked);
+  const blocks = parseTopLevelBlocks(source, mask);
   return { blocks, syntaxDiagnostics };
 }
 
-function parseAttrsInRange(source: string, masked: string, start: number, end: number): readonly ParsedAttr[] {
+function parseAttrsInRange(
+  source: string,
+  mask: Uint8Array,
+  start: number,
+  end: number,
+): readonly ParsedAttr[] {
   const attrs: ParsedAttr[] = [];
   let pos = start;
   let depth = 0;
 
   while (pos < end) {
-    const ch = masked[pos] ?? "";
-    if (ch === "{" || ch === "(" || ch === "[") {
+    const c = mask[pos] ?? 0;
+    if (c === CH_LBRACE || c === CH_LPAREN || c === CH_LBRACKET) {
       depth += 1;
       pos += 1;
       continue;
     }
-    if (ch === "}" || ch === ")" || ch === "]") {
-      depth = Math.max(0, depth - 1);
+    if (c === CH_RBRACE || c === CH_RPAREN || c === CH_RBRACKET) {
+      depth = depth > 0 ? depth - 1 : 0;
       pos += 1;
       continue;
     }
-    if (depth === 0 && /[a-zA-Z_]/.test(ch)) {
+    if (depth === 0 && isIdentStartCode(c)) {
       const keyStart = pos;
-      while (pos < end && /[a-zA-Z0-9_-]/.test(masked[pos] ?? "")) pos += 1;
+      pos += 1;
+      while (pos < end && isIdentContCode(mask[pos] ?? 0)) pos += 1;
       const keyEnd = pos;
       const key = source.slice(keyStart, keyEnd);
 
       let probe = pos;
-      while (probe < end && (masked[probe] === " " || masked[probe] === "\t")) probe += 1;
-      if (masked[probe] === "=" && masked[probe + 1] !== "=") {
+      while (probe < end) {
+        const pc = mask[probe] ?? 0;
+        if (pc !== CH_SPACE && pc !== CH_TAB) break;
         probe += 1;
-        while (probe < end && (masked[probe] === " " || masked[probe] === "\t")) probe += 1;
+      }
+      if (probe < end && mask[probe] === CH_EQ && mask[probe + 1] !== CH_EQ) {
+        probe += 1;
+        while (probe < end) {
+          const pc = mask[probe] ?? 0;
+          if (pc !== CH_SPACE && pc !== CH_TAB) break;
+          probe += 1;
+        }
         const valStart = probe;
         let vDepth = 0;
         while (probe < end) {
-          const vc = masked[probe] ?? "";
-          if (vc === "{" || vc === "(" || vc === "[") {
+          const vc = mask[probe] ?? 0;
+          if (vc === CH_LBRACE || vc === CH_LPAREN || vc === CH_LBRACKET) {
             vDepth += 1;
-          } else if (vc === "}" || vc === ")" || vc === "]") {
+          } else if (vc === CH_RBRACE || vc === CH_RPAREN || vc === CH_RBRACKET) {
             if (vDepth === 0) break;
             vDepth -= 1;
-          } else if (vc === "\n" && vDepth === 0) {
+          } else if (vc === CH_LF && vDepth === 0) {
             break;
           }
           probe += 1;
         }
         let valEnd = probe;
-        while (valEnd > valStart && /\s/.test(masked[valEnd - 1] ?? "")) valEnd -= 1;
+        while (valEnd > valStart && isAsciiWsCode(mask[valEnd - 1] ?? 0)) valEnd -= 1;
         const rawValue = source.slice(valStart, valEnd).trim();
         attrs.push({
           key,
@@ -755,52 +888,73 @@ function parseAttrsInRange(source: string, masked: string, start: number, end: n
   return attrs;
 }
 
-function parseTopLevelBlocks(source: string, masked: string): readonly ParsedBlock[] {
+function parseTopLevelBlocks(source: string, mask: Uint8Array): readonly ParsedBlock[] {
   const blocks: ParsedBlock[] = [];
   let pos = 0;
-  const len = masked.length;
+  const len = mask.length;
 
   while (pos < len) {
-    while (pos < len && /\s/.test(masked[pos] ?? "")) pos += 1;
+    while (pos < len && isAsciiWsCode(mask[pos] ?? 0)) pos += 1;
     if (pos >= len) break;
 
-    if (!/[a-zA-Z_]/.test(masked[pos] ?? "")) {
+    if (!isIdentStartCode(mask[pos] ?? 0)) {
       pos += 1;
       continue;
     }
 
     const kindStart = pos;
-    while (pos < len && /[a-zA-Z0-9_-]/.test(masked[pos] ?? "")) pos += 1;
+    pos += 1;
+    while (pos < len && isIdentContCode(mask[pos] ?? 0)) pos += 1;
     const kindEnd = pos;
     const kind = source.slice(kindStart, kindEnd);
 
-    while (pos < len && (masked[pos] === " " || masked[pos] === "\t")) pos += 1;
+    while (pos < len) {
+      const hc = mask[pos] ?? 0;
+      if (hc !== CH_SPACE && hc !== CH_TAB) break;
+      pos += 1;
+    }
 
     let label: string | null = null;
     let labelStart = kindStart;
     let labelEnd = kindEnd;
 
-    if (masked[pos] === '"') {
+    if (pos < len && mask[pos] === CH_QUOTE) {
       labelStart = pos;
       pos += 1;
-      while (pos < len && masked[pos] !== '"' && masked[pos] !== "\n") pos += 1;
-      if (masked[pos] === '"') pos += 1;
+      while (pos < len) {
+        const lc = mask[pos] ?? 0;
+        if (lc === CH_QUOTE || lc === CH_LF) break;
+        pos += 1;
+      }
+      if (pos < len && mask[pos] === CH_QUOTE) pos += 1;
       labelEnd = pos;
       label = unquote(source.slice(labelStart, labelEnd));
-      while (pos < len && (masked[pos] === " " || masked[pos] === "\t")) pos += 1;
+      while (pos < len) {
+        const hc = mask[pos] ?? 0;
+        if (hc !== CH_SPACE && hc !== CH_TAB) break;
+        pos += 1;
+      }
     }
 
     // Skip optional second label if present
-    if (masked[pos] === '"') {
+    if (pos < len && mask[pos] === CH_QUOTE) {
       pos += 1;
-      while (pos < len && masked[pos] !== '"' && masked[pos] !== "\n") pos += 1;
-      if (masked[pos] === '"') pos += 1;
-      while (pos < len && (masked[pos] === " " || masked[pos] === "\t")) pos += 1;
+      while (pos < len) {
+        const lc = mask[pos] ?? 0;
+        if (lc === CH_QUOTE || lc === CH_LF) break;
+        pos += 1;
+      }
+      if (pos < len && mask[pos] === CH_QUOTE) pos += 1;
+      while (pos < len) {
+        const hc = mask[pos] ?? 0;
+        if (hc !== CH_SPACE && hc !== CH_TAB) break;
+        pos += 1;
+      }
     }
 
-    if (masked[pos] !== "{") {
+    if (pos >= len || mask[pos] !== CH_LBRACE) {
       // Advance to next line
-      while (pos < len && masked[pos] !== "\n") pos += 1;
+      while (pos < len && mask[pos] !== CH_LF) pos += 1;
       continue;
     }
 
@@ -808,21 +962,22 @@ function parseTopLevelBlocks(source: string, masked: string): readonly ParsedBlo
     let depth = 1;
     pos += 1;
     while (pos < len && depth > 0) {
-      if (masked[pos] === "{") depth += 1;
-      else if (masked[pos] === "}") depth -= 1;
+      const bc = mask[pos] ?? 0;
+      if (bc === CH_LBRACE) depth += 1;
+      else if (bc === CH_RBRACE) depth -= 1;
       pos += 1;
     }
     const bodyEnd = depth === 0 ? pos - 1 : len;
     const end = pos;
 
-    const attrs = parseAttrsInRange(source, masked, bodyStart, bodyEnd);
+    const attrs = parseAttrsInRange(source, mask, bodyStart, bodyEnd);
     const paramsAttr = attrs.find((a) => a.key === "params");
     let paramsAttrs: readonly ParsedAttr[] = [];
     if (paramsAttr) {
-      const openBrace = masked.indexOf("{", paramsAttr.valueStart);
-      const closeBrace = masked.lastIndexOf("}", paramsAttr.valueEnd);
+      const openBrace = mask.indexOf(CH_LBRACE, paramsAttr.valueStart);
+      const closeBrace = mask.lastIndexOf(CH_RBRACE, paramsAttr.valueEnd);
       if (openBrace >= paramsAttr.valueStart && closeBrace > openBrace) {
-        paramsAttrs = parseAttrsInRange(source, masked, openBrace + 1, closeBrace);
+        paramsAttrs = parseAttrsInRange(source, mask, openBrace + 1, closeBrace);
       }
     }
 
@@ -849,32 +1004,46 @@ function getAttr(block: ParsedBlock | undefined, key: string): ParsedAttr | unde
   return block?.attrs.find((a) => a.key === key);
 }
 
-function getParamAttr(block: ParsedBlock | undefined, key: string): ParsedAttr | undefined {
-  return block?.paramsAttrs.find((a) => a.key === key);
-}
-
 /**
- * Formats an exact decimal integer string scaled by `decimals` using pure BigInt math (zero floats).
+ * Formats an exact decimal integer string scaled by `decimals` using pure base-10 digit shifting (zero floats).
  */
 export function formatBigIntScaled(rawDigits: string, decimals: number): string {
-  const clean = rawDigits.replace(/_/g, "");
+  const clean = rawDigits.includes("_") ? rawDigits.replace(/_/g, "") : rawDigits;
   if (
-    !/^\d+$/.test(clean) ||
+    !DIGITS_ONLY_RE.test(clean) ||
     !Number.isInteger(decimals) ||
     decimals <= 0 ||
     decimals > MAX_SCALED_DECIMALS
   ) {
     return clean;
   }
-  const value = BigInt(clean);
-  const scale = 10n ** BigInt(decimals);
-  const whole = value / scale;
-  const frac = value % scale;
-  if (frac === 0n) {
-    return `${whole.toString()}.0`;
+  let start = 0;
+  const len = clean.length;
+  while (start < len && clean.charCodeAt(start) === 0x30) {
+    start += 1;
   }
-  const fracPadded = frac.toString().padStart(decimals, "0").replace(/0+$/, "");
-  return `${whole.toString()}.${fracPadded}`;
+  if (start === len) {
+    return "0.0";
+  }
+  const sigLen = len - start;
+  if (sigLen <= decimals) {
+    let fracEnd = len;
+    while (fracEnd > start && clean.charCodeAt(fracEnd - 1) === 0x30) {
+      fracEnd -= 1;
+    }
+    const leadingZeros = decimals - sigLen;
+    return `0.${"0".repeat(leadingZeros)}${clean.slice(start, fracEnd)}`;
+  }
+  const split = len - decimals;
+  const whole = clean.slice(start, split);
+  let fracEnd = len;
+  while (fracEnd > split && clean.charCodeAt(fracEnd - 1) === 0x30) {
+    fracEnd -= 1;
+  }
+  if (fracEnd === split) {
+    return `${whole}.0`;
+  }
+  return `${whole}.${clean.slice(split, fracEnd)}`;
 }
 
 function inferChainFromTemplateOrLabel(name: string): string | null {
@@ -890,6 +1059,7 @@ function extractFallbackGraph(
   source: string,
   blocks: readonly ParsedBlock[],
   diagnostics: readonly IntelDiagnosticDto[],
+  lineIndex: LineByteIndex,
   cursorUtf16?: number,
 ): { readonly graph: LiveGraphDto; readonly activeNodeId: string | null } {
   const workspaceBlock = blocks.find((b) => b.kind === "workspace" || b.kind === "strategy");
@@ -958,32 +1128,124 @@ function extractFallbackGraph(
     }
 
     const label = b.label ?? `${b.kind}_${tempNodes.length}`;
-    const tplName = getAttr(b, "template")?.stringValue ?? null;
-    const tplSpec = tplName ? KNOWN_TEMPLATES.find((t) => t.name === tplName) : undefined;
-    const explicitChain =
-      getAttr(b, "chain")?.stringValue ??
-      getParamAttr(b, "chain")?.stringValue ??
-      getParamAttr(b, "source_chain")?.stringValue ??
-      null;
-    const destChain =
-      getAttr(b, "dest_chain")?.stringValue ??
-      getAttr(b, "destination_chain")?.stringValue ??
-      getParamAttr(b, "dest_chain")?.stringValue ??
-      getParamAttr(b, "destination_chain")?.stringValue ??
-      null;
+    let tplName: string | null = null;
+    let attrChain: string | null = null;
+    let attrDestChain: string | null = null;
+    let attrDestChainLong: string | null = null;
+    let attrProtocol: string | null = null;
+    let attrKind: string | null = null;
+    let attrParentRaw: string | null = null;
+    let attrAmountRaw: string | null = null;
+    let attrValueRaw: string | null = null;
+    let attrReceiptAssetRaw: string | null = null;
 
-    const allBodyText = source.slice(b.bodyStart, b.bodyEnd);
-    const assetMatches = Array.from(allBodyText.matchAll(/\basset\.([a-zA-Z_][a-zA-Z0-9_]*)\b/g)).map(
-      (m) => m[1] ?? "",
-    );
-    const posMatches = Array.from(allBodyText.matchAll(/\bposition\.([a-zA-Z_][a-zA-Z0-9_]*)\b/g)).map(
-      (m) => m[1] ?? "",
-    );
-    const otherRefs = Array.from(
-      allBodyText.matchAll(/\b(?:action|use|read|call)\.([a-zA-Z_][a-zA-Z0-9_]*)\b/g),
-    ).map((m) => m[1] ?? "");
+    for (let ai = 0; ai < b.attrs.length; ai++) {
+      const a = b.attrs[ai];
+      if (!a) continue;
+      switch (a.key) {
+        case "template":
+          if (tplName === null) tplName = a.stringValue;
+          break;
+        case "chain":
+          if (attrChain === null) attrChain = a.stringValue;
+          break;
+        case "dest_chain":
+          if (attrDestChain === null) attrDestChain = a.stringValue;
+          break;
+        case "destination_chain":
+          if (attrDestChainLong === null) attrDestChainLong = a.stringValue;
+          break;
+        case "protocol":
+          if (attrProtocol === null) attrProtocol = a.stringValue;
+          break;
+        case "kind":
+          if (attrKind === null) attrKind = a.stringValue;
+          break;
+        case "parent":
+          if (attrParentRaw === null) attrParentRaw = a.rawValue;
+          break;
+        case "amount":
+          if (attrAmountRaw === null) attrAmountRaw = a.rawValue;
+          break;
+        case "value":
+          if (attrValueRaw === null) attrValueRaw = a.rawValue;
+          break;
+        case "receipt_asset":
+          if (attrReceiptAssetRaw === null) attrReceiptAssetRaw = a.rawValue;
+          break;
+      }
+    }
 
-    const inferredAssetChain = assetMatches.map((a) => assetChains.get(a)).find(Boolean) ?? null;
+    let paramChain: string | null = null;
+    let paramSourceChain: string | null = null;
+    let paramDestChain: string | null = null;
+    let paramDestChainLong: string | null = null;
+    let paramParentRaw: string | null = null;
+    let paramAmountRaw: string | null = null;
+    let paramWrappedAssetRaw: string | null = null;
+
+    for (let pi = 0; pi < b.paramsAttrs.length; pi++) {
+      const p = b.paramsAttrs[pi];
+      if (!p) continue;
+      switch (p.key) {
+        case "chain":
+          if (paramChain === null) paramChain = p.stringValue;
+          break;
+        case "source_chain":
+          if (paramSourceChain === null) paramSourceChain = p.stringValue;
+          break;
+        case "dest_chain":
+          if (paramDestChain === null) paramDestChain = p.stringValue;
+          break;
+        case "destination_chain":
+          if (paramDestChainLong === null) paramDestChainLong = p.stringValue;
+          break;
+        case "parent":
+          if (paramParentRaw === null) paramParentRaw = p.rawValue;
+          break;
+        case "amount":
+          if (paramAmountRaw === null) paramAmountRaw = p.rawValue;
+          break;
+        case "wrapped_asset":
+          if (paramWrappedAssetRaw === null) paramWrappedAssetRaw = p.rawValue;
+          break;
+      }
+    }
+
+    const tplSpec = tplName ? KNOWN_TEMPLATES_BY_NAME.get(tplName) : undefined;
+    const explicitChain = attrChain ?? paramChain ?? paramSourceChain ?? null;
+    const destChain = attrDestChain ?? attrDestChainLong ?? paramDestChain ?? paramDestChainLong ?? null;
+
+    const assetMatches: string[] = [];
+    const posMatches: string[] = [];
+    const otherRefs: string[] = [];
+    const dotInBody = source.indexOf(".", b.bodyStart);
+    if (dotInBody !== -1 && dotInBody < b.bodyEnd) {
+      const allBodyText = source.slice(b.bodyStart, b.bodyEnd);
+      BODY_REF_RE.lastIndex = 0;
+      let rm: RegExpExecArray | null = BODY_REF_RE.exec(allBodyText);
+      while (rm !== null) {
+        const ns = rm[1] ?? "";
+        const refId = rm[2] ?? "";
+        if (ns === "asset") {
+          assetMatches.push(refId);
+        } else if (ns === "position") {
+          posMatches.push(refId);
+        } else {
+          otherRefs.push(refId);
+        }
+        rm = BODY_REF_RE.exec(allBodyText);
+      }
+    }
+
+    let inferredAssetChain: string | null = null;
+    for (let ai = 0; ai < assetMatches.length; ai++) {
+      const ch = assetChains.get(assetMatches[ai] ?? "");
+      if (ch) {
+        inferredAssetChain = ch;
+        break;
+      }
+    }
     const chain =
       explicitChain ??
       tplSpec?.defaultChain ??
@@ -991,9 +1253,13 @@ function extractFallbackGraph(
       inferredAssetChain ??
       defaultChain;
 
-    const protocol =
-      getAttr(b, "protocol")?.stringValue ??
-      (tplName && tplName.includes(".") ? tplName.split(".")[0] ?? null : null);
+    let protocol = attrProtocol;
+    if (protocol === null && tplName !== null) {
+      const dotPos = tplName.indexOf(".");
+      if (dotPos !== -1) {
+        protocol = tplName.slice(0, dotPos);
+      }
+    }
 
     let category: LiveGraphNodeDto["category"] = "action";
     let kind: string = b.kind;
@@ -1021,40 +1287,39 @@ function extractFallbackGraph(
     } else if (
       destChain !== null ||
       tplSpec?.category === "bridge" ||
-      /bridge|stargate|cctp|across|layerzero/i.test(tplName ?? label)
+      BRIDGE_NAME_RE.test(tplName ?? label)
     ) {
       category = "bridge";
       kind = "bridge";
       stage = "TX";
     } else {
       category = "action";
-      kind = tplSpec?.kind ?? getAttr(b, "kind")?.stringValue ?? (b.kind === "use" ? "use" : "call");
+      kind = tplSpec?.kind ?? attrKind ?? (b.kind === "use" ? "use" : "call");
       stage = "TX";
     }
 
     blockNameToNodeId.set(label, id);
 
-    const parentRaw = getAttr(b, "parent")?.rawValue ?? getParamAttr(b, "parent")?.rawValue ?? "";
+    const parentRaw = attrParentRaw ?? paramParentRaw ?? "";
     const parentPos = parentRaw.startsWith("position.") ? parentRaw.slice("position.".length) : null;
 
-    const amountRaw =
-      getAttr(b, "amount")?.rawValue ??
-      getParamAttr(b, "amount")?.rawValue ??
-      getAttr(b, "value")?.rawValue ??
-      null;
+    const amountRaw = attrAmountRaw ?? paramAmountRaw ?? attrValueRaw ?? null;
     const inputs: string[] = [];
-    if (amountRaw && /^\d+$/.test(amountRaw)) {
+    if (amountRaw && DIGITS_ONLY_RE.test(amountRaw)) {
       const refAsset = assetMatches[0];
       const dec = (refAsset ? assetDecimals.get(refAsset) : undefined) ?? 18;
-      const assetTag = refAsset ? refAsset.replace(/_(base|mainnet|optimism|arbitrum)$/i, "").toUpperCase() : "ETH";
+      const assetTag = refAsset ? refAsset.replace(CHAIN_SUFFIX_RE, "").toUpperCase() : "ETH";
       inputs.push(`${formatBigIntScaled(amountRaw, dec)} ${assetTag}`);
-    } else if (assetMatches.length > 0) {
+    } else if (assetMatches.length === 1) {
+      const only = assetMatches[0];
+      if (only !== undefined) inputs.push(only);
+    } else if (assetMatches.length > 1) {
       for (const a of Array.from(new Set(assetMatches)).slice(0, 2)) {
         inputs.push(a);
       }
     }
 
-    const wrappedRef = getParamAttr(b, "wrapped_asset")?.rawValue ?? getAttr(b, "receipt_asset")?.rawValue;
+    const wrappedRef = paramWrappedAssetRaw ?? attrReceiptAssetRaw;
     const outputs: string[] = [];
     if (wrappedRef && wrappedRef.startsWith("asset.")) {
       outputs.push(wrappedRef.slice("asset.".length));
@@ -1074,23 +1339,38 @@ function extractFallbackGraph(
       inputs,
       outputs,
       parentPos,
-      refs: [...posMatches, ...otherRefs],
+      refs:
+        posMatches.length === 0
+          ? otherRefs
+          : otherRefs.length === 0
+            ? posMatches
+            : [...posMatches, ...otherRefs],
     });
   }
 
   // Assign waves: bridges create async boundaries advancing downstream/dest_chain nodes to wave 1
-  const bridgeNodes = tempNodes.filter((n) => n.category === "bridge");
+  const bridgeNodes: TempNode[] = [];
   const destChainsAfterBridge = new Set<string>();
-  for (const br of bridgeNodes) {
-    if (br.destChain && br.destChain !== br.chain) {
-      destChainsAfterBridge.add(br.destChain);
+  for (const n of tempNodes) {
+    if (n.category === "bridge") {
+      bridgeNodes.push(n);
+      if (n.destChain && n.destChain !== n.chain) {
+        destChainsAfterBridge.add(n.destChain);
+      }
     }
   }
 
   const nodeWave = new Map<string, number>();
+  const wave1ByChain = new Map<string, TempNode[]>();
   for (const n of tempNodes) {
     if (n.category !== "bridge" && destChainsAfterBridge.has(n.chain)) {
       nodeWave.set(n.id, 1);
+      let list = wave1ByChain.get(n.chain);
+      if (!list) {
+        list = [];
+        wave1ByChain.set(n.chain, list);
+      }
+      list.push(n);
     } else {
       nodeWave.set(n.id, 0);
     }
@@ -1153,6 +1433,7 @@ function extractFallbackGraph(
   // Build edges
   const edges: LiveGraphEdgeDto[] = [];
   const seenEdges = new Set<string>();
+  const hasIncoming = new Set<string>();
   const addEdge = (
     from: string,
     to: string,
@@ -1163,6 +1444,7 @@ function extractFallbackGraph(
     const key = `${from}->${to}:${kind}`;
     if (seenEdges.has(key)) return;
     seenEdges.add(key);
+    hasIncoming.add(to);
     edges.push({
       id: `e:${edges.length}`,
       from,
@@ -1194,19 +1476,20 @@ function extractFallbackGraph(
     }
   }
 
-  // Connect cross-chain bridge nodes to wave 1 nodes on their dest_chain
+  // Connect cross-chain bridge nodes to wave 1 nodes on their dest_chain (pre-bucketed by chain)
   for (const br of bridgeNodes) {
     const dest = br.destChain;
     if (!dest) continue;
-    for (const n of tempNodes) {
-      if (n.id !== br.id && n.chain === dest && (nodeWave.get(n.id) ?? 0) >= 1) {
+    const destWave1Nodes = wave1ByChain.get(dest);
+    if (!destWave1Nodes) continue;
+    for (const n of destWave1Nodes) {
+      if (n.id !== br.id) {
         addEdge(br.id, n.id, "async_bridge", br.protocol ?? "bridge");
       }
     }
   }
 
   // If a same-chain action has no incoming edge but there is a position on the same chain, connect asset_flow
-  const hasIncoming = new Set(edges.map((e) => e.to));
   const chainRootPositions = new Map<string, string>();
   for (const n of tempNodes) {
     if (n.category === "position") {
@@ -1222,15 +1505,93 @@ function extractFallbackGraph(
     }
   }
 
-  // Assemble nodes with diagnostics & active cursor match
+  // Bucket diagnostics to enclosing block spans in O(B + D) amortized / O(B + D log B) worst case
+  // (`tempNodes` are strictly ordered by non-overlapping block interiors `[start, end]`).
+  const nodeCount = tempNodes.length;
+  const diagCounts = new Uint32Array(nodeCount);
+  // Bit 1 = error, Bit 2 = warning
+  const diagFlags = new Uint8Array(nodeCount);
+
+  if (nodeCount > 0 && diagnostics.length > 0) {
+    const recordDiag = (idx: number, severity: IntelDiagnosticDto["severity"]) => {
+      diagCounts[idx] = (diagCounts[idx] ?? 0) + 1;
+      if (severity === "error") {
+        diagFlags[idx] = (diagFlags[idx] ?? 0) | 1;
+      } else if (severity === "warning") {
+        diagFlags[idx] = (diagFlags[idx] ?? 0) | 2;
+      }
+    };
+
+    let hint = 0;
+    for (let dIdx = 0; dIdx < diagnostics.length; dIdx++) {
+      const d = diagnostics[dIdx];
+      if (!d) continue;
+      const pos = d.span.start_utf16;
+
+      let idx = -1;
+      const hintNode = tempNodes[hint];
+      const nextNode = hint + 1 < nodeCount ? tempNodes[hint + 1] : undefined;
+      if (
+        hintNode &&
+        hintNode.block.start <= pos &&
+        (nextNode === undefined || nextNode.block.start > pos)
+      ) {
+        idx = hint;
+      } else if (
+        nextNode &&
+        nextNode.block.start <= pos &&
+        (hint + 2 >= nodeCount || (tempNodes[hint + 2]?.block.start ?? Infinity) > pos)
+      ) {
+        idx = hint + 1;
+      } else {
+        let lo = 0;
+        let hi = nodeCount - 1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          const midNode = tempNodes[mid];
+          if (midNode && midNode.block.start <= pos) {
+            idx = mid;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+      }
+
+      if (idx >= 0) {
+        hint = idx;
+        const matched = tempNodes[idx];
+        if (matched && pos <= matched.block.end) {
+          recordDiag(idx, d.severity);
+        }
+        // Touching blocks (`prev.end === curr.start === pos`) both contain `pos` inclusively
+        if (idx > 0) {
+          const prev = tempNodes[idx - 1];
+          if (prev && pos <= prev.block.end) {
+            recordDiag(idx - 1, d.severity);
+          }
+        }
+      }
+    }
+  }
+
+  // Assemble nodes with diagnostics & active cursor match in a single linear pass
   let activeNodeId: string | null = null;
-  const nodes: LiveGraphNodeDto[] = tempNodes.map((n) => {
-    const span = spanFromUtf16(source, n.block.start, n.block.end);
-    const matchingDiags = diagnostics.filter(
-      (d) => d.span.start_utf16 >= n.block.start && d.span.start_utf16 <= n.block.end,
-    );
-    const hasError = matchingDiags.some((d) => d.severity === "error");
-    const hasWarn = matchingDiags.some((d) => d.severity === "warning");
+  let positionCount = 0;
+  let actionCount = 0;
+  let maxWave = -1;
+  const chainsSet = new Set<string>();
+  const nodes: LiveGraphNodeDto[] = [];
+
+  for (let idx = 0; idx < nodeCount; idx++) {
+    const n = tempNodes[idx];
+    if (!n) continue;
+    const span = lineIndex.spanFromUtf16(n.block.start, n.block.end);
+    const flags = diagFlags[idx] ?? 0;
+    const hasError = (flags & 1) !== 0;
+    const hasWarn = (flags & 2) !== 0;
+    const count = diagCounts[idx] ?? 0;
+    const wave = nodeWave.get(n.id) ?? 0;
 
     if (
       cursorUtf16 !== undefined &&
@@ -1240,14 +1601,24 @@ function extractFallbackGraph(
       activeNodeId = n.id;
     }
 
-    return {
+    if (n.category === "position") {
+      positionCount += 1;
+    } else {
+      actionCount += 1;
+    }
+    if (wave > maxWave) {
+      maxWave = wave;
+    }
+    chainsSet.add(n.chain);
+
+    nodes.push({
       id: n.id,
       label: n.label,
       kind: n.kind,
       category: n.category,
       chain: n.chain,
       protocol: n.protocol,
-      wave: nodeWave.get(n.id) ?? 0,
+      wave,
       bundle_id: nodeBundle.get(n.id) ?? null,
       stage: n.stage,
       state: hasError ? "failed" : "ready",
@@ -1256,9 +1627,9 @@ function extractFallbackGraph(
       outputs: n.outputs,
       span,
       diagnostic_severity: hasError ? "error" : hasWarn ? "warning" : null,
-      diagnostic_count: matchingDiags.length,
-    };
-  });
+      diagnostic_count: count,
+    });
+  }
 
   const bundles: LiveGraphBundleDto[] = Array.from(bundleNodesMap.entries()).map(([bId, meta]) => ({
     bundle_id: bId,
@@ -1269,18 +1640,15 @@ function extractFallbackGraph(
     required_boundaries: bundleRequiredBoundaries.get(bId) ?? [],
   }));
 
-  const chains = Array.from(
-    new Set([
-      ...nodes.map((n) => n.chain),
-      ...boundaries.flatMap((b) => [b.source_chain, b.dest_chain]),
-    ]),
-  );
-
-  const waveCount =
-    nodes.length === 0 ? 0 : Math.max(...nodes.map((n) => n.wave)) + 1;
+  for (const b of boundaries) {
+    chainsSet.add(b.source_chain);
+    chainsSet.add(b.dest_chain);
+  }
+  const chains = Array.from(chainsSet);
+  const waveCount = nodeCount === 0 ? 0 : maxWave + 1;
 
   const graph: LiveGraphDto = {
-    mode: nodes.length === 0 ? "empty" : "ast_fallback",
+    mode: nodeCount === 0 ? "empty" : "ast_fallback",
     plan_id: null,
     async_strategy: asyncStrategy,
     chains,
@@ -1289,10 +1657,10 @@ function extractFallbackGraph(
     bundles,
     boundaries,
     summary: {
-      node_count: nodes.length,
+      node_count: nodeCount,
       edge_count: edges.length,
-      position_count: nodes.filter((n) => n.category === "position").length,
-      action_count: nodes.filter((n) => n.category !== "position").length,
+      position_count: positionCount,
+      action_count: actionCount,
       wave_count: waveCount,
       bundle_count: bundles.length,
       async_boundary_count: boundaries.length,
@@ -1316,7 +1684,8 @@ export function analyzeFallback(
   catalogModules: readonly ProtocolModuleEntry[] = [],
 ): HclAnalyzeResponse {
   const { source, version, cursor_utf16 } = req;
-  const { blocks, syntaxDiagnostics } = scanSyntaxAndBlocks(source);
+  const lineIndex = new LineByteIndex(source);
+  const { blocks, syntaxDiagnostics } = scanSyntaxAndBlocks(source, lineIndex);
   const diagnostics: IntelDiagnosticDto[] = [...syntaxDiagnostics];
   let diagIdx = diagnostics.length;
 
@@ -1334,6 +1703,13 @@ export function analyzeFallback(
     if (b.kind === "module" && b.label) declaredModules.add(b.label);
   }
 
+  let declaredAssetsList: string[] | null = null;
+  let declaredPositionsList: string[] | null = null;
+  const closestKindCache = new Map<string, string | null>();
+  const closestAttrCache = new Map<string, string | null>();
+  const closestEnumCache = new Map<string, string | null>();
+  const closestRefCache = new Map<string, string | null>();
+
   let schemaGen: "v1" | "v2" = "v1";
 
   for (const b of blocks) {
@@ -1342,8 +1718,12 @@ export function analyzeFallback(
     }
     const allowed = BLOCK_ATTRS[b.kind];
     if (!allowed) {
-      const span = spanFromUtf16(source, b.kindStart, b.kindEnd);
-      const closest = findClosest(b.kind, TOP_LEVEL_BLOCKS, 2);
+      const span = lineIndex.spanFromUtf16(b.kindStart, b.kindEnd);
+      let closest = closestKindCache.get(b.kind);
+      if (closest === undefined) {
+        closest = findClosest(b.kind, TOP_LEVEL_BLOCKS, 2);
+        closestKindCache.set(b.kind, closest);
+      }
       const quickFixes: QuickFixDto[] = closest
         ? [
             {
@@ -1368,10 +1748,16 @@ export function analyzeFallback(
       continue;
     }
 
+    const allowedSet = BLOCK_ATTR_SETS[b.kind];
     for (const attr of b.attrs) {
-      if (allowed.length > 0 && !allowed.includes(attr.key)) {
-        const span = spanFromUtf16(source, attr.keyStart, attr.keyEnd);
-        const closest = findClosest(attr.key, allowed, 2);
+      if (allowed.length > 0 && allowedSet && !allowedSet.has(attr.key)) {
+        const span = lineIndex.spanFromUtf16(attr.keyStart, attr.keyEnd);
+        const cacheKey = `${b.kind}\0${attr.key}`;
+        let closest = closestAttrCache.get(cacheKey);
+        if (closest === undefined) {
+          closest = findClosest(attr.key, allowed, 2);
+          closestAttrCache.set(cacheKey, closest);
+        }
         const quickFixes: QuickFixDto[] = closest
           ? [
               {
@@ -1397,9 +1783,15 @@ export function analyzeFallback(
 
       // Enum checks
       const enumOptions = ENUM_VALUES[attr.key];
-      if (enumOptions && attr.stringValue !== null && !enumOptions.includes(attr.stringValue)) {
-        const span = spanFromUtf16(source, attr.valueStart, attr.valueEnd);
-        const closest = findClosest(attr.stringValue, enumOptions, 3);
+      const enumSet = ENUM_VALUE_SETS[attr.key];
+      if (enumOptions && enumSet && attr.stringValue !== null && !enumSet.has(attr.stringValue)) {
+        const span = lineIndex.spanFromUtf16(attr.valueStart, attr.valueEnd);
+        const cacheKey = `${attr.key}\0${attr.stringValue}`;
+        let closest = closestEnumCache.get(cacheKey);
+        if (closest === undefined) {
+          closest = findClosest(attr.stringValue, enumOptions, 3);
+          closestEnumCache.set(cacheKey, closest);
+        }
         diagnostics.push({
           id: `E1004:${span.line}:${span.col}:${diagIdx++}`,
           code: "E1004",
@@ -1422,8 +1814,8 @@ export function analyzeFallback(
 
       // EVM address syntax check
       if (attr.key === "address" && attr.stringValue !== null) {
-        if (!/^0x[0-9a-fA-F]{40}$/.test(attr.stringValue)) {
-          const span = spanFromUtf16(source, attr.valueStart, attr.valueEnd);
+        if (!EVM_ADDRESS_RE.test(attr.stringValue)) {
+          const span = lineIndex.spanFromUtf16(attr.valueStart, attr.valueEnd);
           diagnostics.push({
             id: `E1005:${span.line}:${span.col}:${diagIdx++}`,
             code: "E1005",
@@ -1446,7 +1838,7 @@ export function analyzeFallback(
       if (modEntry && shaAttr?.stringValue) {
         const expected = `sha256:${modEntry.sha256}`;
         if (shaAttr.stringValue !== expected && modEntry.sha256.length > 0) {
-          const span = spanFromUtf16(source, shaAttr.valueStart, shaAttr.valueEnd);
+          const span = lineIndex.spanFromUtf16(shaAttr.valueStart, shaAttr.valueEnd);
           diagnostics.push({
             id: `E2011:${span.line}:${span.col}:${diagIdx++}`,
             code: "E2011",
@@ -1468,50 +1860,79 @@ export function analyzeFallback(
     }
 
     // Unresolved asset.* and position.* references in block body
-    const bodySlice = source.slice(b.bodyStart, b.bodyEnd);
-    const refRe = /\b(asset|position)\.([a-zA-Z_][a-zA-Z0-9_]*)\b/g;
-    let m: RegExpExecArray | null = refRe.exec(bodySlice);
-    while (m !== null) {
-      const ns = m[1] ?? "";
-      const refName = m[2] ?? "";
-      const refStart = b.bodyStart + m.index;
-      // Ignore comments on the same line before refStart
-      const lineStartIdx = source.lastIndexOf("\n", refStart) + 1;
-      const beforeOnLine = source.slice(lineStartIdx, refStart);
-      if (!beforeOnLine.includes("#") && !beforeOnLine.includes("//")) {
-        const table = ns === "asset" ? declaredAssets : declaredPositions;
+    const dotInBody = source.indexOf(".", b.bodyStart);
+    if (
+      dotInBody !== -1 &&
+      dotInBody < b.bodyEnd &&
+      (declaredAssets.size > 0 || declaredPositions.size > 0)
+    ) {
+      const bodySlice = source.slice(b.bodyStart, b.bodyEnd);
+      UNRESOLVED_REF_RE.lastIndex = 0;
+      let m: RegExpExecArray | null = UNRESOLVED_REF_RE.exec(bodySlice);
+      while (m !== null) {
+        const ns = m[1] ?? "";
+        const refName = m[2] ?? "";
+        const isAsset = ns === "asset";
+        const table = isAsset ? declaredAssets : declaredPositions;
         if (table.size > 0 && !table.has(refName)) {
-          const nameStart = refStart + ns.length + 1;
-          const nameEnd = nameStart + refName.length;
-          const span = spanFromUtf16(source, nameStart, nameEnd);
-          const closest = findClosest(refName, Array.from(table), 3);
-          diagnostics.push({
-            id: `E2001:${span.line}:${span.col}:${diagIdx++}`,
-            code: "E2001",
-            hpm_code: "HPM-E2001",
-            severity: "error",
-            span,
-            message: `Unresolved ${ns} reference \`${ns}.${refName}\`.`,
-            help: closest
-              ? `Did you mean \`${ns}.${closest}\`?`
-              : `Declare \`${ns} "${refName}" { ... }\` before referencing it.`,
-            quick_fixes: closest
-              ? [
-                  {
-                    title: `Replace with \`${ns}.${closest}\``,
-                    applicability: "machine_applicable",
-                    edits: [{ span, replacement: closest }],
-                  },
-                ]
-              : [],
-          });
+          const refStart = b.bodyStart + m.index;
+          // Ignore comments on the same line before refStart
+          const lineStartIdx = source.lastIndexOf("\n", refStart) + 1;
+          let commented = false;
+          for (let k = lineStartIdx; k < refStart; k++) {
+            const cc = source.charCodeAt(k);
+            if (cc === CH_HASH || (cc === CH_SLASH && k + 1 < refStart && source.charCodeAt(k + 1) === CH_SLASH)) {
+              commented = true;
+              break;
+            }
+          }
+          if (!commented) {
+            const nameStart = refStart + ns.length + 1;
+            const nameEnd = nameStart + refName.length;
+            const span = lineIndex.spanFromUtf16(nameStart, nameEnd);
+            const cacheKey = `${ns}\0${refName}`;
+            let closest = closestRefCache.get(cacheKey);
+            if (closest === undefined) {
+              const list = isAsset
+                ? (declaredAssetsList ??= Array.from(declaredAssets))
+                : (declaredPositionsList ??= Array.from(declaredPositions));
+              closest = findClosest(refName, list, 3);
+              closestRefCache.set(cacheKey, closest);
+            }
+            diagnostics.push({
+              id: `E2001:${span.line}:${span.col}:${diagIdx++}`,
+              code: "E2001",
+              hpm_code: "HPM-E2001",
+              severity: "error",
+              span,
+              message: `Unresolved ${ns} reference \`${ns}.${refName}\`.`,
+              help: closest
+                ? `Did you mean \`${ns}.${closest}\`?`
+                : `Declare \`${ns} "${refName}" { ... }\` before referencing it.`,
+              quick_fixes: closest
+                ? [
+                    {
+                      title: `Replace with \`${ns}.${closest}\``,
+                      applicability: "machine_applicable",
+                      edits: [{ span, replacement: closest }],
+                    },
+                  ]
+                : [],
+            });
+          }
         }
+        m = UNRESOLVED_REF_RE.exec(bodySlice);
       }
-      m = refRe.exec(bodySlice);
     }
   }
 
-  const { graph, activeNodeId } = extractFallbackGraph(source, blocks, diagnostics, cursor_utf16);
+  const { graph, activeNodeId } = extractFallbackGraph(
+    source,
+    blocks,
+    diagnostics,
+    lineIndex,
+    cursor_utf16,
+  );
   const ok = diagnostics.every((d) => d.severity !== "error");
 
   return {
@@ -1740,8 +2161,8 @@ function tokenBoundsAt(source: string, cursor: number): {
 } {
   let start = cursor;
   let end = cursor;
-  while (start > 0 && /[a-zA-Z0-9_.]/.test(source[start - 1] ?? "")) start -= 1;
-  while (end < source.length && /[a-zA-Z0-9_.]/.test(source[end] ?? "")) end += 1;
+  while (start > 0 && isTokenCharCode(source.charCodeAt(start - 1))) start -= 1;
+  while (end < source.length && isTokenCharCode(source.charCodeAt(end))) end += 1;
   return { start, end, text: source.slice(start, end) };
 }
 
