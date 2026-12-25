@@ -409,6 +409,57 @@ class UniFfiHpmCoreClientTest {
         assertEquals(2, sliceBridge.fullSnapshotCalls)
     }
 
+    @Test
+    fun synchronousObserveRevisionsReusesCacheOnTickWithoutFullReload() {
+        val sliceBridge = SliceAwareFakeBridge(baseNowMs)
+        val journal = InMemorySigningIntentStore()
+        val client = UniFfiHpmCoreClient(
+            bridge = sliceBridge,
+            fallbackDelegate = FixtureHpmCoreClient(TestHarnessConfig(fixtureMode = true, frozenClockMs = baseNowMs), journal),
+            journalStore = journal,
+        )
+
+        // 1. Initial bootstrap pulls full snapshot ONCE.
+        val initial = client.snapshot()
+        assertEquals(1, sliceBridge.fullSnapshotCalls)
+
+        // 2. Register an active observer matching native synchronous `HpmCoreHandle::dispatch_json` notifications.
+        val observed = mutableListOf<ViewModelSnapshot>()
+        val subscription = client.observeRevisions { snap -> observed += snap }
+
+        // 3. Dispatch a shell-only Tick (`dirtyMask != 0`): the synchronous observer updates
+        //    `cachedSnapshot` to rev 2 via incremental delta, and `dispatch()` MUST reuse the cache
+        //    instead of calling `loadFullSnapshotLocked()` or re-fetching slices a second time!
+        val tick1 = client.dispatch(AppCommand.Tick(baseNowMs + 1_000L))
+        assertEquals(2L, tick1.revision)
+        assertEquals(1, sliceBridge.fullSnapshotCalls)
+        assertEquals(1, sliceBridge.dirtyPayloadCalls)
+        assertEquals(1, observed.size)
+        assertEquals(2L, observed.single().revision)
+        assertEquals(baseNowMs + 1_000L, observed.single().shell.nowUnixMs)
+        assertEquals(initial.fleet, client.snapshot().fleet)
+
+        // 4. Verify the same single-fetch, zero-full-reload guarantee on the per-slice fallback path.
+        sliceBridge.enableAtomicPayload = false
+        sliceBridge.fetchedSlices.clear()
+        val tick2 = client.dispatch(AppCommand.Tick(baseNowMs + 2_000L))
+        assertEquals(3L, tick2.revision)
+        assertEquals(1, sliceBridge.fullSnapshotCalls)
+        assertEquals(listOf("shell"), sliceBridge.fetchedSlices)
+        assertEquals(2, observed.size)
+        assertEquals(3L, observed.last().revision)
+        assertEquals(baseNowMs + 2_000L, observed.last().shell.nowUnixMs)
+
+        // 5. Unsubscribing stops observer callbacks while dispatch continues incremental syncing cleanly.
+        subscription.close()
+        sliceBridge.fetchedSlices.clear()
+        val tick3 = client.dispatch(AppCommand.Tick(baseNowMs + 3_000L))
+        assertEquals(4L, tick3.revision)
+        assertEquals(1, sliceBridge.fullSnapshotCalls)
+        assertEquals(listOf("shell"), sliceBridge.fetchedSlices)
+        assertEquals(2, observed.size)
+    }
+
     private fun sampleRustSnapshotJson(
         revision: Long,
         route: String,
@@ -818,8 +869,13 @@ class UniFfiHpmCoreClientTest {
         override fun exportWatchSnapshotV1(): ByteArray = byteArrayOf()
         override fun subscribeRevisions(
             onRevision: (revision: Long, dirtyMask: Int, dirtySlicesJson: String) -> Unit,
-        ): Long = 1L
-        override fun unsubscribeRevisions(subscriptionId: Long): Boolean = true
+        ): Long {
+            val id = nextSubscriptionId++
+            revisionListeners[id] = onRevision
+            return id
+        }
+        override fun unsubscribeRevisions(subscriptionId: Long): Boolean =
+            revisionListeners.remove(subscriptionId) != null
         override fun openJournal(path: String): HpmJournalBridge = error("unused in unit test")
         override fun deriveHpmLinkSas(
             initiatorPk: ByteArray,
@@ -858,6 +914,8 @@ class UniFfiHpmCoreClientTest {
         var fullSnapshotCalls: Int = 0
         var dirtyPayloadCalls: Int = 0
         val fetchedSlices: MutableList<String> = mutableListOf()
+        private var nextSubscriptionId: Long = 1L
+        private val revisionListeners: LinkedHashMap<Long, (Long, Int, String) -> Unit> = linkedMapOf()
 
         override val abiVersion: String = "test-incremental-0.1"
         override val watchSnapshotMaxBytes: Int = HpmCoreBridge.WATCH_SNAPSHOT_MAX_BYTES
@@ -954,7 +1012,7 @@ class UniFfiHpmCoreClientTest {
 
         override fun dispatchJson(commandJson: String): NativeDispatchOutput {
             revision += 1L
-            return when {
+            val result = when {
                 "\"cmd\":\"tick\"" in commandJson -> {
                     nowUnixMs += 1_000L
                     shellRev += 1L
@@ -995,6 +1053,11 @@ class UniFfiHpmCoreClientTest {
                     )
                 }
             }
+            // Mirror native `HpmCoreHandle::dispatch_json` synchronous observer notification before return.
+            for (listener in revisionListeners.values.toList()) {
+                listener(result.revision, result.dirtyMask, result.dirtySlicesJson)
+            }
+            return result
         }
 
         override fun snapshotJson(): String {
@@ -1035,8 +1098,13 @@ class UniFfiHpmCoreClientTest {
         override fun exportWatchSnapshotV1(): ByteArray = byteArrayOf()
         override fun subscribeRevisions(
             onRevision: (revision: Long, dirtyMask: Int, dirtySlicesJson: String) -> Unit,
-        ): Long = 1L
-        override fun unsubscribeRevisions(subscriptionId: Long): Boolean = true
+        ): Long {
+            val id = nextSubscriptionId++
+            revisionListeners[id] = onRevision
+            return id
+        }
+        override fun unsubscribeRevisions(subscriptionId: Long): Boolean =
+            revisionListeners.remove(subscriptionId) != null
         override fun openJournal(path: String): HpmJournalBridge = error("unused in unit test")
         override fun verifyHpmLinkEnvelope(
             sharedKey: ByteArray,
