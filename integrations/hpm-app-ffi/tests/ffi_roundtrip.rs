@@ -1173,3 +1173,64 @@ fn dirty_slices_incremental_sync_and_reset_recovery_on_5000_rows() {
         Some(false)
     );
 }
+
+struct IncrementalObserverListener {
+    handle: Arc<HpmCoreHandle>,
+    deltas: Arc<Mutex<Vec<(u64, usize, bool)>>>,
+}
+
+impl RevisionListener for IncrementalObserverListener {
+    fn on_revision(&self, event: FfiRevisionEvent) {
+        let delta_json = self
+            .handle
+            .dirty_slices_payload_json(event.dirty_mask)
+            .expect("re-entrant dirty_slices_payload_json must succeed");
+        let parsed: Value = serde_json::from_str(&delta_json).expect("valid delta json");
+        let has_fleet = parsed
+            .get("slices")
+            .and_then(Value::as_object)
+            .is_some_and(|s| s.contains_key("fleet"));
+        self.deltas
+            .lock()
+            .push((event.revision, delta_json.len(), has_fleet));
+    }
+}
+
+#[test]
+fn synchronous_revision_observer_pulls_incremental_delta_without_fleet_on_5000_rows() {
+    let live_5k = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1:8787"))
+        .expect("new_live 5k");
+    let _ = live_5k
+        .dispatch_json(build_hydrate_live_snapshot_json(5_000))
+        .expect("hydrate 5,000 rows");
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let sub_id = live_5k.subscribe_revisions(Box::new(IncrementalObserverListener {
+        handle: Arc::clone(&live_5k),
+        deltas: Arc::clone(&recorded),
+    }));
+
+    let tick = live_5k
+        .dispatch_json(String::from(
+            r#"{"cmd":"tick","now_unix_ms":1795876201000}"#,
+        ))
+        .expect("tick on 5,000-row live handle");
+    assert_eq!(tick.dirty_slices_json, r#"["shell"]"#);
+
+    {
+        let deltas = recorded.lock();
+        assert_eq!(deltas.len(), 1);
+        let &(rev, byte_len, has_fleet) = deltas.first().expect("one observer delta");
+        assert_eq!(rev, tick.revision);
+        assert!(
+            byte_len < 4_096,
+            "observer incremental delta must stay < 4 KiB (got {byte_len} B)"
+        );
+        assert!(
+            !has_fleet,
+            "observer delta must not serialize 5,000-row fleet"
+        );
+    }
+
+    assert!(live_5k.unsubscribe_revisions(sub_id));
+}

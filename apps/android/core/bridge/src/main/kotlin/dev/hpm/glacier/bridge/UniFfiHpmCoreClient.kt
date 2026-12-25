@@ -247,7 +247,11 @@ class UniFfiHpmCoreClient(
 
     private fun applyDispatchDeltaLocked(out: NativeDispatchOutput): ViewModelSnapshot {
         val prev = cachedSnapshot ?: return loadFullSnapshotLocked()
-        if (out.revision == prev.revision && out.dirtyMask == 0) {
+        // Reuse `prev` immediately whenever the cache is already at `out.revision` — covering
+        // both no-op dispatches (`dirtyMask == 0`) AND state-changing dispatches (`dirtyMask != 0`)
+        // where a synchronous `observeRevisions()` callback already applied the incremental delta
+        // before `bridge.dispatchJson()` returned.
+        if (out.revision == prev.revision) {
             return applyWalletOverrideLocked(prev)
         }
         if (out.revision == prev.revision + 1L) {
