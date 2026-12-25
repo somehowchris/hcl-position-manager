@@ -49,6 +49,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -67,6 +68,8 @@ import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import dev.hpm.glacier.bridge.AppCommand
 import dev.hpm.glacier.bridge.AppEffect
 import dev.hpm.glacier.bridge.AppRoute
@@ -148,11 +151,44 @@ private enum class PrimaryDestination(
     }
 }
 
+@Immutable
+private data class ShellChromeState(
+    val activeRoute: AppRoute,
+    val onboardingStage: OnboardingStage,
+    val operatingMode: OperatingMode,
+    val watchOnlyAddress: String?,
+    val connectivity: ConnectivityState,
+    val privacyMode: PrivacyMode,
+    val localeTag: String,
+    val statusBanner: String?,
+    val pinnedChainLabel: String,
+    val pinnedBlockNumber: Long,
+) {
+    companion object {
+        fun from(shell: ShellSlice): ShellChromeState = ShellChromeState(
+            activeRoute = shell.activeRoute,
+            onboardingStage = shell.onboardingStage,
+            operatingMode = shell.operatingMode,
+            watchOnlyAddress = shell.watchOnlyAddress,
+            connectivity = shell.connectivity,
+            privacyMode = shell.privacyMode,
+            localeTag = shell.localeTag,
+            statusBanner = shell.statusBanner,
+            pinnedChainLabel = shell.snapshotPin.chainLabel,
+            pinnedBlockNumber = shell.snapshotPin.blockNumber,
+        )
+    }
+}
+
 /**
  * Adaptive Material 3 Expressive shell supporting phone (`NavigationBar`), foldable/tablet
  * (`NavigationRail`), and expanded tablet (`PermanentNavigationDrawer`) (`SPEC-16 §5.2.5`).
  *
  * - Real navigation back stack for predictive back (`BackHandler`).
+ * - Tick-free root chrome subscription (`ShellChromeState` excludes 1 Hz `nowUnixMs` and
+ *   `snapshotPin.ageSeconds`); high-frequency clocks are scoped to leaf composables
+ *   ([LiveSnapshotPinPill], modal sheet hosts, and active route bodies), and `review`/`fleet`
+ *   are never double-collected at the root.
  * - Clear `OperatingMode.DEMO_LOCKED` banner (`"Read-Only Demo — Signing Locked"`) and fail-closed
  *   journal error banner (`P0-01`, `P0-05`).
  * - Incident-bound Sentinel (`PrepareSentinelExit`) & Saga (`PrepareSagaWave1Review`) Review Desk
@@ -171,11 +207,20 @@ fun GlacierAppShell(
 ) {
     val colors = LocalGlacierColors.current
     val type = LocalGlacierType.current
-    val context = LocalContext.current
-    val shell by repository.shell.collectAsStateWithLifecycle()
-    val review by repository.review.collectAsStateWithLifecycle()
-    val fleet by repository.fleet.collectAsStateWithLifecycle()
-    val handoff by repository.handoff.collectAsStateWithLifecycle()
+
+    // Tick-free chrome projection: 1 Hz AppCommand.Tick updates nowUnixMs/ageSeconds without
+    // recomposing the root shell, navigation chrome, or inactive screens.
+    val initialChrome = remember(repository) { ShellChromeState.from(repository.shell.value) }
+    val shellChromeFlow = remember(repository) {
+        repository.shell.map(ShellChromeState::from).distinctUntilChanged()
+    }
+    val shellChrome by shellChromeFlow.collectAsStateWithLifecycle(initialValue = initialChrome)
+
+    val initialReviewHasHazard = remember(repository) { repository.review.value.hazard != null }
+    val reviewHasHazardFlow = remember(repository) {
+        repository.review.map { it.hazard != null }.distinctUntilChanged()
+    }
+    val reviewHasHazard by reviewHasHazardFlow.collectAsStateWithLifecycle(initialValue = initialReviewHasHazard)
     val journalError by repository.journalError.collectAsStateWithLifecycle()
 
     var showSearchSheet by rememberSaveable { mutableStateOf(false) }
@@ -184,7 +229,7 @@ fun GlacierAppShell(
     val snackbarHostState = remember { SnackbarHostState() }
 
     fun navigateTo(route: AppRoute) {
-        val current = shell.activeRoute
+        val current = repository.shell.value.activeRoute
         if (current != route) {
             if (backStack.lastOrNull() != current) {
                 backStack.add(current)
@@ -211,15 +256,15 @@ fun GlacierAppShell(
         }
     }
 
-    val showOnboarding = shell.onboardingStage == OnboardingStage.WELCOME ||
-        shell.onboardingStage == OnboardingStage.WATCH_ONLY_ADDRESS ||
-        shell.onboardingStage == OnboardingStage.DISCOVERING_LOCAL_NODE
+    val showOnboarding = shellChrome.onboardingStage == OnboardingStage.WELCOME ||
+        shellChrome.onboardingStage == OnboardingStage.WATCH_ONLY_ADDRESS ||
+        shellChrome.onboardingStage == OnboardingStage.DISCOVERING_LOCAL_NODE
 
     if (showOnboarding) {
         Box(modifier = Modifier.fillMaxSize().semantics { testTagsAsResourceId = true }) {
             OnboardingScreen(
-                stage = shell.onboardingStage,
-                statusBanner = shell.statusBanner,
+                stage = shellChrome.onboardingStage,
+                statusBanner = shellChrome.statusBanner,
                 onConnectLiveBackend = { url ->
                     repository.dispatch(AppCommand.ConnectLiveBackend(url))
                 },
@@ -236,30 +281,9 @@ fun GlacierAppShell(
             )
         }
         if (showHpmLinkSheet) {
-            HpmLinkSheet(
-                sessions = shell.hpmLinkSessions,
-                nowUnixMs = shell.nowUnixMs,
-                onDeriveVisualSas = repository::deriveHpmLinkSas,
-                onPairFromQr = { peerName, platform, host, port, sas6, qrJson, responderPkHex ->
-                    repository.dispatch(
-                        AppCommand.RegisterHpmLinkPeer(
-                            peerName = peerName,
-                            platform = platform,
-                            host = host,
-                            port = port,
-                            sasCode6 = sas6,
-                            qrJson = qrJson,
-                            responderPkHex = responderPkHex,
-                        ),
-                    )
-                },
-                onConfirmSas = { id ->
-                    repository.dispatch(AppCommand.ConfirmHpmLinkSas(id))
-                    repository.dispatch(AppCommand.SetOnboardingStage(OnboardingStage.PAIRED_READY))
-                },
-                onRevokeSession = { id, code ->
-                    repository.dispatch(AppCommand.RejectHpmLinkTamper(id, code))
-                },
+            HpmLinkSheetHost(
+                repository = repository,
+                markPairedOnConfirm = true,
                 onDismiss = { showHpmLinkSheet = false },
             )
         }
@@ -278,17 +302,19 @@ fun GlacierAppShell(
         }
     }
 
-    val isPrivacyRedacted = shell.privacyMode == PrivacyMode.REDACTED
-    val isOffline = shell.connectivity == ConnectivityState.OFFLINE_503
-    val activeDest = PrimaryDestination.forRoute(shell.activeRoute)
-    val usesDarkHeroTopBar = (shell.activeRoute == AppRoute.REVIEW && review.hazard == null) ||
-        shell.activeRoute == AppRoute.FLEET
+    val isPrivacyRedacted = shellChrome.privacyMode == PrivacyMode.REDACTED
+    val isOffline = shellChrome.connectivity == ConnectivityState.OFFLINE_503
+    val activeDest = PrimaryDestination.forRoute(shellChrome.activeRoute)
+    val usesDarkHeroTopBar = (shellChrome.activeRoute == AppRoute.REVIEW && !reviewHasHazard) ||
+        shellChrome.activeRoute == AppRoute.FLEET
     val topBarBg = if (usesDarkHeroTopBar) colors.glacierField else colors.chromeBarContainer
     val topBarFg = if (usesDarkHeroTopBar) colors.onGlacierField else colors.ink
-    val pinnedBlockDisplay = GlacierAmountFormatter.formatBlockNumber(
-        shell.snapshotPin.blockNumber,
-        shell.localeTag,
-    )
+    val pinnedBlockDisplay = remember(shellChrome.pinnedBlockNumber, shellChrome.localeTag) {
+        GlacierAmountFormatter.formatBlockNumber(
+            shellChrome.pinnedBlockNumber,
+            shellChrome.localeTag,
+        )
+    }
 
     val topBar: @Composable () -> Unit = {
         val barBody: @Composable () -> Unit = {
@@ -313,14 +339,10 @@ fun GlacierAppShell(
                         }
                     },
                     actions = {
-                        SnapshotPinPill(
-                            chainLabel = shell.snapshotPin.chainLabel,
-                            blockNumberDisplay = pinnedBlockDisplay,
-                            ageSeconds = shell.snapshotPin.ageSeconds,
+                        LiveSnapshotPinPill(
+                            repository = repository,
                             isOffline = isOffline,
-                            isRefreshing = shell.snapshotPin.isRefreshing,
                             onDarkField = usesDarkHeroTopBar,
-                            onClick = { repository.dispatch(AppCommand.RefreshSnapshot) },
                         )
                         IconButton(
                             onClick = { repository.dispatch(AppCommand.TogglePrivacy) },
@@ -356,7 +378,7 @@ fun GlacierAppShell(
                 if (activeDest.routes.size > 1) {
                     SubRouteUnderlineBar(
                         routes = activeDest.routes,
-                        activeRoute = shell.activeRoute,
+                        activeRoute = shellChrome.activeRoute,
                         onDarkField = usesDarkHeroTopBar,
                         onSelect = ::navigateTo,
                     )
@@ -380,7 +402,7 @@ fun GlacierAppShell(
                 .background(colors.canvas),
         ) {
             // Operating-mode / safety banners (P0-01 Read-Only Demo, P0-05 Journal error)
-            if (shell.operatingMode == OperatingMode.DEMO_LOCKED) {
+            if (shellChrome.operatingMode == OperatingMode.DEMO_LOCKED) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -408,7 +430,7 @@ fun GlacierAppShell(
                         Text("Exit Demo", style = type.axisTick, color = colors.saffronInk)
                     }
                 }
-            } else if (shell.operatingMode == OperatingMode.WATCH_ONLY) {
+            } else if (shellChrome.operatingMode == OperatingMode.WATCH_ONLY) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -419,7 +441,7 @@ fun GlacierAppShell(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Watch-Only (${shell.watchOnlyAddress?.take(10) ?: "address"}\u2026) \u2014 Signing Disabled",
+                        text = "Watch-Only (${shellChrome.watchOnlyAddress?.take(10) ?: "address"}\u2026) \u2014 Signing Disabled",
                         style = type.axisTick,
                         color = colors.signalInk,
                         modifier = Modifier.weight(1f),
@@ -452,7 +474,7 @@ fun GlacierAppShell(
                 }
             }
 
-            shell.statusBanner?.takeIf { it.isNotBlank() }?.let { notice ->
+            shellChrome.statusBanner?.takeIf { it.isNotBlank() }?.let { notice ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -474,16 +496,16 @@ fun GlacierAppShell(
             }
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                when (shell.activeRoute) {
+                when (shellChrome.activeRoute) {
                     AppRoute.REVIEW -> {
                         val reviewSlice by repository.review.collectAsStateWithLifecycle()
                         ReviewScreen(
                             slice = reviewSlice,
-                            operatingMode = shell.operatingMode,
+                            operatingMode = shellChrome.operatingMode,
                             pinnedBlockDisplay = pinnedBlockDisplay,
-                            pinnedChainLabel = shell.snapshotPin.chainLabel,
+                            pinnedChainLabel = shellChrome.pinnedChainLabel,
                             privacyRedacted = isPrivacyRedacted,
-                            localeTag = shell.localeTag,
+                            localeTag = shellChrome.localeTag,
                             logExitGapPositionBps = repository::logExitGapPositionBps,
                             onOpenSigningHandoff = { signingViewModel.openSheet() },
                             onToggleHazardPreview = { repository.dispatch(AppCommand.ToggleHazardPreview) },
@@ -517,7 +539,7 @@ fun GlacierAppShell(
                         FleetScreen(
                             slice = fleetSlice,
                             privacyRedacted = isPrivacyRedacted,
-                            localeTag = shell.localeTag,
+                            localeTag = shellChrome.localeTag,
                             logExitGapPositionBps = repository::logExitGapPositionBps,
                             onFilterChange = { q, chain, sort ->
                                 repository.dispatch(AppCommand.UpdateFleetFilter(q, chain, sort))
@@ -534,7 +556,7 @@ fun GlacierAppShell(
                         HistoryScreen(
                             slice = historySlice,
                             privacyRedacted = isPrivacyRedacted,
-                            localeTag = shell.localeTag,
+                            localeTag = shellChrome.localeTag,
                             onSelectPoint = { repository.dispatch(AppCommand.SelectHistoryPoint(it)) },
                             onQueryAddress = { repository.dispatch(AppCommand.QueryHistoryAddress(it)) },
                         )
@@ -553,17 +575,21 @@ fun GlacierAppShell(
                     }
                     AppRoute.SENTINEL -> {
                         val sentinelSlice by repository.sentinel.collectAsStateWithLifecycle()
+                        val nowUnixMsFlow = remember(repository) {
+                            repository.shell.map { it.nowUnixMs }.distinctUntilChanged()
+                        }
+                        val nowUnixMs by nowUnixMsFlow.collectAsStateWithLifecycle(initialValue = repository.shell.value.nowUnixMs)
                         val hbStatus = repository.evaluatePipelineHeartbeat(
                             sentinelSlice.pipelineHeartbeat,
-                            shell.nowUnixMs,
+                            nowUnixMs,
                         )
                         SentinelShieldScreen(
                             slice = sentinelSlice,
-                            operatingMode = shell.operatingMode,
-                            nowUnixMs = shell.nowUnixMs,
+                            operatingMode = shellChrome.operatingMode,
+                            nowUnixMs = nowUnixMs,
                             heartbeatStatus = hbStatus,
                             privacyRedacted = isPrivacyRedacted,
-                            localeTag = shell.localeTag,
+                            localeTag = shellChrome.localeTag,
                             notificationsPermissionGranted = notificationsPermissionGranted,
                             onRequestNotificationPermission = onRequestNotificationPermission,
                             onAcknowledge = { repository.dispatch(AppCommand.AcknowledgeSentinelAlert(it)) },
@@ -576,7 +602,7 @@ fun GlacierAppShell(
                                 repository.dispatch(AppCommand.ToggleWakeOnHandledGuardian)
                             },
                             onCheckHeartbeat = { silenceSecs ->
-                                if (shell.operatingMode == OperatingMode.DEMO_LOCKED) {
+                                if (shellChrome.operatingMode == OperatingMode.DEMO_LOCKED) {
                                     repository.dispatch(AppCommand.SimulateHeartbeatSilence(silenceSecs))
                                 } else {
                                     repository.dispatch(AppCommand.RefreshSnapshot)
@@ -589,10 +615,14 @@ fun GlacierAppShell(
                     }
                     AppRoute.SAGAS -> {
                         val sagaSlice by repository.sagas.collectAsStateWithLifecycle()
+                        val nowUnixMsFlow = remember(repository) {
+                            repository.shell.map { it.nowUnixMs }.distinctUntilChanged()
+                        }
+                        val nowUnixMs by nowUnixMsFlow.collectAsStateWithLifecycle(initialValue = repository.shell.value.nowUnixMs)
                         SagaTrackerScreen(
                             slice = sagaSlice,
-                            operatingMode = shell.operatingMode,
-                            nowUnixMs = shell.nowUnixMs,
+                            operatingMode = shellChrome.operatingMode,
+                            nowUnixMs = nowUnixMs,
                             privacyRedacted = isPrivacyRedacted,
                             classifyHorizon = repository::classifySagaHorizon,
                             onAdvanceDemo = { repository.dispatch(AppCommand.AdvanceSagaDemo(it)) },
@@ -813,10 +843,8 @@ fun GlacierAppShell(
     }
 
     if (showSearchSheet) {
-        SearchAndSettingsSheet(
-            shell = shell,
-            positions = fleet.rows,
-            backendKind = repository.backendKind,
+        SearchAndSettingsSheetHost(
+            repository = repository,
             onNavigateRoute = { route ->
                 showSearchSheet = false
                 navigateTo(route)
@@ -829,51 +857,152 @@ fun GlacierAppShell(
                 showSearchSheet = false
                 repository.dispatch(AppCommand.SetOnboardingStage(OnboardingStage.WELCOME))
             },
-            onCommand = repository::dispatch,
             onDismiss = { showSearchSheet = false },
         )
     }
 
     if (isSigningSheetOpen) {
-        SigningHandoffSheet(
-            review = review,
-            handoff = handoff,
-            nowUnixMs = shell.nowUnixMs,
+        SigningHandoffSheetHost(
+            repository = repository,
+            signingViewModel = signingViewModel,
             privacyRedacted = isPrivacyRedacted,
-            onSelectWallet = { wallet, transport -> signingViewModel.selectWallet(wallet, transport) },
-            onUpdateDigestInput = { typed -> repository.dispatch(AppCommand.UpdateDigestInput(typed)) },
-            onInitiateHandoff = { wallet, transport -> signingViewModel.initiateHandoff(wallet, transport) },
-            onRequestReconciliation = { id -> signingViewModel.requestReconciliation(id) },
-            onReplaceAtSameNonce = { id -> signingViewModel.replaceAtSameNonce(id) },
-            onShareCoSignerBrief = { brief -> signingViewModel.shareCoSignerBrief(context, brief) },
-            onClearIntent = { signingViewModel.clearActiveIntent() },
             onDismiss = { signingViewModel.closeSheet() },
         )
     }
 
     if (showHpmLinkSheet) {
-        HpmLinkSheet(
-            sessions = shell.hpmLinkSessions,
-            nowUnixMs = shell.nowUnixMs,
-            onDeriveVisualSas = repository::deriveHpmLinkSas,
-            onPairFromQr = { peerName, platform, host, port, sas6, qrJson, responderPkHex ->
-                repository.dispatch(
-                    AppCommand.RegisterHpmLinkPeer(
-                        peerName = peerName,
-                        platform = platform,
-                        host = host,
-                        port = port,
-                        sasCode6 = sas6,
-                        qrJson = qrJson,
-                        responderPkHex = responderPkHex,
-                    ),
-                )
-            },
-            onConfirmSas = { id -> repository.dispatch(AppCommand.ConfirmHpmLinkSas(id)) },
-            onRevokeSession = { id, code -> repository.dispatch(AppCommand.RejectHpmLinkTamper(id, code)) },
+        HpmLinkSheetHost(
+            repository = repository,
+            markPairedOnConfirm = false,
             onDismiss = { showHpmLinkSheet = false },
         )
     }
+}
+
+/**
+ * Leaf TopAppBar block-pin subscriber: isolates 1 Hz `snapshotPin.ageSeconds` ticks so the
+ * surrounding [GlacierAppShell], `Scaffold`, and active screen never recompose on clock ticks.
+ */
+@Composable
+private fun LiveSnapshotPinPill(
+    repository: HpmCoreRepository,
+    isOffline: Boolean,
+    onDarkField: Boolean,
+) {
+    val initial = remember(repository) {
+        val s = repository.shell.value
+        s.snapshotPin to s.localeTag
+    }
+    val pinFlow = remember(repository) {
+        repository.shell.map { it.snapshotPin to it.localeTag }.distinctUntilChanged()
+    }
+    val (pin, localeTag) = pinFlow.collectAsStateWithLifecycle(initialValue = initial).value
+    val pinnedBlockDisplay = remember(pin.blockNumber, localeTag) {
+        GlacierAmountFormatter.formatBlockNumber(pin.blockNumber, localeTag)
+    }
+    SnapshotPinPill(
+        chainLabel = pin.chainLabel,
+        blockNumberDisplay = pinnedBlockDisplay,
+        ageSeconds = pin.ageSeconds,
+        isOffline = isOffline,
+        isRefreshing = pin.isRefreshing,
+        onDarkField = onDarkField,
+        onClick = { repository.dispatch(AppCommand.RefreshSnapshot) },
+    )
+}
+
+@Composable
+private fun SearchAndSettingsSheetHost(
+    repository: HpmCoreRepository,
+    onNavigateRoute: (AppRoute) -> Unit,
+    onOpenHpmLink: () -> Unit,
+    onOpenOnboarding: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val shell by repository.shell.collectAsStateWithLifecycle()
+    val fleet by repository.fleet.collectAsStateWithLifecycle()
+    SearchAndSettingsSheet(
+        shell = shell,
+        positions = fleet.rows,
+        backendKind = repository.backendKind,
+        onNavigateRoute = onNavigateRoute,
+        onOpenHpmLink = onOpenHpmLink,
+        onOpenOnboarding = onOpenOnboarding,
+        onCommand = repository::dispatch,
+        onDismiss = onDismiss,
+    )
+}
+
+@Composable
+private fun SigningHandoffSheetHost(
+    repository: HpmCoreRepository,
+    signingViewModel: SigningHandoffViewModel,
+    privacyRedacted: Boolean,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val review by repository.review.collectAsStateWithLifecycle()
+    val handoff by repository.handoff.collectAsStateWithLifecycle()
+    val nowUnixMsFlow = remember(repository) {
+        repository.shell.map { it.nowUnixMs }.distinctUntilChanged()
+    }
+    val nowUnixMs by nowUnixMsFlow.collectAsStateWithLifecycle(initialValue = repository.shell.value.nowUnixMs)
+    SigningHandoffSheet(
+        review = review,
+        handoff = handoff,
+        nowUnixMs = nowUnixMs,
+        privacyRedacted = privacyRedacted,
+        onSelectWallet = { wallet, transport -> signingViewModel.selectWallet(wallet, transport) },
+        onUpdateDigestInput = { typed -> repository.dispatch(AppCommand.UpdateDigestInput(typed)) },
+        onInitiateHandoff = { wallet, transport -> signingViewModel.initiateHandoff(wallet, transport) },
+        onRequestReconciliation = { id -> signingViewModel.requestReconciliation(id) },
+        onReplaceAtSameNonce = { id -> signingViewModel.replaceAtSameNonce(id) },
+        onShareCoSignerBrief = { brief -> signingViewModel.shareCoSignerBrief(context, brief) },
+        onClearIntent = { signingViewModel.clearActiveIntent() },
+        onDismiss = onDismiss,
+    )
+}
+
+@Composable
+private fun HpmLinkSheetHost(
+    repository: HpmCoreRepository,
+    markPairedOnConfirm: Boolean,
+    onDismiss: () -> Unit,
+) {
+    val sessionsFlow = remember(repository) {
+        repository.shell.map { it.hpmLinkSessions }.distinctUntilChanged()
+    }
+    val sessions by sessionsFlow.collectAsStateWithLifecycle(initialValue = repository.shell.value.hpmLinkSessions)
+    val nowUnixMsFlow = remember(repository) {
+        repository.shell.map { it.nowUnixMs }.distinctUntilChanged()
+    }
+    val nowUnixMs by nowUnixMsFlow.collectAsStateWithLifecycle(initialValue = repository.shell.value.nowUnixMs)
+    HpmLinkSheet(
+        sessions = sessions,
+        nowUnixMs = nowUnixMs,
+        onDeriveVisualSas = repository::deriveHpmLinkSas,
+        onPairFromQr = { peerName, platform, host, port, sas6, qrJson, responderPkHex ->
+            repository.dispatch(
+                AppCommand.RegisterHpmLinkPeer(
+                    peerName = peerName,
+                    platform = platform,
+                    host = host,
+                    port = port,
+                    sasCode6 = sas6,
+                    qrJson = qrJson,
+                    responderPkHex = responderPkHex,
+                ),
+            )
+        },
+        onConfirmSas = { id ->
+            repository.dispatch(AppCommand.ConfirmHpmLinkSas(id))
+            if (markPairedOnConfirm) {
+                repository.dispatch(AppCommand.SetOnboardingStage(OnboardingStage.PAIRED_READY))
+            }
+        },
+        onRevokeSession = { id, code -> repository.dispatch(AppCommand.RejectHpmLinkTamper(id, code)) },
+        onDismiss = onDismiss,
+    )
 }
 
 /**

@@ -76,6 +76,37 @@ fun HistoryScreen(
     } else {
         0f
     }
+    // Hoist PathEffect and chart value bounds out of DrawScope (zero DrawScope allocations).
+    val markDashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f) }
+    val chartStats = remember(slice.points) {
+        var hasPriced = false
+        var minVal = Double.POSITIVE_INFINITY
+        var maxVal = Double.NEGATIVE_INFINITY
+        var maxGap = 60
+        for (pt in slice.points) {
+            pt.markMinor?.let { m ->
+                val d = m.toDouble()
+                if (d < minVal) minVal = d
+                if (d > maxVal) maxVal = d
+                hasPriced = true
+            }
+            pt.realizableMinor?.let { r ->
+                val d = r.toDouble()
+                if (d < minVal) minVal = d
+                if (d > maxVal) maxVal = d
+                hasPriced = true
+            }
+            pt.exitGapBps?.let { g ->
+                if (g > maxGap) maxGap = g
+            }
+        }
+        HistoryChartStats(
+            hasPriced = hasPriced,
+            minVal = if (hasPriced) minVal else 0.0,
+            maxVal = if (hasPriced) maxVal.coerceAtLeast(minVal + 1.0) else 1.0,
+            maxGap = maxGap,
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -238,16 +269,14 @@ fun HistoryScreen(
                     .border(colors.controlBorderWidthDp.dp, colors.lineHair, RoundedCornerShape(8.dp))
                     .glacierTestTag("hpm.history.equity-chart", "Equity curve with ${slice.unpricedCount} unpriced gap breaks"),
             ) {
+                if (!chartStats.hasPriced) return@Canvas
                 val padX = 16.dp.toPx()
                 val padY = 18.dp.toPx()
                 val w = (size.width - padX * 2f).coerceAtLeast(1f)
                 val h = (size.height - padY * 2f).coerceAtLeast(1f)
-                val pricedValues = slice.points.flatMap { listOfNotNull(it.markMinor, it.realizableMinor) }
-                if (pricedValues.isEmpty()) return@Canvas
-                val minVal = pricedValues.min().toDouble()
-                val maxVal = pricedValues.max().toDouble().coerceAtLeast(minVal + 1.0)
+                val minVal = chartStats.minVal
+                val maxVal = chartStats.maxVal
                 val stepX = if (slice.points.size > 1) w / (slice.points.size - 1) else w
-                val dashEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
 
                 fun yFor(minor: Long): Float {
                     val norm = ((minor.toDouble() - minVal) / (maxVal - minVal)).toFloat().coerceIn(0f, 1f)
@@ -268,7 +297,7 @@ fun HistoryScreen(
                             start = Offset(x0, yFor(aMark)),
                             end = Offset(x1, yFor(bMark)),
                             strokeWidth = 1.5.dp.toPx(),
-                            pathEffect = dashEffect,
+                            pathEffect = markDashEffect,
                         )
                     }
                     val aReal = a.realizableMinor
@@ -324,7 +353,7 @@ fun HistoryScreen(
                 val w = (size.width - padX * 2f).coerceAtLeast(1f)
                 val stepX = if (slice.points.size > 1) w / (slice.points.size - 1) else w
                 val barW = 12.dp.toPx()
-                val maxGap = (slice.points.mapNotNull { it.exitGapBps }.maxOrNull() ?: 60).coerceAtLeast(60)
+                val maxGap = chartStats.maxGap
                 slice.points.forEachIndexed { idx, pt ->
                     val cx = padX + idx * stepX
                     val gap = pt.exitGapBps
@@ -425,3 +454,10 @@ fun HistoryScreen(
         }
     }
 }
+
+private data class HistoryChartStats(
+    val hasPriced: Boolean,
+    val minVal: Double,
+    val maxVal: Double,
+    val maxGap: Int,
+)
