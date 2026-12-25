@@ -23,14 +23,10 @@ use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use hpm_app_core::{DemoScenario, OperatingMode, PanelVisibility, Route, VerdictKind};
-use hpm_desktop_theme::{
-    GEIST_MONO_REGULAR_BYTES, GEIST_SANS_MEDIUM_BYTES, GEIST_SANS_REGULAR_BYTES,
-    INSTRUMENT_SERIF_REGULAR_BYTES,
-};
 use hpm_desktop_ui::{font_sans, to_iced_theme};
 use iced::{Size, Subscription, Task, keyboard, time, window};
 
-use crate::headless::{SnapshotOptions, run_headless_snapshots};
+use crate::headless::{SnapshotOptions, ensure_bundled_fonts_loaded, run_headless_snapshots};
 use crate::store::{DesktopMessage, HpmDesktopApp};
 
 /// CLI route selector for `--route`.
@@ -195,6 +191,8 @@ fn main() -> ExitCode {
     let win_w = f32::from(u16::try_from(cli.width.clamp(800, 3840)).unwrap_or(1440));
     let win_h = f32::from(u16::try_from(cli.height.clamp(600, 2160)).unwrap_or(900));
 
+    ensure_bundled_fonts_loaded();
+
     let res = iced::application(
         move || {
             let mut app = HpmDesktopApp::from_env(api_url.clone(), force_demo, true);
@@ -219,10 +217,6 @@ fn main() -> ExitCode {
     .theme(|app: &HpmDesktopApp| to_iced_theme(&app.desktop_theme()))
     .subscription(app_subscription)
     .default_font(font_sans())
-    .font(INSTRUMENT_SERIF_REGULAR_BYTES)
-    .font(GEIST_SANS_REGULAR_BYTES)
-    .font(GEIST_SANS_MEDIUM_BYTES)
-    .font(GEIST_MONO_REGULAR_BYTES)
     .window(window::Settings {
         size: Size::new(win_w, win_h),
         min_size: Some(Size::new(960.0, 620.0)),
@@ -1313,5 +1307,365 @@ mod tests {
         assert_eq!(app.digest_confirm_input, "BC8299");
         assert!(app.digest_confirm_input.eq_ignore_ascii_case("bc8299"));
         assert!(app.digest_input_warning.is_some());
+    }
+
+    fn test_formatted_amount(raw: &str, display: &str) -> hpm_app_core::FormattedAmount {
+        hpm_app_core::FormattedAmount {
+            raw_signed: raw.to_owned(),
+            display: display.to_owned(),
+            unit: "USDC".to_owned(),
+            decimals: 6,
+            locale: Locale::EnUs,
+            privacy: PrivacyMode::Visible,
+        }
+    }
+
+    fn make_synthetic_strata(count: usize) -> Vec<hpm_app_core::StrataNodeView> {
+        let mut nodes = Vec::with_capacity(count);
+        for i in 0..count {
+            let depth = u8::try_from(i % 4).unwrap_or(0);
+            let group = i / 4;
+            let parent_id = (depth > 0).then(|| format!("st_{}", i - 1));
+            let expanded = match depth {
+                0 | 2 => true,
+                1 => group % 3 != 0,
+                _ => false,
+            };
+            nodes.push(hpm_app_core::StrataNodeView {
+                id: format!("st_{i}"),
+                parent_id,
+                depth,
+                label: format!("Layer {i}"),
+                protocol: "aave-v3".to_owned(),
+                chain: "base".to_owned(),
+                layer_kind: "vault".to_owned(),
+                share_bps: 10_000,
+                is_look_through_only: depth > 0,
+                firn_mark: test_formatted_amount("1000000000", "1,000.00 USDC"),
+                ice_realizable: test_formatted_amount("995000000", "995.00 USDC"),
+                exit_gap_bps: 50,
+                earned_yield_bps: 350,
+                incentive_bps: 40,
+                expanded,
+            });
+        }
+        nodes
+    }
+
+    #[test]
+    fn windowed_a11y_preserves_out_of_window_focus_and_gates_clean_syncs() {
+        use crate::store::{A11Y_FULL_EMISSION_LIMIT, DEFAULT_A11Y_WINDOW_ROWS};
+        use hpm_app_core::RailNodeView;
+
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        send(&mut app, DesktopMessage::Navigate(Route::Strata));
+
+        // 1. Small tree (<= 64 visible nodes) emits EVERY node verbatim.
+        app.snapshot.strata.nodes = make_synthetic_strata(40);
+        app.snapshot.strata.selected_node_id = Some("st_0".to_owned());
+        app.sync_live_accesskit();
+        let expected_small = crate::store::visible_strata_nodes(&app.snapshot.strata.nodes).len();
+        assert!(expected_small <= A11Y_FULL_EMISSION_LIMIT);
+        let (small_tree, _) = app.build_a11y_snapshot("small", 1280.0, 800.0);
+        let small_rows = small_tree
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.identifier
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("hpm.strata.row."))
+            })
+            .count();
+        assert_eq!(small_rows, expected_small);
+
+        // 2. Dirtiness gate: redundant sync_live_accesskit with unchanged state is a no-op!
+        let rev_before = app.accesskit_bridge.revision();
+        app.sync_live_accesskit();
+        assert_eq!(
+            app.accesskit_bridge.revision(),
+            rev_before,
+            "clean sync_live_accesskit must skip rebuild"
+        );
+
+        // Mutating chrome state (view_menu_open) immediately triggers a live sync.
+        send(&mut app, DesktopMessage::ToggleViewMenu);
+        assert_eq!(app.accesskit_bridge.revision(), rev_before + 1);
+        send(&mut app, DesktopMessage::ToggleViewMenu);
+        assert_eq!(app.accesskit_bridge.revision(), rev_before + 2);
+
+        // 3. Large Strata tree (> 64 visible nodes) windows to 40 rows AND retains focused node
+        //    even when scrolled well beyond the viewport window (both before and after).
+        app.snapshot.strata.nodes = make_synthetic_strata(600);
+        let vis_ids: Vec<String> = crate::store::visible_strata_nodes(&app.snapshot.strata.nodes)
+            .into_iter()
+            .map(|n| n.id.clone())
+            .collect();
+        assert!(vis_ids.len() > A11Y_FULL_EMISSION_LIMIT);
+
+        // Focused node AFTER window (offset=100..140, focused=last visible)
+        app.strata_a11y_window_start = 100;
+        let far_after = vis_ids.last().cloned().expect("last visible node");
+        app.snapshot.strata.selected_node_id = Some(far_after.clone());
+        app.sync_live_accesskit();
+        let (after_tree, _) = app.build_a11y_snapshot("after", 1280.0, 800.0);
+        let after_rows: Vec<&str> = after_tree
+            .nodes
+            .iter()
+            .filter_map(|n| n.identifier.as_deref())
+            .filter(|id| id.starts_with("hpm.strata.row."))
+            .collect();
+        assert_eq!(after_rows.len(), DEFAULT_A11Y_WINDOW_ROWS + 1);
+        let far_after_author = format!("hpm.strata.row.{far_after}");
+        assert!(after_rows.contains(&far_after_author.as_str()));
+        assert_eq!(
+            app.accesskit_bridge.focused_author_id(),
+            Some(far_after_author.as_str())
+        );
+
+        // Focused node BEFORE window (offset=100..140, focused=index 0)
+        let far_before = vis_ids.first().cloned().expect("first visible node");
+        app.snapshot.strata.selected_node_id = Some(far_before.clone());
+        app.sync_live_accesskit();
+        let far_before_author = format!("hpm.strata.row.{far_before}");
+        assert_eq!(
+            app.accesskit_bridge.focused_author_id(),
+            Some(far_before_author.as_str())
+        );
+
+        // Focused node INSIDE window emits strictly DEFAULT_A11Y_WINDOW_ROWS (40)
+        let in_win = vis_ids.get(110).cloned().expect("in-window node");
+        app.snapshot.strata.selected_node_id = Some(in_win);
+        let (in_tree, _) = app.build_a11y_snapshot("inwin", 1280.0, 800.0);
+        let in_rows = in_tree
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.identifier
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("hpm.strata.row."))
+            })
+            .count();
+        assert_eq!(in_rows, DEFAULT_A11Y_WINDOW_ROWS);
+
+        // 4. Large RailMap (> 64 nodes) windows to 40 + focused node with exact Step numbering.
+        send(&mut app, DesktopMessage::Navigate(Route::RailMap));
+        app.snapshot.rail_map.nodes = (0..300_usize)
+            .map(|i| RailNodeView {
+                id: format!("step_{i}"),
+                label: format!("Leg {i}"),
+                chain: "base".to_owned(),
+                wave: u16::try_from(i / 4).unwrap_or(0),
+                kind: "swap".to_owned(),
+                protocol: "uniswap-v4".to_owned(),
+                bundle_id: None,
+                status: "ready".to_owned(),
+                abi_summary: "swap()".to_owned(),
+                is_async_boundary: i % 10 == 0,
+                tone: StatusTone::Lagoon,
+            })
+            .collect();
+        app.rail_a11y_window_start = 20;
+        app.snapshot.rail_map.selected_node_id = Some("step_250".to_owned());
+        app.sync_live_accesskit();
+        let (rm_tree, _) = app.build_a11y_snapshot("rm", 1280.0, 800.0);
+        let rm_nodes: Vec<_> = rm_tree
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.identifier
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("hpm.railmap.node."))
+            })
+            .collect();
+        assert_eq!(rm_nodes.len(), DEFAULT_A11Y_WINDOW_ROWS + 1);
+        let focused_step = rm_nodes
+            .iter()
+            .find(|n| n.identifier.as_deref() == Some("hpm.railmap.node.step_250"))
+            .expect("focused railmap step preserved");
+        assert!(focused_step.state.focused);
+        assert!(focused_step.label.starts_with("Step 251:"));
+        assert_eq!(
+            app.accesskit_bridge.focused_author_id(),
+            Some("hpm.railmap.node.step_250")
+        );
+    }
+
+    #[test]
+    fn bundled_only_font_db_loads_all_four_glacier_voices_without_os_scan() {
+        use iced::advanced::graphics::text::cosmic_text::fontdb::{Family, Query, Weight};
+
+        let fs = hpm_desktop_ui::build_bundled_font_system();
+        assert_eq!(
+            fs.db().len(),
+            4,
+            "bundled-only font DB must contain strictly the 4 embedded TTF faces"
+        );
+        for (family, weight) in [
+            (hpm_desktop_theme::FONT_FAMILY_SANS, Weight::NORMAL),
+            (hpm_desktop_theme::FONT_FAMILY_SANS, Weight::MEDIUM),
+            (hpm_desktop_theme::FONT_FAMILY_MONO, Weight::NORMAL),
+            (hpm_desktop_theme::FONT_FAMILY_BRAND_SERIF, Weight::NORMAL),
+        ] {
+            let found = fs.db().query(&Query {
+                families: &[Family::Name(family)],
+                weight,
+                ..Query::default()
+            });
+            assert!(
+                found.is_some(),
+                "bundled font DB must resolve {family} weight={weight:?}"
+            );
+        }
+        // Generic family queries resolve directly to our bundled voices.
+        for generic in [Family::SansSerif, Family::Serif, Family::Monospace] {
+            assert!(
+                fs.db()
+                    .query(&Query {
+                        families: &[generic],
+                        ..Query::default()
+                    })
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn visible_strata_nodes_matches_naive_reference_on_nested_collapsed_and_leaf_trees() {
+        fn naive_visible(
+            nodes: &[hpm_app_core::StrataNodeView],
+        ) -> Vec<&hpm_app_core::StrataNodeView> {
+            let mut out = Vec::new();
+            let mut collapsed: Vec<&str> = Vec::new();
+            for n in nodes {
+                if let Some(pid) = n.parent_id.as_deref()
+                    && collapsed.contains(&pid)
+                {
+                    collapsed.push(n.id.as_str());
+                    continue;
+                }
+                if !n.expanded {
+                    collapsed.push(n.id.as_str());
+                }
+                out.push(n);
+            }
+            out
+        }
+
+        // 1. Mixed nested 4-layer DFS tree with collapsed parents and expanded=false leaves
+        let dfs_tree = make_synthetic_strata(400);
+        let fast_ids: Vec<&str> = crate::store::visible_strata_nodes(&dfs_tree)
+            .into_iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        let ref_ids: Vec<&str> = naive_visible(&dfs_tree)
+            .into_iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(fast_ids, ref_ids);
+
+        // 2. Transitive hiding: collapsed root hides grandchild even when child is expanded=true!
+        let mut transitive = make_synthetic_strata(4);
+        if let Some(root) = transitive.get_mut(0) {
+            root.expanded = false;
+        }
+        if let Some(mid) = transitive.get_mut(1) {
+            mid.expanded = true;
+        }
+        let vis_t: Vec<&str> = crate::store::visible_strata_nodes(&transitive)
+            .into_iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(vis_t, vec!["st_0"]);
+
+        // 3. BFS level-order topological tree parity
+        let mut bfs = make_synthetic_strata(12);
+        bfs.sort_by_key(|n| n.depth);
+        let fast_bfs: Vec<&str> = crate::store::visible_strata_nodes(&bfs)
+            .into_iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        let ref_bfs: Vec<&str> = naive_visible(&bfs)
+            .into_iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(fast_bfs, ref_bfs);
+    }
+
+    #[test]
+    fn fleet_chain_extraction_and_gap_dot_cache_stay_consistent_across_mutations() {
+        use hpm_app_core::{FleetRowView, FleetSortBy};
+
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        assert_ne!(app.all_known_chains.len(), 0);
+        assert!(app.cached_fleet_gap_projection().is_some());
+
+        // 1. Mixed-case & >16 distinct chain extraction matches reference and sorts deterministically
+        let synthetic_rows: Vec<FleetRowView> = (0..40_usize)
+            .map(|i| FleetRowView {
+                id: format!("p{i}"),
+                label: format!("Pos {i}"),
+                protocol: "aave-v3".to_owned(),
+                chain: if i % 2 == 0 {
+                    format!("  Chain_{:02} ", i % 24)
+                } else {
+                    format!("chain_{:02}", i % 24)
+                },
+                firn_mark: test_formatted_amount("50000000000", "50,000 USDC"),
+                ice_realizable: test_formatted_amount("49500000000", "49,500 USDC"),
+                realizable_raw: 49_500_000_000,
+                delta_24h_display: "+0.1%".to_owned(),
+                exit_gap_bps: 100,
+                health_factor_bps: None,
+                health_factor_display: "—".to_owned(),
+                needs_attention: false,
+                attention_reason: None,
+                tone: StatusTone::Lagoon,
+            })
+            .collect();
+        let extracted = crate::store::extract_sorted_chains(&synthetic_rows);
+        assert_eq!(extracted.len(), 24);
+        assert_eq!(extracted.first().map(String::as_str), Some("chain_00"));
+        assert_eq!(extracted.last().map(String::as_str), Some("chain_23"));
+
+        // 2. Clean dispatch does NOT disturb cached GapMapDot projection or all_known_chains
+        let initial_chains = app.all_known_chains.clone();
+        let _ = app.dispatch_core(AppCommand::SetInspector {
+            visibility: PanelVisibility::Closed,
+        });
+        assert_eq!(app.all_known_chains, initial_chains);
+        assert!(app.cached_fleet_gap_projection().is_some());
+
+        // 3. SelectFleetRow updates is_selected in O(1) inside cached GapMapDot slice
+        if let Some(second_id) = app.snapshot.fleet.rows.get(1).map(|r| r.id.clone()) {
+            send(&mut app, DesktopMessage::SelectFleetRow(second_id));
+            let proj = app
+                .cached_fleet_gap_projection()
+                .expect("cache remains valid on SelectFleetRow");
+            assert_eq!(proj.selected_idx, Some(1));
+            assert!(proj.dots.get(1).is_some_and(|d| d.is_selected));
+            assert!(proj.dots.first().is_some_and(|d| !d.is_selected));
+        }
+
+        // 4. FLEET filter/sort mutation refreshes cached GapMapDot projection with exact parity
+        send(
+            &mut app,
+            DesktopMessage::FleetSort(FleetSortBy::ExitGapDesc),
+        );
+        let proj = app
+            .cached_fleet_gap_projection()
+            .expect("cache refreshed after FLEET mutation");
+        let expected = crate::store::project_fleet_gap_dots(
+            app.visible_fleet_rows(),
+            app.fleet_selected_row_id.as_deref(),
+        );
+        assert_eq!(proj.dots, expected.dots.as_slice());
+        assert_eq!(proj.counts, expected.counts);
+        assert_eq!(proj.selected_idx, expected.selected_idx);
+
+        // 5. Still Water freeze & flush preserve cache parity
+        send(&mut app, DesktopMessage::SetFleetStillWater(true));
+        assert!(app.cached_fleet_gap_projection().is_some());
+        send(&mut app, DesktopMessage::FlushFleetPendingMoves);
+        assert!(app.cached_fleet_gap_projection().is_some());
     }
 }

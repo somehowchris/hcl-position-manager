@@ -4,7 +4,7 @@
 //!
 //! Uses [`parking_lot::Mutex`] strictly (zero standard-library poisoning mutex). Zero key custody (`INV-CLI-06`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,9 +42,9 @@ use hpm_desktop_ui::handoff_sheet::{
 };
 use hpm_desktop_ui::{
     A11yNodeSpec, A11yRect, A11yTree, A11yTreeBuilder, AccessKitBridge, ContrastSample,
-    HandoffSheetProps, LiveRegion, TrayAction, TrayIconSeverity, TrayStatusModel,
-    current_platform_label, filter_palette_entries, is_valid_canonical_id,
-    present_sign_gate_with_auth, redact_monetary_tokens,
+    DEFAULT_MANDATE_CAP_BPS, GapMapDot, HandoffSheetProps, LiveRegion, TrayAction,
+    TrayIconSeverity, TrayStatusModel, current_platform_label, filter_palette_entries,
+    is_valid_canonical_id, present_sign_gate_with_auth, redact_monetary_tokens,
 };
 use iced::widget::{Id, qr_code, text_editor};
 use iced::{Task, clipboard};
@@ -65,6 +65,119 @@ pub const DEFAULT_API_BASE_URL: &str = "http://127.0.0.1:8787";
 
 /// Default windowed virtual-table rows rendered per frame in Fleet Ledger Wall (`120 Hz` budget).
 pub const DEFAULT_FLEET_WINDOW_ROWS: usize = 20;
+
+/// Maximum Strata / Rail Map nodes emitted in full before viewport A11y windowing engages.
+/// Keeps small trees (`<= 64` nodes) 100% byte-identical while bounding large (`5k–20k`) trees.
+pub const A11Y_FULL_EMISSION_LIMIT: usize = 64;
+
+/// Default visible viewport row count emitted in windowed Strata / Rail Map A11y trees.
+pub const DEFAULT_A11Y_WINDOW_ROWS: usize = 40;
+
+/// Pre-counted Nominal / Caution / Critical totals for the Fleet scatter legend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FleetGapCounts {
+    /// Count of nominal positions within mandate.
+    pub nominal: usize,
+    /// Count of caution positions needing attention.
+    pub caution: usize,
+    /// Count of critical positions (Garnet tone or `>= 250 bps` cap).
+    pub critical: usize,
+}
+
+/// Borrowed cached Fleet Exit-Friction scatter projection (`O(1)`, zero allocations).
+#[derive(Clone, Copy, Debug)]
+pub struct FleetGapProjection<'a> {
+    /// Pre-projected scatter dots for the active visible Fleet rows.
+    pub dots: &'a [GapMapDot],
+    /// Pre-counted Nominal / Caution / Critical legend totals.
+    pub counts: FleetGapCounts,
+    /// Effective selected row index inside `dots`.
+    pub selected_idx: Option<usize>,
+}
+
+/// Owned Fleet Exit-Friction scatter projection computed once per `FLEET` mutation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedFleetGapProjection {
+    /// Projected scatter dots.
+    pub dots: Vec<GapMapDot>,
+    /// Pre-counted Nominal / Caution / Critical legend totals.
+    pub counts: FleetGapCounts,
+    /// Effective selected row index inside `dots`.
+    pub selected_idx: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct A11ySyncKey {
+    route: Route,
+    viewport_w_bits: u32,
+    viewport_h_bits: u32,
+    shell_rev: u64,
+    active_route_rev: u64,
+    handoff_rev: u64,
+    handoff_review_rev: Option<u64>,
+    overlay_extra_revs: Option<(u64, u64, u64, u64, u64, u64)>,
+    glow_winner: Option<GlowClaimant>,
+    sidebar_open: bool,
+    view_menu_open: bool,
+    tray_popover_open: bool,
+    show_onboarding: bool,
+    arming_revealed: bool,
+    handoff_show_raw_payload: bool,
+    co_signer_copied: bool,
+    unsigned_json_copied: bool,
+    fleet_still_water_frozen: bool,
+    fleet_window_start: usize,
+    strata_a11y_window_start: usize,
+    rail_a11y_window_start: usize,
+    active_item_count: usize,
+    active_selected_id: Option<String>,
+    digest_confirm_input: String,
+    onboarding_watch_address: String,
+    onboarding_api_url: String,
+    link_sas_code: String,
+}
+
+struct A11yWindow {
+    before: Option<usize>,
+    range: std::ops::Range<usize>,
+    after: Option<usize>,
+}
+
+impl A11yWindow {
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.before
+            .into_iter()
+            .chain(self.range.clone())
+            .chain(self.after)
+    }
+}
+
+fn compute_a11y_window(
+    total: usize,
+    window_start: usize,
+    focused_idx: Option<usize>,
+) -> A11yWindow {
+    if total <= A11Y_FULL_EMISSION_LIMIT {
+        return A11yWindow {
+            before: None,
+            range: 0..total,
+            after: None,
+        };
+    }
+    let max_start = total.saturating_sub(DEFAULT_A11Y_WINDOW_ROWS);
+    let start = window_start.min(max_start);
+    let end = start.saturating_add(DEFAULT_A11Y_WINDOW_ROWS).min(total);
+    let (before, after) = match focused_idx {
+        Some(f) if f < start => (Some(f), None),
+        Some(f) if f >= end && f < total => (None, Some(f)),
+        _ => (None, None),
+    };
+    A11yWindow {
+        before,
+        range: start..end,
+        after,
+    }
+}
 
 /// Responsive desktop width classes (`Fable 5.2 F4`, `13"` laptop friendly):
 /// - `Wide` (`>= 1440px`): slim collapsible sidebar + inline inspector coexist
@@ -474,6 +587,22 @@ pub struct HpmDesktopApp {
     pub rail_zoom: f32,
     /// Windowed virtual-table start row offset for Fleet Ledger Wall.
     pub fleet_window_start: usize,
+    /// Viewport scroll window start offset for windowed Strata A11y tree emission (`len > 64`).
+    pub strata_a11y_window_start: usize,
+    /// Viewport scroll window start offset for windowed Rail Map A11y tree emission (`len > 64`).
+    pub rail_a11y_window_start: usize,
+    /// Dirtiness fingerprint of the last synchronized live AccessKit tree (skips redundant rebuilds).
+    last_a11y_sync_key: Option<A11ySyncKey>,
+    /// Cached Fleet Exit-Friction scatter dots invalidated only on `FLEET` dirty / Still Water changes.
+    fleet_gap_dots: Vec<GapMapDot>,
+    /// Cached `(nominal, caution, critical)` Fleet scatter legend counts matching `fleet_gap_dots`.
+    fleet_gap_counts: FleetGapCounts,
+    /// Index of the selected Fleet row inside `fleet_gap_dots` (for `O(1)` selection toggles).
+    fleet_gap_selected_idx: Option<usize>,
+    /// `slice_revs.fleet_rev` at the time `fleet_gap_dots` was projected.
+    fleet_gap_cached_rev: u64,
+    /// `fleet_still_water_frozen` flag at the time `fleet_gap_dots` was projected.
+    fleet_gap_cached_frozen: bool,
     /// Arbitrary EVM address input buffer on History route (`ADR-010`).
     pub history_address_input: String,
     /// Canonical RFC 4180 CSV reconciliation export strictly bound to `(completed_address, csv)`.
@@ -566,6 +695,12 @@ impl HpmDesktopApp {
         let history_address_input = snapshot.history.queried_address.clone();
         let initial_fleet_row_id = snapshot.fleet.rows.first().map(|r| r.id.clone());
         let all_known_chains = extract_sorted_chains(&snapshot.fleet.rows);
+        let fleet_gap_cached_rev = snapshot.slice_revs.fleet_rev;
+        let initial_gap_projection =
+            project_fleet_gap_dots(&snapshot.fleet.rows, initial_fleet_row_id.as_deref());
+        let fleet_gap_dots = initial_gap_projection.dots;
+        let fleet_gap_counts = initial_gap_projection.counts;
+        let fleet_gap_selected_idx = initial_gap_projection.selected_idx;
 
         let mut app = Self {
             core: Arc::new(Mutex::new(core)),
@@ -610,6 +745,14 @@ impl HpmDesktopApp {
             fleet_selected_row_id: initial_fleet_row_id,
             rail_zoom: 1.0,
             fleet_window_start: 0,
+            strata_a11y_window_start: 0,
+            rail_a11y_window_start: 0,
+            last_a11y_sync_key: None,
+            fleet_gap_dots,
+            fleet_gap_counts,
+            fleet_gap_selected_idx,
+            fleet_gap_cached_rev,
+            fleet_gap_cached_frozen: false,
             history_address_input,
             history_export_csv: None,
             history_export_json: None,
@@ -689,12 +832,198 @@ impl HpmDesktopApp {
     }
 
     /// Synchronize the live [`AccessKitBridge`] with the current desktop semantic tree (`P0-09`).
+    ///
+    /// Skips rebuilding the `A11yTree` and `AccessKitBridge` indices when neither the active
+    /// route's revision, viewport/scroll window, selection, focus, nor UI chrome changed.
     pub fn sync_live_accesskit(&mut self) {
+        if self
+            .last_a11y_sync_key
+            .as_ref()
+            .is_some_and(|key| self.a11y_sync_matches_current(key))
+        {
+            return;
+        }
         let snap_id = format!("live{:08}", self.snapshot.revision);
         let w = f64::from(self.viewport_width_px.max(640.0));
         let h = f64::from(self.viewport_height_px.max(480.0));
         let (tree, update) = self.build_a11y_snapshot(&snap_id, w, h);
         self.accesskit_bridge.sync_tree(&tree, update);
+        self.last_a11y_sync_key = Some(self.capture_a11y_sync_key());
+    }
+
+    const fn active_route_rev(&self) -> u64 {
+        let revs = &self.snapshot.slice_revs;
+        match self.snapshot.shell.route {
+            Route::Review => revs.review_rev,
+            Route::RailMap => revs.rail_map_rev,
+            Route::Strata => revs.strata_rev,
+            Route::Fleet => revs.fleet_rev,
+            Route::History => revs.history_rev,
+            Route::Score => revs.score_rev,
+            Route::Sentinel => revs.sentinel_rev,
+            Route::Sagas => revs.saga_rev,
+        }
+    }
+
+    fn active_route_item_count(&self) -> usize {
+        match self.snapshot.shell.route {
+            Route::Review => 0,
+            Route::RailMap => self.snapshot.rail_map.nodes.len(),
+            Route::Strata => self.snapshot.strata.nodes.len(),
+            Route::Fleet => self.visible_fleet_rows().len(),
+            Route::History => self.snapshot.history.points.len(),
+            Route::Score => self.snapshot.score.buffer.len(),
+            Route::Sentinel => self.snapshot.sentinel.alerts.len(),
+            Route::Sagas => self.snapshot.saga.sagas.len(),
+        }
+    }
+
+    fn active_route_selected_id(&self) -> Option<&str> {
+        match self.snapshot.shell.route {
+            Route::RailMap => self.snapshot.rail_map.selected_node_id.as_deref(),
+            Route::Strata => self.snapshot.strata.selected_node_id.as_deref(),
+            Route::Fleet => self.fleet_selected_row_id.as_deref(),
+            Route::Sagas => self.snapshot.saga.selected_saga_id.as_deref(),
+            Route::Review | Route::History | Route::Score | Route::Sentinel => None,
+        }
+    }
+
+    fn overlay_extra_revs(&self) -> Option<(u64, u64, u64, u64, u64, u64)> {
+        if self.snapshot.shell.command_palette == PanelVisibility::Open || self.tray_popover_open {
+            let r = &self.snapshot.slice_revs;
+            Some((
+                r.review_rev,
+                r.fleet_rev,
+                r.sentinel_rev,
+                r.saga_rev,
+                r.rail_map_rev,
+                r.strata_rev,
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn a11y_sync_matches_current(&self, key: &A11ySyncKey) -> bool {
+        let revs = &self.snapshot.slice_revs;
+        let handoff_review_rev = (self.snapshot.signing_handoff.sheet_visibility
+            == PanelVisibility::Open)
+            .then_some(revs.review_rev);
+        key.route == self.snapshot.shell.route
+            && key.viewport_w_bits == self.viewport_width_px.max(640.0).to_bits()
+            && key.viewport_h_bits == self.viewport_height_px.max(480.0).to_bits()
+            && key.shell_rev == revs.shell_rev
+            && key.active_route_rev == self.active_route_rev()
+            && key.handoff_rev == revs.handoff_rev
+            && key.handoff_review_rev == handoff_review_rev
+            && key.overlay_extra_revs == self.overlay_extra_revs()
+            && key.glow_winner == self.glow_arbitrator().winner()
+            && key.sidebar_open == self.sidebar_open
+            && key.view_menu_open == self.view_menu_open
+            && key.tray_popover_open == self.tray_popover_open
+            && key.show_onboarding == self.show_onboarding
+            && key.arming_revealed == self.arming_revealed
+            && key.handoff_show_raw_payload == self.handoff_show_raw_payload
+            && key.co_signer_copied == self.co_signer_copied
+            && key.unsigned_json_copied == self.unsigned_json_copied
+            && key.fleet_still_water_frozen == self.fleet_still_water_frozen
+            && key.fleet_window_start == self.fleet_window_start
+            && key.strata_a11y_window_start == self.strata_a11y_window_start
+            && key.rail_a11y_window_start == self.rail_a11y_window_start
+            && key.active_item_count == self.active_route_item_count()
+            && key.active_selected_id.as_deref() == self.active_route_selected_id()
+            && key.digest_confirm_input == self.digest_confirm_input
+            && key.onboarding_watch_address == self.onboarding_watch_address
+            && key.onboarding_api_url == self.onboarding_api_url
+            && key.link_sas_code == self.link_sas_code
+    }
+
+    fn capture_a11y_sync_key(&self) -> A11ySyncKey {
+        let revs = &self.snapshot.slice_revs;
+        let handoff_review_rev = (self.snapshot.signing_handoff.sheet_visibility
+            == PanelVisibility::Open)
+            .then_some(revs.review_rev);
+        A11ySyncKey {
+            route: self.snapshot.shell.route,
+            viewport_w_bits: self.viewport_width_px.max(640.0).to_bits(),
+            viewport_h_bits: self.viewport_height_px.max(480.0).to_bits(),
+            shell_rev: revs.shell_rev,
+            active_route_rev: self.active_route_rev(),
+            handoff_rev: revs.handoff_rev,
+            handoff_review_rev,
+            overlay_extra_revs: self.overlay_extra_revs(),
+            glow_winner: self.glow_arbitrator().winner(),
+            sidebar_open: self.sidebar_open,
+            view_menu_open: self.view_menu_open,
+            tray_popover_open: self.tray_popover_open,
+            show_onboarding: self.show_onboarding,
+            arming_revealed: self.arming_revealed,
+            handoff_show_raw_payload: self.handoff_show_raw_payload,
+            co_signer_copied: self.co_signer_copied,
+            unsigned_json_copied: self.unsigned_json_copied,
+            fleet_still_water_frozen: self.fleet_still_water_frozen,
+            fleet_window_start: self.fleet_window_start,
+            strata_a11y_window_start: self.strata_a11y_window_start,
+            rail_a11y_window_start: self.rail_a11y_window_start,
+            active_item_count: self.active_route_item_count(),
+            active_selected_id: self.active_route_selected_id().map(ToOwned::to_owned),
+            digest_confirm_input: self.digest_confirm_input.clone(),
+            onboarding_watch_address: self.onboarding_watch_address.clone(),
+            onboarding_api_url: self.onboarding_api_url.clone(),
+            link_sas_code: self.link_sas_code.clone(),
+        }
+    }
+
+    /// Recompute cached Fleet `GapMapDot` projection & legend counts from active visible Fleet rows.
+    pub fn refresh_fleet_gap_dots_cache(&mut self) {
+        let rows = if self.fleet_still_water_frozen && !self.fleet_frozen_rows.is_empty() {
+            &self.fleet_frozen_rows
+        } else {
+            &self.snapshot.fleet.rows
+        };
+        let projected = project_fleet_gap_dots(rows, self.fleet_selected_row_id.as_deref());
+        self.fleet_gap_dots = projected.dots;
+        self.fleet_gap_counts = projected.counts;
+        self.fleet_gap_selected_idx = projected.selected_idx;
+        self.fleet_gap_cached_rev = self.snapshot.slice_revs.fleet_rev;
+        self.fleet_gap_cached_frozen = self.fleet_still_water_frozen;
+    }
+
+    /// Update only the `is_selected` flag inside cached `fleet_gap_dots` in `O(1)` (`0` allocs).
+    fn sync_fleet_gap_dots_selection(&mut self, new_selected_idx: Option<usize>) {
+        if self.fleet_gap_selected_idx == new_selected_idx {
+            return;
+        }
+        if let Some(old_idx) = self.fleet_gap_selected_idx
+            && let Some(dot) = self.fleet_gap_dots.get_mut(old_idx)
+        {
+            dot.is_selected = false;
+        }
+        if let Some(new_idx) = new_selected_idx
+            && let Some(dot) = self.fleet_gap_dots.get_mut(new_idx)
+        {
+            dot.is_selected = true;
+        }
+        self.fleet_gap_selected_idx = new_selected_idx;
+    }
+
+    /// Borrow cached Fleet `GapMapDot` slice, legend counts, and selected row index if
+    /// synchronized with the current visible Fleet rows (`O(1)`, `0` allocs).
+    #[must_use]
+    pub fn cached_fleet_gap_projection(&self) -> Option<FleetGapProjection<'_>> {
+        let rows = self.visible_fleet_rows();
+        if self.fleet_gap_cached_rev == self.snapshot.slice_revs.fleet_rev
+            && self.fleet_gap_cached_frozen == self.fleet_still_water_frozen
+            && self.fleet_gap_dots.len() == rows.len()
+        {
+            Some(FleetGapProjection {
+                dots: &self.fleet_gap_dots,
+                counts: self.fleet_gap_counts,
+                selected_idx: self.fleet_gap_selected_idx,
+            })
+        } else {
+            None
+        }
     }
 
     /// Route an incoming [`accesskit::ActionRequest`] from Orca / NVDA / Narrator to the
@@ -826,11 +1155,16 @@ impl HpmDesktopApp {
             out
         };
         self.last_dirty = output.dirty;
-        if self.snapshot.fleet.chain_filter.is_none()
+        let fleet_dirty = output.dirty.contains(DirtySlices::FLEET);
+        if (fleet_dirty || self.all_known_chains.is_empty())
+            && self.snapshot.fleet.chain_filter.is_none()
             && self.snapshot.fleet.search_query.trim().is_empty()
             && !self.snapshot.fleet.rows.is_empty()
         {
             self.all_known_chains = extract_sorted_chains(&self.snapshot.fleet.rows);
+        }
+        if fleet_dirty && !self.fleet_still_water_frozen {
+            self.refresh_fleet_gap_dots_cache();
         }
         // Invalidate Hold-to-Arm if bound `(execution_id, approval_digest)` changed or gate disarmed.
         if (self.hold_to_arm_active || self.hold_to_arm_confirm_step)
@@ -1862,6 +2196,7 @@ impl HpmDesktopApp {
                 self.history_address_input = self.snapshot.history.queried_address.clone();
                 self.all_known_chains = extract_sorted_chains(&self.snapshot.fleet.rows);
                 self.fleet_selected_row_id = self.snapshot.fleet.rows.first().map(|r| r.id.clone());
+                self.refresh_fleet_gap_dots_cache();
                 self.sync_live_accesskit();
                 t1
             }
@@ -1879,6 +2214,7 @@ impl HpmDesktopApp {
                 self.history_address_input.clear();
                 self.all_known_chains.clear();
                 self.fleet_selected_row_id = None;
+                self.refresh_fleet_gap_dots_cache();
                 self.show_onboarding = true;
                 self.sync_live_accesskit();
                 t
@@ -2533,14 +2869,22 @@ impl HpmDesktopApp {
                 Task::none()
             }
             DesktopMessage::SelectFleetRow(id) => {
-                if let Some(pos) = self.visible_fleet_rows().iter().position(|r| r.id == id)
+                let matched_pos = self.visible_fleet_rows().iter().position(|r| r.id == id);
+                if let Some(pos) = matched_pos
                     && (pos < self.fleet_window_start
                         || pos >= self.fleet_window_start + DEFAULT_FLEET_WINDOW_ROWS)
                 {
                     self.fleet_window_start =
                         (pos / DEFAULT_FLEET_WINDOW_ROWS) * DEFAULT_FLEET_WINDOW_ROWS;
                 }
+                let effective_sel =
+                    matched_pos.or_else(|| (!self.visible_fleet_rows().is_empty()).then_some(0));
                 self.fleet_selected_row_id = Some(id);
+                if self.fleet_gap_dots.len() == self.visible_fleet_rows().len() {
+                    self.sync_fleet_gap_dots_selection(effective_sel);
+                } else {
+                    self.refresh_fleet_gap_dots_cache();
+                }
                 self.sync_live_accesskit();
                 Task::none()
             }
@@ -2548,6 +2892,7 @@ impl HpmDesktopApp {
                 if frozen {
                     self.fleet_still_water_frozen = true;
                     self.fleet_frozen_rows = self.snapshot.fleet.rows.clone();
+                    self.refresh_fleet_gap_dots_cache();
                     Task::none()
                 } else {
                     self.update(DesktopMessage::FlushFleetPendingMoves)
@@ -2567,6 +2912,7 @@ impl HpmDesktopApp {
                         sort_by: queued_sort,
                     });
                 }
+                self.refresh_fleet_gap_dots_cache();
                 Task::none()
             }
 
@@ -3764,7 +4110,16 @@ impl HpmDesktopApp {
                         live: LiveRegion::Off,
                     },
                 );
-                for (i, n) in rm.nodes.iter().enumerate() {
+                let focused_idx = rm
+                    .selected_node_id
+                    .as_deref()
+                    .and_then(|sel| rm.nodes.iter().position(|n| n.id == sel));
+                let window =
+                    compute_a11y_window(rm.nodes.len(), self.rail_a11y_window_start, focused_idx);
+                for (slot_idx, orig_idx) in window.iter().enumerate() {
+                    let Some(n) = rm.nodes.get(orig_idx) else {
+                        continue;
+                    };
                     let slug = sanitize_id_segment(&n.id);
                     let abi = if redacted {
                         redact_monetary_tokens(&n.abi_summary)
@@ -3776,11 +4131,13 @@ impl HpmDesktopApp {
                         A11yNodeSpec {
                             identifier: format!("hpm.railmap.node.{slug}"),
                             role: "button",
-                            label: format!("Step {}: {} ({})", i + 1, n.label, n.chain),
+                            label: format!("Step {}: {} ({})", orig_idx + 1, n.label, n.chain),
                             value: Some(n.status.clone()),
                             description: Some(abi),
                             bounds: A11yRect::new(
-                                main_x + 24.0 + f64::from(u16::try_from(i).unwrap_or(0)) * 180.0,
+                                main_x
+                                    + 24.0
+                                    + f64::from(u16::try_from(slot_idx).unwrap_or(0)) * 180.0,
                                 main_y + 92.0,
                                 160.0,
                                 48.0,
@@ -3856,8 +4213,19 @@ impl HpmDesktopApp {
                         live: LiveRegion::Off,
                     },
                 );
-                // Collapsed subtree filtering parity (`P1-16`): emit ONLY visible non-collapsed nodes!
-                for (i, n) in visible.into_iter().enumerate() {
+                // Collapsed subtree filtering parity (`P1-16`): emit ONLY visible non-collapsed nodes,
+                // windowed to the active viewport slice for large trees (`> 64` nodes) while always
+                // retaining any focused/selected node so AT focus is never dropped!
+                let focused_idx = st
+                    .selected_node_id
+                    .as_deref()
+                    .and_then(|sel| visible.iter().position(|n| n.id == sel));
+                let window =
+                    compute_a11y_window(visible.len(), self.strata_a11y_window_start, focused_idx);
+                for (slot_idx, orig_idx) in window.iter().enumerate() {
+                    let Some(n) = visible.get(orig_idx) else {
+                        continue;
+                    };
                     let slug = sanitize_id_segment(&n.id);
                     b.push(
                         tg,
@@ -3876,7 +4244,9 @@ impl HpmDesktopApp {
                             },
                             bounds: A11yRect::new(
                                 main_x,
-                                main_y + 124.0 + f64::from(u16::try_from(i).unwrap_or(0)) * 38.0,
+                                main_y
+                                    + 124.0
+                                    + f64::from(u16::try_from(slot_idx).unwrap_or(0)) * 38.0,
                                 content_w,
                                 36.0,
                             ),
@@ -4421,16 +4791,84 @@ fn host_unix_ms() -> u64 {
         .unwrap_or(hpm_app_core::DEFAULT_FROZEN_CLOCK_MS)
 }
 
-fn extract_sorted_chains(rows: &[FleetRowView]) -> Vec<String> {
+/// Extract sorted unique lowercase chain slugs from Fleet rows without per-row allocations.
+#[must_use]
+pub fn extract_sorted_chains(rows: &[FleetRowView]) -> Vec<String> {
+    let mut seen_small: Vec<&str> = Vec::with_capacity(8);
+    let mut seen_large: Option<HashSet<&str>> = None;
     let mut chains = Vec::new();
     for r in rows {
-        let slug = r.chain.trim().to_ascii_lowercase();
-        if !slug.is_empty() && !chains.contains(&slug) {
+        let trimmed = r.chain.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_new = if let Some(ref mut set) = seen_large {
+            set.insert(trimmed)
+        } else if seen_small.contains(&trimmed) {
+            false
+        } else {
+            seen_small.push(trimmed);
+            if seen_small.len() > 16 {
+                seen_large = Some(seen_small.iter().copied().collect());
+            }
+            true
+        };
+        if !is_new {
+            continue;
+        }
+        let slug = trimmed.to_ascii_lowercase();
+        if !chains.contains(&slug) {
             chains.push(slug);
         }
     }
     chains.sort();
     chains
+}
+
+/// Project Fleet rows into cached `GapMapDot` points, Nominal/Caution/Critical legend counts,
+/// and the effective selected row index (`O(N)` once per `FLEET` mutation).
+#[must_use]
+pub fn project_fleet_gap_dots(
+    rows: &[FleetRowView],
+    selected_row_id: Option<&str>,
+) -> OwnedFleetGapProjection {
+    let sel_idx = selected_row_id
+        .and_then(|id| rows.iter().position(|r| r.id == id))
+        .or_else(|| (!rows.is_empty()).then_some(0));
+
+    let mut counts = FleetGapCounts::default();
+    let mut dots = Vec::with_capacity(rows.len());
+
+    for (idx, r) in rows.iter().enumerate() {
+        let is_crit = r.tone == StatusTone::Garnet || r.exit_gap_bps >= DEFAULT_MANDATE_CAP_BPS;
+        if is_crit {
+            counts.critical += 1;
+        } else if r.needs_attention {
+            counts.caution += 1;
+        } else {
+            counts.nominal += 1;
+        }
+        let unit_div = 10_i128.saturating_pow(u32::from(r.ice_realizable.decimals));
+        let whole_usd = if unit_div > 0 {
+            u64::try_from((r.realizable_raw.max(0) / unit_div).max(1)).unwrap_or(u64::MAX)
+        } else {
+            u64::try_from(r.realizable_raw.max(1)).unwrap_or(u64::MAX)
+        };
+        dots.push(GapMapDot {
+            label: r.label.clone(),
+            size_usd_whole: whole_usd,
+            gap_bps: r.exit_gap_bps,
+            needs_attention: r.needs_attention,
+            is_critical: is_crit,
+            is_selected: sel_idx == Some(idx),
+        });
+    }
+
+    OwnedFleetGapProjection {
+        dots,
+        counts,
+        selected_idx: sel_idx,
+    }
 }
 
 /// Filter out descendants of collapsed Strata nodes (shared between UI and A11y tree for 1:1 parity!).
@@ -4439,16 +4877,17 @@ pub fn visible_strata_nodes(
     nodes: &[hpm_app_core::StrataNodeView],
 ) -> Vec<&hpm_app_core::StrataNodeView> {
     let mut out = Vec::with_capacity(nodes.len());
-    let mut collapsed_ids: Vec<&str> = Vec::new();
+    let mut collapsed_ids: HashSet<&str> = HashSet::new();
     for node in nodes {
-        if let Some(pid) = node.parent_id.as_deref()
-            && collapsed_ids.contains(&pid)
+        if !collapsed_ids.is_empty()
+            && let Some(pid) = node.parent_id.as_deref()
+            && collapsed_ids.contains(pid)
         {
-            collapsed_ids.push(node.id.as_str());
+            collapsed_ids.insert(node.id.as_str());
             continue;
         }
         if !node.expanded {
-            collapsed_ids.push(node.id.as_str());
+            collapsed_ids.insert(node.id.as_str());
         }
         out.push(node);
     }

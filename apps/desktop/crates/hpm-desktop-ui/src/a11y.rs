@@ -234,7 +234,7 @@ pub struct A11yTreeBuilder {
     viewport_height: f64,
     nodes: Vec<A11yNode>,
     children_map: Vec<Vec<usize>>,
-    focused_index: usize,
+    focused_index: Option<usize>,
 }
 
 impl A11yTreeBuilder {
@@ -273,7 +273,7 @@ impl A11yTreeBuilder {
             viewport_height,
             nodes: vec![root],
             children_map: vec![Vec::new()],
-            focused_index: 0,
+            focused_index: None,
         }
     }
 
@@ -295,10 +295,12 @@ impl A11yTreeBuilder {
         let parent_token = self.nodes.get(safe_parent).map(|n| n.element_token.clone());
 
         if spec.focused {
-            for existing in &mut self.nodes {
-                existing.state.focused = false;
+            if let Some(prev_idx) = self.focused_index
+                && let Some(prev) = self.nodes.get_mut(prev_idx)
+            {
+                prev.state.focused = false;
             }
-            self.focused_index = idx;
+            self.focused_index = Some(idx);
         }
 
         let node = A11yNode {
@@ -382,7 +384,7 @@ impl A11yTreeBuilder {
             nodes: ak_nodes,
             tree: Some(TreeInfo::new(node_id_for(0))),
             tree_id: TreeId::ROOT,
-            focus: node_id_for(self.focused_index),
+            focus: node_id_for(self.focused_index.unwrap_or(0)),
         };
 
         let harness_tree = A11yTree {
@@ -481,9 +483,9 @@ pub enum ResolvedA11yAction {
 pub struct AccessKitBridge {
     revision: u64,
     latest_update: Option<TreeUpdate>,
-    node_to_author: BTreeMap<u64, String>,
+    node_to_author: Vec<Option<String>>,
     author_to_node: BTreeMap<String, NodeId>,
-    focused_author_id: Option<String>,
+    focused_index: Option<usize>,
 }
 
 impl AccessKitBridge {
@@ -493,25 +495,31 @@ impl AccessKitBridge {
         Self {
             revision: 0,
             latest_update: None,
-            node_to_author: BTreeMap::new(),
+            node_to_author: Vec::new(),
             author_to_node: BTreeMap::new(),
-            focused_author_id: None,
+            focused_index: None,
         }
     }
 
     /// Synchronize the live bridge with the latest [`A11yTree`] and [`TreeUpdate`].
     pub fn sync_tree(&mut self, tree: &A11yTree, update: TreeUpdate) {
         self.node_to_author.clear();
+        if self.node_to_author.capacity() < tree.nodes.len() {
+            self.node_to_author
+                .reserve(tree.nodes.len() - self.node_to_author.len());
+        }
         self.author_to_node.clear();
-        self.focused_author_id = None;
+        self.focused_index = None;
         for (idx, node) in tree.nodes.iter().enumerate() {
             let nid = node_id_for(idx);
             if let Some(id) = &node.identifier {
-                self.node_to_author.insert(nid.0, id.clone());
+                self.node_to_author.push(Some(id.clone()));
                 self.author_to_node.insert(id.clone(), nid);
                 if node.state.focused {
-                    self.focused_author_id = Some(id.clone());
+                    self.focused_index = Some(idx);
                 }
+            } else {
+                self.node_to_author.push(None);
             }
         }
         self.latest_update = Some(update);
@@ -533,13 +541,16 @@ impl AccessKitBridge {
     /// Currently focused canonical `hpm.*` author ID, if any.
     #[must_use]
     pub fn focused_author_id(&self) -> Option<&str> {
-        self.focused_author_id.as_deref()
+        self.focused_index
+            .and_then(|idx| self.node_to_author.get(idx))
+            .and_then(Option::as_deref)
     }
 
     /// Look up the canonical `hpm.*` author ID for an AccessKit [`NodeId`].
     #[must_use]
     pub fn author_id_for(&self, id: NodeId) -> Option<&str> {
-        self.node_to_author.get(&id.0).map(String::as_str)
+        let idx = usize::try_from(id.0.checked_sub(1)?).ok()?;
+        self.node_to_author.get(idx)?.as_deref()
     }
 
     /// Look up the current AccessKit [`NodeId`] for a canonical `hpm.*` author ID.
@@ -566,5 +577,86 @@ impl AccessKitBridge {
             Action::Collapse => Some(ResolvedA11yAction::Collapse { author_id }),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        A11yNodeSpec, A11yRect, A11yTreeBuilder, AccessKitBridge, LiveRegion, node_id_for,
+    };
+
+    fn make_spec(id: &str, focused: bool) -> A11yNodeSpec {
+        A11yNodeSpec {
+            identifier: id.to_owned(),
+            role: "row",
+            label: id.to_owned(),
+            value: None,
+            description: None,
+            bounds: A11yRect::new(0.0, 0.0, 120.0, 32.0),
+            enabled: true,
+            focused,
+            interactive: true,
+            contrast: None,
+            live: LiveRegion::Off,
+        }
+    }
+
+    #[test]
+    fn o1_focus_clear_keeps_single_focused_node_and_bridge_parity() {
+        // 1. No focused child defaults AccessKit focus to root window node (NodeId(1)).
+        let mut b_none = A11yTreeBuilder::new("s0", "linux-desktop", "Glacier", 1280.0, 800.0);
+        let r0 = b_none.root();
+        b_none.push(r0, make_spec("hpm.strata.row.a", false));
+        let (tree0, update0) = b_none.finish();
+        assert_eq!(update0.focus, node_id_for(0));
+        assert!(tree0.nodes.iter().all(|n| !n.state.focused));
+
+        let mut bridge = AccessKitBridge::new();
+        bridge.sync_tree(&tree0, update0);
+        assert_eq!(bridge.focused_author_id(), None);
+        assert_eq!(
+            bridge.author_id_for(node_id_for(1)),
+            Some("hpm.strata.row.a")
+        );
+        assert_eq!(
+            bridge.node_id_for_author("hpm.strata.row.a"),
+            Some(node_id_for(1))
+        );
+
+        // 2. Repeated focused pushes clear ONLY the previous focused index in O(1).
+        let mut b = A11yTreeBuilder::new("s1", "linux-desktop", "Glacier", 1280.0, 800.0);
+        let root = b.root();
+        let mut last_focused_idx = 0;
+        for i in 0..200_usize {
+            let focus = i % 7 == 0;
+            let idx = b.push(root, make_spec(&format!("hpm.strata.row.n{i}"), focus));
+            if focus {
+                last_focused_idx = idx;
+            }
+        }
+        let (tree, update) = b.finish();
+        let focused_indices: Vec<usize> = tree
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| n.state.focused.then_some(i))
+            .collect();
+        assert_eq!(focused_indices, vec![last_focused_idx]);
+        assert_eq!(update.focus, node_id_for(last_focused_idx));
+
+        bridge.sync_tree(&tree, update);
+        assert_eq!(
+            bridge.focused_author_id(),
+            tree.nodes
+                .get(last_focused_idx)
+                .and_then(|n| n.identifier.as_deref())
+        );
+        assert_eq!(
+            bridge.author_id_for(node_id_for(last_focused_idx)),
+            bridge.focused_author_id()
+        );
+        assert_eq!(bridge.author_id_for(accesskit::NodeId(0)), None);
+        assert_eq!(bridge.author_id_for(node_id_for(999)), None);
     }
 }
