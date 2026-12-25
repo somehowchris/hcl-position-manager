@@ -1,7 +1,7 @@
 //! System probes, Prometheus telemetry, and `OpenAPI` 3.1 document endpoints:
 //! `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /openapi.json`.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use axum::Json;
 use axum::extract::State;
@@ -146,7 +146,41 @@ pub async fn readyz(State(state): State<ApiState>) -> (StatusCode, Json<Readines
     }
 
     if let Some(saga_store) = state.runtime().saga_store() {
-        match saga_store.verify_store_invariants() {
+        let epoch = saga_store.write_epoch();
+        let invariant_result = if let Some(cached) = state.cached_saga_readiness(epoch) {
+            cached
+        } else {
+            let _flight = state.lock_saga_readiness_flight().await;
+            let recheck_epoch = saga_store.write_epoch();
+            if let Some(cached) = state.cached_saga_readiness(recheck_epoch) {
+                cached
+            } else {
+                let worker_state = state.share();
+                match tokio::task::spawn_blocking(move || {
+                    let Some(store) = worker_state.runtime().saga_store() else {
+                        return Ok(());
+                    };
+                    let pre_epoch = store.write_epoch();
+                    let res = store
+                        .verify_store_invariants()
+                        .map_err(|err| Arc::<str>::from(format!("{err}")));
+                    let post_epoch = store.write_epoch();
+                    if pre_epoch == post_epoch {
+                        let cached = res.as_ref().map(|&()| ()).map_err(Arc::clone);
+                        worker_state.store_saga_readiness(pre_epoch, cached);
+                    }
+                    res
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(join_err) => Err(Arc::<str>::from(format!(
+                        "saga store invariant worker failed: {join_err}"
+                    ))),
+                }
+            }
+        };
+        match invariant_result {
             Ok(()) => {
                 components.push(ComponentReadiness {
                     component: String::from("saga_store"),

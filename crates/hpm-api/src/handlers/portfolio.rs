@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -23,6 +23,7 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
+use bytes::Bytes;
 use hpm_accounting::{
     build_historical_analytics_export, export_historical_csv, export_historical_json,
 };
@@ -510,6 +511,29 @@ fn rebuild_filtered_valuation_and_claim_graph(
     (Some(dv), cg)
 }
 
+fn json_bytes_response(body: Bytes) -> Response {
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp
+}
+
+static UNCONFIGURED_SAGAS_LIST_JSON: LazyLock<Bytes> = LazyLock::new(|| {
+    let resp = SagaListResponse {
+        schema_version: String::from(SCHEMA_VERSION),
+        store_configured: false,
+        sagas: Vec::new(),
+    };
+    serde_json::to_vec(&resp).map_or_else(
+        |_| {
+            Bytes::from_static(br#"{"schema_version":"1.0.0","store_configured":false,"sagas":[]}"#)
+        },
+        Bytes::from,
+    )
+});
+
 /// Live `ADR-025` declarative `.hcl` protocol & provider module registry (`GET /v1/protocols`).
 ///
 /// Exposes all SHA-256 `.hcl` modules (archetypes, v1 protocol bindings, root catalog, and
@@ -523,8 +547,8 @@ fn rebuild_filtered_valuation_and_claim_graph(
         (status = 200, description = "Verified ADR-025 protocol module catalog", body = ProtocolCatalogResponse)
     )
 )]
-pub async fn get_protocols(State(state): State<ApiState>) -> Json<Arc<ProtocolCatalogResponse>> {
-    Json(state.protocol_catalog_arc())
+pub async fn get_protocols(State(state): State<ApiState>) -> Response {
+    json_bytes_response(state.protocol_catalog_json_bytes())
 }
 
 /// List cross-chain sagas persisted in [`hpm_bridge::CrossChainSagaStore`] (`GET /v1/sagas`).
@@ -544,29 +568,64 @@ pub async fn get_protocols(State(state): State<ApiState>) -> Json<Arc<ProtocolCa
 pub async fn list_sagas(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
-) -> Result<Json<SagaListResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let trace_id = extract_trace_id(ext.as_ref());
     let Some(store) = state.runtime().saga_store() else {
-        return Ok(Json(SagaListResponse {
-            schema_version: String::from(SCHEMA_VERSION),
-            store_configured: false,
-            sagas: Vec::new(),
-        }));
+        return Ok(json_bytes_response(Bytes::clone(
+            &UNCONFIGURED_SAGAS_LIST_JSON,
+        )));
     };
-    let records = store
-        .list_active_sagas()
-        .map_err(|err| ApiError::Internal {
-            diag_code: DiagCode::E8001,
-            detail: format!("failed listing active sagas: {err}"),
-            instance: String::from("/v1/sagas"),
-            trace_id,
-        })?;
-    let sagas = records.iter().map(SagaRecordDto::from_bridge).collect();
-    Ok(Json(SagaListResponse {
-        schema_version: String::from(SCHEMA_VERSION),
-        store_configured: true,
-        sagas,
-    }))
+    let epoch = store.write_epoch();
+    if let Some(cached) = state.cached_sagas_list(epoch) {
+        return Ok(json_bytes_response(cached));
+    }
+
+    let _flight = state.lock_sagas_list_flight().await;
+    let recheck_epoch = store.write_epoch();
+    if let Some(cached) = state.cached_sagas_list(recheck_epoch) {
+        return Ok(json_bytes_response(cached));
+    }
+
+    let worker_state = state.share();
+    let body = tokio::task::spawn_blocking(move || -> Result<Bytes, String> {
+        let Some(store) = worker_state.runtime().saga_store() else {
+            return Ok(Bytes::clone(&UNCONFIGURED_SAGAS_LIST_JSON));
+        };
+        let pre_epoch = store.write_epoch();
+        let records = store
+            .list_active_sagas()
+            .map_err(|err| format!("failed listing active sagas: {err}"))?;
+        let sagas = records.iter().map(SagaRecordDto::from_bridge).collect();
+        let response = SagaListResponse {
+            schema_version: String::from(SCHEMA_VERSION),
+            store_configured: true,
+            sagas,
+        };
+        let encoded = Bytes::from(
+            serde_json::to_vec(&response)
+                .map_err(|err| format!("failed serializing active sagas: {err}"))?,
+        );
+        let post_epoch = store.write_epoch();
+        if pre_epoch == post_epoch {
+            worker_state.store_sagas_list(pre_epoch, Bytes::clone(&encoded));
+        }
+        Ok(encoded)
+    })
+    .await
+    .map_err(|err| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: format!("saga list worker failed: {err}"),
+        instance: String::from("/v1/sagas"),
+        trace_id: String::from(trace_id.as_str()),
+    })?
+    .map_err(|detail| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail,
+        instance: String::from("/v1/sagas"),
+        trace_id,
+    })?;
+
+    Ok(json_bytes_response(body))
 }
 
 /// Inspect a single durable cross-chain saga by 32-byte hex `saga_id` (`GET /v1/sagas/{saga_id}`).
@@ -597,7 +656,7 @@ pub async fn get_saga_by_id(
     let trace_id = extract_trace_id(ext.as_ref());
     let instance = format!("/v1/sagas/{raw_saga_id}");
     let saga_id = parse_b256_hex(raw_saga_id.as_str(), "saga_id", &instance, &trace_id)?;
-    let Some(store) = state.runtime().saga_store() else {
+    if state.runtime().saga_store().is_none() {
         return Err(ApiError::ServiceUnavailable {
             diag_code: DiagCode::E6002,
             title: "CrossChainSagaStore Not Configured",
@@ -607,21 +666,36 @@ pub async fn get_saga_by_id(
             instance,
             trace_id,
         });
-    };
-    let record = store
-        .load_saga(saga_id)
-        .map_err(|err| ApiError::Internal {
-            diag_code: DiagCode::E8001,
-            detail: format!("failed loading saga: {err}"),
-            instance: String::from(instance.as_str()),
-            trace_id: String::from(trace_id.as_str()),
-        })?
-        .ok_or_else(|| ApiError::NotFound {
-            detail: format!("cross-chain saga {saga_id:#x} not found"),
-            instance,
-            trace_id,
-        })?;
-    Ok(Json(SagaRecordDto::from_bridge(&record)))
+    }
+    let worker_state = state.share();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let Some(store) = worker_state.runtime().saga_store() else {
+            return Ok(None);
+        };
+        store
+            .load_saga(saga_id)
+            .map(|opt| opt.map(|record| SagaRecordDto::from_bridge(&record)))
+            .map_err(|err| format!("failed loading saga: {err}"))
+    })
+    .await
+    .map_err(|err| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: format!("saga load worker failed: {err}"),
+        instance: String::from(instance.as_str()),
+        trace_id: String::from(trace_id.as_str()),
+    })?
+    .map_err(|detail| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail,
+        instance: String::from(instance.as_str()),
+        trace_id: String::from(trace_id.as_str()),
+    })?;
+    let dto = loaded.ok_or_else(|| ApiError::NotFound {
+        detail: format!("cross-chain saga {saga_id:#x} not found"),
+        instance,
+        trace_id,
+    })?;
+    Ok(Json(dto))
 }
 
 /// 100% general RPC-only historical wallet reconstruction & CSV/JSON reconciliation export
