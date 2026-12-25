@@ -35,8 +35,9 @@ pub use engine::{
 pub use error::{OnnxTierLabel, SentinelError, SentinelWarning};
 pub use hot_exit::{HotExitCache, HotExitCacheKey, HotExitCallStep, HotExitPlan, NativeArgBounds};
 pub use onnx_client::{
-    DEFAULT_ONNX_HEALTH_TIMEOUT, DEFAULT_ONNX_MAX_FPR_BPS, DEFAULT_TIER_A_TIMEOUT,
-    DEFAULT_TIER_B_TIMEOUT, OnnxCallOutcome, OnnxChainQualification, OnnxClientConfig,
+    DEFAULT_ONNX_HEALTH_TIMEOUT, DEFAULT_ONNX_MAX_CONCURRENT_REQUESTS, DEFAULT_ONNX_MAX_FPR_BPS,
+    DEFAULT_ONNX_POOL_CAPACITY, DEFAULT_TIER_A_TIMEOUT, DEFAULT_TIER_B_TIMEOUT,
+    OnnxBatchCallOutcome, OnnxCallOutcome, OnnxChainQualification, OnnxClientConfig,
     OnnxInferenceBackend, OnnxPolicyEffect, OnnxRolloutStage, OnnxSidecarClient,
     PINNED_TIER_A_MODEL_SHA256, PINNED_TIER_B_MODEL_SHA256, PinnedOnnxModelManifest,
     TierACodeCache, TierAFeatureInput, TierAFlags, TierBEconomicSignals, TierBFeatureInput,

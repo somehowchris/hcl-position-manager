@@ -506,17 +506,17 @@
       ],
       "key_functions": [
         "access_rkyv_payload",
+        "access_tier_a_batch_request",
         "access_tier_a_request",
         "access_tier_b_request",
         "compute_intent_cancel_hmac",
         "compute_trigger_intent_hmac",
         "crc32c",
         "current_effective_uid",
+        "decode_onnx_tier_a_batch_verdicts",
+        "decode_onnx_tier_a_batch_verdicts_slice",
         "decode_onnx_verdict",
-        "decode_sidecar_error_response",
-        "decode_sidecar_health_response",
-        "deserialize_rkyv_payload",
-        "encode_head_tail_into"
+        "decode_onnx_verdict_slice"
       ],
       "key_structs": [
         "AccountDiff",
@@ -534,10 +534,10 @@
       ],
       "name": "hpm-exex-core",
       "public_api_counts": {
-        "consts": 57,
+        "consts": 59,
         "enums": 23,
-        "functions": 25,
-        "structs": 39,
+        "functions": 32,
+        "structs": 42,
         "traits": 0,
         "type_aliases": 1
       },
@@ -661,8 +661,8 @@
       ],
       "name": "hpm-exex-sentinel",
       "public_api_counts": {
-        "consts": 33,
-        "enums": 32,
+        "consts": 35,
+        "enums": 33,
         "functions": 34,
         "structs": 76,
         "traits": 0,

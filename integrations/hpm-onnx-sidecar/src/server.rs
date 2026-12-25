@@ -7,9 +7,10 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rkyv::rancor::Error as RkyvError;
+use rkyv::util::AlignedVec;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, watch};
@@ -19,10 +20,13 @@ use crate::engine::InferenceRuntime;
 use crate::error::SidecarError;
 use crate::wire::{
     ArchivedSidecarErrorResponse, ArchivedSidecarHealthRequest, ArchivedSidecarHealthResponse,
-    HPMX_FLAG_ERROR, HPMX_FLAG_NONE, HPMX_FLAG_REQUEST, HPMX_FLAG_RESPONSE, ONNX_LANE_HEALTH,
-    ONNX_LANE_TIER_A, ONNX_LANE_TIER_B, OnnxVerdict, SidecarErrorResponse, SidecarHealthRequest,
-    SidecarHealthResponse, TierAInferenceRequest, TierBInferenceRequest, access_tier_a_request,
-    access_tier_b_request, decode_verdict, read_hpmx_frame, write_hpmx_frame,
+    HPMX_FLAG_ERROR, HPMX_FLAG_NONE, HPMX_FLAG_REQUEST, HPMX_FLAG_RESPONSE, HPMX_HEADER_LEN,
+    HpmxFrameReader, HpmxHeader, ONNX_LANE_HEALTH, ONNX_LANE_TIER_A, ONNX_LANE_TIER_A_BATCH,
+    ONNX_LANE_TIER_B, OnnxVerdict, SidecarErrorResponse, SidecarHealthRequest,
+    SidecarHealthResponse, TIER_B_ARCHIVED_LEN, TierABatchInferenceRequest,
+    TierABatchVerdictResponse, TierAInferenceRequest, TierBInferenceRequest,
+    access_tier_a_batch_request_slice, access_tier_a_request_slice, access_tier_b_request_slice,
+    decode_tier_a_batch_verdicts_slice, decode_verdict_slice, write_hpmx_frame_with_buf,
 };
 
 /// Default production Unix domain socket path (`SPEC-14 §4.1`).
@@ -79,6 +83,7 @@ pub struct SidecarServer {
     max_concurrent_conns: usize,
     runtime: Arc<InferenceRuntime>,
     tracked_tasks: Arc<AtomicUsize>,
+    accepted_connections: Arc<AtomicU64>,
 }
 
 impl SidecarServer {
@@ -137,6 +142,7 @@ impl SidecarServer {
             max_concurrent_conns,
             runtime,
             tracked_tasks: Arc::new(AtomicUsize::new(0)),
+            accepted_connections: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -149,6 +155,11 @@ impl SidecarServer {
     /// in the server's `JoinSet` (strictly `O(active_connections)` while serving).
     pub fn tracked_task_counter(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.tracked_tasks)
+    }
+
+    /// Returns a shared counter tracking total verified UDS connections accepted by this server.
+    pub fn accepted_connection_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.accepted_connections)
     }
 
     /// Removes the bound Unix socket file strictly when its filesystem inode `(dev, ino)` still
@@ -236,6 +247,7 @@ impl SidecarServer {
 
                     let runtime = Arc::clone(&self.runtime);
                     let conn_shutdown = shutdown_rx.clone();
+                    self.accepted_connections.fetch_add(1, Ordering::Relaxed);
                     active_tasks.spawn(async move {
                         let _permit = permit;
                         handle_connection(stream, runtime, conn_shutdown).await;
@@ -330,57 +342,68 @@ async fn handle_connection(
     runtime: Arc<InferenceRuntime>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    // Pre-size per-connection aligned read window to fit an entire Tier-B frame (`16 + 18,688 B`)
+    // in a single `read()` syscall with zero per-frame allocations or copies.
+    let mut frame_reader =
+        HpmxFrameReader::with_read_window(HPMX_HEADER_LEN.saturating_add(TIER_B_ARCHIVED_LEN));
+    let mut write_buf = Vec::<u8>::with_capacity(256);
+
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
 
-        let frame_res = tokio::select! {
+        let header_res = tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
                 continue;
             }
-            res = read_hpmx_frame(&mut stream) => res,
+            res = frame_reader.read_next_unverified(&mut stream) => res,
         };
 
-        let frame = match frame_res {
-            Ok(f) => f,
+        let header = match header_res {
+            Ok(h) => h,
             Err(SidecarError::PeerClosed) => break,
             Err(err) => {
                 warn!(code = err.diag_code(), error = %err, "malformed HPMX frame; disconnecting peer");
-                let _ = send_error_frame(&mut stream, ONNX_LANE_HEALTH, &err).await;
+                let _ = send_error_frame(&mut stream, &mut write_buf, ONNX_LANE_HEALTH, &err).await;
                 let _ = stream.shutdown().await;
                 break;
             }
         };
 
-        let lane_id = frame.header.lane_id;
-        let flags = frame.header.flags;
+        let lane_id = header.lane_id;
+        let flags = header.flags;
 
         if flags != HPMX_FLAG_NONE && flags != HPMX_FLAG_REQUEST {
+            if let Err(err) = frame_reader.verify_current_crc(header) {
+                warn!(code = err.diag_code(), error = %err, "malformed HPMX frame; disconnecting peer");
+                let _ = send_error_frame(&mut stream, &mut write_buf, ONNX_LANE_HEALTH, &err).await;
+                let _ = stream.shutdown().await;
+                break;
+            }
             let err = SidecarError::Protocol(format!(
                 "invalid request flags 0x{flags:02x} (allowed: 0x{HPMX_FLAG_NONE:02x} | 0x{HPMX_FLAG_REQUEST:02x})"
             ));
             warn!(lane_id, code = err.diag_code(), error = %err, "rejecting request with unsupported flags");
-            let _ = send_error_frame(&mut stream, lane_id, &err).await;
+            let _ = send_error_frame(&mut stream, &mut write_buf, lane_id, &err).await;
             continue;
         }
 
-        let response_result = match lane_id {
-            ONNX_LANE_TIER_A => dispatch_tier_a(&runtime, &frame.payload),
-            ONNX_LANE_TIER_B => dispatch_tier_b(&runtime, &frame.payload),
-            ONNX_LANE_HEALTH => dispatch_health(&runtime, &frame.payload),
-            unknown => Err(SidecarError::Protocol(format!(
-                "unknown ONNX sidecar lane_id {unknown}"
-            ))),
-        };
+        let response_result = dispatch_connection_frame(&runtime, header, &mut frame_reader).await;
 
         match response_result {
             Ok(resp_bytes) => {
-                if let Err(io_err) =
-                    write_hpmx_frame(&mut stream, lane_id, HPMX_FLAG_RESPONSE, &resp_bytes).await
+                if let Err(io_err) = write_hpmx_frame_with_buf(
+                    &mut stream,
+                    &mut write_buf,
+                    lane_id,
+                    HPMX_FLAG_RESPONSE,
+                    &resp_bytes,
+                )
+                .await
                 {
                     warn!(error = %io_err, "failed writing HPMX response frame");
                     break;
@@ -395,7 +418,7 @@ async fn handle_connection(
                     error = %err,
                     "request rejected"
                 );
-                let _ = send_error_frame(&mut stream, lane_id, &err).await;
+                let _ = send_error_frame(&mut stream, &mut write_buf, lane_id, &err).await;
                 if disconnect {
                     let _ = stream.shutdown().await;
                     break;
@@ -405,11 +428,66 @@ async fn handle_connection(
     }
 }
 
+/// Dispatches one validated-header frame: lightweight `/health` probes stay inline on Tokio,
+/// while inference lanes offload both large-frame CRC32C verification and synchronous `tract`
+/// execution onto Tokio's blocking pool with zero payload copies.
+async fn dispatch_connection_frame(
+    runtime: &Arc<InferenceRuntime>,
+    header: HpmxHeader,
+    frame_reader: &mut HpmxFrameReader,
+) -> Result<AlignedVec<16>, SidecarError> {
+    match header.lane_id {
+        ONNX_LANE_HEALTH => frame_reader
+            .verify_current_crc(header)
+            .and_then(|()| dispatch_health(runtime, frame_reader.current_payload())),
+        ONNX_LANE_TIER_A | ONNX_LANE_TIER_B | ONNX_LANE_TIER_A_BATCH => {
+            let rt = Arc::clone(runtime);
+            let mut owned_reader = std::mem::replace(frame_reader, HpmxFrameReader::empty());
+            match tokio::task::spawn_blocking(move || {
+                let res = owned_reader.verify_current_crc(header).and_then(|()| {
+                    dispatch_inference(&rt, header.lane_id, owned_reader.current_payload())
+                });
+                (owned_reader, res)
+            })
+            .await
+            {
+                Ok((returned_reader, res)) => {
+                    *frame_reader = returned_reader;
+                    res
+                }
+                Err(join_err) => Err(SidecarError::Engine(format!(
+                    "inference blocking worker aborted: {join_err}"
+                ))),
+            }
+        }
+        unknown => frame_reader.verify_current_crc(header).and_then(|()| {
+            Err(SidecarError::Protocol(format!(
+                "unknown ONNX sidecar lane_id {unknown}"
+            )))
+        }),
+    }
+}
+
+fn dispatch_inference(
+    runtime: &InferenceRuntime,
+    lane_id: u8,
+    payload: &[u8],
+) -> Result<AlignedVec<16>, SidecarError> {
+    match lane_id {
+        ONNX_LANE_TIER_A => dispatch_tier_a(runtime, payload),
+        ONNX_LANE_TIER_B => dispatch_tier_b(runtime, payload),
+        ONNX_LANE_TIER_A_BATCH => dispatch_tier_a_batch(runtime, payload),
+        unknown => Err(SidecarError::Protocol(format!(
+            "unknown ONNX sidecar lane_id {unknown}"
+        ))),
+    }
+}
+
 fn dispatch_tier_a(
     runtime: &InferenceRuntime,
-    payload: &rkyv::util::AlignedVec<16>,
-) -> Result<rkyv::util::AlignedVec<16>, SidecarError> {
-    let archived = access_tier_a_request(payload)?;
+    payload: &[u8],
+) -> Result<AlignedVec<16>, SidecarError> {
+    let archived = access_tier_a_request_slice(payload)?;
     let verdict = runtime.infer_tier_a_archived(archived)?;
     debug!(
         inference_us = verdict.inference_us,
@@ -420,11 +498,24 @@ fn dispatch_tier_a(
     verdict.to_rkyv_bytes()
 }
 
+fn dispatch_tier_a_batch(
+    runtime: &InferenceRuntime,
+    payload: &[u8],
+) -> Result<AlignedVec<16>, SidecarError> {
+    let archived = access_tier_a_batch_request_slice(payload)?;
+    let batch_resp = runtime.infer_tier_a_batch_archived(archived)?;
+    debug!(
+        batch_len = batch_resp.verdicts.len(),
+        "served Tier A batched verdicts"
+    );
+    batch_resp.to_rkyv_bytes()
+}
+
 fn dispatch_tier_b(
     runtime: &InferenceRuntime,
-    payload: &rkyv::util::AlignedVec<16>,
-) -> Result<rkyv::util::AlignedVec<16>, SidecarError> {
-    let archived = access_tier_b_request(payload)?;
+    payload: &[u8],
+) -> Result<AlignedVec<16>, SidecarError> {
+    let archived = access_tier_b_request_slice(payload)?;
     let verdict = runtime.infer_tier_b_archived(archived)?;
     debug!(
         inference_us = verdict.inference_us,
@@ -438,9 +529,9 @@ fn dispatch_tier_b(
 
 fn dispatch_health(
     runtime: &InferenceRuntime,
-    payload: &rkyv::util::AlignedVec<16>,
-) -> Result<rkyv::util::AlignedVec<16>, SidecarError> {
-    let archived = rkyv::access::<ArchivedSidecarHealthRequest, RkyvError>(payload.as_slice())
+    payload: &[u8],
+) -> Result<AlignedVec<16>, SidecarError> {
+    let archived = rkyv::access::<ArchivedSidecarHealthRequest, RkyvError>(payload)
         .map_err(|err| SidecarError::Bytecheck(format!("HealthRequest bytecheck failed: {err}")))?;
     let resp = SidecarHealthResponse {
         nonce: archived.nonce.to_native(),
@@ -456,6 +547,7 @@ fn dispatch_health(
 
 async fn send_error_frame(
     stream: &mut UnixStream,
+    write_buf: &mut Vec<u8>,
     lane_id: u8,
     err: &SidecarError,
 ) -> Result<(), SidecarError> {
@@ -464,8 +556,9 @@ async fn send_error_frame(
         message: err.to_string(),
     };
     let bytes = body.to_rkyv_bytes()?;
-    write_hpmx_frame(
+    write_hpmx_frame_with_buf(
         stream,
+        write_buf,
         lane_id,
         HPMX_FLAG_RESPONSE | HPMX_FLAG_ERROR,
         bytes.as_slice(),
@@ -477,6 +570,8 @@ async fn send_error_frame(
 #[derive(Debug)]
 pub struct SidecarClient {
     stream: UnixStream,
+    reader: HpmxFrameReader,
+    write_buf: Vec<u8>,
 }
 
 impl SidecarClient {
@@ -487,7 +582,11 @@ impl SidecarClient {
     /// Returns [`SidecarError::Io`] if connecting to `socket_path` fails.
     pub async fn connect(socket_path: impl AsRef<Path>) -> Result<Self, SidecarError> {
         let stream = UnixStream::connect(socket_path).await?;
-        Ok(Self { stream })
+        Ok(Self {
+            stream,
+            reader: HpmxFrameReader::with_read_window(2_048),
+            write_buf: Vec::<u8>::with_capacity(256),
+        })
     }
 
     /// Sends a [`TierAInferenceRequest`] on `lane_id = 0` and validates the returned [`OnnxVerdict`].
@@ -500,22 +599,61 @@ impl SidecarClient {
         req: &TierAInferenceRequest,
     ) -> Result<OnnxVerdict, SidecarError> {
         let payload = req.to_rkyv_bytes()?;
-        write_hpmx_frame(
+        write_hpmx_frame_with_buf(
             &mut self.stream,
+            &mut self.write_buf,
             ONNX_LANE_TIER_A,
             HPMX_FLAG_REQUEST,
             payload.as_slice(),
         )
         .await?;
-        let resp = read_hpmx_frame(&mut self.stream).await?;
-        check_error_response(&resp)?;
-        if resp.header.lane_id != ONNX_LANE_TIER_A {
+        let header = self.reader.read_next(&mut self.stream).await?;
+        check_error_response(header, self.reader.current_payload())?;
+        if header.lane_id != ONNX_LANE_TIER_A {
             return Err(SidecarError::Protocol(format!(
                 "expected Tier A response lane {ONNX_LANE_TIER_A}, got {}",
-                resp.header.lane_id
+                header.lane_id
             )));
         }
-        decode_verdict(&resp.payload)
+        decode_verdict_slice(self.reader.current_payload())
+    }
+
+    /// Sends a batched [`TierABatchInferenceRequest`] (`1..=32` requests) on `lane_id = 3` and
+    /// validates the returned [`TierABatchVerdictResponse`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SidecarError`] on transport, framing, protocol, or verdict validation failures.
+    pub async fn infer_tier_a_batch(
+        &mut self,
+        req: &TierABatchInferenceRequest,
+    ) -> Result<TierABatchVerdictResponse, SidecarError> {
+        let expected_len = req.requests.len();
+        let payload = req.to_rkyv_bytes()?;
+        write_hpmx_frame_with_buf(
+            &mut self.stream,
+            &mut self.write_buf,
+            ONNX_LANE_TIER_A_BATCH,
+            HPMX_FLAG_REQUEST,
+            payload.as_slice(),
+        )
+        .await?;
+        let header = self.reader.read_next(&mut self.stream).await?;
+        check_error_response(header, self.reader.current_payload())?;
+        if header.lane_id != ONNX_LANE_TIER_A_BATCH {
+            return Err(SidecarError::Protocol(format!(
+                "expected Tier A batch response lane {ONNX_LANE_TIER_A_BATCH}, got {}",
+                header.lane_id
+            )));
+        }
+        let batch = decode_tier_a_batch_verdicts_slice(self.reader.current_payload())?;
+        if batch.verdicts.len() != expected_len {
+            return Err(SidecarError::Protocol(format!(
+                "expected {expected_len} Tier A batch verdicts, got {}",
+                batch.verdicts.len()
+            )));
+        }
+        Ok(batch)
     }
 
     /// Sends a [`TierBInferenceRequest`] on `lane_id = 1` and validates the returned [`OnnxVerdict`].
@@ -528,22 +666,23 @@ impl SidecarClient {
         req: &TierBInferenceRequest,
     ) -> Result<OnnxVerdict, SidecarError> {
         let payload = req.to_rkyv_bytes()?;
-        write_hpmx_frame(
+        write_hpmx_frame_with_buf(
             &mut self.stream,
+            &mut self.write_buf,
             ONNX_LANE_TIER_B,
             HPMX_FLAG_REQUEST,
             payload.as_slice(),
         )
         .await?;
-        let resp = read_hpmx_frame(&mut self.stream).await?;
-        check_error_response(&resp)?;
-        if resp.header.lane_id != ONNX_LANE_TIER_B {
+        let header = self.reader.read_next(&mut self.stream).await?;
+        check_error_response(header, self.reader.current_payload())?;
+        if header.lane_id != ONNX_LANE_TIER_B {
             return Err(SidecarError::Protocol(format!(
                 "expected Tier B response lane {ONNX_LANE_TIER_B}, got {}",
-                resp.header.lane_id
+                header.lane_id
             )));
         }
-        decode_verdict(&resp.payload)
+        decode_verdict_slice(self.reader.current_payload())
     }
 
     /// Sends a [`SidecarHealthRequest`] on `lane_id = 2` and verifies the echoed nonce.
@@ -558,17 +697,18 @@ impl SidecarClient {
         let req = SidecarHealthRequest { nonce };
         let payload = rkyv::to_bytes::<RkyvError>(&req)
             .map_err(|err| SidecarError::Bytecheck(format!("serialize HealthRequest: {err}")))?;
-        write_hpmx_frame(
+        write_hpmx_frame_with_buf(
             &mut self.stream,
+            &mut self.write_buf,
             ONNX_LANE_HEALTH,
             HPMX_FLAG_REQUEST,
             payload.as_slice(),
         )
         .await?;
-        let resp = read_hpmx_frame(&mut self.stream).await?;
-        check_error_response(&resp)?;
+        let header = self.reader.read_next(&mut self.stream).await?;
+        check_error_response(header, self.reader.current_payload())?;
         let archived =
-            rkyv::access::<ArchivedSidecarHealthResponse, RkyvError>(resp.payload.as_slice())
+            rkyv::access::<ArchivedSidecarHealthResponse, RkyvError>(self.reader.current_payload())
                 .map_err(|err| {
                     SidecarError::Bytecheck(format!("HealthResponse bytecheck failed: {err}"))
                 })?;
@@ -586,13 +726,12 @@ impl SidecarClient {
     }
 }
 
-fn check_error_response(frame: &crate::wire::HpmxFrame) -> Result<(), SidecarError> {
-    if (frame.header.flags & HPMX_FLAG_ERROR) != 0 {
+fn check_error_response(header: HpmxHeader, payload: &[u8]) -> Result<(), SidecarError> {
+    if (header.flags & HPMX_FLAG_ERROR) != 0 {
         let archived =
-            rkyv::access::<ArchivedSidecarErrorResponse, RkyvError>(frame.payload.as_slice())
-                .map_err(|err| {
-                    SidecarError::Bytecheck(format!("ErrorResponse bytecheck failed: {err}"))
-                })?;
+            rkyv::access::<ArchivedSidecarErrorResponse, RkyvError>(payload).map_err(|err| {
+                SidecarError::Bytecheck(format!("ErrorResponse bytecheck failed: {err}"))
+            })?;
         let code = archived.code.to_native();
         let msg = archived.message.as_str().to_owned();
         return Err(match code {
