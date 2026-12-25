@@ -811,3 +811,1368 @@ fn vault_spread_rejects_variable_fee_or_missing_preview() {
     results[5] = revert();
     assert!(super::native::decode_vault_spreads(&results).is_err());
 }
+
+#[cfg(test)]
+mod parallel_hydration_regression_tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use alloy_primitives::{
+        Address, B256, Bytes as AlloyBytes, I256, Signed, U256, Uint, address, keccak256,
+    };
+    use alloy_sol_types::{SolCall, SolValue};
+    use hpm_domain::{Chain, ProtocolId, ProtocolVersion, SwapWireAbi};
+    use hpm_pool_state::{
+        AddressBytes, BinFlavor, CustodyKind, HookPolicy, PoolId, PoolKindTag, PoolVenueMeta,
+        ShiftedFlavor, TickWordCoverage, TokenFlags, UniV4PoolKey,
+    };
+    use hpm_protocols::abi::{
+        erc20 as erc20_abi, uniswap_v3 as uni_v3_abi, uniswap_v4 as uni_v4_abi,
+    };
+    use hpm_protocols::amm_registry::venues_for_pool_kind;
+    use hpm_rpc::multicall::{Result3, aggregate3Call};
+    use hpm_rpc::{
+        ErpcClient, ErpcConfig, ErpcEndpointPolicy, MULTICALL3_ADDRESS, PathValidationMode,
+        SnapshotHeader,
+    };
+    use parking_lot::RwLock;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::abi_ext::{
+        balancer_ext, curve_legacy, curve_ng_ext, discrete_bin_ext, shifted_cp_ext, slipstream_ext,
+        univ3_ext,
+    };
+    use crate::hydration::{
+        BalancerVaultBinding, BytecodeCheckPolicy, HubTokenClass, HydrationConfig,
+        HydrationRequest, HydrationStrictness, LazyPageCache, PoolFeeCapKey, PoolSeed,
+        TickHydrationMode, TokenSeed, compute_univ4_pool_id, curve, fee_caps_from_keys,
+        hydrate_candidate_pages, hydrate_pool_snapshot_with_store, native,
+        singleton::ekubo_pool_key,
+    };
+
+    const WETH: Address = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+    const USDC: Address = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+    const BNT: Address = address!("1F573D6Fb3F13d689FF844B4cE37794d79a7FF1C");
+    const BANCOR_NET: Address = address!("eEF417e1D5CC832e619ae18D2F140De2999dD4fB");
+    const TEST_TS: u64 = 1_795_000_000;
+    const CODE: [u8; 6] = [0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
+
+    fn make_header(block_number: u64, salt: &[u8]) -> SnapshotHeader {
+        SnapshotHeader {
+            chain: Chain::EthereumMainnet,
+            block_number,
+            block_hash: keccak256(salt),
+            parent_hash: B256::repeat_byte(0x09),
+            state_root: B256::repeat_byte(0x22),
+            timestamp: TEST_TS,
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        }
+    }
+
+    fn ekubo_sload_call(slot: B256) -> Vec<u8> {
+        let mut out = Vec::with_capacity(36);
+        out.extend([0x38, 0x0e, 0xb4, 0xe0]);
+        out.extend(slot.as_slice());
+        out
+    }
+
+    fn ekubo_bitmap_slot(id: B256, word: i32) -> B256 {
+        let root = keccak256((id, U256::from(7)).abi_encode());
+        keccak256((U256::from(word.unsigned_abs()), root).abi_encode())
+    }
+
+    fn ekubo_tick_slot(id: B256, tick: i32) -> B256 {
+        let root = keccak256((id, U256::from(5)).abi_encode());
+        keccak256((I256::unchecked_from(tick), root).abi_encode())
+    }
+
+    fn encode_ekubo_tick_word(net: i128, gross: u128) -> Vec<u8> {
+        let mut raw = [0u8; 32];
+        raw[..16].copy_from_slice(&gross.to_be_bytes());
+        raw[16..].copy_from_slice(&net.to_be_bytes());
+        raw.to_vec()
+    }
+
+    type AnswerMap = HashMap<(Address, Vec<u8>), Vec<u8>>;
+    type SelectorAnswerMap = HashMap<(Address, [u8; 4]), Vec<u8>>;
+
+    struct ConcurrencyMockRpc {
+        header: SnapshotHeader,
+        reorg_hash: B256,
+        reorg_active: AtomicBool,
+        delay_ms: AtomicU64,
+        header_reads: AtomicUsize,
+        multicall_chunks: AtomicUsize,
+        multicall_subcalls: AtomicUsize,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        answers: RwLock<AnswerMap>,
+        selector_answers: RwLock<SelectorAnswerMap>,
+    }
+
+    impl ConcurrencyMockRpc {
+        fn new(header: SnapshotHeader) -> Self {
+            Self {
+                header,
+                reorg_hash: keccak256(b"reorged-canonical-head"),
+                reorg_active: AtomicBool::new(false),
+                delay_ms: AtomicU64::new(0),
+                header_reads: AtomicUsize::new(0),
+                multicall_chunks: AtomicUsize::new(0),
+                multicall_subcalls: AtomicUsize::new(0),
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+                answers: RwLock::new(HashMap::new()),
+                selector_answers: RwLock::new(HashMap::new()),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.header_reads.store(0, Ordering::SeqCst);
+            self.multicall_chunks.store(0, Ordering::SeqCst);
+            self.multicall_subcalls.store(0, Ordering::SeqCst);
+            self.max_in_flight.store(0, Ordering::SeqCst);
+        }
+
+        fn answer(&self, target: Address, calldata: Vec<u8>, ret: Vec<u8>) {
+            self.answers.write().insert((target, calldata), ret);
+        }
+
+        fn remove_answer(&self, target: Address, calldata: &[u8]) {
+            self.answers.write().remove(&(target, calldata.to_vec()));
+        }
+
+        fn answer_selector(&self, target: Address, sel: [u8; 4], ret: Vec<u8>) {
+            self.selector_answers.write().insert((target, sel), ret);
+        }
+
+        fn resolve(&self, target: Address, calldata: &[u8]) -> Result3 {
+            if let Some(d) = self.answers.read().get(&(target, calldata.to_vec())) {
+                return Result3 {
+                    success: true,
+                    returnData: AlloyBytes::from(d.clone()),
+                };
+            }
+            if calldata.len() >= 4 {
+                let mut sel = [0u8; 4];
+                sel.copy_from_slice(&calldata[..4]);
+                if let Some(d) = self.selector_answers.read().get(&(target, sel)) {
+                    return Result3 {
+                        success: true,
+                        returnData: AlloyBytes::from(d.clone()),
+                    };
+                }
+            }
+            Result3 {
+                success: false,
+                returnData: AlloyBytes::new(),
+            }
+        }
+
+        fn respond(&self, method: &str, params: &[Value]) -> Option<Value> {
+            match method {
+                "eth_getBlockByNumber" => {
+                    self.header_reads.fetch_add(1, Ordering::SeqCst);
+                    let hdr = self.header;
+                    let hash = if self.reorg_active.load(Ordering::SeqCst) {
+                        self.reorg_hash
+                    } else {
+                        hdr.block_hash
+                    };
+                    Some(json!({
+                        "number": format!("{:#x}", hdr.block_number),
+                        "hash": format!("{:#x}", hash),
+                        "parentHash": format!("{:#x}", hdr.parent_hash),
+                        "nonce": "0x0000000000000000",
+                        "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                        "logsBloom": format!("0x{}", "00".repeat(256)),
+                        "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                        "stateRoot": format!("{:#x}", hdr.state_root),
+                        "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                        "miner": "0x0000000000000000000000000000000000000000",
+                        "mixHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+                        "difficulty": "0x0",
+                        "extraData": "0x",
+                        "gasLimit": "0x1c9c380",
+                        "gasUsed": "0x0",
+                        "timestamp": format!("{:#x}", hdr.timestamp),
+                        "baseFeePerGas": format!("{:#x}", hdr.base_fee_per_gas),
+                        "transactions": [],
+                        "uncles": []
+                    }))
+                }
+                "eth_getCode" => Some(json!(AlloyBytes::from(CODE.to_vec()))),
+                "eth_call" => {
+                    let tx = params.first()?;
+                    let to: Address = tx.get("to").and_then(Value::as_str)?.parse().ok()?;
+                    let input: AlloyBytes = tx
+                        .get("input")
+                        .or_else(|| tx.get("data"))?
+                        .as_str()?
+                        .parse()
+                        .ok()?;
+                    if to == MULTICALL3_ADDRESS {
+                        self.multicall_chunks.fetch_add(1, Ordering::SeqCst);
+                        let calls = aggregate3Call::abi_decode(&input).ok()?.calls;
+                        self.multicall_subcalls
+                            .fetch_add(calls.len(), Ordering::SeqCst);
+                        let res: Vec<Result3> = calls
+                            .iter()
+                            .map(|c| self.resolve(c.target, c.callData.as_ref()))
+                            .collect();
+                        Some(json!(AlloyBytes::from(aggregate3Call::abi_encode_returns(
+                            &res
+                        ))))
+                    } else {
+                        let r = self.resolve(to, input.as_ref());
+                        r.success.then(|| json!(r.returnData))
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+
+    async fn serve_mock(rpc: Arc<ConcurrencyMockRpc>) -> ErpcClient {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.set_nodelay(true);
+                let rpc = Arc::clone(&rpc);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(8192);
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let body = loop {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head_end = pos + 4;
+                                let head_str = String::from_utf8_lossy(&buf[..pos]);
+                                let content_len: usize = head_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if buf.len() >= head_end + content_len {
+                                    let body = buf[head_end..head_end + content_len].to_vec();
+                                    buf.drain(..head_end + content_len);
+                                    break body;
+                                }
+                            }
+                            match stream.read(&mut tmp).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        };
+                        let cur = rpc.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        rpc.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                        let delay = rpc.delay_ms.load(Ordering::SeqCst);
+                        if delay > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        }
+                        let call: Value = serde_json::from_slice(&body).unwrap();
+                        let method = call.get("method").and_then(Value::as_str).unwrap();
+                        let params = call
+                            .get("params")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let id = call.get("id").cloned().unwrap_or_else(|| json!(1));
+                        let resp_body = rpc.respond(method, &params).map_or_else(
+                            || {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32000, "message": "not mocked" }
+                                })
+                            },
+                            |result| json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                        );
+                        rpc.in_flight.fetch_sub(1, Ordering::SeqCst);
+                        let payload = serde_json::to_vec(&resp_body).unwrap();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n",
+                            payload.len()
+                        );
+                        let mut resp = Vec::with_capacity(header.len() + payload.len());
+                        resp.extend_from_slice(header.as_bytes());
+                        resp.extend_from_slice(&payload);
+                        if stream.write_all(&resp).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let url = url::Url::parse(&format!(
+            "http://127.0.0.1:{port}/main/evm/{}",
+            Chain::EthereumMainnet.chain_id().0
+        ))
+        .unwrap();
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::EthereumMainnet, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap();
+        ErpcClient::new(cfg).unwrap()
+    }
+
+    fn test_tokens(extra: &[Address]) -> Vec<TokenSeed> {
+        let mut out = vec![
+            TokenSeed {
+                address: WETH,
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 2_500_000_000_000_000_000_000,
+                hub_class: HubTokenClass::Hub,
+            },
+            TokenSeed {
+                address: USDC,
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+                hub_class: HubTokenClass::Hub,
+            },
+            TokenSeed {
+                address: BNT,
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+                hub_class: HubTokenClass::Standard,
+            },
+        ];
+        for &a in extra {
+            out.push(TokenSeed {
+                address: a,
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+                hub_class: HubTokenClass::Standard,
+            });
+        }
+        out
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "wires 4-family candidate RPC fixtures (Ekubo, UniV3, AeroCl, DiscreteBin)"
+    )]
+    fn seed_candidate_rpc(
+        rpc: &ConcurrencyMockRpc,
+        ekubo_core: Address,
+        p_v3: Address,
+        p_cl: Address,
+        p_bin: Address,
+    ) -> (Vec<PoolSeed>, BTreeMap<Address, u32>) {
+        let ekubo_packed = (U256::from(100_000u128) << 128usize)
+            | (U256::from(1u8) << 95usize)
+            | (U256::from(1u8) << 62usize);
+        let ekubo_fee = 1_234u64;
+        let ekubo_spacing = 60u32;
+        let ek_id = ekubo_pool_key(WETH, USDC, ekubo_fee, ekubo_spacing, Address::ZERO);
+        let state_slot = keccak256((ek_id, U256::from(2)).abi_encode());
+        rpc.answer_selector(
+            ekubo_core,
+            [0x38, 0x0e, 0xb4, 0xe0],
+            U256::ZERO.abi_encode(),
+        );
+        rpc.answer(
+            ekubo_core,
+            ekubo_sload_call(state_slot),
+            ekubo_packed.abi_encode(),
+        );
+        let offset = hpm_protocols::math::clmm::EKUBO_BITMAP_OFFSET;
+        let ek_word = offset.div_euclid(256);
+        let ek_bit0 = usize::try_from(offset.rem_euclid(256)).unwrap();
+        let ek_bm = (U256::from(1u8) << ek_bit0) | (U256::from(1u8) << (ek_bit0 + 1));
+        rpc.answer(
+            ekubo_core,
+            ekubo_sload_call(ekubo_bitmap_slot(ek_id, ek_word)),
+            ek_bm.abi_encode(),
+        );
+        rpc.answer(
+            ekubo_core,
+            ekubo_sload_call(ekubo_tick_slot(ek_id, 0)),
+            encode_ekubo_tick_word(50_000, 50_000),
+        );
+        rpc.answer(
+            ekubo_core,
+            ekubo_sload_call(ekubo_tick_slot(ek_id, 60)),
+            encode_ekubo_tick_word(-50_000, 50_000),
+        );
+
+        let sqrt_p = Uint::<160, 3>::from(1u128 << 96);
+        let v3_slot0 = uni_v3_abi::slot0Call::abi_encode_returns(&uni_v3_abi::slot0Return {
+            sqrtPriceX96: sqrt_p,
+            tick: Signed::<24, 1>::ZERO,
+            observationIndex: 0,
+            observationCardinality: 1,
+            observationCardinalityNext: 1,
+            feeProtocol: 0,
+            unlocked: true,
+        });
+        let cl_slot0 =
+            slipstream_ext::slot0Call::abi_encode_returns(&slipstream_ext::slot0Return {
+                sqrtPriceX96: sqrt_p,
+                tick: Signed::<24, 1>::ZERO,
+                observationIndex: 0,
+                observationCardinality: 1,
+                observationCardinalityNext: 1,
+                unlocked: true,
+            });
+        let tick_pos = univ3_ext::ticksCall::abi_encode_returns(&univ3_ext::ticksReturn {
+            liquidityGross: 100_000,
+            liquidityNet: 100_000,
+            feeGrowthOutside0X128: U256::ZERO,
+            feeGrowthOutside1X128: U256::ZERO,
+            tickCumulativeOutside: Signed::<56, 1>::ZERO,
+            secondsPerLiquidityOutsideX128: Uint::<160, 3>::ZERO,
+            secondsOutside: 0,
+            initialized: true,
+        });
+        let tick_neg = univ3_ext::ticksCall::abi_encode_returns(&univ3_ext::ticksReturn {
+            liquidityGross: 100_000,
+            liquidityNet: -100_000,
+            feeGrowthOutside0X128: U256::ZERO,
+            feeGrowthOutside1X128: U256::ZERO,
+            tickCumulativeOutside: Signed::<56, 1>::ZERO,
+            secondsPerLiquidityOutsideX128: Uint::<160, 3>::ZERO,
+            secondsOutside: 0,
+            initialized: true,
+        });
+
+        rpc.answer(p_v3, uni_v3_abi::slot0Call {}.abi_encode(), v3_slot0);
+        rpc.answer(
+            p_v3,
+            univ3_ext::liquidityCall {}.abi_encode(),
+            1_000_000u128.abi_encode(),
+        );
+        rpc.answer(
+            p_v3,
+            univ3_ext::feeCall {}.abi_encode(),
+            500u32.abi_encode(),
+        );
+        rpc.answer(
+            p_v3,
+            univ3_ext::tickSpacingCall {}.abi_encode(),
+            Signed::<24, 1>::try_from(10i32).unwrap().abi_encode(),
+        );
+        rpc.answer_selector(
+            p_v3,
+            univ3_ext::tickBitmapCall::SELECTOR,
+            U256::ZERO.abi_encode(),
+        );
+        rpc.answer(
+            p_v3,
+            univ3_ext::tickBitmapCall { wordPosition: 0 }.abi_encode(),
+            U256::from(0b11u64).abi_encode(),
+        );
+        rpc.answer(
+            p_v3,
+            univ3_ext::ticksCall {
+                tick: Signed::<24, 1>::ZERO,
+            }
+            .abi_encode(),
+            tick_pos.clone(),
+        );
+        rpc.answer(
+            p_v3,
+            univ3_ext::ticksCall {
+                tick: Signed::<24, 1>::try_from(10i32).unwrap(),
+            }
+            .abi_encode(),
+            tick_neg.clone(),
+        );
+
+        rpc.answer(p_cl, slipstream_ext::slot0Call {}.abi_encode(), cl_slot0);
+        rpc.answer(
+            p_cl,
+            univ3_ext::liquidityCall {}.abi_encode(),
+            1_000_000u128.abi_encode(),
+        );
+        rpc.answer(
+            p_cl,
+            univ3_ext::feeCall {}.abi_encode(),
+            400u32.abi_encode(),
+        );
+        rpc.answer(
+            p_cl,
+            univ3_ext::tickSpacingCall {}.abi_encode(),
+            Signed::<24, 1>::try_from(50i32).unwrap().abi_encode(),
+        );
+        rpc.answer_selector(
+            p_cl,
+            univ3_ext::tickBitmapCall::SELECTOR,
+            U256::ZERO.abi_encode(),
+        );
+        rpc.answer(
+            p_cl,
+            univ3_ext::tickBitmapCall { wordPosition: 0 }.abi_encode(),
+            U256::from(0b11u64).abi_encode(),
+        );
+        rpc.answer(
+            p_cl,
+            univ3_ext::ticksCall {
+                tick: Signed::<24, 1>::ZERO,
+            }
+            .abi_encode(),
+            tick_pos,
+        );
+        rpc.answer(
+            p_cl,
+            univ3_ext::ticksCall {
+                tick: Signed::<24, 1>::try_from(50i32).unwrap(),
+            }
+            .abi_encode(),
+            tick_neg,
+        );
+
+        let active_id = 8_388_608u32;
+        rpc.answer(
+            p_bin,
+            discrete_bin_ext::getActiveIdCall {}.abi_encode(),
+            Uint::<24, 1>::from(active_id).abi_encode(),
+        );
+        rpc.answer(
+            p_bin,
+            discrete_bin_ext::getBinStepCall {}.abi_encode(),
+            10u16.abi_encode(),
+        );
+        rpc.answer(
+            p_bin,
+            discrete_bin_ext::getStaticFeeParametersCall {}.abi_encode(),
+            discrete_bin_ext::getStaticFeeParametersCall::abi_encode_returns(
+                &discrete_bin_ext::getStaticFeeParametersReturn {
+                    baseFactor: 5_000,
+                    filterPeriod: 30,
+                    decayPeriod: 600,
+                    reductionFactor: 5_000,
+                    variableFeeControl: Uint::<24, 1>::from(5_000u32),
+                    protocolShare: 1_000,
+                    maxVolatilityAccumulator: Uint::<24, 1>::from(350_000u32),
+                },
+            ),
+        );
+        rpc.answer(
+            p_bin,
+            discrete_bin_ext::getVariableFeeParametersCall {}.abi_encode(),
+            discrete_bin_ext::getVariableFeeParametersCall::abi_encode_returns(
+                &discrete_bin_ext::getVariableFeeParametersReturn {
+                    volatilityAccumulator: Uint::<24, 1>::ZERO,
+                    volatilityReference: Uint::<24, 1>::ZERO,
+                    idReference: Uint::<24, 1>::from(active_id),
+                    timeOfLastUpdate: Uint::<40, 1>::from(TEST_TS),
+                },
+            ),
+        );
+        rpc.answer_selector(
+            p_bin,
+            discrete_bin_ext::getBinCall::SELECTOR,
+            discrete_bin_ext::getBinCall::abi_encode_returns(&discrete_bin_ext::getBinReturn {
+                binReserveX: 500_000,
+                binReserveY: 500_000,
+            }),
+        );
+
+        let ek_seed = PoolSeed::Ekubo {
+            core: ekubo_core,
+            token0: WETH,
+            token1: USDC,
+            fee: ekubo_fee,
+            tick_spacing: ekubo_spacing,
+            extension: Address::ZERO,
+        };
+        let caps = BTreeMap::from([
+            (ek_seed.fee_cap_key().unwrap(), 50_000),
+            (PoolFeeCapKey::Contract(p_v3), 5_000),
+            (PoolFeeCapKey::Contract(p_cl), 5_000),
+            (PoolFeeCapKey::Contract(p_bin), 50_000),
+        ]);
+        let seeds = vec![
+            ek_seed,
+            PoolSeed::UniV3 {
+                address: p_v3,
+                token0: WETH,
+                token1: USDC,
+                fee_ppm: 500,
+                tick_spacing: 10,
+                tick_window_words: 2,
+                expected_codehash: None,
+            },
+            PoolSeed::AeroCl {
+                address: p_cl,
+                token0: WETH,
+                token1: USDC,
+                fee_ppm: 400,
+                tick_spacing: 50,
+                tick_window_words: 2,
+                expected_codehash: None,
+            },
+            PoolSeed::DiscreteBin {
+                address: p_bin,
+                token0: WETH,
+                token1: USDC,
+                flavor: BinFlavor::LiquidityBook,
+                bin_step: 10,
+                pool_key_id: B256::ZERO,
+                bin_window: 2,
+                expected_codehash: None,
+            },
+        ];
+        (seeds, fee_caps_from_keys(&caps))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies cold parallel waterfall, warm 0-RPC fast path, and fail-closed reorg rejection end to end"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn candidate_pages_warm_hit_fast_path_parallel_cold_waterfall_and_reorg_fail_closed() {
+        let hdr = make_header(23_000_001, b"cand-parallel-reorg");
+        let rpc = Arc::new(ConcurrencyMockRpc::new(hdr));
+        let ekubo_core = address!("9100000000000000000000000000000000000001");
+        let p_v3 = address!("9100000000000000000000000000000000000002");
+        let p_cl = address!("9100000000000000000000000000000000000003");
+        let p_bin = address!("9100000000000000000000000000000000000004");
+        let (seeds, fee_caps) = seed_candidate_rpc(&rpc, ekubo_core, p_v3, p_cl, p_bin);
+        let client = serve_mock(Arc::clone(&rpc)).await;
+        let tokens = test_tokens(&[]);
+        let req = HydrationRequest {
+            config: HydrationConfig {
+                tick_mode: TickHydrationMode::HeaderOnly,
+                bytecode_policy: BytecodeCheckPolicy::VerifyNonEmptyAndPinned,
+                ..HydrationConfig::new(Chain::EthereumMainnet)
+            },
+            strictness: HydrationStrictness::FailClosed,
+            tokens: &tokens,
+            pools: &seeds,
+            fee_caps: &fee_caps,
+            registry: None,
+        };
+        let tier1 = hydrate_pool_snapshot_with_store(&client, &hdr, &req, None, None)
+            .await
+            .unwrap();
+        assert_eq!(tier1.hydrated_pools, 4);
+        let base_snap = Arc::unwrap_or_clone(tier1.snapshot);
+        let cands = [PoolId(0), PoolId(1), PoolId(2), PoolId(3)];
+
+        // 1. Cold miss: verify parallel 6 -> 2 RTT execution across Ekubo || CLMM || DiscreteBin || canonicality.
+        rpc.delay_ms.store(40, Ordering::SeqCst);
+        rpc.reset_counts();
+        let cache = LazyPageCache::new();
+        let mut parallel_snap = base_snap.clone();
+        let t0 = Instant::now();
+        let cold_rep =
+            hydrate_candidate_pages(&client, &hdr, &mut parallel_snap, &cands, &cache, 2, 2)
+                .await
+                .unwrap();
+        let cold_elapsed = t0.elapsed();
+        assert_eq!(cold_rep.cache_hits, 0);
+        assert_eq!(cold_rep.hydrated_clmm_pools, 3);
+        assert_eq!(cold_rep.hydrated_bin_pools, 1);
+        // 2 Ekubo + 1 Bin + 5 CLMM (TickLens probe falls back on this mock to bitmap+ticks alongside direct AeroCL).
+        assert_eq!(cold_rep.rpc_multicalls, 8);
+        assert_eq!(rpc.header_reads.load(Ordering::SeqCst), 1);
+        assert!(
+            rpc.max_in_flight.load(Ordering::SeqCst) >= 3,
+            "expected concurrent Ekubo || CLMM || DiscreteBin || canonicality requests, saw max_in_flight={}",
+            rpc.max_in_flight.load(Ordering::SeqCst)
+        );
+        assert!(
+            cold_elapsed < Duration::from_millis(200),
+            "expected ~2 RTTs (~80ms) vs serial 6 RTTs (240ms), got {cold_elapsed:?}"
+        );
+
+        // Bit-exact parity against hydrating each candidate pool one-by-one sequentially.
+        rpc.delay_ms.store(0, Ordering::SeqCst);
+        let seq_cache = LazyPageCache::new();
+        let mut seq_snap = base_snap.clone();
+        for &pid in &cands {
+            hydrate_candidate_pages(&client, &hdr, &mut seq_snap, &[pid], &seq_cache, 2, 2)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            parallel_snap.to_rkyv_bytes().unwrap().as_slice(),
+            seq_snap.to_rkyv_bytes().unwrap().as_slice(),
+            "parallel cold candidate hydration must match sequential baseline bit-for-bit"
+        );
+
+        // 2. Snapshot-resident warm hit: 0 RPCs (skip verify_header_canonical & multicall3).
+        rpc.reset_counts();
+        let warm_rep =
+            hydrate_candidate_pages(&client, &hdr, &mut parallel_snap, &cands, &cache, 2, 2)
+                .await
+                .unwrap();
+        assert_eq!(warm_rep.cache_hits, 0);
+        assert_eq!(warm_rep.hydrated_clmm_pools, 0);
+        assert_eq!(warm_rep.hydrated_bin_pools, 0);
+        assert_eq!(warm_rep.rpc_multicalls, 0);
+        assert_eq!(rpc.header_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(rpc.multicall_chunks.load(Ordering::SeqCst), 0);
+
+        // 3. Reorg fail-closed on LazyPageCache hit: must error, evict cache, leave snapshot untouched.
+        assert_eq!(cache.len(), 4);
+        rpc.reorg_active.store(true, Ordering::SeqCst);
+        let mut reorg_cache_snap = base_snap.clone();
+        assert!(
+            hydrate_candidate_pages(&client, &hdr, &mut reorg_cache_snap, &cands, &cache, 2, 2)
+                .await
+                .is_err(),
+            "reorged block must fail closed on LazyPageCache hit"
+        );
+        assert!(cache.is_empty(), "reorg must evict cached pages");
+        assert_eq!(
+            reorg_cache_snap.to_rkyv_bytes().unwrap().as_slice(),
+            base_snap.to_rkyv_bytes().unwrap().as_slice(),
+            "reorged LazyPageCache hit must not mutate snapshot"
+        );
+
+        // 4. Reorg fail-closed on Cold Miss with overlapped Multicall3 probes: discard all fetched pages.
+        let mut reorg_cold_snap = base_snap.clone();
+        assert!(
+            hydrate_candidate_pages(&client, &hdr, &mut reorg_cold_snap, &cands, &cache, 2, 2)
+                .await
+                .is_err(),
+            "reorged block must fail closed even when Multicall3 probes succeed concurrently"
+        );
+        assert!(
+            cache.is_empty(),
+            "reorged cold miss must not populate cache"
+        );
+        assert_eq!(
+            reorg_cold_snap.to_rkyv_bytes().unwrap().as_slice(),
+            base_snap.to_rkyv_bytes().unwrap().as_slice(),
+            "reorged cold miss must discard all overlapped Multicall3 results fail-closed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn candidate_pages_incremental_validation_rejects_corrupt_mutated_pool_state() {
+        let hdr = make_header(23_000_002, b"cand-inc-validate");
+        let rpc = Arc::new(ConcurrencyMockRpc::new(hdr));
+        let ekubo_core = address!("9200000000000000000000000000000000000001");
+        let p_v3 = address!("9200000000000000000000000000000000000002");
+        let p_cl = address!("9200000000000000000000000000000000000003");
+        let p_bin = address!("9200000000000000000000000000000000000004");
+        let (seeds, fee_caps) = seed_candidate_rpc(&rpc, ekubo_core, p_v3, p_cl, p_bin);
+        let client = serve_mock(Arc::clone(&rpc)).await;
+        let tokens = test_tokens(&[]);
+        let req = HydrationRequest {
+            config: HydrationConfig {
+                tick_mode: TickHydrationMode::HeaderOnly,
+                bytecode_policy: BytecodeCheckPolicy::VerifyNonEmptyAndPinned,
+                ..HydrationConfig::new(Chain::EthereumMainnet)
+            },
+            strictness: HydrationStrictness::FailClosed,
+            tokens: &tokens,
+            pools: &seeds,
+            fee_caps: &fee_caps,
+            registry: None,
+        };
+        let mut valid = Arc::unwrap_or_clone(
+            hydrate_pool_snapshot_with_store(&client, &hdr, &req, None, None)
+                .await
+                .unwrap()
+                .snapshot,
+        );
+        let cands = [PoolId(0), PoolId(1), PoolId(2), PoolId(3)];
+        let cache = LazyPageCache::new();
+        hydrate_candidate_pages(&client, &hdr, &mut valid, &cands, &cache, 2, 2)
+            .await
+            .unwrap();
+
+        // Corrupt 1: by_protocol missing touched pool
+        let mut bad_proto = valid.clone();
+        bad_proto.bitmaps.by_protocol[PoolKindTag::UniV3.index()].remove(1);
+        assert!(
+            hydrate_candidate_pages(&client, &hdr, &mut bad_proto, &[PoolId(1)], &cache, 2, 2)
+                .await
+                .is_err(),
+            "incremental validation must reject missing by_protocol membership"
+        );
+
+        // Corrupt 2: invalid hydrated_word_bounds (min > max)
+        let mut bad_bounds = valid.clone();
+        bad_bounds.uni_v3.hydrated_word_bounds[1] = TickWordCoverage::InclusiveWords(5, -5);
+        assert!(
+            hydrate_candidate_pages(&client, &hdr, &mut bad_bounds, &[PoolId(1)], &cache, 2, 2)
+                .await
+                .is_err(),
+            "incremental validation must reject inverted hydrated_word_bounds"
+        );
+
+        // Corrupt 3: non-ascending ticks in mutated UniV3 page
+        let mut bad_tick_order = valid.clone();
+        let v3_range = bad_tick_order.uni_v3.tick_page_range[1];
+        let s = usize::try_from(v3_range.start).unwrap();
+        bad_tick_order.uni_v3.ticks.tick_idx[s] = 100;
+        bad_tick_order.uni_v3.ticks.tick_idx[s + 1] = 100;
+        assert!(
+            hydrate_candidate_pages(
+                &client,
+                &hdr,
+                &mut bad_tick_order,
+                &[PoolId(1)],
+                &cache,
+                2,
+                2
+            )
+            .await
+            .is_err(),
+            "incremental validation must reject non-ascending tick page"
+        );
+
+        // Corrupt 4: zero liquidity_gross in hydrated tick store
+        let mut bad_gross = valid.clone();
+        bad_gross.uni_v3.ticks.liquidity_gross[s] = 0;
+        assert!(
+            hydrate_candidate_pages(&client, &hdr, &mut bad_gross, &[PoolId(1)], &cache, 2, 2)
+                .await
+                .is_err(),
+            "incremental validation must reject zero liquidity_gross tick"
+        );
+
+        // Corrupt 5: non-ascending bin_id in mutated DiscreteBin page
+        let mut bad_bins = valid.clone();
+        let b_range = bad_bins.discrete_bin.bin_page_range[0];
+        let bs = usize::try_from(b_range.start).unwrap();
+        bad_bins.discrete_bin.bins.bin_id[bs] = 9_999_999;
+        assert!(
+            hydrate_candidate_pages(&client, &hdr, &mut bad_bins, &[PoolId(3)], &cache, 2, 2)
+                .await
+                .is_err(),
+            "incremental validation must reject non-ascending bin page"
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "wires 8-family mixed parallel vs sequential parity and fail-closed fallback fixture"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mixed_eight_family_parallel_hydration_matches_sequential_baseline_bit_exact() {
+        let hdr = make_header(23_000_003, b"mixed-8-family-parity");
+        let rpc = Arc::new(ConcurrencyMockRpc::new(hdr));
+        let ekubo_core = address!("9300000000000000000000000000000000000001");
+        let p_v3 = address!("9300000000000000000000000000000000000002");
+        let p_cl = address!("9300000000000000000000000000000000000003");
+        let p_bin = address!("9300000000000000000000000000000000000004");
+        let p_curve = address!("9300000000000000000000000000000000000005");
+        let p_bal = address!("9300000000000000000000000000000000000006");
+        let bal_vault = address!("9300000000000000000000000000000000000007");
+        let surge_hook = address!("9300000000000000000000000000000000000008");
+        let bancor_tok = address!("9300000000000000000000000000000000000009");
+        let bancor_col_1 = address!("930000000000000000000000000000000000000A");
+        let bancor_col_2 = address!("930000000000000000000000000000000000000B");
+
+        let (mut seeds, mut fee_caps) = seed_candidate_rpc(&rpc, ekubo_core, p_v3, p_cl, p_bin);
+        let wad = U256::from(1_000_000_000_000_000_000u128);
+
+        // Add UniV4
+        let v4_venue = venues_for_pool_kind(Chain::EthereumMainnet, PoolKindTag::UniV4)
+            .find(|v| v.lens_or_quoter.is_some())
+            .unwrap();
+        let v4_mgr = v4_venue.factory_or_vault;
+        let v4_view = v4_venue.lens_or_quoter.unwrap();
+        let v4_key = UniV4PoolKey {
+            currency0: AddressBytes::from(WETH),
+            currency1: AddressBytes::from(USDC),
+            fee: 3_000,
+            tick_spacing: 60,
+            hooks: AddressBytes::from(Address::ZERO),
+        };
+        let v4_pid = compute_univ4_pool_id(&v4_key).unwrap();
+        rpc.answer(
+            v4_view,
+            uni_v4_abi::getSlot0Call { poolId: v4_pid }.abi_encode(),
+            (
+                U256::from(1u128 << 96),
+                I256::ZERO,
+                U256::ZERO,
+                U256::from(3_000u32),
+            )
+                .abi_encode(),
+        );
+        rpc.answer(
+            v4_view,
+            uni_v4_abi::getLiquidityCall { poolId: v4_pid }.abi_encode(),
+            1_000_000u128.abi_encode(),
+        );
+        rpc.answer_selector(
+            v4_view,
+            uni_v4_abi::getTickBitmapCall::SELECTOR,
+            U256::ZERO.abi_encode(),
+        );
+        rpc.answer(
+            v4_view,
+            uni_v4_abi::getTickBitmapCall {
+                poolId: v4_pid,
+                tick: 0,
+            }
+            .abi_encode(),
+            U256::from(0b11u64).abi_encode(),
+        );
+        rpc.answer_selector(
+            v4_view,
+            uni_v4_abi::getTickInfoCall::SELECTOR,
+            uni_v4_abi::getTickInfoCall::abi_encode_returns(&uni_v4_abi::getTickInfoReturn {
+                liquidityGross: 100_000,
+                liquidityNet: 10_000,
+                feeGrowthOutside0X128: U256::ZERO,
+                feeGrowthOutside1X128: U256::ZERO,
+            }),
+        );
+        seeds.push(PoolSeed::UniV4 {
+            state_view: v4_view,
+            pool_manager: v4_mgr,
+            pool_key: v4_key,
+            hook_policy: HookPolicy::Hookless,
+            tick_window_words: 2,
+            expected_codehash: None,
+        });
+        fee_caps.insert(
+            PoolFeeCapKey::UniV4PoolId(v4_pid).to_fee_cap_address(),
+            5_000,
+        );
+
+        // Add CurveNg (plain StableSwap-NG)
+        rpc.answer(
+            p_curve,
+            curve_ng_ext::balancesCall { i: U256::ZERO }.abi_encode(),
+            U256::from(5_000_000u64).abi_encode(),
+        );
+        rpc.answer(
+            p_curve,
+            curve_ng_ext::balancesCall {
+                i: U256::from(1u64),
+            }
+            .abi_encode(),
+            U256::from(5_000_000u64).abi_encode(),
+        );
+        rpc.answer(
+            p_curve,
+            curve_ng_ext::stored_ratesCall {}.abi_encode(),
+            vec![wad, wad].abi_encode(),
+        );
+        rpc.answer(
+            p_curve,
+            curve_ng_ext::initial_ACall {}.abi_encode(),
+            U256::from(200u64).abi_encode(),
+        );
+        rpc.answer(
+            p_curve,
+            curve_ng_ext::future_ACall {}.abi_encode(),
+            U256::from(200u64).abi_encode(),
+        );
+        rpc.answer(
+            p_curve,
+            curve_ng_ext::initial_A_timeCall {}.abi_encode(),
+            U256::from(TEST_TS - 1_000).abi_encode(),
+        );
+        rpc.answer(
+            p_curve,
+            curve_ng_ext::future_A_timeCall {}.abi_encode(),
+            U256::from(TEST_TS - 1_000).abi_encode(),
+        );
+        rpc.answer(
+            p_curve,
+            curve_ng_ext::feeCall {}.abi_encode(),
+            U256::from(4_000_000u64).abi_encode(),
+        );
+        rpc.answer(
+            p_curve,
+            curve_ng_ext::offpeg_fee_multiplierCall {}.abi_encode(),
+            U256::from(20_000_000_000u64).abi_encode(),
+        );
+        rpc.answer(
+            p_curve,
+            curve_ng_ext::admin_feeCall {}.abi_encode(),
+            U256::from(5_000_000_000u64).abi_encode(),
+        );
+        rpc.answer(
+            p_curve,
+            erc20_abi::totalSupplyCall {}.abi_encode(),
+            (wad * U256::from(500u64)).abi_encode(),
+        );
+        seeds.push(PoolSeed::CurveNg {
+            address: p_curve,
+            coins: vec![WETH, USDC],
+            expected_codehash: None,
+        });
+        fee_caps.insert(p_curve, 5_000);
+
+        // Add BancorV3
+        rpc.answer(
+            BANCOR_NET,
+            shifted_cp_ext::collectionByPoolCall { pool: bancor_tok }.abi_encode(),
+            bancor_col_1.abi_encode(),
+        );
+        rpc.answer(
+            bancor_col_1,
+            shifted_cp_ext::poolLiquidityCall { pool: bancor_tok }.abi_encode(),
+            shifted_cp_ext::poolLiquidityCall::abi_encode_returns(
+                &shifted_cp_ext::poolLiquidityReturn {
+                    bntTradingLiquidity: 400_000_000_000_000_000_000,
+                    baseTokenTradingLiquidity: 600_000_000_000_000_000_000,
+                    stakedBalance: U256::from(1_000_000_000_000_000_000_000u128),
+                },
+            ),
+        );
+        rpc.answer(
+            bancor_col_1,
+            shifted_cp_ext::tradingFeePPMCall { pool: bancor_tok }.abi_encode(),
+            2_000u32.abi_encode(),
+        );
+        rpc.answer(
+            bancor_col_1,
+            shifted_cp_ext::tradingEnabledCall { pool: bancor_tok }.abi_encode(),
+            true.abi_encode(),
+        );
+        seeds.push(PoolSeed::ShiftedCp {
+            address: BANCOR_NET,
+            token0: bancor_tok,
+            token1: BNT,
+            flavor: ShiftedFlavor::BancorV3,
+            fee_ppm_01: 2_000,
+            fee_ppm_10: 2_000,
+            expected_codehash: None,
+        });
+        fee_caps.insert(BANCOR_NET, 5_000);
+
+        // Add BalancerV3 StableSurge
+        rpc.answer(
+            bal_vault,
+            balancer_ext::getPoolTokenInfoCall { pool: p_bal }.abi_encode(),
+            balancer_ext::getPoolTokenInfoCall::abi_encode_returns(
+                &balancer_ext::getPoolTokenInfoReturn {
+                    tokens: vec![WETH, USDC],
+                    tokenInfo: vec![
+                        balancer_ext::TokenInfo {
+                            tokenType: 0,
+                            rateProvider: Address::ZERO,
+                            paysYieldFees: false,
+                        },
+                        balancer_ext::TokenInfo {
+                            tokenType: 0,
+                            rateProvider: Address::ZERO,
+                            paysYieldFees: false,
+                        },
+                    ],
+                    balancesRaw: vec![wad * U256::from(10u64), U256::from(25_000_000_000u64)],
+                    lastBalancesLiveScaled18: vec![
+                        wad * U256::from(10u64),
+                        wad * U256::from(25_000u64),
+                    ],
+                },
+            ),
+        );
+        rpc.answer(
+            bal_vault,
+            balancer_ext::getPoolTokenRatesCall { pool: p_bal }.abi_encode(),
+            balancer_ext::getPoolTokenRatesCall::abi_encode_returns(
+                &balancer_ext::getPoolTokenRatesReturn {
+                    decimalScalingFactors: vec![U256::from(1u64), U256::from(1_000_000_000_000u64)],
+                    tokenRates: vec![wad, wad],
+                },
+            ),
+        );
+        rpc.answer(
+            bal_vault,
+            balancer_ext::getStaticSwapFeePercentageCall { pool: p_bal }.abi_encode(),
+            U256::from(1_000_000_000_000_000u64).abi_encode(),
+        );
+        rpc.answer(
+            p_bal,
+            balancer_ext::getAmplificationParameterCall {}.abi_encode(),
+            balancer_ext::getAmplificationParameterCall::abi_encode_returns(
+                &balancer_ext::getAmplificationParameterReturn {
+                    value: U256::from(250_000u64),
+                    isUpdating: false,
+                    precision: U256::from(1_000u64),
+                },
+            ),
+        );
+        rpc.answer(
+            bal_vault,
+            balancer_ext::getHooksConfigCall { pool: p_bal }.abi_encode(),
+            (
+                false, false, false, true, false, false, false, false, false, false, surge_hook,
+            )
+                .abi_encode(),
+        );
+        rpc.answer(
+            surge_hook,
+            balancer_ext::getMaxSurgeFeePercentageCall { pool: p_bal }.abi_encode(),
+            U256::from(2_000_000_000_000_000u64).abi_encode(),
+        );
+        rpc.answer(
+            surge_hook,
+            balancer_ext::getSurgeThresholdPercentageCall { pool: p_bal }.abi_encode(),
+            U256::from(300_000_000_000_000_000u64).abi_encode(),
+        );
+        seeds.push(PoolSeed::Balancer {
+            address: p_bal,
+            vault_binding: BalancerVaultBinding::V3 { vault: bal_vault },
+            tokens: vec![WETH, USDC],
+            expected_codehash: None,
+        });
+        fee_caps.insert(p_bal, 5_000);
+
+        let client = serve_mock(Arc::clone(&rpc)).await;
+        let tokens = test_tokens(&[bancor_tok]);
+        let req = HydrationRequest {
+            config: HydrationConfig {
+                tick_mode: TickHydrationMode::HydrateActiveWindow,
+                bytecode_policy: BytecodeCheckPolicy::VerifyNonEmptyAndPinned,
+                ..HydrationConfig::new(Chain::EthereumMainnet)
+            },
+            strictness: HydrationStrictness::FailClosed,
+            tokens: &tokens,
+            pools: &seeds,
+            fee_caps: &fee_caps,
+            registry: None,
+        };
+
+        // Run 1 (Cold hints): all 8 families hydrate cleanly.
+        rpc.reset_counts();
+        let cold_rep = hydrate_pool_snapshot_with_store(&client, &hdr, &req, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            cold_rep.hydrated_pools, 8,
+            "rejected: {:?}",
+            cold_rep.rejected_pools
+        );
+        let cold_subcalls = rpc.multicall_subcalls.load(Ordering::SeqCst);
+
+        // Run 2 (Warm hints): CurveNg slim probes, BancorV3 & BalancerV3 speculative Round-1
+        // must produce a 100% bit-identical PoolSnapshot with fewer subcalls and 1-RTT HeaderOnly.
+        rpc.reset_counts();
+        let warm_rep = hydrate_pool_snapshot_with_store(&client, &hdr, &req, None, None)
+            .await
+            .unwrap();
+        assert_eq!(warm_rep.hydrated_pools, 8);
+        let warm_subcalls = rpc.multicall_subcalls.load(Ordering::SeqCst);
+        assert!(
+            warm_subcalls < cold_subcalls,
+            "warm slim CurveNg probes must send fewer subcalls ({warm_subcalls} < {cold_subcalls})"
+        );
+        assert_eq!(
+            cold_rep.snapshot.to_rkyv_bytes().unwrap().as_slice(),
+            warm_rep.snapshot.to_rkyv_bytes().unwrap().as_slice(),
+            "parallel cold and warm-hint 8-family snapshots must be 100% bit-identical"
+        );
+
+        // Compare against sequential single-family hydration: every family's SoA state must match!
+        for seed in &seeds {
+            let single_req = HydrationRequest {
+                pools: std::slice::from_ref(seed),
+                ..req
+            };
+            let single = hydrate_pool_snapshot_with_store(&client, &hdr, &single_req, None, None)
+                .await
+                .unwrap();
+            assert_eq!(single.hydrated_pools, 1);
+            match seed.kind_tag() {
+                PoolKindTag::AeroCl => assert_eq!(
+                    warm_rep.snapshot.aero_cl.ticks,
+                    single.snapshot.aero_cl.ticks
+                ),
+                PoolKindTag::UniV4 => assert_eq!(
+                    warm_rep.snapshot.uni_v4.clmm.ticks,
+                    single.snapshot.uni_v4.clmm.ticks
+                ),
+                PoolKindTag::DiscreteBin => assert_eq!(
+                    warm_rep.snapshot.discrete_bin.bins,
+                    single.snapshot.discrete_bin.bins
+                ),
+                PoolKindTag::CurveNg => assert_eq!(
+                    warm_rep.snapshot.curve_ng.balances,
+                    single.snapshot.curve_ng.balances
+                ),
+                PoolKindTag::ShiftedCp => assert_eq!(
+                    warm_rep.snapshot.shifted_cp.real_r0,
+                    single.snapshot.shifted_cp.real_r0
+                ),
+                PoolKindTag::Balancer => assert_eq!(
+                    warm_rep.snapshot.balancer.max_surge_fee_wad,
+                    single.snapshot.balancer.max_surge_fee_wad
+                ),
+                _ => {}
+            }
+        }
+
+        // Verify fail-closed fallback on Bancor PoolCollection migration AND CurveNg slim revert!
+        rpc.answer(
+            BANCOR_NET,
+            shifted_cp_ext::collectionByPoolCall { pool: bancor_tok }.abi_encode(),
+            bancor_col_2.abi_encode(),
+        );
+        rpc.answer(
+            bancor_col_2,
+            shifted_cp_ext::poolLiquidityCall { pool: bancor_tok }.abi_encode(),
+            shifted_cp_ext::poolLiquidityCall::abi_encode_returns(
+                &shifted_cp_ext::poolLiquidityReturn {
+                    bntTradingLiquidity: 777_000_000_000_000_000_000,
+                    baseTokenTradingLiquidity: 888_000_000_000_000_000_000,
+                    stakedBalance: U256::from(2_000_000_000_000_000_000_000u128),
+                },
+            ),
+        );
+        rpc.answer(
+            bancor_col_2,
+            shifted_cp_ext::tradingFeePPMCall { pool: bancor_tok }.abi_encode(),
+            1_500u32.abi_encode(),
+        );
+        rpc.answer(
+            bancor_col_2,
+            shifted_cp_ext::tradingEnabledCall { pool: bancor_tok }.abi_encode(),
+            true.abi_encode(),
+        );
+        // Simulate CurveNg slim probe reverting on stored_rates() -> must fall back to full V1 probe!
+        rpc.remove_answer(p_curve, &curve_ng_ext::stored_ratesCall {}.abi_encode());
+        rpc.answer(
+            p_curve,
+            curve_ng_ext::ACall {}.abi_encode(),
+            U256::from(100u64).abi_encode(),
+        );
+        rpc.answer(
+            p_curve,
+            curve_ng_ext::get_virtual_priceCall {}.abi_encode(),
+            wad.abi_encode(),
+        );
+        rpc.answer(
+            p_curve,
+            curve_legacy::balancesCall { index: 0 }.abi_encode(),
+            U256::from(5_000_000u64).abi_encode(),
+        );
+        rpc.answer(
+            p_curve,
+            curve_legacy::balancesCall { index: 1 }.abi_encode(),
+            U256::from(5_000_000u64).abi_encode(),
+        );
+
+        let fallback_rep = hydrate_pool_snapshot_with_store(&client, &hdr, &req, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback_rep.hydrated_pools, 8,
+            "Bancor migration & Curve slim-probe fallback must succeed cleanly: {:?}",
+            fallback_rep.rejected_pools
+        );
+        assert_eq!(
+            fallback_rep.snapshot.shifted_cp.real_r0[0].to_u256(),
+            U256::from(888_000_000_000_000_000_000u128)
+        );
+        assert_eq!(
+            fallback_rep.snapshot.curve_ng.flavor[0],
+            hpm_pool_state::CurveStableFlavor::V1Plain
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn curve_metadata_folds_pool_total_supply_into_round_one_and_preserves_metapool_fallback()
+    {
+        let hdr = make_header(23_000_004, b"curve-meta-round1");
+        let rpc = Arc::new(ConcurrencyMockRpc::new(hdr));
+        let plain_pool = address!("9400000000000000000000000000000000000001");
+        let meta_pool = address!("9400000000000000000000000000000000000002");
+        let base_pool = address!("9400000000000000000000000000000000000003");
+        let separate_lp = address!("9400000000000000000000000000000000000004");
+        let registry = address!("9400000000000000000000000000000000000005");
+        let wad = U256::from(1_000_000_000_000_000_000u128);
+
+        rpc.answer(
+            plain_pool,
+            erc20_abi::totalSupplyCall {}.abi_encode(),
+            (wad * U256::from(42u64)).abi_encode(),
+        );
+        let client = serve_mock(Arc::clone(&rpc)).await;
+
+        // Plain pool (registry = None) -> strictly 1 Multicall3 round (0 Round-2 RPCs), 4 subcalls!
+        rpc.reset_counts();
+        let plain_meta = curve::read_curve_metadata(&client, &hdr, [(plain_pool, None)])
+            .await
+            .unwrap();
+        assert_eq!(rpc.multicall_chunks.load(Ordering::SeqCst), 1);
+        assert_eq!(rpc.multicall_subcalls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            plain_meta.get(&plain_pool).unwrap().lp_total_supply,
+            Some(wad * U256::from(42u64))
+        );
+
+        // Metapool with separate LP token & stale base cache -> Round 2 fetches LP totalSupply + base VP!
+        rpc.answer(
+            meta_pool,
+            curve_ng_ext::base_poolCall {}.abi_encode(),
+            base_pool.abi_encode(),
+        );
+        rpc.answer(
+            registry,
+            curve_ng_ext::get_base_poolCall { pool: meta_pool }.abi_encode(),
+            base_pool.abi_encode(),
+        );
+        rpc.answer(
+            registry,
+            curve_ng_ext::get_lp_tokenCall { pool: meta_pool }.abi_encode(),
+            separate_lp.abi_encode(),
+        );
+        rpc.answer(
+            separate_lp,
+            erc20_abi::totalSupplyCall {}.abi_encode(),
+            (wad * U256::from(99u64)).abi_encode(),
+        );
+        rpc.answer(
+            base_pool,
+            curve_ng_ext::get_virtual_priceCall {}.abi_encode(),
+            (wad * U256::from(2u64)).abi_encode(),
+        );
+        rpc.reset_counts();
+        let meta_res = curve::read_curve_metadata(&client, &hdr, [(meta_pool, Some(registry))])
+            .await
+            .unwrap();
+        assert_eq!(rpc.multicall_chunks.load(Ordering::SeqCst), 2);
+        let entry = meta_res.get(&meta_pool).unwrap();
+        assert_eq!(entry.base_pool, base_pool);
+        assert_eq!(entry.base_virtual_price, wad * U256::from(2u64));
+        assert_eq!(entry.lp_total_supply, Some(wad * U256::from(99u64)));
+
+        // Suppress unused-import warning when native module is tested through hydration above.
+        let _ = (
+            native::bancor_key(&PoolSeed::UniV2 {
+                address: plain_pool,
+                token0: WETH,
+                token1: USDC,
+                fee_bps: 30,
+                gas_overhead: 80_000,
+                expected_codehash: None,
+            }),
+            PoolVenueMeta {
+                protocol_id: ProtocolId::CurveStableSwapNg,
+                version: ProtocolVersion::V1,
+                wire_abi: SwapWireAbi::CurveNgReceiver,
+                venue_anchor: AddressBytes::from(registry),
+                base_gas_units: 165_000,
+                per_step_gas_units: 0,
+                singleton_group: 0,
+            },
+        );
+    }
+}

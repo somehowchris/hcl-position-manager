@@ -1366,10 +1366,11 @@ async fn parallel_ekubo_and_bancor_refresh_preserve_exact_parity() {
     assert_eq!(cand_mixed_tl.blake3_hex, cand_mixed_fb.blake3_hex);
 
     // 3. Bancor + Kyber parallel extended refresh produces deterministic state.
+    // Warm Bancor collection hint collapses Bancor refresh from 2 multicalls to 1 (2 total with Kyber).
     let (_ms1, mcs1, hash1) = run_bancor_refresh_bench(Duration::ZERO).await;
     let (_ms2, mcs2, hash2) = run_bancor_refresh_bench(Duration::ZERO).await;
-    assert_eq!(mcs1, 3);
-    assert_eq!(mcs2, 3);
+    assert_eq!(mcs1, 2);
+    assert_eq!(mcs2, 2);
     assert_eq!(hash1, hash2);
 }
 
