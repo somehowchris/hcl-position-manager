@@ -106,8 +106,9 @@ class HpmEffectCoordinator(
     fun start() {
         if (!started.compareAndSet(false, true)) return
 
-        // 0. Dedicated coalesced SSE refresh consumer (latest-wins, bounded HTTP concurrency)
-        sseRefreshConsumerJob = scope.launch {
+        // 0. Dedicated coalesced SSE refresh consumer (UNDISPATCHED so channel receiver is armed
+        // synchronously before start() returns; resumes on ioDispatcher on first signal).
+        sseRefreshConsumerJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             for (ignored in sseRefreshSignals) {
                 if (sseRefreshCoalesceMs > 0L) {
                     delay(sseRefreshCoalesceMs)
@@ -118,8 +119,11 @@ class HpmEffectCoordinator(
             }
         }
 
-        // 1. Collect all repository effects in Application scope
-        scope.launch {
+        // 1. Collect all repository effects in Application scope — UNDISPATCHED registers the
+        // SharedFlow subscriber slot synchronously before start() returns so cold-start effects
+        // dispatched immediately afterward (e.g. deep links or ConnectLiveBackend) are never
+        // dropped before Dispatchers.IO spins up; emissions still execute on ioDispatcher.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             repository.effects.collect { effect ->
                 handleEffect(effect)
             }
