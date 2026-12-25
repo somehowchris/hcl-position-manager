@@ -20,7 +20,7 @@ use alloy_rpc_types_eth::{
 };
 use alloy_sol_types::SolCall;
 use bytes::Bytes;
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use hpm_domain::Chain;
 use serde::Deserialize;
 use tokio::sync::{OnceCell, Semaphore};
@@ -28,8 +28,9 @@ use tokio::sync::{OnceCell, Semaphore};
 use crate::fees::{self, GAS_PRICE_ORACLE, getL1FeeCall};
 use crate::guard::{ErpcConfig, build_strict_erpc_http_client_with_timeouts};
 use crate::logs::{
-    AdaptiveRangeCursor, DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS, LogScanRequest, is_log_limit_error,
-    is_log_rate_limit_error,
+    AdaptiveRangeCursor, BatchSupport, BlockWindow, DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS,
+    LogScanRequest, LogScanScheduler, LogWorkUnit, UnitErrorFlag, is_log_limit_error,
+    is_log_rate_limit_error, is_log_transient_timeout_error,
 };
 use crate::multicall::{
     MULTICALL3_ADDRESS, MulticallRequest, MulticallResult, block_context_calls,
@@ -88,9 +89,13 @@ const DEFAULT_MULTICALL_CONCURRENCY: usize = 8;
 /// [`ErpcClient::multicall3_pinned_checked_concurrent`].
 pub const MAX_MULTICALL_CONCURRENCY: usize = 16;
 
-/// Bounded concurrent disjoint block-range windows scanned by [`ErpcClient::get_logs_adaptive`]
-/// once the remaining scan span exceeds the single-window ramp-up threshold.
-const LOG_SCAN_WINDOW_CONCURRENCY: usize = 4;
+/// Bounded concurrent disjoint block-range work units scanned by [`ErpcClient::get_logs_adaptive`]
+/// once the scan span exceeds the single-window short-range threshold.
+const LOG_SCAN_WINDOW_CONCURRENCY: usize = 16;
+
+/// Bounded maximum number of disjoint `eth_getLogs` windows packed into a single JSON-RPC array
+/// batch HTTP POST (automatically falls back to single requests on unsupported upstreams).
+const LOG_SCAN_MAX_BATCH_SIZE: usize = 16;
 
 /// Client-wide in-flight RPC concurrency ceiling shared across discovery, hydration, and
 /// simulation so overlapping callers cannot multiply upstream pressure.
@@ -98,8 +103,8 @@ const DEFAULT_MAX_IN_FLIGHT_RPCS: usize = 64;
 
 /// Dedicated client-wide concurrency cap for `eth_getLogs` scans so parallel venue discovery and
 /// wide-range windowing cannot burst past upstream `method:eth_getLogs` rate limits while leaving
-/// `eth_call` / `Multicall3` free to use the full `rpc_semaphore`.
-const DEFAULT_MAX_IN_FLIGHT_LOG_SCANS: usize = 6;
+/// `eth_call` / `Multicall3` free to use the remaining `rpc_semaphore` capacity.
+const DEFAULT_MAX_IN_FLIGHT_LOG_SCANS: usize = 24;
 
 const CHAIN_SLOT_COUNT: usize = 4;
 
@@ -1852,30 +1857,37 @@ impl ErpcClient {
         Ok(results)
     }
 
-    /// Scans `eth_getLogs` across `[req.from_block, req.to_block]` using adaptive chunk halving
-    /// whenever upstream nodes report `-32005` / response-size / range-exceeded errors.
+    /// Scans `eth_getLogs` across `[req.from_block, req.to_block]` using pipelined dynamic-AIMD
+    /// chunk sizing and bounded JSON-RPC array batching with automatic single-request fallback,
+    /// isolating local dense bursts without freezing the global chunk size.
     ///
     /// # Errors
     ///
     /// Returns [`RpcError::InvalidRange`], [`RpcError::ChunkLimitExhausted`], or
     /// [`RpcError::RpcCallFailed`].
     pub async fn get_logs_adaptive(&self, req: &LogScanRequest) -> Result<Vec<Log>, RpcError> {
-        let cursor =
-            AdaptiveRangeCursor::new(req.from_block, req.to_block, req.initial_chunk_size)?;
+        let max_chunk = req.effective_max_chunk_size()?;
+        let cursor = AdaptiveRangeCursor::with_max_chunk_size(
+            req.from_block,
+            req.to_block,
+            req.initial_chunk_size,
+            max_chunk,
+        )?;
         let mut filter = Filter::new();
         if !req.addresses.is_empty() {
             filter = filter.address(req.addresses.clone());
         }
-        if let Some(ref topic) = req.topics[0] {
+        let [t0, t1, t2, t3] = &req.topics;
+        if let Some(topic) = t0 {
             filter = filter.event_signature(topic.clone());
         }
-        if let Some(ref topic) = req.topics[1] {
+        if let Some(topic) = t1 {
             filter = filter.topic1(topic.clone());
         }
-        if let Some(ref topic) = req.topics[2] {
+        if let Some(topic) = t2 {
             filter = filter.topic2(topic.clone());
         }
-        if let Some(ref topic) = req.topics[3] {
+        if let Some(topic) = t3 {
             filter = filter.topic3(topic.clone());
         }
         self.get_logs_with_filter(req.chain, filter, cursor).await
@@ -1993,31 +2005,11 @@ impl ErpcClient {
         Ok(logs)
     }
 
-    async fn request_eth_logs(&self, chain: Chain, filter: &Filter) -> Result<Vec<Log>, RpcError> {
-        for attempt in 0_u32..4 {
-            let permit =
-                self.log_scan_semaphore
-                    .acquire()
-                    .await
-                    .map_err(|err| RpcError::RpcCallFailed {
-                        chain,
-                        method: "eth_getLogs",
-                        detail: format!("log scan semaphore closed: {err}"),
-                    })?;
-            let result = self
-                .request::<_, Vec<Log>>(chain, "eth_getLogs", (filter,))
-                .await;
-            drop(permit);
-            match result {
-                Err(RpcError::RpcCallFailed { ref detail, .. })
-                    if is_log_rate_limit_error(detail) && attempt < 3 =>
-                {
-                    let backoff_ms = 200_u64.saturating_mul(1_u64 << attempt);
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                }
-                other => return other,
-            }
-        }
+    async fn request_eth_logs_once(
+        &self,
+        chain: Chain,
+        filter: &Filter,
+    ) -> Result<Vec<Log>, RpcError> {
         let _permit =
             self.log_scan_semaphore
                 .acquire()
@@ -2031,16 +2023,54 @@ impl ErpcClient {
             .await
     }
 
+    async fn request_eth_logs(&self, chain: Chain, filter: &Filter) -> Result<Vec<Log>, RpcError> {
+        for attempt in 0_u32..4 {
+            match self.request_eth_logs_once(chain, filter).await {
+                Err(RpcError::RpcCallFailed { ref detail, .. })
+                    if is_log_rate_limit_error(detail) && attempt < 3 =>
+                {
+                    let backoff_ms = 200_u64.saturating_mul(1_u64 << attempt);
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                }
+                Err(RpcError::RpcCallFailed { ref detail, .. })
+                    if is_log_transient_timeout_error(detail) && attempt < 3 =>
+                {
+                    let backoff_ms = 150_u64.saturating_mul(u64::from(attempt.saturating_add(1)));
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                }
+                other => return other,
+            }
+        }
+        self.request_eth_logs_once(chain, filter).await
+    }
+
     async fn get_logs_with_filter(
+        &self,
+        chain: Chain,
+        filter: Filter,
+        cursor: AdaptiveRangeCursor,
+    ) -> Result<Vec<Log>, RpcError> {
+        let total_blocks = cursor
+            .to_block()
+            .saturating_sub(cursor.next_start())
+            .saturating_add(1);
+        // For short ranges (<= 4 initial chunks), keep the sequential AIMD cursor so single-block
+        // and tight-window lookups incur zero pipeline/batching overhead.
+        if total_blocks <= cursor.current_chunk_size().saturating_mul(4) {
+            return self
+                .get_logs_sequential_adaptive(chain, filter, cursor)
+                .await;
+        }
+        self.get_logs_pipelined_aimd(chain, &filter, cursor).await
+    }
+
+    async fn get_logs_sequential_adaptive(
         &self,
         chain: Chain,
         mut filter: Filter,
         mut cursor: AdaptiveRangeCursor,
     ) -> Result<Vec<Log>, RpcError> {
         let mut logs = Vec::new();
-        // Probe the first window sequentially to learn any upstream chunk soft-cap before fanning
-        // out multi-window concurrent scans.
-        let mut probe_succeeded = false;
         while let Some((from, to)) = cursor.next_window() {
             filter.block_option = FilterBlockOption::Range {
                 from_block: Some(BlockNumberOrTag::Number(from)),
@@ -2050,8 +2080,6 @@ impl ErpcClient {
                 Ok(mut page) => {
                     logs.append(&mut page);
                     cursor.on_success(to);
-                    probe_succeeded = true;
-                    break;
                 }
                 Err(RpcError::RpcCallFailed { detail, .. }) if is_log_limit_error(&detail) => {
                     cursor.on_limit_exceeded(detail)?;
@@ -2059,111 +2087,272 @@ impl ErpcClient {
                 Err(error) => return Err(error),
             }
         }
-        if !probe_succeeded {
-            return Ok(logs);
-        }
+        Ok(logs)
+    }
 
-        let chunk_size = cursor.current_chunk_size().max(1);
-        let Some((rem_start, _)) = cursor.next_window() else {
-            return Ok(logs);
-        };
-        let to_block = cursor.to_block();
-        let remaining_blocks = to_block.saturating_sub(rem_start).saturating_add(1);
+    async fn get_logs_pipelined_aimd(
+        &self,
+        chain: Chain,
+        filter: &Filter,
+        cursor: AdaptiveRangeCursor,
+    ) -> Result<Vec<Log>, RpcError> {
+        let mut scheduler = LogScanScheduler::new(
+            cursor.next_start(),
+            cursor.to_block(),
+            cursor.current_chunk_size(),
+            cursor.max_chunk_size(),
+            LOG_SCAN_WINDOW_CONCURRENCY,
+            LOG_SCAN_MAX_BATCH_SIZE,
+        );
+        let mut completed_pages: Vec<(u64, Vec<Log>)> = Vec::new();
+        let mut in_flight = FuturesUnordered::new();
+        let mut backoff_until: Option<tokio::time::Instant> = None;
 
-        // For short ranges (<= 4 chunks), keep the sequential AIMD cursor so conservative chunk
-        // growth behaves identically; for wide scans, dispatch bounded disjoint windows via
-        // unordered completion with indexed slots restoring exact block order.
-        if remaining_blocks <= chunk_size.saturating_mul(4) {
-            while let Some((from, to)) = cursor.next_window() {
-                filter.block_option = FilterBlockOption::Range {
-                    from_block: Some(BlockNumberOrTag::Number(from)),
-                    to_block: Some(BlockNumberOrTag::Number(to)),
-                };
-                match self.request_eth_logs(chain, &filter).await {
-                    Ok(mut page) => {
-                        logs.append(&mut page);
-                        cursor.on_success(to);
-                    }
-                    Err(RpcError::RpcCallFailed { detail, .. }) if is_log_limit_error(&detail) => {
-                        cursor.on_limit_exceeded(detail)?;
-                    }
-                    Err(error) => return Err(error),
+        while !scheduler.is_done() {
+            if let Some(deadline) = backoff_until {
+                if tokio::time::Instant::now() >= deadline {
+                    backoff_until = None;
+                } else if in_flight.is_empty() {
+                    tokio::time::sleep_until(deadline).await;
+                    backoff_until = None;
                 }
             }
-            return Ok(logs);
-        }
 
-        let mut windows: Vec<(u64, u64)> = Vec::new();
-        let mut next = rem_start;
-        while next <= to_block {
-            let end = next
-                .saturating_add(chunk_size.saturating_sub(1))
-                .min(to_block);
-            windows.push((next, end));
-            let Some(after) = end.checked_add(1) else {
+            if backoff_until.is_none() {
+                let batch_support = if self.is_json_rpc_batch_supported(chain) {
+                    BatchSupport::Enabled
+                } else {
+                    BatchSupport::Disabled
+                };
+                while let Some(unit) = scheduler.next_work_unit(batch_support) {
+                    in_flight.push(self.execute_log_work_unit(chain, filter, unit));
+                }
+            }
+
+            let Some(outcome) = in_flight.next().await else {
                 break;
             };
-            next = after;
-        }
-
-        let filter_template = &filter;
-        let mut ordered_pages: Vec<Option<Vec<Log>>> = (0..windows.len()).map(|_| None).collect();
-        let mut window_stream = stream::iter(windows.into_iter().enumerate())
-            .map(|(idx, (w_from, w_to))| async move {
-                let page = self
-                    .get_logs_window_adaptive(chain, filter_template, w_from, w_to, chunk_size)
-                    .await?;
-                Ok::<(usize, Vec<Log>), RpcError>((idx, page))
-            })
-            .buffer_unordered(LOG_SCAN_WINDOW_CONCURRENCY);
-
-        while let Some(res) = window_stream.next().await {
-            match res {
-                Ok((idx, page)) => {
-                    if let Some(slot) = ordered_pages.get_mut(idx) {
-                        *slot = Some(page);
-                    }
-                }
-                Err(err) => {
-                    drop(window_stream);
-                    return Err(err);
-                }
+            let backoff_ms =
+                self.apply_log_unit_outcome(chain, &mut scheduler, &mut completed_pages, outcome)?;
+            if backoff_ms > 0 {
+                let target = tokio::time::Instant::now() + Duration::from_millis(backoff_ms);
+                backoff_until = Some(match backoff_until {
+                    Some(existing) if existing > target => existing,
+                    _ => target,
+                });
             }
         }
-        for mut page in ordered_pages.into_iter().flatten() {
+
+        // Reassemble strictly in ascending block-window order so output is 100% bit-for-bit
+        // identical to the sequential scanner regardless of response completion order.
+        completed_pages.sort_unstable_by_key(|(from, _)| *from);
+        let total_logs: usize = completed_pages.iter().map(|(_, page)| page.len()).sum();
+        let mut logs = Vec::with_capacity(total_logs);
+        for (_, mut page) in completed_pages {
             logs.append(&mut page);
         }
         Ok(logs)
     }
 
-    async fn get_logs_window_adaptive(
+    async fn execute_log_work_unit(
         &self,
         chain: Chain,
         template: &Filter,
-        from_block: u64,
-        to_block: u64,
-        initial_chunk: u64,
-    ) -> Result<Vec<Log>, RpcError> {
-        let mut cursor = AdaptiveRangeCursor::new(from_block, to_block, initial_chunk)?;
-        let mut filter = copy_filter_criteria(template);
-        let mut logs = Vec::new();
-        while let Some((from, to)) = cursor.next_window() {
-            filter.block_option = FilterBlockOption::Range {
-                from_block: Some(BlockNumberOrTag::Number(from)),
-                to_block: Some(BlockNumberOrTag::Number(to)),
+        unit: LogWorkUnit,
+    ) -> LogUnitOutcome {
+        if unit.windows.len() <= 1 {
+            let Some(window) = unit.windows.into_iter().next() else {
+                return LogUnitOutcome::Items {
+                    was_batch: LogUnitBatchKind::Single,
+                    results: Vec::new(),
+                };
             };
-            match self.request_eth_logs(chain, &filter).await {
-                Ok(mut page) => {
-                    logs.append(&mut page);
-                    cursor.on_success(to);
+            let mut filter = copy_filter_criteria(template);
+            filter.block_option = FilterBlockOption::Range {
+                from_block: Some(BlockNumberOrTag::Number(window.from)),
+                to_block: Some(BlockNumberOrTag::Number(window.to)),
+            };
+            let res = self.request_eth_logs_once(chain, &filter).await;
+            return LogUnitOutcome::Items {
+                was_batch: LogUnitBatchKind::Single,
+                results: vec![(window, res)],
+            };
+        }
+
+        let client = match self.client_for(chain) {
+            Ok(client) => client,
+            Err(err) => return LogUnitOutcome::Fatal(err),
+        };
+        let mut filter = copy_filter_criteria(template);
+        let mut batch = client.new_batch();
+        let mut waiters = Vec::with_capacity(unit.windows.len());
+        for &w in &unit.windows {
+            filter.block_option = FilterBlockOption::Range {
+                from_block: Some(BlockNumberOrTag::Number(w.from)),
+                to_block: Some(BlockNumberOrTag::Number(w.to)),
+            };
+            match batch.add_call::<_, Vec<Log>>("eth_getLogs", &(&filter,)) {
+                Ok(waiter) => waiters.push((w, waiter)),
+                Err(err) => {
+                    return LogUnitOutcome::Fatal(RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getLogs",
+                        detail: err.to_string(),
+                    });
                 }
-                Err(RpcError::RpcCallFailed { detail, .. }) if is_log_limit_error(&detail) => {
-                    cursor.on_limit_exceeded(detail)?;
-                }
-                Err(error) => return Err(error),
             }
         }
-        Ok(logs)
+
+        let send_res = {
+            let _log_permit = match self.log_scan_semaphore.acquire().await {
+                Ok(permit) => permit,
+                Err(err) => {
+                    return LogUnitOutcome::Fatal(RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getLogs",
+                        detail: format!("log scan semaphore closed: {err}"),
+                    });
+                }
+            };
+            let _rpc_permit = match self.rpc_semaphore.acquire().await {
+                Ok(permit) => permit,
+                Err(err) => {
+                    return LogUnitOutcome::Fatal(RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getLogs",
+                        detail: format!("rpc concurrency semaphore closed: {err}"),
+                    });
+                }
+            };
+            batch.send().await
+        };
+
+        if let Err(err) = send_res {
+            let detail = err.to_string();
+            return classify_batch_send_error(chain, unit.windows, detail);
+        }
+
+        let mut results = Vec::with_capacity(waiters.len());
+        for (w, waiter) in waiters {
+            let item_res = waiter.await.map_err(|err| RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getLogs",
+                detail: err.to_string(),
+            });
+            results.push((w, item_res));
+        }
+        LogUnitOutcome::Items {
+            was_batch: LogUnitBatchKind::Batch,
+            results,
+        }
+    }
+
+    fn apply_log_unit_outcome(
+        &self,
+        chain: Chain,
+        scheduler: &mut LogScanScheduler,
+        completed_pages: &mut Vec<(u64, Vec<Log>)>,
+        outcome: LogUnitOutcome,
+    ) -> Result<u64, RpcError> {
+        match outcome {
+            LogUnitOutcome::Fatal(err) => {
+                scheduler.on_unit_finished(UnitErrorFlag::HadError);
+                Err(err)
+            }
+            LogUnitOutcome::BatchUnsupported { windows } => {
+                self.disable_json_rpc_batch(chain);
+                scheduler.on_unit_finished(UnitErrorFlag::HadError);
+                scheduler.on_batch_unsupported(windows);
+                Ok(0)
+            }
+            LogUnitOutcome::BatchPayloadLimit { windows } => {
+                scheduler.on_unit_finished(UnitErrorFlag::HadError);
+                scheduler.on_batch_payload_limit(windows);
+                Ok(0)
+            }
+            LogUnitOutcome::BatchRateLimited { windows, detail } => {
+                scheduler.on_unit_finished(UnitErrorFlag::HadError);
+                scheduler.on_rate_limit(chain, windows, detail)
+            }
+            LogUnitOutcome::BatchTransientTimeout { windows, detail } => {
+                scheduler.on_unit_finished(UnitErrorFlag::HadError);
+                scheduler.on_transient_timeout(chain, windows, detail)
+            }
+            LogUnitOutcome::Items { was_batch, results } => {
+                self.apply_log_item_results(chain, scheduler, completed_pages, was_batch, results)
+            }
+        }
+    }
+
+    fn apply_log_item_results(
+        &self,
+        chain: Chain,
+        scheduler: &mut LogScanScheduler,
+        completed_pages: &mut Vec<(u64, Vec<Log>)>,
+        was_batch: LogUnitBatchKind,
+        results: Vec<(BlockWindow, Result<Vec<Log>, RpcError>)>,
+    ) -> Result<u64, RpcError> {
+        let mut unit_err = UnitErrorFlag::Clean;
+        let mut rate_limited = Vec::new();
+        let mut rate_detail = String::new();
+        let mut timed_out = Vec::new();
+        let mut timeout_detail = String::new();
+        let mut batch_rejected = Vec::new();
+
+        for (w, res) in results {
+            match res {
+                Ok(page) => {
+                    let count = page.len();
+                    if !page.is_empty() {
+                        completed_pages.push((w.from, page));
+                    }
+                    scheduler.on_window_ok(w, count);
+                }
+                Err(RpcError::RpcCallFailed { detail, .. }) if is_log_rate_limit_error(&detail) => {
+                    unit_err = UnitErrorFlag::HadError;
+                    rate_detail = detail;
+                    rate_limited.push(w);
+                }
+                Err(RpcError::RpcCallFailed { detail, .. })
+                    if matches!(was_batch, LogUnitBatchKind::Batch)
+                        && is_json_rpc_batch_unsupported_error(&detail) =>
+                {
+                    unit_err = UnitErrorFlag::HadError;
+                    self.disable_json_rpc_batch(chain);
+                    batch_rejected.push(w);
+                }
+                Err(RpcError::RpcCallFailed { detail, .. }) if is_log_limit_error(&detail) => {
+                    unit_err = UnitErrorFlag::HadError;
+                    scheduler.on_window_limit_exceeded(w, detail)?;
+                }
+                Err(RpcError::RpcCallFailed { detail, .. })
+                    if is_log_transient_timeout_error(&detail) =>
+                {
+                    unit_err = UnitErrorFlag::HadError;
+                    timeout_detail = detail;
+                    timed_out.push(w);
+                }
+                Err(err) => {
+                    scheduler.on_unit_finished(UnitErrorFlag::HadError);
+                    return Err(err);
+                }
+            }
+        }
+
+        scheduler.on_unit_finished(unit_err);
+        if !batch_rejected.is_empty() {
+            scheduler.on_batch_unsupported(batch_rejected);
+        }
+        let mut backoff_ms = 0_u64;
+        if !rate_limited.is_empty() {
+            backoff_ms =
+                backoff_ms.max(scheduler.on_rate_limit(chain, rate_limited, rate_detail)?);
+        }
+        if !timed_out.is_empty() {
+            backoff_ms =
+                backoff_ms.max(scheduler.on_transient_timeout(chain, timed_out, timeout_detail)?);
+        }
+        Ok(backoff_ms)
     }
 
     /// Bounded pure-integer secant/interpolation search with midpoint fallback resolving the
@@ -2280,6 +2469,70 @@ impl ErpcClient {
 enum BatchAccountError {
     BatchUnsupported,
     Rpc(RpcError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogUnitBatchKind {
+    Single,
+    Batch,
+}
+
+enum LogUnitOutcome {
+    Items {
+        was_batch: LogUnitBatchKind,
+        results: Vec<(BlockWindow, Result<Vec<Log>, RpcError>)>,
+    },
+    BatchUnsupported {
+        windows: Vec<BlockWindow>,
+    },
+    BatchPayloadLimit {
+        windows: Vec<BlockWindow>,
+    },
+    BatchRateLimited {
+        windows: Vec<BlockWindow>,
+        detail: String,
+    },
+    BatchTransientTimeout {
+        windows: Vec<BlockWindow>,
+        detail: String,
+    },
+    Fatal(RpcError),
+}
+
+fn classify_batch_send_error(
+    chain: Chain,
+    windows: Vec<BlockWindow>,
+    detail: String,
+) -> LogUnitOutcome {
+    if is_log_rate_limit_error(&detail) {
+        return LogUnitOutcome::BatchRateLimited { windows, detail };
+    }
+    if is_json_rpc_batch_unsupported_error(&detail) {
+        return LogUnitOutcome::BatchUnsupported { windows };
+    }
+    if is_log_limit_error(&detail) {
+        return LogUnitOutcome::BatchPayloadLimit { windows };
+    }
+    if is_log_transient_timeout_error(&detail) {
+        return LogUnitOutcome::BatchTransientTimeout { windows, detail };
+    }
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("connection refused")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+    {
+        return LogUnitOutcome::Fatal(RpcError::RpcCallFailed {
+            chain,
+            method: "eth_getLogs",
+            detail,
+        });
+    }
+    // Any other batch-transport rejection (e.g. abrupt connection reset on JSON array payload)
+    // falls back cleanly to single requests; if the upstream is genuinely down, the single
+    // request fails closed immediately.
+    LogUnitOutcome::BatchUnsupported { windows }
 }
 
 fn is_json_rpc_batch_unsupported_error(detail: &str) -> bool {
