@@ -26,17 +26,18 @@ import dev.hpm.glacier.notifications.LiveProgressNotifier
 import dev.hpm.glacier.push.ZeroPiiPushReceiver
 import dev.hpm.glacier.widgets.GlacierWidgetSnapshot
 import dev.hpm.glacier.widgets.WidgetSnapshotStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -86,13 +87,19 @@ class HpmEffectCoordinator(
     private val started = AtomicBoolean(false)
     private val inFlightRequests = ConcurrentHashMap<Long, Job>()
     private val sseRefreshSignals = Channel<Unit>(Channel.CONFLATED)
-    private val lastSseEventId = AtomicReference<String?>(null)
+    private val lastSseEventIdByBackend = ConcurrentHashMap<String, String>()
     private val etagCache = ConcurrentHashMap<String, String>()
+    @Volatile
     private var sseJob: Job? = null
     private var sseRefreshConsumerJob: Job? = null
     private var tickerJob: Job? = null
 
-    internal fun currentLastEventId(): String? = lastSseEventId.get()
+    internal fun currentLastEventId(baseUrl: String? = repository.shell.value.apiBaseUrl): String? {
+        val key = baseUrl?.let(::normalizeBackendUrl)?.takeIf { it.isNotEmpty() } ?: return null
+        return lastSseEventIdByBackend[key]
+    }
+
+    internal fun currentSseJob(): Job? = sseJob
 
     internal fun cachedEtagFor(url: String): String? = etagCache[url]
 
@@ -369,7 +376,10 @@ class HpmEffectCoordinator(
     }
 
     internal suspend fun executeRefreshPortfolioSnapshot(useEtagCache: Boolean = true) {
-        val baseUrl = repository.shell.value.apiBaseUrl ?: return
+        val baseUrl = repository.shell.value.apiBaseUrl
+            ?.let(::normalizeBackendUrl)
+            ?.takeIf { it.isNotEmpty() }
+            ?: return
         val positionsUrl = "$baseUrl/v1/positions"
         val sagasUrl = "$baseUrl/v1/sagas"
 
@@ -674,19 +684,35 @@ class HpmEffectCoordinator(
         httpRequest("POST", "$baseUrl/v1/plan", body)
     }
 
-    private fun startSseStream(lastEventId: String?) {
+    internal fun startSseStream(lastEventId: String?) {
         sseJob?.cancel()
+        val normalizedBaseUrl = repository.shell.value.apiBaseUrl
+            ?.let(::normalizeBackendUrl)
+            ?.takeIf { it.isNotEmpty() }
+            ?: return
         if (!lastEventId.isNullOrBlank()) {
-            lastSseEventId.set(lastEventId)
+            lastSseEventIdByBackend[normalizedBaseUrl] = lastEventId
         }
-        val baseUrl = repository.shell.value.apiBaseUrl ?: return
         sseJob = scope.launch {
             var backoffMs = sseReconnectInitialBackoffMs.coerceAtLeast(10L)
-            while (isActive && repository.shell.value.operatingMode == OperatingMode.LIVE) {
-                var conn: HttpURLConnection? = null
-                var cancelHandle: DisposableHandle? = null
+            while (
+                isActive &&
+                repository.shell.value.operatingMode == OperatingMode.LIVE &&
+                repository.shell.value.apiBaseUrl?.let(::normalizeBackendUrl) == normalizedBaseUrl
+            ) {
+                val activeConnRef = AtomicReference<HttpURLConnection?>(null)
+                // UNDISPATCHED child watching cancellation: immediately disconnects the active
+                // HttpURLConnection when sseJob cancellation begins so blocking readLine() with
+                // readTimeout=0 unblocks right away instead of waiting for coroutine completion.
+                val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        runCatching { activeConnRef.getAndSet(null)?.disconnect() }
+                    }
+                }
                 try {
-                    val sseUrl = "$baseUrl/v1/events"
+                    val sseUrl = "$normalizedBaseUrl/v1/events"
                     val url = URL(sseUrl)
                     val activeConn = (url.openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
@@ -694,15 +720,15 @@ class HpmEffectCoordinator(
                         readTimeout = readTimeoutMsForRoute(sseUrl)
                         setRequestProperty("Accept", "text/event-stream")
                         setRequestProperty("Cache-Control", "no-cache")
-                        val resumeId = lastSseEventId.get()
+                        val resumeId = lastSseEventIdByBackend[normalizedBaseUrl]
                         if (!resumeId.isNullOrBlank()) {
                             setRequestProperty("Last-Event-ID", resumeId)
                         }
                     }
-                    conn = activeConn
-                    // Disconnect socket immediately on coroutine cancellation so readTimeout=0 never leaks threads.
-                    cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
-                        runCatching { activeConn.disconnect() }
+                    activeConnRef.set(activeConn)
+                    if (!isActive) {
+                        runCatching { activeConnRef.getAndSet(null)?.disconnect() }
+                        break
                     }
                     if (activeConn.responseCode in 200..299) {
                         backoffMs = sseReconnectInitialBackoffMs.coerceAtLeast(10L)
@@ -714,7 +740,7 @@ class HpmEffectCoordinator(
                                 when {
                                     line.isEmpty() -> {
                                         if (dataBuf.isNotEmpty()) {
-                                            handleSsePayload(dataBuf.toString(), pendingEventType)
+                                            handleSsePayload(dataBuf.toString(), pendingEventType, normalizedBaseUrl)
                                             dataBuf.setLength(0)
                                         }
                                         pendingEventType = null
@@ -723,7 +749,7 @@ class HpmEffectCoordinator(
                                     line.startsWith("id:") -> {
                                         val parsedId = line.removePrefix("id:").trim()
                                         if (parsedId.isNotEmpty() && '\u0000' !in parsedId) {
-                                            lastSseEventId.set(parsedId)
+                                            lastSseEventIdByBackend[normalizedBaseUrl] = parsedId
                                         }
                                     }
                                     line.startsWith("event:") -> {
@@ -739,19 +765,21 @@ class HpmEffectCoordinator(
                                 }
                             }
                             if (dataBuf.isNotEmpty()) {
-                                handleSsePayload(dataBuf.toString(), pendingEventType)
+                                handleSsePayload(dataBuf.toString(), pendingEventType, normalizedBaseUrl)
                             }
                         }
                     } else {
                         repository.dispatchSuspend(AppCommand.SetConnectivity(ConnectivityState.DEGRADED))
                     }
+                } catch (err: CancellationException) {
+                    throw err
                 } catch (_: Exception) {
                     if (isActive && repository.shell.value.operatingMode == OperatingMode.LIVE) {
                         repository.dispatchSuspend(AppCommand.SetConnectivity(ConnectivityState.DEGRADED))
                     }
                 } finally {
-                    cancelHandle?.dispose()
-                    conn?.disconnect()
+                    cancelWatcher.cancel()
+                    runCatching { activeConnRef.getAndSet(null)?.disconnect() }
                 }
                 if (!isActive) break
                 delay(backoffMs)
@@ -760,12 +788,16 @@ class HpmEffectCoordinator(
         }
     }
 
-    private suspend fun handleSsePayload(data: String, eventName: String? = null) {
+    private suspend fun handleSsePayload(
+        data: String,
+        eventName: String? = null,
+        backendUrl: String,
+    ) {
         if (data.isBlank()) return
         val obj = runCatching { json.parseToJsonElement(data) as? JsonObject }.getOrNull() ?: return
-        if (lastSseEventId.get().isNullOrBlank()) {
+        if (!lastSseEventIdByBackend.containsKey(backendUrl)) {
             obj.optLongOrNull("seq")?.takeIf { it > 0L }?.let { seq ->
-                lastSseEventId.compareAndSet(null, seq.toString())
+                lastSseEventIdByBackend.putIfAbsent(backendUrl, seq.toString())
             }
         }
         when (obj.optStr("type", obj.optStr("event", eventName.orEmpty()))) {
@@ -785,6 +817,8 @@ class HpmEffectCoordinator(
             }
         }
     }
+
+    private fun normalizeBackendUrl(url: String): String = url.trim().trimEnd('/')
 
     private suspend fun pushWidgetSnapshot() {
         val ctx = appContext ?: return

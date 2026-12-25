@@ -7,9 +7,13 @@ import dev.hpm.glacier.bridge.HpmCoreRepository
 import dev.hpm.glacier.bridge.TestHarnessConfig
 import dev.hpm.glacier.runtime.HpmEffectCoordinator
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.system.measureTimeMillis
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -31,7 +35,8 @@ import java.util.concurrent.atomic.AtomicReference
  * - Per-route read timeouts (`0` infinite for SSE `/v1/events`, `>= 120s` for `/v1/analyze` &
  *   `/v1/simulate`, `15s` for fast metadata/positions/sagas routes).
  * - Non-blocking conflated SSE refresh coalescing a 50-event burst into `<= 2` HTTP fetches.
- * - SSE `id:` tracking and `Last-Event-ID` header propagation across reconnects.
+ * - SSE `id:` tracking, backend-scoped `Last-Event-ID` isolation across backend switches, and
+ *   immediate socket disconnect when a stalled `readTimeout = 0` SSE stream is cancelled/resynced.
  * - Parallel `/v1/positions` + `/v1/sagas` fetch with `ETag` / `If-None-Match` -> `304 Not Modified`.
  */
 class HpmEffectCoordinatorTest {
@@ -233,6 +238,200 @@ class HpmEffectCoordinatorTest {
         } finally {
             coordinator.stop()
             server.close()
+        }
+    }
+
+    @Test
+    fun stalledSseStreamUnblocksImmediatelyOnResyncAndStop() {
+        val sseConnections = AtomicInteger(0)
+        val firstStallLatch = CountDownLatch(1)
+        val secondStallLatch = CountDownLatch(1)
+        val releaseServerLatch = CountDownLatch(1)
+
+        val positionsBody = samplePositionsJson(blockNumber = 54_219_001L)
+        val server = LoopbackTestServer { req, out ->
+            when (req.path) {
+                "/v1/positions" -> writeJsonResponse(out, 200, "OK", positionsBody, etag = "\"pos-stall-v1\"")
+                "/v1/sagas" -> writeJsonResponse(out, 200, "OK", """{"sagas":[]}""", etag = "\"sagas-stall-v1\"")
+                "/v1/events" -> {
+                    val connNum = sseConnections.incrementAndGet()
+                    // Send 200 OK SSE headers then stall indefinitely without sending bytes or closing socket.
+                    writeSseHeaders(out)
+                    if (connNum == 1) {
+                        firstStallLatch.countDown()
+                    } else if (connNum == 2) {
+                        secondStallLatch.countDown()
+                    }
+                    releaseServerLatch.await(30, TimeUnit.SECONDS)
+                }
+                else -> writeJsonResponse(out, 404, "Not Found", """{"error":"not_found"}""")
+            }
+        }
+
+        val cfg = TestHarnessConfig(fixtureMode = false, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(FixtureHpmCoreClient(cfg))
+        val coordinator = HpmEffectCoordinator(
+            appContext = null,
+            repository = repo,
+            testConfig = cfg,
+            sseRefreshCoalesceMs = 100L,
+            sseReconnectInitialBackoffMs = 50L,
+        )
+
+        try {
+            coordinator.start()
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend("http://127.0.0.1:${server.port}"))
+
+            assertTrue("Expected first stalled SSE connection", firstStallLatch.await(5, TimeUnit.SECONDS))
+            Thread.sleep(60L) // Ensure reader.readLine() is actively blocked with readTimeout=0
+            val firstJob = coordinator.currentSseJob()
+            assertNotNull("Expected active SSE job", firstJob)
+
+            // 1. Trigger SSE resync while connection 1 is stalled forever — old coroutine must exit in < 1s.
+            val resyncStopMs = measureTimeMillis {
+                coordinator.startSseStream(null)
+                runBlocking {
+                    withTimeout(1_000L) {
+                        firstJob!!.join()
+                    }
+                }
+            }
+            assertTrue(
+                "Stalled SSE job must terminate within < 1s on resync (took ${resyncStopMs}ms)",
+                resyncStopMs < 1_000L,
+            )
+
+            // 2. Wait for second stalled SSE connection, then stop coordinator — must also exit in < 1s.
+            assertTrue("Expected second stalled SSE connection after resync", secondStallLatch.await(5, TimeUnit.SECONDS))
+            Thread.sleep(60L)
+            val secondJob = coordinator.currentSseJob()
+            assertNotNull("Expected replacement SSE job", secondJob)
+
+            val shutdownStopMs = measureTimeMillis {
+                coordinator.stop()
+                runBlocking {
+                    withTimeout(1_000L) {
+                        secondJob!!.join()
+                    }
+                }
+            }
+            assertTrue(
+                "Stalled SSE job must terminate within < 1s on stop() (took ${shutdownStopMs}ms)",
+                shutdownStopMs < 1_000L,
+            )
+        } finally {
+            releaseServerLatch.countDown()
+            coordinator.stop()
+            server.close()
+        }
+    }
+
+    @Test
+    fun switchingBackendDoesNotLeakPreviousBackendLastEventIdOrEtag() {
+        val releaseServers = CountDownLatch(1)
+        val serverASseReady = CountDownLatch(1)
+        val serverBSseConnected = CountDownLatch(1)
+        val serverBPositionsHit = CountDownLatch(1)
+        val serverBLastEventId = AtomicReference<String?>("UNSET")
+        val serverBPosIfNoneMatch = AtomicReference<String?>("UNSET")
+
+        val positionsA = samplePositionsJson(blockNumber = 54_220_000L)
+        val positionsB = samplePositionsJson(blockNumber = 100L)
+
+        val serverA = LoopbackTestServer { req, out ->
+            when (req.path) {
+                "/v1/positions" -> writeJsonResponse(out, 200, "OK", positionsA, etag = "\"pos-backend-a\"")
+                "/v1/sagas" -> writeJsonResponse(out, 200, "OK", """{"sagas":[]}""", etag = "\"sagas-backend-a\"")
+                "/v1/events" -> {
+                    writeSseHeaders(out)
+                    out.write("id: 1000\ndata: {\"type\":\"heartbeat\",\"observed_at_unix_ms\":$baseNowMs}\n\n".toByteArray(StandardCharsets.UTF_8))
+                    out.flush()
+                    serverASseReady.countDown()
+                    releaseServers.await(15, TimeUnit.SECONDS)
+                }
+                else -> writeJsonResponse(out, 404, "Not Found", """{"error":"not_found"}""")
+            }
+        }
+
+        val serverB = LoopbackTestServer { req, out ->
+            when (req.path) {
+                "/v1/positions" -> {
+                    serverBPosIfNoneMatch.set(req.headers["if-none-match"])
+                    serverBPositionsHit.countDown()
+                    writeJsonResponse(out, 200, "OK", positionsB, etag = "\"pos-backend-b\"")
+                }
+                "/v1/sagas" -> writeJsonResponse(out, 200, "OK", """{"sagas":[]}""", etag = "\"sagas-backend-b\"")
+                "/v1/events" -> {
+                    serverBLastEventId.set(req.headers["last-event-id"])
+                    writeSseHeaders(out)
+                    out.write("id: 10\ndata: {\"type\":\"heartbeat\",\"observed_at_unix_ms\":$baseNowMs}\n\n".toByteArray(StandardCharsets.UTF_8))
+                    out.flush()
+                    serverBSseConnected.countDown()
+                    releaseServers.await(15, TimeUnit.SECONDS)
+                }
+                else -> writeJsonResponse(out, 404, "Not Found", """{"error":"not_found"}""")
+            }
+        }
+
+        val cfg = TestHarnessConfig(fixtureMode = false, frozenClockMs = baseNowMs)
+        val repo = HpmCoreRepository(FixtureHpmCoreClient(cfg))
+        val coordinator = HpmEffectCoordinator(
+            appContext = null,
+            repository = repo,
+            testConfig = cfg,
+            sseRefreshCoalesceMs = 100L,
+            sseReconnectInitialBackoffMs = 50L,
+        )
+
+        val urlA = "http://127.0.0.1:${serverA.port}"
+        val urlB = "http://127.0.0.1:${serverB.port}"
+
+        try {
+            coordinator.start()
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend(urlA))
+
+            assertTrue("Expected Backend A SSE event to be delivered", serverASseReady.await(5, TimeUnit.SECONDS))
+            val deadlineA = System.currentTimeMillis() + 3_000L
+            while (System.currentTimeMillis() < deadlineA && coordinator.currentLastEventId() != "1000") {
+                Thread.sleep(20L)
+            }
+            assertEquals("1000", coordinator.currentLastEventId())
+            val jobA = coordinator.currentSseJob()
+            assertNotNull(jobA)
+
+            // Switch to Backend B (ConnectLiveBackend emits ResyncSseStream(lastEventId = null))
+            repo.dispatchImmediate(AppCommand.ConnectLiveBackend(urlB))
+
+            runBlocking {
+                withTimeout(1_000L) {
+                    jobA!!.join()
+                }
+            }
+            assertTrue("Expected Backend B SSE connection", serverBSseConnected.await(5, TimeUnit.SECONDS))
+            assertTrue("Expected Backend B /v1/positions fetch", serverBPositionsHit.await(5, TimeUnit.SECONDS))
+
+            assertNull(
+                "Backend B must NOT receive Backend A's Last-Event-ID: 1000",
+                serverBLastEventId.get(),
+            )
+            assertNull(
+                "Backend B must NOT receive Backend A's cached ETag",
+                serverBPosIfNoneMatch.get(),
+            )
+
+            // Verify Backend B independently tracks its own lower sequence cursor ("10") without overwriting A ("1000").
+            val deadlineB = System.currentTimeMillis() + 3_000L
+            while (System.currentTimeMillis() < deadlineB && coordinator.currentLastEventId() != "10") {
+                Thread.sleep(20L)
+            }
+            assertEquals("10", coordinator.currentLastEventId())
+            assertEquals("10", coordinator.currentLastEventId(urlB))
+            assertEquals("1000", coordinator.currentLastEventId(urlA))
+        } finally {
+            releaseServers.countDown()
+            coordinator.stop()
+            serverA.close()
+            serverB.close()
         }
     }
 
