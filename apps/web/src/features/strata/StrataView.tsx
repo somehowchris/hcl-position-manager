@@ -16,7 +16,7 @@
  *   look-through layers show "n/a — look-through (not owned)".
  */
 
-import React, { useCallback, useEffect, useId, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusBadge, StatusGlyph } from "@/components/glacier/StatusGlyph";
 import {
@@ -31,6 +31,11 @@ import {
 } from "@/components/glacier/Surfaces";
 import { Amount, ExitGap, SvgPatternsDefs } from "@/components/glacier/FinancialPrimitives";
 import { fetchPortfolioPositions } from "@/lib/api/client";
+import {
+  fetchPortfolioCached,
+  reconcileInitialPortfolio,
+  subscribePortfolioInvalidation,
+} from "@/lib/api/workbenchCache";
 import type { ApiResult, PortfolioData, StrataNodeData } from "@/lib/api/types";
 import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
 import { formatBps, formatDecimalString, formatInteger, type AppLocale } from "@/lib/format/amount";
@@ -249,44 +254,48 @@ interface VisibleRow {
 }
 
 export interface StrataViewProps {
-  readonly initialResult: ApiResult<PortfolioData>;
+  readonly initialResult: ApiResult<PortfolioData> | null;
 }
 
 export function StrataView({ initialResult }: StrataViewProps) {
   const { locale, t } = usePreferences();
-  const [result, setResult] = useState<ApiResult<PortfolioData>>(initialResult);
+  const [initialResolved] = useState(() => reconcileInitialPortfolio(initialResult));
+  const [result, setResult] = useState<ApiResult<PortfolioData> | null>(initialResolved.result);
+  const hasInitializedTreeRef = useRef(Boolean(result?.ok && result.data.strataTree.length > 0));
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() =>
-    initialResult.ok
-      ? new Set(collectAllExpandableIds(initialResult.data.strataTree))
-      : new Set(),
+    result?.ok ? new Set(collectAllExpandableIds(result.data.strataTree)) : new Set(),
   );
   const [selectedId, setSelectedId] = useState<string | null>(() =>
-    initialResult.ok ? findFirstOwnedId(initialResult.data.strataTree) : null,
+    result?.ok ? findFirstOwnedId(result.data.strataTree) : null,
   );
 
+  const requestId = useRef(0);
   const refresh = useCallback(async () => {
-    const fresh = await fetchPortfolioPositions();
+    const id = ++requestId.current;
+    const fresh = await fetchPortfolioCached(fetchPortfolioPositions);
+    if (id !== requestId.current) return;
     setResult(fresh);
     if (fresh.ok) {
-      setExpandedIds(new Set(collectAllExpandableIds(fresh.data.strataTree)));
+      if (!hasInitializedTreeRef.current && fresh.data.strataTree.length > 0) {
+        hasInitializedTreeRef.current = true;
+        setExpandedIds(new Set(collectAllExpandableIds(fresh.data.strataTree)));
+      }
       setSelectedId((prev) => prev ?? findFirstOwnedId(fresh.data.strataTree));
     }
   }, []);
 
   useEffect(() => {
-    let active = true;
-    void fetchPortfolioPositions().then((fresh) => {
-      if (!active) return;
-      setResult(fresh);
-      if (fresh.ok) {
-        setExpandedIds(new Set(collectAllExpandableIds(fresh.data.strataTree)));
-        setSelectedId((prev) => prev ?? findFirstOwnedId(fresh.data.strataTree));
-      }
+    if (initialResolved.shouldFetch) {
+      void refresh();
+    }
+    const unsubscribe = subscribePortfolioInvalidation(() => {
+      void refresh();
     });
     return () => {
-      active = false;
+      requestId.current++;
+      unsubscribe();
     };
-  }, []);
+  }, [initialResolved.shouldFetch, refresh]);
 
   const treeControlPrefix = useId();
   const treeControlId = (id: string) => `${treeControlPrefix}-${encodeURIComponent(id)}`;
@@ -297,9 +306,9 @@ export function StrataView({ initialResult }: StrataViewProps) {
     control?.focus({ preventScroll: true });
   };
 
-  const isDemo = result.ok && result.source === "demo";
-  const tree = useMemo(() => (result.ok ? result.data.strataTree : []), [result]);
-  const baseCurrency = result.ok ? result.data.baseCurrency : "USDC";
+  const isDemo = Boolean(result?.ok && result.source === "demo");
+  const tree = useMemo(() => (result?.ok ? result.data.strataTree : []), [result]);
+  const baseCurrency = result?.ok ? result.data.baseCurrency : "USDC";
 
   const changeExpansion = (next: ReadonlySet<string>) => {
     setExpandedIds(next);
@@ -452,6 +461,16 @@ export function StrataView({ initialResult }: StrataViewProps) {
     walk(tree);
     return { yieldSum, count, minHf };
   }, [tree]);
+
+  if (!result) {
+    return (
+      <div
+        key="strata-loading"
+        className="workbench-content workbench-route-content"
+        aria-busy="true"
+      />
+    );
+  }
 
   if (!result.ok) {
     return (

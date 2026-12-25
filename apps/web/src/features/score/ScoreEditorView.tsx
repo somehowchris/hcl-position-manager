@@ -27,7 +27,7 @@ import { HairlineRows, type HairlineRow } from "@/components/glacier/Surfaces";
 import { HclCodeMirror } from "@/features/score/HclCodeMirror";
 import { LiveDependencyGraph } from "@/features/score/graph/LiveDependencyGraph";
 import { findActiveNodeForCursor, resolveDisplayGraph } from "@/features/score/graph/graphLayout";
-import { analyzeFallback } from "@/features/score/lsp/fallbackAnalyzer";
+import { buildStarterHcl, sortModulesCanonically } from "@/features/score/starterHcl";
 import type {
   DefinitionLocationDto,
   HclAnalyzeResponse,
@@ -43,6 +43,10 @@ import {
   planHclSource,
   simulateHclSource,
 } from "@/lib/api/client";
+import {
+  fetchProtocolCatalogCached,
+  reconcileInitialProtocolCatalog,
+} from "@/lib/api/workbenchCache";
 import type { ApiResult, HclDiagnosticItem, ProtocolModuleEntry } from "@/lib/api/types";
 import { formatBps, formatInteger } from "@/lib/format/amount";
 import { humanizeIdentifier } from "@/lib/format/evm";
@@ -50,15 +54,9 @@ import type { MessageKey } from "@/lib/i18n/messages";
 import "./score-workspace.css";
 
 export interface ScoreEditorViewProps {
-  readonly initialResult: ApiResult<readonly ProtocolModuleEntry[]>;
+  readonly initialResult: ApiResult<readonly ProtocolModuleEntry[]> | null;
+  readonly initialPreviewGraph?: LiveGraphDto | null;
 }
-
-const KIND_ORDER: Record<ProtocolModuleEntry["kind"], number> = {
-  archetype: 0,
-  protocol: 1,
-  catalog: 2,
-  provider: 3,
-};
 
 const KIND_LABEL: Record<"all" | ProtocolModuleEntry["kind"], MessageKey> = {
   all: "score.kind.all",
@@ -107,107 +105,6 @@ function clearDraft(): void {
   }
 }
 
-function sortCanonically(list: readonly ProtocolModuleEntry[]): readonly ProtocolModuleEntry[] {
-  return [...list].sort((a, b) => {
-    const kd = KIND_ORDER[a.kind] - KIND_ORDER[b.kind];
-    if (kd !== 0) return kd;
-    return a.id.localeCompare(b.id);
-  });
-}
-
-function buildStarterHcl(modules: readonly ProtocolModuleEntry[]): string {
-  const wethMod = modules.find((m) => m.path === "protocols/weth/protocol.hcl");
-  const clmMod = modules.find((m) => m.path === "protocols/beefy_clm/protocol.hcl");
-  const wethSha = wethMod?.sha256 ?? "";
-  const clmSha = clmMod?.sha256 ?? "";
-
-  const lines = [
-    `workspace "glacier_base_strategy" {`,
-    `  schema_version  = "1.0.0"`,
-    `  default_backend = "multicall3"`,
-    `  async_strategy  = "parallel_pre_async"`,
-    `  base_currency   = asset.usdc_base`,
-    `  # owner         = "0x…"  # set your EIP-55 operator address before signing`,
-    `}`,
-    ``,
-  ];
-
-  if (wethMod) {
-    lines.push(
-      `module "weth" {`,
-      `  source  = "${wethMod.path}"`,
-      `  version = "${wethMod.version}"`,
-      `  sha256  = "sha256:${wethSha}"`,
-      `}`,
-      ``,
-    );
-  }
-
-  if (clmMod) {
-    lines.push(
-      `module "beefy_clm" {`,
-      `  source  = "${clmMod.path}"`,
-      `  version = "${clmMod.version}"`,
-      `  sha256  = "sha256:${clmSha}"`,
-      `}`,
-      ``,
-    );
-  }
-
-  lines.push(
-    `asset "eth_base" {`,
-    `  chain    = "base"`,
-    `  native   = true`,
-    `  decimals = 18`,
-    `}`,
-    ``,
-    `asset "weth_base" {`,
-    `  chain    = "base"`,
-    `  address  = "0x4200000000000000000000000000000000000006"`,
-    `  decimals = 18`,
-    `}`,
-    ``,
-    `asset "usdc_base" {`,
-    `  chain    = "base"`,
-    `  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"`,
-    `  decimals = 6`,
-    `}`,
-    ``,
-    `position "eth_root" {`,
-    `  chain            = "base"`,
-    `  receipt_standard = "native"`,
-    `  receipt_asset    = asset.eth_base`,
-    `  base_currency    = asset.usdc_base`,
-    `  layer_kind       = "funding_root"`,
-    `}`,
-  );
-
-  if (wethMod) {
-    lines.push(
-      ``,
-      `use "weth_pos" {`,
-      `  template = "weth.position"`,
-      `  params = {`,
-      `    parent        = position.eth_root`,
-      `    chain         = "base"`,
-      `    wrapped_asset = asset.weth_base`,
-      `    base_currency = asset.usdc_base`,
-      `  }`,
-      `}`,
-      ``,
-      `# Wrap 1.0 WETH on Base (1000000000000000000 wei)`,
-      `use "wrap_eth" {`,
-      `  template = "weth.wrap_base"`,
-      `  params = {`,
-      `    amount = 1000000000000000000`,
-      `  }`,
-      `}`,
-    );
-  }
-
-  return lines.join("\n");
-}
-
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -247,17 +144,16 @@ const BUSY_LABEL: Record<CheckAction, MessageKey> = {
   simulate: "score.simulating",
 };
 
-export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
+export function ScoreEditorView({ initialResult, initialPreviewGraph = null }: ScoreEditorViewProps) {
   const { locale, t } = usePreferences();
-  const [catalogResult, setCatalogResult] =
-    useState<ApiResult<readonly ProtocolModuleEntry[]>>(initialResult);
+  const [initialResolved] = useState(() => reconcileInitialProtocolCatalog(initialResult));
+  const [catalogResult, setCatalogResult] = useState<
+    ApiResult<readonly ProtocolModuleEntry[]> | null
+  >(initialResolved.result);
 
-  const initialModules = useMemo(
-    () => (initialResult.ok ? sortCanonically(initialResult.data) : []),
-    [initialResult],
+  const [hclSource, setHclSource] = useState(() =>
+    buildStarterHcl(catalogResult?.ok ? sortModulesCanonically(catalogResult.data) : []),
   );
-
-  const [hclSource, setHclSource] = useState(() => buildStarterHcl(initialModules));
   const [compileState, setCompileState] = useState<CompileState>("uncompiled");
   const [planStale, setPlanStale] = useState(false);
   const [simStale, setSimStale] = useState(false);
@@ -268,7 +164,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   );
   const [activeTab, setActiveTab] = useState<ResultTab>("diagnostics");
   const [statusBanner, setStatusBanner] = useState<StatusBanner>(
-    initialResult.ok ? { kind: "ready" } : { kind: "offline" },
+    catalogResult === null || catalogResult.ok ? { kind: "ready" } : { kind: "offline" },
   );
   const [lastCompileMeta, setLastCompileMeta] = useState<{
     programId: string;
@@ -394,10 +290,10 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   }, []);
 
   const refreshCatalog = useCallback(async () => {
-    const fresh = await fetchProtocolCatalog();
+    const fresh = await fetchProtocolCatalogCached(fetchProtocolCatalog);
     setCatalogResult(fresh);
     if (fresh.ok) {
-      const sorted = sortCanonically(fresh.data);
+      const sorted = sortModulesCanonically(fresh.data);
       if (!hasDraftRef.current) {
         invalidateChecks();
         setHclSource(buildStarterHcl(sorted));
@@ -406,15 +302,15 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     }
   }, [invalidateChecks]);
 
-  // Only refresh client-side if SSR failed or was mocked (preserves CLS = 0.0000!)
+  // Only refresh client-side if SSR failed/mocked, SSE degraded, or cache was cold/invalidated.
   useEffect(() => {
-    if (initialResult.ok && initialResult.source === "live") return undefined;
+    if (!initialResolved.shouldFetch) return undefined;
     let mounted = true;
-    void fetchProtocolCatalog().then((fresh) => {
+    void fetchProtocolCatalogCached(fetchProtocolCatalog).then((fresh) => {
       if (!mounted) return;
       setCatalogResult(fresh);
       if (fresh.ok) {
-        const sorted = sortCanonically(fresh.data);
+        const sorted = sortModulesCanonically(fresh.data);
         if (!hasDraftRef.current) {
           invalidateChecks();
           setHclSource(buildStarterHcl(sorted));
@@ -425,24 +321,16 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     return () => {
       mounted = false;
     };
-  }, [initialResult, invalidateChecks]);
+  }, [initialResolved.shouldFetch, invalidateChecks]);
 
   const modules = useMemo(
-    () => (catalogResult.ok ? sortCanonically(catalogResult.data) : []),
+    () => (catalogResult?.ok ? sortModulesCanonically(catalogResult.data) : []),
     [catalogResult],
   );
 
   useEffect(() => {
     lspClient?.setCatalogModules(modules);
   }, [lspClient, modules]);
-
-  const initialPreviewGraph = useMemo(
-    () =>
-      initialModules.length > 0
-        ? analyzeFallback({ version: 0, source: buildStarterHcl(initialModules) }, initialModules).graph
-        : null,
-    [initialModules],
-  );
 
   const { displayGraph, isStale: isGraphStale, staleErrorLine, staleErrorCol } = useMemo(
     () => resolveDisplayGraph(liveAnalysis, lastValidGraph ?? initialPreviewGraph),
@@ -471,7 +359,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     setStatusBanner({ kind: "ready" });
   }, [invalidateChecks, starterHcl]);
 
-  const isDemo = catalogResult.ok && catalogResult.source === "demo";
+  const isDemo = Boolean(catalogResult?.ok && catalogResult.source === "demo");
 
   const filteredModules = useMemo(() => {
     const q = catalogSearch.trim().toLowerCase();
@@ -602,6 +490,16 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     setCopiedId(mod.id);
     setTimeout(() => setCopiedId(null), 1500);
   }, []);
+
+  if (!catalogResult) {
+    return (
+      <div
+        key="score-loading"
+        className="workbench-content workbench-route-content"
+        aria-busy="true"
+      />
+    );
+  }
 
   if (!catalogResult.ok) {
     return (

@@ -62,7 +62,13 @@ import type {
   SafetyGuardCheck,
 } from "@/lib/api/types";
 import { advanceClock, clockSample, hasCertificate, hasVerifiedEvidence, type ClockSample } from "@/lib/domain/certificate";
-import { onWorkbenchEvent } from "@/lib/api/sse-store";
+import {
+  getReviewCacheVersion,
+  hydrateLatestReviewCache,
+  reconcileInitialLatestReview,
+  subscribeReviewInvalidation,
+  type ReviewClockAnchor,
+} from "@/lib/api/workbenchCache";
 import { deriveVerdict } from "@/lib/domain/deriveVerdict";
 import { RISK_THRESHOLDS, computeCeilBpsFromDecimals } from "@/lib/domain/riskThresholds";
 import type { StatusGlyphState } from "@/lib/domain/glyphForState";
@@ -98,12 +104,15 @@ interface ReviewIdentity {
 }
 
 export interface ReviewDeskViewProps {
-  readonly initialResult: ApiResult<LatestReviewPayload>;
+  readonly initialResult: ApiResult<LatestReviewPayload> | null;
   readonly expectedReview?: ReviewIdentity;
 }
 
-function selectReview(result: ApiResult<LatestReviewPayload>, expected?: ReviewIdentity): ReviewDeskData | null {
-  if (!result.ok || !result.data.review) return null;
+function selectReview(
+  result: ApiResult<LatestReviewPayload> | null,
+  expected?: ReviewIdentity,
+): ReviewDeskData | null {
+  if (!result || !result.ok || !result.data.review) return null;
   const review = result.data.review;
   if (!expected) return review;
   return expected.planId && expected.executionId &&
@@ -271,7 +280,43 @@ const OUTCOME_KEYS: Record<ValuationOutcomeKind, MessageKey> = {
 export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskViewProps) {
   const { locale, t } = usePreferences();
   const mobileDockRef = useRef<HTMLDivElement>(null);
-  const [result, setResult] = useState<ApiResult<LatestReviewPayload>>(initialResult);
+  const [initialMountState] = useState<{
+    readonly result: ApiResult<LatestReviewPayload> | null;
+    readonly anchor: ReviewClockAnchor | null;
+    readonly synced: boolean;
+    readonly initialNowSecs: number;
+  }>(() => {
+    const reconciled = reconcileInitialLatestReview(initialResult);
+    const matchesExpected =
+      !expectedReview || selectReview(reconciled.result, expectedReview) !== null;
+
+    if (!reconciled.shouldFetch && reconciled.clockAnchor !== null && matchesExpected) {
+      const nowMs = advanceClock(
+        reconciled.clockAnchor.serverMs / 1000,
+        reconciled.clockAnchor.start,
+        clockSample(),
+      );
+      return {
+        result: reconciled.result,
+        anchor: reconciled.clockAnchor,
+        synced: true,
+        initialNowSecs: Math.floor(nowMs / 1000),
+      };
+    }
+
+    if (reconciled.result !== null && (matchesExpected || reconciled.result === initialResult)) {
+      return {
+        result: reconciled.result,
+        anchor: null,
+        synced: false,
+        initialNowSecs: reconciled.result.ok ? reconciled.result.data.serverUnixSecs : 0,
+      };
+    }
+
+    return { result: null, anchor: null, synced: false, initialNowSecs: 0 };
+  });
+
+  const [result, setResult] = useState<ApiResult<LatestReviewPayload> | null>(initialMountState.result);
   const [comparatorTab, setComparatorTab] = useState<"bridge" | "sankey">("bridge");
   const [unwindMode, setUnwindMode] = useState<"solo" | "joint">("solo");
   const [digestInput, setDigestInput] = useState("");
@@ -298,10 +343,10 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     expiresAtUnixSecs: null,
   });
 
-  const initialServerSecs = initialResult.ok ? initialResult.data.serverUnixSecs : 0;
+  const initialServerSecs = initialMountState.initialNowSecs;
   const [nowUnixSecs, setNowUnixSecs] = useState(initialServerSecs);
-  const [synced, setSynced] = useState(false);
-  const clock = useRef<{ start: ClockSample; serverMs: number; key: string | null } | null>(null);
+  const [synced, setSynced] = useState(initialMountState.synced);
+  const clock = useRef<ReviewClockAnchor | null>(initialMountState.anchor);
   const generation = useRef(0);
   const refreshId = useRef(0);
 
@@ -323,12 +368,16 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
 
   const refreshReview = useCallback(async () => {
     const id = ++refreshId.current;
+    const version = getReviewCacheVersion();
     const start = clockSample();
     const fresh = await fetchLatestReview();
     if (id !== refreshId.current) return;
     const next = selectReview(fresh, expectedReview);
     const key = next ? exportCacheKey(next) : null;
-    if (fresh.ok) observeClock(key, fresh.data.serverUnixSecs, start);
+    if (fresh.ok) {
+      observeClock(key, fresh.data.serverUnixSecs, start);
+      hydrateLatestReviewCache(fresh, clock.current, version);
+    }
     setResult(fresh);
     setSynced(true);
   }, [expectedReview, observeClock]);
@@ -341,18 +390,20 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       setExportNotice(null);
       void refreshReview();
     };
-    invalidate();
-    const unsubscribe = onWorkbenchEvent("simulation.completed", invalidate);
+    if (!initialMountState.synced) {
+      invalidate();
+    }
+    const unsubscribe = subscribeReviewInvalidation(invalidate);
     return () => {
       refreshId.current++;
       unsubscribe();
     };
-  }, [refreshReview, initialResult]);
+  }, [refreshReview, initialMountState.synced]);
 
   const review = selectReview(result, expectedReview);
   const currentExportKey = review ? exportCacheKey(review) : null;
   const expiresAt = review?.certificateExpiresAtUnixSecs ?? null;
-  const evidenceReady = review !== null && result.ok && result.source === "live" &&
+  const evidenceReady = review !== null && result !== null && result.ok && result.source === "live" &&
     result.data.status === "ready" && result.data.passed && result.data.signable && hasVerifiedEvidence(review);
 
   useLayoutEffect(() => {
@@ -382,8 +433,8 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     };
   }, [synced, expiresAt, readClock, result]);
 
-  const isDemo = result.ok && result.source === "demo";
-  const isPreviewOffline = result.ok && result.data.status === "preview_offline";
+  const isDemo = Boolean(result?.ok && result.source === "demo");
+  const isPreviewOffline = Boolean(result?.ok && result.data.status === "preview_offline");
   const isPreviewOnly = isDemo || isPreviewOffline;
 
   const verdict = useMemo(
@@ -553,7 +604,10 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       const fresh = await fetchLatestReview();
       if (!gateStillOpenFor(key, attempt)) return null;
       const latest = selectReview(fresh, expectedReview);
-      if (fresh.ok) observeClock(latest ? exportCacheKey(latest) : null, fresh.data.serverUnixSecs, started);
+      if (fresh.ok) {
+        observeClock(latest ? exportCacheKey(latest) : null, fresh.data.serverUnixSecs, started);
+        hydrateLatestReviewCache(fresh, clock.current);
+      }
       if (!fresh.ok || fresh.source !== "live" || fresh.data.status !== "ready" ||
           !fresh.data.passed || !fresh.data.signable || !latest || exportCacheKey(latest) !== key ||
           !hasVerifiedEvidence(latest) || latest.verdictTier !== review.verdictTier ||
@@ -725,6 +779,16 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       setCopiedHashKey(null);
     }
   }, [currentExportKey, gateStillOpenFor]);
+
+  if (!result) {
+    return (
+      <div
+        key="review-loading"
+        className="workbench-content workbench-route-content"
+        aria-busy="true"
+      />
+    );
+  }
 
   // Fail-Closed HTTP 503 Offline State
   if (!result.ok) {

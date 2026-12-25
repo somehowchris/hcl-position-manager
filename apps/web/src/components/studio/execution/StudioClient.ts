@@ -9,13 +9,16 @@ import type {
   LspEngineMode,
   LspWorkerRequestType,
 } from "@/features/score/lsp/types";
-import {
-  analyzeFallback,
-  completeFallback,
-  definitionFallback,
-  hoverFallback,
-} from "@/features/score/lsp/fallbackAnalyzer";
 import { modules } from "./ProtocolCatalog";
+
+type FallbackAnalyzerModule = typeof import("@/features/score/lsp/fallbackAnalyzer");
+let studioFallbackPromise: Promise<FallbackAnalyzerModule> | null = null;
+function loadStudioFallback(): Promise<FallbackAnalyzerModule> {
+  if (!studioFallbackPromise) {
+    studioFallbackPromise = import("@/features/score/lsp/fallbackAnalyzer");
+  }
+  return studioFallbackPromise;
+}
 
 export class StudioClient extends HclLspWorkerClient {
   private engine?: Worker;
@@ -54,7 +57,7 @@ export class StudioClient extends HclLspWorkerClient {
   private async request<T>(
     type: LspWorkerRequestType,
     payload: HclAnalyzeRequest | HclCursorRequest,
-    fallback: () => T,
+    fallback: () => Promise<T>,
   ): Promise<T> {
     const engine = this.engine;
     if (engine) {
@@ -85,7 +88,9 @@ export class StudioClient extends HclLspWorkerClient {
   // The editor also starts debounced lint requests. An explicit check is
   // guarded by the draft revision, independent of the lint request sequence.
   check(req: HclAnalyzeRequest) {
-    return this.request<HclAnalyzeResponse>("analyze", req, () => analyzeFallback(req, modules));
+    return this.request<HclAnalyzeResponse>("analyze", req, async () =>
+      (await loadStudioFallback()).analyzeFallback(req, modules),
+    );
   }
 
   override async analyze(req: HclAnalyzeRequest) {
@@ -94,12 +99,18 @@ export class StudioClient extends HclLspWorkerClient {
     return version === this.version ? result : null;
   }
   override complete(req: HclCursorRequest) {
-    return this.request<HclCompletionsResponse>("complete", req, () => completeFallback(req, modules));
+    return this.request<HclCompletionsResponse>("complete", req, async () =>
+      (await loadStudioFallback()).completeFallback(req, modules),
+    );
   }
   override hover(req: HclCursorRequest) {
-    return this.request<HclHoverResponse>("hover", req, () => hoverFallback(req, modules));
+    return this.request<HclHoverResponse>("hover", req, async () =>
+      (await loadStudioFallback()).hoverFallback(req, modules),
+    );
   }
   override definition(req: HclCursorRequest) {
-    return this.request<HclDefinitionResponse>("definition", req, () => definitionFallback(req));
+    return this.request<HclDefinitionResponse>("definition", req, async () =>
+      (await loadStudioFallback()).definitionFallback(req),
+    );
   }
 }

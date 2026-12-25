@@ -8,12 +8,6 @@
  */
 
 import type { ProtocolModuleEntry } from "@/lib/api/types";
-import {
-  analyzeFallback,
-  completeFallback,
-  definitionFallback,
-  hoverFallback,
-} from "./fallbackAnalyzer";
 import type {
   HclAnalyzeRequest,
   HclAnalyzeResponse,
@@ -26,6 +20,16 @@ import type {
   LspWorkerRequestType,
   LspWorkerResponse,
 } from "./types";
+
+type FallbackAnalyzerModule = typeof import("./fallbackAnalyzer");
+let fallbackModulePromise: Promise<FallbackAnalyzerModule> | null = null;
+
+function loadFallbackAnalyzer(): Promise<FallbackAnalyzerModule> {
+  if (!fallbackModulePromise) {
+    fallbackModulePromise = import("./fallbackAnalyzer");
+  }
+  return fallbackModulePromise;
+}
 
 interface PendingRequest {
   readonly resolve: (value: unknown) => void;
@@ -205,6 +209,10 @@ export class HclLspWorkerClient {
     if (this.disposed || req.version < this.latestAnalyzeVersion) {
       return null;
     }
+    const { analyzeFallback } = await loadFallbackAnalyzer();
+    if (this.disposed || req.version < this.latestAnalyzeVersion) {
+      return null;
+    }
     return analyzeFallback(req, this.catalogModules);
   }
 
@@ -217,6 +225,7 @@ export class HclLspWorkerClient {
         this.failToFallback("WASM complete call failed");
       }
     }
+    const { completeFallback } = await loadFallbackAnalyzer();
     return completeFallback(req, this.catalogModules);
   }
 
@@ -229,6 +238,7 @@ export class HclLspWorkerClient {
         this.failToFallback("WASM hover call failed");
       }
     }
+    const { hoverFallback } = await loadFallbackAnalyzer();
     return hoverFallback(req, this.catalogModules);
   }
 
@@ -241,6 +251,7 @@ export class HclLspWorkerClient {
         this.failToFallback("WASM definition call failed");
       }
     }
+    const { definitionFallback } = await loadFallbackAnalyzer();
     return definitionFallback(req);
   }
 
