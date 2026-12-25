@@ -69,13 +69,15 @@ Verifies with zero external Python dependencies:
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import pathlib
 import re
 import sys
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 PROD_DIR = REPO_ROOT / "crates" / "hpm-kernel" / "src"
@@ -282,75 +284,121 @@ class FnItem:
     body: str
 
 
+_STRIP_SCAN_RE = re.compile(r'"(?:\\[\s\S]|[^"\\])*(?:"|\\?\Z)|//[^\n]*|/\*')
+_BLOCK_COMMENT_RE = re.compile(r"/\*|\*/")
+_CFG_TEST_CANDIDATE_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+_ATTR_NAME_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:$|\(|=)")
+_WS_RE = re.compile(r"\s+")
+_TRAIL_COMMA_RE = re.compile(r"\s*,\s*$")
+_COMMA_RE = re.compile(r"\s*,\s*")
+_COLON_RE = re.compile(r"\s*:\s*")
+_AMP_RE = re.compile(r"&\s+")
+_BODY_TOKEN_RE = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*|0x[0-9a-fA-F_]+|[0-9][0-9_]*(?:u8|u16|u32|u64|u128|usize)?|<<=|>>=|\+=|-=|==|!=|<=|>=|&&|\|\||::|->|<<|>>|[^\s]"
+)
+_UPPER_IDENT_RE = re.compile(r"[A-Z][A-Za-z0-9_]*")
+_FN_HEAD_RE = re.compile(
+    r"(?:(?P<vis>pub(?:\([^)]*\))?)\s+)?(?P<const>const\s+)?fn\s+(?P<name>[a-zA-Z0-9_]+)\s*\("
+)
+_PAREN_RE = re.compile(r"[()]")
+_BRACE_RE = re.compile(r"[{}]")
+_FN_DEF_RE = re.compile(r"\bfn(?=\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<(])")
+_ITEM_DEF_RE = re.compile(
+    r"\b(?:fn|enum|struct|union|const|static|type|trait|mod)(?=\s+([A-Za-z_][A-Za-z0-9_]*)\b)"
+)
+_CONST_BPS_RE = re.compile(r"pub\s+const\s+BPS_DENOMINATOR\s*:\s*u32\s*=\s*10_000\s*;")
+_KERNEL_E_CONST_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("BPS_SQUARED_DENOMINATOR", re.compile(r"pub\s+const\s+BPS_SQUARED_DENOMINATOR\s*:\s*u128\s*=\s*100_000_000\s*;")),
+    ("TIER0_DEFAULT_SAFETY_MULT_BPS", re.compile(r"pub\s+const\s+TIER0_DEFAULT_SAFETY_MULT_BPS\s*:\s*u32\s*=\s*30_000\s*;")),
+    ("TIER1_DEFAULT_SAFETY_MULT_BPS", re.compile(r"pub\s+const\s+TIER1_DEFAULT_SAFETY_MULT_BPS\s*:\s*u32\s*=\s*15_000\s*;")),
+    ("TIER2_DEFAULT_SAFETY_MULT_BPS", re.compile(r"pub\s+const\s+TIER2_DEFAULT_SAFETY_MULT_BPS\s*:\s*u32\s*=\s*11_500\s*;")),
+)
+_FORBIDDEN_RES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"#\s*!?\s*\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*trusted\b"), "forbidden `#[trusted]` escape"),
+    (
+        re.compile(r"#\s*!?\s*\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*cfg(?:_attr)?\b"),
+        "forbidden conditional-compilation `#[cfg]` / `#[cfg_attr]` attribute",
+    ),
+    (re.compile(r"#\s*\[\s*open\b"), "deprecated `#[open]` attribute (use `#[logic(open)]` for creusot-contracts 0.8.0)"),
+    (re.compile(r"#\s*\[\s*predicate\b"), "deprecated `#[predicate]` attribute (use `#[logic(open)]` for creusot-contracts 0.8.0)"),
+    (re.compile(r"\bunsafe\b"), "forbidden `unsafe` block/fn"),
+    (re.compile(r"\.unwrap\s*\("), "forbidden `.unwrap()`"),
+    (re.compile(r"\.expect\s*\("), "forbidden `.expect()`"),
+    (re.compile(r"\bpanic!\s*\("), "forbidden `panic!`"),
+)
+
+
+@functools.lru_cache(maxsize=256)
 def strip_comments(src: str) -> str:
     """Remove // and /* */ comments while preserving newlines."""
     out: list[str] = []
-    i = 0
+    last = 0
+    pos = 0
     n = len(src)
-    in_str = False
-    while i < n:
-        ch = src[i]
-        if in_str:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(src[i + 1])
-                i += 2
-                continue
-            if ch == '"':
-                in_str = False
-            i += 1
+    while pos < n:
+        m = _STRIP_SCAN_RE.search(src, pos)
+        if m is None:
+            break
+        tok = m.group()
+        if tok[0] == '"':
+            pos = m.end()
             continue
-        if ch == '"':
-            in_str = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+        out.append(src[last : m.start()])
+        if tok[1] == "/":
             out.append(" ")
-            while i < n and src[i] != "\n":
-                i += 1
+            pos = m.end()
+            last = pos
             continue
-        if ch == "/" and i + 1 < n and src[i + 1] == "*":
-            out.append(" ")
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
-                    depth += 1
-                    i += 2
-                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
-                    depth -= 1
-                    i += 2
-                else:
-                    if src[i] == "\n":
-                        out.append("\n")
-                    i += 1
-            out.append(" ")
-            continue
-        out.append(ch)
-        i += 1
+        out.append(" ")
+        depth = 1
+        cstart = m.end()
+        cpos = cstart
+        while depth > 0:
+            bm = _BLOCK_COMMENT_RE.search(src, cpos)
+            if bm is None:
+                cpos = n
+                break
+            if bm.group() == "/*":
+                depth += 1
+            else:
+                depth -= 1
+            cpos = bm.end()
+        nl = src.count("\n", cstart, cpos)
+        if nl:
+            out.append("\n" * nl)
+        out.append(" ")
+        pos = cpos
+        last = cpos
+    if last == 0:
+        return src
+    out.append(src[last:])
     return "".join(out)
 
 
 CFG_TEST_ATTR: tuple[str, ...] = ("#", "[", "cfg", "(", "test", ")", "]")
 
 
-def _cfg_test_items(cleaned: str) -> tuple[list[tuple[int, int]], list[str]]:
+@functools.lru_cache(maxsize=256)
+def _cfg_test_items(cleaned: str) -> tuple[tuple[tuple[int, int], ...], tuple[str, ...]]:
     """Character spans of the items `#[cfg(test)]` gates in comment-stripped `cleaned`, found on
     string-aware tokens (a brace inside a string or char literal neither opens nor closes the
     module). Only `mod <name> { ... }`, `mod <name>;` and `extern crate <name>;` may be gated;
     anything else is reported, so test-only code cannot stand in for compiled code."""
+    if not _CFG_TEST_CANDIDATE_RE.search(cleaned):
+        return ((), ())
     toks = [(m.group(), m.start(), m.end()) for m in FILE_TOKEN_RE.finditer(cleaned)]
     texts = [tok for tok, _, _ in toks]
     spans: list[tuple[int, int]] = []
     errors: list[str] = []
     i = 0
-    while i < len(texts):
-        if tuple(texts[i : i + len(CFG_TEST_ATTR)]) != CFG_TEST_ATTR:
+    attr_len = len(CFG_TEST_ATTR)
+    n_texts = len(texts)
+    while i < n_texts:
+        if texts[i] != "#" or tuple(texts[i : i + attr_len]) != CFG_TEST_ATTR:
             i += 1
             continue
-        k = i + len(CFG_TEST_ATTR)
-        if k < len(texts) and texts[k] == "pub":
+        k = i + attr_len
+        if k < n_texts and texts[k] == "pub":
             k += 1
         head = texts[k : k + 4]
         end = -1
@@ -370,14 +418,17 @@ def _cfg_test_items(cleaned: str) -> tuple[list[tuple[int, int]], list[str]]:
             continue
         spans.append((toks[i][1], toks[end][2]))
         i = end + 1
-    return (spans, errors)
+    return (tuple(spans), tuple(errors))
 
 
+@functools.lru_cache(maxsize=256)
 def strip_cfg_tests(src: str) -> str:
     """`src` without comments and without its `#[cfg(test)]` modules (and `extern crate`), line
     numbers kept. Everything else stays, including code after a test module."""
     cleaned = strip_comments(src)
     spans, _ = _cfg_test_items(cleaned)
+    if not spans:
+        return cleaned
     out: list[str] = []
     last = 0
     for start, end in spans:
@@ -420,6 +471,8 @@ def strip_allowlisted_body_attributes(src: str) -> tuple[str, list[str]]:
     Any other attribute (including `#[cfg(...)]`, `#[cfg_attr(...)]`, inner `#![...]`,
     whitespace-spaced `# [...]`, path-qualified `#[allow :: ...]`, or `#[trusted]`)
     is preserved verbatim AND reported as a disallowed attribute error."""
+    if "#" not in src:
+        return (src, [])
     out: list[str] = []
     disallowed: list[str] = []
     i = 0
@@ -452,7 +505,7 @@ def strip_allowlisted_body_attributes(src: str) -> tuple[str, list[str]]:
                 is_adjacent_outer = (not is_inner) and (k == i + 1)
                 inner = src[k + 1 : j - 1].strip()
                 # Strict bare identifier followed (after optional spaces) ONLY by end, `(` or `=`
-                m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:$|\(|=)", inner)
+                m = _ATTR_NAME_RE.match(inner)
                 attr_name = m.group(1) if m else None
                 if is_adjacent_outer and attr_name is not None and attr_name in ALLOWLISTED_BODY_ATTRS:
                     i = j
@@ -467,11 +520,11 @@ def strip_allowlisted_body_attributes(src: str) -> tuple[str, list[str]]:
 
 
 def norm_ws(text: str) -> str:
-    text = re.sub(r"\s+", " ", text).strip()
-    text = re.sub(r"\s*,\s*$", "", text)
-    text = re.sub(r"\s*,\s*", ", ", text)
-    text = re.sub(r"\s*:\s*", ": ", text)
-    text = re.sub(r"&\s+", "&", text)
+    text = _WS_RE.sub(" ", text).strip()
+    text = _TRAIL_COMMA_RE.sub("", text)
+    text = _COMMA_RE.sub(", ", text)
+    text = _COLON_RE.sub(": ", text)
+    text = _AMP_RE.sub("&", text)
     return text
 
 
@@ -479,14 +532,11 @@ def tokenize_rust_body(body: str) -> tuple[list[str], list[str]]:
     """Strip ONLY allowlisted proof/lint attributes & whitespace, returning
     `(tokens, disallowed_attrs)`."""
     stripped, disallowed = strip_allowlisted_body_attributes(body)
-    tokens = re.findall(
-        r"[A-Za-z_][A-Za-z0-9_]*|0x[0-9a-fA-F_]+|[0-9][0-9_]*(?:u8|u16|u32|u64|u128|usize)?|<<=|>>=|\+=|-=|==|!=|<=|>=|&&|\|\||::|->|<<|>>|[^\s]",
-        stripped,
-    )
+    tokens = _BODY_TOKEN_RE.findall(stripped)
     return (tokens, disallowed)
 
 
-def find_matching_delim(tokens: list[str], open_idx: int, open_tok: str, close_tok: str) -> int:
+def find_matching_delim(tokens: Sequence[str], open_idx: int, open_tok: str, close_tok: str) -> int:
     depth = 0
     for j in range(open_idx, len(tokens)):
         if tokens[j] == open_tok:
@@ -507,14 +557,14 @@ def is_valid_oob_fallback(else_tokens: list[str]) -> bool:
     if (
         len(else_tokens) == 7
         and else_tokens[:5] == ["return", "Err", "(", "KernelMathError", "::"]
-        and re.fullmatch(r"[A-Z][A-Za-z0-9_]*", else_tokens[5])
+        and _UPPER_IDENT_RE.fullmatch(else_tokens[5])
         and else_tokens[6] == ")"
     ):
         return True
     if (
         len(else_tokens) == 8
         and else_tokens[:5] == ["return", "Err", "(", "KernelMathError", "::"]
-        and re.fullmatch(r"[A-Z][A-Za-z0-9_]*", else_tokens[5])
+        and _UPPER_IDENT_RE.fullmatch(else_tokens[5])
         and else_tokens[6:] == [")", ";"]
     ):
         return True
@@ -721,6 +771,7 @@ def canonicalize_slice_loops(tokens: list[str]) -> list[str]:
     return out
 
 
+@functools.lru_cache(maxsize=512)
 def compare_function_bodies(fn_name: str, prod_body: str, cre_body: str) -> str | None:
     """Return None if bodies match with 100% exact parity, else an error message."""
     prod_tokens, prod_disallowed = tokenize_rust_body(prod_body)
@@ -764,13 +815,11 @@ def compare_function_bodies(fn_name: str, prod_body: str, cre_body: str) -> str 
     return None
 
 
-def extract_all_fns(src: str) -> dict[str, FnItem]:
-    cleaned = strip_comments(strip_cfg_tests(src))
+@functools.lru_cache(maxsize=256)
+def extract_all_fns(src: str) -> Mapping[str, FnItem]:
+    cleaned = strip_cfg_tests(src)
     fns: dict[str, FnItem] = {}
-    head_re = re.compile(
-        r"(?:(?P<vis>pub(?:\([^)]*\))?)\s+)?(?P<const>const\s+)?fn\s+(?P<name>[a-zA-Z0-9_]+)\s*\("
-    )
-    for m in head_re.finditer(cleaned):
+    for m in _FN_HEAD_RE.finditer(cleaned):
         vis = m.group("vis") or ""
         is_pub = vis == "pub"
         is_const = bool(m.group("const"))
@@ -778,13 +827,13 @@ def extract_all_fns(src: str) -> dict[str, FnItem]:
         open_paren = m.end() - 1
         depth = 0
         close_paren = -1
-        for i in range(open_paren, len(cleaned)):
-            if cleaned[i] == "(":
+        for pm in _PAREN_RE.finditer(cleaned, open_paren):
+            if pm.group() == "(":
                 depth += 1
-            elif cleaned[i] == ")":
+            else:
                 depth -= 1
                 if depth == 0:
-                    close_paren = i
+                    close_paren = pm.start()
                     break
         if close_paren == -1:
             continue
@@ -793,13 +842,13 @@ def extract_all_fns(src: str) -> dict[str, FnItem]:
             continue
         bdepth = 0
         body_end = -1
-        for i in range(brace_idx, len(cleaned)):
-            if cleaned[i] == "{":
+        for bm in _BRACE_RE.finditer(cleaned, brace_idx):
+            if bm.group() == "{":
                 bdepth += 1
-            elif cleaned[i] == "}":
+            else:
                 bdepth -= 1
                 if bdepth == 0:
-                    body_end = i
+                    body_end = bm.start()
                     break
         if body_end == -1:
             continue
@@ -816,7 +865,7 @@ def extract_all_fns(src: str) -> dict[str, FnItem]:
             ret=ret,
             body=body,
         )
-    return fns
+    return MappingProxyType(fns)
 
 
 def extract_brace_body(cleaned: str, decl_pattern: str) -> str | None:
@@ -827,21 +876,22 @@ def extract_brace_body(cleaned: str, decl_pattern: str) -> str | None:
     if brace_start == -1:
         return None
     depth = 0
-    for i in range(brace_start, len(cleaned)):
-        if cleaned[i] == "{":
+    for bm in _BRACE_RE.finditer(cleaned, brace_start):
+        if bm.group() == "{":
             depth += 1
-        elif cleaned[i] == "}":
+        else:
             depth -= 1
             if depth == 0:
-                return cleaned[brace_start + 1 : i]
+                return cleaned[brace_start + 1 : bm.start()]
     return None
 
 
-def extract_enum_variants(src: str, enum_name: str) -> list[str]:
-    cleaned = strip_comments(strip_cfg_tests(src))
+@functools.lru_cache(maxsize=256)
+def _extract_enum_variants_cached(src: str, enum_name: str) -> tuple[str, ...]:
+    cleaned = strip_cfg_tests(src)
     body = extract_brace_body(cleaned, rf"pub\s+enum\s+{re.escape(enum_name)}\b[^{{]*\{{")
     if body is None:
-        return []
+        return ()
     variants: list[str] = []
     depth = 0
     buf: list[str] = []
@@ -862,17 +912,26 @@ def extract_enum_variants(src: str, enum_name: str) -> list[str]:
     tail = norm_ws("".join(buf))
     if tail:
         variants.append(tail)
-    return variants
+    return tuple(variants)
 
 
-def extract_struct_fields(src: str, struct_name: str) -> list[str]:
-    cleaned = strip_comments(strip_cfg_tests(src))
+def extract_enum_variants(src: str, enum_name: str) -> list[str]:
+    return list(_extract_enum_variants_cached(src, enum_name))
+
+
+@functools.lru_cache(maxsize=256)
+def _extract_struct_fields_cached(src: str, struct_name: str) -> tuple[str, ...]:
+    cleaned = strip_cfg_tests(src)
     body = extract_brace_body(
         cleaned, rf"pub\s+struct\s+{re.escape(struct_name)}(?:<[^>]*>)?\s*\{{"
     )
     if body is None:
-        return []
-    return [norm_ws(part) for part in body.split(",") if norm_ws(part)]
+        return ()
+    return tuple(norm_ws(part) for part in body.split(",") if norm_ws(part))
+
+
+def extract_struct_fields(src: str, struct_name: str) -> list[str]:
+    return list(_extract_struct_fields_cached(src, struct_name))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -960,15 +1019,20 @@ class Binding:
     kind: str
 
 
-def tokenize_file(src: str) -> list[str]:
-    return FILE_TOKEN_RE.findall(strip_comments(strip_cfg_tests(src)))
+@functools.lru_cache(maxsize=256)
+def _tokenize_cleaned(cleaned: str) -> tuple[str, ...]:
+    return tuple(FILE_TOKEN_RE.findall(cleaned))
+
+
+def tokenize_file(src: str) -> tuple[str, ...]:
+    return _tokenize_cleaned(strip_cfg_tests(src))
 
 
 def is_ident(tok: str) -> bool:
     return IDENT_RE.fullmatch(tok) is not None
 
 
-def _item_end(tokens: list[str], i: int, stop_at_brace: bool) -> int:
+def _item_end(tokens: Sequence[str], i: int, stop_at_brace: bool) -> int:
     """Index of the token ending the item that starts its search at `i`: the first depth-0 `;`,
     or (if `stop_at_brace`) the `}` closing the first depth-0 `{`."""
     depth = 0
@@ -989,7 +1053,7 @@ def _item_end(tokens: list[str], i: int, stop_at_brace: bool) -> int:
     return -1
 
 
-def parse_items(tokens: list[str]) -> tuple[list[Item], list[str]]:
+def parse_items(tokens: Sequence[str]) -> tuple[list[Item], list[str]]:
     """Parse top-level items (with their outer attributes) from a file's token stream."""
     items: list[Item] = []
     errors: list[str] = []
@@ -1070,7 +1134,7 @@ def parse_items(tokens: list[str]) -> tuple[list[Item], list[str]]:
     return (items, errors)
 
 
-def _depth0(tokens: list[str], start: int, idx: int) -> bool:
+def _depth0(tokens: Sequence[str], start: int, idx: int) -> bool:
     depth = 0
     for j in range(start, idx):
         if tokens[j] in ("(", "["):
@@ -1136,6 +1200,7 @@ def parse_use_tree(tokens: list[str], prefix: list[str]) -> list[tuple[str, list
     return out
 
 
+@functools.lru_cache(maxsize=256)
 def build_module_table(file: str, src: str) -> ModuleTable:
     items, errors = parse_items(tokenize_file(src))
     table = ModuleTable(file=file, items={}, imports={}, globs=[], all_items=items, errors=errors)
@@ -1292,9 +1357,10 @@ def expected_scope(name: str, side: int) -> str | None:
 def strip_token_attrs(tokens: tuple[str, ...]) -> list[str]:
     out: list[str] = []
     i = 0
-    while i < len(tokens):
-        if tokens[i] == "#" and i + 1 < len(tokens) and tokens[i + 1] == "[":
-            i = find_matching_delim(list(tokens), i + 1, "[", "]") + 1
+    n = len(tokens)
+    while i < n:
+        if tokens[i] == "#" and i + 1 < n and tokens[i + 1] == "[":
+            i = find_matching_delim(tokens, i + 1, "[", "]") + 1
             continue
         out.append(tokens[i])
         i += 1
@@ -1347,6 +1413,7 @@ def attr_args(attr: tuple[str, ...]) -> tuple[str, ...]:
     return ()
 
 
+@functools.lru_cache(maxsize=256)
 def norm_clause(text: str) -> str:
     return " ".join(FILE_TOKEN_RE.findall(text))
 
@@ -1361,7 +1428,7 @@ def split_body_attrs(body: tuple[str, ...]) -> tuple[list[tuple[list[tuple[str, 
     n = len(body)
     while i < n:
         if body[i] == "#" and i + 1 < n and body[i + 1] == "[":
-            close = find_matching_delim(list(body), i + 1, "[", "]")
+            close = find_matching_delim(body, i + 1, "[", "]")
             pending.append(tuple(body[i + 2 : close]))
             i = close + 1
             continue
@@ -1401,6 +1468,20 @@ def logic_item_digest(item: Item) -> str:
 def top_level_fn(table: ModuleTable, name: str) -> Item | None:
     defs = [it for it in table.items.get(name, []) if it.kind == "fn"]
     return defs[0] if len(defs) == 1 else None
+
+
+@functools.lru_cache(maxsize=256)
+def _count_fn_defs(cleaned: str) -> Mapping[str, int]:
+    counts: dict[str, int] = {}
+    for m in _FN_DEF_RE.finditer(cleaned):
+        name = m.group(1)
+        counts[name] = counts.get(name, 0) + 1
+    return MappingProxyType(counts)
+
+
+@functools.lru_cache(maxsize=256)
+def _defined_item_names(cleaned: str) -> frozenset[str]:
+    return frozenset(_ITEM_DEF_RE.findall(cleaned))
 
 
 def is_logic_fn(item: Item) -> bool:
@@ -1459,9 +1540,11 @@ def check_structure(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[
                 errors.append(f"{name}: import alias `{'::'.join(path)} as {local}` in a mirror file")
 
     # Every mirrored function is defined exactly once in its file, at any depth, on both sides.
+    prod_fn_counts = {file: _count_fn_defs(strip_cfg_tests(src)) for file, src in prod_src.items()}
+    cre_fn_counts = {file: _count_fn_defs(strip_cfg_tests(src)) for file, src in cre_src.items()}
     for fn_name, (prod_file, creusot_file) in expected_fns.items():
-        for file, src in ((prod_file, prod_src[prod_file]), (creusot_file, cre_src[creusot_file])):
-            count = len(re.findall(rf"\bfn\s+{re.escape(fn_name)}\s*[<(]", strip_comments(strip_cfg_tests(src))))
+        for file, counts in ((prod_file, prod_fn_counts[prod_file]), (creusot_file, cre_fn_counts[creusot_file])):
+            count = counts.get(fn_name, 0)
             if count != 1:
                 errors.append(f"{file}::{fn_name} defined {count} times")
 
@@ -1579,18 +1662,20 @@ RAW_PREFIXES: frozenset[str] = frozenset({"r", "br", "cr"})
 QUOTE_CHAR_RE = re.compile(r"'\\?\"'")
 
 
-def unmodelled_lexemes(cleaned: str) -> list[str]:
+@functools.lru_cache(maxsize=256)
+def unmodelled_lexemes(cleaned: str) -> tuple[str, ...]:
     found: list[str] = []
-    toks = list(FILE_TOKEN_RE.finditer(cleaned))
-    for cur, nxt in zip(toks, toks[1:]):
-        if cur.group() in RAW_PREFIXES and nxt.start() == cur.end() and nxt.group()[0] in ('"', "#"):
-            found.append("raw string literal or raw identifier")
+    if 'r"' in cleaned or "r#" in cleaned:
+        toks = list(FILE_TOKEN_RE.finditer(cleaned))
+        for cur, nxt in zip(toks, toks[1:]):
+            if cur.group() in RAW_PREFIXES and nxt.start() == cur.end() and nxt.group()[0] in ('"', "#"):
+                found.append("raw string literal or raw identifier")
     if QUOTE_CHAR_RE.search(cleaned):
         found.append("char literal `'\"'`")
-    return found
+    return tuple(found)
 
 
-def _attributes(tokens: list[str]) -> list[tuple[str, ...]]:
+def _attributes(tokens: Sequence[str]) -> list[tuple[str, ...]]:
     """Every outer or inner attribute in a token stream, as its tokens inside `[...]`."""
     out: list[tuple[str, ...]] = []
     for i, tok in enumerate(tokens):
@@ -1621,7 +1706,7 @@ def check_compiled_sources(prod_src: dict[str, str], cre_src: dict[str, str]) ->
             _, gate_errors = _cfg_test_items(cleaned)
             errors.extend(f"{side} {name}: {err}" for err in gate_errors)
             compiled[name] = strip_cfg_tests(raw)
-            tokens = FILE_TOKEN_RE.findall(compiled[name])
+            tokens = _tokenize_cleaned(compiled[name])
             if '"' in tokens:
                 errors.append(f"{side} {name}: unterminated string literal")
             for attr in _attributes(tokens):
@@ -1652,10 +1737,10 @@ def check_compiled_sources(prod_src: dict[str, str], cre_src: dict[str, str]) ->
 
         # A mirrored item is defined in its expected file only, and the root re-exports it from there.
         tables = {name: build_module_table(name, src) for name, src in srcs.items()}
+        defined_names = {name: _defined_item_names(text) for name, text in sorted(compiled.items())}
         for item_name, item_files in sorted({**expected_fns, **expected_types}.items()):
-            pattern = rf"\b(?:fn|enum|struct|union|const|static|type|trait|mod)\s+{re.escape(item_name)}\b"
-            for name, text in sorted(compiled.items()):
-                if name != item_files[idx] and re.search(pattern, text):
+            for name, names in defined_names.items():
+                if name != item_files[idx] and item_name in names:
                     errors.append(
                         f"{side} {name}: defines `{item_name}`, which only {item_files[idx]} may define"
                     )
@@ -2556,19 +2641,13 @@ def collect_errors(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[l
     # 2. Check BPS_DENOMINATOR & Kernel E constant parity
     prod_fp = strip_comments(read_prod("fixed_point.rs"))
     cre_a = strip_comments(read_creusot("kernel_a_fixed_point_guards.rs"))
-    const_re = re.compile(r"pub\s+const\s+BPS_DENOMINATOR\s*:\s*u32\s*=\s*10_000\s*;")
-    if not const_re.search(prod_fp) or not const_re.search(cre_a):
+    if not _CONST_BPS_RE.search(prod_fp) or not _CONST_BPS_RE.search(cre_a):
         errors.append("BPS_DENOMINATOR constant mismatch between fixed_point.rs and kernel_a")
 
     prod_pm = strip_comments(read_prod("protection_math.rs"))
     cre_e = strip_comments(read_creusot("kernel_e_protection_math.rs"))
-    for const_name, pat in (
-        ("BPS_SQUARED_DENOMINATOR", r"pub\s+const\s+BPS_SQUARED_DENOMINATOR\s*:\s*u128\s*=\s*100_000_000\s*;"),
-        ("TIER0_DEFAULT_SAFETY_MULT_BPS", r"pub\s+const\s+TIER0_DEFAULT_SAFETY_MULT_BPS\s*:\s*u32\s*=\s*30_000\s*;"),
-        ("TIER1_DEFAULT_SAFETY_MULT_BPS", r"pub\s+const\s+TIER1_DEFAULT_SAFETY_MULT_BPS\s*:\s*u32\s*=\s*15_000\s*;"),
-        ("TIER2_DEFAULT_SAFETY_MULT_BPS", r"pub\s+const\s+TIER2_DEFAULT_SAFETY_MULT_BPS\s*:\s*u32\s*=\s*11_500\s*;"),
-    ):
-        if not re.search(pat, prod_pm) or not re.search(pat, cre_e):
+    for const_name, pat in _KERNEL_E_CONST_RES:
+        if not pat.search(prod_pm) or not pat.search(cre_e):
             errors.append(f"{const_name} constant mismatch between protection_math.rs and kernel_e")
 
     # 3. Check every public + internal function for signature, contract, AND exact token body parity
@@ -2628,20 +2707,10 @@ def collect_errors(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[l
         struct_checked += 1
 
     # 5. Forbidden escapes, conditional-compilation attrs, deprecated macros, and loop hygiene
-    forbidden_patterns = [
-        (r"#\s*!?\s*\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*trusted\b", "forbidden `#[trusted]` escape"),
-        (r"#\s*!?\s*\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*cfg(?:_attr)?\b", "forbidden conditional-compilation `#[cfg]` / `#[cfg_attr]` attribute"),
-        (r"#\s*\[\s*open\b", "deprecated `#[open]` attribute (use `#[logic(open)]` for creusot-contracts 0.8.0)"),
-        (r"#\s*\[\s*predicate\b", "deprecated `#[predicate]` attribute (use `#[logic(open)]` for creusot-contracts 0.8.0)"),
-        (r"\bunsafe\b", "forbidden `unsafe` block/fn"),
-        (r"\.unwrap\s*\(", "forbidden `.unwrap()`"),
-        (r"\.expect\s*\(", "forbidden `.expect()`"),
-        (r"\bpanic!\s*\(", "forbidden `panic!`"),
-    ]
     for name, raw in sorted(cre_src.items()):
         cleaned = strip_comments(raw)
-        for pat, desc in forbidden_patterns:
-            if re.search(pat, cleaned):
+        for pat, desc in _FORBIDDEN_RES:
+            if pat.search(cleaned):
                 errors.append(f"{name}: {desc}")
 
     # 6. Structural checks: bindings, preconditions, pinned contracts, loop attributes, items.
