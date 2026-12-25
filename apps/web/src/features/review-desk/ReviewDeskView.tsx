@@ -63,10 +63,9 @@ import type {
 } from "@/lib/api/types";
 import { advanceClock, clockSample, hasCertificate, hasVerifiedEvidence, type ClockSample } from "@/lib/domain/certificate";
 import {
-  getCachedLatestReview,
-  getCachedLatestReviewEntry,
   getReviewCacheVersion,
   hydrateLatestReviewCache,
+  reconcileInitialLatestReview,
   subscribeReviewInvalidation,
   type ReviewClockAnchor,
 } from "@/lib/api/workbenchCache";
@@ -287,42 +286,33 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     readonly synced: boolean;
     readonly initialNowSecs: number;
   }>(() => {
-    if (initialResult) {
-      hydrateLatestReviewCache(initialResult);
-      return {
-        result: initialResult,
-        anchor: null,
-        synced: false,
-        initialNowSecs: initialResult.ok ? initialResult.data.serverUnixSecs : 0,
-      };
-    }
-    const cachedEntry = getCachedLatestReviewEntry();
-    if (
-      cachedEntry &&
-      cachedEntry.clockAnchor !== null &&
-      (!expectedReview || selectReview(cachedEntry.result, expectedReview) !== null)
-    ) {
+    const reconciled = reconcileInitialLatestReview(initialResult);
+    const matchesExpected =
+      !expectedReview || selectReview(reconciled.result, expectedReview) !== null;
+
+    if (!reconciled.shouldFetch && reconciled.clockAnchor !== null && matchesExpected) {
       const nowMs = advanceClock(
-        cachedEntry.clockAnchor.serverMs / 1000,
-        cachedEntry.clockAnchor.start,
+        reconciled.clockAnchor.serverMs / 1000,
+        reconciled.clockAnchor.start,
         clockSample(),
       );
       return {
-        result: cachedEntry.result,
-        anchor: cachedEntry.clockAnchor,
+        result: reconciled.result,
+        anchor: reconciled.clockAnchor,
         synced: true,
         initialNowSecs: Math.floor(nowMs / 1000),
       };
     }
-    const unclocked = getCachedLatestReview();
-    if (unclocked && (!expectedReview || selectReview(unclocked, expectedReview) !== null)) {
+
+    if (reconciled.result !== null && (matchesExpected || reconciled.result === initialResult)) {
       return {
-        result: unclocked,
+        result: reconciled.result,
         anchor: null,
         synced: false,
-        initialNowSecs: unclocked.data.serverUnixSecs,
+        initialNowSecs: reconciled.result.ok ? reconciled.result.data.serverUnixSecs : 0,
       };
     }
+
     return { result: null, anchor: null, synced: false, initialNowSecs: 0 };
   });
 
@@ -393,9 +383,6 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   }, [expectedReview, observeClock]);
 
   useEffect(() => {
-    if (initialResult) {
-      hydrateLatestReviewCache(initialResult);
-    }
     const invalidate = () => {
       generation.current++;
       setSynced(false);
@@ -411,7 +398,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       refreshId.current++;
       unsubscribe();
     };
-  }, [refreshReview, initialResult, initialMountState.synced]);
+  }, [refreshReview, initialMountState.synced]);
 
   const review = selectReview(result, expectedReview);
   const currentExportKey = review ? exportCacheKey(review) : null;

@@ -33,8 +33,7 @@ import { Amount, ExitGap, SvgPatternsDefs } from "@/components/glacier/Financial
 import { fetchPortfolioPositions } from "@/lib/api/client";
 import {
   fetchPortfolioCached,
-  getCachedPortfolio,
-  hydratePortfolioCache,
+  reconcileInitialPortfolio,
   subscribePortfolioInvalidation,
 } from "@/lib/api/workbenchCache";
 import type { ApiResult, PortfolioData, StrataNodeData } from "@/lib/api/types";
@@ -260,13 +259,8 @@ export interface StrataViewProps {
 
 export function StrataView({ initialResult }: StrataViewProps) {
   const { locale, t } = usePreferences();
-  const [result, setResult] = useState<ApiResult<PortfolioData> | null>(() => {
-    if (initialResult) {
-      hydratePortfolioCache(initialResult);
-      return initialResult;
-    }
-    return getCachedPortfolio();
-  });
+  const [initialResolved] = useState(() => reconcileInitialPortfolio(initialResult));
+  const [result, setResult] = useState<ApiResult<PortfolioData> | null>(initialResolved.result);
   const hasInitializedTreeRef = useRef(Boolean(result?.ok && result.data.strataTree.length > 0));
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() =>
     result?.ok ? new Set(collectAllExpandableIds(result.data.strataTree)) : new Set(),
@@ -291,13 +285,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
   }, []);
 
   useEffect(() => {
-    if (initialResult) {
-      hydratePortfolioCache(initialResult);
-    }
-    const warmLive =
-      (initialResult !== null && initialResult.ok && initialResult.source === "live") ||
-      (initialResult === null && getCachedPortfolio() !== null);
-    if (!warmLive) {
+    if (initialResolved.shouldFetch) {
       void refresh();
     }
     const unsubscribe = subscribePortfolioInvalidation(() => {
@@ -307,7 +295,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
       requestId.current++;
       unsubscribe();
     };
-  }, [initialResult, refresh]);
+  }, [initialResolved.shouldFetch, refresh]);
 
   const treeControlPrefix = useId();
   const treeControlId = (id: string) => `${treeControlPrefix}-${encodeURIComponent(id)}`;

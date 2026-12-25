@@ -30,8 +30,7 @@ import {
 import { Amount } from "@/components/glacier/FinancialPrimitives";
 import {
   fetchPortfolioCached,
-  getCachedPortfolio,
-  hydratePortfolioCache,
+  reconcileInitialPortfolio,
   subscribePortfolioInvalidation,
 } from "@/lib/api/workbenchCache";
 import { useStableLedger } from "./useStableLedger";
@@ -191,13 +190,8 @@ export interface LedgerWallViewProps {
 
 export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   const { locale, t } = usePreferences();
-  const [result, setResult] = useState<ApiResult<PortfolioData> | null>(() => {
-    if (initialResult) {
-      hydratePortfolioCache(initialResult);
-      return initialResult;
-    }
-    return getCachedPortfolio();
-  });
+  const [initialResolved] = useState(() => reconcileInitialPortfolio(initialResult));
+  const [result, setResult] = useState<ApiResult<PortfolioData> | null>(initialResolved.result);
   const plot = usePlotWidth(560);
   const [search, setSearch] = useState("");
   const [chainFilter, setChainFilter] = useState("all");
@@ -222,13 +216,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   }, []);
 
   useEffect(() => {
-    if (initialResult) {
-      hydratePortfolioCache(initialResult);
-    }
-    const warmLive =
-      (initialResult !== null && initialResult.ok && initialResult.source === "live") ||
-      (initialResult === null && getCachedPortfolio() !== null);
-    if (!warmLive) {
+    if (initialResolved.shouldFetch) {
       void refresh();
     }
     const unsubscribe = subscribePortfolioInvalidation(() => {
@@ -238,7 +226,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
       requestId.current++;
       unsubscribe();
     };
-  }, [initialResult, refresh]);
+  }, [initialResolved.shouldFetch, refresh]);
 
   const isDemo = Boolean(result?.ok && result.source === "demo");
   const allRows = useMemo(() => (result?.ok ? result.data.fleetRows : []), [result]);
