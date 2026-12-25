@@ -179,6 +179,94 @@ fn compute_a11y_window(
     }
 }
 
+fn ratio_to_bps(ratio: f32) -> u16 {
+    let clamped = ratio.clamp(0.0, 1.0);
+    let scaled = (clamped * 10_000.0).round();
+    let mut lo = 0_u16;
+    let mut hi = 10_000_u16;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if f32::from(mid) <= scaled {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+/// Map a vertical scrollable viewport `(offset_y_px, content_height_px, viewport_height_px)`
+/// onto a clamped accessible window start index (`0..=total.saturating_sub(DEFAULT_A11Y_WINDOW_ROWS)`).
+#[must_use]
+pub fn compute_scroll_window_start(
+    total: usize,
+    offset_y_px: f32,
+    content_height_px: f32,
+    viewport_height_px: f32,
+) -> usize {
+    if total <= A11Y_FULL_EMISSION_LIMIT {
+        return 0;
+    }
+    let max_start = total.saturating_sub(DEFAULT_A11Y_WINDOW_ROWS);
+    let max_scroll = (content_height_px - viewport_height_px).max(0.0);
+    if max_start == 0 || max_scroll <= f32::EPSILON || !offset_y_px.is_finite() {
+        return 0;
+    }
+    let bps = ratio_to_bps(offset_y_px / max_scroll);
+    let scaled = u128::try_from(max_start)
+        .unwrap_or(0)
+        .saturating_mul(u128::from(bps))
+        / 10_000;
+    usize::try_from(scaled).unwrap_or(max_start).min(max_start)
+}
+
+/// Slide an accessible window so `target_idx` is centered inside `start..start+40` whenever it
+/// falls outside the currently exposed window; leaves `current_start` unchanged when already inside.
+#[must_use]
+pub const fn slide_window_to_include(
+    current_start: usize,
+    target_idx: usize,
+    total: usize,
+) -> usize {
+    if total <= A11Y_FULL_EMISSION_LIMIT {
+        return 0;
+    }
+    let max_start = total.saturating_sub(DEFAULT_A11Y_WINDOW_ROWS);
+    let start = if current_start < max_start {
+        current_start
+    } else {
+        max_start
+    };
+    let end = start.saturating_add(DEFAULT_A11Y_WINDOW_ROWS);
+    let clamped_end = if end < total { end } else { total };
+    if target_idx >= start && target_idx < clamped_end {
+        start
+    } else {
+        let centered = target_idx.saturating_sub(DEFAULT_A11Y_WINDOW_ROWS / 2);
+        if centered < max_start {
+            centered
+        } else {
+            max_start
+        }
+    }
+}
+
+const fn step_window_start(
+    current_start: usize,
+    delta: isize,
+    total: usize,
+    window_rows: usize,
+) -> usize {
+    let max_start = total.saturating_sub(window_rows);
+    let step = delta.unsigned_abs();
+    if delta < 0 {
+        current_start.saturating_sub(step)
+    } else {
+        let next = current_start.saturating_add(step);
+        if next < max_start { next } else { max_start }
+    }
+}
+
 /// Responsive desktop width classes (`Fable 5.2 F4`, `13"` laptop friendly):
 /// - `Wide` (`>= 1440px`): slim collapsible sidebar + inline inspector coexist
 /// - `Compact13` (`1180..1440px`): auto-hide sidebar whenever inspector opens
@@ -246,6 +334,17 @@ pub enum DesktopMessage {
     FocusPreviousWidget,
     /// Directional keyboard selection movement inside the active route (`Up`/`Down`/`Left`/`Right`).
     RouteStepSelection(i8),
+    /// Main editorial canvas vertical scroll viewport update (advances windowed Strata/RailMap A11y).
+    MainCanvasScrolled {
+        /// Vertical scroll offset in logical px from the top of the scrollable content.
+        offset_y_px: f32,
+        /// Total scrollable content height in logical px.
+        content_height_px: f32,
+        /// Visible viewport height in logical px.
+        viewport_height_px: f32,
+    },
+    /// Page or jump the active route's accessible viewport window (`PageUp`/`PageDown`/`Home`/`End` or AT scroll).
+    A11yWindowStep(isize),
     /// Contextual `Enter` activation on the currently selected route row/node.
     RouteActivateSelection,
 
@@ -1038,6 +1137,26 @@ impl HpmDesktopApp {
             ResolvedA11yAction::Focus { author_id } => {
                 if author_id == "hpm.shell.palette-search" {
                     operation::focus(Id::new(PALETTE_SEARCH_INPUT_ID))
+                } else if let Some(slug) = author_id.strip_prefix("hpm.strata.row.")
+                    && let Some(node_id) = self
+                        .snapshot
+                        .strata
+                        .nodes
+                        .iter()
+                        .find(|n| sanitize_id_segment(&n.id) == slug)
+                        .map(|n| n.id.clone())
+                {
+                    self.update(DesktopMessage::SelectStrataNode(node_id))
+                } else if let Some(slug) = author_id.strip_prefix("hpm.railmap.node.")
+                    && let Some(node_id) = self
+                        .snapshot
+                        .rail_map
+                        .nodes
+                        .iter()
+                        .find(|n| sanitize_id_segment(&n.id) == slug)
+                        .map(|n| n.id.clone())
+                {
+                    self.update(DesktopMessage::SelectRailNode(node_id))
                 } else {
                     Task::none()
                 }
@@ -1070,6 +1189,71 @@ impl HpmDesktopApp {
                 }
                 Task::none()
             }
+            ResolvedA11yAction::ScrollUp { author_id } => {
+                self.dispatch_a11y_scroll(&author_id, false)
+            }
+            ResolvedA11yAction::ScrollDown { author_id } => {
+                self.dispatch_a11y_scroll(&author_id, true)
+            }
+            ResolvedA11yAction::ScrollIntoView { author_id } => {
+                if let Some(slug) = author_id.strip_prefix("hpm.strata.row.") {
+                    let visible = visible_strata_nodes(&self.snapshot.strata.nodes);
+                    if let Some(pos) = visible
+                        .iter()
+                        .position(|n| sanitize_id_segment(&n.id) == slug)
+                    {
+                        let next = slide_window_to_include(
+                            self.strata_a11y_window_start,
+                            pos,
+                            visible.len(),
+                        );
+                        if next != self.strata_a11y_window_start {
+                            self.strata_a11y_window_start = next;
+                            self.sync_live_accesskit();
+                        }
+                    }
+                } else if let Some(slug) = author_id.strip_prefix("hpm.railmap.node.")
+                    && let Some(pos) = self
+                        .snapshot
+                        .rail_map
+                        .nodes
+                        .iter()
+                        .position(|n| sanitize_id_segment(&n.id) == slug)
+                {
+                    let next = slide_window_to_include(
+                        self.rail_a11y_window_start,
+                        pos,
+                        self.snapshot.rail_map.nodes.len(),
+                    );
+                    if next != self.rail_a11y_window_start {
+                        self.rail_a11y_window_start = next;
+                        self.sync_live_accesskit();
+                    }
+                }
+                Task::none()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn dispatch_a11y_scroll(&mut self, author_id: &str, forward: bool) -> Task<DesktopMessage> {
+        let a11y_step = isize::try_from(DEFAULT_A11Y_WINDOW_ROWS).unwrap_or(40);
+        let fleet_step = isize::try_from(DEFAULT_FLEET_WINDOW_ROWS).unwrap_or(20);
+        let dir_a11y = if forward { a11y_step } else { -a11y_step };
+        let dir_fleet = if forward { fleet_step } else { -fleet_step };
+        if author_id == "hpm.strata.treegrid" || author_id.starts_with("hpm.strata.row.") {
+            self.step_strata_a11y_window(dir_a11y);
+            Task::none()
+        } else if author_id == "hpm.railmap.canvas"
+            || author_id == "hpm.railmap.steps-grid"
+            || author_id.starts_with("hpm.railmap.node.")
+        {
+            self.step_rail_a11y_window(dir_a11y);
+            Task::none()
+        } else if author_id == "hpm.fleet.table" || author_id.starts_with("hpm.fleet.row.") {
+            self.update(DesktopMessage::FleetWindowStep(dir_fleet))
+        } else {
+            Task::none()
         }
     }
 
@@ -1961,6 +2145,8 @@ impl HpmDesktopApp {
                 self.view_menu_open = false;
                 self.show_onboarding = false;
                 self.palette_selected_index = 0;
+                self.strata_a11y_window_start = 0;
+                self.rail_a11y_window_start = 0;
                 self.reset_hold_to_arm();
                 let t1 = self.dispatch_core(AppCommand::SetCommandPalette {
                     visibility: PanelVisibility::Closed,
@@ -2070,6 +2256,65 @@ impl HpmDesktopApp {
             DesktopMessage::FocusNextWidget => operation::focus_next(),
             DesktopMessage::FocusPreviousWidget => operation::focus_previous(),
             DesktopMessage::RouteStepSelection(delta) => self.handle_route_step_selection(delta),
+            DesktopMessage::MainCanvasScrolled {
+                offset_y_px,
+                content_height_px,
+                viewport_height_px,
+            } => {
+                if !self.show_onboarding {
+                    match self.snapshot.shell.route {
+                        Route::Strata
+                            if self.snapshot.strata.nodes.len() > A11Y_FULL_EMISSION_LIMIT =>
+                        {
+                            let total = visible_strata_nodes(&self.snapshot.strata.nodes).len();
+                            let next = compute_scroll_window_start(
+                                total,
+                                offset_y_px,
+                                content_height_px,
+                                viewport_height_px,
+                            );
+                            if next != self.strata_a11y_window_start {
+                                self.strata_a11y_window_start = next;
+                                self.sync_live_accesskit();
+                            }
+                        }
+                        Route::RailMap
+                            if self.snapshot.rail_map.nodes.len() > A11Y_FULL_EMISSION_LIMIT =>
+                        {
+                            let total = self.snapshot.rail_map.nodes.len();
+                            let next = compute_scroll_window_start(
+                                total,
+                                offset_y_px,
+                                content_height_px,
+                                viewport_height_px,
+                            );
+                            if next != self.rail_a11y_window_start {
+                                self.rail_a11y_window_start = next;
+                                self.sync_live_accesskit();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Task::none()
+            }
+            DesktopMessage::A11yWindowStep(delta) => {
+                if self.has_modal_overlay_open() || self.show_onboarding {
+                    return Task::none();
+                }
+                match self.snapshot.shell.route {
+                    Route::Strata => {
+                        self.step_strata_a11y_window(delta);
+                        Task::none()
+                    }
+                    Route::RailMap => {
+                        self.step_rail_a11y_window(delta);
+                        Task::none()
+                    }
+                    Route::Fleet => self.update(DesktopMessage::FleetWindowStep(delta)),
+                    _ => Task::none(),
+                }
+            }
             DesktopMessage::RouteActivateSelection => self.handle_route_activate_selection(),
 
             // --- Onboarding & Operational Provenance (`P0-01`) ---
@@ -2791,12 +3036,27 @@ impl HpmDesktopApp {
 
             // --- Rail Map ---
             DesktopMessage::SelectRailNode(node_id) => {
+                if self.snapshot.rail_map.nodes.len() > A11Y_FULL_EMISSION_LIMIT
+                    && let Some(pos) = self
+                        .snapshot
+                        .rail_map
+                        .nodes
+                        .iter()
+                        .position(|n| n.id == node_id)
+                {
+                    self.rail_a11y_window_start = slide_window_to_include(
+                        self.rail_a11y_window_start,
+                        pos,
+                        self.snapshot.rail_map.nodes.len(),
+                    );
+                }
                 let t1 = self.dispatch_core(AppCommand::SelectRailNode {
                     node_id: Some(node_id),
                 });
                 let t2 = self.dispatch_core(AppCommand::SetInspector {
                     visibility: PanelVisibility::Open,
                 });
+                self.sync_live_accesskit();
                 Task::batch([t1, t2])
             }
             DesktopMessage::ZoomRailMap(delta) => {
@@ -2810,12 +3070,38 @@ impl HpmDesktopApp {
 
             // --- Strata ---
             DesktopMessage::ToggleStrataNode(node_id) => {
-                self.dispatch_core(AppCommand::ToggleStrataNode { node_id })
+                let task = self.dispatch_core(AppCommand::ToggleStrataNode { node_id });
+                if self.strata_a11y_window_start > 0 {
+                    let vis_len = visible_strata_nodes(&self.snapshot.strata.nodes).len();
+                    let clamped = if vis_len <= A11Y_FULL_EMISSION_LIMIT {
+                        0
+                    } else {
+                        self.strata_a11y_window_start
+                            .min(vis_len.saturating_sub(DEFAULT_A11Y_WINDOW_ROWS))
+                    };
+                    if clamped != self.strata_a11y_window_start {
+                        self.strata_a11y_window_start = clamped;
+                        self.sync_live_accesskit();
+                    }
+                }
+                task
             }
             DesktopMessage::SelectStrataNode(node_id) => {
-                self.dispatch_core(AppCommand::SelectStrataNode {
+                if self.snapshot.strata.nodes.len() > A11Y_FULL_EMISSION_LIMIT {
+                    let visible = visible_strata_nodes(&self.snapshot.strata.nodes);
+                    if let Some(pos) = visible.iter().position(|n| n.id == node_id) {
+                        self.strata_a11y_window_start = slide_window_to_include(
+                            self.strata_a11y_window_start,
+                            pos,
+                            visible.len(),
+                        );
+                    }
+                }
+                let task = self.dispatch_core(AppCommand::SelectStrataNode {
                     node_id: Some(node_id),
-                })
+                });
+                self.sync_live_accesskit();
+                task
             }
 
             // --- Fleet ---
@@ -3187,6 +3473,49 @@ impl HpmDesktopApp {
             &self.fleet_frozen_rows
         } else {
             &self.snapshot.fleet.rows
+        }
+    }
+
+    fn step_strata_a11y_window(&mut self, delta: isize) {
+        if self.snapshot.strata.nodes.len() <= A11Y_FULL_EMISSION_LIMIT {
+            if self.strata_a11y_window_start != 0 {
+                self.strata_a11y_window_start = 0;
+                self.sync_live_accesskit();
+            }
+            return;
+        }
+        let total = visible_strata_nodes(&self.snapshot.strata.nodes).len();
+        let next = if total <= A11Y_FULL_EMISSION_LIMIT {
+            0
+        } else {
+            step_window_start(
+                self.strata_a11y_window_start,
+                delta,
+                total,
+                DEFAULT_A11Y_WINDOW_ROWS,
+            )
+        };
+        if next != self.strata_a11y_window_start {
+            self.strata_a11y_window_start = next;
+            self.sync_live_accesskit();
+        }
+    }
+
+    fn step_rail_a11y_window(&mut self, delta: isize) {
+        let total = self.snapshot.rail_map.nodes.len();
+        let next = if total <= A11Y_FULL_EMISSION_LIMIT {
+            0
+        } else {
+            step_window_start(
+                self.rail_a11y_window_start,
+                delta,
+                total,
+                DEFAULT_A11Y_WINDOW_ROWS,
+            )
+        };
+        if next != self.rail_a11y_window_start {
+            self.rail_a11y_window_start = next;
+            self.sync_live_accesskit();
         }
     }
 

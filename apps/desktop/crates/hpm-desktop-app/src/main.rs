@@ -1668,4 +1668,265 @@ mod tests {
         send(&mut app, DesktopMessage::FlushFleetPendingMoves);
         assert!(app.cached_fleet_gap_projection().is_some());
     }
+
+    #[test]
+    fn production_scroll_keyboard_selection_and_accesskit_actions_advance_a11y_windows() {
+        use crate::store::{
+            DEFAULT_A11Y_WINDOW_ROWS, compute_scroll_window_start, slide_window_to_include,
+        };
+        use accesskit::{Action, ActionRequest, TreeId};
+        use hpm_app_core::RailNodeView;
+
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+
+        // --- A. Strata: MainCanvasScrolled, keyboard PageDown/PageUp/Home/End, AccessKit ScrollDown/ScrollUp/ScrollIntoView ---
+        send(&mut app, DesktopMessage::Navigate(Route::Strata));
+        app.snapshot.strata.nodes = make_synthetic_strata(600);
+        let vis_ids: Vec<String> = crate::store::visible_strata_nodes(&app.snapshot.strata.nodes)
+            .into_iter()
+            .map(|n| n.id.clone())
+            .collect();
+        let vis_len = vis_ids.len();
+        let max_strata_start = vis_len.saturating_sub(DEFAULT_A11Y_WINDOW_ROWS);
+        app.strata_a11y_window_start = 0;
+        app.sync_live_accesskit();
+
+        // Initially row 0 is in AccessKit bridge; a mid-window row at 50% scroll is NOT yet in 0..40.
+        let expected_mid = compute_scroll_window_start(vis_len, 5_000.0, 10_800.0, 800.0);
+        let mid_idx = expected_mid + 10;
+        let mid_id = vis_ids.get(mid_idx).cloned().expect("mid visible row");
+        let mid_author = format!("hpm.strata.row.{mid_id}");
+        let tail_id = vis_ids.last().cloned().expect("last visible row");
+        let tail_author = format!("hpm.strata.row.{tail_id}");
+        assert!(
+            app.accesskit_bridge
+                .node_id_for_author(&mid_author)
+                .is_none()
+        );
+
+        // 1. MainCanvasScrolled at 50% scroll advances strata_a11y_window_start and exposes unselected mid rows!
+        let rev_before_scroll = app.accesskit_bridge.revision();
+        send(
+            &mut app,
+            DesktopMessage::MainCanvasScrolled {
+                offset_y_px: 5_000.0,
+                content_height_px: 10_800.0,
+                viewport_height_px: 800.0,
+            },
+        );
+        assert_eq!(app.strata_a11y_window_start, expected_mid);
+        assert!(app.strata_a11y_window_start > 100);
+        assert_eq!(app.accesskit_bridge.revision(), rev_before_scroll + 1);
+        assert!(
+            app.accesskit_bridge
+                .node_id_for_author(&mid_author)
+                .is_some(),
+            "scrolling main canvas must expose unselected middle Strata rows to AccessKit"
+        );
+
+        // Tiny sub-row scroll that keeps the same window_start is a zero-cost no-op (no AccessKit rebuild).
+        let rev_steady = app.accesskit_bridge.revision();
+        send(
+            &mut app,
+            DesktopMessage::MainCanvasScrolled {
+                offset_y_px: 5_001.0,
+                content_height_px: 10_800.0,
+                viewport_height_px: 800.0,
+            },
+        );
+        assert_eq!(app.strata_a11y_window_start, expected_mid);
+        assert_eq!(
+            app.accesskit_bridge.revision(),
+            rev_steady,
+            "scroll jitter within same window start must not rebuild A11yTree"
+        );
+
+        // Scrolling to 100% exposes the final unselected tail rows.
+        send(
+            &mut app,
+            DesktopMessage::MainCanvasScrolled {
+                offset_y_px: 10_000.0,
+                content_height_px: 10_800.0,
+                viewport_height_px: 800.0,
+            },
+        );
+        assert_eq!(app.strata_a11y_window_start, max_strata_start);
+        assert!(
+            app.accesskit_bridge
+                .node_id_for_author(&tail_author)
+                .is_some(),
+            "scrolling to bottom must expose unselected tail Strata rows to AccessKit"
+        );
+
+        // 2. Keyboard Home / PageDown / PageUp / End via shell::map_key_event drive strata_a11y_window_start!
+        let home_msg = shell::map_key_event(
+            &keyboard::Key::Named(keyboard::key::Named::Home),
+            keyboard::Modifiers::empty(),
+            false,
+            false,
+            Route::Strata,
+            false,
+        )
+        .expect("Home maps to A11yWindowStep");
+        send(&mut app, home_msg);
+        assert_eq!(app.strata_a11y_window_start, 0);
+
+        let pgdn_msg = shell::map_key_event(
+            &keyboard::Key::Named(keyboard::key::Named::PageDown),
+            keyboard::Modifiers::empty(),
+            false,
+            false,
+            Route::Strata,
+            false,
+        )
+        .expect("PageDown maps to A11yWindowStep");
+        send(&mut app, pgdn_msg);
+        assert_eq!(app.strata_a11y_window_start, DEFAULT_A11Y_WINDOW_ROWS);
+
+        let pgup_msg = shell::map_key_event(
+            &keyboard::Key::Named(keyboard::key::Named::PageUp),
+            keyboard::Modifiers::empty(),
+            false,
+            false,
+            Route::Strata,
+            false,
+        )
+        .expect("PageUp maps to A11yWindowStep");
+        send(&mut app, pgup_msg);
+        assert_eq!(app.strata_a11y_window_start, 0);
+
+        // 3. AccessKit ScrollDown / ScrollUp on hpm.strata.treegrid & ScrollIntoView on out-of-window focused row!
+        let treegrid_id = app
+            .accesskit_bridge
+            .node_id_for_author("hpm.strata.treegrid")
+            .expect("treegrid present");
+        let _ = app.handle_accesskit_action(&ActionRequest {
+            action: Action::ScrollDown,
+            target_tree: TreeId::ROOT,
+            target_node: treegrid_id,
+            data: None,
+        });
+        assert_eq!(app.strata_a11y_window_start, DEFAULT_A11Y_WINDOW_ROWS);
+
+        let _ = app.handle_accesskit_action(&ActionRequest {
+            action: Action::ScrollUp,
+            target_tree: TreeId::ROOT,
+            target_node: treegrid_id,
+            data: None,
+        });
+        assert_eq!(app.strata_a11y_window_start, 0);
+
+        // Focus a far row while at window 0: ScrollIntoView centers the window around it!
+        app.snapshot.strata.selected_node_id = Some(mid_id.clone());
+        app.sync_live_accesskit();
+        let mid_node = app
+            .accesskit_bridge
+            .node_id_for_author(&mid_author)
+            .expect("focused far row retained in AccessKit tree");
+        let _ = app.handle_accesskit_action(&ActionRequest {
+            action: Action::ScrollIntoView,
+            target_tree: TreeId::ROOT,
+            target_node: mid_node,
+            data: None,
+        });
+        assert_eq!(
+            app.strata_a11y_window_start,
+            slide_window_to_include(0, mid_idx, vis_len)
+        );
+
+        // Selecting a row outside the current window via DesktopMessage::SelectStrataNode slides the window!
+        app.strata_a11y_window_start = 0;
+        send(&mut app, DesktopMessage::SelectStrataNode(mid_id));
+        assert_eq!(
+            app.strata_a11y_window_start,
+            slide_window_to_include(0, mid_idx, vis_len)
+        );
+
+        // --- B. Rail Map: MainCanvasScrolled, keyboard PageDown/End, AccessKit ScrollDown, SelectRailNode ---
+        send(&mut app, DesktopMessage::Navigate(Route::RailMap));
+        assert_eq!(app.rail_a11y_window_start, 0);
+        app.snapshot.rail_map.nodes = (0..300_usize)
+            .map(|i| RailNodeView {
+                id: format!("step_{i}"),
+                label: format!("Leg {i}"),
+                chain: "base".to_owned(),
+                wave: u16::try_from(i / 4).unwrap_or(0),
+                kind: "swap".to_owned(),
+                protocol: "uniswap-v4".to_owned(),
+                bundle_id: None,
+                status: "ready".to_owned(),
+                abi_summary: "swap()".to_owned(),
+                is_async_boundary: i % 10 == 0,
+                tone: StatusTone::Lagoon,
+            })
+            .collect();
+        app.sync_live_accesskit();
+        assert!(
+            app.accesskit_bridge
+                .node_id_for_author("hpm.railmap.node.step_150")
+                .is_none()
+        );
+
+        // MainCanvasScrolled at 50% exposes unselected middle Rail Map steps to AccessKit.
+        send(
+            &mut app,
+            DesktopMessage::MainCanvasScrolled {
+                offset_y_px: 4_000.0,
+                content_height_px: 8_800.0,
+                viewport_height_px: 800.0,
+            },
+        );
+        assert_eq!(app.rail_a11y_window_start, 130);
+        assert!(
+            app.accesskit_bridge
+                .node_id_for_author("hpm.railmap.node.step_150")
+                .is_some(),
+            "scrolling Rail Map must expose unselected middle steps to AccessKit"
+        );
+
+        // Keyboard End jumps to the tail window exposing step_299.
+        let end_msg = shell::map_key_event(
+            &keyboard::Key::Named(keyboard::key::Named::End),
+            keyboard::Modifiers::empty(),
+            false,
+            false,
+            Route::RailMap,
+            false,
+        )
+        .expect("End maps to A11yWindowStep");
+        send(&mut app, end_msg);
+        assert_eq!(app.rail_a11y_window_start, 300 - DEFAULT_A11Y_WINDOW_ROWS);
+        assert!(
+            app.accesskit_bridge
+                .node_id_for_author("hpm.railmap.node.step_299")
+                .is_some()
+        );
+
+        // AccessKit ScrollUp on hpm.railmap.steps-grid moves the window back by 40.
+        let steps_grid_id = app
+            .accesskit_bridge
+            .node_id_for_author("hpm.railmap.steps-grid")
+            .expect("steps-grid present");
+        let _ = app.handle_accesskit_action(&ActionRequest {
+            action: Action::ScrollUp,
+            target_tree: TreeId::ROOT,
+            target_node: steps_grid_id,
+            data: None,
+        });
+        assert_eq!(
+            app.rail_a11y_window_start,
+            300 - DEFAULT_A11Y_WINDOW_ROWS * 2
+        );
+
+        // Selecting a far step via DesktopMessage::SelectRailNode slides rail_a11y_window_start!
+        app.rail_a11y_window_start = 0;
+        send(
+            &mut app,
+            DesktopMessage::SelectRailNode("step_180".to_owned()),
+        );
+        assert_eq!(
+            app.rail_a11y_window_start,
+            slide_window_to_include(0, 180, 300)
+        );
+    }
 }

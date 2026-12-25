@@ -350,6 +350,7 @@ impl A11yTreeBuilder {
                 ak.set_disabled();
             } else if n.state.interactive {
                 ak.add_action(Action::Focus);
+                ak.add_action(Action::ScrollIntoView);
                 match n.role.as_str() {
                     "text_input" | "multiline_text_input" => {
                         ak.add_action(Action::Click);
@@ -364,6 +365,10 @@ impl A11yTreeBuilder {
                         ak.add_action(Action::Click);
                     }
                 }
+            }
+            if matches!(n.role.as_str(), "treegrid" | "grid") {
+                ak.add_action(Action::ScrollUp);
+                ak.add_action(Action::ScrollDown);
             }
             ak.set_bounds(n.bounds.to_accesskit());
             match n.live {
@@ -472,6 +477,21 @@ pub enum ResolvedA11yAction {
         /// Canonical `hpm.*` author identifier.
         author_id: String,
     },
+    /// Scroll a virtualized/windowed container backward (`Action::ScrollUp`).
+    ScrollUp {
+        /// Canonical `hpm.*` author identifier.
+        author_id: String,
+    },
+    /// Scroll a virtualized/windowed container forward (`Action::ScrollDown`).
+    ScrollDown {
+        /// Canonical `hpm.*` author identifier.
+        author_id: String,
+    },
+    /// Scroll a target element into the active accessible viewport window (`Action::ScrollIntoView`).
+    ScrollIntoView {
+        /// Canonical `hpm.*` author identifier.
+        author_id: String,
+    },
 }
 
 /// Live AccessKit tree synchronizer & action router (`P0-09`, `SPEC-16 §7.2`).
@@ -575,6 +595,9 @@ impl AccessKitBridge {
             },
             Action::Expand => Some(ResolvedA11yAction::Expand { author_id }),
             Action::Collapse => Some(ResolvedA11yAction::Collapse { author_id }),
+            Action::ScrollUp => Some(ResolvedA11yAction::ScrollUp { author_id }),
+            Action::ScrollDown => Some(ResolvedA11yAction::ScrollDown { author_id }),
+            Action::ScrollIntoView => Some(ResolvedA11yAction::ScrollIntoView { author_id }),
             _ => None,
         }
     }
@@ -658,5 +681,41 @@ mod tests {
         );
         assert_eq!(bridge.author_id_for(accesskit::NodeId(0)), None);
         assert_eq!(bridge.author_id_for(node_id_for(999)), None);
+
+        // 3. ScrollUp / ScrollDown / ScrollIntoView resolve cleanly to ResolvedA11yAction.
+        let target = node_id_for(1);
+        assert_eq!(
+            bridge.resolve_action(&accesskit::ActionRequest {
+                action: accesskit::Action::ScrollDown,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: target,
+                data: None,
+            }),
+            Some(super::ResolvedA11yAction::ScrollDown {
+                author_id: "hpm.strata.row.n0".to_owned(),
+            })
+        );
+        assert_eq!(
+            bridge.resolve_action(&accesskit::ActionRequest {
+                action: accesskit::Action::ScrollUp,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: target,
+                data: None,
+            }),
+            Some(super::ResolvedA11yAction::ScrollUp {
+                author_id: "hpm.strata.row.n0".to_owned(),
+            })
+        );
+        assert_eq!(
+            bridge.resolve_action(&accesskit::ActionRequest {
+                action: accesskit::Action::ScrollIntoView,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: target,
+                data: None,
+            }),
+            Some(super::ResolvedA11yAction::ScrollIntoView {
+                author_id: "hpm.strata.row.n0".to_owned(),
+            })
+        );
     }
 }
