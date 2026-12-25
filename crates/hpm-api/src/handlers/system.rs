@@ -5,14 +5,15 @@ use std::sync::LazyLock;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use hpm_domain::{Chain, SCHEMA_VERSION};
 
 use crate::dto::{ComponentReadiness, LivenessResponse, ReadinessResponse};
 use crate::metrics::PROMETHEUS_CONTENT_TYPE;
 use crate::openapi::build_openapi_json;
-use crate::state::ApiState;
+use crate::state::{ApiState, EncodedJsonResponse, build_conditional_json_response};
 use crate::telemetry::now_unix_secs;
 
 /// Process liveness probe (`GET /healthz`).
@@ -211,7 +212,9 @@ pub async fn metrics(State(state): State<ApiState>) -> Response {
     resp
 }
 
-static CACHED_OPENAPI_JSON: LazyLock<String> = LazyLock::new(build_openapi_json);
+static CACHED_OPENAPI_JSON: LazyLock<EncodedJsonResponse> = LazyLock::new(|| {
+    EncodedJsonResponse::from_bytes(Bytes::from(build_openapi_json().into_bytes()))
+});
 
 /// Complete machine-generated `OpenAPI` 3.1 JSON document (`GET /openapi.json`).
 #[utoipa::path(
@@ -222,13 +225,12 @@ static CACHED_OPENAPI_JSON: LazyLock<String> = LazyLock::new(build_openapi_json)
         (status = 200, description = "OpenAPI 3.1.0 JSON specification", body = serde_json::Value)
     )
 )]
-pub async fn openapi_json() -> Response {
-    let mut resp = (StatusCode::OK, CACHED_OPENAPI_JSON.as_str()).into_response();
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json; charset=utf-8"),
-    );
-    resp
+pub async fn openapi_json(headers: HeaderMap) -> Response {
+    build_conditional_json_response(
+        &CACHED_OPENAPI_JSON,
+        &headers,
+        "application/json; charset=utf-8",
+    )
 }
 
 /// Versioned alias serving the exact same machine-generated `OpenAPI` 3.1 JSON document
@@ -241,6 +243,6 @@ pub async fn openapi_json() -> Response {
         (status = 200, description = "OpenAPI 3.1.0 JSON specification (v1 alias)", body = serde_json::Value)
     )
 )]
-pub async fn openapi_json_v1() -> Response {
-    openapi_json().await
+pub async fn openapi_json_v1(headers: HeaderMap) -> Response {
+    openapi_json(headers).await
 }

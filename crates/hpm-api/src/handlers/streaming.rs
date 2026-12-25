@@ -229,6 +229,7 @@ pub async fn get_events_sse(
 
         loop {
             tokio::select! {
+                () = tx.closed() => break,
                 recv = live_rx.recv() => {
                     match recv {
                         Ok(ev) => {

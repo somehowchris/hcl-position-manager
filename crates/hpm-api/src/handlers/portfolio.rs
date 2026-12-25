@@ -14,17 +14,17 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use alloy_eips::BlockNumberOrTag;
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
+use bytes::Bytes;
 use hpm_accounting::{
-    build_historical_analytics_export, export_historical_csv, export_historical_json,
+    TaxLot, build_historical_analytics_export, export_historical_csv, export_historical_json,
 };
 use hpm_domain::{AssetId, AssetKind, CostBasisMethod, DiagCode, SCHEMA_VERSION};
 use hpm_indexer::history::{
@@ -39,22 +39,24 @@ use hpm_indexer::{
 use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, SnapshotHeader};
 use hpm_runtime::runtime::populate_wallet_lot_ledger;
 use hpm_runtime::{AnalyzeWalletHistoryRequest, WalletAnalyticsBundle};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeSeq as _;
+use serde::{Deserialize, Serialize, Serializer};
 use url::Url;
 use utoipa::IntoParams;
 
 use crate::config::RpcOverridePolicy;
 use crate::dto::{
     AnalyzeRequest, AnalyzeResponse, BlockRefDto, ClaimGraphSummaryDto, DualValuationDto,
-    HistoricalAnalyticsExportDto, PortfolioSnapshotDto, PositionNodeDto, ProtocolCatalogResponse,
-    SagaListResponse, SagaRecordDto, SignedBaseAmountWire, TaxLotDto, parse_chain_param,
+    Eip55AddressRef, HistoricalAnalyticsExportRef, PortfolioSnapshotDto, PositionNodeDto,
+    ProtocolCatalogResponse, SagaListResponse, SagaRecordDto, SignedBaseAmountWire, U256DecRef,
+    estimate_historical_export_json_bytes, estimate_position_dto_bytes, parse_chain_param,
 };
 use crate::error::{ApiError, ProblemDetailsDto, map_runtime_error};
 use crate::handlers::{
     canonical_usdc_for_chain, extract_trace_id, parse_b256_hex, parse_base_currency,
     parse_evm_address,
 };
-use crate::state::{ApiState, PortfolioClaimGraph};
+use crate::state::{ApiState, PortfolioClaimGraph, build_conditional_json_response};
 use crate::telemetry::{AuthenticatedSession, TraceContext};
 
 /// Optional query parameters for `GET /v1/positions`.
@@ -108,6 +110,7 @@ struct PortfolioSnapshotView<'a> {
 pub async fn get_positions(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
+    headers: HeaderMap,
     Query(query): Query<PositionsQuery>,
 ) -> Result<Response, ApiError> {
     let chain_filter = if let Some(raw_chain) = query.chain.as_deref() {
@@ -125,13 +128,18 @@ pub async fn get_positions(
         None
     };
 
-    // Zero-copy fast path for unfiltered snapshots: serialize `Arc<PortfolioSnapshotDto>` directly
-    // without copying a single nested `PositionNodeDto` or `String`!
+    // Zero-copy fast path for unfiltered snapshots: serve pre-serialized `Arc<Bytes>` + strong
+    // BLAKE3 `ETag` (or `304 Not Modified` with 0 body bytes on matching `If-None-Match`).
     if chain_filter.is_none() && query.protocol.is_none() {
-        return Ok(Json(state.portfolio()).into_response());
+        let encoded = state.portfolio_encoded();
+        return Ok(build_conditional_json_response(
+            &encoded,
+            &headers,
+            "application/json",
+        ));
     }
 
-    let (current, claim_graph) = state.portfolio_with_claim_graph_state();
+    let (current, claim_graph, encoded) = state.portfolio_with_claim_graph_state();
     let src = current.as_ref();
     let protocol_filter = query.protocol.as_deref();
     let chain_slug = chain_filter.map(hpm_domain::Chain::slug);
@@ -158,7 +166,11 @@ pub async fn get_positions(
         && (!src.positions.is_empty() || !source_has_liabilities_or_haircut);
 
     if matches!(claim_graph, PortfolioClaimGraph::Absent) && retained_entire_snapshot {
-        return Ok(Json(current).into_response());
+        return Ok(build_conditional_json_response(
+            &encoded,
+            &headers,
+            "application/json",
+        ));
     }
 
     let denom = src.total_principal_base.denom.as_str();
@@ -200,13 +212,26 @@ pub async fn get_positions(
         claim_graph: filtered_claim_graph.as_ref(),
     };
 
-    let body = serde_json::to_vec(&view).map_err(|err| ApiError::Internal {
+    serialize_filtered_positions_view(&view, ext.as_ref())
+}
+
+fn serialize_filtered_positions_view(
+    view: &PortfolioSnapshotView<'_>,
+    ext: Option<&Extension<TraceContext>>,
+) -> Result<Response, ApiError> {
+    let mut est = 1_536usize.saturating_add(view.block_refs.len().saturating_mul(320));
+    for &pos in view.positions {
+        est = est.saturating_add(estimate_position_dto_bytes(pos));
+    }
+    let capacity = est.saturating_add(est / 8).saturating_add(256);
+    let mut buf = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut buf, view).map_err(|err| ApiError::Internal {
         diag_code: DiagCode::E8001,
         detail: format!("failed serializing filtered portfolio snapshot: {err}"),
         instance: String::from("/v1/positions"),
-        trace_id: extract_trace_id(ext.as_ref()),
+        trace_id: extract_trace_id(ext),
     })?;
-    let mut resp = (StatusCode::OK, body).into_response();
+    let mut resp = (StatusCode::OK, Bytes::from(buf)).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -523,8 +548,16 @@ fn rebuild_filtered_valuation_and_claim_graph(
         (status = 200, description = "Verified ADR-025 protocol module catalog", body = ProtocolCatalogResponse)
     )
 )]
-pub async fn get_protocols(State(state): State<ApiState>) -> Json<Arc<ProtocolCatalogResponse>> {
-    Json(state.protocol_catalog_arc())
+pub async fn get_protocols(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let encoded = if let Some(cached) = state.try_protocol_catalog_encoded() {
+        cached
+    } else {
+        let worker_state = state.share();
+        tokio::task::spawn_blocking(move || worker_state.protocol_catalog_encoded())
+            .await
+            .unwrap_or_else(|_| state.protocol_catalog_encoded())
+    };
+    build_conditional_json_response(&encoded, &headers, "application/json")
 }
 
 /// List cross-chain sagas persisted in [`hpm_bridge::CrossChainSagaStore`] (`GET /v1/sagas`).
@@ -656,7 +689,7 @@ pub async fn post_analyze(
     ext: Option<Extension<TraceContext>>,
     session_ext: Option<Extension<AuthenticatedSession>>,
     Json(req): Json<AnalyzeRequest>,
-) -> Result<Json<AnalyzeResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let started = Instant::now();
     let trace_id = extract_trace_id(ext.as_ref());
     let session_key =
@@ -848,7 +881,6 @@ pub async fn post_analyze(
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     state.metrics().record_history_analyze(elapsed_us);
 
-    let export_dto = HistoricalAnalyticsExportDto::from_domain(&bundle.export);
     // One row per open lot. The ledger keeps each acquisition as its own lot under every
     // cost-basis method, so a weighted-average position lists one row per acquisition, each with
     // its own acquisition date and original quantity; the rows sum to the position's pooled
@@ -860,20 +892,8 @@ pub async fn post_analyze(
     // Rows of one position and asset acquired at the same time are listed in the order the replay
     // booked them, block then log index; they used to be listed by ledger lot id, so their row
     // ids (`lot_id`, the row index) can swap.
-    let lots: Vec<TaxLotDto> = bundle
-        .lot_ledger
-        .open_lots()
-        .into_iter()
-        .enumerate()
-        .map(|(idx, lot)| TaxLotDto {
-            lot_id: u64::try_from(idx.saturating_add(1)).unwrap_or(u64::MAX),
-            asset: format!("{}", lot.asset),
-            acquired_unix_secs: lot.acquired_unix_secs,
-            original_quantity_raw: format!("{}", lot.original_quantity),
-            remaining_quantity_raw: format!("{}", lot.remaining_quantity),
-            cost_basis_base_raw: format!("{}", lot.remaining_cost_base),
-        })
-        .collect();
+    let open_lots = bundle.lot_ledger.open_lots();
+    let series_len = bundle.export.series.len();
 
     let _ = state.publish_session_event(
         session_key.as_str(),
@@ -883,24 +903,86 @@ pub async fn post_analyze(
         serde_json::json!({
             "address": owner.to_checksum(None),
             "chain": chain.slug(),
-            "completed_checkpoints": export_dto.series.len(),
-            "total_checkpoints": export_dto.series.len(),
+            "completed_checkpoints": series_len,
+            "total_checkpoints": series_len,
             "status": "completed"
         }),
     );
 
-    Ok(Json(AnalyzeResponse {
-        schema_version: String::from(SCHEMA_VERSION),
-        address: owner.to_checksum(None),
-        chain: String::from(chain.slug()),
+    let view = AnalyzeResponseRef {
+        schema_version: SCHEMA_VERSION,
+        address: Eip55AddressRef(owner),
+        chain: chain.slug(),
         discovered_positions_count: bundle.discovery.positions.len(),
         discovered_interactions_count: bundle.discovery.interactions.len(),
-        export: export_dto,
-        lots,
-        lot_accounting_warnings: bundle.lot_accounting_warnings,
-        reconciliation_csv: bundle.csv,
-        reconciliation_json: bundle.json,
-    }))
+        export: HistoricalAnalyticsExportRef::new(&bundle.export),
+        lots: TaxLotSliceRef(open_lots.as_slice()),
+        lot_accounting_warnings: bundle.lot_accounting_warnings.as_slice(),
+        reconciliation_csv: bundle.csv.as_str(),
+        reconciliation_json: bundle.json.as_str(),
+    };
+    let est = estimate_historical_export_json_bytes(&bundle.export)
+        .saturating_add(bundle.csv.len().saturating_add(bundle.csv.len() / 8))
+        .saturating_add(bundle.json.len().saturating_add(bundle.json.len() / 4))
+        .saturating_add(open_lots.len().saturating_mul(220))
+        .saturating_add(512);
+    let mut buf = Vec::with_capacity(est);
+    serde_json::to_writer(&mut buf, &view).map_err(|err| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: format!("failed serializing historical analyze response: {err}"),
+        instance,
+        trace_id,
+    })?;
+    let mut resp = (StatusCode::OK, Bytes::from(buf)).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(resp)
+}
+
+#[derive(Serialize)]
+struct TaxLotWireRef {
+    lot_id: u64,
+    asset: AssetId,
+    acquired_unix_secs: u64,
+    original_quantity_raw: U256DecRef,
+    remaining_quantity_raw: U256DecRef,
+    cost_basis_base_raw: U256DecRef,
+}
+
+struct TaxLotSliceRef<'a>(&'a [&'a TaxLot]);
+
+impl Serialize for TaxLotSliceRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for (idx, lot) in self.0.iter().enumerate() {
+            seq.serialize_element(&TaxLotWireRef {
+                lot_id: u64::try_from(idx.saturating_add(1)).unwrap_or(u64::MAX),
+                asset: lot.asset,
+                acquired_unix_secs: lot.acquired_unix_secs,
+                original_quantity_raw: U256DecRef(lot.original_quantity),
+                remaining_quantity_raw: U256DecRef(lot.remaining_quantity),
+                cost_basis_base_raw: U256DecRef(lot.remaining_cost_base),
+            })?;
+        }
+        seq.end()
+    }
+}
+
+/// Zero-intermediate-allocation borrowed serializer mirror of [`AnalyzeResponse`].
+#[derive(Serialize)]
+struct AnalyzeResponseRef<'a> {
+    schema_version: &'static str,
+    address: Eip55AddressRef,
+    chain: &'static str,
+    discovered_positions_count: usize,
+    discovered_interactions_count: usize,
+    export: HistoricalAnalyticsExportRef<'a>,
+    lots: TaxLotSliceRef<'a>,
+    lot_accounting_warnings: &'a [String],
+    reconciliation_csv: &'a str,
+    reconciliation_json: &'a str,
 }
 
 static ANALYZE_TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);

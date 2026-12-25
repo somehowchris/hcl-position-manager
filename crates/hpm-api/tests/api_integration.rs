@@ -5117,5 +5117,607 @@ async fn zero_custody_scan_errors_fail_closed_and_execute_enforces_json_media_ty
     assert_eq!(secret_prob.code, "HPM-CUSTODY-REJECTED");
 }
 
+#[tokio::test]
+async fn unary_routes_compress_br_and_gzip_while_sse_events_remain_uncompressed_and_immediate() {
+    let state = build_test_state(test_api_config());
+    let base_usdc = default_base_usdc();
+    let mut snap = empty_portfolio_snapshot(SYNTH_WALLET, base_usdc, 1_795_876_200_000);
+    snap.positions = (0..64)
+        .map(|i| {
+            make_test_position(
+                &format!("pos-base-{i:03}"),
+                if i % 2 == 0 { "base" } else { "mainnet" },
+                "aave_v3",
+                "1000000000",
+                "995000000",
+            )
+        })
+        .collect();
+    state.set_portfolio(snap);
+    let app = build_router(state.share());
+
+    // 1. Unary GET /v1/protocols compresses cleanly under both `br` and `gzip` with Vary header.
+    let proto_raw = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/protocols")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proto_raw.status(), StatusCode::OK);
+    assert!(proto_raw.headers().get(header::CONTENT_ENCODING).is_none());
+    let proto_raw_bytes = read_body_bytes(proto_raw).await;
+
+    let proto_br = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/protocols")
+                .header(header::ACCEPT_ENCODING, "br")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proto_br.status(), StatusCode::OK);
+    assert_eq!(
+        proto_br
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("br")
+    );
+    assert!(
+        proto_br.headers().get_all(header::VARY).iter().any(|v| v
+            .to_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("accept-encoding")),
+        "compressed unary response must emit Vary: accept-encoding"
+    );
+    let proto_br_bytes = read_body_bytes(proto_br).await;
+    assert!(
+        proto_br_bytes.len() * 3 < proto_raw_bytes.len(),
+        "brotli /v1/protocols ({} B) must be >3x smaller than raw ({} B)",
+        proto_br_bytes.len(),
+        proto_raw_bytes.len()
+    );
+
+    let proto_gz = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/protocols")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proto_gz.status(), StatusCode::OK);
+    assert_eq!(
+        proto_gz
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let proto_gz_bytes = read_body_bytes(proto_gz).await;
+    assert_eq!(
+        proto_gz_bytes.get(0..2),
+        Some([0x1f_u8, 0x8b_u8].as_slice()),
+        "gzip response must begin with RFC 1952 magic header"
+    );
+    assert!(
+        proto_gz_bytes.len() * 2 < proto_raw_bytes.len(),
+        "gzip /v1/protocols ({} B) must be >2x smaller than raw ({} B)",
+        proto_gz_bytes.len(),
+        proto_raw_bytes.len()
+    );
+
+    // 2. Unary GET /v1/positions compresses dramatically (>5x) under `br`.
+    let pos_raw = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/positions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pos_raw_bytes = read_body_bytes(pos_raw).await;
+
+    let pos_br = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/positions")
+                .header(header::ACCEPT_ENCODING, "br, gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pos_br.status(), StatusCode::OK);
+    assert_eq!(
+        pos_br
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("br")
+    );
+    let pos_br_bytes = read_body_bytes(pos_br).await;
+    assert!(
+        pos_br_bytes.len() * 5 < pos_raw_bytes.len(),
+        "brotli /v1/positions ({} B) must be >5x smaller than raw ({} B)",
+        pos_br_bytes.len(),
+        pos_raw_bytes.len()
+    );
+
+    // 3. Streaming GET /v1/events MUST NEVER compress or buffer even with `Accept-Encoding: br, gzip`,
+    //    MUST flush immediate heartbeat + live `portfolio.updated` events, and MUST release
+    //    `hpm_sse_active_clients` cleanly when the client drops the TCP connection.
+    let (addr, shutdown) = spawn_ephemeral_server(state.share()).await.unwrap();
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nAccept-Encoding: br, gzip\r\nX-HPM-Session: {TEST_SESSION_TOKEN}\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+
+    let mut received = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut saw_hb = false;
+    for _ in 0..16 {
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("SSE initial heartbeat must flush immediately without compression buffering")
+            .unwrap();
+        assert!(n > 0);
+        received.extend_from_slice(&buf[..n]);
+        if String::from_utf8_lossy(&received).contains("event: heartbeat") {
+            saw_hb = true;
+            break;
+        }
+    }
+    assert!(saw_hb, "expected immediate SSE heartbeat frame");
+    let head_end = received
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header boundary");
+    let headers_text = std::str::from_utf8(&received[..head_end])
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(
+        !headers_text.contains("content-encoding:"),
+        "SSE /v1/events MUST NOT carry Content-Encoding; got:\n{headers_text}"
+    );
+    assert!(headers_text.contains("cache-control: no-cache, no-transform"));
+    assert!(headers_text.contains("x-accel-buffering: no"));
+
+    let _ = state.publish_event(
+        "portfolio.updated",
+        None,
+        None,
+        serde_json::json!({ "positions": 64 }),
+    );
+    let mut saw_live = false;
+    for _ in 0..16 {
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("live SSE portfolio.updated event must arrive immediately")
+            .unwrap();
+        assert!(n > 0);
+        received.extend_from_slice(&buf[..n]);
+        if String::from_utf8_lossy(&received).contains("event: portfolio.updated") {
+            saw_live = true;
+            break;
+        }
+    }
+    assert!(saw_live, "expected live portfolio.updated SSE event");
+
+    drop(stream);
+    let mut cleaned = false;
+    for _ in 0..40 {
+        if state
+            .metrics()
+            .render_prometheus()
+            .contains("hpm_sse_active_clients 0")
+        {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        cleaned,
+        "abrupt SSE client disconnect must decrement hpm_sse_active_clients back to 0 without leaking"
+    );
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn lazy_protocol_catalog_and_strong_etag_304_across_protocols_positions_and_openapi() {
+    let state = build_test_state(test_api_config());
+
+    // 1. Lazy boot invariant: ApiState::new / from_workspace MUST NOT compile protocol catalog
+    //    synchronously before TcpListener::bind or /healthz.
+    assert!(
+        !state.is_protocol_catalog_initialized(),
+        "protocol_catalog must stay uninitialized after ApiState construction (lazy OnceLock)"
+    );
+    let app = build_router(state.share());
+    let health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    assert!(
+        !state.is_protocol_catalog_initialized(),
+        "GET /healthz must not trigger lazy protocol catalog compilation"
+    );
+
+    // 2. First GET /v1/protocols compiles lazily and emits strong 64-hex BLAKE3 ETag.
+    let p1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/protocols")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1.status(), StatusCode::OK);
+    assert!(state.is_protocol_catalog_initialized());
+    let proto_etag = p1
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("GET /v1/protocols must emit strong ETag")
+        .to_string();
+    assert_eq!(proto_etag.len(), 66);
+    assert!(proto_etag.starts_with('"') && proto_etag.ends_with('"'));
+    let p1_body = read_body_bytes(p1).await;
+    let _: ProtocolCatalogResponse = serde_json::from_slice(&p1_body).unwrap();
+
+    // Exact strong match, weak W/<etag>, and comma-separated list all yield 304 + 0 body bytes.
+    for inm in [
+        proto_etag.clone(),
+        format!("W/{proto_etag}"),
+        format!("\"stale\", W/{proto_etag}"),
+    ] {
+        let cond = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/protocols")
+                    .header(header::ACCEPT_ENCODING, "br, gzip")
+                    .header(header::IF_NONE_MATCH, inm.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cond.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            cond.headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some(proto_etag.as_str())
+        );
+        assert!(cond.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(read_body_bytes(cond).await.len(), 0);
+    }
+
+    // 3. Unfiltered GET /v1/positions emits strong ETag, returns 304 on match, and invalidates
+    //    immediately when set_portfolio updates the snapshot.
+    let pos_initial = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/positions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pos_initial.status(), StatusCode::OK);
+    let etag_v1 = pos_initial
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("GET /v1/positions must emit strong ETag")
+        .to_string();
+
+    let pos_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/positions")
+                .header(header::IF_NONE_MATCH, etag_v1.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pos_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(read_body_bytes(pos_304).await.len(), 0);
+
+    // Update portfolio -> ETag changes -> old If-None-Match returns 200 OK with updated body & ETag.
+    let mut updated =
+        empty_portfolio_snapshot(SYNTH_WALLET, default_base_usdc(), 1_795_876_299_000);
+    updated.positions = vec![make_test_position(
+        "base-aave-updated",
+        "base",
+        "aave_v3",
+        "2500000000",
+        "2490000000",
+    )];
+    state.set_portfolio(updated);
+
+    let pos_after_update = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/positions")
+                .header(header::IF_NONE_MATCH, etag_v1.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pos_after_update.status(), StatusCode::OK);
+    let etag_v2 = pos_after_update
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("updated GET /v1/positions must emit new ETag")
+        .to_string();
+    assert_ne!(etag_v1, etag_v2);
+    let updated_dto: PortfolioSnapshotDto =
+        serde_json::from_slice(&read_body_bytes(pos_after_update).await).unwrap();
+    assert_eq!(updated_dto.positions.len(), 1);
+    assert_eq!(updated_dto.positions[0].position_id, "base-aave-updated");
+
+    // 4. GET /openapi.json & /v1/openapi.json also support strong ETag + 304 Not Modified and
+    //    preserve exact byte parity with fixtures/ui/openapi.json.
+    let oa = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oa.status(), StatusCode::OK);
+    let oa_etag = oa
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("/v1/openapi.json must emit ETag")
+        .to_string();
+    let oa_bytes = read_body_bytes(oa).await;
+    let fixture_openapi = std::fs::read(workspace_root().join("fixtures/ui/openapi.json")).unwrap();
+    let expected_fixture = fixture_openapi
+        .strip_suffix(b"\n")
+        .unwrap_or(fixture_openapi.as_slice());
+    assert_eq!(
+        oa_bytes.as_slice(),
+        expected_fixture,
+        "/v1/openapi.json must remain byte-identical to fixtures/ui/openapi.json"
+    );
+
+    let oa_304 = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/openapi.json")
+                .header(header::IF_NONE_MATCH, oa_etag.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oa_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(read_body_bytes(oa_304).await.len(), 0);
+}
+
+#[tokio::test]
+async fn set_portfolio_from_domain_matches_dto_byte_for_byte_and_supports_filtered_queries() {
+    use hpm_domain::{
+        BlockRef, DualValuation, FrictionBreakdown, InefficiencyStatus, PortfolioSnapshot,
+        PositionId, PositionNode, SCHEMA_VERSION, SignedBaseAmountDto, ValuationCompleteness,
+        ValuationOutcome, YieldBreakdownItem, YieldComponentKind,
+    };
+
+    let base_currency = default_base_usdc();
+    let weth_base = AssetId::erc20(Chain::Base, BASE_WETH);
+    let signed = |raw: &str, disp: &str| SignedBaseAmountDto {
+        denom: base_currency,
+        raw_signed: String::from(raw),
+        display: String::from(disp),
+    };
+
+    let positions: Vec<PositionNode> = (0..120)
+        .map(|i| {
+            let chain = if i % 3 == 0 {
+                Chain::EthereumMainnet
+            } else {
+                Chain::Base
+            };
+            PositionNode {
+                position_id: PositionId::new(format!("dom_pos_{i:04}")).unwrap(),
+                label: format!("Domain Position #{i}"),
+                chain,
+                protocol: String::from(if i % 2 == 0 {
+                    "aave_v3"
+                } else {
+                    "aerodrome_v2"
+                }),
+                layer_depth: 0,
+                layer_kind: String::from("clmm_vault_wrapper"),
+                is_look_through_only: false,
+                receipt_asset: weth_base,
+                receipt_quantity_raw: String::from("1000000000000000000"),
+                base_currency,
+                principal_base: signed("1000000000", "1000.00"),
+                accrued_yield_base: signed("50000000", "50.00"),
+                incentives_base: signed("10000000", "10.00"),
+                fees_base: signed("-5000000", "-5.00"),
+                realized_pnl_base: signed("0", "0.00"),
+                unrealized_pnl_base: signed("55000000", "55.00"),
+                yield_breakdown: vec![YieldBreakdownItem {
+                    kind: YieldComponentKind::NativeYield,
+                    source_asset: Some(weth_base),
+                    amount_base: signed("50000000", "50.00"),
+                }],
+                dual_valuation: DualValuation {
+                    base_currency,
+                    mark_outcome: ValuationOutcome::Valued,
+                    unwind_outcome: ValuationOutcome::Valued,
+                    onchain_mark_base: Some(String::from("1055000000")),
+                    swap_realizable_base: Some(String::from("1050000000")),
+                    joint_realizable_base: Some(String::from("1050000000")),
+                    inefficiency_gap_base: Some(String::from("5000000")),
+                    inefficiency_gap_bps: Some(47),
+                    friction_breakdown: FrictionBreakdown {
+                        slippage_base: String::from("3000000"),
+                        protocol_exit_fees_base: String::from("1000000"),
+                        gas_cost_base: String::from("1000000"),
+                        unexplained_leak_base: String::from("0"),
+                    },
+                    status: InefficiencyStatus::Nominal,
+                    completeness: ValuationCompleteness::Complete,
+                },
+                health_factor_bps: Some(20_000),
+                risk_flags: Vec::new(),
+                children: Vec::new(),
+            }
+        })
+        .collect();
+
+    let domain_snap = PortfolioSnapshot {
+        schema_version: String::from(SCHEMA_VERSION),
+        owner: SYNTH_WALLET,
+        base_currency,
+        block_refs: vec![
+            BlockRef {
+                chain: Chain::Base,
+                number: 25_000_001,
+                hash: B256::repeat_byte(0x11),
+                parent_hash: B256::repeat_byte(0x10),
+                state_root: B256::repeat_byte(0x12),
+                timestamp: 1_795_876_200,
+            },
+            BlockRef {
+                chain: Chain::EthereumMainnet,
+                number: 21_500_001,
+                hash: B256::repeat_byte(0x21),
+                parent_hash: B256::repeat_byte(0x20),
+                state_root: B256::repeat_byte(0x22),
+                timestamp: 1_795_876_192,
+            },
+        ],
+        observed_unix_ms: 1_795_876_200_000,
+        total_dual_valuation: DualValuation {
+            base_currency,
+            mark_outcome: ValuationOutcome::Valued,
+            unwind_outcome: ValuationOutcome::Valued,
+            onchain_mark_base: Some(String::from("126600000000")),
+            swap_realizable_base: Some(String::from("126000000000")),
+            joint_realizable_base: Some(String::from("126000000000")),
+            inefficiency_gap_base: Some(String::from("600000000")),
+            inefficiency_gap_bps: Some(47),
+            friction_breakdown: FrictionBreakdown {
+                slippage_base: String::from("360000000"),
+                protocol_exit_fees_base: String::from("120000000"),
+                gas_cost_base: String::from("120000000"),
+                unexplained_leak_base: String::from("0"),
+            },
+            status: InefficiencyStatus::Nominal,
+            completeness: ValuationCompleteness::Complete,
+        },
+        total_principal_base: signed("120000000000", "120000.00"),
+        total_accrued_yield_base: signed("6000000000", "6000.00"),
+        total_incentives_base: signed("1200000000", "1200.00"),
+        total_fees_base: signed("-600000000", "-600.00"),
+        total_realized_pnl_base: signed("0", "0.00"),
+        total_unrealized_pnl_base: signed("6600000000", "6600.00"),
+        positions,
+        completeness: ValuationCompleteness::Complete,
+    };
+
+    let expected_dto = PortfolioSnapshotDto::from_domain(&domain_snap, None);
+    let expected_bytes = serde_json::to_vec(&expected_dto).unwrap();
+
+    let state = build_test_state(test_api_config());
+    state.set_portfolio_from_domain(domain_snap, None);
+    let app = build_router(state.share());
+
+    // Unfiltered GET /v1/positions serves exact byte-for-byte identical JSON from borrowed fast path!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/positions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let actual_bytes = read_body_bytes(resp).await;
+    assert_eq!(
+        actual_bytes, expected_bytes,
+        "set_portfolio_from_domain unfiltered response must match PortfolioSnapshotDto byte-for-byte"
+    );
+
+    // Filtered GET /v1/positions?chain=base&protocol=aave_v3 materializes lazily and filters accurately.
+    let filtered = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/positions?chain=base&protocol=aave_v3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered.status(), StatusCode::OK);
+    let filtered_dto: PortfolioSnapshotDto =
+        serde_json::from_slice(&read_body_bytes(filtered).await).unwrap();
+    assert_eq!(filtered_dto.positions.len(), 40);
+    assert!(
+        filtered_dto
+            .positions
+            .iter()
+            .all(|p| p.chain == "base" && p.protocol == "aave_v3")
+    );
+}
+
 // Keep AssetId import used across address checks if needed
 const _: fn(Chain) -> AssetId = AssetId::native;
