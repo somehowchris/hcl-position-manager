@@ -6,25 +6,29 @@
 //! mnemonic, or passphrase fields anywhere in the schema!).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
+use alloy_primitives::{Address, B256, U256};
+use bytes::Bytes;
 use hpm_bridge::SagaRecord;
 use hpm_domain::{
-    AlertSeverity, AnomalyAlert, AnomalyKind, ApprovalDeltaDto, AsyncBoundary, AsyncBoundaryStatus,
-    AsyncExecutionStrategy, AtomicBundle, BlockRef, BundleSimulationRef, Chain, CostBasisMethod,
-    DecodedEventDto, DecodedRevert, DependencyKind, Diagnostic, DiagnosticEnvelope,
-    DiagnosticLabel, DualValuation, ExecutionDag, ExecutionTarget, FixApplicability, FlowEdge,
-    FlowNode, FlowNodeKind, FrictionBreakdown, GasBreakdown, HistoricalAnalyticsExport,
-    HistoricalCheckpointRow, HistoricalPerformanceSummary, InefficiencyStatus, MakinaDialect,
-    NettedFlowRecord, NodeStateDto, OptimizationSummary, PlanResponse, PortfolioSnapshot,
-    PositionNode, Remediation, SCHEMA_VERSION, Severity, SignedBaseAmountDto,
-    SimulationCertificate, SimulationReport, SourceSpan, StateDiffSummary, TextEdit,
-    TokenAmountDto, TokenDeltaDto, ValuationCompleteness, ValuationOutcome, YieldBreakdownItem,
-    YieldComponentKind,
+    AlertSeverity, AnomalyAlert, AnomalyKind, ApprovalDeltaDto, AssetId, AsyncBoundary,
+    AsyncBoundaryStatus, AsyncExecutionStrategy, AtomicBundle, BlockRef, BundleSimulationRef,
+    Chain, CostBasisMethod, DecodedEventDto, DecodedRevert, DependencyKind, Diagnostic,
+    DiagnosticEnvelope, DiagnosticLabel, DualValuation, ExecutionDag, ExecutionTarget,
+    FixApplicability, FlowEdge, FlowNode, FlowNodeKind, FrictionBreakdown, GasBreakdown,
+    HistoricalAnalyticsExport, HistoricalCheckpointRow, HistoricalPerformanceSummary,
+    InefficiencyStatus, MakinaDialect, NettedFlowRecord, NodeStateDto, OptimizationSummary,
+    PlanResponse, PortfolioSnapshot, PositionNode, Remediation, SCHEMA_VERSION, Severity,
+    SignedBaseAmountDto, SimulationCertificate, SimulationReport, SourceSpan, StateDiffSummary,
+    TextEdit, TokenAmountDto, TokenDeltaDto, ValuationCompleteness, ValuationOutcome,
+    YieldBreakdownItem, YieldComponentKind,
 };
 use hpm_hcl::{CompiledContractCall, CompiledPosition, CompiledProgram, WorkspaceMetadata};
 use hpm_protocols::{ProtocolModuleEntry, ProtocolModuleKind};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeSeq as _;
+use serde::{Deserialize, Serialize, Serializer};
 use utoipa::ToSchema;
 
 // ============================================================================
@@ -383,6 +387,14 @@ impl SignedBaseAmountWire {
             display: String::from(amt.display.as_str()),
         }
     }
+
+    fn from_domain_cached(amt: &SignedBaseAmountDto, cached_base: &CachedAssetId) -> Self {
+        Self {
+            denom: cached_base.format_owned(amt.denom),
+            raw_signed: String::from(amt.raw_signed.as_str()),
+            display: String::from(amt.display.as_str()),
+        }
+    }
 }
 
 /// Exact decomposition of the dual-valuation spread (`onchain_mark - swap_realizable`).
@@ -442,8 +454,13 @@ impl DualValuationDto {
     /// Converts a domain [`DualValuation`].
     #[must_use]
     pub fn from_domain(dv: &DualValuation) -> Self {
+        let cached_base = CachedAssetId::new(dv.base_currency);
+        Self::from_domain_cached(dv, &cached_base)
+    }
+
+    fn from_domain_cached(dv: &DualValuation, cached_base: &CachedAssetId) -> Self {
         Self {
-            base_currency: format!("{}", dv.base_currency),
+            base_currency: cached_base.format_owned(dv.base_currency),
             mark_outcome: String::from(valuation_outcome_str(dv.mark_outcome)),
             unwind_outcome: String::from(valuation_outcome_str(dv.unwind_outcome)),
             onchain_mark_base: dv.onchain_mark_base.as_deref().map(String::from),
@@ -477,6 +494,14 @@ impl YieldBreakdownItemDto {
             kind: String::from(yield_component_str(item.kind)),
             source_asset: item.source_asset.map(|a| format!("{a}")),
             amount_base: SignedBaseAmountWire::from_domain(&item.amount_base),
+        }
+    }
+
+    fn from_domain_cached(item: &YieldBreakdownItem, cached_base: &CachedAssetId) -> Self {
+        Self {
+            kind: String::from(yield_component_str(item.kind)),
+            source_asset: item.source_asset.map(|a| cached_base.format_owned(a)),
+            amount_base: SignedBaseAmountWire::from_domain_cached(&item.amount_base, cached_base),
         }
     }
 }
@@ -533,6 +558,11 @@ impl PositionNodeDto {
     /// Converts a domain [`PositionNode`] recursively.
     #[must_use]
     pub fn from_domain(node: &PositionNode) -> Self {
+        let cached_base = CachedAssetId::new(node.base_currency);
+        Self::from_domain_cached(node, &cached_base)
+    }
+
+    fn from_domain_cached(node: &PositionNode, cached_base: &CachedAssetId) -> Self {
         Self {
             position_id: String::from(node.position_id.as_str()),
             label: String::from(node.label.as_str()),
@@ -541,28 +571,47 @@ impl PositionNodeDto {
             layer_depth: node.layer_depth,
             layer_kind: String::from(node.layer_kind.as_str()),
             is_look_through_only: node.is_look_through_only,
-            receipt_asset: format!("{}", node.receipt_asset),
+            receipt_asset: cached_base.format_owned(node.receipt_asset),
             receipt_quantity_raw: String::from(node.receipt_quantity_raw.as_str()),
-            base_currency: format!("{}", node.base_currency),
-            principal_base: SignedBaseAmountWire::from_domain(&node.principal_base),
-            accrued_yield_base: SignedBaseAmountWire::from_domain(&node.accrued_yield_base),
-            incentives_base: SignedBaseAmountWire::from_domain(&node.incentives_base),
-            fees_base: SignedBaseAmountWire::from_domain(&node.fees_base),
-            realized_pnl_base: SignedBaseAmountWire::from_domain(&node.realized_pnl_base),
-            unrealized_pnl_base: SignedBaseAmountWire::from_domain(&node.unrealized_pnl_base),
+            base_currency: cached_base.format_owned(node.base_currency),
+            principal_base: SignedBaseAmountWire::from_domain_cached(
+                &node.principal_base,
+                cached_base,
+            ),
+            accrued_yield_base: SignedBaseAmountWire::from_domain_cached(
+                &node.accrued_yield_base,
+                cached_base,
+            ),
+            incentives_base: SignedBaseAmountWire::from_domain_cached(
+                &node.incentives_base,
+                cached_base,
+            ),
+            fees_base: SignedBaseAmountWire::from_domain_cached(&node.fees_base, cached_base),
+            realized_pnl_base: SignedBaseAmountWire::from_domain_cached(
+                &node.realized_pnl_base,
+                cached_base,
+            ),
+            unrealized_pnl_base: SignedBaseAmountWire::from_domain_cached(
+                &node.unrealized_pnl_base,
+                cached_base,
+            ),
             yield_breakdown: node
                 .yield_breakdown
                 .iter()
-                .map(YieldBreakdownItemDto::from_domain)
+                .map(|item| YieldBreakdownItemDto::from_domain_cached(item, cached_base))
                 .collect(),
-            dual_valuation: DualValuationDto::from_domain(&node.dual_valuation),
+            dual_valuation: DualValuationDto::from_domain_cached(&node.dual_valuation, cached_base),
             health_factor_bps: node.health_factor_bps,
             risk_flags: node
                 .risk_flags
                 .iter()
                 .map(|f| String::from(f.as_str()))
                 .collect(),
-            children: node.children.iter().map(Self::from_domain).collect(),
+            children: node
+                .children
+                .iter()
+                .map(|child| Self::from_domain_cached(child, cached_base))
+                .collect(),
         }
     }
 }
@@ -594,7 +643,7 @@ impl ClaimGraphSummaryDto {
     /// Converts a `hpm_accounting::DeduplicatedNavSummary`.
     #[must_use]
     pub fn from_accounting(
-        base_currency: hpm_domain::AssetId,
+        base_currency: AssetId,
         nav: &hpm_accounting::DeduplicatedNavSummary,
     ) -> Self {
         Self {
@@ -613,7 +662,7 @@ impl ClaimGraphSummaryDto {
     /// Converts a lightweight `hpm_accounting::DeduplicatedNavTotals` (zero per-root hashing).
     #[must_use]
     pub fn from_accounting_totals(
-        base_currency: hpm_domain::AssetId,
+        base_currency: AssetId,
         nav: &hpm_accounting::DeduplicatedNavTotals,
     ) -> Self {
         Self {
@@ -673,10 +722,11 @@ impl PortfolioSnapshotDto {
         snapshot: &PortfolioSnapshot,
         claim_graph: Option<ClaimGraphSummaryDto>,
     ) -> Self {
+        let cached_base = CachedAssetId::new(snapshot.base_currency);
         Self {
             schema_version: String::from(snapshot.schema_version.as_str()),
             owner: snapshot.owner.to_checksum(None),
-            base_currency: format!("{}", snapshot.base_currency),
+            base_currency: String::from(cached_base.as_str()),
             block_refs: snapshot
                 .block_refs
                 .iter()
@@ -684,25 +734,38 @@ impl PortfolioSnapshotDto {
                 .map(BlockRefDto::from_domain)
                 .collect(),
             observed_unix_ms: snapshot.observed_unix_ms,
-            total_dual_valuation: DualValuationDto::from_domain(&snapshot.total_dual_valuation),
-            total_principal_base: SignedBaseAmountWire::from_domain(&snapshot.total_principal_base),
-            total_accrued_yield_base: SignedBaseAmountWire::from_domain(
+            total_dual_valuation: DualValuationDto::from_domain_cached(
+                &snapshot.total_dual_valuation,
+                &cached_base,
+            ),
+            total_principal_base: SignedBaseAmountWire::from_domain_cached(
+                &snapshot.total_principal_base,
+                &cached_base,
+            ),
+            total_accrued_yield_base: SignedBaseAmountWire::from_domain_cached(
                 &snapshot.total_accrued_yield_base,
+                &cached_base,
             ),
-            total_incentives_base: SignedBaseAmountWire::from_domain(
+            total_incentives_base: SignedBaseAmountWire::from_domain_cached(
                 &snapshot.total_incentives_base,
+                &cached_base,
             ),
-            total_fees_base: SignedBaseAmountWire::from_domain(&snapshot.total_fees_base),
-            total_realized_pnl_base: SignedBaseAmountWire::from_domain(
+            total_fees_base: SignedBaseAmountWire::from_domain_cached(
+                &snapshot.total_fees_base,
+                &cached_base,
+            ),
+            total_realized_pnl_base: SignedBaseAmountWire::from_domain_cached(
                 &snapshot.total_realized_pnl_base,
+                &cached_base,
             ),
-            total_unrealized_pnl_base: SignedBaseAmountWire::from_domain(
+            total_unrealized_pnl_base: SignedBaseAmountWire::from_domain_cached(
                 &snapshot.total_unrealized_pnl_base,
+                &cached_base,
             ),
             positions: snapshot
                 .positions
                 .iter()
-                .map(PositionNodeDto::from_domain)
+                .map(|node| PositionNodeDto::from_domain_cached(node, &cached_base))
                 .collect(),
             completeness: String::from(completeness_str(snapshot.completeness)),
             claim_graph,
@@ -2817,5 +2880,1203 @@ pub fn parse_chain_param(raw: &str) -> Option<Chain> {
         "optimism" | "op" => Some(Chain::Optimism),
         "arbitrum" | "arb" => Some(Chain::ArbitrumOne),
         _ => None,
+    }
+}
+
+// ============================================================================
+// Zero-Intermediate-Allocation Borrowed JSON Serializers & Pre-Sized Writers
+// ============================================================================
+
+/// Fixed-capacity stack UTF-8 formatter avoiding heap `String` allocation for bounded wire tokens
+/// (`AssetId`, `U256`, `B256`).
+#[derive(Clone, Copy, Debug)]
+struct StackStr<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackStr<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        self.buf
+            .get(..self.len)
+            .and_then(|bytes| core::str::from_utf8(bytes).ok())
+            .unwrap_or("")
+    }
+}
+
+impl<const N: usize> core::fmt::Write for StackStr<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len.checked_add(bytes.len()).ok_or(core::fmt::Error)?;
+        let dst = self.buf.get_mut(self.len..end).ok_or(core::fmt::Error)?;
+        dst.copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// Stack-cached EIP-55 formatted [`AssetId`] reused across all repeated `base_currency` / `denom`
+/// fields of a snapshot (eliminates tens of thousands of identical EIP-55 format calls).
+#[derive(Clone, Copy, Debug)]
+struct CachedAssetId {
+    asset: AssetId,
+    formatted: StackStr<64>,
+}
+
+impl CachedAssetId {
+    fn new(asset: AssetId) -> Self {
+        let mut formatted = StackStr::<64>::new();
+        let _ = write!(&mut formatted, "{asset}");
+        Self { asset, formatted }
+    }
+
+    fn as_str(&self) -> &str {
+        self.formatted.as_str()
+    }
+
+    fn format_owned(&self, asset: AssetId) -> String {
+        if asset == self.asset {
+            return String::from(self.as_str());
+        }
+        let mut stack = StackStr::<64>::new();
+        if write!(&mut stack, "{asset}").is_ok() {
+            return String::from(stack.as_str());
+        }
+        format!("{asset}")
+    }
+}
+
+/// Zero-allocation serializer for an [`AssetId`] reusing `cached_base` on the hot denominator path.
+#[derive(Clone, Copy, Debug)]
+struct AssetIdRef<'a> {
+    asset: AssetId,
+    cached_base: &'a CachedAssetId,
+}
+
+impl Serialize for AssetIdRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.asset == self.cached_base.asset {
+            return serializer.serialize_str(self.cached_base.as_str());
+        }
+        self.asset.serialize(serializer)
+    }
+}
+
+/// Zero-allocation EIP-55 checksummed [`Address`] serializer writing onto a 42-byte stack buffer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Eip55AddressRef(pub(crate) Address);
+
+impl Serialize for Eip55AddressRef {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut buf = [0u8; 42];
+        let text = self.0.to_checksum_raw(&mut buf, None);
+        serializer.serialize_str(text)
+    }
+}
+
+/// Zero-allocation lowercase `0x`-prefixed [`B256`] serializer matching `format!("{h:#x}")`.
+#[derive(Clone, Copy, Debug)]
+struct B256HexRef(B256);
+
+impl Serialize for B256HexRef {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut buf = [0u8; 66];
+        if let Some(prefix) = buf.get_mut(0..2) {
+            prefix.copy_from_slice(b"0x");
+        }
+        if let Some(hex_dst) = buf.get_mut(2..66)
+            && hex::encode_to_slice(self.0.as_slice(), hex_dst).is_ok()
+            && let Ok(text) = core::str::from_utf8(&buf)
+        {
+            return serializer.serialize_str(text);
+        }
+        Err(serde::ser::Error::custom("failed formatting B256 hex"))
+    }
+}
+
+/// Zero-allocation base-10 decimal [`U256`] serializer writing onto an 80-byte stack buffer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct U256DecRef(pub(crate) U256);
+
+impl Serialize for U256DecRef {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut stack = StackStr::<80>::new();
+        if write!(&mut stack, "{}", self.0).is_ok() {
+            return serializer.serialize_str(stack.as_str());
+        }
+        Err(serde::ser::Error::custom("failed formatting U256 decimal"))
+    }
+}
+
+#[derive(Serialize)]
+struct BlockRefWireRef {
+    chain: &'static str,
+    chain_id: u64,
+    number: u64,
+    hash: B256HexRef,
+    parent_hash: B256HexRef,
+    state_root: B256HexRef,
+    timestamp: u64,
+}
+
+impl BlockRefWireRef {
+    const fn new(block: BlockRef) -> Self {
+        Self {
+            chain: block.chain.slug(),
+            chain_id: block.chain.chain_id().0,
+            number: block.number,
+            hash: B256HexRef(block.hash),
+            parent_hash: B256HexRef(block.parent_hash),
+            state_root: B256HexRef(block.state_root),
+            timestamp: block.timestamp,
+        }
+    }
+}
+
+struct BlockRefSliceRef<'a>(&'a [BlockRef]);
+
+impl Serialize for BlockRefSliceRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for &block in self.0 {
+            seq.serialize_element(&BlockRefWireRef::new(block))?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct SignedBaseAmountRef<'a> {
+    denom: AssetIdRef<'a>,
+    raw_signed: &'a str,
+    display: &'a str,
+}
+
+impl<'a> SignedBaseAmountRef<'a> {
+    const fn new(amt: &'a SignedBaseAmountDto, cached_base: &'a CachedAssetId) -> Self {
+        Self {
+            denom: AssetIdRef {
+                asset: amt.denom,
+                cached_base,
+            },
+            raw_signed: amt.raw_signed.as_str(),
+            display: amt.display.as_str(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct FrictionBreakdownRef<'a> {
+    #[serde(rename = "slippage_base")]
+    slippage: &'a str,
+    #[serde(rename = "protocol_exit_fees_base")]
+    protocol_exit_fees: &'a str,
+    #[serde(rename = "gas_cost_base")]
+    gas_cost: &'a str,
+    #[serde(rename = "unexplained_leak_base")]
+    unexplained_leak: &'a str,
+}
+
+impl<'a> FrictionBreakdownRef<'a> {
+    const fn new(fb: &'a FrictionBreakdown) -> Self {
+        Self {
+            slippage: fb.slippage_base.as_str(),
+            protocol_exit_fees: fb.protocol_exit_fees_base.as_str(),
+            gas_cost: fb.gas_cost_base.as_str(),
+            unexplained_leak: fb.unexplained_leak_base.as_str(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct DualValuationRef<'a> {
+    base_currency: AssetIdRef<'a>,
+    mark_outcome: &'static str,
+    unwind_outcome: &'static str,
+    onchain_mark_base: Option<&'a str>,
+    swap_realizable_base: Option<&'a str>,
+    joint_realizable_base: Option<&'a str>,
+    inefficiency_gap_base: Option<&'a str>,
+    inefficiency_gap_bps: Option<u32>,
+    friction_breakdown: FrictionBreakdownRef<'a>,
+    status: &'static str,
+    completeness: &'static str,
+}
+
+impl<'a> DualValuationRef<'a> {
+    fn new(dv: &'a DualValuation, cached_base: &'a CachedAssetId) -> Self {
+        Self {
+            base_currency: AssetIdRef {
+                asset: dv.base_currency,
+                cached_base,
+            },
+            mark_outcome: valuation_outcome_str(dv.mark_outcome),
+            unwind_outcome: valuation_outcome_str(dv.unwind_outcome),
+            onchain_mark_base: dv.onchain_mark_base.as_deref(),
+            swap_realizable_base: dv.swap_realizable_base.as_deref(),
+            joint_realizable_base: dv.joint_realizable_base.as_deref(),
+            inefficiency_gap_base: dv.inefficiency_gap_base.as_deref(),
+            inefficiency_gap_bps: dv.inefficiency_gap_bps,
+            friction_breakdown: FrictionBreakdownRef::new(&dv.friction_breakdown),
+            status: inefficiency_status_str(dv.status),
+            completeness: completeness_str(dv.completeness),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct YieldBreakdownItemRef<'a> {
+    kind: &'static str,
+    source_asset: Option<AssetIdRef<'a>>,
+    amount_base: SignedBaseAmountRef<'a>,
+}
+
+struct YieldBreakdownSliceRef<'a> {
+    items: &'a [YieldBreakdownItem],
+    cached_base: &'a CachedAssetId,
+}
+
+impl Serialize for YieldBreakdownSliceRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.items.len()))?;
+        for item in self.items {
+            seq.serialize_element(&YieldBreakdownItemRef {
+                kind: yield_component_str(item.kind),
+                source_asset: item.source_asset.map(|asset| AssetIdRef {
+                    asset,
+                    cached_base: self.cached_base,
+                }),
+                amount_base: SignedBaseAmountRef::new(&item.amount_base, self.cached_base),
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct PositionNodeRef<'a> {
+    position_id: &'a str,
+    label: &'a str,
+    chain: &'static str,
+    protocol: &'a str,
+    layer_depth: u8,
+    layer_kind: &'a str,
+    is_look_through_only: bool,
+    receipt_asset: AssetIdRef<'a>,
+    receipt_quantity_raw: &'a str,
+    base_currency: AssetIdRef<'a>,
+    principal_base: SignedBaseAmountRef<'a>,
+    accrued_yield_base: SignedBaseAmountRef<'a>,
+    incentives_base: SignedBaseAmountRef<'a>,
+    fees_base: SignedBaseAmountRef<'a>,
+    realized_pnl_base: SignedBaseAmountRef<'a>,
+    unrealized_pnl_base: SignedBaseAmountRef<'a>,
+    yield_breakdown: YieldBreakdownSliceRef<'a>,
+    dual_valuation: DualValuationRef<'a>,
+    health_factor_bps: Option<u32>,
+    risk_flags: &'a [String],
+    children: PositionNodeSliceRef<'a>,
+}
+
+impl<'a> PositionNodeRef<'a> {
+    fn new(node: &'a PositionNode, cached_base: &'a CachedAssetId) -> Self {
+        Self {
+            position_id: node.position_id.as_str(),
+            label: node.label.as_str(),
+            chain: node.chain.slug(),
+            protocol: node.protocol.as_str(),
+            layer_depth: node.layer_depth,
+            layer_kind: node.layer_kind.as_str(),
+            is_look_through_only: node.is_look_through_only,
+            receipt_asset: AssetIdRef {
+                asset: node.receipt_asset,
+                cached_base,
+            },
+            receipt_quantity_raw: node.receipt_quantity_raw.as_str(),
+            base_currency: AssetIdRef {
+                asset: node.base_currency,
+                cached_base,
+            },
+            principal_base: SignedBaseAmountRef::new(&node.principal_base, cached_base),
+            accrued_yield_base: SignedBaseAmountRef::new(&node.accrued_yield_base, cached_base),
+            incentives_base: SignedBaseAmountRef::new(&node.incentives_base, cached_base),
+            fees_base: SignedBaseAmountRef::new(&node.fees_base, cached_base),
+            realized_pnl_base: SignedBaseAmountRef::new(&node.realized_pnl_base, cached_base),
+            unrealized_pnl_base: SignedBaseAmountRef::new(&node.unrealized_pnl_base, cached_base),
+            yield_breakdown: YieldBreakdownSliceRef {
+                items: node.yield_breakdown.as_slice(),
+                cached_base,
+            },
+            dual_valuation: DualValuationRef::new(&node.dual_valuation, cached_base),
+            health_factor_bps: node.health_factor_bps,
+            risk_flags: node.risk_flags.as_slice(),
+            children: PositionNodeSliceRef {
+                nodes: node.children.as_slice(),
+                cached_base,
+            },
+        }
+    }
+}
+
+struct PositionNodeSliceRef<'a> {
+    nodes: &'a [PositionNode],
+    cached_base: &'a CachedAssetId,
+}
+
+impl Serialize for PositionNodeSliceRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.nodes.len()))?;
+        for node in self.nodes {
+            seq.serialize_element(&PositionNodeRef::new(node, self.cached_base))?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct PortfolioSnapshotWireRef<'a> {
+    schema_version: &'a str,
+    owner: Eip55AddressRef,
+    base_currency: &'a str,
+    block_refs: BlockRefSliceRef<'a>,
+    observed_unix_ms: u64,
+    total_dual_valuation: DualValuationRef<'a>,
+    total_principal_base: SignedBaseAmountRef<'a>,
+    total_accrued_yield_base: SignedBaseAmountRef<'a>,
+    total_incentives_base: SignedBaseAmountRef<'a>,
+    total_fees_base: SignedBaseAmountRef<'a>,
+    total_realized_pnl_base: SignedBaseAmountRef<'a>,
+    total_unrealized_pnl_base: SignedBaseAmountRef<'a>,
+    positions: PositionNodeSliceRef<'a>,
+    completeness: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_graph: Option<&'a ClaimGraphSummaryDto>,
+}
+
+/// Zero-intermediate-allocation borrowed serializer over a domain [`PortfolioSnapshot`] producing
+/// wire JSON byte-for-byte identical to [`PortfolioSnapshotDto`].
+#[derive(Debug)]
+pub struct PortfolioSnapshotRef<'a> {
+    snapshot: &'a PortfolioSnapshot,
+    claim_graph: Option<&'a ClaimGraphSummaryDto>,
+    cached_base: CachedAssetId,
+}
+
+impl<'a> PortfolioSnapshotRef<'a> {
+    /// Borrows `snapshot` and optional `claim_graph` for zero-intermediate-allocation serialization.
+    #[must_use]
+    pub fn new(
+        snapshot: &'a PortfolioSnapshot,
+        claim_graph: Option<&'a ClaimGraphSummaryDto>,
+    ) -> Self {
+        Self {
+            snapshot,
+            claim_graph,
+            cached_base: CachedAssetId::new(snapshot.base_currency),
+        }
+    }
+}
+
+impl Serialize for PortfolioSnapshotRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let s = self.snapshot;
+        let wire = PortfolioSnapshotWireRef {
+            schema_version: s.schema_version.as_str(),
+            owner: Eip55AddressRef(s.owner),
+            base_currency: self.cached_base.as_str(),
+            block_refs: BlockRefSliceRef(s.block_refs.as_slice()),
+            observed_unix_ms: s.observed_unix_ms,
+            total_dual_valuation: DualValuationRef::new(&s.total_dual_valuation, &self.cached_base),
+            total_principal_base: SignedBaseAmountRef::new(
+                &s.total_principal_base,
+                &self.cached_base,
+            ),
+            total_accrued_yield_base: SignedBaseAmountRef::new(
+                &s.total_accrued_yield_base,
+                &self.cached_base,
+            ),
+            total_incentives_base: SignedBaseAmountRef::new(
+                &s.total_incentives_base,
+                &self.cached_base,
+            ),
+            total_fees_base: SignedBaseAmountRef::new(&s.total_fees_base, &self.cached_base),
+            total_realized_pnl_base: SignedBaseAmountRef::new(
+                &s.total_realized_pnl_base,
+                &self.cached_base,
+            ),
+            total_unrealized_pnl_base: SignedBaseAmountRef::new(
+                &s.total_unrealized_pnl_base,
+                &self.cached_base,
+            ),
+            positions: PositionNodeSliceRef {
+                nodes: s.positions.as_slice(),
+                cached_base: &self.cached_base,
+            },
+            completeness: completeness_str(s.completeness),
+            claim_graph: self.claim_graph,
+        };
+        wire.serialize(serializer)
+    }
+}
+
+const fn estimate_signed_domain_bytes(amt: &SignedBaseAmountDto, base_len: usize) -> usize {
+    44usize
+        .saturating_add(base_len)
+        .saturating_add(amt.raw_signed.len())
+        .saturating_add(amt.display.len())
+}
+
+fn estimate_dual_domain_bytes(dv: &DualValuation, base_len: usize) -> usize {
+    340usize
+        .saturating_add(base_len)
+        .saturating_add(dv.onchain_mark_base.as_ref().map_or(4, String::len))
+        .saturating_add(dv.swap_realizable_base.as_ref().map_or(4, String::len))
+        .saturating_add(dv.joint_realizable_base.as_ref().map_or(4, String::len))
+        .saturating_add(dv.inefficiency_gap_base.as_ref().map_or(4, String::len))
+        .saturating_add(dv.friction_breakdown.slippage_base.len())
+        .saturating_add(dv.friction_breakdown.protocol_exit_fees_base.len())
+        .saturating_add(dv.friction_breakdown.gas_cost_base.len())
+        .saturating_add(dv.friction_breakdown.unexplained_leak_base.len())
+}
+
+fn estimate_position_domain_bytes(node: &PositionNode, base_len: usize) -> usize {
+    let mut total = 440usize
+        .saturating_add(node.position_id.as_str().len())
+        .saturating_add(node.label.len())
+        .saturating_add(node.protocol.len())
+        .saturating_add(node.layer_kind.len())
+        .saturating_add(node.receipt_quantity_raw.len())
+        .saturating_add(base_len.saturating_mul(2))
+        .saturating_add(estimate_signed_domain_bytes(&node.principal_base, base_len))
+        .saturating_add(estimate_signed_domain_bytes(
+            &node.accrued_yield_base,
+            base_len,
+        ))
+        .saturating_add(estimate_signed_domain_bytes(
+            &node.incentives_base,
+            base_len,
+        ))
+        .saturating_add(estimate_signed_domain_bytes(&node.fees_base, base_len))
+        .saturating_add(estimate_signed_domain_bytes(
+            &node.realized_pnl_base,
+            base_len,
+        ))
+        .saturating_add(estimate_signed_domain_bytes(
+            &node.unrealized_pnl_base,
+            base_len,
+        ))
+        .saturating_add(estimate_dual_domain_bytes(&node.dual_valuation, base_len));
+    for item in &node.yield_breakdown {
+        total = total
+            .saturating_add(64)
+            .saturating_add(base_len)
+            .saturating_add(estimate_signed_domain_bytes(&item.amount_base, base_len));
+    }
+    for flag in &node.risk_flags {
+        total = total.saturating_add(flag.len()).saturating_add(3);
+    }
+    for child in &node.children {
+        total = total.saturating_add(estimate_position_domain_bytes(child, base_len));
+    }
+    total
+}
+
+/// Estimates tight JSON output byte capacity for a domain [`PortfolioSnapshot`] so
+/// `Vec::with_capacity` performs a single allocation with zero reallocations.
+#[must_use]
+pub fn estimate_portfolio_snapshot_json_bytes(
+    snapshot: &PortfolioSnapshot,
+    claim_graph: Option<&ClaimGraphSummaryDto>,
+) -> usize {
+    let base_len = 52usize;
+    let mut est = 512usize
+        .saturating_add(snapshot.block_refs.len().saturating_mul(320))
+        .saturating_add(estimate_dual_domain_bytes(
+            &snapshot.total_dual_valuation,
+            base_len,
+        ))
+        .saturating_add(estimate_signed_domain_bytes(
+            &snapshot.total_principal_base,
+            base_len,
+        ))
+        .saturating_add(estimate_signed_domain_bytes(
+            &snapshot.total_accrued_yield_base,
+            base_len,
+        ))
+        .saturating_add(estimate_signed_domain_bytes(
+            &snapshot.total_incentives_base,
+            base_len,
+        ))
+        .saturating_add(estimate_signed_domain_bytes(
+            &snapshot.total_fees_base,
+            base_len,
+        ))
+        .saturating_add(estimate_signed_domain_bytes(
+            &snapshot.total_realized_pnl_base,
+            base_len,
+        ))
+        .saturating_add(estimate_signed_domain_bytes(
+            &snapshot.total_unrealized_pnl_base,
+            base_len,
+        ));
+    if claim_graph.is_some() {
+        est = est.saturating_add(448);
+    }
+    for pos in &snapshot.positions {
+        est = est.saturating_add(estimate_position_domain_bytes(pos, base_len));
+    }
+    // ~12.5% headroom absorbs JSON escaping and integer length variance without reallocating.
+    est.saturating_add(est / 8).saturating_add(256)
+}
+
+/// Serializes a domain [`PortfolioSnapshot`] directly into a pre-sized [`Bytes`] buffer.
+///
+/// Avoids materializing intermediate [`PortfolioSnapshotDto`] strings while producing JSON
+/// byte-for-byte identical to [`PortfolioSnapshotDto`].
+///
+/// # Errors
+///
+/// Returns `serde_json::Error` if JSON serialization fails.
+pub fn serialize_portfolio_snapshot_to_bytes(
+    snapshot: &PortfolioSnapshot,
+    claim_graph: Option<&ClaimGraphSummaryDto>,
+) -> Result<Bytes, serde_json::Error> {
+    let capacity = estimate_portfolio_snapshot_json_bytes(snapshot, claim_graph);
+    let mut buf = Vec::with_capacity(capacity);
+    let view = PortfolioSnapshotRef::new(snapshot, claim_graph);
+    serde_json::to_writer(&mut buf, &view)?;
+    Ok(Bytes::from(buf))
+}
+
+const fn estimate_signed_dto_bytes(amt: &SignedBaseAmountWire) -> usize {
+    44usize
+        .saturating_add(amt.denom.len())
+        .saturating_add(amt.raw_signed.len())
+        .saturating_add(amt.display.len())
+}
+
+fn estimate_dual_dto_bytes(dv: &DualValuationDto) -> usize {
+    340usize
+        .saturating_add(dv.base_currency.len())
+        .saturating_add(dv.onchain_mark_base.as_ref().map_or(4, String::len))
+        .saturating_add(dv.swap_realizable_base.as_ref().map_or(4, String::len))
+        .saturating_add(dv.joint_realizable_base.as_ref().map_or(4, String::len))
+        .saturating_add(dv.inefficiency_gap_base.as_ref().map_or(4, String::len))
+        .saturating_add(dv.friction_breakdown.slippage_base.len())
+        .saturating_add(dv.friction_breakdown.protocol_exit_fees_base.len())
+        .saturating_add(dv.friction_breakdown.gas_cost_base.len())
+        .saturating_add(dv.friction_breakdown.unexplained_leak_base.len())
+}
+
+pub(crate) fn estimate_position_dto_bytes(node: &PositionNodeDto) -> usize {
+    let mut total = 440usize
+        .saturating_add(node.position_id.len())
+        .saturating_add(node.label.len())
+        .saturating_add(node.chain.len())
+        .saturating_add(node.protocol.len())
+        .saturating_add(node.layer_kind.len())
+        .saturating_add(node.receipt_asset.len())
+        .saturating_add(node.receipt_quantity_raw.len())
+        .saturating_add(node.base_currency.len())
+        .saturating_add(estimate_signed_dto_bytes(&node.principal_base))
+        .saturating_add(estimate_signed_dto_bytes(&node.accrued_yield_base))
+        .saturating_add(estimate_signed_dto_bytes(&node.incentives_base))
+        .saturating_add(estimate_signed_dto_bytes(&node.fees_base))
+        .saturating_add(estimate_signed_dto_bytes(&node.realized_pnl_base))
+        .saturating_add(estimate_signed_dto_bytes(&node.unrealized_pnl_base))
+        .saturating_add(estimate_dual_dto_bytes(&node.dual_valuation));
+    for item in &node.yield_breakdown {
+        total = total
+            .saturating_add(56)
+            .saturating_add(item.kind.len())
+            .saturating_add(item.source_asset.as_ref().map_or(4, String::len))
+            .saturating_add(estimate_signed_dto_bytes(&item.amount_base));
+    }
+    for flag in &node.risk_flags {
+        total = total.saturating_add(flag.len()).saturating_add(3);
+    }
+    for child in &node.children {
+        total = total.saturating_add(estimate_position_dto_bytes(child));
+    }
+    total
+}
+
+/// Estimates tight JSON output byte capacity for a [`PortfolioSnapshotDto`].
+#[must_use]
+pub fn estimate_portfolio_dto_json_bytes(dto: &PortfolioSnapshotDto) -> usize {
+    let mut est = 512usize
+        .saturating_add(dto.block_refs.len().saturating_mul(320))
+        .saturating_add(estimate_dual_dto_bytes(&dto.total_dual_valuation))
+        .saturating_add(estimate_signed_dto_bytes(&dto.total_principal_base))
+        .saturating_add(estimate_signed_dto_bytes(&dto.total_accrued_yield_base))
+        .saturating_add(estimate_signed_dto_bytes(&dto.total_incentives_base))
+        .saturating_add(estimate_signed_dto_bytes(&dto.total_fees_base))
+        .saturating_add(estimate_signed_dto_bytes(&dto.total_realized_pnl_base))
+        .saturating_add(estimate_signed_dto_bytes(&dto.total_unrealized_pnl_base));
+    if dto.claim_graph.is_some() {
+        est = est.saturating_add(448);
+    }
+    for pos in &dto.positions {
+        est = est.saturating_add(estimate_position_dto_bytes(pos));
+    }
+    est.saturating_add(est / 8).saturating_add(256)
+}
+
+/// Serializes an owned [`PortfolioSnapshotDto`] into a single pre-sized [`Bytes`] buffer without
+/// buffer reallocations.
+///
+/// # Errors
+///
+/// Returns `serde_json::Error` if JSON serialization fails.
+pub fn serialize_portfolio_dto_to_bytes(
+    dto: &PortfolioSnapshotDto,
+) -> Result<Bytes, serde_json::Error> {
+    let capacity = estimate_portfolio_dto_json_bytes(dto);
+    let mut buf = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut buf, dto)?;
+    Ok(Bytes::from(buf))
+}
+
+#[derive(Serialize)]
+struct HistoricalPerformanceSummaryRef<'a> {
+    start_nav_base_raw: Option<&'a str>,
+    end_nav_base_raw: Option<&'a str>,
+    net_external_cashflow_base_raw: &'a str,
+    total_pnl_base_raw: Option<&'a str>,
+    cumulative_twr_bps: Option<i64>,
+    cumulative_mwr_bps: Option<i64>,
+    max_drawdown_bps: u32,
+}
+
+impl<'a> HistoricalPerformanceSummaryRef<'a> {
+    fn new(s: &'a HistoricalPerformanceSummary) -> Self {
+        Self {
+            start_nav_base_raw: s.start_nav_base_raw.as_deref(),
+            end_nav_base_raw: s.end_nav_base_raw.as_deref(),
+            net_external_cashflow_base_raw: s.net_external_cashflow_base_raw.as_str(),
+            total_pnl_base_raw: s.total_pnl_base_raw.as_deref(),
+            cumulative_twr_bps: s.cumulative_twr_bps,
+            cumulative_mwr_bps: s.cumulative_mwr_bps,
+            max_drawdown_bps: s.max_drawdown_bps,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct HistoricalCheckpointRowRef<'a> {
+    timestamp_unix_secs: u64,
+    chain: &'static str,
+    block_number: u64,
+    block_hash: B256HexRef,
+    position_id: Option<&'a str>,
+    protocol: Option<&'a str>,
+    layer_depth: Option<u8>,
+    onchain_mark_base_raw: Option<&'a str>,
+    swap_realizable_base_raw: Option<&'a str>,
+    inefficiency_gap_bps: Option<u32>,
+    external_cashflow_base_raw: &'a str,
+    principal_base_raw: &'a str,
+    native_yield_base_raw: &'a str,
+    swap_fees_base_raw: &'a str,
+    incentives_base_raw: &'a str,
+    protocol_fees_base_raw: &'a str,
+    gas_fees_base_raw: &'a str,
+    realized_pnl_base_raw: &'a str,
+    unrealized_pnl_base_raw: &'a str,
+    cumulative_twr_bps: Option<i64>,
+    cumulative_mwr_bps: Option<i64>,
+    completeness: &'static str,
+}
+
+impl<'a> HistoricalCheckpointRowRef<'a> {
+    fn new(row: &'a HistoricalCheckpointRow) -> Self {
+        Self {
+            timestamp_unix_secs: row.timestamp_unix_secs,
+            chain: row.chain.slug(),
+            block_number: row.block_number,
+            block_hash: B256HexRef(row.block_hash),
+            position_id: row.position_id.as_ref().map(hpm_domain::PositionId::as_str),
+            protocol: row.protocol.as_deref(),
+            layer_depth: row.layer_depth,
+            onchain_mark_base_raw: row.onchain_mark_base_raw.as_deref(),
+            swap_realizable_base_raw: row.swap_realizable_base_raw.as_deref(),
+            inefficiency_gap_bps: row.inefficiency_gap_bps,
+            external_cashflow_base_raw: row.external_cashflow_base_raw.as_str(),
+            principal_base_raw: row.principal_base_raw.as_str(),
+            native_yield_base_raw: row.native_yield_base_raw.as_str(),
+            swap_fees_base_raw: row.swap_fees_base_raw.as_str(),
+            incentives_base_raw: row.incentives_base_raw.as_str(),
+            protocol_fees_base_raw: row.protocol_fees_base_raw.as_str(),
+            gas_fees_base_raw: row.gas_fees_base_raw.as_str(),
+            realized_pnl_base_raw: row.realized_pnl_base_raw.as_str(),
+            unrealized_pnl_base_raw: row.unrealized_pnl_base_raw.as_str(),
+            cumulative_twr_bps: row.cumulative_twr_bps,
+            cumulative_mwr_bps: row.cumulative_mwr_bps,
+            completeness: completeness_str(row.completeness),
+        }
+    }
+}
+
+struct HistoricalCheckpointSliceRef<'a>(&'a [HistoricalCheckpointRow]);
+
+impl Serialize for HistoricalCheckpointSliceRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for row in self.0 {
+            seq.serialize_element(&HistoricalCheckpointRowRef::new(row))?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct HistoricalAnalyticsExportWireRef<'a> {
+    schema_version: &'a str,
+    address: Eip55AddressRef,
+    base_currency: AssetId,
+    cost_basis_method: &'static str,
+    from_unix_secs: u64,
+    to_unix_secs: u64,
+    summary: HistoricalPerformanceSummaryRef<'a>,
+    series: HistoricalCheckpointSliceRef<'a>,
+}
+
+/// Zero-intermediate-allocation borrowed serializer over a domain [`HistoricalAnalyticsExport`]
+/// producing wire JSON byte-for-byte identical to [`HistoricalAnalyticsExportDto`].
+#[derive(Debug)]
+pub struct HistoricalAnalyticsExportRef<'a> {
+    export: &'a HistoricalAnalyticsExport,
+}
+
+impl<'a> HistoricalAnalyticsExportRef<'a> {
+    /// Borrows `export` for zero-intermediate-allocation serialization.
+    #[must_use]
+    pub const fn new(export: &'a HistoricalAnalyticsExport) -> Self {
+        Self { export }
+    }
+}
+
+impl Serialize for HistoricalAnalyticsExportRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let exp = self.export;
+        let wire = HistoricalAnalyticsExportWireRef {
+            schema_version: exp.schema_version.as_str(),
+            address: Eip55AddressRef(exp.address),
+            base_currency: exp.base_currency,
+            cost_basis_method: cost_basis_str(exp.cost_basis_method),
+            from_unix_secs: exp.from_unix_secs,
+            to_unix_secs: exp.to_unix_secs,
+            summary: HistoricalPerformanceSummaryRef::new(&exp.summary),
+            series: HistoricalCheckpointSliceRef(exp.series.as_slice()),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+/// Estimates tight JSON output byte capacity for a [`HistoricalAnalyticsExport`].
+#[must_use]
+pub fn estimate_historical_export_json_bytes(export: &HistoricalAnalyticsExport) -> usize {
+    let mut est = 512usize;
+    for row in &export.series {
+        est = est
+            .saturating_add(580)
+            .saturating_add(row.position_id.as_ref().map_or(4, |p| p.as_str().len()))
+            .saturating_add(row.protocol.as_ref().map_or(4, String::len))
+            .saturating_add(row.onchain_mark_base_raw.as_ref().map_or(4, String::len))
+            .saturating_add(row.swap_realizable_base_raw.as_ref().map_or(4, String::len))
+            .saturating_add(row.external_cashflow_base_raw.len())
+            .saturating_add(row.principal_base_raw.len())
+            .saturating_add(row.native_yield_base_raw.len())
+            .saturating_add(row.swap_fees_base_raw.len())
+            .saturating_add(row.incentives_base_raw.len())
+            .saturating_add(row.protocol_fees_base_raw.len())
+            .saturating_add(row.gas_fees_base_raw.len())
+            .saturating_add(row.realized_pnl_base_raw.len())
+            .saturating_add(row.unrealized_pnl_base_raw.len());
+    }
+    est.saturating_add(est / 8).saturating_add(256)
+}
+
+/// Serializes a domain [`HistoricalAnalyticsExport`] directly into a single pre-sized [`Bytes`]
+/// buffer without materializing intermediate [`HistoricalAnalyticsExportDto`] strings.
+///
+/// # Errors
+///
+/// Returns `serde_json::Error` if JSON serialization fails.
+pub fn serialize_historical_export_to_bytes(
+    export: &HistoricalAnalyticsExport,
+) -> Result<Bytes, serde_json::Error> {
+    let capacity = estimate_historical_export_json_bytes(export);
+    let mut buf = Vec::with_capacity(capacity);
+    let view = HistoricalAnalyticsExportRef::new(export);
+    serde_json::to_writer(&mut buf, &view)?;
+    Ok(Bytes::from(buf))
+}
+
+/// Serializes a [`ProtocolCatalogResponse`] into a single pre-sized [`Bytes`] buffer without
+/// buffer reallocations.
+///
+/// # Errors
+///
+/// Returns `serde_json::Error` if JSON serialization fails.
+pub fn serialize_protocol_catalog_to_bytes(
+    catalog: &ProtocolCatalogResponse,
+) -> Result<Bytes, serde_json::Error> {
+    let mut est = 512usize
+        .saturating_add(catalog.protocols.len().saturating_mul(24))
+        .saturating_add(catalog.depends_on_dag.len().saturating_mul(110));
+    for m in &catalog.modules {
+        est = est
+            .saturating_add(256)
+            .saturating_add(m.id.len())
+            .saturating_add(m.path.len())
+            .saturating_add(m.sha256.len())
+            .saturating_add(m.import_snippet.len())
+            .saturating_add(m.depends_on.len().saturating_mul(48))
+            .saturating_add(m.protocols.len().saturating_mul(20));
+    }
+    for c in &catalog.contract_bindings {
+        est = est
+            .saturating_add(260)
+            .saturating_add(c.id.len())
+            .saturating_add(c.protocol.len())
+            .saturating_add(c.abi_path.len())
+            .saturating_add(c.codehash.len());
+    }
+    let capacity = est.saturating_add(est / 8).saturating_add(512);
+    let mut buf = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut buf, catalog)?;
+    Ok(Bytes::from(buf))
+}
+
+#[cfg(test)]
+mod borrowed_serializer_tests {
+    use alloy_primitives::{Address, B256, address};
+    use hpm_domain::{
+        AssetId, BlockRef, Chain, CostBasisMethod, DualValuation, FrictionBreakdown,
+        HistoricalAnalyticsExport, HistoricalCheckpointRow, HistoricalPerformanceSummary,
+        InefficiencyStatus, PortfolioSnapshot, PositionId, PositionNode, SCHEMA_VERSION,
+        SignedBaseAmountDto, ValuationCompleteness, ValuationOutcome, YieldBreakdownItem,
+        YieldComponentKind,
+    };
+
+    use super::{
+        ClaimGraphSummaryDto, HistoricalAnalyticsExportDto, PortfolioSnapshotDto,
+        serialize_historical_export_to_bytes, serialize_portfolio_snapshot_to_bytes,
+    };
+
+    fn sample_inner_child(base_currency: AssetId) -> Result<PositionNode, hpm_domain::DomainError> {
+        let signed = |raw: &str, disp: &str| SignedBaseAmountDto {
+            denom: base_currency,
+            raw_signed: String::from(raw),
+            display: String::from(disp),
+        };
+        Ok(PositionNode {
+            position_id: PositionId::new("child_inner_0")?,
+            label: String::from("Inner Look-Through Layer"),
+            chain: Chain::Base,
+            protocol: String::from("aave_v3"),
+            layer_depth: 1,
+            layer_kind: String::from("lst_lrt"),
+            is_look_through_only: true,
+            receipt_asset: AssetId::native(Chain::Base),
+            receipt_quantity_raw: String::from("1000000000000000000"),
+            base_currency,
+            principal_base: signed("3000000000", "3000.00"),
+            accrued_yield_base: signed("120000000", "120.00"),
+            incentives_base: signed("0", "0.00"),
+            fees_base: signed("-5000000", "-5.00"),
+            realized_pnl_base: signed("0", "0.00"),
+            unrealized_pnl_base: signed("115000000", "115.00"),
+            yield_breakdown: Vec::new(),
+            dual_valuation: DualValuation {
+                base_currency,
+                mark_outcome: ValuationOutcome::Valued,
+                unwind_outcome: ValuationOutcome::Valued,
+                onchain_mark_base: Some(String::from("3115000000")),
+                swap_realizable_base: Some(String::from("3100000000")),
+                joint_realizable_base: None,
+                inefficiency_gap_base: Some(String::from("15000000")),
+                inefficiency_gap_bps: Some(48),
+                friction_breakdown: FrictionBreakdown {
+                    slippage_base: String::from("10000000"),
+                    protocol_exit_fees_base: String::from("4000000"),
+                    gas_cost_base: String::from("1000000"),
+                    unexplained_leak_base: String::from("0"),
+                },
+                status: InefficiencyStatus::Nominal,
+                completeness: ValuationCompleteness::Complete,
+            },
+            health_factor_bps: None,
+            risk_flags: Vec::new(),
+            children: Vec::new(),
+        })
+    }
+
+    fn sample_position(
+        i: usize,
+        base_currency: AssetId,
+        weth_base: AssetId,
+    ) -> Result<PositionNode, hpm_domain::DomainError> {
+        let signed = |raw: &str, disp: &str| SignedBaseAmountDto {
+            denom: base_currency,
+            raw_signed: String::from(raw),
+            display: String::from(disp),
+        };
+        let mut addr_bytes = [0u8; 20];
+        addr_bytes[0] = 0x33;
+        addr_bytes[19] = u8::try_from(i % 251).unwrap_or(0);
+        let children = if i == 0 {
+            vec![sample_inner_child(base_currency)?]
+        } else {
+            Vec::new()
+        };
+        Ok(PositionNode {
+            position_id: PositionId::new(format!("pos_{i}"))?,
+            label: format!("Position #{i} \"quoted\" \\path"),
+            chain: if i.is_multiple_of(2) {
+                Chain::Base
+            } else {
+                Chain::EthereumMainnet
+            },
+            protocol: String::from("aerodrome_v2"),
+            layer_depth: 0,
+            layer_kind: String::from("clmm_vault_wrapper"),
+            is_look_through_only: false,
+            receipt_asset: AssetId::erc20(Chain::Base, Address::from(addr_bytes)),
+            receipt_quantity_raw: String::from("5000000000000000000"),
+            base_currency,
+            principal_base: signed("9500000000", "9500.00"),
+            accrued_yield_base: signed("420000000", "420.00"),
+            incentives_base: signed("125000000", "125.00"),
+            fees_base: signed("-45000000", "-45.00"),
+            realized_pnl_base: signed("150000000", "150.00"),
+            unrealized_pnl_base: signed("350000000", "350.00"),
+            yield_breakdown: vec![
+                YieldBreakdownItem {
+                    kind: YieldComponentKind::Principal,
+                    source_asset: Some(weth_base),
+                    amount_base: signed("9500000000", "9500.00"),
+                },
+                YieldBreakdownItem {
+                    kind: YieldComponentKind::GasFeesPaid,
+                    source_asset: None,
+                    amount_base: signed("-45000000", "-45.00"),
+                },
+            ],
+            dual_valuation: DualValuation {
+                base_currency,
+                mark_outcome: ValuationOutcome::Valued,
+                unwind_outcome: ValuationOutcome::Locked,
+                onchain_mark_base: Some(String::from("10000000000")),
+                swap_realizable_base: None,
+                joint_realizable_base: None,
+                inefficiency_gap_base: None,
+                inefficiency_gap_bps: None,
+                friction_breakdown: FrictionBreakdown {
+                    slippage_base: String::from("25000000"),
+                    protocol_exit_fees_base: String::from("15000000"),
+                    gas_cost_base: String::from("5000000"),
+                    unexplained_leak_base: String::from("0"),
+                },
+                status: InefficiencyStatus::Incomplete,
+                completeness: ValuationCompleteness::Partial,
+            },
+            health_factor_bps: Some(18_500),
+            risk_flags: vec![String::from("lockup_active")],
+            children,
+        })
+    }
+
+    fn sample_portfolio_snapshot(
+        count: usize,
+    ) -> Result<PortfolioSnapshot, hpm_domain::DomainError> {
+        let base_currency = AssetId::erc20(
+            Chain::Base,
+            address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+        );
+        let weth_base = AssetId::erc20(
+            Chain::Base,
+            address!("0x4200000000000000000000000000000000000006"),
+        );
+        let signed = |raw: &str, disp: &str| SignedBaseAmountDto {
+            denom: base_currency,
+            raw_signed: String::from(raw),
+            display: String::from(disp),
+        };
+        let mut positions = Vec::with_capacity(count);
+        for i in 0..count {
+            positions.push(sample_position(i, base_currency, weth_base)?);
+        }
+        Ok(PortfolioSnapshot {
+            schema_version: String::from(SCHEMA_VERSION),
+            owner: address!("0x1111111111111111111111111111111111111111"),
+            base_currency,
+            block_refs: vec![BlockRef {
+                chain: Chain::Base,
+                number: 25_000_000,
+                hash: B256::repeat_byte(0xab),
+                parent_hash: B256::repeat_byte(0xaa),
+                state_root: B256::repeat_byte(0xac),
+                timestamp: 1_795_876_200,
+            }],
+            observed_unix_ms: 1_795_876_200_000,
+            total_dual_valuation: DualValuation {
+                base_currency,
+                mark_outcome: ValuationOutcome::Valued,
+                unwind_outcome: ValuationOutcome::Valued,
+                onchain_mark_base: Some(String::from("100000000000")),
+                swap_realizable_base: Some(String::from("99500000000")),
+                joint_realizable_base: Some(String::from("99400000000")),
+                inefficiency_gap_base: Some(String::from("500000000")),
+                inefficiency_gap_bps: Some(50),
+                friction_breakdown: FrictionBreakdown {
+                    slippage_base: String::from("300000000"),
+                    protocol_exit_fees_base: String::from("150000000"),
+                    gas_cost_base: String::from("50000000"),
+                    unexplained_leak_base: String::from("0"),
+                },
+                status: InefficiencyStatus::Nominal,
+                completeness: ValuationCompleteness::Complete,
+            },
+            total_principal_base: signed("95000000000", "95000.00"),
+            total_accrued_yield_base: signed("4200000000", "4200.00"),
+            total_incentives_base: signed("1250000000", "1250.00"),
+            total_fees_base: signed("-450000000", "-450.00"),
+            total_realized_pnl_base: signed("1500000000", "1500.00"),
+            total_unrealized_pnl_base: signed("3500000000", "3500.00"),
+            positions,
+            completeness: ValuationCompleteness::Complete,
+        })
+    }
+
+    #[test]
+    fn portfolio_snapshot_ref_matches_dto_byte_for_byte_with_and_without_claim_graph()
+    -> Result<(), String> {
+        let snap = sample_portfolio_snapshot(8).map_err(|e| format!("{e}"))?;
+        let expected_no_cg = serde_json::to_vec(&PortfolioSnapshotDto::from_domain(&snap, None))
+            .map_err(|e| format!("{e}"))?;
+        let actual_no_cg =
+            serialize_portfolio_snapshot_to_bytes(&snap, None).map_err(|e| format!("{e}"))?;
+        if actual_no_cg.as_ref() != expected_no_cg.as_slice() {
+            return Err(String::from(
+                "PortfolioSnapshotRef (without claim_graph) differed from PortfolioSnapshotDto",
+            ));
+        }
+
+        let cg = ClaimGraphSummaryDto {
+            base_currency: format!("{}", snap.base_currency),
+            held_root_count: 8,
+            excluded_look_through_count: 1,
+            gross_mark_base: String::from("100000000000"),
+            gross_realizable_base: String::from("99500000000"),
+            total_liabilities_base: String::from("5000000000"),
+            net_mark_base: String::from("95000000000"),
+            net_realizable_base: String::from("94500000000"),
+            capacity_haircut_base: String::from("100000000"),
+        };
+        let expected_with_cg =
+            serde_json::to_vec(&PortfolioSnapshotDto::from_domain(&snap, Some(cg.clone())))
+                .map_err(|e| format!("{e}"))?;
+        let actual_with_cg =
+            serialize_portfolio_snapshot_to_bytes(&snap, Some(&cg)).map_err(|e| format!("{e}"))?;
+        if actual_with_cg.as_ref() != expected_with_cg.as_slice() {
+            return Err(String::from(
+                "PortfolioSnapshotRef (with claim_graph) differed from PortfolioSnapshotDto",
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn historical_export_ref_matches_dto_byte_for_byte() -> Result<(), String> {
+        let base_currency = AssetId::erc20(
+            Chain::Base,
+            address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+        );
+        let export = HistoricalAnalyticsExport {
+            schema_version: String::from(SCHEMA_VERSION),
+            address: address!("0x1111111111111111111111111111111111111111"),
+            base_currency,
+            cost_basis_method: CostBasisMethod::WeightedAverage,
+            from_unix_secs: 1_760_000_000,
+            to_unix_secs: 1_760_086_400,
+            summary: HistoricalPerformanceSummary {
+                start_nav_base_raw: Some(String::from("50000000000")),
+                end_nav_base_raw: Some(String::from("51200000000")),
+                net_external_cashflow_base_raw: String::from("0"),
+                total_pnl_base_raw: Some(String::from("1200000000")),
+                cumulative_twr_bps: Some(240),
+                cumulative_mwr_bps: Some(238),
+                max_drawdown_bps: 15,
+            },
+            series: vec![
+                HistoricalCheckpointRow {
+                    timestamp_unix_secs: 1_760_000_000,
+                    chain: Chain::Base,
+                    block_number: 20_000_000,
+                    block_hash: B256::repeat_byte(0x42),
+                    position_id: None,
+                    protocol: None,
+                    layer_depth: None,
+                    onchain_mark_base_raw: Some(String::from("50000000000")),
+                    swap_realizable_base_raw: Some(String::from("49950000000")),
+                    inefficiency_gap_bps: Some(10),
+                    external_cashflow_base_raw: String::from("0"),
+                    principal_base_raw: String::from("50000000000"),
+                    native_yield_base_raw: String::from("0"),
+                    swap_fees_base_raw: String::from("0"),
+                    incentives_base_raw: String::from("0"),
+                    protocol_fees_base_raw: String::from("0"),
+                    gas_fees_base_raw: String::from("0"),
+                    realized_pnl_base_raw: String::from("0"),
+                    unrealized_pnl_base_raw: String::from("0"),
+                    cumulative_twr_bps: Some(0),
+                    cumulative_mwr_bps: Some(0),
+                    completeness: ValuationCompleteness::Complete,
+                },
+                HistoricalCheckpointRow {
+                    timestamp_unix_secs: 1_760_086_400,
+                    chain: Chain::EthereumMainnet,
+                    block_number: 20_007_200,
+                    block_hash: B256::repeat_byte(0x43),
+                    position_id: Some(PositionId::new("pos_eth_0").map_err(|e| format!("{e}"))?),
+                    protocol: Some(String::from("aave_v3")),
+                    layer_depth: Some(0),
+                    onchain_mark_base_raw: None,
+                    swap_realizable_base_raw: None,
+                    inefficiency_gap_bps: None,
+                    external_cashflow_base_raw: String::from("-1000000000"),
+                    principal_base_raw: String::from("49000000000"),
+                    native_yield_base_raw: String::from("1200000000"),
+                    swap_fees_base_raw: String::from("0"),
+                    incentives_base_raw: String::from("0"),
+                    protocol_fees_base_raw: String::from("-5000000"),
+                    gas_fees_base_raw: String::from("-2000000"),
+                    realized_pnl_base_raw: String::from("50000000"),
+                    unrealized_pnl_base_raw: String::from("1143000000"),
+                    cumulative_twr_bps: Some(240),
+                    cumulative_mwr_bps: Some(238),
+                    completeness: ValuationCompleteness::Partial,
+                },
+            ],
+        };
+
+        let expected = serde_json::to_vec(&HistoricalAnalyticsExportDto::from_domain(&export))
+            .map_err(|e| format!("{e}"))?;
+        let actual = serialize_historical_export_to_bytes(&export).map_err(|e| format!("{e}"))?;
+        if actual.as_ref() != expected.as_slice() {
+            return Err(String::from(
+                "HistoricalAnalyticsExportRef differed from HistoricalAnalyticsExportDto",
+            ));
+        }
+        Ok(())
     }
 }

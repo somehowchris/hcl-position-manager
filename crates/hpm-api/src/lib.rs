@@ -30,6 +30,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderName, HeaderValue, Method, header};
 use axum::routing::{get, post};
 use axum::{Router, middleware};
+use tower_http::compression::{CompressionLayer, CompressionLevel};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 pub use config::{
@@ -48,8 +49,9 @@ pub use events::{
 pub use metrics::{ApiMetrics, PROMETHEUS_CONTENT_TYPE, SimGuardOutcome};
 pub use openapi::{ApiDoc, build_openapi, build_openapi_json};
 pub use state::{
-    ApiInitError, ApiState, CachedExecution, CachedPlan, LatestReviewRecord,
-    build_protocol_catalog, default_base_usdc, empty_portfolio_snapshot,
+    ApiInitError, ApiState, CachedExecution, CachedPlan, EncodedJsonResponse, LatestReviewRecord,
+    build_conditional_json_response, build_protocol_catalog, default_base_usdc,
+    empty_portfolio_snapshot, if_none_match_matches,
 };
 pub use telemetry::{
     AuthenticatedSession, CompletedHttpSpan, OtlpSpanExporter, REQUEST_ID_HEADER, SESSION_HEADER,
@@ -115,13 +117,22 @@ pub fn build_router(state: ApiState) -> Router {
             get(handlers::portfolio::get_saga_by_id),
         );
 
-    let unary_routes =
-        protected_routes
-            .merge(public_unary_routes)
-            .route_layer(middleware::from_fn_with_state(
-                state.share(),
-                telemetry::unary_timeout_middleware,
-            ));
+    // Apply HTTP `br`/`gzip` compression strictly to unary routes (NEVER to SSE `/v1/events` or
+    // WebSocket `/v1/ws`) using dynamic-API quality 4 (high ratio without archival quality-11 CPU
+    // stalls). `CompressionLayer` automatically adds `Vary: accept-encoding` and skips empty
+    // `304 Not Modified` / `< 32 B` bodies.
+    let compression = CompressionLayer::new()
+        .br(true)
+        .gzip(true)
+        .quality(CompressionLevel::Precise(4));
+
+    let unary_routes = protected_routes
+        .merge(public_unary_routes)
+        .route_layer(middleware::from_fn_with_state(
+            state.share(),
+            telemetry::unary_timeout_middleware,
+        ))
+        .route_layer(compression);
 
     // Long-lived SSE & WebSocket streaming routes are exempt from the short unary timeout,
     // while strictly enforcing `X-HPM-Session` authentication (`New Major 1`) so strategy
@@ -158,12 +169,18 @@ fn build_cors_layer(config: &ApiConfig) -> CorsLayer {
             header::CONTENT_TYPE,
             header::ACCEPT,
             header::AUTHORIZATION,
+            header::IF_NONE_MATCH,
             HeaderName::from_static("x-hpm-session"),
             HeaderName::from_static("last-event-id"),
             TRACEPARENT_HEADER,
             REQUEST_ID_HEADER,
         ])
-        .expose_headers([TRACEPARENT_HEADER, TRACE_ID_HEADER, REQUEST_ID_HEADER])
+        .expose_headers([
+            header::ETAG,
+            TRACEPARENT_HEADER,
+            TRACE_ID_HEADER,
+            REQUEST_ID_HEADER,
+        ])
 }
 
 /// Binds `state.config().bind_addr` and serves `hpm-api` until `shutdown` resolves.
