@@ -27,8 +27,7 @@ use hpm_hcl::intel::{
 };
 use hpm_hcl::{
     AstArena, BlockKind, CompileMode, CompileOptions, CompiledFile, CompiledProgram,
-    CompiledStrategy, ExprKind, ModuleResolutionPolicy, blake3_hash_bytes, blake3_hash_str_map,
-    compile_any_parsed, parse_source,
+    CompiledStrategy, ExprKind, ModuleResolutionPolicy, compile_any_parsed, parse_source,
 };
 use hpm_registry::ContractRegistry;
 use serde::{Deserialize, Serialize};
@@ -125,10 +124,114 @@ pub struct HclAnalyzeResponse {
     pub active_node_id: Option<String>,
 }
 
+/// Compact cursor-only delta emitted by `analyze_incremental` / `active_node_at_cursor` when
+/// document text, logical path, and input bindings are unchanged (`~75 B` across WASM boundary).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HclAnalyzeDeltaResponse {
+    /// `true` when `DOC_CACHE` matched `client_doc_version` and only `active_node_id` changed;
+    /// `false` when the caller must request a full analysis.
+    pub unchanged: bool,
+    /// Echoed monotonic editor revision from the request.
+    pub version: u64,
+    /// Monotonic document-content version assigned on full compilation (`0` when uncached).
+    pub doc_version: u32,
+    /// Graph node ID enclosing `cursor_utf16`, if any.
+    pub active_node_id: Option<String>,
+}
+
+/// Magic header for the zero-escape length-prefixed UTF-8 catalog bundle emitted by
+/// `scripts/build-wasm.sh` (`hpm-catalog.gz.bin`).
+const FRAMED_CATALOG_MAGIC: &str = "HPMCAT1\n";
+
+/// Maximum number of ABI or module records accepted in a framed catalog payload.
+const MAX_CATALOG_RECORDS: usize = 4_096;
+
+/// Parses a zero-escape `HPMCAT1` framed UTF-8 catalog payload into `(manifest_json, abis, modules)`.
+fn parse_framed_catalog_bundle(raw: &str) -> Result<CatalogBundle, String> {
+    let mut rest = raw
+        .strip_prefix(FRAMED_CATALOG_MAGIC)
+        .ok_or_else(|| String::from("missing HPMCAT1 catalog header"))?;
+    let mut manifest_json: Option<String> = None;
+    let mut abis: BTreeMap<String, String> = BTreeMap::new();
+    let mut modules: BTreeMap<String, String> = BTreeMap::new();
+    let mut records: usize = 0;
+
+    while !rest.is_empty() {
+        records = records.saturating_add(1);
+        if records > MAX_CATALOG_RECORDS {
+            return Err(String::from("catalog bundle exceeds record limit"));
+        }
+        let (header, after_header) = rest
+            .split_once('\n')
+            .ok_or_else(|| String::from("truncated catalog record header"))?;
+
+        if let Some(len_str) = header.strip_prefix("M ") {
+            if manifest_json.is_some() {
+                return Err(String::from("duplicate manifest record in catalog bundle"));
+            }
+            let len: usize = len_str
+                .parse()
+                .map_err(|_| String::from("invalid manifest byte length in catalog bundle"))?;
+            let payload = after_header
+                .get(..len)
+                .ok_or_else(|| String::from("truncated manifest payload in catalog bundle"))?;
+            let after_payload = after_header
+                .get(len..)
+                .and_then(|s| s.strip_prefix('\n'))
+                .ok_or_else(|| String::from("missing manifest delimiter in catalog bundle"))?;
+            manifest_json = Some(String::from(payload));
+            rest = after_payload;
+        } else if let Some(lens) = header
+            .strip_prefix("A ")
+            .or_else(|| header.strip_prefix("P "))
+        {
+            let is_abi = header.starts_with("A ");
+            let (k_len_str, v_len_str) = lens
+                .split_once(' ')
+                .ok_or_else(|| String::from("malformed catalog entry header"))?;
+            let k_len: usize = k_len_str
+                .parse()
+                .map_err(|_| String::from("invalid catalog key length"))?;
+            let v_len: usize = v_len_str
+                .parse()
+                .map_err(|_| String::from("invalid catalog value length"))?;
+            let total_len = k_len
+                .checked_add(v_len)
+                .ok_or_else(|| String::from("catalog entry length overflow"))?;
+            let key = after_header
+                .get(..k_len)
+                .ok_or_else(|| String::from("truncated catalog key payload"))?;
+            let val = after_header
+                .get(k_len..total_len)
+                .ok_or_else(|| String::from("truncated catalog value payload"))?;
+            let after_payload = after_header
+                .get(total_len..)
+                .and_then(|s| s.strip_prefix('\n'))
+                .ok_or_else(|| String::from("missing catalog entry delimiter"))?;
+            if is_abi {
+                abis.insert(String::from(key), String::from(val));
+            } else {
+                modules.insert(String::from(key), String::from(val));
+            }
+            rest = after_payload;
+        } else {
+            return Err(format!("unknown catalog record tag: {header}"));
+        }
+    }
+
+    let manifest_json =
+        manifest_json.ok_or_else(|| String::from("missing manifest record in catalog bundle"))?;
+    Ok(CatalogBundle {
+        manifest_json,
+        abis,
+        modules,
+    })
+}
+
 /// Verified in-memory contract registry, shared raw module map, and pre-parsed template index.
 #[derive(Debug)]
 pub struct LoadedCatalog {
-    /// SHA-256 verified contract & ABI registry.
+    /// SHA-256 verified contract & ABI registry (lazily verifies & parses ABIs on demand).
     pub registry: ContractRegistry,
     /// Shared raw HCL text per canonical relative module path (`protocols/.../*.hcl`), passed to
     /// `CompileOptions::shared_virtual_modules` via `O(1)` `Arc::clone`.
@@ -138,15 +241,25 @@ pub struct LoadedCatalog {
 }
 
 impl LoadedCatalog {
-    /// Parses and cryptographically verifies a [`CatalogBundle`] JSON payload completely in memory.
+    /// Parses and initializes a [`CatalogBundle`] from either a zero-escape `HPMCAT1` framed UTF-8
+    /// payload or a standard JSON-encoded [`CatalogBundle`].
+    ///
+    /// Manifest integrity (verified blocks, EIP-55 addresses, runtime codehashes, proxy/beacon
+    /// pins, CREATE2 recipes, duplicate checks, safe ABI paths, and ABI presence) is validated
+    /// eagerly; individual ABI SHA-256 verification and `JsonAbi` parsing run lazily on first
+    /// access via [`ContractRegistry::from_in_memory_lazy`].
     ///
     /// # Errors
     ///
-    /// Returns an error string if JSON decoding or SHA-256 / ABI verification fails.
-    pub fn from_bundle_json(catalog_json: &str) -> Result<Self, String> {
-        let bundle: CatalogBundle = serde_json::from_str(catalog_json)
-            .map_err(|err| format!("invalid catalog bundle JSON: {err}"))?;
-        let registry = ContractRegistry::from_in_memory(&bundle.manifest_json, &bundle.abis)
+    /// Returns an error string if decoding or manifest / ABI verification fails.
+    pub fn from_bundle_json(catalog_payload: &str) -> Result<Self, String> {
+        let bundle = if catalog_payload.starts_with(FRAMED_CATALOG_MAGIC) {
+            parse_framed_catalog_bundle(catalog_payload)?
+        } else {
+            serde_json::from_str::<CatalogBundle>(catalog_payload)
+                .map_err(|err| format!("invalid catalog bundle JSON: {err}"))?
+        };
+        let registry = ContractRegistry::from_in_memory_lazy(&bundle.manifest_json, bundle.abis)
             .map_err(|err| format!("contract registry verification failed: {err}"))?;
         let index = ProtocolCatalogIndex::build(&bundle.modules);
         Ok(Self {
@@ -172,13 +285,14 @@ impl LoadedCatalog {
 /// Hard cap on HCL source byte length accepted by the browser WASM analyzer (2 MiB).
 const MAX_WASM_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Single-slot parsed document cache shared across `analyze`, `complete`, `hover`, and
-/// `definition` calls on the same editor buffer (zero clones on cursor queries).
+/// Single-slot parsed document cache shared across `analyze`, `analyze_incremental`,
+/// `active_node_at_cursor`, `complete`, `hover`, and `definition` calls on the same editor buffer
+/// (zero clones on cursor queries, exact byte-for-byte source & binding match).
 #[derive(Debug)]
 pub(crate) struct CachedDoc {
-    source_hash: [u8; 32],
-    source_len: usize,
-    input_bindings_hash: [u8; 32],
+    doc_version: u32,
+    source: String,
+    input_bindings: BTreeMap<String, String>,
     path: Option<String>,
     has_syntax_errors: bool,
     arena: AstArena,
@@ -188,20 +302,23 @@ pub(crate) struct CachedDoc {
 }
 
 impl CachedDoc {
-    pub(crate) fn matches_source(&self, source_hash: [u8; 32], source_len: usize) -> bool {
-        self.source_hash == source_hash && self.source_len == source_len
+    pub(crate) const fn doc_version(&self) -> u32 {
+        self.doc_version
+    }
+
+    pub(crate) fn matches_source(&self, source: &str) -> bool {
+        self.source.as_str() == source
     }
 
     pub(crate) fn matches_analyze_key(
         &self,
-        source_hash: [u8; 32],
-        source_len: usize,
-        input_bindings_hash: [u8; 32],
+        source: &str,
+        input_bindings: &BTreeMap<String, String>,
         path: Option<&str>,
     ) -> bool {
-        self.matches_source(source_hash, source_len)
-            && self.input_bindings_hash == input_bindings_hash
+        self.source.as_str() == source
             && self.path.as_deref() == path
+            && self.input_bindings == *input_bindings
     }
 
     /// Updates cursor-only fields (`version`, `active_node_id`) on the cached response in place
@@ -218,8 +335,37 @@ impl CachedDoc {
         Some(resp)
     }
 
-    /// Moves a newly computed [`HclAnalyzeResponse`] into the cache slot (zero clones).
-    pub(crate) fn store_response(&mut self, resp: HclAnalyzeResponse) {
+    /// Updates cursor-only fields in place and returns a compact `~75 B`
+    /// [`HclAnalyzeDeltaResponse`] without serializing the cached graph or diagnostics.
+    pub(crate) fn refresh_cursor_delta(
+        &mut self,
+        version: u64,
+        cursor_utf16: Option<usize>,
+    ) -> Option<HclAnalyzeDeltaResponse> {
+        let doc_version = self.doc_version;
+        let resp = self.refresh_response_for_cursor(version, cursor_utf16)?;
+        Some(HclAnalyzeDeltaResponse {
+            unchanged: true,
+            version: resp.version,
+            doc_version,
+            active_node_id: resp.active_node_id.as_deref().map(String::from),
+        })
+    }
+
+    /// Moves a newly computed [`HclAnalyzeResponse`] and its exact request key into the cache slot
+    /// with zero clones.
+    pub(crate) fn store_response_with_key(
+        &mut self,
+        doc_version: u32,
+        source: String,
+        path: Option<String>,
+        input_bindings: BTreeMap<String, String>,
+        resp: HclAnalyzeResponse,
+    ) {
+        self.doc_version = doc_version;
+        self.source = source;
+        self.path = path;
+        self.input_bindings = input_bindings;
         self.last_response = Some(resp);
     }
 }
@@ -333,10 +479,10 @@ pub(crate) fn analyze_hcl_internal(
     let cached = match retain {
         RetainCache::Skip => None,
         RetainCache::Populate => Some(CachedDoc {
-            source_hash: blake3_hash_bytes(req.source.as_bytes()),
-            source_len: req.source.len(),
-            input_bindings_hash: blake3_hash_str_map(&req.input_bindings),
-            path: req.path.as_deref().map(String::from),
+            doc_version: 0,
+            source: String::new(),
+            input_bindings: BTreeMap::new(),
+            path: None,
             has_syntax_errors,
             arena: root_arena,
             line_index,
@@ -394,32 +540,31 @@ pub(crate) fn complete_hcl_with_cache(
     }
     let cat_index = catalog.map(|c| &c.index);
     let registry = catalog.map(|c| &c.registry);
-    if let Some(doc) = cache {
-        let source_hash = blake3_hash_bytes(req.source.as_bytes());
-        if doc.matches_source(source_hash, req.source.len()) {
-            let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
-            if !doc.has_syntax_errors {
-                let syms = doc
-                    .syms
-                    .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
-                return complete_at_cursor_with_arena(
-                    req.source.as_str(),
-                    req.cursor_utf16,
-                    &mapper,
-                    &doc.arena,
-                    syms,
-                    cat_index,
-                    registry,
-                );
-            }
-            return complete_at_cursor_with_mapper(
+    if let Some(doc) = cache
+        && doc.matches_source(req.source.as_str())
+    {
+        let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
+        if !doc.has_syntax_errors {
+            let syms = doc
+                .syms
+                .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
+            return complete_at_cursor_with_arena(
                 req.source.as_str(),
                 req.cursor_utf16,
                 &mapper,
+                &doc.arena,
+                syms,
                 cat_index,
                 registry,
             );
         }
+        return complete_at_cursor_with_mapper(
+            req.source.as_str(),
+            req.cursor_utf16,
+            &mapper,
+            cat_index,
+            registry,
+        );
     }
     complete_at_cursor(req.source.as_str(), req.cursor_utf16, cat_index, registry)
 }
@@ -449,32 +594,31 @@ pub(crate) fn hover_hcl_with_cache(
     }
     let cat_index = catalog.map(|c| &c.index);
     let registry = catalog.map(|c| &c.registry);
-    if let Some(doc) = cache {
-        let source_hash = blake3_hash_bytes(req.source.as_bytes());
-        if doc.matches_source(source_hash, req.source.len()) {
-            let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
-            if !doc.has_syntax_errors {
-                let syms = doc
-                    .syms
-                    .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
-                return hover_at_cursor_with_arena(
-                    req.source.as_str(),
-                    req.cursor_utf16,
-                    &mapper,
-                    &doc.arena,
-                    syms,
-                    cat_index,
-                    registry,
-                );
-            }
-            return hover_at_cursor_with_mapper(
+    if let Some(doc) = cache
+        && doc.matches_source(req.source.as_str())
+    {
+        let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
+        if !doc.has_syntax_errors {
+            let syms = doc
+                .syms
+                .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
+            return hover_at_cursor_with_arena(
                 req.source.as_str(),
                 req.cursor_utf16,
                 &mapper,
+                &doc.arena,
+                syms,
                 cat_index,
                 registry,
             );
         }
+        return hover_at_cursor_with_mapper(
+            req.source.as_str(),
+            req.cursor_utf16,
+            &mapper,
+            cat_index,
+            registry,
+        );
     }
     hover_at_cursor(req.source.as_str(), req.cursor_utf16, cat_index, registry)
 }
@@ -505,29 +649,28 @@ pub(crate) fn definition_hcl_with_cache(
         return HclDefinitionResponse { definition: None };
     }
     let cat_index = catalog.map(|c| &c.index);
-    if let Some(doc) = cache {
-        let source_hash = blake3_hash_bytes(req.source.as_bytes());
-        if doc.matches_source(source_hash, req.source.len()) {
-            let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
-            if !doc.has_syntax_errors {
-                let syms = doc
-                    .syms
-                    .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
-                return definition_at_cursor_with_symbols(
-                    req.source.as_str(),
-                    req.cursor_utf16,
-                    &mapper,
-                    syms,
-                    cat_index,
-                );
-            }
-            return definition_at_cursor_with_mapper(
+    if let Some(doc) = cache
+        && doc.matches_source(req.source.as_str())
+    {
+        let mapper = Utf16Mapper::from_index(req.source.as_str(), &doc.line_index);
+        if !doc.has_syntax_errors {
+            let syms = doc
+                .syms
+                .get_or_insert_with(|| DocumentSymbols::from_arena(&doc.arena));
+            return definition_at_cursor_with_symbols(
                 req.source.as_str(),
                 req.cursor_utf16,
                 &mapper,
+                syms,
                 cat_index,
             );
         }
+        return definition_at_cursor_with_mapper(
+            req.source.as_str(),
+            req.cursor_utf16,
+            &mapper,
+            cat_index,
+        );
     }
     definition_at_cursor(req.source.as_str(), req.cursor_utf16, cat_index)
 }
@@ -1956,6 +2099,9 @@ swap "swap_on_base" {
         };
         let (resp, mut cached) = analyze_hcl_internal(Some(&cat), &req, RetainCache::Populate);
         assert!(resp.ok, "cached analyze must succeed");
+        if let Some(doc) = cached.as_mut() {
+            doc.store_response_with_key(1, req.source, req.path, req.input_bindings, resp);
+        }
 
         let cursor_req_wei = HclCursorRequest {
             source: starter.clone(),
@@ -2016,5 +2162,194 @@ swap "swap_on_base" {
                 .map(|n| n.id.as_str())
                 .collect::<Vec<_>>()
         );
+    }
+
+    fn build_framed_catalog_payload(
+        manifest_json: &str,
+        abis: &BTreeMap<String, String>,
+        modules: &BTreeMap<String, String>,
+    ) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::from("HPMCAT1\n");
+        let _ = writeln!(out, "M {}", manifest_json.len());
+        out.push_str(manifest_json);
+        out.push('\n');
+        for (k, v) in abis {
+            let _ = writeln!(out, "A {} {}", k.len(), v.len());
+            out.push_str(k);
+            out.push_str(v);
+            out.push('\n');
+        }
+        for (k, v) in modules {
+            let _ = writeln!(out, "P {} {}", k.len(), v.len());
+            out.push_str(k);
+            out.push_str(v);
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive parity test across eager vs lazy catalog, all desired-state examples, every-line cursors, and contract hover/completion"
+    )]
+    fn lazy_framed_catalog_matches_eager_json_catalog_across_all_examples_and_every_line_cursor() {
+        let root = workspace_root();
+        let contracts_dir = root.join("contracts");
+        let manifest_json = fs::read_to_string(contracts_dir.join("manifest.json")).unwrap();
+        let manifest = ManifestFile::from_json_str(&manifest_json).unwrap();
+
+        let mut abis = BTreeMap::new();
+        for s in &manifest.standards {
+            abis.insert(
+                s.abi_path.clone(),
+                fs::read_to_string(contracts_dir.join(&s.abi_path)).unwrap(),
+            );
+        }
+        for c in &manifest.contracts {
+            abis.entry(c.abi_path.clone())
+                .or_insert_with(|| fs::read_to_string(contracts_dir.join(&c.abi_path)).unwrap());
+        }
+        let mut modules = BTreeMap::new();
+        collect_hcl_modules(&root.join("protocols"), &root, &mut modules);
+
+        // 1. Compare eager ContractRegistry::from_in_memory vs lazy HPMCAT1 LoadedCatalog!
+        let eager_registry = ContractRegistry::from_in_memory(&manifest_json, &abis).unwrap();
+        let eager_index = ProtocolCatalogIndex::build(&modules);
+        let eager_cat = LoadedCatalog {
+            registry: eager_registry,
+            modules: Arc::new(modules.clone()),
+            index: eager_index,
+        };
+
+        let framed_payload = build_framed_catalog_payload(&manifest_json, &abis, &modules);
+        let lazy_framed = LoadedCatalog::from_bundle_json(&framed_payload)
+            .expect("HPMCAT1 framed catalog loads cleanly");
+        assert_eq!(lazy_framed.init_summary(), eager_cat.init_summary());
+
+        let json_payload = serde_json::to_string(&json!({
+            "manifest_json": manifest_json,
+            "abis": abis,
+            "modules": modules,
+        }))
+        .unwrap();
+        let lazy_json = LoadedCatalog::from_bundle_json(&json_payload)
+            .expect("legacy JSON catalog loads cleanly");
+        assert_eq!(lazy_json.init_summary(), eager_cat.init_summary());
+
+        // 2. Verify 100% identical analyze/complete/hover/definition across all desired-state examples!
+        let examples_dir = root.join("examples/desired-state");
+        let mut example_paths: Vec<PathBuf> = fs::read_dir(&examples_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("hcl"))
+            .collect();
+        example_paths.sort();
+        assert!(
+            example_paths.len() >= 4,
+            "expected all desired-state examples"
+        );
+
+        for example_path in &example_paths {
+            let source = fs::read_to_string(example_path).unwrap();
+            let file_name = example_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("example.hcl");
+            let req = HclAnalyzeRequest {
+                version: 1,
+                path: Some(file_name.to_owned()),
+                source: source.clone(),
+                cursor_utf16: Some(source.len() / 2),
+                input_bindings: BTreeMap::new(),
+            };
+            let eager_resp = analyze_hcl(Some(&eager_cat), &req);
+            let lazy_resp = analyze_hcl(Some(&lazy_framed), &req);
+            assert_eq!(
+                lazy_resp, eager_resp,
+                "lazy framed catalog analyze must match eager catalog on {file_name}"
+            );
+        }
+
+        // 3. Verify cursor-at-every-line parity (analyze + hover + complete + definition) on starter HCL.
+        let starter = build_starter_hcl_verbatim(&lazy_framed);
+        let mapper = Utf16Mapper::new(&starter);
+        let mut byte_offset = 0usize;
+        for line in starter.split_inclusive('\n') {
+            let mid_byte = byte_offset + line.len() / 2;
+            let cursor_utf16 = mapper.byte_to_utf16(mid_byte);
+            let req = HclAnalyzeRequest {
+                version: 10,
+                path: Some("strategy.hcl".to_owned()),
+                source: starter.clone(),
+                cursor_utf16: Some(cursor_utf16),
+                input_bindings: BTreeMap::new(),
+            };
+            let eager_a = analyze_hcl(Some(&eager_cat), &req);
+            let lazy_a = analyze_hcl(Some(&lazy_framed), &req);
+            assert_eq!(lazy_a, eager_a, "analyze mismatch at cursor {cursor_utf16}");
+
+            let cur_req = HclCursorRequest {
+                source: starter.clone(),
+                cursor_utf16,
+                path: Some("strategy.hcl".to_owned()),
+            };
+            assert_eq!(
+                hover_hcl(Some(&lazy_framed), &cur_req),
+                hover_hcl(Some(&eager_cat), &cur_req),
+                "hover mismatch at cursor {cursor_utf16}"
+            );
+            assert_eq!(
+                complete_hcl(Some(&lazy_framed), &cur_req),
+                complete_hcl(Some(&eager_cat), &cur_req),
+                "complete mismatch at cursor {cursor_utf16}"
+            );
+            assert_eq!(
+                definition_hcl(Some(&lazy_framed), &cur_req),
+                definition_hcl(Some(&eager_cat), &cur_req),
+                "definition mismatch at cursor {cursor_utf16}"
+            );
+            byte_offset += line.len();
+        }
+
+        // 4. Verify contract hover & method completion parity on a registry contract ID.
+        let contract_hcl = "contract \"weth\" {\n  chain = \"base\"\n  registry_ref = \"weth_base\"\n}\naction \"x\" {\n  call = weth::dep\n}\n";
+        let ref_cursor = contract_hcl.find("weth_base").unwrap() + 3;
+        let method_cursor = contract_hcl.find("weth::dep").unwrap() + "weth::dep".len();
+        let ref_req = HclCursorRequest {
+            source: contract_hcl.to_owned(),
+            cursor_utf16: ref_cursor,
+            path: None,
+        };
+        let method_req = HclCursorRequest {
+            source: contract_hcl.to_owned(),
+            cursor_utf16: method_cursor,
+            path: None,
+        };
+        let lazy_hover = hover_hcl(Some(&lazy_framed), &ref_req);
+        let eager_hover = hover_hcl(Some(&eager_cat), &ref_req);
+        assert_eq!(lazy_hover, eager_hover);
+        assert!(
+            lazy_hover
+                .hover
+                .as_ref()
+                .is_some_and(|h| h.facts.iter().any(|f| f.value.contains("functions")))
+        );
+        assert_eq!(
+            complete_hcl(Some(&lazy_framed), &method_req),
+            complete_hcl(Some(&eager_cat), &method_req)
+        );
+
+        // 5. Verify malformed HPMCAT1 frames fail closed cleanly.
+        assert!(LoadedCatalog::from_bundle_json("HPMCAT1\nM 999999\nabc\n").is_err());
+        assert!(LoadedCatalog::from_bundle_json("HPMCAT1\nX 1 1\nab\n").is_err());
+        assert!(LoadedCatalog::from_bundle_json("HPMCAT1\n").is_err());
+
+        // 6. All lazily held ABIs pass full cryptographic SHA-256 verification.
+        lazy_framed
+            .registry
+            .verify_all_abis()
+            .expect("all workspace ABIs pass SHA-256 verification");
     }
 }
