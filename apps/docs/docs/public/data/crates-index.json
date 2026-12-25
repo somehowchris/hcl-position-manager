@@ -595,7 +595,7 @@
       ],
       "name": "hpm-exex-indexer",
       "public_api_counts": {
-        "consts": 63,
+        "consts": 64,
         "enums": 12,
         "functions": 52,
         "structs": 66,
