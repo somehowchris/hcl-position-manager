@@ -112,6 +112,11 @@ const SCHEMA_KEY_META_SCHEMA_VERSION: &str = "meta_schema_version";
 /// B-tree index tables; legacy v1 stores lacking this marker backfill atomically once on open).
 const CURRENT_META_SCHEMA_VERSION: u32 = 2;
 
+/// First `PoolSnapshot::FORMAT_VERSION` whose `ArchivedPoolSeedPayload` layout is compatible with
+/// the v5+ discovery seed schema; stores persisted with a version strictly below this purge
+/// incompatible legacy discovery seeds, venue metadata, and factory watermarks without decoding.
+const FIRST_V5_DISCOVERY_FORMAT_VERSION: u32 = 5;
+
 /// Secondary B-tree index `(chain_id, timestamp, block_number) -> ()` for O(log N)
 /// `cached_timestamp_bracket` lookups without scanning `block_header_cache`.
 const BLOCK_HEADER_BY_TS_INDEX: TableDefinition<'static, (u64, u64, u64), ()> =
@@ -4507,7 +4512,7 @@ impl IndexerStore {
                 self.reset_chain_state_for_rehydrate(chain)?;
                 continue;
             }
-            if persisted_format_version == Some(4) {
+            if persisted_format_version.is_some_and(|v| v < FIRST_V5_DISCOVERY_FORMAT_VERSION) {
                 self.purge_v4_discovery_seeds(chain)?;
             }
             let journal_tip = self.journal.latest_block(chain)?;
@@ -4816,14 +4821,14 @@ fn init_and_backfill_meta_db(meta_db: &Database) -> Result<(), IndexerError> {
             .open_table(FACTORY_INDEX_CURSOR_BY_BLOCK_INDEX)
             .map_err(factory_cursor_error)?;
 
-        let fwm_table = write_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
+        let mut fwm_table = write_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("init factory watermarks: {e}")))
         })?;
         let mut fwm_rev_idx = write_txn
             .open_table(FACTORY_WATERMARK_BY_BLOCK_INDEX)
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("init fwm rev idx: {e}"))))?;
 
-        let pool_table = write_txn
+        let mut pool_table = write_txn
             .open_table(DISCOVERED_POOL_SEEDS_TABLE)
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("init discovered pools: {e}"))))?;
         let mut pool_rev_idx = write_txn
@@ -4845,7 +4850,7 @@ fn init_and_backfill_meta_db(meta_db: &Database) -> Result<(), IndexerError> {
             .map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("init verified codehashes: {e}")))
             })?;
-        let _ = write_txn
+        let mut venue_table = write_txn
             .open_table(DISCOVERED_VENUE_META_TABLE)
             .map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("init discovered venue meta: {e}")))
@@ -4853,6 +4858,28 @@ fn init_and_backfill_meta_db(meta_db: &Database) -> Result<(), IndexerError> {
         let mut schema_table = write_txn
             .open_table(STORE_SCHEMA_META_TABLE)
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("init store schema meta: {e}"))))?;
+
+        // Check persisted snapshot format version BEFORE decoding `discovered_pool_seeds`: pre-v5
+        // stores (including v4) may contain incompatible `ArchivedPoolSeedPayload` enum layouts
+        // and fabricated singleton venues that `purge_v4_discovery_seeds()` deletes without
+        // decoding. Purging them here first avoids an archive decode error during index backfill.
+        let persisted_format_version = schema_table
+            .get(SCHEMA_KEY_SNAPSHOT_FORMAT_VERSION)
+            .map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("read snapshot format version: {e}")))
+            })?
+            .map(|g| g.value());
+        if persisted_format_version.is_some_and(|v| v < FIRST_V5_DISCOVERY_FORMAT_VERSION) {
+            pool_table.retain(|_, _| false).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("purge pre-v5 discovered pools: {e}")))
+            })?;
+            venue_table.retain(|_, _| false).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("purge pre-v5 venue meta: {e}")))
+            })?;
+            fwm_table.retain(|_, _| false).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("purge pre-v5 factory watermarks: {e}")))
+            })?;
+        }
 
         let mut scratch = AlignedVec::<16>::new();
 
@@ -6578,6 +6605,182 @@ mod cursor_tests {
                 .len()
                 .unwrap(),
             0
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "regression test verifying pre-v5 incompatible v4 seed bytes purge cleanly before index backfill"
+    )]
+    fn legacy_v4_store_with_incompatible_seed_bytes_purges_before_index_backfill() {
+        use redb::{ReadableDatabase as _, ReadableTableMetadata as _};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let chain = Chain::Base;
+        let cid = chain.chain_id().0;
+        let owner = Address::repeat_byte(0x81);
+        let factory = Address::repeat_byte(0x82);
+        let venue_pool = Address::repeat_byte(0x83);
+
+        let mk_hdr = |b: u64| SnapshotHeader {
+            chain,
+            block_number: b,
+            block_hash: B256::repeat_byte(u8::try_from(b % 250).unwrap_or(1)),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_700_000_000 + b * 12,
+            base_fee_per_gas: 100,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+
+        // 1. Initialize store and populate non-seed history data alongside discovery tables.
+        {
+            let store = IndexerStore::open(dir.path()).unwrap();
+            for b in 1u64..=10 {
+                let h = mk_hdr(b);
+                store.cache_block_header(&h).unwrap();
+                store
+                    .cache_ts_resolution(chain, h.timestamp + 3, &h)
+                    .unwrap();
+                store
+                    .put_raw_historical_checkpoint(chain, owner, b, &[u8::try_from(b).unwrap_or(0)])
+                    .unwrap();
+            }
+            store.set_factory_watermark(chain, factory, 10).unwrap();
+        }
+
+        // 2. Rewrite `history_cache.redb` to look like a legacy v4 store (pre-v5
+        //    `snapshot_format_version = 4`, no `meta_schema_version`, no v2 index tables)
+        //    containing raw incompatible/corrupt v4-format seed & venue bytes that MUST NOT be
+        //    decoded during index backfill.
+        {
+            let db = redb::Database::open(dir.path().join("history_cache.redb")).unwrap();
+            let wtxn = db.begin_write().unwrap();
+            let _ = wtxn.delete_table(super::BLOCK_HEADER_BY_TS_INDEX).unwrap();
+            let _ = wtxn
+                .delete_table(super::TS_RESOLUTION_BY_BLOCK_INDEX)
+                .unwrap();
+            let _ = wtxn
+                .delete_table(super::HISTORICAL_CHECKPOINT_BY_BLOCK_INDEX)
+                .unwrap();
+            let _ = wtxn
+                .delete_table(super::LOG_WATERMARK_BY_BLOCK_INDEX)
+                .unwrap();
+            let _ = wtxn
+                .delete_table(super::FACTORY_WATERMARK_BY_BLOCK_INDEX)
+                .unwrap();
+            let _ = wtxn
+                .delete_table(super::FACTORY_INDEX_CURSOR_BY_BLOCK_INDEX)
+                .unwrap();
+            let _ = wtxn
+                .delete_table(super::FACTORY_REGISTRY_PARENT_BY_BLOCK_INDEX)
+                .unwrap();
+            let _ = wtxn
+                .delete_table(super::DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX)
+                .unwrap();
+            let _ = wtxn
+                .delete_table(super::DISCOVERED_TOKENS_BY_BLOCK_INDEX)
+                .unwrap();
+            {
+                let mut pools = wtxn.open_table(super::DISCOVERED_POOL_SEEDS_TABLE).unwrap();
+                let _ = pools
+                    .insert(
+                        (cid, [0x44u8; 32]),
+                        b"legacy-v4-incompatible-seed-bytes".as_slice(),
+                    )
+                    .unwrap();
+                let mut venues = wtxn.open_table(super::DISCOVERED_VENUE_META_TABLE).unwrap();
+                let _ = venues
+                    .insert(
+                        (cid, venue_pool.into_array()),
+                        b"legacy-v4-fabricated-venue-bytes".as_slice(),
+                    )
+                    .unwrap();
+                let mut schema = wtxn.open_table(super::STORE_SCHEMA_META_TABLE).unwrap();
+                let _ = schema
+                    .remove(super::SCHEMA_KEY_META_SCHEMA_VERSION)
+                    .unwrap();
+                let _ = schema
+                    .insert(super::SCHEMA_KEY_SNAPSHOT_FORMAT_VERSION, 4u32)
+                    .unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+
+        // 3. Opening must succeed cleanly without an archive decode error, purge the v4
+        //    discovery seeds/venues/watermarks, upgrade format version, and backfill all other
+        //    secondary & reverse indexes properly.
+        let store = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.persisted_snapshot_format_version().unwrap(),
+            Some(hpm_pool_state::PoolSnapshot::FORMAT_VERSION)
+        );
+        assert_eq!(store.load_discovered_pools(chain).unwrap().len(), 0);
+        assert_eq!(store.load_discovered_venue_meta(chain).unwrap().len(), 0);
+        assert_eq!(store.get_factory_watermark(chain, factory).unwrap(), None);
+
+        // Surviving header/timestamp/checkpoint tables must be properly indexed.
+        let bracket = store
+            .cached_timestamp_bracket(chain, 1_700_000_000 + 5 * 12 + 4, 1, 10)
+            .unwrap();
+        assert_eq!(bracket.lower.unwrap().block_number, 5);
+        assert_eq!(bracket.upper.unwrap().block_number, 6);
+
+        // Reorg invalidation must use the backfilled reverse indexes cleanly.
+        store
+            .invalidate_history_caches_from_block(chain, 8)
+            .unwrap();
+        assert!(store.get_cached_block_header(chain, 8).unwrap().is_none());
+        assert!(store.get_cached_block_header(chain, 7).unwrap().is_some());
+        assert!(
+            store
+                .get_cached_ts_resolution(chain, 1_700_000_000 + 7 * 12 + 3)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_raw_historical_checkpoint(chain, owner, 8)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_raw_historical_checkpoint(chain, owner, 7)
+                .unwrap()
+                .is_some()
+        );
+
+        let rtxn = store.meta_db.begin_read().unwrap();
+        assert_eq!(
+            rtxn.open_table(super::DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX)
+                .unwrap()
+                .len()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            rtxn.open_table(super::FACTORY_WATERMARK_BY_BLOCK_INDEX)
+                .unwrap()
+                .len()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            rtxn.open_table(super::BLOCK_HEADER_BY_TS_INDEX)
+                .unwrap()
+                .len()
+                .unwrap(),
+            7
+        );
+        assert_eq!(
+            rtxn.open_table(super::HISTORICAL_CHECKPOINT_BY_BLOCK_INDEX)
+                .unwrap()
+                .len()
+                .unwrap(),
+            7
         );
     }
 }
