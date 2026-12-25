@@ -32,7 +32,7 @@ use hpm_bridge::BoundarySubmissionClaim;
 use hpm_bridge::{
     ApprovePostAsyncRequest, ArrivalCheckOutcome, ArrivalScanWindow, ArrivalVerificationRequest,
     ArrivalVerifier, BoundaryProofEnvelope, CrossChainSagaStore, ReservationCasOutcome,
-    ReservationGrant, SagaRecord, SagaState,
+    ReservationGrant, SagaBatchWriteOp, SagaRecord, SagaState, VerifiedArrival,
     validate_arrival_request_against_saga as bridge_validate_arrival_request_against_saga,
 };
 #[cfg(feature = "execution")]
@@ -1440,11 +1440,11 @@ impl HpmRuntime {
                                 .collect()
                         })
                     };
-                    for claim in boundary_claims {
-                        if !newly_persisted_claim_ids.contains(&claim.claim_id()) {
-                            let _ = saga_store.release_submission_claim(claim);
-                        }
-                    }
+                    let to_release: Vec<BoundarySubmissionClaim> = boundary_claims
+                        .into_iter()
+                        .filter(|claim| !newly_persisted_claim_ids.contains(&claim.claim_id()))
+                        .collect();
+                    let _ = saga_store.release_submission_claims_batch(to_release);
                 }
                 Err(RuntimeError::Exec(err))
             }
@@ -1529,16 +1529,21 @@ impl HpmRuntime {
             });
         }
 
-        let active_sagas = saga_store.list_active_sagas()?;
-        let mut batch_reqs = Vec::with_capacity(bundle.required_boundaries.len());
-        for &boundary_id in &bundle.required_boundaries {
-            let saga = find_unique_approved_saga(&active_sagas, boundary_id)?;
+        // O(B * log N) indexed boundary lookup via SAGA_BY_BOUNDARY_TABLE inside ONE read txn
+        // (eliminates O(N) full list_active_sagas() scan + deserialization on Wave 1+ broadcast).
+        let approved_sagas = saga_store
+            .load_unique_approved_sagas_for_boundaries(&bundle.required_boundaries)
+            .map_err(|err| match err {
+                hpm_bridge::BridgeError::ApprovalInvalid { detail, .. } => {
+                    RuntimeError::ApprovalRejected { detail }
+                }
+                other => RuntimeError::Bridge(other),
+            })?;
+
+        let mut batch_reqs = Vec::with_capacity(approved_sagas.len());
+        for (&boundary_id, saga) in bundle.required_boundaries.iter().zip(approved_sagas.iter()) {
             let attestation = sim_output
-                .certify_wave_spend_for_recipient(
-                    bundle,
-                    saga.expected_dst_asset,
-                    saga.recipient,
-                )
+                .certify_wave_spend_for_recipient(bundle, saga.expected_dst_asset, saga.recipient)
                 .map_err(|_| RuntimeError::ApprovalRejected {
                     detail: Cow::Borrowed(
                         "R3-B2/FC-07: SimulationOutput failed sealed CertifiedWaveSpendAttestation verification",
@@ -1546,6 +1551,7 @@ impl HpmRuntime {
                 })?;
             batch_reqs.push((boundary_id, attestation));
         }
+
         Ok(saga_store.acquire_submission_claims_batch(&batch_reqs, live_now)?)
     }
 
@@ -1637,9 +1643,14 @@ impl HpmRuntime {
             });
         }
 
-        let outcome = verifier
-            .verify_arrival(&req.arrival_request, &req.scan_window)
-            .await?;
+        let mut outcomes = verifier
+            .verify_arrivals(&[(req.arrival_request, req.scan_window)])
+            .await;
+        let outcome = outcomes.pop().ok_or_else(|| {
+            RuntimeError::Bridge(hpm_bridge::BridgeError::Storage(
+                "verify_arrivals returned empty outcome vector for single request".to_owned(),
+            ))
+        })??;
 
         match outcome {
             ArrivalCheckOutcome::Pending => {
@@ -1727,6 +1738,453 @@ impl HpmRuntime {
                 }
             }
         }
+    }
+
+    /// Drives a batch of cross-chain sagas concurrently via [`ArrivalVerifier::verify_arrivals`]
+    /// and persists all resulting saga transitions + global `receipt_res` CAS reservations in
+    /// **ONE** `Durability::Immediate` `redb` commit via
+    /// [`CrossChainSagaStore::execute_batch_isolated_immediate`].
+    ///
+    /// Preserves 1:1 fail-closed parity with [`Self::advance_cross_chain_saga`] and isolates
+    /// per-saga RPC or state-machine errors cleanly in exact input order (`outputs[i]` corresponds
+    /// to `requests[i]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::MissingComponent`] if `erpc` or `saga_store` is unconfigured, or
+    /// [`RuntimeError::Bridge`] if opening/committing the shared `redb` transaction fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "staged batched saga orchestrator sharing one read snapshot, one verify_arrivals pass, and one Durability::Immediate commit"
+    )]
+    pub async fn advance_cross_chain_sagas(
+        &self,
+        requests: Vec<AdvanceSagaRequest<'_>>,
+    ) -> Result<Vec<Result<SagaAdvanceOutcome, RuntimeError>>, RuntimeError> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let erpc = self
+            .erpc
+            .as_deref()
+            .ok_or(RuntimeError::MissingComponent("erpc"))?;
+        let saga_store = self
+            .saga_store
+            .as_deref()
+            .ok_or(RuntimeError::MissingComponent("saga_store"))?;
+
+        let total = requests.len();
+        let saga_ids: Vec<B256> = requests.iter().map(|r| r.saga_id).collect();
+        let loaded_sagas = saga_store.load_sagas_batch(&saga_ids)?;
+
+        let mut results: Vec<Option<Result<SagaAdvanceOutcome, RuntimeError>>> =
+            (0..total).map(|_| None).collect();
+        let mut req_meta: Vec<(B256, ArrivalVerificationRequest, ArrivalScanWindow, u64)> =
+            Vec::with_capacity(total);
+        let mut resims: Vec<Option<PostAsyncResimAndApproval<'_>>> = Vec::with_capacity(total);
+        let mut live_sagas: Vec<Option<SagaRecord>> = (0..total).map(|_| None).collect();
+        let mut obs_check_indices: Vec<usize> = Vec::new();
+        let mut obs_checks: Vec<(Chain, B256, u64)> = Vec::new();
+        let mut verify_indices: Vec<usize> = Vec::new();
+
+        for (idx, (req, maybe_saga)) in requests.into_iter().zip(loaded_sagas).enumerate() {
+            let AdvanceSagaRequest {
+                saga_id,
+                arrival_request,
+                scan_window,
+                now_unix_secs,
+                post_async_resim,
+            } = req;
+            req_meta.push((saga_id, arrival_request, scan_window, now_unix_secs));
+
+            let Some(saga) = maybe_saga else {
+                resims.push(None);
+                if let Some(slot) = results.get_mut(idx) {
+                    *slot = Some(Err(RuntimeError::Bridge(
+                        hpm_bridge::BridgeError::SagaNotFound(saga_id),
+                    )));
+                }
+                continue;
+            };
+
+            if saga.state == SagaState::CreditReserved
+                || saga.state == SagaState::RecoverableCustodyHold
+            {
+                let step = self.complete_post_async_resim_step(saga_store, saga, post_async_resim);
+                resims.push(None);
+                if let Some(slot) = results.get_mut(idx) {
+                    *slot = Some(step);
+                }
+                continue;
+            }
+
+            if saga.state.is_terminal_or_custody_safe()
+                || saga.state == SagaState::PostAsyncApproved
+            {
+                resims.push(None);
+                if let Some(slot) = results.get_mut(idx) {
+                    *slot = Some(Ok(SagaAdvanceOutcome::UnchangedTerminal { saga }));
+                }
+                continue;
+            }
+
+            if let Err(err) = bridge_validate_arrival_request_against_saga(&arrival_request, &saga)
+            {
+                resims.push(None);
+                if let Some(slot) = results.get_mut(idx) {
+                    *slot = Some(Err(RuntimeError::Bridge(err)));
+                }
+                continue;
+            }
+
+            resims.push(post_async_resim);
+            if saga.state == SagaState::DestFillObserved
+                && let (Some(obs_hash), Some(obs_num)) =
+                    (saga.observed_dst_block_hash, saga.observed_dst_block_number)
+            {
+                obs_check_indices.push(idx);
+                obs_checks.push((saga.dst_chain, obs_hash, obs_num));
+            } else {
+                verify_indices.push(idx);
+            }
+            if let Some(slot) = live_sagas.get_mut(idx) {
+                *slot = Some(saga);
+            }
+        }
+
+        let verifier = ArrivalVerifier::new(erpc);
+
+        let mut staged: Vec<StagedSagaAction> = Vec::new();
+
+        // Check previously observed unfinalized blocks concurrently.
+        if !obs_checks.is_empty() {
+            let canon_outcomes = verifier.are_observed_blocks_canonical(&obs_checks).await;
+            for ((idx, &(_, obs_hash, _)), canon_res) in obs_check_indices
+                .into_iter()
+                .zip(obs_checks.iter())
+                .zip(canon_outcomes)
+            {
+                match canon_res {
+                    Ok(true) => verify_indices.push(idx),
+                    Ok(false) => {
+                        if let Some(&(saga_id, _, _, now_unix_secs)) = req_meta.get(idx) {
+                            staged.push(StagedSagaAction::DestReorged {
+                                req_idx: idx,
+                                saga_id,
+                                evicted_block_hash: obs_hash,
+                                now_unix_secs,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(slot) = results.get_mut(idx) {
+                            *slot = Some(Err(RuntimeError::Bridge(err)));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Batched RPC arrival verification across all remaining live sagas.
+        if !verify_indices.is_empty() {
+            let verify_inputs: Vec<(ArrivalVerificationRequest, ArrivalScanWindow)> =
+                verify_indices
+                    .iter()
+                    .filter_map(|&idx| req_meta.get(idx).map(|&(_, req, win, _)| (req, win)))
+                    .collect();
+            let arrival_outcomes = verifier.verify_arrivals(&verify_inputs).await;
+
+            for (idx, arrival_res) in verify_indices.into_iter().zip(arrival_outcomes) {
+                let Some(&(saga_id, _, _, now_unix_secs)) = req_meta.get(idx) else {
+                    continue;
+                };
+                match arrival_res {
+                    Err(err) => {
+                        if let Some(slot) = results.get_mut(idx) {
+                            *slot = Some(Err(RuntimeError::Bridge(err)));
+                        }
+                    }
+                    Ok(ArrivalCheckOutcome::Pending) => {
+                        let Some(saga) = live_sagas.get_mut(idx).and_then(Option::take) else {
+                            continue;
+                        };
+                        let deadline_elapsed =
+                            matches!(
+                                saga.state,
+                                SagaState::SourceConfirmed | SagaState::DestReorged
+                            ) && if saga.protocol.supports_automatic_source_refund() {
+                                now_unix_secs >= saga.fill_deadline_unix_secs
+                            } else {
+                                now_unix_secs >= saga.sla_timeout_unix_secs
+                            };
+                        if deadline_elapsed {
+                            staged.push(StagedSagaAction::HandleTimeout {
+                                req_idx: idx,
+                                saga_id,
+                                now_unix_secs,
+                            });
+                        } else if let Some(slot) = results.get_mut(idx) {
+                            *slot = Some(Ok(SagaAdvanceOutcome::Pending { saga }));
+                        }
+                    }
+                    Ok(ArrivalCheckOutcome::ObservedUnfinalized(arrival)) => {
+                        let dst_block_hash = arrival.dst_block_hash();
+                        let dst_block_number = arrival.dst_block_number();
+                        let already_same = live_sagas
+                            .get(idx)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|saga| {
+                                saga.state == SagaState::DestFillObserved
+                                    && saga.observed_dst_block_hash == Some(dst_block_hash)
+                            });
+                        if already_same {
+                            if let Some(saga) = live_sagas.get_mut(idx).and_then(Option::take)
+                                && let Some(slot) = results.get_mut(idx)
+                            {
+                                *slot = Some(Ok(SagaAdvanceOutcome::ObservedUnfinalized {
+                                    saga,
+                                    dst_block_hash,
+                                    dst_block_number,
+                                }));
+                            }
+                        } else {
+                            staged.push(StagedSagaAction::ObservedUnfinalized {
+                                req_idx: idx,
+                                saga_id,
+                                arrival,
+                                now_unix_secs,
+                            });
+                        }
+                    }
+                    Ok(ArrivalCheckOutcome::Reorged { evicted_block_hash }) => {
+                        let needs_record = live_sagas
+                            .get(idx)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|saga| {
+                                saga.state == SagaState::DestFillObserved
+                                    && saga.observed_dst_block_hash == Some(evicted_block_hash)
+                            });
+                        if needs_record {
+                            staged.push(StagedSagaAction::DestReorged {
+                                req_idx: idx,
+                                saga_id,
+                                evicted_block_hash,
+                                now_unix_secs,
+                            });
+                        } else if let Some(saga) = live_sagas.get_mut(idx).and_then(Option::take)
+                            && let Some(slot) = results.get_mut(idx)
+                        {
+                            *slot = Some(Ok(SagaAdvanceOutcome::DestReorged {
+                                saga,
+                                evicted_block_hash,
+                            }));
+                        }
+                    }
+                    Ok(ArrivalCheckOutcome::NeedsManualRelay { reason, .. }) => {
+                        staged.push(StagedSagaAction::NeedsManualRelay {
+                            req_idx: idx,
+                            saga_id,
+                            reason,
+                            now_unix_secs,
+                        });
+                    }
+                    Ok(ArrivalCheckOutcome::Finalized(arrival)) => {
+                        staged.push(StagedSagaAction::FinalizeCredit {
+                            req_idx: idx,
+                            saga_id,
+                            arrival,
+                            now_unix_secs,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Persist ALL staged saga transitions in ONE atomic Durability::Immediate commit!
+        if !staged.is_empty() {
+            let batch_ops: Vec<SagaBatchWriteOp<'_>> = staged
+                .iter()
+                .map(|action| match action {
+                    StagedSagaAction::DestReorged {
+                        saga_id,
+                        evicted_block_hash,
+                        now_unix_secs,
+                        ..
+                    } => SagaBatchWriteOp::RecordDestReorged {
+                        saga_id: *saga_id,
+                        evicted_dst_block_hash: *evicted_block_hash,
+                        now_unix_secs: *now_unix_secs,
+                    },
+                    StagedSagaAction::ObservedUnfinalized {
+                        saga_id,
+                        arrival,
+                        now_unix_secs,
+                        ..
+                    } => SagaBatchWriteOp::RecordDestFillObserved {
+                        saga_id: *saga_id,
+                        arrival,
+                        now_unix_secs: *now_unix_secs,
+                    },
+                    StagedSagaAction::NeedsManualRelay {
+                        saga_id,
+                        reason,
+                        now_unix_secs,
+                        ..
+                    } => SagaBatchWriteOp::RecordNeedsManualRelay {
+                        saga_id: *saga_id,
+                        reason: Cow::Borrowed(reason.as_ref()),
+                        now_unix_secs: *now_unix_secs,
+                    },
+                    StagedSagaAction::FinalizeCredit {
+                        saga_id,
+                        arrival,
+                        now_unix_secs,
+                        ..
+                    } => SagaBatchWriteOp::FinalizeAndReserveCredit {
+                        saga_id: *saga_id,
+                        arrival,
+                        now_unix_secs: *now_unix_secs,
+                    },
+                    StagedSagaAction::HandleTimeout {
+                        saga_id,
+                        now_unix_secs,
+                        ..
+                    } => SagaBatchWriteOp::HandleTimeout {
+                        saga_id: *saga_id,
+                        now_unix_secs: *now_unix_secs,
+                    },
+                })
+                .collect();
+
+            let batch_results = saga_store.execute_batch_isolated_immediate(&batch_ops)?;
+
+            for (action, op_res) in staged.into_iter().zip(batch_results) {
+                match (action, op_res) {
+                    (
+                        StagedSagaAction::DestReorged { req_idx, .. }
+                        | StagedSagaAction::ObservedUnfinalized { req_idx, .. }
+                        | StagedSagaAction::NeedsManualRelay { req_idx, .. }
+                        | StagedSagaAction::FinalizeCredit { req_idx, .. }
+                        | StagedSagaAction::HandleTimeout { req_idx, .. },
+                        Err(err),
+                    ) => {
+                        if let Some(slot) = results.get_mut(req_idx) {
+                            *slot = Some(Err(RuntimeError::Bridge(err)));
+                        }
+                    }
+                    (
+                        StagedSagaAction::DestReorged {
+                            req_idx,
+                            evicted_block_hash,
+                            ..
+                        },
+                        Ok(res),
+                    ) => {
+                        if let Some(slot) = results.get_mut(req_idx) {
+                            *slot = Some(Ok(SagaAdvanceOutcome::DestReorged {
+                                saga: res.saga,
+                                evicted_block_hash,
+                            }));
+                        }
+                    }
+                    (
+                        StagedSagaAction::ObservedUnfinalized {
+                            req_idx, arrival, ..
+                        },
+                        Ok(res),
+                    ) => {
+                        if let Some(slot) = results.get_mut(req_idx) {
+                            *slot = Some(Ok(SagaAdvanceOutcome::ObservedUnfinalized {
+                                saga: res.saga,
+                                dst_block_hash: arrival.dst_block_hash(),
+                                dst_block_number: arrival.dst_block_number(),
+                            }));
+                        }
+                    }
+                    (
+                        StagedSagaAction::NeedsManualRelay {
+                            req_idx, reason, ..
+                        },
+                        Ok(res),
+                    ) => {
+                        if let Some(slot) = results.get_mut(req_idx) {
+                            *slot = Some(Ok(SagaAdvanceOutcome::NeedsManualRelay {
+                                saga: res.saga,
+                                reason,
+                            }));
+                        }
+                    }
+                    (StagedSagaAction::HandleTimeout { req_idx, .. }, Ok(res)) => {
+                        let outcome = match res.saga.state {
+                            SagaState::NeedsManualRelay => SagaAdvanceOutcome::NeedsManualRelay {
+                                saga: res.saga,
+                                reason: Cow::Borrowed(
+                                    "bridge relayer stalled past sla_timeout; manual relay required",
+                                ),
+                            },
+                            SagaState::TimeoutReconcile => {
+                                SagaAdvanceOutcome::TimeoutReconcile { saga: res.saga }
+                            }
+                            _ => SagaAdvanceOutcome::Pending { saga: res.saga },
+                        };
+                        if let Some(slot) = results.get_mut(req_idx) {
+                            *slot = Some(Ok(outcome));
+                        }
+                    }
+                    (StagedSagaAction::FinalizeCredit { req_idx, .. }, Ok(res)) => {
+                        let Some(cas) = res.reservation else {
+                            if let Some(slot) = results.get_mut(req_idx) {
+                                *slot = Some(Err(RuntimeError::Bridge(
+                                    hpm_bridge::BridgeError::Storage(
+                                        "missing CAS outcome for FinalizeAndReserveCredit"
+                                            .to_owned(),
+                                    ),
+                                )));
+                            }
+                            continue;
+                        };
+                        let outcome = match cas {
+                            ReservationCasOutcome::SupersededBy { winner_saga_id } => {
+                                Ok(SagaAdvanceOutcome::DuplicateSuperseded {
+                                    saga: res.saga,
+                                    winner_saga_id,
+                                })
+                            }
+                            ReservationCasOutcome::Reserved(grant)
+                            | ReservationCasOutcome::AlreadyReservedBySelf(grant) => {
+                                let maybe_resim = resims.get_mut(req_idx).and_then(Option::take);
+                                if maybe_resim.is_some() {
+                                    self.complete_post_async_resim_step(
+                                        saga_store,
+                                        res.saga,
+                                        maybe_resim,
+                                    )
+                                } else {
+                                    Ok(SagaAdvanceOutcome::CreditReservedRequiresFreshResim {
+                                        saga: res.saga,
+                                        grant,
+                                    })
+                                }
+                            }
+                        };
+                        if let Some(slot) = results.get_mut(req_idx) {
+                            *slot = Some(outcome);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(results
+            .into_iter()
+            .map(|opt| {
+                opt.unwrap_or_else(|| {
+                    Err(RuntimeError::Bridge(hpm_bridge::BridgeError::Storage(
+                        "internal error: missing batch saga advancement outcome".to_owned(),
+                    )))
+                })
+            })
+            .collect())
     }
 
     /// Commits post-async destination settlement in [`CrossChainSagaStore`] strictly through
@@ -2081,29 +2539,36 @@ fn bind_single_simulation_to_plan(
     }
 }
 
-#[cfg(feature = "execution")]
-fn find_unique_approved_saga(
-    active_sagas: &[SagaRecord],
-    boundary_id: hpm_domain::BoundaryId,
-) -> Result<&SagaRecord, RuntimeError> {
-    let mut matched: Option<&SagaRecord> = None;
-    for saga in active_sagas {
-        if saga.boundary_id == boundary_id && saga.state == SagaState::PostAsyncApproved {
-            if matched.is_some() {
-                return Err(RuntimeError::ApprovalRejected {
-                    detail: Cow::Borrowed(
-                        "R2-B2/FC-07: multiple live PostAsyncApproved sagas found for required boundary",
-                    ),
-                });
-            }
-            matched = Some(saga);
-        }
-    }
-    matched.ok_or(RuntimeError::ApprovalRejected {
-        detail: Cow::Borrowed(
-            "R2-B2/FC-07: no live PostAsyncApproved saga in CrossChainSagaStore for required boundary",
-        ),
-    })
+enum StagedSagaAction {
+    DestReorged {
+        req_idx: usize,
+        saga_id: B256,
+        evicted_block_hash: B256,
+        now_unix_secs: u64,
+    },
+    ObservedUnfinalized {
+        req_idx: usize,
+        saga_id: B256,
+        arrival: VerifiedArrival,
+        now_unix_secs: u64,
+    },
+    NeedsManualRelay {
+        req_idx: usize,
+        saga_id: B256,
+        reason: Cow<'static, str>,
+        now_unix_secs: u64,
+    },
+    FinalizeCredit {
+        req_idx: usize,
+        saga_id: B256,
+        arrival: VerifiedArrival,
+        now_unix_secs: u64,
+    },
+    HandleTimeout {
+        req_idx: usize,
+        saga_id: B256,
+        now_unix_secs: u64,
+    },
 }
 
 fn build_reservation_grant_from_saga(saga: &SagaRecord) -> Result<ReservationGrant, RuntimeError> {
