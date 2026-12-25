@@ -1077,10 +1077,10 @@ impl ContractRegistry {
     /// malformed manifest syntax, invalid EIP-55 addresses, inconsistent deployment metadata,
     /// conflicting ABI pins, or duplicate entries.
     pub fn load_from_dir(contracts_dir: &Path) -> Result<Self, RegistryError> {
-        let (manifest, loaded_from) = load_manifest_from_dir(contracts_dir)?;
-        let source = match loaded_from {
-            LoadedManifestFormat::JsonFastPath => AbiSource::LazyDisk(Arc::from(contracts_dir)),
-            LoadedManifestFormat::TomlFallback => AbiSource::BufferedDisk(contracts_dir),
+        let (manifest, backing_mode) = load_manifest_from_dir(contracts_dir)?;
+        let source = match backing_mode {
+            DiskAbiBackingMode::LazyDisk => AbiSource::LazyDisk(Arc::from(contracts_dir)),
+            DiskAbiBackingMode::BufferedEphemeralTemp => AbiSource::BufferedDisk(contracts_dir),
         };
         Self::from_manifest_lazy(&manifest, &source)
     }
@@ -1699,14 +1699,32 @@ enum AbiSource<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LoadedManifestFormat {
-    JsonFastPath,
-    TomlFallback,
+enum DiskAbiBackingMode {
+    /// Defer all ABI disk reads, SHA-256 checks, JSON parsing, and selector indexing until first
+    /// access (used on both the `manifest.json` fast path and the `manifest.toml` fallback on
+    /// persistent directories or whenever `manifest.json` is present, such as fresh git checkouts).
+    LazyDisk,
+    /// Ephemeral `manifest.toml`-only directory under `std::env::temp_dir()`: buffer raw ABI bytes
+    /// so registries survive `TempDir` drops while still deferring SHA-256, JSON parse, and
+    /// selector indexing until first access.
+    BufferedEphemeralTemp,
+}
+
+fn is_ephemeral_temp_dir(path: &Path) -> bool {
+    let temp_root = std::env::temp_dir();
+    if path.starts_with(&temp_root) {
+        return true;
+    }
+    if let (Ok(canon_path), Ok(canon_temp)) = (fs::canonicalize(path), fs::canonicalize(&temp_root))
+    {
+        return canon_path.starts_with(canon_temp);
+    }
+    false
 }
 
 fn load_manifest_from_dir(
     contracts_dir: &Path,
-) -> Result<(ManifestFile, LoadedManifestFormat), RegistryError> {
+) -> Result<(ManifestFile, DiskAbiBackingMode), RegistryError> {
     let json_path = contracts_dir.join("manifest.json");
     let toml_path = contracts_dir.join("manifest.toml");
 
@@ -1742,6 +1760,9 @@ fn load_manifest_from_dir(
         }
     };
 
+    let has_manifest_json = json_meta
+        .as_ref()
+        .is_some_and(|jm| jm.file_type().is_file());
     let prefer_json = match (&json_meta, &toml_meta) {
         (Some(jm), None) => jm.file_type().is_file(),
         (Some(jm), Some(tm)) if jm.file_type().is_file() => match (jm.modified(), tm.modified()) {
@@ -1758,7 +1779,7 @@ fn load_manifest_from_dir(
         })?;
         return Ok((
             ManifestFile::from_json_str(&raw_json)?,
-            LoadedManifestFormat::JsonFastPath,
+            DiskAbiBackingMode::LazyDisk,
         ));
     }
 
@@ -1766,10 +1787,12 @@ fn load_manifest_from_dir(
         path: toml_path,
         source,
     })?;
-    Ok((
-        ManifestFile::from_toml_str(&raw_toml)?,
-        LoadedManifestFormat::TomlFallback,
-    ))
+    let backing_mode = if has_manifest_json || !is_ephemeral_temp_dir(contracts_dir) {
+        DiskAbiBackingMode::LazyDisk
+    } else {
+        DiskAbiBackingMode::BufferedEphemeralTemp
+    };
+    Ok((ManifestFile::from_toml_str(&raw_toml)?, backing_mode))
 }
 
 fn verify_contract_entry_lazy(
@@ -2716,6 +2739,186 @@ source_repo = "test/test"
                 .is_some()
         );
         ok_reg.verify_all().unwrap();
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end fresh-checkout TOML fallback test covering valid, missing, and tampered ABIs"
+    )]
+    fn toml_fallback_with_newer_mtime_preserves_lazy_disk_loading_and_rejects_tampered_abis() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let dir = contracts_dir();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("hpm_reg_fresh_checkout_{nonce}"));
+        let abis_dir = tmp.join("abis/standards");
+        fs::create_dir_all(&abis_dir).unwrap();
+
+        let erc20_raw = fs::read_to_string(dir.join("abis/standards/ERC20.json")).unwrap();
+        let erc20_sha = hex::encode(Sha256::digest(erc20_raw.as_bytes()));
+        fs::write(abis_dir.join("ERC20.json"), &erc20_raw).unwrap();
+        // Write a tampered ABI on disk whose bytes disagree with the manifest SHA-256.
+        fs::write(abis_dir.join("TamperedERC20.json"), format!("{erc20_raw} ")).unwrap();
+        // Intentionally DO NOT create `abis/standards/NeverAccessedMissing.json` on disk:
+        // if TOML fallback eagerly read ABIs, `load_from_dir` would fail immediately.
+
+        let addr_valid = address!("1000000000000000000000000000000000000001");
+        let addr_missing = address!("2000000000000000000000000000000000000002");
+        let addr_tampered = address!("3000000000000000000000000000000000000003");
+        let codehash = keccak256(RUNTIME);
+
+        let build_manifest_toml = |verified_block: u64| -> String {
+            format!(
+                r#"
+schema_version = "1.0.0"
+hash_algorithm = "sha256"
+codehash_algorithm = "keccak256"
+verification_policy = "rpc-only-codehash-plus-sourcify-abi"
+standards = []
+
+[verified_blocks]
+"8453" = {verified_block}
+
+[[contracts]]
+id = "valid_erc20_base"
+protocol = "hpm"
+version = "1"
+tier = 1
+archetype = "PostConditionGuard"
+chain_id = 8453
+chain_name = "base"
+address = "{addr_valid}"
+abi_path = "abis/standards/ERC20.json"
+abi_sha256 = "{erc20_sha}"
+abi_entries = 11
+abi_source = "first-party:test"
+codehash = "{codehash}"
+proxy_kind = "None"
+verified_at_block = {verified_block}
+verified_rpc = "https://mainnet.base.org"
+source_repo = "test/test"
+
+[[contracts]]
+id = "unaccessed_missing_base"
+protocol = "hpm"
+version = "1"
+tier = 1
+archetype = "PostConditionGuard"
+chain_id = 8453
+chain_name = "base"
+address = "{addr_missing}"
+abi_path = "abis/standards/NeverAccessedMissing.json"
+abi_sha256 = "{erc20_sha}"
+abi_entries = 11
+abi_source = "first-party:test"
+codehash = "{codehash}"
+proxy_kind = "None"
+verified_at_block = {verified_block}
+verified_rpc = "https://mainnet.base.org"
+source_repo = "test/test"
+
+[[contracts]]
+id = "tampered_abi_base"
+protocol = "hpm"
+version = "1"
+tier = 1
+archetype = "PostConditionGuard"
+chain_id = 8453
+chain_name = "base"
+address = "{addr_tampered}"
+abi_path = "abis/standards/TamperedERC20.json"
+abi_sha256 = "{erc20_sha}"
+abi_entries = 11
+abi_source = "first-party:test"
+codehash = "{codehash}"
+proxy_kind = "None"
+verified_at_block = {verified_block}
+verified_rpc = "https://mainnet.base.org"
+source_repo = "test/test"
+"#,
+                addr_valid = addr_valid.to_checksum(None),
+                addr_missing = addr_missing.to_checksum(None),
+                addr_tampered = addr_tampered.to_checksum(None),
+            )
+        };
+
+        // Write stale manifest.json (older verified_block & older mtime) and newer manifest.toml
+        // simulating a fresh git checkout where manifest.toml is written after manifest.json.
+        let stale_json_manifest =
+            ManifestFile::from_toml_str(&build_manifest_toml(64_000_000)).unwrap();
+        let json_path = tmp.join("manifest.json");
+        fs::write(
+            &json_path,
+            serde_json::to_string(&stale_json_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let toml_path = tmp.join("manifest.toml");
+        fs::write(&toml_path, build_manifest_toml(64_184_800)).unwrap();
+
+        let now = SystemTime::now();
+        let older = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+        let newer = now + Duration::from_secs(60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&json_path)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&toml_path)
+            .unwrap()
+            .set_modified(newer)
+            .unwrap();
+
+        // 1. Load MUST succeed using newer manifest.toml WITHOUT reading unaccessed ABIs from disk!
+        let reg = ContractRegistry::load_from_dir(&tmp).unwrap();
+        assert_eq!(
+            reg.verified_blocks().get(&ChainId(8453)),
+            Some(&64_184_800),
+            "newer manifest.toml must take precedence over stale manifest.json"
+        );
+
+        let valid_id = ContractId::new("valid_erc20_base").unwrap();
+        let missing_id = ContractId::new("unaccessed_missing_base").unwrap();
+        let tampered_id = ContractId::new("tampered_abi_base").unwrap();
+
+        // 2. Accessing the valid ABI reads from disk, verifies SHA-256, and parses cleanly.
+        assert!(
+            reg.try_contract_abi_arc(&valid_id)
+                .unwrap()
+                .function("balanceOf")
+                .is_some()
+        );
+
+        // 3. Accessing the tampered ABI fails closed with exact AbiHashMismatch!
+        assert!(matches!(
+            reg.try_contract_abi_arc(&tampered_id),
+            Err(RegistryError::AbiHashMismatch { .. })
+        ));
+        assert!(matches!(
+            reg.resolve(&ContractRef::Id(tampered_id.clone())),
+            Err(RegistryError::AbiHashMismatch { .. })
+        ));
+        assert!(reg.contract_abi_arc(&tampered_id).is_none());
+
+        // 4. Accessing the missing ABI fails closed with Io(NotFound) only upon access!
+        assert!(matches!(
+            reg.try_contract_abi_arc(&missing_id),
+            Err(RegistryError::Io { .. })
+        ));
+        assert!(reg.contract_abi_arc(&missing_id).is_none());
+
+        // 5. Eager verification gates fail closed across all registered ABIs.
+        assert!(reg.verify_all().is_err());
+        assert!(ContractRegistry::load_from_dir_verified(&tmp).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

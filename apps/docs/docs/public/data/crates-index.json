@@ -273,7 +273,7 @@
         "current_unix_secs",
         "digest_suffix_6",
         "dispatch",
-        "effective_output_format"
+        "dispatch_sync"
       ],
       "key_structs": [
         "AnalyzeArgs",
@@ -293,7 +293,7 @@
       "public_api_counts": {
         "consts": 35,
         "enums": 12,
-        "functions": 46,
+        "functions": 48,
         "structs": 27,
         "traits": 0,
         "type_aliases": 0
@@ -1245,6 +1245,7 @@
         "ContractRegistry",
         "Create2Deployment",
         "DiamondFacetPin",
+        "LazyAbiHandle",
         "LiveContractObservation",
         "LiveVerificationReceipt",
         "ManifestFile",
@@ -1257,7 +1258,7 @@
         "consts": 9,
         "enums": 9,
         "functions": 11,
-        "structs": 11,
+        "structs": 12,
         "traits": 0,
         "type_aliases": 0
       },
