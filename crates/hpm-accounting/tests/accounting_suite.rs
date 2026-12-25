@@ -5700,3 +5700,238 @@ fn differential_prefix_mwr_series_matches_cold_reference_bit_for_bit() {
         multi_ann.get(2)
     );
 }
+
+fn assert_prefix_matches_cold(
+    series: &[HistoricalCheckpointInput],
+    horizon: MwrHorizon,
+    label: &str,
+) -> Vec<MwrOutcome> {
+    let warm = compute_prefix_mwr_series(series, horizon);
+    let cold = reference_cold_prefix_mwr_series(series, horizon);
+    assert_eq!(warm.len(), cold.len(), "{label} ({horizon:?}): len");
+    for (idx, (got, want)) in warm.iter().zip(cold.iter()).enumerate() {
+        assert_eq!(
+            got, want,
+            "{label} ({horizon:?}) checkpoint {idx}: warm prefix MWR diverged from cold solver"
+        );
+    }
+    warm
+}
+
+/// Regression test for half-basis-point rounding boundaries (Codex P2 counterexample + sweep):
+/// certifies exact parity between warm-started `compute_prefix_mwr_series`, cold
+/// `compute_mwr_outcome_wide`, and exact integer half-away-from-zero basis-point rounding across
+/// `-1`, `0`, and `+1` wei perturbations on positive/negative returns, cumulative/annualized
+/// horizons, and cashflow-bearing (single & multi sign-change) sequences.
+#[test]
+fn differential_prefix_mwr_certifies_half_basis_point_boundaries() {
+    let e18 = U256::from(1_000_000_000_000_000_000u128);
+    let nav0 = U256::from(20_000u64) * e18;
+
+    // 1. Exact Codex counterexample: timestamps 0, 1, 2; zero external flows;
+    //    NAVs 20_000e18, 20_030e18, 20_031e18 + 1 -> exact 15.5 bps + 5e-19 bps => Solved(16)!
+    let codex_cps = vec![
+        make_mwr_cp(0, 1, Some(nav0), SignedU256::ZERO),
+        make_mwr_cp(1, 2, Some(U256::from(20_030u64) * e18), SignedU256::ZERO),
+        make_mwr_cp(
+            2,
+            3,
+            Some(U256::from(20_031u64) * e18 + U256::from(1u64)),
+            SignedU256::ZERO,
+        ),
+    ];
+    let codex_res =
+        assert_prefix_matches_cold(&codex_cps, MwrHorizon::CumulativeWindow, "codex_repro");
+    assert_eq!(
+        codex_res.get(2),
+        Some(&MwrOutcome::Solved(16)),
+        "Codex counterexample (20_031e18 + 1 over 20_000e18) must round to Solved(16)"
+    );
+
+    // 2. Cumulative & 1-year Annualized sweep over positive and negative half-bps thresholds:
+    //    For nav0 = 20_000e18, 0.5 bps = 1e18 wei, so `(20_000 + 2*k +- 1) * 1e18` sits EXACTLY on
+    //    the `(k +- 0.5) bps` half-basis-point rounding boundary.
+    let year = 365 * 86_400u64;
+    for k in [-500i64, -50, -15, -1, 0, 1, 15, 50, 500, 5_000, 99_000] {
+        let nav1_units = u64::try_from(20_000i64 + 2 * k).expect("positive nav1");
+        let nav1 = U256::from(nav1_units) * e18;
+        let half_units = if k >= 0 {
+            u64::try_from(20_000i64 + 2 * k + 1).expect("pos")
+        } else {
+            u64::try_from(20_000i64 + 2 * k - 1).expect("pos")
+        };
+        let half_base = U256::from(half_units) * e18;
+        for delta in [-1i64, 0, 1] {
+            let nav2 = if delta < 0 {
+                half_base - U256::from(delta.unsigned_abs())
+            } else {
+                half_base + U256::from(delta.unsigned_abs())
+            };
+            let exact_bps = if k >= 0 {
+                if delta < 0 { k } else { k + 1 }
+            } else if delta > 0 {
+                k
+            } else {
+                k - 1
+            };
+            let cum_cps = vec![
+                make_mwr_cp(0, 1, Some(nav0), SignedU256::ZERO),
+                make_mwr_cp(1, 2, Some(nav1), SignedU256::ZERO),
+                make_mwr_cp(2, 3, Some(nav2), SignedU256::ZERO),
+            ];
+            let got_cum = assert_prefix_matches_cold(
+                &cum_cps,
+                MwrHorizon::CumulativeWindow,
+                &format!("half_bps_cum_k{k}_d{delta}"),
+            );
+            if delta != 0 {
+                assert_eq!(
+                    got_cum.get(2),
+                    Some(&MwrOutcome::Solved(exact_bps)),
+                    "cumulative half-bps exact rounding mismatch for k={k}, delta={delta}"
+                );
+            }
+
+            let ann_cps = vec![
+                make_mwr_cp(0, 1, Some(nav0), SignedU256::ZERO),
+                make_mwr_cp(180 * 86_400, 2, Some(nav1), SignedU256::ZERO),
+                make_mwr_cp(year, 3, Some(nav2), SignedU256::ZERO),
+            ];
+            let got_ann = assert_prefix_matches_cold(
+                &ann_cps,
+                MwrHorizon::Annualized365Days,
+                &format!("half_bps_ann1y_k{k}_d{delta}"),
+            );
+            if delta != 0 {
+                assert_eq!(
+                    got_ann.get(2),
+                    Some(&MwrOutcome::Solved(exact_bps)),
+                    "annualized 1y half-bps exact rounding mismatch for k={k}, delta={delta}"
+                );
+            }
+        }
+    }
+}
+
+/// Differential half-bps boundary check for multi-year annualized horizons and cashflow-bearing
+/// series (both single sign-change and multi-sign-change Rolle recursion).
+#[test]
+fn differential_prefix_mwr_half_bps_with_cashflows_and_multi_year() {
+    let e18 = U256::from(1_000_000_000_000_000_000u128);
+    let year = 365 * 86_400u64;
+
+    // 1. 2-year annualized boundary: `nav0 = 400_000_000 * e18`, `(1 + 15.5/10_000)^2 =
+    //    (20_031 / 20_000)^2 = 401_240_961 / 400_000_000` -> exact 15.5 bps annualized over 2y!
+    let nav0_2y = U256::from(400_000_000u64) * e18;
+    let nav1_2y = U256::from(400_600_000u64) * e18;
+    let half_2y = U256::from(401_240_961u64) * e18;
+    for delta in [-1i64, 0, 1] {
+        let nav2 = if delta < 0 {
+            half_2y - U256::from(delta.unsigned_abs())
+        } else {
+            half_2y + U256::from(delta.unsigned_abs())
+        };
+        let expected_bps = if delta < 0 { 15 } else { 16 };
+        let cps = vec![
+            make_mwr_cp(0, 1, Some(nav0_2y), SignedU256::ZERO),
+            make_mwr_cp(year, 2, Some(nav1_2y), SignedU256::ZERO),
+            make_mwr_cp(2 * year, 3, Some(nav2), SignedU256::ZERO),
+        ];
+        let got = assert_prefix_matches_cold(
+            &cps,
+            MwrHorizon::Annualized365Days,
+            &format!("half_bps_ann2y_d{delta}"),
+        );
+        if delta != 0 {
+            assert_eq!(
+                got.get(2),
+                Some(&MwrOutcome::Solved(expected_bps)),
+                "2-year annualized half-bps mismatch for delta={delta}"
+            );
+        }
+    }
+
+    // 2. Cashflow-bearing series hitting exact `r = 15.5 bps` (`1 + r = 20_031 / 20_000`):
+    //    t=0: start NAV = 400_000_000e18 (-CF_0)
+    //    t=1y: external deposit +20_000_000e18 (-CF_1) -> grows 1y at 15.5 bps to 20_031_000e18
+    //    t=1.5y: external withdrawal -10_000_000e18 (+CF_2, creates multi-sign-change Rolle!)
+    //    t=2y: terminal NAV near exact 15.5 bps balance (sweeping delta in {-1, 0, +1} wei).
+    //    Exact 1-deposit (single sign change) at t=0, 1y, 2y:
+    //    `400_000_000 * (20_031/20_000)^2 + 20_000_000 * (20_031/20_000) = 421_271_961`.
+    let cf_dep = SignedU256::positive(U256::from(20_000_000u64) * e18);
+    let exact_dep_nav2 = U256::from(421_271_961u64) * e18;
+    //    Multi-sign-change (deposit at 1y, withdrawal at 2y, terminal at 3y):
+    //    At `1 + r = 20_031 / 20_000`:
+    //    Start `8_000_000_000_000` (`20_000^3`) -> grows 3y to `20_031^3 = 8_037_257_689_791`,
+    //    Deposit `400_000_000` at 1y -> grows 2y to `401_240_961`,
+    //    Withdraw `200_000_000` at 2y -> costs `200_310_000` at 3y,
+    //    Terminal NAV = `8_037_257_689_791 + 401_240_961 - 200_310_000 = 8_037_458_620_752`.
+    let scale3 = U256::from(1_000_000u64);
+    let base3 = U256::from(8_000_000_000_000u64) * scale3;
+    let dep3 = SignedU256::positive(U256::from(400_000_000u64) * scale3);
+    let wdr3 = SignedU256::negative(U256::from(200_000_000u64) * scale3);
+    let r_num = U256::from(20_031u64);
+    let exact_multi_nav3 =
+        (r_num * r_num * r_num + r_num * r_num - U256::from(10_000u64) * r_num) * scale3;
+
+    for delta in [-1i64, 0, 1] {
+        let nav2 = if delta < 0 {
+            exact_dep_nav2 - U256::from(delta.unsigned_abs())
+        } else {
+            exact_dep_nav2 + U256::from(delta.unsigned_abs())
+        };
+        let expected_bps = if delta < 0 { 15 } else { 16 };
+        let dep_cps = vec![
+            make_mwr_cp(0, 1, Some(nav0_2y), SignedU256::ZERO),
+            make_mwr_cp(year, 2, Some(U256::from(420_600_000u64) * e18), cf_dep),
+            make_mwr_cp(2 * year, 3, Some(nav2), SignedU256::ZERO),
+        ];
+        for horizon in [MwrHorizon::CumulativeWindow, MwrHorizon::Annualized365Days] {
+            let got =
+                assert_prefix_matches_cold(&dep_cps, horizon, &format!("half_bps_dep_d{delta}"));
+            if horizon == MwrHorizon::Annualized365Days && delta != 0 {
+                assert_eq!(
+                    got.get(2),
+                    Some(&MwrOutcome::Solved(expected_bps)),
+                    "deposit half-bps annualized mismatch for delta={delta}"
+                );
+            }
+        }
+
+        let nav3 = if delta < 0 {
+            exact_multi_nav3 - U256::from(delta.unsigned_abs())
+        } else {
+            exact_multi_nav3 + U256::from(delta.unsigned_abs())
+        };
+        let multi_cps = vec![
+            make_mwr_cp(0, 1, Some(base3), SignedU256::ZERO),
+            make_mwr_cp(
+                year,
+                2,
+                Some(U256::from(8_012_400_000_000u64) * U256::from(1_000_000u64)),
+                dep3,
+            ),
+            make_mwr_cp(
+                2 * year,
+                3,
+                Some(U256::from(8_024_600_000_000u64) * U256::from(1_000_000u64)),
+                wdr3,
+            ),
+            make_mwr_cp(3 * year, 4, Some(nav3), SignedU256::ZERO),
+        ];
+        for horizon in [MwrHorizon::CumulativeWindow, MwrHorizon::Annualized365Days] {
+            let got = assert_prefix_matches_cold(
+                &multi_cps,
+                horizon,
+                &format!("half_bps_multiflip_d{delta}"),
+            );
+            if horizon == MwrHorizon::Annualized365Days && delta != 0 {
+                assert_eq!(
+                    got.get(3),
+                    Some(&MwrOutcome::Solved(expected_bps)),
+                    "multi-sign-change half-bps annualized mismatch for delta={delta}"
+                );
+            }
+        }
+    }
+}
