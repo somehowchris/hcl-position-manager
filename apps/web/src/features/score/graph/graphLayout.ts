@@ -173,31 +173,104 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
   // 2. Canonical sorted wave numbers
   const waveNumbers = Array.from(new Set(graph.nodes.map((n) => n.wave))).sort((a, b) => a - b);
 
-  // 3. Assign sub-columns inside each (wave) respecting intra-wave directed edges (Kahn / longest-path rank)
-  const nodeById = new Map<string, LiveGraphNodeDto>(graph.nodes.map((n) => [n.id, n]));
+  // 3. Assign sub-columns inside each (wave) respecting intra-wave directed edges (O(V+E) Kahn longest-path rank)
   const subColByNode = new Map<string, number>();
+  const nodesByWave = new Map<number, LiveGraphNodeDto[]>();
+  for (const n of graph.nodes) {
+    const list = nodesByWave.get(n.wave);
+    if (list) list.push(n);
+    else nodesByWave.set(n.wave, [n]);
+  }
+
+  // Group intra-wave edges once so each wave only inspects its own edges
+  const intraWaveAdj = new Map<number, Map<string, string[]>>();
+  const intraWaveInDeg = new Map<number, Map<string, number>>();
+  const seenIntraEdge = new Set<string>();
+  const nodeWaveById = new Map<string, number>(graph.nodes.map((n) => [n.id, n.wave]));
+  for (const e of graph.edges) {
+    if (e.from === e.to) continue;
+    const fromWave = nodeWaveById.get(e.from);
+    if (fromWave === undefined || fromWave !== nodeWaveById.get(e.to)) continue;
+    const dedupeKey = `${e.from}\0${e.to}`;
+    if (seenIntraEdge.has(dedupeKey)) continue;
+    seenIntraEdge.add(dedupeKey);
+
+    let adj = intraWaveAdj.get(fromWave);
+    if (!adj) {
+      adj = new Map();
+      intraWaveAdj.set(fromWave, adj);
+    }
+    let outs = adj.get(e.from);
+    if (!outs) {
+      outs = [];
+      adj.set(e.from, outs);
+    }
+    outs.push(e.to);
+
+    let inDeg = intraWaveInDeg.get(fromWave);
+    if (!inDeg) {
+      inDeg = new Map();
+      intraWaveInDeg.set(fromWave, inDeg);
+    }
+    inDeg.set(e.to, (inDeg.get(e.to) ?? 0) + 1);
+  }
 
   for (const wave of waveNumbers) {
-    const waveNodes = graph.nodes.filter((n) => n.wave === wave);
-    const waveIdSet = new Set(waveNodes.map((n) => n.id));
+    const waveNodes = nodesByWave.get(wave) ?? [];
+    const adj = intraWaveAdj.get(wave);
+    const inDeg = intraWaveInDeg.get(wave);
     const rank = new Map<string, number>();
+    const queue: string[] = [];
     for (const n of waveNodes) {
       rank.set(n.id, 0);
+      if ((inDeg?.get(n.id) ?? 0) === 0) {
+        queue.push(n.id);
+      }
     }
 
-    // Relax longest-path ranks up to |V| times (cycle-safe)
-    for (let iter = 0; iter < waveNodes.length; iter++) {
-      let changed = false;
-      for (const e of graph.edges) {
-        if (!waveIdSet.has(e.from) || !waveIdSet.has(e.to)) continue;
-        const fromRank = rank.get(e.from) ?? 0;
-        const toRank = rank.get(e.to) ?? 0;
-        if (toRank < fromRank + 1) {
-          rank.set(e.to, fromRank + 1);
-          changed = true;
+    let head = 0;
+    while (head < queue.length) {
+      const u = queue[head++]!;
+      const uRank = rank.get(u) ?? 0;
+      const neighbors = adj?.get(u);
+      if (!neighbors) continue;
+      for (const v of neighbors) {
+        const nextRank = uRank + 1;
+        if (nextRank > (rank.get(v) ?? 0)) {
+          rank.set(v, nextRank);
+        }
+        const rem = (inDeg?.get(v) ?? 1) - 1;
+        inDeg?.set(v, rem);
+        if (rem === 0) {
+          queue.push(v);
         }
       }
-      if (!changed) break;
+    }
+
+    // Cycle-safe fallback only for any nodes trapped in a cycle
+    if (head < waveNodes.length && adj) {
+      const visited = new Set(queue);
+      const cyclicEdges: { from: string; to: string }[] = [];
+      for (const [from, neighbors] of adj.entries()) {
+        for (const to of neighbors) {
+          if (!visited.has(from) || !visited.has(to)) {
+            cyclicEdges.push({ from, to });
+          }
+        }
+      }
+      const remaining = waveNodes.length - head;
+      for (let iter = 0; iter < remaining; iter++) {
+        let changed = false;
+        for (const ce of cyclicEdges) {
+          const fromRank = rank.get(ce.from) ?? 0;
+          const toRank = rank.get(ce.to) ?? 0;
+          if (toRank < fromRank + 1) {
+            rank.set(ce.to, fromRank + 1);
+            changed = true;
+          }
+        }
+        if (!changed) break;
+      }
     }
 
     for (const n of waveNodes) {
@@ -208,9 +281,12 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
   // 4. Compute wave column widths & horizontal X origins
   const waveSubColCount = new Map<number, number>();
   for (const wave of waveNumbers) {
-    const maxRank = graph.nodes
-      .filter((n) => n.wave === wave)
-      .reduce((acc, n) => Math.max(acc, subColByNode.get(n.id) ?? 0), 0);
+    const waveNodes = nodesByWave.get(wave) ?? [];
+    let maxRank = 0;
+    for (const n of waveNodes) {
+      const r = subColByNode.get(n.id) ?? 0;
+      if (r > maxRank) maxRank = r;
+    }
     waveSubColCount.set(wave, maxRank + 1);
   }
 
@@ -368,6 +444,29 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
   }
 
   // 9. Route edges (smooth Bezier within lane, crisp orthogonal drop across lanes)
+  // Pre-index positioned nodes by horizontal row (y) and pre-index bundle bottom per node for O(log N) obstruction checks
+  const nodesByRow = new Map<number, PositionedNode[]>();
+  for (const pn of positionedNodes) {
+    const rowKey = Math.round(pn.y);
+    const rowList = nodesByRow.get(rowKey);
+    if (rowList) rowList.push(pn);
+    else nodesByRow.set(rowKey, [pn]);
+  }
+  for (const rowList of nodesByRow.values()) {
+    rowList.sort((a, b) => a.x - b.x);
+  }
+
+  const bundleBottomByNodeId = new Map<string, number>();
+  for (const pb of positionedBundles) {
+    const bottom = pb.y + pb.height;
+    for (const id of pb.bundle.node_ids) {
+      const prev = bundleBottomByNodeId.get(id);
+      if (prev === undefined || bottom > prev) {
+        bundleBottomByNodeId.set(id, bottom);
+      }
+    }
+  }
+
   const routedEdges: RoutedEdge[] = [];
   for (const edge of graph.edges) {
     const src = positionedNodeById.get(edge.from);
@@ -400,30 +499,40 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
       labelX = midX;
       labelY = Math.round((sy + ty) / 2) - 8;
     } else if (tx >= sx + 8) {
-      // Detect intermediate nodes sitting on the same horizontal row between `src` and `dst`
-      const obstructingNodes =
-        Math.abs(src.y - dst.y) < 1
-          ? positionedNodes.filter(
-              (mid) =>
-                mid.node.id !== src.node.id &&
-                mid.node.id !== dst.node.id &&
-                mid.x + mid.width > sx + 2 &&
-                mid.x < tx - 2 &&
-                mid.y < src.y + src.height + 4 &&
-                mid.y + mid.height > src.y - 4,
-            )
-          : [];
+      // Detect intermediate nodes sitting on the same horizontal row between `src` and `dst` via binary search
+      let maxObstructionBottom = -1;
+      if (Math.abs(src.y - dst.y) < 1) {
+        const rowList = nodesByRow.get(Math.round(src.y));
+        if (rowList && rowList.length > 2) {
+          let lo = 0;
+          let hi = rowList.length;
+          const minX = sx + 2 - NODE_WIDTH;
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if ((rowList[mid]?.x ?? Number.POSITIVE_INFINITY) <= minX) {
+              lo = mid + 1;
+            } else {
+              hi = mid;
+            }
+          }
+          for (let i = lo; i < rowList.length; i++) {
+            const mid = rowList[i];
+            if (!mid) continue;
+            if (mid.x >= tx - 2) break;
+            if (mid.node.id === src.node.id || mid.node.id === dst.node.id) continue;
+            if (mid.x + mid.width > sx + 2) {
+              const bBottom = bundleBottomByNodeId.get(mid.node.id) ?? (mid.y + mid.height);
+              const candidateBottom = Math.max(src.y + src.height, mid.y + mid.height, bBottom);
+              if (candidateBottom > maxObstructionBottom) {
+                maxObstructionBottom = candidateBottom;
+              }
+            }
+          }
+        }
+      }
 
-      if (obstructingNodes.length > 0) {
-        const obstructingIds = new Set(obstructingNodes.map((n) => n.node.id));
-        const maxNodeBottom = Math.max(
-          src.y + src.height,
-          ...obstructingNodes.map((n) => n.y + n.height),
-        );
-        const maxBundleBottom = positionedBundles
-          .filter((pb) => pb.bundle.node_ids.some((id) => obstructingIds.has(id)))
-          .reduce((acc, pb) => Math.max(acc, pb.y + pb.height), maxNodeBottom);
-        const bypassY = maxBundleBottom + 14;
+      if (maxObstructionBottom >= 0) {
+        const bypassY = maxObstructionBottom + 14;
         const bx1 = Math.round(src.x + src.width * 0.72);
         const by1 = src.y + src.height;
         const bx2 = Math.round(dst.x + dst.width * 0.28);
@@ -457,9 +566,6 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
       crossLane,
     });
   }
-
-  // Silence unused variable if needed
-  void nodeById;
 
   const worldWidth = Math.max(640, cursorX - effectiveWaveGap + STAGE_PAD_RIGHT);
   const worldHeight = Math.max(190, cursorY + STAGE_PAD_BOTTOM);
@@ -507,8 +613,9 @@ export function computeNodeRelations(
   const inboundNodes = new Set<string>();
   const inboundEdges = new Set<string>();
   const inQueue: string[] = [selectedNodeId];
-  while (inQueue.length > 0) {
-    const cur = inQueue.shift();
+  let inHead = 0;
+  while (inHead < inQueue.length) {
+    const cur = inQueue[inHead++];
     if (!cur) continue;
     for (const e of incoming.get(cur) ?? []) {
       inboundEdges.add(e.id);
@@ -522,8 +629,9 @@ export function computeNodeRelations(
   const outboundNodes = new Set<string>();
   const outboundEdges = new Set<string>();
   const outQueue: string[] = [selectedNodeId];
-  while (outQueue.length > 0) {
-    const cur = outQueue.shift();
+  let outHead = 0;
+  while (outHead < outQueue.length) {
+    const cur = outQueue[outHead++];
     if (!cur) continue;
     for (const e of outgoing.get(cur) ?? []) {
       outboundEdges.add(e.id);

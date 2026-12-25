@@ -545,20 +545,32 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
 
   // 2. Autocomplete (no Tab binding! Never auto-triggers after closing quotes or delimiters.)
   const completionSource = async (context: CompletionContext): Promise<CompletionResult | null> => {
-    const source = context.state.doc.toString();
     const pos = context.pos;
 
     if (!context.explicit) {
       const line = context.state.doc.lineAt(pos);
       const lineBefore = line.text.slice(0, pos - line.from);
       let unescapedQuotes = 0;
+      let inString = false;
       for (let i = 0; i < lineBefore.length; i++) {
-        if (lineBefore[i] === "\\" && i + 1 < lineBefore.length) {
-          i += 1;
+        const ch = lineBefore[i];
+        if (inString) {
+          if (ch === "\\" && i + 1 < lineBefore.length) {
+            i += 1;
+            continue;
+          }
+          if (ch === '"') {
+            inString = false;
+            unescapedQuotes += 1;
+          }
           continue;
         }
-        if (lineBefore[i] === '"') {
+        if (ch === '"') {
+          inString = true;
           unescapedQuotes += 1;
+        } else if (ch === "#" || (ch === "/" && lineBefore[i + 1] === "/")) {
+          // Typing inside a comment should never trigger background autocomplete RPCs.
+          return null;
         }
       }
       const trimmedBefore = lineBefore.trimEnd();
@@ -578,6 +590,7 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
       return null;
     }
 
+    const source = context.state.doc.toString();
     const res = await client.complete({ source, cursor_utf16: pos });
     if (context.aborted || res.items.length === 0) return null;
 

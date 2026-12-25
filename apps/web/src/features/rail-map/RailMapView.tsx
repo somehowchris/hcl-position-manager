@@ -2,8 +2,9 @@
 
 /** Execution DAG canvas and the evidence for its selected operation (ADR-026 / SPEC-10 §6.2). */
 
-import React, { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
+import type { ViewportState } from "@/lib/rail-viewport/createViewport";
 import { useRailViewport, type SemanticZoomTier } from "@/lib/rail-viewport/useRailViewport";
 import { useGlowClaim } from "@/components/glacier/GlowProvider";
 import { StatusBadge, StatusGlyph } from "@/components/glacier/StatusGlyph";
@@ -42,7 +43,7 @@ import type {
   RailNodeData,
 } from "@/lib/api/types";
 import { toChecksumAddress } from "@/lib/evm/eip1559Hash";
-import { formatDecimalString, scaleRawToDecimalString } from "@/lib/format/amount";
+import { formatDecimalString, scaleRawToDecimalString, type AppLocale } from "@/lib/format/amount";
 import { humanizeIdentifier, splitDecodedCall } from "@/lib/format/evm";
 import type { MessageKey } from "@/lib/i18n/messages";
 import "./rail-map.css";
@@ -1660,6 +1661,636 @@ function ResetMapIcon() {
   );
 }
 
+type Translator = (key: MessageKey) => string;
+
+interface CrossDrop {
+  readonly srcY: number;
+  readonly dstY: number;
+  readonly dropX: number;
+}
+
+interface BundleBaseLabel {
+  readonly bundle: RailBundleData;
+  readonly baseX: number;
+}
+
+interface NodeDisplayData {
+  readonly formattedValue: string;
+  readonly tokenIn: string;
+  readonly tokenOut: string;
+  readonly softLabel: React.ReactNode;
+  readonly ariaLabel: string;
+  readonly title: string;
+}
+
+function statusToneFor(
+  status: StatusGlyphState,
+): "neutral" | "signal" | "lagoon" | "saffron" | "ember" | "garnet" {
+  switch (status) {
+    case "succeeded":
+    case "final-sealed":
+      return "lagoon";
+    case "caution":
+      return "saffron";
+    case "failed":
+      return "ember";
+    case "critical":
+      return "garnet";
+    case "live":
+      return "signal";
+    case "awaiting-approval":
+      return "saffron";
+    default:
+      return "neutral";
+  }
+}
+
+function formatNodeValue(node: RailNodeData, locale: AppLocale): string {
+  return node.valueBase !== null && node.valueBase !== undefined
+    ? `${formatDecimalString(node.valueBase, {
+        locale,
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      })} ${node.baseCurrency ?? ""}`.trim()
+    : "—";
+}
+
+function formatTokenOut(node: RailNodeData, t: Translator): string {
+  return (
+    node.tokenOut ??
+    node.minAmountOut ??
+    (node.stage === "RCPT" ? t("rails.balanceFloor") : t("rails.receiptPosition"))
+  );
+}
+
+function formatTokenIn(node: RailNodeData, t: Translator): string {
+  return node.tokenIn ?? t("rails.declaredFunding");
+}
+
+function formatBoundaryText(ab: RailAsyncBoundaryData, t: Translator): string {
+  return `${humanizeIdentifier(ab.protocol)} · ${t(boundaryStatusKey(ab.actualElapsed))} · ${ab.scheduledEta}`;
+}
+
+function buildCrossDrops(
+  edges: readonly RailEdgeData[],
+  nodeMap: ReadonlyMap<string, RailNodeData>,
+  nodeW: number,
+): readonly CrossDrop[] {
+  const drops: CrossDrop[] = [];
+  for (const edge of edges) {
+    const src = nodeMap.get(edge.from);
+    const dst = nodeMap.get(edge.to);
+    if (!src || !dst || Math.abs(src.y - dst.y) <= 40) continue;
+    drops.push({ srcY: src.y, dstY: dst.y, dropX: dst.x + nodeW / 2 });
+  }
+  drops.sort((a, b) => a.dropX - b.dropX);
+  return drops;
+}
+
+function computeBundleLabelX(
+  bundle: RailBundleData,
+  minX: number,
+  crossDrops: readonly CrossDrop[],
+): number | null {
+  let labelX = Math.max(bundle.x + 18, minX);
+  if (labelX >= bundle.x + bundle.width) return null;
+  if (crossDrops.length === 0) return labelX;
+
+  let lo = 0;
+  let hi = crossDrops.length;
+  const threshold = labelX - 6;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((crossDrops[mid]?.dropX ?? Number.POSITIVE_INFINITY) < threshold) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+
+  for (let i = lo; i < crossDrops.length; i += 1) {
+    const drop = crossDrops[i];
+    if (!drop) continue;
+    if (drop.dropX > labelX + 240) break;
+    if (drop.srcY < bundle.y && drop.dstY >= bundle.y && drop.dropX >= labelX - 6) {
+      labelX = drop.dropX + 14;
+    }
+  }
+
+  return labelX;
+}
+
+interface RailSelectionBarProps {
+  readonly selectedNode: RailNodeData;
+  readonly selectedIndex: number;
+  readonly totalSteps: number;
+  readonly display: NodeDisplayData;
+  readonly onSelectStepAt: (index: number) => void;
+  readonly t: Translator;
+}
+
+const RailSelectionBar = React.memo(function RailSelectionBar({
+  selectedNode,
+  selectedIndex,
+  totalSteps,
+  display,
+  onSelectStepAt,
+  t,
+}: RailSelectionBarProps) {
+  return (
+    <section
+      className="rail-selection"
+      aria-labelledby="rail-selected-step"
+    >
+      <div className="rail-selection-chrome">
+        <p className="rail-selection-meta type-caption">
+          <span>
+            {t("rails.step")} {selectedNode.stepIndex} {t("rails.of")} {totalSteps}
+            {" · "}{selectedNode.chain}{" · "}{t("rails.wave")} {selectedNode.wave}
+            {selectedNode.bundleId ? ` · ${selectedNode.bundleId}` : ""}
+          </span>
+        </p>
+        <StatusBadge
+          state={selectedNode.status}
+          label={t(STATUS_GLYPH_META[selectedNode.status].labelKey as MessageKey)}
+          tone={statusToneFor(selectedNode.status)}
+        />
+      </div>
+      <div className="rail-selection-body">
+        <h2 id="rail-selected-step" tabIndex={-1} className="rail-selection-title">
+          {display.softLabel}
+        </h2>
+        <div className="rail-selection-actions">
+          <button
+            type="button"
+            aria-label={t("rails.previousStep")}
+            className="firn-ghost-btn min-h-11 min-w-11 disabled:text-ink-3"
+            disabled={selectedIndex < 1}
+            onClick={() => onSelectStepAt(selectedIndex - 1)}
+          >
+            <ChevronIcon direction="left" />
+          </button>
+          <button
+            type="button"
+            aria-label={t("rails.nextStep")}
+            className="firn-ghost-btn min-h-11 min-w-11 disabled:text-ink-3"
+            disabled={selectedIndex >= totalSteps - 1}
+            onClick={() => onSelectStepAt(selectedIndex + 1)}
+          >
+            <ChevronIcon direction="right" />
+          </button>
+          <a
+            href="#rail-detail-heading"
+            className="rail-selection-link firn-ghost-btn min-h-11 type-caption"
+            onClick={(ev) => {
+              ev.preventDefault();
+              focusRailEvidence("rail-detail-heading");
+            }}
+          >
+            {t("rails.detailLink")}
+          </a>
+        </div>
+      </div>
+      <dl className="rail-mobile-evidence type-caption">
+        <div><dt>{t("rails.inspector.input")}</dt><dd>{display.tokenIn}</dd></div>
+        <div><dt>{t("rails.out")}</dt><dd>{display.tokenOut}</dd></div>
+        <div><dt>{t("rails.value")}</dt><dd><bdi dir="ltr">{display.formattedValue}</bdi></dd></div>
+      </dl>
+    </section>
+  );
+});
+
+interface RailNodeButtonProps {
+  readonly node: RailNodeData;
+  readonly index: number;
+  readonly tier: SemanticZoomTier;
+  readonly isSelected: boolean;
+  readonly relation: "selected" | "inbound" | "outbound" | "remote";
+  readonly isGlowing: boolean;
+  readonly nodeW: number;
+  readonly nodeH: number;
+  readonly compactPx: number;
+  readonly compactLine: number;
+  readonly display: NodeDisplayData;
+  readonly outLabel: string;
+  readonly valueLabel: string;
+  readonly onSelectStep: (node: RailNodeData) => void;
+  readonly onStepKeys: (ev: React.KeyboardEvent<HTMLButtonElement>, index: number) => void;
+}
+
+const RailNodeButton = React.memo(function RailNodeButton({
+  node,
+  index,
+  tier,
+  isSelected,
+  relation,
+  isGlowing,
+  nodeW,
+  nodeH,
+  compactPx,
+  compactLine,
+  display,
+  outLabel,
+  valueLabel,
+  onSelectStep,
+  onStepKeys,
+}: RailNodeButtonProps) {
+  return (
+    <div
+      style={{
+        left: node.x,
+        top: node.y,
+        width: nodeW,
+        height: nodeH,
+      }}
+      className="absolute z-10"
+    >
+      <button
+        type="button"
+        data-testid={`rail-node-${node.id}`}
+        aria-pressed={isSelected}
+        aria-label={display.ariaLabel}
+        aria-describedby={isSelected ? "rail-step-keys" : undefined}
+        title={display.title}
+        id={stepControlId(node.id)}
+        tabIndex={isSelected ? 0 : -1}
+        onClick={() => onSelectStep(node)}
+        onFocus={(ev) => {
+          if (ev.currentTarget.matches(":focus-visible")) onSelectStep(node);
+        }}
+        onKeyDown={(ev) => onStepKeys(ev, index)}
+        data-glow={isGlowing ? "true" : undefined}
+        data-tier={tier}
+        data-state={node.status}
+        data-relation={relation}
+        className={`rail-node h-full w-full text-start ${
+          tier === "metro"
+            ? "flex items-center justify-center"
+            : tier === "compact"
+              ? "flex items-center gap-2.5 px-3"
+              : "flex flex-col px-3.5 py-2.5"
+        }`}
+      >
+        {tier === "metro" ? (
+          <StatusGlyph state={node.status} size={20} decorative />
+        ) : tier === "compact" ? (
+          <>
+            <StatusGlyph state={node.status} size={20} decorative />
+            <span
+              style={{
+                fontSize: `${compactPx}px`,
+                lineHeight: `${compactLine}px`,
+              }}
+              className="min-w-0 flex-1 font-medium text-ink line-clamp-3"
+            >
+              {display.softLabel}
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="flex items-start gap-2 min-w-0">
+              <StatusGlyph state={node.status} size={16} decorative className="mt-0.5" />
+              <span className="min-w-0 flex-1 type-body-sm font-medium text-ink line-clamp-2">
+                {display.softLabel}
+              </span>
+              <span className="type-caption text-ink-3 shrink-0" data-ui-number="true">
+                #{node.stepIndex}
+              </span>
+            </span>
+            <span className="mt-auto block space-y-0.5 pt-2 border-t border-rule type-caption">
+              <span className="flex items-center justify-between gap-2">
+                <span className="text-ink-3 shrink-0">{outLabel}</span>
+                <span className="text-ink font-medium truncate" title={display.tokenOut}>
+                  {display.tokenOut}
+                </span>
+              </span>
+              <span className="flex items-center justify-between gap-2">
+                <span className="text-ink-3 shrink-0">{valueLabel}</span>
+                <span className="text-ink shrink-0" data-ui-number="true">
+                  {display.formattedValue}
+                </span>
+              </span>
+            </span>
+          </>
+        )}
+      </button>
+    </div>
+  );
+});
+
+interface RailGraphSvgProps {
+  readonly bundles: readonly RailBundleData[];
+  readonly bundleBaseLabels: readonly BundleBaseLabel[];
+  readonly edges: readonly RailEdgeData[];
+  readonly nodeMap: ReadonlyMap<string, RailNodeData>;
+  readonly selectedNodeId: string;
+  readonly nodeW: number;
+  readonly nodeH: number;
+  readonly zoom: number;
+  readonly labelPx: number;
+  readonly worldWidth: number;
+  readonly worldHeight: number;
+  readonly waveLabel: string;
+  readonly getBundleLabelRef: (id: string) => (el: SVGTextElement | null) => void;
+}
+
+const RailGraphSvg = React.memo(function RailGraphSvg({
+  bundles,
+  bundleBaseLabels,
+  edges,
+  nodeMap,
+  selectedNodeId,
+  nodeW,
+  nodeH,
+  zoom,
+  labelPx,
+  worldWidth,
+  worldHeight,
+  waveLabel,
+  getBundleLabelRef,
+}: RailGraphSvgProps) {
+  const routedEdges = useMemo(() => {
+    const out: {
+      readonly edge: RailEdgeData;
+      readonly from: Point;
+      readonly to: Point;
+      readonly direction: Point;
+      readonly path: string;
+    }[] = [];
+    for (const edge of edges) {
+      const src = nodeMap.get(edge.from);
+      const dst = nodeMap.get(edge.to);
+      if (!src || !dst) continue;
+      const conn = railConnection(src, dst, edge.kind, nodeW, nodeH);
+      out.push({ edge, ...conn });
+    }
+    return out;
+  }, [edges, nodeMap, nodeW, nodeH]);
+
+  const invZoom = 1 / zoom;
+  const dotRadius = 3 * invZoom;
+  const dotOffset = 3 * invZoom;
+  const arrowOffset = 4 * invZoom;
+
+  return (
+    <svg
+      width={worldWidth}
+      height={worldHeight}
+      viewBox={`0 0 ${worldWidth} ${worldHeight}`}
+      className="absolute inset-0 pointer-events-none overflow-visible"
+      aria-hidden="true"
+    >
+      {bundles.map((b) => {
+        const tick = 14;
+        const x1 = b.x;
+        const y1 = b.y;
+        const x2 = b.x + b.width;
+        const y2 = b.y + nodeH + 38;
+        return (
+          <g key={b.id} className="rail-bundle" data-selected={b.nodeIds.includes(selectedNodeId)}>
+            <path
+              d={`M ${x1} ${y1 + tick} L ${x1} ${y1} L ${x1 + tick} ${y1}
+                  M ${x2 - tick} ${y1} L ${x2} ${y1} L ${x2} ${y1 + tick}
+                  M ${x1} ${y2 - tick} L ${x1} ${y2} L ${x1 + tick} ${y2}
+                  M ${x2 - tick} ${y2} L ${x2} ${y2} L ${x2} ${y2 - tick}`}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1"
+              vectorEffect="non-scaling-stroke"
+            />
+          </g>
+        );
+      })}
+
+      {routedEdges.map(({ edge, from, to, direction, path }) => {
+        const relation: RailRelation | "context" = edge.to === selectedNodeId ? "inbound"
+          : edge.from === selectedNodeId ? "outbound" : "context";
+        const arrowSize = (relation === "context" ? 4 : 5) * invZoom;
+        return (
+          <g
+            key={edge.id}
+            className="rail-edge"
+            data-live={edge.live}
+            data-rail-direction={relation}
+            data-kind={edge.kind}
+          >
+            <path
+              d={path}
+              fill="none"
+              stroke="currentColor"
+              vectorEffect="non-scaling-stroke"
+              className={`rail-edge-line${edge.live ? " glacier-edge-live" : ""}`}
+            />
+            <circle cx={from.x + direction.x * dotOffset} cy={from.y + direction.y * dotOffset} r={dotRadius} fill="currentColor" />
+            <circle cx={to.x - direction.x * dotOffset} cy={to.y - direction.y * dotOffset} r={dotRadius} fill="currentColor" />
+            <path
+              d={arrowAt({ x: to.x - direction.x * arrowOffset, y: to.y - direction.y * arrowOffset }, direction, arrowSize)}
+              fill="none"
+              stroke="currentColor"
+              vectorEffect="non-scaling-stroke"
+              className="rail-edge-arrow"
+            />
+          </g>
+        );
+      })}
+
+      {/* Bundle header labels positioned clear of any vertical cross-chain drop line */}
+      {bundleBaseLabels.map(({ bundle: b, baseX }) => (
+        <text
+          key={`lbl-${b.id}`}
+          ref={getBundleLabelRef(b.id)}
+          data-bundle-label-id={b.id}
+          x={baseX}
+          y={b.y + labelPx * 0.35}
+          textAnchor="start"
+          fill="var(--ink-2)"
+          stroke="var(--canvas)"
+          strokeWidth="5"
+          strokeLinejoin="round"
+          paintOrder="stroke"
+          fontSize={labelPx}
+          fontWeight="500"
+        >
+          {`${waveLabel} ${b.wave} · ${b.label}`}
+        </text>
+      ))}
+    </svg>
+  );
+});
+
+interface RailInspectorProps {
+  readonly selectedNode: RailNodeData;
+  readonly activeNodes: readonly RailNodeData[];
+  readonly nodeDisplayMap: ReadonlyMap<string, NodeDisplayData>;
+  readonly relationships: { readonly inbound: ReadonlySet<string>; readonly outbound: ReadonlySet<string> };
+  readonly inspectorRows: readonly HairlineRow[];
+  readonly loweredCallRows: readonly HairlineRow[];
+  readonly onSelectStep: (node: RailNodeData) => void;
+  readonly t: Translator;
+}
+
+const RailInspector = React.memo(function RailInspector({
+  selectedNode,
+  activeNodes,
+  nodeDisplayMap,
+  relationships,
+  inspectorRows,
+  loweredCallRows,
+  onSelectStep,
+  t,
+}: RailInspectorProps) {
+  const selectedDisplay = nodeDisplayMap.get(selectedNode.id);
+
+  const connectedByDirection = useMemo(() => {
+    const inboundNodes: RailNodeData[] = [];
+    const outboundNodes: RailNodeData[] = [];
+    for (const node of activeNodes) {
+      if (relationships.inbound.has(node.id)) inboundNodes.push(node);
+      if (relationships.outbound.has(node.id)) outboundNodes.push(node);
+    }
+    return { inbound: inboundNodes, outbound: outboundNodes };
+  }, [activeNodes, relationships]);
+
+  return (
+    <aside className="rail-inspector" aria-label={t("rails.inspectorTitle")} data-testid="rail-node-inspector">
+      <div className="rail-inspector-heading">
+        <div className="min-w-0 space-y-0.5">
+          <h2 id="rail-detail-heading" tabIndex={-1} className="type-title break-words">
+            {selectedDisplay?.softLabel ?? softBreakLabel(selectedNode.label)}
+          </h2>
+          <p className="type-caption rail-inspector-sub">
+            {t("rails.step")} {selectedNode.stepIndex} · {selectedNode.chain} · {t("rails.wave")}{" "}
+            {selectedNode.wave}
+            {selectedNode.bundleId ? ` · ${selectedNode.bundleId}` : ""}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusBadge
+            state={selectedNode.status}
+            label={t(STATUS_GLYPH_META[selectedNode.status].labelKey as MessageKey)}
+            tone={statusToneFor(selectedNode.status)}
+          />
+          <a
+            href="#rail-selected-step"
+            className="firn-ghost-btn min-h-11 type-caption"
+            onClick={(ev) => {
+              ev.preventDefault();
+              focusRailEvidence("rail-selected-step");
+            }}
+          >
+            {t("rails.backToStep")}
+          </a>
+        </div>
+      </div>
+
+      <div className="rail-inspector-body">
+      {(relationships.inbound.size > 0 || relationships.outbound.size > 0) && (
+        <div data-testid="rail-relationships" className="rail-relationships">
+          {(["inbound", "outbound"] as const).map((direction) => {
+            const connected = connectedByDirection[direction];
+            if (connected.length === 0) return null;
+            return (
+              <div key={direction}>
+                <h3 className="rail-relationship-title type-caption">
+                  {t(direction === "inbound" ? "rails.inbound" : "rails.outbound")}
+                </h3>
+                <ul>
+                  {connected.map((node) => (
+                    <li key={node.id}>
+                      <button
+                        type="button"
+                        data-rail-direction={direction}
+                        className="rail-relationship-button type-body-sm"
+                        onClick={() => {
+                          onSelectStep(node);
+                          focusRailEvidence("rail-selected-step");
+                        }}
+                      >
+                        <span data-ui-number="true" className="rail-relationship-number">#{node.stepIndex}</span>
+                        <span className="min-w-0 wrap-anywhere">
+                          {nodeDisplayMap.get(node.id)?.softLabel ?? softBreakLabel(node.label)}
+                        </span>
+                        <ChevronIcon direction="right" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="rail-inspector-evidence">
+        <HairlineRows rows={inspectorRows} className="min-w-0" />
+
+        <div className="min-w-0 space-y-4">
+          <section className="space-y-1.5" aria-labelledby="rail-lowered-heading">
+            <h3 id="rail-lowered-heading" className="type-caption font-medium text-ink-2">
+              {t("rails.inspector.lowered")}
+            </h3>
+            {loweredCallRows.length > 0 ? (
+              <HairlineRows
+                layout="stack"
+                rows={loweredCallRows}
+                ariaLabel={t("rails.inspector.lowered")}
+                className="border-t border-rule"
+              />
+            ) : (
+              <div className="space-y-1 border-t border-rule pt-2.5">
+                <p className="type-body-sm font-medium text-ink">{t("rails.inspector.loweredUnavailable")}</p>
+                {selectedNode.bundleCalldataHash && (
+                  <p className="type-caption text-ink-2">{t("rails.inspector.loweredHint")}</p>
+                )}
+              </div>
+            )}
+            {selectedNode.bundleCalldataHash && (
+              <HairlineRows
+                layout="stack"
+                rows={[
+                  {
+                    id: "bundle-hash",
+                    term: t("rails.inspector.bundleHash"),
+                    detail: (
+                      <AddressChip
+                        address={selectedNode.bundleCalldataHash}
+                        head={8}
+                        tail={6}
+                      />
+                    ),
+                  },
+                ]}
+                className="border-t border-rule"
+              />
+            )}
+          </section>
+
+          {selectedNode.guardPin && (
+            <section className="space-y-1.5" aria-labelledby="rail-guard-heading">
+              <h3 id="rail-guard-heading" className="type-caption font-medium text-ink-2">
+                {t("rails.guardPins")}
+              </h3>
+              <HairlineRows
+                layout="stack"
+                rows={[
+                  {
+                    id: "guard",
+                    term: t("rails.guardLabel"),
+                    detail: <bdi dir="ltr">{selectedNode.guardPin}</bdi>,
+                    mono: true,
+                  },
+                ]}
+                className="border-t border-rule"
+              />
+            </section>
+          )}
+        </div>
+      </div>
+      </div>
+    </aside>
+  );
+});
+
 export interface RailMapViewProps {
   readonly initialResult: ApiResult<LatestReviewPayload>;
 }
@@ -1673,13 +2304,111 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   const viewMode = viewOverride ?? (compactRail ? "steps" : "canvas");
   const [selection, setSelection] = useState<{ planId: string; stepId: string } | null>(null);
 
+  const laneOverlayRef = useRef<HTMLDivElement | null>(null);
+  const bundleLabelRefs = useRef<Map<string, SVGTextElement>>(new Map());
+  const bundleLabelRefCallbacks = useRef<Map<string, (el: SVGTextElement | null) => void>>(new Map());
+  const shiftedBundleIdsRef = useRef<Set<string>>(new Set());
+  const lastLiveViewportRef = useRef<ViewportState>({ x: 16, y: 12, zoom: 1 });
+  const liveOverlayDataRef = useRef<{
+    bundles: readonly BundleBaseLabel[];
+    crossDrops: readonly CrossDrop[];
+  }>({ bundles: [], crossDrops: [] });
+
+  const applyBundleLabelOffset = useCallback(
+    (item: BundleBaseLabel, el: SVGTextElement, vp: ViewportState, crossDrops: readonly CrossDrop[]) => {
+      const safeZoom = Math.max(vp.zoom, 0.01);
+      const inset = Math.max(0, -vp.x) / safeZoom;
+      const minLabelX = inset + 10 / safeZoom;
+      const shifted = shiftedBundleIdsRef.current;
+      if (inset <= 0 || minLabelX <= item.baseX) {
+        if (shifted.has(item.bundle.id) || el.style.display !== "" || el.style.transform !== "") {
+          el.style.display = "";
+          el.style.transform = "";
+          shifted.delete(item.bundle.id);
+        }
+        return;
+      }
+      const nextX = computeBundleLabelX(item.bundle, minLabelX, crossDrops);
+      shifted.add(item.bundle.id);
+      if (nextX === null) {
+        el.style.display = "none";
+        el.style.transform = "";
+      } else {
+        const dx = nextX - item.baseX;
+        el.style.display = "";
+        el.style.transform = dx === 0 ? "" : `translateX(${dx.toFixed(2)}px)`;
+      }
+    },
+    [],
+  );
+
+  const registerBundleLabelRef = useCallback(
+    (id: string, el: SVGTextElement | null) => {
+      if (el) {
+        bundleLabelRefs.current.set(id, el);
+        const { bundles, crossDrops } = liveOverlayDataRef.current;
+        const item = bundles.find((b) => b.bundle.id === id);
+        if (item) {
+          applyBundleLabelOffset(item, el, lastLiveViewportRef.current, crossDrops);
+        }
+      } else {
+        const prev = bundleLabelRefs.current.get(id);
+        if (prev) {
+          prev.style.display = "";
+          prev.style.transform = "";
+        }
+        bundleLabelRefs.current.delete(id);
+        shiftedBundleIdsRef.current.delete(id);
+      }
+    },
+    [applyBundleLabelOffset],
+  );
+
+  const getBundleLabelRef = useCallback(
+    (id: string) => {
+      let cb = bundleLabelRefCallbacks.current.get(id);
+      if (!cb) {
+        cb = (el: SVGTextElement | null) => registerBundleLabelRef(id, el);
+        bundleLabelRefCallbacks.current.set(id, cb);
+      }
+      return cb;
+    },
+    [registerBundleLabelRef],
+  );
+
+  // Compositor-only live pan hook: moves ONLY the lightweight lane-label overlay (zero SVG mutations, zero layouts).
+  const syncLaneOverlay = useCallback((vp: ViewportState) => {
+    lastLiveViewportRef.current = vp;
+    const overlay = laneOverlayRef.current;
+    if (overlay) {
+      const ox = Math.max(0, vp.x);
+      overlay.style.transform = `translate3d(${ox.toFixed(2)}px, ${vp.y.toFixed(2)}px, 0)`;
+    }
+  }, []);
+
+  // Deferred settle hook (runs once at drag end / zoom / reset, never during active drag frames).
+  const syncBundleLabels = useCallback(
+    (vp: ViewportState) => {
+      lastLiveViewportRef.current = vp;
+      const { bundles, crossDrops } = liveOverlayDataRef.current;
+      for (const item of bundles) {
+        const el = bundleLabelRefs.current.get(item.bundle.id);
+        if (!el) continue;
+        applyBundleLabelOffset(item, el, vp, crossDrops);
+      }
+    },
+    [applyBundleLabelOffset],
+  );
+
   // `Reset 100%` honestly returns to 1.0x; the initial view is fitted to content on mount.
   const viewport = useRailViewport({
     initial: { x: 16, y: 12, zoom: 1 },
     minZoom: 0.45,
     maxZoom: 2.0,
+    onLiveTransform: syncLaneOverlay,
+    onTransformSettle: syncBundleLabels,
   });
-  const { cancelGesture, fitBounds } = viewport;
+  const { cancelGesture, fitBounds, revealBounds } = viewport;
   useEffect(() => {
     if (viewMode === "steps") cancelGesture();
   }, [viewMode, cancelGesture]);
@@ -1689,7 +2418,9 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     setResult(fresh);
   }, []);
 
+  // Skip redundant client-side fetch when SSR already delivered live review data.
   useEffect(() => {
+    if (initialResult.ok && initialResult.source === "live") return undefined;
     let active = true;
     void fetchLatestReview().then((fresh) => {
       if (active) setResult(fresh);
@@ -1697,7 +2428,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     return () => {
       active = false;
     };
-  }, []);
+  }, [initialResult]);
 
   const isDemo = result.ok && result.source === "demo";
   const dag: RailDagData | null = result.ok ? result.data.railDag : null;
@@ -1933,36 +2664,8 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     return () => resize.disconnect();
   }, [dag, strategy, viewMode, fitCanvas, stage]);
 
-  if (!result.ok) {
-    return (
-      <div key="rails-offline" className="workbench-content workbench-route-content space-y-6">
-        <OfflineStateCard
-          onRetry={refresh}
-          status={result.status}
-          title={result.title}
-          detail={result.detail}
-        />
-      </div>
-    );
-  }
-
-  if (!dag || activeNodes.length === 0 || !selectedNode) {
-    return (
-      <div key="rails-empty" className="workbench-content workbench-route-content space-y-6">
-        {isDemo && <DemoModeBanner />}
-        <EmptyStateCard
-          title={t("rails.emptyTitle")}
-          detail={t("rails.emptyDetail")}
-          testId="rails-empty-state"
-        />
-      </div>
-    );
-  }
-
   const zoom = viewport.state.zoom;
   const tier = viewport.zoomTier;
-  // Keep chain labels in view while the operator pans across wide lanes.
-  const laneLabelInset = Math.max(0, -viewport.state.x) / zoom;
   // Counter-scaled world type so rendered text stays >= TEXT_FLOOR_PX at any zoom.
   const labelPx = Math.max(12, TEXT_FLOOR_PX / Math.max(zoom, 0.01));
   const compactPx = Math.max(13, TEXT_FLOOR_PX / Math.max(zoom, 0.01));
@@ -1970,179 +2673,217 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   const compactH = Math.min(RAIL_NODE_H, Math.round(compactLine * COMPACT_LABEL_LINES + 16));
   const nodeW = tier === "metro" ? METRO_NODE : RAIL_NODE_W;
   const nodeH = tier === "metro" ? METRO_NODE : tier === "compact" ? compactH : RAIL_NODE_H;
-  const selectedIndex = activeNodes.findIndex((node) => node.id === selectedNode.id);
 
-  const selectStep = (node: RailNodeData) => {
-    if (node.id !== selectedId) setSelection({ planId: dag.planId, stepId: node.id });
-    if (viewMode === "canvas") {
-      viewport.revealBounds({
-        minX: node.x,
-        minY: node.y,
-        maxX: node.x + nodeW,
-        maxY: node.y + nodeH,
+  const nodeDisplayMap = useMemo(() => {
+    const map = new Map<string, NodeDisplayData>();
+    const total = activeNodes.length;
+    const stepWord = t("rails.step");
+    const ofWord = t("rails.of");
+    const onWord = t("rails.on");
+    for (const node of activeNodes) {
+      const formattedValue = formatNodeValue(node, locale);
+      const tokenIn = formatTokenIn(node, t);
+      const tokenOut = formatTokenOut(node, t);
+      const softLabel = softBreakLabel(node.label);
+      map.set(node.id, {
+        formattedValue,
+        tokenIn,
+        tokenOut,
+        softLabel,
+        ariaLabel: `${stepWord} ${node.stepIndex} ${ofWord} ${total}, ${node.label} ${onWord} ${node.chain}, ${formattedValue}`,
+        title: `${node.label} · ${formattedValue}`,
       });
     }
-  };
+    return map;
+  }, [activeNodes, locale, t]);
 
-  const selectStepAt = (index: number) => {
-    const node = activeNodes[index];
-    if (node) selectStep(node);
-  };
+  const crossDrops = useMemo(
+    () => buildCrossDrops(derivedGraph.edges, nodeMap, nodeW),
+    [derivedGraph.edges, nodeMap, nodeW],
+  );
 
-  const onStepKeys = (ev: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
-    let nextIndex: number;
-    switch (ev.key) {
-      case "ArrowRight":
-      case "ArrowDown":
-        nextIndex = Math.min(activeNodes.length - 1, index + 1);
-        break;
-      case "ArrowLeft":
-      case "ArrowUp":
-        nextIndex = Math.max(0, index - 1);
-        break;
-      case "Home":
-        nextIndex = 0;
-        break;
-      case "End":
-        nextIndex = activeNodes.length - 1;
-        break;
-      default:
-        return;
+  const bundleBaseLabels = useMemo<readonly BundleBaseLabel[]>(() => {
+    const baseMinX = 10 / Math.max(zoom, 0.01);
+    const out: BundleBaseLabel[] = [];
+    for (const bundle of derivedGraph.bundles) {
+      const baseX = computeBundleLabelX(bundle, baseMinX, crossDrops);
+      if (baseX !== null) {
+        out.push({ bundle, baseX });
+      }
     }
-    ev.preventDefault();
-    ev.stopPropagation();
-    const node = activeNodes[nextIndex];
-    if (!node) return;
-    selectStep(node);
-    document.getElementById(stepControlId(node.id))?.focus({ preventScroll: viewMode === "canvas" });
-  };
+    return out;
+  }, [derivedGraph.bundles, crossDrops, zoom]);
 
-  const strategyLabel =
-    strategy === "parallel_pre_async" ? t("rails.strategyParallel") : t("rails.strategySequential");
-  const certifiedStrategyShort =
-    certifiedStrategy === "parallel_pre_async"
-      ? t("rails.strategyParallel")
-      : t("rails.strategySequential");
+  liveOverlayDataRef.current = { bundles: bundleBaseLabels, crossDrops };
 
-  const statusToneFor = (
-    status: StatusGlyphState,
-  ): "neutral" | "signal" | "lagoon" | "saffron" | "ember" | "garnet" => {
-    switch (status) {
-      case "succeeded":
-      case "final-sealed":
-        return "lagoon";
-      case "caution":
-        return "saffron";
-      case "failed":
-        return "ember";
-      case "critical":
-        return "garnet";
-      case "live":
-        return "signal";
-      case "awaiting-approval":
-        return "saffron";
-      default:
-        return "neutral";
+  useLayoutEffect(() => {
+    const activeIds = new Set(bundleBaseLabels.map((item) => item.bundle.id));
+    for (const id of bundleLabelRefCallbacks.current.keys()) {
+      if (!activeIds.has(id)) {
+        bundleLabelRefCallbacks.current.delete(id);
+      }
     }
-  };
+    for (const id of shiftedBundleIdsRef.current) {
+      const el = bundleLabelRefs.current.get(id);
+      if (el) {
+        el.style.display = "";
+        el.style.transform = "";
+      }
+    }
+    shiftedBundleIdsRef.current.clear();
+    syncLaneOverlay(lastLiveViewportRef.current);
+    syncBundleLabels(lastLiveViewportRef.current);
+  }, [bundleBaseLabels, syncLaneOverlay, syncBundleLabels]);
 
-  const formatValue = (node: RailNodeData): string =>
-    node.valueBase !== null && node.valueBase !== undefined
-      ? `${formatDecimalString(node.valueBase, {
-          locale,
-          minimumFractionDigits: 2,
-          maximumFractionDigits: 2,
-        })} ${node.baseCurrency ?? ""}`.trim()
-      : "—";
+  const nodeDimsRef = useRef({ nodeW, nodeH });
+  nodeDimsRef.current = { nodeW, nodeH };
+  const planId = dag?.planId ?? null;
 
-  const tokenOutText = (node: RailNodeData): string =>
-    node.tokenOut ??
-    node.minAmountOut ??
-    (node.stage === "RCPT" ? t("rails.balanceFloor") : t("rails.receiptPosition"));
-  const tokenInText = (node: RailNodeData): string => node.tokenIn ?? t("rails.declaredFunding");
-
-  const boundaryText = (ab: RailAsyncBoundaryData): string =>
-    `${humanizeIdentifier(ab.protocol)} · ${t(boundaryStatusKey(ab.actualElapsed))} · ${ab.scheduledEta}`;
-
-  const minOutTooltip = [
-    selectedNode.minAmountOutRaw ? `${selectedNode.minAmountOutRaw} raw` : null,
-    selectedNode.minAmountOutAsset ?? null,
-  ]
-    .filter((part): part is string => part !== null)
-    .join(" · ");
-
-  const inspectorRows: HairlineRow[] = [
-    { id: "in", term: t("rails.inspector.input"), detail: tokenInText(selectedNode) },
-    ...(selectedNode.tokenOut !== null || !selectedNode.minAmountOut
-      ? [
-          {
-            id: "out",
-            term: t("rails.inspector.output"),
-            detail: selectedNode.tokenOut ?? tokenOutText(selectedNode),
-          },
-        ]
-      : []),
-    ...(selectedNode.minAmountOut
-      ? [
-          {
-            id: "min-out",
-            term: t("rails.inspector.minOutput"),
-            detail: (
-              <span data-ui-number="true" title={minOutTooltip || undefined}>
-                {selectedNode.minAmountOut}
-              </span>
-            ),
-          },
-        ]
-      : []),
-    {
-      id: "value",
-      term: t("rails.inspector.value"),
-      detail: <span data-ui-number="true">{formatValue(selectedNode)}</span>,
+  const selectStep = useCallback(
+    (node: RailNodeData) => {
+      if (planId) {
+        setSelection((prev) =>
+          prev && prev.planId === planId && prev.stepId === node.id
+            ? prev
+            : { planId, stepId: node.id },
+        );
+      }
+      if (viewMode === "canvas") {
+        const dims = nodeDimsRef.current;
+        revealBounds({
+          minX: node.x,
+          minY: node.y,
+          maxX: node.x + dims.nodeW,
+          maxY: node.y + dims.nodeH,
+        });
+      }
     },
-    { id: "kind", term: t("rails.inspector.kind"), detail: humanizeIdentifier(selectedNode.kind ?? "") },
-    {
-      id: "protocol",
-      term: t("rails.inspector.protocol"),
-      detail: selectedNode.protocol ? (
-        <span className="type-code">{selectedNode.protocol}</span>
-      ) : (
-        <span className="text-ink-3">{t("rails.inspector.protocolUnknown")}</span>
-      ),
+    [planId, viewMode, revealBounds],
+  );
+
+  const selectStepAt = useCallback(
+    (index: number) => {
+      const node = activeNodes[index];
+      if (node) selectStep(node);
     },
-    {
-      id: "stage",
-      term: t("rails.inspector.stage"),
-      detail: t(`rails.stage.${selectedNode.stage}` as MessageKey),
+    [activeNodes, selectStep],
+  );
+
+  const onStepKeys = useCallback(
+    (ev: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+      let nextIndex: number;
+      switch (ev.key) {
+        case "ArrowRight":
+        case "ArrowDown":
+          nextIndex = Math.min(activeNodes.length - 1, index + 1);
+          break;
+        case "ArrowLeft":
+        case "ArrowUp":
+          nextIndex = Math.max(0, index - 1);
+          break;
+        case "Home":
+          nextIndex = 0;
+          break;
+        case "End":
+          nextIndex = activeNodes.length - 1;
+          break;
+        default:
+          return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      const node = activeNodes[nextIndex];
+      if (!node) return;
+      selectStep(node);
+      document.getElementById(stepControlId(node.id))?.focus({ preventScroll: viewMode === "canvas" });
     },
-    {
-      id: "deps",
-      term: <span className="whitespace-nowrap">{t("rails.dependencies")}</span>,
-      detail:
-        selectedNode.dependsOn.length > 0 ? (
-          <span className="text-ink-2">{selectedNode.dependsOn.join(" · ")}</span>
+    [activeNodes, selectStep, viewMode],
+  );
+
+  const inspectorRows = useMemo<HairlineRow[]>(() => {
+    if (!selectedNode) return [];
+    const display = nodeDisplayMap.get(selectedNode.id);
+    const minOutTooltip = [
+      selectedNode.minAmountOutRaw ? `${selectedNode.minAmountOutRaw} raw` : null,
+      selectedNode.minAmountOutAsset ?? null,
+    ]
+      .filter((part): part is string => part !== null)
+      .join(" · ");
+
+    const rows: HairlineRow[] = [
+      { id: "in", term: t("rails.inspector.input"), detail: display?.tokenIn ?? formatTokenIn(selectedNode, t) },
+      ...(selectedNode.tokenOut !== null || !selectedNode.minAmountOut
+        ? [
+            {
+              id: "out",
+              term: t("rails.inspector.output"),
+              detail: selectedNode.tokenOut ?? display?.tokenOut ?? formatTokenOut(selectedNode, t),
+            },
+          ]
+        : []),
+      ...(selectedNode.minAmountOut
+        ? [
+            {
+              id: "min-out",
+              term: t("rails.inspector.minOutput"),
+              detail: (
+                <span data-ui-number="true" title={minOutTooltip || undefined}>
+                  {selectedNode.minAmountOut}
+                </span>
+              ),
+            },
+          ]
+        : []),
+      {
+        id: "value",
+        term: t("rails.inspector.value"),
+        detail: <span data-ui-number="true">{display?.formattedValue ?? formatNodeValue(selectedNode, locale)}</span>,
+      },
+      { id: "kind", term: t("rails.inspector.kind"), detail: humanizeIdentifier(selectedNode.kind ?? "") },
+      {
+        id: "protocol",
+        term: t("rails.inspector.protocol"),
+        detail: selectedNode.protocol ? (
+          <span className="type-code">{selectedNode.protocol}</span>
         ) : (
-          <span className="text-ink-2">{t("rails.root")}</span>
+          <span className="text-ink-3">{t("rails.inspector.protocolUnknown")}</span>
         ),
-    },
-  ];
-  if (selectedNode.executionTarget) {
-    const targetVal = selectedNode.executionTarget.trim();
-    inspectorRows.push({
-      id: "target",
-      term: t("rails.inspector.target"),
-      detail: isFullEvmAddress(targetVal) ? (
-        <AddressChip address={toChecksumAddress(targetVal)} />
-      ) : (
-        <span className="type-code">{softBreakLabel(targetVal)}</span>
-      ),
-    });
-  }
+      },
+      {
+        id: "stage",
+        term: t("rails.inspector.stage"),
+        detail: t(`rails.stage.${selectedNode.stage}` as MessageKey),
+      },
+      {
+        id: "deps",
+        term: <span className="whitespace-nowrap">{t("rails.dependencies")}</span>,
+        detail:
+          selectedNode.dependsOn.length > 0 ? (
+            <span className="text-ink-2">{selectedNode.dependsOn.join(" · ")}</span>
+          ) : (
+            <span className="text-ink-2">{t("rails.root")}</span>
+          ),
+      },
+    ];
+    if (selectedNode.executionTarget) {
+      const targetVal = selectedNode.executionTarget.trim();
+      rows.push({
+        id: "target",
+        term: t("rails.inspector.target"),
+        detail: isFullEvmAddress(targetVal) ? (
+          <AddressChip address={toChecksumAddress(targetVal)} />
+        ) : (
+          <span className="type-code">{softBreakLabel(targetVal)}</span>
+        ),
+      });
+    }
+    return rows;
+  }, [selectedNode, nodeDisplayMap, locale, t]);
 
   // Lowered call, one argument per line with semantic <wbr> breaks, copyable EIP-55 addresses,
   // and human-formatted token amounts paired with exact raw wei.
-  const loweredCallRows: HairlineRow[] = (() => {
-    if (!selectedNode.abiCall) return [];
+  const loweredCallRows = useMemo<HairlineRow[]>(() => {
+    if (!selectedNode?.abiCall) return [];
     const parts = splitDecodedCall(selectedNode.abiCall);
     if (!parts) {
       return [
@@ -2921,7 +3662,66 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         };
       }),
     ];
-  })();
+  }, [selectedNode, locale, t]);
+
+  const worldHeight = (dag?.chains.length ?? 0) * RAIL_LANE_HEIGHT;
+  const worldLayerStyle = useMemo<React.CSSProperties>(
+    () => ({
+      transform: viewport.transform,
+      transformOrigin: "0 0",
+      width: `${derivedGraph.worldWidth}px`,
+      height: `${worldHeight}px`,
+    }),
+    [viewport.transform, derivedGraph.worldWidth, worldHeight],
+  );
+  const laneOverlayFontPx = Math.max(12 * zoom, TEXT_FLOOR_PX);
+  const compactPropPx = tier === "compact" ? compactPx : 0;
+  const compactPropLine = tier === "compact" ? compactLine : 0;
+
+  if (!result.ok) {
+    return (
+      <div key="rails-offline" className="workbench-content workbench-route-content space-y-6">
+        <OfflineStateCard
+          onRetry={refresh}
+          status={result.status}
+          title={result.title}
+          detail={result.detail}
+        />
+      </div>
+    );
+  }
+
+  if (!dag || activeNodes.length === 0 || !selectedNode) {
+    return (
+      <div key="rails-empty" className="workbench-content workbench-route-content space-y-6">
+        {isDemo && <DemoModeBanner />}
+        <EmptyStateCard
+          title={t("rails.emptyTitle")}
+          detail={t("rails.emptyDetail")}
+          testId="rails-empty-state"
+        />
+      </div>
+    );
+  }
+
+  const selectedIndex = activeNodes.findIndex((node) => node.id === selectedNode.id);
+  const selectedDisplay = nodeDisplayMap.get(selectedNode.id) ?? {
+    formattedValue: formatNodeValue(selectedNode, locale),
+    tokenIn: formatTokenIn(selectedNode, t),
+    tokenOut: formatTokenOut(selectedNode, t),
+    softLabel: softBreakLabel(selectedNode.label),
+    ariaLabel: selectedNode.label,
+    title: selectedNode.label,
+  };
+  const strategyLabel =
+    strategy === "parallel_pre_async" ? t("rails.strategyParallel") : t("rails.strategySequential");
+  const certifiedStrategyShort =
+    certifiedStrategy === "parallel_pre_async"
+      ? t("rails.strategyParallel")
+      : t("rails.strategySequential");
+  const outLabel = t("rails.out");
+  const valueLabel = t("rails.value");
+  const waveLabel = t("rails.wave");
 
   return (
     <div key={`rails-${dag.planId}`} className="rail-workbench">
@@ -2999,65 +3799,14 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
             </div>
           )}
 
-          <section
-            className="rail-selection"
-            aria-labelledby="rail-selected-step"
-          >
-            <div className="rail-selection-chrome">
-              <p className="rail-selection-meta type-caption">
-                <span>
-                  {t("rails.step")} {selectedNode.stepIndex} {t("rails.of")} {activeNodes.length}
-                  {" · "}{selectedNode.chain}{" · "}{t("rails.wave")} {selectedNode.wave}
-                  {selectedNode.bundleId ? ` · ${selectedNode.bundleId}` : ""}
-                </span>
-              </p>
-              <StatusBadge
-                state={selectedNode.status}
-                label={t(STATUS_GLYPH_META[selectedNode.status].labelKey as MessageKey)}
-                tone={statusToneFor(selectedNode.status)}
-              />
-            </div>
-            <div className="rail-selection-body">
-              <h2 id="rail-selected-step" tabIndex={-1} className="rail-selection-title">
-                {softBreakLabel(selectedNode.label)}
-              </h2>
-              <div className="rail-selection-actions">
-                <button
-                  type="button"
-                  aria-label={t("rails.previousStep")}
-                  className="firn-ghost-btn min-h-11 min-w-11 disabled:text-ink-3"
-                  disabled={selectedIndex < 1}
-                  onClick={() => selectStepAt(selectedIndex - 1)}
-                >
-                  <ChevronIcon direction="left" />
-                </button>
-                <button
-                  type="button"
-                  aria-label={t("rails.nextStep")}
-                  className="firn-ghost-btn min-h-11 min-w-11 disabled:text-ink-3"
-                  disabled={selectedIndex >= activeNodes.length - 1}
-                  onClick={() => selectStepAt(selectedIndex + 1)}
-                >
-                  <ChevronIcon direction="right" />
-                </button>
-                <a
-                  href="#rail-detail-heading"
-                  className="rail-selection-link firn-ghost-btn min-h-11 type-caption"
-                  onClick={(ev) => {
-                    ev.preventDefault();
-                    focusRailEvidence("rail-detail-heading");
-                  }}
-                >
-                  {t("rails.detailLink")}
-                </a>
-              </div>
-            </div>
-            <dl className="rail-mobile-evidence type-caption">
-              <div><dt>{t("rails.inspector.input")}</dt><dd>{tokenInText(selectedNode)}</dd></div>
-              <div><dt>{t("rails.out")}</dt><dd>{tokenOutText(selectedNode)}</dd></div>
-              <div><dt>{t("rails.value")}</dt><dd><bdi dir="ltr">{formatValue(selectedNode)}</bdi></dd></div>
-            </dl>
-          </section>
+          <RailSelectionBar
+            selectedNode={selectedNode}
+            selectedIndex={selectedIndex}
+            totalSteps={activeNodes.length}
+            display={selectedDisplay}
+            onSelectStepAt={selectStepAt}
+            t={t}
+          />
 
         <div className="rail-map-pane">
           <p id="rail-step-keys" className="sr-only">{t("rails.stepKeys")}</p>
@@ -3147,6 +3896,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
               aria-label={t("rails.canvasAria")}
               aria-describedby="rail-gestures"
               data-testid="rail-map-canvas"
+              data-dragging={viewport.isDragging ? "true" : "false"}
               {...viewport.bindContainer}
               style={{
                 aspectRatio: `${derivedGraph.worldWidth} / ${dag.chains.length * RAIL_LANE_HEIGHT + FIT_PADDING * 2}`,
@@ -3156,244 +3906,113 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                 viewport.isDragging ? "cursor-grabbing" : "cursor-grab"
               }`}
             >
+              {/* Sticky chain lane labels in a lightweight compositor-only sibling overlay */}
+              <div
+                ref={laneOverlayRef}
+                aria-hidden="true"
+                className="rail-lane-overlay"
+                style={{
+                  transform: `translate3d(${Math.max(0, viewport.state.x).toFixed(2)}px, ${viewport.state.y.toFixed(2)}px, 0)`,
+                }}
+              >
+                {dag.chains.map((chainName, laneIdx) => (
+                  <span
+                    key={chainName}
+                    data-active={selectedNode.chain === chainName}
+                    style={{
+                      top: `${laneIdx * RAIL_LANE_HEIGHT * zoom}px`,
+                      fontSize: `${laneOverlayFontPx}px`,
+                      lineHeight: 1.25,
+                    }}
+                    className="rail-lane-name absolute px-4 py-1.5 font-medium"
+                  >
+                    {chainName}
+                  </span>
+                ))}
+              </div>
+
               {/* Transformed World Layer */}
               <div
+                ref={viewport.worldRef}
                 data-testid="rail-world-layer"
-                style={{
-                  transform: viewport.transform,
-                  transformOrigin: "0 0",
-                  width: `${derivedGraph.worldWidth}px`,
-                  height: `${dag.chains.length * RAIL_LANE_HEIGHT}px`,
-                }}
-                className="relative"
+                style={worldLayerStyle}
+                className="rail-world-layer relative"
               >
-                {/* Whisper-tinted horizontal chain swimlanes — label always top-left */}
+                {/* Whisper-tinted horizontal chain swimlanes */}
                 {dag.chains.map((chainName, laneIdx) => (
                   <div
                     key={chainName}
                     style={{ top: `${laneIdx * RAIL_LANE_HEIGHT}px`, height: `${RAIL_LANE_HEIGHT}px` }}
                     className="rail-lane absolute inset-x-0 pointer-events-none"
                     data-active={selectedNode.chain === chainName}
-                  >
-                    <span
-                      style={{ insetInlineStart: laneLabelInset, fontSize: `${labelPx}px`, lineHeight: 1.25 }}
-                      className="rail-lane-name absolute top-0 px-4 py-1.5 font-medium"
-                    >
-                      {chainName}
-                    </span>
-                  </div>
+                  />
                 ))}
 
                 {/* Brackets group atomic bundles. Directional strokes connect their operations. */}
-                <svg
-                  width={derivedGraph.worldWidth}
-                  height={dag.chains.length * RAIL_LANE_HEIGHT}
-                  viewBox={`0 0 ${derivedGraph.worldWidth} ${dag.chains.length * RAIL_LANE_HEIGHT}`}
-                  className="absolute inset-0 pointer-events-none overflow-visible"
-                  aria-hidden="true"
-                >
-                  {derivedGraph.bundles.map((b) => {
-                    const tick = 14;
-                    const x1 = b.x;
-                    const y1 = b.y;
-                    const x2 = b.x + b.width;
-                    const y2 = b.y + nodeH + 38;
-                    return (
-                      <g key={b.id} className="rail-bundle" data-selected={b.nodeIds.includes(selectedNode.id)}>
-                        <path
-                          d={`M ${x1} ${y1 + tick} L ${x1} ${y1} L ${x1 + tick} ${y1}
-                              M ${x2 - tick} ${y1} L ${x2} ${y1} L ${x2} ${y1 + tick}
-                              M ${x1} ${y2 - tick} L ${x1} ${y2} L ${x1 + tick} ${y2}
-                              M ${x2 - tick} ${y2} L ${x2} ${y2} L ${x2} ${y2 - tick}`}
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="1"
-                          vectorEffect="non-scaling-stroke"
-                        />
-                      </g>
-                    );
-                  })}
-
-                  {derivedGraph.edges.map((edge) => {
-                    const src = nodeMap.get(edge.from);
-                    const dst = nodeMap.get(edge.to);
-                    if (!src || !dst) return null;
-
-                    const { from, to, direction, path } = railConnection(src, dst, edge.kind, nodeW, nodeH);
-                    const relation: RailRelation | "context" = edge.to === selectedNode.id ? "inbound"
-                      : edge.from === selectedNode.id ? "outbound" : "context";
-                    const arrowSize = (relation === "context" ? 4 : 5) / zoom;
-                    return (
-                      <g
-                        key={edge.id}
-                        className="rail-edge"
-                        data-live={edge.live}
-                        data-rail-direction={relation}
-                        data-kind={edge.kind}
-                      >
-                        <path
-                          d={path}
-                          fill="none"
-                          stroke="currentColor"
-                          vectorEffect="non-scaling-stroke"
-                          className={`rail-edge-line${edge.live ? " glacier-edge-live" : ""}`}
-                        />
-                        <circle cx={from.x + direction.x * 3 / zoom} cy={from.y + direction.y * 3 / zoom} r={3 / zoom} fill="currentColor" />
-                        <circle cx={to.x - direction.x * 3 / zoom} cy={to.y - direction.y * 3 / zoom} r={3 / zoom} fill="currentColor" />
-                        <path
-                          d={arrowAt({ x: to.x - direction.x * 4 / zoom, y: to.y - direction.y * 4 / zoom }, direction, arrowSize)}
-                          fill="none"
-                          stroke="currentColor"
-                          vectorEffect="non-scaling-stroke"
-                          className="rail-edge-arrow"
-                        />
-                      </g>
-                    );
-                  })}
-
-                  {/* Bundle header labels positioned clear of any vertical cross-chain drop line */}
-                  {derivedGraph.bundles.map((b) => {
-                    let labelX = Math.max(b.x + 18, laneLabelInset + 10 / zoom);
-                    if (labelX >= b.x + b.width) return null;
-                    for (const edge of derivedGraph.edges) {
-                      const src = nodeMap.get(edge.from);
-                      const dst = nodeMap.get(edge.to);
-                      if (!src || !dst || Math.abs(src.y - dst.y) <= 40) continue;
-                      const dropX = dst.x + nodeW / 2;
-                      if (
-                        src.y < b.y &&
-                        dst.y >= b.y &&
-                        dropX >= labelX - 6 &&
-                        dropX <= labelX + 240
-                      ) {
-                        labelX = dropX + 14;
-                      }
-                    }
-                    return (
-                      <text
-                        key={`lbl-${b.id}`}
-                        x={labelX}
-                        y={b.y + labelPx * 0.35}
-                        textAnchor="start"
-                        fill="var(--ink-2)"
-                        stroke="var(--canvas)"
-                        strokeWidth="5"
-                        strokeLinejoin="round"
-                        paintOrder="stroke"
-                        fontSize={labelPx}
-                        fontWeight="500"
-                      >
-                        {`${t("rails.wave")} ${b.wave} · ${b.label}`}
-                      </text>
-                    );
-                  })}
-                </svg>
+                <RailGraphSvg
+                  bundles={derivedGraph.bundles}
+                  bundleBaseLabels={bundleBaseLabels}
+                  edges={derivedGraph.edges}
+                  nodeMap={nodeMap}
+                  selectedNodeId={selectedNode.id}
+                  nodeW={nodeW}
+                  nodeH={nodeH}
+                  zoom={zoom}
+                  labelPx={labelPx}
+                  worldWidth={derivedGraph.worldWidth}
+                  worldHeight={worldHeight}
+                  waveLabel={waveLabel}
+                  getBundleLabelRef={getBundleLabelRef}
+                />
 
                 {/* Cross-chain async boundary checkpoints, centred on their bridge drop line */}
-                {derivedGraph.boundaries.map((ab) => (
-                  <div
-                    key={ab.id}
-                    title={boundaryText(ab)}
-                    style={{
-                      left: ab.x,
-                      top: ab.y,
-                      transform: "translate(-50%, -50%)",
-                      fontSize: `${labelPx}px`,
-                      lineHeight: 1.3,
-                    }}
-                    className="rail-boundary absolute z-10 inline-flex items-center gap-2 whitespace-nowrap px-3 py-1"
-                  >
-                    <StatusGlyph state={ab.status} size={16} decorative />
-                    <span className="font-medium text-ink">{boundaryText(ab)}</span>
-                  </div>
-                ))}
+                {derivedGraph.boundaries.map((ab) => {
+                  const text = formatBoundaryText(ab, t);
+                  return (
+                    <div
+                      key={ab.id}
+                      title={text}
+                      style={{
+                        left: ab.x,
+                        top: ab.y,
+                        transform: "translate(-50%, -50%)",
+                        fontSize: `${labelPx}px`,
+                        lineHeight: 1.3,
+                      }}
+                      className="rail-boundary absolute z-10 inline-flex items-center gap-2 whitespace-nowrap px-3 py-1"
+                    >
+                      <StatusGlyph state={ab.status} size={16} decorative />
+                      <span className="font-medium text-ink">{text}</span>
+                    </div>
+                  );
+                })}
 
                 {/* Semantic zoom never changes operation order, selection, or relationship. */}
                 {activeNodes.map((node, index) => {
                   const isSelected = selectedNode.id === node.id;
-                  const isLive = node.status === "live";
                   const relation = isSelected ? "selected" : relationships.inbound.has(node.id) ? "inbound"
                     : relationships.outbound.has(node.id) ? "outbound" : "remote";
-                  const nodeAria = `${t("rails.step")} ${node.stepIndex} ${t("rails.of")} ${activeNodes.length}, ${node.label} ${t("rails.on")} ${node.chain}, ${formatValue(node)}`;
+                  const display = nodeDisplayMap.get(node.id) ?? selectedDisplay;
 
                   return (
-                    <div
+                    <RailNodeButton
                       key={node.id}
-                      style={{
-                        left: node.x,
-                        top: node.y,
-                        width: nodeW,
-                        height: nodeH,
-                      }}
-                      className="absolute z-10"
-                    >
-                      <button
-                        type="button"
-                        data-testid={`rail-node-${node.id}`}
-                        aria-pressed={isSelected}
-                        aria-label={nodeAria}
-                        aria-describedby={isSelected ? "rail-step-keys" : undefined}
-                        title={`${node.label} · ${formatValue(node)}`}
-                        id={stepControlId(node.id)}
-                        tabIndex={isSelected ? 0 : -1}
-                        onClick={() => selectStep(node)}
-                        onFocus={(ev) => {
-                          if (ev.currentTarget.matches(":focus-visible")) selectStep(node);
-                        }}
-                        onKeyDown={(ev) => onStepKeys(ev, index)}
-                        data-glow={isLive && isLiveNodeGlowing ? "true" : undefined}
-                        data-tier={tier}
-                        data-state={node.status}
-                        data-relation={relation}
-                        className={`rail-node h-full w-full text-start ${
-                          tier === "metro"
-                            ? "flex items-center justify-center"
-                            : tier === "compact"
-                              ? "flex items-center gap-2.5 px-3"
-                              : "flex flex-col px-3.5 py-2.5"
-                        }`}
-                      >
-                        {tier === "metro" ? (
-                          <StatusGlyph state={node.status} size={20} decorative />
-                        ) : tier === "compact" ? (
-                          <>
-                            <StatusGlyph state={node.status} size={20} decorative />
-                            <span
-                              style={{ fontSize: `${compactPx}px`, lineHeight: `${compactLine}px` }}
-                              className="min-w-0 flex-1 font-medium text-ink line-clamp-3"
-                            >
-                              {softBreakLabel(node.label)}
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <span className="flex items-start gap-2 min-w-0">
-                              <StatusGlyph state={node.status} size={16} decorative className="mt-0.5" />
-                              <span className="min-w-0 flex-1 type-body-sm font-medium text-ink line-clamp-2">
-                                {softBreakLabel(node.label)}
-                              </span>
-                              <span className="type-caption text-ink-3 shrink-0" data-ui-number="true">
-                                #{node.stepIndex}
-                              </span>
-                            </span>
-                            <span className="mt-auto block space-y-0.5 pt-2 border-t border-rule type-caption">
-                              <span className="flex items-center justify-between gap-2">
-                                <span className="text-ink-3 shrink-0">{t("rails.out")}</span>
-                                <span className="text-ink font-medium truncate" title={tokenOutText(node)}>
-                                  {tokenOutText(node)}
-                                </span>
-                              </span>
-                              <span className="flex items-center justify-between gap-2">
-                                <span className="text-ink-3 shrink-0">{t("rails.value")}</span>
-                                <span className="text-ink shrink-0" data-ui-number="true">
-                                  {formatValue(node)}
-                                </span>
-                              </span>
-                            </span>
-                          </>
-                        )}
-                      </button>
-                    </div>
+                      node={node}
+                      index={index}
+                      tier={tier}
+                      isSelected={isSelected}
+                      relation={relation}
+                      isGlowing={node.status === "live" && isLiveNodeGlowing}
+                      nodeW={nodeW}
+                      nodeH={nodeH}
+                      compactPx={compactPropPx}
+                      compactLine={compactPropLine}
+                      display={display}
+                      outLabel={outLabel}
+                      valueLabel={valueLabel}
+                      onSelectStep={selectStep}
+                      onStepKeys={onStepKeys}
+                    />
                   );
                 })}
               </div>
@@ -3437,7 +4056,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                               className="min-h-11 w-full text-start hover:underline"
                             >
                               <span className="block type-body-sm font-medium text-ink">
-                                {softBreakLabel(node.label)}
+                                {nodeDisplayMap.get(node.id)?.softLabel ?? softBreakLabel(node.label)}
                               </span>
                               <span className="block type-caption text-ink-2 xl:hidden">
                                 {node.chain} · {t("rails.wave")} {node.wave}
@@ -3455,7 +4074,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                             <StatusGlyph state={node.status} />
                           </td>
                           <td className="hidden py-3 pe-4 text-end type-body-sm text-ink whitespace-nowrap sm:table-cell" data-ui-number="true">
-                            {formatValue(node)}
+                            {nodeDisplayMap.get(node.id)?.formattedValue ?? formatNodeValue(node, locale)}
                           </td>
                         </tr>
                       );
@@ -3497,138 +4116,16 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
           )}
         </div>
 
-        <aside className="rail-inspector" aria-label={t("rails.inspectorTitle")} data-testid="rail-node-inspector">
-          <div className="rail-inspector-heading">
-            <div className="min-w-0 space-y-0.5">
-              <h2 id="rail-detail-heading" tabIndex={-1} className="type-title break-words">{softBreakLabel(selectedNode.label)}</h2>
-              <p className="type-caption rail-inspector-sub">
-                {t("rails.step")} {selectedNode.stepIndex} · {selectedNode.chain} · {t("rails.wave")}{" "}
-                {selectedNode.wave}
-                {selectedNode.bundleId ? ` · ${selectedNode.bundleId}` : ""}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <StatusBadge
-                state={selectedNode.status}
-                label={t(STATUS_GLYPH_META[selectedNode.status].labelKey as MessageKey)}
-                tone={statusToneFor(selectedNode.status)}
-              />
-              <a
-                href="#rail-selected-step"
-                className="firn-ghost-btn min-h-11 type-caption"
-                onClick={(ev) => {
-                  ev.preventDefault();
-                  focusRailEvidence("rail-selected-step");
-                }}
-              >
-                {t("rails.backToStep")}
-              </a>
-            </div>
-          </div>
-
-          <div className="rail-inspector-body">
-          {(relationships.inbound.size > 0 || relationships.outbound.size > 0) && (
-            <div data-testid="rail-relationships" className="rail-relationships">
-              {(["inbound", "outbound"] as const).map((direction) => {
-                const connected = activeNodes.filter((node) => relationships[direction].has(node.id));
-                if (connected.length === 0) return null;
-                return (
-                  <div key={direction}>
-                    <h3 className="rail-relationship-title type-caption">
-                      {t(direction === "inbound" ? "rails.inbound" : "rails.outbound")}
-                    </h3>
-                    <ul>
-                      {connected.map((node) => (
-                        <li key={node.id}>
-                          <button
-                            type="button"
-                            data-rail-direction={direction}
-                            className="rail-relationship-button type-body-sm"
-                            onClick={() => {
-                              selectStep(node);
-                              focusRailEvidence("rail-selected-step");
-                            }}
-                          >
-                            <span data-ui-number="true" className="rail-relationship-number">#{node.stepIndex}</span>
-                            <span className="min-w-0 wrap-anywhere">{softBreakLabel(node.label)}</span>
-                            <ChevronIcon direction="right" />
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          <div className="rail-inspector-evidence">
-            <HairlineRows rows={inspectorRows} className="min-w-0" />
-
-            <div className="min-w-0 space-y-4">
-              <section className="space-y-1.5" aria-labelledby="rail-lowered-heading">
-                <h3 id="rail-lowered-heading" className="type-caption font-medium text-ink-2">
-                  {t("rails.inspector.lowered")}
-                </h3>
-                {loweredCallRows.length > 0 ? (
-                  <HairlineRows
-                    layout="stack"
-                    rows={loweredCallRows}
-                    ariaLabel={t("rails.inspector.lowered")}
-                    className="border-t border-rule"
-                  />
-                ) : (
-                  <div className="space-y-1 border-t border-rule pt-2.5">
-                    <p className="type-body-sm font-medium text-ink">{t("rails.inspector.loweredUnavailable")}</p>
-                    {selectedNode.bundleCalldataHash && (
-                      <p className="type-caption text-ink-2">{t("rails.inspector.loweredHint")}</p>
-                    )}
-                  </div>
-                )}
-                {selectedNode.bundleCalldataHash && (
-                  <HairlineRows
-                    layout="stack"
-                    rows={[
-                      {
-                        id: "bundle-hash",
-                        term: t("rails.inspector.bundleHash"),
-                        detail: (
-                          <AddressChip
-                            address={selectedNode.bundleCalldataHash}
-                            head={8}
-                            tail={6}
-                          />
-                        ),
-                      },
-                    ]}
-                    className="border-t border-rule"
-                  />
-                )}
-              </section>
-
-              {selectedNode.guardPin && (
-                <section className="space-y-1.5" aria-labelledby="rail-guard-heading">
-                  <h3 id="rail-guard-heading" className="type-caption font-medium text-ink-2">
-                    {t("rails.guardPins")}
-                  </h3>
-                  <HairlineRows
-                    layout="stack"
-                    rows={[
-                      {
-                        id: "guard",
-                        term: t("rails.guardLabel"),
-                        detail: <bdi dir="ltr">{selectedNode.guardPin}</bdi>,
-                        mono: true,
-                      },
-                    ]}
-                    className="border-t border-rule"
-                  />
-                </section>
-              )}
-            </div>
-          </div>
-          </div>
-        </aside>
+        <RailInspector
+          selectedNode={selectedNode}
+          activeNodes={activeNodes}
+          nodeDisplayMap={nodeDisplayMap}
+          relationships={relationships}
+          inspectorRows={inspectorRows}
+          loweredCallRows={loweredCallRows}
+          onSelectStep={selectStep}
+          t={t}
+        />
         </div>
       </div>
     </div>

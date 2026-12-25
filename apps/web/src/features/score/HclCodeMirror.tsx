@@ -8,12 +8,22 @@
  * - Responsive editing surface with a keyboard-accessible scroll region.
  * - `EditorView.lineWrapping`: SHA-256 pins and addresses wrap instead of silently clipping.
  * - Inline `miette`-style error/warning underlines.
+ * - Viewport-scoped syntax highlighting (±20 lines buffer around `view.visibleRanges`)
+ *   reusing static `Decoration.mark` instances and `RangeSetBuilder`.
  * - Optional `focusLine`: ice `cm-focus-target` line decoration (`var(--focus-line-wash)`), scrolled into view
  *   (used by `/score?step=<id>` deep links from the Review Desk HazardSlab).
  */
 
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Annotation, Compartment, EditorState, Prec, Transaction } from "@codemirror/state";
+import {
+  Annotation,
+  Compartment,
+  EditorState,
+  Prec,
+  RangeSetBuilder,
+  Transaction,
+  type Text,
+} from "@codemirror/state";
 import {
   Decoration,
   type DecorationSet,
@@ -37,6 +47,8 @@ import type { DefinitionLocationDto, HclAnalyzeResponse } from "@/features/score
 import type { HclLspWorkerClient } from "@/features/score/lsp/workerClient";
 
 const externalValue = Annotation.define<boolean>();
+
+export const MONOCHROME_VIEWPORT_BUFFER_LINES = 20;
 
 const HCL_KEYWORDS = new Set([
   "workspace",
@@ -70,6 +82,27 @@ const HCL_KEYWORDS = new Set([
   "null",
 ]);
 
+// Reuse immutable mark specifications instead of allocating fresh Decoration objects per token.
+const STRING_MARK = Decoration.mark({
+  attributes: { style: "color: var(--ink-2);" },
+});
+const KEYWORD_MARK = Decoration.mark({
+  attributes: { style: "color: var(--hcl-keyword); font-weight: 500;" },
+});
+const NUMBER_MARK = Decoration.mark({
+  attributes: { style: "color: var(--ink); font-variant-numeric: tabular-nums;" },
+});
+const COMMENT_MARK = Decoration.mark({
+  attributes: { style: "color: var(--ink-2);" },
+});
+
+const HCL_TOKEN_RE = /"(?:\\.|[^"\\])*"|\b[a-zA-Z_][a-zA-Z0-9_]*\b|\b\d+(?:\.\d+)?\b/g;
+
+export interface LineWindow {
+  readonly fromLine: number;
+  readonly toLine: number;
+}
+
 function findCommentStart(text: string): number {
   let inString = false;
   let escaped = false;
@@ -96,74 +129,126 @@ function findCommentStart(text: string): number {
   return text.length;
 }
 
-function buildMonochromeDecorations(view: EditorView): DecorationSet {
-  const ranges: { from: number; to: number; deco: Decoration }[] = [];
-  const doc = view.state.doc;
+/**
+ * Expands `visibleRanges` by `±bufferLines` and merges overlapping/adjacent
+ * 1-based line windows in ascending order.
+ */
+export function computeBufferedLineWindows(
+  doc: Text,
+  visibleRanges: readonly { readonly from: number; readonly to: number }[],
+  bufferLines = MONOCHROME_VIEWPORT_BUFFER_LINES,
+): LineWindow[] {
+  if (doc.lines <= 0) return [];
+  if (visibleRanges.length === 0) {
+    return [{ fromLine: 1, toLine: Math.min(doc.lines, 120) }];
+  }
 
-  for (let lineNo = 1; lineNo <= doc.lines; lineNo++) {
-    const line = doc.line(lineNo);
-    const text = line.text;
-    const commentStart = findCommentStart(text);
-    const codePart = text.slice(0, commentStart);
-
-    const tokenRe = /"(?:\\.|[^"\\])*"|\b[a-zA-Z_][a-zA-Z0-9_]*\b|\b\d+(?:\.\d+)?\b/g;
-    let match: RegExpExecArray | null = tokenRe.exec(codePart);
-    while (match !== null) {
-      const tok = match[0];
-      const from = line.from + match.index;
-      const to = from + tok.length;
-
-      if (tok.startsWith('"')) {
-        ranges.push({
-          from,
-          to,
-          deco: Decoration.mark({
-            attributes: {
-              style: "color: var(--ink-2);",
-            },
-          }),
-        });
-      } else if (HCL_KEYWORDS.has(tok)) {
-        ranges.push({
-          from,
-          to,
-          deco: Decoration.mark({
-            attributes: { style: "color: var(--hcl-keyword); font-weight: 500;" },
-          }),
-        });
-      } else if (/^\d/.test(tok)) {
-        ranges.push({
-          from,
-          to,
-          deco: Decoration.mark({
-            attributes: { style: "color: var(--ink); font-variant-numeric: tabular-nums;" },
-          }),
-        });
-      }
-      match = tokenRe.exec(codePart);
+  const windows: LineWindow[] = [];
+  for (const range of visibleRanges) {
+    const startLine = doc.lineAt(Math.max(0, Math.min(range.from, doc.length))).number;
+    const endLine = doc.lineAt(Math.max(0, Math.min(range.to, doc.length))).number;
+    const fromLine = Math.max(1, startLine - bufferLines);
+    const toLine = Math.min(doc.lines, endLine + bufferLines);
+    const prev = windows[windows.length - 1];
+    if (prev && fromLine <= prev.toLine + 1) {
+      windows[windows.length - 1] = {
+        fromLine: prev.fromLine,
+        toLine: Math.max(prev.toLine, toLine),
+      };
+    } else {
+      windows.push({ fromLine, toLine });
     }
+  }
+  return windows;
+}
 
-    if (commentStart < text.length) {
-      ranges.push({
-        from: line.from + commentStart,
-        to: line.to,
-        deco: Decoration.mark({ attributes: { style: "color: var(--ink-2);" } }),
-      });
+function visibleRangesCoveredByWindows(
+  doc: Text,
+  visibleRanges: readonly { readonly from: number; readonly to: number }[],
+  builtWindows: readonly LineWindow[],
+): boolean {
+  if (visibleRanges.length === 0 || builtWindows.length === 0) return false;
+  for (const range of visibleRanges) {
+    const startLine = doc.lineAt(Math.max(0, Math.min(range.from, doc.length))).number;
+    const endLine = doc.lineAt(Math.max(0, Math.min(range.to, doc.length))).number;
+    let covered = false;
+    for (const win of builtWindows) {
+      if (startLine >= win.fromLine && endLine <= win.toLine) {
+        covered = true;
+        break;
+      }
+    }
+    if (!covered) return false;
+  }
+  return true;
+}
+
+export function buildMonochromeDecorationsForWindows(
+  doc: Text,
+  windows: readonly LineWindow[],
+): DecorationSet {
+  const builder = new RangeSetBuilder<Decoration>();
+
+  for (const win of windows) {
+    for (let lineNo = win.fromLine; lineNo <= win.toLine; lineNo++) {
+      const line = doc.line(lineNo);
+      const text = line.text;
+      if (text.length === 0) continue;
+
+      const commentStart = findCommentStart(text);
+      const codePart = commentStart === text.length ? text : text.slice(0, commentStart);
+
+      if (codePart.length > 0) {
+        HCL_TOKEN_RE.lastIndex = 0;
+        let match: RegExpExecArray | null = HCL_TOKEN_RE.exec(codePart);
+        while (match !== null) {
+          const tok = match[0];
+          const from = line.from + match.index;
+          const to = from + tok.length;
+          const firstCode = tok.charCodeAt(0);
+
+          if (firstCode === 34) {
+            // `"` string literal
+            builder.add(from, to, STRING_MARK);
+          } else if (firstCode >= 48 && firstCode <= 57) {
+            // numeric literal
+            builder.add(from, to, NUMBER_MARK);
+          } else if (HCL_KEYWORDS.has(tok)) {
+            builder.add(from, to, KEYWORD_MARK);
+          }
+          match = HCL_TOKEN_RE.exec(codePart);
+        }
+      }
+
+      if (commentStart < text.length) {
+        builder.add(line.from + commentStart, line.to, COMMENT_MARK);
+      }
     }
   }
 
-  return Decoration.set(ranges.map((r) => r.deco.range(r.from, r.to)), true);
+  return builder.finish();
 }
 
 const monochromeHclPlugin = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
+    builtWindows: LineWindow[];
+
     constructor(view: EditorView) {
-      this.decorations = buildMonochromeDecorations(view);
+      this.builtWindows = computeBufferedLineWindows(view.state.doc, view.visibleRanges);
+      this.decorations = buildMonochromeDecorationsForWindows(view.state.doc, this.builtWindows);
     }
+
     update(update: ViewUpdate) {
-      if (update.docChanged || update.viewportChanged) {
-        this.decorations = buildMonochromeDecorations(update.view);
+      if (update.docChanged) {
+        this.builtWindows = computeBufferedLineWindows(update.state.doc, update.view.visibleRanges);
+        this.decorations = buildMonochromeDecorationsForWindows(update.state.doc, this.builtWindows);
+      } else if (
+        update.viewportChanged &&
+        !visibleRangesCoveredByWindows(update.state.doc, update.view.visibleRanges, this.builtWindows)
+      ) {
+        this.builtWindows = computeBufferedLineWindows(update.state.doc, update.view.visibleRanges);
+        this.decorations = buildMonochromeDecorationsForWindows(update.state.doc, this.builtWindows);
       }
     }
   },
@@ -265,7 +350,19 @@ function buildFocusLinePlugin(focusLine: number | null) {
 export interface HclCodeMirrorProps {
   readonly value: string;
   readonly diagnostics: readonly HclDiagnosticItem[];
-  readonly onChange: (next: string) => void;
+  readonly onChange?: (next: string) => void;
+  /**
+   * Optional lazy edit callback invoked on user edits without eagerly flattening
+   * the CodeMirror `Text` rope via `doc.toString()`. Call `getValue()` only when
+   * the string is actually needed (e.g. debounced persistence, compile, or deep-link).
+   */
+  readonly onEdit?: (getValue: () => string, docLength: number) => void;
+  /**
+   * Optional monotonic version for external `value` updates. When provided, `value`
+   * is pushed into CodeMirror only when `externalVersion` changes, avoiding parent
+   * re-renders on every keystroke.
+   */
+  readonly externalVersion?: number;
   readonly recordExternalEdit?: boolean;
   /** 1-based line to highlight and scroll into view, or `null`. */
   readonly focusLine?: number | null;
@@ -287,10 +384,12 @@ export interface HclCodeMirrorProps {
   readonly regionAriaLabel?: string;
 }
 
-export function HclCodeMirror({
+export const HclCodeMirror = React.memo(function HclCodeMirror({
   value,
   diagnostics,
   onChange,
+  onEdit,
+  externalVersion,
   recordExternalEdit = false,
   focusLine = null,
   jumpTo = null,
@@ -310,10 +409,15 @@ export function HclCodeMirror({
   const [focusConfig] = useState(() => new Compartment());
   const [labelConfig] = useState(() => new Compartment());
   const initialValue = useRef(value);
+  // Tracks the exact string synced with `view.state.doc` to avoid redundant `doc.toString()` on every keystroke.
+  const syncedDocValueRef = useRef<string>(value);
+  const lastExternalVersionRef = useRef<number | undefined>(externalVersion);
   const diagnosticsRef = useRef(diagnostics);
   diagnosticsRef.current = diagnostics;
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const onEditRef = useRef(onEdit);
+  onEditRef.current = onEdit;
   const onCompileRef = useRef(onCompileShortcut);
   onCompileRef.current = onCompileShortcut;
   const onSimulateRef = useRef(onSimulateShortcut);
@@ -329,6 +433,7 @@ export function HclCodeMirror({
     const host = hostRef.current;
     if (!host) return;
 
+    syncedDocValueRef.current = initialValue.current;
     const state = EditorState.create({
       doc: initialValue.current,
       extensions: [
@@ -365,7 +470,21 @@ export function HclCodeMirror({
         labelConfig.of([]),
         EditorView.updateListener.of((update) => {
           if (update.transactions.some((tx) => tx.docChanged && !tx.annotation(externalValue))) {
-            onChangeRef.current(update.state.doc.toString());
+            const doc = update.state.doc;
+            let cachedText: string | null = null;
+            const getValue = () => {
+              if (cachedText === null) {
+                cachedText = doc.toString();
+                syncedDocValueRef.current = cachedText;
+              }
+              return cachedText;
+            };
+            if (onEditRef.current) {
+              onEditRef.current(getValue, doc.length);
+            }
+            if (onChangeRef.current) {
+              onChangeRef.current(getValue());
+            }
           }
         }),
       ],
@@ -379,7 +498,7 @@ export function HclCodeMirror({
     // after it has measured the actual wrapped lines in the reserved gutter.
     view.requestMeasure({
       read: () => undefined,
-      write: () => view.dom.dataset.measured = "true",
+      write: () => (view.dom.dataset.measured = "true"),
     });
 
     return () => {
@@ -409,7 +528,14 @@ export function HclCodeMirror({
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
+    if (externalVersion !== undefined) {
+      if (externalVersion === lastExternalVersionRef.current) return;
+      lastExternalVersionRef.current = externalVersion;
+    } else if (value === syncedDocValueRef.current) {
+      return;
+    }
     const current = view.state.doc.toString();
+    syncedDocValueRef.current = value;
     if (current !== value) {
       const changes = recordExternalEdit && value.endsWith(current)
         ? { from: 0, insert: value.slice(0, value.length - current.length) }
@@ -419,7 +545,7 @@ export function HclCodeMirror({
         annotations: [externalValue.of(true), Transaction.addToHistory.of(recordExternalEdit)],
       });
     }
-  }, [value, recordExternalEdit]);
+  }, [value, externalVersion, recordExternalEdit]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -463,7 +589,9 @@ export function HclCodeMirror({
     const view = viewRef.current;
     if (!view) return;
     view.scrollDOM.setAttribute("aria-label", regionAriaLabel);
-    view.dispatch({ effects: labelConfig.reconfigure(EditorView.contentAttributes.of({ "aria-label": contentAriaLabel })) });
+    view.dispatch({
+      effects: labelConfig.reconfigure(EditorView.contentAttributes.of({ "aria-label": contentAriaLabel })),
+    });
   }, [labelConfig, contentAriaLabel, regionAriaLabel]);
 
   return (
@@ -473,4 +601,4 @@ export function HclCodeMirror({
       className="glacier-cm-host h-96 w-full overflow-hidden rounded-xl border border-rule bg-sheet sm:h-136"
     />
   );
-}
+});
