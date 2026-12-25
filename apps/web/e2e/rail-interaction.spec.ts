@@ -67,6 +67,115 @@ test("the selected operation traces its direct dependencies and updates evidence
   await expect(relationships.locator('button[data-rail-direction="inbound"]')).toContainText("Across v3");
 });
 
+test("bundle labels restore position and visibility when panning back after a mid-pan step selection", async ({ page }) => {
+  await openRails(page);
+
+  const canvas = page.getByTestId("rail-map-canvas");
+  await expect(canvas).toBeVisible();
+  await page.getByTestId("rail-reset-view").click();
+  await expect(page.getByTestId("rail-zoom-readout")).toHaveText("100%");
+
+  const firstBundleLabel = canvas.locator("svg text[data-bundle-label-id]").first();
+  await expect(firstBundleLabel).toBeVisible();
+  const readLabelState = () =>
+    firstBundleLabel.evaluate((el) => ({
+      display: (el as SVGTextElement).style.display,
+      transform: (el as SVGTextElement).style.transform,
+      boxX: el.getBoundingClientRect().x,
+    }));
+
+  const initial = await readLabelState();
+  expect(initial.display).toBe("");
+  expect(initial.transform).toBe("");
+
+  const clickVisibleUnselectedStep = async () => {
+    const targetTestId = await canvas.evaluate((stage) => {
+      const bounds = stage.getBoundingClientRect();
+      const buttons = Array.from(
+        stage.querySelectorAll<HTMLButtonElement>('button[data-testid^="rail-node-"][aria-pressed="false"]'),
+      ).reverse();
+      // Prefer an unselected step that is already fully inside the horizontal viewport so `revealBounds`
+      // does not pan the camera back before we verify mid-pan label state.
+      for (const strictHorizontal of [true, false]) {
+        for (const btn of buttons) {
+          const rect = btn.getBoundingClientRect();
+          if (strictHorizontal && (rect.left < bounds.left + 14 || rect.right > bounds.right - 14)) {
+            continue;
+          }
+          const visLeft = Math.max(rect.left, bounds.left + 4);
+          const visRight = Math.min(rect.right, bounds.right - 4);
+          const visTop = Math.max(rect.top, bounds.top + 4);
+          const visBottom = Math.min(rect.bottom, bounds.bottom - 4);
+          if (visRight - visLeft >= 24 && visBottom - visTop >= 24) {
+            const hit = document.elementFromPoint((visLeft + visRight) / 2, (visTop + visBottom) / 2);
+            if (hit && btn.contains(hit)) {
+              return btn.getAttribute("data-testid");
+            }
+          }
+        }
+      }
+      return null;
+    });
+    expect(targetTestId, "expected a visible unselected rail step inside the canvas").not.toBeNull();
+    const target = canvas.getByTestId(targetTestId!);
+    await target.click();
+    await expect(target).toHaveAttribute("aria-pressed", "true");
+  };
+
+  // 1. Pan left until the first bundle label shifts rightward along its bracket
+  const panRight = page.getByTestId("rail-pan-right");
+  const panLeft = page.getByTestId("rail-pan-left");
+  let shiftedPans = 0;
+  for (let i = 0; i < 12; i += 1) {
+    await panRight.click();
+    shiftedPans += 1;
+    const state = await readLabelState();
+    if (state.transform !== "" && state.display === "") break;
+  }
+  const shifted = await readLabelState();
+  expect(shifted.transform).not.toBe("");
+  expect(shifted.display).toBe("");
+
+  // 2. Select another visible step while the bundle label is shifted (re-renders RailGraphSvg)
+  await clickVisibleUnselectedStep();
+  const afterShiftedSelect = await readLabelState();
+  expect(afterShiftedSelect.transform).not.toBe("");
+  expect(afterShiftedSelect.display).toBe("");
+
+  // 3. Pan back and verify the shifted label cleanly restores its default position & visibility
+  for (let i = 0; i < shiftedPans + 4; i += 1) {
+    await panLeft.click();
+  }
+  await expect.poll(async () => {
+    const restored = await readLabelState();
+    return { display: restored.display, transform: restored.transform };
+  }).toEqual({ display: "", transform: "" });
+
+  // 4. Repeat for the hidden case: pan past the first bundle's right edge until display === "none"
+  let hiddenPans = 0;
+  for (let i = 0; i < 30; i += 1) {
+    await panRight.click();
+    hiddenPans += 1;
+    const state = await readLabelState();
+    if (state.display === "none") break;
+  }
+  expect((await readLabelState()).display).toBe("none");
+
+  // Change selection while the bundle label is hidden (re-renders RailGraphSvg)
+  await clickVisibleUnselectedStep();
+  expect((await readLabelState()).display).toBe("none");
+
+  // Pan back and verify the hidden label becomes visible again at its default position
+  for (let i = 0; i < hiddenPans + 4; i += 1) {
+    await panLeft.click();
+  }
+  await expect.poll(async () => {
+    const restored = await readLabelState();
+    return { display: restored.display, transform: restored.transform };
+  }).toEqual({ display: "", transform: "" });
+  await expect(firstBundleLabel).toBeVisible();
+});
+
 test.describe("touch Rails", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 
