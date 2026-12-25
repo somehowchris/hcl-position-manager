@@ -44,7 +44,8 @@ pub use signer::{
     KeystoreSigner, LocalPrivateKeySigner, SecretKeyMaterial, SecretPassphrase, SignedEip1559Tx,
     UnsignedEip1559Envelope, assemble_externally_signed_eip1559_tx, build_eip1559_from_sealed,
     build_unsigned_eip1559_envelope, decode_and_recover_eip1559_raw_rlp, sign_eoa_tx_to_raw_rlp,
-    sign_sealed_tx_to_raw_rlp, verify_signed_tx_matches_sealed,
+    sign_eoa_txs_to_raw_rlp, sign_sealed_bundle_to_raw_rlp, sign_sealed_tx_to_raw_rlp,
+    verify_signed_tx_matches_sealed,
 };
 
 // Desired-state execution (design §5.10): the executable gate, per-executable submission and
