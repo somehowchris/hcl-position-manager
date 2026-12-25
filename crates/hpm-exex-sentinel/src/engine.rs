@@ -463,10 +463,12 @@ impl SentinelEngine {
         self.refresh_overlay_state();
     }
 
-    /// Clears Layer-1 preconfirmation overlay state and atomically refreshes the shared overlay
-    /// reader and warm simulation caches.
+    /// Clears Layer-1 preconfirmation overlay state, evicts any dependent Layer-2 pending mempool
+    /// overlay state derived atop that preconfirmation, and atomically refreshes the shared
+    /// overlay reader and warm simulation caches.
     pub fn clear_preconf_overlay(&mut self) {
         self.overlay.clear_preconf();
+        self.overlay.evict_pending_mempool();
         self.refresh_overlay_state();
     }
 
@@ -4404,6 +4406,161 @@ policy "protect" "onnx_e2e_shield" {{
                 .expect("reorg pos 0")
                 .v_pre_base,
             U256::from(100_000_000_000u64)
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies clear_preconf_overlay evicts dependent L2 mempool deltas and restores exact canonical trigger verdicts"
+    )]
+    async fn clear_preconf_overlay_evicts_dependent_mempool_and_restores_canonical_verdicts() {
+        let now_secs = 1_793_901_800;
+        let harness = build_drain_harness(now_secs);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut engine = build_drain_engine(
+            dir.path(),
+            &harness,
+            sample_policy("tier0_unsigned_webhook"),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        );
+        let chain_sim = ChainSimulator::for_header(
+            harness.header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::repeat_byte(0xfe),
+            BaseL1FeeConfig::zero(harness.header.block_number),
+        )
+        .expect("base sim");
+
+        // 1. Attach L1 preconfirmation subblock 0.
+        let preconf_out = engine
+            .on_chain_event(
+                ChainFeedEvent::PreconfDelta {
+                    chain: Chain::Base,
+                    parent_block_hash: harness.header.block_hash,
+                    payload_id: B256::repeat_byte(0x55),
+                    preconf_index: 0,
+                    timestamp_ms: now_secs.saturating_mul(1_000).saturating_add(200),
+                    txs_raw_rlp: Vec::new(),
+                },
+                None,
+                Some(&chain_sim),
+                now_secs,
+            )
+            .await
+            .expect("apply preconf subblock 0");
+        assert!(matches!(
+            preconf_out,
+            ChainEventOutcome::PreconfProcessed {
+                outcome: PreconfApplyOutcome::Applied {
+                    preconf_index: 0,
+                    ..
+                },
+                warning: None,
+            }
+        ));
+
+        // 2. Stack a dependent L2 pending mempool delta atop L1 reducing slot 0 from 1_000B to
+        //    750B so the candidate drain tx (setting slot 0 -> 700B) is only a ~6.67% drop (< 15%
+        //    threshold) and therefore produces NoTriggerFired while L1+L2 is active.
+        let mut dependent_l2 = CoWStateDelta::new();
+        dependent_l2.insert_storage(harness.token, U256::ZERO, U256::from(750_000_000_000u64));
+        engine.apply_pending_mempool_delta(B256::repeat_byte(0xd9), dependent_l2);
+
+        let id_stacked = engine.overlay_identity();
+        assert!(id_stacked.preconf_digest.is_some());
+        assert!(id_stacked.mempool_digest.is_some());
+        assert!(id_stacked.mempool_txs_digest.is_some());
+        assert!(engine.shared_canonical_reader().is_none());
+        assert!(!engine.shared_overlay_reader().is_canonical_only());
+
+        let eval_l1_l2 = build_drain_eval_ctx(&harness, ConfirmationTier::Tier1SequencerPreconf);
+        let outcome_l1_l2 = engine
+            .evaluate_candidate_tx(&eval_l1_l2)
+            .await
+            .expect("eval under L1+L2");
+        assert!(
+            matches!(
+                outcome_l1_l2,
+                CandidateEvalOutcome::NoTriggerFired { ref sim_result, .. }
+                    if sim_result.v_pre_base == U256::from(375_000_000_000u64)
+                        && sim_result.v_post_unprotected_base == U256::from(350_000_000_000u64)
+                        && sim_result.fired_triggers.is_empty()
+            ),
+            "expected NoTriggerFired under stacked L1+L2 mempool delta, got {outcome_l1_l2:?}"
+        );
+
+        // 3. Clear L1 preconfirmation -> MUST also evict dependent L2 mempool delta & hashes!
+        engine.clear_preconf_overlay();
+
+        let id_after_clear = engine.overlay_identity();
+        assert!(id_after_clear.preconf_payload_id.is_none());
+        assert!(id_after_clear.preconf_digest.is_none());
+        assert!(id_after_clear.mempool_digest.is_none());
+        assert!(id_after_clear.mempool_txs_digest.is_none());
+        assert_eq!(engine.overlay.pending_tx_hashes().len(), 0);
+        assert!(engine.shared_canonical_reader().is_some());
+        assert!(engine.shared_overlay_reader().is_canonical_only());
+
+        // 4. Re-evaluate the exact same candidate tx: must restore canonical L0 state (1_000B ->
+        //    700B = 30% drain), fire PoolReserveDrain, and match cold canonical simulation!
+        let eval_canonical = build_drain_eval_ctx(&harness, ConfirmationTier::Tier2CanonicalBlock);
+        let cold = crate::simulator::simulate_counterfactual_tx(
+            &engine.overlay,
+            chain_sim.share(),
+            &eval_canonical.tx_input,
+            eval_canonical.probes,
+            &engine.policy().triggers,
+            engine.pinned_codehashes(),
+            engine.watchlist().all_watched_addresses(),
+            engine.sim_config(),
+        )
+        .expect("cold canonical sim");
+        assert_eq!(cold.v_pre_base, U256::from(500_000_000_000u64));
+        assert_eq!(cold.v_post_unprotected_base, U256::from(350_000_000_000u64));
+        assert_eq!(cold.delta_loss_base, U256::from(150_000_000_000u64));
+        assert_ne!(cold.fired_triggers.len(), 0);
+
+        let watch = engine.watch_snapshot();
+        let triggers = engine.policy().triggers;
+        let mut owned = crate::simulator::OwnedCounterfactualSimSession::new_with_overlay(
+            engine.shared_overlay_reader(),
+            chain_sim,
+        );
+        let items = [crate::simulator::PositionProbeBatchItem {
+            position_key: harness.position_key,
+            probes: &harness.probes,
+            triggers: &triggers,
+        }];
+        let owned_batch = owned
+            .simulate_counterfactual_tx_for_positions_with_snapshot(
+                &eval_canonical.tx_input,
+                &items,
+                &watch,
+                engine.sim_config(),
+            )
+            .expect("owned canonical batch after clear_preconf_overlay");
+        let owned_pos = owned_batch.positions.first().expect("owned pos 0");
+        assert_eq!(owned_pos.v_pre_base, cold.v_pre_base);
+        assert_eq!(
+            owned_pos.v_post_unprotected_base,
+            cold.v_post_unprotected_base
+        );
+        assert_eq!(owned_pos.delta_loss_base, cold.delta_loss_base);
+        assert_eq!(owned_pos.fired_triggers, cold.fired_triggers);
+
+        let outcome_canonical = engine
+            .evaluate_candidate_tx(&eval_canonical)
+            .await
+            .expect("warm TLS canonical eval after clear_preconf_overlay");
+        assert!(
+            matches!(
+                outcome_canonical,
+                CandidateEvalOutcome::DispatchedTier0Webhook { ref payload, .. }
+                    if payload.unwind_pct_bps == 10_000
+            ),
+            "expected DispatchedTier0Webhook restoring canonical verdict, got {outcome_canonical:?}"
         );
     }
 }
