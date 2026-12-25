@@ -27,9 +27,9 @@ use hpm_pool_state::{
 };
 use hpm_rpc::SnapshotHeader;
 use parking_lot::Mutex as SyncMutex;
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, TableError};
 use rkyv::rancor::Error as RkyvError;
-use rkyv::util::AlignedVec;
+use rkyv::util::{Align, AlignedVec};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -104,6 +104,58 @@ const PENDING_CHAIN_RESET_TABLE: TableDefinition<'static, u64, u8> =
 
 /// Schema meta key recording the persisted `PoolSnapshot::FORMAT_VERSION`.
 const SCHEMA_KEY_SNAPSHOT_FORMAT_VERSION: &str = "snapshot_format_version";
+
+/// Schema meta key recording the `history_cache.redb` table + secondary-index schema version.
+const SCHEMA_KEY_META_SCHEMA_VERSION: &str = "meta_schema_version";
+
+/// Current `history_cache.redb` schema version (v2 adds secondary timestamp & reverse-invalidation
+/// B-tree index tables; legacy v1 stores lacking this marker backfill atomically once on open).
+const CURRENT_META_SCHEMA_VERSION: u32 = 2;
+
+/// Secondary B-tree index `(chain_id, timestamp, block_number) -> ()` for O(log N)
+/// `cached_timestamp_bracket` lookups without scanning `block_header_cache`.
+const BLOCK_HEADER_BY_TS_INDEX: TableDefinition<'static, (u64, u64, u64), ()> =
+    TableDefinition::new("block_header_by_ts_idx");
+
+/// Reverse-invalidation index `(chain_id, resolved_block_number, target_timestamp) -> ()` for
+/// O(log N + K) reorg pruning of `ts_to_block`.
+const TS_RESOLUTION_BY_BLOCK_INDEX: TableDefinition<'static, (u64, u64, u64), ()> =
+    TableDefinition::new("ts_to_block_by_block_idx");
+
+/// Reverse-invalidation index `(chain_id, block_number, owner_bytes) -> ()` for O(log N + K)
+/// reorg pruning of `historical_checkpoints`.
+const HISTORICAL_CHECKPOINT_BY_BLOCK_INDEX: TableDefinition<'static, (u64, u64, [u8; 20]), ()> =
+    TableDefinition::new("historical_checkpoints_by_block_idx");
+
+/// Reverse-invalidation index `(chain_id, last_scanned_block, owner_bytes, topic_set_hash) -> ()`
+/// for O(log N + K) reorg pruning of `log_scan_watermarks`.
+const LOG_WATERMARK_BY_BLOCK_INDEX: TableDefinition<'static, (u64, u64, [u8; 20], [u8; 32]), ()> =
+    TableDefinition::new("log_scan_watermarks_by_block_idx");
+
+/// Reverse-invalidation index `(chain_id, last_scanned_block, factory_address) -> ()` for
+/// O(log N + K) reorg rewinding of `factory_scan_watermarks`.
+const FACTORY_WATERMARK_BY_BLOCK_INDEX: TableDefinition<'static, (u64, u64, [u8; 20]), ()> =
+    TableDefinition::new("factory_scan_watermarks_by_block_idx");
+
+/// Reverse-invalidation index `(chain_id, pinned_block, factory_address) -> ()` for O(log N + K)
+/// reorg pruning of `factory_index_cursors`.
+const FACTORY_INDEX_CURSOR_BY_BLOCK_INDEX: TableDefinition<'static, (u64, u64, [u8; 20]), ()> =
+    TableDefinition::new("factory_index_cursors_by_block_idx");
+
+/// Reverse-invalidation index `(chain_id, pinned_block, child_factory) -> ()` for O(log N + K)
+/// reorg pruning of `factory_registry_parents`.
+const FACTORY_REGISTRY_PARENT_BY_BLOCK_INDEX: TableDefinition<'static, (u64, u64, [u8; 20]), ()> =
+    TableDefinition::new("factory_registry_parents_by_block_idx");
+
+/// Reverse-invalidation index `(chain_id, discovered_block, seed_key_hash) -> ()` for
+/// O(log N + K) reorg pruning of `discovered_pool_seeds`.
+const DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX: TableDefinition<'static, (u64, u64, [u8; 32]), ()> =
+    TableDefinition::new("discovered_pool_seeds_by_block_idx");
+
+/// Reverse-invalidation index `(chain_id, discovered_block, token_address) -> ()` for
+/// O(log N + K) reorg pruning of `discovered_token_meta`.
+const DISCOVERED_TOKENS_BY_BLOCK_INDEX: TableDefinition<'static, (u64, u64, [u8; 20]), ()> =
+    TableDefinition::new("discovered_token_meta_by_block_idx");
 
 /// Durable `rkyv` cache record for a verified immutable contract's runtime bytecode hash and
 /// optional EIP-1167 minimal-proxy implementation target.
@@ -1694,6 +1746,8 @@ pub struct IndexerStore {
     active_snapshots: scc::HashMap<Chain, Arc<PoolSnapshot>>,
     chain_sync_locks: scc::HashMap<Chain, Arc<AsyncMutex<()>>>,
     chain_publish_locks: scc::HashMap<Chain, Arc<SyncMutex<()>>>,
+    ephemeral_write_seq: AtomicU64,
+    flushed_ephemeral_seq: AtomicU64,
 }
 
 impl IndexerStore {
@@ -1734,76 +1788,28 @@ impl IndexerStore {
     }
 
     fn open_without_recovery(data_dir: &Path) -> Result<Self, IndexerError> {
-        fs::create_dir_all(data_dir)?;
         let snapshot_dir = data_dir.join("snapshots");
-        fs::create_dir_all(&snapshot_dir)?;
+        if !snapshot_dir.is_dir() {
+            fs::create_dir_all(&snapshot_dir)?;
+        }
 
         let journal = RedbJournal::open(&data_dir.join("index.redb"))?;
         let meta_db = Database::create(data_dir.join("history_cache.redb")).map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("open history_cache.redb: {e}")))
         })?;
 
-        let write_txn = meta_db
-            .begin_write()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin init txn: {e}"))))?;
-        {
-            let _ = write_txn
-                .open_table(BLOCK_HEADER_CACHE_TABLE)
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("init block cache: {e}"))))?;
-            let _ = write_txn
-                .open_table(TS_RESOLUTION_CACHE_TABLE)
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("init ts_to_block: {e}"))))?;
-            let _ = write_txn
-                .open_table(LOG_WATERMARK_TABLE)
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("init watermarks: {e}"))))?;
-            let _ = write_txn
-                .open_table(HISTORICAL_CHECKPOINT_TABLE)
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("init checkpoints: {e}"))))?;
-            let _ = write_txn.open_table(POOL_REFRESH_META_TABLE).map_err(|e| {
-                IndexerError::Store(Cow::Owned(format!("init pool refresh meta: {e}")))
-            })?;
-            let _ = write_txn
-                .open_table(PENDING_CHAIN_RESET_TABLE)
-                .map_err(factory_cursor_error)?;
-            let _ = write_txn
-                .open_table(FACTORY_REGISTRY_PARENT_TABLE)
-                .map_err(factory_cursor_error)?;
-            let _ = write_txn
-                .open_table(FACTORY_INDEX_CURSOR_TABLE)
-                .map_err(factory_cursor_error)?;
-            let _ = write_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
-                IndexerError::Store(Cow::Owned(format!("init factory watermarks: {e}")))
-            })?;
-            let _ = write_txn
-                .open_table(DISCOVERED_POOL_SEEDS_TABLE)
-                .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("init discovered pools: {e}")))
-                })?;
-            let _ = write_txn.open_table(DISCOVERED_TOKENS_TABLE).map_err(|e| {
-                IndexerError::Store(Cow::Owned(format!("init discovered tokens: {e}")))
-            })?;
-            let _ = write_txn
-                .open_table(FACTORY_CREATION_EVENTS_TABLE)
-                .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("init factory creations: {e}")))
-                })?;
-            let _ = write_txn
-                .open_table(VERIFIED_CODEHASHES_TABLE)
-                .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("init verified codehashes: {e}")))
-                })?;
-            let _ = write_txn
-                .open_table(DISCOVERED_VENUE_META_TABLE)
-                .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("init discovered venue meta: {e}")))
-                })?;
-            let _ = write_txn.open_table(STORE_SCHEMA_META_TABLE).map_err(|e| {
-                IndexerError::Store(Cow::Owned(format!("init store schema meta: {e}")))
-            })?;
+        // Fast-open path: verify schema version and table presence in a single read-only
+        // transaction so already-initialized DBs skip write transactions & fdatasync completely.
+        // Legacy v1 DBs lacking secondary/reverse indexes backfill atomically once on first open.
+        let schema_ready = {
+            let read_txn = meta_db
+                .begin_read()
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin schema check: {e}"))))?;
+            check_meta_schema_ready(&read_txn)?
+        };
+        if !schema_ready {
+            init_and_backfill_meta_db(&meta_db)?;
         }
-        write_txn
-            .commit()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit init txn: {e}"))))?;
 
         let active_snapshots = scc::HashMap::new();
         let chain_sync_locks = scc::HashMap::new();
@@ -1816,7 +1822,78 @@ impl IndexerStore {
             active_snapshots,
             chain_sync_locks,
             chain_publish_locks,
+            ephemeral_write_seq: AtomicU64::new(0),
+            flushed_ephemeral_seq: AtomicU64::new(0),
         })
+    }
+
+    fn begin_ephemeral_meta_write(
+        &self,
+        ctx: &str,
+    ) -> Result<redb::WriteTransaction, IndexerError> {
+        let mut write_txn = self
+            .meta_db
+            .begin_write()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("{ctx}: {e}"))))?;
+        write_txn
+            .set_durability(Durability::None)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("{ctx} durability: {e}"))))?;
+        Ok(write_txn)
+    }
+
+    fn commit_ephemeral_meta_write(
+        &self,
+        write_txn: redb::WriteTransaction,
+        ctx: &str,
+    ) -> Result<(), IndexerError> {
+        // Increment while holding redb's exclusive write transaction lock so any concurrent
+        // `flush_history_cache` observes this ephemeral commit's sequence number before committing.
+        self.ephemeral_write_seq.fetch_add(1, Ordering::AcqRel);
+        write_txn
+            .commit()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("{ctx}: {e}"))))?;
+        Ok(())
+    }
+
+    fn commit_durable_meta_write(
+        &self,
+        mut write_txn: redb::WriteTransaction,
+        ctx: &str,
+    ) -> Result<(), IndexerError> {
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("{ctx} durability: {e}"))))?;
+        let covered_seq = self.ephemeral_write_seq.load(Ordering::Acquire);
+        write_txn
+            .commit()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("{ctx}: {e}"))))?;
+        self.flushed_ephemeral_seq
+            .fetch_max(covered_seq, Ordering::Release);
+        Ok(())
+    }
+
+    /// Durably flushes any buffered non-durable ephemeral history cache writes
+    /// (`block_header_cache`, `ts_to_block`, `historical_checkpoints`) in `history_cache.redb`
+    /// with a single [`redb::Durability::Immediate`] commit.
+    ///
+    /// Returns immediately without starting a write transaction if no ephemeral writes are
+    /// pending. Note that dropping [`IndexerStore`] cleanly also promotes pending non-durable
+    /// commits automatically via `redb`, and every canonical metadata write (`invalidate`,
+    /// watermarks, discovered pools/tokens) already commits with `Durability::Immediate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] on `redb` commit failure.
+    pub fn flush_history_cache(&self) -> Result<(), IndexerError> {
+        if self.ephemeral_write_seq.load(Ordering::Acquire)
+            <= self.flushed_ephemeral_seq.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let write_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin history cache flush: {e}")))
+        })?;
+        self.commit_durable_meta_write(write_txn, "commit history cache flush")
     }
 
     fn chain_publish_lock(&self, chain: Chain) -> Arc<SyncMutex<()>> {
@@ -2081,8 +2158,8 @@ impl IndexerStore {
             sync_directory(&self.snapshot_dir)?;
         }
 
-        // 2. Clear all 9 per-chain discovery/cache/metadata tables in `meta_db` in ONE ACID write
-        //    transaction SECOND (before clearing `RedbJournal`).
+        // 2. Clear all per-chain discovery/cache/metadata tables and secondary indexes in
+        //    `meta_db` in ONE ACID write transaction SECOND (before clearing `RedbJournal`).
         let write_txn = self
             .meta_db
             .begin_write()
@@ -2093,20 +2170,40 @@ impl IndexerStore {
                 BLOCK_HEADER_CACHE_TABLE,
                 (cid, 0u64)..=(cid, u64::MAX),
             )?;
+            clear_meta_range_unit_table(
+                &write_txn,
+                BLOCK_HEADER_BY_TS_INDEX,
+                (cid, 0u64, 0u64)..=(cid, u64::MAX, u64::MAX),
+            )?;
             clear_meta_range_table(
                 &write_txn,
                 TS_RESOLUTION_CACHE_TABLE,
                 (cid, 0u64)..=(cid, u64::MAX),
+            )?;
+            clear_meta_range_unit_table(
+                &write_txn,
+                TS_RESOLUTION_BY_BLOCK_INDEX,
+                (cid, 0u64, 0u64)..=(cid, u64::MAX, u64::MAX),
             )?;
             clear_meta_range_u64_table(
                 &write_txn,
                 LOG_WATERMARK_TABLE,
                 (cid, [0u8; 20], [0u8; 32])..=(cid, [0xFFu8; 20], [0xFFu8; 32]),
             )?;
+            clear_meta_range_unit_table(
+                &write_txn,
+                LOG_WATERMARK_BY_BLOCK_INDEX,
+                (cid, 0u64, [0u8; 20], [0u8; 32])..=(cid, u64::MAX, [0xFFu8; 20], [0xFFu8; 32]),
+            )?;
             clear_meta_range_table(
                 &write_txn,
                 HISTORICAL_CHECKPOINT_TABLE,
                 (cid, [0u8; 20], 0u64)..=(cid, [0xFFu8; 20], u64::MAX),
+            )?;
+            clear_meta_range_unit_table(
+                &write_txn,
+                HISTORICAL_CHECKPOINT_BY_BLOCK_INDEX,
+                (cid, 0u64, [0u8; 20])..=(cid, u64::MAX, [0xFFu8; 20]),
             )?;
             clear_meta_range_table(
                 &write_txn,
@@ -2114,25 +2211,50 @@ impl IndexerStore {
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
             )?;
             clear_factory_registry_parents(&write_txn, cid)?;
+            clear_meta_range_unit_table(
+                &write_txn,
+                FACTORY_REGISTRY_PARENT_BY_BLOCK_INDEX,
+                (cid, 0u64, [0u8; 20])..=(cid, u64::MAX, [0xFFu8; 20]),
+            )?;
             clear_meta_range_u64_table(
                 &write_txn,
                 FACTORY_INDEX_CURSOR_TABLE,
                 (cid, [0; 20], 0)..=(cid, [0xff; 20], u64::MAX),
+            )?;
+            clear_meta_range_unit_table(
+                &write_txn,
+                FACTORY_INDEX_CURSOR_BY_BLOCK_INDEX,
+                (cid, 0u64, [0u8; 20])..=(cid, u64::MAX, [0xFFu8; 20]),
             )?;
             clear_meta_range_u64_table(
                 &write_txn,
                 FACTORY_WATERMARK_TABLE,
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
             )?;
+            clear_meta_range_unit_table(
+                &write_txn,
+                FACTORY_WATERMARK_BY_BLOCK_INDEX,
+                (cid, 0u64, [0u8; 20])..=(cid, u64::MAX, [0xFFu8; 20]),
+            )?;
             clear_meta_range_table(
                 &write_txn,
                 DISCOVERED_POOL_SEEDS_TABLE,
                 (cid, [0u8; 32])..=(cid, [0xFFu8; 32]),
             )?;
+            clear_meta_range_unit_table(
+                &write_txn,
+                DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX,
+                (cid, 0u64, [0u8; 32])..=(cid, u64::MAX, [0xFFu8; 32]),
+            )?;
             clear_meta_range_table(
                 &write_txn,
                 DISCOVERED_TOKENS_TABLE,
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_unit_table(
+                &write_txn,
+                DISCOVERED_TOKENS_BY_BLOCK_INDEX,
+                (cid, 0u64, [0u8; 20])..=(cid, u64::MAX, [0xFFu8; 20]),
             )?;
             clear_meta_range_table(
                 &write_txn,
@@ -2150,9 +2272,7 @@ impl IndexerStore {
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
             )?;
         }
-        write_txn
-            .commit()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit chain reset txn: {e}"))))?;
+        self.commit_durable_meta_write(write_txn, "commit chain reset txn")?;
 
         // 3. Clear `RedbJournal` (`blocks`, `block_deltas`, `aux_deltas`, `ts_to_block`,
         //    `generations`) for `chain` in ONE ACID write transaction LAST.
@@ -2179,18 +2299,7 @@ impl IndexerStore {
                 table.remove(chain_id).map_err(factory_cursor_error)?;
             }
         }
-        write.commit().map_err(factory_cursor_error)
-    }
-
-    fn has_pending_chain_reset(&self, chain: Chain) -> Result<bool, IndexerError> {
-        let read = self.meta_db.begin_read().map_err(factory_cursor_error)?;
-        let table = read
-            .open_table(PENDING_CHAIN_RESET_TABLE)
-            .map_err(factory_cursor_error)?;
-        table
-            .get(chain.chain_id().0)
-            .map_err(factory_cursor_error)
-            .map(|value| value.is_some())
+        self.commit_durable_meta_write(write, "commit pending chain reset")
     }
 
     fn purge_orphaned_discovery_metadata(&self, chain: Chain) -> Result<(), IndexerError> {
@@ -2205,25 +2314,50 @@ impl IndexerStore {
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
             )?;
             clear_factory_registry_parents(&write_txn, cid)?;
+            clear_meta_range_unit_table(
+                &write_txn,
+                FACTORY_REGISTRY_PARENT_BY_BLOCK_INDEX,
+                (cid, 0u64, [0u8; 20])..=(cid, u64::MAX, [0xFFu8; 20]),
+            )?;
             clear_meta_range_u64_table(
                 &write_txn,
                 FACTORY_INDEX_CURSOR_TABLE,
                 (cid, [0; 20], 0)..=(cid, [0xff; 20], u64::MAX),
+            )?;
+            clear_meta_range_unit_table(
+                &write_txn,
+                FACTORY_INDEX_CURSOR_BY_BLOCK_INDEX,
+                (cid, 0u64, [0u8; 20])..=(cid, u64::MAX, [0xFFu8; 20]),
             )?;
             clear_meta_range_u64_table(
                 &write_txn,
                 FACTORY_WATERMARK_TABLE,
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
             )?;
+            clear_meta_range_unit_table(
+                &write_txn,
+                FACTORY_WATERMARK_BY_BLOCK_INDEX,
+                (cid, 0u64, [0u8; 20])..=(cid, u64::MAX, [0xFFu8; 20]),
+            )?;
             clear_meta_range_table(
                 &write_txn,
                 DISCOVERED_POOL_SEEDS_TABLE,
                 (cid, [0u8; 32])..=(cid, [0xFFu8; 32]),
             )?;
+            clear_meta_range_unit_table(
+                &write_txn,
+                DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX,
+                (cid, 0u64, [0u8; 32])..=(cid, u64::MAX, [0xFFu8; 32]),
+            )?;
             clear_meta_range_table(
                 &write_txn,
                 DISCOVERED_TOKENS_TABLE,
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
+            )?;
+            clear_meta_range_unit_table(
+                &write_txn,
+                DISCOVERED_TOKENS_BY_BLOCK_INDEX,
+                (cid, 0u64, [0u8; 20])..=(cid, u64::MAX, [0xFFu8; 20]),
             )?;
             clear_meta_range_table(
                 &write_txn,
@@ -2241,11 +2375,7 @@ impl IndexerStore {
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
             )?;
         }
-        write_txn.commit().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!(
-                "commit orphan discovery purge txn: {e}"
-            )))
-        })?;
+        self.commit_durable_meta_write(write_txn, "commit orphan discovery purge txn")?;
         Ok(())
     }
 
@@ -2283,38 +2413,48 @@ impl IndexerStore {
         Ok(PoolSnapshot::from_rkyv_bytes(aligned.as_slice())?)
     }
 
-    /// Persists a fetched archive [`SnapshotHeader`] into `block_header_cache`.
+    /// Persists a fetched archive [`SnapshotHeader`] into the strictly ephemeral RPC-reconstructible
+    /// `block_header_cache` (and its timestamp secondary index) using [`redb::Durability::None`].
     ///
     /// Does **not** write to `ts_to_block`: timestamp upper-bound entries are recorded strictly
     /// by [`Self::cache_ts_resolution`] after `block + 1` is proven to exceed the target timestamp.
+    /// Call [`Self::flush_history_cache`] to explicitly force durability before process exit (clean
+    /// drop of [`IndexerStore`] also flushes pending ephemeral commits automatically).
     ///
     /// # Errors
     ///
     /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on persistence failure.
     pub fn cache_block_header(&self, header: &SnapshotHeader) -> Result<(), IndexerError> {
-        let cid = header.chain.chain_id().0;
-        let record = CachedHeaderRecord::from_snapshot_header(header);
-        let encoded = rkyv::to_bytes::<RkyvError>(&record)
-            .map_err(|e| IndexerError::Archive(Cow::Owned(format!("encode header cache: {e}"))))?;
+        self.cache_block_headers_batch(std::slice::from_ref(header))
+    }
 
-        let write_txn = self
-            .meta_db
-            .begin_write()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin header write: {e}"))))?;
+    /// Persists a batch of fetched archive [`SnapshotHeader`]s into `block_header_cache` and
+    /// updates the `(chain_id, timestamp, block_number)` secondary index inside a single
+    /// [`redb::Durability::None`] write transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on persistence failure.
+    pub fn cache_block_headers_batch(
+        &self,
+        headers: &[SnapshotHeader],
+    ) -> Result<(), IndexerError> {
+        if headers.is_empty() {
+            return Ok(());
+        }
+        let write_txn = self.begin_ephemeral_meta_write("begin header write")?;
         {
             let mut blk_table = write_txn
                 .open_table(BLOCK_HEADER_CACHE_TABLE)
                 .map_err(|e| IndexerError::Store(Cow::Owned(format!("open header cache: {e}"))))?;
-            blk_table
-                .insert((cid, header.block_number), encoded.as_slice())
-                .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("insert header cache: {e}")))
-                })?;
+            let mut ts_idx = write_txn
+                .open_table(BLOCK_HEADER_BY_TS_INDEX)
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("open header ts idx: {e}"))))?;
+            for header in headers {
+                upsert_cached_block_header(&mut blk_table, &mut ts_idx, header)?;
+            }
         }
-        write_txn
-            .commit()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit header write: {e}"))))?;
-        Ok(())
+        self.commit_ephemeral_meta_write(write_txn, "commit header write")
     }
 
     /// Looks up a cached archive [`SnapshotHeader`] by exact `(chain, block_number)`.
@@ -2346,7 +2486,9 @@ impl IndexerStore {
         ))
     }
 
-    /// Persists a resolved `(chain, target_unix_secs) -> SnapshotHeader` mapping in `ts_to_block`.
+    /// Persists a resolved `(chain, target_unix_secs) -> SnapshotHeader` mapping in the strictly
+    /// ephemeral RPC-reconstructible `ts_to_block` cache (plus its reverse-invalidation index and
+    /// `block_header_cache` + timestamp index) using [`redb::Durability::None`].
     ///
     /// # Errors
     ///
@@ -2362,28 +2504,47 @@ impl IndexerStore {
         let encoded = rkyv::to_bytes::<RkyvError>(&record)
             .map_err(|e| IndexerError::Archive(Cow::Owned(format!("encode ts resolution: {e}"))))?;
 
-        let write_txn = self
-            .meta_db
-            .begin_write()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin ts write: {e}"))))?;
+        let write_txn = self.begin_ephemeral_meta_write("begin ts write")?;
         {
             let mut ts_table = write_txn
                 .open_table(TS_RESOLUTION_CACHE_TABLE)
                 .map_err(|e| IndexerError::Store(Cow::Owned(format!("open ts table: {e}"))))?;
-            ts_table
+            let mut ts_rev_idx = write_txn
+                .open_table(TS_RESOLUTION_BY_BLOCK_INDEX)
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("open ts rev idx: {e}"))))?;
+            if let Some(prev) = ts_table
                 .insert((cid, target_unix_secs), encoded.as_slice())
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert ts table: {e}"))))?;
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert ts table: {e}"))))?
+            {
+                let prev_rec = decode_cached_header(prev.value())?;
+                if prev_rec.block_number != header.block_number {
+                    let _ = ts_rev_idx
+                        .remove((cid, prev_rec.block_number, target_unix_secs))
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!("remove old ts rev idx: {e}")))
+                        })?;
+                }
+            }
+            let _ = ts_rev_idx
+                .insert((cid, header.block_number, target_unix_secs), ())
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert ts rev idx: {e}"))))?;
+
             let mut blk_table = write_txn
                 .open_table(BLOCK_HEADER_CACHE_TABLE)
                 .map_err(|e| IndexerError::Store(Cow::Owned(format!("open blk table: {e}"))))?;
-            blk_table
-                .insert((cid, header.block_number), encoded.as_slice())
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert blk table: {e}"))))?;
+            let mut blk_ts_idx = write_txn
+                .open_table(BLOCK_HEADER_BY_TS_INDEX)
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("open blk ts idx: {e}"))))?;
+            upsert_cached_block_header_encoded(
+                &mut blk_table,
+                &mut blk_ts_idx,
+                cid,
+                header.block_number,
+                header.timestamp,
+                encoded.as_slice(),
+            )?;
         }
-        write_txn
-            .commit()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit ts write: {e}"))))?;
-        Ok(())
+        self.commit_ephemeral_meta_write(write_txn, "commit ts write")
     }
 
     /// Looks up a previously resolved timestamp entry in `ts_to_block`.
@@ -2415,7 +2576,8 @@ impl IndexerStore {
         ))
     }
 
-    /// Scans cached block headers in `[low_block, high_block]` to return the tightest cached
+    /// Seeks cached block headers in `[low_block, high_block]` via the `(chain_id, timestamp,
+    /// block_number)` secondary B-tree index in `O(log N)` to return the tightest cached
     /// `(lower, upper)` bracket around `target_unix_secs`, allowing monotonic binary search to
     /// skip already-known ranges or prove exact adjacency with zero RPC calls.
     ///
@@ -2429,31 +2591,55 @@ impl IndexerStore {
         low_block: u64,
         high_block: u64,
     ) -> Result<CachedTimestampBracket, IndexerError> {
+        if low_block > high_block {
+            return Ok(CachedTimestampBracket::default());
+        }
         let cid = chain.chain_id().0;
         let read_txn = self
             .meta_db
             .begin_read()
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin bracket read: {e}"))))?;
-        let table = read_txn
+        let blk_table = read_txn
             .open_table(BLOCK_HEADER_CACHE_TABLE)
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("open blk table: {e}"))))?;
+        let ts_idx = read_txn
+            .open_table(BLOCK_HEADER_BY_TS_INDEX)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("open blk ts idx: {e}"))))?;
 
-        let mut bracket = CachedTimestampBracket::default();
-        for entry in table
-            .range((cid, low_block)..=(cid, high_block))
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("range blk table: {e}"))))?
-        {
-            let (_k, v) = entry
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter blk table: {e}"))))?;
-            let hdr = decode_cached_header(v.value())?.to_snapshot_header()?;
-            if hdr.timestamp <= target_unix_secs {
-                bracket.lower = Some(hdr);
-            } else {
-                bracket.upper = Some(hdr);
-                break;
-            }
-        }
-        Ok(bracket)
+        // 1. O(log N) seek for highest cached block with `timestamp <= target_unix_secs`.
+        let lower_cand = ts_idx
+            .range((cid, 0u64, 0u64)..=(cid, target_unix_secs, u64::MAX))
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("range blk ts idx lower: {e}"))))?
+            .next_back()
+            .transpose()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter blk ts idx lower: {e}"))))?
+            .map(|(k, _)| k.value().2);
+
+        // 2. O(log N) seek for lowest cached block with `timestamp > target_unix_secs`.
+        let upper_cand = match target_unix_secs.checked_add(1) {
+            Some(min_upper_ts) => ts_idx
+                .range((cid, min_upper_ts, 0u64)..=(cid, u64::MAX, u64::MAX))
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("range blk ts idx upper: {e}")))
+                })?
+                .next()
+                .transpose()
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("iter blk ts idx upper: {e}")))
+                })?
+                .map(|(k, _)| k.value().2),
+            None => None,
+        };
+
+        resolve_bracket_from_candidates(
+            &blk_table,
+            cid,
+            target_unix_secs,
+            low_block,
+            high_block,
+            lower_cand,
+            upper_cand,
+        )
     }
 
     /// Reads the last finalized log-scan block watermark for `(chain, owner, topic_set_hash)`.
@@ -2482,7 +2668,8 @@ impl IndexerStore {
         Ok(val)
     }
 
-    /// Updates the log-scan watermark for `(chain, owner, topic_set_hash)` monotonically.
+    /// Updates the log-scan watermark for `(chain, owner, topic_set_hash)` monotonically with
+    /// [`redb::Durability::Immediate`].
     ///
     /// # Errors
     ///
@@ -2495,6 +2682,8 @@ impl IndexerStore {
         last_scanned_block: u64,
     ) -> Result<(), IndexerError> {
         let cid = chain.chain_id().0;
+        let owner_bytes = owner.into_array();
+        let topic_bytes = topic_set_hash.0;
         let write_txn = self
             .meta_db
             .begin_write()
@@ -2503,20 +2692,37 @@ impl IndexerStore {
             let mut table = write_txn.open_table(LOG_WATERMARK_TABLE).map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("open watermark table: {e}")))
             })?;
-            table
-                .insert(
-                    (cid, owner.into_array(), topic_set_hash.0),
-                    last_scanned_block,
-                )
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert watermark: {e}"))))?;
+            let mut rev_idx = write_txn
+                .open_table(LOG_WATERMARK_BY_BLOCK_INDEX)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("open watermark rev idx: {e}")))
+                })?;
+            if let Some(prev) = table
+                .insert((cid, owner_bytes, topic_bytes), last_scanned_block)
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert watermark: {e}"))))?
+            {
+                let prev_blk = prev.value();
+                if prev_blk != last_scanned_block {
+                    let _ = rev_idx
+                        .remove((cid, prev_blk, owner_bytes, topic_bytes))
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!(
+                                "remove old watermark rev idx: {e}"
+                            )))
+                        })?;
+                }
+            }
+            let _ = rev_idx
+                .insert((cid, last_scanned_block, owner_bytes, topic_bytes), ())
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("insert watermark rev idx: {e}")))
+                })?;
         }
-        write_txn
-            .commit()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit watermark: {e}"))))?;
-        Ok(())
+        self.commit_durable_meta_write(write_txn, "commit watermark write")
     }
 
-    /// Stores raw serialized bytes for a historical checkpoint at `(chain, owner, block_number)`.
+    /// Stores raw serialized bytes for a strictly ephemeral RPC-reconstructible historical
+    /// checkpoint at `(chain, owner, block_number)` using [`redb::Durability::None`].
     ///
     /// # Errors
     ///
@@ -2528,25 +2734,52 @@ impl IndexerStore {
         block_number: u64,
         encoded: &[u8],
     ) -> Result<(), IndexerError> {
+        self.put_raw_historical_checkpoints_batch(chain, &[(owner, block_number, encoded)])
+    }
+
+    /// Stores a batch of strictly ephemeral RPC-reconstructible historical checkpoints
+    /// `(owner, block_number, encoded_bytes)` for `chain` in a single [`redb::Durability::None`]
+    /// write transaction, maintaining the reverse-invalidation index atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] on `redb` write failure.
+    pub fn put_raw_historical_checkpoints_batch(
+        &self,
+        chain: Chain,
+        entries: &[(Address, u64, &[u8])],
+    ) -> Result<(), IndexerError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
         let cid = chain.chain_id().0;
-        let write_txn = self
-            .meta_db
-            .begin_write()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin checkpoint write: {e}"))))?;
+        let write_txn = self.begin_ephemeral_meta_write("begin checkpoint write")?;
         {
             let mut table = write_txn
                 .open_table(HISTORICAL_CHECKPOINT_TABLE)
                 .map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("open checkpoint table: {e}")))
                 })?;
-            table
-                .insert((cid, owner.into_array(), block_number), encoded)
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert checkpoint: {e}"))))?;
+            let mut rev_idx = write_txn
+                .open_table(HISTORICAL_CHECKPOINT_BY_BLOCK_INDEX)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("open checkpoint rev idx: {e}")))
+                })?;
+            for &(owner, block_number, encoded) in entries {
+                let owner_bytes = owner.into_array();
+                let _ = table
+                    .insert((cid, owner_bytes, block_number), encoded)
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!("insert checkpoint: {e}")))
+                    })?;
+                let _ = rev_idx
+                    .insert((cid, block_number, owner_bytes), ())
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!("insert checkpoint rev idx: {e}")))
+                    })?;
+            }
         }
-        write_txn
-            .commit()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit checkpoint: {e}"))))?;
-        Ok(())
+        self.commit_ephemeral_meta_write(write_txn, "commit checkpoint write")
     }
 
     /// Reads raw serialized bytes for a cached historical checkpoint at `(chain, owner, block_number)`.
@@ -2654,7 +2887,8 @@ impl IndexerStore {
     }
 
     /// Commits both factory watermark advances and cached block headers in a single durable
-    /// `meta_db` write transaction, amortizing per-block `fdatasync` overhead across sync windows.
+    /// `meta_db` write transaction, amortizing per-block `fdatasync` overhead across sync windows
+    /// while maintaining `FACTORY_WATERMARK_BY_BLOCK_INDEX` and `BLOCK_HEADER_BY_TS_INDEX`.
     ///
     /// # Errors
     ///
@@ -2675,39 +2909,76 @@ impl IndexerStore {
             let encoded = rkyv::to_bytes::<RkyvError>(&record).map_err(|e| {
                 IndexerError::Archive(Cow::Owned(format!("encode header cache: {e}")))
             })?;
-            encoded_headers.push((header.block_number, encoded));
+            encoded_headers.push((header.block_number, header.timestamp, encoded));
         }
         let write_txn = self.meta_db.begin_write().map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("begin sync meta batch write: {e}")))
         })?;
-        if !watermark_updates.is_empty() {
-            let mut table = write_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
-                IndexerError::Store(Cow::Owned(format!("open factory watermark table: {e}")))
-            })?;
-            for &(factory_address, last_scanned_block) in watermark_updates {
-                table
-                    .insert((cid, factory_address.into_array()), last_scanned_block)
+        {
+            if !watermark_updates.is_empty() {
+                let mut table = write_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("open factory watermark table: {e}")))
+                })?;
+                let mut rev_idx = write_txn
+                    .open_table(FACTORY_WATERMARK_BY_BLOCK_INDEX)
                     .map_err(|e| {
-                        IndexerError::Store(Cow::Owned(format!("insert factory watermark: {e}")))
+                        IndexerError::Store(Cow::Owned(format!(
+                            "open factory watermark rev idx: {e}"
+                        )))
                     })?;
+                for &(factory_address, last_scanned_block) in watermark_updates {
+                    let addr_bytes = factory_address.into_array();
+                    if let Some(prev) = table
+                        .insert((cid, addr_bytes), last_scanned_block)
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!(
+                                "insert factory watermark: {e}"
+                            )))
+                        })?
+                    {
+                        let prev_blk = prev.value();
+                        if prev_blk != last_scanned_block {
+                            let _ = rev_idx.remove((cid, prev_blk, addr_bytes)).map_err(|e| {
+                                IndexerError::Store(Cow::Owned(format!(
+                                    "remove old factory watermark rev idx: {e}"
+                                )))
+                            })?;
+                        }
+                    }
+                    let _ = rev_idx
+                        .insert((cid, last_scanned_block, addr_bytes), ())
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!(
+                                "insert factory watermark rev idx: {e}"
+                            )))
+                        })?;
+                }
+            }
+            if !encoded_headers.is_empty() {
+                let mut blk_table =
+                    write_txn
+                        .open_table(BLOCK_HEADER_CACHE_TABLE)
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!("open header cache: {e}")))
+                        })?;
+                let mut ts_idx = write_txn
+                    .open_table(BLOCK_HEADER_BY_TS_INDEX)
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!("open header ts idx: {e}")))
+                    })?;
+                for (block_number, timestamp, encoded) in &encoded_headers {
+                    upsert_cached_block_header_encoded(
+                        &mut blk_table,
+                        &mut ts_idx,
+                        cid,
+                        *block_number,
+                        *timestamp,
+                        encoded.as_slice(),
+                    )?;
+                }
             }
         }
-        if !encoded_headers.is_empty() {
-            let mut blk_table = write_txn
-                .open_table(BLOCK_HEADER_CACHE_TABLE)
-                .map_err(|e| IndexerError::Store(Cow::Owned(format!("open header cache: {e}"))))?;
-            for (block_number, encoded) in &encoded_headers {
-                blk_table
-                    .insert((cid, *block_number), encoded.as_slice())
-                    .map_err(|e| {
-                        IndexerError::Store(Cow::Owned(format!("insert header cache: {e}")))
-                    })?;
-            }
-        }
-        write_txn
-            .commit()
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit sync meta batch: {e}"))))?;
-        Ok(())
+        self.commit_durable_meta_write(write_txn, "commit sync meta batch")
     }
 
     /// Decodes a raw `rkyv`-archived [`ReversibleAuxiliaryDelta`] payload from `RedbJournal`.
@@ -2847,10 +3118,7 @@ impl IndexerStore {
                     })?;
             }
         }
-        write_txn.commit().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!("commit refresh meta write: {e}")))
-        })?;
-        Ok(())
+        self.commit_durable_meta_write(write_txn, "commit refresh meta write")
     }
 
     /// Loads all persisted [`PoolRefreshMeta`] entries for `chain` in a single `redb` read
@@ -2999,8 +3267,12 @@ impl IndexerStore {
             let mut table = write
                 .open_table(FACTORY_REGISTRY_PARENT_TABLE)
                 .map_err(factory_cursor_error)?;
+            let mut rev_idx = write
+                .open_table(FACTORY_REGISTRY_PARENT_BY_BLOCK_INDEX)
+                .map_err(factory_cursor_error)?;
             for (child, parent) in pairs {
-                let prefix = (header.chain.chain_id().0, child.into_array());
+                let child_bytes = child.into_array();
+                let prefix = (header.chain.chain_id().0, child_bytes);
                 let key = (prefix.0, prefix.1, header.block_number);
                 let latest = table
                     .range((prefix.0, prefix.1, 0)..=key)
@@ -3011,11 +3283,14 @@ impl IndexerStore {
                     .map(|(_, existing)| existing.value());
                 let parent = parent.into_array();
                 if latest != Some(parent) {
-                    table.insert(key, parent).map_err(factory_cursor_error)?;
+                    let _ = table.insert(key, parent).map_err(factory_cursor_error)?;
+                    let _ = rev_idx
+                        .insert((prefix.0, header.block_number, child_bytes), ())
+                        .map_err(factory_cursor_error)?;
                 }
             }
         }
-        write.commit().map_err(factory_cursor_error)
+        self.commit_durable_meta_write(write, "commit factory registry parents")
     }
 
     /// Reads `(pinned block, next enumeration index)` for a factory.
@@ -3043,6 +3318,7 @@ impl IndexerStore {
             .map(|result| result.map(|(key, value)| (key.value().2, value.value())))
     }
 
+    #[cfg(test)]
     pub(crate) fn set_factory_index_cursor(
         &self,
         chain: Chain,
@@ -3050,28 +3326,12 @@ impl IndexerStore {
         block: u64,
         next_index: u64,
     ) -> Result<(), IndexerError> {
-        let write = self.meta_db.begin_write().map_err(factory_cursor_error)?;
-        {
-            let mut table = write
-                .open_table(FACTORY_INDEX_CURSOR_TABLE)
-                .map_err(factory_cursor_error)?;
-            let prefix = (chain.chain_id().0, factory.into_array());
-            let key = (prefix.0, prefix.1, block);
-            let range = (prefix.0, prefix.1, 0)..=key;
-            let latest = table
-                .range(range)
-                .map_err(factory_cursor_error)?
-                .next_back()
-                .transpose()
-                .map_err(factory_cursor_error)?
-                .map(|(_, value)| value.value());
-            if latest.is_none_or(|index| next_index > index) {
-                table
-                    .insert(key, next_index)
-                    .map_err(factory_cursor_error)?;
-            }
-        }
-        write.commit().map_err(factory_cursor_error)
+        self.advance_factory_watermarks_and_cursors_batch(
+            chain,
+            block,
+            &[],
+            &[(factory, next_index)],
+        )
     }
 
     /// Reads the last scanned block watermark for `(chain, factory_address)`.
@@ -3113,7 +3373,23 @@ impl IndexerStore {
     }
 
     /// Persists a batch of `(factory_address, last_scanned_block)` watermark updates for `chain`
-    /// inside a single atomic `redb` write transaction.
+    /// inside a single atomic [`redb::Durability::Immediate`] write transaction.
+    ///
+    /// Alias for [`Self::advance_factory_watermarks_batch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] on `redb` write failure.
+    pub fn set_factory_watermarks_batch(
+        &self,
+        chain: Chain,
+        updates: &[(Address, u64)],
+    ) -> Result<(), IndexerError> {
+        self.advance_factory_watermarks_batch(chain, updates)
+    }
+
+    /// Persists a batch of `(factory_address, last_scanned_block)` watermark updates for `chain`
+    /// inside a single atomic [`redb::Durability::Immediate`] write transaction.
     ///
     /// # Errors
     ///
@@ -3123,7 +3399,24 @@ impl IndexerStore {
         chain: Chain,
         updates: &[(Address, u64)],
     ) -> Result<(), IndexerError> {
-        if updates.is_empty() {
+        self.advance_factory_watermarks_and_cursors_batch(chain, 0, updates, &[])
+    }
+
+    /// Atomically persists batched factory scan watermarks AND pinned factory enumeration index
+    /// cursors in ONE [`redb::Durability::Immediate`] write transaction (eliminating per-factory
+    /// fsync amplification during pool discovery).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] on `redb` write failure.
+    pub(crate) fn advance_factory_watermarks_and_cursors_batch(
+        &self,
+        chain: Chain,
+        cursor_block: u64,
+        watermarks: &[(Address, u64)],
+        cursors: &[(Address, u64)],
+    ) -> Result<(), IndexerError> {
+        if watermarks.is_empty() && cursors.is_empty() {
             return Ok(());
         }
         let cid = chain.chain_id().0;
@@ -3131,21 +3424,75 @@ impl IndexerStore {
             IndexerError::Store(Cow::Owned(format!("begin factory watermark write: {e}")))
         })?;
         {
-            let mut table = write_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
-                IndexerError::Store(Cow::Owned(format!("open factory watermark table: {e}")))
-            })?;
-            for &(factory_address, last_scanned_block) in updates {
-                table
-                    .insert((cid, factory_address.into_array()), last_scanned_block)
+            if !watermarks.is_empty() {
+                let mut table = write_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("open factory watermark table: {e}")))
+                })?;
+                let mut rev_idx = write_txn
+                    .open_table(FACTORY_WATERMARK_BY_BLOCK_INDEX)
                     .map_err(|e| {
-                        IndexerError::Store(Cow::Owned(format!("insert factory watermark: {e}")))
+                        IndexerError::Store(Cow::Owned(format!(
+                            "open factory watermark rev idx: {e}"
+                        )))
                     })?;
+                for &(factory_address, last_scanned_block) in watermarks {
+                    let addr_bytes = factory_address.into_array();
+                    if let Some(prev) = table
+                        .insert((cid, addr_bytes), last_scanned_block)
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!(
+                                "insert factory watermark: {e}"
+                            )))
+                        })?
+                    {
+                        let prev_blk = prev.value();
+                        if prev_blk != last_scanned_block {
+                            let _ = rev_idx.remove((cid, prev_blk, addr_bytes)).map_err(|e| {
+                                IndexerError::Store(Cow::Owned(format!(
+                                    "remove old factory watermark rev idx: {e}"
+                                )))
+                            })?;
+                        }
+                    }
+                    let _ = rev_idx
+                        .insert((cid, last_scanned_block, addr_bytes), ())
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!(
+                                "insert factory watermark rev idx: {e}"
+                            )))
+                        })?;
+                }
+            }
+
+            if !cursors.is_empty() {
+                let mut cursor_table = write_txn
+                    .open_table(FACTORY_INDEX_CURSOR_TABLE)
+                    .map_err(factory_cursor_error)?;
+                let mut cursor_rev_idx = write_txn
+                    .open_table(FACTORY_INDEX_CURSOR_BY_BLOCK_INDEX)
+                    .map_err(factory_cursor_error)?;
+                for &(factory, next_index) in cursors {
+                    let addr_bytes = factory.into_array();
+                    let key = (cid, addr_bytes, cursor_block);
+                    let latest = cursor_table
+                        .range((cid, addr_bytes, 0)..=key)
+                        .map_err(factory_cursor_error)?
+                        .next_back()
+                        .transpose()
+                        .map_err(factory_cursor_error)?
+                        .map(|(_, value)| value.value());
+                    if latest.is_none_or(|index| next_index > index) {
+                        let _ = cursor_table
+                            .insert(key, next_index)
+                            .map_err(factory_cursor_error)?;
+                        let _ = cursor_rev_idx
+                            .insert((cid, cursor_block, addr_bytes), ())
+                            .map_err(factory_cursor_error)?;
+                    }
+                }
             }
         }
-        write_txn.commit().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!("commit factory watermark: {e}")))
-        })?;
-        Ok(())
+        self.commit_durable_meta_write(write_txn, "commit factory watermark")
     }
 
     /// Upserts a batch of RPC-discovered pool seed records for `chain`.
@@ -3171,20 +3518,41 @@ impl IndexerStore {
                 .map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("open discovered pools table: {e}")))
                 })?;
+            let mut rev_idx = write_txn
+                .open_table(DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("open discovered pools rev idx: {e}")))
+                })?;
+            let mut scratch = AlignedVec::<16>::new();
             for rec in records {
                 let key = rec.seed.storage_key_hash();
                 let encoded = rkyv::to_bytes::<RkyvError>(rec).map_err(|e| {
                     IndexerError::Archive(Cow::Owned(format!("encode discovered pool: {e}")))
                 })?;
-                table.insert((cid, key), encoded.as_slice()).map_err(|e| {
+                if let Some(prev) = table.insert((cid, key), encoded.as_slice()).map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("insert discovered pool: {e}")))
-                })?;
+                })? {
+                    let prev_rec = decode_discovered_pool_with_buf(prev.value(), &mut scratch)?;
+                    if prev_rec.discovered_block != rec.discovered_block {
+                        let _ = rev_idx
+                            .remove((cid, prev_rec.discovered_block, key))
+                            .map_err(|e| {
+                                IndexerError::Store(Cow::Owned(format!(
+                                    "remove old discovered pool rev idx: {e}"
+                                )))
+                            })?;
+                    }
+                }
+                let _ = rev_idx
+                    .insert((cid, rec.discovered_block, key), ())
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!(
+                            "insert discovered pool rev idx: {e}"
+                        )))
+                    })?;
             }
         }
-        write_txn.commit().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!("commit discovered pools: {e}")))
-        })?;
-        Ok(())
+        self.commit_durable_meta_write(write_txn, "commit discovered pools")
     }
 
     /// Loads all persisted discovered pool seed records for `chain`.
@@ -3239,21 +3607,43 @@ impl IndexerStore {
             let mut table = write_txn.open_table(DISCOVERED_TOKENS_TABLE).map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("open discovered tokens table: {e}")))
             })?;
+            let mut rev_idx = write_txn
+                .open_table(DISCOVERED_TOKENS_BY_BLOCK_INDEX)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("open discovered tokens rev idx: {e}")))
+                })?;
+            let mut scratch = AlignedVec::<16>::new();
             for rec in records {
                 let encoded = rkyv::to_bytes::<RkyvError>(rec).map_err(|e| {
                     IndexerError::Archive(Cow::Owned(format!("encode discovered token: {e}")))
                 })?;
-                table
+                if let Some(prev) = table
                     .insert((cid, rec.address.0), encoded.as_slice())
                     .map_err(|e| {
                         IndexerError::Store(Cow::Owned(format!("insert discovered token: {e}")))
+                    })?
+                {
+                    let prev_rec = decode_discovered_token_with_buf(prev.value(), &mut scratch)?;
+                    if prev_rec.discovered_block != rec.discovered_block {
+                        let _ = rev_idx
+                            .remove((cid, prev_rec.discovered_block, rec.address.0))
+                            .map_err(|e| {
+                                IndexerError::Store(Cow::Owned(format!(
+                                    "remove old discovered token rev idx: {e}"
+                                )))
+                            })?;
+                    }
+                }
+                let _ = rev_idx
+                    .insert((cid, rec.discovered_block, rec.address.0), ())
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!(
+                            "insert discovered token rev idx: {e}"
+                        )))
                     })?;
             }
         }
-        write_txn.commit().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!("commit discovered tokens: {e}")))
-        })?;
-        Ok(())
+        self.commit_durable_meta_write(write_txn, "commit discovered tokens")
     }
 
     /// Loads all persisted discovered token metadata records for `chain`.
@@ -3319,10 +3709,7 @@ impl IndexerStore {
                     })?;
             }
         }
-        write_txn.commit().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!("commit factory creations: {e}")))
-        })?;
-        Ok(())
+        self.commit_durable_meta_write(write_txn, "commit factory creations")
     }
 
     /// Reads the persisted `PoolSnapshot::FORMAT_VERSION` recorded in `store_schema_meta`.
@@ -3357,10 +3744,7 @@ impl IndexerStore {
                 .insert(SCHEMA_KEY_SNAPSHOT_FORMAT_VERSION, version)
                 .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert schema meta: {e}"))))?;
         }
-        write_txn.commit().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!("commit schema meta write: {e}")))
-        })?;
-        Ok(())
+        self.commit_durable_meta_write(write_txn, "commit schema meta write")
     }
 
     /// Looks up a batch of previously verified immutable contract codehashes on `chain`.
@@ -3430,10 +3814,7 @@ impl IndexerStore {
                     })?;
             }
         }
-        write_txn.commit().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!("commit verified codehash write: {e}")))
-        })?;
-        Ok(())
+        self.commit_durable_meta_write(write_txn, "commit verified codehash write")
     }
 
     /// Persists orthogonal 29-protocol [`PoolVenueMeta`] rows keyed by pool fee-cap address.
@@ -3471,10 +3852,7 @@ impl IndexerStore {
                     })?;
             }
         }
-        write_txn.commit().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!("commit venue meta write: {e}")))
-        })?;
-        Ok(())
+        self.commit_durable_meta_write(write_txn, "commit venue meta write")
     }
 
     /// Loads all persisted [`PoolVenueMeta`] entries for `chain`.
@@ -3585,12 +3963,16 @@ impl IndexerStore {
     /// watermarks, discovered pool/token seeds, and factory creation events at or above
     /// `from_block` on `chain` after detecting an L1/L2 chain reorg (`M12`).
     ///
+    /// Executes ALL invalidations inside **ONE** atomic [`redb::Durability::Immediate`] `meta_db`
+    /// write transaction using `O(log N + K)` reverse-invalidation B-tree index range seeks
+    /// (zero full-chain table scans).
+    ///
     /// # Errors
     ///
     /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on `redb` update failure.
     #[expect(
         clippy::too_many_lines,
-        reason = "purges block headers, ts_to_block, historical checkpoints, and log watermarks atomically on reorg"
+        reason = "purges all 10 reorg-affected history & discovery tables and reverse indexes in one atomic write transaction"
     )]
     pub fn invalidate_history_caches_from_block(
         &self,
@@ -3602,28 +3984,36 @@ impl IndexerStore {
             IndexerError::Store(Cow::Owned(format!("begin history invalidation: {e}")))
         })?;
         {
-            // 1. Purge block_header_cache rows >= from_block.
+            // 1. Purge block_header_cache rows >= from_block AND their timestamp index entries.
             let mut blk_table = write_txn
                 .open_table(BLOCK_HEADER_CACHE_TABLE)
                 .map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("open blk cache invalidate: {e}")))
                 })?;
-            let mut blk_keys = Vec::new();
+            let mut blk_ts_idx = write_txn
+                .open_table(BLOCK_HEADER_BY_TS_INDEX)
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("open blk ts idx invalidate: {e}")))
+                })?;
+            let mut header_buf = AlignedVec::<16>::new();
             for entry in blk_table
-                .range((cid, from_block)..=(cid, u64::MAX))
+                .extract_if((cid, from_block)..=(cid, u64::MAX), |_, _| true)
                 .map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("range blk cache invalidate: {e}")))
                 })?
             {
-                let (k, _) = entry.map_err(|e| {
+                let (k, v) = entry.map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("iter blk cache invalidate: {e}")))
                 })?;
-                blk_keys.push(k.value());
-            }
-            for k in blk_keys {
-                let _ = blk_table.remove(k).map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("remove blk cache invalidate: {e}")))
-                })?;
+                let (_, blk_num) = k.value();
+                let hdr = decode_cached_header_with_buf(v.value(), &mut header_buf)?;
+                let _ = blk_ts_idx
+                    .remove((cid, hdr.timestamp, blk_num))
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!(
+                            "remove blk ts idx invalidate: {e}"
+                        )))
+                    })?;
             }
 
             // 2. Purge ts_to_block rows resolving to any block >= from_block - 1!
@@ -3635,19 +4025,26 @@ impl IndexerStore {
                 .map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("open ts cache invalidate: {e}")))
                 })?;
-            let mut ts_keys = Vec::new();
-            for entry in ts_table.range((cid, 0u64)..=(cid, u64::MAX)).map_err(|e| {
-                IndexerError::Store(Cow::Owned(format!("range ts cache invalidate: {e}")))
-            })? {
-                let (k, v) = entry.map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("iter ts cache invalidate: {e}")))
+            let mut ts_rev_idx =
+                write_txn
+                    .open_table(TS_RESOLUTION_BY_BLOCK_INDEX)
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!("open ts rev idx invalidate: {e}")))
+                    })?;
+            for entry in ts_rev_idx
+                .extract_if(
+                    (cid, ts_cutoff, 0u64)..=(cid, u64::MAX, u64::MAX),
+                    |_, ()| true,
+                )
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("range ts rev idx invalidate: {e}")))
+                })?
+            {
+                let (k, _) = entry.map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("iter ts rev idx invalidate: {e}")))
                 })?;
-                if decode_cached_header(v.value())?.block_number >= ts_cutoff {
-                    ts_keys.push(k.value());
-                }
-            }
-            for k in ts_keys {
-                let _ = ts_table.remove(k).map_err(|e| {
+                let (_, _, target_ts) = k.value();
+                let _ = ts_table.remove((cid, target_ts)).map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("remove ts cache invalidate: {e}")))
                 })?;
             }
@@ -3658,216 +4055,262 @@ impl IndexerStore {
                 .map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("open cp cache invalidate: {e}")))
                 })?;
-            let mut cp_keys = Vec::new();
-            for entry in cp_table
-                .range((cid, [0u8; 20], 0u64)..=(cid, [0xFFu8; 20], u64::MAX))
+            let mut cp_rev_idx = write_txn
+                .open_table(HISTORICAL_CHECKPOINT_BY_BLOCK_INDEX)
                 .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("range cp cache invalidate: {e}")))
+                    IndexerError::Store(Cow::Owned(format!("open cp rev idx invalidate: {e}")))
+                })?;
+            for entry in cp_rev_idx
+                .extract_if(
+                    (cid, from_block, [0u8; 20])..=(cid, u64::MAX, [0xFFu8; 20]),
+                    |_, ()| true,
+                )
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("range cp rev idx invalidate: {e}")))
                 })?
             {
                 let (k, _) = entry.map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("iter cp cache invalidate: {e}")))
+                    IndexerError::Store(Cow::Owned(format!("iter cp rev idx invalidate: {e}")))
                 })?;
-                let key = k.value();
-                if key.2 >= from_block {
-                    cp_keys.push(key);
-                }
-            }
-            for k in cp_keys {
-                let _ = cp_table.remove(k).map_err(|e| {
+                let (_, blk_num, owner_bytes) = k.value();
+                let _ = cp_table.remove((cid, owner_bytes, blk_num)).map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!("remove cp cache invalidate: {e}")))
                 })?;
             }
-        }
-        write_txn.commit().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!("commit history invalidation: {e}")))
-        })?;
 
-        // 4. Purge log watermarks >= from_block in `meta_db` so reorged blocks are re-scanned!
-        let meta_txn = self.meta_db.begin_write().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!("begin watermark invalidation: {e}")))
-        })?;
-        {
-            let mut wm_table = meta_txn.open_table(LOG_WATERMARK_TABLE).map_err(|e| {
+            // 4. Purge log watermarks >= from_block so reorged blocks are re-scanned.
+            let mut wm_table = write_txn.open_table(LOG_WATERMARK_TABLE).map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("open watermark invalidate: {e}")))
             })?;
-            let mut wm_keys = Vec::new();
-            for entry in wm_table
-                .range((cid, [0u8; 20], [0u8; 32])..=(cid, [0xFFu8; 20], [0xFFu8; 32]))
+            let mut wm_rev_idx =
+                write_txn
+                    .open_table(LOG_WATERMARK_BY_BLOCK_INDEX)
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!(
+                            "open watermark rev idx invalidate: {e}"
+                        )))
+                    })?;
+            for entry in wm_rev_idx
+                .extract_if(
+                    (cid, from_block, [0u8; 20], [0u8; 32])
+                        ..=(cid, u64::MAX, [0xFFu8; 20], [0xFFu8; 32]),
+                    |_, ()| true,
+                )
                 .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("range watermark invalidate: {e}")))
+                    IndexerError::Store(Cow::Owned(format!(
+                        "range watermark rev idx invalidate: {e}"
+                    )))
                 })?
             {
-                let (k, v) = entry.map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("iter watermark invalidate: {e}")))
+                let (k, _) = entry.map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!(
+                        "iter watermark rev idx invalidate: {e}"
+                    )))
                 })?;
-                if v.value() >= from_block {
-                    wm_keys.push(k.value());
-                }
-            }
-            for k in wm_keys {
-                let _ = wm_table.remove(k).map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("remove watermark invalidate: {e}")))
-                })?;
+                let (_, _, owner_bytes, topic_bytes) = k.value();
+                let _ = wm_table
+                    .remove((cid, owner_bytes, topic_bytes))
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!("remove watermark invalidate: {e}")))
+                    })?;
             }
 
             // 5. Rewind factory scan watermarks >= from_block back to `from_block - 1` (or remove
             //    if `from_block == 0`) so reorged factory creations are re-scanned cleanly.
-            let mut fwm_table = meta_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
+            let mut fwm_table = write_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("open factory wm invalidate: {e}")))
             })?;
-            let mut fwm_keys = Vec::new();
-            for entry in fwm_table
-                .range((cid, [0u8; 20])..=(cid, [0xFFu8; 20]))
+            let mut fwm_rev_idx = write_txn
+                .open_table(FACTORY_WATERMARK_BY_BLOCK_INDEX)
                 .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("range factory wm invalidate: {e}")))
+                    IndexerError::Store(Cow::Owned(format!(
+                        "open factory wm rev idx invalidate: {e}"
+                    )))
+                })?;
+            let mut rewound_factories: Vec<[u8; 20]> = Vec::new();
+            for entry in fwm_rev_idx
+                .extract_if(
+                    (cid, from_block, [0u8; 20])..=(cid, u64::MAX, [0xFFu8; 20]),
+                    |_, ()| true,
+                )
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!(
+                        "range factory wm rev idx invalidate: {e}"
+                    )))
                 })?
             {
-                let (k, v) = entry.map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("iter factory wm invalidate: {e}")))
+                let (k, _) = entry.map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!(
+                        "iter factory wm rev idx invalidate: {e}"
+                    )))
                 })?;
-                if v.value() >= from_block {
-                    fwm_keys.push(k.value());
-                }
-            }
-            for k in fwm_keys {
+                let (_, _, factory_bytes) = k.value();
                 if let Some(rewound) = from_block.checked_sub(1) {
-                    let _ = fwm_table.insert(k, rewound).map_err(|e| {
-                        IndexerError::Store(Cow::Owned(format!(
-                            "rewind factory wm invalidate: {e}"
-                        )))
-                    })?;
+                    let _ = fwm_table
+                        .insert((cid, factory_bytes), rewound)
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!(
+                                "rewind factory wm invalidate: {e}"
+                            )))
+                        })?;
+                    rewound_factories.push(factory_bytes);
                 } else {
-                    let _ = fwm_table.remove(k).map_err(|e| {
+                    let _ = fwm_table.remove((cid, factory_bytes)).map_err(|e| {
                         IndexerError::Store(Cow::Owned(format!(
                             "remove factory wm invalidate: {e}"
                         )))
                     })?;
                 }
             }
+            if let Some(rewound) = from_block.checked_sub(1) {
+                for factory_bytes in rewound_factories {
+                    let _ = fwm_rev_idx
+                        .insert((cid, rewound, factory_bytes), ())
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!(
+                                "reinsert rewound factory wm rev idx: {e}"
+                            )))
+                        })?;
+                }
+            }
 
-            let mut cursors = meta_txn
+            // 6. Purge factory index cursors >= from_block.
+            let mut cursors = write_txn
                 .open_table(FACTORY_INDEX_CURSOR_TABLE)
                 .map_err(factory_cursor_error)?;
-            let obsolete: Vec<_> = cursors
-                .range((cid, [0; 20], 0)..=(cid, [0xff; 20], u64::MAX))
+            let mut cursor_rev_idx = write_txn
+                .open_table(FACTORY_INDEX_CURSOR_BY_BLOCK_INDEX)
+                .map_err(factory_cursor_error)?;
+            for entry in cursor_rev_idx
+                .extract_if(
+                    (cid, from_block, [0u8; 20])..=(cid, u64::MAX, [0xFFu8; 20]),
+                    |_, ()| true,
+                )
                 .map_err(factory_cursor_error)?
-                .filter_map(|entry| match entry {
-                    Ok((key, _)) => (key.value().2 >= from_block).then(|| Ok(key.value())),
-                    Err(error) => Some(Err(factory_cursor_error(error))),
-                })
-                .collect::<Result<_, _>>()?;
-            for key in obsolete {
-                cursors.remove(key).map_err(factory_cursor_error)?;
+            {
+                let (k, _) = entry.map_err(factory_cursor_error)?;
+                let (_, blk_num, factory_bytes) = k.value();
+                let _ = cursors
+                    .remove((cid, factory_bytes, blk_num))
+                    .map_err(factory_cursor_error)?;
             }
 
-            let mut parents = meta_txn
+            // 7. Purge factory registry parent observations >= from_block.
+            let mut parents = write_txn
                 .open_table(FACTORY_REGISTRY_PARENT_TABLE)
                 .map_err(factory_cursor_error)?;
-            let obsolete: Vec<_> = parents
-                .range((cid, [0; 20], 0)..=(cid, [0xff; 20], u64::MAX))
+            let mut parent_rev_idx = write_txn
+                .open_table(FACTORY_REGISTRY_PARENT_BY_BLOCK_INDEX)
+                .map_err(factory_cursor_error)?;
+            for entry in parent_rev_idx
+                .extract_if(
+                    (cid, from_block, [0u8; 20])..=(cid, u64::MAX, [0xFFu8; 20]),
+                    |_, ()| true,
+                )
                 .map_err(factory_cursor_error)?
-                .filter_map(|entry| match entry {
-                    Ok((key, _)) => (key.value().2 >= from_block).then(|| Ok(key.value())),
-                    Err(error) => Some(Err(factory_cursor_error(error))),
-                })
-                .collect::<Result<_, _>>()?;
-            for key in obsolete {
-                parents.remove(key).map_err(factory_cursor_error)?;
+            {
+                let (k, _) = entry.map_err(factory_cursor_error)?;
+                let (_, blk_num, child_bytes) = k.value();
+                let _ = parents
+                    .remove((cid, child_bytes, blk_num))
+                    .map_err(factory_cursor_error)?;
             }
 
-            // 6. Purge discovered pool seeds observed at block >= from_block.
-            let mut pool_table = meta_txn
-                .open_table(DISCOVERED_POOL_SEEDS_TABLE)
-                .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("open discovered pool invalidate: {e}")))
-                })?;
-            let mut pool_keys = Vec::new();
-            for entry in pool_table
-                .range((cid, [0u8; 32])..=(cid, [0xFFu8; 32]))
+            // 8. Purge discovered pool seeds observed at block >= from_block.
+            let mut pool_table =
+                write_txn
+                    .open_table(DISCOVERED_POOL_SEEDS_TABLE)
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!(
+                            "open discovered pool invalidate: {e}"
+                        )))
+                    })?;
+            let mut pool_rev_idx = write_txn
+                .open_table(DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX)
                 .map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!(
-                        "range discovered pool invalidate: {e}"
+                        "open discovered pool rev idx invalidate: {e}"
+                    )))
+                })?;
+            for entry in pool_rev_idx
+                .extract_if(
+                    (cid, from_block, [0u8; 32])..=(cid, u64::MAX, [0xFFu8; 32]),
+                    |_, ()| true,
+                )
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!(
+                        "range discovered pool rev idx invalidate: {e}"
                     )))
                 })?
             {
-                let (k, v) = entry.map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("iter discovered pool invalidate: {e}")))
+                let (k, _) = entry.map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!(
+                        "iter discovered pool rev idx invalidate: {e}"
+                    )))
                 })?;
-                if decode_discovered_pool(v.value())?.discovered_block >= from_block {
-                    pool_keys.push(k.value());
-                }
-            }
-            for k in pool_keys {
-                let _ = pool_table.remove(k).map_err(|e| {
+                let (_, _, seed_key_hash) = k.value();
+                let _ = pool_table.remove((cid, seed_key_hash)).map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!(
                         "remove discovered pool invalidate: {e}"
                     )))
                 })?;
             }
 
-            // 7. Purge discovered token metadata observed at block >= from_block.
-            let mut tok_table = meta_txn.open_table(DISCOVERED_TOKENS_TABLE).map_err(|e| {
+            // 9. Purge discovered token metadata observed at block >= from_block.
+            let mut tok_table = write_txn.open_table(DISCOVERED_TOKENS_TABLE).map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("open discovered tok invalidate: {e}")))
             })?;
-            let mut tok_keys = Vec::new();
-            for entry in tok_table
-                .range((cid, [0u8; 20])..=(cid, [0xFFu8; 20]))
+            let mut tok_rev_idx = write_txn
+                .open_table(DISCOVERED_TOKENS_BY_BLOCK_INDEX)
                 .map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("range discovered tok invalidate: {e}")))
+                    IndexerError::Store(Cow::Owned(format!(
+                        "open discovered tok rev idx invalidate: {e}"
+                    )))
+                })?;
+            for entry in tok_rev_idx
+                .extract_if(
+                    (cid, from_block, [0u8; 20])..=(cid, u64::MAX, [0xFFu8; 20]),
+                    |_, ()| true,
+                )
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!(
+                        "range discovered tok rev idx invalidate: {e}"
+                    )))
                 })?
             {
-                let (k, v) = entry.map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!("iter discovered tok invalidate: {e}")))
+                let (k, _) = entry.map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!(
+                        "iter discovered tok rev idx invalidate: {e}"
+                    )))
                 })?;
-                if decode_discovered_token(v.value())?.discovered_block >= from_block {
-                    tok_keys.push(k.value());
-                }
-            }
-            for k in tok_keys {
-                let _ = tok_table.remove(k).map_err(|e| {
+                let (_, _, token_bytes) = k.value();
+                let _ = tok_table.remove((cid, token_bytes)).map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!(
                         "remove discovered tok invalidate: {e}"
                     )))
                 })?;
             }
 
-            // 8. Purge live delta-synced factory pool creation events >= from_block.
-            let mut fc_table = meta_txn
+            // 10. Purge live delta-synced factory pool creation events >= from_block.
+            let mut fc_table = write_txn
                 .open_table(FACTORY_CREATION_EVENTS_TABLE)
                 .map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!(
                         "open factory creation invalidate: {e}"
                     )))
                 })?;
-            let mut fc_keys = Vec::new();
-            for entry in fc_table
-                .range((cid, from_block, 0u64)..=(cid, u64::MAX, u64::MAX))
+            fc_table
+                .retain_in(
+                    (cid, from_block, 0u64)..=(cid, u64::MAX, u64::MAX),
+                    |_, _| false,
+                )
                 .map_err(|e| {
                     IndexerError::Store(Cow::Owned(format!(
-                        "range factory creation invalidate: {e}"
-                    )))
-                })?
-            {
-                let (k, _) = entry.map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!(
-                        "iter factory creation invalidate: {e}"
+                        "retain factory creation invalidate: {e}"
                     )))
                 })?;
-                fc_keys.push(k.value());
-            }
-            for k in fc_keys {
-                let _ = fc_table.remove(k).map_err(|e| {
-                    IndexerError::Store(Cow::Owned(format!(
-                        "remove factory creation invalidate: {e}"
-                    )))
-                })?;
-            }
         }
-        meta_txn.commit().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!("commit watermark invalidation: {e}")))
-        })?;
-        Ok(())
+        self.commit_durable_meta_write(write_txn, "commit history invalidation")
     }
 
     /// Reconciles the active snapshot for `chain` with committed `RedbJournal` + atomic auxiliary
@@ -3999,6 +4442,11 @@ impl IndexerStore {
             DISCOVERED_POOL_SEEDS_TABLE,
             (cid, [0; 32])..=(cid, [0xff; 32]),
         )?;
+        clear_meta_range_unit_table(
+            &write,
+            DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX,
+            (cid, 0u64, [0; 32])..=(cid, u64::MAX, [0xff; 32]),
+        )?;
         clear_meta_range_table(
             &write,
             DISCOVERED_VENUE_META_TABLE,
@@ -4009,10 +4457,12 @@ impl IndexerStore {
             FACTORY_WATERMARK_TABLE,
             (cid, [0; 20])..=(cid, [0xff; 20]),
         )?;
-        write.commit().map_err(|e| {
-            IndexerError::Store(Cow::Owned(format!("commit v5 discovery migration: {e}")))
-        })?;
-        Ok(())
+        clear_meta_range_unit_table(
+            &write,
+            FACTORY_WATERMARK_BY_BLOCK_INDEX,
+            (cid, 0u64, [0; 20])..=(cid, u64::MAX, [0xff; 20]),
+        )?;
+        self.commit_durable_meta_write(write, "commit v5 discovery migration")
     }
 
     #[expect(
@@ -4020,17 +4470,40 @@ impl IndexerStore {
         reason = "recovers committed per-chain snapshots crash-atomically and migrates legacy archives"
     )]
     fn recover_published_snapshots(&self) -> Result<(), IndexerError> {
-        let persisted_format_version = self.persisted_snapshot_format_version()?;
-        let legacy_store_schema =
-            persisted_format_version.is_none_or(|v| v < PoolSnapshot::FORMAT_VERSION);
-
-        for chain in [
+        const CHAINS: [Chain; 4] = [
             Chain::EthereumMainnet,
             Chain::Base,
             Chain::Optimism,
             Chain::ArbitrumOne,
-        ] {
-            if self.has_pending_chain_reset(chain)? {
+        ];
+        let (persisted_format_version, pending_resets) = {
+            let read_txn = self.meta_db.begin_read().map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("begin recovery meta read: {e}")))
+            })?;
+            let schema_table = read_txn.open_table(STORE_SCHEMA_META_TABLE).map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("open schema meta table: {e}")))
+            })?;
+            let fmt_ver = schema_table
+                .get(SCHEMA_KEY_SNAPSHOT_FORMAT_VERSION)
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("get schema meta: {e}"))))?
+                .map(|g| g.value());
+            let reset_table = read_txn
+                .open_table(PENDING_CHAIN_RESET_TABLE)
+                .map_err(factory_cursor_error)?;
+            let mut resets = [false; 4];
+            for (slot, chain) in resets.iter_mut().zip(CHAINS) {
+                *slot = reset_table
+                    .get(chain.chain_id().0)
+                    .map_err(factory_cursor_error)?
+                    .is_some();
+            }
+            (fmt_ver, resets)
+        };
+        let legacy_store_schema =
+            persisted_format_version.is_none_or(|v| v < PoolSnapshot::FORMAT_VERSION);
+
+        for (chain, has_pending_reset) in CHAINS.into_iter().zip(pending_resets) {
+            if has_pending_reset {
                 self.reset_chain_state_for_rehydrate(chain)?;
                 continue;
             }
@@ -4195,6 +4668,495 @@ impl IndexerStore {
     }
 }
 
+fn open_optional_read_table<K, V>(
+    read_txn: &redb::ReadTransaction,
+    def: TableDefinition<'_, K, V>,
+) -> Result<Option<redb::ReadOnlyTable<K, V>>, IndexerError>
+where
+    K: redb::Key + 'static,
+    V: redb::Value + 'static,
+{
+    match read_txn.open_table(def) {
+        Ok(table) => Ok(Some(table)),
+        Err(TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(e) => Err(IndexerError::Store(Cow::Owned(format!(
+            "open table schema check: {e}"
+        )))),
+    }
+}
+
+fn check_meta_schema_ready(read_txn: &redb::ReadTransaction) -> Result<bool, IndexerError> {
+    let Some(meta_table) = open_optional_read_table(read_txn, STORE_SCHEMA_META_TABLE)? else {
+        return Ok(false);
+    };
+    let version_ok = meta_table
+        .get(SCHEMA_KEY_META_SCHEMA_VERSION)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("read meta schema version: {e}"))))?
+        .is_some_and(|v| v.value() == CURRENT_META_SCHEMA_VERSION);
+    if !version_ok {
+        return Ok(false);
+    }
+
+    Ok(
+        open_optional_read_table(read_txn, BLOCK_HEADER_CACHE_TABLE)?.is_some()
+            && open_optional_read_table(read_txn, BLOCK_HEADER_BY_TS_INDEX)?.is_some()
+            && open_optional_read_table(read_txn, TS_RESOLUTION_CACHE_TABLE)?.is_some()
+            && open_optional_read_table(read_txn, TS_RESOLUTION_BY_BLOCK_INDEX)?.is_some()
+            && open_optional_read_table(read_txn, LOG_WATERMARK_TABLE)?.is_some()
+            && open_optional_read_table(read_txn, LOG_WATERMARK_BY_BLOCK_INDEX)?.is_some()
+            && open_optional_read_table(read_txn, HISTORICAL_CHECKPOINT_TABLE)?.is_some()
+            && open_optional_read_table(read_txn, HISTORICAL_CHECKPOINT_BY_BLOCK_INDEX)?.is_some()
+            && open_optional_read_table(read_txn, POOL_REFRESH_META_TABLE)?.is_some()
+            && open_optional_read_table(read_txn, PENDING_CHAIN_RESET_TABLE)?.is_some()
+            && open_optional_read_table(read_txn, FACTORY_REGISTRY_PARENT_TABLE)?.is_some()
+            && open_optional_read_table(read_txn, FACTORY_REGISTRY_PARENT_BY_BLOCK_INDEX)?
+                .is_some()
+            && open_optional_read_table(read_txn, FACTORY_INDEX_CURSOR_TABLE)?.is_some()
+            && open_optional_read_table(read_txn, FACTORY_INDEX_CURSOR_BY_BLOCK_INDEX)?.is_some()
+            && open_optional_read_table(read_txn, FACTORY_WATERMARK_TABLE)?.is_some()
+            && open_optional_read_table(read_txn, FACTORY_WATERMARK_BY_BLOCK_INDEX)?.is_some()
+            && open_optional_read_table(read_txn, DISCOVERED_POOL_SEEDS_TABLE)?.is_some()
+            && open_optional_read_table(read_txn, DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX)?.is_some()
+            && open_optional_read_table(read_txn, DISCOVERED_TOKENS_TABLE)?.is_some()
+            && open_optional_read_table(read_txn, DISCOVERED_TOKENS_BY_BLOCK_INDEX)?.is_some()
+            && open_optional_read_table(read_txn, FACTORY_CREATION_EVENTS_TABLE)?.is_some()
+            && open_optional_read_table(read_txn, VERIFIED_CODEHASHES_TABLE)?.is_some()
+            && open_optional_read_table(read_txn, DISCOVERED_VENUE_META_TABLE)?.is_some(),
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "initializes all 15 primary + 9 secondary/reverse index tables and backfills legacy v1 stores atomically"
+)]
+fn init_and_backfill_meta_db(meta_db: &Database) -> Result<(), IndexerError> {
+    let mut write_txn = meta_db
+        .begin_write()
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin init txn: {e}"))))?;
+    write_txn
+        .set_durability(Durability::Immediate)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("set init durability: {e}"))))?;
+    {
+        // Delete & recreate every secondary/reverse index table so legacy/partial DBs backfill
+        // cleanly with zero stale index rows.
+        let _ = write_txn
+            .delete_table(BLOCK_HEADER_BY_TS_INDEX)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("reset blk ts idx: {e}"))))?;
+        let _ = write_txn
+            .delete_table(TS_RESOLUTION_BY_BLOCK_INDEX)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("reset ts rev idx: {e}"))))?;
+        let _ = write_txn
+            .delete_table(HISTORICAL_CHECKPOINT_BY_BLOCK_INDEX)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("reset cp rev idx: {e}"))))?;
+        let _ = write_txn
+            .delete_table(LOG_WATERMARK_BY_BLOCK_INDEX)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("reset wm rev idx: {e}"))))?;
+        let _ = write_txn
+            .delete_table(FACTORY_WATERMARK_BY_BLOCK_INDEX)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("reset fwm rev idx: {e}"))))?;
+        let _ = write_txn
+            .delete_table(FACTORY_INDEX_CURSOR_BY_BLOCK_INDEX)
+            .map_err(factory_cursor_error)?;
+        let _ = write_txn
+            .delete_table(FACTORY_REGISTRY_PARENT_BY_BLOCK_INDEX)
+            .map_err(factory_cursor_error)?;
+        let _ = write_txn
+            .delete_table(DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("reset pool rev idx: {e}"))))?;
+        let _ = write_txn
+            .delete_table(DISCOVERED_TOKENS_BY_BLOCK_INDEX)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("reset tok rev idx: {e}"))))?;
+
+        let blk_table = write_txn
+            .open_table(BLOCK_HEADER_CACHE_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init block cache: {e}"))))?;
+        let mut blk_ts_idx = write_txn
+            .open_table(BLOCK_HEADER_BY_TS_INDEX)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init block ts idx: {e}"))))?;
+
+        let ts_table = write_txn
+            .open_table(TS_RESOLUTION_CACHE_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init ts_to_block: {e}"))))?;
+        let mut ts_rev_idx = write_txn
+            .open_table(TS_RESOLUTION_BY_BLOCK_INDEX)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init ts rev idx: {e}"))))?;
+
+        let wm_table = write_txn
+            .open_table(LOG_WATERMARK_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init watermarks: {e}"))))?;
+        let mut wm_rev_idx = write_txn
+            .open_table(LOG_WATERMARK_BY_BLOCK_INDEX)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init wm rev idx: {e}"))))?;
+
+        let cp_table = write_txn
+            .open_table(HISTORICAL_CHECKPOINT_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init checkpoints: {e}"))))?;
+        let mut cp_rev_idx = write_txn
+            .open_table(HISTORICAL_CHECKPOINT_BY_BLOCK_INDEX)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init cp rev idx: {e}"))))?;
+
+        let _ = write_txn
+            .open_table(POOL_REFRESH_META_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init pool refresh meta: {e}"))))?;
+        let _ = write_txn
+            .open_table(PENDING_CHAIN_RESET_TABLE)
+            .map_err(factory_cursor_error)?;
+
+        let parent_table = write_txn
+            .open_table(FACTORY_REGISTRY_PARENT_TABLE)
+            .map_err(factory_cursor_error)?;
+        let mut parent_rev_idx = write_txn
+            .open_table(FACTORY_REGISTRY_PARENT_BY_BLOCK_INDEX)
+            .map_err(factory_cursor_error)?;
+
+        let cursor_table = write_txn
+            .open_table(FACTORY_INDEX_CURSOR_TABLE)
+            .map_err(factory_cursor_error)?;
+        let mut cursor_rev_idx = write_txn
+            .open_table(FACTORY_INDEX_CURSOR_BY_BLOCK_INDEX)
+            .map_err(factory_cursor_error)?;
+
+        let fwm_table = write_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("init factory watermarks: {e}")))
+        })?;
+        let mut fwm_rev_idx = write_txn
+            .open_table(FACTORY_WATERMARK_BY_BLOCK_INDEX)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init fwm rev idx: {e}"))))?;
+
+        let pool_table = write_txn
+            .open_table(DISCOVERED_POOL_SEEDS_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init discovered pools: {e}"))))?;
+        let mut pool_rev_idx = write_txn
+            .open_table(DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init pool rev idx: {e}"))))?;
+
+        let tok_table = write_txn
+            .open_table(DISCOVERED_TOKENS_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init discovered tokens: {e}"))))?;
+        let mut tok_rev_idx = write_txn
+            .open_table(DISCOVERED_TOKENS_BY_BLOCK_INDEX)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init tok rev idx: {e}"))))?;
+
+        let _ = write_txn
+            .open_table(FACTORY_CREATION_EVENTS_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init factory creations: {e}"))))?;
+        let _ = write_txn
+            .open_table(VERIFIED_CODEHASHES_TABLE)
+            .map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("init verified codehashes: {e}")))
+            })?;
+        let _ = write_txn
+            .open_table(DISCOVERED_VENUE_META_TABLE)
+            .map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("init discovered venue meta: {e}")))
+            })?;
+        let mut schema_table = write_txn
+            .open_table(STORE_SCHEMA_META_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("init store schema meta: {e}"))))?;
+
+        let mut scratch = AlignedVec::<16>::new();
+
+        for entry in blk_table
+            .iter()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("backfill blk iter: {e}"))))?
+        {
+            let (k, v) = entry
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("backfill blk row: {e}"))))?;
+            let (cid, blk_num) = k.value();
+            let hdr = decode_cached_header_with_buf(v.value(), &mut scratch)?;
+            let _ = blk_ts_idx
+                .insert((cid, hdr.timestamp, blk_num), ())
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("backfill blk ts idx: {e}")))
+                })?;
+        }
+
+        for entry in ts_table
+            .iter()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("backfill ts iter: {e}"))))?
+        {
+            let (k, v) = entry
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("backfill ts row: {e}"))))?;
+            let (cid, target_ts) = k.value();
+            let hdr = decode_cached_header_with_buf(v.value(), &mut scratch)?;
+            let _ = ts_rev_idx
+                .insert((cid, hdr.block_number, target_ts), ())
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("backfill ts rev idx: {e}")))
+                })?;
+        }
+
+        for entry in cp_table
+            .iter()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("backfill cp iter: {e}"))))?
+        {
+            let (k, _) = entry
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("backfill cp row: {e}"))))?;
+            let (cid, owner_bytes, blk_num) = k.value();
+            let _ = cp_rev_idx
+                .insert((cid, blk_num, owner_bytes), ())
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("backfill cp rev idx: {e}")))
+                })?;
+        }
+
+        for entry in wm_table
+            .iter()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("backfill wm iter: {e}"))))?
+        {
+            let (k, v) = entry
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("backfill wm row: {e}"))))?;
+            let (cid, owner_bytes, topic_bytes) = k.value();
+            let _ = wm_rev_idx
+                .insert((cid, v.value(), owner_bytes, topic_bytes), ())
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("backfill wm rev idx: {e}")))
+                })?;
+        }
+
+        for entry in fwm_table
+            .iter()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("backfill fwm iter: {e}"))))?
+        {
+            let (k, v) = entry
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("backfill fwm row: {e}"))))?;
+            let (cid, factory_bytes) = k.value();
+            let _ = fwm_rev_idx
+                .insert((cid, v.value(), factory_bytes), ())
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("backfill fwm rev idx: {e}")))
+                })?;
+        }
+
+        for entry in cursor_table.iter().map_err(factory_cursor_error)? {
+            let (k, _) = entry.map_err(factory_cursor_error)?;
+            let (cid, factory_bytes, blk_num) = k.value();
+            let _ = cursor_rev_idx
+                .insert((cid, blk_num, factory_bytes), ())
+                .map_err(factory_cursor_error)?;
+        }
+
+        for entry in parent_table.iter().map_err(factory_cursor_error)? {
+            let (k, _) = entry.map_err(factory_cursor_error)?;
+            let (cid, child_bytes, blk_num) = k.value();
+            let _ = parent_rev_idx
+                .insert((cid, blk_num, child_bytes), ())
+                .map_err(factory_cursor_error)?;
+        }
+
+        for entry in pool_table
+            .iter()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("backfill pool iter: {e}"))))?
+        {
+            let (k, v) = entry
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("backfill pool row: {e}"))))?;
+            let (cid, seed_hash) = k.value();
+            let rec = decode_discovered_pool_with_buf(v.value(), &mut scratch)?;
+            let _ = pool_rev_idx
+                .insert((cid, rec.discovered_block, seed_hash), ())
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("backfill pool rev idx: {e}")))
+                })?;
+        }
+
+        for entry in tok_table
+            .iter()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("backfill tok iter: {e}"))))?
+        {
+            let (k, v) = entry
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("backfill tok row: {e}"))))?;
+            let (cid, token_bytes) = k.value();
+            let rec = decode_discovered_token_with_buf(v.value(), &mut scratch)?;
+            let _ = tok_rev_idx
+                .insert((cid, rec.discovered_block, token_bytes), ())
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("backfill tok rev idx: {e}")))
+                })?;
+        }
+
+        // Preserve any pre-existing `snapshot_format_version` so legacy snapshot migrations still
+        // run identically inside `recover_published_snapshots`.
+        let _ = schema_table
+            .insert(SCHEMA_KEY_META_SCHEMA_VERSION, CURRENT_META_SCHEMA_VERSION)
+            .map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!("write meta schema version: {e}")))
+            })?;
+    }
+    write_txn
+        .commit()
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit init txn: {e}"))))?;
+    Ok(())
+}
+
+fn upsert_cached_block_header(
+    blk_table: &mut redb::Table<'_, (u64, u64), &'static [u8]>,
+    ts_idx: &mut redb::Table<'_, (u64, u64, u64), ()>,
+    header: &SnapshotHeader,
+) -> Result<(), IndexerError> {
+    let cid = header.chain.chain_id().0;
+    let record = CachedHeaderRecord::from_snapshot_header(header);
+    let encoded = rkyv::to_bytes::<RkyvError>(&record)
+        .map_err(|e| IndexerError::Archive(Cow::Owned(format!("encode header cache: {e}"))))?;
+    upsert_cached_block_header_encoded(
+        blk_table,
+        ts_idx,
+        cid,
+        header.block_number,
+        header.timestamp,
+        encoded.as_slice(),
+    )
+}
+
+fn upsert_cached_block_header_encoded(
+    blk_table: &mut redb::Table<'_, (u64, u64), &'static [u8]>,
+    ts_idx: &mut redb::Table<'_, (u64, u64, u64), ()>,
+    cid: u64,
+    block_number: u64,
+    timestamp: u64,
+    encoded: &[u8],
+) -> Result<(), IndexerError> {
+    if let Some(prev) = blk_table
+        .insert((cid, block_number), encoded)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert header cache: {e}"))))?
+    {
+        let prev_rec = decode_cached_header(prev.value())?;
+        if prev_rec.timestamp != timestamp {
+            let _ = ts_idx
+                .remove((cid, prev_rec.timestamp, block_number))
+                .map_err(|e| {
+                    IndexerError::Store(Cow::Owned(format!("remove old header ts idx: {e}")))
+                })?;
+        }
+    }
+    let _ = ts_idx
+        .insert((cid, timestamp, block_number), ())
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert header ts idx: {e}"))))?;
+    Ok(())
+}
+
+fn resolve_bracket_from_candidates(
+    blk_table: &redb::ReadOnlyTable<(u64, u64), &'static [u8]>,
+    cid: u64,
+    target_unix_secs: u64,
+    low_block: u64,
+    high_block: u64,
+    lower_cand: Option<u64>,
+    upper_cand: Option<u64>,
+) -> Result<CachedTimestampBracket, IndexerError> {
+    if let (Some(l_blk), Some(u_blk)) = (lower_cand, upper_cand)
+        && l_blk > u_blk
+    {
+        return scan_timestamp_bracket_fallback(
+            blk_table,
+            cid,
+            target_unix_secs,
+            low_block,
+            high_block,
+        );
+    }
+
+    let mut bracket = CachedTimestampBracket::default();
+    if let Some(cand_blk) = lower_cand {
+        if cand_blk >= low_block && cand_blk <= high_block {
+            bracket.lower = load_cached_header_at(blk_table, cid, cand_blk)?;
+        } else if cand_blk > high_block {
+            let last_in_range = blk_table
+                .range((cid, low_block)..=(cid, high_block))
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("range blk table hi: {e}"))))?
+                .next_back()
+                .transpose()
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter blk table hi: {e}"))))?;
+            let Some((_, v)) = last_in_range else {
+                return Ok(CachedTimestampBracket::default());
+            };
+            let hdr = decode_cached_header(v.value())?.to_snapshot_header()?;
+            if hdr.timestamp <= target_unix_secs {
+                bracket.lower = Some(hdr);
+            } else {
+                return scan_timestamp_bracket_fallback(
+                    blk_table,
+                    cid,
+                    target_unix_secs,
+                    low_block,
+                    high_block,
+                );
+            }
+        }
+    }
+
+    if let Some(cand_blk) = upper_cand {
+        if cand_blk >= low_block && cand_blk <= high_block {
+            bracket.upper = load_cached_header_at(blk_table, cid, cand_blk)?;
+        } else if cand_blk < low_block {
+            let first_in_range = blk_table
+                .range((cid, low_block)..=(cid, high_block))
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("range blk table lo: {e}"))))?
+                .next()
+                .transpose()
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter blk table lo: {e}"))))?;
+            let Some((_, v)) = first_in_range else {
+                return Ok(CachedTimestampBracket::default());
+            };
+            let hdr = decode_cached_header(v.value())?.to_snapshot_header()?;
+            if hdr.timestamp > target_unix_secs {
+                bracket.lower = None;
+                bracket.upper = Some(hdr);
+            } else {
+                return scan_timestamp_bracket_fallback(
+                    blk_table,
+                    cid,
+                    target_unix_secs,
+                    low_block,
+                    high_block,
+                );
+            }
+        }
+    }
+
+    Ok(bracket)
+}
+
+fn load_cached_header_at(
+    blk_table: &redb::ReadOnlyTable<(u64, u64), &'static [u8]>,
+    cid: u64,
+    block_number: u64,
+) -> Result<Option<SnapshotHeader>, IndexerError> {
+    let Some(guard) = blk_table
+        .get((cid, block_number))
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("get blk table: {e}"))))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(
+        decode_cached_header(guard.value())?.to_snapshot_header()?,
+    ))
+}
+
+fn scan_timestamp_bracket_fallback(
+    blk_table: &redb::ReadOnlyTable<(u64, u64), &'static [u8]>,
+    cid: u64,
+    target_unix_secs: u64,
+    low_block: u64,
+    high_block: u64,
+) -> Result<CachedTimestampBracket, IndexerError> {
+    let mut bracket = CachedTimestampBracket::default();
+    for entry in blk_table
+        .range((cid, low_block)..=(cid, high_block))
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("range blk table: {e}"))))?
+    {
+        let (_k, v) =
+            entry.map_err(|e| IndexerError::Store(Cow::Owned(format!("iter blk table: {e}"))))?;
+        let hdr = decode_cached_header(v.value())?.to_snapshot_header()?;
+        if hdr.timestamp <= target_unix_secs {
+            bracket.lower = Some(hdr);
+        } else {
+            bracket.upper = Some(hdr);
+            break;
+        }
+    }
+    Ok(bracket)
+}
+
 fn clear_factory_registry_parents(
     write: &redb::WriteTransaction,
     chain_id: u64,
@@ -4202,17 +5164,12 @@ fn clear_factory_registry_parents(
     let mut table = write
         .open_table(FACTORY_REGISTRY_PARENT_TABLE)
         .map_err(factory_cursor_error)?;
-    let keys = table
-        .range((chain_id, [0; 20], 0)..=(chain_id, [0xff; 20], u64::MAX))
-        .map_err(factory_cursor_error)?
-        .map(|item| {
-            item.map(|(key, _)| key.value())
-                .map_err(factory_cursor_error)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    for key in keys {
-        table.remove(key).map_err(factory_cursor_error)?;
-    }
+    table
+        .retain_in(
+            (chain_id, [0; 20], 0)..=(chain_id, [0xff; 20], u64::MAX),
+            |_, _| false,
+        )
+        .map_err(factory_cursor_error)?;
     Ok(())
 }
 
@@ -4347,25 +5304,13 @@ fn clear_meta_range_table<K>(
 ) -> Result<(), IndexerError>
 where
     for<'a> K: redb::Key + 'static + std::borrow::Borrow<K::SelfType<'a>>,
-    for<'a> K::SelfType<'a>: Into<K>,
 {
     let mut table = write_txn
         .open_table(table_def)
         .map_err(|e| IndexerError::Store(Cow::Owned(format!("open reset table: {e}"))))?;
-    let mut keys: Vec<K> = Vec::new();
-    for entry in table
-        .range(range)
-        .map_err(|e| IndexerError::Store(Cow::Owned(format!("range reset table: {e}"))))?
-    {
-        let (k, _) =
-            entry.map_err(|e| IndexerError::Store(Cow::Owned(format!("iter reset table: {e}"))))?;
-        keys.push(k.value().into());
-    }
-    for k in keys {
-        let _ = table
-            .remove(k)
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("remove reset table: {e}"))))?;
-    }
+    table
+        .retain_in(range, |_, _| false)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("retain reset table: {e}"))))?;
     Ok(())
 }
 
@@ -4376,30 +5321,55 @@ fn clear_meta_range_u64_table<K>(
 ) -> Result<(), IndexerError>
 where
     for<'a> K: redb::Key + 'static + std::borrow::Borrow<K::SelfType<'a>>,
-    for<'a> K::SelfType<'a>: Into<K>,
 {
     let mut table = write_txn
         .open_table(table_def)
         .map_err(|e| IndexerError::Store(Cow::Owned(format!("open reset u64 table: {e}"))))?;
-    let mut keys: Vec<K> = Vec::new();
-    for entry in table
-        .range(range)
-        .map_err(|e| IndexerError::Store(Cow::Owned(format!("range reset u64 table: {e}"))))?
-    {
-        let (k, _) = entry
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter reset u64 table: {e}"))))?;
-        keys.push(k.value().into());
-    }
-    for k in keys {
-        let _ = table
-            .remove(k)
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("remove reset u64 table: {e}"))))?;
-    }
+    table
+        .retain_in(range, |_, _| false)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("retain reset u64 table: {e}"))))?;
+    Ok(())
+}
+
+fn clear_meta_range_unit_table<K>(
+    write_txn: &redb::WriteTransaction,
+    table_def: TableDefinition<'static, K, ()>,
+    range: std::ops::RangeInclusive<K>,
+) -> Result<(), IndexerError>
+where
+    for<'a> K: redb::Key + 'static + std::borrow::Borrow<K::SelfType<'a>>,
+{
+    let mut table = write_txn
+        .open_table(table_def)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("open reset idx table: {e}"))))?;
+    table
+        .retain_in(range, |_, ()| false)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("retain reset idx table: {e}"))))?;
     Ok(())
 }
 
 fn decode_cached_header(raw: &[u8]) -> Result<CachedHeaderRecord, IndexerError> {
+    const STACK_ALIGNED_CAPACITY: usize = 256;
+    if raw.len() <= STACK_ALIGNED_CAPACITY {
+        let mut aligned = Align([0u8; STACK_ALIGNED_CAPACITY]);
+        if let Some(dst) = aligned.0.get_mut(..raw.len()) {
+            dst.copy_from_slice(raw);
+            return rkyv::from_bytes::<CachedHeaderRecord, RkyvError>(dst).map_err(|e| {
+                IndexerError::Archive(Cow::Owned(format!("decode cached header: {e}")))
+            });
+        }
+    }
     let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
+    aligned.extend_from_slice(raw);
+    rkyv::from_bytes::<CachedHeaderRecord, RkyvError>(aligned.as_slice())
+        .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode cached header: {e}"))))
+}
+
+fn decode_cached_header_with_buf(
+    raw: &[u8],
+    aligned: &mut AlignedVec<16>,
+) -> Result<CachedHeaderRecord, IndexerError> {
+    aligned.clear();
     aligned.extend_from_slice(raw);
     rkyv::from_bytes::<CachedHeaderRecord, RkyvError>(aligned.as_slice())
         .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode cached header: {e}"))))
@@ -4460,6 +5430,14 @@ fn decode_refresh_meta(raw: &[u8]) -> Result<PoolRefreshMetaRecord, IndexerError
 
 fn decode_discovered_pool(raw: &[u8]) -> Result<PersistedDiscoveredPool, IndexerError> {
     let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
+    decode_discovered_pool_with_buf(raw, &mut aligned)
+}
+
+fn decode_discovered_pool_with_buf(
+    raw: &[u8],
+    aligned: &mut AlignedVec<16>,
+) -> Result<PersistedDiscoveredPool, IndexerError> {
+    aligned.clear();
     aligned.extend_from_slice(raw);
     rkyv::from_bytes::<PersistedDiscoveredPool, RkyvError>(aligned.as_slice())
         .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode discovered pool: {e}"))))
@@ -4467,6 +5445,14 @@ fn decode_discovered_pool(raw: &[u8]) -> Result<PersistedDiscoveredPool, Indexer
 
 fn decode_discovered_token(raw: &[u8]) -> Result<PersistedDiscoveredToken, IndexerError> {
     let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
+    decode_discovered_token_with_buf(raw, &mut aligned)
+}
+
+fn decode_discovered_token_with_buf(
+    raw: &[u8],
+    aligned: &mut AlignedVec<16>,
+) -> Result<PersistedDiscoveredToken, IndexerError> {
+    aligned.clear();
     aligned.extend_from_slice(raw);
     rkyv::from_bytes::<PersistedDiscoveredToken, RkyvError>(aligned.as_slice())
         .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode discovered token: {e}"))))
@@ -5119,6 +6105,479 @@ mod cursor_tests {
                 .unwrap()
                 .block_hash,
             hash3
+        );
+        // Verify secondary timestamp index & reverse factory watermark index stay in sync.
+        let bracket = reopened
+            .cached_timestamp_bracket(chain, 1_750_000_205, 100, 110)
+            .unwrap();
+        assert_eq!(bracket.lower.unwrap().block_number, 102);
+        assert_eq!(bracket.upper.unwrap().block_number, 103);
+        reopened
+            .invalidate_history_caches_from_block(chain, 103)
+            .unwrap();
+        assert_eq!(
+            reopened.get_factory_watermark(chain, factory).unwrap(),
+            Some(102)
+        );
+        assert!(
+            reopened
+                .get_cached_block_header(chain, 103)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reopened
+                .get_cached_block_header(chain, 102)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn secondary_ts_index_brackets_subranges_duplicates_overwrites_and_fallback() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let hdr = |chain: Chain, block_number: u64, timestamp: u64| SnapshotHeader {
+            chain,
+            block_number,
+            block_hash: B256::repeat_byte(u8::try_from(block_number % 250).unwrap_or(1)),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp,
+            base_fee_per_gas: 1_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+
+        // Monotonic with consecutive duplicate L2-style timestamps on Base + separate chain noise.
+        store
+            .cache_block_headers_batch(&[
+                hdr(Chain::Base, 10, 100),
+                hdr(Chain::Base, 11, 100),
+                hdr(Chain::Base, 12, 100),
+                hdr(Chain::Base, 13, 200),
+                hdr(Chain::Base, 14, 200),
+                hdr(Chain::Base, 15, 300),
+                hdr(Chain::ArbitrumOne, 10, 150),
+                hdr(Chain::ArbitrumOne, 11, 250),
+            ])
+            .unwrap();
+
+        // Empty inverted range
+        let empty = store
+            .cached_timestamp_bracket(Chain::Base, 150, 20, 10)
+            .unwrap();
+        assert!(empty.lower.is_none() && empty.upper.is_none());
+
+        // Exact duplicate timestamp hit returns highest matching block as lower, next higher ts as upper.
+        let b1 = store
+            .cached_timestamp_bracket(Chain::Base, 100, 10, 15)
+            .unwrap();
+        assert_eq!(b1.lower.unwrap().block_number, 12);
+        assert_eq!(b1.upper.unwrap().block_number, 13);
+
+        // Subrange clamping when global lower (12) > high_block (11).
+        let b2 = store
+            .cached_timestamp_bracket(Chain::Base, 100, 10, 11)
+            .unwrap();
+        assert_eq!(b2.lower.unwrap().block_number, 11);
+        assert!(b2.upper.is_none());
+
+        // Subrange clamping when global upper (13) < low_block (14).
+        let b3 = store
+            .cached_timestamp_bracket(Chain::Base, 150, 14, 15)
+            .unwrap();
+        assert!(b3.lower.is_none());
+        assert_eq!(b3.upper.unwrap().block_number, 14);
+
+        // Target at u64::MAX must never overflow.
+        let b_max = store
+            .cached_timestamp_bracket(Chain::Base, u64::MAX, 10, 15)
+            .unwrap();
+        assert_eq!(b_max.lower.unwrap().block_number, 15);
+        assert!(b_max.upper.is_none());
+
+        // Multi-chain isolation.
+        let b_arb = store
+            .cached_timestamp_bracket(Chain::ArbitrumOne, 180, 1, 100)
+            .unwrap();
+        assert_eq!(b_arb.lower.unwrap().block_number, 10);
+        assert_eq!(b_arb.upper.unwrap().block_number, 11);
+
+        // Overwrite block 12's timestamp from 100 -> 150; old (Base, 100, 12) index entry must vanish.
+        store
+            .cache_block_header(&hdr(Chain::Base, 12, 150))
+            .unwrap();
+        let b_over = store
+            .cached_timestamp_bracket(Chain::Base, 120, 10, 15)
+            .unwrap();
+        assert_eq!(b_over.lower.unwrap().block_number, 11);
+        assert_eq!(b_over.upper.unwrap().block_number, 12);
+
+        // Synthetic non-monotonic timestamp on Optimism falls back cleanly to exact linear scan.
+        store
+            .cache_block_headers_batch(&[
+                hdr(Chain::Optimism, 1, 100),
+                hdr(Chain::Optimism, 2, 300),
+                hdr(Chain::Optimism, 3, 200),
+            ])
+            .unwrap();
+        let b_nonmono = store
+            .cached_timestamp_bracket(Chain::Optimism, 250, 1, 3)
+            .unwrap();
+        assert_eq!(b_nonmono.lower.unwrap().block_number, 1);
+        assert_eq!(b_nonmono.upper.unwrap().block_number, 2);
+    }
+
+    #[test]
+    fn ephemeral_batch_writes_flush_and_reopen_persist_cleanly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let chain = Chain::Base;
+        let owner = Address::repeat_byte(0x44);
+        let f1 = Address::repeat_byte(0x55);
+        let f2 = Address::repeat_byte(0x66);
+
+        let headers: Vec<SnapshotHeader> = (1u64..=20)
+            .map(|b| SnapshotHeader {
+                chain,
+                block_number: b,
+                block_hash: B256::repeat_byte(u8::try_from(b).unwrap_or(1)),
+                parent_hash: B256::ZERO,
+                state_root: B256::ZERO,
+                timestamp: 1_700_000_000 + b * 12,
+                base_fee_per_gas: 100,
+                excess_blob_gas: None,
+                prevrandao: None,
+            })
+            .collect();
+
+        {
+            let store = IndexerStore::open(dir.path()).unwrap();
+            store.cache_block_headers_batch(&headers).unwrap();
+            let payload = [0xEEu8; 32];
+            let cps: Vec<(Address, u64, &[u8])> = (1u64..=10)
+                .map(|b| (owner, b, payload.as_slice()))
+                .collect();
+            store
+                .put_raw_historical_checkpoints_batch(chain, &cps)
+                .unwrap();
+
+            // Immediate read-your-own-writes visibility before explicit flush.
+            assert_eq!(
+                store
+                    .get_cached_block_header(chain, 10)
+                    .unwrap()
+                    .unwrap()
+                    .block_number,
+                10
+            );
+            assert_eq!(
+                store
+                    .get_raw_historical_checkpoint(chain, owner, 5)
+                    .unwrap()
+                    .as_deref(),
+                Some(payload.as_slice())
+            );
+
+            // Explicit flush + redundant no-op flush.
+            store.flush_history_cache().unwrap();
+            store.flush_history_cache().unwrap();
+
+            // Additional non-durable write promoted automatically on clean Drop.
+            let extra = SnapshotHeader {
+                chain,
+                block_number: 21,
+                block_hash: B256::repeat_byte(21),
+                parent_hash: B256::ZERO,
+                state_root: B256::ZERO,
+                timestamp: 1_700_000_000 + 21 * 12,
+                base_fee_per_gas: 100,
+                excess_blob_gas: None,
+                prevrandao: None,
+            };
+            store.cache_block_header(&extra).unwrap();
+
+            // Canonical batched factory watermarks + index cursors in one atomic Immediate txn.
+            store
+                .advance_factory_watermarks_and_cursors_batch(
+                    chain,
+                    21,
+                    &[(f1, 20), (f2, 21)],
+                    &[(f1, 100), (f2, 200)],
+                )
+                .unwrap();
+        }
+
+        let reopened = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened
+                .get_cached_block_header(chain, 21)
+                .unwrap()
+                .unwrap()
+                .block_number,
+            21
+        );
+        assert_eq!(
+            reopened
+                .cached_timestamp_bracket(chain, 1_700_000_000 + 15 * 12 + 3, 1, 21)
+                .unwrap()
+                .lower
+                .unwrap()
+                .block_number,
+            15
+        );
+        assert_eq!(reopened.get_factory_watermark(chain, f1).unwrap(), Some(20));
+        assert_eq!(reopened.get_factory_watermark(chain, f2).unwrap(), Some(21));
+        assert_eq!(
+            reopened.get_factory_index_cursor(chain, f1).unwrap(),
+            Some((21, 100))
+        );
+        assert_eq!(
+            reopened.get_factory_index_cursor(chain, f2).unwrap(),
+            Some((21, 200))
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies legacy v1 DB migration/backfill across all 9 index tables and full reorg invalidation"
+    )]
+    fn legacy_v1_db_without_secondary_indexes_backfills_and_invalidates_cleanly() {
+        use redb::{ReadableDatabase as _, ReadableTableMetadata as _};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let chain = Chain::Base;
+        let owner = Address::repeat_byte(0x71);
+        let f1 = Address::repeat_byte(0x72);
+        let f2 = Address::repeat_byte(0x73);
+        let parent = Address::repeat_byte(0x74);
+        let topic = B256::repeat_byte(0x75);
+
+        let mk_hdr = |b: u64| SnapshotHeader {
+            chain,
+            block_number: b,
+            block_hash: B256::repeat_byte(u8::try_from(b % 250).unwrap_or(1)),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_700_000_000 + b * 12,
+            base_fee_per_gas: 100,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+
+        // 1. Seed a populated store across all 10 tables.
+        {
+            let store = IndexerStore::open(dir.path()).unwrap();
+            for b in 1u64..=30 {
+                let h = mk_hdr(b);
+                store.cache_block_header(&h).unwrap();
+                store
+                    .cache_ts_resolution(chain, h.timestamp + 5, &h)
+                    .unwrap();
+                store
+                    .put_raw_historical_checkpoint(chain, owner, b, &[u8::try_from(b).unwrap_or(0)])
+                    .unwrap();
+            }
+            store.set_log_watermark(chain, owner, topic, 30).unwrap();
+            store
+                .set_factory_watermarks_batch(chain, &[(f1, 20), (f2, 30)])
+                .unwrap();
+            store.set_factory_index_cursor(chain, f1, 20, 5).unwrap();
+            store.set_factory_index_cursor(chain, f2, 30, 9).unwrap();
+            store
+                .record_factory_registry_parents(&mk_hdr(20), [(f1, parent)])
+                .unwrap();
+            store
+                .record_factory_registry_parents(&mk_hdr(30), [(f2, parent)])
+                .unwrap();
+
+            let pools: Vec<super::PersistedDiscoveredPool> = [15u64, 25, 30]
+                .into_iter()
+                .map(|b| super::PersistedDiscoveredPool {
+                    discovered_block: b,
+                    factory_address: super::AddressBytes::from(f1),
+                    fee_cap_ppm: 3_000,
+                    seed: super::ArchivedPoolSeedPayload::UniV2 {
+                        address: super::AddressBytes::from(Address::repeat_byte(
+                            u8::try_from(b).unwrap_or(1),
+                        )),
+                        token0: super::AddressBytes::from(Address::repeat_byte(0x01)),
+                        token1: super::AddressBytes::from(Address::repeat_byte(0x02)),
+                        fee_bps: 30,
+                        gas_overhead: 90_000,
+                        expected_codehash: None,
+                    },
+                })
+                .collect();
+            store.upsert_discovered_pools(chain, &pools).unwrap();
+
+            let toks: Vec<super::PersistedDiscoveredToken> = [15u64, 25, 30]
+                .into_iter()
+                .map(|b| super::PersistedDiscoveredToken {
+                    discovered_block: b,
+                    address: super::AddressBytes::from(Address::repeat_byte(
+                        u8::try_from(100 + b).unwrap_or(1),
+                    )),
+                    decimals: 18,
+                    flags: super::TokenFlags::NONE,
+                    custody_kind: super::CustodyKind::FungibleErc20,
+                    base_price_hint_e18: 1_000_000_000_000_000_000,
+                    hub_class_tag: 0,
+                })
+                .collect();
+            store.upsert_discovered_tokens(chain, &toks).unwrap();
+        }
+
+        // 2. Strip all 9 v2 index tables AND `meta_schema_version` to simulate a genuine legacy v1 DB.
+        {
+            let db = redb::Database::open(dir.path().join("history_cache.redb")).unwrap();
+            let wtxn = db.begin_write().unwrap();
+            let _ = wtxn.delete_table(super::BLOCK_HEADER_BY_TS_INDEX).unwrap();
+            let _ = wtxn
+                .delete_table(super::TS_RESOLUTION_BY_BLOCK_INDEX)
+                .unwrap();
+            let _ = wtxn
+                .delete_table(super::HISTORICAL_CHECKPOINT_BY_BLOCK_INDEX)
+                .unwrap();
+            let _ = wtxn
+                .delete_table(super::LOG_WATERMARK_BY_BLOCK_INDEX)
+                .unwrap();
+            let _ = wtxn
+                .delete_table(super::FACTORY_WATERMARK_BY_BLOCK_INDEX)
+                .unwrap();
+            let _ = wtxn
+                .delete_table(super::FACTORY_INDEX_CURSOR_BY_BLOCK_INDEX)
+                .unwrap();
+            let _ = wtxn
+                .delete_table(super::FACTORY_REGISTRY_PARENT_BY_BLOCK_INDEX)
+                .unwrap();
+            let _ = wtxn
+                .delete_table(super::DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX)
+                .unwrap();
+            let _ = wtxn
+                .delete_table(super::DISCOVERED_TOKENS_BY_BLOCK_INDEX)
+                .unwrap();
+            {
+                let mut schema = wtxn.open_table(super::STORE_SCHEMA_META_TABLE).unwrap();
+                let _ = schema
+                    .remove(super::SCHEMA_KEY_META_SCHEMA_VERSION)
+                    .unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+
+        // 3. Open with current IndexerStore -> triggers one-time atomic backfill of all 9 indexes.
+        let store = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.persisted_snapshot_format_version().unwrap(),
+            Some(hpm_pool_state::PoolSnapshot::FORMAT_VERSION)
+        );
+        let bracket = store
+            .cached_timestamp_bracket(chain, 1_700_000_000 + 20 * 12 + 4, 1, 30)
+            .unwrap();
+        assert_eq!(bracket.lower.unwrap().block_number, 20);
+        assert_eq!(bracket.upper.unwrap().block_number, 21);
+
+        // 4. Reorg at block 25: verify zero stale rows remain across ALL 10 tables.
+        store
+            .invalidate_history_caches_from_block(chain, 25)
+            .unwrap();
+        assert!(store.get_cached_block_header(chain, 25).unwrap().is_none());
+        assert!(store.get_cached_block_header(chain, 24).unwrap().is_some());
+        // ts_to_block cutoff is from_block - 1 = 24!
+        assert!(
+            store
+                .get_cached_ts_resolution(chain, 1_700_000_000 + 24 * 12 + 5)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_cached_ts_resolution(chain, 1_700_000_000 + 23 * 12 + 5)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_raw_historical_checkpoint(chain, owner, 25)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_raw_historical_checkpoint(chain, owner, 24)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(store.get_log_watermark(chain, owner, topic).unwrap(), None);
+        assert_eq!(store.get_factory_watermark(chain, f1).unwrap(), Some(20));
+        assert_eq!(store.get_factory_watermark(chain, f2).unwrap(), Some(24));
+        assert_eq!(
+            store.get_factory_index_cursor(chain, f1).unwrap(),
+            Some((20, 5))
+        );
+        assert_eq!(store.get_factory_index_cursor(chain, f2).unwrap(), None);
+        assert_eq!(
+            store.get_factory_registry_parent(chain, f1).unwrap(),
+            Some(parent)
+        );
+        assert_eq!(store.get_factory_registry_parent(chain, f2).unwrap(), None);
+        assert_eq!(store.load_discovered_pools(chain).unwrap().len(), 1);
+        assert_eq!(store.load_discovered_tokens(chain).unwrap().len(), 1);
+
+        // 5. Reorg from block 0 removes remaining factory watermarks cleanly (checked_sub(1) == None).
+        store
+            .invalidate_history_caches_from_block(chain, 0)
+            .unwrap();
+        assert_eq!(store.get_factory_watermark(chain, f1).unwrap(), None);
+        assert_eq!(store.get_factory_watermark(chain, f2).unwrap(), None);
+        assert_eq!(store.load_discovered_pools(chain).unwrap().len(), 0);
+        assert_eq!(store.load_discovered_tokens(chain).unwrap().len(), 0);
+
+        // Verify all 9 secondary/reverse index tables are completely empty after full wipe.
+        let rtxn = store.meta_db.begin_read().unwrap();
+        assert_eq!(
+            rtxn.open_table(super::BLOCK_HEADER_BY_TS_INDEX)
+                .unwrap()
+                .len()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            rtxn.open_table(super::TS_RESOLUTION_BY_BLOCK_INDEX)
+                .unwrap()
+                .len()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            rtxn.open_table(super::HISTORICAL_CHECKPOINT_BY_BLOCK_INDEX)
+                .unwrap()
+                .len()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            rtxn.open_table(super::FACTORY_WATERMARK_BY_BLOCK_INDEX)
+                .unwrap()
+                .len()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            rtxn.open_table(super::DISCOVERED_POOL_SEEDS_BY_BLOCK_INDEX)
+                .unwrap()
+                .len()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            rtxn.open_table(super::DISCOVERED_TOKENS_BY_BLOCK_INDEX)
+                .unwrap()
+                .len()
+                .unwrap(),
+            0
         );
     }
 }

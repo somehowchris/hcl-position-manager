@@ -59,35 +59,55 @@ pub fn run(
     global_format: OutputFormat,
     style: TerminalStyle,
 ) -> Result<(), CliError> {
-    std::fs::create_dir_all(data_dir).map_err(|e| CliError::io("create data dir", e))?;
-    let journal_path = data_dir.join("journal.redb");
-    let saga_path = data_dir.join("sagas.redb");
+    let queried_saga_id =
+        if let Some(ref raw_id) = args.saga {
+            Some(B256::from_str(raw_id.trim()).map_err(|_| {
+                CliError::usage(format!("invalid --saga 32-byte hex ID '{raw_id}'"))
+            })?)
+        } else {
+            None
+        };
 
-    let journal = ExecutionJournal::open(&journal_path)?;
-    let saga_store = CrossChainSagaStore::open(&saga_path)?;
-    saga_store.verify_store_invariants()?;
-
-    let queried_saga = if let Some(ref raw_id) = args.saga {
-        let id = B256::from_str(raw_id.trim())
-            .map_err(|_| CliError::usage(format!("invalid --saga 32-byte hex ID '{raw_id}'")))?;
-        saga_store.load_saga(id)?
+    let queried_exec_id = if let Some(ref raw_exec) = args.execution_id {
+        Some(ExecutionId(B256::from_str(raw_exec.trim()).map_err(
+            |_| {
+                CliError::usage(format!(
+                    "invalid --execution-id 32-byte hex ID '{raw_exec}'"
+                ))
+            },
+        )?))
     } else {
         None
     };
 
-    let queried_execution_entries = if let Some(ref raw_exec) = args.execution_id {
-        let id = B256::from_str(raw_exec.trim()).map_err(|_| {
-            CliError::usage(format!(
-                "invalid --execution-id 32-byte hex ID '{raw_exec}'"
-            ))
-        })?;
-        journal.load_entries_for_execution(ExecutionId(id))?
+    std::fs::create_dir_all(data_dir).map_err(|e| CliError::io("create data dir", e))?;
+    let journal_path = data_dir.join("journal.redb");
+    let saga_path = data_dir.join("sagas.redb");
+
+    let (queried_saga, active_sagas) = if saga_path.is_file() {
+        let saga_store = CrossChainSagaStore::open(&saga_path)?;
+        saga_store.verify_store_invariants()?;
+        let queried = match queried_saga_id {
+            Some(id) => saga_store.load_saga(id)?,
+            None => None,
+        };
+        let active = saga_store.list_active_sagas()?;
+        (queried, active)
     } else {
-        Vec::new()
+        (None, Vec::new())
     };
 
-    let active_sagas = saga_store.list_active_sagas()?;
-    let pending_journal_entries = journal.list_pending_entries()?;
+    let (queried_execution_entries, pending_journal_entries) = if journal_path.is_file() {
+        let journal = ExecutionJournal::open(&journal_path)?;
+        let queried = match queried_exec_id {
+            Some(id) => journal.load_entries_for_execution(id)?,
+            None => Vec::new(),
+        };
+        let pending = journal.list_pending_entries()?;
+        (queried, pending)
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let report = StatusReport {
         schema_version: hpm_domain::SCHEMA_VERSION,
@@ -186,4 +206,47 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StatusArgs, run};
+    use crate::error::CliError;
+    use crate::output::{CliTheme, ColorMode, OutputFormat, TerminalStyle};
+
+    #[test]
+    fn status_on_empty_dir_does_not_create_redb_files_and_validates_hex_args() -> Result<(), String>
+    {
+        let dir = tempfile::TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+        let data_dir = dir.path().join("empty-status");
+        let style = TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark);
+
+        let args = StatusArgs {
+            saga: None,
+            execution_id: None,
+            json: true,
+        };
+        run(&args, &data_dir, OutputFormat::Json, style)
+            .map_err(|e| format!("empty status run failed: {e}"))?;
+        if data_dir.join("journal.redb").exists() || data_dir.join("sagas.redb").exists() {
+            return Err(String::from(
+                "read-only `hpm status` must not create journal.redb or sagas.redb on empty dir",
+            ));
+        }
+
+        let bad_saga = StatusArgs {
+            saga: Some(String::from("not-a-b256")),
+            execution_id: None,
+            json: true,
+        };
+        if !matches!(
+            run(&bad_saga, &data_dir, OutputFormat::Json, style),
+            Err(CliError::Usage { .. })
+        ) {
+            return Err(String::from(
+                "invalid --saga hex must still fail with CliError::Usage on empty dir",
+            ));
+        }
+        Ok(())
+    }
 }

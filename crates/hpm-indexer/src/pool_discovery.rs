@@ -1869,9 +1869,10 @@ pub async fn discover_chain_pools(
             st.upsert_discovered_venue_meta(chain, &venue_meta)?;
         }
         let mut event_watermarks = BTreeMap::new();
+        let mut cursor_batch: Vec<(Address, u64)> = Vec::new();
         for (factory, watermark, index_next) in watermarks_to_save {
             if let Some(next) = index_next {
-                st.set_factory_index_cursor(chain, factory, header.block_number, next)?;
+                cursor_batch.push((factory, next));
             }
             event_watermarks
                 .entry(factory)
@@ -1884,7 +1885,12 @@ pub async fn discover_chain_pools(
             .into_iter()
             .filter_map(|(factory, block)| block.map(|blk| (factory, blk)))
             .collect();
-        st.advance_factory_watermarks_batch(chain, &watermark_batch)?;
+        st.advance_factory_watermarks_and_cursors_batch(
+            chain,
+            header.block_number,
+            &watermark_batch,
+            &cursor_batch,
+        )?;
     }
 
     // 6. Materialize deduplicated `PoolSeed`s + per-pool fail-closed `fee_caps` + `venue_meta`.

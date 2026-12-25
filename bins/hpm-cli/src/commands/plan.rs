@@ -265,7 +265,14 @@ pub async fn run(
         SafeErc20ReturnPolicy::RecordManifestForPostVerification;
 
     let indexer_dir = data_dir.join("indexer");
-    let maybe_store = IndexerStore::open(&indexer_dir).ok().map(Arc::new);
+    let maybe_store = if indexer_dir.join("index.redb").is_file()
+        || indexer_dir.join("history_cache.redb").is_file()
+        || indexer_dir.join("snapshots").is_dir()
+    {
+        IndexerStore::open(&indexer_dir).ok().map(Arc::new)
+    } else {
+        None
+    };
     let active_snapshot = maybe_store
         .as_ref()
         .and_then(|st| st.active_snapshot(chain));
