@@ -24,14 +24,13 @@ import {
   QuietToggleGroup,
   type WaterfallStep,
 } from "@/components/glacier/Surfaces";
-import { AddressChip, Amount, SvgPatternsDefs } from "@/components/glacier/FinancialPrimitives";
+import { AddressChip, Amount } from "@/components/glacier/FinancialPrimitives";
 import type { HistoryResponse } from "@/lib/api/adapters";
 import { analyzeWalletHistory, historyDateUnix, type HistoryQuery } from "@/lib/api/client";
 import type {
   ApiResult,
   CostBasisMethod,
   HistoricalAnalyticsPayload,
-  HistoricalCheckpoint,
 } from "@/lib/api/types";
 import {
   formatBps,
@@ -39,10 +38,15 @@ import {
   formatInteger,
   formatPercentFromBps,
   truncateAddress,
-  UNICODE_MINUS,
 } from "@/lib/format/amount";
 import type { MessageKey } from "@/lib/i18n/messages";
 import { usePlotWidth } from "@/lib/usePlotWidth";
+import { HistoryLotsTable } from "./HistoryLotsTable";
+import {
+  HistoryPeriodChart,
+  HistoryTimelineInteractive,
+  computeHistoryChartGeometry,
+} from "./HistoryTimelineCharts";
 import "./history.css";
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -175,10 +179,11 @@ export function HistoricalAnalyticsView({
   const [curveMode, setCurveMode] = useState<"value" | "twr">("value");
   const [attributionMode, setAttributionMode] = useState<"bridge" | "periods">("bridge");
   const [bottomTab, setBottomTab] = useState<"lots" | "reconcile">("lots");
-  const [pointerIdx, setPointerIdx] = useState<number | null>(null);
-  const [keyboardIdx, setKeyboardIdx] = useState<number | null>(null);
   const [pinnedIdx, setPinnedIdx] = useState<number>(0);
   const pinnedCardRef = useRef<HTMLElement>(null);
+  const focusPinnedCard = useCallback(() => {
+    pinnedCardRef.current?.focus();
+  }, []);
 
   const [toleranceBps, setToleranceBps] = useState(25);
   const [externalCsvText, setExternalCsvText] = useState("date,nav_usdc\n");
@@ -196,8 +201,6 @@ export function HistoricalAnalyticsView({
 
   const pinCheckpoint = useCallback((index: number) => {
     setPinnedIdx(index);
-    setPointerIdx(null);
-    setKeyboardIdx(null);
   }, []);
 
   const runQuery = useCallback(async (params: HistoryQuery) => {
@@ -304,181 +307,16 @@ export function HistoricalAnalyticsView({
   }, [payload, exportDisabled, t]);
 
   // Segmented SVG paths that strictly break across unpriced checkpoints — ZERO interpolation.
-  const chartGeometry = useMemo(() => {
-    const pts = payload?.checkpoints ?? [];
-    const width = plot.width;
-    const height = Math.round(Math.max(244, Math.min(324, width * 0.36)));
-    const chartTop = 26;
-    const chartBottom = height - 48;
-    const padL = 56;
-    const padR = 20;
-    const plotW = width - padL - padR;
-    const barInset = 10;
-    const innerW = Math.max(1, plotW - barInset * 2);
-
-    const valuedNums: number[] = [];
-    for (const c of pts) {
-      if (curveMode === "value") {
-        if (c.onchainMarkBase !== null) valuedNums.push(c.onchainMarkBase);
-        if (c.swapRealizableBase !== null) valuedNums.push(c.swapRealizableBase);
-      } else if (c.twrIndex !== null) {
-        valuedNums.push(c.twrIndex);
-      }
-    }
-    // Clean rounded Y ticks (e.g. 50k / 65k / 80k or 40k / 60k / 80k) that strictly bound the data.
-    const rawMin = valuedNums.length > 0 ? Math.min(...valuedNums) : 0;
-    const rawMax = valuedNums.length > 0 ? Math.max(...valuedNums) : 100;
-    let minVal = rawMin * 0.985;
-    let maxVal = rawMax * 1.015;
-    if (curveMode === "value" && valuedNums.length > 0) {
-      const unit = rawMax >= 10_000 ? 5_000 : rawMax >= 1_000 ? 500 : 50;
-      const snappedLo = Math.floor(rawMin / unit) * unit;
-      let snappedHi = Math.ceil(rawMax / unit) * unit;
-      if (snappedHi <= snappedLo) snappedHi = snappedLo + unit * 2;
-      // Ensure midpoint (snappedLo + snappedHi) / 2 lands cleanly on `unit` so all 3 ticks are exact integers.
-      if (((snappedHi - snappedLo) / unit) % 2 !== 0) {
-        snappedHi += unit;
-      }
-      minVal = snappedLo;
-      maxVal = snappedHi;
-    }
-    const span = Math.max(1, maxVal - minVal);
-    const yTicks = [minVal, (minVal + maxVal) / 2, maxVal];
-
-    // x is proportional to each checkpoint's real timestamp (never its array index), so uneven
-    // checkpoint spacing and the unpriced gap land on their true dates.
-    const firstTs = pts[0]?.timestampUnixSecs ?? 0;
-    const lastTs = pts[pts.length - 1]?.timestampUnixSecs ?? firstTs;
-    const tsSpan = lastTs - firstTs;
-    const xFor = (i: number) => {
-      if (pts.length <= 1) return padL + plotW / 2;
-      const ts = pts[i]?.timestampUnixSecs;
-      if (tsSpan > 0 && ts !== undefined && ts > 0) {
-        return padL + barInset + ((ts - firstTs) / tsSpan) * innerW;
-      }
-      return padL + barInset + (i / (pts.length - 1)) * innerW;
-    };
-    /** Bar width that never overlaps a neighbour on the timestamp axis (1.5 units of air). */
-    const barWidthAt = (i: number, maxW: number) => {
-      const x = xFor(i);
-      const prevGap = i > 0 ? x - xFor(i - 1) : Number.POSITIVE_INFINITY;
-      const nextGap = i < pts.length - 1 ? xFor(i + 1) - x : Number.POSITIVE_INFINITY;
-      const room = Math.min(prevGap, nextGap) - 1.5;
-      return Math.max(2.5, Math.min(maxW, Number.isFinite(room) ? room : maxW));
-    };
-    const yForVal = (v: number) => chartBottom - ((v - minVal) / span) * (chartBottom - chartTop);
-    const maxBps = Math.max(80, ...pts.map((c) => c.exitGapBps ?? 0));
-    const yForBps = (bps: number) => 64 - (Math.min(maxBps, bps) / maxBps) * 46;
-
-    const buildSegments = (selector: (c: HistoricalCheckpoint) => number | null) => {
-      const segments: { line: string; area: string }[] = [];
-      let points: { x: number; y: number }[] = [];
-      const finishSegment = () => {
-        const first = points[0];
-        const last = points.at(-1);
-        if (points.length > 1 && first && last) {
-          const line = points.map(({ x, y }, index) => `${index === 0 ? "M" : "L"} ${x} ${y}`).join(" ");
-          segments.push({ line, area: `${line} L ${last.x} ${chartBottom} L ${first.x} ${chartBottom} Z` });
-        }
-        points = [];
-      };
-
-      pts.forEach((checkpoint, index) => {
-        const value = checkpoint.completeness === "unpriced" ? null : selector(checkpoint);
-        if (value === null) {
-          finishSegment();
-        } else {
-          points.push({ x: xFor(index), y: yForVal(value) });
-        }
-      });
-      finishSegment();
-      return segments;
-    };
-
-    const markSegments = curveMode === "value" ? buildSegments((c) => c.onchainMarkBase) : [];
-    const exitSegments =
-      curveMode === "value"
-        ? buildSegments((c) => c.swapRealizableBase)
-        : buildSegments((c) => c.twrIndex);
-
-    // Widen unpriced-label collision guard (95 SVG units) so dated break labels NEVER overlap x-axis ticks.
-    const unpricedXs = pts.flatMap((c, i) => (c.completeness === "unpriced" ? [xFor(i)] : []));
-    const xTicks: { idx: number; label: string }[] = [];
-    if (pts.length === 1) {
-      xTicks.push({ idx: 0, label: pts[0]!.dateLabel });
-    } else if (pts.length > 1) {
-      const midTs = firstTs + tsSpan / 2;
-      let mid: number | null = null;
-      if (tsSpan > 0) {
-        let best = Number.POSITIVE_INFINITY;
-        pts.forEach((c, i) => {
-          if (i === 0 || i === pts.length - 1) return;
-          const d = Math.abs(c.timestampUnixSecs - midTs);
-          const nearUnpriced = unpricedXs.some((ux) => Math.abs(ux - xFor(i)) < 95);
-          const nearEnds = Math.abs(xFor(i) - xFor(0)) < 75 || Math.abs(xFor(pts.length - 1) - xFor(i)) < 75;
-          if (d < best && c.completeness !== "unpriced" && !nearUnpriced && !nearEnds) {
-            best = d;
-            mid = i;
-          }
-        });
-      }
-      const indices = Array.from(
-        new Set(mid !== null ? [0, mid, pts.length - 1] : [0, pts.length - 1]),
-      );
-      for (const i of indices) {
-        xTicks.push({ idx: i, label: pts[i]!.dateLabel });
-      }
-    }
-
-    // External deposit / withdrawal markers on the Value chart
-    const cashflowMarkers =
-      curveMode === "value"
-        ? pts.flatMap((c, idx) => {
-            if (Math.abs(c.externalCashflowBase) < 0.01) return [];
-            const val = c.swapRealizableBase ?? c.onchainMarkBase;
-            if (val === null) return [];
-            const cx = xFor(idx);
-            const cy = yForVal(val);
-            const isDeposit = c.externalCashflowBase > 0;
-            const absVal = Math.abs(c.externalCashflowBase);
-            const compactAmt =
-              absVal >= 1_000
-                ? `${Number.isInteger(absVal / 1_000) ? absVal / 1_000 : (absVal / 1_000).toFixed(1)}k`
-                : absVal.toFixed(0);
-            const label = `${isDeposit ? "+" : UNICODE_MINUS}${compactAmt}`;
-            return [{ idx, cx, cy, isDeposit, label, dateLabel: c.dateLabel }];
-          })
-        : [];
-
-    // Checkpoints before the requested From date are shaded and labeled (never silently mixed in).
-    const firstInWindow = requestedFrom !== null
-      ? pts.findIndex((c) => c.timestampUnixSecs >= requestedFrom)
-      : 0;
-    const outsideUntilX =
-      firstInWindow > 0 ? (xFor(firstInWindow - 1) + xFor(firstInWindow)) / 2 : null;
-
-    return {
-      width,
-      height,
-      chartTop,
-      chartBottom,
-      padL,
-      padR,
-      minVal,
-      maxVal,
-      yTicks,
-      maxBps,
-      xFor,
-      barWidthAt,
-      yForVal,
-      yForBps,
-      markSegments,
-      exitSegments,
-      xTicks,
-      cashflowMarkers,
-      outsideUntilX,
-    };
-  }, [payload, curveMode, requestedFrom, plot.width]);
+  const chartGeometry = useMemo(
+    () =>
+      computeHistoryChartGeometry(
+        payload?.checkpoints ?? [],
+        curveMode,
+        requestedFrom,
+        plot.width,
+      ),
+    [payload, curveMode, requestedFrom, plot.width],
+  );
 
   // FINAL cumulative attribution (series fields are cumulative to each checkpoint — never summed).
   const attribution = useMemo(() => {
@@ -580,15 +418,10 @@ export function HistoricalAnalyticsView({
 
   const inBandCount = reconcile.rows.filter((r) => r.inBand).length;
   const outBandCount = reconcile.rows.length - inBandCount;
-  const cursorIdx = keyboardIdx ?? pointerIdx ?? pinnedIdx;
-  const activeCheckpoint = payload
-    ? (payload.checkpoints[cursorIdx] ?? payload.checkpoints[0] ?? null)
-    : null;
   const pinnedCheckpoint = payload
     ? (payload.checkpoints[pinnedIdx] ?? payload.checkpoints[payload.checkpoints.length - 1] ?? null)
     : null;
 
-  const activeSeriesValue = curveMode === "value" ? activeCheckpoint?.swapRealizableBase : activeCheckpoint?.twrIndex;
   const ccy = payload?.baseCurrency ?? "USDC";
   const pnlNeedsFloor = payload?.summary.hasIncompleteCheckpoints === true && !(
     payload.checkpoints[0]?.swapRealizableBase != null &&
@@ -596,36 +429,6 @@ export function HistoricalAnalyticsView({
   );
   const money = (n: number, signed = false) =>
     formatDecimalString(n.toFixed(2), { locale, signed });
-  const activeSeriesLabel = activeSeriesValue == null
-    ? t(activeCheckpoint?.completeness === "unpriced" ? "fin.unpriced" : "history.attr.notReported")
-    : curveMode === "value"
-      ? `${money(activeSeriesValue)} ${ccy}`
-      : `${t("history.twrIndex")} ${money(activeSeriesValue)}`;
-
-  const handleScrubberKeyDown = useCallback(
-    (ev: React.KeyboardEvent<HTMLDivElement>) => {
-      if (!payload || payload.checkpoints.length === 0) return;
-      const last = payload.checkpoints.length - 1;
-      const cur = keyboardIdx ?? pinnedIdx;
-      if (ev.key === "ArrowLeft" || ev.key === "ArrowDown") {
-        ev.preventDefault();
-        setKeyboardIdx(Math.max(0, cur - 1));
-      } else if (ev.key === "ArrowRight" || ev.key === "ArrowUp") {
-        ev.preventDefault();
-        setKeyboardIdx(Math.min(last, cur + 1));
-      } else if (ev.key === "Home") {
-        ev.preventDefault();
-        setKeyboardIdx(0);
-      } else if (ev.key === "End") {
-        ev.preventDefault();
-        setKeyboardIdx(last);
-      } else if (ev.key === "Enter" || ev.key === " ") {
-        ev.preventDefault();
-        pinCheckpoint(cur);
-      }
-    },
-    [payload, keyboardIdx, pinnedIdx, pinCheckpoint],
-  );
 
   const fieldClass = "history-field";
 
@@ -1069,7 +872,7 @@ export function HistoricalAnalyticsView({
           ]} />
 
           {/* The timestamp scale stays common to the equity curve and the exit gap strip. */}
-          {payload.checkpoints.length > 0 && activeCheckpoint && pinnedCheckpoint && (
+          {payload.checkpoints.length > 0 && pinnedCheckpoint && (
             <section aria-labelledby="history-chart-title" className="history-timeline">
               <figure className="history-timeline-figure">
                 <div className="history-timeline-heading">
@@ -1114,344 +917,19 @@ export function HistoricalAnalyticsView({
                   )}
                 </div>
 
-                <div className="history-plot-stack">
-                  <div ref={plot.ref} className="min-w-0">
-                  <svg
-                    viewBox={`0 0 ${chartGeometry.width} ${chartGeometry.height}`}
-                    className="history-equity-plot w-full h-auto block"
-                    data-testid="history-nav-svg"
-                    role="img"
-                    aria-label={t(curveMode === "twr" ? "history.chartTwrAria" : "history.chartAria")}
-                  >
-                  {/* Checkpoints before the requested window: shaded + labeled */}
-                  {chartGeometry.outsideUntilX !== null && (
-                    <g aria-hidden="true">
-                      <rect
-                        x={chartGeometry.padL}
-                        y="18"
-                        width={Math.max(0, chartGeometry.outsideUntilX - chartGeometry.padL)}
-                        height={chartGeometry.chartBottom - 18}
-                        fill="var(--well)"
-                        fillOpacity="0.8"
-                      />
-                      <text
-                        x={chartGeometry.padL + 4}
-                        y="30"
-                        fill="var(--ink-2)"
-                        fontSize="11"
-                      >
-                        {t("history.outsideWindow")}
-                      </text>
-                    </g>
-                  )}
-
-                  {/* Clean rounded Y ticks */}
-                  {chartGeometry.yTicks.map((val, tIdx) => {
-                    const y = chartGeometry.yForVal(val);
-                    return (
-                      <g key={`${tIdx}-${val}`}>
-                        <line
-                          x1={chartGeometry.padL}
-                          y1={y}
-                          x2={chartGeometry.width - chartGeometry.padR}
-                          y2={y}
-                          stroke="var(--rule)"
-                        />
-                        <text
-                          x={chartGeometry.padL - 8}
-                          y={y + 4}
-                          textAnchor="end"
-                          fill="var(--ink-3)"
-                          fontSize="11"
-                          fontFamily="var(--font-mono)"
-                        >
-                          {curveMode === "value"
-                            ? val >= 1000
-                              ? `${Math.round(val / 1000)}k`
-                              : val.toFixed(0)
-                            : val.toFixed(1)}
-                        </text>
-                      </g>
-                    );
-                  })}
-
-                  {chartGeometry.xTicks.map((tick) => {
-                    const tx = chartGeometry.xFor(tick.idx);
-                    return (
-                      <text
-                        key={tick.idx}
-                        x={tx}
-                        y={chartGeometry.height - 8}
-                        textAnchor={
-                          tick.idx === 0
-                            ? "start"
-                            : tick.idx === payload.checkpoints.length - 1
-                              ? "end"
-                              : "middle"
-                        }
-                        fill="var(--ink-3)"
-                        fontSize="11"
-                        fontFamily="var(--font-mono)"
-                      >
-                        {tick.label}
-                      </text>
-                    );
-                  })}
-
-                  {/* External deposit / withdrawal event markers offset cleanly from vertical dashed guide lines */}
-                  {chartGeometry.cashflowMarkers.map((m) => {
-                    const labelY = m.isDeposit
-                      ? Math.max(14, m.cy - 10)
-                      : Math.min(chartGeometry.chartBottom - 8, m.cy + 16);
-                    const triY = m.isDeposit ? Math.max(20, m.cy - 6) : Math.min(chartGeometry.chartBottom - 16, m.cy + 8);
-                    const nearRightEdge = m.cx > chartGeometry.width - chartGeometry.padR - 54;
-                    const labelX = nearRightEdge ? m.cx - 8 : m.cx + 8;
-                    const labelAnchor = nearRightEdge ? "end" : "start";
-                    return (
-                      <g key={`cf-${m.idx}`} data-testid={`history-cashflow-marker-${m.idx}`}>
-                        <line
-                          x1={m.cx}
-                          y1="20"
-                          x2={m.cx}
-                          y2="168"
-                          stroke={m.isDeposit ? "var(--glacier)" : "var(--ember-ink)"}
-                          strokeWidth="1"
-                          strokeDasharray="2 3"
-                          strokeOpacity="0.65"
-                        />
-                        <polygon
-                          points={
-                            m.isDeposit
-                              ? `${m.cx},${triY - 4} ${m.cx + 4},${triY + 3} ${m.cx - 4},${triY + 3}`
-                              : `${m.cx},${triY + 4} ${m.cx + 4},${triY - 3} ${m.cx - 4},${triY - 3}`
-                          }
-                          fill={m.isDeposit ? "var(--glacier)" : "var(--ember-ink)"}
-                        />
-                        <text
-                          x={labelX}
-                          y={labelY}
-                          textAnchor={labelAnchor}
-                          fill={m.isDeposit ? "var(--glacier)" : "var(--ember-ink)"}
-                          stroke="var(--paper)"
-                          strokeWidth="4"
-                          strokeLinejoin="round"
-                          paintOrder="stroke"
-                          fontSize="10.5"
-                          fontWeight="500"
-                          fontFamily="var(--font-mono)"
-                        >
-                          {m.label}
-                        </text>
-                      </g>
-                    );
-                  })}
-
-                  {chartGeometry.exitSegments.map(({ area }, idx) => (
-                    <path key={`area-${idx}`} d={area} className="viz-timeline-area" />
-                  ))}
-                  {chartGeometry.markSegments.map(({ line }, idx) => (
-                    <path
-                      key={`m-${idx}`}
-                      d={line}
-                      fill="none"
-                      className="viz-timeline-mark"
-                      strokeWidth="1.5"
-                      strokeDasharray="4 4"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                  ))}
-                  {chartGeometry.exitSegments.map(({ line }, idx) => (
-                    <path
-                      key={`e-${idx}`}
-                      d={line}
-                      fill="none"
-                      className="viz-timeline-line"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                  ))}
-
-                  {payload.checkpoints.map((c, idx) => {
-                    const cx = chartGeometry.xFor(idx);
-                    const val = curveMode === "value" ? c.swapRealizableBase : c.twrIndex;
-                    const isPinned = idx === pinnedIdx;
-                    const isCursor = idx === cursorIdx;
-                    const hitStart = idx === 0 ? chartGeometry.padL - 8 : (chartGeometry.xFor(idx - 1) + cx) / 2;
-                    const hitEnd = idx === payload.checkpoints.length - 1
-                      ? chartGeometry.width - chartGeometry.padR + 8
-                      : (cx + chartGeometry.xFor(idx + 1)) / 2;
-                    const clampedLabelX = Math.max(
-                      chartGeometry.padL + 68,
-                      Math.min(chartGeometry.width - chartGeometry.padR - 68, cx),
-                    );
-                    return (
-                      <g
-                        key={`${c.timestampUnixSecs}-${idx}`}
-                        className="viz-timeline-hit"
-                        onMouseEnter={() => setPointerIdx(idx)}
-                        onMouseLeave={() => setPointerIdx(null)}
-                        onClick={() => pinCheckpoint(idx)}
-                      >
-                        <rect x={hitStart} y="16" width={Math.max(0, hitEnd - hitStart)} height={chartGeometry.chartBottom - 4} fill="transparent" />
-                        {(isPinned || isCursor) && (
-                          <line
-                            x1={cx}
-                            y1={chartGeometry.chartTop - 10}
-                            x2={cx}
-                            y2={chartGeometry.chartBottom}
-                            stroke="var(--glacier)"
-                            strokeWidth={isPinned ? "1.25" : "1"}
-                            strokeDasharray={isPinned ? undefined : "3 3"}
-                            pointerEvents="none"
-                          />
-                        )}
-                        {val === null ? (
-                          <g pointerEvents="none">
-                            <rect x={cx - 8} y={chartGeometry.chartTop - 10} width="16" height={chartGeometry.chartBottom - chartGeometry.chartTop + 10} fill="var(--well)" fillOpacity="0.5" />
-                            <circle cx={cx} cy={chartGeometry.chartBottom} r="4.5" fill="var(--paper)" stroke={isCursor || isPinned ? "var(--glacier)" : "var(--ink-2)"} strokeWidth="1.5" />
-                            <text x={clampedLabelX} y={chartGeometry.chartBottom + 22} textAnchor="middle" fill="var(--ink-2)" fontSize="11">
-                              <tspan fontFamily="var(--font-mono)">{c.dateLabel}</tspan>
-                              {` · ${t(c.completeness === "unpriced" ? "fin.unpriced" : "history.unavailablePoint")}`}
-                            </text>
-                          </g>
-                        ) : (
-                            <circle
-                              cx={cx}
-                              cy={chartGeometry.yForVal(val)}
-                              r={isPinned ? 4.5 : isCursor ? 3.5 : 2.25}
-                              fill={isPinned || isCursor ? "var(--glacier)" : "var(--lagoon-ink)"}
-                              stroke={isPinned ? "var(--paper)" : "none"}
-                              strokeWidth={isPinned ? 1.5 : 0}
-                              pointerEvents="none"
-                            />
-                        )}
-                      </g>
-                    );
-                  })}
-                </svg>
-
-                {/* Aligned exit gap strip (bps) */}
-                <div className="history-gap-plot">
-                  <p className="type-caption font-medium text-ink-2">{t("history.exitGapStrip")}</p>
-                  <svg
-                    viewBox={`0 0 ${chartGeometry.width} 76`}
-                    className="w-full h-auto block"
-                    data-testid="history-gap-strip-svg"
-                    role="img"
-                    aria-label={t("history.gapStripAria")}
-                  >
-                    <SvgPatternsDefs idPrefix="eg" />
-                    <line
-                      x1={chartGeometry.padL}
-                      y1="64"
-                      x2={chartGeometry.width - chartGeometry.padR}
-                      y2="64"
-                      stroke="var(--line-control)"
-                    />
-                    <text x={chartGeometry.padL - 8} y="67" textAnchor="end" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
-                      0
-                    </text>
-                    <text x={chartGeometry.padL - 8} y="22" textAnchor="end" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
-                      {chartGeometry.maxBps} bps
-                    </text>
-                    <line
-                      x1={chartGeometry.xFor(pinnedIdx)}
-                      x2={chartGeometry.xFor(pinnedIdx)}
-                      y1="8"
-                      y2="64"
-                      stroke="var(--glacier)"
-                      opacity=".7"
-                      pointerEvents="none"
-                    />
-                    {payload.checkpoints.map((c, idx) => {
-                      const cx = chartGeometry.xFor(idx);
-                      if (c.exitGapBps === null) return null;
-                      const topY = chartGeometry.yForBps(c.exitGapBps);
-                      const h = Math.max(2, 64 - topY);
-                      const gapW = chartGeometry.barWidthAt(idx, 10);
-                      return (
-                        <rect
-                          key={`gap-${c.timestampUnixSecs}-${idx}`}
-                          x={cx - gapW / 2}
-                          y={topY}
-                          width={gapW}
-                          height={h}
-                          rx="1.5"
-                          fill={idx === pinnedIdx ? "var(--glacier)" : "url(#eg-gap)"}
-                          stroke="var(--ink-2)"
-                          strokeWidth="0.75"
-                          onClick={() => pinCheckpoint(idx)}
-                          className="cursor-pointer"
-                        />
-                      );
-                    })}
-                  </svg>
-                </div>
-                </div>
-                </div>
-                {/* Keyboard-focusable checkpoint selector (Left/Right arrows + Enter updates inspector) */}
-                <div className="history-checkpoint-control">
-                  <div
-                    role="slider"
-                    tabIndex={0}
-                    data-testid="history-checkpoint-selector"
-                    aria-label={t("history.checkpointSelector")}
-                    aria-valuemin={1}
-                    aria-valuemax={payload.checkpoints.length}
-                    aria-valuenow={cursorIdx + 1}
-                    aria-valuetext={`${activeCheckpoint.dateLabel} · ${activeSeriesLabel}`}
-                    aria-describedby="history-scrubber-instructions"
-                    onFocus={() => {
-                      setPointerIdx(null);
-                      setKeyboardIdx(pinnedIdx);
-                    }}
-                    onBlur={() => setKeyboardIdx(null)}
-                    onKeyDown={handleScrubberKeyDown}
-                    className="history-scrubber"
-                  >
-                    <span className="history-cursor-date type-hash" data-ui-number="true">{activeCheckpoint.dateLabel}</span>
-                    <span className="history-cursor-value">{activeSeriesLabel}</span>
-                    <span className="history-cursor-index type-hash" data-ui-number="true">
-                      {cursorIdx + 1} / {payload.checkpoints.length}
-                    </span>
-                    {cursorIdx !== pinnedIdx && <span className="history-cursor-preview">{t("history.preview")}</span>}
-                  </div>
-                  <div className="history-checkpoint-arrows">
-                    <button
-                      type="button"
-                      data-testid="history-checkpoint-prev"
-                      aria-label={t("history.checkpointPrev")}
-                      disabled={pinnedIdx <= 0}
-                      onClick={() => pinCheckpoint(Math.max(0, pinnedIdx - 1))}
-                      className="history-arrow"
-                    >
-                      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-                        <path d="m14 5-7 7 7 7" fill="none" stroke="currentColor" strokeWidth="1.5" />
-                      </svg>
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="history-checkpoint-next"
-                      aria-label={t("history.checkpointNext")}
-                      disabled={pinnedIdx >= payload.checkpoints.length - 1}
-                      onClick={() => pinCheckpoint(Math.min(payload.checkpoints.length - 1, pinnedIdx + 1))}
-                      className="history-arrow"
-                    >
-                      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-                        <path d="m10 5 7 7-7 7" fill="none" stroke="currentColor" strokeWidth="1.5" />
-                      </svg>
-                    </button>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="history-quiet-action history-pin-details"
-                  onClick={() => pinnedCardRef.current?.focus()}
-                >
-                  {t("history.pinDetails")}
-                </button>
-                <figcaption className="sr-only" id="history-scrubber-instructions">
-                  {t("history.checkpointHint")}
-                </figcaption>
+                <HistoryTimelineInteractive
+                  key={`${payload.address}-${payload.fromDate}-${payload.toDate}-${payload.checkpoints.length}`}
+                  checkpoints={payload.checkpoints}
+                  geometry={chartGeometry}
+                  curveMode={curveMode}
+                  ccy={ccy}
+                  locale={locale}
+                  pinnedIdx={pinnedIdx}
+                  onPinIdx={pinCheckpoint}
+                  onFocusPinnedCard={focusPinnedCard}
+                  plotRef={plot.ref}
+                  t={t}
+                />
               </figure>
 
               <aside
@@ -1593,85 +1071,14 @@ export function HistoricalAnalyticsView({
                 </p>
               </div>
             ) : (
-              <figure className="m-0 space-y-2">
-                <svg
-                  viewBox={`0 0 ${chartGeometry.width} 172`}
-                  style={{ maxWidth: chartGeometry.width }}
-                  className="history-period-plot w-full h-auto block"
-                  data-testid="history-period-svg"
-                  role="img"
-                  aria-label={t("history.periods.aria")}
-                >
-                  <SvgPatternsDefs idPrefix="pb" />
-                  <line
-                    x1={chartGeometry.padL}
-                    y1="100"
-                    x2={chartGeometry.width - chartGeometry.padR}
-                    y2="100"
-                    stroke="var(--line-control)"
-                  />
-                  <text x={chartGeometry.padL - 8} y="104" textAnchor="end" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
-                    0
-                  </text>
-                  <text x={chartGeometry.padL - 8} y="40" textAnchor="end" fill="var(--ink-3)" fontSize="11" fontFamily="var(--font-mono)">
-                    {formatDecimalString(periodBars.scale.toFixed(0), { locale, compact: true })}
-                  </text>
-                  {periodBars.rows.map((r) => {
-                    const cx = chartGeometry.xFor(r.idx);
-                    const barW = chartGeometry.barWidthAt(r.idx, 14);
-                    const unit = 64 / periodBars.scale;
-                    const yH = Math.max(0, r.dYield) * unit;
-                    const sH = Math.max(0, r.dSwap) * unit;
-                    const iH = Math.max(0, r.dInc) * unit;
-                    const costH = Math.abs(Math.min(0, r.dCost)) * unit;
-                    if (r.unpriced) {
-                      return (
-                        <circle
-                          key={`pb-${r.idx}`}
-                          cx={cx}
-                          cy="100"
-                          r="3.5"
-                          fill="var(--paper)"
-                          stroke="var(--ink-2)"
-                          strokeWidth="1.25"
-                        />
-                      );
-                    }
-                    return (
-                      <g key={`pb-${r.idx}`}>
-                        <rect x={cx - barW / 2} y={100 - yH} width={barW} height={yH} fill="url(#pb-yield)" />
-                        <rect x={cx - barW / 2} y={100 - yH - sH} width={barW} height={sH} fill="url(#pb-principal)" />
-                        <rect x={cx - barW / 2} y={100 - yH - sH - iH} width={barW} height={iH} fill="url(#pb-incentives)" />
-                        {costH > 0 && (
-                          <rect x={cx - barW / 2} y={101} width={barW} height={Math.max(1, costH)} fill="url(#pb-costs)" />
-                        )}
-                      </g>
-                    );
-                  })}
-                </svg>
-                <ul className="flex flex-wrap items-center gap-x-5 gap-y-1 type-caption text-ink-2">
-                  <li className="inline-flex items-center gap-1.5">
-                    <span aria-hidden="true" className="inline-block h-2.5 w-4 rounded-sm firn-fill-gain" />
-                    {t("history.attr.yield")}
-                  </li>
-                  <li className="inline-flex items-center gap-1.5">
-                    <span aria-hidden="true" className="inline-block h-2.5 w-4 rounded-sm firn-fill-principal" />
-                    {t("history.attr.swapFees")}
-                  </li>
-                  <li className="inline-flex items-center gap-1.5">
-                    <span aria-hidden="true" className="inline-block h-2.5 w-4 rounded-sm firn-fill-incentives" />
-                    {t("history.attr.incentives")}
-                  </li>
-                  <li className="inline-flex items-center gap-1.5">
-                    <span aria-hidden="true" className="inline-block h-2.5 w-4 rounded-sm firn-fill-cost" />
-                    {t("history.periods.costs")}
-                  </li>
-                  <li className="text-ink-3" data-ui-number="true">
-                    {formatDecimalString(periodBars.scale.toFixed(0), { locale, compact: true })} {ccy}{" "}
-                    {t("history.periods.scaleMax")}
-                  </li>
-                </ul>
-              </figure>
+              <HistoryPeriodChart
+                rows={periodBars.rows}
+                scale={periodBars.scale}
+                geometry={chartGeometry}
+                ccy={ccy}
+                locale={locale}
+                t={t}
+              />
             )}
           </EditorialSheet>
 
@@ -1708,82 +1115,7 @@ export function HistoricalAnalyticsView({
             </div>
 
             {bottomTab === "lots" ? (
-              <div
-                id="history-panel-lots"
-                role="tabpanel"
-                aria-labelledby="history-tab-lots"
-                tabIndex={0}
-                className="relative overflow-x-auto firn-scroll-x-cue"
-              >
-                <table className="history-lots-table w-full border-collapse text-start md:min-w-160" aria-label={t("history.lots.aria")}>
-                  <thead>
-                    <tr className="border-b border-rule">
-                      <th className="py-2.5 pe-3 type-th text-start">{t("history.lots.col.lot")}</th>
-                      <th className="py-2.5 pe-3 type-th text-start">{t("history.lots.col.asset")}</th>
-                      <th className="py-2.5 pe-3 type-th text-start">{t("history.lots.col.acquired")}</th>
-                      <th className="py-2.5 pe-3 type-th text-end">{t("history.lots.col.qty")}</th>
-                      <th className="py-2.5 pe-3 type-th text-end">{t("history.lots.col.cost")}</th>
-                      <th className="py-2.5 pe-3 type-th text-end">{t("history.lots.col.realized")}</th>
-                      <th className="py-2.5 type-th text-end">{t("history.lots.col.unrealized")}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-rule">
-                    {payload.lots.length === 0 ? (
-                      <tr>
-                        <td colSpan={7} className="py-6 text-center type-body-sm text-ink-2">
-                          {t("history.lots.empty")}
-                        </td>
-                      </tr>
-                    ) : (
-                      payload.lots.map((lot) => (
-                        <tr key={lot.lotId}>
-                          <td className="py-3 pe-3 type-hash text-ink whitespace-nowrap">
-                            <span className="history-lot-label">{t("history.lots.col.lot")}</span>
-                            <span>{lot.lotId}</span>
-                          </td>
-                          <td className="py-3 pe-3 type-body-sm">
-                            <span className="history-lot-label">{t("history.lots.col.asset")}</span>
-                            <span>
-                              <span className="font-medium text-ink">{lot.asset}</span>
-                              {lot.protocol && (
-                                <span className="type-caption text-ink-3"> · {lot.protocol}</span>
-                              )}
-                            </span>
-                          </td>
-                          <td className="py-3 pe-3 type-caption text-ink-2" data-ui-number="true">
-                            <span className="history-lot-label">{t("history.lots.col.acquired")}</span>
-                            <span>{lot.acquiredUtc}</span>
-                          </td>
-                          <td className="py-3 pe-3 text-end type-body-sm text-ink" data-ui-number="true">
-                            <span className="history-lot-label">{t("history.lots.col.qty")}</span>
-                            <bdi dir="ltr">{lot.qty}</bdi>
-                          </td>
-                          <td className="py-3 pe-3 text-end">
-                            <span className="history-lot-label">{t("history.lots.col.cost")}</span>
-                            <Amount value={lot.costBasisBase.toFixed(2)} denom={ccy} className="type-body-sm" />
-                          </td>
-                          <td className="py-3 pe-3 text-end">
-                            <span className="history-lot-label">{t("history.lots.col.realized")}</span>
-                            {lot.realizedPnlBase === null || lot.realizedPnlBase === undefined ? (
-                              <NotReported />
-                            ) : (
-                              <Amount value={lot.realizedPnlBase.toFixed(2)} signed className="type-body-sm" />
-                            )}
-                          </td>
-                          <td className="py-3 text-end">
-                            <span className="history-lot-label">{t("history.lots.col.unrealized")}</span>
-                            {lot.unrealizedPnlBase === null || lot.unrealizedPnlBase === undefined ? (
-                              <NotReported />
-                            ) : (
-                              <Amount value={lot.unrealizedPnlBase.toFixed(2)} signed className="type-body-sm" />
-                            )}
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
+              <HistoryLotsTable lots={payload.lots} ccy={ccy} t={t} />
             ) : (
               <div
                 id="history-panel-reconcile"

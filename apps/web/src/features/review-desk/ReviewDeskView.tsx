@@ -78,12 +78,18 @@ import {
   formatBlockPinList,
   formatBps,
   formatDecimalString,
-  formatDurationMinSec,
   formatInteger,
-  formatUtcTimeOnly,
   truncateAddress,
   type ValuationOutcomeKind,
 } from "@/lib/format/amount";
+import {
+  ReviewCertificateTtl,
+  ReviewClockStore,
+  ReviewHeroCountdown,
+  ReviewMobileCountdown,
+  computeTtlPhase,
+  type TtlPhase,
+} from "./ReviewClockLeaf";
 import {
   humanizeIdentifier,
   humanizeUint256Max,
@@ -299,9 +305,15 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   });
 
   const initialServerSecs = initialResult.ok ? initialResult.data.serverUnixSecs : 0;
-  const [nowUnixSecs, setNowUnixSecs] = useState(initialServerSecs);
+  const initialReview = selectReview(initialResult, expectedReview);
+  const initialExpiresAt = initialReview?.certificateExpiresAtUnixSecs ?? null;
+  const [clockStore] = useState(() => new ReviewClockStore(initialServerSecs));
+  const [ttlPhase, setTtlPhase] = useState<TtlPhase>(() =>
+    computeTtlPhase(initialServerSecs, initialExpiresAt),
+  );
   const [synced, setSynced] = useState(false);
   const clock = useRef<{ start: ClockSample; serverMs: number; key: string | null } | null>(null);
+  const expiresAtRef = useRef<number | null>(initialExpiresAt);
   const generation = useRef(0);
   const refreshId = useRef(0);
 
@@ -313,13 +325,20 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
 
   // Never give time back to a previously observed certificate, even after a
   // refresh or a longer Execute response. Keep sub-second transit time intact.
-  const observeClock = useCallback((key: string | null, serverSecs: number, start: ClockSample) => {
-    const now = clockSample();
-    const serverMs = Math.max(advanceClock(serverSecs, start, now),
-      key && clock.current?.key === key ? readClock() : 0);
-    clock.current = { start: now, serverMs, key };
-    setNowUnixSecs(Math.floor(serverMs / 1000));
-  }, [readClock]);
+  const observeClock = useCallback(
+    (key: string | null, serverSecs: number, start: ClockSample, nextExpiresAt?: number | null) => {
+      const now = clockSample();
+      const serverMs = Math.max(advanceClock(serverSecs, start, now),
+        key && clock.current?.key === key ? readClock() : 0);
+      clock.current = { start: now, serverMs, key };
+      const nowSecs = Math.floor(serverMs / 1000);
+      clockStore.setNowUnixSecs(nowSecs);
+      const targetExpiry = nextExpiresAt !== undefined ? nextExpiresAt : expiresAtRef.current;
+      const nextPhase = computeTtlPhase(nowSecs, targetExpiry);
+      setTtlPhase((prev) => (prev === nextPhase ? prev : nextPhase));
+    },
+    [clockStore, readClock],
+  );
 
   const refreshReview = useCallback(async () => {
     const id = ++refreshId.current;
@@ -328,7 +347,9 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     if (id !== refreshId.current) return;
     const next = selectReview(fresh, expectedReview);
     const key = next ? exportCacheKey(next) : null;
-    if (fresh.ok) observeClock(key, fresh.data.serverUnixSecs, start);
+    const nextExpiry = next?.certificateExpiresAtUnixSecs ?? null;
+    expiresAtRef.current = nextExpiry;
+    if (fresh.ok) observeClock(key, fresh.data.serverUnixSecs, start, nextExpiry);
     setResult(fresh);
     setSynced(true);
   }, [expectedReview, observeClock]);
@@ -341,6 +362,9 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       setExportNotice(null);
       void refreshReview();
     };
+    // Always perform a timed client clock sync on mount even after live SSR so SSR transit
+    // and hydration latency never extend certificate validity; export stays fail-closed
+    // (`synced === false`) while the SSR snapshot renders immediately with zero flash.
     invalidate();
     const unsubscribe = onWorkbenchEvent("simulation.completed", invalidate);
     return () => {
@@ -352,6 +376,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   const review = selectReview(result, expectedReview);
   const currentExportKey = review ? exportCacheKey(review) : null;
   const expiresAt = review?.certificateExpiresAtUnixSecs ?? null;
+  expiresAtRef.current = expiresAt;
   const evidenceReady = review !== null && result.ok && result.source === "live" &&
     result.data.status === "ready" && result.data.passed && result.data.signable && hasVerifiedEvidence(review);
 
@@ -363,13 +388,18 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
   }, [currentExportKey, evidenceReady]);
 
   // Schedule the next *server* second boundary, not a 1s tick from receipt.
+  // Per-second updates notify only the leaf countdown store; ReviewDeskView itself only
+  // re-renders when ttlPhase crosses <= 20s or <= 0s.
   useEffect(() => {
     if (!synced || expiresAt === null) return;
     let timer: number;
     const syncClock = () => {
       window.clearTimeout(timer);
       const now = readClock();
-      setNowUnixSecs(Math.floor(now / 1000));
+      const nowSecs = Math.floor(now / 1000);
+      clockStore.setNowUnixSecs(nowSecs);
+      const nextPhase = computeTtlPhase(nowSecs, expiresAt);
+      setTtlPhase((prev) => (prev === nextPhase ? prev : nextPhase));
       if (now < expiresAt * 1000) timer = window.setTimeout(syncClock, Math.ceil(1000 - now % 1000));
     };
     syncClock();
@@ -380,11 +410,16 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       document.removeEventListener("visibilitychange", syncClock);
       window.removeEventListener("pageshow", syncClock);
     };
-  }, [synced, expiresAt, readClock, result]);
+  }, [synced, expiresAt, readClock, clockStore, result]);
 
   const isDemo = result.ok && result.source === "demo";
   const isPreviewOffline = result.ok && result.data.status === "preview_offline";
   const isPreviewOnly = isDemo || isPreviewOffline;
+
+  // deriveVerdict only checks `nowUnixSecs >= certificateExpiresAtUnixSecs`; pass a coarse
+  // boundary timestamp so per-second ticks never recompute verdict or re-render ReviewDeskView.
+  const verdictNowSecs =
+    expiresAt === null ? 0 : ttlPhase === "expired" ? expiresAt : expiresAt - 1;
 
   const verdict = useMemo(
     () =>
@@ -411,21 +446,15 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
               markOutcome: "unpriced",
               certificateExpiresAtUnixSecs: null,
             },
-        nowUnixSecs,
+        verdictNowSecs,
       ),
-    [review, evidenceReady, isPreviewOnly, nowUnixSecs],
+    [review, evidenceReady, isPreviewOnly, verdictNowSecs],
   );
 
-  const remainingSecs = expiresAt !== null ? Math.max(0, expiresAt - nowUnixSecs) : null;
-  const totalTtlSecs =
-    expiresAt !== null && review ? Math.max(1, expiresAt - review.certificateIssuedAtUnixSecs) : 120;
-  const ttlVisible = !verdict.isHazardSlab && !!review?.rawCertificate && remainingSecs !== null;
-  const remainingRatio =
-    ttlVisible && remainingSecs !== null ? Math.min(1, Math.max(0, remainingSecs / totalTtlSecs)) : 0;
-  const isExpiringSoon =
-    ttlVisible && remainingSecs !== null && remainingSecs > 0 && remainingSecs <= 20;
+  const ttlVisible = !verdict.isHazardSlab && !!review?.rawCertificate && expiresAt !== null;
+  const isExpiringSoon = ttlVisible && ttlPhase === "expiring_soon";
   const isExpired =
-    verdict.code === "certificate_expired" || (remainingSecs !== null && remainingSecs <= 0);
+    verdict.code === "certificate_expired" || (expiresAt !== null && ttlPhase === "expired");
 
   // ---------------------------------------------------------------------------------------------
   // ONE unified export gate (Sign · Copy · Download · mobile CTA)
@@ -517,12 +546,13 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       if (gate.expiresAtUnixSecs === null) return false;
       const liveNow = getCurrentAnchoredUnixSecs();
       if (liveNow >= gate.expiresAtUnixSecs) {
-        setNowUnixSecs(liveNow);
+        clockStore.setNowUnixSecs(liveNow);
+        setTtlPhase("expired");
         return false;
       }
       return true;
     },
-    [getCurrentAnchoredUnixSecs],
+    [clockStore, getCurrentAnchoredUnixSecs],
   );
 
   /**
@@ -538,7 +568,8 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     }
     const preNow = getCurrentAnchoredUnixSecs();
     if (preNow >= expectedExpiresAt) {
-      setNowUnixSecs(preNow);
+      clockStore.setNowUnixSecs(preNow);
+      setTtlPhase("expired");
       return null;
     }
     const key = currentExportKey;
@@ -553,7 +584,14 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       const fresh = await fetchLatestReview();
       if (!gateStillOpenFor(key, attempt)) return null;
       const latest = selectReview(fresh, expectedReview);
-      if (fresh.ok) observeClock(latest ? exportCacheKey(latest) : null, fresh.data.serverUnixSecs, started);
+      if (fresh.ok) {
+        observeClock(
+          latest ? exportCacheKey(latest) : null,
+          fresh.data.serverUnixSecs,
+          started,
+          latest?.certificateExpiresAtUnixSecs ?? null,
+        );
+      }
       if (!fresh.ok || fresh.source !== "live" || fresh.data.status !== "ready" ||
           !fresh.data.passed || !fresh.data.signable || !latest || exportCacheKey(latest) !== key ||
           !hasVerifiedEvidence(latest) || latest.verdictTier !== review.verdictTier ||
@@ -587,7 +625,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     });
     if (!gateStillOpenFor(key, attempt)) return null;
     if (res.ok && res.data.remainingValiditySecs !== undefined) {
-      observeClock(key, expectedExpiresAt - res.data.remainingValiditySecs, started);
+      observeClock(key, expectedExpiresAt - res.data.remainingValiditySecs, started, expectedExpiresAt);
       if (!gateStillOpenFor(key, attempt)) return null;
     }
     if (!res.ok) {
@@ -616,6 +654,7 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     observeClock,
     requiresDigestConfirmation,
     typedSuffix,
+    clockStore,
     getCurrentAnchoredUnixSecs,
     gateStillOpenFor,
     t,
@@ -1034,13 +1073,6 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
         ? t("review.ttlWarnAnnounce")
         : "";
 
-  const countdownText =
-    !ttlVisible || remainingSecs === null
-      ? "—"
-      : isExpired
-        ? t("review.expiredLabel")
-        : `${t("review.expiresIn")} ${formatDurationMinSec(remainingSecs)}`;
-
   const guardTitle = (g: SafetyGuardCheck): string => {
     switch (g.id) {
       case "g-revm":
@@ -1310,12 +1342,16 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                   <span>{t("review.planLabel")}</span>
                   <span className="type-hash">{truncateAddress(review.planId, 6, 4)}</span>
                 </span>
-                {hasPanorama && ttlVisible && remainingSecs !== null && (
+                {hasPanorama && ttlVisible && expiresAt !== null && (
                   <>
                     <span aria-hidden="true" className="opacity-50">·</span>
-                    <span className="review-verdict-expiry tabular-nums" data-warning={isExpiringSoon}>
-                      {countdownText}
-                    </span>
+                    <ReviewHeroCountdown
+                      clockStore={clockStore}
+                      expiresAt={expiresAt}
+                      isExpired={isExpired}
+                      isExpiringSoon={isExpiringSoon}
+                      t={t}
+                    />
                   </>
                 )}
                 {hasPanorama && <span aria-hidden="true" className="opacity-50">·</span>}
@@ -1485,49 +1521,19 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                 </dl>
                 <div className="review-chamber-inset">
                   {!verdict.isHazardSlab && hasPanorama && !verifiedPayloadPanel && (
-                    <div
-                      data-testid="certificate-expiry-box"
-                      className={`review-chamber-expiry ${
-                        isExpired && ttlVisible
-                          ? "border-t border-garnet-ink pt-2.5"
-                          : isExpiringSoon
-                            ? "border-t border-saffron-ink pt-2.5"
-                            : ""
-                      }`.trim()}
-                    >
-                      <div className="review-chamber-pill" data-warning={isExpiringSoon}>
-                        <StatusGlyph state={railStatus.state} size={12} decorative />
-                        <span>{t("review.certificate")}</span>
-                        <time
-                          data-testid="certificate-countdown-time"
-                          dateTime={expiresAt && ttlVisible ? new Date(expiresAt * 1000).toISOString() : undefined}
-                          className="tabular-nums"
-                        >
-                          {countdownText}
-                        </time>
-                      </div>
-                      {ttlVisible && remainingSecs !== null && !isPreviewOnly && (
-                        <div
-                          role="meter"
-                          data-testid="certificate-ttl-meter"
-                          aria-label={t("review.cert.ttlLabel")}
-                          aria-valuemin={0}
-                          aria-valuemax={totalTtlSecs}
-                          aria-valuenow={remainingSecs}
-                          aria-valuetext={countdownText}
-                          className="firn-ttl-track"
-                        >
-                          <div
-                            className="firn-ttl-fill"
-                            data-tone={isExpired ? "expired" : isExpiringSoon ? "warn" : "rest"}
-                            style={{ width: `${Math.round(remainingRatio * 100)}%` }}
-                          />
-                        </div>
-                      )}
-                      <p className="sr-only" role="status" aria-live="polite" data-testid="ttl-live-region">
-                        {ttlAnnouncement}
-                      </p>
-                    </div>
+                    <ReviewCertificateTtl
+                      clockStore={clockStore}
+                      variant="panorama"
+                      expiresAt={expiresAt}
+                      issuedAt={review.certificateIssuedAtUnixSecs}
+                      ttlVisible={ttlVisible}
+                      isPreviewOnly={isPreviewOnly}
+                      isExpired={isExpired}
+                      isExpiringSoon={isExpiringSoon}
+                      railState={railStatus.state}
+                      ttlAnnouncement={ttlAnnouncement}
+                      t={t}
+                    />
                   )}
                   <dl className="review-chamber-kvs type-body-sm">
                     <div className="review-chamber-kv">
@@ -1556,61 +1562,19 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
                   </dl>
                 </div>
                 {ttlVisible && !(hasPanorama && !verifiedPayloadPanel) && (
-                  <div
-                    data-testid="certificate-expiry-box"
-                    className={`review-decision-certificate space-y-2 border-t pt-3.5 ${
-                      isExpired && ttlVisible
-                        ? "border-garnet-ink"
-                        : isExpiringSoon
-                          ? "border-saffron-ink"
-                          : "border-rule"
-                    }`}
-                  >
-                    <dl>
-                      <div className="flex items-baseline justify-between gap-2">
-                        <dt className="type-body-sm text-ink-2">{t("review.certificate")}</dt>
-                        <dd>
-                          <time
-                            data-testid="certificate-countdown-time"
-                            dateTime={expiresAt && ttlVisible ? new Date(expiresAt * 1000).toISOString() : undefined}
-                            className={`type-body-sm tabular-nums font-medium ${
-                              isExpired && ttlVisible ? "text-garnet-ink" : isExpiringSoon ? "text-saffron-ink" : "text-ink-2"
-                            }`}
-                          >
-                            {countdownText}
-                          </time>
-                        </dd>
-                      </div>
-                    </dl>
-                    {ttlVisible && remainingSecs !== null && !isPreviewOnly && (
-                      <div
-                        role="meter"
-                        data-testid="certificate-ttl-meter"
-                        aria-label={t("review.cert.ttlLabel")}
-                        aria-valuemin={0}
-                        aria-valuemax={totalTtlSecs}
-                        aria-valuenow={remainingSecs}
-                        aria-valuetext={countdownText}
-                        className="firn-ttl-track"
-                      >
-                        <div
-                          className="firn-ttl-fill"
-                          data-tone={isExpired ? "expired" : isExpiringSoon ? "warn" : "rest"}
-                          style={{ width: `${Math.round(remainingRatio * 100)}%` }}
-                        />
-                      </div>
-                    )}
-                    {ttlVisible && expiresAt !== null && !isExpired && (
-                      <p className={`type-caption ${isExpiringSoon ? "text-saffron-ink" : "text-ink-3"}`}>
-                        {isExpiringSoon
-                          ? t("review.expirySoonWarning")
-                          : `${t("review.expiresAt")} ${formatUtcTimeOnly(expiresAt)}`}
-                      </p>
-                    )}
-                    <p className="sr-only" role="status" aria-live="polite" data-testid="ttl-live-region">
-                      {ttlAnnouncement}
-                    </p>
-                  </div>
+                  <ReviewCertificateTtl
+                    clockStore={clockStore}
+                    variant="band"
+                    expiresAt={expiresAt}
+                    issuedAt={review.certificateIssuedAtUnixSecs}
+                    ttlVisible={ttlVisible}
+                    isPreviewOnly={isPreviewOnly}
+                    isExpired={isExpired}
+                    isExpiringSoon={isExpiringSoon}
+                    railState={railStatus.state}
+                    ttlAnnouncement={ttlAnnouncement}
+                    t={t}
+                  />
                 )}
               </div>
               {verdict.isHazardSlab ? (
@@ -2773,20 +2737,16 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
             <div className="min-w-0 space-y-0.5">
               <div className="flex items-center gap-2 type-caption text-ink-2">
                 <span className="type-hash text-ink">{truncateAddress(review.planId, 4, 4)}</span>
-                {ttlVisible && remainingSecs !== null && (
+                {ttlVisible && expiresAt !== null && (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span
-                      className={
-                        isExpired
-                          ? "text-garnet-ink font-medium"
-                          : isExpiringSoon
-                            ? "text-saffron-ink font-medium tabular-nums"
-                            : "tabular-nums"
-                      }
-                    >
-                      {countdownText}
-                    </span>
+                    <ReviewMobileCountdown
+                      clockStore={clockStore}
+                      expiresAt={expiresAt}
+                      isExpired={isExpired}
+                      isExpiringSoon={isExpiringSoon}
+                      t={t}
+                    />
                   </>
                 )}
               </div>
