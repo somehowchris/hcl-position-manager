@@ -985,17 +985,25 @@ final class HpmGlacierKitTests: XCTestCase {
     }
 
     func testHistorySlicePinnedPointO1LookupAndCodableParity() throws {
-        let points: [HistoryPoint] = (0..<2_000).map { i in
-            HistoryPoint(
+        var points: [HistoryPoint] = []
+        points.reserveCapacity(2_000)
+        for i in 0..<2_000 {
+            let idx64 = Int64(i)
+            let unixMs: UInt64 = 1_795_000_000_000 + UInt64(i) * 86_400_000
+            let markUnits: Int64? = 10_000_000 + idx64 * 1_000
+            let realizableUnits: Int64? = 9_950_000 + idx64 * 1_000
+            let exitGapBps: Int64? = 50
+            let blockPins: [String: String] = ["BASE": "#\(i)"]
+            points.append(HistoryPoint(
                 id: "pt-\(i)",
                 timestampLabel: "Day \(i)",
-                unixMs: 1_795_000_000_000 + UInt64(i) * 86_400_000,
-                markUnits: Int64(10_000_000 + i * 1_000),
-                realizableUnits: Int64(9_950_000 + i * 1_000),
-                exitGapBps: 50,
-                blockPins: ["BASE": "#\(i)"],
+                unixMs: unixMs,
+                markUnits: markUnits,
+                realizableUnits: realizableUnits,
+                exitGapBps: exitGapBps,
+                blockPins: blockPins,
                 isIncomplete: false
-            )
+            ))
         }
         var slice = HistorySlice(
             queryAddress: "0x1111000000000000000000000000000000000001",
@@ -1538,10 +1546,13 @@ final class HpmGlacierKitTests: XCTestCase {
         await executor.cancelAll()
 
         let map = headersByHost.withLock { $0 }
-        XCTAssertEqual(map["127.0.0.1:8787"]?.prefix(2).map { $0 ?? "<nil>" }, ["<nil>", "900"])
-        XCTAssertEqual(map["127.0.0.1:9797"]?.prefix(2).map { $0 ?? "<nil>" }, ["<nil>", "1"])
+        let hostAHeaders: [String] = (map["127.0.0.1:8787"] ?? []).prefix(2).map { $0 ?? "<nil>" }
+        let hostBHeaders: [String] = (map["127.0.0.1:9797"] ?? []).prefix(2).map { $0 ?? "<nil>" }
+        let hostCHeaders: [String] = (map["127.0.0.1:9898"] ?? []).prefix(1).map { $0 ?? "<nil>" }
+        XCTAssertEqual(hostAHeaders, ["<nil>", "900"])
+        XCTAssertEqual(hostBHeaders, ["<nil>", "1"])
         XCTAssertEqual(
-            map["127.0.0.1:9898"]?.prefix(1).map { $0 ?? "<nil>" },
+            hostCHeaders,
             ["<nil>"],
             "Node C must NOT inherit Node B's cursor"
         )
