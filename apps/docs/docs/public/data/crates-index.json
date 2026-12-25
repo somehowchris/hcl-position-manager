@@ -1196,9 +1196,9 @@
       ],
       "name": "hpm-protocols",
       "public_api_counts": {
-        "consts": 93,
+        "consts": 95,
         "enums": 17,
-        "functions": 185,
+        "functions": 186,
         "structs": 66,
         "traits": 0,
         "type_aliases": 1

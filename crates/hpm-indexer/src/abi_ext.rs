@@ -102,6 +102,19 @@ pub mod univ3_ext {
                 uint32 secondsOutside,
                 bool initialized
             );
+        /// `ITickLens.PopulatedTick` returned by `TickLens.getPopulatedTicksInWord(address,int16)`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct PopulatedTick {
+            int24 tick;
+            int128 liquidityNet;
+            uint128 liquidityGross;
+        }
+        /// `ITickLens.getPopulatedTicksInWord(address,int16)` (returns populated ticks in
+        /// descending tick order within the requested 256-bit bitmap word).
+        function getPopulatedTicksInWord(address pool, int16 tickBitmapIndex)
+            external
+            view
+            returns (PopulatedTick[] memory populatedTicks);
         /// `UniswapV3Pool.Mint`.
         event Mint(
             address sender,

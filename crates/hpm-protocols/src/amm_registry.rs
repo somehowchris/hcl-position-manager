@@ -68,6 +68,35 @@ pub const WOOFI_ROUTER_V2: Address = address!("0x4c4AF8DBc524681930a27b2F1Af5bcC
 /// `WOOFi` `WooPPV2` pool contract on Base, Optimism, and Arbitrum.
 pub const WOOFI_WOO_PP_V2: Address = address!("0x5520385bFcf07Ec87C4c53A7d8d65595Dff69FA4");
 
+/// Canonical Uniswap v3 `TickLens` on Ethereum, Optimism, and Arbitrum One (manifest-pinned;
+/// live-verified runtime codehash `0xbf1bb07b...4cf93ff8`, `sourcify-v2:match`).
+pub const UNIV3_TICK_LENS_ETH_OP_ARB: Address =
+    address!("0xbfd8137f7d1516D3ea5cA83523914859ec47F573");
+/// Canonical Uniswap v3 `TickLens` on Base (manifest-pinned; identical runtime codehash
+/// `0xbf1bb07b...4cf93ff8`, `sourcify-v2:match`).
+pub const UNIV3_TICK_LENS_BASE: Address = address!("0x0CdeE061c75D43c82520eD998C23ac2991c9ac6d");
+
+/// Returns the canonical live-verified `TickLens` lens contract for `(chain, pool_kind)`, if one
+/// exists whose `ticks(int24)` return ABI matches the pool family.
+///
+/// - [`PoolKindTag::UniV3`] (Uniswap v3, `PancakeSwap` v3, `SushiSwap` v3, and compatible 8-field
+///   `ticks(int24)` forks) uses the manifest-pinned Uniswap v3 `TickLens` across all 4 chains.
+/// - [`PoolKindTag::AeroCl`] (Aerodrome/Velodrome Slipstream) intentionally returns `None`:
+///   Slipstream `CLPool.ticks(int24)` returns 10 fields instead of 8 (placing
+///   `uint160 secondsPerLiquidityOutsideX128` into word 7 where Uniswap v3 `TickLens` decodes
+///   `bool initialized`), so Uniswap v3 `TickLens` reverts on populated Slipstream pools and
+///   neither Aerodrome nor Velodrome deploys a Slipstream `TickLens`.
+#[must_use]
+pub const fn clmm_tick_lens_for_chain(chain: Chain, pool_kind: PoolKindTag) -> Option<Address> {
+    match (pool_kind, chain) {
+        (PoolKindTag::UniV3, Chain::EthereumMainnet | Chain::Optimism | Chain::ArbitrumOne) => {
+            Some(UNIV3_TICK_LENS_ETH_OP_ARB)
+        }
+        (PoolKindTag::UniV3, Chain::Base) => Some(UNIV3_TICK_LENS_BASE),
+        _ => None,
+    }
+}
+
 /// Standard Uniswap v3 / `SushiSwap` v3 / `AlienBase` v3 / Ramses CL fee tiers (ppm).
 pub const UNIV3_FEE_TIERS: &[u32] = &[100, 500, 3_000, 10_000];
 /// `PancakeSwap` v3 fee tiers (ppm).
