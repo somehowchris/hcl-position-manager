@@ -1995,6 +1995,50 @@
         "version": "v3"
       },
       {
+        "abi_path": "abis/uniswap/UniswapV3TickLens.json",
+        "address": "0xbfd8137f7d1516D3ea5cA83523914859ec47F573",
+        "chain_id": 42161,
+        "codehash": "0xbf1bb07babb013f146395ed6e1127f8f48d598f1765bc660a91d7b164cf93ff8",
+        "id": "uniswap_v3_tick_lens_arb",
+        "protocol": "uniswap-v3",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "v3"
+      },
+      {
+        "abi_path": "abis/uniswap/UniswapV3TickLens.json",
+        "address": "0x0CdeE061c75D43c82520eD998C23ac2991c9ac6d",
+        "chain_id": 8453,
+        "codehash": "0xbf1bb07babb013f146395ed6e1127f8f48d598f1765bc660a91d7b164cf93ff8",
+        "id": "uniswap_v3_tick_lens_base",
+        "protocol": "uniswap-v3",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "v3"
+      },
+      {
+        "abi_path": "abis/uniswap/UniswapV3TickLens.json",
+        "address": "0xbfd8137f7d1516D3ea5cA83523914859ec47F573",
+        "chain_id": 1,
+        "codehash": "0xbf1bb07babb013f146395ed6e1127f8f48d598f1765bc660a91d7b164cf93ff8",
+        "id": "uniswap_v3_tick_lens_eth",
+        "protocol": "uniswap-v3",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "v3"
+      },
+      {
+        "abi_path": "abis/uniswap/UniswapV3TickLens.json",
+        "address": "0xbfd8137f7d1516D3ea5cA83523914859ec47F573",
+        "chain_id": 10,
+        "codehash": "0xbf1bb07babb013f146395ed6e1127f8f48d598f1765bc660a91d7b164cf93ff8",
+        "id": "uniswap_v3_tick_lens_op",
+        "protocol": "uniswap-v3",
+        "proxy_kind": "None",
+        "tier": 1,
+        "version": "v3"
+      },
+      {
         "abi_path": "abis/uniswap/UniswapV4PoolManager.json",
         "address": "0x498581fF718922c3f8e6A244956aF099B2652b2b",
         "chain_id": 8453,
@@ -2357,7 +2401,7 @@
         "to_path": "protocols/archetypes/erc20_wrap.hcl"
       }
     ],
-    "manifest_contracts_count": 197,
+    "manifest_contracts_count": 201,
     "module_count": 40,
     "modules": [
       {
