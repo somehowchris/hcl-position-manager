@@ -3393,6 +3393,7 @@ impl PoolStateUndoLog {
         reason = "exhaustive sparse rollback across all 14 PoolKindTag SoA partitions"
     )]
     fn rollback_to_checkpoint(&mut self, working: &mut PoolSnapshot, cp: UndoCheckpoint) {
+        let had_entries = self.entries.len() > cp.entries;
         for (_, saved) in self.entries.drain(cp.entries..).rev() {
             match saved {
                 SavedPoolRowState::UniV2 {
@@ -3628,6 +3629,9 @@ impl PoolStateUndoLog {
         }
         self.u256_buf.truncate(cp.u256_cursor);
         self.u128_buf.truncate(cp.u128_cursor);
+        if had_entries {
+            working.bump_state_revision();
+        }
     }
 }
 

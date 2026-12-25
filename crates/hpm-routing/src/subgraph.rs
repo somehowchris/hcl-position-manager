@@ -69,10 +69,6 @@ const PAIR_INDEX_MAX_TOKENS: usize = 8;
 /// 2-token pair (e.g. 3+ coin Curve or Balancer pools).
 const MULTI_TOKEN_SENTINEL: TokenId = TokenId(u32::MAX);
 
-/// Maximum pool count for full-content fingerprint hashing; larger snapshots use O(1) structural
-/// + 16-point strided sampling (~40 ns).
-const FULL_FINGERPRINT_MAX_POOLS: usize = 128;
-
 /// Log2-compressed depth bonus (`+0.25` in `bit_len << 52` units ≈ `+19%` effective depth)
 /// awarded to true hub-to-hub edges so equal-depth hub bridges strictly outrank dead-end tails
 /// without allowing dust hub pools to outrank deep pools.
@@ -104,8 +100,9 @@ pub struct DirectScreenContext {
 ///
 /// Also caches per-snapshot Stage-1 acceleration indices (`executable_venue_pools` `RoaringBitmap`,
 /// per-[`ProtocolId`] bitmaps, precomputed normalized depth scores, depth-sorted CSR adjacency
-/// partitioned by hub-to-hub edges, and canonical `(token_a, token_b)` pair lookups) with O(1)
-/// invalidation on snapshot changes.
+/// partitioned by hub-to-hub edges, and canonical `(token_a, token_b)` pair lookups) with exact
+/// O(1) invalidation keyed on [`PoolSnapshot::instance_id`], [`PoolSnapshot::venue_meta_revision`],
+/// [`PoolSnapshot::state_revision`], and structural header/buffer metadata (zero lossy sampling).
 #[derive(Debug)]
 pub struct RoutingScratchpad {
     arena: Bump,
@@ -126,7 +123,7 @@ pub struct RoutingScratchpad {
 
 #[derive(Debug)]
 struct SharedGraphOverlay {
-    venue_fp: VenueIndexFingerprint,
+    depth_fp: DepthIndexFingerprint,
     graph: Arc<GraphRoutingIndex>,
     mutated_pools: SmallVec<[(PoolId, u64); 16]>,
 }
@@ -184,6 +181,19 @@ impl RoutingScratchpad {
     pub fn prebuild_index(&mut self, snapshot: &PoolSnapshot) {
         let _ = self.ensure_venue_index(snapshot);
         let _ = self.ensure_graph_index(snapshot);
+    }
+
+    /// Drops any cached per-snapshot Stage-1 venue and graph indices.
+    ///
+    /// Normally unnecessary because cached indices are keyed by [`PoolSnapshot::instance_id`],
+    /// [`PoolSnapshot::venue_meta_revision`], and [`PoolSnapshot::state_revision`]; exposed as an
+    /// explicit escape hatch if a caller mutates `pub` fields on [`PoolSnapshot`] directly without
+    /// invoking [`PoolSnapshot::bump_state_revision`] or
+    /// [`PoolSnapshot::bump_venue_meta_revision`].
+    pub fn invalidate_cache(&mut self) {
+        self.venue_index = None;
+        self.graph_index = None;
+        self.shared_overlay = None;
     }
 
     /// Intersects `eligible` with the cached precomputed `executable_venue_pools` `RoaringBitmap`
@@ -259,12 +269,12 @@ impl RoutingScratchpad {
         graph: Arc<GraphRoutingIndex>,
         mutated_pools: &[(PoolId, u64)],
     ) {
-        let venue_fp = VenueIndexFingerprint::compute(working_snapshot);
+        let depth_fp = DepthIndexFingerprint::compute(working_snapshot);
         let mut copied: SmallVec<[(PoolId, u64); 16]> =
             SmallVec::with_capacity(mutated_pools.len());
         copied.extend_from_slice(mutated_pools);
         self.shared_overlay = Some(SharedGraphOverlay {
-            venue_fp,
+            depth_fp,
             graph,
             mutated_pools: copied,
         });
@@ -436,48 +446,15 @@ const fn fnv_mix(h: u64, v: u64) -> u64 {
 }
 
 #[inline]
-fn fnv_mix_bytes(mut h: u64, bytes: &[u8]) -> u64 {
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for &arr in chunks {
-        h = fnv_mix(h, u64::from_le_bytes(arr));
-    }
-    for &b in remainder {
-        h = fnv_mix(h, u64::from(b));
-    }
-    h
-}
-
-#[inline]
-fn fnv_mix_u256_bytes(mut h: u64, val: hpm_pool_state::U256Bytes) -> u64 {
-    let u = val.to_u256();
-    for &limb in u.as_limbs() {
-        h = fnv_mix(h, limb);
-    }
-    h
-}
-
-#[inline]
-fn sample_indices(len: usize) -> SmallVec<[usize; 16]> {
-    let mut out: SmallVec<[usize; 16]> = SmallVec::new();
-    if len == 0 {
-        return out;
-    }
-    if len <= 16 {
-        for i in 0..len {
-            out.push(i);
-        }
-        return out;
-    }
-    let last = len.saturating_sub(1);
-    for step in 0usize..16usize {
-        let idx = last.saturating_mul(step).checked_div(15).unwrap_or(0);
-        out.push(idx);
-    }
-    out
+fn fnv_mix_slice_meta<T>(mut h: u64, slice: &[T]) -> u64 {
+    h = fnv_mix(h, u64::try_from(slice.len()).unwrap_or(0));
+    fnv_mix(h, u64::try_from(slice.as_ptr().addr()).unwrap_or(0))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VenueIndexFingerprint {
+    instance_id: u64,
+    venue_meta_revision: u64,
     chain_id: u64,
     block_number: u64,
     block_hash: B256Bytes,
@@ -487,45 +464,16 @@ struct VenueIndexFingerprint {
     locator_len: usize,
     venue_meta_ptr: usize,
     venue_meta_len: usize,
-    sample_hash: u64,
 }
 
 impl VenueIndexFingerprint {
+    #[inline]
     fn compute(snapshot: &PoolSnapshot) -> Self {
         let locators = &snapshot.csr.pool_locator;
         let metas = &snapshot.venue_meta;
-        let mut h = FNV_OFFSET;
-        let mix_loc = |mut acc: u64, loc: hpm_pool_state::PoolLocator| -> u64 {
-            acc = fnv_mix(acc, u64::try_from(loc.protocol_tag.index()).unwrap_or(0));
-            acc = fnv_mix(acc, u64::from(loc.flags.bits()));
-            fnv_mix(acc, u64::from(loc.row_index))
-        };
-        let mix_meta = |mut acc: u64, meta: hpm_pool_state::PoolVenueMeta| -> u64 {
-            acc = fnv_mix(acc, u64::from(meta.protocol_id.as_u8()));
-            acc = fnv_mix(acc, u64::from(meta.version.as_u8()));
-            acc = fnv_mix(acc, u64::from(meta.wire_abi.as_u8()));
-            fnv_mix_bytes(acc, meta.venue_anchor.0.as_slice())
-        };
-        if locators.len() <= FULL_FINGERPRINT_MAX_POOLS {
-            for &loc in locators {
-                h = mix_loc(h, loc);
-            }
-            for &meta in metas {
-                h = mix_meta(h, meta);
-            }
-        } else {
-            for idx in sample_indices(locators.len()) {
-                if let Some(&loc) = locators.get(idx) {
-                    h = mix_loc(h, loc);
-                }
-            }
-            for idx in sample_indices(metas.len()) {
-                if let Some(&meta) = metas.get(idx) {
-                    h = mix_meta(h, meta);
-                }
-            }
-        }
         Self {
+            instance_id: snapshot.instance_id(),
+            venue_meta_revision: snapshot.venue_meta_revision(),
             chain_id: snapshot.header.chain_id,
             block_number: snapshot.header.block_number,
             block_hash: snapshot.header.block_hash,
@@ -535,7 +483,6 @@ impl VenueIndexFingerprint {
             locator_len: locators.len(),
             venue_meta_ptr: metas.as_ptr().addr(),
             venue_meta_len: metas.len(),
-            sample_hash: h,
         }
     }
 }
@@ -543,6 +490,7 @@ impl VenueIndexFingerprint {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DepthIndexFingerprint {
     venue_fp: VenueIndexFingerprint,
+    state_revision: u64,
     timestamp: u64,
     tokens_ptr: usize,
     tokens_len: usize,
@@ -554,127 +502,47 @@ struct DepthIndexFingerprint {
     hook_safe_len: u64,
     liquid_tier_len: u64,
     touching_hubs_len: u64,
-    soa_sample_hash: u64,
+    soa_structural_hash: u64,
 }
 
 impl DepthIndexFingerprint {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "O(1) structural + sampled fingerprint across all 14 PoolSnapshot SoA tables"
-    )]
+    #[inline]
     fn compute(snapshot: &PoolSnapshot) -> Self {
         let venue_fp = VenueIndexFingerprint::compute(snapshot);
-        let full = snapshot.csr.pool_locator.len() <= FULL_FINGERPRINT_MAX_POOLS;
         let mut h = FNV_OFFSET;
 
-        // Mix token metadata (decimals + price hints).
-        if full && snapshot.tokens.len() <= FULL_FINGERPRINT_MAX_POOLS {
-            for tok in &snapshot.tokens {
-                h = fnv_mix(h, u64::from(tok.decimals));
-                h = fnv_mix(
-                    h,
-                    u64::try_from(tok.base_price_hint_e18 & u128::from(u64::MAX)).unwrap_or(0),
-                );
-                h = fnv_mix(h, u64::try_from(tok.base_price_hint_e18 >> 64).unwrap_or(0));
-            }
-        } else {
-            for idx in sample_indices(snapshot.tokens.len()) {
-                if let Some(tok) = snapshot.tokens.get(idx) {
-                    h = fnv_mix(h, u64::from(tok.decimals));
-                    h = fnv_mix(
-                        h,
-                        u64::try_from(tok.base_price_hint_e18 & u128::from(u64::MAX)).unwrap_or(0),
-                    );
-                    h = fnv_mix(h, u64::try_from(tok.base_price_hint_e18 >> 64).unwrap_or(0));
-                }
-            }
-        }
-
-        // Mix lengths, backing pointers, and sampled values across all 14 SoA partitions.
-        let mix_u128_slice = |mut acc: u64, slice: &[u128]| -> u64 {
-            acc = fnv_mix(acc, u64::try_from(slice.len()).unwrap_or(0));
-            acc = fnv_mix(acc, u64::try_from(slice.as_ptr().addr()).unwrap_or(0));
-            if full {
-                for &v in slice {
-                    acc = fnv_mix(acc, u64::try_from(v & u128::from(u64::MAX)).unwrap_or(0));
-                    acc = fnv_mix(acc, u64::try_from(v >> 64).unwrap_or(0));
-                }
-            } else {
-                for idx in sample_indices(slice.len()) {
-                    if let Some(&v) = slice.get(idx) {
-                        acc = fnv_mix(acc, u64::try_from(v & u128::from(u64::MAX)).unwrap_or(0));
-                        acc = fnv_mix(acc, u64::try_from(v >> 64).unwrap_or(0));
-                    }
-                }
-            }
-            acc
-        };
-        let mix_u256_slice = |mut acc: u64, slice: &[hpm_pool_state::U256Bytes]| -> u64 {
-            acc = fnv_mix(acc, u64::try_from(slice.len()).unwrap_or(0));
-            acc = fnv_mix(acc, u64::try_from(slice.as_ptr().addr()).unwrap_or(0));
-            if full {
-                for &v in slice {
-                    acc = fnv_mix_u256_bytes(acc, v);
-                }
-            } else {
-                for idx in sample_indices(slice.len()) {
-                    if let Some(&v) = slice.get(idx) {
-                        acc = fnv_mix_u256_bytes(acc, v);
-                    }
-                }
-            }
-            acc
-        };
         let mix_clmm = |mut acc: u64, clmm: &ClmmSoA| -> u64 {
-            acc = mix_u128_slice(acc, &clmm.liquidity);
-            acc = mix_u256_slice(acc, &clmm.sqrt_price_x96);
-            acc = fnv_mix(acc, u64::try_from(clmm.ticks.tick_idx.len()).unwrap_or(0));
-            acc = fnv_mix(
-                acc,
-                u64::try_from(clmm.ticks.tick_idx.as_ptr().addr()).unwrap_or(0),
-            );
-            fnv_mix(
-                acc,
-                u64::try_from(clmm.hydrated_word_bounds.len()).unwrap_or(0),
-            )
+            acc = fnv_mix_slice_meta(acc, &clmm.liquidity);
+            acc = fnv_mix_slice_meta(acc, &clmm.sqrt_price_x96);
+            acc = fnv_mix_slice_meta(acc, &clmm.ticks.tick_idx);
+            fnv_mix_slice_meta(acc, &clmm.hydrated_word_bounds)
         };
 
-        h = mix_u128_slice(h, &snapshot.uni_v2.reserve0);
-        h = mix_u128_slice(h, &snapshot.uni_v2.reserve1);
-        h = mix_u256_slice(h, &snapshot.aero_v2.reserve0);
-        h = mix_u256_slice(h, &snapshot.aero_v2.reserve1);
+        h = fnv_mix_slice_meta(h, &snapshot.uni_v2.reserve0);
+        h = fnv_mix_slice_meta(h, &snapshot.uni_v2.reserve1);
+        h = fnv_mix_slice_meta(h, &snapshot.aero_v2.reserve0);
+        h = fnv_mix_slice_meta(h, &snapshot.aero_v2.reserve1);
         h = mix_clmm(h, &snapshot.uni_v3);
         h = mix_clmm(h, &snapshot.aero_cl);
         h = mix_clmm(h, &snapshot.uni_v4.clmm);
-        h = fnv_mix(
-            h,
-            u64::try_from(snapshot.uni_v4.hook_policy.len()).unwrap_or(0),
-        );
-        h = mix_u256_slice(h, &snapshot.curve_ng.balances);
-        h = mix_u256_slice(h, &snapshot.balancer.balances);
-        h = fnv_mix(
-            h,
-            u64::try_from(snapshot.pendle.total_pt.len()).unwrap_or(0),
-        );
-        if let Some(&v) = snapshot.pendle.total_pt.first() {
-            h = fnv_mix(
-                h,
-                u64::try_from(v.unsigned_abs() & u128::from(u64::MAX)).unwrap_or(0),
-            );
-        }
-        h = mix_u256_slice(h, &snapshot.erc4626.total_assets);
-        h = mix_u256_slice(h, &snapshot.erc4626.max_deposit);
-        h = mix_u256_slice(h, &snapshot.curve_crypto.balances);
-        h = mix_u256_slice(h, &snapshot.gyro.balances);
-        h = mix_u128_slice(h, &snapshot.discrete_bin.bins.reserve_x);
-        h = mix_u128_slice(h, &snapshot.discrete_bin.bins.reserve_y);
-        h = mix_u256_slice(h, &snapshot.proactive_pmm.reserve0);
-        h = mix_u256_slice(h, &snapshot.proactive_pmm.reserve1);
-        h = mix_u256_slice(h, &snapshot.shifted_cp.real_r0);
-        h = mix_u256_slice(h, &snapshot.shifted_cp.real_r1);
+        h = fnv_mix_slice_meta(h, &snapshot.uni_v4.hook_policy);
+        h = fnv_mix_slice_meta(h, &snapshot.curve_ng.balances);
+        h = fnv_mix_slice_meta(h, &snapshot.balancer.balances);
+        h = fnv_mix_slice_meta(h, &snapshot.pendle.total_pt);
+        h = fnv_mix_slice_meta(h, &snapshot.erc4626.total_assets);
+        h = fnv_mix_slice_meta(h, &snapshot.erc4626.max_deposit);
+        h = fnv_mix_slice_meta(h, &snapshot.curve_crypto.balances);
+        h = fnv_mix_slice_meta(h, &snapshot.gyro.balances);
+        h = fnv_mix_slice_meta(h, &snapshot.discrete_bin.bins.reserve_x);
+        h = fnv_mix_slice_meta(h, &snapshot.discrete_bin.bins.reserve_y);
+        h = fnv_mix_slice_meta(h, &snapshot.proactive_pmm.reserve0);
+        h = fnv_mix_slice_meta(h, &snapshot.proactive_pmm.reserve1);
+        h = fnv_mix_slice_meta(h, &snapshot.shifted_cp.real_r0);
+        h = fnv_mix_slice_meta(h, &snapshot.shifted_cp.real_r1);
 
         Self {
             venue_fp,
+            state_revision: snapshot.state_revision(),
             timestamp: snapshot.header.timestamp,
             tokens_ptr: snapshot.tokens.as_ptr().addr(),
             tokens_len: snapshot.tokens.len(),
@@ -686,7 +554,7 @@ impl DepthIndexFingerprint {
             hook_safe_len: snapshot.bitmaps.hook_safe_pools.len(),
             liquid_tier_len: snapshot.bitmaps.liquid_tier_pools.len(),
             touching_hubs_len: snapshot.bitmaps.touching_hubs.len(),
-            soa_sample_hash: h,
+            soa_structural_hash: h,
         }
     }
 }
@@ -1565,7 +1433,7 @@ fn extract_candidate_subgraph_with_pricer<'s>(
 ) -> Result<CandidateSubgraph, RoutingError> {
     let mut mutated_pools: SmallVec<[(PoolId, u64); 16]> = SmallVec::new();
     let graph = if let Some(ov) = scratch.shared_overlay.as_ref()
-        && ov.venue_fp == VenueIndexFingerprint::compute(snapshot)
+        && ov.depth_fp == DepthIndexFingerprint::compute(snapshot)
     {
         mutated_pools.extend_from_slice(&ov.mutated_pools);
         Arc::clone(&ov.graph)
@@ -6402,6 +6270,366 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies exact O(1) cache invalidation on unsampled pool mutations across 640- and 5,000-pool fixtures"
+    )]
+    fn unsampled_pool_mutations_invalidate_venue_and_graph_caches_bit_for_bit() {
+        let v_univ2 = test_first_univ2_venue();
+        let alt_proto = if v_univ2.protocol_id == ProtocolId::BalancerV2 {
+            ProtocolId::RamsesV1
+        } else {
+            ProtocolId::BalancerV2
+        };
+        let wad = 1_000_000_000_000_000_000u128;
+
+        let cases: [(u32, [u32; 3]); 2] = [(640, [1, 317, 638]), (5_000, [1, 2_503, 4_998])];
+
+        for (num_pools, target_pids) in cases {
+            let tokens = vec![
+                TokenMeta {
+                    address: AddressBytes::from(test_synth_addr(1)),
+                    decimals: 18,
+                    flags: TokenFlags::NONE,
+                    custody_kind: CustodyKind::FungibleErc20,
+                    base_price_hint_e18: 3_000_000_000_000_000_000_000,
+                },
+                TokenMeta {
+                    address: AddressBytes::from(test_synth_addr(2)),
+                    decimals: 18,
+                    flags: TokenFlags::NONE,
+                    custody_kind: CustodyKind::FungibleErc20,
+                    base_price_hint_e18: 3_000_000_000_000_000_000_000,
+                },
+            ];
+            let flags = PoolFlags::new(
+                PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE,
+            );
+            let pair = [TokenId(0), TokenId(1)];
+            let num_pools_us = usize::try_from(num_pools).unwrap();
+            let pair_slices: Vec<&[TokenId]> = vec![pair.as_slice(); num_pools_us];
+            let locators: Vec<PoolLocator> = (0..num_pools)
+                .map(|p| PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags,
+                    row_index: p,
+                })
+                .collect();
+            let csr = PoolGraphCsr::build(2, &pair_slices, locators).unwrap();
+            let mut bitmaps = PoolBitmaps::from_csr(&csr);
+            bitmaps.liquid_tier_pools.insert_range(0..num_pools);
+            let block = BlockRef {
+                chain: Chain::Base,
+                number: 555,
+                hash: B256::repeat_byte(0x55),
+                parent_hash: B256::ZERO,
+                state_root: B256::ZERO,
+                timestamp: 1_795_000_000,
+            };
+            let mut snap = PoolSnapshot::new(
+                PoolSnapshotHeader::from_block_ref(block),
+                tokens,
+                csr,
+                bitmaps,
+            );
+            snap.set_venue_meta(vec![v_univ2; num_pools_us]).unwrap();
+
+            for p in 0..num_pools {
+                snap.uni_v2.pool_ids.push(PoolId(p));
+                snap.uni_v2
+                    .addresses
+                    .push(AddressBytes::from(test_synth_addr(
+                        10_000u32.saturating_add(p),
+                    )));
+                // Give the three unsampled target pools strictly deeper reserves than the rest so
+                // their presence and ranking in Stage-1 subgraph output is immediately observable.
+                let is_target = target_pids.contains(&p);
+                let reserve = if is_target {
+                    100_000u128.saturating_mul(wad)
+                } else {
+                    10u128.saturating_mul(wad)
+                };
+                snap.uni_v2.reserve0.push(reserve);
+                snap.uni_v2.reserve1.push(reserve);
+                snap.uni_v2.fee_bps.push(30);
+                snap.uni_v2.gas_overhead.push(95_000);
+            }
+
+            // Warm both venue_index and graph_index on the scratchpad.
+            let mut scratch = RoutingScratchpad::new();
+            let mut warmed_elig = scratch.filter_eligible_pools_for_request(
+                &snap,
+                ProtocolMask::NONE,
+                ProtocolIdMask::NONE,
+                SubgraphFilterFlags::DEFAULT_ROUTING,
+                None,
+            );
+            scratch.retain_executable_venues(&snap, &mut warmed_elig);
+            assert_eq!(
+                warmed_elig.len(),
+                u64::from(num_pools),
+                "all {num_pools} pools in fixture must initially be executable and eligible"
+            );
+            let _ = extract_candidate_subgraph(
+                &snap,
+                &warmed_elig,
+                TokenId(0),
+                TokenId(1),
+                1,
+                PathFamilies::Mixed,
+                &mut scratch,
+            )
+            .unwrap();
+
+            // 1. Codex P1 scenario: zero venue_anchor AND change protocol_id on unsampled pools
+            //    (pool 1, middle pool, last-minus-one pool) via set_pool_venue_meta.
+            for &pid in &target_pids {
+                // 1a. Zero venue_anchor -> retain_executable_venues must exclude `pid` immediately.
+                let mut zero_anchor = v_univ2;
+                zero_anchor.venue_anchor = AddressBytes::from(Address::ZERO);
+                snap.set_pool_venue_meta(PoolId(pid), zero_anchor).unwrap();
+
+                let mut expected_exec = filter_eligible_pools(
+                    &snap,
+                    ProtocolMask::NONE,
+                    SubgraphFilterFlags::DEFAULT_ROUTING,
+                    None,
+                );
+                let mut actual_exec = expected_exec.clone();
+                brute_force_retain_executable_venues(&snap, &mut expected_exec);
+                scratch.retain_executable_venues(&snap, &mut actual_exec);
+                assert_eq!(
+                    actual_exec, expected_exec,
+                    "num_pools={num_pools} pid={pid}: zeroed venue_anchor must invalidate executable_venue_pools"
+                );
+                assert!(
+                    !actual_exec.contains(pid),
+                    "num_pools={num_pools} pid={pid}: zeroed venue_anchor pool must be excluded"
+                );
+
+                // 1b. Change protocol_id -> exclude_protocol_ids must exclude `pid` under new id.
+                let mut changed_proto = v_univ2;
+                changed_proto.protocol_id = alt_proto;
+                snap.set_pool_venue_meta(PoolId(pid), changed_proto)
+                    .unwrap();
+
+                let exclude_alt = ProtocolIdMask::from_protocol(alt_proto);
+                let expected_proto = filter_eligible_pools_for_request(
+                    &snap,
+                    ProtocolMask::NONE,
+                    exclude_alt,
+                    SubgraphFilterFlags::DEFAULT_ROUTING,
+                    None,
+                );
+                let actual_proto = scratch.filter_eligible_pools_for_request(
+                    &snap,
+                    ProtocolMask::NONE,
+                    exclude_alt,
+                    SubgraphFilterFlags::DEFAULT_ROUTING,
+                    None,
+                );
+                assert_eq!(
+                    actual_proto, expected_proto,
+                    "num_pools={num_pools} pid={pid}: protocol_id change must invalidate by_protocol_id bitmap"
+                );
+                assert!(
+                    !actual_proto.contains(pid),
+                    "num_pools={num_pools} pid={pid}: pool moved to excluded protocol_id must be filtered out"
+                );
+
+                // 1c. Restore original venue_meta (A -> B -> A must also invalidate, never collide).
+                snap.set_pool_venue_meta(PoolId(pid), v_univ2).unwrap();
+                let mut expected_restored = filter_eligible_pools(
+                    &snap,
+                    ProtocolMask::NONE,
+                    SubgraphFilterFlags::DEFAULT_ROUTING,
+                    None,
+                );
+                let mut actual_restored = expected_restored.clone();
+                brute_force_retain_executable_venues(&snap, &mut expected_restored);
+                scratch.retain_executable_venues(&snap, &mut actual_restored);
+                assert_eq!(
+                    actual_restored, expected_restored,
+                    "num_pools={num_pools} pid={pid}: restored venue_meta must invalidate stale exclusion"
+                );
+                assert!(
+                    actual_restored.contains(pid),
+                    "num_pools={num_pools} pid={pid}: restored pool must be executable again"
+                );
+            }
+
+            // 2. Reserve/state mutations on unsampled pools (via apply_pool_swap AND direct SoA
+            //    mutation + bump_state_revision) must invalidate graph_index immediately!
+            let elig = scratch.filter_eligible_pools_for_request(
+                &snap,
+                ProtocolMask::NONE,
+                ProtocolIdMask::NONE,
+                SubgraphFilterFlags::DEFAULT_ROUTING,
+                None,
+            );
+            for &pid in &target_pids {
+                let graph_before = scratch.ensure_graph_index(&snap);
+                let venue_rev_before = snap.venue_meta_revision();
+
+                // 2a. Mutate reserves in place through apply_pool_swap (no Vec realloc, same header).
+                let huge_in = U256::from(10_000_000_000u128.saturating_mul(wad));
+                let _ = hpm_protocols::math::apply_pool_swap(
+                    &mut snap,
+                    PoolId(pid),
+                    TokenId(0),
+                    TokenId(1),
+                    huge_in,
+                )
+                .unwrap();
+
+                assert_eq!(
+                    snap.venue_meta_revision(),
+                    venue_rev_before,
+                    "apply_pool_swap must not bump venue_meta_revision"
+                );
+                let graph_after = scratch.ensure_graph_index(&snap);
+                assert!(
+                    !Arc::ptr_eq(&graph_before, &graph_after),
+                    "num_pools={num_pools} pid={pid}: apply_pool_swap must invalidate cached graph_index"
+                );
+                assert_eq!(
+                    graph_after.base_score_of(PoolId(pid)),
+                    normalized_pool_score(&snap, PoolId(pid)),
+                    "num_pools={num_pools} pid={pid}: rebuilt graph_index score must match live reserves"
+                );
+
+                // Verify Stage-1 subgraph output matches a brand-new cold scratchpad bit-for-bit.
+                let actual_sub = extract_candidate_subgraph(
+                    &snap,
+                    &elig,
+                    TokenId(0),
+                    TokenId(1),
+                    1,
+                    PathFamilies::Mixed,
+                    &mut scratch,
+                )
+                .unwrap();
+                let mut cold_scratch = RoutingScratchpad::new();
+                let expected_sub = extract_candidate_subgraph(
+                    &snap,
+                    &elig,
+                    TokenId(0),
+                    TokenId(1),
+                    1,
+                    PathFamilies::Mixed,
+                    &mut cold_scratch,
+                )
+                .unwrap();
+                assert_eq!(
+                    actual_sub, expected_sub,
+                    "num_pools={num_pools} pid={pid}: warm scratchpad after apply_pool_swap must match cold scratchpad"
+                );
+
+                // 2b. Zero out reserves directly + bump_state_revision -> pool must vanish from subgraph.
+                let row = usize::try_from(pid).unwrap();
+                if let Some(r0) = snap.uni_v2.reserve0.get_mut(row) {
+                    *r0 = 0;
+                }
+                if let Some(r1) = snap.uni_v2.reserve1.get_mut(row) {
+                    *r1 = 0;
+                }
+                snap.bump_state_revision();
+
+                let drained_sub = extract_candidate_subgraph(
+                    &snap,
+                    &elig,
+                    TokenId(0),
+                    TokenId(1),
+                    1,
+                    PathFamilies::Mixed,
+                    &mut scratch,
+                )
+                .unwrap();
+                let mut cold_drained = RoutingScratchpad::new();
+                let expected_drained = extract_candidate_subgraph(
+                    &snap,
+                    &elig,
+                    TokenId(0),
+                    TokenId(1),
+                    1,
+                    PathFamilies::Mixed,
+                    &mut cold_drained,
+                )
+                .unwrap();
+                assert_eq!(
+                    drained_sub, expected_drained,
+                    "num_pools={num_pools} pid={pid}: drained unsampled pool must invalidate graph_index"
+                );
+                assert!(
+                    !drained_sub.pools.contains(&PoolId(pid)),
+                    "num_pools={num_pools} pid={pid}: zero-reserve pool must be excluded from candidate pools"
+                );
+            }
+
+            // 3. Cloned snapshot gets a distinct instance_id so identical headers/lengths never collide.
+            let mut cloned = snap.clone();
+            assert_ne!(
+                cloned.instance_id(),
+                snap.instance_id(),
+                "cloned snapshot must receive a distinct instance_id"
+            );
+            let mut zero_anchor = v_univ2;
+            zero_anchor.venue_anchor = AddressBytes::from(Address::ZERO);
+            if let Some(slot) = cloned.venue_meta.get_mut(1) {
+                *slot = zero_anchor;
+            }
+            let mut expected_clone = filter_eligible_pools(
+                &cloned,
+                ProtocolMask::NONE,
+                SubgraphFilterFlags::DEFAULT_ROUTING,
+                None,
+            );
+            let mut actual_clone = expected_clone.clone();
+            brute_force_retain_executable_venues(&cloned, &mut expected_clone);
+            scratch.retain_executable_venues(&cloned, &mut actual_clone);
+            assert_eq!(
+                actual_clone, expected_clone,
+                "num_pools={num_pools}: cloned snapshot with distinct instance_id must not reuse parent cache"
+            );
+            assert!(
+                !actual_clone.contains(1),
+                "num_pools={num_pools}: direct mutation on fresh clone before warming must be observed"
+            );
+
+            // 4. Explicit invalidate_cache() escape hatch drops cached indices on demand.
+            let mut direct_mut = snap.clone();
+            let mut warmup = filter_eligible_pools(
+                &direct_mut,
+                ProtocolMask::NONE,
+                SubgraphFilterFlags::DEFAULT_ROUTING,
+                None,
+            );
+            scratch.retain_executable_venues(&direct_mut, &mut warmup);
+            if let Some(slot) = direct_mut.venue_meta.get_mut(1) {
+                *slot = zero_anchor;
+            }
+            scratch.invalidate_cache();
+            let mut expected_inv = filter_eligible_pools(
+                &direct_mut,
+                ProtocolMask::NONE,
+                SubgraphFilterFlags::DEFAULT_ROUTING,
+                None,
+            );
+            let mut actual_inv = expected_inv.clone();
+            brute_force_retain_executable_venues(&direct_mut, &mut expected_inv);
+            scratch.retain_executable_venues(&direct_mut, &mut actual_inv);
+            assert_eq!(
+                actual_inv, expected_inv,
+                "num_pools={num_pools}: invalidate_cache must drop stale venue_index immediately"
+            );
+            assert!(
+                !actual_inv.contains(1),
+                "num_pools={num_pools}: invalidate_cache must observe direct pool 1 mutation"
+            );
         }
     }
 }

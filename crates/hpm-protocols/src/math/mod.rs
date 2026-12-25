@@ -3691,6 +3691,7 @@ fn commit_state_to_snapshot(
             ));
         }
     }
+    snapshot.bump_state_revision();
     Ok(())
 }
 
