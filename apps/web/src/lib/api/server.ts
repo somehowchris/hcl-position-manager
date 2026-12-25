@@ -17,6 +17,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { cookies, headers } from "next/headers";
 import {
+  INTERNAL_RSC_HEADER,
   INTERNAL_SID_HEADER,
   SESSION_COOKIE_NAME,
   resolveRootSessionToken,
@@ -136,7 +137,32 @@ async function fetchJsonWithTimeout(
   }
 }
 
-export async function loadInitialLatestReview(): Promise<ApiResult<LatestReviewPayload>> {
+/**
+ * Returns `true` for Next.js client-side App Router RSC navigations and link prefetches.
+ * On those hops, the browser tab holds warm live state in `workbenchCache` (or fetches once
+ * client-side on a cold cache), avoiding redundant multi-MB backend fetches and RSC Flight
+ * re-serialization across `/fleet` <-> `/positions` and `/` <-> `/rails`.
+ * Full document loads (`GET /...` without `rsc` / `next-router-prefetch`) still run full SSR
+ * with zero CLS and full demo/offline fallback.
+ */
+async function isClientRscNavigation(): Promise<boolean> {
+  try {
+    const requestHeaders = await headers();
+    return (
+      requestHeaders.get(INTERNAL_RSC_HEADER) === "1" ||
+      requestHeaders.get("rsc") !== null ||
+      requestHeaders.get("next-router-prefetch") !== null ||
+      requestHeaders.get("sec-fetch-dest") === "empty"
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function loadInitialLatestReview(): Promise<ApiResult<LatestReviewPayload> | null> {
+  if (await isClientRscNavigation()) {
+    return null;
+  }
   const session = await resolveCallerSessionHeader();
   // Session-protected route: with a configured root token but no verified caller session, fail
   // closed locally instead of sending anonymous (or, worse, shared) credentials upstream.
@@ -187,7 +213,10 @@ export async function loadInitialLatestReview(): Promise<ApiResult<LatestReviewP
   return offlineErr();
 }
 
-export async function loadInitialPortfolio(): Promise<ApiResult<PortfolioData>> {
+export async function loadInitialPortfolio(): Promise<ApiResult<PortfolioData> | null> {
+  if (await isClientRscNavigation()) {
+    return null;
+  }
   const res = await fetchJsonWithTimeout(
     `${resolveApiBaseUrl()}/v1/positions`,
     1500,
@@ -246,8 +275,11 @@ export function sortModulesCanonically(
 }
 
 export async function loadInitialProtocolCatalog(): Promise<
-  ApiResult<readonly ProtocolModuleEntry[]>
+  ApiResult<readonly ProtocolModuleEntry[]> | null
 > {
+  if (await isClientRscNavigation()) {
+    return null;
+  }
   const res = await fetchJsonWithTimeout(
     `${resolveApiBaseUrl()}/v1/protocols`,
     1500,

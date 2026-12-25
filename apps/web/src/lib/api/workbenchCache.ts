@@ -1,0 +1,355 @@
+"use client";
+
+/**
+ * Tab-Scoped, SSE-Invalidated Client Workbench Cache.
+ *
+ * Eliminates redundant `/v1/positions` (5,000-position payloads), `/v1/review/latest`,
+ * and `/v1/protocols` refetches and multi-MB RSC Flight re-serializations on client-side
+ * `<Link>` tab switches (`/fleet` <-> `/positions`, `/` <-> `/rails`, `/score`).
+ *
+ * Safety & freshness invariants:
+ * - Strictly browser-only (`typeof window !== "undefined"`): NEVER holds state on SSR.
+ * - Caches ONLY live responses (`result.ok && result.source === "live"`), never demo/errors.
+ * - Immediately invalidates cached entries on relevant `GlacierSseStore` events
+ *   (`portfolio.updated`, `review.updated`, `simulation.completed`, `plan.created`,
+ *   `boundary.resim_ready`, `block_head`, `snapshot.pinned`, `stream.resync_required`,
+ *   and SSE reconnects) and on client mutations (`POST /v1/plan`, `POST /v1/simulate`).
+ * - Tracks monotonic per-slot generations so an in-flight response started before an
+ *   invalidation can NEVER overwrite fresher state.
+ * - Preserves `ReviewDeskView`'s fail-closed client clock anchor (`ClockSample` + monotonic
+ *   `serverMs`) separately from SSR hydration so certificate expiry is NEVER delayed by
+ *   SSR transit time.
+ */
+
+import {
+  onWorkbenchEvent,
+  onWorkbenchReconnect,
+  type WorkbenchSseTopic,
+} from "@/lib/api/sse-store";
+import type {
+  ApiResult,
+  LatestReviewPayload,
+  PortfolioData,
+  ProtocolModuleEntry,
+} from "@/lib/api/types";
+import type { ClockSample } from "@/lib/domain/certificate";
+
+export type LiveApiResult<T> = Extract<ApiResult<T>, { readonly ok: true }> & {
+  readonly source: "live";
+};
+
+export interface ReviewClockAnchor {
+  readonly start: ClockSample;
+  readonly serverMs: number;
+  readonly key: string | null;
+}
+
+export interface CachedReviewEntry {
+  readonly result: LiveApiResult<LatestReviewPayload>;
+  readonly clockAnchor: ReviewClockAnchor | null;
+}
+
+const PORTFOLIO_INVALIDATION_TOPICS: readonly WorkbenchSseTopic[] = [
+  "portfolio.updated",
+  "block_head",
+  "stream.resync_required",
+  "snapshot.pinned",
+];
+
+const REVIEW_INVALIDATION_TOPICS: readonly WorkbenchSseTopic[] = [
+  "simulation.completed",
+  "review.updated",
+  "plan.created",
+  "boundary.resim_ready",
+  "block_head",
+  "stream.resync_required",
+];
+
+function isBrowser(): boolean {
+  return typeof window !== "undefined";
+}
+
+function isLiveResult<T>(result: ApiResult<T> | null | undefined): result is LiveApiResult<T> {
+  return result !== null && result !== undefined && result.ok && result.source === "live";
+}
+
+class WorkbenchCacheStore {
+  private portfolio: LiveApiResult<PortfolioData> | null = null;
+  private portfolioVersion = 0;
+  private portfolioInflight: {
+    readonly version: number;
+    readonly promise: Promise<ApiResult<PortfolioData>>;
+  } | null = null;
+  private readonly portfolioInvalidationListeners = new Set<() => void>();
+
+  private latestReview: CachedReviewEntry | null = null;
+  private reviewVersion = 0;
+  private readonly reviewInvalidationListeners = new Set<() => void>();
+
+  private protocolCatalog: LiveApiResult<readonly ProtocolModuleEntry[]> | null = null;
+  private catalogVersion = 0;
+  private catalogInflight: {
+    readonly version: number;
+    readonly promise: Promise<ApiResult<readonly ProtocolModuleEntry[]>>;
+  } | null = null;
+
+  private sseWired = false;
+
+  private ensureSseWired(): void {
+    if (this.sseWired || !isBrowser()) return;
+    this.sseWired = true;
+
+    for (const topic of PORTFOLIO_INVALIDATION_TOPICS) {
+      onWorkbenchEvent(topic, () => {
+        this.invalidatePortfolio();
+      });
+    }
+    for (const topic of REVIEW_INVALIDATION_TOPICS) {
+      onWorkbenchEvent(topic, () => {
+        this.invalidateLatestReview();
+      });
+    }
+    onWorkbenchEvent("stream.resync_required", () => {
+      this.invalidateProtocolCatalog();
+    });
+    onWorkbenchReconnect(() => {
+      this.invalidatePortfolio();
+      this.invalidateLatestReview();
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Portfolio (`/fleet` <-> `/positions`)
+  // ---------------------------------------------------------------------------
+
+  public getPortfolio(): LiveApiResult<PortfolioData> | null {
+    if (!isBrowser()) return null;
+    this.ensureSseWired();
+    return this.portfolio;
+  }
+
+  public getPortfolioVersion(): number {
+    return this.portfolioVersion;
+  }
+
+  public hydratePortfolio(
+    result: ApiResult<PortfolioData> | null | undefined,
+    expectedVersion?: number,
+  ): void {
+    if (!isBrowser()) return;
+    this.ensureSseWired();
+    if (expectedVersion !== undefined && expectedVersion !== this.portfolioVersion) {
+      return;
+    }
+    if (isLiveResult(result)) {
+      this.portfolio = result;
+    }
+  }
+
+  public invalidatePortfolio(): void {
+    if (!isBrowser()) return;
+    this.portfolioVersion += 1;
+    this.portfolio = null;
+    this.portfolioInflight = null;
+    for (const listener of this.portfolioInvalidationListeners) {
+      listener();
+    }
+  }
+
+  public subscribePortfolioInvalidation(listener: () => void): () => void {
+    if (!isBrowser()) return () => {};
+    this.ensureSseWired();
+    this.portfolioInvalidationListeners.add(listener);
+    return () => {
+      this.portfolioInvalidationListeners.delete(listener);
+    };
+  }
+
+  public fetchPortfolioDeduped(
+    fetcher: () => Promise<ApiResult<PortfolioData>>,
+  ): Promise<ApiResult<PortfolioData>> {
+    if (!isBrowser()) return fetcher();
+    this.ensureSseWired();
+    const version = this.portfolioVersion;
+    if (this.portfolioInflight && this.portfolioInflight.version === version) {
+      return this.portfolioInflight.promise;
+    }
+    const promise = fetcher().then((fresh) => {
+      if (this.portfolioInflight?.promise === promise) {
+        this.portfolioInflight = null;
+      }
+      if (this.portfolioVersion === version && isLiveResult(fresh)) {
+        this.portfolio = fresh;
+      }
+      return fresh;
+    });
+    this.portfolioInflight = { version, promise };
+    return promise;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Latest Review (`/` <-> `/rails`)
+  // ---------------------------------------------------------------------------
+
+  public getLatestReviewEntry(): CachedReviewEntry | null {
+    if (!isBrowser()) return null;
+    this.ensureSseWired();
+    return this.latestReview;
+  }
+
+  public getLatestReview(): LiveApiResult<LatestReviewPayload> | null {
+    return this.getLatestReviewEntry()?.result ?? null;
+  }
+
+  public getReviewVersion(): number {
+    return this.reviewVersion;
+  }
+
+  public hydrateLatestReview(
+    result: ApiResult<LatestReviewPayload> | null | undefined,
+    clockAnchor: ReviewClockAnchor | null = null,
+    expectedVersion?: number,
+  ): void {
+    if (!isBrowser()) return;
+    this.ensureSseWired();
+    if (expectedVersion !== undefined && expectedVersion !== this.reviewVersion) {
+      return;
+    }
+    if (!isLiveResult(result)) return;
+
+    // Never downgrade an already client-clock-anchored entry for the same snapshot to null.
+    const existing = this.latestReview;
+    const preserveExistingAnchor =
+      clockAnchor === null &&
+      existing !== null &&
+      existing.clockAnchor !== null &&
+      existing.result.data.serverUnixSecs === result.data.serverUnixSecs &&
+      existing.result.data.review?.executionId === result.data.review?.executionId &&
+      existing.result.data.review?.planId === result.data.review?.planId;
+
+    this.latestReview = {
+      result,
+      clockAnchor: preserveExistingAnchor ? existing.clockAnchor : clockAnchor,
+    };
+  }
+
+  public invalidateLatestReview(): void {
+    if (!isBrowser()) return;
+    this.reviewVersion += 1;
+    this.latestReview = null;
+    for (const listener of this.reviewInvalidationListeners) {
+      listener();
+    }
+  }
+
+  public subscribeReviewInvalidation(listener: () => void): () => void {
+    if (!isBrowser()) return () => {};
+    this.ensureSseWired();
+    this.reviewInvalidationListeners.add(listener);
+    return () => {
+      this.reviewInvalidationListeners.delete(listener);
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Protocol Catalog (`/score`)
+  // ---------------------------------------------------------------------------
+
+  public getProtocolCatalog(): LiveApiResult<readonly ProtocolModuleEntry[]> | null {
+    if (!isBrowser()) return null;
+    this.ensureSseWired();
+    return this.protocolCatalog;
+  }
+
+  public hydrateProtocolCatalog(
+    result: ApiResult<readonly ProtocolModuleEntry[]> | null | undefined,
+    expectedVersion?: number,
+  ): void {
+    if (!isBrowser()) return;
+    this.ensureSseWired();
+    if (expectedVersion !== undefined && expectedVersion !== this.catalogVersion) {
+      return;
+    }
+    if (isLiveResult(result)) {
+      this.protocolCatalog = result;
+    }
+  }
+
+  public invalidateProtocolCatalog(): void {
+    if (!isBrowser()) return;
+    this.catalogVersion += 1;
+    this.protocolCatalog = null;
+    this.catalogInflight = null;
+  }
+
+  public fetchProtocolCatalogDeduped(
+    fetcher: () => Promise<ApiResult<readonly ProtocolModuleEntry[]>>,
+  ): Promise<ApiResult<readonly ProtocolModuleEntry[]>> {
+    if (!isBrowser()) return fetcher();
+    this.ensureSseWired();
+    const version = this.catalogVersion;
+    if (this.catalogInflight && this.catalogInflight.version === version) {
+      return this.catalogInflight.promise;
+    }
+    const promise = fetcher().then((fresh) => {
+      if (this.catalogInflight?.promise === promise) {
+        this.catalogInflight = null;
+      }
+      if (this.catalogVersion === version && isLiveResult(fresh)) {
+        this.protocolCatalog = fresh;
+      }
+      return fresh;
+    });
+    this.catalogInflight = { version, promise };
+    return promise;
+  }
+
+  public reset(): void {
+    this.portfolio = null;
+    this.portfolioVersion = 0;
+    this.portfolioInflight = null;
+    this.latestReview = null;
+    this.reviewVersion = 0;
+    this.protocolCatalog = null;
+    this.catalogVersion = 0;
+    this.catalogInflight = null;
+  }
+}
+
+const workbenchCache = new WorkbenchCacheStore();
+
+export const getCachedPortfolio = () => workbenchCache.getPortfolio();
+export const getPortfolioCacheVersion = () => workbenchCache.getPortfolioVersion();
+export const hydratePortfolioCache = (
+  result: ApiResult<PortfolioData> | null | undefined,
+  expectedVersion?: number,
+) => workbenchCache.hydratePortfolio(result, expectedVersion);
+export const invalidatePortfolioCache = () => workbenchCache.invalidatePortfolio();
+export const subscribePortfolioInvalidation = (listener: () => void) =>
+  workbenchCache.subscribePortfolioInvalidation(listener);
+export const fetchPortfolioCached = (fetcher: () => Promise<ApiResult<PortfolioData>>) =>
+  workbenchCache.fetchPortfolioDeduped(fetcher);
+
+export const getCachedLatestReviewEntry = () => workbenchCache.getLatestReviewEntry();
+export const getCachedLatestReview = () => workbenchCache.getLatestReview();
+export const getReviewCacheVersion = () => workbenchCache.getReviewVersion();
+export const hydrateLatestReviewCache = (
+  result: ApiResult<LatestReviewPayload> | null | undefined,
+  clockAnchor: ReviewClockAnchor | null = null,
+  expectedVersion?: number,
+) => workbenchCache.hydrateLatestReview(result, clockAnchor, expectedVersion);
+export const invalidateLatestReviewCache = () => workbenchCache.invalidateLatestReview();
+export const subscribeReviewInvalidation = (listener: () => void) =>
+  workbenchCache.subscribeReviewInvalidation(listener);
+
+export const getCachedProtocolCatalog = () => workbenchCache.getProtocolCatalog();
+export const hydrateProtocolCatalogCache = (
+  result: ApiResult<readonly ProtocolModuleEntry[]> | null | undefined,
+  expectedVersion?: number,
+) => workbenchCache.hydrateProtocolCatalog(result, expectedVersion);
+export const invalidateProtocolCatalogCache = () => workbenchCache.invalidateProtocolCatalog();
+export const fetchProtocolCatalogCached = (
+  fetcher: () => Promise<ApiResult<readonly ProtocolModuleEntry[]>>,
+) => workbenchCache.fetchProtocolCatalogDeduped(fetcher);
+
+export const resetWorkbenchCache = () => workbenchCache.reset();

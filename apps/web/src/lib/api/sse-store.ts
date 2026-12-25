@@ -16,7 +16,9 @@ const NAMED_SSE_TOPICS = [
   "heartbeat",
   "plan.created",
   "simulation.completed",
+  "review.updated",
   "portfolio.updated",
+  "block_head",
   "indexer.progress",
   "history.backfill_progress",
   "bridge.arrival_poll",
@@ -24,6 +26,8 @@ const NAMED_SSE_TOPICS = [
   "stream.resync_required",
   "snapshot.pinned",
 ] as const;
+
+export type WorkbenchSseTopic = (typeof NAMED_SSE_TOPICS)[number];
 
 export interface SseStoreSnapshot {
   readonly connected: boolean;
@@ -48,11 +52,13 @@ const INITIAL_SNAPSHOT: SseStoreSnapshot = {
 class GlacierSseStore {
   private snapshot: SseStoreSnapshot = INITIAL_SNAPSHOT;
   private topicListeners = new Map<string, Set<() => void>>();
+  private reconnectListeners = new Set<() => void>();
   private listeners = new Set<() => void>();
   private eventSource: EventSource | null = null;
   private pendingEvents: SseTelemetryEvent[] = [];
   private rafScheduled = false;
   private started = false;
+  private hadDisconnect = false;
 
   public subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -75,11 +81,18 @@ class GlacierSseStore {
 
   // Reuse the shell stream. A burst should trigger at most one query per
   // topic per frame and never open an extra connection for a view.
-  public onTopic = (topic: typeof NAMED_SSE_TOPICS[number], callback: () => void) => {
+  public onTopic = (topic: WorkbenchSseTopic, callback: () => void) => {
     const listeners = this.topicListeners.get(topic) ?? new Set<() => void>();
     this.topicListeners.set(topic, listeners);
     listeners.add(callback);
     return () => { listeners.delete(callback); };
+  };
+
+  public onReconnect = (callback: () => void) => {
+    this.reconnectListeners.add(callback);
+    return () => {
+      this.reconnectListeners.delete(callback);
+    };
   };
 
   private emit(): void {
@@ -161,8 +174,15 @@ class GlacierSseStore {
       this.eventSource = es;
 
       es.onopen = () => {
+        const reconnected = this.hadDisconnect;
+        this.hadDisconnect = false;
         this.snapshot = { ...this.snapshot, connected: true, mode: "live" };
         this.emit();
+        if (reconnected) {
+          for (const listener of this.reconnectListeners) {
+            listener();
+          }
+        }
       };
 
       es.onmessage = (ev: MessageEvent<string>) => {
@@ -178,6 +198,7 @@ class GlacierSseStore {
       es.onerror = () => {
         es.close();
         this.eventSource = null;
+        this.hadDisconnect = true;
         this.snapshot = { ...this.snapshot, connected: false, mode: "offline" };
         this.emit();
       };
@@ -190,6 +211,7 @@ class GlacierSseStore {
 
 const singletonStore = new GlacierSseStore();
 export const onWorkbenchEvent = singletonStore.onTopic;
+export const onWorkbenchReconnect = singletonStore.onReconnect;
 
 export function useSseStore(): SseStoreSnapshot {
   return useSyncExternalStore(

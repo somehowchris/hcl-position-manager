@@ -2,7 +2,7 @@
 
 /** Execution DAG canvas and the evidence for its selected operation (ADR-026 / SPEC-10 §6.2). */
 
-import React, { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { useRailViewport, type SemanticZoomTier } from "@/lib/rail-viewport/useRailViewport";
 import { useGlowClaim } from "@/components/glacier/GlowProvider";
@@ -22,6 +22,13 @@ import {
 } from "@/components/glacier/Surfaces";
 import { AddressChip } from "@/components/glacier/FinancialPrimitives";
 import { fetchLatestReview } from "@/lib/api/client";
+import {
+  getCachedLatestReview,
+  getReviewCacheVersion,
+  hydrateLatestReviewCache,
+  subscribeReviewInvalidation,
+} from "@/lib/api/workbenchCache";
+import { advanceClock, clockSample } from "@/lib/domain/certificate";
 import {
   assetLabelFromId,
   normalizeAssetChainKey,
@@ -1661,12 +1668,18 @@ function ResetMapIcon() {
 }
 
 export interface RailMapViewProps {
-  readonly initialResult: ApiResult<LatestReviewPayload>;
+  readonly initialResult: ApiResult<LatestReviewPayload> | null;
 }
 
 export function RailMapView({ initialResult }: RailMapViewProps) {
   const { locale, t } = usePreferences();
-  const [result, setResult] = useState<ApiResult<LatestReviewPayload>>(initialResult);
+  const [result, setResult] = useState<ApiResult<LatestReviewPayload> | null>(() => {
+    if (initialResult) {
+      hydrateLatestReviewCache(initialResult);
+      return initialResult;
+    }
+    return getCachedLatestReview();
+  });
   const [strategyOverride, setStrategyOverride] = useState<{ planId: string; strategy: AsyncStrategy } | null>(null);
   const compactRail = useSyncExternalStore(subscribeCompactRail, compactRailSnapshot, desktopRailSnapshot);
   const [viewOverride, setViewOverride] = useState<RailViewMode | null>(null);
@@ -1684,23 +1697,54 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     if (viewMode === "steps") cancelGesture();
   }, [viewMode, cancelGesture]);
 
+  const requestId = useRef(0);
   const refresh = useCallback(async () => {
+    const id = ++requestId.current;
+    const version = getReviewCacheVersion();
+    const start = clockSample();
     const fresh = await fetchLatestReview();
+    if (id !== requestId.current) return;
+    if (fresh.ok && fresh.source === "live") {
+      const now = clockSample();
+      const rev = fresh.data.review;
+      const key = rev
+        ? [
+            rev.planId,
+            rev.executionId.trim().toLowerCase(),
+            rev.approvalDigest.trim().toLowerCase(),
+            rev.certificateExpiresAtUnixSecs ?? "no-expiry",
+          ].join("|")
+        : null;
+      hydrateLatestReviewCache(
+        fresh,
+        { start: now, serverMs: advanceClock(fresh.data.serverUnixSecs, start, now), key },
+        version,
+      );
+    }
     setResult(fresh);
   }, []);
 
   useEffect(() => {
-    let active = true;
-    void fetchLatestReview().then((fresh) => {
-      if (active) setResult(fresh);
+    if (initialResult) {
+      hydrateLatestReviewCache(initialResult);
+    }
+    const warmLive =
+      (initialResult !== null && initialResult.ok && initialResult.source === "live") ||
+      (initialResult === null && getCachedLatestReview() !== null);
+    if (!warmLive) {
+      void refresh();
+    }
+    const unsubscribe = subscribeReviewInvalidation(() => {
+      void refresh();
     });
     return () => {
-      active = false;
+      requestId.current++;
+      unsubscribe();
     };
-  }, []);
+  }, [initialResult, refresh]);
 
-  const isDemo = result.ok && result.source === "demo";
-  const dag: RailDagData | null = result.ok ? result.data.railDag : null;
+  const isDemo = Boolean(result?.ok && result.source === "demo");
+  const dag: RailDagData | null = result?.ok ? result.data.railDag : null;
   const certifiedStrategy: AsyncStrategy = dag?.asyncStrategy ?? "parallel_pre_async";
   const strategy = strategyOverride && strategyOverride.planId === dag?.planId
     ? strategyOverride.strategy
@@ -1932,6 +1976,16 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     resize.observe(canvas);
     return () => resize.disconnect();
   }, [dag, strategy, viewMode, fitCanvas, stage]);
+
+  if (!result) {
+    return (
+      <div
+        key="rails-loading"
+        className="workbench-content workbench-route-content"
+        aria-busy="true"
+      />
+    );
+  }
 
   if (!result.ok) {
     return (
