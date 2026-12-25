@@ -3684,3 +3684,375 @@ async fn get_receipts_canonical_batch_handles_mixed_outcomes_reorgs_and_batch_re
         .unwrap();
     assert_eq!(fallback_counts.len(), 2);
 }
+
+struct BatchMockFlags {
+    reject_batches: AtomicBool,
+    fault_every_n: AtomicUsize,
+    access_list_unsupported: AtomicBool,
+    non_canonical: AtomicBool,
+    http_counter: AtomicUsize,
+    fault_seq: AtomicUsize,
+}
+
+impl Default for BatchMockFlags {
+    fn default() -> Self {
+        Self {
+            reject_batches: AtomicBool::new(false),
+            fault_every_n: AtomicUsize::new(0),
+            access_list_unsupported: AtomicBool::new(false),
+            non_canonical: AtomicBool::new(false),
+            http_counter: AtomicUsize::new(0),
+            fault_seq: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "loopback JSON-RPC mock handles pinned state, access-list, and block-header methods for batch tests"
+)]
+fn handle_batch_mock_item(flags: &BatchMockFlags, item: &Value) -> Value {
+    let id = item.get("id").cloned().unwrap_or_else(|| json!(1));
+    let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = item
+        .get("params")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if flags.non_canonical.load(Ordering::Acquire) {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32000, "message": "block is not canonical"}
+        });
+    }
+    let f_n = flags.fault_every_n.load(Ordering::Acquire);
+    if f_n > 0 && flags.fault_seq.fetch_add(1, Ordering::Relaxed) % f_n == (f_n - 1) {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32000, "message": "header not found"}
+        });
+    }
+    match method {
+        "eth_getBalance" => {
+            let addr = params
+                .first()
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<Address>().ok())
+                .unwrap_or(Address::ZERO);
+            let last = u64::from(addr.as_slice().last().copied().unwrap_or(0));
+            json!({"jsonrpc": "2.0", "id": id, "result": format!("{:#x}", last * 100)})
+        }
+        "eth_getCode" => {
+            json!({"jsonrpc": "2.0", "id": id, "result": "0x60016000f3"})
+        }
+        "eth_getTransactionCount" => {
+            let addr = params
+                .first()
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<Address>().ok())
+                .unwrap_or(Address::ZERO);
+            let last = u64::from(addr.as_slice().last().copied().unwrap_or(0));
+            json!({"jsonrpc": "2.0", "id": id, "result": format!("{last:#x}")})
+        }
+        "eth_getStorageAt" => {
+            let slot_str = params.get(1).and_then(Value::as_str).unwrap_or("0x0");
+            let slot =
+                U256::from_str_radix(slot_str.trim_start_matches("0x"), 16).unwrap_or(U256::ZERO);
+            let word = B256::from(slot.saturating_add(U256::from(7u64)));
+            json!({"jsonrpc": "2.0", "id": id, "result": format!("{word:#x}")})
+        }
+        "eth_createAccessList" => {
+            if flags.access_list_unsupported.load(Ordering::Acquire) {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32601, "message": "method not found"}
+                });
+            }
+            let to = params
+                .first()
+                .and_then(|v| v.get("to"))
+                .and_then(Value::as_str)
+                .unwrap_or("0x0000000000000000000000000000000000000000");
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "accessList": [{
+                        "address": to,
+                        "storageKeys": [format!("{:#x}", B256::with_last_byte(9))]
+                    }],
+                    "gasUsed": "0x5208"
+                }
+            })
+        }
+        "eth_getBlockByNumber" => {
+            let num_str = params.first().and_then(Value::as_str).unwrap_or("0x0");
+            let num = u64::from_str_radix(num_str.trim_start_matches("0x"), 16).unwrap_or(0);
+            let hash = B256::from(U256::from(num));
+            let parent = B256::from(U256::from(num.saturating_sub(1)));
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "number": format!("{num:#x}"),
+                    "hash": format!("{hash:#x}"),
+                    "parentHash": format!("{parent:#x}"),
+                    "nonce": "0x0000000000000000",
+                    "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "stateRoot": format!("{:#x}", B256::repeat_byte(0x33)),
+                    "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "miner": "0x0000000000000000000000000000000000000000",
+                    "mixHash": format!("{:#x}", B256::repeat_byte(0x44)),
+                    "difficulty": "0x0",
+                    "extraData": "0x",
+                    "gasLimit": "0x1c9c380",
+                    "gasUsed": "0x0",
+                    "timestamp": "0x67000000",
+                    "baseFeePerGas": "0x3b9aca00",
+                    "transactions": [],
+                    "uncles": []
+                }
+            })
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": "method not found"}
+        }),
+    }
+}
+
+async fn spawn_batch_capable_mock(flags: Arc<BatchMockFlags>) -> Result<Url, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind loopback failed: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("local addr failed: {e}"))?
+        .port();
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let _ = stream.set_nodelay(true);
+            let flags = Arc::clone(&flags);
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                loop {
+                    let mut content_len = 0usize;
+                    let mut line = String::new();
+                    let mut got_headers = false;
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                if line == "\r\n" || line == "\n" {
+                                    break;
+                                }
+                                got_headers = true;
+                                if let Some(v) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if !got_headers {
+                        return;
+                    }
+                    let mut body = vec![0u8; content_len];
+                    if reader.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    flags.http_counter.fetch_add(1, Ordering::Relaxed);
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let resp_val = match parsed {
+                        Value::Array(_) if flags.reject_batches.load(Ordering::Acquire) => json!({
+                            "jsonrpc": "2.0",
+                            "id": null,
+                            "error": {"code": -32600, "message": "batch requests disabled"}
+                        }),
+                        Value::Array(items) => Value::Array(
+                            items
+                                .iter()
+                                .map(|item| handle_batch_mock_item(&flags, item))
+                                .collect(),
+                        ),
+                        single => handle_batch_mock_item(&flags, &single),
+                    };
+                    let Ok(resp_bytes) = serde_json::to_vec(&resp_val) else {
+                        return;
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                        resp_bytes.len()
+                    );
+                    let mut frame = Vec::with_capacity(header.len() + resp_bytes.len());
+                    frame.extend_from_slice(header.as_bytes());
+                    frame.extend_from_slice(&resp_bytes);
+                    if write_half.write_all(&frame).await.is_err()
+                        || write_half.flush().await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    Url::parse(&format!("http://127.0.0.1:{port}/main/evm/1"))
+        .map_err(|e| format!("url parse failed: {e}"))
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "integration test exercises 256-call chunking, partial fault retries, access-list fallback, header batching, batch rejection, and reorg fail-closed"
+)]
+async fn prefetch_accounts_and_storage_chunks_at_256_retries_partial_and_falls_back() {
+    let header = SnapshotHeader {
+        chain: Chain::EthereumMainnet,
+        block_number: 25_000_000,
+        block_hash: B256::repeat_byte(0xAA),
+        parent_hash: B256::repeat_byte(0xA9),
+        state_root: B256::repeat_byte(0x33),
+        timestamp: 1_800_000_000,
+        base_fee_per_gas: 1_000_000_000,
+        excess_blob_gas: Some(0),
+        prevrandao: Some(B256::repeat_byte(0x44)),
+    };
+
+    let flags = Arc::new(BatchMockFlags::default());
+    let url = spawn_batch_capable_mock(Arc::clone(&flags))
+        .await
+        .expect("mock server");
+    let client = test_client(Chain::EthereumMainnet, url).expect("client");
+
+    // 1. 100 accounts (300 calls) + 200 storage slots = 500 calls -> 2 batches of <=256 calls.
+    let accounts: Vec<Address> = (1u8..=100).map(Address::with_last_byte).collect();
+    let storage: Vec<(Address, U256)> = (0u64..200)
+        .map(|s| (Address::with_last_byte(1), U256::from(s)))
+        .collect();
+    let batch = client
+        .prefetch_accounts_and_storage_pinned(&header, &accounts, &storage)
+        .await
+        .expect("chunked prefetch");
+    assert_eq!(batch.accounts.len(), 100, "all 100 accounts prefetched");
+    assert_eq!(batch.storage.len(), 200, "all 200 storage slots prefetched");
+    assert_eq!(
+        flags.http_counter.load(Ordering::Relaxed),
+        2,
+        "500 calls must pack into exactly 2 JSON-RPC batches of <=256 calls"
+    );
+    assert_eq!(
+        batch
+            .accounts
+            .get(&Address::with_last_byte(42))
+            .map(|(b, _, n)| (*b, *n)),
+        Some((U256::from(4_200u64), 42)),
+        "prefetched balance and nonce must match mock state"
+    );
+    assert_eq!(
+        batch
+            .storage
+            .get(&(Address::with_last_byte(1), U256::from(10u64))),
+        Some(&B256::from(U256::from(17u64))),
+        "prefetched storage word must match mock state"
+    );
+
+    // 2. Partial per-item retry under 5% lagging-replica faults succeeds cleanly.
+    flags.http_counter.store(0, Ordering::Relaxed);
+    flags.fault_every_n.store(20, Ordering::Release);
+    let batch_fault = client
+        .prefetch_accounts_and_storage_pinned(
+            &header,
+            accounts.get(..10).unwrap_or_default(),
+            storage.get(..30).unwrap_or_default(),
+        )
+        .await
+        .expect("fault-tolerant prefetch");
+    assert_eq!(batch_fault.accounts.len(), 10, "10 accounts recovered");
+    assert_eq!(batch_fault.storage.len(), 30, "30 slots recovered");
+    assert!(
+        flags.http_counter.load(Ordering::Relaxed) <= 3,
+        "partial retry must keep HTTP batches bounded"
+    );
+    flags.fault_every_n.store(0, Ordering::Release);
+
+    // 3. `create_access_lists_pinned_batch` works cleanly, then auto-disables on -32601.
+    let tx_reqs: Vec<TransactionRequest> = [1u8, 2, 3]
+        .into_iter()
+        .map(|b| {
+            TransactionRequest::default()
+                .to(Address::with_last_byte(b))
+                .input(TransactionInput::new(
+                    Bytes::from_static(&[0x12, 0x34]).into(),
+                ))
+        })
+        .collect();
+    let lists = client
+        .create_access_lists_pinned_batch(&header, &tx_reqs)
+        .await
+        .expect("access list batch");
+    assert_eq!(lists.len(), 3, "1:1 access list count");
+    assert!(
+        lists.iter().all(Option::is_some),
+        "all advisory access lists resolved"
+    );
+
+    flags.access_list_unsupported.store(true, Ordering::Release);
+    let lists_unsup = client
+        .create_access_lists_pinned_batch(&header, &tx_reqs)
+        .await
+        .expect("unsupported access list degrades cleanly");
+    assert!(
+        lists_unsup.iter().all(Option::is_none),
+        "unsupported access list returns None"
+    );
+    assert!(
+        !client.is_access_list_supported(Chain::EthereumMainnet),
+        "access list auto-disables after -32601"
+    );
+
+    // 4. `fetch_headers_by_range_batch` fetches 64 headers in 1 batch and handles batch rejection.
+    flags.http_counter.store(0, Ordering::Relaxed);
+    let hdrs = client
+        .fetch_headers_by_range_batch(Chain::EthereumMainnet, 100..=163)
+        .await
+        .expect("header batch");
+    assert_eq!(hdrs.len(), 64, "all 64 headers fetched");
+    assert_eq!(
+        flags.http_counter.load(Ordering::Relaxed),
+        1,
+        "64 headers fit in 1 JSON-RPC batch"
+    );
+
+    flags.reject_batches.store(true, Ordering::Release);
+    let hdrs_fb = client
+        .fetch_headers_by_range_batch(Chain::EthereumMainnet, 200..=204)
+        .await
+        .expect("single-read header fallback");
+    assert_eq!(hdrs_fb.len(), 5, "all 5 fallback headers fetched");
+    assert!(
+        !client.is_json_rpc_batch_supported(Chain::EthereumMainnet),
+        "batch rejection disables JSON-RPC batching"
+    );
+
+    // 5. Non-canonical error fails closed with ReorgDetected.
+    flags.non_canonical.store(true, Ordering::Release);
+    let err = client
+        .prefetch_accounts_and_storage_pinned(&header, &[Address::with_last_byte(1)], &[])
+        .await
+        .expect_err("non-canonical read must fail closed");
+    assert!(
+        matches!(err, RpcError::ReorgDetected { .. }),
+        "expected ReorgDetected, got {err:?}"
+    );
+}
