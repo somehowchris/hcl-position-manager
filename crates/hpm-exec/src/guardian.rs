@@ -1501,24 +1501,118 @@ impl GuardianReplayState for ErpcForkDb {
     }
 }
 
-/// Live EIP-1898 block-hash-pinned eRPC replay state provider that constructs and verifies a fresh
-/// [`ErpcForkDb`] per requested canonical [`OverlayPin`] (`C2-01`, `C2-02`).
+/// Maximum warm `(chain, block_hash)` [`ErpcForkDb`] handles retained by
+/// [`ErpcReplayStateProvider`] before LRU eviction.
+const ERPC_FORK_DB_CACHE_CAPACITY: usize = 4;
+
+#[derive(Debug)]
+struct CachedForkDbEntry {
+    key: (Chain, B256),
+    db: ErpcForkDb,
+}
+
+/// Live EIP-1898 block-hash-pinned eRPC replay state provider (`C2-01`, `C2-02`).
+///
+/// Retains a bounded 4-entry LRU cache of warm [`ErpcForkDb`] handles keyed by
+/// `(chain, canonical_block_hash)` so bursts of triggers pinned to the same canonical block reuse
+/// warm storage/account caches without spawning redundant OS threads, while still running live
+/// [`ErpcForkDb::verify_header_canonical`] on every pin resolution.
 #[derive(Debug)]
 pub struct ErpcReplayStateProvider {
     client: Arc<ErpcClient>,
+    cache: tokio::sync::Mutex<Vec<CachedForkDbEntry>>,
 }
 
 impl ErpcReplayStateProvider {
-    /// Creates an EIP-1898 replay provider backed by `client`.
+    /// Creates an EIP-1898 replay provider backed by `client` with an empty bounded LRU cache.
     #[must_use]
     pub const fn new(client: Arc<ErpcClient>) -> Self {
-        Self { client }
+        Self {
+            client,
+            cache: tokio::sync::Mutex::const_new(Vec::new()),
+        }
     }
 
     /// Borrows the underlying [`ErpcClient`].
     #[must_use]
     pub fn client(&self) -> &ErpcClient {
         &self.client
+    }
+
+    /// Returns the number of warm block-pinned [`ErpcForkDb`] handles currently cached.
+    #[must_use]
+    pub fn cached_block_count(&self) -> usize {
+        self.lock_cache().len()
+    }
+
+    fn lock_cache(&self) -> tokio::sync::MutexGuard<'_, Vec<CachedForkDbEntry>> {
+        let mut spins: u32 = 0;
+        loop {
+            if let Ok(guard) = self.cache.try_lock() {
+                return guard;
+            }
+            if spins < 16 {
+                std::hint::spin_loop();
+                spins = spins.saturating_add(1);
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    fn lookup_warm_db(&self, key: (Chain, B256), expected: &SnapshotHeader) -> Option<ErpcForkDb> {
+        let mut cache = self.lock_cache();
+        let pos = cache
+            .iter()
+            .position(|entry| entry.key == key && entry.db.header() == expected)?;
+        let entry = cache.remove(pos);
+        let shared = entry.db.share();
+        cache.push(entry);
+        Some(shared)
+    }
+
+    fn evict_key(&self, key: (Chain, B256), expected: &SnapshotHeader) {
+        let evicted = {
+            let mut cache = self.lock_cache();
+            cache
+                .iter()
+                .position(|entry| entry.key == key && entry.db.header() == expected)
+                .map(|pos| cache.remove(pos))
+        };
+        drop(evicted);
+    }
+
+    fn insert_warm_db(
+        &self,
+        key: (Chain, B256),
+        expected: &SnapshotHeader,
+        fresh: ErpcForkDb,
+    ) -> ErpcForkDb {
+        let mut to_drop: Option<CachedForkDbEntry> = None;
+        let selected = {
+            let mut cache = self.lock_cache();
+            if let Some(pos) = cache
+                .iter()
+                .position(|entry| entry.key == key && entry.db.header() == expected)
+            {
+                let entry = cache.remove(pos);
+                let shared = entry.db.share();
+                cache.push(entry);
+                to_drop = Some(CachedForkDbEntry { key, db: fresh });
+                shared
+            } else {
+                if let Some(pos) = cache.iter().position(|entry| entry.key == key) {
+                    to_drop = Some(cache.remove(pos));
+                } else if cache.len() >= ERPC_FORK_DB_CACHE_CAPACITY {
+                    to_drop = Some(cache.remove(0));
+                }
+                let shared = fresh.share();
+                cache.push(CachedForkDbEntry { key, db: fresh });
+                shared
+            }
+        };
+        drop(to_drop);
+        selected
     }
 }
 
@@ -1532,10 +1626,22 @@ impl GuardianReplayState for ErpcReplayStateProvider {
                 pin.preconf_index
             ))));
         }
-        let header = overlay_pin_to_snapshot_header(pin);
-        let fork_db = ErpcForkDb::new(Arc::clone(&self.client), header, BTreeMap::new())?;
+        let key = (pin.chain, pin.canonical_block_hash);
+        let expected_header = overlay_pin_to_snapshot_header(pin);
+
+        if let Some(warm_db) = self.lookup_warm_db(key, &expected_header) {
+            if let Err(err) = warm_db.verify_header_canonical() {
+                if matches!(err, SimError::ReorgDetected { .. }) {
+                    self.evict_key(key, &expected_header);
+                }
+                return Err(err.into());
+            }
+            return Ok(warm_db);
+        }
+
+        let fork_db = ErpcForkDb::new(Arc::clone(&self.client), expected_header, BTreeMap::new())?;
         fork_db.verify_header_canonical()?;
-        Ok(fork_db)
+        Ok(self.insert_warm_db(key, &expected_header, fork_db))
     }
 }
 
