@@ -1991,7 +1991,7 @@ interface RailGraphSvgProps {
   readonly worldWidth: number;
   readonly worldHeight: number;
   readonly waveLabel: string;
-  readonly registerBundleLabelRef: (id: string, el: SVGTextElement | null) => void;
+  readonly getBundleLabelRef: (id: string) => (el: SVGTextElement | null) => void;
 }
 
 const RailGraphSvg = React.memo(function RailGraphSvg({
@@ -2007,7 +2007,7 @@ const RailGraphSvg = React.memo(function RailGraphSvg({
   worldWidth,
   worldHeight,
   waveLabel,
-  registerBundleLabelRef,
+  getBundleLabelRef,
 }: RailGraphSvgProps) {
   const routedEdges = useMemo(() => {
     const out: {
@@ -2098,7 +2098,8 @@ const RailGraphSvg = React.memo(function RailGraphSvg({
       {bundleBaseLabels.map(({ bundle: b, baseX }) => (
         <text
           key={`lbl-${b.id}`}
-          ref={(el) => registerBundleLabelRef(b.id, el)}
+          ref={getBundleLabelRef(b.id)}
+          data-bundle-label-id={b.id}
           x={baseX}
           y={b.y + labelPx * 0.35}
           textAnchor="start"
@@ -2305,6 +2306,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
   const laneOverlayRef = useRef<HTMLDivElement | null>(null);
   const bundleLabelRefs = useRef<Map<string, SVGTextElement>>(new Map());
+  const bundleLabelRefCallbacks = useRef<Map<string, (el: SVGTextElement | null) => void>>(new Map());
   const shiftedBundleIdsRef = useRef<Set<string>>(new Set());
   const lastLiveViewportRef = useRef<ViewportState>({ x: 16, y: 12, zoom: 1 });
   const liveOverlayDataRef = useRef<{
@@ -2312,14 +2314,67 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     crossDrops: readonly CrossDrop[];
   }>({ bundles: [], crossDrops: [] });
 
-  const registerBundleLabelRef = useCallback((id: string, el: SVGTextElement | null) => {
-    if (el) {
-      bundleLabelRefs.current.set(id, el);
-    } else {
-      bundleLabelRefs.current.delete(id);
-      shiftedBundleIdsRef.current.delete(id);
-    }
-  }, []);
+  const applyBundleLabelOffset = useCallback(
+    (item: BundleBaseLabel, el: SVGTextElement, vp: ViewportState, crossDrops: readonly CrossDrop[]) => {
+      const safeZoom = Math.max(vp.zoom, 0.01);
+      const inset = Math.max(0, -vp.x) / safeZoom;
+      const minLabelX = inset + 10 / safeZoom;
+      const shifted = shiftedBundleIdsRef.current;
+      if (inset <= 0 || minLabelX <= item.baseX) {
+        if (shifted.has(item.bundle.id) || el.style.display !== "" || el.style.transform !== "") {
+          el.style.display = "";
+          el.style.transform = "";
+          shifted.delete(item.bundle.id);
+        }
+        return;
+      }
+      const nextX = computeBundleLabelX(item.bundle, minLabelX, crossDrops);
+      shifted.add(item.bundle.id);
+      if (nextX === null) {
+        el.style.display = "none";
+        el.style.transform = "";
+      } else {
+        const dx = nextX - item.baseX;
+        el.style.display = "";
+        el.style.transform = dx === 0 ? "" : `translateX(${dx.toFixed(2)}px)`;
+      }
+    },
+    [],
+  );
+
+  const registerBundleLabelRef = useCallback(
+    (id: string, el: SVGTextElement | null) => {
+      if (el) {
+        bundleLabelRefs.current.set(id, el);
+        const { bundles, crossDrops } = liveOverlayDataRef.current;
+        const item = bundles.find((b) => b.bundle.id === id);
+        if (item) {
+          applyBundleLabelOffset(item, el, lastLiveViewportRef.current, crossDrops);
+        }
+      } else {
+        const prev = bundleLabelRefs.current.get(id);
+        if (prev) {
+          prev.style.display = "";
+          prev.style.transform = "";
+        }
+        bundleLabelRefs.current.delete(id);
+        shiftedBundleIdsRef.current.delete(id);
+      }
+    },
+    [applyBundleLabelOffset],
+  );
+
+  const getBundleLabelRef = useCallback(
+    (id: string) => {
+      let cb = bundleLabelRefCallbacks.current.get(id);
+      if (!cb) {
+        cb = (el: SVGTextElement | null) => registerBundleLabelRef(id, el);
+        bundleLabelRefCallbacks.current.set(id, cb);
+      }
+      return cb;
+    },
+    [registerBundleLabelRef],
+  );
 
   // Compositor-only live pan hook: moves ONLY the lightweight lane-label overlay (zero SVG mutations, zero layouts).
   const syncLaneOverlay = useCallback((vp: ViewportState) => {
@@ -2332,34 +2387,18 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   }, []);
 
   // Deferred settle hook (runs once at drag end / zoom / reset, never during active drag frames).
-  const syncBundleLabels = useCallback((vp: ViewportState) => {
-    const safeZoom = Math.max(vp.zoom, 0.01);
-    const inset = Math.max(0, -vp.x) / safeZoom;
-    const minLabelX = inset + 10 / safeZoom;
-    const { bundles, crossDrops } = liveOverlayDataRef.current;
-    const shifted = shiftedBundleIdsRef.current;
-    for (const item of bundles) {
-      const el = bundleLabelRefs.current.get(item.bundle.id);
-      if (!el) continue;
-      if (inset <= 0 || minLabelX <= item.baseX) {
-        if (shifted.has(item.bundle.id)) {
-          el.style.display = "";
-          el.style.transform = "";
-          shifted.delete(item.bundle.id);
-        }
-        continue;
+  const syncBundleLabels = useCallback(
+    (vp: ViewportState) => {
+      lastLiveViewportRef.current = vp;
+      const { bundles, crossDrops } = liveOverlayDataRef.current;
+      for (const item of bundles) {
+        const el = bundleLabelRefs.current.get(item.bundle.id);
+        if (!el) continue;
+        applyBundleLabelOffset(item, el, vp, crossDrops);
       }
-      const nextX = computeBundleLabelX(item.bundle, minLabelX, crossDrops);
-      shifted.add(item.bundle.id);
-      if (nextX === null) {
-        el.style.display = "none";
-      } else {
-        const dx = nextX - item.baseX;
-        el.style.display = "";
-        el.style.transform = dx === 0 ? "" : `translateX(${dx.toFixed(2)}px)`;
-      }
-    }
-  }, []);
+    },
+    [applyBundleLabelOffset],
+  );
 
   // `Reset 100%` honestly returns to 1.0x; the initial view is fitted to content on mount.
   const viewport = useRailViewport({
@@ -2678,6 +2717,12 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   liveOverlayDataRef.current = { bundles: bundleBaseLabels, crossDrops };
 
   useLayoutEffect(() => {
+    const activeIds = new Set(bundleBaseLabels.map((item) => item.bundle.id));
+    for (const id of bundleLabelRefCallbacks.current.keys()) {
+      if (!activeIds.has(id)) {
+        bundleLabelRefCallbacks.current.delete(id);
+      }
+    }
     for (const id of shiftedBundleIdsRef.current) {
       const el = bundleLabelRefs.current.get(id);
       if (el) {
@@ -3917,7 +3962,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                   worldWidth={derivedGraph.worldWidth}
                   worldHeight={worldHeight}
                   waveLabel={waveLabel}
-                  registerBundleLabelRef={registerBundleLabelRef}
+                  getBundleLabelRef={getBundleLabelRef}
                 />
 
                 {/* Cross-chain async boundary checkpoints, centred on their bridge drop line */}
