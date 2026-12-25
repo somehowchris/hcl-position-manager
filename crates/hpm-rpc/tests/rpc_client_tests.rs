@@ -4056,3 +4056,135 @@ async fn prefetch_accounts_and_storage_chunks_at_256_retries_partial_and_falls_b
         "expected ReorgDetected, got {err:?}"
     );
 }
+
+fn extract_yaml_string_lists(content: &str, key: &str) -> Vec<Vec<String>> {
+    let mut blocks = Vec::new();
+    let lines: Vec<&str> = content.lines().collect();
+    let mut idx = 0usize;
+    while let Some(&line) = lines.get(idx) {
+        let trimmed = line.trim();
+        if trimmed == format!("{key}:") {
+            let key_indent = line.len().saturating_sub(line.trim_start().len());
+            let mut items = Vec::new();
+            idx = idx.saturating_add(1);
+            while let Some(&next_line) = lines.get(idx) {
+                let next_trimmed = next_line.trim();
+                if next_trimmed.is_empty() || next_trimmed.starts_with('#') {
+                    idx = idx.saturating_add(1);
+                    continue;
+                }
+                let next_indent = next_line.len().saturating_sub(next_line.trim_start().len());
+                if next_indent <= key_indent {
+                    break;
+                }
+                if let Some(rest) = next_trimmed.strip_prefix("- ") {
+                    let val = rest.trim().trim_matches('"').trim_matches('\'').to_owned();
+                    items.push(val);
+                }
+                idx = idx.saturating_add(1);
+            }
+            blocks.push(items);
+            continue;
+        }
+        idx = idx.saturating_add(1);
+    }
+    blocks
+}
+
+#[test]
+fn deployed_erpc_configs_allow_eth_create_access_list_under_default_deny() {
+    const SAFE_EXACT_METHODS: &[&str] = &[
+        "eth_blockNumber",
+        "eth_call",
+        "eth_chainId",
+        "eth_createAccessList",
+        "eth_estimateGas",
+        "eth_feeHistory",
+        "eth_gasPrice",
+        "eth_getBalance",
+        "eth_getBlockByHash",
+        "eth_getBlockByNumber",
+        "eth_getBlockReceipts",
+        "eth_getCode",
+        "eth_getLogs",
+        "eth_getProof",
+        "eth_getStorageAt",
+        "eth_getTransactionByHash",
+        "eth_getTransactionCount",
+        "eth_getTransactionReceipt",
+        "eth_maxPriorityFeePerGas",
+        "eth_sendRawTransaction",
+        "net_version",
+        "web3_clientVersion",
+    ];
+    const REQUIRED_IGNORED: &[&str] = &[
+        "*",
+        "eth_sendTransaction",
+        "eth_sign*",
+        "personal_*",
+        "debug_*",
+        "admin_*",
+    ];
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let safe_set: BTreeSet<&str> = SAFE_EXACT_METHODS.iter().copied().collect();
+
+    for (rel_path, expected_blocks) in [
+        ("infra/erpc/erpc.yaml", 1usize),
+        ("infra/k8s/base/03-erpc.yaml", 1usize),
+        ("infra/helm/hpm-stack/templates/erpc.yaml", 1usize),
+        ("infra/docker/reth/erpc-fork-lab.yaml", 2usize),
+        ("infra/docker/reth/erpc-minimal-l1.yaml", 2usize),
+    ] {
+        let full_path = repo_root.join(rel_path);
+        let raw = std::fs::read_to_string(&full_path).expect("deployed eRPC config readable");
+
+        let allow_blocks = extract_yaml_string_lists(&raw, "allowMethods");
+        let ignore_blocks = extract_yaml_string_lists(&raw, "ignoreMethods");
+        assert_eq!(
+            allow_blocks.len(),
+            expected_blocks,
+            "{rel_path}: unexpected allowMethods block count"
+        );
+        assert_eq!(
+            ignore_blocks.len(),
+            expected_blocks,
+            "{rel_path}: unexpected ignoreMethods block count"
+        );
+
+        for (block_idx, allowed) in allow_blocks.iter().enumerate() {
+            assert!(
+                allowed.iter().any(|m| m == "eth_createAccessList"),
+                "{rel_path} allowMethods[{block_idx}] must include read-only eth_createAccessList"
+            );
+            for method in allowed {
+                assert!(
+                    !method.is_empty()
+                        && method
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                    "{rel_path} allowMethods[{block_idx}] contains non-literal entry {method:?}"
+                );
+                assert!(
+                    safe_set.contains(method.as_str()),
+                    "{rel_path} allowMethods[{block_idx}] contains unexpected method {method:?}"
+                );
+            }
+        }
+
+        for (block_idx, ignored) in ignore_blocks.iter().enumerate() {
+            for &required in REQUIRED_IGNORED {
+                assert!(
+                    ignored.iter().any(|m| m == required),
+                    "{rel_path} ignoreMethods[{block_idx}] missing required deny entry {required:?}"
+                );
+            }
+            for entry in ignored {
+                assert!(
+                    !entry.starts_with('!'),
+                    "{rel_path} ignoreMethods[{block_idx}] forbids negated entry {entry:?}"
+                );
+            }
+        }
+    }
+}
