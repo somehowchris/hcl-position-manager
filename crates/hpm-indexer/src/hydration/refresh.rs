@@ -1808,17 +1808,21 @@ pub(crate) async fn refresh_extended_pools(
             no_seed.push(pool);
         }
     }
-    let bancor = native::read_bancor_states(
-        client,
-        header,
-        seeds
-            .iter()
-            .filter_map(|(_, seed, ..)| native::bancor_key(seed)),
-    )
-    .await?;
-    let mut results = client
-        .multicall3_pinned_concurrent(header, &calls, HYDRATION_MULTICALL_CONCURRENCY)
-        .await?;
+    let (bancor, mut results) = tokio::try_join!(
+        native::read_bancor_states(
+            client,
+            header,
+            seeds
+                .iter()
+                .filter_map(|(_, seed, ..)| native::bancor_key(seed)),
+        ),
+        async {
+            client
+                .multicall3_pinned_concurrent(header, &calls, HYDRATION_MULTICALL_CONCURRENCY)
+                .await
+                .map_err(IndexerError::Rpc)
+        },
+    )?;
     let mut refreshed_ids = Vec::new();
     let mut refreshed = Vec::new();
     for (pool, seed, range, strategy_id, protocol, native) in seeds {

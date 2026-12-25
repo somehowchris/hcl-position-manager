@@ -1663,6 +1663,82 @@ verified_rpc = "https://base-rpc.publicnode.com"
 source_repo = "Uniswap/v3-periphery"
 
 [[contracts]]
+id = "uniswap_v3_tick_lens_eth"
+protocol = "uniswap-v3"
+version = "v3"
+tier = 1
+archetype = "ClmmV3"
+chain_id = 1
+chain_name = "ethereum"
+address = "0xbfd8137f7d1516D3ea5cA83523914859ec47F573"
+abi_path = "abis/uniswap/UniswapV3TickLens.json"
+abi_sha256 = "03782c543df5f3ded332d1e55642a37d36b92e102446a4b757cf43f04ae0e524"
+abi_entries = 1
+abi_source = "sourcify-v2:match"
+codehash = "0xbf1bb07babb013f146395ed6e1127f8f48d598f1765bc660a91d7b164cf93ff8"
+proxy_kind = "None"
+verified_at_block = 26710326
+verified_rpc = "https://ethereum-rpc.publicnode.com"
+source_repo = "Uniswap/v3-periphery"
+
+[[contracts]]
+id = "uniswap_v3_tick_lens_op"
+protocol = "uniswap-v3"
+version = "v3"
+tier = 1
+archetype = "ClmmV3"
+chain_id = 10
+chain_name = "optimism"
+address = "0xbfd8137f7d1516D3ea5cA83523914859ec47F573"
+abi_path = "abis/uniswap/UniswapV3TickLens.json"
+abi_sha256 = "03782c543df5f3ded332d1e55642a37d36b92e102446a4b757cf43f04ae0e524"
+abi_entries = 1
+abi_source = "sourcify-v2:match"
+codehash = "0xbf1bb07babb013f146395ed6e1127f8f48d598f1765bc660a91d7b164cf93ff8"
+proxy_kind = "None"
+verified_at_block = 161319312
+verified_rpc = "https://optimism-rpc.publicnode.com"
+source_repo = "Uniswap/v3-periphery"
+
+[[contracts]]
+id = "uniswap_v3_tick_lens_base"
+protocol = "uniswap-v3"
+version = "v3"
+tier = 1
+archetype = "ClmmV3"
+chain_id = 8453
+chain_name = "base"
+address = "0x0CdeE061c75D43c82520eD998C23ac2991c9ac6d"
+abi_path = "abis/uniswap/UniswapV3TickLens.json"
+abi_sha256 = "03782c543df5f3ded332d1e55642a37d36b92e102446a4b757cf43f04ae0e524"
+abi_entries = 1
+abi_source = "sourcify-v2:match"
+codehash = "0xbf1bb07babb013f146395ed6e1127f8f48d598f1765bc660a91d7b164cf93ff8"
+proxy_kind = "None"
+verified_at_block = 75235133
+verified_rpc = "https://base-rpc.publicnode.com"
+source_repo = "Uniswap/v3-periphery"
+
+[[contracts]]
+id = "uniswap_v3_tick_lens_arb"
+protocol = "uniswap-v3"
+version = "v3"
+tier = 1
+archetype = "ClmmV3"
+chain_id = 42161
+chain_name = "arbitrum"
+address = "0xbfd8137f7d1516D3ea5cA83523914859ec47F573"
+abi_path = "abis/uniswap/UniswapV3TickLens.json"
+abi_sha256 = "03782c543df5f3ded332d1e55642a37d36b92e102446a4b757cf43f04ae0e524"
+abi_entries = 1
+abi_source = "sourcify-v2:match"
+codehash = "0xbf1bb07babb013f146395ed6e1127f8f48d598f1765bc660a91d7b164cf93ff8"
+proxy_kind = "None"
+verified_at_block = 536703296
+verified_rpc = "https://arbitrum-one-rpc.publicnode.com"
+source_repo = "Uniswap/v3-periphery"
+
+[[contracts]]
 id = "uniswap_v4_pool_manager_eth"
 protocol = "uniswap-v4"
 version = "v4"
