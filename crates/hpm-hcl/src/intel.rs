@@ -12,9 +12,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use alloy_json_abi::Function;
-use alloy_primitives::U256;
+use alloy_primitives::{B256, U256};
 use hpm_domain::{
     DiagCode, Diagnostic, DiagnosticEnvelope, FileId, FixApplicability, Severity, SourceFile,
     SourceSpan,
@@ -27,7 +28,11 @@ use crate::ast::{
     ActionKind, AstArena, BlockKind, BlockNode, ExprId, ExprKind, ObjectKeyKind, TraversalOpKind,
 };
 use crate::eval::BUILTIN_SPECS;
-use crate::parser::parse_source;
+use crate::module_cache::{CachedParsedModule, CompiledModuleCache};
+use crate::parser::{
+    Chunk, RecoverySplitMode, count_body_top_blocks, lower_recovery_fragments,
+    parse_recovery_fragment, parse_source, split_top_level_chunks_for_recovery,
+};
 use crate::schema::{BLOCK_SCHEMAS, allowed_attrs_for_block};
 
 // ============================================================================
@@ -892,11 +897,23 @@ impl ProtocolCatalogIndex {
     /// Builds a [`ProtocolCatalogIndex`] by hashing and parsing every module in `modules_map`.
     #[must_use]
     pub fn build(modules_map: &BTreeMap<String, String>) -> Self {
+        Self::build_with_module_cache(modules_map, None).0
+    }
+
+    /// Builds a [`ProtocolCatalogIndex`] alongside a content-addressed [`CompiledModuleCache`]
+    /// reusing the single SHA-256 hash and AST parse per catalog module.
+    #[must_use]
+    pub fn build_with_module_cache(
+        modules_map: &BTreeMap<String, String>,
+        registry: Option<&ContractRegistry>,
+    ) -> (Self, CompiledModuleCache) {
         let mut modules = BTreeMap::new();
+        let mut cached_parsed = BTreeMap::new();
         let mut total_templates = 0usize;
 
-        for (path, text) in modules_map {
+        for (idx, (path, text)) in modules_map.iter().enumerate() {
             let sha_bytes = Sha256::digest(text.as_bytes());
+            let sha256 = B256::from_slice(sha_bytes.as_slice());
             let sha256_hex = hex::encode(sha_bytes.as_slice());
 
             let mut info = CatalogModuleInfo {
@@ -909,20 +926,33 @@ impl ProtocolCatalogIndex {
                 templates: BTreeMap::new(),
             };
 
-            if let Ok(sf) = SourceFile::new(FileId(0), path.as_str(), text.as_str()) {
+            let file_id = FileId(u32::try_from(idx.saturating_add(1)).unwrap_or(1));
+            if let Ok(sf) = SourceFile::new(file_id, path.as_str(), text.as_str()) {
                 let parsed = parse_source(&sf);
                 let mapper = Utf16Mapper::new(text.as_str());
                 index_module_ast(&parsed.arena, &mapper, path.as_str(), &mut info);
+                if !parsed.diagnostics.has_errors() {
+                    cached_parsed.insert(
+                        String::from(path.as_str()),
+                        CachedParsedModule::new(sha256, Arc::new(parsed.arena)),
+                    );
+                }
             }
 
             total_templates = total_templates.saturating_add(info.templates.len());
             modules.insert(String::from(path.as_str()), info);
         }
 
-        Self {
-            modules,
-            total_templates,
-        }
+        let registry_digest = registry.map(CompiledModuleCache::registry_fingerprint);
+        let cache = CompiledModuleCache::from_parsed_entries(cached_parsed, registry_digest);
+
+        (
+            Self {
+                modules,
+                total_templates,
+            },
+            cache,
+        )
     }
 
     /// Number of indexed `.hcl` protocol modules.
@@ -1561,27 +1591,287 @@ pub fn parse_best_effort(source: &str, cursor_byte: Option<usize>) -> AstArena {
     recover_parsed_arena(source, cursor_byte, &raw.arena).unwrap_or(raw.arena)
 }
 
+/// Result of scanning `source` for unclosed trailing delimiters after applying `cursor_patch`.
+#[derive(Clone, Copy, Debug)]
+struct UnclosedDelimSummary {
+    brace_depth: usize,
+    in_string: bool,
+}
+
+/// Outcome of attempting incremental single-chunk recovery.
+enum IncrementalRecovery {
+    /// Patching recovered additional top-level blocks merged into a fresh arena.
+    Recovered(Box<AstArena>),
+    /// Patching the affected chunk(s) proved no additional blocks can be recovered.
+    Unchanged,
+    /// Affected region is too broad or crosses string boundaries; run full-buffer recovery.
+    FallbackFull,
+}
+
 /// Attempts offset-preserving patched recovery from an already-parsed [`AstArena`].
 ///
 /// Skips the redundant raw re-parse performed by [`parse_best_effort`]; callers should invoke
-/// this only when the initial parse reported syntax errors. Returns `Some(recovered)` when the
-/// patched parse recovers at least as many top-level blocks as `raw_arena`.
+/// this only when the initial parse reported syntax errors. Uses incremental single-chunk
+/// recovery so undamaged top-level blocks in `raw_arena` are never re-parsed by `hcl-edit`,
+/// returning `Some(recovered)` only when patching actually recovers additional top-level blocks.
 #[must_use]
 pub fn recover_parsed_arena(
     source: &str,
     cursor_byte: Option<usize>,
     raw_arena: &AstArena,
 ) -> Option<AstArena> {
+    let cursor_patch = cursor_byte.and_then(|cursor| cursor_recovery_patch_key(source, cursor));
+    let summary = scan_unclosed_delims(source, cursor_patch);
+
+    // Fast path 1: if patching makes zero edits to `source`, re-parsing cannot recover any
+    // additional blocks beyond `raw_arena`.
+    if cursor_patch.is_none() && summary.brace_depth == 0 && !summary.in_string {
+        return None;
+    }
+
+    // Incremental path: patch and parse ONLY the top-level chunk(s) touched by `cursor_patch`
+    // and/or EOF brace closing, merging newly recovered blocks into a structural copy of
+    // `raw_arena` without re-parsing undamaged sibling blocks.
+    match try_recover_affected_chunks(source, cursor_patch, summary, raw_arena) {
+        IncrementalRecovery::Recovered(arena) => return Some(*arena),
+        IncrementalRecovery::Unchanged => return None,
+        IncrementalRecovery::FallbackFull => {}
+    }
+
+    // Fallback for malformed inputs spanning >50% of the buffer (e.g. an unclosed string quote
+    // early in the file): full patched parse.
     let patched = patch_incomplete_hcl(source, cursor_byte);
     let Ok(sf_patched) = SourceFile::new(FileId(0), "strategy.hcl", patched.as_str()) else {
         return None;
     };
     let recovered = parse_source(&sf_patched);
-    if recovered.arena.top_blocks.len() >= raw_arena.top_blocks.len() {
+    if recovered.arena.top_blocks.len() > raw_arena.top_blocks.len() {
         Some(recovered.arena)
     } else {
         None
     }
+}
+
+/// Scans `source` (treating `cursor_patch` bytes as whitespace) for unclosed `{` depth and
+/// unclosed string quotes at EOF, matching [`patch_incomplete_hcl`] byte-for-byte.
+fn scan_unclosed_delims(
+    source: &str,
+    cursor_patch: Option<(usize, usize)>,
+) -> UnclosedDelimSummary {
+    let bytes = source.as_bytes();
+    let mut brace_depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+
+    for (idx, &raw_b) in bytes.iter().enumerate() {
+        let b = if let Some((ps, pe)) = cursor_patch
+            && idx >= ps
+            && idx < pe
+            && raw_b != b'\r'
+            && raw_b != b'\n'
+        {
+            b' '
+        } else {
+            raw_b
+        };
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'#' => in_comment = true,
+            b'"' => in_string = true,
+            b'{' => brace_depth = brace_depth.saturating_add(1),
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    UnclosedDelimSummary {
+        brace_depth,
+        in_string,
+    }
+}
+
+fn build_patched_chunk_fragment(
+    chunk_slice: &str,
+    chunk_start: usize,
+    chunk_end: usize,
+    cursor_patch: Option<(usize, usize)>,
+    trailing_braces: usize,
+) -> String {
+    let mut patched_frag = String::with_capacity(
+        chunk_slice
+            .len()
+            .saturating_add(trailing_braces.saturating_mul(2)),
+    );
+    if let Some((ps, pe)) = cursor_patch
+        && ps < chunk_end
+        && pe > chunk_start
+    {
+        let rel_s = ps.saturating_sub(chunk_start);
+        let rel_e = pe.min(chunk_end).saturating_sub(chunk_start);
+        if let Some(prefix) = chunk_slice.get(..rel_s) {
+            patched_frag.push_str(prefix);
+        }
+        if let Some(mid) = chunk_slice.as_bytes().get(rel_s..rel_e) {
+            for &b in mid {
+                if b == b'\r' {
+                    patched_frag.push('\r');
+                } else if b == b'\n' {
+                    patched_frag.push('\n');
+                } else {
+                    patched_frag.push(' ');
+                }
+            }
+        }
+        if let Some(suffix) = chunk_slice.get(rel_e..) {
+            patched_frag.push_str(suffix);
+        }
+    } else {
+        patched_frag.push_str(chunk_slice);
+    }
+
+    for _ in 0..trailing_braces {
+        patched_frag.push_str("\n}");
+    }
+    patched_frag
+}
+
+fn select_affected_chunk_indices(
+    chunks: &[Chunk],
+    cursor_patch: Option<(usize, usize)>,
+    brace_depth: usize,
+) -> smallvec::SmallVec<[usize; 2]> {
+    let mut affected: smallvec::SmallVec<[usize; 2]> = smallvec::SmallVec::new();
+    if let Some((ps, pe)) = cursor_patch {
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if ps < chunk.end && pe >= chunk.start {
+                affected.push(idx);
+            }
+        }
+    }
+    if brace_depth > 0 {
+        let last_idx = chunks.len().saturating_sub(1);
+        if !affected.contains(&last_idx) {
+            affected.push(last_idx);
+        }
+    }
+    affected
+}
+
+fn try_recover_affected_chunks(
+    source: &str,
+    cursor_patch: Option<(usize, usize)>,
+    summary: UnclosedDelimSummary,
+    raw_arena: &AstArena,
+) -> IncrementalRecovery {
+    if summary.in_string || raw_arena.top_blocks.is_empty() {
+        return IncrementalRecovery::FallbackFull;
+    }
+    let chunks = split_top_level_chunks_for_recovery(source);
+    if chunks.len() <= 1 {
+        return IncrementalRecovery::FallbackFull;
+    }
+
+    let affected_indices =
+        select_affected_chunk_indices(&chunks, cursor_patch, summary.brace_depth);
+    if affected_indices.is_empty() {
+        return IncrementalRecovery::Unchanged;
+    }
+    if affected_indices.len() > 2 {
+        return IncrementalRecovery::FallbackFull;
+    }
+
+    let total_affected_bytes: usize = affected_indices
+        .iter()
+        .filter_map(|&idx| chunks.get(idx))
+        .map(|c| c.end.saturating_sub(c.start))
+        .sum();
+    if total_affected_bytes > source.len() / 2 {
+        return IncrementalRecovery::FallbackFull;
+    }
+
+    let last_chunk_idx = chunks.len().saturating_sub(1);
+    let mut parsed_patches = Vec::with_capacity(affected_indices.len());
+    let mut total_existing = 0usize;
+    let mut total_recovered = 0usize;
+
+    for &chunk_idx in &affected_indices {
+        let Some(&chunk) = chunks.get(chunk_idx) else {
+            return IncrementalRecovery::FallbackFull;
+        };
+        let Some(chunk_slice) = source.get(chunk.start..chunk.end) else {
+            return IncrementalRecovery::FallbackFull;
+        };
+        let chunk_start_u32 = u32::try_from(chunk.start).unwrap_or(u32::MAX);
+        let chunk_end_u32 = u32::try_from(chunk.end).unwrap_or(u32::MAX);
+
+        let existing_in_chunk = raw_arena
+            .top_blocks
+            .iter()
+            .filter_map(|&bid| raw_arena.get_block(bid))
+            .filter(|b| b.span.start >= chunk_start_u32 && b.span.start < chunk_end_u32)
+            .count();
+        total_existing = total_existing.saturating_add(existing_in_chunk);
+
+        let trailing_braces = if chunk_idx == last_chunk_idx {
+            summary.brace_depth
+        } else {
+            0
+        };
+        let patched_frag = build_patched_chunk_fragment(
+            chunk_slice,
+            chunk.start,
+            chunk.end,
+            cursor_patch,
+            trailing_braces,
+        );
+        let split_mode = if chunk.unclosed_brace {
+            RecoverySplitMode::SplitUnclosedTopBlocks
+        } else {
+            RecoverySplitMode::SingleChunk
+        };
+        let bodies = parse_recovery_fragment(patched_frag.as_str(), split_mode);
+        let rec_count = count_body_top_blocks(&bodies);
+        total_recovered = total_recovered.saturating_add(rec_count);
+        parsed_patches.push((chunk, bodies));
+    }
+
+    if total_recovered <= total_existing {
+        return IncrementalRecovery::Unchanged;
+    }
+
+    let mut merged = raw_arena.duplicate_structural();
+    let excluded_ranges: smallvec::SmallVec<[(u32, u32); 2]> = parsed_patches
+        .iter()
+        .map(|(chunk, _)| {
+            (
+                u32::try_from(chunk.start).unwrap_or(u32::MAX),
+                u32::try_from(chunk.end).unwrap_or(u32::MAX),
+            )
+        })
+        .collect();
+    merged.remove_top_blocks_in_ranges(&excluded_ranges);
+
+    for (chunk, bodies) in &parsed_patches {
+        lower_recovery_fragments(FileId(0), bodies, chunk.start, &mut merged);
+    }
+
+    merged.sort_top_blocks_by_start();
+    IncrementalRecovery::Recovered(Box::new(merged))
 }
 
 /// Returns the byte range `(line_start, line_end)` that patched recovery blanks for `cursor_byte`.
@@ -6005,5 +6295,57 @@ bridge "to_arb" {
         let full = extract_ast_fallback_graph_from_arena(&arena, &mapper, &[]);
         let summary = extract_ast_fallback_summary_from_arena(&arena);
         assert_eq!(summary, full.summary);
+    }
+
+    #[test]
+    fn incremental_recover_parsed_arena_skips_noops_and_recovers_midtyping_block() {
+        let base = r#"workspace "demo" {
+  schema_version = "1.0.0"
+}
+asset "weth_base" {
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}
+position "p0" {
+  chain         = "base"
+  receipt_asset = asset.weth_base
+}
+"#;
+        // Case 1: unclosed brace + incomplete cursor line `receipt_asset = asset.`
+        let unclosed =
+            format!("{base}position \"typing\" {{\n  chain = \"base\"\n  receipt_asset = asset.");
+        let sf = SourceFile::new(FileId(0), "strategy.hcl", unclosed.as_str()).unwrap();
+        let raw = parse_source(&sf);
+        assert!(raw.diagnostics.has_errors());
+        assert_eq!(raw.arena.top_blocks.len(), 3);
+        // Without cursor blanking, closing `}` alone cannot make `receipt_asset = asset.` valid.
+        assert!(
+            recover_parsed_arena(&unclosed, None, &raw.arena).is_none(),
+            "cursor-less recovery must skip redundant full-file parse when no new blocks recover"
+        );
+        // With cursor blanking on the incomplete line, incremental recovery recovers `typing`!
+        let rec = recover_parsed_arena(&unclosed, Some(unclosed.len()), &raw.arena)
+            .expect("cursor-aware incremental recovery must recover typing block");
+        assert_eq!(rec.top_blocks.len(), 4);
+        let syms = DocumentSymbols::from_arena(&rec);
+        assert!(syms.positions.contains_key("typing"));
+        assert!(syms.assets.contains_key("weth_base"));
+
+        // Case 2: balanced braces + incomplete cursor line `receipt_asset = asset.`
+        let closed = format!(
+            "{base}position \"typing_closed\" {{\n  chain = \"base\"\n  receipt_asset = asset.\n}}\n"
+        );
+        let cursor_byte = closed.find("asset.\n").unwrap() + "asset.".len();
+        let sf_c = SourceFile::new(FileId(0), "strategy.hcl", closed.as_str()).unwrap();
+        let raw_c = parse_source(&sf_c);
+        assert!(raw_c.diagnostics.has_errors());
+        assert_eq!(raw_c.arena.top_blocks.len(), 3);
+        assert!(recover_parsed_arena(&closed, None, &raw_c.arena).is_none());
+        let rec_c = recover_parsed_arena(&closed, Some(cursor_byte), &raw_c.arena)
+            .expect("closed-brace incremental recovery must recover typing_closed");
+        assert_eq!(rec_c.top_blocks.len(), 4);
+        let syms_c = DocumentSymbols::from_arena(&rec_c);
+        assert!(syms_c.positions.contains_key("typing_closed"));
     }
 }

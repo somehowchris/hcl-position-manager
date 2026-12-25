@@ -69,6 +69,21 @@ pub fn parse_source(source: &SourceFile) -> ParseOutput {
     let mut arena = AstArena::with_source_len(text.len());
     let mut diagnostics = DiagnosticEnvelope::new();
 
+    let (chunks, can_parse_chunked) = split_top_level_chunks_checked(text);
+    if can_parse_chunked {
+        for chunk in chunks {
+            let Some(slice) = text.get(chunk.start..chunk.end) else {
+                continue;
+            };
+            if slice.trim().is_empty() {
+                continue;
+            }
+            parse_chunk_with_recovery(source, chunk, &mut arena, &mut diagnostics);
+        }
+        diagnostics.sort_canonical();
+        return ParseOutput { arena, diagnostics };
+    }
+
     match hcl_edit::parser::parse_body(text) {
         Ok(body) => {
             lower_top_body(source, &body, 0, &mut arena, &mut diagnostics);
@@ -76,7 +91,6 @@ pub fn parse_source(source: &SourceFile) -> ParseOutput {
         Err(full_err) => {
             let full_err_offset = full_err.location().offset();
             let full_diag = make_syntax_error_diag(source, 0, &full_err);
-            let chunks = split_top_level_chunks(text);
             let mut full_err_covered = false;
 
             for chunk in chunks {
@@ -106,10 +120,79 @@ pub fn parse_source(source: &SourceFile) -> ParseOutput {
 
 /// Half-open byte range of a single top-level block or statement chunk inside the source buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Chunk {
-    start: usize,
-    end: usize,
-    unclosed_brace: bool,
+pub(crate) struct Chunk {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) unclosed_brace: bool,
+}
+
+/// Splits `src` into top-level chunks for incremental error recovery.
+pub(crate) fn split_top_level_chunks_for_recovery(src: &str) -> Vec<Chunk> {
+    split_top_level_chunks_checked(src).0
+}
+
+/// Controls whether fragment recovery may split merged unclosed top-level blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoverySplitMode {
+    SingleChunk,
+    SplitUnclosedTopBlocks,
+}
+
+/// Parses a single patched recovery fragment (falling back to `split_unclosed_top_blocks` when
+/// `split_mode == RecoverySplitMode::SplitUnclosedTopBlocks`) and returns `(rel_offset, Body)`.
+pub(crate) fn parse_recovery_fragment(
+    fragment: &str,
+    split_mode: RecoverySplitMode,
+) -> Vec<(usize, Body)> {
+    if let Ok(body) = hcl_edit::parser::parse_body(fragment) {
+        return vec![(0, body)];
+    }
+    if split_mode != RecoverySplitMode::SplitUnclosedTopBlocks {
+        return Vec::new();
+    }
+    let sub_splits = split_unclosed_top_blocks(fragment);
+    if sub_splits.len() <= 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (rel_s, rel_e) in sub_splits {
+        if let Some(sub) = fragment.get(rel_s..rel_e)
+            && let Ok(body) = hcl_edit::parser::parse_body(sub)
+        {
+            out.push((rel_s, body));
+        }
+    }
+    out
+}
+
+/// Counts top-level blocks across parsed recovery fragment bodies.
+pub(crate) fn count_body_top_blocks(bodies: &[(usize, Body)]) -> usize {
+    let mut total = 0usize;
+    for (_, body) in bodies {
+        for structure in body {
+            if matches!(structure, Structure::Block(_)) {
+                total = total.saturating_add(1);
+            }
+        }
+    }
+    total
+}
+
+/// Lowers parsed recovery fragment bodies into `arena` preserving exact `FileId` byte spans.
+pub(crate) fn lower_recovery_fragments(
+    file_id: FileId,
+    bodies: &[(usize, Body)],
+    chunk_start: usize,
+    arena: &mut AstArena,
+) {
+    let Ok(dummy_sf) = SourceFile::new(file_id, "", "") else {
+        return;
+    };
+    let mut ignored_diags = DiagnosticEnvelope::new();
+    for (rel_off, body) in bodies {
+        let base_offset = chunk_start.saturating_add(*rel_off);
+        lower_top_body(&dummy_sf, body, base_offset, arena, &mut ignored_diags);
+    }
 }
 
 #[derive(Default)]
@@ -124,26 +207,44 @@ impl DelimDepth {
         self.brace == 0 && self.bracket == 0 && self.paren == 0
     }
 
-    const fn step(&mut self, b: u8) -> bool {
+    const fn step(&mut self, b: u8) -> (bool, bool) {
         match b {
             b'{' => self.brace = self.brace.saturating_add(1),
             b'}' => {
+                if self.brace == 0 {
+                    return (true, true);
+                }
                 self.brace = self.brace.saturating_sub(1);
-                return self.is_zero();
+                return (self.is_zero(), false);
             }
             b'[' => self.bracket = self.bracket.saturating_add(1),
-            b']' => self.bracket = self.bracket.saturating_sub(1),
+            b']' => {
+                if self.bracket == 0 {
+                    return (false, true);
+                }
+                self.bracket = self.bracket.saturating_sub(1);
+            }
             b'(' => self.paren = self.paren.saturating_add(1),
-            b')' => self.paren = self.paren.saturating_sub(1),
+            b')' => {
+                if self.paren == 0 {
+                    return (false, true);
+                }
+                self.paren = self.paren.saturating_sub(1);
+            }
             _ => {}
         }
-        false
+        (false, false)
     }
 }
 
 /// Splits `src` into top-level block/statement chunks while accurately respecting comments,
 /// quoted strings, `${...}` interpolations, heredocs, and nested braces/brackets/parens.
-fn split_top_level_chunks(src: &str) -> Vec<Chunk> {
+///
+/// Also returns `can_parse_chunked`: `true` iff `src` is a clean multi-block sequence with no
+/// top-level attributes, no unclosed block comments/heredocs, no unmatched closing delimiters,
+/// and no same-line consecutive blocks (so chunked parsing is semantically identical to a
+/// full-file `parse_body` while avoiding a wasted full-file parse on mid-typing syntax errors).
+fn split_top_level_chunks_checked(src: &str) -> (Vec<Chunk>, bool) {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut chunks = Vec::new();
@@ -152,6 +253,7 @@ fn split_top_level_chunks(src: &str) -> Vec<Chunk> {
     let mut chunk_start: Option<usize> = None;
     let mut depth = DelimDepth::default();
     let mut saw_equals_at_zero = false;
+    let mut can_parse_chunked = true;
 
     while pos < len {
         let Some(&b) = bytes.get(pos) else {
@@ -163,7 +265,12 @@ fn split_top_level_chunks(src: &str) -> Vec<Chunk> {
             continue;
         }
         if b == b'/' && bytes.get(pos.saturating_add(1)) == Some(&b'*') {
-            pos = advance_past_block_comment(bytes, pos);
+            if let Some(next) = advance_past_block_comment_checked(bytes, pos) {
+                pos = next;
+            } else {
+                can_parse_chunked = false;
+                pos = len;
+            }
             continue;
         }
         if b.is_ascii_whitespace() {
@@ -186,29 +293,45 @@ fn split_top_level_chunks(src: &str) -> Vec<Chunk> {
             chunk_start = Some(pos);
         }
         if b == b'"' {
-            pos = advance_past_string(bytes, pos);
+            let (next, closed) = advance_past_string_checked(bytes, pos);
+            if !closed {
+                can_parse_chunked = false;
+            }
+            pos = next;
             continue;
         }
         if b == b'<'
             && bytes.get(pos.saturating_add(1)) == Some(&b'<')
-            && let Some(after_heredoc) = try_advance_heredoc(bytes, pos)
+            && let Some((after_heredoc, closed)) = try_advance_heredoc_checked(bytes, pos)
         {
+            if !closed {
+                can_parse_chunked = false;
+            }
             pos = after_heredoc;
             continue;
         }
 
         if b == b'=' && depth.is_zero() {
             saw_equals_at_zero = true;
+            can_parse_chunked = false;
         }
-        let closed_block = depth.step(b);
+        let (closed_block, unmatched) = depth.step(b);
+        if unmatched {
+            can_parse_chunked = false;
+        }
         pos = pos.saturating_add(1);
-        if closed_block && let Some(start) = chunk_start.take() {
+        if closed_block
+            && !saw_equals_at_zero
+            && let Some(start) = chunk_start.take()
+        {
+            if has_same_line_trailing_token(bytes, pos) {
+                can_parse_chunked = false;
+            }
             chunks.push(Chunk {
                 start,
                 end: pos,
                 unclosed_brace: false,
             });
-            saw_equals_at_zero = false;
         }
     }
 
@@ -219,7 +342,35 @@ fn split_top_level_chunks(src: &str) -> Vec<Chunk> {
             unclosed_brace: depth.brace > 0,
         });
     }
-    chunks
+    let chunked_ok = can_parse_chunked && chunks.len() > 1;
+    (chunks, chunked_ok)
+}
+
+fn has_same_line_trailing_token(bytes: &[u8], mut pos: usize) -> bool {
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'\n' {
+            return false;
+        }
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            pos = pos.saturating_add(1);
+            continue;
+        }
+        if b == b'#' || (b == b'/' && bytes.get(pos.saturating_add(1)) == Some(&b'/')) {
+            return false;
+        }
+        if b == b'/' && bytes.get(pos.saturating_add(1)) == Some(&b'*') {
+            let Some(after) = advance_past_block_comment_checked(bytes, pos) else {
+                return true;
+            };
+            if bytes.get(pos..after).is_some_and(|s| s.contains(&b'\n')) {
+                return false;
+            }
+            pos = after;
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 fn advance_to_newline(bytes: &[u8], mut pos: usize) -> usize {
@@ -233,14 +384,18 @@ fn advance_to_newline(bytes: &[u8], mut pos: usize) -> usize {
 }
 
 fn advance_past_block_comment(bytes: &[u8], start: usize) -> usize {
+    advance_past_block_comment_checked(bytes, start).unwrap_or(bytes.len())
+}
+
+fn advance_past_block_comment_checked(bytes: &[u8], start: usize) -> Option<usize> {
     let mut pos = start.saturating_add(2);
     while let Some(&b) = bytes.get(pos) {
         if b == b'*' && bytes.get(pos.saturating_add(1)) == Some(&b'/') {
-            return pos.saturating_add(2);
+            return Some(pos.saturating_add(2));
         }
         pos = pos.saturating_add(1);
     }
-    bytes.len()
+    None
 }
 
 /// Maximum nested `"${...}"` string-template stack depth in the recovery scanner before failing
@@ -248,13 +403,17 @@ fn advance_past_block_comment(bytes: &[u8], start: usize) -> usize {
 const MAX_STRING_RECOVERY_DEPTH: usize = 256;
 
 fn advance_past_string(bytes: &[u8], start: usize) -> usize {
+    advance_past_string_checked(bytes, start).0
+}
+
+fn advance_past_string_checked(bytes: &[u8], start: usize) -> (usize, bool) {
     let mut pos = start.saturating_add(1);
     let mut depths: SmallVec<[u32; 8]> = SmallVec::new();
     depths.push(0);
 
     while let Some(&b) = bytes.get(pos) {
         let Some(depth) = depths.last_mut() else {
-            return pos;
+            return (pos, true);
         };
         if *depth == 0 {
             if b == b'\\' {
@@ -265,7 +424,7 @@ fn advance_past_string(bytes: &[u8], start: usize) -> usize {
                 depths.pop();
                 pos = pos.saturating_add(1);
                 if depths.is_empty() {
-                    return pos;
+                    return (pos, true);
                 }
                 continue;
             }
@@ -287,16 +446,20 @@ fn advance_past_string(bytes: &[u8], start: usize) -> usize {
             *depth = depth.saturating_sub(1);
         } else if b == b'"' {
             if depths.len() >= MAX_STRING_RECOVERY_DEPTH {
-                return bytes.len();
+                return (bytes.len(), false);
             }
             depths.push(0);
         }
         pos = pos.saturating_add(1);
     }
-    bytes.len()
+    (bytes.len(), false)
 }
 
 fn try_advance_heredoc(bytes: &[u8], start: usize) -> Option<usize> {
+    try_advance_heredoc_checked(bytes, start).map(|(next, _)| next)
+}
+
+fn try_advance_heredoc_checked(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
     let mut pos = start.saturating_add(2);
     if bytes.get(pos) == Some(&b'-') {
         pos = pos.saturating_add(1);
@@ -336,11 +499,11 @@ fn try_advance_heredoc(bytes: &[u8], start: usize) -> Option<usize> {
             line_end
         };
         if trimmed == marker {
-            return Some(next);
+            return Some((next, true));
         }
         pos = next;
     }
-    Some(bytes.len())
+    Some((bytes.len(), false))
 }
 
 const fn trim_ascii_bytes(mut slice: &[u8]) -> &[u8] {

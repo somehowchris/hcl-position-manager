@@ -25,8 +25,37 @@ use crate::eval::{
     ConstValue, EvalEnv, EvalPayload, EvalScope, MAX_EXPANDED_NODES, MAX_TEMPLATE_DEPTH,
     TypedValue, eval_expr_in_scope,
 };
+use crate::module_cache::CompiledModuleCache;
 use crate::parser::parse_source;
 use crate::schema::{parse_b256_literal, require_single_label};
+
+/// Either a freshly parsed owned [`AstArena`] (always index `0` for the root file, or uncached
+/// module overrides) or a zero-copy `Arc`-shared cached immutable module [`AstArena`].
+#[derive(Debug)]
+pub(crate) enum ModuleArena {
+    Owned(Box<AstArena>),
+    Shared(Arc<AstArena>),
+}
+
+impl core::ops::Deref for ModuleArena {
+    type Target = AstArena;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(arena) => arena,
+            Self::Shared(arena) => arena,
+        }
+    }
+}
+
+impl ModuleArena {
+    pub(crate) fn into_owned_or_default(self) -> AstArena {
+        match self {
+            Self::Owned(arena) => *arena,
+            Self::Shared(_) => AstArena::new(),
+        }
+    }
+}
 
 /// Single block scheduled for compilation, either directly from the root document or expanded
 /// from a parameterized `template` / `module`.
@@ -49,7 +78,7 @@ pub(crate) struct ScheduledBlock {
 #[derive(Debug)]
 pub(crate) struct ExpansionResult {
     /// Backing arenas (`[0]` is always the root parsed AST; `1..` are parsed `module` arenas).
-    pub arenas: Vec<AstArena>,
+    pub arenas: Vec<ModuleArena>,
     /// Flattened, bounded list of concrete blocks to compile.
     pub blocks: Vec<ScheduledBlock>,
     /// SHA-256 content digests recorded for every resolved `module` (written to `ProgramIr::template_digests`).
@@ -95,7 +124,7 @@ struct PendingModuleUse {
 /// Intermediate state between Phase A (recursive `module` loading) and Phase B (`use` expansion),
 /// allowing the compiler to index module-exported `asset` blocks before evaluating `use` params.
 pub(crate) struct ModuleLoadState {
-    pub arenas: Vec<AstArena>,
+    pub arenas: Vec<ModuleArena>,
     pub arena_identities: Vec<String>,
     pub module_singleton_blocks: Vec<ScheduledBlock>,
     pub module_digests: BTreeMap<String, B256>,
@@ -152,17 +181,22 @@ pub fn extract_module_import_sources(path: &str, text: &str) -> Result<Vec<Strin
 /// Phase A of Pass 3: registers root templates and recursively resolves all `module` imports
 /// (with SHA-256 pinning, cycle detection, depth limits, exported template registration, and
 /// diamond-dependency deduplication).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Phase-A module loader wiring root AST, virtual modules, optional cache, and env"
+)]
 pub(crate) fn load_modules_pass(
     root_arena: AstArena,
     modules_map: &BTreeMap<String, String>,
     shared_modules_map: Option<&BTreeMap<String, String>>,
+    module_cache: Option<&CompiledModuleCache>,
     contracts_dir: Option<&Path>,
     module_resolution: ModuleResolutionPolicy,
     base_env: &EvalEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> ModuleLoadState {
     let mut state = LoaderState {
-        arenas: vec![root_arena],
+        arenas: vec![ModuleArena::Owned(Box::new(root_arena))],
         arena_identities: vec![String::from("<root>")],
         module_singleton_blocks: Vec::new(),
         module_digests: BTreeMap::new(),
@@ -173,6 +207,7 @@ pub(crate) fn load_modules_pass(
         next_module_file_id: 1,
         modules_map,
         shared_modules_map,
+        module_cache,
         contracts_dir,
         module_resolution,
     };
@@ -285,7 +320,7 @@ pub(crate) fn expand_uses_pass(
 }
 
 struct LoaderState<'a> {
-    arenas: Vec<AstArena>,
+    arenas: Vec<ModuleArena>,
     arena_identities: Vec<String>,
     module_singleton_blocks: Vec<ScheduledBlock>,
     module_digests: BTreeMap<String, B256>,
@@ -296,12 +331,13 @@ struct LoaderState<'a> {
     next_module_file_id: u32,
     modules_map: &'a BTreeMap<String, String>,
     shared_modules_map: Option<&'a BTreeMap<String, String>>,
+    module_cache: Option<&'a CompiledModuleCache>,
     contracts_dir: Option<&'a Path>,
     module_resolution: ModuleResolutionPolicy,
 }
 
 struct UseExpanderState {
-    arenas: Vec<AstArena>,
+    arenas: Vec<ModuleArena>,
     arena_identities: Vec<String>,
     blocks: Vec<ScheduledBlock>,
     arena_templates: Vec<BTreeMap<String, TemplateEntry>>,
@@ -439,6 +475,43 @@ impl LoaderState<'_> {
         true
     }
 
+    fn resolve_module_arena(
+        &mut self,
+        hdr: &ModuleHeader,
+        diagnostics: &mut DiagnosticEnvelope,
+    ) -> Option<(B256, ModuleArena)> {
+        if !self.modules_map.contains_key(&hdr.src_key)
+            && let Some(cached) = self.module_cache.and_then(|c| c.get_parsed(&hdr.src_key))
+        {
+            if cached.sha256 != hdr.pinned_sha {
+                emit_sha_mismatch(hdr, cached.sha256, diagnostics);
+                return None;
+            }
+            return Some((
+                cached.sha256,
+                ModuleArena::Shared(Arc::clone(&cached.arena)),
+            ));
+        }
+
+        let module_text = self.load_module_source(hdr, diagnostics)?;
+        let actual_sha = B256::from_slice(&Sha256::digest(module_text.as_bytes()));
+        if actual_sha != hdr.pinned_sha {
+            emit_sha_mismatch(hdr, actual_sha, diagnostics);
+            return None;
+        }
+
+        let file_id = FileId(self.next_module_file_id);
+        self.next_module_file_id = self.next_module_file_id.saturating_add(1);
+        let Ok(mod_source) = SourceFile::new(file_id, hdr.src_key.as_str(), module_text) else {
+            return None;
+        };
+        let parsed = parse_source(&mod_source);
+        for d in parsed.diagnostics.diagnostics {
+            diagnostics.push(d);
+        }
+        Some((actual_sha, ModuleArena::Owned(Box::new(parsed.arena))))
+    }
+
     fn expand_module_block(
         &mut self,
         parent_arena_idx: usize,
@@ -462,28 +535,13 @@ impl LoaderState<'_> {
             return depth;
         }
 
-        let Some(module_text) = self.load_module_source(&hdr, diagnostics) else {
+        let Some((actual_sha, module_arena)) = self.resolve_module_arena(&hdr, diagnostics) else {
             return 0;
         };
-        let actual_sha = B256::from_slice(&Sha256::digest(module_text.as_bytes()));
-        if actual_sha != hdr.pinned_sha {
-            emit_sha_mismatch(&hdr, actual_sha, diagnostics);
-            return 0;
-        }
-
-        let file_id = FileId(self.next_module_file_id);
-        self.next_module_file_id = self.next_module_file_id.saturating_add(1);
-        let Ok(mod_source) = SourceFile::new(file_id, hdr.src_key.as_str(), module_text) else {
-            return 0;
-        };
-        let parsed = parse_source(&mod_source);
-        for d in parsed.diagnostics.diagnostics {
-            diagnostics.push(d);
-        }
 
         let new_arena_idx = self.arenas.len();
-        let top_len = parsed.arena.top_blocks.len();
-        self.arenas.push(parsed.arena);
+        let top_len = module_arena.top_blocks.len();
+        self.arenas.push(module_arena);
         self.arena_templates.push(BTreeMap::new());
         self.arena_identities
             .push(String::from(hdr.src_key.as_str()));

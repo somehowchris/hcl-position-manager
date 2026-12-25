@@ -39,6 +39,7 @@ use crate::eval::{
     eval_expr_in_scope, eval_expr_ssa_in_scope, is_descriptor_ref, is_null_const, join_provenance,
     materialize_value_in_graph, parse_decimal_to_u256, parse_raw_u256,
 };
+use crate::module_cache::CompiledModuleCache;
 use crate::parser::{ParseOutput, parse_source};
 use crate::schema::{
     BlockLabel, allowed_attrs_for_block, check_allowed_attributes, check_legacy_string_call,
@@ -47,7 +48,7 @@ use crate::schema::{
     parse_yield_component_kind, protocol_requires_fungible_input, report_stray_top_level_attrs,
     require_single_label,
 };
-use crate::template::{ScheduledBlock, expand_uses_pass, load_modules_pass};
+use crate::template::{ModuleArena, ScheduledBlock, expand_uses_pass, load_modules_pass};
 use crate::v2::{SchemaGeneration, compile_v2};
 
 /// Compilation mode determining whether unbound `input`/`var` parameters emit warning `W2005`
@@ -423,7 +424,7 @@ pub(crate) fn compile_parsed(
     registry: Option<&ContractRegistry>,
     options: &CompileOptions,
 ) -> CompileOutcome {
-    compile_parsed_returning_arena(parsed, registry, options).0
+    compile_parsed_returning_arena(parsed, registry, options, None).0
 }
 
 /// Runs the full 6-pass Stage-1 HCL compiler over a parsed schema 1.x file and moves the root
@@ -432,6 +433,7 @@ pub(crate) fn compile_parsed_returning_arena(
     parsed: ParseOutput,
     registry: Option<&ContractRegistry>,
     options: &CompileOptions,
+    module_cache: Option<&CompiledModuleCache>,
 ) -> (CompileOutcome, AstArena) {
     // Pass 1 & 2 (span-preserving parse with multi-block recovery) produced `parsed`.
     let mut diagnostics = parsed.diagnostics;
@@ -449,6 +451,7 @@ pub(crate) fn compile_parsed_returning_arena(
         parsed.arena,
         &options.modules,
         options.shared_virtual_modules.as_deref(),
+        module_cache,
         options.contracts_dir.as_deref(),
         options.module_resolution,
         &state.env,
@@ -497,7 +500,11 @@ pub(crate) fn compile_parsed_returning_arena(
     // Pass 5b: Stage-2 `read` blocks + Stage-3 action blocks + `output` blocks -> SSA IR.
     state.compile_reads_actions_and_outputs(&expansion.arenas, &expansion.blocks, &mut diagnostics);
 
-    let root_arena = expansion.arenas.into_iter().next().unwrap_or_default();
+    let root_arena = expansion
+        .arenas
+        .into_iter()
+        .next()
+        .map_or_else(AstArena::new, ModuleArena::into_owned_or_default);
 
     // Pass 6: Verify DAG acyclicity (`topo_order`) & compute deterministic BLAKE3 `ProgramId`.
     if let Err(err) = state.graph.topo_order() {
@@ -970,7 +977,7 @@ impl<'a> CompilerState<'a> {
 
     fn collect_scheduled_assets(
         &mut self,
-        arenas: &[AstArena],
+        arenas: &[ModuleArena],
         blocks: &[ScheduledBlock],
         diagnostics: &mut DiagnosticEnvelope,
     ) {
@@ -1018,7 +1025,7 @@ impl<'a> CompilerState<'a> {
 
     fn compile_protocols(
         &mut self,
-        arenas: &[AstArena],
+        arenas: &[ModuleArena],
         blocks: &[ScheduledBlock],
         diagnostics: &mut DiagnosticEnvelope,
     ) {
@@ -1290,7 +1297,7 @@ impl<'a> CompilerState<'a> {
 
     fn compile_workspace_and_mandates(
         &mut self,
-        arenas: &[AstArena],
+        arenas: &[ModuleArena],
         blocks: &[ScheduledBlock],
         diagnostics: &mut DiagnosticEnvelope,
     ) {
@@ -1512,7 +1519,7 @@ impl<'a> CompilerState<'a> {
 
     fn compile_inputs(
         &mut self,
-        arenas: &[AstArena],
+        arenas: &[ModuleArena],
         blocks: &[ScheduledBlock],
         diagnostics: &mut DiagnosticEnvelope,
     ) {
@@ -1697,7 +1704,7 @@ impl<'a> CompilerState<'a> {
 
     fn compile_locals(
         &mut self,
-        arenas: &[AstArena],
+        arenas: &[ModuleArena],
         blocks: &[ScheduledBlock],
         diagnostics: &mut DiagnosticEnvelope,
     ) {
@@ -1764,7 +1771,7 @@ impl<'a> CompilerState<'a> {
 
     fn flush_deferred_read_locals(
         &mut self,
-        arenas: &[AstArena],
+        arenas: &[ModuleArena],
         diagnostics: &mut DiagnosticEnvelope,
     ) {
         if self.deferred_read_locals.is_empty() {
@@ -1786,7 +1793,7 @@ impl<'a> CompilerState<'a> {
 
     fn compile_contracts(
         &mut self,
-        arenas: &[AstArena],
+        arenas: &[ModuleArena],
         blocks: &[ScheduledBlock],
         diagnostics: &mut DiagnosticEnvelope,
     ) {
@@ -1824,7 +1831,7 @@ impl<'a> CompilerState<'a> {
 
     fn compile_positions(
         &mut self,
-        arenas: &[AstArena],
+        arenas: &[ModuleArena],
         blocks: &[ScheduledBlock],
         diagnostics: &mut DiagnosticEnvelope,
     ) {
@@ -2087,7 +2094,7 @@ impl<'a> CompilerState<'a> {
 
     fn compile_reads_actions_and_outputs(
         &mut self,
-        arenas: &[AstArena],
+        arenas: &[ModuleArena],
         blocks: &[ScheduledBlock],
         diagnostics: &mut DiagnosticEnvelope,
     ) {
@@ -5390,7 +5397,7 @@ struct PendingLocal {
 }
 
 fn collect_pending_locals(
-    arenas: &[AstArena],
+    arenas: &[ModuleArena],
     blocks: &[ScheduledBlock],
     diagnostics: &mut DiagnosticEnvelope,
 ) -> BTreeMap<String, PendingLocal> {
