@@ -966,7 +966,7 @@ impl CrossChainSagaStore {
     ///
     /// Because `redb::Database::create` acquires an exclusive OS file lock for the lifetime of
     /// [`CrossChainSagaStore`], no external `redb` handle can mutate the underlying file while
-    /// this store is open; every write method commits through [`Self::commit_write`], advancing
+    /// this store is open; every write method commits through `commit_write`, advancing
     /// this counter with `AcqRel` ordering AFTER `redb::WriteTransaction::commit` so readers
     /// observing an epoch with `Acquire` are guaranteed to see the committed MVCC snapshot in
     /// subsequent read transactions.

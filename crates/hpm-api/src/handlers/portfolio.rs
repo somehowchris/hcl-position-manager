@@ -575,23 +575,7 @@ pub async fn list_sagas(
             &UNCONFIGURED_SAGAS_LIST_JSON,
         )));
     };
-    let epoch = store.write_epoch();
-    if let Some(cached) = state.cached_sagas_list(epoch) {
-        return Ok(json_bytes_response(cached));
-    }
-
-    let _flight = state.lock_sagas_list_flight().await;
-    let recheck_epoch = store.write_epoch();
-    if let Some(cached) = state.cached_sagas_list(recheck_epoch) {
-        return Ok(json_bytes_response(cached));
-    }
-
-    let worker_state = state.share();
-    let body = tokio::task::spawn_blocking(move || -> Result<Bytes, String> {
-        let Some(store) = worker_state.runtime().saga_store() else {
-            return Ok(Bytes::clone(&UNCONFIGURED_SAGAS_LIST_JSON));
-        };
-        let pre_epoch = store.write_epoch();
+    let body = list_active_sagas_single_flight(&state, store, |store| {
         let records = store
             .list_active_sagas()
             .map_err(|err| format!("failed listing active sagas: {err}"))?;
@@ -601,23 +585,11 @@ pub async fn list_sagas(
             store_configured: true,
             sagas,
         };
-        let encoded = Bytes::from(
-            serde_json::to_vec(&response)
-                .map_err(|err| format!("failed serializing active sagas: {err}"))?,
-        );
-        let post_epoch = store.write_epoch();
-        if pre_epoch == post_epoch {
-            worker_state.store_sagas_list(pre_epoch, Bytes::clone(&encoded));
-        }
-        Ok(encoded)
+        serde_json::to_vec(&response)
+            .map(Bytes::from)
+            .map_err(|err| format!("failed serializing active sagas: {err}"))
     })
     .await
-    .map_err(|err| ApiError::Internal {
-        diag_code: DiagCode::E8001,
-        detail: format!("saga list worker failed: {err}"),
-        instance: String::from("/v1/sagas"),
-        trace_id: String::from(trace_id.as_str()),
-    })?
     .map_err(|detail| ApiError::Internal {
         diag_code: DiagCode::E8001,
         detail,
@@ -626,6 +598,46 @@ pub async fn list_sagas(
     })?;
 
     Ok(json_bytes_response(body))
+}
+
+async fn list_active_sagas_single_flight<F>(
+    state: &ApiState,
+    store: &hpm_bridge::CrossChainSagaStore,
+    list_fn: F,
+) -> Result<Bytes, String>
+where
+    F: FnOnce(&hpm_bridge::CrossChainSagaStore) -> Result<Bytes, String> + Send + 'static,
+{
+    let epoch = store.write_epoch();
+    if let Some(cached) = state.cached_sagas_list(epoch) {
+        return Ok(cached);
+    }
+
+    let flight = state.lock_sagas_list_flight().await;
+    let recheck_epoch = store.write_epoch();
+    if let Some(cached) = state.cached_sagas_list(recheck_epoch) {
+        return Ok(cached);
+    }
+
+    let worker_state = state.share();
+    // Move `flight` INTO the blocking worker so cancelling/timing out the outer HTTP handler
+    // future keeps the single-flight guard held until the scan finishes and populates the cache!
+    tokio::task::spawn_blocking(move || -> Result<Bytes, String> {
+        let Some(store) = worker_state.runtime().saga_store() else {
+            drop(flight);
+            return Ok(Bytes::clone(&UNCONFIGURED_SAGAS_LIST_JSON));
+        };
+        let pre_epoch = store.write_epoch();
+        let encoded = list_fn(store)?;
+        let post_epoch = store.write_epoch();
+        if pre_epoch == post_epoch {
+            worker_state.store_sagas_list(pre_epoch, Bytes::clone(&encoded));
+        }
+        drop(flight);
+        Ok(encoded)
+    })
+    .await
+    .map_err(|err| format!("saga list worker failed: {err}"))?
 }
 
 /// Inspect a single durable cross-chain saga by 32-byte hex `saga_id` (`GET /v1/sagas/{saga_id}`).
@@ -1586,6 +1598,132 @@ mod view_tests {
             serde_json::to_vec(&view).ok(),
             serde_json::to_vec(&dto).ok(),
             "PortfolioSnapshotView must serialize byte-for-byte identically to PortfolioSnapshotDto"
+        );
+    }
+
+    fn test_state_with_saga_store() -> (tempfile::TempDir, crate::state::ApiState) {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use hpm_bridge::CrossChainSagaStore;
+        use hpm_protocols::ProtocolModuleRegistry;
+        use hpm_registry::ContractRegistry;
+        use hpm_runtime::{HpmRuntime, RuntimeConfig};
+        use tempfile::TempDir;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .map_or_else(|| PathBuf::from("."), PathBuf::from);
+        let contracts =
+            Arc::new(ContractRegistry::load_from_dir(&root.join("contracts")).expect("contracts"));
+        let protocols = ProtocolModuleRegistry::load_from_workspace(&root).expect("protocols");
+        let tmp = TempDir::new().expect("temp dir");
+        let store = Arc::new(
+            CrossChainSagaStore::open(tmp.path().join("sagas_sf.redb")).expect("open saga store"),
+        );
+        let runtime = HpmRuntime::new(
+            RuntimeConfig::strict_defaults(default_base_usdc()).expect("runtime config"),
+            contracts,
+        )
+        .with_saga_store(store);
+        (
+            tmp,
+            crate::state::ApiState::new(crate::config::ApiConfig::default(), runtime, protocols),
+        )
+    }
+
+    #[tokio::test]
+    async fn list_sagas_single_flight_guard_survives_handler_cancellation_and_populates_cache() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use bytes::Bytes;
+        use hpm_bridge::CrossChainSagaStore;
+
+        use super::list_active_sagas_single_flight;
+
+        let (_tmp, state) = test_state_with_saga_store();
+        let epoch = state
+            .runtime()
+            .saga_store()
+            .map_or(0, CrossChainSagaStore::write_epoch);
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let expected_payload =
+            Bytes::from_static(br#"{"schema_version":"1.0.0","store_configured":true,"sagas":[]}"#);
+        let expected_worker = Bytes::clone(&expected_payload);
+
+        let first_state = state.share();
+        let first_task = tokio::spawn(async move {
+            let store = first_state.runtime().saga_store().expect("saga store");
+            list_active_sagas_single_flight(&first_state, store, move |_| {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                Ok(expected_worker)
+            })
+            .await
+        });
+
+        started_rx.await.expect("list_sagas worker 1 started");
+
+        // Cancel & drop the outer handler future (simulating unary_timeout_middleware timeout).
+        first_task.abort();
+        let _ = first_task.await;
+
+        assert!(
+            state.try_lock_sagas_list_flight().is_err(),
+            "single-flight guard must remain held inside spawn_blocking after handler cancellation"
+        );
+
+        let second_runs = Arc::new(AtomicUsize::new(0));
+        let second_runs_worker = Arc::clone(&second_runs);
+        let second_state = state.share();
+        let second_task = tokio::spawn(async move {
+            let store = second_state.runtime().saga_store().expect("saga store");
+            list_active_sagas_single_flight(&second_state, store, move |_| {
+                let _ = second_runs_worker.fetch_add(1, Ordering::SeqCst);
+                Ok(Bytes::from_static(b"unexpected"))
+            })
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            second_runs.load(Ordering::SeqCst),
+            0,
+            "second list_sagas probe must NOT start a concurrent scan while worker 1 is running"
+        );
+        assert!(
+            !second_task.is_finished(),
+            "second list_sagas probe must remain serialized behind worker 1's single-flight guard"
+        );
+
+        release_tx.send(()).expect("release worker 1");
+        let second_res = tokio::time::timeout(Duration::from_secs(5), second_task)
+            .await
+            .expect("second list_sagas probe must finish after worker 1 completes")
+            .expect("second list_sagas join")
+            .expect("second list_sagas Ok");
+        assert_eq!(
+            second_res, expected_payload,
+            "second list_sagas probe must receive worker 1's cached payload"
+        );
+        assert_eq!(
+            second_runs.load(Ordering::SeqCst),
+            0,
+            "second list_sagas probe must hit cache without executing a second scan"
+        );
+        assert_eq!(
+            state.cached_sagas_list(epoch),
+            Some(expected_payload),
+            "worker 1 must populate sagas_list cache even after outer handler cancellation"
+        );
+        assert!(
+            state.try_lock_sagas_list_flight().is_ok(),
+            "single-flight guard must be released once worker 1 completes"
         );
     }
 }

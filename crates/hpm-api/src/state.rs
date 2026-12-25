@@ -624,6 +624,13 @@ impl ApiState {
             .await
     }
 
+    #[cfg(test)]
+    pub(crate) fn try_lock_saga_readiness_flight(
+        &self,
+    ) -> Result<OwnedMutexGuard<()>, tokio::sync::TryLockError> {
+        Arc::clone(&self.inner.saga_readiness_flight).try_lock_owned()
+    }
+
     /// Looks up a cached pre-serialized `GET /v1/sagas` JSON payload matching `epoch`.
     #[must_use]
     pub(crate) fn cached_sagas_list(&self, epoch: u64) -> Option<Bytes> {
@@ -645,6 +652,13 @@ impl ApiState {
     /// Acquires the single-flight async mutex serializing cold `GET /v1/sagas` table scans.
     pub(crate) async fn lock_sagas_list_flight(&self) -> OwnedMutexGuard<()> {
         Arc::clone(&self.inner.sagas_list_flight).lock_owned().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_lock_sagas_list_flight(
+        &self,
+    ) -> Result<OwnedMutexGuard<()>, tokio::sync::TryLockError> {
+        Arc::clone(&self.inner.sagas_list_flight).try_lock_owned()
     }
 
     /// Acquires a bounded permit before offloading CPU-heavy HCL compilation or DAG planning onto
