@@ -63,8 +63,8 @@ pub use publisher::{
     verify_and_read_pool_snapshot,
 };
 pub use wal::{
-    DEFAULT_EXEX_UNDO_DEPTH, ExExSubsystemStateSnapshot, ExExUndoWal, FinishedHeightBarrier,
-    PoolBlockUndoRecord, WalBlockCommitInput, WalBlockRevertEntry, WalDurabilityPolicy,
-    WalRevertBundle, WalRevertPlan, block_header_to_snapshot_header,
+    DEFAULT_EXEX_UNDO_DEPTH, DEFAULT_GROUP_COMMIT_BLOCKS, ExExSubsystemStateSnapshot, ExExUndoWal,
+    FinishedHeightBarrier, PoolBlockUndoRecord, WalBlockCommitInput, WalBlockRevertEntry,
+    WalDurabilityPolicy, WalRevertBundle, WalRevertPlan, block_header_to_snapshot_header,
     snapshot_header_to_block_header,
 };

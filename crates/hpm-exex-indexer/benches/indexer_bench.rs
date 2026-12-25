@@ -381,6 +381,7 @@ fn bench_indexer(c: &mut Criterion) {
     let mut cfg = ExExIndexerConfig::new(Chain::Base, wal_dir.path());
     cfg.cross_verify_interval_blocks = 0;
     cfg.enable_channel3_replay = false;
+    cfg.wal_durability_policy = WalDurabilityPolicy::Immediate;
     cfg.publisher.rkyv_checkpoint_cadence_blocks = 10_000;
     cfg.publisher.write_bridge_and_protocol_files = false;
 
