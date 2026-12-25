@@ -1514,7 +1514,7 @@ mod parallel_hydration_regression_tests {
             "parallel cold candidate hydration must match sequential baseline bit-for-bit"
         );
 
-        // 2. Snapshot-resident warm hit: 0 RPCs (skip verify_header_canonical & multicall3).
+        // 2. Snapshot-resident warm hit: 0 Multicall3 RPCs, live canonicality check preserved.
         rpc.reset_counts();
         let warm_rep =
             hydrate_candidate_pages(&client, &hdr, &mut parallel_snap, &cands, &cache, 2, 2)
@@ -1524,18 +1524,27 @@ mod parallel_hydration_regression_tests {
         assert_eq!(warm_rep.hydrated_clmm_pools, 0);
         assert_eq!(warm_rep.hydrated_bin_pools, 0);
         assert_eq!(warm_rep.rpc_multicalls, 0);
-        assert_eq!(rpc.header_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(rpc.header_reads.load(Ordering::SeqCst), 1);
         assert_eq!(rpc.multicall_chunks.load(Ordering::SeqCst), 0);
 
         // 3. Reorg fail-closed on LazyPageCache hit: must error, evict cache, leave snapshot untouched.
         assert_eq!(cache.len(), 4);
         rpc.reorg_active.store(true, Ordering::SeqCst);
         let mut reorg_cache_snap = base_snap.clone();
-        assert!(
+        let reorg_cache_err =
             hydrate_candidate_pages(&client, &hdr, &mut reorg_cache_snap, &cands, &cache, 2, 2)
                 .await
-                .is_err(),
-            "reorged block must fail closed on LazyPageCache hit"
+                .unwrap_err();
+        assert!(
+            matches!(
+                reorg_cache_err,
+                crate::error::IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                    chain: Chain::EthereumMainnet,
+                    expected,
+                    observed,
+                }) if expected == hdr.block_hash && observed == rpc.reorg_hash
+            ),
+            "reorged block must fail closed with ReorgDetected on LazyPageCache hit, got {reorg_cache_err:?}"
         );
         assert!(cache.is_empty(), "reorg must evict cached pages");
         assert_eq!(
@@ -1545,15 +1554,32 @@ mod parallel_hydration_regression_tests {
         );
 
         // 4. Reorg fail-closed on Cold Miss with overlapped Multicall3 probes: discard all fetched pages.
+        let cold_reorg_cache = LazyPageCache::new();
         let mut reorg_cold_snap = base_snap.clone();
+        let reorg_cold_err = hydrate_candidate_pages(
+            &client,
+            &hdr,
+            &mut reorg_cold_snap,
+            &cands,
+            &cold_reorg_cache,
+            2,
+            2,
+        )
+        .await
+        .unwrap_err();
         assert!(
-            hydrate_candidate_pages(&client, &hdr, &mut reorg_cold_snap, &cands, &cache, 2, 2)
-                .await
-                .is_err(),
-            "reorged block must fail closed even when Multicall3 probes succeed concurrently"
+            matches!(
+                reorg_cold_err,
+                crate::error::IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                    chain: Chain::EthereumMainnet,
+                    expected,
+                    observed,
+                }) if expected == hdr.block_hash && observed == rpc.reorg_hash
+            ),
+            "reorged block must fail closed even when Multicall3 probes succeed concurrently, got {reorg_cold_err:?}"
         );
         assert!(
-            cache.is_empty(),
+            cold_reorg_cache.is_empty(),
             "reorged cold miss must not populate cache"
         );
         assert_eq!(
@@ -1561,6 +1587,178 @@ mod parallel_hydration_regression_tests {
             base_snap.to_rkyv_bytes().unwrap().as_slice(),
             "reorged cold miss must discard all overlapped Multicall3 results fail-closed"
         );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reproduces reorg on already-hydrated resident snapshot pages, cache invalidation, and cross-request tombstone rejection"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn candidate_pages_rejects_reorged_snapshot_resident_pages_and_tombstones_orphaned_block()
+    {
+        let hdr = make_header(23_000_005, b"cand-resident-reorg-p1");
+        let rpc = Arc::new(ConcurrencyMockRpc::new(hdr));
+        let ekubo_core = address!("9500000000000000000000000000000000000001");
+        let p_v3 = address!("9500000000000000000000000000000000000002");
+        let p_cl = address!("9500000000000000000000000000000000000003");
+        let p_bin = address!("9500000000000000000000000000000000000004");
+        let (seeds, fee_caps) = seed_candidate_rpc(&rpc, ekubo_core, p_v3, p_cl, p_bin);
+        let client = serve_mock(Arc::clone(&rpc)).await;
+        let tokens = test_tokens(&[]);
+        let req = HydrationRequest {
+            config: HydrationConfig {
+                tick_mode: TickHydrationMode::HeaderOnly,
+                bytecode_policy: BytecodeCheckPolicy::VerifyNonEmptyAndPinned,
+                ..HydrationConfig::new(Chain::EthereumMainnet)
+            },
+            strictness: HydrationStrictness::FailClosed,
+            tokens: &tokens,
+            pools: &seeds,
+            fee_caps: &fee_caps,
+            registry: None,
+        };
+        let base_snap = Arc::unwrap_or_clone(
+            hydrate_pool_snapshot_with_store(&client, &hdr, &req, None, None)
+                .await
+                .unwrap()
+                .snapshot,
+        );
+        let cands = [PoolId(0), PoolId(1), PoolId(2), PoolId(3)];
+
+        // 1. Hydrate all candidate pages into `resident_snap` and `cache` at canonical block B.
+        let cache = LazyPageCache::new();
+        let mut resident_snap = base_snap.clone();
+        let first =
+            hydrate_candidate_pages(&client, &hdr, &mut resident_snap, &cands, &cache, 2, 2)
+                .await
+                .unwrap();
+        assert_eq!(first.hydrated_clmm_pools, 3);
+        assert_eq!(first.hydrated_bin_pools, 1);
+        assert_eq!(cache.len(), 4);
+
+        // 2. Reorg block B (`hash_a` -> `hash_b`) after candidate pages are already resident.
+        rpc.reorg_active.store(true, Ordering::SeqCst);
+        rpc.reset_counts();
+
+        // 3. Re-calling `hydrate_candidate_pages` with already-hydrated `resident_snap` MUST
+        //    fail closed with `ReorgDetected` and evict the orphaned entries from `cache`.
+        let err = hydrate_candidate_pages(&client, &hdr, &mut resident_snap, &cands, &cache, 2, 2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::error::IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                    chain: Chain::EthereumMainnet,
+                    expected,
+                    observed,
+                }) if expected == hdr.block_hash && observed == rpc.reorg_hash
+            ),
+            "reorged resident snapshot must fail closed with ReorgDetected, got {err:?}"
+        );
+        assert_eq!(rpc.header_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(rpc.multicall_chunks.load(Ordering::SeqCst), 0);
+        assert!(
+            cache.is_empty(),
+            "reorg detection on resident snapshot must invalidate orphaned LazyPageCache entries"
+        );
+
+        // 4. Subsequent resident call on the same tombstoned cache fails closed immediately (0 RPCs).
+        rpc.reset_counts();
+        let mut resident_repeat = resident_snap.clone();
+        let repeat_err =
+            hydrate_candidate_pages(&client, &hdr, &mut resident_repeat, &cands, &cache, 2, 2)
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(
+                repeat_err,
+                crate::error::IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                    chain: Chain::EthereumMainnet,
+                    expected,
+                    observed,
+                }) if expected == hdr.block_hash && observed == rpc.reorg_hash
+            ),
+            "tombstoned reorged block must fail closed immediately, got {repeat_err:?}"
+        );
+        assert_eq!(rpc.header_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(rpc.multicall_chunks.load(Ordering::SeqCst), 0);
+
+        // 5. Cross-request tombstone: when another request detects the reorg on `shared_cache`,
+        //    a resident snapshot sharing `shared_cache` is immediately rejected without RPCs.
+        let shared_cache = LazyPageCache::new();
+        rpc.reset_counts();
+        let mut unhydrated_req = base_snap.clone();
+        assert!(
+            hydrate_candidate_pages(
+                &client,
+                &hdr,
+                &mut unhydrated_req,
+                &cands,
+                &shared_cache,
+                2,
+                2,
+            )
+            .await
+            .is_err()
+        );
+        rpc.reset_counts();
+        let mut resident_cross = resident_snap.clone();
+        let cross_err = hydrate_candidate_pages(
+            &client,
+            &hdr,
+            &mut resident_cross,
+            &cands,
+            &shared_cache,
+            2,
+            2,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                cross_err,
+                crate::error::IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                    chain: Chain::EthereumMainnet,
+                    expected,
+                    observed,
+                }) if expected == hdr.block_hash && observed == rpc.reorg_hash
+            ),
+            "cross-request tombstone must reject resident snapshot fail-closed, got {cross_err:?}"
+        );
+        assert_eq!(rpc.header_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(rpc.multicall_chunks.load(Ordering::SeqCst), 0);
+
+        // 6. Fresh empty cache (no tombstone yet) with resident CLMM/Ekubo snapshot pages STILL
+        //    verifies live canonicality on the resident warm path and fails closed with `ReorgDetected`.
+        let fresh_cache = LazyPageCache::new();
+        rpc.reset_counts();
+        let mut resident_fresh = resident_snap.clone();
+        let clmm_cands = [PoolId(0), PoolId(1), PoolId(2)];
+        let fresh_err = hydrate_candidate_pages(
+            &client,
+            &hdr,
+            &mut resident_fresh,
+            &clmm_cands,
+            &fresh_cache,
+            2,
+            2,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                fresh_err,
+                crate::error::IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                    chain: Chain::EthereumMainnet,
+                    expected,
+                    observed,
+                }) if expected == hdr.block_hash && observed == rpc.reorg_hash
+            ),
+            "resident CLMM snapshot with fresh cache must verify canonicality and fail closed, got {fresh_err:?}"
+        );
+        assert_eq!(rpc.header_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(rpc.multicall_chunks.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

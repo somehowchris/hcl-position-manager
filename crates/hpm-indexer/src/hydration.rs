@@ -10,7 +10,7 @@
 //! - Zero `dyn`, zero `unsafe`, zero `f32`/`f64`, zero silent zero-fill on reverted view calls.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -7677,10 +7677,15 @@ pub struct LazyPageCache {
     chains: Mutex<BTreeMap<Chain, ChainPageEpoch>>,
 }
 
+/// Maximum reorged `(expected, observed)` block-hash tombstones retained per chain in
+/// [`LazyPageCache`] so already-detected reorgs immediately reject resident snapshots fail-closed.
+const MAX_REORGED_BLOCK_TOMBSTONES: usize = 64;
+
 #[derive(Debug, Default)]
 struct ChainPageEpoch {
     block: Option<(u64, B256)>,
     generation: u64,
+    reorged_blocks: VecDeque<(B256, B256)>,
 }
 
 struct PageCacheWrite<'a> {
@@ -7732,6 +7737,41 @@ impl LazyPageCache {
             .retain_sync(|&(c, bh, _, _), _| !(c == chain && bh == block_hash));
     }
 
+    /// Evicts all cached pages for `(chain, expected)` and records a bounded reorg tombstone so
+    /// subsequent calls referencing the orphaned block fail closed immediately even when pages
+    /// are already resident in a caller's [`PoolSnapshot`].
+    fn record_reorg(&self, chain: Chain, expected: B256, observed: B256) {
+        let mut chains = self.chains.lock();
+        let state = chains.entry(chain).or_default();
+        if state.block.is_some_and(|(_, hash)| hash == expected) {
+            state.block = None;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        self.pages
+            .retain_sync(|&(c, bh, _, _), _| !(c == chain && bh == expected));
+        if !state
+            .reorged_blocks
+            .iter()
+            .any(|&(orphaned, _)| orphaned == expected)
+        {
+            if state.reorged_blocks.len() >= MAX_REORGED_BLOCK_TOMBSTONES {
+                let _ = state.reorged_blocks.pop_front();
+            }
+            state.reorged_blocks.push_back((expected, observed));
+        }
+    }
+
+    /// Returns the observed canonical hash if `(chain, block_hash)` was previously tombstoned as
+    /// reorged out of the canonical chain.
+    fn reorg_observed(&self, chain: Chain, block_hash: B256) -> Option<B256> {
+        self.chains.lock().get(&chain).and_then(|state| {
+            state
+                .reorged_blocks
+                .iter()
+                .find_map(|&(orphaned, observed)| (orphaned == block_hash).then_some(observed))
+        })
+    }
+
     /// Evicts all cached pages on `chain` whose pinned `block_hash != current_block_hash`.
     pub fn evict_other_blocks(&self, chain: Chain, current_block_hash: B256) {
         let mut chains = self.chains.lock();
@@ -7753,6 +7793,7 @@ impl LazyPageCache {
         let state = chains.entry(chain).or_default();
         state.generation = state.generation.wrapping_add(1);
         state.block = None;
+        state.reorged_blocks.clear();
         self.pages.retain_sync(|&(c, _, _, _), _| c != chain);
     }
 
@@ -7769,6 +7810,10 @@ impl LazyPageCache {
         let requested = (header.block_number, header.block_hash);
         let generation = if state.generation != checked_generation
             || state.block.is_some_and(|(number, _)| number > requested.0)
+            || state
+                .reorged_blocks
+                .iter()
+                .any(|&(orphaned, _)| orphaned == requested.1)
         {
             // A superseded check or historical read may hydrate without moving the cache head.
             None
@@ -7854,11 +7899,15 @@ enum BinCacheLookup {
 /// entries from superseded blocks on chain advance or reorg.
 ///
 /// Fast paths & concurrency:
-/// - **Snapshot-resident warm hit:** When every candidate pool is already hydrated in `snapshot`
-///   at `header` (zero `LazyPageCache` splices and zero RPC fetches needed), skips the redundant
-///   `verify_header_canonical` RPC and validates touched rows incrementally.
-/// - **`LazyPageCache` hit:** Still verifies canonicality fail-closed before splicing cross-block
-///   cached pages (and evicts `cache` on reorg), then validates mutated pools incrementally.
+/// - **Bounded reorg tombstone:** Rejects any block already proven reorged by an earlier request
+///   immediately fail-closed with [`hpm_rpc::RpcError::ReorgDetected`], even if pages are already
+///   resident in `snapshot`.
+/// - **Snapshot-resident warm path:** When every candidate pool is already hydrated in `snapshot`
+///   at `header` (zero `LazyPageCache` splices and zero `Multicall3` fetches needed), still
+///   verifies live canonicality fail-closed (evicting and tombstoning `cache` on reorg), avoids
+///   all `Multicall3` RPCs, and validates touched rows incrementally in O(k).
+/// - **`LazyPageCache` hit:** Verifies canonicality fail-closed before splicing cross-block cached
+///   pages (evicting and tombstoning `cache` on reorg), then validates mutated pools incrementally.
 /// - **Cold miss:** Overlaps `verify_header_canonical` with parallel `Ekubo || CLMM || DiscreteBin`
 ///   read-only `Multicall3` probes via `tokio::try_join!` (`6 -> 2` RTTs), discarding all fetched
 ///   results fail-closed if the canonicality check fails.
@@ -7869,7 +7918,7 @@ enum BinCacheLookup {
 /// failure.
 #[expect(
     clippy::too_many_lines,
-    reason = "orchestrates zero-RPC snapshot warm-hit fast path, parallel cold waterfall with fail-closed canonicality overlap, deterministic splicing, and O(mutated) incremental invariant validation"
+    reason = "orchestrates fail-closed canonicality and reorg-tombstone checks, zero-Multicall3 resident warm path, parallel cold waterfall, deterministic splicing, and O(mutated) incremental invariant validation"
 )]
 pub async fn hydrate_candidate_pages(
     client: &ErpcClient,
@@ -7890,6 +7939,15 @@ pub async fn hydrate_candidate_pages(
         return Err(IndexerError::InvalidInput(Cow::Borrowed(
             "hydrate_candidate_pages snapshot header does not match pinned SnapshotHeader",
         )));
+    }
+
+    if let Some(observed) = cache.reorg_observed(header.chain, header.block_hash) {
+        return Err(hpm_rpc::RpcError::ReorgDetected {
+            chain: header.chain,
+            expected: header.block_hash,
+            observed,
+        }
+        .into());
     }
 
     let mut seen = BTreeSet::new();
@@ -8160,13 +8218,15 @@ pub async fn hydrate_candidate_pages(
         }
     }
 
-    // 2. Snapshot-resident warm-hit fast path: every candidate is already hydrated in `snapshot`
-    //    at `header` — skip `verify_header_canonical` (0 RPCs) and validate touched rows in O(k).
+    // 2. Snapshot-resident warm path: every candidate is already hydrated in `snapshot` at
+    //    `header` — skip all Multicall3 RPCs, still verify live canonicality fail-closed (since
+    //    `SnapshotHeader` carries no finality proof), and validate touched rows in O(k).
     if cached_hits.is_empty()
         && pending_ekubo.is_empty()
         && pending_clmm.is_empty()
         && pending_bin.is_empty()
     {
+        verify_header_canonical_or_invalidate(client, header, cache).await?;
         snapshot.validate_incremental_reserve_mutation(&existing_pids)?;
         validate_mutated_candidate_pages(snapshot, &existing_rows)?;
         return Ok(LazyPageHydrationReport::default());
@@ -8197,8 +8257,17 @@ pub async fn hydrate_candidate_pages(
     ))
     .await?;
 
-    // 4. Evict stale entries only after confirming the requested block is canonical, then apply
-    //    cached and freshly fetched pages in exact deterministic order.
+    // 4. Re-check reorg tombstones in case another concurrent request observed a reorg while
+    //    Multicall3 was in flight, evict stale entries, then apply cached and freshly fetched
+    //    pages in exact deterministic order.
+    if let Some(observed) = cache.reorg_observed(header.chain, header.block_hash) {
+        return Err(hpm_rpc::RpcError::ReorgDetected {
+            chain: header.chain,
+            expected: header.block_hash,
+            observed,
+        }
+        .into());
+    }
     let cache_write = cache.begin_pages(header, checked_generation);
     let mut report = LazyPageHydrationReport {
         cache_hits: 0,
@@ -8276,7 +8345,10 @@ pub async fn hydrate_candidate_pages(
         }
     }
 
-    // 5. O(mutated) incremental validation instead of full-snapshot O(N) re-scan.
+    // 5. O(k) incremental validation across all touched (mutated + resident) candidate pools
+    //    instead of a full-snapshot O(N) re-scan.
+    mutated_pids.extend(existing_pids);
+    mutated_rows.extend(existing_rows);
     snapshot.validate_incremental_reserve_mutation(&mutated_pids)?;
     validate_mutated_candidate_pages(snapshot, &mutated_rows)?;
     Ok(report)
@@ -8289,6 +8361,38 @@ type ParallelCandidateFetch = (
     (Vec<LazyClmmPageResult>, usize),
     (Vec<LazyBinPageResult>, usize),
 );
+
+async fn verify_header_canonical_or_invalidate(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    cache: &LazyPageCache,
+) -> Result<(), IndexerError> {
+    if let Err(error) = client.verify_header_canonical(header).await {
+        if let hpm_rpc::RpcError::ReorgDetected {
+            chain,
+            expected,
+            observed,
+        } = error
+        {
+            cache.record_reorg(chain, expected, observed);
+        } else {
+            cache.invalidate_block(header.chain, header.block_hash);
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn record_rpc_reorg_if_detected(cache: &LazyPageCache, err: &IndexerError) {
+    if let IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+        chain,
+        expected,
+        observed,
+    }) = err
+    {
+        cache.record_reorg(*chain, *expected, *observed);
+    }
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -8304,27 +8408,14 @@ async fn fetch_candidate_pages_parallel(
     tick_window_words: u16,
     bin_window: u16,
 ) -> Result<ParallelCandidateFetch, IndexerError> {
-    let canonical_fut = async {
-        if let Err(error) = client.verify_header_canonical(header).await {
-            cache.invalidate_block(header.chain, header.block_hash);
-            return Err(IndexerError::from(error));
-        }
-        Ok(())
-    };
+    let canonical_fut = verify_header_canonical_or_invalidate(client, header, cache);
     let ekubo_fut = async {
         if ekubo_requests.is_empty() {
             return Ok::<_, IndexerError>((Vec::new(), 0usize));
         }
         singleton::hydrate_ekubo_pages(client, header, ekubo_requests)
             .await
-            .inspect_err(|err| {
-                if matches!(
-                    err,
-                    IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected { .. })
-                ) {
-                    cache.invalidate_block(header.chain, header.block_hash);
-                }
-            })
+            .inspect_err(|err| record_rpc_reorg_if_detected(cache, err))
     };
     let clmm_targets: Vec<ClmmPageTarget> = pending_clmm
         .iter()
@@ -8342,14 +8433,7 @@ async fn fetch_candidate_pages_parallel(
     let clmm_fut = async {
         let (outcomes, multicalls) = fetch_clmm_tick_pages_batch(client, header, &clmm_targets)
             .await
-            .inspect_err(|err| {
-                if matches!(
-                    err,
-                    IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected { .. })
-                ) {
-                    cache.invalidate_block(header.chain, header.block_hash);
-                }
-            })?;
+            .inspect_err(|err| record_rpc_reorg_if_detected(cache, err))?;
         let pages = outcomes
             .into_iter()
             .map(|outcome| match outcome {
@@ -8362,14 +8446,7 @@ async fn fetch_candidate_pages_parallel(
     let bin_fut = async {
         fetch_lazy_bin_pages(client, header, pending_bin, bin_window)
             .await
-            .inspect_err(|err| {
-                if matches!(
-                    err,
-                    IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected { .. })
-                ) {
-                    cache.invalidate_block(header.chain, header.block_hash);
-                }
-            })
+            .inspect_err(|err| record_rpc_reorg_if_detected(cache, err))
     };
     let ((), ekubo, clmm, bin) = tokio::try_join!(
         canonical_fut,
