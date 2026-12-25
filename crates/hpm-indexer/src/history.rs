@@ -49,11 +49,6 @@ use crate::store::IndexerStore;
 /// Bounded concurrency for independent archive header, oracle, and checkpoint RPC waves.
 const HISTORY_RPC_CONCURRENCY: usize = 16;
 
-/// Trailing unfinalized block window re-verified live at the final post-checkpoint gate to catch
-/// mid-run L1/L2 chain reorgs fail-closed while eliminating redundant per-checkpoint re-checks on
-/// finalized historical blocks.
-const UNFINALIZED_REORG_WINDOW_BLOCKS: u64 = 128;
-
 /// Per-run in-memory cache of block headers verified canonical against live eRPC during the
 /// current reconstruction attempt.
 ///
@@ -107,9 +102,8 @@ impl RunHeaderCache {
             })
     }
 
-    fn invalidate_from(&self, from_block: u64) {
-        let mut guard = self.verified.write();
-        let _ = guard.split_off(&from_block);
+    fn clear(&self) {
+        self.verified.write().clear();
     }
 
     fn tightest_bracket(
@@ -2081,9 +2075,10 @@ async fn reconstruct_wallet_history_core(
             None
         };
 
-        let (footprint, mut disc_state) =
+        let explicit_disc_pin = shared_disc_req.is_some_and(|d| d.snapshot_header.is_some());
+        let scan_res =
             if let Some((dreq, disc_header, union_from, union_to, union_pin)) = shared_disc_ctx {
-                let mut union_fp = scan_wallet_log_footprint(
+                match scan_wallet_log_footprint(
                     client,
                     registry,
                     Some(store),
@@ -2095,17 +2090,22 @@ async fn reconstruct_wallet_history_core(
                         initial_chunk_size: effective_log_chunk_size,
                     },
                 )
-                .await?;
-                if dreq.snapshot_header.is_some() && disc_header != union_pin {
-                    client.verify_header_canonical(&disc_header).await?;
+                .await
+                {
+                    Ok(mut union_fp) => {
+                        if dreq.snapshot_header.is_some() && disc_header != union_pin {
+                            client.verify_header_canonical(&disc_header).await?;
+                        }
+                        let disc_fp = union_fp.for_discovery_range(dreq.from_block, dreq.to_block);
+                        if union_from != scan_from || union_to != scan_to {
+                            union_fp.retain_block_range(scan_from, scan_to);
+                        }
+                        Ok((union_fp, Some((dreq, disc_header, disc_fp))))
+                    }
+                    Err(err) => Err(err),
                 }
-                let disc_fp = union_fp.for_discovery_range(dreq.from_block, dreq.to_block);
-                if union_from != scan_from || union_to != scan_to {
-                    union_fp.retain_block_range(scan_from, scan_to);
-                }
-                (union_fp, Some((dreq, disc_header, disc_fp)))
             } else {
-                let fp = scan_wallet_log_footprint(
+                scan_wallet_log_footprint(
                     client,
                     registry,
                     Some(store),
@@ -2117,34 +2117,22 @@ async fn reconstruct_wallet_history_core(
                         initial_chunk_size: effective_log_chunk_size,
                     },
                 )
-                .await?;
-                (fp, None)
+                .await
+                .map(|fp| (fp, None))
             };
-
-        // `scan_wallet_log_footprint` just verified `pin_header` canonicality live. Also verify
-        // any other unfinalized schedule anchors (within `UNFINALIZED_REORG_WINDOW_BLOCKS` of
-        // `scan_to`) concurrently so a mid-scan reorg restarts the whole branch atomically (`R2-M6`).
-        let already_verified_pin = shared_disc_ctx.map_or(last_res.header, |(_, _, _, _, pin)| pin);
-        let post_scan_unfinalized: Vec<SnapshotHeader> = schedule
-            .iter()
-            .map(|s| s.header)
-            .filter(|h| {
-                scan_to.saturating_sub(h.block_number) <= UNFINALIZED_REORG_WINDOW_BLOCKS
-                    && *h != already_verified_pin
-            })
-            .collect();
-        if let Err(err) = verify_headers_canonical_live(client, &post_scan_unfinalized).await {
-            if matches!(
-                err,
-                RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }
-            ) {
+        let (footprint, mut disc_state) = match scan_res {
+            Ok(pair) => pair,
+            Err(IndexerError::Rpc(
+                err @ (RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }),
+            )) => {
                 store.invalidate_history_caches_from_block(req.chain, scan_from)?;
-                if attempt == 0 {
+                if attempt == 0 && !explicit_disc_pin {
                     continue 'attempt;
                 }
+                return Err(IndexerError::Rpc(err));
             }
-            return Err(IndexerError::Rpc(err));
-        }
+            Err(err) => return Err(err),
+        };
 
         // Resolve block timestamps for genuine external cashflows only, matched 1:1 against
         // decoded protocol lifecycle legs and decoded DEX `Swap` events (`M13` / `R2-M6` / `R3-M6`).
@@ -2278,8 +2266,6 @@ async fn reconstruct_wallet_history_core(
             Ok(all_three) => all_three,
             Err(IndexerError::Rpc(err @ RpcError::ReorgDetected { .. })) => {
                 store.invalidate_history_caches_from_block(req.chain, scan_from)?;
-                let explicit_disc_pin =
-                    shared_disc_req.is_some_and(|d| d.snapshot_header.is_some());
                 if attempt == 0 && !explicit_disc_pin {
                     continue 'attempt;
                 }
@@ -2431,25 +2417,32 @@ async fn reconstruct_wallet_history_core(
             });
         }
 
-        // Final post-checkpoint live canonicality gate (`R2-M6`): ALWAYS re-verify the tip and
-        // every checkpoint inside the unfinalized reorg window LIVE against eRPC (bypassing
-        // `run_cache`) before committing new cache rows or returning!
-        let final_verify_headers: Vec<SnapshotHeader> = schedule
-            .iter()
-            .map(|s| s.header)
-            .filter(|h| scan_to.saturating_sub(h.block_number) <= UNFINALIZED_REORG_WINDOW_BLOCKS)
-            .collect();
+        // Final post-checkpoint live canonicality barrier (`R2-M6`): ALWAYS re-verify EVERY
+        // schedule anchor (plus any distinct shared discovery pin header) LIVE against eRPC
+        // (completely bypassing `run_cache`, with zero block-distance finality assumptions) before
+        // committing new cache rows or returning! Catches arbitrarily deep reorgs that occur
+        // mid-schedule resolution, mid-log-scan, or mid-checkpoint probing.
+        let mut final_verify_headers: Vec<SnapshotHeader> =
+            Vec::with_capacity(schedule.len().saturating_add(1));
+        for s in &schedule {
+            final_verify_headers.push(s.header);
+        }
+        if let Some((_, disc_header, _)) = &disc_state
+            && !final_verify_headers.contains(disc_header)
+        {
+            final_verify_headers.push(*disc_header);
+        }
         if let Err(err) = verify_headers_canonical_live(client, &final_verify_headers).await {
             if matches!(
                 err,
-                RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }
+                IndexerError::Rpc(RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. })
             ) {
                 store.invalidate_history_caches_from_block(req.chain, scan_from)?;
-                if attempt == 0 {
+                if attempt == 0 && !explicit_disc_pin {
                     continue 'attempt;
                 }
             }
-            return Err(IndexerError::Rpc(err));
+            return Err(err);
         }
 
         for (block_num, encoded) in pending_cache_writes {
@@ -2505,14 +2498,17 @@ async fn reconstruct_wallet_history_core(
 async fn verify_headers_canonical_live(
     client: &ErpcClient,
     headers: &[SnapshotHeader],
-) -> Result<(), RpcError> {
+) -> Result<(), IndexerError> {
     if headers.is_empty() {
         return Ok(());
     }
     if let [single] = headers {
-        return client.verify_header_canonical(single).await;
+        return client
+            .verify_header_canonical(single)
+            .await
+            .map_err(IndexerError::Rpc);
     }
-    let res = run_bounded_indexed(
+    let _ = run_bounded_indexed(
         HISTORY_RPC_CONCURRENCY,
         headers.iter().copied().map(|hdr| async move {
             client
@@ -2521,11 +2517,8 @@ async fn verify_headers_canonical_live(
                 .map_err(IndexerError::Rpc)
         }),
     )
-    .await;
-    match res {
-        Err(IndexerError::Rpc(err)) => Err(err),
-        Ok(_) | Err(_) => Ok(()),
-    }
+    .await?;
+    Ok(())
 }
 
 /// Candidate non-zero wallet `ERC20.Transfer` leg evaluated for exact 1:1 internal-leg matching.
@@ -2865,7 +2858,9 @@ async fn verify_cached_header_with_cache(
             Ok((true, 1))
         }
         Err(RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }) => {
-            run_cache.invalidate_from(header.block_number);
+            // Clear the entire per-run verified cache so no earlier pre-reorg fork anchor can be
+            // served out of `run_cache` if the reorg extends deeper than `header.block_number`.
+            run_cache.clear();
             store.invalidate_history_caches_from_block(chain, header.block_number)?;
             Ok((false, 1))
         }
