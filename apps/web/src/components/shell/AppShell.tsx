@@ -180,6 +180,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
               <li key={item.href}>
                 <Link
                   href={item.href}
+                  prefetch={false}
                   aria-current={(ALIASES[pathname] ?? pathname) === item.href ? "page" : undefined}
                   onClick={compact ? () => setMobileNavOpen(false) : undefined}
                   className="firn-nav-link workbench-route flex min-h-11 items-center gap-2.5 px-2 py-2 type-body-sm font-medium"
@@ -329,6 +330,7 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
 
                 <Link
                   href="/"
+                  prefetch={false}
                   aria-label={t("app.brandFull")}
                   className="flex items-center gap-2.5 rounded-lg py-1 text-ink shrink-0"
                 >

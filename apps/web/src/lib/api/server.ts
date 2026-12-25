@@ -3,6 +3,10 @@
  *
  * Mirrors `/api/hpm/[...path]` fail-closed semantics:
  * - Fetches live `hpm-api` (`HPM_API_INTERNAL_URL || NEXT_PUBLIC_HPM_API_URL || http://127.0.0.1:8787`)
+ * - Bounded SSR response budget (`DEFAULT_SSR_TIMEOUT_MS = 350 ms`) plus a per-origin negative-cache
+ *   circuit breaker on stalls/timeouts (`5s -> 10s` half-open probe with single-flight coalescing)
+ *   so a hanging backend never blocks sequential or concurrent SSR navigations by 1.5s each, while
+ *   responsive local `hpm-api` and fast `ECONNREFUSED` recovery stay immediate.
  * - Per-caller session isolation (`M1`): sends `X-HPM-Session: <HPM_SESSION_TOKEN>:<caller_sid>`
  *   where `caller_sid` comes from THIS browser's HMAC-verified `hpm_sid` cookie (or the freshly
  *   minted value `middleware.ts` forwards via `x-hpm-internal-sid` on a cold first load). With no
@@ -34,6 +38,72 @@ import type {
   PortfolioData,
   ProtocolModuleEntry,
 } from "@/lib/api/types";
+
+const DEFAULT_SSR_TIMEOUT_MS = 350;
+const MIN_SSR_TIMEOUT_MS = 50;
+const MAX_SSR_TIMEOUT_MS = 10_000;
+const DEFAULT_SSR_BREAKER_COOLDOWN_MS = 5_000;
+const MAX_SSR_BREAKER_COOLDOWN_MS = 10_000;
+const MAX_BREAKER_ENTRIES = 32;
+
+interface SsrCircuitEntry {
+  openUntilMs: number;
+  consecutiveStalls: number;
+  halfOpenProbeInFlight: boolean;
+}
+
+const ssrCircuitByOrigin = new Map<string, SsrCircuitEntry>();
+
+/** Clears the in-process SSR hanging-backend circuit breaker (primarily for unit tests). */
+export function resetSsrCircuitBreaker(): void {
+  ssrCircuitByOrigin.clear();
+}
+
+function resolveSsrTimeoutMs(overrideMs?: number): number {
+  if (overrideMs !== undefined) return overrideMs;
+  const raw = process.env.HPM_SSR_TIMEOUT_MS;
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      return Math.max(MIN_SSR_TIMEOUT_MS, Math.min(MAX_SSR_TIMEOUT_MS, Math.round(parsed)));
+    }
+  }
+  return DEFAULT_SSR_TIMEOUT_MS;
+}
+
+function resolveBreakerBaseCooldownMs(): number {
+  const raw = process.env.HPM_SSR_BREAKER_COOLDOWN_MS;
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.min(60_000, Math.round(parsed));
+    }
+  }
+  return DEFAULT_SSR_BREAKER_COOLDOWN_MS;
+}
+
+function openCircuitForOrigin(origin: string, previousStalls: number): void {
+  const baseCooldown = resolveBreakerBaseCooldownMs();
+  if (baseCooldown <= 0) {
+    ssrCircuitByOrigin.delete(origin);
+    return;
+  }
+  if (!ssrCircuitByOrigin.has(origin) && ssrCircuitByOrigin.size >= MAX_BREAKER_ENTRIES) {
+    const oldestKey = ssrCircuitByOrigin.keys().next().value;
+    if (oldestKey !== undefined) ssrCircuitByOrigin.delete(oldestKey);
+  }
+  const consecutiveStalls = previousStalls + 1;
+  const maxCooldown = Math.max(baseCooldown, MAX_SSR_BREAKER_COOLDOWN_MS);
+  const cooldown = Math.min(
+    maxCooldown,
+    baseCooldown * 2 ** Math.min(consecutiveStalls - 1, 2),
+  );
+  ssrCircuitByOrigin.set(origin, {
+    openUntilMs: Date.now() + cooldown,
+    consecutiveStalls,
+    halfOpenProbeInFlight: false,
+  });
+}
 
 function resolveApiBaseUrl(): string {
   return (
@@ -111,25 +181,54 @@ function sessionRequiredErr(): ApiResult<never> {
 }
 
 async function fetchJsonWithTimeout(
-  url: string,
-  timeoutMs = 1500,
+  baseUrl: string,
+  pathname: string,
+  timeoutMs?: number,
   session: string | null = null,
 ): Promise<{ status: number; ok: boolean; body: Record<string, unknown> } | null> {
+  const now = Date.now();
+  const existing = ssrCircuitByOrigin.get(baseUrl);
+  let isHalfOpenProbe = false;
+
+  if (existing !== undefined) {
+    if (now < existing.openUntilMs) {
+      return null;
+    }
+    if (existing.halfOpenProbeInFlight) {
+      return null;
+    }
+    existing.halfOpenProbeInFlight = true;
+    isHalfOpenProbe = true;
+  }
+
+  const budgetMs = resolveSsrTimeoutMs(timeoutMs);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, budgetMs);
+
   try {
     const requestHeaders: Record<string, string> = { Accept: "application/json" };
     if (session) {
       requestHeaders["X-HPM-Session"] = session;
     }
-    const res = await fetch(url, {
+    const res = await fetch(`${baseUrl}${pathname}`, {
       cache: "no-store",
       headers: requestHeaders,
       signal: controller.signal,
     });
     const body = (await res.json()) as Record<string, unknown>;
+    ssrCircuitByOrigin.delete(baseUrl);
     return { status: res.status, ok: res.ok, body };
   } catch {
+    if (timedOut || controller.signal.aborted) {
+      openCircuitForOrigin(baseUrl, existing?.consecutiveStalls ?? 0);
+    } else if (isHalfOpenProbe && existing !== undefined) {
+      // Fast connect failure during a half-open probe: re-arm cooldown cleanly without wedging.
+      openCircuitForOrigin(baseUrl, existing.consecutiveStalls);
+    }
     return null;
   } finally {
     clearTimeout(timer);
@@ -144,8 +243,9 @@ export async function loadInitialLatestReview(): Promise<ApiResult<LatestReviewP
     return sessionRequiredErr();
   }
   const res = await fetchJsonWithTimeout(
-    `${resolveApiBaseUrl()}/v1/review/latest`,
-    1500,
+    resolveApiBaseUrl(),
+    "/v1/review/latest",
+    undefined,
     session,
   );
   if (res) {
@@ -189,8 +289,9 @@ export async function loadInitialLatestReview(): Promise<ApiResult<LatestReviewP
 
 export async function loadInitialPortfolio(): Promise<ApiResult<PortfolioData>> {
   const res = await fetchJsonWithTimeout(
-    `${resolveApiBaseUrl()}/v1/positions`,
-    1500,
+    resolveApiBaseUrl(),
+    "/v1/positions",
+    undefined,
     await resolveCallerSessionHeader(),
   );
   if (res) {
@@ -249,8 +350,9 @@ export async function loadInitialProtocolCatalog(): Promise<
   ApiResult<readonly ProtocolModuleEntry[]>
 > {
   const res = await fetchJsonWithTimeout(
-    `${resolveApiBaseUrl()}/v1/protocols`,
-    1500,
+    resolveApiBaseUrl(),
+    "/v1/protocols",
+    undefined,
     await resolveCallerSessionHeader(),
   );
   if (res && res.ok && Array.isArray(res.body.modules)) {
