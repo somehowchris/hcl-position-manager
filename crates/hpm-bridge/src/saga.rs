@@ -1996,22 +1996,76 @@ impl CrossChainSagaStore {
         attestation: &CertifiedWaveSpendAttestation,
         now_unix_secs: u64,
     ) -> Result<BoundarySubmissionClaim, BridgeError> {
-        if !attestation.verify_integrity()
-            || attestation.execution_id().0.is_zero()
-            || attestation.simulation_outcome_digest().is_zero()
-            || attestation.expected_sender().is_zero()
-            || attestation.total_bundle_txs() == 0
-        {
-            return Err(BridgeError::ApprovalInvalid {
-                saga_id: B256::ZERO,
-                detail: Cow::Borrowed(
-                    "invalid or tampered CertifiedWaveSpendAttestation for submission claim",
-                ),
-            });
+        let mut claims = self.acquire_submission_claims_inner(
+            core::iter::once((boundary_id, attestation)),
+            now_unix_secs,
+        )?;
+        claims.pop().ok_or_else(|| {
+            BridgeError::Storage(String::from(
+                "acquire_submission_claims_inner returned empty result for single boundary",
+            ))
+        })
+    }
+
+    /// Atomically acquires exclusive linear [`BoundarySubmissionClaim`] handles for ALL
+    /// `(boundary_id, attestation)` pairs in `requests` inside **ONE** `Durability::Immediate`
+    /// `redb` write transaction.
+    ///
+    /// Guarantees strict all-or-nothing atomicity: EVERY attestation, approved saga, receipt
+    /// reservation, and in-flight claim conflict (including duplicate boundaries/sagas within the
+    /// same batch) is validated BEFORE committing any row. If any boundary fails, the write
+    /// transaction aborts cleanly with ZERO partial claims persisted and ZERO rollback fsyncs.
+    ///
+    /// Returns acquired [`BoundarySubmissionClaim`] handles in the exact input order of `requests`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] on tampered attestation, mismatched `asset/chain/exec_id/spend`,
+    /// missing/ambiguous/expired/legacy/held saga, duplicate boundary/saga within `requests`, or
+    /// an already in-flight/bound submission claim.
+    pub fn acquire_submission_claims_batch(
+        &self,
+        requests: &[(BoundaryId, CertifiedWaveSpendAttestation)],
+        now_unix_secs: u64,
+    ) -> Result<Vec<BoundarySubmissionClaim>, BridgeError> {
+        self.acquire_submission_claims_inner(
+            requests
+                .iter()
+                .map(|(boundary_id, attestation)| (*boundary_id, attestation)),
+            now_unix_secs,
+        )
+    }
+
+    fn acquire_submission_claims_inner<'a, I>(
+        &self,
+        requests: I,
+        now_unix_secs: u64,
+    ) -> Result<Vec<BoundarySubmissionClaim>, BridgeError>
+    where
+        I: ExactSizeIterator<Item = (BoundaryId, &'a CertifiedWaveSpendAttestation)>,
+    {
+        if requests.len() == 0 {
+            return Ok(Vec::new());
+        }
+        let items: Vec<(BoundaryId, &'a CertifiedWaveSpendAttestation)> = requests.collect();
+        for &(_, attestation) in &items {
+            if !attestation.verify_integrity()
+                || attestation.execution_id().0.is_zero()
+                || attestation.simulation_outcome_digest().is_zero()
+                || attestation.expected_sender().is_zero()
+                || attestation.total_bundle_txs() == 0
+            {
+                return Err(BridgeError::ApprovalInvalid {
+                    saga_id: B256::ZERO,
+                    detail: Cow::Borrowed(
+                        "invalid or tampered CertifiedWaveSpendAttestation for submission claim",
+                    ),
+                });
+            }
         }
 
         let write_txn = self.begin_immediate_write()?;
-        let claim = {
+        let acquired = {
             let sagas = write_txn
                 .open_table(BRIDGE_SAGAS_TABLE)
                 .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
@@ -2025,19 +2079,36 @@ impl CrossChainSagaStore {
                 .open_table(SAGA_BY_BOUNDARY_TABLE)
                 .map_err(|e| BridgeError::Storage(format!("open saga_by_boundary failed: {e}")))?;
 
-            let saga = find_unique_approved_saga_for_boundary(&sagas, &by_boundary, boundary_id)?;
-            if let Some(existing) = load_optional_submission_claim(&claims, saga.saga_id)? {
-                if !existing.bound_tx_hashes.is_empty() {
-                    return Err(BridgeError::IllegalSagaTransition {
-                        saga_id: saga.saga_id,
-                        from: saga.state,
-                        attempted: "acquire_submission_claim",
-                        detail: Cow::Borrowed(
-                            "a bound submission claim with signed destination tx hashes is already persisted for this saga; settle on-chain txs first",
-                        ),
-                    });
+            let mut batch_claimed_sagas: BTreeSet<B256> = BTreeSet::new();
+            let mut staged: Vec<(B256, Vec<u8>, BoundarySubmissionClaim)> =
+                Vec::with_capacity(items.len());
+
+            for &(boundary_id, attestation) in &items {
+                let saga =
+                    find_unique_approved_saga_for_boundary(&sagas, &by_boundary, boundary_id)?;
+                if let Some(existing) = load_optional_submission_claim(&claims, saga.saga_id)? {
+                    if !existing.bound_tx_hashes.is_empty() {
+                        return Err(BridgeError::IllegalSagaTransition {
+                            saga_id: saga.saga_id,
+                            from: saga.state,
+                            attempted: "acquire_submission_claim",
+                            detail: Cow::Borrowed(
+                                "a bound submission claim with signed destination tx hashes is already persisted for this saga; settle on-chain txs first",
+                            ),
+                        });
+                    }
+                    if now_unix_secs < existing.approval_expires_at_unix_secs {
+                        return Err(BridgeError::IllegalSagaTransition {
+                            saga_id: saga.saga_id,
+                            from: saga.state,
+                            attempted: "acquire_submission_claim",
+                            detail: Cow::Borrowed(
+                                "an unexpired exclusive submission claim is already in flight for this saga",
+                            ),
+                        });
+                    }
                 }
-                if now_unix_secs < existing.approval_expires_at_unix_secs {
+                if !batch_claimed_sagas.insert(saga.saga_id) {
                     return Err(BridgeError::IllegalSagaTransition {
                         saga_id: saga.saga_id,
                         from: saga.state,
@@ -2047,25 +2118,34 @@ impl CrossChainSagaStore {
                         ),
                     });
                 }
+                let record = build_validated_submission_claim(
+                    &saga,
+                    &receipt_res,
+                    boundary_id,
+                    attestation,
+                    now_unix_secs,
+                )?;
+                let claim_bytes = serialize_json(&record)?;
+                staged.push((
+                    saga.saga_id,
+                    claim_bytes,
+                    BoundarySubmissionClaim { inner: record },
+                ));
             }
-            let record = build_validated_submission_claim(
-                &saga,
-                &receipt_res,
-                boundary_id,
-                attestation,
-                now_unix_secs,
-            )?;
 
-            let claim_bytes = serialize_json(&record)?;
-            claims
-                .insert(&saga.saga_id.0, claim_bytes.as_slice())
-                .map_err(|e| {
-                    BridgeError::Storage(format!("submission_claims insert failed: {e}"))
-                })?;
-            BoundarySubmissionClaim { inner: record }
+            let mut out = Vec::with_capacity(staged.len());
+            for (saga_id, claim_bytes, claim) in staged {
+                claims
+                    .insert(&saga_id.0, claim_bytes.as_slice())
+                    .map_err(|e| {
+                        BridgeError::Storage(format!("submission_claims insert failed: {e}"))
+                    })?;
+                out.push(claim);
+            }
+            out
         };
         self.commit_write(write_txn)?;
-        Ok(claim)
+        Ok(acquired)
     }
 
     /// Durably authenticates and binds the exact signed EIP-1559 destination envelopes
