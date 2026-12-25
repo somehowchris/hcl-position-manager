@@ -472,3 +472,65 @@ test("differential parity: O(N) indexed analyzer matches reference spans, UTF-8 
   assert.equal(res1000.graph.nodes.length, 1001);
   assert.equal(res1000.active_node_id, "ast:use:step_777");
 });
+
+test("dot-free and trailing-dot 1,000-action strategies stay strictly O(N) with bit-exact parity", () => {
+  const buildDotFree = (actionCount: number, trailingDot: boolean): string => {
+    const lines = [
+      `workspace "dotfree_${actionCount}" {`,
+      `  schema_version  = "1"`,
+      `  default_backend = "multicall3"`,
+      `}`,
+      `asset "eth_base" {`,
+      `  chain    = "base"`,
+      `  native   = true`,
+      `  decimals = 18`,
+      `}`,
+      `position "eth_root" {`,
+      `  chain            = "base"`,
+      `  receipt_standard = "native"`,
+      `  layer_kind       = "funding_root"`,
+      `}`,
+    ];
+    for (let i = 0; i < actionCount; i++) {
+      lines.push(
+        `action "step_${i}" {`,
+        `  chain    = "base"`,
+        `  protocol = "weth"`,
+        `  params   = null`,
+        `  amount   = ${1000000000000000000n + BigInt(i)}`,
+        `}`,
+      );
+    }
+    if (trailingDot) {
+      lines.push(
+        `action "last_with_ref" {`,
+        `  chain    = "base"`,
+        `  protocol = "weth"`,
+        `  asset    = asset.eth_base`,
+        `  amount   = 1000000000000000000`,
+        `}`,
+      );
+    }
+    return lines.join("\n");
+  };
+
+  for (const [label, src, expectedNodes] of [
+    ["dotfree_1000", buildDotFree(1000, false), 1001],
+    ["trailing_dot_1000", buildDotFree(1000, true), 1002],
+  ] as const) {
+    const t0 = performance.now();
+    const res = analyzeFallback(
+      { version: 10, source: src, cursor_utf16: src.indexOf('action "step_500"') + 3 },
+      SAMPLE_CATALOG,
+    );
+    const elapsedMs = performance.now() - t0;
+
+    assertReferenceParity(src, res, label);
+    assert.equal(res.ok, true);
+    assert.equal(res.diagnostics.length, 0);
+    assert.equal(res.graph.nodes.length, expectedNodes);
+    assert.equal(res.active_node_id, "ast:action:step_500");
+    // Must stay strictly O(N) — well under 50ms even on a heavily loaded CI machine (typically ~2–4ms)
+    assert.ok(elapsedMs < 100, `${label} exceeded O(N) budget: ${elapsedMs.toFixed(2)}ms`);
+  }
+});

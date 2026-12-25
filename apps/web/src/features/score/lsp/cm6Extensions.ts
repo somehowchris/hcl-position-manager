@@ -19,6 +19,7 @@ import {
   type CompletionResult,
 } from "@codemirror/autocomplete";
 import {
+  forceLinting,
   lintGutter,
   linter,
   type Action as LintAction,
@@ -728,7 +729,36 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
 
   const timerCleanupPlugin = ViewPlugin.fromClass(
     class {
+      private destroyed = false;
+      private readonly unsubMode: () => void;
+
+      constructor(private readonly view: EditorView) {
+        const triggerWasmRefresh = () => {
+          queueMicrotask(() => {
+            if (this.destroyed || !client.hasPendingWasmRefresh()) return;
+            try {
+              this.view.dispatch({ effects: refreshServerDiagnosticsEffect.of(null) });
+              forceLinting(this.view);
+            } catch {
+              // Editor may have been unmounted concurrently
+            }
+          });
+        };
+
+        this.unsubMode = client.subscribeMode((nextMode) => {
+          if (!this.destroyed && nextMode === "wasm" && client.hasPendingWasmRefresh()) {
+            triggerWasmRefresh();
+          }
+        });
+
+        if (client.getMode() === "wasm" && client.hasPendingWasmRefresh()) {
+          triggerWasmRefresh();
+        }
+      }
+
       destroy() {
+        this.destroyed = true;
+        this.unsubMode();
         if (flashTimer) {
           clearTimeout(flashTimer);
           flashTimer = null;

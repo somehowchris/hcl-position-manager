@@ -974,10 +974,25 @@ function parseTopLevelBlocks(source: string, mask: Uint8Array): readonly ParsedB
     const paramsAttr = attrs.find((a) => a.key === "params");
     let paramsAttrs: readonly ParsedAttr[] = [];
     if (paramsAttr) {
-      const openBrace = mask.indexOf(CH_LBRACE, paramsAttr.valueStart);
-      const closeBrace = mask.lastIndexOf(CH_RBRACE, paramsAttr.valueEnd);
-      if (openBrace >= paramsAttr.valueStart && closeBrace > openBrace) {
-        paramsAttrs = parseAttrsInRange(source, mask, openBrace + 1, closeBrace);
+      let openBrace = -1;
+      for (let k = paramsAttr.valueStart; k < paramsAttr.valueEnd; k++) {
+        if (mask[k] === CH_LBRACE) {
+          openBrace = k;
+          break;
+        }
+      }
+      if (openBrace !== -1) {
+        let closeBrace = -1;
+        const maxEnd = Math.min(paramsAttr.valueEnd, len - 1);
+        for (let k = maxEnd; k > openBrace; k--) {
+          if (mask[k] === CH_RBRACE) {
+            closeBrace = k;
+            break;
+          }
+        }
+        if (closeBrace > openBrace) {
+          paramsAttrs = parseAttrsInRange(source, mask, openBrace + 1, closeBrace);
+        }
       }
     }
 
@@ -1114,6 +1129,7 @@ function extractFallbackGraph(
   const tempNodes: TempNode[] = [];
   const positionNodeIds = new Map<string, string>();
   const blockNameToNodeId = new Map<string, string>();
+  let nextDot = source.indexOf(".");
 
   for (const b of blocks) {
     if (
@@ -1219,8 +1235,10 @@ function extractFallbackGraph(
     const assetMatches: string[] = [];
     const posMatches: string[] = [];
     const otherRefs: string[] = [];
-    const dotInBody = source.indexOf(".", b.bodyStart);
-    if (dotInBody !== -1 && dotInBody < b.bodyEnd) {
+    if (nextDot !== -1 && nextDot < b.bodyStart) {
+      nextDot = source.indexOf(".", b.bodyStart);
+    }
+    if (nextDot !== -1 && nextDot < b.bodyEnd) {
       const allBodyText = source.slice(b.bodyStart, b.bodyEnd);
       BODY_REF_RE.lastIndex = 0;
       let rm: RegExpExecArray | null = BODY_REF_RE.exec(allBodyText);
@@ -1711,6 +1729,8 @@ export function analyzeFallback(
   const closestRefCache = new Map<string, string | null>();
 
   let schemaGen: "v1" | "v2" = "v1";
+  let nextRefDot =
+    declaredAssets.size > 0 || declaredPositions.size > 0 ? source.indexOf(".") : -1;
 
   for (const b of blocks) {
     if (b.kind === "account" || b.kind === "policy" || b.kind === "strategy") {
@@ -1860,12 +1880,10 @@ export function analyzeFallback(
     }
 
     // Unresolved asset.* and position.* references in block body
-    const dotInBody = source.indexOf(".", b.bodyStart);
-    if (
-      dotInBody !== -1 &&
-      dotInBody < b.bodyEnd &&
-      (declaredAssets.size > 0 || declaredPositions.size > 0)
-    ) {
+    if (nextRefDot !== -1 && nextRefDot < b.bodyStart) {
+      nextRefDot = source.indexOf(".", b.bodyStart);
+    }
+    if (nextRefDot !== -1 && nextRefDot < b.bodyEnd) {
       const bodySlice = source.slice(b.bodyStart, b.bodyEnd);
       UNRESOLVED_REF_RE.lastIndex = 0;
       let m: RegExpExecArray | null = UNRESOLVED_REF_RE.exec(bodySlice);

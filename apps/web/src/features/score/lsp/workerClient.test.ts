@@ -490,3 +490,68 @@ test("SSR / Node environment without Worker degrades silently and direct constru
   shared.dispose();
   resetSharedHclLspPoolForTests();
 });
+
+test("untouched document automatically refreshes from fallback to solved WASM once background init finishes (Slow-3G & post-grace)", async () => {
+  // Case A: Slow-3G constrained network — untouched doc served fallback immediately, then auto-upgrades
+  {
+    const worker = new MockLspWorker();
+    const client = new HclLspWorkerClient({
+      workerFactory: () => worker,
+      isConstrainedNetwork: () => true,
+      fastInitGraceMs: 1_500,
+      initTimeoutMs: 60_000,
+    });
+
+    const upgradedResults: HclAnalyzeResponse[] = [];
+    const upgradedReady = new Promise<HclAnalyzeResponse>((resolve) => {
+      client.subscribeWasmUpgradeAnalysis((res) => {
+        upgradedResults.push(res);
+        resolve(res);
+      });
+    });
+
+    const initial = await client.analyze({ version: 1, source: SAMPLE_HCL, cursor_utf16: 12 });
+    assert.equal(initial?.graph.mode, "ast_fallback");
+    assert.equal(client.hasPendingWasmRefresh(), true);
+
+    // Background WASM finishes with ZERO further user edits
+    worker.resolveInit();
+    const upgraded = await upgradedReady;
+
+    assert.equal(upgraded.graph.mode, "solved");
+    assert.equal(upgraded.version, 1);
+    assert.equal(upgradedResults.length, 1);
+    assert.equal(client.hasPendingWasmRefresh(), false);
+    client.dispose();
+  }
+
+  // Case B: Un-labeled slow download exceeding fast grace — untouched doc auto-upgrades via refreshPendingAnalysis
+  {
+    const worker = new MockLspWorker();
+    const client = new HclLspWorkerClient({
+      workerFactory: () => worker,
+      isConstrainedNetwork: () => false,
+      fastInitGraceMs: 30,
+      initTimeoutMs: 10_000,
+    });
+
+    const initial = await client.analyze({ version: 1, source: SAMPLE_HCL });
+    assert.equal(initial?.graph.mode, "ast_fallback");
+    assert.equal(client.hasPendingWasmRefresh(), true);
+
+    // Simulate a mode subscriber (like cm6Extensions) driving the refresh when mode becomes "wasm"
+    const refreshed = new Promise<HclAnalyzeResponse | null>((resolve) => {
+      client.subscribeMode((mode) => {
+        if (mode === "wasm" && client.hasPendingWasmRefresh()) {
+          void client.refreshPendingAnalysis().then(resolve);
+        }
+      });
+    });
+
+    worker.resolveInit();
+    const res = await refreshed;
+    assert.equal(res?.graph.mode, "solved");
+    assert.equal(client.hasPendingWasmRefresh(), false);
+    client.dispose();
+  }
+});

@@ -573,9 +573,11 @@ export class HclLspWorkerClient {
   private readonly isShared: boolean;
   private latestAnalyzeVersion = 0;
   private initialAnalyzeSource: string | null = null;
+  private lastFallbackAnalyzeReq: HclAnalyzeRequest | null = null;
   private disposed = false;
   private catalogModules: readonly ProtocolModuleEntry[] = [];
   private readonly modeListeners = new Set<(mode: LspEngineMode) => void>();
+  private readonly analysisUpgradeListeners = new Set<(result: HclAnalyzeResponse) => void>();
   private readonly activeWaiters = new Set<() => void>();
   private readonly unsubPool: () => void;
 
@@ -601,6 +603,18 @@ export class HclLspWorkerClient {
       for (const listener of this.modeListeners) {
         listener(nextMode);
       }
+      if (
+        nextMode === "wasm" &&
+        this.analysisUpgradeListeners.size > 0 &&
+        this.lastFallbackAnalyzeReq !== null
+      ) {
+        void this.refreshPendingAnalysis().then((upgraded) => {
+          if (!upgraded || this.disposed) return;
+          for (const listener of this.analysisUpgradeListeners) {
+            listener(upgraded);
+          }
+        });
+      }
     });
 
     this.pool.acquire(options?.eagerWarmup === true);
@@ -617,6 +631,41 @@ export class HclLspWorkerClient {
 
   public isWasmInitializing(): boolean {
     return !this.disposed && this.pool.getInitState() === "initializing";
+  }
+
+  /**
+   * Returns `true` when the latest `analyze()` response served on this client came from the
+   * pure-TS fallback analyzer and has not yet been re-analyzed by the Rust WASM engine.
+   */
+  public hasPendingWasmRefresh(): boolean {
+    return !this.disposed && this.lastFallbackAnalyzeReq !== null;
+  }
+
+  /**
+   * Subscribes to automatic background WASM re-analysis results when the engine upgrades from
+   * fallback to `"wasm"` on an untouched document.
+   */
+  public subscribeWasmUpgradeAnalysis(listener: (result: HclAnalyzeResponse) => void): () => void {
+    if (this.disposed) {
+      return () => {};
+    }
+    this.analysisUpgradeListeners.add(listener);
+    return () => {
+      this.analysisUpgradeListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Re-runs the most recent fallback-analyzed document against the warm WASM worker, preserving
+   * monotonic `version` coalescing so stale results cannot overwrite newer edits.
+   */
+  public async refreshPendingAnalysis(): Promise<HclAnalyzeResponse | null> {
+    if (this.disposed || !this.pool.isWasmReady() || this.lastFallbackAnalyzeReq === null) {
+      return null;
+    }
+    const pendingReq = this.lastFallbackAnalyzeReq;
+    const targetVersion = Math.max(this.latestAnalyzeVersion, pendingReq.version);
+    return this.analyze({ ...pendingReq, version: targetVersion });
   }
 
   public setCatalogModules(modules: readonly ProtocolModuleEntry[]): void {
@@ -698,6 +747,7 @@ export class HclLspWorkerClient {
         if (this.disposed || req.version < this.latestAnalyzeVersion) {
           return null;
         }
+        this.lastFallbackAnalyzeReq = null;
         return res;
       } catch {
         if (!this.disposed) {
@@ -709,6 +759,7 @@ export class HclLspWorkerClient {
     if (this.disposed || req.version < this.latestAnalyzeVersion) {
       return null;
     }
+    this.lastFallbackAnalyzeReq = req;
     return analyzeFallback(req, this.catalogModules);
   }
 
@@ -778,9 +829,11 @@ export class HclLspWorkerClient {
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.lastFallbackAnalyzeReq = null;
     this.wakeWaiters();
     this.unsubPool();
     this.modeListeners.clear();
+    this.analysisUpgradeListeners.clear();
     // Shared clients keep the warm singleton worker alive across `/score` mount/unmount cycles;
     // isolated direct instances terminate immediately when released.
     this.pool.release(this.ownerId, !this.isShared);
