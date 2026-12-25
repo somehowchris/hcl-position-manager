@@ -42,9 +42,9 @@ use crate::replay::{
     tie_first_index, widen,
 };
 use crate::subgraph::{
-    CandidatePath, CandidateSubgraph, DirectScreenContext, MAX_CANDIDATE_PATHS, RoutingScratchpad,
-    TradeSubgraphRequest, extract_candidate_subgraph_for_trade_with_pricer,
-    extract_hydration_subgraph, filter_eligible_pools_for_request, retain_executable_venues,
+    CandidatePath, CandidateSubgraph, DirectScreenContext, GraphRoutingIndex, MAX_CANDIDATE_PATHS,
+    RoutingScratchpad, TradeSubgraphRequest, extract_candidate_subgraph_for_trade_with_pricer,
+    extract_hydration_subgraph, normalized_pool_score,
 };
 use crate::types::{
     ConvexBackendUsed, FinalistLimit, NettingMode, PortfolioFinalist, RevmVerificationState,
@@ -187,7 +187,7 @@ impl ConvexRouter {
         request: &RouteRequest,
     ) -> Result<Vec<PoolId>, RoutingError> {
         validate_request(snapshot, request)?;
-        let mut eligible = filter_eligible_pools_for_request(
+        let mut eligible = self.scratch.filter_eligible_pools_for_request(
             snapshot,
             request.exclude_protocols,
             request.exclude_protocol_ids,
@@ -202,7 +202,7 @@ impl ConvexRouter {
                 .flavor
                 .contains(&hpm_pool_state::ClmmFlavor::EkuboQ128)
         {
-            let pending = filter_eligible_pools_for_request(
+            let pending = self.scratch.filter_eligible_pools_for_request(
                 snapshot,
                 request.exclude_protocols,
                 request.exclude_protocol_ids,
@@ -224,7 +224,8 @@ impl ConvexRouter {
             }));
         }
         if self.policy.require_executable_venue {
-            retain_executable_venues(snapshot, &mut eligible);
+            self.scratch
+                .retain_executable_venues(snapshot, &mut eligible);
         }
         if !eligible
             .iter()
@@ -306,7 +307,7 @@ impl ConvexRouter {
 
         // === Stage 1: Roaring Bitmap Eligible Pool Intersection (< 5 µs) ===
         let s1_t0 = gate.now_us();
-        let mut eligible = filter_eligible_pools_for_request(
+        let mut eligible = scratch.filter_eligible_pools_for_request(
             snapshot,
             request.exclude_protocols,
             request.exclude_protocol_ids,
@@ -314,7 +315,7 @@ impl ConvexRouter {
             request.allowed_pools.as_ref(),
         );
         if policy.require_executable_venue {
-            retain_executable_venues(snapshot, &mut eligible);
+            scratch.retain_executable_venues(snapshot, &mut eligible);
         }
         let bitmap_us = gate.elapsed_us(s1_t0);
         let ctx = SolveCtx {
@@ -393,7 +394,7 @@ impl ConvexRouter {
 
         let residuals = flow_only_residuals(snapshot, &request.demands)?;
         let s1_t0 = gate.now_us();
-        let mut eligible = filter_eligible_pools_for_request(
+        let mut eligible = scratch.filter_eligible_pools_for_request(
             snapshot,
             request.exclude_protocols,
             request.exclude_protocol_ids,
@@ -401,7 +402,7 @@ impl ConvexRouter {
             request.allowed_pools.as_ref(),
         );
         if policy.require_executable_venue {
-            retain_executable_venues(snapshot, &mut eligible);
+            scratch.retain_executable_venues(snapshot, &mut eligible);
         }
         let ctx = SolveCtx {
             gate: &gate,
@@ -762,6 +763,7 @@ struct ThreadSolveParams<'a> {
     eligible: &'a RoaringBitmap,
     pricing_snapshot: &'a PoolSnapshot,
     policy: ExecutionPolicy,
+    base_graph: Option<&'a Arc<GraphRoutingIndex>>,
 }
 
 /// Returns the bounded total worker count (including the calling thread) for parallel
@@ -913,6 +915,7 @@ fn search_portfolio(
     let mut workers: Vec<Option<PortfolioWorker>> = Vec::new();
     let mut serial_scratch_snap: Option<(PoolSnapshot, PoolStateUndoLog, SmallVec<[usize; 8]>)> =
         None;
+    let base_graph = (trades.len() >= 2).then(|| scratch.ensure_graph_index(snapshot));
 
     for trade in trades {
         let mut next = Vec::new();
@@ -931,6 +934,7 @@ fn search_portfolio(
                 eligible: ctx.eligible,
                 pricing_snapshot: ctx.pricing_snapshot,
                 policy: ctx.policy,
+                base_graph: base_graph.as_ref(),
             };
             let outcomes = {
                 let prior_lists: Vec<PrefixStepList<'_>> = prefixes
@@ -1004,7 +1008,14 @@ fn search_portfolio(
                                 (&mut tuple.0, &mut tuple.1, &mut tuple.2)
                             };
                         sync_prefix_state(working, undo, applied, &prior_steps)?;
-                        route_trade_finalists(scratch, ctx, working, trade, progress, floors)
+                        if let Some(graph) = base_graph.as_ref() {
+                            let mutated = undo.collect_mutated_scores(working);
+                            scratch.set_shared_graph_overlay(working, Arc::clone(graph), &mutated);
+                        }
+                        let trade_res =
+                            route_trade_finalists(scratch, ctx, working, trade, progress, floors);
+                        scratch.clear_shared_graph_overlay();
+                        trade_res
                     }
                 };
                 match res {
@@ -1058,6 +1069,12 @@ fn run_prefix_worker(
         &mut worker.applied_steps,
         priors,
     )?;
+    if let Some(graph) = params.base_graph {
+        let mutated = worker.undo.collect_mutated_scores(&worker.snapshot);
+        worker
+            .scratch
+            .set_shared_graph_overlay(&worker.snapshot, Arc::clone(graph), &mutated);
+    }
     let thread_clock = SolveClock::Monotonic(params.mono_clock);
     let thread_gate = BudgetGate::from_parts(params.budget, params.deadline_us, &thread_clock);
     let thread_ctx = SolveCtx {
@@ -1068,14 +1085,16 @@ fn run_prefix_worker(
         pricing_snapshot: params.pricing_snapshot,
         policy: params.policy,
     };
-    route_trade_finalists(
+    let res = route_trade_finalists(
         &mut worker.scratch,
         &thread_ctx,
         &worker.snapshot,
         trade,
         progress,
         floors,
-    )
+    );
+    worker.scratch.clear_shared_graph_overlay();
+    res
 }
 
 fn build_portfolio_plan(
@@ -3055,6 +3074,16 @@ impl PoolStateUndoLog {
 
     fn current_frame_start(&self) -> usize {
         self.frames.last().map_or(0, |cp| cp.entries)
+    }
+
+    fn collect_mutated_scores(&self, working: &PoolSnapshot) -> SmallVec<[(PoolId, u64); 16]> {
+        let mut out: SmallVec<[(PoolId, u64); 16]> = SmallVec::new();
+        for &(pid, _) in &self.entries {
+            if !out.iter().any(|&(existing, _)| existing == pid) {
+                out.push((pid, normalized_pool_score(working, pid)));
+            }
+        }
+        out
     }
 
     fn push_frame(&mut self) {
@@ -5250,6 +5279,7 @@ mod tests {
             eligible: &eligible,
             pricing_snapshot: &snap,
             policy: ExecutionPolicy::default(),
+            base_graph: None,
         };
         let progress = Progress {
             bitmap_us: 0,
