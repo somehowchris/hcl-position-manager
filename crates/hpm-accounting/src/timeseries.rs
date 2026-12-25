@@ -1217,19 +1217,332 @@ impl RolleWarmState {
     }
 }
 
-/// Attempts to solve the unique root of a `sign_changes == 1` Dirichlet polynomial directly near
-/// `u_hint` in 1–3 evaluations using safeguarded pure-integer Newton steps, returning `None`
-/// (100% fail-closed fallback to full `[u_min, u_max]` isolation) whenever local convergence or
-/// bracketing does not hold.
+/// Target precision for bracketing a simple root of a monotonic Dirichlet segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootPrecision {
+    /// Rolle derivative critical point (`depth > 0`): `U_BISECT_TOL` / `is_approx_zero` suffice.
+    ToleranceOnly,
+    /// Top-level MWR root (`depth == 0`): certify that a sign-changing bracket around the root
+    /// maps both endpoints to the exact same integer basis-point bucket (or refine to `hi - lo <= 1`
+    /// when sitting on a half-basis-point tie) before accepting any root.
+    CertifyBps,
+}
+
+/// Computes `(step_mag, go_neg)` from `(val, deriv)` for Newton direction probing.
+#[inline]
+fn newton_dir_hint(val: SignedU256, deriv: Option<SignedU256>) -> Option<(i128, bool)> {
+    let d = deriv?;
+    Some((
+        fast_newton_step_mag(val.magnitude(), d.magnitude())?,
+        val.is_negative() == d.is_negative(),
+    ))
+}
+
+/// Certifies that a near-zero candidate `u_cand` (with non-zero residual `val` and optional
+/// derivative `deriv`) lies inside a sign-changing sub-bracket contained in a single integer
+/// basis-point bucket of [`u_scaled_to_bps`]. Returns `Some(u_cand)` iff mathematically certified.
+fn certify_bps_candidate(
+    norm: &[(i128, SignedU256)],
+    ctx: DirichletCtx,
+    bounds: (i128, i128),
+    u_cand: i128,
+    val: SignedU256,
+    step_hint: Option<(i128, bool)>,
+) -> Option<i128> {
+    const MIN_CERT_EPS: i128 = 1_000_000_000_000; // 10^-15 in u (~10^-11 bps)
+    const ZERO_PLATEAU_GUARD: i128 = 256;
+    let (lo_bound, hi_bound) = bounds;
+    let bps = u_scaled_to_bps(u_cand)?;
+    if val.is_zero() {
+        let u_lo = u_cand.saturating_sub(ZERO_PLATEAU_GUARD).max(lo_bound);
+        let u_hi = u_cand.saturating_add(ZERO_PLATEAU_GUARD).min(hi_bound);
+        return (u_scaled_to_bps(u_lo) == Some(bps) && u_scaled_to_bps(u_hi) == Some(bps))
+            .then_some(u_cand);
+    }
+    let (step_mag, go_neg) = step_hint?;
+    let pad = step_mag.saturating_mul(4).max(MIN_CERT_EPS);
+    let u_other = if go_neg {
+        u_cand.saturating_sub(pad).max(lo_bound)
+    } else {
+        u_cand.saturating_add(pad).min(hi_bound)
+    };
+    if u_other == u_cand {
+        return None;
+    }
+    if u_scaled_to_bps(u_other) != Some(bps) {
+        return None;
+    }
+    let (val_other, _) = evaluate_dirichlet_u(norm, ctx.t_span, ctx.period_secs, u_other)?;
+    if val_other.is_zero() || val_other.is_negative() != val.is_negative() {
+        Some(u_cand)
+    } else {
+        None
+    }
+}
+
+/// Bounds and precision target for a monotonic Dirichlet root search.
+#[derive(Clone, Copy, Debug)]
+struct SearchSpec {
+    lo: i128,
+    hi: i128,
+    precision: RootPrecision,
+}
+
+/// Returns `Some(u_cand)` if `cand = (u_cand, val)` (already satisfying `is_approx_zero`) can be
+/// accepted under `spec`, either directly (`ToleranceOnly`), via an already-bracketing
+/// opposite-sign partner in the same bps bucket, or via a single tight [`certify_bps_candidate`]
+/// probe.
+fn accept_approx_zero(
+    norm: &[(i128, SignedU256)],
+    ctx: DirichletCtx,
+    spec: SearchSpec,
+    cand: (i128, SignedU256),
+    prev: Option<(i128, SignedU256)>,
+    deriv: Option<SignedU256>,
+) -> Option<i128> {
+    let (u_cand, val) = cand;
+    if spec.precision == RootPrecision::ToleranceOnly {
+        return Some(u_cand);
+    }
+    if let Some((prev_u, prev_val)) = prev
+        && !prev_val.is_zero()
+        && !val.is_zero()
+        && prev_val.is_negative() != val.is_negative()
+        && u_scaled_to_bps(prev_u) == u_scaled_to_bps(u_cand)
+    {
+        return Some(u_cand);
+    }
+    certify_bps_candidate(
+        norm,
+        ctx,
+        (spec.lo, spec.hi),
+        u_cand,
+        val,
+        newton_dir_hint(val, deriv),
+    )
+}
+
+/// Orders two sign-changing endpoints into `(lo_ep, hi_ep)` and runs [`bisect_dirichlet_u_hinted`].
+#[inline]
+fn bisect_unordered_pair(
+    norm: &[(i128, SignedU256)],
+    ctx: DirichletCtx,
+    a: (i128, SignedU256),
+    b: (i128, SignedU256),
+    hint: Option<i128>,
+    precision: RootPrecision,
+) -> Option<i128> {
+    let (lo_ep, hi_ep) = if a.0 < b.0 { (a, b) } else { (b, a) };
+    let clamped_hint = hint.filter(|&c| c > lo_ep.0 && c < hi_ep.0);
+    bisect_dirichlet_u_hinted(norm, ctx, lo_ep, hi_ep, clamped_hint, precision)
+}
+
+/// Canonical midpoint of the contiguous discrete `f(u) == 0` plateau containing `u_zero` inside
+/// `[lo, hi]`, ensuring 100% path-independent integer rounding even if a quantization plateau
+/// straddles a half-basis-point cut.
+fn canonical_zero_plateau_mid(
+    norm: &[(i128, SignedU256)],
+    ctx: DirichletCtx,
+    lo: i128,
+    hi: i128,
+    u_zero: i128,
+) -> Option<i128> {
+    let mut left_lo = lo;
+    let mut left_hi = u_zero;
+    let mut steps: u32 = 0;
+    while left_hi.saturating_sub(left_lo) > 1 && steps < 128 {
+        let mid = left_lo.checked_add(left_hi.checked_sub(left_lo)?.checked_div(2)?)?;
+        if mid == left_lo || mid == left_hi {
+            break;
+        }
+        let (v, _) = evaluate_dirichlet_u(norm, ctx.t_span, ctx.period_secs, mid)?;
+        if v.is_zero() {
+            left_hi = mid;
+        } else {
+            left_lo = mid;
+        }
+        steps = steps.saturating_add(1);
+    }
+    let mut right_lo = u_zero;
+    let mut right_hi = hi;
+    steps = 0;
+    while right_hi.saturating_sub(right_lo) > 1 && steps < 128 {
+        let mid = right_lo.checked_add(right_hi.checked_sub(right_lo)?.checked_div(2)?)?;
+        if mid == right_lo || mid == right_hi {
+            break;
+        }
+        let (v, _) = evaluate_dirichlet_u(norm, ctx.t_span, ctx.period_secs, mid)?;
+        if v.is_zero() {
+            right_lo = mid;
+        } else {
+            right_hi = mid;
+        }
+        steps = steps.saturating_add(1);
+    }
+    left_hi.checked_add(right_lo.checked_sub(left_hi)?.checked_div(2)?)
+}
+
+/// Resolves an exact discrete zero `u` inside `[lo, hi]` under `precision`, snapping to the
+/// canonical zero-plateau midpoint only when `u` lies within 256 ULPs of a half-bps cut.
+fn resolve_exact_zero(
+    norm: &[(i128, SignedU256)],
+    ctx: DirichletCtx,
+    lo: i128,
+    hi: i128,
+    u: i128,
+    precision: RootPrecision,
+) -> Option<i128> {
+    if precision == RootPrecision::ToleranceOnly {
+        return Some(u);
+    }
+    let bps = u_scaled_to_bps(u);
+    if u_scaled_to_bps(u.saturating_sub(256).max(lo)) == bps
+        && u_scaled_to_bps(u.saturating_add(256).min(hi)) == bps
+    {
+        return Some(u);
+    }
+    canonical_zero_plateau_mid(norm, ctx, lo, hi, u)
+}
+
+/// Refines a sign-changing bracket `(lo_ep, hi_ep)` whose endpoints straddle a half-basis-point
+/// rounding boundary without any `is_approx_zero` shortcut until either both endpoints map to the
+/// same integer `bps`, an exact `0` residual is hit, or `hi - lo <= 1`.
+fn refine_bps_boundary(
+    norm: &[(i128, SignedU256)],
+    ctx: DirichletCtx,
+    lo_ep: (i128, SignedU256),
+    hi_ep: (i128, SignedU256),
+) -> Option<i128> {
+    let (mut lo, mut f_lo) = lo_ep;
+    let (mut hi, mut f_hi) = hi_ep;
+    let lo_neg = f_lo.is_negative();
+    let mut refine_iter: u32 = 0;
+    while hi.saturating_sub(lo) > 1
+        && u_scaled_to_bps(lo) != u_scaled_to_bps(hi)
+        && refine_iter < 128
+    {
+        let width = hi.checked_sub(lo)?;
+        let mid = lo.checked_add(width.checked_div(2)?)?;
+        if mid == lo || mid == hi {
+            break;
+        }
+        let (val, _) = evaluate_dirichlet_u(norm, ctx.t_span, ctx.period_secs, mid)?;
+        if val.is_zero() {
+            return canonical_zero_plateau_mid(norm, ctx, lo, hi, mid);
+        }
+        if val.is_negative() == lo_neg {
+            lo = mid;
+            f_lo = val;
+        } else {
+            hi = mid;
+            f_hi = val;
+        }
+        refine_iter = refine_iter.saturating_add(1);
+    }
+    if f_lo.magnitude() <= f_hi.magnitude() {
+        Some(lo)
+    } else {
+        Some(hi)
+    }
+}
+
+/// Second-step + overshoot-probe continuation of [`try_warm_single_root`] once `u_hint` and
+/// `u_step1` remain on the same side of the root.
+fn finish_warm_single_root(
+    norm: &[(i128, SignedU256)],
+    ctx: DirichletCtx,
+    spec: SearchSpec,
+    step1: (i128, SignedU256, SignedU256),
+) -> Option<i128> {
+    const MIN_WARM_PAD: i128 = 1_000_000_000_000;
+    let (u_step1, val1, d1) = step1;
+    let step2_mag = fast_newton_step_mag(val1.magnitude(), d1.magnitude())?;
+    let go_neg2 = val1.is_negative() == d1.is_negative();
+    let u_step2 = if go_neg2 {
+        u_step1.checked_sub(step2_mag)?
+    } else {
+        u_step1.checked_add(step2_mag)?
+    };
+    if u_step2 < spec.lo || u_step2 > spec.hi {
+        return None;
+    }
+    let (val2, abs2) = evaluate_dirichlet_u(norm, ctx.t_span, ctx.period_secs, u_step2)?;
+    if is_approx_zero(val2, abs2)
+        && let Some(certified) = accept_approx_zero(
+            norm,
+            ctx,
+            spec,
+            (u_step2, val2),
+            Some((u_step1, val1)),
+            None,
+        )
+    {
+        return Some(certified);
+    }
+    if !val1.is_zero() && !val2.is_zero() && val1.is_negative() != val2.is_negative() {
+        return bisect_unordered_pair(
+            norm,
+            ctx,
+            (u_step1, val1),
+            (u_step2, val2),
+            None,
+            spec.precision,
+        );
+    }
+
+    let pad = step2_mag.checked_div(4).unwrap_or(0).max(MIN_WARM_PAD);
+    let u_probe = if go_neg2 {
+        u_step2.saturating_sub(pad).max(spec.lo)
+    } else {
+        u_step2.saturating_add(pad).min(spec.hi)
+    };
+    if u_probe == u_step2 {
+        return None;
+    }
+    let (val3, abs3) = evaluate_dirichlet_u(norm, ctx.t_span, ctx.period_secs, u_probe)?;
+    if is_approx_zero(val3, abs3)
+        && let Some(certified) = accept_approx_zero(
+            norm,
+            ctx,
+            spec,
+            (u_probe, val3),
+            Some((u_step2, val2)),
+            None,
+        )
+    {
+        return Some(certified);
+    }
+    if val2.is_zero() || val3.is_zero() || val2.is_negative() == val3.is_negative() {
+        return None;
+    }
+    if spec.precision == RootPrecision::CertifyBps
+        && is_approx_zero(val2, abs2)
+        && u_scaled_to_bps(u_step2) == u_scaled_to_bps(u_probe)
+    {
+        return Some(u_step2);
+    }
+    bisect_unordered_pair(
+        norm,
+        ctx,
+        (u_step2, val2),
+        (u_probe, val3),
+        None,
+        spec.precision,
+    )
+}
+
+/// Attempts to solve the unique root of a monotonic (`partitions.len() == 2`) Dirichlet polynomial
+/// directly near `u_hint` in 1–3 evaluations using safeguarded pure-integer Newton steps,
+/// returning `None` (100% fail-closed fallback to full `[u_min, u_max]` isolation) whenever local
+/// convergence, bracketing, or integer basis-point certification (at `depth == 0`) does not hold.
 fn try_warm_single_root(
     norm: &[(i128, SignedU256)],
     ctx: DirichletCtx,
     u_min: i128,
     u_max: i128,
     u_hint: i128,
+    precision: RootPrecision,
 ) -> Option<i128> {
-    // Pad by max(25% of step, 10^-8 in u) if an explicit sign-change overshoot probe is needed.
-    const MIN_WARM_PAD: i128 = 10_000_000_000_000_000_000;
     // `|MWR_U_MIN| < 10^28` and `i128::MAX > 1.7e38`, so `t_span <= 10^10 * period_secs`
     // guarantees `fp_mul_div(t_span, u_min|u_max, period_secs)` cannot overflow `i128`.
     const SAFE_SPAN_RATIO: i128 = 10_000_000_000;
@@ -1244,84 +1557,51 @@ fn try_warm_single_root(
         return None;
     }
 
+    let spec = SearchSpec {
+        lo: u_min,
+        hi: u_max,
+        precision,
+    };
     let (val0, deriv0, abs0) =
         evaluate_dirichlet_u_and_deriv(norm, ctx.t_span, ctx.period_secs, u_hint)?;
-    if is_approx_zero(val0, abs0) {
-        return Some(u_hint);
+    if is_approx_zero(val0, abs0)
+        && let Some(certified) = accept_approx_zero(norm, ctx, spec, (u_hint, val0), None, deriv0)
+    {
+        return Some(certified);
     }
     let u_step1 = newton_step_in_bounds(u_hint, val0, deriv0?, u_min, u_max)?;
     if u_step1 == u_hint {
         return None;
     }
 
-    // Evaluate directly at `u_step1`: when `u_hint` is already close, Newton hits `< 10^-11` here
-    // and either satisfies `is_approx_zero` immediately or lands `< 10^-22` on `u_step2` without
-    // spending an extra bracket probe.
     let (val1, deriv1, abs1) =
         evaluate_dirichlet_u_and_deriv(norm, ctx.t_span, ctx.period_secs, u_step1)?;
-    if is_approx_zero(val1, abs1) {
-        return Some(u_step1);
+    if is_approx_zero(val1, abs1)
+        && let Some(certified) = accept_approx_zero(
+            norm,
+            ctx,
+            spec,
+            (u_step1, val1),
+            Some((u_hint, val0)),
+            deriv1,
+        )
+    {
+        return Some(certified);
     }
-    if val0.is_negative() != val1.is_negative() {
-        let (lo_ep, hi_ep) = if u_hint < u_step1 {
-            ((u_hint, val0), (u_step1, val1))
-        } else {
-            ((u_step1, val1), (u_hint, val0))
-        };
-        let next_hint = deriv1
-            .and_then(|d1| newton_step_in_bounds(u_step1, val1, d1, lo_ep.0, hi_ep.0))
-            .filter(|&c| c > lo_ep.0 && c < hi_ep.0);
-        return bisect_dirichlet_u_hinted(norm, ctx, lo_ep, hi_ep, next_hint);
-    }
-
-    // Second Newton step (same-sign convex approach): usually hits `is_approx_zero` directly.
-    let d1 = deriv1?;
-    let step2_mag = fast_newton_step_mag(val1.magnitude(), d1.magnitude())?;
-    let go_neg2 = val1.is_negative() == d1.is_negative();
-    let u_step2 = if go_neg2 {
-        u_step1.checked_sub(step2_mag)?
-    } else {
-        u_step1.checked_add(step2_mag)?
-    };
-    if u_step2 < u_min || u_step2 > u_max {
-        return None;
-    }
-    let (val2, abs2) = evaluate_dirichlet_u(norm, ctx.t_span, ctx.period_secs, u_step2)?;
-    if is_approx_zero(val2, abs2) {
-        return Some(u_step2);
-    }
-    if val1.is_negative() != val2.is_negative() {
-        let (lo_ep, hi_ep) = if u_step1 < u_step2 {
-            ((u_step1, val1), (u_step2, val2))
-        } else {
-            ((u_step2, val2), (u_step1, val1))
-        };
-        return bisect_dirichlet_u_hinted(norm, ctx, lo_ep, hi_ep, None);
+    if !val0.is_zero() && !val1.is_zero() && val0.is_negative() != val1.is_negative() {
+        let next_hint =
+            deriv1.and_then(|d1| newton_step_in_bounds(u_step1, val1, d1, u_min, u_max));
+        return bisect_unordered_pair(
+            norm,
+            ctx,
+            (u_hint, val0),
+            (u_step1, val1),
+            next_hint,
+            precision,
+        );
     }
 
-    // Still same-sign (e.g. near quantization floor): probe a padded overshoot to bracket.
-    let pad = step2_mag.checked_div(4).unwrap_or(0).max(MIN_WARM_PAD);
-    let u_probe = if go_neg2 {
-        u_step2.saturating_sub(pad).max(u_min)
-    } else {
-        u_step2.saturating_add(pad).min(u_max)
-    };
-    if u_probe == u_step2 {
-        return None;
-    }
-    let (val3, abs3) = evaluate_dirichlet_u(norm, ctx.t_span, ctx.period_secs, u_probe)?;
-    if is_approx_zero(val3, abs3) {
-        return Some(u_probe);
-    }
-    if val2.is_negative() == val3.is_negative() {
-        return None;
-    }
-    let (lo_ep, hi_ep) = if u_step2 < u_probe {
-        ((u_step2, val2), (u_probe, val3))
-    } else {
-        ((u_probe, val3), (u_step2, val2))
-    };
-    bisect_dirichlet_u_hinted(norm, ctx, lo_ep, hi_ep, None)
+    finish_warm_single_root(norm, ctx, spec, (u_step1, val1, deriv1?))
 }
 
 /// Computes `u - f(u) / f'(u)` clamped to `[u_min, u_max]` (returning `None` if outside).
@@ -1348,13 +1628,31 @@ fn solve_partitions_warm(
     partitions: &[i128],
     depth: usize,
     warm: &RolleWarmState,
-) -> Result<RootBuf, MwrOutcome> {
+) -> Result<Option<RootBuf>, MwrOutcome> {
+    const TANGENT_BOUNDARY_GUARD: i128 = 1_000_000_000_000;
+    let precision = if depth == 0 {
+        RootPrecision::CertifyBps
+    } else {
+        RootPrecision::ToleranceOnly
+    };
+    let u_min = partitions.first().copied().unwrap_or(MWR_U_MIN);
+    let u_max = partitions.last().copied().unwrap_or(MWR_U_MAX);
     let mut roots = RootBuf::new();
     let mut prev_pt: Option<(i128, SignedU256)> = None;
     for &pt in partitions {
         let (val, abs_sum) = evaluate_dirichlet_u(norm, ctx.t_span, ctx.period_secs, pt)
             .ok_or(MwrOutcome::NumericOverflow)?;
         if is_approx_zero(val, abs_sum) {
+            // If an interior warm-started critical point at depth 0 is a tangent root near a
+            // half-basis-point boundary, fail closed to the exact cold Rolle isolation.
+            if depth == 0
+                && pt > u_min
+                && pt < u_max
+                && u_scaled_to_bps(pt.saturating_sub(TANGENT_BOUNDARY_GUARD))
+                    != u_scaled_to_bps(pt.saturating_add(TANGENT_BOUNDARY_GUARD))
+            {
+                return Ok(None);
+            }
             push_distinct_u_root(&mut roots, pt);
             prev_pt = Some((pt, SignedU256::ZERO));
         } else {
@@ -1363,15 +1661,21 @@ fn solve_partitions_warm(
                 && prev_val.is_negative() != val.is_negative()
             {
                 let hint = warm.hint_for_bracket(depth, prev_u, pt, ctx.t_span);
-                let root_u =
-                    bisect_dirichlet_u_hinted(norm, ctx, (prev_u, prev_val), (pt, val), hint)
-                        .ok_or(MwrOutcome::NumericOverflow)?;
+                let root_u = bisect_dirichlet_u_hinted(
+                    norm,
+                    ctx,
+                    (prev_u, prev_val),
+                    (pt, val),
+                    hint,
+                    precision,
+                )
+                .ok_or(MwrOutcome::NumericOverflow)?;
                 push_distinct_u_root(&mut roots, root_u);
             }
             prev_pt = Some((pt, val));
         }
     }
-    Ok(roots)
+    Ok(Some(roots))
 }
 
 fn isolate_dirichlet_roots_warm(
@@ -1432,19 +1736,27 @@ fn isolate_dirichlet_roots_warm(
         return Err(err);
     }
 
+    let precision = if depth == 0 {
+        RootPrecision::CertifyBps
+    } else {
+        RootPrecision::ToleranceOnly
+    };
     // Whenever Rolle's theorem leaves no critical point strictly inside `(u_min, u_max)`
     // (`partitions.len() == 2`, which holds unconditionally for `sign_changes == 1` and also for
     // monotonic higher-order series), `f` has at most ONE root on `[u_min, u_max]`, so the tight
     // warm-started solver is 100% sound with fail-closed fallback to `[u_min, u_max]`.
     let roots_res = if partitions.len() == 2
         && let Some(u_hint) = warm.hint_for_bracket(depth, u_min, u_max, ctx.t_span)
-        && let Some(root_u) = try_warm_single_root(&norm, ctx, u_min, u_max, u_hint)
+        && let Some(root_u) = try_warm_single_root(&norm, ctx, u_min, u_max, u_hint, precision)
     {
         let mut single = RootBuf::new();
         single.push(root_u);
         Ok(single)
     } else {
-        solve_partitions_warm(&norm, ctx, &partitions, depth, warm)
+        solve_partitions_warm(&norm, ctx, &partitions, depth, warm)?.map_or_else(
+            || isolate_dirichlet_roots(terms, ctx.t_span, ctx.period_secs, u_min, u_max, depth),
+            Ok,
+        )
     };
 
     if let Some(slot) = warm.norm_by_depth.get_mut(depth) {
@@ -1501,6 +1813,11 @@ fn isolate_dirichlet_roots(
         t_span,
         period_secs,
     };
+    let precision = if depth == 0 {
+        RootPrecision::CertifyBps
+    } else {
+        RootPrecision::ToleranceOnly
+    };
     let mut roots = RootBuf::new();
     let mut prev_pt: Option<(i128, SignedU256)> = None;
     for pt in partitions {
@@ -1514,9 +1831,15 @@ fn isolate_dirichlet_roots(
                 && !prev_val.is_zero()
                 && prev_val.is_negative() != val.is_negative()
             {
-                let root_u =
-                    bisect_dirichlet_u_hinted(&norm, ctx, (prev_u, prev_val), (pt, val), None)
-                        .ok_or(MwrOutcome::NumericOverflow)?;
+                let root_u = bisect_dirichlet_u_hinted(
+                    &norm,
+                    ctx,
+                    (prev_u, prev_val),
+                    (pt, val),
+                    None,
+                    precision,
+                )
+                .ok_or(MwrOutcome::NumericOverflow)?;
                 push_distinct_u_root(&mut roots, root_u);
             }
             prev_pt = Some((pt, val));
@@ -1543,6 +1866,7 @@ fn bisect_dirichlet_u(
         lo_endpoint,
         hi_endpoint,
         None,
+        RootPrecision::CertifyBps,
     )
 }
 
@@ -1552,8 +1876,11 @@ fn bisect_dirichlet_u_hinted(
     lo_endpoint: (i128, SignedU256),
     hi_endpoint: (i128, SignedU256),
     initial_hint: Option<i128>,
+    precision: RootPrecision,
 ) -> Option<i128> {
-    // Stop once bracket width <= 10^12 (`10^-15` in `u`, i.e., `10^-9 bps` even at `r = 100`).
+    // Stop once bracket width <= 10^12 (`10^-15` in `u`, i.e., `10^-9 bps` even at `r = 100`),
+    // then refine further via `refine_bps_boundary` iff `CertifyBps` sees endpoints straddling a
+    // half-basis-point rounding boundary.
     const U_BISECT_TOL: i128 = 1_000_000_000_000;
     let (mut lo, mut f_lo) = lo_endpoint;
     let (mut hi, mut f_hi) = hi_endpoint;
@@ -1563,7 +1890,9 @@ fn bisect_dirichlet_u_hinted(
     // `u >= 0` or `FV` for `u < 0`) during safeguarded Newton-Raphson steps.
     if lo < 0 && hi > 0 {
         let (val_zero, abs_zero) = evaluate_dirichlet_u(norm, ctx.t_span, ctx.period_secs, 0)?;
-        if is_approx_zero(val_zero, abs_zero) {
+        if val_zero.is_zero()
+            || (precision == RootPrecision::ToleranceOnly && is_approx_zero(val_zero, abs_zero))
+        {
             return Some(0);
         }
         if val_zero.is_negative() == lo_neg {
@@ -1582,9 +1911,6 @@ fn bisect_dirichlet_u_hinted(
     let mut prev_probe_mag: Option<U256> = None;
     let mut stalled_steps: u8 = 0;
     let mut iter: u32 = 0;
-    // Cap at 180 (>= 3 * 54 halvings needed to shrink `[MWR_U_MIN, 0]` to `U_BISECT_TOL`) so even
-    // worst-case 1-ULP quantization stalling (1 forced bisection per 3 steps) always reaches
-    // `U_BISECT_TOL` with zero overhead on fast-converging inputs.
     while hi.saturating_sub(lo) > U_BISECT_TOL && iter < 180 {
         let prev_width = hi.checked_sub(lo)?;
         let u = if next_probe > lo && next_probe < hi {
@@ -1594,7 +1920,11 @@ fn bisect_dirichlet_u_hinted(
         };
         let (val, deriv, abs_sum) =
             evaluate_dirichlet_u_and_deriv(norm, ctx.t_span, ctx.period_secs, u)?;
-        if is_approx_zero(val, abs_sum) {
+        if val.is_zero() {
+            return resolve_exact_zero(norm, ctx, lo, hi, u, precision);
+        }
+        let approx_zero = is_approx_zero(val, abs_sum);
+        if approx_zero && precision == RootPrecision::ToleranceOnly {
             return Some(u);
         }
         if val.is_negative() == lo_neg {
@@ -1604,15 +1934,21 @@ fn bisect_dirichlet_u_hinted(
             hi = u;
             f_hi = val;
         }
+        if approx_zero && precision == RootPrecision::CertifyBps {
+            if u_scaled_to_bps(lo) == u_scaled_to_bps(hi) {
+                return Some(u);
+            }
+            if let Some(certified) =
+                certify_bps_candidate(norm, ctx, (lo, hi), u, val, newton_dir_hint(val, deriv))
+            {
+                return Some(certified);
+            }
+        }
         let new_width = hi.checked_sub(lo)?;
         if new_width <= U_BISECT_TOL {
             break;
         }
 
-        // Guard against slow one-sided Newton convergence by falling back to bisection midpoint
-        // whenever two consecutive steps fail to shrink the bracket by at least 25% AND fail to
-        // reduce the residual magnitude by at least 4x (so smooth one-sided quadratic convergence
-        // is never interrupted while quantization-floor stalls immediately bisect).
         let residual_shrinking = iter < 24
             && prev_probe_mag.is_some_and(|prev_mag| {
                 val.magnitude()
@@ -1638,6 +1974,13 @@ fn bisect_dirichlet_u_hinted(
             mid
         };
         iter = iter.saturating_add(1);
+    }
+
+    if precision == RootPrecision::CertifyBps
+        && hi.saturating_sub(lo) > 1
+        && u_scaled_to_bps(lo) != u_scaled_to_bps(hi)
+    {
+        return refine_bps_boundary(norm, ctx, (lo, f_lo), (hi, f_hi));
     }
 
     if f_lo.magnitude() <= f_hi.magnitude() {
