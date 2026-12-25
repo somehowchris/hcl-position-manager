@@ -311,7 +311,7 @@ fn the_sanctions_oracle_is_pinned_with_its_one_function() {
     assert_eq!(oracle.proxy_kind, ProxyKind::None);
     assert_eq!(oracle.archetype, ProtocolArchetype::MakinaPeriphery);
     assert_eq!(oracle.abi_path, "abis/makina/SanctionsList.json");
-    let functions: Vec<_> = oracle.abi.functions().collect();
+    let functions: Vec<_> = oracle.abi_ref().functions().collect();
     assert_eq!(functions.len(), 1);
     let is_sanctioned = functions.first().unwrap();
     assert_eq!(is_sanctioned.signature(), "isSanctioned(address)");
@@ -328,7 +328,9 @@ fn the_sanctions_oracle_is_pinned_with_its_one_function() {
             .collect::<Vec<_>>(),
         ["bool"]
     );
-    assert!(oracle.abi.events().next().is_none() && oracle.abi.errors().next().is_none());
+    assert!(
+        oracle.abi_ref().events().next().is_none() && oracle.abi_ref().errors().next().is_none()
+    );
 }
 
 /// Each ABI carries the calls design §9.6 builds against the vault. The selectors of every Makina
@@ -377,7 +379,7 @@ fn makina_abis_carry_the_calls_the_design_uses() {
     for vault in &VAULTS {
         for (role, signatures) in calls {
             let id = format!("makina_{}_{role}_base", vault.name);
-            let abi = &pinned(&registry, &id).abi;
+            let abi = pinned(&registry, &id).abi_ref();
             for signature in signatures {
                 assert!(
                     abi.functions().any(|f| f.signature() == *signature),

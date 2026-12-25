@@ -4,9 +4,9 @@ use std::collections::hash_map::Entry as HashMapEntry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use alloy_json_abi::{AbiItem, Error as AbiError, Event as AbiEvent, JsonAbi};
 use alloy_primitives::{Address, B256};
@@ -267,6 +267,333 @@ impl AbiSelectorIndex {
     }
 }
 
+/// Backing storage for lazy, fail-closed ABI verification.
+#[derive(Debug)]
+enum AbiBacking {
+    /// Relative ABI path under `contracts_dir`, read and SHA-256 verified on first access.
+    Disk {
+        contracts_dir: Arc<Path>,
+        rel_path: Box<str>,
+    },
+    /// Raw JSON ABI bytes held in memory (sans-IO for `wasm32` or buffered from
+    /// `manifest.toml`-only directories), hashed and parsed on first access.
+    InMemory {
+        rel_path: Box<str>,
+        raw_bytes: Box<[u8]>,
+    },
+    /// Already parsed in memory (inline `ContractRef::AbiJson` or synthetic test entries).
+    Preloaded,
+}
+
+/// Cached, clone-free representation of a [`RegistryError`] produced during lazy ABI loading.
+#[derive(Debug)]
+enum CachedAbiError {
+    UnsafePath(Box<str>),
+    Io {
+        path: PathBuf,
+        kind: std::io::ErrorKind,
+        message: Box<str>,
+    },
+    AbiHashMismatch {
+        path: Box<str>,
+        expected: Box<str>,
+        actual: Box<str>,
+    },
+    AbiEntryCountMismatch {
+        path: Box<str>,
+        expected: usize,
+        actual: usize,
+    },
+    JsonParse(Box<str>),
+}
+
+impl CachedAbiError {
+    fn duplicate(&self) -> Self {
+        match self {
+            Self::UnsafePath(path) => Self::UnsafePath(Box::from(path.as_ref())),
+            Self::Io {
+                path,
+                kind,
+                message,
+            } => Self::Io {
+                path: PathBuf::from(path.as_path()),
+                kind: *kind,
+                message: Box::from(message.as_ref()),
+            },
+            Self::AbiHashMismatch {
+                path,
+                expected,
+                actual,
+            } => Self::AbiHashMismatch {
+                path: Box::from(path.as_ref()),
+                expected: Box::from(expected.as_ref()),
+                actual: Box::from(actual.as_ref()),
+            },
+            Self::AbiEntryCountMismatch {
+                path,
+                expected,
+                actual,
+            } => Self::AbiEntryCountMismatch {
+                path: Box::from(path.as_ref()),
+                expected: *expected,
+                actual: *actual,
+            },
+            Self::JsonParse(msg) => Self::JsonParse(Box::from(msg.as_ref())),
+        }
+    }
+
+    fn to_registry_error(&self) -> RegistryError {
+        match self {
+            Self::UnsafePath(path) => RegistryError::UnsafePath(String::from(path.as_ref())),
+            Self::Io {
+                path,
+                kind,
+                message,
+            } => RegistryError::Io {
+                path: PathBuf::from(path.as_path()),
+                source: std::io::Error::new(*kind, message.as_ref()),
+            },
+            Self::AbiHashMismatch {
+                path,
+                expected,
+                actual,
+            } => RegistryError::AbiHashMismatch {
+                path: String::from(path.as_ref()),
+                expected: String::from(expected.as_ref()),
+                actual: String::from(actual.as_ref()),
+            },
+            Self::AbiEntryCountMismatch {
+                path,
+                expected,
+                actual,
+            } => RegistryError::AbiEntryCountMismatch {
+                path: String::from(path.as_ref()),
+                expected: *expected,
+                actual: *actual,
+            },
+            Self::JsonParse(msg) => {
+                RegistryError::JsonParse(serde::de::Error::custom(msg.as_ref()))
+            }
+        }
+    }
+}
+
+/// Per-ABI lazy cell shared via [`Arc`] across every contract and standard entry referencing the
+/// same canonical `abi_path`.
+///
+/// Both the parsed [`JsonAbi`] (SHA-256 + single-pass parse + entry-count verified) and the
+/// derived [`AbiSelectorIndex`] (event topic0 & custom-error 4-byte selector table) are populated
+/// lazily via lock-free [`OnceLock`] cells on first access.
+#[derive(Debug)]
+pub(crate) struct LazyAbiCell {
+    expected_sha: B256,
+    expected_entries: usize,
+    backing: AbiBacking,
+    abi: OnceLock<Result<Arc<JsonAbi>, CachedAbiError>>,
+    selector_index: OnceLock<Result<Arc<AbiSelectorIndex>, CachedAbiError>>,
+}
+
+impl LazyAbiCell {
+    fn from_disk(
+        contracts_dir: Arc<Path>,
+        rel_path: &str,
+        expected_sha: B256,
+        expected_entries: usize,
+    ) -> Self {
+        Self {
+            expected_sha,
+            expected_entries,
+            backing: AbiBacking::Disk {
+                contracts_dir,
+                rel_path: Box::from(rel_path),
+            },
+            abi: OnceLock::new(),
+            selector_index: OnceLock::new(),
+        }
+    }
+
+    fn from_in_memory_bytes(
+        rel_path: &str,
+        raw_bytes: Box<[u8]>,
+        expected_sha: B256,
+        expected_entries: usize,
+    ) -> Self {
+        Self {
+            expected_sha,
+            expected_entries,
+            backing: AbiBacking::InMemory {
+                rel_path: Box::from(rel_path),
+                raw_bytes,
+            },
+            abi: OnceLock::new(),
+            selector_index: OnceLock::new(),
+        }
+    }
+
+    fn preloaded(expected_sha: B256, expected_entries: usize, abi_arc: Arc<JsonAbi>) -> Self {
+        let abi = OnceLock::new();
+        let _ = abi.set(Ok(abi_arc));
+        Self {
+            expected_sha,
+            expected_entries,
+            backing: AbiBacking::Preloaded,
+            abi,
+            selector_index: OnceLock::new(),
+        }
+    }
+
+    fn verify_and_parse(&self) -> Result<Arc<JsonAbi>, CachedAbiError> {
+        let raw_bytes_owned: Vec<u8>;
+        let (rel_path, raw_bytes): (&str, &[u8]) = match &self.backing {
+            AbiBacking::Disk {
+                contracts_dir,
+                rel_path,
+            } => {
+                raw_bytes_owned = read_confined_abi_bytes(contracts_dir.as_ref(), rel_path)?;
+                (rel_path.as_ref(), raw_bytes_owned.as_slice())
+            }
+            AbiBacking::InMemory {
+                rel_path,
+                raw_bytes,
+            } => (rel_path.as_ref(), raw_bytes.as_ref()),
+            AbiBacking::Preloaded => {
+                return Ok(Arc::clone(empty_abi_arc()));
+            }
+        };
+
+        let actual_sha = B256::from_slice(&Sha256::digest(raw_bytes));
+        if actual_sha != self.expected_sha {
+            return Err(CachedAbiError::AbiHashMismatch {
+                path: Box::from(rel_path),
+                expected: Box::from(hex::encode(self.expected_sha.as_slice()).as_str()),
+                actual: Box::from(hex::encode(actual_sha.as_slice()).as_str()),
+            });
+        }
+
+        let (abi_raw, actual_count) = parse_abi_single_pass(raw_bytes)
+            .map_err(|err| CachedAbiError::JsonParse(Box::from(format!("{err}").as_str())))?;
+        if actual_count != self.expected_entries {
+            return Err(CachedAbiError::AbiEntryCountMismatch {
+                path: Box::from(rel_path),
+                expected: self.expected_entries,
+                actual: actual_count,
+            });
+        }
+        Ok(Arc::new(abi_raw))
+    }
+
+    fn get_or_verify_abi(&self) -> Result<&Arc<JsonAbi>, RegistryError> {
+        match self.abi.get_or_init(|| self.verify_and_parse()) {
+            Ok(abi) => Ok(abi),
+            Err(err) => Err(err.to_registry_error()),
+        }
+    }
+
+    fn get_or_build_index(&self) -> Result<&Arc<AbiSelectorIndex>, RegistryError> {
+        match self.selector_index.get_or_init(|| {
+            match self.abi.get_or_init(|| self.verify_and_parse()) {
+                Ok(abi) => Ok(Arc::new(AbiSelectorIndex::from_abi(abi.as_ref()))),
+                Err(err) => Err(err.duplicate()),
+            }
+        }) {
+            Ok(idx) => Ok(idx),
+            Err(err) => Err(err.to_registry_error()),
+        }
+    }
+}
+
+fn empty_abi_arc() -> &'static Arc<JsonAbi> {
+    static EMPTY: OnceLock<Arc<JsonAbi>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(JsonAbi::default()))
+}
+
+fn empty_abi_index_arc() -> &'static Arc<AbiSelectorIndex> {
+    static EMPTY: OnceLock<Arc<AbiSelectorIndex>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(AbiSelectorIndex::default()))
+}
+
+#[cfg(test)]
+pub(crate) fn empty_abi_handle_for_test() -> LazyAbiHandle {
+    LazyAbiHandle::new(Arc::new(LazyAbiCell::preloaded(
+        B256::ZERO,
+        0,
+        Arc::clone(empty_abi_arc()),
+    )))
+}
+
+/// Shared lazy-verified handle to a contract's [`JsonAbi`] and [`AbiSelectorIndex`].
+///
+/// Dereferencing (`&*handle` or field access such as `contract.abi.functions`) triggers
+/// fail-closed lazy verification on first access and caches the parsed [`JsonAbi`] behind an
+/// [`Arc`].
+#[derive(Debug)]
+pub struct LazyAbiHandle {
+    cell: Arc<LazyAbiCell>,
+}
+
+impl Clone for LazyAbiHandle {
+    fn clone(&self) -> Self {
+        Self {
+            cell: Arc::clone(&self.cell),
+        }
+    }
+}
+
+impl LazyAbiHandle {
+    pub(crate) const fn new(cell: Arc<LazyAbiCell>) -> Self {
+        Self { cell }
+    }
+
+    /// Verifies (on first access) and borrows the parsed [`JsonAbi`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError`] if lazy ABI verification fails.
+    pub fn try_as_ref(&self) -> Result<&JsonAbi, RegistryError> {
+        self.cell.get_or_verify_abi().map(Arc::as_ref)
+    }
+
+    /// Verifies (on first access) and returns an O(1) `Arc<JsonAbi>` handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError`] if lazy ABI verification fails.
+    pub fn try_to_arc(&self) -> Result<Arc<JsonAbi>, RegistryError> {
+        self.cell.get_or_verify_abi().map(Arc::clone)
+    }
+
+    /// Verifies the ABI and lazily builds (on first access) the [`AbiSelectorIndex`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError`] if lazy ABI verification fails.
+    pub fn try_selector_index(&self) -> Result<&AbiSelectorIndex, RegistryError> {
+        self.cell.get_or_build_index().map(Arc::as_ref)
+    }
+
+    /// Returns `true` if `self` and `other` share the exact same underlying lazy ABI cell.
+    #[must_use]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cell, &other.cell)
+    }
+}
+
+impl Deref for LazyAbiHandle {
+    type Target = JsonAbi;
+
+    fn deref(&self) -> &Self::Target {
+        self.cell
+            .get_or_verify_abi()
+            .map_or_else(|_| empty_abi_arc().as_ref(), Arc::as_ref)
+    }
+}
+
+impl AsRef<JsonAbi> for LazyAbiHandle {
+    fn as_ref(&self) -> &JsonAbi {
+        self
+    }
+}
+
 /// Verified contract record with strictly separated ABI, runtime codehash, and proxy
 /// implementation commitments (`SPEC-05 §2.1`).
 #[derive(Clone, Debug)]
@@ -310,41 +637,92 @@ pub struct VerifiedContract {
     pub deployment: Option<Create2Deployment>,
     /// First block of an ERC-721 collection that holds bound resources (DD-45).
     pub first_block: Option<u64>,
-    /// Shared parsed `alloy_json_abi::JsonAbi`.
-    pub abi: Arc<JsonAbi>,
-    /// Shared pre-indexed event topic0 and custom error selector lookup table for [`Self::abi`].
-    pub abi_index: Arc<AbiSelectorIndex>,
+    /// Shared lazy-verified `JsonAbi` + `AbiSelectorIndex` handle keyed by canonical `abi_path`.
+    pub abi: LazyAbiHandle,
 }
 
 impl VerifiedContract {
-    /// Zero-clone reference to the parsed [`JsonAbi`].
+    /// Verifies (on first access) and borrows the parsed [`JsonAbi`] without cloning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError`] if lazy ABI verification fails (missing file, symlink escape,
+    /// SHA-256 mismatch, entry-count mismatch, or invalid ABI JSON).
+    pub fn try_abi_ref(&self) -> Result<&JsonAbi, RegistryError> {
+        self.abi.try_as_ref()
+    }
+
+    /// Verifies (on first access) and returns an O(1) refcount-bumped `Arc<JsonAbi>` handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError`] if lazy ABI verification fails.
+    pub fn try_abi_arc(&self) -> Result<Arc<JsonAbi>, RegistryError> {
+        self.abi.try_to_arc()
+    }
+
+    /// Verifies the ABI and lazily builds (on first access) the [`AbiSelectorIndex`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError`] if lazy ABI verification fails.
+    pub fn try_abi_index_ref(&self) -> Result<&AbiSelectorIndex, RegistryError> {
+        self.abi.try_selector_index()
+    }
+
+    /// Zero-clone reference to the verified [`JsonAbi`].
+    ///
+    /// Fails closed to an empty ABI if lazy ABI verification failed (prefer [`Self::try_abi_ref`]
+    /// or [`ContractRegistry::contract_abi_arc`] when callers need explicit error propagation).
     #[must_use]
     pub fn abi_ref(&self) -> &JsonAbi {
-        self.abi.as_ref()
+        &self.abi
     }
 
-    /// O(1) refcount-bumped handle to the parsed [`JsonAbi`].
+    /// O(1) refcount-bumped handle to the verified [`JsonAbi`].
+    ///
+    /// Fails closed to an empty ABI if lazy ABI verification failed.
     #[must_use]
     pub fn abi_arc(&self) -> Arc<JsonAbi> {
-        Arc::clone(&self.abi)
+        self.abi
+            .cell
+            .get_or_verify_abi()
+            .map_or_else(|_| Arc::clone(empty_abi_arc()), Arc::clone)
     }
 
-    /// Zero-clone reference to the pre-indexed [`AbiSelectorIndex`].
+    /// Zero-clone reference to the lazily built [`AbiSelectorIndex`].
+    ///
+    /// Fails closed to an empty index if lazy ABI verification failed.
     #[must_use]
     pub fn abi_index_ref(&self) -> &AbiSelectorIndex {
-        self.abi_index.as_ref()
+        self.abi
+            .cell
+            .get_or_build_index()
+            .map_or_else(|_| empty_abi_index_arc().as_ref(), Arc::as_ref)
     }
 
-    /// Returns all ABI events matching `topic0` in O(1) time without runtime signature hashing.
+    /// O(1) refcount-bumped handle to the lazily built [`AbiSelectorIndex`].
+    ///
+    /// Fails closed to an empty index if lazy ABI verification failed.
+    #[must_use]
+    pub fn abi_index_arc(&self) -> Arc<AbiSelectorIndex> {
+        self.abi
+            .cell
+            .get_or_build_index()
+            .map_or_else(|_| Arc::clone(empty_abi_index_arc()), Arc::clone)
+    }
+
+    /// Returns all ABI events matching `topic0` in O(1) time once the selector index is built.
     #[must_use]
     pub fn events_for_topic0(&self, topic0: B256) -> &[AbiEvent] {
-        self.abi_index.events_for_topic0(topic0)
+        self.abi_index_ref().events_for_topic0(topic0)
     }
 
-    /// Returns the first ABI custom error matching 4-byte `selector` in O(1) time.
+    /// Returns the first ABI custom error matching 4-byte `selector` in O(1) time once the
+    /// selector index is built.
     #[must_use]
     pub fn error_for_selector(&self, selector: [u8; 4]) -> Option<&AbiError> {
-        self.abi_index.error_for_selector(selector)
+        self.abi_index_ref().error_for_selector(selector)
     }
 
     /// Verifies the runtime code observed at this plain (non-proxy) contract's address against
@@ -669,9 +1047,8 @@ impl VerifiedContract {
 /// Maximum number of top-level items accepted in a single JSON ABI array.
 const MAX_ABI_ITEMS: usize = 16_384;
 
-type CachedAbiEntry = (B256, Arc<JsonAbi>, Arc<AbiSelectorIndex>, usize);
-
-/// In-memory content-addressed contract & ABI registry loaded from `contracts/manifest.toml`.
+/// In-memory content-addressed contract & ABI registry loaded from `contracts/manifest.json` or
+/// `contracts/manifest.toml`.
 #[derive(Clone, Debug)]
 pub struct ContractRegistry {
     schema_version: String,
@@ -680,63 +1057,117 @@ pub struct ContractRegistry {
     contracts_by_id: HashMap<Box<str>, usize>,
     contracts_by_addr: HashMap<(ChainId, Address), usize>,
     contracts_by_abi_path: HashMap<ChainId, HashMap<Box<str>, usize>>,
-    abis_by_id: HashMap<String, (B256, Arc<JsonAbi>, Arc<AbiSelectorIndex>)>,
+    abis_by_id: HashMap<String, (B256, Arc<LazyAbiCell>)>,
+    unique_abi_cells: Vec<Arc<LazyAbiCell>>,
 }
 
 impl ContractRegistry {
-    /// Loads `manifest.toml` from `contracts_dir`, verifies SHA-256 hashes and `JsonAbi` parsing
-    /// for EVERY referenced standard and contract ABI on disk, and validates all EIP-55 addresses.
+    /// Loads `manifest.json` (when present and at least as fresh as `manifest.toml`) or
+    /// `manifest.toml` from `contracts_dir`, eagerly validates all EIP-55 addresses, proxy pins,
+    /// CREATE2 deployment recipes, relative ABI path safety, and uniqueness constraints, and
+    /// prepares lazy per-ABI verification cells.
+    ///
+    /// Each referenced ABI file is read (rejecting symlinks), SHA-256 verified, single-pass
+    /// JSON-parsed, and entry-count checked fail-closed on first access (or all at once via
+    /// [`Self::verify_all`] / [`Self::load_from_dir_verified`]).
     ///
     /// # Errors
     ///
-    /// Returns [`RegistryError`] on missing files, path-traversal/symlink attempts, SHA-256
-    /// mismatch, invalid ABI JSON, invalid EIP-55 address, or duplicate entries.
+    /// Returns [`RegistryError`] on missing manifest files, path-traversal/symlink attempts,
+    /// malformed manifest syntax, invalid EIP-55 addresses, inconsistent deployment metadata,
+    /// conflicting ABI pins, or duplicate entries.
     pub fn load_from_dir(contracts_dir: &Path) -> Result<Self, RegistryError> {
-        let manifest_path = contracts_dir.join("manifest.toml");
-        let raw_toml = fs::read_to_string(&manifest_path).map_err(|source| RegistryError::Io {
-            path: manifest_path,
-            source,
-        })?;
-        let manifest = ManifestFile::from_toml_str(&raw_toml)?;
-        Self::from_manifest(contracts_dir, &manifest)
+        let (manifest, loaded_from) = load_manifest_from_dir(contracts_dir)?;
+        let source = match loaded_from {
+            LoadedManifestFormat::JsonFastPath => AbiSource::LazyDisk(Arc::from(contracts_dir)),
+            LoadedManifestFormat::TomlFallback => AbiSource::BufferedDisk(contracts_dir),
+        };
+        Self::from_manifest_lazy(&manifest, &source)
     }
 
-    /// Hydrates and cryptographically verifies a [`ContractRegistry`] from an already-parsed
+    /// Loads [`ContractRegistry`] from `contracts_dir` and eagerly verifies EVERY referenced ABI
+    /// file's symlink safety, SHA-256 digest, `JsonAbi` validity, and entry count fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError`] on any manifest or ABI verification failure.
+    pub fn load_from_dir_verified(contracts_dir: &Path) -> Result<Self, RegistryError> {
+        let registry = Self::load_from_dir(contracts_dir)?;
+        registry.verify_all()?;
+        Ok(registry)
+    }
+
+    /// Hydrates and eagerly verifies EVERY ABI in a [`ContractRegistry`] from an already-parsed
     /// [`ManifestFile`] against ABI files under `contracts_dir`.
     ///
     /// # Errors
     ///
-    /// Returns [`RegistryError`] if any ABI file fails SHA-256 verification, entry count check,
-    /// or `JsonAbi` parsing.
+    /// Returns [`RegistryError`] if any ABI file fails symlink safety, SHA-256 verification,
+    /// entry count check, or `JsonAbi` parsing.
     pub fn from_manifest(
         contracts_dir: &Path,
         manifest: &ManifestFile,
     ) -> Result<Self, RegistryError> {
-        Self::from_manifest_with_source(manifest, AbiSource::Dir(contracts_dir))
+        let source = AbiSource::LazyDisk(Arc::from(contracts_dir));
+        let registry = Self::from_manifest_lazy(manifest, &source)?;
+        registry.verify_all()?;
+        Ok(registry)
     }
 
-    /// Hydrates and cryptographically verifies a [`ContractRegistry`] completely in memory (sans-IO)
-    /// from a `contracts/manifest.json` string and a map of relative ABI paths to raw JSON strings.
+    /// Hydrates a [`ContractRegistry`] completely in memory (sans-IO, suitable for `wasm32`) from
+    /// a `contracts/manifest.json` string and a map of relative ABI paths to raw JSON strings.
     ///
-    /// Performs the exact same EIP-55, deployment-recipe, SHA-256, ABI entry-count, and `JsonAbi`
-    /// verification as [`Self::load_from_dir`] with zero filesystem access (suitable for `wasm32`).
+    /// Eagerly validates manifest JSON, EIP-55 addresses, deployment recipes, path confinement,
+    /// ABI presence, pin consistency, and duplicate entries; defers per-ABI SHA-256 hashing,
+    /// `JsonAbi` parsing, entry-count checking, and `AbiSelectorIndex` construction to first
+    /// access (or eager [`Self::verify_all`] / [`Self::from_in_memory_verified`]).
     ///
     /// # Errors
     ///
     /// Returns [`RegistryError`] on invalid manifest JSON, unsafe relative paths, missing ABI
-    /// entries, SHA-256 mismatch, entry-count mismatch, invalid ABI JSON, invalid EIP-55 address,
-    /// inconsistent deployment metadata, or duplicate entries.
+    /// entries, invalid digests, invalid EIP-55 addresses, inconsistent deployment metadata, or
+    /// duplicate entries.
     pub fn from_in_memory(
         manifest_json: &str,
         abis: &BTreeMap<String, String>,
     ) -> Result<Self, RegistryError> {
         let manifest = ManifestFile::from_json_str(manifest_json)?;
-        Self::from_manifest_with_source(&manifest, AbiSource::InMemory(abis))
+        let source = AbiSource::InMemory(abis);
+        Self::from_manifest_lazy(&manifest, &source)
     }
 
-    fn from_manifest_with_source(
+    /// Hydrates a [`ContractRegistry`] completely in memory and eagerly verifies EVERY referenced
+    /// ABI's SHA-256 digest, `JsonAbi` parse, and entry count fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError`] on any manifest or ABI verification failure.
+    pub fn from_in_memory_verified(
+        manifest_json: &str,
+        abis: &BTreeMap<String, String>,
+    ) -> Result<Self, RegistryError> {
+        let registry = Self::from_in_memory(manifest_json, abis)?;
+        registry.verify_all()?;
+        Ok(registry)
+    }
+
+    /// Eagerly verifies EVERY unique standard and contract ABI in this registry fail-closed
+    /// (symlink confinement, SHA-256 digest, single-pass `JsonAbi` parse, and `abi_entries`
+    /// count).
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`RegistryError`] encountered across all registered ABIs.
+    pub fn verify_all(&self) -> Result<(), RegistryError> {
+        for cell in &self.unique_abi_cells {
+            let _ = cell.get_or_verify_abi()?;
+        }
+        Ok(())
+    }
+
+    fn from_manifest_lazy(
         manifest: &ManifestFile,
-        source: AbiSource<'_>,
+        source: &AbiSource<'_>,
     ) -> Result<Self, RegistryError> {
         let mut verified_blocks = BTreeMap::new();
         for (chain_str, &block_num) in &manifest.verified_blocks {
@@ -744,29 +1175,36 @@ impl ContractRegistry {
                 .parse::<u64>()
                 .map_err(|_| DomainError::InvalidIdentifier {
                     kind: "verified_blocks_chain_id",
-                    value: chain_str.clone(),
+                    value: String::from(chain_str.as_str()),
                 })?;
             let _chain = Chain::from_chain_id(id)?;
             verified_blocks.insert(ChainId(id), block_num);
         }
 
-        let mut abis_by_id: HashMap<String, (B256, Arc<JsonAbi>, Arc<AbiSelectorIndex>)> =
-            HashMap::new();
-        let mut abi_cache_by_path: HashMap<String, CachedAbiEntry> = HashMap::new();
+        let est_abis = manifest
+            .standards
+            .len()
+            .saturating_add(manifest.contracts.len());
+        let mut abis_by_id: HashMap<String, (B256, Arc<LazyAbiCell>)> =
+            HashMap::with_capacity(est_abis.saturating_add(manifest.standards.len()));
+        let mut cells_by_path: HashMap<Box<str>, Arc<LazyAbiCell>> =
+            HashMap::with_capacity(est_abis);
+        let mut unique_abi_cells: Vec<Arc<LazyAbiCell>> = Vec::with_capacity(est_abis);
 
         for std_entry in &manifest.standards {
-            let (sha, abi, abi_index, _count) = load_and_verify_abi(
+            let (sha, cell) = register_lazy_abi_cell(
                 source,
                 &std_entry.abi_path,
                 &std_entry.abi_sha256,
                 std_entry.abi_entries,
-                &mut abi_cache_by_path,
+                &mut cells_by_path,
+                &mut unique_abi_cells,
             )?;
             abis_by_id.insert(
-                std_entry.id.clone(),
-                (sha, Arc::clone(&abi), Arc::clone(&abi_index)),
+                String::from(std_entry.id.as_str()),
+                (sha, Arc::clone(&cell)),
             );
-            abis_by_id.insert(std_entry.abi_path.clone(), (sha, abi, abi_index));
+            abis_by_id.insert(String::from(std_entry.abi_path.as_str()), (sha, cell));
         }
 
         let mut contracts = Vec::with_capacity(manifest.contracts.len());
@@ -775,15 +1213,16 @@ impl ContractRegistry {
         let mut seen_ids: HashSet<&str> = HashSet::with_capacity(manifest.contracts.len());
 
         for entry in &manifest.contracts {
-            let verified = verify_contract_entry(source, entry, &mut abi_cache_by_path)?;
+            let verified = verify_contract_entry_lazy(
+                source,
+                entry,
+                &mut cells_by_path,
+                &mut unique_abi_cells,
+            )?;
             if !abis_by_id.contains_key(&entry.abi_path) {
                 abis_by_id.insert(
-                    entry.abi_path.clone(),
-                    (
-                        verified.abi_sha256,
-                        Arc::clone(&verified.abi),
-                        Arc::clone(&verified.abi_index),
-                    ),
+                    String::from(entry.abi_path.as_str()),
+                    (verified.abi_sha256, Arc::clone(&verified.abi.cell)),
                 );
             }
 
@@ -821,13 +1260,14 @@ impl ContractRegistry {
         }
 
         Ok(Self {
-            schema_version: manifest.schema_version.clone(),
+            schema_version: String::from(manifest.schema_version.as_str()),
             verified_blocks,
             contracts,
             contracts_by_id,
             contracts_by_addr,
             contracts_by_abi_path,
             abis_by_id,
+            unique_abi_cells,
         })
     }
 
@@ -877,28 +1317,77 @@ impl ContractRegistry {
         self.contracts.get(idx)
     }
 
-    /// Borrows a cached verified [`JsonAbi`] by standard ID or relative ABI path without cloning.
+    /// Verifies (on first access) and borrows a cached [`JsonAbi`] by standard ID or relative ABI
+    /// path, returning the exact [`RegistryError`] if verification fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError::NotFound`] if `abi_id` is absent, or the exact ABI verification
+    /// error (`AbiHashMismatch`, `AbiEntryCountMismatch`, `UnsafePath`, `Io`, `JsonParse`) on
+    /// tamper/corruption.
+    pub fn try_abi_ref(&self, abi_id: &str) -> Result<(B256, &JsonAbi), RegistryError> {
+        let (sha, cell) = self
+            .abis_by_id
+            .get(abi_id)
+            .ok_or_else(|| RegistryError::NotFound(String::from(abi_id)))?;
+        let abi = cell.get_or_verify_abi()?;
+        Ok((*sha, abi.as_ref()))
+    }
+
+    /// Verifies (on first access) and returns an O(1) `Arc<JsonAbi>` handle by standard ID or
+    /// relative ABI path, returning the exact [`RegistryError`] if verification fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError::NotFound`] if `abi_id` is absent, or the exact ABI verification
+    /// error on tamper/corruption.
+    pub fn try_abi_arc(&self, abi_id: &str) -> Result<(B256, Arc<JsonAbi>), RegistryError> {
+        let (sha, cell) = self
+            .abis_by_id
+            .get(abi_id)
+            .ok_or_else(|| RegistryError::NotFound(String::from(abi_id)))?;
+        let abi = cell.get_or_verify_abi()?;
+        Ok((*sha, Arc::clone(abi)))
+    }
+
+    /// Verifies (on first access) and returns an O(1) `Arc<JsonAbi>` handle for a manifest
+    /// contract by [`ContractId`], returning the exact [`RegistryError`] if verification fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError::NotFound`] if `id` is absent, or the exact ABI verification error
+    /// on tamper/corruption.
+    pub fn try_contract_abi_arc(&self, id: &ContractId) -> Result<Arc<JsonAbi>, RegistryError> {
+        let contract = self
+            .get_by_id(id)
+            .ok_or_else(|| RegistryError::NotFound(String::from(id.as_str())))?;
+        contract.try_abi_arc()
+    }
+
+    /// Borrows a verified [`JsonAbi`] by standard ID or relative ABI path without cloning.
+    ///
+    /// Returns `None` if `abi_id` is missing OR if lazy ABI verification fails (fail-closed).
     #[must_use]
     pub fn abi_ref(&self, abi_id: &str) -> Option<(B256, &JsonAbi)> {
-        self.abis_by_id
-            .get(abi_id)
-            .map(|(sha, abi, _)| (*sha, abi.as_ref()))
+        self.try_abi_ref(abi_id).ok()
     }
 
     /// Returns a shared `Arc<JsonAbi>` handle by standard ID or relative ABI path (O(1) refcount
     /// bump, zero deep ABI clone).
+    ///
+    /// Returns `None` if `abi_id` is missing OR if lazy ABI verification fails (fail-closed).
     #[must_use]
     pub fn abi_arc(&self, abi_id: &str) -> Option<(B256, Arc<JsonAbi>)> {
-        self.abis_by_id
-            .get(abi_id)
-            .map(|(sha, abi, _)| (*sha, Arc::clone(abi)))
+        self.try_abi_arc(abi_id).ok()
     }
 
     /// Returns a shared `Arc<JsonAbi>` handle for a manifest-registered contract by [`ContractId`]
     /// (O(1) refcount bump, zero deep ABI clone).
+    ///
+    /// Returns `None` if `id` is missing OR if lazy ABI verification fails (fail-closed).
     #[must_use]
     pub fn contract_abi_arc(&self, id: &ContractId) -> Option<Arc<JsonAbi>> {
-        self.get_by_id(id).map(VerifiedContract::abi_arc)
+        self.try_contract_abi_arc(id).ok()
     }
 
     /// Iterates over all loaded verified contracts in deterministic `ContractId` order.
@@ -927,33 +1416,37 @@ impl ContractRegistry {
 
     /// Resolves any [`ContractRef`] (`Id`, `AbiJson`, or `BytecodeHash`) into a [`VerifiedContract`].
     ///
-    /// When `AbiJson` or `BytecodeHash` targets a `(chain_id, address)` that is already pinned in
-    /// the manifest, manifest proxy constraints (`proxy_kind`, `implementation`,
-    /// `implementation_codehash`) are strictly preserved fail-closed and contradictory codehashes
-    /// are rejected (`FC-02`).
+    /// Eagerly verifies the resolved contract's ABI fail-closed before returning. When `AbiJson`
+    /// or `BytecodeHash` targets a `(chain_id, address)` that is already pinned in the manifest,
+    /// manifest proxy constraints (`proxy_kind`, `implementation`, `implementation_codehash`) are
+    /// strictly preserved fail-closed and contradictory codehashes are rejected (`FC-02`).
     ///
     /// # Errors
     ///
     /// Returns [`RegistryError::NotFound`] if an ID/ABI is missing,
-    /// [`RegistryError::JsonParse`] if inline ABI JSON fails to parse, or
+    /// [`RegistryError::AbiHashMismatch`] / [`RegistryError::AbiEntryCountMismatch`] /
+    /// [`RegistryError::UnsafePath`] / [`RegistryError::Io`] if lazy ABI verification fails,
+    /// [`RegistryError::JsonParse`] if ABI JSON fails to parse, or
     /// [`RegistryError::VerificationFailed`] if a `BytecodeHash` ref is zero/empty or contradicts
     /// the manifest codehash for `(chain_id, address)`.
     pub fn resolve(&self, reference: &ContractRef) -> Result<VerifiedContract, RegistryError> {
         match reference {
-            ContractRef::Id(id) => self
-                .get_by_id(id)
-                .cloned()
-                .ok_or_else(|| RegistryError::NotFound(id.as_str().to_owned())),
+            ContractRef::Id(id) => {
+                let verified = self
+                    .get_by_id(id)
+                    .ok_or_else(|| RegistryError::NotFound(String::from(id.as_str())))?;
+                let _ = verified.try_abi_ref()?;
+                Ok(verified.clone())
+            }
             ContractRef::AbiJson {
                 chain_id,
                 address,
                 abi_json,
             } => {
                 let _chain = Chain::from_chain_id(chain_id.0)?;
-                let (abi, _count) = parse_abi_single_pass(abi_json)?;
-                let abi_index = Arc::new(AbiSelectorIndex::from_abi(&abi));
-                let abi = Arc::new(abi);
+                let (abi, count) = parse_abi_single_pass(abi_json)?;
                 let sha = B256::from_slice(&Sha256::digest(abi_json));
+                let abi_cell = Arc::new(LazyAbiCell::preloaded(sha, count, Arc::new(abi)));
                 let synthetic_id = ContractId::new(format!(
                     "inline_{}_{}",
                     chain_id.0,
@@ -968,8 +1461,7 @@ impl ContractRegistry {
                     String::new(),
                     sha,
                     manifest_entry.map_or(B256::ZERO, |m| m.codehash),
-                    abi,
-                    abi_index,
+                    abi_cell,
                     manifest_entry,
                 ))
             }
@@ -1002,10 +1494,11 @@ impl ContractRegistry {
                         ),
                     });
                 }
-                let (sha, abi, abi_index) = self
+                let (sha, cell) = self
                     .abis_by_id
                     .get(abi_id.as_str())
-                    .ok_or_else(|| RegistryError::NotFound(abi_id.as_str().to_owned()))?;
+                    .ok_or_else(|| RegistryError::NotFound(String::from(abi_id.as_str())))?;
+                let _ = cell.get_or_verify_abi()?;
                 let synthetic_id = ContractId::new(format!(
                     "bytecode_{}_{}",
                     chain_id.0,
@@ -1016,11 +1509,10 @@ impl ContractRegistry {
                     "bytecode",
                     *chain_id,
                     *address,
-                    abi_id.as_str().to_owned(),
+                    String::from(abi_id.as_str()),
                     *sha,
                     *codehash,
-                    Arc::clone(abi),
-                    Arc::clone(abi_index),
+                    Arc::clone(cell),
                     manifest_entry,
                 ))
             }
@@ -1040,14 +1532,16 @@ fn build_synthetic_verified(
     abi_path: String,
     abi_sha256: B256,
     codehash: B256,
-    abi: Arc<JsonAbi>,
-    abi_index: Arc<AbiSelectorIndex>,
+    abi_cell: Arc<LazyAbiCell>,
     manifest_entry: Option<&VerifiedContract>,
 ) -> VerifiedContract {
     VerifiedContract {
         id,
-        protocol: manifest_entry.map_or_else(|| "custom".to_owned(), |m| m.protocol.clone()),
-        version: version.to_owned(),
+        protocol: manifest_entry.map_or_else(
+            || String::from("custom"),
+            |m| String::from(m.protocol.as_str()),
+        ),
+        version: String::from(version),
         tier: manifest_entry.map_or(3, |m| m.tier),
         archetype: manifest_entry.map_or(ProtocolArchetype::ExecutionBatcher, |m| m.archetype),
         chain_id,
@@ -1064,8 +1558,7 @@ fn build_synthetic_verified(
         status: manifest_entry.map_or(DeploymentStatus::Deployed, |m| m.status),
         deployment: manifest_entry.and_then(|m| m.deployment),
         first_block: manifest_entry.and_then(|m| m.first_block),
-        abi,
-        abi_index,
+        abi: LazyAbiHandle::new(abi_cell),
     }
 }
 
@@ -1199,16 +1692,91 @@ fn parse_manifest_proxy_pins(
     })
 }
 
-#[derive(Clone, Copy)]
 enum AbiSource<'a> {
-    Dir(&'a Path),
+    LazyDisk(Arc<Path>),
+    BufferedDisk(&'a Path),
     InMemory(&'a BTreeMap<String, String>),
 }
 
-fn verify_contract_entry(
-    source: AbiSource<'_>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadedManifestFormat {
+    JsonFastPath,
+    TomlFallback,
+}
+
+fn load_manifest_from_dir(
+    contracts_dir: &Path,
+) -> Result<(ManifestFile, LoadedManifestFormat), RegistryError> {
+    let json_path = contracts_dir.join("manifest.json");
+    let toml_path = contracts_dir.join("manifest.toml");
+
+    let json_meta = match fs::symlink_metadata(&json_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(RegistryError::UnsafePath(String::from("manifest.json")));
+            }
+            Some(meta)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(RegistryError::Io {
+                path: json_path,
+                source,
+            });
+        }
+    };
+
+    let toml_meta = match fs::symlink_metadata(&toml_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(RegistryError::UnsafePath(String::from("manifest.toml")));
+            }
+            Some(meta)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(RegistryError::Io {
+                path: toml_path,
+                source,
+            });
+        }
+    };
+
+    let prefer_json = match (&json_meta, &toml_meta) {
+        (Some(jm), None) => jm.file_type().is_file(),
+        (Some(jm), Some(tm)) if jm.file_type().is_file() => match (jm.modified(), tm.modified()) {
+            (Ok(j_mod), Ok(t_mod)) => j_mod >= t_mod,
+            _ => false,
+        },
+        _ => false,
+    };
+
+    if prefer_json {
+        let raw_json = fs::read_to_string(&json_path).map_err(|source| RegistryError::Io {
+            path: json_path,
+            source,
+        })?;
+        return Ok((
+            ManifestFile::from_json_str(&raw_json)?,
+            LoadedManifestFormat::JsonFastPath,
+        ));
+    }
+
+    let raw_toml = fs::read_to_string(&toml_path).map_err(|source| RegistryError::Io {
+        path: toml_path,
+        source,
+    })?;
+    Ok((
+        ManifestFile::from_toml_str(&raw_toml)?,
+        LoadedManifestFormat::TomlFallback,
+    ))
+}
+
+fn verify_contract_entry_lazy(
+    source: &AbiSource<'_>,
     entry: &ContractEntry,
-    abi_cache: &mut HashMap<String, CachedAbiEntry>,
+    cells_by_path: &mut HashMap<Box<str>, Arc<LazyAbiCell>>,
+    unique_cells: &mut Vec<Arc<LazyAbiCell>>,
 ) -> Result<VerifiedContract, RegistryError> {
     let _chain = Chain::from_chain_id(entry.chain_id)?;
     let id = ContractId::new(entry.id.as_str())?;
@@ -1235,23 +1803,24 @@ fn verify_contract_entry(
         return Err(RegistryError::InconsistentDeployment { id, reason });
     }
 
-    let (abi_sha256, abi_arc, abi_index, _count) = load_and_verify_abi(
+    let (abi_sha256, abi_cell) = register_lazy_abi_cell(
         source,
         &entry.abi_path,
         &entry.abi_sha256,
         entry.abi_entries,
-        abi_cache,
+        cells_by_path,
+        unique_cells,
     )?;
 
     Ok(VerifiedContract {
         id,
-        protocol: entry.protocol.clone(),
-        version: entry.version.clone(),
+        protocol: String::from(entry.protocol.as_str()),
+        version: String::from(entry.version.as_str()),
         tier: entry.tier,
         archetype,
         chain_id: ChainId(entry.chain_id),
         address,
-        abi_path: entry.abi_path.clone(),
+        abi_path: String::from(entry.abi_path.as_str()),
         abi_sha256,
         codehash,
         proxy_kind: entry.proxy_kind,
@@ -1263,8 +1832,7 @@ fn verify_contract_entry(
         status: entry.status,
         deployment,
         first_block: entry.first_block,
-        abi: abi_arc,
-        abi_index,
+        abi: LazyAbiHandle::new(abi_cell),
     })
 }
 
@@ -1406,105 +1974,98 @@ fn parse_abi_single_pass(raw_bytes: &[u8]) -> Result<(JsonAbi, usize), serde_jso
     Ok(parsed)
 }
 
-fn load_and_verify_abi(
-    source: AbiSource<'_>,
+fn register_lazy_abi_cell(
+    source: &AbiSource<'_>,
     rel_path: &str,
     expected_sha256_hex: &str,
     expected_entries: usize,
-    cache: &mut HashMap<String, CachedAbiEntry>,
-) -> Result<CachedAbiEntry, RegistryError> {
+    cells_by_path: &mut HashMap<Box<str>, Arc<LazyAbiCell>>,
+    unique_cells: &mut Vec<Arc<LazyAbiCell>>,
+) -> Result<(B256, Arc<LazyAbiCell>), RegistryError> {
     let expected_sha = parse_b256_hex("abi_sha256", expected_sha256_hex)?;
 
-    if let Some((cached_sha, cached_abi, cached_index, cached_count)) = cache.get(rel_path) {
-        if *cached_sha != expected_sha {
+    if let Some(existing) = cells_by_path.get(rel_path) {
+        if existing.expected_sha != expected_sha {
             return Err(RegistryError::AbiHashMismatch {
-                path: rel_path.to_owned(),
+                path: String::from(rel_path),
                 expected: hex::encode(expected_sha.as_slice()),
-                actual: hex::encode(cached_sha.as_slice()),
+                actual: hex::encode(existing.expected_sha.as_slice()),
             });
         }
-        if *cached_count != expected_entries {
+        if existing.expected_entries != expected_entries {
             return Err(RegistryError::AbiEntryCountMismatch {
-                path: rel_path.to_owned(),
+                path: String::from(rel_path),
                 expected: expected_entries,
-                actual: *cached_count,
+                actual: existing.expected_entries,
             });
         }
-        return Ok((
-            *cached_sha,
-            Arc::clone(cached_abi),
-            Arc::clone(cached_index),
-            *cached_count,
-        ));
+        return Ok((expected_sha, Arc::clone(existing)));
     }
 
-    let raw_bytes_owned: Vec<u8>;
-    let raw_bytes: &[u8] = match source {
-        AbiSource::Dir(contracts_dir) => {
-            let safe_path = safe_join_relative(contracts_dir, rel_path)?;
-            let meta = match fs::symlink_metadata(&safe_path) {
-                Ok(m) => m,
-                Err(err) => {
-                    return Err(RegistryError::Io {
-                        path: safe_path,
-                        source: err,
-                    });
-                }
-            };
-            if meta.file_type().is_symlink() {
-                return Err(RegistryError::UnsafePath(rel_path.to_owned()));
-            }
-            raw_bytes_owned = fs::read(&safe_path).map_err(|err| RegistryError::Io {
-                path: safe_path,
-                source: err,
-            })?;
-            &raw_bytes_owned
+    let _ = validate_relative_abi_path(rel_path)?;
+    let cell = match source {
+        AbiSource::LazyDisk(contracts_dir) => Arc::new(LazyAbiCell::from_disk(
+            Arc::clone(contracts_dir),
+            rel_path,
+            expected_sha,
+            expected_entries,
+        )),
+        AbiSource::BufferedDisk(contracts_dir) => {
+            let raw_bytes = read_confined_abi_bytes(contracts_dir, rel_path)
+                .map_err(|err| err.to_registry_error())?;
+            Arc::new(LazyAbiCell::from_in_memory_bytes(
+                rel_path,
+                raw_bytes.into_boxed_slice(),
+                expected_sha,
+                expected_entries,
+            ))
         }
         AbiSource::InMemory(abis) => {
-            validate_relative_abi_path(rel_path)?;
             let raw_str = abis
                 .get(rel_path)
                 .ok_or_else(|| RegistryError::NotFound(String::from(rel_path)))?;
-            raw_str.as_bytes()
+            Arc::new(LazyAbiCell::from_in_memory_bytes(
+                rel_path,
+                Box::from(raw_str.as_bytes()),
+                expected_sha,
+                expected_entries,
+            ))
         }
     };
-    let actual_sha = B256::from_slice(&Sha256::digest(raw_bytes));
-    if actual_sha != expected_sha {
-        return Err(RegistryError::AbiHashMismatch {
-            path: rel_path.to_owned(),
-            expected: hex::encode(expected_sha.as_slice()),
-            actual: hex::encode(actual_sha.as_slice()),
-        });
-    }
 
-    // Parse and count top-level JSON ABI entries in a single streaming `serde_json` pass while
-    // enforcing `MAX_ABI_ITEMS`.
-    let (abi_raw, actual_count) = parse_abi_single_pass(raw_bytes)?;
-    if actual_count != expected_entries {
-        return Err(RegistryError::AbiEntryCountMismatch {
-            path: rel_path.to_owned(),
-            expected: expected_entries,
-            actual: actual_count,
-        });
-    }
-    let abi_index = Arc::new(AbiSelectorIndex::from_abi(&abi_raw));
-    let abi = Arc::new(abi_raw);
+    cells_by_path.insert(Box::from(rel_path), Arc::clone(&cell));
+    unique_cells.push(Arc::clone(&cell));
+    Ok((expected_sha, cell))
+}
 
-    cache.insert(
-        rel_path.to_owned(),
-        (
-            actual_sha,
-            Arc::clone(&abi),
-            Arc::clone(&abi_index),
-            actual_count,
-        ),
-    );
-    Ok((actual_sha, abi, abi_index, actual_count))
+fn read_confined_abi_bytes(
+    contracts_dir: &Path,
+    rel_path: &str,
+) -> Result<Vec<u8>, CachedAbiError> {
+    let validated = validate_relative_abi_path(rel_path)
+        .map_err(|_| CachedAbiError::UnsafePath(Box::from(rel_path)))?;
+    let safe_path = contracts_dir.join(validated);
+    let meta = fs::symlink_metadata(&safe_path).map_err(|err| CachedAbiError::Io {
+        path: PathBuf::from(safe_path.as_path()),
+        kind: err.kind(),
+        message: Box::from(format!("{err}").as_str()),
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(CachedAbiError::UnsafePath(Box::from(rel_path)));
+    }
+    fs::read(&safe_path).map_err(|err| CachedAbiError::Io {
+        path: safe_path,
+        kind: err.kind(),
+        message: Box::from(format!("{err}").as_str()),
+    })
 }
 
 fn validate_relative_abi_path(rel: &str) -> Result<&Path, RegistryError> {
+    if rel.is_empty() || rel.contains('\\') || rel.contains('\0') {
+        return Err(RegistryError::UnsafePath(String::from(rel)));
+    }
     let rel_path = Path::new(rel);
-    if rel_path.is_absolute() || rel.is_empty() {
+    if rel_path.is_absolute() {
         return Err(RegistryError::UnsafePath(String::from(rel)));
     }
     for comp in rel_path.components() {
@@ -1519,11 +2080,6 @@ fn validate_relative_abi_path(rel: &str) -> Result<&Path, RegistryError> {
         }
     }
     Ok(rel_path)
-}
-
-fn safe_join_relative(base: &Path, rel: &str) -> Result<PathBuf, RegistryError> {
-    let rel_path = validate_relative_abi_path(rel)?;
-    Ok(base.join(rel_path))
 }
 
 fn parse_b256_hex(field: &'static str, raw: &str) -> Result<B256, RegistryError> {
@@ -1934,7 +2490,12 @@ source_repo = "test/test"
             .expect("weth_base present on disk");
         assert_eq!(weth_base.address, weth_disk.address);
         assert_eq!(weth_base.abi_sha256, weth_disk.abi_sha256);
-        assert_eq!(weth_base.abi.functions.len(), weth_disk.abi.functions.len());
+        assert_eq!(
+            weth_base.abi_ref().functions.len(),
+            weth_disk.abi_ref().functions.len()
+        );
+        mem_registry.verify_all().unwrap();
+        disk_registry.verify_all().unwrap();
     }
 
     #[test]
@@ -1945,23 +2506,39 @@ source_repo = "test/test"
         let manifest_json = serde_json::to_string(&manifest).unwrap();
         let erc20_path = "abis/standards/ERC20.json";
         let erc20_raw = fs::read_to_string(dir.join(erc20_path)).unwrap();
+        let cid = ContractId::new("synthetic_guard_base").unwrap();
 
-        // Missing ABI -> NotFound
+        // Missing ABI -> NotFound eagerly
         let empty: BTreeMap<String, String> = BTreeMap::new();
         assert!(matches!(
             ContractRegistry::from_in_memory(&manifest_json, &empty),
             Err(RegistryError::NotFound(p)) if p == erc20_path
         ));
 
-        // Tampered ABI -> AbiHashMismatch
+        // Tampered ABI -> fails closed on first access, resolve, verify_all, AND eager loader
         let mut tampered: BTreeMap<String, String> = BTreeMap::new();
         tampered.insert(erc20_path.to_owned(), format!("{erc20_raw} "));
+        let lazy_tampered = ContractRegistry::from_in_memory(&manifest_json, &tampered).unwrap();
         assert!(matches!(
-            ContractRegistry::from_in_memory(&manifest_json, &tampered),
+            lazy_tampered.try_abi_arc(erc20_path),
+            Err(RegistryError::AbiHashMismatch { .. })
+        ));
+        assert!(matches!(
+            lazy_tampered.resolve(&ContractRef::Id(cid.clone())),
+            Err(RegistryError::AbiHashMismatch { .. })
+        ));
+        assert!(lazy_tampered.contract_abi_arc(&cid).is_none());
+        assert!(lazy_tampered.abi_arc(erc20_path).is_none());
+        assert!(matches!(
+            lazy_tampered.verify_all(),
+            Err(RegistryError::AbiHashMismatch { .. })
+        ));
+        assert!(matches!(
+            ContractRegistry::from_in_memory_verified(&manifest_json, &tampered),
             Err(RegistryError::AbiHashMismatch { .. })
         ));
 
-        // Path traversal in manifest -> UnsafePath
+        // Path traversal in manifest -> UnsafePath eagerly
         let bad_manifest_json = manifest_json.replace(erc20_path, "../abis/standards/ERC20.json");
         let mut bad_abis: BTreeMap<String, String> = BTreeMap::new();
         bad_abis.insert("../abis/standards/ERC20.json".to_owned(), erc20_raw);
@@ -2076,8 +2653,71 @@ source_repo = "test/test"
         );
         let first = erc20_contracts.first().expect("first");
         let second = erc20_contracts.get(1).expect("second");
-        assert!(Arc::ptr_eq(&first.abi, &second.abi));
-        assert!(Arc::ptr_eq(&first.abi_index, &second.abi_index));
+        assert!(Arc::ptr_eq(&first.abi_arc(), &second.abi_arc()));
+        assert!(Arc::ptr_eq(&first.abi_index_arc(), &second.abi_index_arc()));
+    }
+
+    #[test]
+    fn lazy_disk_loader_defers_unaccessed_abis_and_fails_closed_on_tampered_disk_abi() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = contracts_dir();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("hpm_reg_lazy_{nonce}"));
+        let abis_dir = tmp.join("abis/standards");
+        fs::create_dir_all(&abis_dir).unwrap();
+
+        let erc20_raw = fs::read_to_string(dir.join("abis/standards/ERC20.json")).unwrap();
+        // Tamper the ABI bytes on disk!
+        fs::write(abis_dir.join("ERC20.json"), format!("{erc20_raw} ")).unwrap();
+        let toml_src = manifest_toml(predicted_address(), "");
+        fs::write(tmp.join("manifest.toml"), &toml_src).unwrap();
+
+        // Lazy load succeeds on manifest metadata without reading the unaccessed ABI yet.
+        let reg = ContractRegistry::load_from_dir(&tmp).unwrap();
+        let cid = ContractId::new("synthetic_guard_base").unwrap();
+
+        // First access MUST fail closed with exact AbiHashMismatch!
+        assert!(matches!(
+            reg.try_contract_abi_arc(&cid),
+            Err(RegistryError::AbiHashMismatch { .. })
+        ));
+        assert!(matches!(
+            reg.resolve(&ContractRef::Id(cid.clone())),
+            Err(RegistryError::AbiHashMismatch { .. })
+        ));
+        assert!(reg.contract_abi_arc(&cid).is_none());
+        assert!(matches!(
+            reg.verify_all(),
+            Err(RegistryError::AbiHashMismatch { .. })
+        ));
+        assert!(matches!(
+            ContractRegistry::load_from_dir_verified(&tmp),
+            Err(RegistryError::AbiHashMismatch { .. })
+        ));
+
+        // Restore valid ABI and write manifest.json newer/equal -> fast path succeeds!
+        fs::write(abis_dir.join("ERC20.json"), &erc20_raw).unwrap();
+        let parsed = ManifestFile::from_toml_str(&toml_src).unwrap();
+        fs::write(
+            tmp.join("manifest.json"),
+            serde_json::to_string(&parsed).unwrap(),
+        )
+        .unwrap();
+        let ok_reg = ContractRegistry::load_from_dir(&tmp).unwrap();
+        assert!(
+            ok_reg
+                .try_contract_abi_arc(&cid)
+                .unwrap()
+                .function("balanceOf")
+                .is_some()
+        );
+        ok_reg.verify_all().unwrap();
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -1270,7 +1270,8 @@ fn manifest_loader_rejects_sha256_tampering_and_dependency_cycles() {
     let proto_dir = base.join("protocols");
     fs::create_dir_all(&proto_dir).unwrap();
 
-    // 1. Tampered SHA-256 on disk MUST fail with `ProtocolModuleHashMismatch`.
+    // 1. Tampered SHA-256 on disk MUST fail with `ProtocolModuleHashMismatch` on first access,
+    // eager verified load, AND be omitted fail-closed from `build_compile_options`.
     fs::write(proto_dir.join("a.hcl"), "# a\n").unwrap();
     fs::write(
         proto_dir.join("manifest.toml"),
@@ -1289,13 +1290,28 @@ protocols = []
 "#,
     )
     .unwrap();
+    let lazy_tampered = ProtocolModuleRegistry::load_from_workspace(&base).unwrap();
     assert!(matches!(
-        ProtocolModuleRegistry::load_from_workspace(&base),
+        lazy_tampered.try_module_source("protocols/a.hcl"),
+        Err(ProtocolError::ProtocolModuleHashMismatch { .. })
+    ));
+    assert!(lazy_tampered.module_source("protocols/a.hcl").is_none());
+    assert!(
+        !lazy_tampered
+            .build_compile_options(CompileMode::Check)
+            .shared_virtual_modules
+            .unwrap()
+            .contains_key("protocols/a.hcl"),
+        "tampered module must be omitted fail-closed from shared_virtual_modules"
+    );
+    assert!(matches!(
+        ProtocolModuleRegistry::load_from_workspace_verified(&base),
         Err(ProtocolError::ProtocolModuleHashMismatch { .. })
     ));
 
     // 2. AST `module { source = "..." }` import edge mismatch vs `manifest.toml` `depends_on`
-    // MUST fail closed with `ProtocolManifestParse` (`R2-M8`).
+    // MUST fail closed with `ProtocolManifestParse` (`R2-M8`) on first access, compile options,
+    // and eager verified load.
     let mut temp_reg = ProtocolModuleRegistry::load_from_workspace(&workspace_root()).unwrap();
     let sha_empty_first = temp_reg
         .register_custom_module("tmp/empty_a.hcl", "# a\n")
@@ -1339,13 +1355,26 @@ protocols = []
         ),
     )
     .unwrap();
+    let lazy_edge_mismatch = ProtocolModuleRegistry::load_from_workspace(&base).unwrap();
     assert!(matches!(
-        ProtocolModuleRegistry::load_from_workspace(&base),
+        lazy_edge_mismatch.try_module_source("protocols/a.hcl"),
+        Err(ProtocolError::ProtocolManifestParse { .. })
+    ));
+    assert!(
+        !lazy_edge_mismatch
+            .build_compile_options(CompileMode::Check)
+            .shared_virtual_modules
+            .unwrap()
+            .contains_key("protocols/a.hcl"),
+        "import-edge mismatched module must be omitted fail-closed from shared_virtual_modules"
+    );
+    assert!(matches!(
+        ProtocolModuleRegistry::load_from_workspace_verified(&base),
         Err(ProtocolError::ProtocolManifestParse { .. })
     ));
 
     // 3. Valid SHA-256s AND matching AST import edges forming a 2-node dependency cycle (a <-> b)
-    // MUST fail with `ProtocolModuleCycle`.
+    // MUST fail eagerly with `ProtocolModuleCycle`.
     let a_cycle_src = r#"
 module "b" {
   source = "protocols/b.hcl"
@@ -1407,8 +1436,8 @@ protocols = []
 
     // 4. Component-by-component parent-directory symlink confinement (`R2-M8`):
     // a symlinked intermediate directory `protocols/linked_dir -> outside_dir` MUST be rejected
-    // by BOTH `ProtocolModuleRegistry::load_from_workspace` AND `hpm_hcl::compile_str` (for both
-    // `module.source` and `contract.abi_file`), even when the leaf file itself is a regular file!
+    // by BOTH `ProtocolModuleRegistry` (on first access & verified load) AND `hpm_hcl::compile_str`
+    // (for both `module.source` and `contract.abi_file`), even when the leaf file itself is a regular file!
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -1446,8 +1475,21 @@ protocols = []
             ),
         )
         .unwrap();
+        let lazy_symlink = ProtocolModuleRegistry::load_from_workspace(&base).unwrap();
         assert!(matches!(
-            ProtocolModuleRegistry::load_from_workspace(&base),
+            lazy_symlink.try_module_source("protocols/linked_dir/evil.hcl"),
+            Err(ProtocolError::ProtocolModuleIo { .. })
+        ));
+        assert!(
+            !lazy_symlink
+                .build_compile_options(CompileMode::Check)
+                .shared_virtual_modules
+                .unwrap()
+                .contains_key("protocols/linked_dir/evil.hcl"),
+            "symlink-escaped module must be omitted fail-closed from shared_virtual_modules"
+        );
+        assert!(matches!(
+            ProtocolModuleRegistry::load_from_workspace_verified(&base),
             Err(ProtocolError::ProtocolModuleIo { .. })
         ));
 

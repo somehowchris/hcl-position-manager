@@ -236,8 +236,8 @@ fn router_libraries_are_pinned_by_code_alone() {
     for library in libraries {
         assert_eq!(library.archetype, ProtocolArchetype::CommandRouter);
         assert_eq!(library.abi_path, "abis/aero/MetarouterLibrary.json");
-        assert!(library.abi.functions.is_empty(), "{}", library.id);
-        assert!(library.abi.events.is_empty() && library.abi.errors.is_empty());
+        assert!(library.abi_ref().functions.is_empty(), "{}", library.id);
+        assert!(library.abi_ref().events.is_empty() && library.abi_ref().errors.is_empty());
     }
 }
 
@@ -368,7 +368,7 @@ fn interface_abis_carry_the_calls_the_design_uses() {
         ("gas_price_oracle_base", &["getL1Fee(bytes)"]),
     ];
     for (id, signatures) in calls {
-        let abi = &pinned(&registry, id).abi;
+        let abi = pinned(&registry, id).abi_ref();
         for signature in signatures {
             assert!(
                 abi.functions().any(|f| f.signature() == *signature),
