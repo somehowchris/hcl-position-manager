@@ -416,7 +416,7 @@
       "public_api_counts": {
         "consts": 7,
         "enums": 28,
-        "functions": 40,
+        "functions": 42,
         "structs": 55,
         "traits": 1,
         "type_aliases": 0

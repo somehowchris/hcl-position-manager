@@ -108,12 +108,12 @@ use crate::broadcaster::BroadcastClock;
 use crate::error::ExecError;
 use crate::gate::{PendingPbsRetryPolicy, verify_executable_gate_with_pbs_policy};
 use crate::journal::{
-    ExecutableReservation, ExecutionJournal, PbsBundleConditioning, SubmissionRail, TxJournalState,
-    executable_row, min_replacement_fee_bump,
+    ExecutableReservation, ExecutionJournal, PbsBundleConditioning, ReplacedEntryUpdate,
+    SubmissionRail, TxJournalState, executable_row, min_replacement_fee_bump,
 };
 use crate::signer::{
     CANCEL_GAS_LIMIT, ExecutionSigner, SignedEnvelope, TxFees, eoa_tx, sign_eoa_executable,
-    sign_eoa_tx_to_raw_rlp,
+    sign_eoa_txs_to_raw_rlp,
 };
 
 /// Maximum Weiroll/Makina state slot count permitted by `Caliber.sol` / `WeirollComponent.sol`.
@@ -125,6 +125,10 @@ const GUARDIAN_MAX_CALL_FRAMES: usize = 4_096;
 /// Maximum concurrent in-flight HTTP requests when fanning out L1 PBS bundle submissions or
 /// cancellations across builders (`#29`).
 const MAX_CONCURRENT_BUILDER_REQUESTS: usize = 16;
+
+/// Maximum number of L2 replacement transactions packed into a single ordered JSON-RPC 2.0
+/// `eth_sendRawTransaction` batch (`C2-14`).
+const MAX_L2_CANCEL_BATCH_SIZE: usize = 64;
 
 /// Legacy key under [`GUARDIAN_SEQ_TABLE`] storing a pre-v2 global `last_accepted_seq` floor.
 const LAST_ACCEPTED_SEQ_KEY: &str = "last_accepted_seq";
@@ -1222,6 +1226,41 @@ fn remove_active_l2_exit(
     }
     write_txn.commit().map_err(|e| {
         GuardianError::Storage(format!("commit active l2 exit removal failed: {e}"))
+    })?;
+    Ok(())
+}
+
+/// Atomically commits all succeeded `(mark_replaced + remove_active_l2_exit)` updates inside a
+/// SINGLE `Durability::Immediate` `redb` write transaction (`2N -> 1` fsyncs, `C2-14`).
+fn commit_replaced_l2_exits_atomic(
+    journal: &ExecutionJournal,
+    updates: &[ReplacedEntryUpdate],
+    exits_to_remove: &[(Chain, B256, ExecutableId)],
+) -> Result<(), GuardianError> {
+    if updates.is_empty() && exits_to_remove.is_empty() {
+        return Ok(());
+    }
+    let db = journal.database();
+    let mut write_txn = db
+        .begin_write()
+        .map_err(|e| GuardianError::Storage(format!("begin_write failed: {e}")))?;
+    write_txn
+        .set_durability(Durability::Immediate)
+        .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
+    let _ = ExecutionJournal::mark_replaced_batch_in_write_txn(&write_txn, updates)?;
+    {
+        let mut table = write_txn.open_table(GUARDIAN_L2_EXITS_TABLE).map_err(|e| {
+            GuardianError::Storage(format!("open guardian_active_l2_exits failed: {e}"))
+        })?;
+        for &(chain, pinned_block_hash, executable_id) in exits_to_remove {
+            let key = encode_l2_exit_key(chain, pinned_block_hash, executable_id);
+            let _ = table.remove(&key).map_err(|e| {
+                GuardianError::Storage(format!("remove active l2 exit failed: {e}"))
+            })?;
+        }
+    }
+    write_txn.commit().map_err(|e| {
+        GuardianError::Storage(format!("commit atomic L2 replacement cancel failed: {e}"))
     })?;
     Ok(())
 }
@@ -4949,6 +4988,7 @@ impl GuardianBroadcaster {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
+            .tcp_nodelay(true)
             .connect_timeout(Duration::from_millis(config.connect_timeout_ms.max(100)))
             .timeout(Duration::from_millis(config.request_timeout_ms.max(250)))
             .build()
@@ -5452,6 +5492,176 @@ impl GuardianBroadcaster {
         })
     }
 
+    /// Submits raw EIP-2718 signed transactions via an ordered JSON-RPC 2.0 batch (`C2-14`).
+    ///
+    /// Uses a single JSON-RPC object for `1` tx, one ordered JSON-RPC batch array for `2..=64`
+    /// txs (`N -> 1` HTTP round-trip), and bounded concurrent batches for `> 64` txs, returning an
+    /// exact 1:1 per-transaction outcome vector in input order.
+    ///
+    /// **Strict non-retry policy:** Each raw transaction is transmitted AT MOST ONCE. Ambiguous
+    /// HTTP/network errors are NEVER blindly resent; every unacknowledged item returns
+    /// `Err(GuardianError::SequencerBroadcastFailed)` so callers keep failed exits active for
+    /// deterministic reconciliation or explicit retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardianError::SequencerBroadcastFailed`] (`E6002`) before any network I/O if no
+    /// sequencer RPC URL is configured for `chain` or if pre-flight JSON serialization fails.
+    pub async fn submit_l2_raw_bytes_batch(
+        &self,
+        chain: Chain,
+        txs: &[(B256, &[u8])],
+    ) -> Result<Vec<Result<GuardianBroadcastOutcome, GuardianError>>, GuardianError> {
+        if txs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(rpc_url) = self.config.sequencer_rpcs.get(&chain) else {
+            return Err(GuardianError::SequencerBroadcastFailed {
+                chain,
+                detail: format!("no sequencer/local RPC URL configured for {chain}"),
+            });
+        };
+        if let &[(expected_tx_hash, raw_eip2718)] = txs {
+            let outcome = self
+                .submit_l2_raw_bytes(chain, expected_tx_hash, raw_eip2718)
+                .await;
+            return Ok(vec![outcome]);
+        }
+        if txs.len() <= MAX_L2_CANCEL_BATCH_SIZE {
+            return self
+                .submit_l2_raw_bytes_batch_chunk(chain, rpc_url, txs)
+                .await;
+        }
+
+        let chunks: Vec<&[(B256, &[u8])]> = txs.chunks(MAX_L2_CANCEL_BATCH_SIZE).collect();
+        let mut prepared_bodies = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            prepared_bodies.push(Self::build_l2_batch_body(chain, chunk)?);
+        }
+
+        let mut tasks = Vec::with_capacity(chunks.len());
+        for (chunk, body_bytes) in chunks.into_iter().zip(prepared_bodies) {
+            tasks.push(self.dispatch_l2_batch_chunk(chain, rpc_url, chunk, body_bytes));
+        }
+        let chunk_outcomes = join_all_bounded(tasks, MAX_CONCURRENT_BUILDER_REQUESTS).await;
+
+        let mut all_outcomes = Vec::with_capacity(txs.len());
+        for mut batch_res in chunk_outcomes {
+            all_outcomes.append(&mut batch_res);
+        }
+        Ok(all_outcomes)
+    }
+
+    async fn submit_l2_raw_bytes_batch_chunk(
+        &self,
+        chain: Chain,
+        rpc_url: &Url,
+        chunk: &[(B256, &[u8])],
+    ) -> Result<Vec<Result<GuardianBroadcastOutcome, GuardianError>>, GuardianError> {
+        let body_bytes = Self::build_l2_batch_body(chain, chunk)?;
+        Ok(self
+            .dispatch_l2_batch_chunk(chain, rpc_url, chunk, body_bytes)
+            .await)
+    }
+
+    fn build_l2_batch_body(chain: Chain, chunk: &[(B256, &[u8])]) -> Result<Bytes, GuardianError> {
+        let mut requests = Vec::with_capacity(chunk.len());
+        for (idx, &(_expected_hash, raw_eip2718)) in chunk.iter().enumerate() {
+            let id = u64::try_from(idx).unwrap_or(0).saturating_add(1);
+            let raw_hex = format!("0x{}", hex::encode(raw_eip2718));
+            requests.push(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "eth_sendRawTransaction",
+                "params": [raw_hex]
+            }));
+        }
+        let body = serde_json::Value::Array(requests);
+        Self::serialize_json_rpc_body(&body)
+            .map_err(|detail| GuardianError::SequencerBroadcastFailed { chain, detail })
+    }
+
+    async fn dispatch_l2_batch_chunk(
+        &self,
+        chain: Chain,
+        rpc_url: &Url,
+        chunk: &[(B256, &[u8])],
+        body_bytes: Bytes,
+    ) -> Vec<Result<GuardianBroadcastOutcome, GuardianError>> {
+        let fail_all = |detail: &str| -> Vec<Result<GuardianBroadcastOutcome, GuardianError>> {
+            (0..chunk.len())
+                .map(|_| {
+                    Err(GuardianError::SequencerBroadcastFailed {
+                        chain,
+                        detail: detail.to_owned(),
+                    })
+                })
+                .collect()
+        };
+
+        let response = match self
+            .client
+            .post(rpc_url.as_str())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_bytes)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => return fail_all(&format!("HTTP transport error: {err}")),
+        };
+        let status = response.status();
+        let text = match response.text().await {
+            Ok(body) => body,
+            Err(err) => return fail_all(&format!("failed reading HTTP body: {err}")),
+        };
+        if !status.is_success() {
+            return fail_all(&format!("HTTP {status}: {text}"));
+        }
+        let parsed: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(val) => val,
+            Err(err) => return fail_all(&format!("invalid JSON-RPC batch response: {err}")),
+        };
+        let Some(resp_items) = parsed.as_array() else {
+            if let Some(rpc_err) = parsed.get("error")
+                && !rpc_err.is_null()
+            {
+                return fail_all(&format!("JSON-RPC batch error: {rpc_err}"));
+            }
+            return fail_all(&format!(
+                "expected JSON-RPC batch array response, received: {parsed}"
+            ));
+        };
+
+        let mut by_id: BTreeMap<u64, Result<&serde_json::Value, ()>> = BTreeMap::new();
+        for item in resp_items {
+            if let Some(id) = item.get("id").and_then(serde_json::Value::as_u64) {
+                by_id
+                    .entry(id)
+                    .and_modify(|slot| *slot = Err(()))
+                    .or_insert(Ok(item));
+            }
+        }
+
+        let mut outcomes = Vec::with_capacity(chunk.len());
+        for (idx, &(expected_tx_hash, _raw)) in chunk.iter().enumerate() {
+            let expected_id = u64::try_from(idx).unwrap_or(0).saturating_add(1);
+            let outcome = match by_id.get(&expected_id) {
+                None => Err(GuardianError::SequencerBroadcastFailed {
+                    chain,
+                    detail: format!("missing JSON-RPC batch response for id {expected_id}"),
+                }),
+                Some(Err(())) => Err(GuardianError::SequencerBroadcastFailed {
+                    chain,
+                    detail: format!("duplicate JSON-RPC batch response for id {expected_id}"),
+                }),
+                Some(Ok(resp_obj)) => parse_l2_send_raw_response(chain, expected_tx_hash, resp_obj),
+            };
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+
     fn serialize_json_rpc_body(body: &serde_json::Value) -> Result<Bytes, String> {
         serde_json::to_vec(body)
             .map(Bytes::from)
@@ -5527,6 +5737,53 @@ impl GuardianBroadcaster {
                 RpcPostError::Ambiguous("JSON-RPC response missing result field".to_owned())
             })
     }
+}
+
+fn parse_l2_send_raw_response(
+    chain: Chain,
+    expected_tx_hash: B256,
+    resp_obj: &serde_json::Value,
+) -> Result<GuardianBroadcastOutcome, GuardianError> {
+    if let Some(rpc_err) = resp_obj.get("error")
+        && !rpc_err.is_null()
+    {
+        return Err(GuardianError::SequencerBroadcastFailed {
+            chain,
+            detail: format!("JSON-RPC error: {rpc_err}"),
+        });
+    }
+    let Some(result) = resp_obj.get("result") else {
+        return Err(GuardianError::SequencerBroadcastFailed {
+            chain,
+            detail: "JSON-RPC response missing result field".to_owned(),
+        });
+    };
+    let returned_str = result
+        .as_str()
+        .ok_or_else(|| GuardianError::SequencerBroadcastFailed {
+            chain,
+            detail: format!("eth_sendRawTransaction returned non-string result: {result}"),
+        })?;
+    let returned_hash: B256 =
+        returned_str
+            .parse()
+            .map_err(|err| GuardianError::SequencerBroadcastFailed {
+                chain,
+                detail: format!("eth_sendRawTransaction returned invalid tx hash: {err}"),
+            })?;
+    if returned_hash != expected_tx_hash {
+        return Err(GuardianError::SequencerBroadcastFailed {
+            chain,
+            detail: format!(
+                "eth_sendRawTransaction returned hash {returned_hash}, expected {expected_tx_hash}"
+            ),
+        });
+    }
+    Ok(GuardianBroadcastOutcome {
+        tx_hash: expected_tx_hash,
+        accepted_endpoints: 1,
+        replacement_uuid: None,
+    })
 }
 
 /// Zero-dependency, zero-`dyn`, zero-`unsafe`, zero-clone bounded concurrent fan-out helper that
@@ -6104,36 +6361,85 @@ async fn execute_prepared_cancel(
             reorg_epoch,
             replacements,
         } => {
+            if replacements.is_empty() {
+                return Ok(ProtectionIntentAck {
+                    intent_seq,
+                    chain_id,
+                    status: GuardianIntentStatus::Cancelled,
+                    diag_code: None,
+                    tx_hash: None,
+                    detail: format!(
+                        "replaced 0 active {chain} exit transaction(s) for reorg epoch {reorg_epoch}"
+                    ),
+                });
+            }
+
             // `C2-14`: Submit every same-nonce zero-value self-transfer replacement tx BEFORE
-            // marking journal `Replaced` and acknowledging `Cancelled`.
-            let mut replaced_count: usize = 0;
+            // marking any journal row `Replaced` or removing any active L2 exit record.
+            let batch_inputs: Vec<(B256, &[u8])> = replacements
+                .iter()
+                .map(|item| (item.cancel_tx_hash, item.cancel_raw_eip2718.as_ref()))
+                .collect();
+            let outcomes = broadcaster
+                .submit_l2_raw_bytes_batch(chain, &batch_inputs)
+                .await?;
+
+            let now_unix = clock.now_unix_secs()?;
+            let mut updates: Vec<ReplacedEntryUpdate> = Vec::with_capacity(replacements.len());
+            let mut exits_to_remove: Vec<(Chain, B256, ExecutableId)> =
+                Vec::with_capacity(replacements.len());
             let mut last_tx_hash: Option<B256> = None;
-            for item in replacements {
-                let outcome = broadcaster
-                    .submit_l2_raw_bytes(
-                        chain,
-                        item.cancel_tx_hash,
-                        item.cancel_raw_eip2718.as_ref(),
-                    )
-                    .await?;
-                let now_unix = clock.now_unix_secs()?;
-                let (exec_id, tx_idx) = executable_row(item.record.executable_id);
-                let _ = journal.mark_replaced(
-                    exec_id,
-                    tx_idx,
-                    outcome.tx_hash,
-                    item.cancel_max_fee_per_gas,
-                    item.cancel_max_priority_fee_per_gas,
-                    now_unix,
-                )?;
-                remove_active_l2_exit(
-                    &journal,
-                    item.record.chain,
-                    item.record.pinned_block_hash,
-                    item.record.executable_id,
-                )?;
-                last_tx_hash = Some(outcome.tx_hash);
-                replaced_count = replaced_count.saturating_add(1);
+            let mut failed_count: usize = 0;
+            let mut first_failure_detail: Option<String> = None;
+
+            for (item, outcome) in replacements.into_iter().zip(outcomes) {
+                match outcome {
+                    Ok(broadcast_ok) => {
+                        let (execution_id, tx_index) = executable_row(item.record.executable_id);
+                        updates.push(ReplacedEntryUpdate {
+                            execution_id,
+                            tx_index,
+                            replacement_tx_hash: broadcast_ok.tx_hash,
+                            replacement_max_fee_per_gas: item.cancel_max_fee_per_gas,
+                            replacement_max_priority_fee_per_gas: item
+                                .cancel_max_priority_fee_per_gas,
+                            now_unix_secs: now_unix,
+                        });
+                        exits_to_remove.push((
+                            item.record.chain,
+                            item.record.pinned_block_hash,
+                            item.record.executable_id,
+                        ));
+                        last_tx_hash = Some(broadcast_ok.tx_hash);
+                    }
+                    Err(err) => {
+                        failed_count = failed_count.saturating_add(1);
+                        if first_failure_detail.is_none() {
+                            first_failure_detail = Some(format!(
+                                "executable {} nonce {} cancel failed: {err}",
+                                item.record.executable_id, item.record.nonce
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let replaced_count = updates.len();
+            // Commit all succeeded `(mark_replaced + remove_active_l2_exit)` updates in ONE atomic
+            // `Durability::Immediate` `redb` write transaction (`2N -> 1` fsyncs, `C2-14`).
+            if !updates.is_empty() {
+                commit_replaced_l2_exits_atomic(&journal, &updates, &exits_to_remove)?;
+            }
+
+            if failed_count > 0 {
+                let first_detail = first_failure_detail
+                    .unwrap_or_else(|| "L2 replacement submission failed".to_owned());
+                return Err(GuardianError::SequencerBroadcastFailed {
+                    chain,
+                    detail: format!(
+                        "partial L2 cancellation: {replaced_count} replaced, {failed_count} failed ({first_detail})"
+                    ),
+                });
             }
 
             Ok(ProtectionIntentAck {
@@ -7359,6 +7665,8 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
                     "cannot submit same-nonce {chain} cancellation replacement without ExecutionSigner"
                 ))
             })?;
+            let mut validated_records = Vec::with_capacity(active_l2.len());
+            let mut cancel_txs = Vec::with_capacity(active_l2.len());
             for record in active_l2 {
                 if custody_signer.address() != record.sender {
                     return Err(GuardianError::MissingSigner(format!(
@@ -7379,7 +7687,7 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
                         record.cancel_fee_ceiling.max_priority_fee_per_gas
                     )));
                 }
-                let cancel_tx = TxEip1559 {
+                cancel_txs.push(TxEip1559 {
                     chain_id: chain.chain_id().0,
                     nonce: record.nonce,
                     gas_limit: CANCEL_GAS_LIMIT,
@@ -7389,8 +7697,13 @@ impl<S: GuardianReplayState> GuardianDaemon<S> {
                     value: U256::ZERO,
                     access_list: AccessList::default(),
                     input: AlloyBytes::new(),
-                };
-                let signed_cancel = sign_eoa_tx_to_raw_rlp(custody_signer, &cancel_tx)?;
+                });
+                validated_records.push((record, bumped_max_fee, bumped_priority));
+            }
+            let signed_cancels = sign_eoa_txs_to_raw_rlp(custody_signer, cancel_txs)?;
+            for ((record, bumped_max_fee, bumped_priority), signed_cancel) in
+                validated_records.into_iter().zip(signed_cancels)
+            {
                 replacements.push(PreparedL2Replacement {
                     record,
                     cancel_tx_hash: signed_cancel.tx_hash,

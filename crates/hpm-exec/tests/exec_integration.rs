@@ -296,6 +296,8 @@ struct MockRpcState {
 }
 
 async fn spawn_mock_rpc_server(state: Arc<MockRpcState>) -> Result<Url, String> {
+    use tokio::io::AsyncBufReadExt;
+
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("bind failed: {e}"))?;
@@ -308,27 +310,75 @@ async fn spawn_mock_rpc_server(state: Arc<MockRpcState>) -> Result<Url, String> 
             let Ok((mut socket, _peer)) = listener.accept().await else {
                 break;
             };
+            let _ = socket.set_nodelay(true);
             let st = Arc::clone(&state);
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65_536];
-                let Ok(n) = socket.read(&mut buf).await else {
+                let mut reader = tokio::io::BufReader::new(&mut socket);
+                let mut line = String::new();
+                let mut content_length: Option<usize> = None;
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse::<usize>().ok();
+                    }
+                    line.clear();
+                }
+                let Some(len) = content_length else {
                     return;
                 };
-                if n == 0 {
+                let mut body = vec![0u8; len];
+                if reader.read_exact(&mut body).await.is_err() {
                     return;
                 }
-                let req_str = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
-                let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
-                let parsed: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
-                let id = parsed.get("id").cloned().unwrap_or_else(|| json!(1));
-                let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
-                let params = parsed
-                    .get("params")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
+                let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
 
-                let resp_json = handle_mock_rpc_method(method, &params, &id, &st).await;
+                let resp_json = if let Some(arr) = parsed.as_array() {
+                    let has_send_raw = arr.iter().any(|item| {
+                        item.get("method").and_then(Value::as_str) == Some("eth_sendRawTransaction")
+                    });
+                    if has_send_raw && st.fail_send_raw_once.swap(false, Ordering::SeqCst) {
+                        let _ = st.send_calls.fetch_add(1, Ordering::SeqCst);
+                        let payload = json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32000, "message": "ambiguous network timeout after broadcast" }
+                        })
+                        .to_string();
+                        let http_resp = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = socket.write_all(http_resp.as_bytes()).await;
+                        return;
+                    }
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let id = item.get("id").cloned().unwrap_or_else(|| json!(1));
+                        let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+                        let params = item
+                            .get("params")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        out.push(handle_mock_rpc_method(method, &params, &id, &st).await);
+                    }
+                    Value::Array(out)
+                } else {
+                    let id = parsed.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                    let params = parsed
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    handle_mock_rpc_method(method, &params, &id, &st).await
+                };
+
                 let payload = resp_json.to_string();
                 let http_resp = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
@@ -1901,6 +1951,10 @@ fn sample_two_tx_bundle(
     bundle
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies SystemWallClock, near-expiry safety margin, and chunk-boundary M1 rollovers end-to-end"
+)]
 #[tokio::test]
 async fn m1_broadcaster_enforces_system_wall_clock_and_mid_bundle_expiry() {
     let dir = TempDir::new().expect("create tempdir");
@@ -1944,14 +1998,16 @@ async fn m1_broadcaster_enforces_system_wall_clock_and_mid_bundle_expiry() {
     );
     assert_eq!(state.send_calls.load(Ordering::SeqCst), 0, "zero RPC calls");
 
-    // 2. Mid-bundle expiry: clock rolls past expires_at right after tx #0 -> tx #1 rejected before send!
+    // 2a. Near-expiry safety margin: when remaining lifetime <= safety margin (2s), Broadcaster
+    // automatically drops to per-tx live-clock checks so tx #1 aborts if clock rolls past expiry!
     let now = 1_764_370_500;
     let clock_atomic = Arc::new(AtomicU64::new(now));
-    *state.advance_clock_on_send.lock().await = Some((Arc::clone(&clock_atomic), now + 65));
-    let two_tx = sample_two_tx_bundle(Chain::Base, signer.address(), 10, now + 60);
+    *state.advance_clock_on_send.lock().await = Some((Arc::clone(&clock_atomic), now + 5));
+    let two_tx = sample_two_tx_bundle(Chain::Base, signer.address(), 10, now + 2);
     let two_cert = issue_valid_certificate(&two_tx);
+    let exec_id_near = two_tx.compute_execution_id();
     let det_broadcaster = Broadcaster::with_clock(
-        build_test_erpc(Chain::Base, url).expect("erpc"),
+        build_test_erpc(Chain::Base, url.clone()).expect("erpc"),
         ExecutionJournal::open(dir.path().join("mid.redb")).expect("journal"),
         BroadcastClock::Deterministic(clock_atomic),
     )
@@ -1977,6 +2033,61 @@ async fn m1_broadcaster_enforces_system_wall_clock_and_mid_bundle_expiry() {
         state.send_calls.load(Ordering::SeqCst),
         1,
         "only tx #0 sent before deadline rollover"
+    );
+    let tx0_row = det_broadcaster
+        .journal()
+        .load_entry(exec_id_near, 0)
+        .expect("load tx0")
+        .expect("tx0 exists");
+    let tx1_row = det_broadcaster
+        .journal()
+        .load_entry(exec_id_near, 1)
+        .expect("load tx1")
+        .expect("tx1 exists");
+    assert!(
+        matches!(tx0_row.state, TxJournalState::Broadcasted { .. }),
+        "tx #0 succeeded before rollover and must be durably Broadcasted"
+    );
+    assert_eq!(
+        tx1_row.state,
+        TxJournalState::ReservedPendingBroadcast,
+        "tx #1 aborted before send and must remain ReservedPendingBroadcast"
+    );
+
+    // 2b. Multi-chunk expiry rollover: with max_send_batch_size(1) and ample initial headroom
+    // (60s), clock rolling past expires_at after chunk #0 aborts chunk #1 before send!
+    let chunk_clock = Arc::new(AtomicU64::new(now));
+    *state.advance_clock_on_send.lock().await = Some((Arc::clone(&chunk_clock), now + 65));
+    let chunk_tx = sample_two_tx_bundle(Chain::Base, signer.address(), 20, now + 60);
+    let chunk_cert = issue_valid_certificate(&chunk_tx);
+    let chunk_broadcaster = Broadcaster::with_clock(
+        build_test_erpc(Chain::Base, url).expect("erpc"),
+        ExecutionJournal::open(dir.path().join("mid_chunk.redb")).expect("journal"),
+        BroadcastClock::Deterministic(chunk_clock),
+    )
+    .expect("chunk broadcaster")
+    .with_max_send_batch_size(1);
+    let chunk_auth = BroadcastAuthorization {
+        bundle: &chunk_tx,
+        certificate: Some(&chunk_cert),
+        expected_approval_digest: chunk_cert.approval_digest,
+        now_unix_secs: now,
+        saga_store: None,
+        boundary_claims: &[],
+        mode: ExecutionMode::LiveBroadcast,
+    };
+    let chunk_err = chunk_broadcaster
+        .broadcast_bundle(&chunk_auth, &signer)
+        .await
+        .expect_err("chunk #1 must abort when live clock crosses expires_at");
+    assert!(
+        matches!(chunk_err, ExecError::CertificateExpired { .. }),
+        "expected CertificateExpired on chunk #1, got {chunk_err:?}"
+    );
+    assert_eq!(
+        state.send_calls.load(Ordering::SeqCst),
+        2,
+        "only chunk #0 sent before chunk #1 deadline rollover"
     );
 }
 
@@ -6725,6 +6836,708 @@ mod desired_state {
                 .await
                 .expect("escalated recovery replacement settles cleanly");
             assert_eq!(settled.state, SagaState::Settled);
+        }
+    }
+}
+
+mod wave3_batch_broadcast_tests {
+    use super::*;
+    use hpm_exec::sign_sealed_bundle_to_raw_rlp;
+
+    #[derive(Clone, Copy)]
+    enum BatchSendMode {
+        Healthy,
+        FailIndex(usize),
+        MismatchHashAtIndex(usize),
+        Http503Ambiguous,
+    }
+
+    struct BatchBroadcastMockState {
+        mode: AsyncMutex<BatchSendMode>,
+        http_posts: AtomicUsize,
+        saw_array_payload: AtomicBool,
+        saw_object_payload: AtomicBool,
+        submitted_raw_txs: AsyncMutex<Vec<String>>,
+    }
+
+    impl Default for BatchBroadcastMockState {
+        fn default() -> Self {
+            Self {
+                mode: AsyncMutex::new(BatchSendMode::Healthy),
+                http_posts: AtomicUsize::new(0),
+                saw_array_payload: AtomicBool::new(false),
+                saw_object_payload: AtomicBool::new(false),
+                submitted_raw_txs: AsyncMutex::new(Vec::new()),
+            }
+        }
+    }
+
+    fn respond_batch_broadcast_item(
+        item: &Value,
+        idx: usize,
+        raw_hex: &str,
+        mode: BatchSendMode,
+    ) -> Value {
+        let id = item.get("id").cloned().unwrap_or_else(|| json!(1));
+        let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+        match method {
+            "eth_sendRawTransaction" => {
+                if let BatchSendMode::FailIndex(fail_idx) = mode
+                    && idx == fail_idx
+                {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": "replacement underpriced" }
+                    });
+                }
+                let raw_bytes = hex::decode(raw_hex.trim_start_matches("0x")).unwrap_or_default();
+                let tx_hash = if let BatchSendMode::MismatchHashAtIndex(bad_idx) = mode
+                    && idx == bad_idx
+                {
+                    B256::repeat_byte(0xFF)
+                } else {
+                    keccak256(&raw_bytes)
+                };
+                json!({ "jsonrpc": "2.0", "id": id, "result": format!("{tx_hash:#x}") })
+            }
+            "eth_getTransactionReceipt" => {
+                json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null })
+            }
+            "eth_getBlockByNumber" => {
+                mock_block_response(&id, &format!("{:#x}", B256::repeat_byte(0x11)))
+            }
+            "eth_getTransactionCount" => {
+                json!({ "jsonrpc": "2.0", "id": id, "result": "0x0" })
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("unsupported {method}") }
+            }),
+        }
+    }
+
+    async fn spawn_batch_broadcast_mock(
+        state: Arc<BatchBroadcastMockState>,
+    ) -> Result<Url, String> {
+        use tokio::io::AsyncBufReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind batch broadcast mock: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("local addr: {e}"))?;
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.set_nodelay(true);
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    let mut content_length: Option<usize> = None;
+                    while let Ok(n) = reader.read_line(&mut line).await {
+                        if n == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse::<usize>().ok();
+                        }
+                        line.clear();
+                    }
+                    let Some(len) = content_length else {
+                        return;
+                    };
+                    let mut body = vec![0u8; len];
+                    if reader.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    st.http_posts.fetch_add(1, Ordering::SeqCst);
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                    let mode = *st.mode.lock().await;
+
+                    if matches!(mode, BatchSendMode::Http503Ambiguous) {
+                        let payload = r#"{"error":"upstream gateway timeout"}"#;
+                        let http = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(http.as_bytes()).await;
+                        return;
+                    }
+
+                    let resp_val = if let Some(arr) = parsed.as_array() {
+                        st.saw_array_payload.store(true, Ordering::SeqCst);
+                        let mut out = Vec::with_capacity(arr.len());
+                        for (idx, item) in arr.iter().enumerate() {
+                            let raw_hex = item
+                                .get("params")
+                                .and_then(Value::as_array)
+                                .and_then(|p| p.first())
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            if item.get("method").and_then(Value::as_str)
+                                == Some("eth_sendRawTransaction")
+                            {
+                                st.submitted_raw_txs.lock().await.push(raw_hex.clone());
+                            }
+                            out.push(respond_batch_broadcast_item(item, idx, &raw_hex, mode));
+                        }
+                        Value::Array(out)
+                    } else {
+                        st.saw_object_payload.store(true, Ordering::SeqCst);
+                        let raw_hex = parsed
+                            .get("params")
+                            .and_then(Value::as_array)
+                            .and_then(|p| p.first())
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        if parsed.get("method").and_then(Value::as_str)
+                            == Some("eth_sendRawTransaction")
+                        {
+                            st.submitted_raw_txs.lock().await.push(raw_hex.clone());
+                        }
+                        respond_batch_broadcast_item(&parsed, 0, &raw_hex, mode)
+                    };
+
+                    let payload = resp_val.to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+        Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).map_err(|e| e.to_string())
+    }
+
+    fn sample_n_tx_bundle(
+        chain: Chain,
+        sender: Address,
+        start_nonce: u64,
+        count: usize,
+        expires_at: u64,
+    ) -> LoweredBundle {
+        let target = address!("000000000000000000000000000000000000dEaD");
+        let value = U256::from(100_000_000_000_000u64);
+        let mut txs = Vec::with_capacity(count);
+        let mut raw_txs = Vec::with_capacity(count);
+        for i in 0..count {
+            let i_u32 = u32::try_from(i).unwrap_or(0);
+            let mut data_vec = vec![0xaa, 0xbb, 0xcc, 0xdd];
+            data_vec.extend_from_slice(&i_u32.to_be_bytes());
+            let data = Bytes::from(data_vec);
+            txs.push(SealedTxEnvelope {
+                to: target,
+                value,
+                nonce: start_nonce.saturating_add(u64::from(i_u32)),
+                data: data.clone(),
+            });
+            raw_txs.push(RawCallTx {
+                to: target,
+                value,
+                call_data: data,
+            });
+        }
+        let mut bundle = sample_raw_bundle(chain, sender, start_nonce, 0, Vec::new(), expires_at);
+        bundle.native_value = value.saturating_mul(U256::from(u64::try_from(count).unwrap_or(0)));
+        bundle.transactions = txs;
+        bundle.payload = LoweredPayload::RawCalldata { txs: raw_txs };
+        bundle
+    }
+
+    #[tokio::test]
+    async fn partial_batch_broadcast_persists_succeeded_and_leaves_failed_pending_with_zero_retry()
+    {
+        let dir = TempDir::new().expect("tempdir");
+        let mock_state = Arc::new(BatchBroadcastMockState::default());
+        *mock_state.mode.lock().await = BatchSendMode::FailIndex(2);
+        let url = spawn_batch_broadcast_mock(Arc::clone(&mock_state))
+            .await
+            .expect("spawn batch mock");
+        let signer = deterministic_signer(71).expect("signer");
+        let now = 1_764_370_500;
+        let bundle = sample_n_tx_bundle(Chain::Base, signer.address(), 10, 4, now + 120);
+        let cert = issue_valid_certificate(&bundle);
+        let exec_id = bundle.compute_execution_id();
+
+        let broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url).expect("erpc"),
+            ExecutionJournal::open(dir.path().join("partial_batch.redb")).expect("journal"),
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+        )
+        .expect("broadcaster");
+
+        let auth = BroadcastAuthorization {
+            bundle: &bundle,
+            certificate: Some(&cert),
+            expected_approval_digest: cert.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+
+        let err = broadcaster
+            .broadcast_bundle(&auth, &signer)
+            .await
+            .expect_err("partial batch failure must return error");
+        assert!(
+            matches!(
+                err,
+                ExecError::BroadcastFailed {
+                    chain: Chain::Base,
+                    tx_index: 2,
+                    ..
+                }
+            ),
+            "expected BroadcastFailed for tx #2, got {err:?}"
+        );
+        assert_eq!(
+            mock_state.http_posts.load(Ordering::SeqCst),
+            1,
+            "strict non-retry: exactly 1 batched HTTP POST issued"
+        );
+        assert!(
+            mock_state.saw_array_payload.load(Ordering::SeqCst),
+            "multi-tx bundle must use ordered JSON-RPC batch array"
+        );
+
+        // Succeeded txs (0, 1, 3) MUST be persisted as Broadcasted; failed tx #2 stays ReservedPendingBroadcast!
+        for idx in [0u32, 1u32, 3u32] {
+            let entry = broadcaster
+                .journal()
+                .load_entry(exec_id, idx)
+                .expect("load")
+                .expect("entry exists");
+            assert_eq!(
+                entry.state,
+                TxJournalState::Broadcasted {
+                    tx_hash: entry.raw_tx_digest
+                },
+                "succeeded tx #{idx} must be durably marked Broadcasted on partial batch failure"
+            );
+        }
+        let failed_entry = broadcaster
+            .journal()
+            .load_entry(exec_id, 2)
+            .expect("load tx2")
+            .expect("tx2 exists");
+        assert_eq!(
+            failed_entry.state,
+            TxJournalState::ReservedPendingBroadcast,
+            "failed tx #2 must remain ReservedPendingBroadcast for deterministic reconciliation/resume"
+        );
+
+        // Flip mock healthy and verify deterministic resume_pending_broadcast submits ONLY tx #2!
+        *mock_state.mode.lock().await = BatchSendMode::Healthy;
+        let resumed = broadcaster
+            .resume_pending_broadcast(exec_id, 2, None, None, now + 5)
+            .await
+            .expect("resume tx #2 cleanly");
+        assert_eq!(resumed.tx_index, 2);
+        assert_eq!(resumed.tx_hash, failed_entry.raw_tx_digest);
+        let resumed_entry = broadcaster
+            .journal()
+            .load_entry(exec_id, 2)
+            .expect("load resumed tx2")
+            .expect("tx2 exists");
+        assert_eq!(
+            resumed_entry.state,
+            TxJournalState::Broadcasted {
+                tx_hash: failed_entry.raw_tx_digest
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_http_failure_never_resends_and_leaves_all_rows_pending() {
+        let dir = TempDir::new().expect("tempdir");
+        let mock_state = Arc::new(BatchBroadcastMockState::default());
+        *mock_state.mode.lock().await = BatchSendMode::Http503Ambiguous;
+        let url = spawn_batch_broadcast_mock(Arc::clone(&mock_state))
+            .await
+            .expect("spawn batch mock");
+        let signer = deterministic_signer(72).expect("signer");
+        let now = 1_764_370_500;
+        let bundle = sample_n_tx_bundle(Chain::Base, signer.address(), 30, 4, now + 120);
+        let cert = issue_valid_certificate(&bundle);
+        let exec_id = bundle.compute_execution_id();
+
+        let broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url).expect("erpc"),
+            ExecutionJournal::open(dir.path().join("ambiguous_http.redb")).expect("journal"),
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+        )
+        .expect("broadcaster");
+
+        let auth = BroadcastAuthorization {
+            bundle: &bundle,
+            certificate: Some(&cert),
+            expected_approval_digest: cert.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+
+        let err = broadcaster
+            .broadcast_bundle(&auth, &signer)
+            .await
+            .expect_err("HTTP 503 must fail closed");
+        assert!(matches!(err, ExecError::BroadcastFailed { .. }), "{err:?}");
+        assert_eq!(
+            mock_state.http_posts.load(Ordering::SeqCst),
+            1,
+            "ZERO blind resend on ambiguous HTTP 503 failure"
+        );
+
+        let entries = broadcaster
+            .journal()
+            .load_entries_for_execution(exec_id)
+            .expect("load entries");
+        assert_eq!(entries.len(), 4);
+        for entry in &entries {
+            assert_eq!(
+                entry.state,
+                TxJournalState::ReservedPendingBroadcast,
+                "unacknowledged tx #{} must remain ReservedPendingBroadcast",
+                entry.tx_index
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_rpc_hash_mismatch_leaves_mismatched_tx_pending_while_committing_valid_siblings()
+    {
+        let dir = TempDir::new().expect("tempdir");
+        let mock_state = Arc::new(BatchBroadcastMockState::default());
+        *mock_state.mode.lock().await = BatchSendMode::MismatchHashAtIndex(1);
+        let url = spawn_batch_broadcast_mock(Arc::clone(&mock_state))
+            .await
+            .expect("spawn batch mock");
+        let signer = deterministic_signer(73).expect("signer");
+        let now = 1_764_370_500;
+        let bundle = sample_n_tx_bundle(Chain::Base, signer.address(), 50, 3, now + 120);
+        let cert = issue_valid_certificate(&bundle);
+        let exec_id = bundle.compute_execution_id();
+
+        let broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url).expect("erpc"),
+            ExecutionJournal::open(dir.path().join("hash_mismatch.redb")).expect("journal"),
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+        )
+        .expect("broadcaster");
+
+        let auth = BroadcastAuthorization {
+            bundle: &bundle,
+            certificate: Some(&cert),
+            expected_approval_digest: cert.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+
+        let err = broadcaster
+            .broadcast_bundle(&auth, &signer)
+            .await
+            .expect_err("hash mismatch on tx #1 must fail");
+        assert!(
+            matches!(err, ExecError::BroadcastFailed { tx_index: 1, .. }),
+            "expected BroadcastFailed for tx #1, got {err:?}"
+        );
+        assert_eq!(mock_state.http_posts.load(Ordering::SeqCst), 1);
+
+        let e0 = broadcaster
+            .journal()
+            .load_entry(exec_id, 0)
+            .expect("load 0")
+            .expect("exists");
+        let e1 = broadcaster
+            .journal()
+            .load_entry(exec_id, 1)
+            .expect("load 1")
+            .expect("exists");
+        let e2 = broadcaster
+            .journal()
+            .load_entry(exec_id, 2)
+            .expect("load 2")
+            .expect("exists");
+        assert!(matches!(e0.state, TxJournalState::Broadcasted { .. }));
+        assert_eq!(e1.state, TxJournalState::ReservedPendingBroadcast);
+        assert!(matches!(e2.state, TxJournalState::Broadcasted { .. }));
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies KeystoreSigner::sign_bundle_envelopes, SecretFile passphrase, RFC 6979 parity, and batched broadcast end-to-end"
+    )]
+    #[tokio::test]
+    async fn keystore_file_multi_tx_bundle_parity_and_secret_file_support() {
+        let dir = TempDir::new().expect("tempdir");
+        let ks_path = dir.path().join("bundle_keystore.json");
+        let pass_path = dir.path().join("bundle_pass.txt");
+        fs::write(&ks_path, TEST_KEYSTORE_JSON).expect("write keystore");
+        fs::write(&pass_path, format!("{TEST_KEYSTORE_PASS}\n")).expect("write pass file");
+
+        let ks_in_mem = KeystoreSigner::new(
+            ks_path.clone(),
+            TEST_KEYSTORE_ADDRESS,
+            KeystorePassphraseSource::InMemory(SecretPassphrase::from_string(
+                TEST_KEYSTORE_PASS.to_owned(),
+            )),
+        )
+        .expect("ks in memory");
+        let ks_file_signer = ExecutionSigner::KeystoreFile(
+            KeystoreSigner::new(
+                ks_path,
+                TEST_KEYSTORE_ADDRESS,
+                KeystorePassphraseSource::SecretFile(pass_path),
+            )
+            .expect("ks secret file"),
+        );
+
+        let now = 1_764_370_500;
+        let bundle = sample_n_tx_bundle(Chain::Base, TEST_KEYSTORE_ADDRESS, 70, 5, now + 120);
+        let fees = Eip1559FeeParams {
+            max_fee_per_gas: bundle.max_fee_per_gas,
+            max_priority_fee_per_gas: bundle.max_priority_fee_per_gas,
+            gas_limit: bundle.gas_limit,
+        };
+
+        // 1. Direct KeystoreSigner::sign_bundle_envelopes produces byte-for-byte identical envelopes
+        //    to per-tx sign_sealed_tx_to_raw_rlp (RFC 6979 deterministic ECDSA!).
+        let batch_signed = ks_in_mem
+            .sign_bundle_envelopes(Chain::Base, &bundle.transactions, fees)
+            .expect("batch sign keystore");
+        let exec_signed =
+            sign_sealed_bundle_to_raw_rlp(&ks_file_signer, Chain::Base, &bundle.transactions, fees)
+                .expect("batch sign via ExecutionSigner::KeystoreFile(SecretFile)");
+        assert_eq!(batch_signed.len(), 5);
+        assert_eq!(batch_signed, exec_signed);
+        for (idx, (sealed, signed_tx)) in bundle
+            .transactions
+            .iter()
+            .zip(batch_signed.iter())
+            .enumerate()
+        {
+            let tx_index = u32::try_from(idx).expect("idx fits u32");
+            let single = sign_sealed_tx_to_raw_rlp(&ks_file_signer, Chain::Base, sealed, fees)
+                .expect("single sign");
+            assert_eq!(signed_tx, &single, "RFC 6979 exact parity for tx #{idx}");
+            let verified_hash = verify_signed_tx_matches_sealed(
+                signed_tx.raw_eip2718.as_ref(),
+                tx_index,
+                Chain::Base,
+                TEST_KEYSTORE_ADDRESS,
+                sealed,
+                fees,
+            )
+            .expect("full decode + recovery matches sealed");
+            assert_eq!(verified_hash, signed_tx.tx_hash);
+        }
+
+        // 2. Full Broadcaster::broadcast_bundle via KeystoreFile uses 1 HTTP batch & marks all 5 Broadcasted!
+        let mock_state = Arc::new(BatchBroadcastMockState::default());
+        let url = spawn_batch_broadcast_mock(Arc::clone(&mock_state))
+            .await
+            .expect("spawn batch mock");
+        let cert = issue_valid_certificate(&bundle);
+        let exec_id = bundle.compute_execution_id();
+        let broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url).expect("erpc"),
+            ExecutionJournal::open(dir.path().join("ks_bundle.redb")).expect("journal"),
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+        )
+        .expect("broadcaster");
+        let auth = BroadcastAuthorization {
+            bundle: &bundle,
+            certificate: Some(&cert),
+            expected_approval_digest: cert.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+        let receipt = broadcaster
+            .broadcast_bundle(&auth, &ks_file_signer)
+            .await
+            .expect("broadcast 5-tx keystore bundle");
+        assert_eq!(receipt.transactions.len(), 5);
+        assert_eq!(mock_state.http_posts.load(Ordering::SeqCst), 1);
+        assert!(mock_state.saw_array_payload.load(Ordering::SeqCst));
+        for (idx, (tx, expected)) in receipt
+            .transactions
+            .iter()
+            .zip(batch_signed.iter())
+            .enumerate()
+        {
+            assert_eq!(tx.tx_hash, expected.tx_hash);
+            assert_eq!(tx.raw_eip2718, expected.raw_eip2718);
+            let row = broadcaster
+                .journal()
+                .load_entry(exec_id, u32::try_from(idx).expect("idx"))
+                .expect("load")
+                .expect("exists");
+            assert_eq!(
+                row.state,
+                TxJournalState::Broadcasted {
+                    tx_hash: expected.tx_hash
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn single_tx_bundle_uses_single_json_rpc_object_and_preserves_exact_receipt_parity() {
+        let dir = TempDir::new().expect("tempdir");
+        let mock_state = Arc::new(BatchBroadcastMockState::default());
+        let url = spawn_batch_broadcast_mock(Arc::clone(&mock_state))
+            .await
+            .expect("spawn batch mock");
+        let signer = deterministic_signer(74).expect("signer");
+        let now = 1_764_370_500;
+        let bundle = sample_raw_bundle(Chain::Base, signer.address(), 1, 0, Vec::new(), now + 120);
+        let cert = issue_valid_certificate(&bundle);
+        let exec_id = bundle.compute_execution_id();
+
+        let broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url).expect("erpc"),
+            ExecutionJournal::open(dir.path().join("single_tx.redb")).expect("journal"),
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+        )
+        .expect("broadcaster");
+
+        let auth = BroadcastAuthorization {
+            bundle: &bundle,
+            certificate: Some(&cert),
+            expected_approval_digest: cert.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+        let receipt = broadcaster
+            .broadcast_bundle(&auth, &signer)
+            .await
+            .expect("single-tx broadcast succeeds");
+        assert_eq!(receipt.transactions.len(), 1);
+        assert_eq!(mock_state.http_posts.load(Ordering::SeqCst), 1);
+        assert!(
+            mock_state.saw_object_payload.load(Ordering::SeqCst),
+            "1-tx bundle must send standard single JSON-RPC object"
+        );
+        assert!(
+            !mock_state.saw_array_payload.load(Ordering::SeqCst),
+            "1-tx bundle must not wrap in batch array"
+        );
+        let row = broadcaster
+            .journal()
+            .load_entry(exec_id, 0)
+            .expect("load")
+            .expect("exists");
+        assert_eq!(
+            row.state,
+            TxJournalState::Broadcasted {
+                tx_hash: receipt.transactions.first().expect("tx0").tx_hash
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_broadcasted_batch_atomic_commit_idempotency_and_rollback_on_mismatch() {
+        let dir = TempDir::new().expect("tempdir");
+        let mock_state = Arc::new(BatchBroadcastMockState::default());
+        *mock_state.mode.lock().await = BatchSendMode::Http503Ambiguous;
+        let url = spawn_batch_broadcast_mock(Arc::clone(&mock_state))
+            .await
+            .expect("spawn batch mock");
+        let signer = deterministic_signer(75).expect("signer");
+        let now = 1_764_370_500;
+        let bundle = sample_n_tx_bundle(Chain::Base, signer.address(), 90, 3, now + 120);
+        let cert = issue_valid_certificate(&bundle);
+        let exec_id = bundle.compute_execution_id();
+
+        let broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url).expect("erpc"),
+            ExecutionJournal::open(dir.path().join("batch_journal.redb")).expect("journal"),
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+        )
+        .expect("broadcaster");
+
+        let auth = BroadcastAuthorization {
+            bundle: &bundle,
+            certificate: Some(&cert),
+            expected_approval_digest: cert.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+        let _ = broadcaster
+            .broadcast_bundle(&auth, &signer)
+            .await
+            .expect_err("seed 3 ReservedPendingBroadcast rows");
+
+        let journal = broadcaster.journal();
+        let e0 = journal.load_entry(exec_id, 0).expect("l0").expect("e0");
+        let e1 = journal.load_entry(exec_id, 1).expect("l1").expect("e1");
+        let e2 = journal.load_entry(exec_id, 2).expect("l2").expect("e2");
+
+        // 1. Empty batch is a clean no-op.
+        let empty = journal
+            .mark_broadcasted_batch(exec_id, &[], now + 1)
+            .expect("empty batch succeeds");
+        assert_eq!(empty.len(), 0);
+
+        // 2. Mismatched hash on tx #1 MUST abort the entire atomic write txn (tx #0 stays Pending!).
+        let bad = journal
+            .mark_broadcasted_batch(
+                exec_id,
+                &[(0, e0.raw_tx_digest), (1, B256::repeat_byte(0xEE))],
+                now + 2,
+            )
+            .expect_err("mismatched hash must fail closed");
+        assert!(matches!(bad, ExecError::JournalTransitionError { .. }));
+        assert_eq!(
+            journal
+                .load_entry(exec_id, 0)
+                .expect("l0")
+                .expect("e0")
+                .state,
+            TxJournalState::ReservedPendingBroadcast,
+            "atomic rollback must keep tx #0 untouched"
+        );
+
+        // 3. Valid batch transitions all 3 atomically and is idempotent on replay!
+        let pairs = [
+            (0, e0.raw_tx_digest),
+            (1, e1.raw_tx_digest),
+            (2, e2.raw_tx_digest),
+        ];
+        let marked = journal
+            .mark_broadcasted_batch(exec_id, &pairs, now + 3)
+            .expect("batch mark succeeds");
+        assert_eq!(marked.len(), 3);
+        let idempotent = journal
+            .mark_broadcasted_batch(exec_id, &pairs, now + 4)
+            .expect("idempotent re-mark succeeds");
+        assert_eq!(idempotent.len(), 3);
+        for (idx, expected_hash) in pairs {
+            let row = journal.load_entry(exec_id, idx).expect("l").expect("e");
+            assert_eq!(
+                row.state,
+                TxJournalState::Broadcasted {
+                    tx_hash: expected_hash
+                }
+            );
         }
     }
 }

@@ -706,6 +706,17 @@ pub(crate) struct ExecutableReservation<'a> {
     pub submission_rail: SubmissionRail,
 }
 
+/// Crate-private replacement transition descriptor for
+/// [`ExecutionJournal::mark_replaced_batch_in_write_txn`] (`C2-14`).
+pub(crate) struct ReplacedEntryUpdate {
+    pub execution_id: ExecutionId,
+    pub tx_index: u32,
+    pub replacement_tx_hash: B256,
+    pub replacement_max_fee_per_gas: u128,
+    pub replacement_max_priority_fee_per_gas: u128,
+    pub now_unix_secs: u64,
+}
+
 /// The journal key of an executable's row (`executable_id ‖ 0`), as a bundle id and index.
 #[must_use]
 pub const fn executable_row(executable: ExecutableId) -> (ExecutionId, u32) {
@@ -1163,36 +1174,108 @@ impl ExecutionJournal {
         now_unix_secs: u64,
     ) -> Result<JournalEntry, ExecError> {
         self.update_entry_atomic(execution_id, tx_index, |entry, _lease| {
-            if tx_hash != entry.raw_tx_digest {
-                return Err(ExecError::JournalTransitionError {
-                    execution_id,
-                    tx_index,
-                    detail: Cow::Borrowed(
-                        "broadcasted tx_hash disagrees with journaled raw_tx_digest",
-                    ),
-                });
-            }
-            match entry.state {
-                TxJournalState::ReservedPendingBroadcast => {
-                    entry.state = TxJournalState::Broadcasted { tx_hash };
-                    entry.updated_at_unix_secs = now_unix_secs;
-                    Ok(())
-                }
-                TxJournalState::Reorged {
-                    tx_hash: existing, ..
-                } if entry.attempt_of(existing).is_some() => {
-                    entry.state = TxJournalState::Broadcasted { tx_hash };
-                    entry.updated_at_unix_secs = now_unix_secs;
-                    Ok(())
-                }
-                TxJournalState::Broadcasted { tx_hash: existing } if existing == tx_hash => Ok(()),
-                _ => Err(ExecError::JournalTransitionError {
-                    execution_id,
-                    tx_index,
-                    detail: Cow::Borrowed("cannot mark_broadcasted from current state"),
-                }),
-            }
+            let _changed = apply_broadcasted_transition(
+                execution_id,
+                tx_index,
+                tx_hash,
+                now_unix_secs,
+                entry,
+            )?;
+            Ok(())
         })
+    }
+
+    /// Atomically transitions all `(tx_index, tx_hash)` entries for `execution_id` from
+    /// `ReservedPendingBroadcast` (or `Reorged`) to `Broadcasted(tx_hash)` inside a SINGLE
+    /// `Durability::Immediate` `redb` write transaction (`1 + N -> 2` total fsyncs per bundle).
+    ///
+    /// Returns an empty `Vec` with zero write transactions when `broadcasted` is empty, and is
+    /// idempotent for entries already in `Broadcasted { tx_hash }` with the identical `tx_hash`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::JournalTransitionError`] or [`ExecError::JournalStorage`] if any entry
+    /// is missing, lacks an owned nonce lease, has a mismatched `tx_hash`, or is in an illegal
+    /// prior state (aborting the entire write transaction atomically).
+    pub fn mark_broadcasted_batch(
+        &self,
+        execution_id: ExecutionId,
+        broadcasted: &[(u32, B256)],
+        now_unix_secs: u64,
+    ) -> Result<Vec<JournalEntry>, ExecError> {
+        if broadcasted.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| ExecError::JournalStorage(format!("begin_write failed: {e}")))?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|e| ExecError::JournalStorage(format!("set_durability failed: {e}")))?;
+
+        let (updated_entries, any_changed) = {
+            let mut journal = write_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
+                ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
+            })?;
+            let leases = write_txn
+                .open_table(NONCE_LEASES_TABLE)
+                .map_err(|e| ExecError::JournalStorage(format!("open nonce_leases failed: {e}")))?;
+            let mut pending_idx = write_txn.open_table(PENDING_JOURNAL_INDEX).map_err(|e| {
+                ExecError::JournalStorage(format!("open pending_journal_index failed: {e}"))
+            })?;
+
+            let mut out = Vec::with_capacity(broadcasted.len());
+            let mut any_mutated = false;
+
+            for &(tx_index, tx_hash) in broadcasted {
+                let journal_key = encode_journal_key(execution_id, tx_index);
+                let mut entry = load_owned_journal_entry_in_txn(
+                    &journal,
+                    &leases,
+                    &journal_key,
+                    execution_id,
+                    tx_index,
+                )?;
+                let changed = apply_broadcasted_transition(
+                    execution_id,
+                    tx_index,
+                    tx_hash,
+                    now_unix_secs,
+                    &mut entry,
+                )?;
+                if changed {
+                    let new_entry_bytes = serde_json::to_vec(&entry).map_err(|e| {
+                        ExecError::JournalStorage(format!("serialize journal entry failed: {e}"))
+                    })?;
+                    journal
+                        .insert(&journal_key, new_entry_bytes.as_slice())
+                        .map_err(|e| {
+                            ExecError::JournalStorage(format!(
+                                "execution_journal insert failed: {e}"
+                            ))
+                        })?;
+                    sync_pending_index_entry(&mut pending_idx, &journal_key, &entry.state)?;
+                    any_mutated = true;
+                }
+                out.push(entry);
+            }
+
+            (out, any_mutated)
+        };
+
+        if any_changed {
+            write_txn.commit().map_err(|e| {
+                ExecError::JournalStorage(format!("mark_broadcasted_batch commit failed: {e}"))
+            })?;
+        } else {
+            write_txn.abort().map_err(|e| {
+                ExecError::JournalStorage(format!("mark_broadcasted_batch abort failed: {e}"))
+            })?;
+        }
+
+        Ok(updated_entries)
     }
 
     /// Transitions a journaled entry to `Confirmed(block_hash, block_number, logs)` and updates
@@ -1317,57 +1400,126 @@ impl ExecutionJournal {
             });
         }
         self.update_entry_atomic(execution_id, tx_index, |entry, lease| {
-            if !matches!(
-                entry.state,
-                TxJournalState::ReservedPendingBroadcast
-                    | TxJournalState::Broadcasted { .. }
-                    | TxJournalState::Reorged { .. }
-            ) {
+            apply_replaced_transition(
+                execution_id,
+                tx_index,
+                replacement_tx_hash,
+                replacement_max_fee_per_gas,
+                replacement_max_priority_fee_per_gas,
+                now_unix_secs,
+                entry,
+                lease,
+            )
+        })
+    }
+
+    /// Applies one or more `Replaced` transitions (enforcing non-self-replacement, `>= 12.5%`
+    /// EIP-1559 fee bump, lease ownership, `LeaseStatus::ReleasedReplaced`, and
+    /// `PENDING_JOURNAL_INDEX` removal) inside a caller-owned `redb::WriteTransaction`.
+    ///
+    /// Allows `guardian` to commit all `N` `mark_replaced` transitions together with
+    /// `GUARDIAN_L2_EXITS_TABLE` deletions inside ONE `Durability::Immediate` commit (`2N -> 1`
+    /// fsyncs, `C2-14`).
+    pub(crate) fn mark_replaced_batch_in_write_txn(
+        write_txn: &redb::WriteTransaction,
+        updates: &[ReplacedEntryUpdate],
+    ) -> Result<Vec<JournalEntry>, ExecError> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut journal = write_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
+            ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
+        })?;
+        let mut leases = write_txn
+            .open_table(NONCE_LEASES_TABLE)
+            .map_err(|e| ExecError::JournalStorage(format!("open nonce_leases failed: {e}")))?;
+        let mut pending_idx = write_txn.open_table(PENDING_JOURNAL_INDEX).map_err(|e| {
+            ExecError::JournalStorage(format!("open pending_journal_index failed: {e}"))
+        })?;
+
+        let mut updated_entries = Vec::with_capacity(updates.len());
+        for upd in updates {
+            if upd.replacement_tx_hash.is_zero() {
                 return Err(ExecError::JournalTransitionError {
-                    execution_id,
-                    tx_index,
-                    detail: Cow::Borrowed("cannot replace Confirmed or already-Replaced tx"),
+                    execution_id: upd.execution_id,
+                    tx_index: upd.tx_index,
+                    detail: Cow::Borrowed("replacement_tx_hash must be non-zero"),
                 });
             }
-            if replacement_tx_hash == entry.raw_tx_digest
-                || entry.executable.as_ref().is_some_and(|rec| {
-                    rec.superseded
-                        .iter()
-                        .any(|prev| prev.tx_hash == replacement_tx_hash)
-                })
-                || entry
-                    .superseded_attempts
-                    .iter()
-                    .any(|prev| prev.tx_hash == replacement_tx_hash)
-            {
+            let journal_key = encode_journal_key(upd.execution_id, upd.tx_index);
+            let mut entry: JournalEntry = {
+                let Some(guard) = journal
+                    .get(&journal_key)
+                    .map_err(|e| ExecError::JournalStorage(format!("journal get failed: {e}")))?
+                else {
+                    return Err(ExecError::JournalTransitionError {
+                        execution_id: upd.execution_id,
+                        tx_index: upd.tx_index,
+                        detail: Cow::Borrowed("journal entry not found"),
+                    });
+                };
+                serde_json::from_slice(guard.value())
+                    .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?
+            };
+
+            let lease_key = encode_nonce_key(entry.chain, entry.sender, entry.nonce);
+            let mut lease: NonceLeaseRecord = {
+                let Some(guard) = leases.get(&lease_key).map_err(|e| {
+                    ExecError::JournalStorage(format!("nonce_leases get failed: {e}"))
+                })?
+                else {
+                    return Err(ExecError::JournalTransitionError {
+                        execution_id: upd.execution_id,
+                        tx_index: upd.tx_index,
+                        detail: Cow::Borrowed("matching nonce lease record missing"),
+                    });
+                };
+                serde_json::from_slice(guard.value())
+                    .map_err(|e| ExecError::JournalStorage(format!("corrupt nonce lease: {e}")))?
+            };
+
+            if lease.execution_id != entry.execution_id || lease.tx_index != entry.tx_index {
                 return Err(ExecError::JournalTransitionError {
-                    execution_id,
-                    tx_index,
+                    execution_id: upd.execution_id,
+                    tx_index: upd.tx_index,
                     detail: Cow::Borrowed(
-                        "replacement_tx_hash cannot self-replace an existing attempt hash",
+                        "nonce lease is owned by a superseding execution entry; refusing to mutate stale lease",
                     ),
                 });
             }
-            check_fee_bump(
-                TxFees {
-                    max_fee_per_gas: entry.max_fee_per_gas,
-                    max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
-                },
-                TxFees {
-                    max_fee_per_gas: replacement_max_fee_per_gas,
-                    max_priority_fee_per_gas: replacement_max_priority_fee_per_gas,
-                },
+
+            apply_replaced_transition(
+                upd.execution_id,
+                upd.tx_index,
+                upd.replacement_tx_hash,
+                upd.replacement_max_fee_per_gas,
+                upd.replacement_max_priority_fee_per_gas,
+                upd.now_unix_secs,
+                &mut entry,
+                &mut lease,
             )?;
-            let original_tx_hash = entry.raw_tx_digest;
-            entry.state = TxJournalState::Replaced {
-                original_tx_hash,
-                replacement_tx_hash,
-                replacement_max_fee_per_gas,
-            };
-            entry.updated_at_unix_secs = now_unix_secs;
-            lease.status = LeaseStatus::ReleasedReplaced;
-            Ok(())
-        })
+
+            let new_entry_bytes = serde_json::to_vec(&entry).map_err(|e| {
+                ExecError::JournalStorage(format!("serialize journal entry failed: {e}"))
+            })?;
+            let new_lease_bytes = serde_json::to_vec(&lease).map_err(|e| {
+                ExecError::JournalStorage(format!("serialize nonce lease failed: {e}"))
+            })?;
+            journal
+                .insert(&journal_key, new_entry_bytes.as_slice())
+                .map_err(|e| {
+                    ExecError::JournalStorage(format!("execution_journal insert failed: {e}"))
+                })?;
+            leases
+                .insert(&lease_key, new_lease_bytes.as_slice())
+                .map_err(|e| {
+                    ExecError::JournalStorage(format!("nonce_leases insert failed: {e}"))
+                })?;
+            sync_pending_index_entry(&mut pending_idx, &journal_key, &entry.state)?;
+            updated_entries.push(entry);
+        }
+
+        Ok(updated_entries)
     }
 
     /// Loads a single journal entry by `(execution_id, tx_index)`.
@@ -1888,6 +2040,108 @@ impl ExecutionJournal {
 enum ReserveDecision {
     InsertNew,
     ResumeExistingPending,
+}
+
+fn apply_broadcasted_transition(
+    execution_id: ExecutionId,
+    tx_index: u32,
+    tx_hash: B256,
+    now_unix_secs: u64,
+    entry: &mut JournalEntry,
+) -> Result<bool, ExecError> {
+    if tx_hash != entry.raw_tx_digest {
+        return Err(ExecError::JournalTransitionError {
+            execution_id,
+            tx_index,
+            detail: Cow::Borrowed("broadcasted tx_hash disagrees with journaled raw_tx_digest"),
+        });
+    }
+    match entry.state {
+        TxJournalState::ReservedPendingBroadcast => {
+            entry.state = TxJournalState::Broadcasted { tx_hash };
+            entry.updated_at_unix_secs = now_unix_secs;
+            Ok(true)
+        }
+        TxJournalState::Reorged {
+            tx_hash: existing, ..
+        } if entry.attempt_of(existing).is_some() => {
+            entry.state = TxJournalState::Broadcasted { tx_hash };
+            entry.updated_at_unix_secs = now_unix_secs;
+            Ok(true)
+        }
+        TxJournalState::Broadcasted { tx_hash: existing } if existing == tx_hash => Ok(false),
+        _ => Err(ExecError::JournalTransitionError {
+            execution_id,
+            tx_index,
+            detail: Cow::Borrowed("cannot mark_broadcasted from current state"),
+        }),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit typed replacement transition fields shared by single and atomic batch updates"
+)]
+fn apply_replaced_transition(
+    execution_id: ExecutionId,
+    tx_index: u32,
+    replacement_tx_hash: B256,
+    replacement_max_fee_per_gas: u128,
+    replacement_max_priority_fee_per_gas: u128,
+    now_unix_secs: u64,
+    entry: &mut JournalEntry,
+    lease: &mut NonceLeaseRecord,
+) -> Result<(), ExecError> {
+    if !matches!(
+        entry.state,
+        TxJournalState::ReservedPendingBroadcast
+            | TxJournalState::Broadcasted { .. }
+            | TxJournalState::Reorged { .. }
+    ) {
+        return Err(ExecError::JournalTransitionError {
+            execution_id,
+            tx_index,
+            detail: Cow::Borrowed("cannot replace Confirmed or already-Replaced tx"),
+        });
+    }
+    if replacement_tx_hash == entry.raw_tx_digest
+        || entry.executable.as_ref().is_some_and(|rec| {
+            rec.superseded
+                .iter()
+                .any(|prev| prev.tx_hash == replacement_tx_hash)
+        })
+        || entry
+            .superseded_attempts
+            .iter()
+            .any(|prev| prev.tx_hash == replacement_tx_hash)
+    {
+        return Err(ExecError::JournalTransitionError {
+            execution_id,
+            tx_index,
+            detail: Cow::Borrowed(
+                "replacement_tx_hash cannot self-replace an existing attempt hash",
+            ),
+        });
+    }
+    check_fee_bump(
+        TxFees {
+            max_fee_per_gas: entry.max_fee_per_gas,
+            max_priority_fee_per_gas: entry.max_priority_fee_per_gas,
+        },
+        TxFees {
+            max_fee_per_gas: replacement_max_fee_per_gas,
+            max_priority_fee_per_gas: replacement_max_priority_fee_per_gas,
+        },
+    )?;
+    let original_tx_hash = entry.raw_tx_digest;
+    entry.state = TxJournalState::Replaced {
+        original_tx_hash,
+        replacement_tx_hash,
+        replacement_max_fee_per_gas,
+    };
+    entry.updated_at_unix_secs = now_unix_secs;
+    lease.status = LeaseStatus::ReleasedReplaced;
+    Ok(())
 }
 
 fn validate_reserve_tx_request(req: &ReserveTxRequest) -> Result<(), ExecError> {
