@@ -70,15 +70,18 @@ const SAGA_BY_BOUNDARY_TABLE: TableDefinition<'_, (u32, [u8; 32]), u8> =
 const ACTIVE_SAGAS_INDEX: TableDefinition<'_, &[u8; 32], ()> =
     TableDefinition::new("active_sagas_index");
 
-/// Metadata table tracking secondary index schema version, indexed saga count, and a 128-bit
-/// XOR-homomorphic Keccak-256 fingerprint over all `bridge_sagas` `(saga_id, raw_bytes)` rows so
-/// legacy or rolled-back pre-index writes (including same-cardinality state transitions) are
-/// detected on `open()` without deserializing JSON (`#36`, `C1-07`).
+/// Metadata table tracking secondary index schema version, indexed primary table counts
+/// (`bridge_sagas`, `receipt_res`, `submission_claims`), and a 128-bit XOR-homomorphic Keccak-256
+/// fingerprint over all `bridge_sagas` `(saga_id, raw_bytes)` rows. Warm `open()` validates all
+/// counts and schema markers strictly in `O(1)` without scanning `bridge_sagas`; full 128-bit
+/// fingerprint integrity is audited by [`CrossChainSagaStore::verify_store_invariants`] (`#36`).
 const SAGA_META_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("saga_meta");
 
 const CURRENT_INDEX_SCHEMA_VERSION: u64 = 1;
 const META_INDEX_VERSION_KEY: &str = "secondary_index_version";
 const META_INDEXED_SAGA_COUNT_KEY: &str = "indexed_saga_count";
+const META_INDEXED_RECEIPT_COUNT_KEY: &str = "indexed_receipt_count";
+const META_INDEXED_CLAIM_COUNT_KEY: &str = "indexed_claim_count";
 const META_INDEX_FP_LO_KEY: &str = "indexed_sagas_fp_lo";
 const META_INDEX_FP_HI_KEY: &str = "indexed_sagas_fp_hi";
 const SAGA_STATE_TAG_POST_ASYNC_APPROVED: u8 = 9;
@@ -1817,6 +1820,7 @@ impl CrossChainSagaStore {
             }
             ensure_no_unexpired_submission_claim(
                 &mut claims,
+                &mut indexes.meta,
                 req.saga_id,
                 saga.state,
                 "approve_post_async",
@@ -2142,6 +2146,17 @@ impl CrossChainSagaStore {
                     })?;
                 out.push(claim);
             }
+            let claims_len = claims
+                .len()
+                .map_err(|e| BridgeError::Storage(format!("submission_claims len failed: {e}")))?;
+            let mut meta = write_txn
+                .open_table(SAGA_META_TABLE)
+                .map_err(|e| BridgeError::Storage(format!("open saga_meta failed: {e}")))?;
+            let _ = meta
+                .insert(META_INDEXED_CLAIM_COUNT_KEY, claims_len)
+                .map_err(|e| {
+                    BridgeError::Storage(format!("saga_meta claim_count insert failed: {e}"))
+                })?;
             out
         };
         self.commit_write(write_txn)?;
@@ -2888,6 +2903,17 @@ impl CrossChainSagaStore {
                 let _ = claims.remove(&saga_id.0).map_err(|e| {
                     BridgeError::Storage(format!("submission_claims remove failed: {e}"))
                 })?;
+                let claims_len = claims.len().map_err(|e| {
+                    BridgeError::Storage(format!("submission_claims len failed: {e}"))
+                })?;
+                let mut meta = write_txn
+                    .open_table(SAGA_META_TABLE)
+                    .map_err(|e| BridgeError::Storage(format!("open saga_meta failed: {e}")))?;
+                let _ = meta
+                    .insert(META_INDEXED_CLAIM_COUNT_KEY, claims_len)
+                    .map_err(|e| {
+                        BridgeError::Storage(format!("saga_meta claim_count insert failed: {e}"))
+                    })?;
             }
         }
         self.commit_write(write_txn)
@@ -2968,6 +2994,7 @@ impl CrossChainSagaStore {
             }
             ensure_no_unexpired_submission_claim(
                 &mut claims,
+                &mut indexes.meta,
                 saga_id,
                 rec.state,
                 "enter_recoverable_custody_hold",
@@ -3112,6 +3139,15 @@ impl CrossChainSagaStore {
             let _ = claims.remove(&saga_id.0).map_err(|e| {
                 BridgeError::Storage(format!("submission_claims remove failed: {e}"))
             })?;
+            let claims_len = claims
+                .len()
+                .map_err(|e| BridgeError::Storage(format!("submission_claims len failed: {e}")))?;
+            let _ = indexes
+                .meta
+                .insert(META_INDEXED_CLAIM_COUNT_KEY, claims_len)
+                .map_err(|e| {
+                    BridgeError::Storage(format!("saga_meta claim_count insert failed: {e}"))
+                })?;
             saga
         };
 
@@ -3215,6 +3251,15 @@ impl CrossChainSagaStore {
             let _ = claims.remove(&saga_id.0).map_err(|e| {
                 BridgeError::Storage(format!("submission_claims remove failed: {e}"))
             })?;
+            let claims_len = claims
+                .len()
+                .map_err(|e| BridgeError::Storage(format!("submission_claims len failed: {e}")))?;
+            let _ = indexes
+                .meta
+                .insert(META_INDEXED_CLAIM_COUNT_KEY, claims_len)
+                .map_err(|e| {
+                    BridgeError::Storage(format!("saga_meta claim_count insert failed: {e}"))
+                })?;
             saga
         };
         self.commit_write(write_txn)?;
@@ -3419,6 +3464,7 @@ impl CrossChainSagaStore {
             receipts.insert(rec.receipt_key, rec);
         }
 
+        let mut claims_count = 0u64;
         for row in claims_tbl
             .iter()
             .map_err(|e| BridgeError::Storage(format!("submission_claims iter failed: {e}")))?
@@ -3428,6 +3474,7 @@ impl CrossChainSagaStore {
             let claim: ActiveSubmissionClaimRecord = serde_json::from_slice(v.value())
                 .map_err(|e| BridgeError::Storage(format!("corrupt submission_claims: {e}")))?;
             audit_submission_claim_row(&claim, &sagas)?;
+            claims_count = claims_count.saturating_add(1);
         }
 
         let mut claimed_receipt_owners: BTreeMap<B256, B256> = BTreeMap::new();
@@ -3436,6 +3483,21 @@ impl CrossChainSagaStore {
         }
 
         audit_secondary_indexes(&sagas, &by_boundary_tbl, &active_tbl)?;
+        let stored_receipt_count = meta_tbl
+            .get(META_INDEXED_RECEIPT_COUNT_KEY)
+            .map_err(|e| BridgeError::Storage(format!("saga_meta receipt_count read failed: {e}")))?
+            .map(|v| v.value());
+        let stored_claim_count = meta_tbl
+            .get(META_INDEXED_CLAIM_COUNT_KEY)
+            .map_err(|e| BridgeError::Storage(format!("saga_meta claim_count read failed: {e}")))?
+            .map(|v| v.value());
+        if stored_receipt_count != u64::try_from(receipts.len()).ok()
+            || stored_claim_count != Some(claims_count)
+        {
+            return Err(BridgeError::Storage(
+                "saga_meta indexed receipt/claim counts disagree with primary tables".to_owned(),
+            ));
+        }
         let stored_fp_lo = meta_tbl
             .get(META_INDEX_FP_LO_KEY)
             .map_err(|e| BridgeError::Storage(format!("saga_meta fp_lo read failed: {e}")))?
@@ -3646,13 +3708,18 @@ fn check_needs_index_init_or_backfill(
     let Some(sagas) = open_optional_read_table(read_txn, BRIDGE_SAGAS_TABLE)? else {
         return Ok(true);
     };
-    if open_optional_read_table(read_txn, RECEIPT_RES_TABLE)?.is_none()
-        || open_optional_read_table(read_txn, SUBMISSION_CLAIMS_TABLE)?.is_none()
-        || open_optional_read_table(read_txn, SAGA_BY_BOUNDARY_TABLE)?.is_none()
-        || open_optional_read_table(read_txn, ACTIVE_SAGAS_INDEX)?.is_none()
-    {
+    let Some(receipt_res) = open_optional_read_table(read_txn, RECEIPT_RES_TABLE)? else {
         return Ok(true);
-    }
+    };
+    let Some(claims) = open_optional_read_table(read_txn, SUBMISSION_CLAIMS_TABLE)? else {
+        return Ok(true);
+    };
+    let Some(by_boundary) = open_optional_read_table(read_txn, SAGA_BY_BOUNDARY_TABLE)? else {
+        return Ok(true);
+    };
+    let Some(active_index) = open_optional_read_table(read_txn, ACTIVE_SAGAS_INDEX)? else {
+        return Ok(true);
+    };
     let Some(meta) = open_optional_read_table(read_txn, SAGA_META_TABLE)? else {
         return Ok(true);
     };
@@ -3673,37 +3740,44 @@ fn check_needs_index_init_or_backfill(
     if !count_ok {
         return Ok(true);
     }
-    let Some(stored_fp_lo) = meta
+    let receipt_len = receipt_res
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("receipt_res len failed: {e}")))?;
+    let receipt_count_ok = meta
+        .get(META_INDEXED_RECEIPT_COUNT_KEY)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta receipt_count read failed: {e}")))?
+        .is_some_and(|v| v.value() == receipt_len);
+    if !receipt_count_ok {
+        return Ok(true);
+    }
+    let claims_len = claims
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("submission_claims len failed: {e}")))?;
+    let claim_count_ok = meta
+        .get(META_INDEXED_CLAIM_COUNT_KEY)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta claim_count read failed: {e}")))?
+        .is_some_and(|v| v.value() == claims_len);
+    if !claim_count_ok {
+        return Ok(true);
+    }
+    let has_fp = meta
         .get(META_INDEX_FP_LO_KEY)
         .map_err(|e| BridgeError::Storage(format!("saga_meta fp_lo read failed: {e}")))?
-        .map(|v| v.value())
-    else {
+        .is_some()
+        && meta
+            .get(META_INDEX_FP_HI_KEY)
+            .map_err(|e| BridgeError::Storage(format!("saga_meta fp_hi read failed: {e}")))?
+            .is_some();
+    if !has_fp {
         return Ok(true);
-    };
-    let Some(stored_fp_hi) = meta
-        .get(META_INDEX_FP_HI_KEY)
-        .map_err(|e| BridgeError::Storage(format!("saga_meta fp_hi read failed: {e}")))?
-        .map(|v| v.value())
-    else {
-        return Ok(true);
-    };
-
-    // Verify 128-bit content fingerprint over raw `(saga_id, bytes)` rows without JSON parsing
-    // so pre-index writers that mutate saga states without changing row count are always detected.
-    let mut fp_lo = 0u64;
-    let mut fp_hi = 0u64;
-    for row in sagas
-        .iter()
-        .map_err(|e| BridgeError::Storage(format!("bridge_sagas fingerprint iter failed: {e}")))?
-    {
-        let (k, v) = row.map_err(|e| {
-            BridgeError::Storage(format!("bridge_sagas fingerprint row failed: {e}"))
-        })?;
-        let (row_lo, row_hi) = saga_row_fingerprint(k.value(), v.value());
-        fp_lo ^= row_lo;
-        fp_hi ^= row_hi;
     }
-    Ok(fp_lo != stored_fp_lo || fp_hi != stored_fp_hi)
+    let active_len = active_index
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("active_sagas_index len failed: {e}")))?;
+    let by_boundary_len = by_boundary
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("saga_by_boundary len failed: {e}")))?;
+    Ok(active_len != by_boundary_len)
 }
 
 fn init_and_backfill_tables(write_txn: &redb::WriteTransaction) -> Result<(), BridgeError> {
@@ -3717,10 +3791,10 @@ fn init_and_backfill_tables(write_txn: &redb::WriteTransaction) -> Result<(), Br
     let sagas = write_txn
         .open_table(BRIDGE_SAGAS_TABLE)
         .map_err(|e| BridgeError::Storage(format!("open bridge_sagas failed: {e}")))?;
-    let _ = write_txn
+    let receipt_res = write_txn
         .open_table(RECEIPT_RES_TABLE)
         .map_err(|e| BridgeError::Storage(format!("open receipt_res failed: {e}")))?;
-    let _ = write_txn
+    let claims = write_txn
         .open_table(SUBMISSION_CLAIMS_TABLE)
         .map_err(|e| BridgeError::Storage(format!("open submission_claims failed: {e}")))?;
     let mut by_boundary = write_txn
@@ -3753,12 +3827,24 @@ fn init_and_backfill_tables(write_txn: &redb::WriteTransaction) -> Result<(), Br
             .checked_add(1)
             .ok_or_else(|| BridgeError::Storage("indexed_count overflow".to_owned()))?;
     }
+    let receipt_count = receipt_res
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("receipt_res len failed: {e}")))?;
+    let claim_count = claims
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("submission_claims len failed: {e}")))?;
     let _ = meta
         .insert(META_INDEX_VERSION_KEY, CURRENT_INDEX_SCHEMA_VERSION)
         .map_err(|e| BridgeError::Storage(format!("saga_meta version insert failed: {e}")))?;
     let _ = meta
         .insert(META_INDEXED_SAGA_COUNT_KEY, indexed_count)
         .map_err(|e| BridgeError::Storage(format!("saga_meta count insert failed: {e}")))?;
+    let _ = meta
+        .insert(META_INDEXED_RECEIPT_COUNT_KEY, receipt_count)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta receipt_count insert failed: {e}")))?;
+    let _ = meta
+        .insert(META_INDEXED_CLAIM_COUNT_KEY, claim_count)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta claim_count insert failed: {e}")))?;
     let _ = meta
         .insert(META_INDEX_FP_LO_KEY, fp_lo)
         .map_err(|e| BridgeError::Storage(format!("saga_meta fp_lo insert failed: {e}")))?;
@@ -4545,6 +4631,7 @@ where
 
 fn ensure_no_unexpired_submission_claim(
     claims: &mut redb::Table<'_, &[u8; 32], &[u8]>,
+    meta: &mut redb::Table<'_, &str, u64>,
     saga_id: B256,
     current_state: SagaState,
     attempted: &'static str,
@@ -4574,6 +4661,14 @@ fn ensure_no_unexpired_submission_claim(
         let _ = claims
             .remove(&saga_id.0)
             .map_err(|e| BridgeError::Storage(format!("submission_claims remove failed: {e}")))?;
+        let claims_len = claims
+            .len()
+            .map_err(|e| BridgeError::Storage(format!("submission_claims len failed: {e}")))?;
+        let _ = meta
+            .insert(META_INDEXED_CLAIM_COUNT_KEY, claims_len)
+            .map_err(|e| {
+                BridgeError::Storage(format!("saga_meta claim_count insert failed: {e}"))
+            })?;
     }
     Ok(())
 }
@@ -5394,6 +5489,13 @@ fn claim_vacant_receipt_cas(
     receipt_res
         .insert(&arrival.receipt_key().0, res_bytes.as_slice())
         .map_err(|e| BridgeError::Storage(format!("receipt_res insert failed: {e}")))?;
+    let receipt_count = receipt_res
+        .len()
+        .map_err(|e| BridgeError::Storage(format!("receipt_res len failed: {e}")))?;
+    let _ = indexes
+        .meta
+        .insert(META_INDEXED_RECEIPT_COUNT_KEY, receipt_count)
+        .map_err(|e| BridgeError::Storage(format!("saga_meta receipt_count insert failed: {e}")))?;
 
     let prev = (saga.boundary_id, saga.state);
     saga.state = SagaState::CreditReserved;

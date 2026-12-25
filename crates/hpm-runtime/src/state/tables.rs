@@ -17,9 +17,20 @@ use redb::{TableDefinition, WriteTransaction};
 
 use super::StateError;
 use super::codec::{
-    ACTIVE_RUN_KEY_LEN, EARMARK_KEY_LEN, HOLDER_EARMARK_KEY_LEN, HOLDER_ID_KEY_LEN, ID_KEY_LEN,
-    LANDED_PENDING_KEY_LEN, RESERVED_EARMARK_KEY_LEN,
+    ACTIVE_RUN_KEY_LEN, CHAIN_PREFIX_LEN, EARMARK_KEY_LEN, HOLDER_EARMARK_KEY_LEN,
+    HOLDER_ID_KEY_LEN, ID_KEY_LEN, LANDED_PENDING_KEY_LEN, RESERVED_EARMARK_KEY_LEN,
 };
+
+/// Length of a landed-pending by-block index key: `chain_id[8] ‖ block[8] ‖ block_hash[32] ‖ exec_id[32]`.
+pub(super) const LANDED_PENDING_BLOCK_KEY_LEN: usize =
+    CHAIN_PREFIX_LEN + size_of::<u64>() + 32 + ID_KEY_LEN;
+
+/// Length of an earmark block/spend-tx index key: `chain_id[8] ‖ hash[32] ‖ earmark_key[48]`.
+pub(super) const EARMARK_BLOCK_KEY_LEN: usize = CHAIN_PREFIX_LEN + 32 + EARMARK_KEY_LEN;
+
+/// Length of an active-earmark by-block index key: `chain_id[8] ‖ block[8] ‖ block_hash[32] ‖ earmark_key[48]`.
+pub(super) const ACTIVE_EARMARK_BLOCK_KEY_LEN: usize =
+    CHAIN_PREFIX_LEN + size_of::<u64>() + 32 + EARMARK_KEY_LEN;
 
 /// `meta`: the store's schema version and the workspaces that wrote bindings.
 pub(super) const META: TableDefinition<'_, &str, &[u8]> = TableDefinition::new(Table::Meta.name());
@@ -75,6 +86,32 @@ pub(super) const IDX_ACTIVE_EARMARKS: TableDefinition<'_, &[u8; HOLDER_EARMARK_K
 pub(super) const IDX_RESERVED_EARMARKS: TableDefinition<'_, &[u8; RESERVED_EARMARK_KEY_LEN], ()> =
     TableDefinition::new("idx_reserved_earmarks");
 
+/// Secondary index: non-final (`Finality::Settled`) bindings by `(chain, block_hash, binding_key)` -> `block`.
+pub(super) const IDX_UNSETTLED_BINDINGS: TableDefinition<'_, &[u8], u64> =
+    TableDefinition::new("idx_unsettled_bindings");
+
+/// Secondary index: landed pending records ordered by `(chain, block, block_hash, exec_id) -> ()`.
+pub(super) const IDX_LANDED_PENDING_BY_BLOCK: TableDefinition<
+    '_,
+    &[u8; LANDED_PENDING_BLOCK_KEY_LEN],
+    (),
+> = TableDefinition::new("idx_landed_pending_by_block");
+
+/// Secondary index: earmarks created in `(chain, block_hash, earmark_key) -> ()`.
+pub(super) const IDX_EARMARKS_BY_BLOCK: TableDefinition<'_, &[u8; EARMARK_BLOCK_KEY_LEN], ()> =
+    TableDefinition::new("idx_earmarks_by_block");
+
+/// Secondary index: earmarks spent by `(chain, spend_tx_hash, earmark_key) -> ()`.
+pub(super) const IDX_EARMARKS_BY_SPEND_TX: TableDefinition<'_, &[u8; EARMARK_BLOCK_KEY_LEN], ()> =
+    TableDefinition::new("idx_earmarks_by_spend_tx");
+
+/// Secondary index: non-exhausted earmarks ordered by `(chain, block, block_hash, earmark_key) -> ()`.
+pub(super) const IDX_ACTIVE_EARMARK_BLOCKS: TableDefinition<
+    '_,
+    &[u8; ACTIVE_EARMARK_BLOCK_KEY_LEN],
+    (),
+> = TableDefinition::new("idx_active_earmark_blocks");
+
 /// Opens every primary and secondary-index table once, so a new store holds them all from its
 /// first transaction.
 pub(super) fn create_all(txn: &WriteTransaction) -> Result<(), StateError> {
@@ -91,6 +128,11 @@ pub(super) fn create_all(txn: &WriteTransaction) -> Result<(), StateError> {
     txn.open_table(IDX_HOLDER_EARMARKS)?;
     txn.open_table(IDX_ACTIVE_EARMARKS)?;
     txn.open_table(IDX_RESERVED_EARMARKS)?;
+    txn.open_table(IDX_UNSETTLED_BINDINGS)?;
+    txn.open_table(IDX_LANDED_PENDING_BY_BLOCK)?;
+    txn.open_table(IDX_EARMARKS_BY_BLOCK)?;
+    txn.open_table(IDX_EARMARKS_BY_SPEND_TX)?;
+    txn.open_table(IDX_ACTIVE_EARMARK_BLOCKS)?;
     Ok(())
 }
 
@@ -121,7 +163,7 @@ impl Table {
     ];
 
     /// Names of the derived secondary-index tables maintained atomically alongside [`Self::ALL`].
-    pub const INDEX_NAMES: [&'static str; 8] = [
+    pub const INDEX_NAMES: [&'static str; 13] = [
         "idx_active_runs",
         "idx_holder_runs",
         "idx_holder_pending",
@@ -130,6 +172,11 @@ impl Table {
         "idx_holder_earmarks",
         "idx_active_earmarks",
         "idx_reserved_earmarks",
+        "idx_unsettled_bindings",
+        "idx_landed_pending_by_block",
+        "idx_earmarks_by_block",
+        "idx_earmarks_by_spend_tx",
+        "idx_active_earmark_blocks",
     ];
 
     /// The table's name in the redb file.
