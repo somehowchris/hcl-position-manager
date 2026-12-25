@@ -656,10 +656,10 @@ mod tests {
             "eth_sendBundle",
             "eth_newFilter",
             "eth_uninstallFilter",
-            "evm_mine",
-            "evm_increaseTime",
+            "debug_traceTransaction",
+            "personal_sign",
             "",
-            "custom_unknownMethod",
+            "custom_mutatingMethod",
         ] {
             assert!(
                 !is_idempotent_read_method(forbidden),
