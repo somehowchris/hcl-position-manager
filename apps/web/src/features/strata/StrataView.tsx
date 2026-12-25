@@ -50,6 +50,7 @@ import "./strata.css";
 /** Render small tables directly (SSR/SEO/CUJ parity); virtualize larger claim graphs. */
 const VIRTUALIZE_THRESHOLD = 80;
 const COMPACT_STRATA_QUERY = "(width < 48rem)";
+const COARSE_POINTER_QUERY = "(pointer: coarse)";
 
 function subscribeCompactStrata(listener: () => void) {
   const media = window.matchMedia(COMPACT_STRATA_QUERY);
@@ -62,6 +63,20 @@ function compactStrataSnapshot() {
 }
 
 function serverCompactStrataSnapshot() {
+  return false;
+}
+
+function subscribeCoarsePointer(listener: () => void) {
+  const media = window.matchMedia(COARSE_POINTER_QUERY);
+  media.addEventListener("change", listener);
+  return () => media.removeEventListener("change", listener);
+}
+
+function coarsePointerSnapshot() {
+  return window.matchMedia(COARSE_POINTER_QUERY).matches;
+}
+
+function serverCoarsePointerSnapshot() {
   return false;
 }
 
@@ -223,6 +238,11 @@ export function StrataView({ initialResult }: StrataViewProps) {
     compactStrataSnapshot,
     serverCompactStrataSnapshot,
   );
+  const isCoarse = useSyncExternalStore(
+    subscribeCoarsePointer,
+    coarsePointerSnapshot,
+    serverCoarsePointerSnapshot,
+  );
 
   const refresh = useCallback(async () => {
     const fresh = await fetchPortfolioPositions();
@@ -297,7 +317,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
     count: shouldVirtualize ? visibleRows.length : 0,
     getScrollElement: () => scrollParentRef.current,
     getItemKey: (index) => visibleRows[index]?.node.positionId ?? index,
-    estimateSize: () => (isCompact ? 112 : 40),
+    estimateSize: () => (isCompact ? 112 : isCoarse ? 48 : 40),
     rangeExtractor: (range) => {
       const indexes = defaultRangeExtractor(range);
       if (selectedRowIndex < 0 || indexes.includes(selectedRowIndex)) return indexes;
@@ -309,8 +329,14 @@ export function StrataView({ initialResult }: StrataViewProps) {
   });
 
   useEffect(() => {
-    if (shouldVirtualize) rowVirtualizer.measure();
-  }, [isCompact, shouldVirtualize, rowVirtualizer]);
+    if (!shouldVirtualize) return;
+    rowVirtualizer.measure();
+    const scrollEl = scrollParentRef.current;
+    if (!scrollEl) return;
+    for (const rowEl of scrollEl.querySelectorAll<HTMLElement>('tbody tr[role="row"][data-index]')) {
+      rowVirtualizer.measureElement(rowEl);
+    }
+  }, [isCompact, isCoarse, shouldVirtualize, rowVirtualizer]);
 
   // Keep refs to mutable lookup tables so row callbacks stay referentially stable for React.memo.
   const stateRef = useRef({
@@ -777,7 +803,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
           </tr>,
         );
       }
-      nodes.push(renderDataRow(row, vItem.index, isCompact));
+      nodes.push(renderDataRow(row, vItem.index, true));
       prevEnd = vItem.end;
     }
 
