@@ -170,71 +170,160 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
   });
   const chainIndexMap = new Map<string, number>(chains.map((c, idx) => [c, idx]));
 
-  // 2. Canonical sorted wave numbers
-  const waveNumbers = Array.from(new Set(graph.nodes.map((n) => n.wave))).sort((a, b) => a - b);
-
-  // 3. Assign sub-columns inside each (wave) respecting intra-wave directed edges (Kahn / longest-path rank)
-  const nodeById = new Map<string, LiveGraphNodeDto>(graph.nodes.map((n) => [n.id, n]));
-  const subColByNode = new Map<string, number>();
-
-  for (const wave of waveNumbers) {
-    const waveNodes = graph.nodes.filter((n) => n.wave === wave);
-    const waveIdSet = new Set(waveNodes.map((n) => n.id));
-    const rank = new Map<string, number>();
-    for (const n of waveNodes) {
-      rank.set(n.id, 0);
+  // 2. Canonical sorted wave numbers + single-pass wave indexing
+  const nodesByWave = new Map<number, LiveGraphNodeDto[]>();
+  const nodeWaveById = new Map<string, number>();
+  for (let i = 0; i < graph.nodes.length; i++) {
+    const n = graph.nodes[i]!;
+    nodeWaveById.set(n.id, n.wave);
+    let list = nodesByWave.get(n.wave);
+    if (!list) {
+      list = [];
+      nodesByWave.set(n.wave, list);
     }
+    list.push(n);
+  }
+  const waveNumbers = Array.from(nodesByWave.keys()).sort((a, b) => a - b);
 
-    // Relax longest-path ranks up to |V| times (cycle-safe)
-    for (let iter = 0; iter < waveNodes.length; iter++) {
-      let changed = false;
-      for (const e of graph.edges) {
-        if (!waveIdSet.has(e.from) || !waveIdSet.has(e.to)) continue;
-        const fromRank = rank.get(e.from) ?? 0;
-        const toRank = rank.get(e.to) ?? 0;
-        if (toRank < fromRank + 1) {
-          rank.set(e.to, fromRank + 1);
-          changed = true;
-        }
+  // Partition intra-wave edges once in O(E)
+  const intraEdgesByWave = new Map<number, LiveGraphEdgeDto[]>();
+  for (let i = 0; i < graph.edges.length; i++) {
+    const e = graph.edges[i]!;
+    const wf = nodeWaveById.get(e.from);
+    if (wf !== undefined && wf === nodeWaveById.get(e.to)) {
+      let list = intraEdgesByWave.get(wf);
+      if (!list) {
+        list = [];
+        intraEdgesByWave.set(wf, list);
       }
-      if (!changed) break;
-    }
-
-    for (const n of waveNodes) {
-      subColByNode.set(n.id, rank.get(n.id) ?? 0);
+      list.push(e);
     }
   }
 
-  // 4. Compute wave column widths & horizontal X origins
+  // 3. Assign sub-columns inside each wave respecting intra-wave directed edges:
+  //    O(V+E) Kahn topological longest-path DP with exact deterministic Bellman-Ford fallback on cycles.
+  const subColByNode = new Map<string, number>();
   const waveSubColCount = new Map<number, number>();
-  for (const wave of waveNumbers) {
-    const maxRank = graph.nodes
-      .filter((n) => n.wave === wave)
-      .reduce((acc, n) => Math.max(acc, subColByNode.get(n.id) ?? 0), 0);
+
+  for (let wIdx = 0; wIdx < waveNumbers.length; wIdx++) {
+    const wave = waveNumbers[wIdx]!;
+    const waveNodes = nodesByWave.get(wave) ?? [];
+    const nCount = waveNodes.length;
+    const waveEdges = intraEdgesByWave.get(wave);
+
+    if (!waveEdges || waveEdges.length === 0) {
+      for (let i = 0; i < nCount; i++) {
+        subColByNode.set(waveNodes[i]!.id, 0);
+      }
+      waveSubColCount.set(wave, 1);
+      continue;
+    }
+
+    const localIdx = new Map<string, number>();
+    const outAdj: number[][] = [];
+    for (let i = 0; i < nCount; i++) {
+      localIdx.set(waveNodes[i]!.id, i);
+      outAdj.push([]);
+    }
+
+    const eCount = waveEdges.length;
+    const edgeFrom = new Int32Array(eCount);
+    const edgeTo = new Int32Array(eCount);
+    const inDegree = new Int32Array(nCount);
+    let validEdges = 0;
+
+    for (let i = 0; i < eCount; i++) {
+      const e = waveEdges[i]!;
+      const u = localIdx.get(e.from);
+      const v = localIdx.get(e.to);
+      if (u === undefined || v === undefined) continue;
+      edgeFrom[validEdges] = u;
+      edgeTo[validEdges] = v;
+      validEdges++;
+      outAdj[u]!.push(v);
+      inDegree[v] = inDegree[v]! + 1;
+    }
+
+    const ranks = new Int32Array(nCount);
+    const queue: number[] = [];
+    for (let i = 0; i < nCount; i++) {
+      if (inDegree[i] === 0) queue.push(i);
+    }
+
+    let head = 0;
+    while (head < queue.length) {
+      const u = queue[head++]!;
+      const nextRank = ranks[u]! + 1;
+      const neighbors = outAdj[u]!;
+      for (let j = 0; j < neighbors.length; j++) {
+        const v = neighbors[j]!;
+        if (ranks[v]! < nextRank) ranks[v] = nextRank;
+        const nextDeg = inDegree[v]! - 1;
+        inDegree[v] = nextDeg;
+        if (nextDeg === 0) queue.push(v);
+      }
+    }
+
+    // Cycle fallback: preserve exact deterministic Bellman-Ford longest-path ranks on cyclic graphs
+    if (head < nCount) {
+      ranks.fill(0);
+      for (let iter = 0; iter < nCount; iter++) {
+        let changed = false;
+        for (let i = 0; i < validEdges; i++) {
+          const u = edgeFrom[i]!;
+          const v = edgeTo[i]!;
+          const candidate = ranks[u]! + 1;
+          if (ranks[v]! < candidate) {
+            ranks[v] = candidate;
+            changed = true;
+          }
+        }
+        if (!changed) break;
+      }
+    }
+
+    let maxRank = 0;
+    for (let i = 0; i < nCount; i++) {
+      const r = ranks[i]!;
+      subColByNode.set(waveNodes[i]!.id, r);
+      if (r > maxRank) maxRank = r;
+    }
     waveSubColCount.set(wave, maxRank + 1);
   }
 
+  // 4. Compute wave column widths & horizontal X origins
   const positionedWaves: PositionedWave[] = [];
   const waveXMap = new Map<number, number>();
+  const waveByNumber = new Map<number, PositionedWave>();
   const effectiveWaveGap = graph.boundaries.length > 0 ? WAVE_GAP_WITH_BOUNDARY : WAVE_GAP;
   let cursorX = LANE_HEADER_WIDTH + 20;
 
   for (const wave of waveNumbers) {
     const cols = waveSubColCount.get(wave) ?? 1;
     const width = cols * NODE_WIDTH + Math.max(0, cols - 1) * COL_GAP + 32;
-    positionedWaves.push({ wave, x: cursorX, width });
+    const pw: PositionedWave = { wave, x: cursorX, width };
+    positionedWaves.push(pw);
     waveXMap.set(wave, cursorX);
+    waveByNumber.set(wave, pw);
     cursorX += width + effectiveWaveGap;
   }
 
   // 5. Compute lane heights based on max vertical stack in any (chain, wave, subCol) cell
   const cellNodes = new Map<string, LiveGraphNodeDto[]>();
+  const maxRowsByChain = new Map<string, number>();
   for (const n of graph.nodes) {
     const subCol = subColByNode.get(n.id) ?? 0;
     const key = `${n.chain}|${n.wave}|${subCol}`;
-    const bucket = cellNodes.get(key) ?? [];
+    let bucket = cellNodes.get(key);
+    if (!bucket) {
+      bucket = [];
+      cellNodes.set(key, bucket);
+    }
     bucket.push(n);
-    cellNodes.set(key, bucket);
+    const prevMax = maxRowsByChain.get(n.chain) ?? 1;
+    if (bucket.length > prevMax) {
+      maxRowsByChain.set(n.chain, bucket.length);
+    }
   }
 
   // Sort nodes deterministically within each cell
@@ -252,12 +341,7 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
 
   for (let laneIdx = 0; laneIdx < chains.length; laneIdx++) {
     const chain = chains[laneIdx] ?? "unknown";
-    let maxRows = 1;
-    for (const [key, bucket] of cellNodes.entries()) {
-      if (key.startsWith(`${chain}|`)) {
-        maxRows = Math.max(maxRows, bucket.length);
-      }
-    }
+    const maxRows = maxRowsByChain.get(chain) ?? 1;
     const laneHeight =
       LANE_PAD_TOP + maxRows * NODE_HEIGHT + Math.max(0, maxRows - 1) * ROW_GAP + LANE_PAD_BOTTOM;
     positionedLanes.push({
@@ -316,40 +400,52 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
     return a.y - b.y;
   });
 
-  // 7. Compute atomic bundle corner-tick brackets
+  // 7. Compute atomic bundle corner-tick brackets + per-node max bundle bottom index
   const positionedBundles: PositionedBundle[] = [];
+  const maxBundleBottomByNodeId = new Map<string, number>();
   for (const bundle of graph.bundles) {
-    const members = bundle.node_ids
-      .map((id) => positionedNodeById.get(id))
-      .filter((pn): pn is PositionedNode => pn !== undefined);
-    if (members.length === 0) continue;
-
     let minX = Number.POSITIVE_INFINITY;
     let minY = Number.POSITIVE_INFINITY;
     let maxX = Number.NEGATIVE_INFINITY;
     let maxY = Number.NEGATIVE_INFINITY;
+    let memberCount = 0;
 
-    for (const m of members) {
-      minX = Math.min(minX, m.x);
-      minY = Math.min(minY, m.y);
-      maxX = Math.max(maxX, m.x + m.width);
-      maxY = Math.max(maxY, m.y + m.height);
+    for (let i = 0; i < bundle.node_ids.length; i++) {
+      const m = positionedNodeById.get(bundle.node_ids[i]!);
+      if (!m) continue;
+      memberCount++;
+      if (m.x < minX) minX = m.x;
+      if (m.y < minY) minY = m.y;
+      const rx = m.x + m.width;
+      const by = m.y + m.height;
+      if (rx > maxX) maxX = rx;
+      if (by > maxY) maxY = by;
     }
+    if (memberCount === 0) continue;
 
-    positionedBundles.push({
+    const pb: PositionedBundle = {
       bundle,
       x: minX - 10,
       y: minY - 20,
       width: maxX - minX + 20,
       height: maxY - minY + 30,
-    });
+    };
+    positionedBundles.push(pb);
+    const bundleBottom = pb.y + pb.height;
+    for (let i = 0; i < bundle.node_ids.length; i++) {
+      const id = bundle.node_ids[i]!;
+      const prev = maxBundleBottomByNodeId.get(id);
+      if (prev === undefined || bundleBottom > prev) {
+        maxBundleBottomByNodeId.set(id, bundleBottom);
+      }
+    }
   }
 
   // 8. Compute async bridge diamond checkpoints between waves
   const positionedBoundaries: PositionedBoundary[] = [];
   for (const boundary of graph.boundaries) {
-    const fromWave = positionedWaves.find((w) => w.wave === boundary.from_wave);
-    const toWave = positionedWaves.find((w) => w.wave === boundary.to_wave);
+    const fromWave = waveByNumber.get(boundary.from_wave);
+    const toWave = waveByNumber.get(boundary.to_wave);
     const srcLane = laneMap.get(boundary.source_chain);
     const dstLane = laneMap.get(boundary.dest_chain);
 
@@ -365,6 +461,14 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
     const y = Math.round((srcY + dstY) / 2);
 
     positionedBoundaries.push({ boundary, x, y });
+  }
+
+  // Pre-index positioned nodes per lane in ascending `x` order (already guaranteed by visual sort above)
+  // so horizontal skip-node obstruction checks run in O(log N + k) via binary search instead of O(N).
+  const nodesByLane: PositionedNode[][] = Array.from({ length: positionedLanes.length }, () => []);
+  for (let i = 0; i < positionedNodes.length; i++) {
+    const pn = positionedNodes[i]!;
+    nodesByLane[pn.laneIndex]?.push(pn);
   }
 
   // 9. Route edges (smooth Bezier within lane, crisp orthogonal drop across lanes)
@@ -400,30 +504,51 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
       labelX = midX;
       labelY = Math.round((sy + ty) / 2) - 8;
     } else if (tx >= sx + 8) {
-      // Detect intermediate nodes sitting on the same horizontal row between `src` and `dst`
-      const obstructingNodes =
-        Math.abs(src.y - dst.y) < 1
-          ? positionedNodes.filter(
-              (mid) =>
-                mid.node.id !== src.node.id &&
-                mid.node.id !== dst.node.id &&
-                mid.x + mid.width > sx + 2 &&
-                mid.x < tx - 2 &&
-                mid.y < src.y + src.height + 4 &&
-                mid.y + mid.height > src.y - 4,
-            )
-          : [];
+      // Binary-search intermediate nodes sitting on the same horizontal row between `src` and `dst`
+      let hasObstruction = false;
+      let maxBottom = src.y + src.height;
 
-      if (obstructingNodes.length > 0) {
-        const obstructingIds = new Set(obstructingNodes.map((n) => n.node.id));
-        const maxNodeBottom = Math.max(
-          src.y + src.height,
-          ...obstructingNodes.map((n) => n.y + n.height),
-        );
-        const maxBundleBottom = positionedBundles
-          .filter((pb) => pb.bundle.node_ids.some((id) => obstructingIds.has(id)))
-          .reduce((acc, pb) => Math.max(acc, pb.y + pb.height), maxNodeBottom);
-        const bypassY = maxBundleBottom + 14;
+      if (Math.abs(src.y - dst.y) < 1) {
+        const laneNodes = nodesByLane[src.laneIndex];
+        if (laneNodes && laneNodes.length > 0) {
+          // Uniform NODE_WIDTH lets us binary search for the first candidate with mid.x + NODE_WIDTH > sx + 2
+          const minCandidateX = sx + 2 - NODE_WIDTH;
+          let lo = 0;
+          let hi = laneNodes.length;
+          while (lo < hi) {
+            const midIdx = (lo + hi) >>> 1;
+            if (laneNodes[midIdx]!.x <= minCandidateX) {
+              lo = midIdx + 1;
+            } else {
+              hi = midIdx;
+            }
+          }
+          const yUpper = src.y + src.height + 4;
+          const yLower = src.y - 4;
+          for (let i = lo; i < laneNodes.length; i++) {
+            const mid = laneNodes[i]!;
+            if (mid.x >= tx - 2) break;
+            if (
+              mid.node.id !== src.node.id &&
+              mid.node.id !== dst.node.id &&
+              mid.x + mid.width > sx + 2 &&
+              mid.y < yUpper &&
+              mid.y + mid.height > yLower
+            ) {
+              hasObstruction = true;
+              const nodeBottom = mid.y + mid.height;
+              if (nodeBottom > maxBottom) maxBottom = nodeBottom;
+              const bundleBottom = maxBundleBottomByNodeId.get(mid.node.id);
+              if (bundleBottom !== undefined && bundleBottom > maxBottom) {
+                maxBottom = bundleBottom;
+              }
+            }
+          }
+        }
+      }
+
+      if (hasObstruction) {
+        const bypassY = maxBottom + 14;
         const bx1 = Math.round(src.x + src.width * 0.72);
         const by1 = src.y + src.height;
         const bx2 = Math.round(dst.x + dst.width * 0.28);
@@ -457,9 +582,6 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
       crossLane,
     });
   }
-
-  // Silence unused variable if needed
-  void nodeById;
 
   const worldWidth = Math.max(640, cursorX - effectiveWaveGap + STAGE_PAD_RIGHT);
   const worldHeight = Math.max(190, cursorY + STAGE_PAD_BOTTOM);
@@ -507,10 +629,14 @@ export function computeNodeRelations(
   const inboundNodes = new Set<string>();
   const inboundEdges = new Set<string>();
   const inQueue: string[] = [selectedNodeId];
-  while (inQueue.length > 0) {
-    const cur = inQueue.shift();
+  let inHead = 0;
+  while (inHead < inQueue.length) {
+    const cur = inQueue[inHead++];
     if (!cur) continue;
-    for (const e of incoming.get(cur) ?? []) {
+    const edges = incoming.get(cur);
+    if (!edges) continue;
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i]!;
       inboundEdges.add(e.id);
       if (!inboundNodes.has(e.from) && e.from !== selectedNodeId) {
         inboundNodes.add(e.from);
@@ -522,10 +648,14 @@ export function computeNodeRelations(
   const outboundNodes = new Set<string>();
   const outboundEdges = new Set<string>();
   const outQueue: string[] = [selectedNodeId];
-  while (outQueue.length > 0) {
-    const cur = outQueue.shift();
+  let outHead = 0;
+  while (outHead < outQueue.length) {
+    const cur = outQueue[outHead++];
     if (!cur) continue;
-    for (const e of outgoing.get(cur) ?? []) {
+    const edges = outgoing.get(cur);
+    if (!edges) continue;
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i]!;
       outboundEdges.add(e.id);
       if (!outboundNodes.has(e.to) && e.to !== selectedNodeId) {
         outboundNodes.add(e.to);

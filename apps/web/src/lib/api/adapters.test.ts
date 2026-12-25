@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assetLabelFromId, formatExactDecimalWithGrouping, normalizeRailDag, normalizeAnalyzeResponse, normalizeLatestReviewResponse, normalizePortfolioResponse } from "./adapters";
-import { formatDecimalString } from "../format/amount";
+import { assetLabelFromId, formatExactDecimalWithGrouping, formatTokenQtyFromRaw, normalizeRailDag, normalizeAnalyzeResponse, normalizeLatestReviewResponse, normalizePortfolioResponse } from "./adapters";
+import { formatDecimalString, scaleRawToDecimalString } from "../format/amount";
 
 test("normalizeRailDag preserves exact lossless Ex 14 swap min_amount_out without rounding or fabricating tokenOut", () => {
   const dag = normalizeRailDag({
@@ -501,4 +501,54 @@ test("portfolio fallback refuses to sum mixed denominations when total_dual_valu
 
   assert.equal(portfolio.valuation.markBase, null);
   assert.equal(portfolio.valuation.exitBase, null);
+});
+
+test("formatTokenQtyFromRaw cached Intl.NumberFormat matches uncached formatting character-for-character", () => {
+  const uncachedReference = (raw: string, decimals: number, fixedFractionDigits?: number): string => {
+    const dec = scaleRawToDecimalString(raw, decimals);
+    if (dec.startsWith("0.0000")) return dec;
+    return new Intl.NumberFormat("en-US", {
+      minimumFractionDigits: fixedFractionDigits ?? (Number(dec) < 10 ? 4 : 2),
+      maximumFractionDigits: fixedFractionDigits ?? 4,
+    }).format(dec as unknown as number);
+  };
+
+  const cases: readonly [string, number, number | undefined][] = [
+    ["0", 6, undefined],
+    ["0", 18, 4],
+    ["1", 6, undefined],
+    ["1", 18, undefined],
+    ["1234", 8, undefined],
+    ["9999999", 6, undefined],
+    ["10000000", 6, undefined],
+    ["10000001", 6, undefined],
+    ["1234567890123", 6, undefined],
+    ["-5500000", 6, undefined],
+    ["-123456789000", 6, undefined],
+    ["-123456789000", 6, 4],
+    ["11600000000000000000", 18, 4],
+    ["7120000000000000000", 18, 4],
+    ["340282366920938463463374607431768211456", 18, undefined],
+    ["340282366920938463463374607431768211456", 18, 4],
+    ["5000000203156720707", 18, 0],
+    ["5000000203156720707", 18, 2],
+    ["5000000203156720707", 18, 6],
+    ["5000000203156720707", 18, 8],
+  ];
+
+  for (const [raw, decimals, fixed] of cases) {
+    assert.equal(
+      formatTokenQtyFromRaw(raw, decimals, fixed),
+      uncachedReference(raw, decimals, fixed),
+      `mismatch for raw=${raw}, decimals=${decimals}, fixed=${String(fixed)}`,
+    );
+  }
+
+  // Exercise bounded cache eviction across all valid Intl fraction-digit settings (0..20)
+  for (let d = 0; d <= 20; d++) {
+    assert.equal(
+      formatTokenQtyFromRaw("12345678901234567890", 18, d),
+      uncachedReference("12345678901234567890", 18, d),
+    );
+  }
 });
