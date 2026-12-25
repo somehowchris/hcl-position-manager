@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use alloy_primitives::{U256, U512};
 use hpm_domain::{AssetId, Chain};
-use hpm_pool_state::{CarbonOrder, FluidDualCurve, PoolId, PoolKindTag, PoolSnapshot, U256Bytes};
+use hpm_pool_state::{PoolId, PoolKindTag, PoolSnapshot};
+use hpm_protocols::math::PoolOverlay;
 use roaring::RoaringBitmap;
 use smallvec::SmallVec;
 
@@ -37,13 +38,13 @@ use crate::gas::{
 };
 use crate::num::u256_mul_div_floor;
 use crate::replay::{
-    PoolStateOverlay, PreparedHopQuoteCache, ProbeOutput, ShapeProbe, SplitShape,
+    PoolStateOverlay, PreparedHopQuoteCache, ProbeOutput, ShapeProbe, SnapshotView, SplitShape,
     allocate_monotone_into, enforce_reference_floors, replay_split_at_guaranteed_inputs,
     tie_first_index, widen,
 };
 use crate::subgraph::{
     CandidatePath, CandidateSubgraph, DirectScreenContext, MAX_CANDIDATE_PATHS, RoutingScratchpad,
-    TradeSubgraphRequest, extract_candidate_subgraph_for_trade_with_pricer,
+    Stage1PrefixCache, TradeSubgraphRequest, extract_candidate_subgraph_for_trade_with_cache,
     extract_hydration_subgraph, filter_eligible_pools_for_request, retain_executable_venues,
 };
 use crate::types::{
@@ -451,20 +452,22 @@ impl ConvexRouter {
         progress: Progress,
     ) -> Result<RoutingResult, RoutingError> {
         let request = ctx.request;
+        let view = SnapshotView::base(snapshot);
         let mut pricer = ResolvedGasPricer::new(ctx.pricing_snapshot);
-        let mut hop_cache = PreparedHopQuoteCache::new(snapshot);
+        let mut hop_cache = PreparedHopQuoteCache::new_with_view(view);
         let paths = trade_paths_with_pricer(
             scratch,
             ctx,
-            snapshot,
+            view,
             trade,
             Some(&mut pricer),
             Some(&mut hop_cache),
+            None,
         )?;
         let found = search_trade_with_pricer(
             scratch,
             ctx,
-            snapshot,
+            view,
             trade,
             &paths.subgraph,
             trade.amount_in,
@@ -475,7 +478,7 @@ impl ConvexRouter {
 
         // Compute best spot reference output for integer price_impact_bps telemetry.
         let best_spot_out = best_spot_reference_output_with_cache(
-            snapshot,
+            view,
             &paths.subgraph.paths,
             trade.amount_in,
             &mut hop_cache,
@@ -706,50 +709,56 @@ impl PortfolioSearch {
 }
 
 struct PortfolioWorker {
-    snapshot: PoolSnapshot,
-    undo: PoolStateUndoLog,
-    applied_steps: SmallVec<[usize; 8]>,
     scratch: RoutingScratchpad,
 }
 
 impl PortfolioWorker {
-    fn new(snapshot: &PoolSnapshot) -> Self {
+    fn new() -> Self {
         Self {
-            snapshot: clone_base_snapshot(snapshot),
-            undo: PoolStateUndoLog::default(),
-            applied_steps: SmallVec::new(),
             scratch: RoutingScratchpad::new(),
         }
     }
 }
 
-fn sync_prefix_state(
-    working: &mut PoolSnapshot,
-    undo: &mut PoolStateUndoLog,
-    applied_steps: &mut SmallVec<[usize; 8]>,
+fn build_prefix_overlay<'a>(
+    snapshot: &'a PoolSnapshot,
     priors: &[(usize, &Arc<RoutedTrade>)],
-) -> Result<(), RoutingError> {
-    let common = applied_steps
-        .iter()
-        .zip(priors.iter())
-        .take_while(|&(&applied_id, &(target_id, _))| applied_id == target_id)
-        .count();
-    undo.rollback_to_depth(working, common);
-    applied_steps.truncate(common);
-    for &(step_id, prior) in priors.get(common..).unwrap_or_default() {
-        let depth_before = undo.frame_depth();
-        undo.push_frame();
-        if let Err(err) = commit_legs_with_undo(working, undo, &prior.legs) {
-            undo.rollback_to_depth(working, depth_before);
-            return Err(err);
-        }
-        applied_steps.push(step_id);
+) -> Result<PoolOverlay<'a>, RoutingError> {
+    let mut overlay = PoolOverlay::new(snapshot);
+    for &(_, prior) in priors {
+        commit_legs_to_overlay(&mut overlay, &prior.legs)?;
     }
-    Ok(())
+    Ok(overlay)
 }
 
-fn clone_base_snapshot(snapshot: &PoolSnapshot) -> PoolSnapshot {
-    snapshot.clone()
+fn collect_prefix_mutated_pools(
+    snapshot: &PoolSnapshot,
+    prior_lists: &[PrefixStepList<'_>],
+) -> SmallVec<[PoolId; 64]> {
+    let mut mutated: SmallVec<[PoolId; 64]> = SmallVec::new();
+    let mut push_unique = |pid: PoolId| {
+        if !mutated.contains(&pid) {
+            mutated.push(pid);
+        }
+    };
+    for priors in prior_lists {
+        for &(_, prior) in priors {
+            for leg in &prior.legs {
+                push_unique(leg.pool_id);
+                if let Some(loc) = snapshot.csr.locator(leg.pool_id)
+                    && loc.protocol_tag == PoolKindTag::CurveNg
+                    && let Ok(row) = usize::try_from(loc.row_index)
+                    && let Some(base_pool) = snapshot
+                        .curve_ng
+                        .base_pool_id_at(row)
+                        .filter(|&bp| bp != leg.pool_id)
+                {
+                    push_unique(base_pool);
+                }
+            }
+        }
+    }
+    mutated
 }
 
 #[derive(Clone, Copy)]
@@ -762,6 +771,7 @@ struct ThreadSolveParams<'a> {
     eligible: &'a RoaringBitmap,
     pricing_snapshot: &'a PoolSnapshot,
     policy: ExecutionPolicy,
+    prefix_cache: Option<&'a Stage1PrefixCache>,
 }
 
 /// Returns the bounded total worker count (including the calling thread) for parallel
@@ -820,9 +830,10 @@ fn evaluate_portfolio_prefixes(
         let first = iter.next();
         for ((worker_slot, priors_chunk), out_chunk) in iter {
             let run_chunk = move || {
-                let worker = worker_slot.get_or_insert_with(|| PortfolioWorker::new(snapshot));
+                let worker = worker_slot.get_or_insert_with(PortfolioWorker::new);
                 for (priors, out_slot) in priors_chunk.iter().zip(out_chunk.iter_mut()) {
                     *out_slot = Some(run_prefix_worker(
+                        snapshot,
                         worker,
                         priors,
                         shared_params,
@@ -850,9 +861,10 @@ fn evaluate_portfolio_prefixes(
             let _ = spawn_res;
         }
         if let Some(((worker_slot, priors_chunk), out_chunk)) = first {
-            let worker = worker_slot.get_or_insert_with(|| PortfolioWorker::new(snapshot));
+            let worker = worker_slot.get_or_insert_with(PortfolioWorker::new);
             for (priors, out_slot) in priors_chunk.iter().zip(out_chunk.iter_mut()) {
                 *out_slot = Some(run_prefix_worker(
+                    snapshot,
                     worker,
                     priors,
                     shared_params,
@@ -868,10 +880,11 @@ fn evaluate_portfolio_prefixes(
     if outcomes.iter().any(Option::is_none)
         && let Some(worker_slot) = workers.first_mut()
     {
-        let worker = worker_slot.get_or_insert_with(|| PortfolioWorker::new(snapshot));
+        let worker = worker_slot.get_or_insert_with(PortfolioWorker::new);
         for (priors, out_slot) in prior_lists.iter().zip(outcomes.iter_mut()) {
             if out_slot.is_none() {
                 *out_slot = Some(run_prefix_worker(
+                    snapshot,
                     worker,
                     priors,
                     shared_params,
@@ -888,7 +901,7 @@ fn evaluate_portfolio_prefixes(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "beam search orchestrator with sparse undo-log rollback and deterministic scoped parallelism"
+    reason = "beam search orchestrator with zero-clone sparse overlay, Stage-1 prefix cache, and deterministic scoped parallelism"
 )]
 fn search_portfolio(
     scratch: &mut RoutingScratchpad,
@@ -911,13 +924,40 @@ fn search_portfolio(
             None
         };
     let mut workers: Vec<Option<PortfolioWorker>> = Vec::new();
-    let mut serial_scratch_snap: Option<(PoolSnapshot, PoolStateUndoLog, SmallVec<[usize; 8]>)> =
-        None;
 
     for trade in trades {
         let mut next = Vec::new();
         let mut rejected = None;
         let prefixes = core::mem::take(&mut search.prefixes);
+
+        let prefix_cache = if prefixes.len() >= 2 {
+            let prior_lists: Vec<PrefixStepList<'_>> = prefixes
+                .iter()
+                .map(|prefix| search.route_steps(prefix).collect())
+                .collect();
+            let mutated_union = collect_prefix_mutated_pools(snapshot, &prior_lists);
+            let mut base_pricer = ResolvedGasPricer::new(ctx.pricing_snapshot);
+            let screen = DirectScreenContext {
+                amount_in: trade.amount_in,
+                gas: gas_context(ctx, trade),
+            };
+            Stage1PrefixCache::build(
+                snapshot,
+                ctx.eligible,
+                TradeSubgraphRequest {
+                    src: trade.token_in_id,
+                    dst: trade.token_out_id,
+                    max_hops: ctx.request.max_hops,
+                    families: ctx.request.path_families,
+                    screen: Some(screen),
+                },
+                &mutated_union,
+                Some(&mut base_pricer),
+                scratch,
+            )
+        } else {
+            None
+        };
 
         if prefixes.len() >= 2
             && let Some((budget, deadline_us, mono_clock)) = mono_parts
@@ -931,6 +971,7 @@ fn search_portfolio(
                 eligible: ctx.eligible,
                 pricing_snapshot: ctx.pricing_snapshot,
                 policy: ctx.policy,
+                prefix_cache: prefix_cache.as_ref(),
             };
             let outcomes = {
                 let prior_lists: Vec<PrefixStepList<'_>> = prefixes
@@ -984,27 +1025,26 @@ fn search_portfolio(
                 let res = {
                     let prior_steps: PrefixStepList<'_> = search.route_steps(&prefix).collect();
                     if prior_steps.is_empty() {
-                        route_trade_finalists(scratch, ctx, snapshot, trade, progress, floors)
+                        route_trade_finalists(
+                            scratch,
+                            ctx,
+                            SnapshotView::base(snapshot),
+                            trade,
+                            progress,
+                            floors,
+                            prefix_cache.as_ref(),
+                        )
                     } else {
-                        let (working, undo, applied) =
-                            if let Some(Some(first_worker)) = workers.first_mut() {
-                                (
-                                    &mut first_worker.snapshot,
-                                    &mut first_worker.undo,
-                                    &mut first_worker.applied_steps,
-                                )
-                            } else {
-                                let tuple = serial_scratch_snap.get_or_insert_with(|| {
-                                    (
-                                        clone_base_snapshot(snapshot),
-                                        PoolStateUndoLog::default(),
-                                        SmallVec::new(),
-                                    )
-                                });
-                                (&mut tuple.0, &mut tuple.1, &mut tuple.2)
-                            };
-                        sync_prefix_state(working, undo, applied, &prior_steps)?;
-                        route_trade_finalists(scratch, ctx, working, trade, progress, floors)
+                        let overlay = build_prefix_overlay(snapshot, &prior_steps)?;
+                        route_trade_finalists(
+                            scratch,
+                            ctx,
+                            SnapshotView::with_overlay(&overlay),
+                            trade,
+                            progress,
+                            floors,
+                            prefix_cache.as_ref(),
+                        )
                     }
                 };
                 match res {
@@ -1045,6 +1085,7 @@ fn search_portfolio(
 }
 
 fn run_prefix_worker(
+    snapshot: &PoolSnapshot,
     worker: &mut PortfolioWorker,
     priors: &[(usize, &Arc<RoutedTrade>)],
     params: ThreadSolveParams<'_>,
@@ -1052,12 +1093,7 @@ fn run_prefix_worker(
     progress: Progress,
     floors: PortfolioFloors<'_>,
 ) -> Result<Vec<RoutedTrade>, RoutingError> {
-    sync_prefix_state(
-        &mut worker.snapshot,
-        &mut worker.undo,
-        &mut worker.applied_steps,
-        priors,
-    )?;
+    let overlay = build_prefix_overlay(snapshot, priors)?;
     let thread_clock = SolveClock::Monotonic(params.mono_clock);
     let thread_gate = BudgetGate::from_parts(params.budget, params.deadline_us, &thread_clock);
     let thread_ctx = SolveCtx {
@@ -1071,10 +1107,11 @@ fn run_prefix_worker(
     route_trade_finalists(
         &mut worker.scratch,
         &thread_ctx,
-        &worker.snapshot,
+        SnapshotView::with_overlay(&overlay),
         trade,
         progress,
         floors,
+        params.prefix_cache,
     )
 }
 
@@ -1273,16 +1310,25 @@ fn trade_paths(
     trade: &NetExternalTrade,
 ) -> Result<TradePaths, RoutingError> {
     let mut pricer = ResolvedGasPricer::new(ctx.pricing_snapshot);
-    trade_paths_with_pricer(scratch, ctx, snapshot, trade, Some(&mut pricer), None)
+    trade_paths_with_pricer(
+        scratch,
+        ctx,
+        SnapshotView::base(snapshot),
+        trade,
+        Some(&mut pricer),
+        None,
+        None,
+    )
 }
 
 fn trade_paths_with_pricer<'s>(
     scratch: &mut RoutingScratchpad,
     ctx: &SolveCtx<'_, '_>,
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     trade: &NetExternalTrade,
     pricer: Option<&mut ResolvedGasPricer<'_>>,
     hop_cache: Option<&mut PreparedHopQuoteCache<'s>>,
+    prefix_cache: Option<&Stage1PrefixCache>,
 ) -> Result<TradePaths, RoutingError> {
     let request = ctx.request;
     let s1_t0 = ctx.gate.now_us();
@@ -1290,8 +1336,8 @@ fn trade_paths_with_pricer<'s>(
         amount_in: trade.amount_in,
         gas: gas_context(ctx, trade),
     };
-    let subgraph = extract_candidate_subgraph_for_trade_with_pricer(
-        snapshot,
+    let subgraph = extract_candidate_subgraph_for_trade_with_cache(
+        view,
         ctx.eligible,
         TradeSubgraphRequest {
             src: trade.token_in_id,
@@ -1303,6 +1349,7 @@ fn trade_paths_with_pricer<'s>(
         scratch,
         pricer,
         hop_cache,
+        prefix_cache,
     )?;
     let stage1_us = ctx.gate.elapsed_us(s1_t0);
     if subgraph.paths.is_empty() {
@@ -1333,12 +1380,13 @@ fn search_trade(
     subgraph: &CandidateSubgraph,
     amount_in: U256,
 ) -> Result<TradeSearch, RoutingError> {
+    let view = SnapshotView::base(snapshot);
     let mut pricer = ResolvedGasPricer::new(ctx.pricing_snapshot);
-    let mut hop_cache = PreparedHopQuoteCache::new(snapshot);
+    let mut hop_cache = PreparedHopQuoteCache::new_with_view(view);
     search_trade_with_pricer(
         scratch,
         ctx,
-        snapshot,
+        view,
         trade,
         subgraph,
         amount_in,
@@ -1385,7 +1433,7 @@ fn subgraph_is_internally_vertex_disjoint(subgraph: &CandidateSubgraph) -> bool 
 fn search_trade_with_pricer<'s>(
     scratch: &mut RoutingScratchpad,
     ctx: &SolveCtx<'_, '_>,
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     trade: &NetExternalTrade,
     subgraph: &CandidateSubgraph,
     amount_in: U256,
@@ -1405,7 +1453,7 @@ fn search_trade_with_pricer<'s>(
     if request.max_splits >= 2 && subgraph.paths.len() >= 2 {
         let path_refs: SmallVec<[&CandidatePath; MAX_CANDIDATE_PATHS]> =
             subgraph.paths.iter().collect();
-        if let Ok(fast) = model_cache.solve_fast_split_candidate(snapshot, &path_refs, hop_cache) {
+        if let Ok(fast) = model_cache.solve_fast_split_candidate(view, &path_refs, hop_cache) {
             fast_ran_fw = fast.backend == ConvexBackendUsed::DualDecompositionFrankWolfe;
             fast_kkt_globally_optimal = fast.backend == ConvexBackendUsed::BracketedKkt
                 && model_cache.all_paths_exact_analytical(&path_refs)
@@ -1416,7 +1464,7 @@ fn search_trade_with_pricer<'s>(
         if !fast_kkt_globally_optimal
             && gate.admits_conic_seed()
             && let Ok(conic) = solve_clarabel_conic_with_cache(
-                snapshot,
+                view,
                 subgraph,
                 amount_in,
                 gate.budget(),
@@ -1434,11 +1482,12 @@ fn search_trade_with_pricer<'s>(
                 DualFallback::AllowFrankWolfe
             };
             if let Ok(dual) = solve_dual_decomposition_with_fallback(
-                snapshot,
+                view,
                 subgraph,
                 amount_in,
                 gate.budget().dual_iterations(),
                 fallback,
+                hop_cache,
             ) {
                 stats.dual_iterations = stats.dual_iterations.saturating_add(dual.iterations);
                 seeds.push(dual);
@@ -1450,7 +1499,7 @@ fn search_trade_with_pricer<'s>(
     // Stage 3 & 4: Discontinuous fixed-gas active-set pruning + exact U256 sequential replay.
     let s3_t0 = gate.now_us();
     let search = search_active_sets_with_caches(
-        snapshot,
+        view,
         pricer,
         &mut model_cache,
         hop_cache,
@@ -1475,32 +1524,34 @@ fn search_trade_with_pricer<'s>(
     })
 }
 
-/// Routes one residual trade of [`ConvexRouter::route_v2`] on `snapshot`: an exact-input trade
+/// Routes one residual trade of [`ConvexRouter::route_v2`] on `view`: an exact-input trade
 /// spends its whole input, an exact-output trade the least input that covers its target. The
 /// best-ranked candidate whose floors reach every contributor's reference floor wins.
 fn route_trade_finalists(
     scratch: &mut RoutingScratchpad,
     ctx: &SolveCtx<'_, '_>,
-    snapshot: &PoolSnapshot,
+    view: SnapshotView<'_>,
     trade: &NetExternalTrade,
     progress: Progress,
     floors: PortfolioFloors<'_>,
+    prefix_cache: Option<&Stage1PrefixCache>,
 ) -> Result<Vec<RoutedTrade>, RoutingError> {
     let mut pricer = ResolvedGasPricer::new(ctx.pricing_snapshot);
-    let mut hop_cache = PreparedHopQuoteCache::new(snapshot);
+    let mut hop_cache = PreparedHopQuoteCache::new_with_view(view);
     let paths = trade_paths_with_pricer(
         scratch,
         ctx,
-        snapshot,
+        view,
         trade,
         Some(&mut pricer),
         Some(&mut hop_cache),
+        prefix_cache,
     )?;
     let found = match trade.kind {
         SwapDemandKind::SpendBucket => search_trade_with_pricer(
             scratch,
             ctx,
-            snapshot,
+            view,
             trade,
             &paths.subgraph,
             trade.amount_in,
@@ -1511,7 +1562,7 @@ fn route_trade_finalists(
         SwapDemandKind::CoverDeficit { amount_out } => cover_candidates(
             scratch,
             ctx,
-            snapshot,
+            view,
             trade,
             &paths.subgraph,
             amount_out,
@@ -1521,7 +1572,7 @@ fn route_trade_finalists(
     };
     finish_trade_finalists(
         ctx,
-        snapshot,
+        view,
         trade,
         &paths,
         found,
@@ -1563,7 +1614,7 @@ fn route_trade_finalists(
 fn cover_candidates<'s>(
     scratch: &mut RoutingScratchpad,
     ctx: &SolveCtx<'_, '_>,
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     trade: &NetExternalTrade,
     subgraph: &CandidateSubgraph,
     amount_out: U256,
@@ -1581,7 +1632,7 @@ fn cover_candidates<'s>(
     pricer.preflight(gas_context(ctx, trade))?;
 
     let target = cover_target(ctx, trade, amount_out)?;
-    let mut memo = CoverMemo::new(snapshot, amount_out, ceiling);
+    let mut memo = CoverMemo::new(view, amount_out, ceiling);
     memo.slippage_bps = target.slippage_bps;
     let mut stats = SearchStats::default();
     let splits_allowed = allows_splits(request, subgraph);
@@ -1592,7 +1643,7 @@ fn cover_candidates<'s>(
     // 5. Verify cover and price floor at the concrete input.
     let eval_t0 = gate.now_us();
     let mut evaluated = evaluate_covering(
-        ctx, snapshot, trade, &memo, target, &mut stats, pricer, hop_cache,
+        ctx, view, trade, &memo, target, &mut stats, pricer, hop_cache,
     )?;
     let mut complete = !splits_allowed;
     let has_capped_path = capacities.iter().any(|capacity| {
@@ -1612,13 +1663,13 @@ fn cover_candidates<'s>(
         }
         let pricing = cover_pricing(ctx, trade);
         let grid = search_cover_splits(
-            snapshot,
+            view,
             &subgraph.paths,
             &path_caps,
             target,
             request.max_splits,
             request.top_m_candidates,
-            |paths, amounts| pricing.cost_with_pricer(snapshot, pricer, paths, amounts),
+            |paths, amounts| pricing.cost_with_pricer(view, pricer, paths, amounts),
         )?;
         evaluated.max_out = evaluated.max_out.max(grid.max_out);
         complete = grid.complete;
@@ -1629,7 +1680,7 @@ fn cover_candidates<'s>(
             stats.evaluations = stats.evaluations.saturating_add(1);
             let replay = evaluate_shape_at(
                 ctx,
-                snapshot,
+                view,
                 trade,
                 &shape,
                 ConvexBackendUsed::CapacitySplit,
@@ -1716,7 +1767,7 @@ fn search_cover_shapes<'s>(
     pricer: &mut ResolvedGasPricer<'_>,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
 ) -> Result<(SmallVec<[PathCapacity; MAX_CANDIDATE_PATHS]>, u32), RoutingError> {
-    let (snapshot, amount_out, ceiling) = (memo.snapshot, memo.target, memo.ceiling);
+    let (view, amount_out, ceiling) = (memo.view, memo.target, memo.ceiling);
     let gate = ctx.gate;
     let request = ctx.request;
     let splits_allowed = allows_splits(request, subgraph);
@@ -1729,7 +1780,7 @@ fn search_cover_shapes<'s>(
     // 2. Fill splits over the capped paths.
     if splits_allowed && gate.admits_evaluation(split_shapes) {
         let fills = fill_split_shapes_with_pricer(
-            snapshot,
+            view,
             &subgraph.paths,
             &capacities,
             amount_out,
@@ -1757,7 +1808,7 @@ fn search_cover_shapes<'s>(
     // 3. Stage 3 at the ceiling, when nothing covers yet.
     if memo.least_cover().is_none() && splits_allowed {
         let at_ceiling = search_trade_with_pricer(
-            scratch, ctx, snapshot, trade, subgraph, ceiling, pricer, hop_cache,
+            scratch, ctx, view, trade, subgraph, ceiling, pricer, hop_cache,
         )?;
         *stats = stats.merged(at_ceiling.stats);
         let probe_t0 = gate.now_us();
@@ -1776,7 +1827,7 @@ fn search_cover_shapes<'s>(
     if splits_allowed && let Some(mut scale) = memo.least_cover() {
         for _ in 0..MAX_SCALE_ROUNDS {
             let at_scale = search_trade_with_pricer(
-                scratch, ctx, snapshot, trade, subgraph, scale, pricer, hop_cache,
+                scratch, ctx, view, trade, subgraph, scale, pricer, hop_cache,
             )?;
             *stats = stats.merged(at_scale.stats);
             let probe_t0 = gate.now_us();
@@ -1856,7 +1907,7 @@ impl CoverEvaluations {
 )]
 fn evaluate_covering<'s>(
     ctx: &SolveCtx<'_, '_>,
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     trade: &NetExternalTrade,
     memo: &CoverMemo<'s>,
     target: CoverTarget,
@@ -1874,7 +1925,7 @@ fn evaluate_covering<'s>(
         stats.evaluations = stats.evaluations.saturating_add(1);
         let replay = evaluate_shape_at(
             ctx,
-            snapshot,
+            view,
             trade,
             &searched.shape,
             searched.backend,
@@ -1896,7 +1947,7 @@ fn evaluate_covering<'s>(
         };
         evaluated.rejection.get_or_insert(breach);
         match next_floor_cover(
-            snapshot,
+            view,
             &searched.shape,
             target,
             solution.amount_in,
@@ -1907,7 +1958,7 @@ fn evaluate_covering<'s>(
                 stats.evaluations = stats.evaluations.saturating_add(1);
                 let replay = evaluate_shape_at(
                     ctx,
-                    snapshot,
+                    view,
                     trade,
                     &searched.shape,
                     searched.backend,
@@ -1955,15 +2006,15 @@ impl FloorProbes<'_> {
 /// then advance past any plateau below that input's reference floor. Only the search for a fixed
 /// output threshold uses bisection, under the same monotonic replay assumptions as gross cover.
 fn next_floor_cover<'s>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     shape: &SplitShape,
     target: CoverTarget,
     gross_cover: U256,
     max_out: &mut U256,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
 ) -> Result<FloorSearch<U256>, RoutingError> {
-    let mut probe = ShapeProbe::new_with_cache(snapshot, shape, hop_cache)
-        .with_hop_slippage(target.slippage_bps);
+    let mut probe =
+        ShapeProbe::new_with_cache(view, shape, hop_cache).with_hop_slippage(target.slippage_bps);
     let ceiling = target.ceiling.min(U256::from(u128::MAX));
     let one = U256::from(1u64);
     let mut input = gross_cover;
@@ -2072,7 +2123,7 @@ struct SearchedShape {
 /// The shapes one exact-output trade has searched, each once in canonical form, in search order.
 #[derive(Debug)]
 struct CoverMemo<'s> {
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     target: U256,
     ceiling: U256,
     searched: Vec<SearchedShape>,
@@ -2080,9 +2131,9 @@ struct CoverMemo<'s> {
 }
 
 impl<'s> CoverMemo<'s> {
-    const fn new(snapshot: &'s PoolSnapshot, target: U256, ceiling: U256) -> Self {
+    const fn new(view: SnapshotView<'s>, target: U256, ceiling: U256) -> Self {
         Self {
-            snapshot,
+            view,
             target,
             ceiling,
             searched: Vec::new(),
@@ -2106,7 +2157,7 @@ impl<'s> CoverMemo<'s> {
             return known.outcome;
         }
         let outcome = {
-            let mut probe = ShapeProbe::new_with_cache(self.snapshot, &shape, hop_cache)
+            let mut probe = ShapeProbe::new_with_cache(self.view, &shape, hop_cache)
                 .with_hop_slippage(self.slippage_bps);
             search_least_cover(self.target, self.ceiling, hint, |amount_in| {
                 probe
@@ -2304,11 +2355,12 @@ fn fill_split_shapes(
     max_splits: u8,
     pricing: Option<CoverPricing<'_>>,
 ) -> SmallVec<[FillSplit; 4]> {
+    let view = SnapshotView::base(snapshot);
     let mut pricer = pricing.map(|p| ResolvedGasPricer::new(p.snapshot));
     let combined = pricing.zip(pricer.as_mut());
-    let mut hop_cache = PreparedHopQuoteCache::new(snapshot);
+    let mut hop_cache = PreparedHopQuoteCache::new_with_view(view);
     fill_split_shapes_with_pricer(
-        snapshot,
+        view,
         paths,
         capacities,
         target,
@@ -2324,7 +2376,7 @@ fn fill_split_shapes(
     reason = "fill split search sharing per-trade pricer and prepared hop cache"
 )]
 fn fill_split_shapes_with_pricer<'s>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     paths: &[CandidatePath],
     capacities: &[PathCapacity],
     target: U256,
@@ -2382,15 +2434,9 @@ fn fill_split_shapes_with_pricer<'s>(
     }
     let (fill, rest, least) = loop {
         let pricing_ref = pricing.as_mut().map(|(c, p)| (*c, &mut **p));
-        if let Some(fill) = with_remainder(
-            snapshot,
-            paths,
-            &head,
-            target,
-            range,
-            pricing_ref,
-            hop_cache,
-        ) {
+        if let Some(fill) =
+            with_remainder(view, paths, &head, target, range, pricing_ref, hop_cache)
+        {
             break fill;
         }
         if head.pop().is_none() {
@@ -2407,15 +2453,9 @@ fn fill_split_shapes_with_pricer<'s>(
     if kept > 0 && kept < head.len() {
         head.truncate(kept);
         let pricing_ref = pricing.as_mut().map(|(c, p)| (*c, &mut **p));
-        if let Some((fill, ..)) = with_remainder(
-            snapshot,
-            paths,
-            &head,
-            target,
-            range,
-            pricing_ref,
-            hop_cache,
-        ) {
+        if let Some((fill, ..)) =
+            with_remainder(view, paths, &head, target, range, pricing_ref, hop_cache)
+        {
             fills.push(fill);
         }
     }
@@ -2427,7 +2467,7 @@ fn fill_split_shapes_with_pricer<'s>(
 /// so far), weighted by that input; with the rest and that input. `None` when `head` is empty,
 /// spends the range, or no path buys the rest.
 fn with_remainder<'s>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     paths: &[CandidatePath],
     head: &[CappedLeg<'_>],
     target: U256,
@@ -2455,7 +2495,7 @@ fn with_remainder<'s>(
         }
         let alone = single_path_shape(path);
         let mut probe =
-            ShapeProbe::new_with_cache(snapshot, &alone, hop_cache).with_hop_slippage(slippage);
+            ShapeProbe::new_with_cache(view, &alone, hop_cache).with_hop_slippage(slippage);
         let hint = best.map(|(_, least, _)| least);
         let Ok(CoverOutcome::Covered(solution)) =
             search_least_cover(rest, budget, hint, |amount_in| {
@@ -2476,7 +2516,7 @@ fn with_remainder<'s>(
                 .map(|leg| leg.cap.max_in)
                 .chain(core::iter::once(input))
                 .collect();
-            let Ok(cost) = params.cost_with_pricer(snapshot, pricer, &paths, &amounts) else {
+            let Ok(cost) = params.cost_with_pricer(view, pricer, &paths, &amounts) else {
                 continue;
             };
             cost
@@ -2604,19 +2644,14 @@ struct CoverPricing<'a> {
 impl CoverPricing<'_> {
     fn cost_with_pricer(
         self,
-        working: &PoolSnapshot,
+        view: SnapshotView<'_>,
         pricer: &mut ResolvedGasPricer<'_>,
         paths: &[&CandidatePath],
         amounts: &[U256],
     ) -> Result<U256, RoutingError> {
-        let replay = replay_split_at_guaranteed_inputs(
-            working,
-            self.chain,
-            paths,
-            amounts,
-            self.slippage_bps,
-        )?;
-        let (_, fee) = price_execution_layout(working, self.gas, &replay.legs)?;
+        let replay =
+            replay_split_at_guaranteed_inputs(view, self.chain, paths, amounts, self.slippage_bps)?;
+        let (_, fee) = price_execution_layout(view.snapshot(), self.gas, &replay.legs)?;
         exact_out_cost_with_pricer(pricer, self.token_in, replay.total_amount_in, fee)
     }
 }
@@ -2724,7 +2759,7 @@ fn validate_request(snapshot: &PoolSnapshot, request: &RouteRequest) -> Result<(
 )]
 fn finish_trade_finalists<'s>(
     ctx: &SolveCtx<'_, '_>,
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     trade: &NetExternalTrade,
     paths: &TradePaths,
     found: TradeSearch,
@@ -2765,7 +2800,7 @@ fn finish_trade_finalists<'s>(
             Some((cached_in, cached_out)) if cached_in == eval.replay.total_amount_in => cached_out,
             _ => {
                 let computed = best_spot_reference_output_with_cache(
-                    snapshot,
+                    view,
                     &paths.subgraph.paths,
                     eval.replay.total_amount_in,
                     hop_cache,
@@ -2837,7 +2872,7 @@ fn enforce_cow_trade_floors(
 )]
 fn evaluate_shape_at<'s>(
     ctx: &SolveCtx<'_, '_>,
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     trade: &NetExternalTrade,
     shape: &SplitShape,
     backend: ConvexBackendUsed,
@@ -2847,7 +2882,7 @@ fn evaluate_shape_at<'s>(
 ) -> Result<EvaluatedActiveSet, RoutingError> {
     let paths: SmallVec<[&CandidatePath; 8]> = shape.paths.iter().collect();
     evaluate_active_set_with_pricer_and_cache(
-        snapshot,
+        view,
         pricer,
         hop_cache,
         ctx.chain,
@@ -2889,744 +2924,25 @@ fn validate_v2_request(request: &RouteRequest) -> Result<(), RoutingError> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug)]
-struct UndoCheckpoint {
-    entries: usize,
-    u256_cursor: usize,
-    u128_cursor: usize,
-}
-
-#[derive(Default)]
-struct PoolStateUndoLog {
-    entries: SmallVec<[(PoolId, SavedPoolRowState); 16]>,
-    u256_buf: Vec<U256Bytes>,
-    u128_buf: Vec<u128>,
-    frames: SmallVec<[UndoCheckpoint; 8]>,
-}
-
-struct SavedErc4626 {
-    row: usize,
-    total_assets: U256Bytes,
-    total_supply: U256Bytes,
-    max_deposit: U256Bytes,
-    max_redeem: U256Bytes,
-}
-
-#[derive(Clone, Copy)]
-enum SavedLazyVecSlot<T> {
-    WasEmpty,
-    Entry(T),
-    OutOfBounds,
-}
-
-impl<T: Copy> SavedLazyVecSlot<T> {
-    fn capture(vec: &[T], row: usize) -> Self {
-        if vec.is_empty() {
-            Self::WasEmpty
-        } else if let Some(&v) = vec.get(row) {
-            Self::Entry(v)
-        } else {
-            Self::OutOfBounds
-        }
-    }
-
-    fn restore(self, vec: &mut Vec<T>, row: usize) {
-        match self {
-            Self::WasEmpty => vec.clear(),
-            Self::Entry(v) => {
-                if let Some(s) = vec.get_mut(row) {
-                    *s = v;
-                }
-            }
-            Self::OutOfBounds => {}
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum SavedOptionalSlot<T> {
-    Missing,
-    Present(Option<T>),
-}
-
-impl<T: Copy> SavedOptionalSlot<T> {
-    fn capture(vec: &[Option<T>], row: usize) -> Self {
-        vec.get(row).copied().map_or(Self::Missing, Self::Present)
-    }
-
-    fn restore(self, vec: &mut [Option<T>], row: usize) {
-        if let Self::Present(v) = self
-            && let Some(s) = vec.get_mut(row)
-        {
-            *s = v;
-        }
-    }
-}
-
-struct SavedDiscreteBin {
-    row: usize,
-    active_id: i32,
-    vol_accum: u32,
-    id_ref: SavedLazyVecSlot<i32>,
-    vol_ref: SavedLazyVecSlot<u32>,
-    last_update: SavedLazyVecSlot<u64>,
-    bins_start: usize,
-    x_buf_start: usize,
-    y_buf_start: usize,
-    bin_len: usize,
-}
-
-struct SavedProactivePmm {
-    row: usize,
-    reserve0: U256Bytes,
-    reserve1: U256Bytes,
-    r_state: u8,
-    guide_price_e18: U256Bytes,
-    second_base: Option<(U256Bytes, U256Bytes)>,
-}
-
-struct SavedShiftedCp {
-    row: usize,
-    real_r0: U256Bytes,
-    real_r1: U256Bytes,
-    max_out_0: Option<U256Bytes>,
-    max_out_1: Option<U256Bytes>,
-    smardex_fictitious: SavedOptionalSlot<[U256Bytes; 2]>,
-    carbon_orders: SavedOptionalSlot<[CarbonOrder; 2]>,
-    fluid_curves: SavedOptionalSlot<FluidDualCurve>,
-}
-
-enum SavedPoolRowState {
-    UniV2 {
-        row: usize,
-        reserve0: u128,
-        reserve1: u128,
-        twamm0: Option<i128>,
-        twamm1: Option<i128>,
-    },
-    AeroV2(Box<(usize, U256Bytes, U256Bytes)>),
-    Clmm {
-        kind: PoolKindTag,
-        row: usize,
-        sqrt_price_x96: U256Bytes,
-        tick: i32,
-        liquidity: u128,
-    },
-    CurveNg {
-        row: usize,
-        range_start: usize,
-        buf_start: usize,
-        buf_len: usize,
-        lp_total_supply: Option<U256Bytes>,
-    },
-    Balancer {
-        range_start: usize,
-        buf_start: usize,
-        buf_len: usize,
-    },
-    Pendle {
-        row: usize,
-        total_pt: i128,
-        total_sy: i128,
-        last_ln_implied_rate: u64,
-    },
-    Erc4626(Box<SavedErc4626>),
-    CurveCrypto {
-        row: usize,
-        d: Option<U256Bytes>,
-        range_start: usize,
-        buf_start: usize,
-        buf_len: usize,
-    },
-    GyroElliptic {
-        range_start: usize,
-        buf_start: usize,
-        buf_len: usize,
-    },
-    DiscreteBin(Box<SavedDiscreteBin>),
-    ProactivePmm(Box<SavedProactivePmm>),
-    ShiftedCp(Box<SavedShiftedCp>),
-}
-
-impl PoolStateUndoLog {
-    fn frame_depth(&self) -> usize {
-        self.frames.len()
-    }
-
-    fn current_frame_start(&self) -> usize {
-        self.frames.last().map_or(0, |cp| cp.entries)
-    }
-
-    fn push_frame(&mut self) {
-        self.frames.push(UndoCheckpoint {
-            entries: self.entries.len(),
-            u256_cursor: self.u256_buf.len(),
-            u128_cursor: self.u128_buf.len(),
-        });
-    }
-
-    fn push_u256_slice(&mut self, slice: &[U256Bytes]) -> (usize, usize) {
-        let start = self.u256_buf.len();
-        self.u256_buf.extend_from_slice(slice);
-        (start, slice.len())
-    }
-
-    fn record_pool(&mut self, snapshot: &PoolSnapshot, pool_id: PoolId) {
-        if let Some(base_pool) = self.record_single_pool(snapshot, pool_id) {
-            let _ = self.record_single_pool(snapshot, base_pool);
-        }
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "exhaustive sparse pre-mutation capture across all 14 PoolKindTag SoA partitions"
-    )]
-    fn record_single_pool(&mut self, snapshot: &PoolSnapshot, pool_id: PoolId) -> Option<PoolId> {
-        let frame_start = self.current_frame_start();
-        if self
-            .entries
-            .get(frame_start..)
-            .unwrap_or_default()
-            .iter()
-            .any(|(pid, _)| *pid == pool_id)
-        {
-            return None;
-        }
-        let loc = snapshot.csr.locator(pool_id)?;
-        let row = usize::try_from(loc.row_index).ok()?;
-        let mut immediate_base: Option<PoolId> = None;
-        let saved = match loc.protocol_tag {
-            PoolKindTag::UniV2 => {
-                let (Some(&reserve0), Some(&reserve1)) = (
-                    snapshot.uni_v2.reserve0.get(row),
-                    snapshot.uni_v2.reserve1.get(row),
-                ) else {
-                    return None;
-                };
-                SavedPoolRowState::UniV2 {
-                    row,
-                    reserve0,
-                    reserve1,
-                    twamm0: snapshot.uni_v2.twamm_virtual_offset0.get(row).copied(),
-                    twamm1: snapshot.uni_v2.twamm_virtual_offset1.get(row).copied(),
-                }
-            }
-            PoolKindTag::AeroV2 => {
-                let (Some(&reserve0), Some(&reserve1)) = (
-                    snapshot.aero_v2.reserve0.get(row),
-                    snapshot.aero_v2.reserve1.get(row),
-                ) else {
-                    return None;
-                };
-                SavedPoolRowState::AeroV2(Box::new((row, reserve0, reserve1)))
-            }
-            kind @ (PoolKindTag::UniV3 | PoolKindTag::AeroCl | PoolKindTag::UniV4) => {
-                let clmm = match kind {
-                    PoolKindTag::UniV3 => &snapshot.uni_v3,
-                    PoolKindTag::AeroCl => &snapshot.aero_cl,
-                    PoolKindTag::UniV4 => &snapshot.uni_v4.clmm,
-                    _ => return None,
-                };
-                let (Some(&sqrt_price_x96), Some(&tick), Some(&liquidity)) = (
-                    clmm.sqrt_price_x96.get(row),
-                    clmm.tick.get(row),
-                    clmm.liquidity.get(row),
-                ) else {
-                    return None;
-                };
-                SavedPoolRowState::Clmm {
-                    kind,
-                    row,
-                    sqrt_price_x96,
-                    tick,
-                    liquidity,
-                }
-            }
-            PoolKindTag::CurveNg => {
-                // Curve metapool underlying swaps mutate at most the selected row and its
-                // immediate base pool. Defer recording the base pool until after `pool_id` is
-                // recorded so cyclic base-pool links cannot recurse or overflow the stack.
-                immediate_base = snapshot
-                    .curve_ng
-                    .base_pool_id_at(row)
-                    .filter(|&base_pool| base_pool != pool_id);
-                let &range = snapshot.curve_ng.coin_range.get(row)?;
-                let (Ok(start), Ok(len)) =
-                    (usize::try_from(range.start), usize::try_from(range.len))
-                else {
-                    return None;
-                };
-                let end = start.checked_add(len)?;
-                let slice = snapshot.curve_ng.balances.get(start..end)?;
-                let (buf_start, buf_len) = self.push_u256_slice(slice);
-                SavedPoolRowState::CurveNg {
-                    row,
-                    range_start: start,
-                    buf_start,
-                    buf_len,
-                    lp_total_supply: snapshot.curve_ng.lp_total_supply.get(row).copied(),
-                }
-            }
-            PoolKindTag::Balancer => {
-                let &range = snapshot.balancer.token_range.get(row)?;
-                let (Ok(start), Ok(len)) =
-                    (usize::try_from(range.start), usize::try_from(range.len))
-                else {
-                    return None;
-                };
-                let end = start.checked_add(len)?;
-                let slice = snapshot.balancer.balances.get(start..end)?;
-                let (buf_start, buf_len) = self.push_u256_slice(slice);
-                SavedPoolRowState::Balancer {
-                    range_start: start,
-                    buf_start,
-                    buf_len,
-                }
-            }
-            PoolKindTag::Pendle => {
-                let (Some(&total_pt), Some(&total_sy), Some(&last_ln_implied_rate)) = (
-                    snapshot.pendle.total_pt.get(row),
-                    snapshot.pendle.total_sy.get(row),
-                    snapshot.pendle.last_ln_implied_rate.get(row),
-                ) else {
-                    return None;
-                };
-                SavedPoolRowState::Pendle {
-                    row,
-                    total_pt,
-                    total_sy,
-                    last_ln_implied_rate,
-                }
-            }
-            PoolKindTag::Erc4626 => {
-                let (
-                    Some(&total_assets),
-                    Some(&total_supply),
-                    Some(&max_deposit),
-                    Some(&max_redeem),
-                ) = (
-                    snapshot.erc4626.total_assets.get(row),
-                    snapshot.erc4626.total_supply.get(row),
-                    snapshot.erc4626.max_deposit.get(row),
-                    snapshot.erc4626.max_redeem.get(row),
-                )
-                else {
-                    return None;
-                };
-                SavedPoolRowState::Erc4626(Box::new(SavedErc4626 {
-                    row,
-                    total_assets,
-                    total_supply,
-                    max_deposit,
-                    max_redeem,
-                }))
-            }
-            PoolKindTag::CurveCrypto => {
-                let &range = snapshot.curve_crypto.coin_range.get(row)?;
-                let (Ok(start), Ok(len)) =
-                    (usize::try_from(range.start), usize::try_from(range.len))
-                else {
-                    return None;
-                };
-                let end = start.checked_add(len)?;
-                let slice = snapshot.curve_crypto.balances.get(start..end)?;
-                let (buf_start, buf_len) = self.push_u256_slice(slice);
-                SavedPoolRowState::CurveCrypto {
-                    row,
-                    d: snapshot.curve_crypto.d.get(row).copied(),
-                    range_start: start,
-                    buf_start,
-                    buf_len,
-                }
-            }
-            PoolKindTag::GyroElliptic => {
-                let &range = snapshot.gyro.token_range.get(row)?;
-                let (Ok(start), Ok(len)) =
-                    (usize::try_from(range.start), usize::try_from(range.len))
-                else {
-                    return None;
-                };
-                let end = start.checked_add(len)?;
-                let slice = snapshot.gyro.balances.get(start..end)?;
-                let (buf_start, buf_len) = self.push_u256_slice(slice);
-                SavedPoolRowState::GyroElliptic {
-                    range_start: start,
-                    buf_start,
-                    buf_len,
-                }
-            }
-            PoolKindTag::DiscreteBin => {
-                let t = &snapshot.discrete_bin;
-                let (Some(&active_id), Some(&vol_accum), Some(&range)) = (
-                    t.active_id.get(row),
-                    t.vol_accum.get(row),
-                    t.bin_page_range.get(row),
-                ) else {
-                    return None;
-                };
-                let (Ok(start), Ok(len)) =
-                    (usize::try_from(range.start), usize::try_from(range.len))
-                else {
-                    return None;
-                };
-                let end = start.checked_add(len)?;
-                let (Some(rx), Some(ry)) = (
-                    t.bins.reserve_x.get(start..end),
-                    t.bins.reserve_y.get(start..end),
-                ) else {
-                    return None;
-                };
-                let x_buf_start = self.u128_buf.len();
-                self.u128_buf.extend_from_slice(rx);
-                let y_buf_start = self.u128_buf.len();
-                self.u128_buf.extend_from_slice(ry);
-                SavedPoolRowState::DiscreteBin(Box::new(SavedDiscreteBin {
-                    row,
-                    active_id,
-                    vol_accum,
-                    id_ref: SavedLazyVecSlot::capture(&t.id_reference, row),
-                    vol_ref: SavedLazyVecSlot::capture(&t.volatility_reference, row),
-                    last_update: SavedLazyVecSlot::capture(&t.time_of_last_update, row),
-                    bins_start: start,
-                    x_buf_start,
-                    y_buf_start,
-                    bin_len: len,
-                }))
-            }
-            PoolKindTag::ProactivePmm => {
-                let t = &snapshot.proactive_pmm;
-                let (Some(&reserve0), Some(&reserve1), Some(&r_state), Some(&guide_price_e18)) = (
-                    t.reserve0.get(row),
-                    t.reserve1.get(row),
-                    t.r_state.get(row),
-                    t.guide_price_e18.get(row),
-                ) else {
-                    return None;
-                };
-                let second_base = t
-                    .woofi_second_base
-                    .get(row)
-                    .and_then(|opt| opt.as_ref().map(|b| (b.reserve, b.oracle_price)));
-                SavedPoolRowState::ProactivePmm(Box::new(SavedProactivePmm {
-                    row,
-                    reserve0,
-                    reserve1,
-                    r_state,
-                    guide_price_e18,
-                    second_base,
-                }))
-            }
-            PoolKindTag::ShiftedCp => {
-                let t = &snapshot.shifted_cp;
-                let (Some(&real_r0), Some(&real_r1)) = (t.real_r0.get(row), t.real_r1.get(row))
-                else {
-                    return None;
-                };
-                SavedPoolRowState::ShiftedCp(Box::new(SavedShiftedCp {
-                    row,
-                    real_r0,
-                    real_r1,
-                    max_out_0: t.max_out_0.get(row).copied(),
-                    max_out_1: t.max_out_1.get(row).copied(),
-                    smardex_fictitious: SavedOptionalSlot::capture(&t.smardex_fictitious, row),
-                    carbon_orders: SavedOptionalSlot::capture(&t.carbon_orders, row),
-                    fluid_curves: SavedOptionalSlot::capture(&t.fluid_curves, row),
-                }))
-            }
-        };
-        self.entries.push((pool_id, saved));
-        immediate_base
-    }
-
-    #[cfg(test)]
-    fn rollback(&mut self, working: &mut PoolSnapshot) {
-        self.frames.clear();
-        self.rollback_to_checkpoint(
-            working,
-            UndoCheckpoint {
-                entries: 0,
-                u256_cursor: 0,
-                u128_cursor: 0,
-            },
-        );
-    }
-
-    fn rollback_to_depth(&mut self, working: &mut PoolSnapshot, target_depth: usize) {
-        let Some(&cp) = self.frames.get(target_depth) else {
-            return;
-        };
-        self.frames.truncate(target_depth);
-        self.rollback_to_checkpoint(working, cp);
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "exhaustive sparse rollback across all 14 PoolKindTag SoA partitions"
-    )]
-    fn rollback_to_checkpoint(&mut self, working: &mut PoolSnapshot, cp: UndoCheckpoint) {
-        for (_, saved) in self.entries.drain(cp.entries..).rev() {
-            match saved {
-                SavedPoolRowState::UniV2 {
-                    row,
-                    reserve0,
-                    reserve1,
-                    twamm0,
-                    twamm1,
-                } => {
-                    if let Some(s) = working.uni_v2.reserve0.get_mut(row) {
-                        *s = reserve0;
-                    }
-                    if let Some(s) = working.uni_v2.reserve1.get_mut(row) {
-                        *s = reserve1;
-                    }
-                    if let (Some(v), Some(s)) =
-                        (twamm0, working.uni_v2.twamm_virtual_offset0.get_mut(row))
-                    {
-                        *s = v;
-                    }
-                    if let (Some(v), Some(s)) =
-                        (twamm1, working.uni_v2.twamm_virtual_offset1.get_mut(row))
-                    {
-                        *s = v;
-                    }
-                }
-                SavedPoolRowState::AeroV2(boxed) => {
-                    let (row, reserve0, reserve1) = *boxed;
-                    if let Some(s) = working.aero_v2.reserve0.get_mut(row) {
-                        *s = reserve0;
-                    }
-                    if let Some(s) = working.aero_v2.reserve1.get_mut(row) {
-                        *s = reserve1;
-                    }
-                }
-                SavedPoolRowState::Clmm {
-                    kind,
-                    row,
-                    sqrt_price_x96,
-                    tick,
-                    liquidity,
-                } => {
-                    let clmm = match kind {
-                        PoolKindTag::UniV3 => &mut working.uni_v3,
-                        PoolKindTag::AeroCl => &mut working.aero_cl,
-                        PoolKindTag::UniV4 => &mut working.uni_v4.clmm,
-                        _ => continue,
-                    };
-                    if let Some(s) = clmm.sqrt_price_x96.get_mut(row) {
-                        *s = sqrt_price_x96;
-                    }
-                    if let Some(s) = clmm.tick.get_mut(row) {
-                        *s = tick;
-                    }
-                    if let Some(s) = clmm.liquidity.get_mut(row) {
-                        *s = liquidity;
-                    }
-                }
-                SavedPoolRowState::CurveNg {
-                    row,
-                    range_start,
-                    buf_start,
-                    buf_len,
-                    lp_total_supply,
-                } => {
-                    if let (Some(dst_end), Some(src_end)) = (
-                        range_start.checked_add(buf_len),
-                        buf_start.checked_add(buf_len),
-                    ) && let (Some(dst), Some(src)) = (
-                        working.curve_ng.balances.get_mut(range_start..dst_end),
-                        self.u256_buf.get(buf_start..src_end),
-                    ) {
-                        dst.copy_from_slice(src);
-                    }
-                    if let (Some(v), Some(s)) = (
-                        lp_total_supply,
-                        working.curve_ng.lp_total_supply.get_mut(row),
-                    ) {
-                        *s = v;
-                    }
-                }
-                SavedPoolRowState::Balancer {
-                    range_start,
-                    buf_start,
-                    buf_len,
-                } => {
-                    if let (Some(dst_end), Some(src_end)) = (
-                        range_start.checked_add(buf_len),
-                        buf_start.checked_add(buf_len),
-                    ) && let (Some(dst), Some(src)) = (
-                        working.balancer.balances.get_mut(range_start..dst_end),
-                        self.u256_buf.get(buf_start..src_end),
-                    ) {
-                        dst.copy_from_slice(src);
-                    }
-                }
-                SavedPoolRowState::Pendle {
-                    row,
-                    total_pt,
-                    total_sy,
-                    last_ln_implied_rate,
-                } => {
-                    if let Some(s) = working.pendle.total_pt.get_mut(row) {
-                        *s = total_pt;
-                    }
-                    if let Some(s) = working.pendle.total_sy.get_mut(row) {
-                        *s = total_sy;
-                    }
-                    if let Some(s) = working.pendle.last_ln_implied_rate.get_mut(row) {
-                        *s = last_ln_implied_rate;
-                    }
-                }
-                SavedPoolRowState::Erc4626(st) => {
-                    if let Some(s) = working.erc4626.total_assets.get_mut(st.row) {
-                        *s = st.total_assets;
-                    }
-                    if let Some(s) = working.erc4626.total_supply.get_mut(st.row) {
-                        *s = st.total_supply;
-                    }
-                    if let Some(s) = working.erc4626.max_deposit.get_mut(st.row) {
-                        *s = st.max_deposit;
-                    }
-                    if let Some(s) = working.erc4626.max_redeem.get_mut(st.row) {
-                        *s = st.max_redeem;
-                    }
-                }
-                SavedPoolRowState::CurveCrypto {
-                    row,
-                    d,
-                    range_start,
-                    buf_start,
-                    buf_len,
-                } => {
-                    if let (Some(v), Some(s)) = (d, working.curve_crypto.d.get_mut(row)) {
-                        *s = v;
-                    }
-                    if let (Some(dst_end), Some(src_end)) = (
-                        range_start.checked_add(buf_len),
-                        buf_start.checked_add(buf_len),
-                    ) && let (Some(dst), Some(src)) = (
-                        working.curve_crypto.balances.get_mut(range_start..dst_end),
-                        self.u256_buf.get(buf_start..src_end),
-                    ) {
-                        dst.copy_from_slice(src);
-                    }
-                }
-                SavedPoolRowState::GyroElliptic {
-                    range_start,
-                    buf_start,
-                    buf_len,
-                } => {
-                    if let (Some(dst_end), Some(src_end)) = (
-                        range_start.checked_add(buf_len),
-                        buf_start.checked_add(buf_len),
-                    ) && let (Some(dst), Some(src)) = (
-                        working.gyro.balances.get_mut(range_start..dst_end),
-                        self.u256_buf.get(buf_start..src_end),
-                    ) {
-                        dst.copy_from_slice(src);
-                    }
-                }
-                SavedPoolRowState::DiscreteBin(st) => {
-                    let t = &mut working.discrete_bin;
-                    if let Some(s) = t.active_id.get_mut(st.row) {
-                        *s = st.active_id;
-                    }
-                    if let Some(s) = t.vol_accum.get_mut(st.row) {
-                        *s = st.vol_accum;
-                    }
-                    st.id_ref.restore(&mut t.id_reference, st.row);
-                    st.vol_ref.restore(&mut t.volatility_reference, st.row);
-                    st.last_update.restore(&mut t.time_of_last_update, st.row);
-                    if let Some(dst_end) = st.bins_start.checked_add(st.bin_len) {
-                        if let Some(x_end) = st.x_buf_start.checked_add(st.bin_len)
-                            && let (Some(dst), Some(src)) = (
-                                t.bins.reserve_x.get_mut(st.bins_start..dst_end),
-                                self.u128_buf.get(st.x_buf_start..x_end),
-                            )
-                        {
-                            dst.copy_from_slice(src);
-                        }
-                        if let Some(y_end) = st.y_buf_start.checked_add(st.bin_len)
-                            && let (Some(dst), Some(src)) = (
-                                t.bins.reserve_y.get_mut(st.bins_start..dst_end),
-                                self.u128_buf.get(st.y_buf_start..y_end),
-                            )
-                        {
-                            dst.copy_from_slice(src);
-                        }
-                    }
-                }
-                SavedPoolRowState::ProactivePmm(st) => {
-                    let t = &mut working.proactive_pmm;
-                    if let Some(s) = t.reserve0.get_mut(st.row) {
-                        *s = st.reserve0;
-                    }
-                    if let Some(s) = t.reserve1.get_mut(st.row) {
-                        *s = st.reserve1;
-                    }
-                    if let Some(s) = t.r_state.get_mut(st.row) {
-                        *s = st.r_state;
-                    }
-                    if let Some(s) = t.guide_price_e18.get_mut(st.row) {
-                        *s = st.guide_price_e18;
-                    }
-                    if let (Some((res, price)), Some(Some(base))) =
-                        (st.second_base, t.woofi_second_base.get_mut(st.row))
-                    {
-                        base.reserve = res;
-                        base.oracle_price = price;
-                    }
-                }
-                SavedPoolRowState::ShiftedCp(st) => {
-                    let t = &mut working.shifted_cp;
-                    if let Some(s) = t.real_r0.get_mut(st.row) {
-                        *s = st.real_r0;
-                    }
-                    if let Some(s) = t.real_r1.get_mut(st.row) {
-                        *s = st.real_r1;
-                    }
-                    if let (Some(v), Some(s)) = (st.max_out_0, t.max_out_0.get_mut(st.row)) {
-                        *s = v;
-                    }
-                    if let (Some(v), Some(s)) = (st.max_out_1, t.max_out_1.get_mut(st.row)) {
-                        *s = v;
-                    }
-                    st.smardex_fictitious
-                        .restore(&mut t.smardex_fictitious, st.row);
-                    st.carbon_orders.restore(&mut t.carbon_orders, st.row);
-                    st.fluid_curves.restore(&mut t.fluid_curves, st.row);
-                }
-            }
-        }
-        self.u256_buf.truncate(cp.u256_cursor);
-        self.u128_buf.truncate(cp.u128_cursor);
-    }
-}
-
-/// Applies `legs` in execution order to `working`, recording pre-mutation pool state into `undo`
-/// so later beam prefixes roll back in `O(touched_pools)` instead of cloning the full snapshot.
+/// Applies `legs` in execution order to a sparse [`PoolOverlay`] without cloning the full
+/// [`PoolSnapshot`].
 ///
 /// The legs were just replayed on the same state, so any failure here is a divergence between
 /// replay and commit, a fault of the whole request that names the leg's pool.
-fn commit_legs_with_undo(
-    working: &mut PoolSnapshot,
-    undo: &mut PoolStateUndoLog,
+fn commit_legs_to_overlay(
+    overlay: &mut PoolOverlay<'_>,
     legs: &[SwapLeg],
 ) -> Result<(), RoutingError> {
+    let snapshot = overlay.snapshot();
     for leg in legs {
         let diverged = RoutingError::CommitDiverged {
             pool_id: leg.pool_id,
         };
-        let tid_in = resolve_asset_token_id(working, leg.token_in)?;
-        let tid_out = resolve_asset_token_id(working, leg.token_out)?;
-        undo.record_pool(working, leg.pool_id);
-        let applied = hpm_protocols::math::apply_pool_swap(
-            working,
-            leg.pool_id,
-            tid_in,
-            tid_out,
-            leg.amount_in,
-        )
-        .map_err(|_| diverged)?;
+        let tid_in = resolve_asset_token_id(snapshot, leg.token_in)?;
+        let tid_out = resolve_asset_token_id(snapshot, leg.token_out)?;
+        let applied = overlay
+            .apply_swap(leg.pool_id, tid_in, tid_out, leg.amount_in)
+            .map_err(|_| diverged)?;
         if applied.amount_out != leg.expected_amount_out {
             return Err(RoutingError::CommitDiverged {
                 pool_id: leg.pool_id,
@@ -3697,7 +3013,7 @@ fn build_cow_only_result(
 
 /// Estimates ideal zero-slippage output by probing `1 / 10_000` of `amount_in` across candidate paths.
 fn best_spot_reference_output_with_cache<'s>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     paths: &[CandidatePath],
     amount_in: U256,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
@@ -3709,10 +3025,10 @@ fn best_spot_reference_output_with_cache<'s>(
     let mut best_scaled = U256::ZERO;
     let mut overlay: Option<PoolStateOverlay<'_>> = None;
     for path in paths.iter().take(8) {
-        let out_opt = if path_supports_readonly_eval(snapshot, &path.hops) {
+        let out_opt = if path_supports_readonly_eval(view.snapshot(), &path.hops) {
             quote_path_readonly_u256_with_cache(&path.hops, probe, hop_cache)
         } else {
-            let ov = overlay.get_or_insert_with(|| PoolStateOverlay::new(snapshot));
+            let ov = overlay.get_or_insert_with(|| PoolStateOverlay::from_view(view));
             ov.reset();
             let mut cur = probe;
             let mut ok = true;
@@ -4047,7 +3363,7 @@ mod tests {
         let mut scratch = RoutingScratchpad::new();
         let paths = trade_paths(&mut scratch, &ctx, &snap, trade).expect("paths");
         let (ceiling, target) = (trade.amount_in, U256::from(600u64));
-        let mut memo = CoverMemo::new(&snap, target, ceiling);
+        let mut memo = CoverMemo::new(SnapshotView::base(&snap), target, ceiling);
         let mut hop_cache = PreparedHopQuoteCache::new(&snap);
         for path in &paths.subgraph.paths {
             memo.search(
@@ -4164,7 +3480,7 @@ mod tests {
         let mut scratch = RoutingScratchpad::new();
         let paths = trade_paths(&mut scratch, &ctx, &snap, trade).expect("paths");
         let (ceiling, target) = (trade.amount_in, U256::from(target));
-        let mut memo = CoverMemo::new(&snap, target, ceiling);
+        let mut memo = CoverMemo::new(SnapshotView::base(&snap), target, ceiling);
         let mut hop_cache = PreparedHopQuoteCache::new(&snap);
         let capacities = memo.search_single_paths(&paths.subgraph.paths, &mut hop_cache);
         let fills = fill_split_shapes(
@@ -4471,7 +3787,11 @@ mod tests {
             paths: [path(0), path(1)].into_iter().collect(),
             weights: weights.into_iter().collect(),
         };
-        let mut memo = CoverMemo::new(&snap, U256::from(50u64), U256::from(1_000u64));
+        let mut memo = CoverMemo::new(
+            SnapshotView::base(&snap),
+            U256::from(50u64),
+            U256::from(1_000u64),
+        );
         let mut hop_cache = PreparedHopQuoteCache::new(&snap);
         memo.search(
             single_path_shape(&path(0)),
@@ -4703,35 +4023,51 @@ mod tests {
             .push(hpm_pool_state::TickWordCoverage::inclusive(-80, -73));
         orig.validate_invariants().expect("valid");
 
-        // 1. Verify PoolStateUndoLog restores UniV2, AeroV2 (Volatile & Stable), Balancer, and UniV3 bit-for-bit.
+        // 1. Verify PoolOverlay matches cloned-snapshot apply_pool_swap across UniV2, AeroV2
+        //    (Volatile & Stable), Balancer, and UniV3 bit-for-bit without mutating `orig`.
         let mut working = orig.clone();
-        let mut undo = PoolStateUndoLog::default();
-        for (pid, tin, tout, amt) in [
+        let mut overlay = PoolOverlay::new(&orig);
+        let probes = [
             (PoolId(0), TokenId(0), TokenId(1), U256::from(10 * eth)),
             (PoolId(1), TokenId(0), TokenId(1), U256::from(10 * eth)),
             (PoolId(2), TokenId(0), TokenId(1), U256::from(10 * eth)),
             (PoolId(3), TokenId(0), TokenId(1), U256::from(10 * eth)),
             (PoolId(4), TokenId(0), TokenId(2), U256::from(10 * eth)),
             (PoolId(5), TokenId(2), TokenId(1), U256::from(10_000 * usdc)),
-            // Second swap on Pool 0 verifies repeated touches keep original pre-mutation snapshot.
+            // Second swap on Pool 0 verifies repeated touches accumulate identically.
             (PoolId(0), TokenId(0), TokenId(1), U256::from(5 * eth)),
-        ] {
-            undo.record_pool(&working, pid);
-            hpm_protocols::math::apply_pool_swap(&mut working, pid, tin, tout, amt).expect("swap");
+        ];
+        for (pid, tin, tout, amt) in probes {
+            let q_snap = hpm_protocols::math::apply_pool_swap(&mut working, pid, tin, tout, amt)
+                .expect("snap swap");
+            let q_ov = overlay
+                .apply_swap(pid, tin, tout, amt)
+                .expect("overlay swap");
+            assert_eq!(q_snap, q_ov);
         }
-        assert_ne!(working.uni_v2.reserve0, orig.uni_v2.reserve0);
-        assert_ne!(working.aero_v2.reserve0, orig.aero_v2.reserve0);
-        assert_ne!(working.balancer.balances, orig.balancer.balances);
-        assert_ne!(working.uni_v3.sqrt_price_x96, orig.uni_v3.sqrt_price_x96);
-        undo.rollback(&mut working);
-        assert_eq!(working.uni_v2.reserve0, orig.uni_v2.reserve0);
-        assert_eq!(working.uni_v2.reserve1, orig.uni_v2.reserve1);
-        assert_eq!(working.aero_v2.reserve0, orig.aero_v2.reserve0);
-        assert_eq!(working.aero_v2.reserve1, orig.aero_v2.reserve1);
-        assert_eq!(working.balancer.balances, orig.balancer.balances);
-        assert_eq!(working.uni_v3.sqrt_price_x96, orig.uni_v3.sqrt_price_x96);
-        assert_eq!(working.uni_v3.tick, orig.uni_v3.tick);
-        assert_eq!(working.uni_v3.liquidity, orig.uni_v3.liquidity);
+        let view = SnapshotView::with_overlay(&overlay);
+        for (pid, tin, tout, amt) in [
+            (PoolId(0), TokenId(0), TokenId(1), U256::from(3 * eth)),
+            (PoolId(1), TokenId(0), TokenId(1), U256::from(3 * eth)),
+            (PoolId(2), TokenId(0), TokenId(1), U256::from(3 * eth)),
+            (PoolId(3), TokenId(0), TokenId(1), U256::from(3 * eth)),
+            (PoolId(4), TokenId(0), TokenId(2), U256::from(3 * eth)),
+            (PoolId(5), TokenId(2), TokenId(1), U256::from(3_000 * usdc)),
+        ] {
+            let q_snap =
+                hpm_protocols::math::quote_pool_swap_for_execution(&working, pid, tin, tout, amt)
+                    .expect("post snap quote");
+            let q_view = view
+                .quote_swap_for_execution(pid, tin, tout, amt)
+                .expect("post view quote");
+            assert_eq!(q_snap, q_view);
+            assert_eq!(
+                crate::subgraph::normalized_pool_score(&working, pid),
+                crate::subgraph::normalized_pool_score_in_view(view, pid)
+            );
+        }
+        overlay.reset();
+        assert!(overlay.is_empty());
 
         // 2. Verify parallel scoped search_portfolio (MonotonicClock) matches serial (SteppedClock) bit-for-bit.
         let weth = AssetId::erc20(Chain::Base, addr(0x11));
@@ -4894,44 +4230,56 @@ mod tests {
         // Cyclic link 0 -> 1 -> 0, plus 2 -> 0 (2-hop chain into cycle).
         orig.curve_ng.base_pool_id = vec![1, 0, 0];
 
-        let mut working = orig.clone();
-        let mut undo = PoolStateUndoLog::default();
-        undo.record_pool(&working, PoolId(0));
+        let make_trade_for = |pool_id: PoolId| {
+            let a0 = AssetId::erc20(Chain::Base, addr(0x01));
+            let a1 = AssetId::erc20(Chain::Base, addr(0x02));
+            Arc::new(RoutedTrade {
+                kind: SwapDemandKind::SpendBucket,
+                token_in: a0,
+                token_out: a1,
+                amount_in: U256::from(10u64),
+                amount_out: U256::from(10u64),
+                min_amount_out: U256::from(10u64),
+                price_impact_bps: 0,
+                legs: vec![SwapLeg {
+                    pool_id,
+                    pool_address: addr(0x20),
+                    protocol_tag: PoolKindTag::CurveNg,
+                    protocol_id: crate::types::default_protocol_id(PoolKindTag::CurveNg),
+                    token_in: a0,
+                    token_out: a1,
+                    amount_in: U256::from(10u64),
+                    expected_amount_out: U256::from(10u64),
+                    min_amount_out: U256::from(10u64),
+                    estimated_gas: 100_000,
+                    crossed_ticks: 0,
+                    split_index: 0,
+                }],
+                allocations: Vec::new(),
+                expected_gas_units: 100_000,
+                gas_cost_base: U256::ZERO,
+                gas_cost_out_token: U256::ZERO,
+                telemetry: SolverTelemetry::default(),
+            })
+        };
+        let t0 = make_trade_for(PoolId(0));
+        let mut p0: PrefixStepList<'_> = SmallVec::new();
+        p0.push((0, &t0));
+        let mutated0 = collect_prefix_mutated_pools(&orig, &[p0]);
         assert_eq!(
-            undo.entries.len(),
-            2,
-            "recording PoolId(0) must record pool 0 and its immediate base pool 1 without overflowing"
-        );
-        // Mutate both pool 0 and pool 1 balances and verify rollback restores both.
-        if let Some(slot) = working.curve_ng.balances.get_mut(0) {
-            *slot = U256Bytes::from(U256::from(999u64));
-        }
-        if let Some(slot) = working.curve_ng.balances.get_mut(2) {
-            *slot = U256Bytes::from(U256::from(888u64));
-        }
-        undo.rollback(&mut working);
-        assert_eq!(
-            working.curve_ng.balances, orig.curve_ng.balances,
-            "rollback must restore cyclic CurveNg pool and immediate base balances"
+            mutated0.as_slice(),
+            &[PoolId(0), PoolId(1)],
+            "collecting PoolId(0) must include pool 0 and immediate base pool 1 without overflowing"
         );
 
-        // Recording pool 2 must bound traversal to at most pool 2 and its immediate base (pool 0).
-        let mut undo_chain = PoolStateUndoLog::default();
-        undo_chain.record_pool(&working, PoolId(2));
+        let t2 = make_trade_for(PoolId(2));
+        let mut p2: PrefixStepList<'_> = SmallVec::new();
+        p2.push((0, &t2));
+        let mutated2 = collect_prefix_mutated_pools(&orig, &[p2]);
         assert_eq!(
-            undo_chain.entries.len(),
-            2,
-            "record_pool must bound CurveNg capture to selected row + immediate base only"
-        );
-        assert_eq!(
-            undo_chain.entries.first().map(|(pid, _)| *pid),
-            Some(PoolId(2)),
-            "selected row recorded first"
-        );
-        assert_eq!(
-            undo_chain.entries.get(1).map(|(pid, _)| *pid),
-            Some(PoolId(0)),
-            "immediate base recorded second"
+            mutated2.as_slice(),
+            &[PoolId(2), PoolId(0)],
+            "mutated pool collection must bound CurveNg traversal to selected row + immediate base only"
         );
     }
 
@@ -5250,6 +4598,7 @@ mod tests {
             eligible: &eligible,
             pricing_snapshot: &snap,
             policy: ExecutionPolicy::default(),
+            prefix_cache: None,
         };
         let progress = Progress {
             bitmap_us: 0,
@@ -5360,7 +4709,7 @@ mod tests {
     #[test]
     #[expect(
         clippy::too_many_lines,
-        reason = "verifies per-frame undo checkpoints, shared-pool rollback, and mid-trade failure recovery"
+        reason = "verifies zero-clone prefix overlay accumulation, shared-pool state parity, and failed commit rejection"
     )]
     fn undo_log_prefix_checkpoints_restore_shared_pool_and_rollback_failed_commit() {
         let (base_snap, _block, assets) = two_pools(PairKind::ConstantProduct([
@@ -5372,47 +4721,25 @@ mod tests {
         let dx0 = U256::from(100_000u64);
         let dx1 = U256::from(50_000u64);
 
-        let snap_bytes = |s: &PoolSnapshot| s.to_rkyv_bytes().expect("serialize snapshot").to_vec();
-        let base_bytes = snap_bytes(&base_snap);
-        let mut working = base_snap.clone();
-        let mut undo = PoolStateUndoLog::default();
-
-        // Frame 0 mutates PoolId(0).
-        undo.push_frame();
-        undo.record_pool(&working, PoolId(0));
+        let mut ref_after_0 = base_snap.clone();
         let q0 = hpm_protocols::math::apply_pool_swap(
-            &mut working,
+            &mut ref_after_0,
             PoolId(0),
             TokenId(0),
             TokenId(1),
             dx0,
         )
         .expect("frame 0 swap");
-        let after_frame0_bytes = snap_bytes(&working);
-
-        // Frame 1 mutates the SAME PoolId(0) again: per-frame dedup must capture `after_frame0`
-        // rather than skipping because Frame 0 already recorded PoolId(0).
-        undo.push_frame();
-        undo.record_pool(&working, PoolId(0));
+        let mut ref_after_1 = ref_after_0.clone();
         let q1 = hpm_protocols::math::apply_pool_swap(
-            &mut working,
+            &mut ref_after_1,
             PoolId(0),
             TokenId(0),
             TokenId(1),
             dx1,
         )
         .expect("frame 1 swap");
-        assert_ne!(snap_bytes(&working), after_frame0_bytes);
 
-        // Rolling back to depth 1 must restore exact post-Frame-0 state (NOT base_snap!).
-        undo.rollback_to_depth(&mut working, 1);
-        assert_eq!(snap_bytes(&working), after_frame0_bytes);
-        assert_eq!(undo.frame_depth(), 1);
-
-        // Now verify `sync_prefix_state` rolls back cleanly when a commit diverges mid-trade.
-        let mut applied_steps: SmallVec<[usize; 8]> = SmallVec::new();
-        let mut working2 = base_snap;
-        let mut undo2 = PoolStateUndoLog::default();
         let make_leg = |amt_in: U256, exp_out: U256| SwapLeg {
             pool_id: PoolId(0),
             pool_address: Address::repeat_byte(0xAA),
@@ -5442,6 +4769,21 @@ mod tests {
             gas_cost_out_token: U256::ZERO,
             telemetry: SolverTelemetry::default(),
         });
+        let trade_ok_2 = Arc::new(RoutedTrade {
+            kind: SwapDemandKind::SpendBucket,
+            token_in,
+            token_out,
+            amount_in: dx1,
+            amount_out: q1.amount_out,
+            min_amount_out: q1.amount_out,
+            price_impact_bps: 0,
+            legs: vec![make_leg(dx1, q1.amount_out)],
+            allocations: Vec::new(),
+            expected_gas_units: 90_000,
+            gas_cost_base: U256::ZERO,
+            gas_cost_out_token: U256::ZERO,
+            telemetry: SolverTelemetry::default(),
+        });
         let trade_bad = Arc::new(RoutedTrade {
             kind: SwapDemandKind::SpendBucket,
             token_in,
@@ -5462,38 +4804,504 @@ mod tests {
             telemetry: SolverTelemetry::default(),
         });
 
-        sync_prefix_state(
-            &mut working2,
-            &mut undo2,
-            &mut applied_steps,
-            &[(10, &trade_ok)],
-        )
-        .expect("step 10 commits");
-        assert_eq!(snap_bytes(&working2), after_frame0_bytes);
-        assert_eq!(applied_steps.as_slice(), &[10]);
-
-        let err = sync_prefix_state(
-            &mut working2,
-            &mut undo2,
-            &mut applied_steps,
-            &[(10, &trade_ok), (11, &trade_bad)],
-        );
-        assert!(matches!(err, Err(RoutingError::CommitDiverged { .. })));
+        let ov0 = build_prefix_overlay(&base_snap, &[(10, &trade_ok)]).expect("step 10 commits");
         assert_eq!(
-            snap_bytes(&working2),
-            after_frame0_bytes,
-            "failed mid-trade commit must roll back cleanly to prior prefix frame"
+            ov0.quote_swap_for_execution(PoolId(0), TokenId(0), TokenId(1), dx1)
+                .expect("ov0 quote"),
+            hpm_protocols::math::quote_pool_swap_for_execution(
+                &ref_after_0,
+                PoolId(0),
+                TokenId(0),
+                TokenId(1),
+                dx1
+            )
+            .expect("ref0 quote")
         );
-        assert_eq!(applied_steps.as_slice(), &[10]);
-        assert_eq!(undo2.frame_depth(), 1);
 
-        // Full rollback to empty prefix restores base_snap bit-for-bit and truncates flat buffers.
-        sync_prefix_state(&mut working2, &mut undo2, &mut applied_steps, &[])
-            .expect("rollback to empty");
-        assert_eq!(snap_bytes(&working2), base_bytes);
-        assert!(applied_steps.is_empty());
-        assert_eq!(undo2.frame_depth(), 0);
-        assert_eq!(undo2.u256_buf.len(), 0);
-        assert_eq!(undo2.u128_buf.len(), 0);
+        let ov1 = build_prefix_overlay(&base_snap, &[(10, &trade_ok), (11, &trade_ok_2)])
+            .expect("step 10+11 commits");
+        assert_eq!(
+            ov1.quote_swap_for_execution(PoolId(0), TokenId(0), TokenId(1), dx1)
+                .expect("ov1 quote"),
+            hpm_protocols::math::quote_pool_swap_for_execution(
+                &ref_after_1,
+                PoolId(0),
+                TokenId(0),
+                TokenId(1),
+                dx1
+            )
+            .expect("ref1 quote")
+        );
+
+        let err = build_prefix_overlay(&base_snap, &[(10, &trade_ok), (11, &trade_bad)]);
+        assert!(matches!(err, Err(RoutingError::CommitDiverged { .. })));
+
+        let empty_ov = build_prefix_overlay(&base_snap, &[]).expect("empty prefix");
+        assert!(empty_ov.is_empty());
+        assert!(SnapshotView::with_overlay(&empty_ov).overlay().is_none());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential equivalence test proving zero-clone overlay + Stage1PrefixCache beam search matches cloned-PoolSnapshot reference bit-for-bit on a 1,000-pool multi-venue coupled portfolio"
+    )]
+    fn zero_clone_overlay_beam_search_matches_cloned_snapshot_reference_bit_for_bit() {
+        use alloy_primitives::I256;
+        use hpm_pool_state::{
+            CurveStableFlavor, GyroFlavor, I256Bytes, NO_LINKED_POOL, RangeU32, SolidlyCurveKind,
+            TickWordCoverage,
+        };
+        use hpm_protocols::math::{
+            apply_pool_swap, fixed::WAD, gyro::derive_eclp_params, pendle::IMPLIED_RATE_TIME,
+        };
+
+        let make_addr = |id: u32| -> Address {
+            let mut b = [0u8; 20];
+            b[0] = 0xAA;
+            b[16..20].copy_from_slice(&id.to_le_bytes());
+            Address::new(b)
+        };
+
+        let num_pools = 1_000u32;
+        let num_tokens = 128u32;
+        let eth = 1_000_000_000_000_000_000u128;
+        let usdc = 1_000_000u128;
+        let tokens: Vec<TokenMeta> = (0..num_tokens)
+            .map(|i| {
+                let (decimals, price_hint, custody) = match i {
+                    0 => (18u8, 3_000 * eth, CustodyKind::FungibleErc20),
+                    1 | 2 => (6u8, eth, CustodyKind::FungibleErc20),
+                    6 => (18u8, 3_000 * eth, CustodyKind::Native),
+                    _ => (18u8, 10 * eth, CustodyKind::FungibleErc20),
+                };
+                let addr = if i == 6 {
+                    Address::ZERO
+                } else {
+                    make_addr(i + 1)
+                };
+                TokenMeta {
+                    address: AddressBytes::from(addr),
+                    decimals,
+                    flags: TokenFlags::NONE,
+                    custody_kind: custody,
+                    base_price_hint_e18: price_hint,
+                }
+            })
+            .collect();
+
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let mut pairs: Vec<[TokenId; 2]> = Vec::with_capacity(usize::try_from(num_pools).unwrap());
+        let mut locators: Vec<PoolLocator> =
+            Vec::with_capacity(usize::try_from(num_pools).unwrap());
+
+        // Multi-venue core pools (UniV2, AeroV2 Volatile/Stable, Balancer, UniV3, CurveNg, Pendle, GyroE)
+        let core: [([TokenId; 2], PoolKindTag, u32); 9] = [
+            ([TokenId(0), TokenId(1)], PoolKindTag::UniV2, 0),
+            ([TokenId(0), TokenId(1)], PoolKindTag::AeroV2, 0),
+            ([TokenId(0), TokenId(1)], PoolKindTag::Balancer, 0),
+            ([TokenId(0), TokenId(1)], PoolKindTag::UniV3, 0),
+            ([TokenId(0), TokenId(2)], PoolKindTag::UniV2, 1),
+            ([TokenId(2), TokenId(1)], PoolKindTag::AeroV2, 1),
+            ([TokenId(2), TokenId(1)], PoolKindTag::CurveNg, 0),
+            ([TokenId(2), TokenId(1)], PoolKindTag::Pendle, 0),
+            ([TokenId(2), TokenId(1)], PoolKindTag::GyroElliptic, 0),
+        ];
+        for (pair, tag, row_index) in core {
+            pairs.push(pair);
+            locators.push(PoolLocator {
+                protocol_tag: tag,
+                flags,
+                row_index,
+            });
+        }
+        for (next_v2_row, p) in (2u32..).zip(9..num_pools) {
+            let hub = TokenId(p % 3);
+            let tail = TokenId(7 + (p % (num_tokens - 7)));
+            pairs.push([hub, tail]);
+            locators.push(PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: next_v2_row,
+            });
+        }
+
+        let slices: Vec<&[TokenId]> = pairs.iter().map(<[TokenId; 2]>::as_slice).collect();
+        let csr = PoolGraphCsr::build(num_tokens, &slices, locators).unwrap();
+        let mut bitmaps = PoolBitmaps::from_csr(&csr);
+        bitmaps.liquid_tier_pools.insert_range(0..num_pools);
+        bitmaps.touching_hubs.insert_range(0..num_pools);
+
+        let now = 1_795_100_000u64;
+        let block_ref = BlockRef {
+            chain: Chain::Base,
+            number: 63_500_000,
+            hash: B256::repeat_byte(0x42),
+            parent_hash: B256::repeat_byte(0x41),
+            state_root: B256::repeat_byte(0x40),
+            timestamp: now,
+        };
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader::from_block_ref(block_ref),
+            tokens,
+            csr,
+            bitmaps,
+        );
+
+        // UniV2 rows 0, 1, and 2..
+        for &(pid_u32, r0, r1, fee) in &[
+            (0u32, 500 * eth, 1_500_000 * usdc, 30u16),
+            (4u32, 600 * eth, 1_800_000 * usdc, 25u16),
+        ] {
+            snap.uni_v2.pool_ids.push(PoolId(pid_u32));
+            snap.uni_v2
+                .addresses
+                .push(AddressBytes::from(make_addr(10_000 + pid_u32)));
+            snap.uni_v2.reserve0.push(r0);
+            snap.uni_v2.reserve1.push(r1);
+            snap.uni_v2.fee_bps.push(fee);
+            snap.uni_v2.gas_overhead.push(95_000);
+        }
+        for p in 9..num_pools {
+            let [hub, tail] = pairs.get(usize::try_from(p).unwrap()).copied().unwrap();
+            let r_for = |tid: TokenId| -> u128 {
+                let meta = snap.token_meta(tid).unwrap();
+                let scale = U256::from(10u64).pow(U256::from(meta.decimals));
+                u128::try_from(
+                    U256::from(200_000u64) * scale * U256::from(eth)
+                        / U256::from(meta.base_price_hint_e18),
+                )
+                .unwrap()
+            };
+            let r0 = r_for(hub);
+            let r1 = r_for(tail);
+            snap.uni_v2.pool_ids.push(PoolId(p));
+            snap.uni_v2
+                .addresses
+                .push(AddressBytes::from(make_addr(10_000 + p)));
+            snap.uni_v2.reserve0.push(r0);
+            snap.uni_v2.reserve1.push(r1);
+            snap.uni_v2.fee_bps.push(30);
+            snap.uni_v2.gas_overhead.push(95_000);
+        }
+
+        // AeroV2 rows 0 (Volatile) & 1 (Stable)
+        snap.aero_v2.pool_ids.push(PoolId(1));
+        snap.aero_v2
+            .addresses
+            .push(AddressBytes::from(make_addr(10_001)));
+        snap.aero_v2.curve_kind.push(SolidlyCurveKind::Volatile);
+        snap.aero_v2
+            .reserve0
+            .push(U256Bytes::from(U256::from(400 * eth)));
+        snap.aero_v2
+            .reserve1
+            .push(U256Bytes::from(U256::from(1_200_000 * usdc)));
+        snap.aero_v2
+            .dec0_scale
+            .push(U256Bytes::from(U256::from(eth)));
+        snap.aero_v2
+            .dec1_scale
+            .push(U256Bytes::from(U256::from(usdc)));
+        snap.aero_v2.fee_ppm.push(2_000);
+
+        snap.aero_v2.pool_ids.push(PoolId(5));
+        snap.aero_v2
+            .addresses
+            .push(AddressBytes::from(make_addr(10_005)));
+        snap.aero_v2.curve_kind.push(SolidlyCurveKind::Stable);
+        snap.aero_v2
+            .reserve0
+            .push(U256Bytes::from(U256::from(5_000_000 * usdc)));
+        snap.aero_v2
+            .reserve1
+            .push(U256Bytes::from(U256::from(5_000_000 * usdc)));
+        snap.aero_v2
+            .dec0_scale
+            .push(U256Bytes::from(U256::from(usdc)));
+        snap.aero_v2
+            .dec1_scale
+            .push(U256Bytes::from(U256::from(usdc)));
+        snap.aero_v2.fee_ppm.push(400);
+
+        // Balancer row 0
+        snap.balancer.pool_ids.push(PoolId(2));
+        snap.balancer
+            .addresses
+            .push(AddressBytes::from(make_addr(10_002)));
+        snap.balancer
+            .token_range
+            .push(RangeU32 { start: 0, len: 2 });
+        snap.balancer
+            .balances
+            .push(U256Bytes::from(U256::from(350 * eth)));
+        snap.balancer
+            .balances
+            .push(U256Bytes::from(U256::from(1_050_000 * usdc)));
+        snap.balancer
+            .weights_wad
+            .push(U256Bytes::from(U256::from(500_000_000_000_000_000u128)));
+        snap.balancer
+            .weights_wad
+            .push(U256Bytes::from(U256::from(500_000_000_000_000_000u128)));
+        snap.balancer
+            .scaling_factors
+            .push(U256Bytes::from(U256::from(eth)));
+        snap.balancer
+            .scaling_factors
+            .push(U256Bytes::from(U256::from(1_000_000_000_000u128 * eth)));
+        snap.balancer.swap_fee_wad.push(1_500_000_000_000_000);
+        snap.balancer.amplification.push(0);
+
+        // UniV3 row 0
+        let active_tick = -196_255;
+        let sqrt_p = crate::clmm_sqrt_ratio_at_tick(active_tick).unwrap();
+        let range = snap
+            .uni_v3
+            .ticks
+            .push_page(&[
+                (-202_260, 40_000_000_000_000_000_000i128),
+                (-199_260, 20_000_000_000_000_000_000i128),
+                (-193_260, -20_000_000_000_000_000_000i128),
+                (-190_260, -40_000_000_000_000_000_000i128),
+            ])
+            .unwrap();
+        snap.uni_v3.pool_ids.push(PoolId(3));
+        snap.uni_v3
+            .addresses
+            .push(AddressBytes::from(make_addr(10_003)));
+        snap.uni_v3.sqrt_price_x96.push(U256Bytes::from(sqrt_p));
+        snap.uni_v3.tick.push(active_tick);
+        snap.uni_v3.liquidity.push(60_000_000_000_000_000_000);
+        snap.uni_v3.fee_ppm.push(500);
+        snap.uni_v3.tick_spacing.push(10);
+        snap.uni_v3.tick_page_range.push(range);
+        snap.uni_v3
+            .hydrated_word_bounds
+            .push(TickWordCoverage::inclusive(-80, -73));
+
+        // CurveNg row 0 (USDT/USDC 6-dec)
+        let rate_6 = U256::from(1_000_000_000_000u128) * WAD;
+        snap.curve_ng.pool_ids.push(PoolId(6));
+        snap.curve_ng
+            .addresses
+            .push(AddressBytes::from(make_addr(10_006)));
+        snap.curve_ng.coin_range.push(RangeU32 { start: 0, len: 2 });
+        snap.curve_ng
+            .balances
+            .push(U256Bytes::from(U256::from(4_000_000 * usdc)));
+        snap.curve_ng
+            .balances
+            .push(U256Bytes::from(U256::from(4_000_000 * usdc)));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(rate_6));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(rate_6));
+        snap.curve_ng.initial_a.push(20_000);
+        snap.curve_ng.future_a.push(20_000);
+        snap.curve_ng.initial_a_time.push(0);
+        snap.curve_ng.future_a_time.push(0);
+        snap.curve_ng.fee.push(4_000_000);
+        snap.curve_ng.offpeg_fee_multiplier.push(20_000_000_000);
+        snap.curve_ng.admin_fee.push(5_000_000_000);
+        snap.curve_ng.flavor.push(CurveStableFlavor::StableNg);
+        snap.curve_ng.a_precision.push(100);
+        snap.curve_ng
+            .base_virtual_price
+            .push(U256Bytes::from(U256::ZERO));
+        snap.curve_ng.base_pool_id.push(NO_LINKED_POOL);
+        snap.curve_ng
+            .lp_total_supply
+            .push(U256Bytes::from(U256::ZERO));
+
+        // Pendle row 0 (USDT/USDC)
+        let p_depth = 3_000_000i128 * 1_000_000i128;
+        snap.pendle.pool_ids.push(PoolId(7));
+        snap.pendle
+            .addresses
+            .push(AddressBytes::from(make_addr(10_007)));
+        snap.pendle.total_pt.push(p_depth);
+        snap.pendle.total_sy.push(p_depth);
+        snap.pendle.total_lp.push(p_depth);
+        snap.pendle.expiry.push(now + IMPLIED_RATE_TIME / 2);
+        snap.pendle.scalar_root.push(50_000_000_000_000_000_000);
+        snap.pendle.initial_anchor.push(1_050_000_000_000_000_000);
+        snap.pendle.ln_fee_rate_root.push(10_000_000_000_000_000);
+        snap.pendle
+            .last_ln_implied_rate
+            .push(80_000_000_000_000_000);
+        snap.pendle.py_index_stored.push(U256Bytes::from(WAD));
+        snap.pendle.reserve_fee_percent.push(80);
+
+        // GyroE row 0 (USDT/USDC)
+        let eclp = derive_eclp_params(
+            I256::try_from(707_106_781_186_547_524i128).unwrap(),
+            I256::try_from(707_106_781_186_547_524i128).unwrap(),
+            I256::try_from(950_000_000_000_000_000i128).unwrap(),
+            I256::try_from(1_050_000_000_000_000_000i128).unwrap(),
+            I256::try_from(2_000_000_000_000_000_000i128).unwrap(),
+        )
+        .unwrap();
+        snap.gyro.pool_ids.push(PoolId(8));
+        snap.gyro
+            .addresses
+            .push(AddressBytes::from(make_addr(10_008)));
+        snap.gyro.flavor.push(GyroFlavor::GyroE);
+        snap.gyro.token_range.push(RangeU32 { start: 0, len: 2 });
+        snap.gyro
+            .balances
+            .push(U256Bytes::from(U256::from(3_000_000 * usdc)));
+        snap.gyro
+            .balances
+            .push(U256Bytes::from(U256::from(3_000_000 * usdc)));
+        snap.gyro.scaling_factors.push(U256Bytes::from(rate_6));
+        snap.gyro.scaling_factors.push(U256Bytes::from(rate_6));
+        snap.gyro.swap_fee_wad.push(1_000_000_000_000_000);
+        snap.gyro.c.push(I256Bytes::from(eclp.c));
+        snap.gyro.s.push(I256Bytes::from(eclp.s));
+        snap.gyro.alpha.push(I256Bytes::from(eclp.alpha));
+        snap.gyro.beta.push(I256Bytes::from(eclp.beta));
+        snap.gyro.lambda.push(I256Bytes::from(eclp.lambda));
+        snap.gyro
+            .tau_alpha_x
+            .push(I256Bytes::from(eclp.tau_alpha_x));
+        snap.gyro
+            .tau_alpha_y
+            .push(I256Bytes::from(eclp.tau_alpha_y));
+        snap.gyro.tau_beta_x.push(I256Bytes::from(eclp.tau_beta_x));
+        snap.gyro.tau_beta_y.push(I256Bytes::from(eclp.tau_beta_y));
+        snap.gyro.u.push(I256Bytes::from(eclp.u));
+        snap.gyro.v.push(I256Bytes::from(eclp.v));
+        snap.gyro.w.push(I256Bytes::from(eclp.w));
+        snap.gyro.z.push(I256Bytes::from(eclp.z));
+        snap.gyro.d_sq.push(I256Bytes::from(eclp.d_sq));
+
+        let weth_asset = AssetId::erc20(Chain::Base, make_addr(1));
+        let usdc_asset = AssetId::erc20(Chain::Base, make_addr(2));
+        let usdt_asset = AssetId::erc20(Chain::Base, make_addr(3));
+
+        let mut req = RouteRequest::single_swap(
+            block_ref,
+            TokenDemand::simple(weth_asset, usdc_asset, U256::from(80 * eth), U256::ZERO),
+            usdc_asset,
+            50_000_000,
+        );
+        req.netting = NettingMode::FlowOnly;
+        req.budget = SolveBudget::DETERMINISTIC;
+        req.demands.push(TokenDemand::simple(
+            weth_asset,
+            usdt_asset,
+            U256::from(60 * eth),
+            U256::ZERO,
+        ));
+        req.demands.push(TokenDemand::cover_deficit(
+            usdt_asset,
+            usdc_asset,
+            U256::from(200_000 * usdc),
+            U256::from(50_000 * usdc),
+            U256::ZERO,
+        ));
+
+        // 1. Run production zero-clone overlay + Stage1PrefixCache beam search.
+        let mut router = ConvexRouter::new();
+        let opt_res = router.route_v2(&snap, &req).expect("route_v2");
+
+        // 2. Run explicit cloned-PoolSnapshot + uncached Stage-1 reference beam search.
+        let residuals = flow_only_residuals(&snap, &req.demands).expect("residuals");
+        let eligible = filter_eligible_pools_for_request(
+            &snap,
+            req.exclude_protocols,
+            req.exclude_protocol_ids,
+            req.filter_flags,
+            req.allowed_pools.as_ref(),
+        );
+        let clock = SolveClock::default();
+        let gate = BudgetGate::new(req.budget, &clock);
+        let ctx = SolveCtx {
+            gate: &gate,
+            chain: Chain::Base,
+            request: &req,
+            eligible: &eligible,
+            pricing_snapshot: &snap,
+            policy: router.policy,
+        };
+        let progress = Progress {
+            bitmap_us: 0,
+            cow_pairs: 0,
+            total_start: 0,
+        };
+        let mut ref_scratch = RoutingScratchpad::new();
+        let limit = usize::from(req.top_m_candidates);
+        let mut ref_prefixes: Vec<(PoolSnapshot, Vec<Arc<RoutedTrade>>, usize, usize)> =
+            vec![(snap.clone(), Vec::new(), 0, 0)];
+        for trade in &residuals.trades {
+            let mut next = Vec::new();
+            for (prefix_snap, prior_trades, routed_count, rank_sum) in ref_prefixes {
+                let finalists = route_trade_finalists(
+                    &mut ref_scratch,
+                    &ctx,
+                    SnapshotView::base(&prefix_snap),
+                    trade,
+                    progress,
+                    PortfolioFloors::Reference,
+                    None,
+                )
+                .expect("ref finalists");
+                for (rank, routed) in finalists.into_iter().enumerate() {
+                    let mut child_snap = prefix_snap.clone();
+                    for leg in &routed.legs {
+                        let tin_addr = match leg.token_in.kind {
+                            hpm_domain::AssetKind::Native => Address::ZERO,
+                            hpm_domain::AssetKind::Erc20(a) => a,
+                        };
+                        let tout_addr = match leg.token_out.kind {
+                            hpm_domain::AssetKind::Native => Address::ZERO,
+                            hpm_domain::AssetKind::Erc20(a) => a,
+                        };
+                        let tin = child_snap.token_id(tin_addr).expect("tin");
+                        let tout = child_snap.token_id(tout_addr).expect("tout");
+                        let q =
+                            apply_pool_swap(&mut child_snap, leg.pool_id, tin, tout, leg.amount_in)
+                                .expect("ref apply");
+                        assert_eq!(q.amount_out, leg.expected_amount_out);
+                    }
+                    let mut trades = prior_trades.clone();
+                    trades.push(Arc::new(routed));
+                    next.push((child_snap, trades, routed_count + 1, rank_sum + rank));
+                }
+            }
+            next.sort_by_key(|(_, _, rc, rs)| (core::cmp::Reverse(*rc), *rs));
+            next.truncate(limit);
+            ref_prefixes = next;
+        }
+
+        // Verify winning portfolio matches bit-for-bit across all 3 coupled trades!
+        let ref_best = &ref_prefixes.first().expect("winning ref prefix").1;
+        assert_eq!(opt_res.trades.len(), ref_best.len());
+        for (idx, (opt_outcome, ref_trade)) in
+            opt_res.trades.iter().zip(ref_best.iter()).enumerate()
+        {
+            let TradeOutcome::Routed(opt_trade) = opt_outcome else {
+                assert!(
+                    matches!(opt_outcome, TradeOutcome::Routed(_)),
+                    "trade {idx} must be Routed"
+                );
+                continue;
+            };
+            assert_eq!(opt_trade.amount_in, ref_trade.amount_in, "trade {idx} in");
+            assert_eq!(
+                opt_trade.amount_out, ref_trade.amount_out,
+                "trade {idx} out"
+            );
+            assert_eq!(
+                opt_trade.min_amount_out, ref_trade.min_amount_out,
+                "trade {idx} min_out"
+            );
+            assert_eq!(
+                opt_trade.gas_cost_out_token, ref_trade.gas_cost_out_token,
+                "trade {idx} gas"
+            );
+            assert_eq!(opt_trade.legs, ref_trade.legs, "trade {idx} legs");
+        }
+        assert_eq!(opt_res.finalists.len(), ref_prefixes.len());
     }
 }
