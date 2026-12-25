@@ -778,40 +778,59 @@ public struct WatchActionAck: Codable, Equatable, Sendable {
     }
 }
 
-/// Serialized off-`@MainActor` App Group writer with content-digest deduplication so the main
-/// thread never blocks on synchronous `FileManager` / `Data.write` and unchanged ambient snapshots
-/// perform zero disk I/O.
+/// Serialized off-`@MainActor` App Group writer with content + observation-freshness
+/// deduplication so the main thread never blocks on synchronous `FileManager` / `Data.write`,
+/// unchanged idle ticks produce zero disk I/O, and genuine backend refreshes advance
+/// `staleAfterUnixMs` before widgets/watch hit the 15-minute staleness threshold.
 private final class AppGroupAsyncWriter: @unchecked Sendable {
     static let shared = AppGroupAsyncWriter()
+
+    /// Minimum `staleAfterUnixMs` advance (60s) to re-persist unchanged-content observations.
+    static let minFreshnessAdvanceMs: UInt64 = 60_000
 
     private let ioQueue = DispatchQueue(label: "org.hpm.glacier.app-group-io", qos: .utility)
     private var lastPrivacyRedacted: Bool?
     private var lastWidgetDigest: WidgetSnapshotV1.ContentDigest?
+    private var lastWidgetStaleAfterUnixMs: UInt64 = 0
     private var lastWatchDigest: WatchSnapshotV1.ContentDigest?
+    private var lastWatchStaleAfterUnixMs: UInt64 = 0
 
     func syncPrivacyRedacted(_ redacted: Bool) {
         ioQueue.async { [self] in
             guard lastPrivacyRedacted != redacted else { return }
-            lastPrivacyRedacted = redacted
-            HpmAppGroupStore.syncPrivacyRedacted(redacted)
+            if HpmAppGroupStore.syncPrivacyRedactedWithStatus(redacted) {
+                lastPrivacyRedacted = redacted
+            }
         }
     }
 
     func writeWidgetSnapshotIfChanged(_ snapshot: WidgetSnapshotV1) {
         let digest = snapshot.contentDigest
         ioQueue.async { [self] in
-            guard lastWidgetDigest != digest else { return }
-            lastWidgetDigest = digest
-            HpmAppGroupStore.writeWidgetSnapshot(snapshot)
+            let contentChanged = (lastWidgetDigest != digest)
+            let freshnessAdvanced = snapshot.isAvailable
+                && snapshot.staleAfterUnixMs > lastWidgetStaleAfterUnixMs
+                && (snapshot.staleAfterUnixMs - lastWidgetStaleAfterUnixMs) >= Self.minFreshnessAdvanceMs
+            guard contentChanged || freshnessAdvanced else { return }
+            if HpmAppGroupStore.writeWidgetSnapshotWithStatus(snapshot) {
+                lastWidgetDigest = digest
+                lastWidgetStaleAfterUnixMs = snapshot.staleAfterUnixMs
+            }
         }
     }
 
     func writeWatchSnapshotIfChanged(_ snapshot: WatchSnapshotV1) {
         let digest = snapshot.contentDigest
         ioQueue.async { [self] in
-            guard lastWatchDigest != digest else { return }
-            lastWatchDigest = digest
-            HpmAppGroupStore.writeWatchSnapshot(snapshot)
+            let contentChanged = (lastWatchDigest != digest)
+            let freshnessAdvanced = snapshot.isAvailable
+                && snapshot.staleAfterUnixMs > lastWatchStaleAfterUnixMs
+                && (snapshot.staleAfterUnixMs - lastWatchStaleAfterUnixMs) >= Self.minFreshnessAdvanceMs
+            guard contentChanged || freshnessAdvanced else { return }
+            if HpmAppGroupStore.writeWatchSnapshotWithStatus(snapshot) {
+                lastWatchDigest = digest
+                lastWatchStaleAfterUnixMs = snapshot.staleAfterUnixMs
+            }
         }
     }
 }
@@ -838,15 +857,24 @@ public enum HpmAppGroupStore {
     }
 
     public static func writeWidgetSnapshot(_ snapshot: WidgetSnapshotV1) {
+        _ = writeWidgetSnapshotWithStatus(snapshot)
+    }
+
+    fileprivate static func writeWidgetSnapshotWithStatus(_ snapshot: WidgetSnapshotV1) -> Bool {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(snapshot), data.count <= HpmAppGroup.maxWidgetSnapshotBytes else {
-            return
+            return false
         }
         let dir = containerURL()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent(HpmAppGroup.widgetSnapshotFilename)
-        try? data.write(to: url, options: [.atomic])
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent(HpmAppGroup.widgetSnapshotFilename)
+            try data.write(to: url, options: [.atomic])
+            return true
+        } catch {
+            return false
+        }
     }
 
     public static func readWidgetSnapshot() -> WidgetSnapshotV1 {
@@ -862,11 +890,20 @@ public enum HpmAppGroupStore {
     }
 
     public static func writeWatchSnapshot(_ snapshot: WatchSnapshotV1) {
-        guard let data = snapshot.encodedBoundedData() else { return }
+        _ = writeWatchSnapshotWithStatus(snapshot)
+    }
+
+    fileprivate static func writeWatchSnapshotWithStatus(_ snapshot: WatchSnapshotV1) -> Bool {
+        guard let data = snapshot.encodedBoundedData() else { return false }
         let dir = containerURL()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent(HpmAppGroup.watchSnapshotFilename)
-        try? data.write(to: url, options: [.atomic])
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent(HpmAppGroup.watchSnapshotFilename)
+            try data.write(to: url, options: [.atomic])
+            return true
+        } catch {
+            return false
+        }
     }
 
     public static func readWatchSnapshot() -> WatchSnapshotV1 {
@@ -881,11 +918,16 @@ public enum HpmAppGroupStore {
     }
 
     public static func syncPrivacyRedacted(_ redacted: Bool) {
+        _ = syncPrivacyRedactedWithStatus(redacted)
+    }
+
+    fileprivate static func syncPrivacyRedactedWithStatus(_ redacted: Bool) -> Bool {
         var prefs = readPreferences()
         if prefs.privacyRedacted != redacted {
             prefs.privacyRedacted = redacted
-            writePreferences(prefs)
+            return writePreferencesWithStatus(prefs)
         }
+        return true
     }
 
     public static func readPreferences() -> HpmAmbientPreferences {
@@ -899,11 +941,19 @@ public enum HpmAppGroupStore {
     }
 
     public static func writePreferences(_ prefs: HpmAmbientPreferences) {
+        _ = writePreferencesWithStatus(prefs)
+    }
+
+    fileprivate static func writePreferencesWithStatus(_ prefs: HpmAmbientPreferences) -> Bool {
         let dir = containerURL()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent(HpmAppGroup.preferencesFilename)
-        if let data = try? JSONEncoder().encode(prefs) {
-            try? data.write(to: url, options: [.atomic])
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent(HpmAppGroup.preferencesFilename)
+            let data = try JSONEncoder().encode(prefs)
+            try data.write(to: url, options: [.atomic])
+            return true
+        } catch {
+            return false
         }
     }
 

@@ -2375,7 +2375,6 @@ public struct AmbientSyncDigest: Equatable, Sendable {
     public let fleetGapBps: Int64
     public let fleetMinHealthFactorBps: Int64
     public let fleetIsPartialTotal: Bool
-    public let fleetLastObservedAtUnixMs: UInt64?
     public let needsYouTop: [NeedsYouDigest]
     public let sentinelHighestSeverity: UInt8
     public let sentinelFeedsTop: [ChainFeedHealth]
@@ -2403,7 +2402,6 @@ public struct AmbientSyncDigest: Equatable, Sendable {
         self.fleetGapBps = snapshot.fleet.fleetGapBps
         self.fleetMinHealthFactorBps = snapshot.fleet.minHealthFactorBps
         self.fleetIsPartialTotal = snapshot.fleet.isPartialTotal
-        self.fleetLastObservedAtUnixMs = snapshot.fleet.lastObservedAtUnixMs
         self.needsYouTop = snapshot.fleet.needsYouRows.prefix(3).map { row in
             NeedsYouDigest(
                 id: row.id,
@@ -2470,5 +2468,188 @@ public struct AmbientSyncDigest: Equatable, Sendable {
         self.activeSigningToShort = snapshot.handoff.liveActivityActive ? snapshot.review.recipientDisplay : nil
         self.activeSigningNonce = snapshot.handoff.liveActivityActive ? snapshot.review.nonce : nil
         self.activeSigningWalletName = snapshot.handoff.liveActivityActive ? snapshot.handoff.selectedWallet.rawValue : nil
+    }
+}
+
+// MARK: - Ambient Freshness Gate & WatchConnectivity Delivery State Machine
+
+/// Pure content + observation-freshness deduplication gate.
+/// - Drops identical-content snapshots within `minFreshnessAdvanceMs` (default 60s), so 1 Hz idle
+///   ticks and rapid unchanged refreshes never cause redundant disk writes or Watch transfers.
+/// - Propagates genuine backend observation freshness advances (`staleAfterUnixMs` advancing by
+///   `>= minFreshnessAdvanceMs`) so WidgetKit and Apple Watch never expire at the 15-minute
+///   staleness cutoff when balances are actively refreshed but unchanged.
+public struct HpmAmbientFreshnessGate<Digest: Equatable & Sendable>: Sendable {
+    public static var defaultMinFreshnessAdvanceMs: UInt64 { 60_000 }
+
+    public private(set) var lastCommittedDigest: Digest?
+    public private(set) var lastCommittedStaleAfterUnixMs: UInt64 = 0
+    public let minFreshnessAdvanceMs: UInt64
+
+    public init(minFreshnessAdvanceMs: UInt64 = 60_000) {
+        self.minFreshnessAdvanceMs = minFreshnessAdvanceMs
+    }
+
+    public func shouldDeliver(
+        digest: Digest,
+        isAvailable: Bool,
+        staleAfterUnixMs: UInt64
+    ) -> Bool {
+        guard let prevDigest = lastCommittedDigest else {
+            return true
+        }
+        if prevDigest != digest {
+            return true
+        }
+        if isAvailable,
+           staleAfterUnixMs > lastCommittedStaleAfterUnixMs,
+           (staleAfterUnixMs - lastCommittedStaleAfterUnixMs) >= minFreshnessAdvanceMs {
+            return true
+        }
+        return false
+    }
+
+    /// Commits deduplication and freshness state strictly AFTER persistence/transmission succeeds.
+    public mutating func recordCommitted(digest: Digest, staleAfterUnixMs: UInt64) {
+        self.lastCommittedDigest = digest
+        self.lastCommittedStaleAfterUnixMs = staleAfterUnixMs
+    }
+}
+
+/// Pending WatchConnectivity delivery retained when `WCSession` is still activating or a
+/// submission throws, preventing deduplication state poisoning.
+public struct HpmPendingWatchDelivery<Snapshot: Sendable, Digest: Equatable & Sendable>: Sendable {
+    public let snapshot: Snapshot
+    public let digest: Digest
+    public let isAvailable: Bool
+    public let staleAfterUnixMs: UInt64
+    public let urgent: Bool
+    public let criticalSeverity: UInt8
+    public let criticalAlertIds: [String]
+
+    public init(
+        snapshot: Snapshot,
+        digest: Digest,
+        isAvailable: Bool,
+        staleAfterUnixMs: UInt64,
+        urgent: Bool,
+        criticalSeverity: UInt8,
+        criticalAlertIds: [String]
+    ) {
+        self.snapshot = snapshot
+        self.digest = digest
+        self.isAvailable = isAvailable
+        self.staleAfterUnixMs = staleAfterUnixMs
+        self.urgent = urgent
+        self.criticalSeverity = criticalSeverity
+        self.criticalAlertIds = criticalAlertIds
+    }
+}
+
+public enum HpmWatchDeliveryPlan<Snapshot: Sendable, Digest: Equatable & Sendable>: Sendable {
+    case skipDuplicate
+    case deferredPendingActivation
+    case transmit(
+        delivery: HpmPendingWatchDelivery<Snapshot, Digest>,
+        useComplicationTransfer: Bool
+    )
+}
+
+/// Pure WatchConnectivity delivery state machine ensuring:
+/// 1. Snapshots arriving prior to `WCSession` activation are queued as `pendingDelivery` and
+///    flushed in `activationDidCompleteWith` without prematurely marking them delivered.
+/// 2. Deduplication and critical-escalation state are committed strictly AFTER submission succeeds
+///    (`recordDeliverySuccess`); failed submissions retain `pendingDelivery` for retry.
+/// 3. Freshness-only refreshes advance `staleAfterUnixMs` via `updateApplicationContext` without
+///    consuming watchOS's 50/day `transferCurrentComplicationUserInfo` budget.
+public struct HpmWatchRelayStateMachine<Snapshot: Sendable, Digest: Equatable & Sendable>: Sendable {
+    public private(set) var freshnessGate: HpmAmbientFreshnessGate<Digest>
+    public private(set) var pendingDelivery: HpmPendingWatchDelivery<Snapshot, Digest>?
+    private var lastCommittedCriticalSeverity: UInt8?
+    private var lastCommittedCriticalAlertIds: [String]?
+
+    public init(minFreshnessAdvanceMs: UInt64 = 60_000) {
+        self.freshnessGate = HpmAmbientFreshnessGate(minFreshnessAdvanceMs: minFreshnessAdvanceMs)
+    }
+
+    public mutating func enqueue(
+        _ delivery: HpmPendingWatchDelivery<Snapshot, Digest>,
+        sessionActivated: Bool
+    ) -> HpmWatchDeliveryPlan<Snapshot, Digest> {
+        guard freshnessGate.shouldDeliver(
+            digest: delivery.digest,
+            isAvailable: delivery.isAvailable,
+            staleAfterUnixMs: delivery.staleAfterUnixMs
+        ) else {
+            // Current state already matches what was committed on Watch; drop any obsolete failed pending delivery.
+            pendingDelivery = nil
+            return .skipDuplicate
+        }
+        guard sessionActivated else {
+            pendingDelivery = delivery
+            return .deferredPendingActivation
+        }
+        return .transmit(
+            delivery: delivery,
+            useComplicationTransfer: shouldUseComplicationTransfer(for: delivery)
+        )
+    }
+
+    /// Returns a transmission plan for any queued snapshot once `WCSession` finishes activating.
+    public mutating func flushPendingOnActivation() -> HpmWatchDeliveryPlan<Snapshot, Digest> {
+        guard let pending = pendingDelivery else {
+            return .skipDuplicate
+        }
+        guard freshnessGate.shouldDeliver(
+            digest: pending.digest,
+            isAvailable: pending.isAvailable,
+            staleAfterUnixMs: pending.staleAfterUnixMs
+        ) else {
+            pendingDelivery = nil
+            return .skipDuplicate
+        }
+        return .transmit(
+            delivery: pending,
+            useComplicationTransfer: shouldUseComplicationTransfer(for: pending)
+        )
+    }
+
+    /// Commits deduplication and critical-escalation state strictly AFTER submission succeeds.
+    public mutating func recordDeliverySuccess(_ delivery: HpmPendingWatchDelivery<Snapshot, Digest>) {
+        freshnessGate.recordCommitted(
+            digest: delivery.digest,
+            staleAfterUnixMs: delivery.staleAfterUnixMs
+        )
+        if delivery.urgent {
+            lastCommittedCriticalSeverity = delivery.criticalSeverity
+            lastCommittedCriticalAlertIds = delivery.criticalAlertIds
+        } else {
+            lastCommittedCriticalSeverity = nil
+            lastCommittedCriticalAlertIds = nil
+        }
+        if let pending = pendingDelivery,
+           !freshnessGate.shouldDeliver(
+               digest: pending.digest,
+               isAvailable: pending.isAvailable,
+               staleAfterUnixMs: pending.staleAfterUnixMs
+           ) {
+            pendingDelivery = nil
+        }
+    }
+
+    /// Retains `delivery` for retry when `updateApplicationContext` throws; never poisons dedup state.
+    public mutating func recordDeliveryFailure(_ delivery: HpmPendingWatchDelivery<Snapshot, Digest>) {
+        pendingDelivery = delivery
+    }
+
+    private func shouldUseComplicationTransfer(
+        for delivery: HpmPendingWatchDelivery<Snapshot, Digest>
+    ) -> Bool {
+        guard delivery.urgent else { return false }
+        if let prevSev = lastCommittedCriticalSeverity,
+           let prevIds = lastCommittedCriticalAlertIds {
+            return prevSev != delivery.criticalSeverity || prevIds != delivery.criticalAlertIds
+        }
+        return true
     }
 }

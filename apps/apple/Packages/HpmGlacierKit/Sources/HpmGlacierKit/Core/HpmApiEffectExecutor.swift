@@ -184,6 +184,8 @@ public actor HpmApiEffectExecutor {
     public nonisolated let transportProfile: HpmSessionTransportProfile
     private var inFlightTasks: [UInt64: Task<Void, Never>] = [:]
     private var sseTask: Task<Void, Never>?
+    private var sseGeneration: UInt64 = 0
+    private var activeSseEndpointKey: String?
     private var lastSseEventId: String?
 
     public init(
@@ -256,10 +258,20 @@ public actor HpmApiEffectExecutor {
         lastSseEventId
     }
 
-    private func recordLastSseEventId(_ id: String?) {
-        if let id, !id.isEmpty {
-            lastSseEventId = id
+    private func recordLastSseEventId(_ id: String?, generation: UInt64, scopeKey: String) {
+        guard generation == sseGeneration,
+              activeSseEndpointKey == scopeKey,
+              let id,
+              !id.isEmpty else {
+            return
         }
+        lastSseEventId = id
+    }
+
+    private static func normalizedSseScopeKey(endpoint: URL, sessionToken: String?) -> String {
+        let normalizedUrl = endpoint.standardized.absoluteString
+        let tokenScope = sessionToken ?? ""
+        return "\(normalizedUrl)|\(tokenScope)"
     }
 
     public func registerTask(_ task: Task<Void, Never>, requestSeq: UInt64) {
@@ -279,6 +291,9 @@ public actor HpmApiEffectExecutor {
         inFlightTasks.removeAll()
         sseTask?.cancel()
         sseTask = nil
+        sseGeneration &+= 1
+        activeSseEndpointKey = nil
+        lastSseEventId = nil
     }
 
     /// Validates that `apiBaseUrl` is a well-formed `http://` or `https://` self-hosted endpoint.
@@ -780,7 +795,10 @@ public actor HpmApiEffectExecutor {
     }
 
     /// Opens a long-lived SSE stream to `GET /v1/events` on the dedicated unbounded-timeout
-    /// `sseSession` with exponential-backoff reconnects and automatic `Last-Event-ID` tracking (`ADR-001`).
+    /// `sseSession` with exponential-backoff reconnects and connection-scoped `Last-Event-ID` tracking (`ADR-001`).
+    /// Starting a fresh connection (`lastEventId == nil`) or changing backend/session resets the saved
+    /// cursor so a foreign node's sequence number is never forwarded to a different backend; automatic
+    /// reconnects within the same stream retain and forward the latest `Last-Event-ID`.
     public func startSseStream(
         apiBaseUrl: String,
         sessionToken: String?,
@@ -789,12 +807,25 @@ public actor HpmApiEffectExecutor {
         onEvent: @escaping @Sendable (String, String) -> Void
     ) {
         sseTask?.cancel()
-        guard let base = Self.validateBaseURL(apiBaseUrl) else { return }
+        sseTask = nil
+        sseGeneration &+= 1
+        let streamGeneration = sseGeneration
+
+        guard let base = Self.validateBaseURL(apiBaseUrl) else {
+            activeSseEndpointKey = nil
+            lastSseEventId = nil
+            return
+        }
+        let endpoint = base.appendingPathComponent("v1/events")
+        let scopeKey = Self.normalizedSseScopeKey(endpoint: endpoint, sessionToken: sessionToken)
         if let lastEventId, !lastEventId.isEmpty {
             self.lastSseEventId = lastEventId
+        } else {
+            // Explicit fresh connection or backend/session change: never reuse a prior node's cursor.
+            self.lastSseEventId = nil
         }
+        self.activeSseEndpointKey = scopeKey
         let initialCursor = self.lastSseEventId
-        let endpoint = base.appendingPathComponent("v1/events")
         let capturedSseSession = sseSession
 
         sseTask = Task.detached(priority: .utility) { [weak self, capturedSseSession] in
@@ -840,7 +871,11 @@ public actor HpmApiEffectExecutor {
                             let previousId = parser.lastEventId
                             let emitted = parser.ingest(line: line)
                             if parser.lastEventId != previousId {
-                                await self?.recordLastSseEventId(parser.lastEventId)
+                                await self?.recordLastSseEventId(
+                                    parser.lastEventId,
+                                    generation: streamGeneration,
+                                    scopeKey: scopeKey
+                                )
                             }
                             if let (eventName, dataStr) = emitted {
                                 onEvent(eventName, dataStr)

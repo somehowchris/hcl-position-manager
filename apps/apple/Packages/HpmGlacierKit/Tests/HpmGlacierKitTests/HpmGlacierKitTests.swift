@@ -1168,7 +1168,9 @@ final class HpmGlacierKitTests: XCTestCase {
             }
             try await Task.sleep(for: .milliseconds(20))
         }
+        let trackedIdBeforeCancel = await mockExecutor.currentLastSseEventId()
         await mockExecutor.cancelAll()
+        let trackedIdAfterCancel = await mockExecutor.currentLastSseEventId()
 
         let headers = sseLastEventHeaders.withLock { $0 }
         let events = receivedEvents.withLock { $0 }
@@ -1178,8 +1180,8 @@ final class HpmGlacierKitTests: XCTestCase {
         XCTAssertEqual(events.count, 2)
         XCTAssertEqual(events[0].0, "portfolio_updated")
         XCTAssertEqual(events[1].0, "saga_updated")
-        let trackedId = await mockExecutor.currentLastSseEventId()
-        XCTAssertEqual(trackedId, "43")
+        XCTAssertEqual(trackedIdBeforeCancel, "43")
+        XCTAssertNil(trackedIdAfterCancel, "cancelAll() must clear saved SSE cursor")
 
         // Parallel refreshPortfolioSnapshot hits both /v1/positions and /v1/sagas.
         let portfolioRes = await mockExecutor.refreshPortfolioSnapshot(
@@ -1213,6 +1215,336 @@ final class HpmGlacierKitTests: XCTestCase {
             XCTFail("Unexpected history failure: \(err)")
         }
         XCTAssertEqual(analyzeTimeouts.withLock { $0 }, [120])
+    }
+
+    @MainActor
+    func testUnchangedBalanceBackendRefreshAdvancesFreshnessWhileIdleTicksStayZero() async {
+        // Use simulatedLiveArmedForTests (operatingMode == .live) with in-memory journal so zero sockets spawn.
+        let store = HpmCoreStore(
+            config: TestHarnessConfig(frozenClockMs: nil, fixtureMode: false, simulatedLiveArmedForTests: true),
+            journalStore: HpmSigningJournalStore(inMemoryOnly: true)
+        )
+        let deliveredStaleAfterMs = LockedBox<[UInt64]>([])
+        store.onAmbientSync = { snapshot in
+            let observed = snapshot.fleet.lastObservedAtUnixMs ?? 0
+            let staleAfter = observed > 0 ? (observed &+ 900_000) : 0
+            deliveredStaleAfterMs.withLock { $0.append(staleAfter) }
+        }
+
+        let t0: UInt64 = store.clockUnixMs &+ 120_000
+        let row = FleetPositionRow(
+            id: "pos-freshness-1",
+            name: "WETH / USDC",
+            protocolName: "Aerodrome",
+            chainName: "Base",
+            holderShort: "0x1111…0001",
+            markUnits: 10_000_000,
+            realizableUnits: 9_980_000,
+            delta24hUnits: 12_000,
+            exitGapBps: 20,
+            healthFactorBps: 0,
+            statusSymbol: .succeeded,
+            statusLabel: "Verified",
+            needsAttention: false,
+            attentionReason: nil
+        )
+        let node = StrataPositionNode(
+            id: "pos-freshness-1",
+            name: "WETH / USDC",
+            protocolName: "Aerodrome",
+            chainName: "Base",
+            depth: 0,
+            isLookThroughOnly: false,
+            ownedUnits: 9_980_000,
+            markUnits: 10_000_000,
+            exitGapBps: 20,
+            symbol: .succeeded,
+            composition: [],
+            parentId: nil
+        )
+
+        func makePortfolio(observedMs: UInt64) -> HpmRemotePortfolioResultCodable {
+            HpmRemotePortfolioResultCodable(from: HpmRemotePortfolioResult(
+                observedUnixMs: observedMs,
+                pinnedChainLabel: "Base",
+                pinnedBlock: 54_218_400,
+                pinnedBlockHashShort: "0x7c4e…b4f2",
+                rows: [row],
+                strataNodes: [node],
+                sagas: []
+            ))
+        }
+
+        // 1. Initial backend observation at t0 commits staleAfter = t0 + 900_000.
+        _ = await store.send(.applyPortfolioResult(makePortfolio(observedMs: t0)))
+        let countAfterInitial = deliveredStaleAfterMs.withLock { $0.count }
+        XCTAssertEqual(countAfterInitial, 1)
+        XCTAssertEqual(deliveredStaleAfterMs.withLock { $0.last }, t0 + 900_000)
+
+        // Expire fixture cert first so subsequent 60 idle ticks don't transition activeGlowWinner mid-loop.
+        _ = await store.send(.tick(nowUnixMs: t0))
+        let countBeforeIdleTicks = deliveredStaleAfterMs.withLock { $0.count }
+
+        // 2. 60 idle 1 Hz ticks produce 0 additional ambient syncs and never mutate lastObservedAtUnixMs.
+        let shellRevBeforeTicks = store.sliceRevs.shellRev
+        for step in 1...60 {
+            _ = await store.send(.tick(nowUnixMs: t0 + UInt64(step) * 1_000))
+        }
+        XCTAssertEqual(store.sliceRevs.shellRev, shellRevBeforeTicks)
+        XCTAssertEqual(store.fleet.lastObservedAtUnixMs, t0)
+        XCTAssertEqual(deliveredStaleAfterMs.withLock { $0.count }, countBeforeIdleTicks)
+
+        // 3. Rapid unchanged-balance refresh 10s later (< 60s threshold) is coalesced.
+        _ = await store.send(.applyPortfolioResult(makePortfolio(observedMs: t0 + 10_000)))
+        XCTAssertEqual(deliveredStaleAfterMs.withLock { $0.count }, countBeforeIdleTicks)
+
+        // 4. Genuine unchanged-balance refresh 120s later (>= 60s threshold) advances staleAfterUnixMs!
+        _ = await store.send(.applyPortfolioResult(makePortfolio(observedMs: t0 + 120_000)))
+        XCTAssertEqual(deliveredStaleAfterMs.withLock { $0.count }, countBeforeIdleTicks + 1)
+        XCTAssertEqual(deliveredStaleAfterMs.withLock { $0.last }, t0 + 120_000 + 900_000)
+    }
+
+    func testWatchRelayStateMachineActivationRetryAndPostSuccessCommit() {
+        var relay = HpmWatchRelayStateMachine<String, String>(minFreshnessAdvanceMs: 60_000)
+        let t0: UInt64 = 1_795_789_800_000
+
+        let criticalV1 = HpmPendingWatchDelivery(
+            snapshot: "snap-v1",
+            digest: "digest-v1",
+            isAvailable: true,
+            staleAfterUnixMs: t0 + 900_000,
+            urgent: true,
+            criticalSeverity: 3,
+            criticalAlertIds: ["evt-1"]
+        )
+
+        // 1. Snapshot arriving while WCSession is activating must queue as pending without poisoning dedup.
+        if case .deferredPendingActivation = relay.enqueue(criticalV1, sessionActivated: false) {
+            // expected
+        } else {
+            XCTFail("Expected .deferredPendingActivation before WCSession activates")
+        }
+        XCTAssertNil(relay.freshnessGate.lastCommittedDigest)
+        XCTAssertEqual(relay.pendingDelivery?.snapshot, "snap-v1")
+
+        // 2. Activation completes -> flushes pending snapshot with complication escalation.
+        if case let .transmit(delivery, useComplication) = relay.flushPendingOnActivation() {
+            XCTAssertEqual(delivery.snapshot, "snap-v1")
+            XCTAssertTrue(useComplication)
+
+            // 3. Simulated updateApplicationContext throw -> failure retains pending & does NOT commit digest.
+            relay.recordDeliveryFailure(delivery)
+            XCTAssertNil(relay.freshnessGate.lastCommittedDigest)
+            XCTAssertEqual(relay.pendingDelivery?.snapshot, "snap-v1")
+        } else {
+            XCTFail("Expected .transmit when flushing pending delivery on activation")
+        }
+
+        // 4. Retry identical snapshot after activation -> MUST NOT be suppressed, then commits on success.
+        if case let .transmit(delivery, useComplication) = relay.enqueue(criticalV1, sessionActivated: true) {
+            XCTAssertEqual(delivery.snapshot, "snap-v1")
+            XCTAssertTrue(useComplication)
+            relay.recordDeliverySuccess(delivery)
+        } else {
+            XCTFail("Expected retry .transmit after previous submission failure")
+        }
+        XCTAssertEqual(relay.freshnessGate.lastCommittedDigest, "digest-v1")
+        XCTAssertEqual(relay.freshnessGate.lastCommittedStaleAfterUnixMs, t0 + 900_000)
+        XCTAssertNil(relay.pendingDelivery)
+
+        // 5. Duplicate within 60s window is skipped.
+        let duplicateSoon = HpmPendingWatchDelivery(
+            snapshot: "snap-v1-soon",
+            digest: "digest-v1",
+            isAvailable: true,
+            staleAfterUnixMs: t0 + 915_000,
+            urgent: true,
+            criticalSeverity: 3,
+            criticalAlertIds: ["evt-1"]
+        )
+        if case .skipDuplicate = relay.enqueue(duplicateSoon, sessionActivated: true) {
+            // expected
+        } else {
+            XCTFail("Expected .skipDuplicate within freshness window")
+        }
+
+        // 6. Unchanged-content freshness refresh after 120s transmits via applicationContext (NO complication burn!).
+        let freshnessRefresh = HpmPendingWatchDelivery(
+            snapshot: "snap-v1-fresh",
+            digest: "digest-v1",
+            isAvailable: true,
+            staleAfterUnixMs: t0 + 120_000 + 900_000,
+            urgent: true,
+            criticalSeverity: 3,
+            criticalAlertIds: ["evt-1"]
+        )
+        if case let .transmit(delivery, useComplication) = relay.enqueue(freshnessRefresh, sessionActivated: true) {
+            XCTAssertEqual(delivery.snapshot, "snap-v1-fresh")
+            XCTAssertFalse(useComplication, "Freshness-only refresh must NOT burn watchOS complication budget")
+            relay.recordDeliverySuccess(delivery)
+        } else {
+            XCTFail("Expected freshness-refresh .transmit after >= 60s")
+        }
+        XCTAssertEqual(relay.freshnessGate.lastCommittedStaleAfterUnixMs, t0 + 120_000 + 900_000)
+
+        // 7. New critical alert ID escalates and authorizes complication transfer again.
+        let newCritical = HpmPendingWatchDelivery(
+            snapshot: "snap-v2",
+            digest: "digest-v2",
+            isAvailable: true,
+            staleAfterUnixMs: t0 + 125_000 + 900_000,
+            urgent: true,
+            criticalSeverity: 3,
+            criticalAlertIds: ["evt-1", "evt-2"]
+        )
+        if case let .transmit(delivery, useComplication) = relay.enqueue(newCritical, sessionActivated: true) {
+            XCTAssertTrue(useComplication)
+            relay.recordDeliverySuccess(delivery)
+        } else {
+            XCTFail("Expected complication .transmit on new critical alert escalation")
+        }
+
+        // 8. If a subsequent transient snapshot fails and state reverts to the already-committed
+        //    snapshot, stale pendingDelivery is cleared rather than delivered later.
+        let transientFail = HpmPendingWatchDelivery(
+            snapshot: "snap-v3-transient",
+            digest: "digest-v3",
+            isAvailable: true,
+            staleAfterUnixMs: t0 + 130_000 + 900_000,
+            urgent: false,
+            criticalSeverity: 0,
+            criticalAlertIds: []
+        )
+        if case let .transmit(delivery, _) = relay.enqueue(transientFail, sessionActivated: true) {
+            relay.recordDeliveryFailure(delivery)
+            XCTAssertEqual(relay.pendingDelivery?.snapshot, "snap-v3-transient")
+        } else {
+            XCTFail("Expected .transmit for snap-v3-transient")
+        }
+        if case .skipDuplicate = relay.enqueue(newCritical, sessionActivated: true) {
+            XCTAssertNil(relay.pendingDelivery, "Reverting to committed state must clear obsolete failed pending delivery")
+        } else {
+            XCTFail("Expected .skipDuplicate when state reverts to last committed snapshot")
+        }
+    }
+
+    func testSseCursorResetsAcrossCancelAllAndBackendSwitch() async throws {
+        let mockCfg = URLSessionConfiguration.ephemeral
+        mockCfg.protocolClasses = [MockHpmURLProtocol.self]
+        let executor = HpmApiEffectExecutor(configuration: mockCfg)
+        defer {
+            MockHpmURLProtocol.handlerBox.withLock { $0 = nil }
+        }
+
+        let headersByHost = LockedBox<[String: [String?]]>([:])
+        let attemptsByHost = LockedBox<[String: Int]>([:])
+        let receivedIds = LockedBox<[String]>([])
+
+        MockHpmURLProtocol.handlerBox.withLock { handler in
+            handler = { request in
+                guard let url = request.url, let port = url.port else { throw URLError(.badURL) }
+                let key = "\(url.host ?? ""):\(port)"
+                let attempt = attemptsByHost.withLock { map -> Int in
+                    let next = (map[key] ?? 0) + 1
+                    map[key] = next
+                    return next
+                }
+                headersByHost.withLock { map in
+                    var list = map[key] ?? []
+                    list.append(request.value(forHTTPHeaderField: "Last-Event-ID"))
+                    map[key] = list
+                }
+
+                let body: String
+                switch (port, attempt) {
+                case (8787, 1):
+                    body = "id: 900\nevent: portfolio_updated\ndata: {\"node\":\"A1\"}\n\n"
+                case (8787, 2):
+                    body = "id: 901\nevent: portfolio_updated\ndata: {\"node\":\"A2\"}\n\n"
+                case (9797, 1):
+                    body = "id: 1\nevent: portfolio_updated\ndata: {\"node\":\"B1\"}\n\n"
+                case (9797, 2):
+                    body = "id: 2\nevent: portfolio_updated\ndata: {\"node\":\"B2\"}\n\n"
+                case (9898, 1):
+                    body = "id: 10\nevent: portfolio_updated\ndata: {\"node\":\"C1\"}\n\n"
+                default:
+                    guard let stopResp = HTTPURLResponse(url: url, statusCode: 403, httpVersion: "HTTP/1.1", headerFields: nil) else {
+                        throw URLError(.badServerResponse)
+                    }
+                    return (stopResp, Data())
+                }
+
+                guard let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "text/event-stream"]
+                ) else {
+                    throw URLError(.badServerResponse)
+                }
+                return (resp, Data(body.utf8))
+            }
+        }
+
+        // 1. Node A receives id=900, reconnects with Last-Event-ID=900, receives id=901.
+        await executor.startSseStream(
+            apiBaseUrl: "http://127.0.0.1:8787",
+            sessionToken: "tokA",
+            lastEventId: nil,
+            initialBackoffMs: 15
+        ) { _, data in
+            receivedIds.withLock { $0.append(data) }
+        }
+        for _ in 0..<100 {
+            if receivedIds.withLock({ $0.count }) >= 2 { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let cursorOnA = await executor.currentLastSseEventId()
+        XCTAssertEqual(cursorOnA, "901")
+
+        // 2. cancelAll() resets cursor before connecting to Node B (which has lower sequence numbers 1, 2).
+        await executor.cancelAll()
+        let cursorAfterCancel = await executor.currentLastSseEventId()
+        XCTAssertNil(cursorAfterCancel)
+
+        await executor.startSseStream(
+            apiBaseUrl: "http://127.0.0.1:9797",
+            sessionToken: "tokB",
+            lastEventId: nil,
+            initialBackoffMs: 15
+        ) { _, data in
+            receivedIds.withLock { $0.append(data) }
+        }
+        for _ in 0..<100 {
+            if receivedIds.withLock({ $0.count }) >= 4 { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let cursorOnB = await executor.currentLastSseEventId()
+        XCTAssertEqual(cursorOnB, "2")
+
+        // 3. Direct switch from Node B -> Node C WITHOUT cancelAll() also resets foreign cursor.
+        await executor.startSseStream(
+            apiBaseUrl: "http://127.0.0.1:9898",
+            sessionToken: nil,
+            lastEventId: nil,
+            initialBackoffMs: 15
+        ) { _, data in
+            receivedIds.withLock { $0.append(data) }
+        }
+        for _ in 0..<100 {
+            if receivedIds.withLock({ $0.count }) >= 5 { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        await executor.cancelAll()
+
+        let map = headersByHost.withLock { $0 }
+        XCTAssertEqual(map["127.0.0.1:8787"]?.prefix(2).map { $0 ?? "<nil>" }, ["<nil>", "900"])
+        XCTAssertEqual(map["127.0.0.1:9797"]?.prefix(2).map { $0 ?? "<nil>" }, ["<nil>", "1"])
+        XCTAssertEqual(
+            map["127.0.0.1:9898"]?.prefix(1).map { $0 ?? "<nil>" },
+            ["<nil>"],
+            "Node C must NOT inherit Node B's cursor"
+        )
     }
 }
 

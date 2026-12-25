@@ -47,9 +47,10 @@ public final class HpmCoreStore {
     @ObservationIgnored
     private var clockAnchorUptimeSecs: TimeInterval
 
-    /// Last ambient-visible content digest delivered to `onAmbientSync` (excludes volatile timestamps & UI chrome).
+    /// Content + observation-freshness gate governing `onAmbientSync` (ignores volatile wall-clock ticks
+    /// and UI chrome while propagating genuine backend observation freshness advances >= 60s).
     @ObservationIgnored
-    private var lastAmbientSyncDigest: AmbientSyncDigest
+    private var ambientFreshnessGate = HpmAmbientFreshnessGate<AmbientSyncDigest>()
 
     /// Optional callback triggered whenever ambient state changes (writes App Group JSON / WCSession).
     @ObservationIgnored
@@ -90,7 +91,11 @@ public final class HpmCoreStore {
             nowUnixMs: seeded.shell.nowUnixMs,
             pinnedBlockAgeSecs: seeded.shell.pinnedBlockAgeSecs
         )
-        self.lastAmbientSyncDigest = AmbientSyncDigest(snapshot: seeded)
+        let seededStaleAfter = Self.ambientStaleAfterUnixMs(for: seeded)
+        self.ambientFreshnessGate.recordCommitted(
+            digest: AmbientSyncDigest(snapshot: seeded),
+            staleAfterUnixMs: seededStaleAfter
+        )
 
         self.clockAnchorEpochMs = config.frozenClockMs ?? UInt64(Date().timeIntervalSince1970 * 1_000)
         self.clockAnchorUptimeSecs = ProcessInfo.processInfo.systemUptime
@@ -575,10 +580,29 @@ public final class HpmCoreStore {
 
         if ambientChanged {
             let nextDigest = AmbientSyncDigest(snapshot: next)
-            if nextDigest != lastAmbientSyncDigest {
-                lastAmbientSyncDigest = nextDigest
+            let isAvailable = next.shell.operatingMode != .offlineUnconfigured
+            let nextStaleAfter = Self.ambientStaleAfterUnixMs(for: next)
+            if ambientFreshnessGate.shouldDeliver(
+                digest: nextDigest,
+                isAvailable: isAvailable,
+                staleAfterUnixMs: nextStaleAfter
+            ) {
+                ambientFreshnessGate.recordCommitted(
+                    digest: nextDigest,
+                    staleAfterUnixMs: nextStaleAfter
+                )
                 onAmbientSync?(next)
             }
         }
+    }
+
+    /// Derives widget/watch `staleAfterUnixMs` strictly from genuine backend observation timestamps
+    /// (`fleet.lastObservedAtUnixMs`), never volatile 1 Hz wall-clock ticks.
+    private static func ambientStaleAfterUnixMs(for snapshot: HpmViewModelSnapshot) -> UInt64 {
+        let isAvailable = snapshot.shell.operatingMode != .offlineUnconfigured
+        guard isAvailable, let observedMs = snapshot.fleet.lastObservedAtUnixMs, observedMs > 0 else {
+            return 0
+        }
+        return observedMs &+ 900_000
     }
 }

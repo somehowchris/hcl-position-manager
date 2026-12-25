@@ -163,7 +163,8 @@ struct HpmIOSApp: App {
             HpmAppGroupStore.syncPrivacyRedactedAsync(snapshot.shell.privacyMode.isRedacted)
 
             let isAvailable = snapshot.shell.operatingMode == .live || snapshot.shell.operatingMode == .demoLocked
-            let observedMs = snapshot.fleet.lastObservedAtUnixMs ?? snapshot.shell.nowUnixMs
+            let observedMs: UInt64 = isAvailable ? (snapshot.fleet.lastObservedAtUnixMs ?? snapshot.shell.nowUnixMs) : 0
+            let staleAfterMs: UInt64 = (isAvailable && observedMs > 0) ? (observedMs &+ 900_000) : 0
             let sev = snapshot.sentinel.highestSeverity
             let tone: HpmAmbientTone = !isAvailable ? .neutral : (sev >= 3 ? .critical : (sev >= 1 ? .caution : .sealed))
             let statusLabel: String = {
@@ -220,7 +221,7 @@ struct HpmIOSApp: App {
                 schemaVersion: 1,
                 isAvailable: isAvailable,
                 generatedAtUnixMs: observedMs,
-                staleAfterUnixMs: observedMs + 900_000,
+                staleAfterUnixMs: staleAfterMs,
                 privacyRedacted: snapshot.shell.privacyMode.isRedacted,
                 baseCurrency: baseSymbol,
                 netRealizableByCurrency: isAvailable ? [baseSymbol: formattedTotal] : [:],
@@ -265,7 +266,7 @@ struct HpmIOSApp: App {
             let watchSnapshot = WatchSnapshotV1(
                 isAvailable: isAvailable,
                 generatedAtUnixMs: observedMs,
-                staleAfterUnixMs: observedMs + 900_000,
+                staleAfterUnixMs: staleAfterMs,
                 privacyRedacted: snapshot.shell.privacyMode.isRedacted,
                 baseCurrency: baseSymbol,
                 netRealizableDisplay: !isAvailable ? "Not connected" : (snapshot.shell.privacyMode.isRedacted ? "••••" : formattedTotal),
@@ -369,51 +370,84 @@ final class IOSWatchSessionRelay: NSObject, WCSessionDelegate, @unchecked Sendab
     static let shared = IOSWatchSessionRelay()
 
     private let syncQueue = DispatchQueue(label: "org.hpm.glacier.watch-relay", qos: .utility)
-    private var lastPushedDigest: WatchSnapshotV1.ContentDigest?
-    private var lastUrgentCriticalSignature: (UInt8, [String])?
+    private var stateMachine = HpmWatchRelayStateMachine<WatchSnapshotV1, WatchSnapshotV1.ContentDigest>()
 
     var onReceiveActionIntent: (@Sendable (WatchActionIntent, @escaping @Sendable (WatchActionAck?) -> Void) -> Void)?
 
-    /// Diffs `WatchSnapshotV1.ContentDigest` off `@MainActor` before encoding or transmitting over
-    /// `WCSession`, and only spends watchOS's 50/day `transferCurrentComplicationUserInfo` budget
+    /// Diffs `WatchSnapshotV1.ContentDigest` and observation freshness off `@MainActor`, queues
+    /// snapshots arriving before `WCSession` finishes activating, commits deduplication state
+    /// strictly AFTER successful submission, and only spends watchOS's 50/day complication budget
     /// when a critical (`severity >= 3`) alert newly escalates or changes.
     func pushSnapshot(_ snapshot: WatchSnapshotV1, urgent: Bool) {
-        let digest = snapshot.contentDigest
-        let severity = snapshot.sentinelSeverity
-        let criticalAlertIds = snapshot.activeAlerts.filter { $0.severity >= 3 }.map(\.id)
+        let delivery = HpmPendingWatchDelivery(
+            snapshot: snapshot,
+            digest: snapshot.contentDigest,
+            isAvailable: snapshot.isAvailable,
+            staleAfterUnixMs: snapshot.staleAfterUnixMs,
+            urgent: urgent,
+            criticalSeverity: snapshot.sentinelSeverity,
+            criticalAlertIds: snapshot.activeAlerts.filter { $0.severity >= 3 }.map(\.id)
+        )
         syncQueue.async { [self] in
-            guard lastPushedDigest != digest else { return }
-            lastPushedDigest = digest
+            let isActivated = WCSession.isSupported() && WCSession.default.activationState == .activated
+            let plan = stateMachine.enqueue(delivery, sessionActivated: isActivated)
+            executeDeliveryPlanOnSyncQueue(plan)
+        }
+    }
 
-            let shouldUseComplicationTransfer: Bool
-            if urgent {
-                let escalated: Bool
-                if let prev = lastUrgentCriticalSignature {
-                    escalated = (prev.0 != severity || prev.1 != criticalAlertIds)
-                } else {
-                    escalated = true
-                }
-                shouldUseComplicationTransfer = escalated
-                lastUrgentCriticalSignature = (severity, criticalAlertIds)
-            } else {
-                shouldUseComplicationTransfer = false
-                lastUrgentCriticalSignature = nil
-            }
-
+    private func flushPendingSnapshotAsync() {
+        syncQueue.async { [self] in
             guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
-            guard let data = snapshot.encodedBoundedData() else { return }
-            let payload: [String: Any] = ["watch_snapshot_v1": data]
-            if shouldUseComplicationTransfer
-                && WCSession.default.isComplicationEnabled
-                && WCSession.default.remainingComplicationUserInfoTransfers > 2 {
-                WCSession.default.transferCurrentComplicationUserInfo(payload)
-            } else {
-                try? WCSession.default.updateApplicationContext(payload)
+            let plan = stateMachine.flushPendingOnActivation()
+            executeDeliveryPlanOnSyncQueue(plan)
+        }
+    }
+
+    private func executeDeliveryPlanOnSyncQueue(
+        _ plan: HpmWatchDeliveryPlan<WatchSnapshotV1, WatchSnapshotV1.ContentDigest>
+    ) {
+        guard case let .transmit(delivery, useComplicationTransfer) = plan else { return }
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated else {
+            stateMachine.recordDeliveryFailure(delivery)
+            return
+        }
+        guard let data = delivery.snapshot.encodedBoundedData() else {
+            return
+        }
+        let payload: [String: Any] = ["watch_snapshot_v1": data]
+        if useComplicationTransfer
+            && WCSession.default.isComplicationEnabled
+            && WCSession.default.remainingComplicationUserInfoTransfers > 2 {
+            WCSession.default.transferCurrentComplicationUserInfo(payload)
+            stateMachine.recordDeliverySuccess(delivery)
+        } else {
+            do {
+                try WCSession.default.updateApplicationContext(payload)
+                stateMachine.recordDeliverySuccess(delivery)
+            } catch {
+                stateMachine.recordDeliveryFailure(delivery)
             }
         }
     }
 
-    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: (any Error)?) {}
+    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: (any Error)?) {
+        if activationState == .activated && error == nil {
+            flushPendingSnapshotAsync()
+        }
+    }
+
+    func sessionReachabilityDidChange(_ session: WCSession) {
+        if session.activationState == .activated {
+            flushPendingSnapshotAsync()
+        }
+    }
+
+    func sessionWatchStateDidChange(_ session: WCSession) {
+        if session.activationState == .activated {
+            flushPendingSnapshotAsync()
+        }
+    }
+
     func sessionDidBecomeInactive(_ session: WCSession) {}
     func sessionDidDeactivate(_ session: WCSession) { session.activate() }
 
