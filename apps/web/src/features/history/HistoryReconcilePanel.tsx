@@ -99,10 +99,25 @@ const VirtualizedReconcileTable = React.memo(function VirtualizedReconcileTable(
     overscan: 8,
   });
 
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let lastWidth = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      if (Math.abs(el.clientWidth - lastWidth) >= 16) {
+        lastWidth = el.clientWidth;
+        virtualizer.measure();
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [virtualizer]);
+
   const virtualItems = virtualizer.getVirtualItems();
+  const totalSize = virtualizer.getTotalSize();
   const paddingTop = virtualItems.length > 0 ? (virtualItems[0]?.start ?? 0) : 0;
   const lastItem = virtualItems[virtualItems.length - 1];
-  const paddingBottom = lastItem ? Math.max(0, virtualizer.getTotalSize() - lastItem.end) : 0;
+  const paddingBottom = lastItem ? Math.max(0, totalSize - lastItem.end) : totalSize;
 
   return (
     <div
@@ -176,25 +191,55 @@ const VirtualizedSkippedList = React.memo(function VirtualizedSkippedList({
     overscan: 8,
   });
 
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let lastWidth = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      if (Math.abs(el.clientWidth - lastWidth) >= 16) {
+        lastWidth = el.clientWidth;
+        virtualizer.measure();
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [virtualizer]);
+
+  useEffect(() => {
+    virtualizer.measure();
+  }, [virtualizer, noCheckpointLabel, invalidValueLabel]);
+
   const items = virtualizer.getVirtualItems();
+  const totalSize = virtualizer.getTotalSize();
+  const paddingTop = items.length > 0 ? (items[0]?.start ?? 0) : 0;
+  const lastItem = items[items.length - 1];
+  const paddingBottom = lastItem ? Math.max(0, totalSize - lastItem.end) : totalSize;
 
   return (
-    <div ref={scrollRef} className="max-h-36 overflow-y-auto">
-      <ul className="relative" style={{ height: `${virtualizer.getTotalSize()}px` }}>
+    <div
+      ref={scrollRef}
+      tabIndex={0}
+      data-testid="history-reconcile-skipped-virtual"
+      className="max-h-36 overflow-y-auto"
+    >
+      <ul
+        style={{
+          paddingTop: `${paddingTop}px`,
+          paddingBottom: `${paddingBottom}px`,
+        }}
+      >
         {items.map((vItem) => {
           const s = skipped[vItem.index];
           if (!s) return null;
           return (
             <li
               key={`${s.dateLabel}-${vItem.index}`}
+              data-index={vItem.index}
+              ref={virtualizer.measureElement}
+              aria-setsize={skipped.length}
+              aria-posinset={vItem.index + 1}
               data-ui-number="true"
-              style={{
-                position: "absolute",
-                top: 0,
-                left: 0,
-                width: "100%",
-                transform: `translateY(${vItem.start}px)`,
-              }}
+              className="break-words"
             >
               {s.dateLabel}{" "}
               {s.reason === "noCheckpoint" ? noCheckpointLabel : invalidValueLabel}

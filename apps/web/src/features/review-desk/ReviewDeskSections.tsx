@@ -129,7 +129,7 @@ const VirtualizedStateDiffRows = React.memo(function VirtualizedStateDiffRows({
     if (!el || typeof ResizeObserver === "undefined") return;
     let lastWidth = el.clientWidth;
     const ro = new ResizeObserver(() => {
-      if (Math.abs(el.clientWidth - lastWidth) >= 24) {
+      if (Math.abs(el.clientWidth - lastWidth) >= 16) {
         lastWidth = el.clientWidth;
         virtualizer.measure();
       }
@@ -139,6 +139,10 @@ const VirtualizedStateDiffRows = React.memo(function VirtualizedStateDiffRows({
   }, [virtualizer]);
 
   const items = virtualizer.getVirtualItems();
+  const totalSize = virtualizer.getTotalSize();
+  const paddingTop = items.length > 0 ? (items[0]?.start ?? 0) : 0;
+  const lastItem = items[items.length - 1];
+  const paddingBottom = lastItem ? Math.max(0, totalSize - lastItem.end) : totalSize;
 
   return (
     <div
@@ -148,8 +152,11 @@ const VirtualizedStateDiffRows = React.memo(function VirtualizedStateDiffRows({
       data-testid="hazard-state-diff-virtual"
     >
       <dl
-        className="firn-rows-container relative"
-        style={{ height: `${virtualizer.getTotalSize()}px` }}
+        className="firn-rows-container divide-y divide-rule"
+        style={{
+          paddingTop: `${paddingTop}px`,
+          paddingBottom: `${paddingBottom}px`,
+        }}
       >
         {items.map((vItem) => {
           const entry = lines[vItem.index];
@@ -167,14 +174,7 @@ const VirtualizedStateDiffRows = React.memo(function VirtualizedStateDiffRows({
               key={entry.id}
               data-index={vItem.index}
               ref={virtualizer.measureElement}
-              className="firn-row-stack border-b border-rule"
-              style={{
-                position: "absolute",
-                top: 0,
-                left: 0,
-                width: "100%",
-                transform: `translateY(${vItem.start}px)`,
-              }}
+              className="firn-row-stack"
             >
               <dt className="type-caption text-ink-2 min-w-0 break-words">
                 <span className="type-hash" title={term}>
@@ -992,15 +992,21 @@ const FlowTableRow = React.memo(function FlowTableRow({
   outLabel,
   inLabel,
   rowIndex,
+  virtualIndex,
+  measureRef,
 }: {
   readonly row: NetAssetFlowRow;
   readonly ccy: string;
   readonly outLabel: string;
   readonly inLabel: string;
   readonly rowIndex?: number;
+  readonly virtualIndex?: number;
+  readonly measureRef?: (node: HTMLTableRowElement | null) => void;
 }) {
   return (
     <tr
+      ref={measureRef}
+      data-index={virtualIndex}
       aria-rowindex={rowIndex}
       className="hover:bg-well/60 transition-colors transition-quick"
     >
@@ -1054,10 +1060,25 @@ const VirtualizedFlowsTable = React.memo(function VirtualizedFlowsTable({
     overscan: 8,
   });
 
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let lastWidth = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      if (Math.abs(el.clientWidth - lastWidth) >= 16) {
+        lastWidth = el.clientWidth;
+        virtualizer.measure();
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [virtualizer]);
+
   const virtualItems = virtualizer.getVirtualItems();
+  const totalSize = virtualizer.getTotalSize();
   const paddingTop = virtualItems.length > 0 ? (virtualItems[0]?.start ?? 0) : 0;
   const lastItem = virtualItems[virtualItems.length - 1];
-  const paddingBottom = lastItem ? Math.max(0, virtualizer.getTotalSize() - lastItem.end) : 0;
+  const paddingBottom = lastItem ? Math.max(0, totalSize - lastItem.end) : totalSize;
   const outLabel = t("review.flowOut");
   const inLabel = t("review.flowIn");
 
@@ -1083,7 +1104,7 @@ const VirtualizedFlowsTable = React.memo(function VirtualizedFlowsTable({
         </thead>
         <tbody className="divide-y divide-rule">
           {paddingTop > 0 && (
-            <tr aria-hidden="true">
+            <tr aria-hidden="true" data-virtual-spacer="true">
               <td colSpan={6} style={{ height: `${paddingTop}px`, padding: 0, border: 0 }} />
             </tr>
           )}
@@ -1098,11 +1119,13 @@ const VirtualizedFlowsTable = React.memo(function VirtualizedFlowsTable({
                 outLabel={outLabel}
                 inLabel={inLabel}
                 rowIndex={vItem.index + 2}
+                virtualIndex={vItem.index}
+                measureRef={virtualizer.measureElement}
               />
             );
           })}
           {paddingBottom > 0 && (
-            <tr aria-hidden="true">
+            <tr aria-hidden="true" data-virtual-spacer="true">
               <td colSpan={6} style={{ height: `${paddingBottom}px`, padding: 0, border: 0 }} />
             </tr>
           )}
@@ -1177,7 +1200,25 @@ const VirtualizedPinsList = React.memo(function VirtualizedPinsList({
     overscan: 8,
   });
 
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let lastWidth = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      if (Math.abs(el.clientWidth - lastWidth) >= 16) {
+        lastWidth = el.clientWidth;
+        virtualizer.measure();
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [virtualizer]);
+
   const items = virtualizer.getVirtualItems();
+  const totalSize = virtualizer.getTotalSize();
+  const paddingTop = items.length > 0 ? (items[0]?.start ?? 0) : 0;
+  const lastItem = items[items.length - 1];
+  const paddingBottom = lastItem ? Math.max(0, totalSize - lastItem.end) : totalSize;
 
   return (
     <div
@@ -1187,8 +1228,11 @@ const VirtualizedPinsList = React.memo(function VirtualizedPinsList({
       className="mt-2 ms-7 max-h-96 overflow-y-auto border-t border-rule"
     >
       <ul
-        className="relative"
-        style={{ height: `${virtualizer.getTotalSize()}px` }}
+        className="divide-y divide-rule"
+        style={{
+          paddingTop: `${paddingTop}px`,
+          paddingBottom: `${paddingBottom}px`,
+        }}
       >
         {items.map((vItem) => {
           const pin = pins[vItem.index];
@@ -1200,14 +1244,7 @@ const VirtualizedPinsList = React.memo(function VirtualizedPinsList({
               ref={virtualizer.measureElement}
               aria-setsize={pins.length}
               aria-posinset={vItem.index + 1}
-              className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-rule py-2"
-              style={{
-                position: "absolute",
-                top: 0,
-                left: 0,
-                width: "100%",
-                transform: `translateY(${vItem.start}px)`,
-              }}
+              className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 py-2"
             >
               <span className="type-caption text-ink-2" data-ui-number="true">
                 {t("review.guard.pinLabel")} {pin.index} · {formatInteger(pin.minOutChecks, locale)}{" "}

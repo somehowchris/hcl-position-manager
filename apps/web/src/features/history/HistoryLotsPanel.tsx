@@ -137,9 +137,10 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
   }, [virtualizer]);
 
   const virtualItems = virtualizer.getVirtualItems();
+  const totalSize = virtualizer.getTotalSize();
   const paddingTop = virtualItems.length > 0 ? (virtualItems[0]?.start ?? 0) : 0;
   const lastItem = virtualItems[virtualItems.length - 1];
-  const paddingBottom = lastItem ? Math.max(0, virtualizer.getTotalSize() - lastItem.end) : 0;
+  const paddingBottom = lastItem ? Math.max(0, totalSize - lastItem.end) : totalSize;
 
   return (
     <div
