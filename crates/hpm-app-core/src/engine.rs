@@ -4,6 +4,7 @@
 //! every external side effect is returned as a typed [`AppEffect`] for the platform shell
 //! (GPUI / `UniFFI` Tokio effect driver / `SwiftUI` / Compose) to execute!
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -979,6 +980,167 @@ pub struct DispatchOutput {
 // AppCore Sans-IO Reducer
 // ============================================================================
 
+/// Per-saga incremental contribution to [`SagaSlice`] counts and USDC transit totals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SagaContribution {
+    active: u32,
+    awaiting_wave1: u32,
+    in_transit_usdc_raw: u128,
+    awaiting_wave1_usdc_raw: u128,
+}
+
+impl SagaContribution {
+    fn of(saga: &BridgeSagaRecord) -> Self {
+        let active = u32::from(saga.state.is_active());
+        let awaiting_wave1 = u32::from(matches!(
+            saga.state,
+            BridgeSagaState::SettledReserved | BridgeSagaState::Wave1ResimRequired
+        ));
+        let (in_transit_usdc_raw, awaiting_wave1_usdc_raw) =
+            if saga.asset_symbol.eq_ignore_ascii_case("USDC") && saga.asset_decimals == 6 {
+                let amt = saga
+                    .actual_delivered_amount_raw
+                    .unwrap_or(saga.expected_amount_raw);
+                match saga.state {
+                    BridgeSagaState::Wave0Pending
+                    | BridgeSagaState::SourceConfirmed
+                    | BridgeSagaState::DestObservedUnfinalized => (amt, 0),
+                    BridgeSagaState::SettledReserved
+                    | BridgeSagaState::Wave1ResimRequired
+                    | BridgeSagaState::Wave1Approved
+                    | BridgeSagaState::RecoverableCustodyHold => (0, amt),
+                    BridgeSagaState::Completed => (0, 0),
+                }
+            } else {
+                (0, 0)
+            };
+        Self {
+            active,
+            awaiting_wave1,
+            in_transit_usdc_raw,
+            awaiting_wave1_usdc_raw,
+        }
+    }
+}
+
+/// Incremental O(1) saga aggregate counters synchronized with `snapshot.saga.sagas`.
+///
+/// Falls back automatically to a full recompute if any saturating `u32`/`u128` boundary is hit,
+/// guaranteeing 100% mathematical parity with [`crate::saga::summarize_usdc_saga_balances`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SagaCounters {
+    active_count: u32,
+    awaiting_wave1_count: u32,
+    in_transit_usdc_raw: u128,
+    awaiting_wave1_usdc_raw: u128,
+    saturated: bool,
+}
+
+impl SagaCounters {
+    fn from_sagas(sagas: &[BridgeSagaRecord]) -> Self {
+        let mut out = Self::default();
+        for saga in sagas {
+            out.add(SagaContribution::of(saga));
+        }
+        out
+    }
+
+    const fn transit_totals(self) -> SagaTransitTotals {
+        SagaTransitTotals {
+            in_transit_usdc_raw: self.in_transit_usdc_raw,
+            awaiting_wave1_usdc_raw: self.awaiting_wave1_usdc_raw,
+        }
+    }
+
+    const fn add(&mut self, contrib: SagaContribution) {
+        if let Some(v) = self.active_count.checked_add(contrib.active) {
+            self.active_count = v;
+        } else {
+            self.active_count = u32::MAX;
+            self.saturated = true;
+        }
+        if let Some(v) = self
+            .awaiting_wave1_count
+            .checked_add(contrib.awaiting_wave1)
+        {
+            self.awaiting_wave1_count = v;
+        } else {
+            self.awaiting_wave1_count = u32::MAX;
+            self.saturated = true;
+        }
+        if let Some(v) = self
+            .in_transit_usdc_raw
+            .checked_add(contrib.in_transit_usdc_raw)
+        {
+            self.in_transit_usdc_raw = v;
+        } else {
+            self.in_transit_usdc_raw = u128::MAX;
+            self.saturated = true;
+        }
+        if let Some(v) = self
+            .awaiting_wave1_usdc_raw
+            .checked_add(contrib.awaiting_wave1_usdc_raw)
+        {
+            self.awaiting_wave1_usdc_raw = v;
+        } else {
+            self.awaiting_wave1_usdc_raw = u128::MAX;
+            self.saturated = true;
+        }
+    }
+
+    const fn try_replace(&mut self, old: SagaContribution, new: SagaContribution) -> bool {
+        if self.saturated {
+            return false;
+        }
+        let Some(sub_active) = self.active_count.checked_sub(old.active) else {
+            return false;
+        };
+        let Some(next_active) = sub_active.checked_add(new.active) else {
+            return false;
+        };
+        let Some(sub_awaiting) = self.awaiting_wave1_count.checked_sub(old.awaiting_wave1) else {
+            return false;
+        };
+        let Some(next_awaiting) = sub_awaiting.checked_add(new.awaiting_wave1) else {
+            return false;
+        };
+        let Some(sub_in_transit) = self
+            .in_transit_usdc_raw
+            .checked_sub(old.in_transit_usdc_raw)
+        else {
+            return false;
+        };
+        let Some(next_in_transit) = sub_in_transit.checked_add(new.in_transit_usdc_raw) else {
+            return false;
+        };
+        let Some(sub_awaiting_raw) = self
+            .awaiting_wave1_usdc_raw
+            .checked_sub(old.awaiting_wave1_usdc_raw)
+        else {
+            return false;
+        };
+        let Some(next_awaiting_raw) = sub_awaiting_raw.checked_add(new.awaiting_wave1_usdc_raw)
+        else {
+            return false;
+        };
+        self.active_count = next_active;
+        self.awaiting_wave1_count = next_awaiting;
+        self.in_transit_usdc_raw = next_in_transit;
+        self.awaiting_wave1_usdc_raw = next_awaiting_raw;
+        true
+    }
+}
+
+fn build_saga_index(sagas: &[BridgeSagaRecord]) -> HashMap<String, usize> {
+    let mut index = HashMap::with_capacity(sagas.len());
+    for (idx, saga) in sagas.iter().enumerate() {
+        index
+            .entry(String::from(saga.saga_id.as_str()))
+            .or_insert(idx);
+    }
+    index
+}
+
 /// Shared headless sans-IO application engine (`ADR-031`, `SPEC-17`).
 ///
 /// Construct via [`AppCore::new`] (clean empty state), [`AppCore::with_fixture_demo`] (realistic
@@ -992,6 +1154,10 @@ pub struct AppCore {
     raw_strata: Vec<RawStrataRow>,
     raw_history: Vec<RawHistoryPoint>,
     intel_cache: HclIntelCache,
+    score_synced_cursor: Option<usize>,
+    saga_index: HashMap<String, usize>,
+    saga_counters: SagaCounters,
+    saga_display_key: (Locale, PrivacyMode),
     link_session: Option<PairingSession>,
     pause_verifier: Option<PolicyPauseVerifier>,
     next_request_seq: u64,
@@ -1010,6 +1176,7 @@ impl AppCore {
     #[must_use]
     pub fn new(config: TestHarnessConfig) -> Self {
         let snapshot = build_empty_snapshot(&config);
+        let saga_display_key = (snapshot.shell.locale, snapshot.shell.privacy);
         Self {
             snapshot,
             raw_review: RawReviewAmounts::empty(),
@@ -1017,6 +1184,10 @@ impl AppCore {
             raw_strata: Vec::new(),
             raw_history: Vec::new(),
             intel_cache: HclIntelCache::new(),
+            score_synced_cursor: None,
+            saga_index: HashMap::new(),
+            saga_counters: SagaCounters::default(),
+            saga_display_key,
             link_session: None,
             pause_verifier: None,
             next_request_seq: 1,
@@ -1064,6 +1235,10 @@ impl AppCore {
         let mut intel_cache = HclIntelCache::new();
         let (snapshot, raw_review, raw_fleet, raw_strata, raw_history) =
             build_demo_bundle(&config, &mut intel_cache);
+        let score_synced_cursor = intel_cache.cached_clamped_cursor();
+        let saga_index = build_saga_index(&snapshot.saga.sagas);
+        let saga_counters = SagaCounters::from_sagas(&snapshot.saga.sagas);
+        let saga_display_key = (snapshot.shell.locale, snapshot.shell.privacy);
         Self {
             snapshot,
             raw_review,
@@ -1071,6 +1246,10 @@ impl AppCore {
             raw_strata,
             raw_history,
             intel_cache,
+            score_synced_cursor,
+            saga_index,
+            saga_counters,
+            saga_display_key,
             link_session: None,
             pause_verifier: None,
             next_request_seq: 1,
@@ -1483,16 +1662,32 @@ impl AppCore {
             } => {
                 let text_changed = buffer != self.snapshot.score.buffer;
                 let next_ver = self.snapshot.score.document_version.saturating_add(1);
-                let analysis = self.intel_cache.analyze(
-                    &self.snapshot.score.file_path,
-                    &buffer,
-                    next_ver,
-                    cursor_utf16,
-                );
-                self.snapshot.score.document_version = next_ver;
-                self.snapshot.score.buffer = buffer;
-                self.snapshot.score.cursor_utf16 = cursor_utf16;
-                self.snapshot.score.analysis = analysis;
+                if !text_changed
+                    && let Some(clamped) = self.intel_cache.try_update_analysis_in_place(
+                        &self.snapshot.score.file_path,
+                        &self.snapshot.score.buffer,
+                        next_ver,
+                        cursor_utf16,
+                        self.score_synced_cursor,
+                        &mut self.snapshot.score.analysis,
+                    )
+                {
+                    self.score_synced_cursor = Some(clamped);
+                    self.snapshot.score.document_version = next_ver;
+                    self.snapshot.score.cursor_utf16 = cursor_utf16;
+                } else {
+                    let analysis = self.intel_cache.analyze(
+                        &self.snapshot.score.file_path,
+                        &buffer,
+                        next_ver,
+                        cursor_utf16,
+                    );
+                    self.score_synced_cursor = self.intel_cache.cached_clamped_cursor();
+                    self.snapshot.score.document_version = next_ver;
+                    self.snapshot.score.buffer = buffer;
+                    self.snapshot.score.cursor_utf16 = cursor_utf16;
+                    self.snapshot.score.analysis = analysis;
+                }
                 dirty.mark(DirtySlices::SCORE);
 
                 if text_changed {
@@ -1526,6 +1721,7 @@ impl AppCore {
                         .intel_cache
                         .complete(&self.snapshot.score.buffer, cursor_utf16);
                     if !resp.items.is_empty() {
+                        self.score_synced_cursor = None;
                         self.snapshot.score.analysis.completions = resp
                             .items
                             .into_iter()
@@ -1791,15 +1987,23 @@ impl AppCore {
 
             // --- Tier-4 Cross-Chain Bridge Saga (`NAT-006`) ---
             AppCommand::TrackBridgeSaga(mut record) => {
-                let id = String::from(record.saga_id.as_str());
-                if !self.snapshot.saga.sagas.iter().any(|s| s.saga_id == id) {
+                if !self.saga_index.contains_key(record.saga_id.as_str()) {
+                    let id = String::from(record.saga_id.as_str());
+                    let index_key = String::from(record.saga_id.as_str());
                     if record.started_at_unix_ms == 0 {
                         record.started_at_unix_ms = record.updated_at_unix_ms;
                     }
+                    let idx = self.snapshot.saga.sagas.len();
+                    let contrib = SagaContribution::of(&record);
+                    self.saga_index.insert(index_key, idx);
                     self.snapshot.saga.sagas.push(*record);
                     self.snapshot.saga.selected_saga_id = Some(id);
-                    self.refresh_saga_counters();
-                    dirty.mark(DirtySlices::SAGA | DirtySlices::FLEET);
+                    let fleet_changed = self.apply_saga_added(contrib);
+                    dirty.mark(if fleet_changed {
+                        DirtySlices::SAGA | DirtySlices::FLEET
+                    } else {
+                        DirtySlices::SAGA
+                    });
                     effects.push(AppEffect::PushWatchSnapshot(Box::new(
                         self.project_watch_snapshot_v1(),
                     )));
@@ -2318,6 +2522,7 @@ impl AppCore {
         };
         let (mut snap, raw_review, raw_fleet, raw_strata, raw_history) =
             build_demo_bundle(&cfg, &mut self.intel_cache);
+        let initial_display_key = (snap.shell.locale, snap.shell.privacy);
         snap.revision = self.snapshot.revision;
         snap.slice_revs = self.snapshot.slice_revs;
         snap.shell.privacy = self.snapshot.shell.privacy;
@@ -2327,6 +2532,10 @@ impl AppCore {
         self.raw_fleet = raw_fleet;
         self.raw_strata = raw_strata;
         self.raw_history = raw_history;
+        self.score_synced_cursor = self.intel_cache.cached_clamped_cursor();
+        self.saga_index = build_saga_index(&self.snapshot.saga.sagas);
+        self.saga_counters = SagaCounters::from_sagas(&self.snapshot.saga.sagas);
+        self.saga_display_key = initial_display_key;
         self.active_sim_seq = None;
         self.active_sim_source_hash = None;
         self.pending_sim_origin = None;
@@ -2354,6 +2563,7 @@ impl AppCore {
             ..TestHarnessConfig::default()
         };
         let mut empty = build_empty_snapshot(&cfg);
+        let initial_display_key = (empty.shell.locale, empty.shell.privacy);
         empty.revision = self.snapshot.revision;
         empty.slice_revs = self.snapshot.slice_revs;
         empty.shell.route = self.snapshot.shell.route;
@@ -2372,6 +2582,10 @@ impl AppCore {
         self.raw_fleet.clear();
         self.raw_strata.clear();
         self.raw_history.clear();
+        self.score_synced_cursor = None;
+        self.saga_index.clear();
+        self.saga_counters = SagaCounters::default();
+        self.saga_display_key = initial_display_key;
         self.active_sim_seq = None;
         self.active_sim_source_hash = None;
         self.pending_sim_origin = None;
@@ -2427,7 +2641,8 @@ impl AppCore {
             .collect();
         if !payload.sagas.is_empty() {
             self.snapshot.saga.sagas = payload.sagas;
-            self.refresh_saga_counters();
+            self.saga_index = build_saga_index(&self.snapshot.saga.sagas);
+            let _ = self.refresh_saga_counters();
             dirty.mark(DirtySlices::SAGA);
         }
         let query = String::from(self.snapshot.fleet.search_query.as_str());
@@ -2445,7 +2660,7 @@ impl AppCore {
             .iter()
             .map(|s| String::from(s.as_str()))
             .collect();
-        let transit = SagaTransitTotals::from_sagas(&self.snapshot.saga.sagas);
+        let transit = self.saga_counters.transit_totals();
         self.snapshot.fleet = project_fleet_slice(
             &self.raw_fleet,
             &query,
@@ -2456,6 +2671,7 @@ impl AppCore {
             self.snapshot.shell.locale,
             self.snapshot.shell.privacy,
         );
+        self.saga_display_key = (self.snapshot.shell.locale, self.snapshot.shell.privacy);
         self.recompute_review_gate(dirty);
         dirty.mark(DirtySlices::FLEET | DirtySlices::SHELL);
         effects.push(AppEffect::PushWatchSnapshot(Box::new(
@@ -2702,7 +2918,7 @@ impl AppCore {
             .iter()
             .map(|s| String::from(s.as_str()))
             .collect();
-        let transit = SagaTransitTotals::from_sagas(&self.snapshot.saga.sagas);
+        let transit = self.saga_counters.transit_totals();
         self.snapshot.fleet = project_fleet_slice(
             &self.raw_fleet,
             &query,
@@ -2716,6 +2932,7 @@ impl AppCore {
         let (saga_in_transit, saga_awaiting) = transit.format_displays(locale, privacy);
         self.snapshot.saga.in_transit_usdc_display = saga_in_transit;
         self.snapshot.saga.awaiting_wave1_usdc_display = saga_awaiting;
+        self.saga_display_key = (locale, privacy);
         for alert in &mut self.snapshot.sentinel.alerts {
             if alert.event_id == "sent_base_001" {
                 alert.at_risk_display =
@@ -3844,19 +4061,18 @@ impl AppCore {
         dirty.mark(DirtySlices::SIGNING_HANDOFF);
     }
 
+    fn find_saga(&self, saga_id: &str) -> Option<&BridgeSagaRecord> {
+        let idx = *self.saga_index.get(saga_id)?;
+        self.snapshot.saga.sagas.get(idx)
+    }
+
     fn handle_resimulate_saga_wave1(
         &mut self,
         saga_id: &str,
         dirty: &mut DirtySlices,
         effects: &mut Vec<AppEffect>,
     ) {
-        let Some(saga) = self
-            .snapshot
-            .saga
-            .sagas
-            .iter()
-            .find(|s| s.saga_id == saga_id)
-        else {
+        let Some(saga) = self.find_saga(saga_id) else {
             return;
         };
         if !matches!(
@@ -3888,13 +4104,7 @@ impl AppCore {
 
     fn handle_prepare_saga_wave1_review(&mut self, saga_id: &str, dirty: &mut DirtySlices) {
         let now = self.snapshot.shell.now_unix_ms;
-        let Some(saga) = self
-            .snapshot
-            .saga
-            .sagas
-            .iter()
-            .find(|s| s.saga_id == saga_id)
-        else {
+        let Some(saga) = self.find_saga(saga_id) else {
             self.snapshot.shell.status_banner = Some(format!("Saga `{saga_id}` not found."));
             dirty.mark(DirtySlices::SHELL);
             return;
@@ -3960,13 +4170,7 @@ impl AppCore {
             return;
         }
         let now = self.snapshot.shell.now_unix_ms;
-        let Some(saga) = self
-            .snapshot
-            .saga
-            .sagas
-            .iter()
-            .find(|s| s.saga_id == saga_id)
-        else {
+        let Some(saga) = self.find_saga(saga_id) else {
             return;
         };
         let state = saga.state;
@@ -4093,14 +4297,12 @@ impl AppCore {
     where
         F: FnOnce(&mut BridgeSagaRecord) -> Result<(), crate::saga::SagaError>,
     {
-        let saga = self
-            .snapshot
-            .saga
-            .sagas
-            .iter_mut()
-            .find(|s| s.saga_id == saga_id)?;
+        let idx = *self.saga_index.get(saga_id)?;
+        let saga = self.snapshot.saga.sagas.get_mut(idx)?;
+        let before = SagaContribution::of(saga);
         match op(saga) {
             Ok(()) => {
+                let after = SagaContribution::of(saga);
                 let dst_chain_id = saga.dst_chain_id;
                 let label = String::from(saga.state.label());
                 let tone = match saga.state {
@@ -4113,8 +4315,12 @@ impl AppCore {
                     }
                     _ => StatusTone::Active,
                 };
-                self.refresh_saga_counters();
-                dirty.mark(DirtySlices::SAGA | DirtySlices::FLEET);
+                let fleet_changed = self.apply_saga_delta(before, after);
+                dirty.mark(if fleet_changed {
+                    DirtySlices::SAGA | DirtySlices::FLEET
+                } else {
+                    DirtySlices::SAGA
+                });
                 effects.push(AppEffect::UpdateLiveActivity {
                     kind: String::from("bridge_saga"),
                     entity_id: String::from(saga_id),
@@ -4135,28 +4341,79 @@ impl AppCore {
         }
     }
 
-    fn refresh_saga_counters(&mut self) {
-        let mut active = 0u32;
-        let mut awaiting = 0u32;
-        for s in &self.snapshot.saga.sagas {
-            if s.state.is_active() {
-                active = active.saturating_add(1);
-            }
-            if matches!(
-                s.state,
-                BridgeSagaState::SettledReserved | BridgeSagaState::Wave1ResimRequired
-            ) {
-                awaiting = awaiting.saturating_add(1);
-            }
+    fn apply_saga_added(&mut self, contrib: SagaContribution) -> bool {
+        let prev_totals = self.saga_counters.transit_totals();
+        self.saga_counters.add(contrib);
+        self.sync_saga_counter_views(prev_totals)
+    }
+
+    fn apply_saga_delta(&mut self, before: SagaContribution, after: SagaContribution) -> bool {
+        let prev_totals = self.saga_counters.transit_totals();
+        if !self.saga_counters.try_replace(before, after) {
+            return self.refresh_saga_counters();
         }
-        self.snapshot.saga.active_count = active;
-        self.snapshot.saga.awaiting_wave1_count = awaiting;
-        let (in_transit, awaiting_wave1) = SagaTransitTotals::from_sagas(&self.snapshot.saga.sagas)
-            .format_displays(self.snapshot.shell.locale, self.snapshot.shell.privacy);
-        self.snapshot.fleet.in_transit_usdc_display = String::from(in_transit.as_str());
-        self.snapshot.fleet.awaiting_wave1_usdc_display = String::from(awaiting_wave1.as_str());
+        self.sync_saga_counter_views(prev_totals)
+    }
+
+    fn sync_saga_counter_views(&mut self, prev_totals: SagaTransitTotals) -> bool {
+        self.snapshot.saga.active_count = self.saga_counters.active_count;
+        self.snapshot.saga.awaiting_wave1_count = self.saga_counters.awaiting_wave1_count;
+        let next_totals = self.saga_counters.transit_totals();
+        let display_key = (self.snapshot.shell.locale, self.snapshot.shell.privacy);
+        let key_changed = self.saga_display_key != display_key;
+        let transit_changed = next_totals.in_transit_usdc_raw != prev_totals.in_transit_usdc_raw;
+        let awaiting_changed =
+            next_totals.awaiting_wave1_usdc_raw != prev_totals.awaiting_wave1_usdc_raw;
+        if !key_changed && !transit_changed && !awaiting_changed {
+            return false;
+        }
+        self.saga_display_key = display_key;
+        let spec = crate::format::AmountFormatSpec::usdc(
+            display_key.0,
+            crate::format::SignDisplay::Standard,
+            display_key.1,
+        );
+        let mut fleet_changed = false;
+        if key_changed || transit_changed {
+            let raw = i128::try_from(next_totals.in_transit_usdc_raw).unwrap_or(i128::MAX);
+            let formatted = crate::format::format_amount_i128(raw, spec).display;
+            if self.snapshot.fleet.in_transit_usdc_display != formatted {
+                self.snapshot.fleet.in_transit_usdc_display = String::from(formatted.as_str());
+                fleet_changed = true;
+            }
+            self.snapshot.saga.in_transit_usdc_display = formatted;
+        }
+        if key_changed || awaiting_changed {
+            let raw = i128::try_from(next_totals.awaiting_wave1_usdc_raw).unwrap_or(i128::MAX);
+            let formatted = crate::format::format_amount_i128(raw, spec).display;
+            if self.snapshot.fleet.awaiting_wave1_usdc_display != formatted {
+                self.snapshot.fleet.awaiting_wave1_usdc_display = String::from(formatted.as_str());
+                fleet_changed = true;
+            }
+            self.snapshot.saga.awaiting_wave1_usdc_display = formatted;
+        }
+        fleet_changed
+    }
+
+    fn refresh_saga_counters(&mut self) -> bool {
+        self.saga_counters = SagaCounters::from_sagas(&self.snapshot.saga.sagas);
+        self.snapshot.saga.active_count = self.saga_counters.active_count;
+        self.snapshot.saga.awaiting_wave1_count = self.saga_counters.awaiting_wave1_count;
+        let display_key = (self.snapshot.shell.locale, self.snapshot.shell.privacy);
+        let (in_transit, awaiting_wave1) = self
+            .saga_counters
+            .transit_totals()
+            .format_displays(display_key.0, display_key.1);
+        self.saga_display_key = display_key;
+        let fleet_changed = self.snapshot.fleet.in_transit_usdc_display != in_transit
+            || self.snapshot.fleet.awaiting_wave1_usdc_display != awaiting_wave1;
+        if fleet_changed {
+            self.snapshot.fleet.in_transit_usdc_display = String::from(in_transit.as_str());
+            self.snapshot.fleet.awaiting_wave1_usdc_display = String::from(awaiting_wave1.as_str());
+        }
         self.snapshot.saga.in_transit_usdc_display = in_transit;
         self.snapshot.saga.awaiting_wave1_usdc_display = awaiting_wave1;
+        fleet_changed
     }
 
     fn acknowledge_sentinel_alert(
