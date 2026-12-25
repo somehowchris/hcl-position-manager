@@ -139,6 +139,7 @@
 .score-graph-world {
   position: relative;
   transform-origin: 0 0;
+  will-change: transform;
 }
 
 .score-graph-lane {
@@ -293,6 +294,7 @@
   color: var(--ink);
   cursor: pointer;
   z-index: 3;
+  contain: layout style;
   transition-property: border-color, background-color;
   transition-duration: 120ms;
   transition-timing-function: var(--ease-enter);

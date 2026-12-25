@@ -4,8 +4,9 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { PreferencesProvider } from "@/components/providers/PreferencesProvider";
 import type { AppLocale } from "@/lib/format/amount";
-import type { LiveGraphDto } from "../lsp/types";
-import { LiveDependencyGraph, splitNodeLabel } from "./LiveDependencyGraph";
+import type { LiveGraphDto, LiveGraphEdgeDto, LiveGraphNodeDto } from "../lsp/types";
+import { computeGraphLayout, computeNodeRelations } from "./graphLayout";
+import { LiveDependencyGraph, selectVisualEdges, splitNodeLabel } from "./LiveDependencyGraph";
 
 const SAMPLE_GRAPH: LiveGraphDto = {
   mode: "solved",
@@ -267,4 +268,124 @@ test("splitNodeLabel separates action name and contract::method cleanly, and rea
   // Title and contract::method subtitle are separated cleanly
   assert.ok(html.includes(">wrap_eth_deposit_weth<"));
   assert.ok(html.includes("weth_base::deposit · 1.0 WETH"));
+});
+
+test("selectVisualEdges preserves 100% of structural & primary dependency edges while deduplicating dense Cartesian overlays", () => {
+  const nodes: LiveGraphNodeDto[] = [];
+  const edges: LiveGraphEdgeDto[] = [];
+  for (let i = 0; i < 40; i++) {
+    nodes.push({
+      id: `pos:${i}`,
+      label: `pos_${i}`,
+      kind: "position",
+      category: "position",
+      chain: "base",
+      protocol: null,
+      wave: 0,
+      bundle_id: null,
+      stage: "CONST",
+      state: "ready",
+      position_id: `pos_${i}`,
+      inputs: [],
+      outputs: ["weth_base"],
+      span: null,
+      diagnostic_severity: null,
+      diagnostic_count: 0,
+    });
+    if (i > 0) {
+      edges.push({
+        id: `parent:${i}`,
+        from: `pos:${i - 1}`,
+        to: `pos:${i}`,
+        kind: "position_parent",
+        label: "vault_deposit",
+        asset: null,
+        amount_display: null,
+      });
+    }
+  }
+  for (let i = 0; i < 60; i++) {
+    nodes.push({
+      id: `op:${i}`,
+      label: `wrap_${i}`,
+      kind: "deposit",
+      category: "action",
+      chain: "base",
+      protocol: "weth",
+      wave: 0,
+      bundle_id: 0,
+      stage: "TX",
+      state: "ready",
+      position_id: null,
+      inputs: ["ETH"],
+      outputs: ["weth_base"],
+      span: null,
+      diagnostic_severity: null,
+      diagnostic_count: 0,
+    });
+    if (i > 0) {
+      edges.push({
+        id: `ord:${i}`,
+        from: `op:${i - 1}`,
+        to: `op:${i}`,
+        kind: "order",
+        label: null,
+        asset: null,
+        amount_display: null,
+      });
+    }
+    // Dense Cartesian fanout: every op -> every pos with identical weth_base asset_flow
+    for (let j = 0; j < 40; j++) {
+      edges.push({
+        id: `flow:${i}:${j}`,
+        from: `op:${i}`,
+        to: `pos:${j}`,
+        kind: "asset_flow",
+        label: "weth_base",
+        asset: "weth_base",
+        amount_display: null,
+      });
+    }
+  }
+
+  const denseGraph: LiveGraphDto = {
+    ...SAMPLE_GRAPH,
+    chains: ["base"],
+    nodes,
+    edges,
+    bundles: [],
+    boundaries: [],
+    summary: {
+      ...SAMPLE_GRAPH.summary,
+      node_count: nodes.length,
+      edge_count: edges.length,
+    },
+  };
+
+  const layout = computeGraphLayout(denseGraph);
+  const unselectedVisible = selectVisualEdges(layout.edges, null, false);
+  const relations = computeNodeRelations(denseGraph, "op:0");
+  const visible = selectVisualEdges(layout.edges, relations, false);
+
+  // Full layout keeps all 2,498 edges; visual selector dedupes Cartesian overlays cleanly
+  assert.equal(layout.edges.length, 39 + 59 + 60 * 40);
+  assert.ok(unselectedVisible.length < 220, `expected <220 unselected visual edges, got ${unselectedVisible.length}`);
+  assert.ok(visible.length < 500, `expected <500 selected visual edges, got ${visible.length}`);
+
+  // 100% of structural position_parent and order edges are retained
+  const keptIds = new Set(visible.map((v) => v.routed.edge.id));
+  for (let i = 1; i < 40; i++) assert.ok(keptIds.has(`parent:${i}`));
+  for (let i = 1; i < 60; i++) assert.ok(keptIds.has(`ord:${i}`));
+
+  // Every op has at least one outgoing asset_flow edge and every pos has at least one incoming asset_flow edge
+  const opsWithOut = new Set(visible.filter((v) => v.routed.edge.kind === "asset_flow").map((v) => v.routed.edge.from));
+  const posWithIn = new Set(visible.filter((v) => v.routed.edge.kind === "asset_flow").map((v) => v.routed.edge.to));
+  assert.equal(opsWithOut.size, 60);
+  assert.equal(posWithIn.size, 40);
+
+  // Selected node's direct outbound asset_flow edges are highlighted & retained
+  const selectedOutbound = visible.filter(
+    (v) => v.routed.edge.from === "op:0" && v.routed.edge.kind === "asset_flow" && v.relation === "outbound",
+  );
+  assert.equal(selectedOutbound.length, 40);
 });

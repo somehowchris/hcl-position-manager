@@ -80,6 +80,8 @@ const TAB_LABEL: Record<ResultTab, MessageKey> = {
   trace: "score.tabTrace",
 };
 let tabDraft: string | null = null;
+let draftPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingDraftGetter: (() => string) | null = null;
 
 function readDraft(): string | null {
   try {
@@ -89,17 +91,59 @@ function readDraft(): string | null {
   }
 }
 
-function rememberDraft(source: string): void {
-  tabDraft = source;
+function flushDraftToStorage(): void {
+  if (draftPersistTimer !== null) {
+    clearTimeout(draftPersistTimer);
+    draftPersistTimer = null;
+  }
+  if (pendingDraftGetter !== null) {
+    tabDraft = pendingDraftGetter();
+    pendingDraftGetter = null;
+  }
+  if (tabDraft === null) return;
   try {
-    window.sessionStorage.setItem(SCORE_DRAFT_KEY, source);
+    window.sessionStorage.setItem(SCORE_DRAFT_KEY, tabDraft);
   } catch {
     // The in-memory draft still survives route changes when session storage is unavailable.
   }
 }
 
+function rememberDraft(source: string): void {
+  pendingDraftGetter = null;
+  tabDraft = source;
+  if (draftPersistTimer !== null) {
+    clearTimeout(draftPersistTimer);
+  }
+  draftPersistTimer = setTimeout(() => {
+    draftPersistTimer = null;
+    try {
+      if (tabDraft !== null) {
+        window.sessionStorage.setItem(SCORE_DRAFT_KEY, tabDraft);
+      }
+    } catch {
+      // The in-memory draft still survives route changes when session storage is unavailable.
+    }
+  }, 150);
+}
+
+function rememberDraftLazy(getSource: () => string): void {
+  pendingDraftGetter = getSource;
+  if (draftPersistTimer !== null) {
+    clearTimeout(draftPersistTimer);
+  }
+  draftPersistTimer = setTimeout(() => {
+    draftPersistTimer = null;
+    flushDraftToStorage();
+  }, 150);
+}
+
 function clearDraft(): void {
+  pendingDraftGetter = null;
   tabDraft = null;
+  if (draftPersistTimer !== null) {
+    clearTimeout(draftPersistTimer);
+    draftPersistTimer = null;
+  }
   try {
     window.sessionStorage.removeItem(SCORE_DRAFT_KEY);
   } catch {
@@ -257,11 +301,14 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     [initialResult],
   );
 
-  const [hclSource, setHclSource] = useState(() => buildStarterHcl(initialModules));
+  const [externalDoc, setExternalDoc] = useState<{ readonly text: string; readonly version: number }>(
+    () => ({ text: buildStarterHcl(initialModules), version: 0 }),
+  );
+  const [isDirtyDraft, setIsDirtyDraft] = useState(false);
   const [compileState, setCompileState] = useState<CompileState>("uncompiled");
   const [planStale, setPlanStale] = useState(false);
   const [simStale, setSimStale] = useState(false);
-  const [diagnostics, setDiagnostics] = useState<readonly HclDiagnosticItem[]>([]);
+  const [diagnostics, setDiagnostics] = useState<readonly HclDiagnosticItem[]>(EMPTY_DIAGNOSTICS);
   const [catalogSearch, setCatalogSearch] = useState("");
   const [catalogKind, setCatalogKind] = useState<"all" | ProtocolModuleEntry["kind"]>(
     "all",
@@ -292,6 +339,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   const [busyAction, setBusyAction] = useState<CheckAction | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
+  const [focusLine, setFocusLine] = useState<number | null>(null);
   const [jumpTarget, setJumpTarget] = useState<{ line: number; col: number; nonce: number } | null>(null);
   const [lspClient, setLspClient] = useState<HclLspWorkerClient | null>(null);
   const [lspMode, setLspMode] = useState<LspEngineMode>("initializing");
@@ -303,21 +351,31 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     setJumpTarget((prev) => ({ line, col, nonce: (prev?.nonce ?? 0) + 1 }));
   }, []);
   const focus = useMemo(
-    () => focusId ? { id: focusId, line: findFocusLine(hclSource, focusId) } : null,
-    [focusId, hclSource],
+    () => (focusId ? { id: focusId, line: focusLine } : null),
+    [focusId, focusLine],
   );
   /** Monotonic source revision + AbortController so in-flight responses for older HCL NEVER overwrite "Modified" (Astra hold #6). */
   const sourceRevisionRef = useRef(0);
   const activeRequestRef = useRef<AbortController | null>(null);
   const hasDraftRef = useRef(false);
   const tabListRef = useRef<HTMLDivElement | null>(null);
+  const latestDocGetterRef = useRef<() => string>(() => externalDoc.text);
+  const focusIdRef = useRef<string | null>(focusId);
+  focusIdRef.current = focusId;
+  const starterHclRef = useRef<string>(externalDoc.text);
+  const getLatestSource = useCallback(() => latestDocGetterRef.current(), []);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    const flush = () => flushDraftToStorage();
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("beforeunload", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("beforeunload", flush);
+      flushDraftToStorage();
       activeRequestRef.current?.abort();
-    },
-    [],
-  );
+    };
+  }, []);
 
   // Lazy browser-only Rust WASM / fallback HCL LSP client (strictly SSR-safe; never mutates compileState).
   useEffect(() => {
@@ -360,51 +418,83 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     sourceRevisionRef.current += 1;
     activeRequestRef.current?.abort();
     activeRequestRef.current = null;
-    setBusyAction(null);
-    setDiagnostics([]);
-    setLastCompileMeta(null);
+    setBusyAction((prev) => (prev === null ? prev : null));
+    setDiagnostics((prev) => (prev.length === 0 ? prev : EMPTY_DIAGNOSTICS));
+    setLastCompileMeta((prev) => (prev === null ? prev : null));
     setCompileState((prev) => (prev === "uncompiled" ? "uncompiled" : "stale"));
     setPlanStale(true);
     setSimStale(true);
   }, []);
 
+  const applyExternalSource = useCallback((next: string, markDraft: boolean) => {
+    latestDocGetterRef.current = () => next;
+    setExternalDoc((prev) => ({ text: next, version: prev.version + 1 }));
+    setIsDirtyDraft(next !== starterHclRef.current);
+    if (focusIdRef.current !== null) {
+      setFocusLine(findFocusLine(next, focusIdRef.current));
+    }
+    if (markDraft) {
+      hasDraftRef.current = true;
+      rememberDraft(next);
+    }
+  }, []);
+
   // The source is the only state that persists. Checks stay bound to the revision that ran them.
   const updateDraft = useCallback((next: string) => {
     invalidateChecks();
-    hasDraftRef.current = true;
-    rememberDraft(next);
-    setHclSource(next);
-  }, [invalidateChecks]);
+    applyExternalSource(next, true);
+  }, [invalidateChecks, applyExternalSource]);
 
-  const handleSourceChange = useCallback((next: string) => {
-    updateDraft(next);
-    setStatusBanner({ kind: "modified" });
-  }, [updateDraft]);
+  const handleEditorEdit = useCallback((getValue: () => string, docLength: number) => {
+    latestDocGetterRef.current = getValue;
+    invalidateChecks();
+    hasDraftRef.current = true;
+    rememberDraftLazy(getValue);
+    setStatusBanner((prev) => (prev.kind === "modified" ? prev : { kind: "modified" }));
+    const starter = starterHclRef.current;
+    if (docLength !== starter.length) {
+      setIsDirtyDraft((prev) => (prev ? prev : true));
+    } else {
+      const dirty = getValue() !== starter;
+      setIsDirtyDraft((prev) => (prev === dirty ? prev : dirty));
+    }
+    const activeFocusId = focusIdRef.current;
+    if (activeFocusId !== null) {
+      const nextLine = findFocusLine(getValue(), activeFocusId);
+      setFocusLine((prev) => (prev === nextLine ? prev : nextLine));
+    }
+  }, [invalidateChecks]);
 
   // `/score?step=<id>` deep link (read client-side to avoid a Suspense/CSR bailout).
   useEffect(() => {
     const draft = readDraft();
+    let effectiveSource = latestDocGetterRef.current();
     if (draft !== null) {
-      hasDraftRef.current = true;
-      setHclSource(draft);
+      effectiveSource = draft;
+      applyExternalSource(draft, true);
       setStatusBanner({ kind: "modified" });
     }
     // Restore source before resolving a step, so starter line numbers cannot mask the draft.
-    setFocusId(new URLSearchParams(window.location.search).get("step"));
-  }, []);
+    const step = new URLSearchParams(window.location.search).get("step");
+    focusIdRef.current = step;
+    setFocusId(step);
+    setFocusLine(step ? findFocusLine(effectiveSource, step) : null);
+  }, [applyExternalSource]);
 
   const refreshCatalog = useCallback(async () => {
     const fresh = await fetchProtocolCatalog();
     setCatalogResult(fresh);
     if (fresh.ok) {
       const sorted = sortCanonically(fresh.data);
+      const nextStarter = buildStarterHcl(sorted);
+      starterHclRef.current = nextStarter;
       if (!hasDraftRef.current) {
         invalidateChecks();
-        setHclSource(buildStarterHcl(sorted));
+        applyExternalSource(nextStarter, false);
         setStatusBanner({ kind: "ready" });
       }
     }
-  }, [invalidateChecks]);
+  }, [invalidateChecks, applyExternalSource]);
 
   // Only refresh client-side if SSR failed or was mocked (preserves CLS = 0.0000!)
   useEffect(() => {
@@ -415,9 +505,11 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
       setCatalogResult(fresh);
       if (fresh.ok) {
         const sorted = sortCanonically(fresh.data);
+        const nextStarter = buildStarterHcl(sorted);
+        starterHclRef.current = nextStarter;
         if (!hasDraftRef.current) {
           invalidateChecks();
-          setHclSource(buildStarterHcl(sorted));
+          applyExternalSource(nextStarter, false);
           setStatusBanner({ kind: "ready" });
         }
       }
@@ -425,7 +517,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     return () => {
       mounted = false;
     };
-  }, [initialResult, invalidateChecks]);
+  }, [initialResult, invalidateChecks, applyExternalSource]);
 
   const modules = useMemo(
     () => (catalogResult.ok ? sortCanonically(catalogResult.data) : []),
@@ -455,21 +547,21 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
   }, [displayGraph, cursorOffset, liveAnalysis]);
 
   const starterHcl = useMemo(() => buildStarterHcl(modules), [modules]);
-  const isDirtyDraft = hclSource !== starterHcl;
+  starterHclRef.current = starterHcl;
 
   const handleResetDraft = useCallback(() => {
     clearDraft();
     hasDraftRef.current = false;
     invalidateChecks();
     setCompileState("uncompiled");
-    setDiagnostics([]);
+    setDiagnostics(EMPTY_DIAGNOSTICS);
     setLastCompileMeta(null);
     setLastPlanMeta(null);
     setLastSimMeta(null);
     setExternalDefHint(null);
-    setHclSource(starterHcl);
+    applyExternalSource(starterHcl, false);
     setStatusBanner({ kind: "ready" });
-  }, [invalidateChecks, starterHcl]);
+  }, [invalidateChecks, starterHcl, applyExternalSource]);
 
   const isDemo = catalogResult.ok && catalogResult.source === "demo";
 
@@ -492,12 +584,12 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     const controller = new AbortController();
     activeRequestRef.current = controller;
     setBusyAction("compile");
-    setDiagnostics([]);
+    setDiagnostics(EMPTY_DIAGNOSTICS);
     setCompileState("uncompiled");
     setLastCompileMeta(null);
     setPlanStale(true);
     setSimStale(true);
-    const res = await compileHclSource(hclSource, controller.signal);
+    const res = await compileHclSource(getLatestSource(), controller.signal);
     if (reqRevision !== sourceRevisionRef.current || controller.signal.aborted) return;
     if (!res.ok) {
       setStatusBanner({ kind: "error", title: res.title, detail: res.detail });
@@ -517,7 +609,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
       setActiveTab("diagnostics");
     }
     setBusyAction(null);
-  }, [hclSource]);
+  }, [getLatestSource]);
 
   const handlePlan = useCallback(async () => {
     const reqRevision = sourceRevisionRef.current;
@@ -528,7 +620,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     setPlanStale(true);
     // Replanning invalidates any prior simulation & Review Desk handoff immediately.
     setSimStale(true);
-    const res = await planHclSource(hclSource, controller.signal);
+    const res = await planHclSource(getLatestSource(), controller.signal);
     if (reqRevision !== sourceRevisionRef.current || controller.signal.aborted) return;
     if (!res.ok) {
       setStatusBanner({ kind: "error", title: res.title, detail: res.detail });
@@ -545,7 +637,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
       setActiveTab("stages");
     }
     setBusyAction(null);
-  }, [hclSource]);
+  }, [getLatestSource]);
 
   const handleSimulate = useCallback(async () => {
     const reqRevision = sourceRevisionRef.current;
@@ -558,7 +650,7 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
       lastPlanMeta && !planStale && SIMULATION_ID.test(lastPlanMeta.planId)
         ? lastPlanMeta.planId
         : null;
-    const res = await simulateHclSource(hclSource, "base", controller.signal, activePlanId);
+    const res = await simulateHclSource(getLatestSource(), "base", controller.signal, activePlanId);
     if (reqRevision !== sourceRevisionRef.current || controller.signal.aborted) return;
     if (!res.ok) {
       setStatusBanner({ kind: "error", title: res.title, detail: res.detail });
@@ -580,16 +672,24 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
       setActiveTab("trace");
     }
     setBusyAction(null);
-  }, [hclSource, lastPlanMeta, planStale]);
+  }, [getLatestSource, lastPlanMeta, planStale]);
+
+  const handleCompileShortcut = useCallback(() => {
+    if (!busyAction) void handleCompile();
+  }, [busyAction, handleCompile]);
+
+  const handleSimulateShortcut = useCallback(() => {
+    if (!busyAction) void handleSimulate();
+  }, [busyAction, handleSimulate]);
 
   const handleInsertModule = useCallback(
     (mod: ProtocolModuleEntry) => {
       if (mod.kind === "provider") return;
       const snippet = formatModuleImportSnippet(mod);
-      updateDraft(`${snippet}\n\n${hclSource}`);
+      updateDraft(`${snippet}\n\n${getLatestSource()}`);
       setStatusBanner({ kind: "inserted", id: mod.id, path: mod.path });
     },
-    [hclSource, updateDraft],
+    [getLatestSource, updateDraft],
   );
 
   const handleCopyModule = useCallback(async (mod: ProtocolModuleEntry) => {
@@ -863,18 +963,15 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
               </div>
             </div>
             <HclCodeMirror
-              value={hclSource}
+              value={externalDoc.text}
+              externalVersion={externalDoc.version}
               diagnostics={compileState === "stale" ? EMPTY_DIAGNOSTICS : diagnostics}
-              onChange={handleSourceChange}
+              onEdit={handleEditorEdit}
               recordExternalEdit={statusBanner.kind === "inserted"}
               focusLine={focus?.line ?? null}
               jumpTo={jumpTarget}
-              onCompileShortcut={() => {
-                if (!busyAction) void handleCompile();
-              }}
-              onSimulateShortcut={() => {
-                if (!busyAction) void handleSimulate();
-              }}
+              onCompileShortcut={handleCompileShortcut}
+              onSimulateShortcut={handleSimulateShortcut}
               lspClient={lspClient}
               onAnalysisResult={handleAnalysisResult}
               onCursorOffsetChange={setCursorOffset}
