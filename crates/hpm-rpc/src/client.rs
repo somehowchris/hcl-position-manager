@@ -578,21 +578,28 @@ impl ErpcClient {
         }
 
         if !self.is_json_rpc_batch_supported(chain) {
-            let pairs = self.fetch_headers_single_concurrent(chain, &unique).await?;
+            let fallback_budget = Arc::new(Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY));
+            let pairs = self
+                .fetch_headers_single_concurrent(chain, &unique, &fallback_budget)
+                .await?;
             return Ok(pairs.into_iter().collect());
         }
 
         let unique_ref = unique.as_slice();
         let chunk_count = unique_ref.len().div_ceil(MAX_HEADER_JSON_RPC_BATCH_SIZE);
+        let fallback_budget = Arc::new(Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY));
         let mut results = BTreeMap::new();
         let mut chunk_stream = stream::iter(0..chunk_count)
-            .map(|chunk_idx| async move {
-                let start = chunk_idx.saturating_mul(MAX_HEADER_JSON_RPC_BATCH_SIZE);
-                let end = start
-                    .saturating_add(MAX_HEADER_JSON_RPC_BATCH_SIZE)
-                    .min(unique_ref.len());
-                let chunk = unique_ref.get(start..end).unwrap_or_default();
-                self.fetch_header_batch_chunk(chain, chunk).await
+            .map(|chunk_idx| {
+                let budget = Arc::clone(&fallback_budget);
+                async move {
+                    let start = chunk_idx.saturating_mul(MAX_HEADER_JSON_RPC_BATCH_SIZE);
+                    let end = start
+                        .saturating_add(MAX_HEADER_JSON_RPC_BATCH_SIZE)
+                        .min(unique_ref.len());
+                    let chunk = unique_ref.get(start..end).unwrap_or_default();
+                    self.fetch_header_batch_chunk(chain, chunk, &budget).await
+                }
             })
             .buffer_unordered(DEFAULT_HEADER_BATCH_CONCURRENCY);
 
@@ -616,6 +623,7 @@ impl ErpcClient {
         &self,
         chain: Chain,
         initial_chunk: &[u64],
+        fallback_budget: &Semaphore,
     ) -> Result<Vec<(u64, SnapshotHeader)>, RpcError> {
         let mut out = Vec::with_capacity(initial_chunk.len());
         let mut pending: Vec<&[u64]> = vec![initial_chunk];
@@ -625,16 +633,23 @@ impl ErpcClient {
                 continue;
             }
             if !self.is_json_rpc_batch_supported(chain) || slice.len() == 1 {
-                let mut pairs = self.fetch_headers_single_concurrent(chain, slice).await?;
+                let mut pairs = self
+                    .fetch_headers_single_concurrent(chain, slice, fallback_budget)
+                    .await?;
                 out.append(&mut pairs);
                 continue;
             }
 
-            match self.send_header_json_rpc_batch(chain, slice).await {
+            match self
+                .send_header_json_rpc_batch(chain, slice, fallback_budget)
+                .await
+            {
                 Ok(mut pairs) => out.append(&mut pairs),
                 Err(BatchChunkError::BatchUnsupported) => {
                     self.disable_json_rpc_batch(chain);
-                    let mut pairs = self.fetch_headers_single_concurrent(chain, slice).await?;
+                    let mut pairs = self
+                        .fetch_headers_single_concurrent(chain, slice, fallback_budget)
+                        .await?;
                     out.append(&mut pairs);
                 }
                 Err(BatchChunkError::PayloadTooLarge) if slice.len() > 1 => {
@@ -645,7 +660,9 @@ impl ErpcClient {
                     }
                 }
                 Err(BatchChunkError::PayloadTooLarge) => {
-                    let mut pairs = self.fetch_headers_single_concurrent(chain, slice).await?;
+                    let mut pairs = self
+                        .fetch_headers_single_concurrent(chain, slice, fallback_budget)
+                        .await?;
                     out.append(&mut pairs);
                 }
                 Err(BatchChunkError::Rpc(err)) => return Err(err),
@@ -658,6 +675,7 @@ impl ErpcClient {
         &self,
         chain: Chain,
         blocks: &[u64],
+        fallback_budget: &Semaphore,
     ) -> Result<Vec<(u64, SnapshotHeader)>, BatchChunkError> {
         const METHOD: &str = "eth_getBlockByNumber";
         let client = self.client_for(chain).map_err(BatchChunkError::Rpc)?;
@@ -714,7 +732,9 @@ impl ErpcClient {
                 return Err(classify_batch_send_error(chain, METHOD, detail));
             }
 
-            return self.collect_header_batch_waiters(chain, waiters).await;
+            return self
+                .collect_header_batch_waiters(chain, waiters, fallback_budget)
+                .await;
         }
 
         Err(BatchChunkError::Rpc(RpcError::RpcCallFailed {
@@ -728,6 +748,7 @@ impl ErpcClient {
         &self,
         chain: Chain,
         waiters: Vec<(u64, alloy_rpc_client::Waiter<Option<Block>>)>,
+        fallback_budget: &Semaphore,
     ) -> Result<Vec<(u64, SnapshotHeader)>, BatchChunkError> {
         const METHOD: &str = "eth_getBlockByNumber";
         let mut resolved = Vec::with_capacity(waiters.len());
@@ -755,8 +776,12 @@ impl ErpcClient {
                 }
                 Err(err) => {
                     let detail = format_error_chain(&err);
-                    if is_batch_payload_limit(&detail) && resolved.is_empty() {
-                        return Err(BatchChunkError::PayloadTooLarge);
+                    if is_batch_payload_limit(&detail) {
+                        if resolved.is_empty() {
+                            return Err(BatchChunkError::PayloadTooLarge);
+                        }
+                        retry_blocks.push(block);
+                        continue;
                     }
                     if is_json_rpc_batch_unsupported_error(&detail) {
                         self.disable_json_rpc_batch(chain);
@@ -786,7 +811,7 @@ impl ErpcClient {
 
         if !retry_blocks.is_empty() {
             let mut recovered = self
-                .fetch_headers_single_concurrent(chain, &retry_blocks)
+                .fetch_headers_single_concurrent(chain, &retry_blocks, fallback_budget)
                 .await
                 .map_err(BatchChunkError::Rpc)?;
             resolved.append(&mut recovered);
@@ -798,10 +823,20 @@ impl ErpcClient {
         &self,
         chain: Chain,
         blocks: &[u64],
+        fallback_budget: &Semaphore,
     ) -> Result<Vec<(u64, SnapshotHeader)>, RpcError> {
         let mut out = Vec::with_capacity(blocks.len());
         let mut fetches = stream::iter(blocks.iter().copied())
             .map(|block| async move {
+                let _budget_permit =
+                    fallback_budget
+                        .acquire()
+                        .await
+                        .map_err(|err| RpcError::RpcCallFailed {
+                            chain,
+                            method: "eth_getBlockByNumber",
+                            detail: format!("header batch fallback semaphore closed: {err}"),
+                        })?;
                 let hdr = self
                     .fetch_snapshot_header(chain, BlockNumberOrTag::Number(block))
                     .await?;
@@ -2231,16 +2266,23 @@ impl ErpcClient {
         if leaders.is_empty() {
             return Ok(Vec::new());
         }
+        let call_budget = Arc::new(Semaphore::new(concurrency));
         if !self.is_json_rpc_batch_supported(header.chain) || leaders.len() <= 1 {
             return self
-                .fetch_code_leaders_single(header, leaders, concurrency)
+                .fetch_code_leaders_single(header, leaders, concurrency, &call_budget)
                 .await;
         }
 
         let chunks = split_owned_chunks(leaders, MAX_CODE_JSON_RPC_BATCH_SIZE);
         let mut out = Vec::new();
         let mut chunk_stream = stream::iter(chunks)
-            .map(|chunk| self.fetch_code_batch_chunk(header, chunk, concurrency))
+            .map(|chunk| {
+                let budget = Arc::clone(&call_budget);
+                async move {
+                    self.fetch_code_batch_chunk(header, chunk, concurrency, &budget)
+                        .await
+                }
+            })
             .buffer_unordered(concurrency);
 
         while let Some(chunk_res) = chunk_stream.next().await {
@@ -2260,6 +2302,7 @@ impl ErpcClient {
         header: &SnapshotHeader,
         initial_chunk: Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
         fallback_concurrency: usize,
+        call_budget: &Semaphore,
     ) -> Result<Vec<(Address, Bytes)>, RpcError> {
         let mut out = Vec::with_capacity(initial_chunk.len());
         let mut pending = vec![initial_chunk];
@@ -2270,21 +2313,21 @@ impl ErpcClient {
             }
             if !self.is_json_rpc_batch_supported(header.chain) || chunk.len() <= 1 {
                 let mut pairs = self
-                    .fetch_code_leaders_single(header, chunk, fallback_concurrency)
+                    .fetch_code_leaders_single(header, chunk, fallback_concurrency, call_budget)
                     .await?;
                 out.append(&mut pairs);
                 continue;
             }
 
             match self
-                .send_code_json_rpc_batch(header, &mut chunk, fallback_concurrency)
+                .send_code_json_rpc_batch(header, &mut chunk, fallback_concurrency, call_budget)
                 .await
             {
                 Ok(mut pairs) => out.append(&mut pairs),
                 Err(BatchChunkError::BatchUnsupported) => {
                     self.disable_json_rpc_batch(header.chain);
                     let mut pairs = self
-                        .fetch_code_leaders_single(header, chunk, fallback_concurrency)
+                        .fetch_code_leaders_single(header, chunk, fallback_concurrency, call_budget)
                         .await?;
                     out.append(&mut pairs);
                 }
@@ -2296,7 +2339,7 @@ impl ErpcClient {
                 }
                 Err(BatchChunkError::PayloadTooLarge) => {
                     let mut pairs = self
-                        .fetch_code_leaders_single(header, chunk, fallback_concurrency)
+                        .fetch_code_leaders_single(header, chunk, fallback_concurrency, call_budget)
                         .await?;
                     out.append(&mut pairs);
                 }
@@ -2311,6 +2354,7 @@ impl ErpcClient {
         header: &SnapshotHeader,
         chunk: &mut Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
         fallback_concurrency: usize,
+        call_budget: &Semaphore,
     ) -> Result<Vec<(Address, Bytes)>, BatchChunkError> {
         const METHOD: &str = "eth_getCode";
         let chain = header.chain;
@@ -2335,6 +2379,13 @@ impl ErpcClient {
             }
 
             let send_res = {
+                let _budget_permit = call_budget.acquire().await.map_err(|e| {
+                    BatchChunkError::Rpc(RpcError::RpcCallFailed {
+                        chain,
+                        method: METHOD,
+                        detail: format!("code batch concurrency semaphore closed: {e}"),
+                    })
+                })?;
                 let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
                     BatchChunkError::Rpc(RpcError::RpcCallFailed {
                         chain,
@@ -2372,7 +2423,13 @@ impl ErpcClient {
             }
 
             return self
-                .collect_code_batch_waiters(header, chunk, waiters, fallback_concurrency)
+                .collect_code_batch_waiters(
+                    header,
+                    chunk,
+                    waiters,
+                    fallback_concurrency,
+                    call_budget,
+                )
                 .await;
         }
 
@@ -2389,6 +2446,7 @@ impl ErpcClient {
         chunk: &mut Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
         waiters: Vec<alloy_rpc_client::Waiter<AlloyBytes>>,
         fallback_concurrency: usize,
+        call_budget: &Semaphore,
     ) -> Result<Vec<(Address, Bytes)>, BatchChunkError> {
         const METHOD: &str = "eth_getCode";
         let chain = header.chain;
@@ -2408,12 +2466,17 @@ impl ErpcClient {
                 }
                 Err(err) => {
                     let detail = format_error_chain(&err);
-                    if is_batch_payload_limit(&detail) && resolved.is_empty() {
-                        chunk.push((key, guard));
-                        for (rem_entry, _) in pairs {
-                            chunk.push(rem_entry);
+                    if is_batch_payload_limit(&detail) {
+                        if resolved.is_empty() {
+                            chunk.append(&mut single_fallbacks);
+                            chunk.push((key, guard));
+                            for (rem_entry, _) in pairs {
+                                chunk.push(rem_entry);
+                            }
+                            return Err(BatchChunkError::PayloadTooLarge);
                         }
-                        return Err(BatchChunkError::PayloadTooLarge);
+                        single_fallbacks.push((key, guard));
+                        continue;
                     }
                     if is_json_rpc_batch_unsupported_error(&detail) {
                         self.disable_json_rpc_batch(chain);
@@ -2446,7 +2509,12 @@ impl ErpcClient {
 
         if !single_fallbacks.is_empty() {
             let mut recovered = self
-                .fetch_code_leaders_single(header, single_fallbacks, fallback_concurrency)
+                .fetch_code_leaders_single(
+                    header,
+                    single_fallbacks,
+                    fallback_concurrency,
+                    call_budget,
+                )
                 .await
                 .map_err(BatchChunkError::Rpc)?;
             resolved.append(&mut recovered);
@@ -2459,10 +2527,20 @@ impl ErpcClient {
         header: &SnapshotHeader,
         leaders: Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
         concurrency: usize,
+        call_budget: &Semaphore,
     ) -> Result<Vec<(Address, Bytes)>, RpcError> {
         let mut out = Vec::with_capacity(leaders.len());
         let mut fetches = stream::iter(leaders)
             .map(|(key, guard)| async move {
+                let _budget_permit =
+                    call_budget
+                        .acquire()
+                        .await
+                        .map_err(|err| RpcError::RpcCallFailed {
+                            chain: header.chain,
+                            method: "eth_getCode",
+                            detail: format!("code batch fallback semaphore closed: {err}"),
+                        })?;
                 let code = self.resolve_code_leader(header, key, guard).await?;
                 Ok::<(Address, Bytes), RpcError>((key.address, code))
             })
