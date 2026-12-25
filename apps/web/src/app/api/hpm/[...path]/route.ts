@@ -3,9 +3,12 @@
  *
  * Security & Honesty Contract (SPEC-11 §1.3 / N-B1 / GPT-6.2-sol Web Major 6):
  * - Forwards requests to `HPM_API_INTERNAL_URL` / `NEXT_PUBLIC_HPM_API_URL`
- *   (default `http://127.0.0.1:8787`), preserving upstream `2xx`, `4xx`, and `5xx` statuses,
- *   RFC 9457 `application/problem+json` bodies, and the diagnostic headers operators need
- *   (`Retry-After`, `X-Request-Id`, `WWW-Authenticate`, `Content-Type`).
+ *   (default `http://127.0.0.1:8787`), preserving upstream `2xx`, `304`, `4xx`, and `5xx`
+ *   statuses, RFC 9457 `application/problem+json` bodies, `ETag` / `If-None-Match` conditional
+ *   revalidation, upstream `Accept-Encoding` negotiation (without leaking mismatched
+ *   `Content-Encoding` / `Content-Length` framing headers past Next.js's `sendResponse` /
+ *   `compression` layer), and the diagnostic headers operators need (`Retry-After`,
+ *   `X-Request-Id`, `WWW-Authenticate`, `Content-Type`).
  * - `HPM_DEMO=1` blocks `POST /v1/execute` BEFORE any upstream fetch (HTTP 403,
  *   `HPM-DEMO-SIGNING-DISABLED`, `signable: false`) — demo previews can never export payloads.
  * - Mutating methods (`POST`/`PUT`/`PATCH`/`DELETE`) carrying a foreign `Origin` (or a
@@ -22,8 +25,10 @@
  * - Request bodies are read as a stream, capped at 2 MiB (`Content-Length` preflight + running
  *   byte count → HTTP 413) and bounded by a deadline (stalled client → HTTP 408). `req.text()` is
  *   never used.
- * - The `AbortController` deadline stays armed through the upstream body read; it is cleared only
- *   in `finally`. SSE (`/v1/events`) streams through unbuffered once headers arrive.
+ * - Route-aware `AbortController` deadline stays armed through the upstream body read and is
+ *   cleared only in `finally`: `120_000 ms` for long-running `/v1/analyze` & `/v1/simulate`,
+ *   `15_000 ms` for standard unary routes, and `4_000 ms` connect/header deadline for SSE
+ *   (`/v1/events`) which then streams through unbuffered with `Accept-Encoding: identity`.
  * - When `hpm-api` is unreachable, FAILS CLOSED with HTTP `503` problem+json
  *   (`HPM-API-OFFLINE`, `signable: false`) — including on `GET /v1/events`.
  * - ONLY when `HPM_DEMO=1` may curated `fixtures/ui/*.json` files be read from disk, always tagged
@@ -49,6 +54,11 @@ const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
 /** A client that has not delivered its full body within this window is cut off (HTTP 408). */
 const BODY_READ_DEADLINE_MS = 10_000;
+/** Route-aware upstream response deadlines. */
+const SSE_HEADER_TIMEOUT_MS = 4_000;
+const STANDARD_UNARY_TIMEOUT_MS = 15_000;
+const LONG_UNARY_TIMEOUT_MS = 120_000;
+const LONG_UNARY_PATHS = new Set(["/v1/analyze", "/v1/simulate"]);
 /** Read-only metadata routes that may be forwarded WITHOUT credentials (GET/HEAD only). */
 const PUBLIC_READ_ONLY_PATHS = new Set(["/healthz", "/readyz", "/v1/protocols", "/v1/positions"]);
 const FORWARDED_ERROR_HEADERS = ["retry-after", "x-request-id", "www-authenticate"] as const;
@@ -64,6 +74,12 @@ function resolveApiBaseUrl(): string {
     process.env.NEXT_PUBLIC_HPM_API_URL ||
     "http://127.0.0.1:8787"
   ).replace(/\/+$/, "");
+}
+
+function resolveUpstreamTimeoutMs(joinedPath: string, isSse: boolean): number {
+  if (isSse) return SSE_HEADER_TIMEOUT_MS;
+  if (LONG_UNARY_PATHS.has(joinedPath)) return LONG_UNARY_TIMEOUT_MS;
+  return STANDARD_UNARY_TIMEOUT_MS;
 }
 
 function isDemoMode(): boolean {
@@ -147,6 +163,44 @@ function forwardedErrorHeaders(upstream: Response): Record<string, string> {
     if (value) out[name] = value;
   }
   return out;
+}
+
+function negotiateUpstreamAcceptEncoding(req: NextRequest, isSse: boolean): string {
+  if (isSse) return "identity";
+  const raw = req.headers.get("accept-encoding");
+  if (!raw || raw.trim() === "") return "br, gzip, deflate";
+
+  const supported = ["br", "gzip", "deflate"] as const;
+  const explicitQ = new Map<string, number>();
+  let wildcardQ: number | null = null;
+
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const segments = trimmed.split(";").map((s) => s.trim());
+    const token = segments[0]?.toLowerCase() ?? "";
+    let q = 1;
+    for (let i = 1; i < segments.length; i += 1) {
+      const seg = segments[i]!;
+      if (seg.toLowerCase().startsWith("q=")) {
+        const parsed = Number(seg.slice(2).trim());
+        if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) {
+          q = parsed;
+        }
+      }
+    }
+    if (token === "*") {
+      wildcardQ = q;
+    } else if (token === "br" || token === "gzip" || token === "deflate") {
+      explicitQ.set(token, q);
+    }
+  }
+
+  const accepted = supported.filter((enc) => {
+    const q = explicitQ.has(enc) ? explicitQ.get(enc)! : (wildcardQ ?? 0);
+    return q > 0;
+  });
+  return accepted.length > 0 ? accepted.join(", ") : "identity";
 }
 
 function tryReadDemoFixture(filename: string): Record<string, unknown> | null {
@@ -445,14 +499,23 @@ async function handleProxy(
   const upstreamUrl = `${resolveApiBaseUrl()}${joinedPath}${req.nextUrl.search}`;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), isSse ? 4000 : 10000);
+  const timeout = setTimeout(() => controller.abort(), resolveUpstreamTimeoutMs(joinedPath, isSse));
+  const combinedSignal =
+    typeof AbortSignal.any === "function"
+      ? AbortSignal.any([controller.signal, req.signal])
+      : controller.signal;
 
   try {
     const headers: Record<string, string> = {
       Accept: isSse ? "text/event-stream" : "application/json",
+      "Accept-Encoding": negotiateUpstreamAcceptEncoding(req, isSse),
     };
     if (bodyBytes !== undefined) {
       headers["Content-Type"] = req.headers.get("content-type") ?? "application/json";
+    }
+    if (!isSse) {
+      const ifNoneMatch = req.headers.get("if-none-match");
+      if (ifNoneMatch) headers["If-None-Match"] = ifNoneMatch;
     }
     const lastEventId = req.headers.get("last-event-id");
     if (lastEventId) headers["Last-Event-ID"] = lastEventId;
@@ -466,7 +529,7 @@ async function handleProxy(
     const fetchInit: RequestInit = {
       method,
       headers,
-      signal: controller.signal,
+      signal: combinedSignal,
       cache: "no-store",
     };
     if (bodyBytes !== undefined) fetchInit.body = bodyBytes;
@@ -491,18 +554,54 @@ async function handleProxy(
       });
     }
 
-    // Body read stays under the same deadline. Forward 2xx/4xx/5xx verbatim — never swallow errors.
+    const upstreamEtag = upstream.headers.get("etag");
+    const upstreamVary = upstream.headers.get("vary");
+    const upstreamCacheControl = upstream.headers.get("cache-control");
+    const upstreamLastModified = upstream.headers.get("last-modified");
+
+    // 304 Not Modified / 204 No Content / HEAD must carry a null body and no framing headers.
+    if (upstream.status === 304 || upstream.status === 204 || method === "HEAD") {
+      void upstream.body?.cancel().catch(() => undefined);
+      const nullBodyHeaders: Record<string, string> = {
+        "Cache-Control":
+          upstream.status === 304
+            ? (upstreamCacheControl ?? "private, no-cache")
+            : (upstreamCacheControl ?? "no-store"),
+        "X-Hpm-Source": responseSource,
+      };
+      if (upstreamEtag) nullBodyHeaders["ETag"] = upstreamEtag;
+      if (upstreamVary) nullBodyHeaders["Vary"] = upstreamVary;
+      if (upstreamLastModified) nullBodyHeaders["Last-Modified"] = upstreamLastModified;
+      return new Response(null, { status: upstream.status, headers: nullBodyHeaders });
+    }
+
+    // Body read stays under the same route-aware deadline. Undici transparently decodes any
+    // upstream `br`/`gzip`/`deflate` transfer into plain bytes; we intentionally omit
+    // `Content-Encoding` / `Content-Length` here because Next.js's `sendResponse` strips them
+    // and applies downstream wire compression cleanly via `nextConfig.compress`.
     const rawBody = await upstream.arrayBuffer();
     const contentType =
       upstream.headers.get("content-type") ?? "application/json; charset=utf-8";
+    const cacheControl =
+      upstream.ok &&
+      (method === "GET" || method === "HEAD") &&
+      (upstreamEtag || upstreamCacheControl)
+        ? (upstreamCacheControl ?? "private, no-cache")
+        : "no-store";
+
+    const responseHeaders: Record<string, string> = {
+      "Content-Type": contentType,
+      "Cache-Control": cacheControl,
+      "X-Hpm-Source": responseSource,
+      ...(upstream.ok ? {} : forwardedErrorHeaders(upstream)),
+    };
+    if (upstreamEtag) responseHeaders["ETag"] = upstreamEtag;
+    if (upstreamVary) responseHeaders["Vary"] = upstreamVary;
+    if (upstreamLastModified) responseHeaders["Last-Modified"] = upstreamLastModified;
+
     return new Response(rawBody, {
       status: upstream.status,
-      headers: {
-        "Content-Type": contentType,
-        "Cache-Control": "no-store",
-        "X-Hpm-Source": responseSource,
-        ...(upstream.ok ? {} : forwardedErrorHeaders(upstream)),
-      },
+      headers: responseHeaders,
     });
   } catch {
     // Unreachable, aborted, or body read timed out: fall through to the fail-closed responses.

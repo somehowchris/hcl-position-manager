@@ -502,3 +502,62 @@ test("portfolio fallback refuses to sum mixed denominations when total_dual_valu
   assert.equal(portfolio.valuation.markBase, null);
   assert.equal(portfolio.valuation.exitBase, null);
 });
+
+test("assetLabelFromId O(1) lookup preserves case-insensitivity, chain isolation, and bounded cache eviction", () => {
+  // Repeated lookups across bare symbols and canonical addresses
+  assert.deepEqual(assetLabelFromId("usdc"), { symbol: "USDC", decimals: 6 });
+  assert.deepEqual(assetLabelFromId("USDC"), { symbol: "USDC", decimals: 6 });
+  assert.deepEqual(assetLabelFromId("base:native"), { symbol: "ETH", decimals: 18 });
+  assert.deepEqual(assetLabelFromId("arbitrum:0xAF88D065E77C8CC2239327C5EDB3A432268E5831"), {
+    symbol: "USDC",
+    decimals: 6,
+  });
+  // Exercise > 256 unique unknown addresses to verify bounded cache eviction without corruption
+  for (let i = 0; i < 320; i += 1) {
+    const hex = i.toString(16).padStart(40, "0");
+    const res = assetLabelFromId(`8453:0x${hex}`);
+    assert.equal(res.decimals, null);
+    assert.equal(res.symbol, `0x${hex.slice(0, 4)}…${hex.slice(-4)}`);
+  }
+  assert.deepEqual(assetLabelFromId("WETH"), { symbol: "WETH", decimals: 18 });
+});
+
+test("normalizeRailDag handles 500-node multi-chain DAG in O(V+E) with deterministic layout and dependencies", () => {
+  const chains = ["mainnet", "base", "optimism", "arbitrum"] as const;
+  const nodes = Array.from({ length: 500 }, (_, i) => ({
+    idx: i,
+    label: `step_${i}`,
+    kind: i % 50 === 0 ? "bridge" : "deposit",
+    chain: chains[Math.floor((i * chains.length) / 500)],
+    wave: Math.floor((i * chains.length) / 500),
+    stage: "transaction",
+    state: "simulated",
+    token_in: [],
+    token_out: [],
+  }));
+  const edges = [];
+  for (let i = 1; i < 500; i += 1) {
+    edges.push({
+      from: i - 1,
+      to: i,
+      kind: i % 50 === 0 ? "async_bridge_arrival" : "token_flow",
+      asset: "8453:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+      amount_raw: String(i * 1_000_000),
+      base_value_raw: String(i * 1_000_000),
+    });
+  }
+  const dag = normalizeRailDag({
+    plan_id: "0xdag500",
+    base_currency: "USDC",
+    async_strategy: "parallel_pre_async",
+    dag: { nodes, edges, atomic_bundles: [], async_boundaries: [] },
+  });
+  assert.ok(dag);
+  assert.equal(dag.nodes.length, 500);
+  assert.equal(dag.edges.length, 499);
+  assert.equal(dag.chains.length, 4);
+  assert.deepEqual(dag.nodes[0]?.dependsOn, []);
+  assert.deepEqual(dag.nodes[1]?.dependsOn, ["#1 step_0"]);
+  assert.equal(dag.nodes[1]?.tokenIn, "1.0000 USDC");
+  assert.equal(dag.nodes[0]?.tokenOut, "1.0000 USDC");
+});

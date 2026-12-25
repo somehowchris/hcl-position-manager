@@ -10,6 +10,7 @@
 
 import {
   formatUtcIsoDate,
+  getCachedIntlNumberFormat,
   scaleRawToDecimalString,
   type ValuationOutcomeKind,
 } from "@/lib/format/amount";
@@ -76,6 +77,9 @@ function nullableNum(val: unknown): number | null {
   return null;
 }
 
+const DECIMAL_OR_INT_RE = /^[+-]?\d+(?:\.\d+)?$/;
+const EMPTY_STRING_ARRAY: readonly string[] = [];
+
 /**
  * Normalizes either a Rust integer base-unit string (`"42804010000"` = 6 decimals)
  * OR an already-decimal string (`"42804.01"`).
@@ -91,7 +95,7 @@ export function normalizeBaseCurrencyDecimal(
   }
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
-  if (!/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) return null;
+  if (!DECIMAL_OR_INT_RE.test(trimmed)) return null;
   if (trimmed.includes(".")) {
     return trimmed;
   }
@@ -127,11 +131,10 @@ function normalizeOutcome(raw: unknown): ValuationOutcomeKind {
 function formatTokenQtyFromRaw(raw: string, decimals: number, fixedFractionDigits?: number): string {
   const dec = scaleRawToDecimalString(raw, decimals);
   if (dec.startsWith("0.0000")) return dec;
+  const minFrac = fixedFractionDigits ?? (Number(dec) < 10 ? 4 : 2);
+  const maxFrac = fixedFractionDigits ?? 4;
   // Intl accepts decimal strings losslessly, even beyond MAX_SAFE_INTEGER.
-  return new Intl.NumberFormat("en-US", {
-    minimumFractionDigits: fixedFractionDigits ?? (Number(dec) < 10 ? 4 : 2),
-    maximumFractionDigits: fixedFractionDigits ?? 4,
-  }).format(dec as unknown as number);
+  return getCachedIntlNumberFormat("en-US", minFrac, maxFrac).format(dec as unknown as number);
 }
 
 /** Lot Ledger quantities share ONE fixed precision down the column (`11.6000`, `7.1200`). */
@@ -222,6 +225,23 @@ const CANONICAL_ASSET_META: Readonly<Record<string, CanonicalAssetMeta>> = {
   "42161:0x0b2b2b2076d95dda7817e785989fe353fe955ef9": { symbol: "sUSDai", decimals: 18 },
 };
 
+const NATIVE_ETH_META: CanonicalAssetMeta = { symbol: "ETH", decimals: 18 };
+const SUPPORTED_NATIVE_CHAIN_KEYS = new Set(["1", "10", "8453", "42161"]);
+const MAX_ASSET_LABEL_CACHE_SIZE = 256;
+
+/** O(1) lookup tables derived once from `CANONICAL_ASSET_META` (first-match semantics preserved). */
+const CANONICAL_ASSET_BY_KEY = new Map<string, CanonicalAssetMeta>(
+  Object.entries(CANONICAL_ASSET_META),
+);
+const CANONICAL_ASSET_BY_SYMBOL = new Map<string, CanonicalAssetMeta>();
+for (const meta of Object.values(CANONICAL_ASSET_META)) {
+  const symLower = meta.symbol.toLowerCase();
+  if (!CANONICAL_ASSET_BY_SYMBOL.has(symLower)) {
+    CANONICAL_ASSET_BY_SYMBOL.set(symLower, meta);
+  }
+}
+const ASSET_LABEL_CACHE = new Map<string, { symbol: string; decimals: number | null }>();
+
 export function normalizeAssetChainKey(prefix: string): string {
   const normalized = prefix.trim().toLowerCase();
   switch (normalized) {
@@ -261,24 +281,28 @@ export function normalizeAssetChainKey(prefix: string): string {
   }
 }
 
-export function assetLabelFromId(assetId: string): { symbol: string; decimals: number | null } {
+function resolveAssetLabelUncached(assetId: string): { symbol: string; decimals: number | null } {
   const trimmed = assetId.trim();
   const lower = trimmed.toLowerCase();
-  if (lower === "native" || lower === "eth" ||
-      (lower.endsWith(":native") && ["1", "10", "8453", "42161"].includes(normalizeAssetChainKey(lower.slice(0, -7))))) {
-    return { symbol: "ETH", decimals: 18 };
+  if (
+    lower === "native" ||
+    lower === "eth" ||
+    (lower.endsWith(":native") &&
+      SUPPORTED_NATIVE_CHAIN_KEYS.has(normalizeAssetChainKey(lower.slice(0, -7))))
+  ) {
+    return NATIVE_ETH_META;
   }
   const colonIdx = trimmed.indexOf(":");
   if (colonIdx >= 0) {
     const chainKey = normalizeAssetChainKey(lower.slice(0, colonIdx));
     const addrLower = lower.slice(colonIdx + 1);
-    const known = CANONICAL_ASSET_META[`${chainKey}:${addrLower}`];
+    const known = CANONICAL_ASSET_BY_KEY.get(`${chainKey}:${addrLower}`);
     if (known) return known;
   }
   // Bare symbols are used by the compact API. Never resolve a chain-qualified
   // address by suffix, substring or a token from another chain.
   if (colonIdx < 0) {
-    const meta = Object.values(CANONICAL_ASSET_META).find((asset) => asset.symbol.toLowerCase() === lower);
+    const meta = CANONICAL_ASSET_BY_SYMBOL.get(lower);
     if (meta) return meta;
   }
   const suffix = colonIdx >= 0 ? trimmed.slice(colonIdx + 1) : trimmed;
@@ -286,6 +310,18 @@ export function assetLabelFromId(assetId: string): { symbol: string; decimals: n
     return { symbol: `${suffix.slice(0, 6)}…${suffix.slice(-4)}`, decimals: null };
   }
   return { symbol: suffix || "TOKEN", decimals: null };
+}
+
+export function assetLabelFromId(assetId: string): { symbol: string; decimals: number | null } {
+  const cached = ASSET_LABEL_CACHE.get(assetId);
+  if (cached !== undefined) return cached;
+  const resolved = resolveAssetLabelUncached(assetId);
+  if (ASSET_LABEL_CACHE.size >= MAX_ASSET_LABEL_CACHE_SIZE) {
+    const oldestKey = ASSET_LABEL_CACHE.keys().next().value;
+    if (oldestKey !== undefined) ASSET_LABEL_CACHE.delete(oldestKey);
+  }
+  ASSET_LABEL_CACHE.set(assetId, resolved);
+  return resolved;
 }
 
 function baseUnit(raw: unknown) {
@@ -327,6 +363,7 @@ export const RAIL_NODE_TOP = 74;
 export const RAIL_ORIGIN_X = 36;
 
 function prettifyArrows(label: string): string {
+  if (!label.includes("->") && !label.includes("=>")) return label;
   return label.replace(/\s*->\s*/g, " → ").replace(/\s*=>\s*/g, " ⇒ ");
 }
 
@@ -368,23 +405,29 @@ function extractLoweredCall(rec: JsonRecord): string | null {
   return parts.length > 0 ? parts.join("\n") : null;
 }
 
+function formatFlowItem(item: unknown): string | null {
+  const t = asRec(item);
+  if (!t) return null;
+  const asset = strVal(t.asset);
+  const meta = assetLabelFromId(asset);
+  const amountRaw = strVal(t.amount_raw).trim();
+  if (amountRaw) {
+    return meta.decimals !== null
+      ? `${formatTokenQtyFromRaw(amountRaw, meta.decimals)} ${meta.symbol}`
+      : `${amountRaw} raw ${meta.symbol}`;
+  }
+  const display = strVal(t.display).trim();
+  return display || null;
+}
+
 function formatFlowList(list: unknown[]): string | null {
-  const parts = list
-    .map((item) => {
-      const t = asRec(item);
-      if (!t) return null;
-      const asset = strVal(t.asset);
-      const meta = assetLabelFromId(asset);
-      const amountRaw = strVal(t.amount_raw).trim();
-      if (amountRaw) {
-        return meta.decimals !== null
-          ? `${formatTokenQtyFromRaw(amountRaw, meta.decimals)} ${meta.symbol}`
-          : `${amountRaw} raw ${meta.symbol}`;
-      }
-      const display = strVal(t.display).trim();
-      return display || null;
-    })
-    .filter((p): p is string => p !== null);
+  if (list.length === 0) return null;
+  if (list.length === 1) return formatFlowItem(list[0]);
+  const parts: string[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const formatted = formatFlowItem(list[i]);
+    if (formatted !== null) parts.push(formatted);
+  }
   return parts.length > 0 ? parts.join(" + ") : null;
 }
 
@@ -439,13 +482,20 @@ export function normalizeRailDag(
       ? "sequential_source_first"
       : "parallel_pre_async";
 
-  // Discover distinct chains in order
+  // Discover distinct chains in order with O(1) lane lookup
   const chainOrder: string[] = [];
+  const chainLaneIndex = new Map<string, number>();
   for (const rn of rawNodes) {
     const ch = normalizeChainDisplay(asRec(rn)?.chain);
-    if (!chainOrder.includes(ch)) chainOrder.push(ch);
+    if (!chainLaneIndex.has(ch)) {
+      chainLaneIndex.set(ch, chainOrder.length);
+      chainOrder.push(ch);
+    }
   }
-  if (chainOrder.length === 0) chainOrder.push("Base");
+  if (chainOrder.length === 0) {
+    chainLaneIndex.set("Base", 0);
+    chainOrder.push("Base");
+  }
 
   // Map node index -> bundle (real lowering evidence: target backend + calldata hash)
   const nodeBundleMap = new Map<
@@ -473,16 +523,69 @@ export function normalizeRailDag(
     labelByIndex.set(idx, prettifyArrows(strVal(rec?.label, `#${idx + 1}`)));
   });
 
+  // Single O(E) pass over rawEdges: pre-index dependencies, incoming predecessor indices,
+  // first incoming/outgoing edges per node, and normalized RailEdgeData[] together.
   const depsByNode = new Map<number, string[]>();
-  for (const re of rawEdges) {
-    const e = asRec(re);
+  const incomingFromByNode = new Map<number, number[]>();
+  const firstIncomingEdgeByNode = new Map<number, JsonRecord>();
+  const firstOutgoingEdgeByNode = new Map<number, JsonRecord>();
+  const edges: RailEdgeData[] = [];
+  let firstAsyncBridgeFromId: string | null = null;
+
+  for (let i = 0; i < rawEdges.length; i += 1) {
+    const e = asRec(rawEdges[i]);
     if (!e) continue;
     const fromIdx = numVal(e.from, -1);
     const toIdx = numVal(e.to, -1);
-    const list = depsByNode.get(toIdx) ?? [];
+
+    if (!firstIncomingEdgeByNode.has(toIdx)) {
+      firstIncomingEdgeByNode.set(toIdx, e);
+    }
+    if (!firstOutgoingEdgeByNode.has(fromIdx)) {
+      firstOutgoingEdgeByNode.set(fromIdx, e);
+    }
+
+    let inList = incomingFromByNode.get(toIdx);
+    if (!inList) {
+      inList = [];
+      incomingFromByNode.set(toIdx, inList);
+    }
+    inList.push(fromIdx);
+
     const fromLabel = labelByIndex.get(fromIdx);
-    if (fromLabel) list.push(`#${fromIdx + 1} ${fromLabel}`);
-    depsByNode.set(toIdx, list);
+    if (fromLabel) {
+      let depList = depsByNode.get(toIdx);
+      if (!depList) {
+        depList = [];
+        depsByNode.set(toIdx, depList);
+      }
+      depList.push(`#${fromIdx + 1} ${fromLabel}`);
+    }
+
+    const fromId = nodeIdByIndex.get(fromIdx);
+    const toId = nodeIdByIndex.get(toIdx);
+    if (!fromId || !toId) continue;
+
+    const rawKind = strVal(e.kind, "token_flow");
+    const kind: RailEdgeData["kind"] =
+      rawKind === "async_bridge_arrival"
+        ? "async_bridge"
+        : rawKind === "snapshot_guard"
+          ? "guard"
+          : rawKind === "resource_order"
+            ? "order"
+            : "data";
+    const rawEdgeState = strVal(e.state ?? e.status, "").toLowerCase();
+    if (kind === "async_bridge" && firstAsyncBridgeFromId === null) {
+      firstAsyncBridgeFromId = fromId;
+    }
+    edges.push({
+      id: `e-${i}`,
+      from: fromId,
+      to: toId,
+      kind,
+      live: kind === "async_bridge" && (rawEdgeState === "in_flight" || rawEdgeState === "live"),
+    });
   }
 
   // Deterministic column layout: per-lane cursor; cross-lane (async) dependents drop straight
@@ -491,26 +594,31 @@ export function normalizeRailDag(
   const columnByIndex = new Map<number, number>();
   const chainByIndex = new Map<number, string>();
   const nodes: RailNodeData[] = [];
+  const nodeById = new Map<string, RailNodeData>();
   const nodeCoords = new Map<number, { x: number; y: number; chain: string }>();
+  let maxNodeX = RAIL_ORIGIN_X + RAIL_NODE_W;
+  let firstKindBridgeNode: RailNodeData | undefined;
 
   rawNodes.forEach((rn, i) => {
     const rec = asRec(rn) ?? {};
     const idx = numVal(rec.idx ?? rec.index, i);
     const chain = normalizeChainDisplay(rec.chain);
     chainByIndex.set(idx, chain);
-    const laneIdx = Math.max(0, chainOrder.indexOf(chain));
+    const laneIdx = chainLaneIndex.get(chain) ?? 0;
     const bundleInfo = nodeBundleMap.get(idx);
     const wave = numVal(rec.wave, bundleInfo?.wave ?? 0);
 
     let col = laneCursors.get(chain) ?? 0;
-    for (const re of rawEdges) {
-      const e = asRec(re);
-      if (!e || numVal(e.to, -1) !== idx) continue;
-      const fromIdx = numVal(e.from, -1);
-      const srcCol = columnByIndex.get(fromIdx);
-      if (srcCol === undefined) continue;
-      const sameLane = chainByIndex.get(fromIdx) === chain;
-      col = Math.max(col, sameLane ? srcCol + 1 : srcCol);
+    const incomingFrom = incomingFromByNode.get(idx);
+    if (incomingFrom) {
+      for (let j = 0; j < incomingFrom.length; j += 1) {
+        const fromIdx = incomingFrom[j]!;
+        const srcCol = columnByIndex.get(fromIdx);
+        if (srcCol === undefined) continue;
+        const sameLane = chainByIndex.get(fromIdx) === chain;
+        const candidate = sameLane ? srcCol + 1 : srcCol;
+        if (candidate > col) col = candidate;
+      }
     }
     columnByIndex.set(idx, col);
     laneCursors.set(chain, col + 1);
@@ -518,6 +626,10 @@ export function normalizeRailDag(
     const x = RAIL_ORIGIN_X + col * (RAIL_NODE_W + RAIL_NODE_GAP_X);
     const y = RAIL_NODE_TOP + laneIdx * RAIL_LANE_HEIGHT;
     nodeCoords.set(idx, { x, y, chain });
+    const rightEdge = x + RAIL_NODE_W;
+    if (i === 0 || rightEdge > maxNodeX) {
+      maxNodeX = rightEdge;
+    }
 
     const kindStr = strVal(rec.kind, "deposit");
     const stageRaw = strVal(rec.stage).toLowerCase();
@@ -551,21 +663,27 @@ export function normalizeRailDag(
                     ? "skipped"
                     : "simulated";
 
-    const incomingEdge = asRec(rawEdges.find((e) => numVal(asRec(e)?.to, -1) === idx));
-    const outgoingEdge = asRec(rawEdges.find((e) => numVal(asRec(e)?.from, -1) === idx));
+    const incomingEdge = firstIncomingEdgeByNode.get(idx) ?? null;
+    const outgoingEdge = firstOutgoingEdgeByNode.get(idx) ?? null;
 
     const rawTokenIn = asArr(rec.token_in);
     const rawTokenOut = asArr(rec.token_out);
-    const explicitTokenInAssets = rawTokenIn
-      .map((item) => strVal(asRec(item)?.asset).trim())
-      .filter((asset) => asset !== "");
-    const explicitTokenOutAssets = rawTokenOut
-      .map((item) => strVal(asRec(item)?.asset).trim())
-      .filter((asset) => asset !== "");
+    const explicitTokenInAssets =
+      rawTokenIn.length === 0
+        ? EMPTY_STRING_ARRAY
+        : rawTokenIn
+            .map((item) => strVal(asRec(item)?.asset).trim())
+            .filter((asset) => asset !== "");
+    const explicitTokenOutAssets =
+      rawTokenOut.length === 0
+        ? EMPTY_STRING_ARRAY
+        : rawTokenOut
+            .map((item) => strVal(asRec(item)?.asset).trim())
+            .filter((asset) => asset !== "");
 
     const tokenIn =
       formatFlowList(rawTokenIn) ??
-      (incomingEdge?.asset ? formatFlowList([incomingEdge]) : null);
+      (incomingEdge?.asset ? formatFlowItem(incomingEdge) : null);
     const minOutRec = asRec(rec.min_amount_out);
     const minAmountOut = formatMinFlowItem(rec.min_amount_out);
     const minAmountOutRaw =
@@ -578,12 +696,12 @@ export function normalizeRailDag(
     const explicitTokenOut = formatFlowList(rawTokenOut);
     const tokenOut =
       explicitTokenOut ??
-      (minAmountOut === null && outgoingEdge?.asset ? formatFlowList([outgoingEdge]) : null);
+      (minAmountOut === null && outgoingEdge?.asset ? formatFlowItem(outgoingEdge) : null);
 
     const valRaw = outgoingEdge?.base_value_raw ?? incomingEdge?.base_value_raw;
     const valueBase = unit.decimal(valRaw);
 
-    nodes.push({
+    const node: RailNodeData = {
       id: `n-${idx}`,
       stepIndex: idx + 1,
       label: labelByIndex.get(idx) ?? `#${idx + 1}`,
@@ -610,50 +728,41 @@ export function normalizeRailDag(
       bundleCalldataHash: bundleInfo?.calldataHash ?? null,
       executionTarget: bundleInfo?.target ?? null,
       guardPin: kindStr === "assert" && primaryGuardAddr ? primaryGuardAddr : undefined,
-    });
-  });
-
-  const edges: RailEdgeData[] = [];
-  rawEdges.forEach((re, i) => {
-    const e = asRec(re);
-    if (!e) return;
-    const fromIdx = numVal(e.from, -1);
-    const toIdx = numVal(e.to, -1);
-    const fromId = nodeIdByIndex.get(fromIdx);
-    const toId = nodeIdByIndex.get(toIdx);
-    if (!fromId || !toId) return;
-    const rawKind = strVal(e.kind, "token_flow");
-    const kind: RailEdgeData["kind"] =
-      rawKind === "async_bridge_arrival"
-        ? "async_bridge"
-        : rawKind === "snapshot_guard"
-          ? "guard"
-          : rawKind === "resource_order"
-            ? "order"
-            : "data";
-    const rawEdgeState = strVal(e.state ?? e.status, "").toLowerCase();
-    edges.push({
-      id: `e-${i}`,
-      from: fromId,
-      to: toId,
-      kind,
-      live: kind === "async_bridge" && (rawEdgeState === "in_flight" || rawEdgeState === "live"),
-    });
+    };
+    nodes.push(node);
+    if (!nodeById.has(node.id)) {
+      nodeById.set(node.id, node);
+    }
+    if (firstKindBridgeNode === undefined && kindStr === "bridge") {
+      firstKindBridgeNode = node;
+    }
   });
 
   const bundles: RailBundleData[] = [];
   for (const rb of rawBundles) {
     const b = asRec(rb);
     if (!b) continue;
-    const indices = asArr(b.node_indices).map((x) => numVal(x, -1));
-    const coords = indices
-      .map((idx) => nodeCoords.get(idx))
-      .filter((c): c is { x: number; y: number; chain: string } => c !== undefined);
-    if (coords.length === 0) continue;
+    const rawIndices = asArr(b.node_indices);
+    const indices: number[] = [];
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let matchedCoords = 0;
 
-    const minX = Math.min(...coords.map((c) => c.x));
-    const maxX = Math.max(...coords.map((c) => c.x + RAIL_NODE_W));
-    const minY = Math.min(...coords.map((c) => c.y));
+    for (let j = 0; j < rawIndices.length; j += 1) {
+      const idx = numVal(rawIndices[j], -1);
+      indices.push(idx);
+      const c = nodeCoords.get(idx);
+      if (c !== undefined) {
+        matchedCoords += 1;
+        if (c.x < minX) minX = c.x;
+        const right = c.x + RAIL_NODE_W;
+        if (right > maxX) maxX = right;
+        if (c.y < minY) minY = c.y;
+      }
+    }
+    if (matchedCoords === 0) continue;
+
     const bid = `B${numVal(b.bundle_id, 1)}`;
     const wave = numVal(b.wave, 0);
     const target = strVal(b.target, "weiroll");
@@ -672,6 +781,13 @@ export function normalizeRailDag(
     });
   }
 
+  const resolvedBridgeNode =
+    (firstAsyncBridgeFromId !== null ? nodeById.get(firstAsyncBridgeFromId) : undefined) ??
+    firstKindBridgeNode;
+  const boundaryX = resolvedBridgeNode
+    ? resolvedBridgeNode.x + RAIL_NODE_W / 2
+    : RAIL_ORIGIN_X + RAIL_NODE_W;
+
   const boundaries: RailAsyncBoundaryData[] = [];
   rawBoundaries.forEach((rab, i) => {
     const ab = asRec(rab);
@@ -687,11 +803,6 @@ export function normalizeRailDag(
           : "bridge-pending";
     const p50 = nullableNum(ab.expected_arrival_p50_secs);
     const p95 = nullableNum(ab.expected_arrival_p95_secs);
-    const bridgeEdge = edges.find((e) => e.kind === "async_bridge");
-    const bridgeNode =
-      nodes.find((n) => n.id === bridgeEdge?.from) ?? nodes.find((n) => n.kind === "bridge");
-    const x = bridgeNode ? bridgeNode.x + RAIL_NODE_W / 2 : RAIL_ORIGIN_X + RAIL_NODE_W;
-    const y = RAIL_LANE_HEIGHT + 4;
 
     boundaries.push({
       id: `AB-${numVal(ab.boundary_id, i + 1)}`,
@@ -701,12 +812,11 @@ export function normalizeRailDag(
       scheduledEta:
         p50 !== null && p95 !== null ? `p50 ${p50} s · p95 ${p95} s` : "—",
       actualElapsed: rawStatus,
-      x,
-      y,
+      x: boundaryX,
+      y: RAIL_LANE_HEIGHT + 4,
     });
   });
 
-  const maxNodeX = Math.max(...nodes.map((n) => n.x + RAIL_NODE_W));
   const worldWidth = maxNodeX + 40;
   const worldHeight = Math.max(260, chainOrder.length * RAIL_LANE_HEIGHT);
 
@@ -1354,7 +1464,22 @@ export function normalizeLatestReviewResponse(raw: unknown): LatestReviewPayload
 // GET /v1/positions -> PortfolioData (Strata Tree + Fleet Rows) Adapter
 // ============================================================================
 
-function normalizePositionNode(raw: unknown, defaultBlock: string, inheritedBase: unknown): StrataNodeData {
+function signedWireToDecimalWithUnit(
+  wire: unknown,
+  unit: ReturnType<typeof baseUnit>,
+): string {
+  const amount = asRec(wire);
+  const reported = amount?.denom ? baseUnit(amount.denom) : unit;
+  if (reported.symbol !== unit.symbol || reported.decimals === null) return "—";
+  return reported.decimal(amount?.raw_signed ?? wire) ?? "0.00";
+}
+
+function normalizePositionNode(
+  raw: unknown,
+  defaultBlock: string,
+  inheritedBase: unknown,
+  inheritedUnit: ReturnType<typeof baseUnit>,
+): StrataNodeData {
   const n = asRec(raw) ?? {};
   // Support already-normalized StrataNodeData directly
   if (typeof n.positionId === "string") {
@@ -1365,14 +1490,8 @@ function normalizePositionNode(raw: unknown, defaultBlock: string, inheritedBase
   const chain = normalizeChainDisplay(n.chain);
   const protocol = strVal(n.protocol, "protocol");
   const denomination = dv.base_currency ?? n.base_currency ?? inheritedBase;
-  const unit = baseUnit(denomination);
+  const unit = denomination === inheritedBase ? inheritedUnit : baseUnit(denomination);
   const baseCurrency = unit.symbol;
-  const signedWireToDecimal = (wire: unknown) => {
-    const amount = asRec(wire);
-    const reported = amount?.denom ? baseUnit(amount.denom) : unit;
-    if (reported.symbol !== unit.symbol || reported.decimals === null) return "—";
-    return reported.decimal(amount?.raw_signed ?? wire) ?? "0.00";
-  };
   const markBase = unit.decimal(dv.onchain_mark_base);
   const exitBase = unit.decimal(dv.swap_realizable_base);
   const markOutcome = normalizeOutcome(dv.mark_outcome);
@@ -1387,21 +1506,29 @@ function normalizePositionNode(raw: unknown, defaultBlock: string, inheritedBase
     receiptAsset.decimals !== null
       ? formatTokenQtyFromRaw(receiptRaw, receiptAsset.decimals)
       : `${receiptRaw} raw`;
-  const riskFlags = asArr(n.risk_flags).map((f) => strVal(f)).filter(Boolean);
+  const rawFlags = asArr(n.risk_flags);
+  const riskFlags =
+    rawFlags.length === 0 ? EMPTY_STRING_ARRAY : rawFlags.map((f) => strVal(f)).filter(Boolean);
 
   // Extract debt from yield_breakdown if present
   let debtBase = "0.00";
-  for (const yb of asArr(n.yield_breakdown)) {
-    const item = asRec(yb);
+  const yieldBreakdown = asArr(n.yield_breakdown);
+  for (let i = 0; i < yieldBreakdown.length; i += 1) {
+    const item = asRec(yieldBreakdown[i]);
     if (item && strVal(item.kind) === "borrow_interest_paid") {
-      debtBase = signedWireToDecimal(item.amount_base);
+      debtBase = signedWireToDecimalWithUnit(item.amount_base, unit);
     }
   }
 
-  const maturityFlag = riskFlags.find((f) => f.toLowerCase().includes("maturity"));
-  const children = asArr(n.children).map((c) => normalizePositionNode(c, defaultBlock, denomination));
-  const pnlWire = (wire: unknown): string | null =>
-    wire === null || wire === undefined ? null : signedWireToDecimal(wire);
+  const maturityFlag =
+    riskFlags.length === 0
+      ? undefined
+      : riskFlags.find((f) => f.toLowerCase().includes("maturity"));
+  const rawChildren = asArr(n.children);
+  const children =
+    rawChildren.length === 0
+      ? []
+      : rawChildren.map((c) => normalizePositionNode(c, defaultBlock, denomination, unit));
 
   return {
     positionId: strVal(n.position_id, "pos"),
@@ -1419,12 +1546,18 @@ function normalizePositionNode(raw: unknown, defaultBlock: string, inheritedBase
     markOutcome,
     unwindOutcome,
     gapBps,
-    principalBase: signedWireToDecimal(n.principal_base),
-    yieldBase: signedWireToDecimal(n.accrued_yield_base),
-    incentivesBase: signedWireToDecimal(n.incentives_base),
-    feesBase: signedWireToDecimal(n.fees_base),
-    realizedPnlBase: pnlWire(n.realized_pnl_base),
-    unrealizedPnlBase: pnlWire(n.unrealized_pnl_base),
+    principalBase: signedWireToDecimalWithUnit(n.principal_base, unit),
+    yieldBase: signedWireToDecimalWithUnit(n.accrued_yield_base, unit),
+    incentivesBase: signedWireToDecimalWithUnit(n.incentives_base, unit),
+    feesBase: signedWireToDecimalWithUnit(n.fees_base, unit),
+    realizedPnlBase:
+      n.realized_pnl_base === null || n.realized_pnl_base === undefined
+        ? null
+        : signedWireToDecimalWithUnit(n.realized_pnl_base, unit),
+    unrealizedPnlBase:
+      n.unrealized_pnl_base === null || n.unrealized_pnl_base === undefined
+        ? null
+        : signedWireToDecimalWithUnit(n.unrealized_pnl_base, unit),
     debtBase,
     healthFactorBps: nullableNum(n.health_factor_bps),
     // Raw backend flag (e.g. `pendle_maturity_27d`); the view humanizes + localizes it.
@@ -1607,7 +1740,9 @@ export function normalizePortfolioResponse(raw: unknown): PortfolioData {
   const rawPositions = asArr(rec.positions);
   const denomination = asRec(rec.total_dual_valuation)?.base_currency ?? rec.base_currency;
   const unit = baseUnit(denomination);
-  const strataTree = rawPositions.map((p) => normalizePositionNode(p, defaultBlock, denomination));
+  const strataTree = rawPositions.map((p) =>
+    normalizePositionNode(p, defaultBlock, denomination, unit),
+  );
 
   // If pre-normalized `fleetRows` provided, use directly; else flatten from `positions`
   const fleetRows = rawPositions.length === 0 && Array.isArray(rec.fleetRows)
@@ -1767,11 +1902,20 @@ export function normalizeAnalyzeResponse(raw: unknown): HistoryResponse | null {
   const windowTwrBps = nullableNum(summaryRec.cumulative_twr_bps);
   const windowMwrBps = nullableNum(summaryRec.cumulative_mwr_bps);
 
-  const lastValued = [...checkpoints].reverse().find((c) => c.exitGapBps !== null);
+  let lastValued: HistoricalCheckpoint | undefined;
+  let finalPriced: HistoricalCheckpoint | undefined;
+  for (let i = checkpoints.length - 1; i >= 0; i -= 1) {
+    const cp = checkpoints[i]!;
+    if (lastValued === undefined && cp.exitGapBps !== null) {
+      lastValued = cp;
+    }
+    if (finalPriced === undefined && cp.completeness !== "unpriced") {
+      finalPriced = cp;
+    }
+    if (lastValued !== undefined && finalPriced !== undefined) break;
+  }
   // Final cumulative values (last priced checkpoint, else last checkpoint) — never summed.
-  const finalCp =
-    [...checkpoints].reverse().find((c) => c.completeness !== "unpriced") ??
-    checkpoints[checkpoints.length - 1];
+  const finalCp = finalPriced ?? checkpoints[checkpoints.length - 1];
   const finalGrossYield = finalCp
     ? Math.max(0, finalCp.nativeYieldBase) +
       Math.max(0, finalCp.swapFeesBase) +
