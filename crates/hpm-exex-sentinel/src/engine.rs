@@ -22,7 +22,8 @@ use hpm_kernel::{BPS_DENOMINATOR, ConfirmationTier, SuppressReason};
 use hpm_pool_state::B256Bytes;
 use hpm_rpc::SnapshotHeader;
 use hpm_sim::{
-    ChainSimulator, OfflineWitnessDb, OfflineWitnessSnapshot, SimStateRead, WitnessMissPolicy,
+    ChainSimulator, CoWStateDelta, OfflineWitnessDb, OfflineWitnessSnapshot, SimStateRead,
+    WitnessMissPolicy,
 };
 
 use crate::antibait::{
@@ -51,9 +52,9 @@ use crate::policy::{AntiGriefingFlags, OnnxAssistConfig, OnnxAssistMode, Protect
 use crate::prefilter::{CandidateTxSummary, PrefilterDecision, WatchlistRegistry};
 use crate::simulator::{
     CounterfactualSimConfig, CounterfactualSimResult, CounterfactualTxInput, FiredTrigger,
-    MultiPositionTxCache, PositionStateProbe, PreProbeCache, SimCandidate, SimCandidateQueue,
-    SimPriority, clear_warm_tls_session_for_engine, evaluate_risk_signal,
-    simulate_counterfactual_tx_warm_tls,
+    MultiPositionTxCache, OverlayStateIdentity, PositionStateProbe, PreProbeCache,
+    SharedOverlayReader, SimCandidate, SimCandidateQueue, SimPriority,
+    clear_warm_tls_session_for_engine, evaluate_risk_signal, simulate_counterfactual_tx_warm_tls,
 };
 
 static NEXT_SENTINEL_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
@@ -302,6 +303,7 @@ pub struct SentinelEngine {
     chain: Chain,
     overlay: StateOverlayStack,
     warm_canonical_arc: Arc<CanonicalStateReader>,
+    warm_overlay_reader: Arc<SharedOverlayReader>,
     state_store: SentinelStateStore,
     policy: ProtectPolicySpec,
     policy_id: B256,
@@ -370,6 +372,10 @@ impl SentinelEngine {
         );
 
         let warm_canonical_arc = Arc::new(overlay.canonical.share());
+        let warm_overlay_reader = Arc::new(SharedOverlayReader::from_overlay_stack(
+            &overlay,
+            Arc::clone(&warm_canonical_arc),
+        ));
         let engine_id = NEXT_SENTINEL_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
 
         Ok(Self {
@@ -377,6 +383,7 @@ impl SentinelEngine {
             chain,
             overlay,
             warm_canonical_arc,
+            warm_overlay_reader,
             state_store,
             policy,
             policy_id,
@@ -411,9 +418,28 @@ impl SentinelEngine {
         self.overlay.pin()
     }
 
+    /// Returns the full immutable 3-layer [`OverlayStateIdentity`] (`L0` canonical + `L1` preconf
+    /// + `L2` mempool) of the active overlay stack.
+    #[must_use]
+    pub fn overlay_identity(&self) -> OverlayStateIdentity {
+        self.warm_overlay_reader.identity()
+    }
+
+    /// Returns a shared `Arc<SharedOverlayReader>` reflecting the full active 3-layer overlay
+    /// (`L2 -> L1 -> L0`), enabling off-reactor worker threads to run
+    /// [`crate::simulator::OwnedCounterfactualSimSession::new_with_overlay`] across canonical
+    /// (`L0`), Flashblocks (`L1`, `preconf = Some`), and mempool (`L2`, `mempool = Some`) states.
+    #[must_use]
+    pub fn shared_overlay_reader(&self) -> Arc<SharedOverlayReader> {
+        Arc::clone(&self.warm_overlay_reader)
+    }
+
     /// Returns a shared `Arc<CanonicalStateReader>` for the active canonical pin when no L1/L2
     /// subblock or mempool overlay is layered on top, enabling off-reactor worker threads to run
-    /// [`crate::simulator::OwnedCounterfactualSimSession`] without borrowing `self`.
+    /// [`crate::simulator::OwnedCounterfactualSimSession::new`] without borrowing `self`.
+    ///
+    /// For full L0/L1/L2 support including Flashblocks (`preconf = Some`) and mempool
+    /// (`mempool = Some`), prefer [`Self::shared_overlay_reader`].
     #[must_use]
     pub fn shared_canonical_reader(&self) -> Option<Arc<CanonicalStateReader>> {
         if self.overlay.preconf.is_none() && self.overlay.mempool.is_none() {
@@ -421,6 +447,41 @@ impl SentinelEngine {
         } else {
             None
         }
+    }
+
+    /// Merges a pre-computed Layer-2 pending mempool [`CoWStateDelta`] onto the active overlay
+    /// stack and atomically refreshes the shared overlay reader and warm simulation caches.
+    pub fn apply_pending_mempool_delta(&mut self, tx_hash: B256, delta: CoWStateDelta) {
+        self.overlay.apply_pending_delta(tx_hash, delta);
+        self.refresh_overlay_state();
+    }
+
+    /// Evicts Layer-2 speculative pending mempool overlay state and atomically refreshes the
+    /// shared overlay reader and warm simulation caches.
+    pub fn evict_pending_mempool(&mut self) {
+        self.overlay.evict_pending_mempool();
+        self.refresh_overlay_state();
+    }
+
+    /// Clears Layer-1 preconfirmation overlay state and atomically refreshes the shared overlay
+    /// reader and warm simulation caches.
+    pub fn clear_preconf_overlay(&mut self) {
+        self.overlay.clear_preconf();
+        self.refresh_overlay_state();
+    }
+
+    fn refresh_canonical_and_overlay_state(&mut self) {
+        self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
+        self.refresh_overlay_state();
+    }
+
+    fn refresh_overlay_state(&mut self) {
+        self.warm_overlay_reader = Arc::new(SharedOverlayReader::from_overlay_stack(
+            &self.overlay,
+            Arc::clone(&self.warm_canonical_arc),
+        ));
+        self.pre_probe_cache.clear();
+        self.multi_pos_tx_cache.clear();
     }
 
     /// Returns a cheaply shared `Arc<SentinelWatchSnapshot>` capturing active manifest-pinned
@@ -782,9 +843,7 @@ impl SentinelEngine {
             pin = self.overlay.commit_canonical_block(blk, blk_reader)?;
         }
 
-        self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
-        self.pre_probe_cache.clear();
-        self.multi_pos_tx_cache.clear();
+        self.refresh_canonical_and_overlay_state();
         self.sim_queue.clear();
         self.last_finished_height = pin.canonical_block_number;
         self.persist_checkpoint(pin)?;
@@ -853,9 +912,7 @@ impl SentinelEngine {
         let pin = self
             .overlay
             .handle_reorg(new_ref, base_fee, prevrandao, reader)?;
-        self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
-        self.pre_probe_cache.clear();
-        self.multi_pos_tx_cache.clear();
+        self.refresh_canonical_and_overlay_state();
         self.hot_exit_cache
             .invalidate_all_on_reorg(pin.canonical_block_number, pin.canonical_block_hash);
 
@@ -908,9 +965,7 @@ impl SentinelEngine {
             old_pin.prevrandao,
             reader,
         )?;
-        self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
-        self.pre_probe_cache.clear();
-        self.multi_pos_tx_cache.clear();
+        self.refresh_canonical_and_overlay_state();
         self.hot_exit_cache
             .invalidate_all_on_reorg(pin.canonical_block_number, pin.canonical_block_hash);
 
@@ -943,8 +998,7 @@ impl SentinelEngine {
             subblock,
             self.sim_config.memory_limit_bytes,
         )?;
-        self.pre_probe_cache.clear();
-        self.multi_pos_tx_cache.clear();
+        self.refresh_overlay_state();
         let warning = match &outcome {
             PreconfApplyOutcome::Applied { .. } => None,
             PreconfApplyOutcome::Discontinuity { reason, .. } => {
@@ -1174,9 +1228,8 @@ impl SentinelEngine {
 
         let sim_result = simulate_counterfactual_tx_warm_tls(
             self.engine_id,
-            &self.overlay,
-            &self.warm_canonical_arc,
-            eval.chain_sim.share(),
+            &self.warm_overlay_reader,
+            &eval.chain_sim,
             eval.position_key,
             &eval.tx_input,
             eval.probes,
@@ -4073,5 +4126,284 @@ policy "protect" "onnx_e2e_shield" {{
             assert!(pos_eval.delta_loss_base > U256::ZERO);
             assert_ne!(pos_eval.fired_triggers.len(), 0);
         }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end SentinelEngine test across L0, L1 Flashblocks subblocks, L2 mempool mutations, and reorg invalidation"
+    )]
+    async fn engine_warm_tls_and_shared_overlay_reader_invalidate_across_flashblocks_mempool_and_reorg()
+     {
+        let now_secs = 1_793_901_800;
+        let harness = build_drain_harness(now_secs);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut engine = build_drain_engine(
+            dir.path(),
+            &harness,
+            sample_policy("tier0_unsigned_webhook"),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        );
+
+        let pos1 = B256::repeat_byte(0x01);
+        let pos2 = B256::repeat_byte(0x02);
+        // Use a non-firing threshold probe override via a benign no-op tx so we inspect exact
+        // Stage-2 `sim_result` across L0 -> L1 subblock 0 -> L1 subblock 1 -> L2 mempool ->
+        // evict L2 -> CanonicalReorged without triggering Tier0 cooldowns.
+        let benign_tx = CounterfactualTxInput::Structured {
+            tx_hash: B256::repeat_byte(0xb1),
+            request: Box::new(ReplayTxRequest::eip1559_call(
+                harness.caller,
+                harness.pool, // EOA call -> 21k gas no-op, leaves token slot 0 untouched
+                U256::ZERO,
+                Bytes::new(),
+                0,
+                100_000,
+                2_000_000_000,
+                100_000_000,
+            )),
+        };
+
+        let make_eval = |pos_key: B256| {
+            let mut eval = build_drain_eval_ctx(&harness, ConfirmationTier::Tier1SequencerPreconf);
+            eval.position_key = pos_key;
+            eval.tx_input = benign_tx.clone();
+            eval.tx_summary.tx_hash = B256::repeat_byte(0xb1);
+            eval.tx_summary.to = Some(harness.pool);
+            eval
+        };
+
+        let chain_sim = ChainSimulator::for_header(
+            harness.header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::repeat_byte(0xfe),
+            BaseL1FeeConfig::zero(harness.header.block_number),
+        )
+        .expect("base sim");
+
+        // 1. L0 canonical baseline: token balance = 1_000_000_000_000 (share 50% => 500_000_000_000).
+        let id_l0 = engine.overlay_identity();
+        assert!(engine.shared_canonical_reader().is_some());
+        assert!(engine.shared_overlay_reader().is_canonical_only());
+        let out_l0 = engine
+            .evaluate_candidate_tx(&make_eval(pos1))
+            .await
+            .expect("L0 eval");
+        assert!(
+            matches!(
+                out_l0,
+                CandidateEvalOutcome::NoTriggerFired { ref sim_result, .. }
+                    if sim_result.v_pre_base == U256::from(500_000_000_000u64)
+            ),
+            "expected L0 v_pre_base == 500B, got {out_l0:?}"
+        );
+
+        // 2. Apply L1 Flashblock subblock 0 (empty tx list just attaches preconf_index=Some(0)),
+        //    then layer L2 mempool delta overriding token slot 0 -> 800_000_000_000 (share 50% => 400B).
+        let subblock0_outcome = engine
+            .on_chain_event(
+                ChainFeedEvent::PreconfDelta {
+                    chain: Chain::Base,
+                    parent_block_hash: harness.header.block_hash,
+                    payload_id: B256::repeat_byte(0xaa),
+                    preconf_index: 0,
+                    timestamp_ms: now_secs.saturating_mul(1_000).saturating_add(200),
+                    txs_raw_rlp: Vec::new(),
+                },
+                None,
+                Some(&chain_sim),
+                now_secs,
+            )
+            .await
+            .expect("apply preconf subblock 0");
+        assert!(matches!(
+            subblock0_outcome,
+            ChainEventOutcome::PreconfProcessed {
+                outcome: PreconfApplyOutcome::Applied {
+                    preconf_index: 0,
+                    ..
+                },
+                warning: None,
+            }
+        ));
+        assert!(
+            engine.shared_canonical_reader().is_none(),
+            "shared_canonical_reader stays None when L1 preconf is active"
+        );
+        let reader_l1 = engine.shared_overlay_reader();
+        assert!(!reader_l1.is_canonical_only());
+        assert_ne!(id_l0, engine.overlay_identity());
+
+        // Apply L2 mempool delta on top of L1 (same canonical block + same OverlayPin!).
+        let mut l2_delta_a = CoWStateDelta::new();
+        l2_delta_a.insert_storage(harness.token, U256::ZERO, U256::from(800_000_000_000u64));
+        let pin_before_l2 = engine.overlay_pin();
+        engine.apply_pending_mempool_delta(B256::repeat_byte(0xc1), l2_delta_a);
+        assert_eq!(engine.overlay_pin(), pin_before_l2);
+        let id_l2_a = engine.overlay_identity();
+        assert_ne!(id_l2_a, reader_l1.identity());
+
+        // Evaluate pos1 & pos2 on L1+L2 via warm TLS AND OwnedCounterfactualSimSession::new_with_overlay!
+        for key in [pos1, pos2] {
+            let out_l2 = engine
+                .evaluate_candidate_tx(&make_eval(key))
+                .await
+                .expect("L1+L2 eval");
+            assert!(
+                matches!(
+                    out_l2,
+                    CandidateEvalOutcome::NoTriggerFired { ref sim_result, .. }
+                        if sim_result.v_pre_base == U256::from(400_000_000_000u64)
+                ),
+                "expected L1+L2 v_pre_base == 400B, got {out_l2:?}"
+            );
+        }
+
+        let shared_l2 = engine.shared_overlay_reader();
+        let watch = engine.watch_snapshot();
+        let triggers = engine.policy().triggers;
+        let mut owned = crate::simulator::OwnedCounterfactualSimSession::new_with_overlay(
+            shared_l2,
+            chain_sim.share(),
+        );
+        let items = [
+            crate::simulator::PositionProbeBatchItem {
+                position_key: pos1,
+                probes: &harness.probes,
+                triggers: &triggers,
+            },
+            crate::simulator::PositionProbeBatchItem {
+                position_key: pos2,
+                probes: &harness.probes,
+                triggers: &triggers,
+            },
+        ];
+        let batch = owned
+            .simulate_counterfactual_tx_for_positions_with_snapshot(
+                &benign_tx,
+                &items,
+                &watch,
+                engine.sim_config(),
+            )
+            .expect("owned L1+L2 batch");
+        assert_eq!(
+            batch.positions.first().expect("pos 0").v_pre_base,
+            U256::from(400_000_000_000u64)
+        );
+        assert_eq!(
+            batch.positions.get(1).expect("pos 1").v_pre_base,
+            U256::from(400_000_000_000u64)
+        );
+
+        // 3. Mutate L2 mempool again on the SAME canonical block & pin -> 600B (share 50% => 300B).
+        let mut l2_delta_b = CoWStateDelta::new();
+        l2_delta_b.insert_storage(harness.token, U256::ZERO, U256::from(600_000_000_000u64));
+        engine.apply_pending_mempool_delta(B256::repeat_byte(0xc2), l2_delta_b);
+        assert_ne!(engine.overlay_identity(), id_l2_a);
+        let out_l2_b = engine
+            .evaluate_candidate_tx(&make_eval(pos2))
+            .await
+            .expect("L2 mutated eval");
+        assert!(
+            matches!(
+                out_l2_b,
+                CandidateEvalOutcome::NoTriggerFired { ref sim_result, .. }
+                    if sim_result.v_pre_base == U256::from(300_000_000_000u64)
+            ),
+            "expected mutated L2 v_pre_base == 300B, got {out_l2_b:?}"
+        );
+
+        // 4. Evict L2 mempool -> immediately sees L1/L0 state (500B)!
+        engine.evict_pending_mempool();
+        let out_evicted = engine
+            .evaluate_candidate_tx(&make_eval(pos1))
+            .await
+            .expect("post-evict eval");
+        assert!(
+            matches!(
+                out_evicted,
+                CandidateEvalOutcome::NoTriggerFired { ref sim_result, .. }
+                    if sim_result.v_pre_base == U256::from(500_000_000_000u64)
+            ),
+            "expected post-evict v_pre_base == 500B, got {out_evicted:?}"
+        );
+
+        // 5. CanonicalReorged -> lifts into replacement canonical block with 200B balance (100B share)
+        //    and zeroes L1/L2 overlays.
+        let mut reorg_hdr = harness.header;
+        reorg_hdr.block_hash = B256::repeat_byte(0xee);
+        let mut reorg_snap = OfflineWitnessSnapshot::pinned_to(reorg_hdr);
+        reorg_snap.insert_eoa(
+            harness.caller,
+            U256::from(10_000_000_000_000_000_000u128),
+            0,
+        );
+        reorg_snap.insert_eoa(
+            harness.holder,
+            U256::from(10_000_000_000_000_000_000u128),
+            0,
+        );
+        let view_slot0_code = [
+            0x60u8, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        let _ = reorg_snap.insert_contract(harness.token, &view_slot0_code, U256::ZERO, 1);
+        reorg_snap.insert_storage(harness.token, U256::ZERO, U256::from(200_000_000_000u64));
+        reorg_snap.insert_eoa(harness.pool, U256::ZERO, 1);
+        let reorg_reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            reorg_snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let reorg_frame = CanonicalBlockFrame {
+            header: reorg_hdr.to_block_ref(),
+            base_fee_per_gas: reorg_hdr.base_fee_per_gas,
+            excess_blob_gas: reorg_hdr.excess_blob_gas,
+            prevrandao: reorg_hdr.prevrandao.unwrap_or(B256::ZERO),
+            timestamp_ms: Some(reorg_hdr.timestamp.saturating_mul(1_000)),
+            transactions: Vec::new(),
+        };
+        let reorg_out = engine
+            .on_chain_event(
+                ChainFeedEvent::CanonicalReorged {
+                    chain: Chain::Base,
+                    reverted_blocks: vec![harness.header.to_block_ref()],
+                    committed_blocks: vec![reorg_frame],
+                    new_diff: Arc::new(hpm_exex_core::BundleDiffView::default()),
+                },
+                Some(reorg_reader),
+                None,
+                now_secs,
+            )
+            .await
+            .expect("reorg");
+        assert!(matches!(
+            reorg_out,
+            ChainEventOutcome::CanonicalReorged { .. }
+        ));
+        assert_eq!(engine.overlay_pin().reorg_epoch, 1);
+        assert!(engine.shared_overlay_reader().is_canonical_only());
+
+        // Verify shared_overlay_reader immediately reflects the replacement canonical tip!
+        let mut post_reorg_owned =
+            crate::simulator::OwnedCounterfactualSimSession::new_with_overlay(
+                engine.shared_overlay_reader(),
+                chain_sim,
+            );
+        let reorg_batch = post_reorg_owned
+            .simulate_counterfactual_tx_for_positions_with_snapshot(
+                &benign_tx,
+                &items,
+                &watch,
+                engine.sim_config(),
+            )
+            .expect("post-reorg owned batch");
+        assert_eq!(
+            reorg_batch
+                .positions
+                .first()
+                .expect("reorg pos 0")
+                .v_pre_base,
+            U256::from(100_000_000_000u64)
+        );
     }
 }
