@@ -34,10 +34,11 @@ use crate::contracts::{
     const_value_to_dyn_sol_value, resolve_abi_call,
 };
 use crate::eval::{
-    ActionOutputIndex, ActionOutputSlot, AssetDef, ConstValue, EvalEnv, EvalPayload, EvalScope,
-    ScopedKey, SsaEvalSink, TypedValue, asset_mismatch_diag, dep_kind_for_provenance,
-    eval_expr_in_scope, eval_expr_ssa_in_scope, is_descriptor_ref, is_null_const, join_provenance,
-    materialize_value_in_graph, parse_decimal_to_u256, parse_raw_u256,
+    ActionOutputIndex, ActionOutputSlot, AssetDef, ConstMapIndexCache, ConstValue, EvalEnv,
+    EvalPayload, EvalScope, ScopedKey, SsaEvalSink, TypedValue, asset_mismatch_diag,
+    dep_kind_for_provenance, eval_expr_in_scope, eval_expr_ssa_in_scope, is_descriptor_ref,
+    is_null_const, join_provenance, materialize_value_in_graph, parse_decimal_to_u256,
+    parse_raw_u256,
 };
 use crate::parser::{ParseOutput, parse_source};
 use crate::schema::{
@@ -563,6 +564,7 @@ struct CompilerState<'a> {
     workspace: WorkspaceMetadata,
     env: EvalEnv,
     action_output_index: ActionOutputIndex,
+    map_index_cache: ConstMapIndexCache,
     active_overlay: Option<Arc<BTreeMap<String, TypedValue>>>,
     active_prefix: Option<Arc<str>>,
     active_module_ns: Option<Arc<str>>,
@@ -640,6 +642,7 @@ impl<'a> CompilerState<'a> {
             workspace: WorkspaceMetadata::default(),
             env: EvalEnv::default(),
             action_output_index: BTreeMap::new(),
+            map_index_cache: ConstMapIndexCache::new(),
             active_overlay: None,
             active_prefix: None,
             active_module_ns: None,
@@ -681,6 +684,7 @@ impl<'a> CompilerState<'a> {
             self.active_prefix.as_deref(),
             self.active_module_ns.as_deref(),
         )
+        .with_map_cache(&self.map_index_cache)
         .with_workspace_owner(self.workspace.default_owner)
     }
 
@@ -698,12 +702,25 @@ impl<'a> CompilerState<'a> {
             self.active_prefix.as_deref(),
             self.active_module_ns.as_deref(),
         )
+        .with_map_cache(&self.map_index_cache)
         .with_workspace_owner(self.workspace.default_owner);
         let mut sink = SsaEvalSink {
             graph: &mut self.graph,
             default_chain,
         };
         eval_expr_ssa_in_scope(arena, expr_id, scope, &mut sink, diagnostics)
+    }
+
+    fn insert_input(&mut self, name: String, val: TypedValue) {
+        if self.env.inputs.insert(name, val).is_some() {
+            self.map_index_cache.clear();
+        }
+    }
+
+    fn insert_local(&mut self, name: String, val: TypedValue) {
+        if self.env.locals.insert(name, val).is_some() {
+            self.map_index_cache.clear();
+        }
     }
 
     fn swap_overlay(
@@ -1590,7 +1607,7 @@ impl<'a> CompilerState<'a> {
                 &self.env,
                 diagnostics,
             ) {
-                self.env.inputs.insert(name, val);
+                self.insert_input(name, val);
             }
             return;
         }
@@ -1601,7 +1618,7 @@ impl<'a> CompilerState<'a> {
             .and_then(|bindings| bindings.get(raw_name))
         {
             if check_type_compat_val(declared_ty, tpl_bound, label_span, diagnostics) {
-                self.env.inputs.insert(name, tpl_bound.clone());
+                self.insert_input(name, tpl_bound.clone());
             }
             return;
         }
@@ -1611,7 +1628,7 @@ impl<'a> CompilerState<'a> {
                 eval_expr_in_scope(arena, def_attr.value, self.eval_scope(), diagnostics)
                 && check_type_compat_val(declared_ty, &val, label_span, diagnostics)
             {
-                self.env.inputs.insert(name, val);
+                self.insert_input(name, val);
             }
             return;
         }
@@ -1676,7 +1693,7 @@ impl<'a> CompilerState<'a> {
             Stage::Const,
             AvailabilityProvenance::const_empty(),
         ) {
-            self.env.inputs.insert(
+            self.insert_input(
                 name.clone(),
                 TypedValue {
                     payload: EvalPayload::ParamHole {
@@ -1756,7 +1773,7 @@ impl<'a> CompilerState<'a> {
             }
             let prev_overlay = self.swap_overlay(item.param_bindings.as_ref());
             if let Some(val) = self.eval_ssa(arena, item.expr_id, default_chain, diagnostics) {
-                self.env.locals.insert(name.to_owned(), val);
+                self.insert_local(name.to_owned(), val);
             }
             self.active_overlay = prev_overlay;
         }
@@ -1778,7 +1795,7 @@ impl<'a> CompilerState<'a> {
             };
             let prev_overlay = core::mem::replace(&mut self.active_overlay, item.param_bindings);
             if let Some(val) = self.eval_ssa(arena, item.expr_id, default_chain, diagnostics) {
-                self.env.locals.insert(item.name, val);
+                self.insert_local(item.name, val);
             }
             self.active_overlay = prev_overlay;
         }

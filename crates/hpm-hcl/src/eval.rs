@@ -3,7 +3,10 @@
 //! Zero `rhai`, zero floating-point amounts, `hpm-kernel` checked arithmetic, and compile-time
 //! bounded comprehensions & template expansion limits.
 
-use std::collections::BTreeMap;
+use core::cell::RefCell;
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::BuildHasher as _;
 use std::io::Write as _;
 
 use alloy_primitives::{Address, B256, I256, U256, U512};
@@ -656,6 +659,232 @@ pub struct EvalEnv {
 pub(crate) type ActionOutputIndex =
     BTreeMap<String, (&'static str, BTreeMap<String, ActionOutputSlot>)>;
 
+/// Minimum `ConstValue::Map` length at which an auxiliary `O(1)` lookup index is built.
+const MAP_INDEX_THRESHOLD: usize = 16;
+
+/// Sentinel slot value marking an empty bucket in [`StringMapIndex`].
+const EMPTY_MAP_SLOT: u32 = u32::MAX;
+
+/// Flat open-addressed `O(1)` lookup index over a `ConstValue::Map`'s string keys.
+///
+/// Stores only `u32` entry indices into the underlying `Vec<(ConstMapKey, ConstValue)>`,
+/// making zero string copies and preserving exact insertion-order & first-key-wins duplicate
+/// semantics with a single `Vec<u32>` allocation per large map.
+#[derive(Debug)]
+struct StringMapIndex {
+    slots: Vec<u32>,
+    mask: u64,
+}
+
+impl StringMapIndex {
+    fn build(entries: &[(ConstMapKey, ConstValue)], hasher: &RandomState) -> Option<Self> {
+        let string_count = entries
+            .iter()
+            .filter(|(k, _)| matches!(k, ConstMapKey::String(_)))
+            .count();
+        if string_count == 0 {
+            return Some(Self {
+                slots: Vec::new(),
+                mask: 0,
+            });
+        }
+        let entries_len_u32 = u32::try_from(entries.len()).ok()?;
+        if entries_len_u32 == EMPTY_MAP_SLOT {
+            return None;
+        }
+        let cap = string_count.checked_mul(2)?.checked_next_power_of_two()?;
+        let mask_usize = cap.saturating_sub(1);
+        let mask = u64::try_from(mask_usize).ok()?;
+        let mut slots = vec![EMPTY_MAP_SLOT; cap];
+
+        for (idx, (key, _)) in entries.iter().enumerate() {
+            let ConstMapKey::String(key_str) = key else {
+                continue;
+            };
+            let idx_u32 = u32::try_from(idx).ok()?;
+            let h = hasher.hash_one(key_str.as_str());
+            let mut pos = usize::try_from(h & mask).ok()?;
+            for _ in 0..cap {
+                let &slot = slots.get(pos)?;
+                if slot == EMPTY_MAP_SLOT {
+                    if let Some(cell) = slots.get_mut(pos) {
+                        *cell = idx_u32;
+                    }
+                    break;
+                }
+                if let Some((ConstMapKey::String(existing), _)) =
+                    usize::try_from(slot).ok().and_then(|i| entries.get(i))
+                    && existing == key_str
+                {
+                    // Preserve exact first-occurrence-wins duplicate-key semantics.
+                    break;
+                }
+                pos = pos.wrapping_add(1) & mask_usize;
+            }
+        }
+
+        Some(Self { slots, mask })
+    }
+
+    fn get_index(
+        &self,
+        entries: &[(ConstMapKey, ConstValue)],
+        name: &str,
+        hasher: &RandomState,
+    ) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let cap = self.slots.len();
+        let mask_usize = cap.saturating_sub(1);
+        let h = hasher.hash_one(name);
+        let mut pos = usize::try_from(h & self.mask).ok()?;
+        for _ in 0..cap {
+            let &slot = self.slots.get(pos)?;
+            if slot == EMPTY_MAP_SLOT {
+                return None;
+            }
+            if let Some(entry_idx) = usize::try_from(slot).ok()
+                && let Some((ConstMapKey::String(existing), _)) = entries.get(entry_idx)
+                && existing == name
+            {
+                return Some(entry_idx);
+            }
+            pos = pos.wrapping_add(1) & mask_usize;
+        }
+        None
+    }
+}
+
+/// Result of probing an already-cached [`StringMapIndex`] inside [`ConstMapIndexCache`].
+enum MapCacheProbe {
+    Hit(usize),
+    MissingKey,
+    NotIndexed,
+}
+
+#[derive(Debug)]
+struct MapCacheInner {
+    hasher: RandomState,
+    maps: HashMap<(usize, usize), StringMapIndex>,
+}
+
+/// Lazy auxiliary `O(1)` index cache for large borrowed `ConstValue::Map` instances (`len() >= 16`).
+///
+/// Keyed by the pinned heap buffer identity `(entries.as_ptr().addr(), entries.len())`. Soundness
+/// (zero ABA / zero stale entries) is guaranteed by attaching each cache exclusively to bindings
+/// whose backing `Vec` buffers remain immovably live for the cache's lifetime (and calling
+/// [`Self::clear`] on any environment overwrite).
+///
+/// Construction is `const` and zero-cost (no `RandomState` initialization or heap allocation) until
+/// a large map (`len() >= 16`) is actually looked up.
+#[derive(Debug, Default)]
+pub(crate) struct ConstMapIndexCache {
+    inner: RefCell<Option<MapCacheInner>>,
+}
+
+impl ConstMapIndexCache {
+    /// Creates an empty cache with zero upfront heap allocations or RNG work.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: RefCell::new(None),
+        }
+    }
+
+    /// Invalidates all cached map indices (defensive hook on environment overwrite).
+    pub(crate) fn clear(&self) {
+        if let Ok(mut guard) = self.inner.try_borrow_mut()
+            && let Some(inner) = guard.as_mut()
+        {
+            inner.maps.clear();
+        }
+    }
+
+    fn probe_existing(
+        &self,
+        key: (usize, usize),
+        entries: &[(ConstMapKey, ConstValue)],
+        name: &str,
+    ) -> MapCacheProbe {
+        let Ok(guard) = self.inner.try_borrow() else {
+            return MapCacheProbe::NotIndexed;
+        };
+        let Some(inner) = guard.as_ref() else {
+            return MapCacheProbe::NotIndexed;
+        };
+        let Some(index) = inner.maps.get(&key) else {
+            return MapCacheProbe::NotIndexed;
+        };
+        index
+            .get_index(entries, name, &inner.hasher)
+            .map_or(MapCacheProbe::MissingKey, MapCacheProbe::Hit)
+    }
+
+    fn lookup<'v>(
+        &self,
+        entries: &'v [(ConstMapKey, ConstValue)],
+        name: &str,
+    ) -> Option<&'v ConstValue> {
+        let key = (entries.as_ptr().addr(), entries.len());
+        match self.probe_existing(key, entries, name) {
+            MapCacheProbe::Hit(idx) => return entries.get(idx).map(|(_, v)| v),
+            MapCacheProbe::MissingKey => return None,
+            MapCacheProbe::NotIndexed => {}
+        }
+        let Ok(mut guard) = self.inner.try_borrow_mut() else {
+            return map_entry(entries, name);
+        };
+        let inner = guard.get_or_insert_with(|| MapCacheInner {
+            hasher: RandomState::new(),
+            maps: HashMap::new(),
+        });
+        let Some(built) = StringMapIndex::build(entries, &inner.hasher) else {
+            return map_entry(entries, name);
+        };
+        let found_idx = built.get_index(entries, name, &inner.hasher);
+        inner.maps.insert(key, built);
+        drop(guard);
+        found_idx.and_then(|i| entries.get(i).map(|(_, v)| v))
+    }
+}
+
+/// Lifetime-scoped caching origin for a borrowed binding or constant container.
+#[derive(Clone, Copy)]
+enum BindingOrigin<'a> {
+    /// Pinned for at least the lifetime of `cache` — safe to index lazily in `cache`.
+    Cached(&'a ConstMapIndexCache),
+    /// One-shot / ephemeral value — always uses direct linear scan.
+    Uncached,
+}
+
+/// Borrowed lexical binding value, avoiding owned `TypedValue` materialization for loop items.
+#[derive(Clone, Copy)]
+enum BoundValue<'a> {
+    Typed(&'a TypedValue),
+    Const(&'a ConstValue),
+}
+
+impl<'a> BoundValue<'a> {
+    const fn as_const(self) -> Option<&'a ConstValue> {
+        match self {
+            Self::Typed(tv) => tv.as_const(),
+            Self::Const(c) => Some(c),
+        }
+    }
+
+    fn into_typed_value(self, span: SourceSpan) -> TypedValue {
+        match self {
+            Self::Typed(tv) => {
+                let mut out = tv.clone();
+                out.span = span;
+                out
+            }
+            Self::Const(c) => constant_at(c, span),
+        }
+    }
+}
+
 /// Borrowed lexical binding overlay stacked on top of [`EvalEnv`] with zero heap allocations.
 #[derive(Clone, Copy)]
 enum ScopeOverlay<'a> {
@@ -666,9 +895,10 @@ enum ScopeOverlay<'a> {
     },
     Loop {
         val_var: &'a str,
-        val: &'a TypedValue,
+        val: &'a ConstValue,
+        val_origin: BindingOrigin<'a>,
         key_var: Option<&'a str>,
-        key: Option<&'a TypedValue>,
+        key: Option<&'a ConstValue>,
         parent: &'a Self,
     },
 }
@@ -678,6 +908,8 @@ enum ScopeOverlay<'a> {
 pub(crate) struct EvalScope<'a> {
     env: &'a EvalEnv,
     action_output_index: Option<&'a ActionOutputIndex>,
+    env_map_cache: Option<&'a ConstMapIndexCache>,
+    call_map_cache: Option<&'a ConstMapIndexCache>,
     base_overlay: Option<&'a BTreeMap<String, TypedValue>>,
     active_prefix: Option<&'a str>,
     active_module_ns: Option<&'a str>,
@@ -693,6 +925,8 @@ impl<'a> EvalScope<'a> {
         Self {
             env,
             action_output_index: None,
+            env_map_cache: None,
+            call_map_cache: None,
             base_overlay: None,
             active_prefix: None,
             active_module_ns: None,
@@ -715,6 +949,8 @@ impl<'a> EvalScope<'a> {
         Self {
             env,
             action_output_index: Some(action_output_index),
+            env_map_cache: None,
+            call_map_cache: None,
             base_overlay,
             active_prefix,
             active_module_ns,
@@ -724,6 +960,13 @@ impl<'a> EvalScope<'a> {
         }
     }
 
+    /// Attaches a compiler-owned [`ConstMapIndexCache`] for `env.locals` and `env.inputs`.
+    #[must_use]
+    pub(crate) const fn with_map_cache(mut self, cache: &'a ConstMapIndexCache) -> Self {
+        self.env_map_cache = Some(cache);
+        self
+    }
+
     /// Attaches the compiled `workspace.owner` address (when declared) for Stage-0 evaluation.
     #[must_use]
     pub(crate) const fn with_workspace_owner(mut self, owner: Option<Address>) -> Self {
@@ -731,12 +974,19 @@ impl<'a> EvalScope<'a> {
         self
     }
 
-    /// Attaches a shared step budget cell to bound nested `for` / expression evaluation (`E2013`).
+    /// Attaches call-scoped budget and map caches for the duration of a top-level evaluation.
     #[must_use]
-    const fn with_budget(&self, budget: &'a core::cell::Cell<usize>) -> Self {
+    const fn with_call_state(
+        &self,
+        budget: &'a core::cell::Cell<usize>,
+        env_map_cache: &'a ConstMapIndexCache,
+        call_map_cache: &'a ConstMapIndexCache,
+    ) -> Self {
         Self {
             env: self.env,
             action_output_index: self.action_output_index,
+            env_map_cache: Some(env_map_cache),
+            call_map_cache: Some(call_map_cache),
             base_overlay: self.base_overlay,
             active_prefix: self.active_prefix,
             active_module_ns: self.active_module_ns,
@@ -752,12 +1002,28 @@ impl<'a> EvalScope<'a> {
         self.env
     }
 
+    const fn env_origin(&self) -> BindingOrigin<'a> {
+        match self.env_map_cache {
+            Some(cache) => BindingOrigin::Cached(cache),
+            None => BindingOrigin::Uncached,
+        }
+    }
+
+    const fn call_origin(&self) -> BindingOrigin<'a> {
+        match self.call_map_cache {
+            Some(cache) => BindingOrigin::Cached(cache),
+            None => BindingOrigin::Uncached,
+        }
+    }
+
     /// Pushes a borrowed parameter binding map onto this scope without cloning [`EvalEnv`].
     #[must_use]
     pub(crate) const fn with_map(&'a self, bindings: &'a BTreeMap<String, TypedValue>) -> Self {
         Self {
             env: self.env,
             action_output_index: self.action_output_index,
+            env_map_cache: self.env_map_cache,
+            call_map_cache: self.call_map_cache,
             base_overlay: self.base_overlay,
             active_prefix: self.active_prefix,
             active_module_ns: self.active_module_ns,
@@ -775,13 +1041,16 @@ impl<'a> EvalScope<'a> {
     const fn with_loop(
         &'a self,
         val_var: &'a str,
-        val: &'a TypedValue,
+        val: &'a ConstValue,
+        val_origin: BindingOrigin<'a>,
         key_var: Option<&'a str>,
-        key: Option<&'a TypedValue>,
+        key: Option<&'a ConstValue>,
     ) -> Self {
         Self {
             env: self.env,
             action_output_index: self.action_output_index,
+            env_map_cache: self.env_map_cache,
+            call_map_cache: self.call_map_cache,
             base_overlay: self.base_overlay,
             active_prefix: self.active_prefix,
             active_module_ns: self.active_module_ns,
@@ -789,6 +1058,7 @@ impl<'a> EvalScope<'a> {
             overlay: ScopeOverlay::Loop {
                 val_var,
                 val,
+                val_origin,
                 key_var,
                 key,
                 parent: &self.overlay,
@@ -844,7 +1114,7 @@ impl ScopedKey {
     }
 }
 
-impl EvalScope<'_> {
+impl<'a> EvalScope<'a> {
     pub(crate) fn lookup_scoped<'m, V>(
         &self,
         map: &'m BTreeMap<String, V>,
@@ -865,20 +1135,21 @@ impl EvalScope<'_> {
         map.get_key_value(raw).map(|(k, v)| (k.as_str(), v))
     }
 
-    fn lookup_binding(&self, name: &str) -> Option<&TypedValue> {
+    fn lookup_binding(&self, name: &str) -> Option<(BoundValue<'a>, BindingOrigin<'a>)> {
         let mut cur = &self.overlay;
         loop {
             match cur {
                 ScopeOverlay::None => break,
                 ScopeOverlay::Map { bindings, parent } => {
                     if let Some(v) = bindings.get(name) {
-                        return Some(v);
+                        return Some((BoundValue::Typed(v), self.call_origin()));
                     }
                     cur = parent;
                 }
                 ScopeOverlay::Loop {
                     val_var,
                     val,
+                    val_origin,
                     key_var,
                     key,
                     parent,
@@ -886,10 +1157,10 @@ impl EvalScope<'_> {
                     if *key_var == Some(name)
                         && let Some(kv) = key
                     {
-                        return Some(kv);
+                        return Some((BoundValue::Const(kv), BindingOrigin::Uncached));
                     }
                     if *val_var == name {
-                        return Some(val);
+                        return Some((BoundValue::Const(val), *val_origin));
                     }
                     cur = parent;
                 }
@@ -898,9 +1169,12 @@ impl EvalScope<'_> {
         if let Some(active) = self.base_overlay
             && let Some(v) = active.get(name)
         {
-            return Some(v);
+            return Some((BoundValue::Typed(v), self.call_origin()));
         }
-        self.env.bindings.get(name)
+        self.env
+            .bindings
+            .get(name)
+            .map(|v| (BoundValue::Typed(v), self.call_origin()))
     }
 }
 
@@ -919,11 +1193,17 @@ pub(crate) fn eval_expr_in_scope(
     scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    if scope.budget.is_some() {
+    if scope.budget.is_some() && scope.env_map_cache.is_some() && scope.call_map_cache.is_some() {
         eval_expr_inner(arena, expr_id, scope, None, diagnostics)
     } else {
         let local_budget = core::cell::Cell::new(MAX_EXPANDED_NODES);
-        let scoped = scope.with_budget(&local_budget);
+        let local_env_cache = ConstMapIndexCache::new();
+        let local_call_cache = ConstMapIndexCache::new();
+        let scoped = scope.with_call_state(
+            scope.budget.unwrap_or(&local_budget),
+            scope.env_map_cache.unwrap_or(&local_env_cache),
+            scope.call_map_cache.unwrap_or(&local_call_cache),
+        );
         eval_expr_inner(arena, expr_id, scoped, None, diagnostics)
     }
 }
@@ -938,11 +1218,17 @@ pub(crate) fn eval_expr_ssa_in_scope(
     sink: &mut SsaEvalSink<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    if scope.budget.is_some() {
+    if scope.budget.is_some() && scope.env_map_cache.is_some() && scope.call_map_cache.is_some() {
         eval_expr_inner(arena, expr_id, scope, Some(sink), diagnostics)
     } else {
         let local_budget = core::cell::Cell::new(MAX_EXPANDED_NODES);
-        let scoped = scope.with_budget(&local_budget);
+        let local_env_cache = ConstMapIndexCache::new();
+        let local_call_cache = ConstMapIndexCache::new();
+        let scoped = scope.with_call_state(
+            scope.budget.unwrap_or(&local_budget),
+            scope.env_map_cache.unwrap_or(&local_env_cache),
+            scope.call_map_cache.unwrap_or(&local_call_cache),
+        );
         eval_expr_inner(arena, expr_id, scoped, Some(sink), diagnostics)
     }
 }
@@ -1146,11 +1432,14 @@ fn eval_var(
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let name = arena.resolve(sym)?;
-    if let Some(bound) = scope.lookup_binding(name) {
-        let mut out = bound.clone();
-        out.span = span;
-        return Some(out);
+    if let Some((bound, _)) = scope.lookup_binding(name) {
+        return Some(bound.into_typed_value(span));
     }
+    emit_unresolved_var_diag(name, span, diagnostics);
+    None
+}
+
+fn emit_unresolved_var_diag(name: &str, span: SourceSpan, diagnostics: &mut DiagnosticEnvelope) {
     diagnostics.push(
         Diagnostic::new(
             DiagCode::E2002,
@@ -1164,7 +1453,6 @@ fn eval_var(
         })
         .with_help("qualify references via `input.<name>`, `var.<name>`, `local.<name>`, `asset.<name>`, `position.<name>`, or `read.<name>.value`"),
     );
-    None
 }
 
 fn eval_array(
@@ -1289,19 +1577,401 @@ fn eval_object(
     })
 }
 
-fn eval_traversal(
+/// Compact borrowed evaluation outcome (zero `TypedValue` boxing, zero large enum variants).
+enum BorrowedTarget<'a> {
+    /// Direct unprojected binding reference (preserves full `TypedValue` metadata if materialized).
+    Binding {
+        base: BoundValue<'a>,
+        origin: BindingOrigin<'a>,
+        span: SourceSpan,
+    },
+    /// Projected constant sub-value inside a borrowed binding.
+    Projected {
+        value: &'a ConstValue,
+        origin: BindingOrigin<'a>,
+        span: SourceSpan,
+    },
+    /// Expression is not backed by a borrowable scope container; caller evaluates owned value.
+    NeedsOwned,
+}
+
+impl<'a> BorrowedTarget<'a> {
+    const fn borrowed_const(&self) -> Option<(&'a ConstValue, BindingOrigin<'a>, SourceSpan)> {
+        match self {
+            Self::Binding {
+                base, origin, span, ..
+            } => match base.as_const() {
+                Some(c) => Some((c, *origin, *span)),
+                None => None,
+            },
+            Self::Projected {
+                value,
+                origin,
+                span,
+            } => Some((*value, *origin, *span)),
+            Self::NeedsOwned => None,
+        }
+    }
+}
+
+/// Returns `true` when `(root, parts)` names a non-binding built-in dotted target (`workspace`,
+/// `asset`, `position`, `read`, or action outputs) rather than a borrowable binding container.
+fn is_non_binding_dotted(root: &str, parts: &[&str]) -> bool {
+    matches!(
+        (root, parts),
+        ("workspace", ["owner"])
+            | ("asset", [_])
+            | ("position", [_] | [_, "receipt"])
+            | ("read", [_, "value"] | [_])
+            | (
+                "deposit"
+                    | "update"
+                    | "withdraw"
+                    | "swap"
+                    | "claim"
+                    | "borrow"
+                    | "repay"
+                    | "bridge"
+                    | "call"
+                    | "action",
+                [_, "outputs", _],
+            )
+    )
+}
+
+/// Attempts to evaluate `expr_id` as a borrowed container reference without cloning.
+///
+/// Returns `Ok(BorrowedTarget::NeedsOwned)` without consuming budget or evaluating sub-expressions
+/// when `expr_id` is not backed by a borrowable scope binding.
+fn try_eval_expr_borrowed<'a>(
+    arena: &'a AstArena,
+    expr_id: ExprId,
+    scope: EvalScope<'a>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<BorrowedTarget<'a>> {
+    let node = arena.get_expr(expr_id)?;
+    let span = node.span;
+    match node.kind {
+        ExprKind::Var(sym) => {
+            if !charge_eval_step(scope, span, diagnostics) {
+                return None;
+            }
+            let name = arena.resolve(sym)?;
+            if let Some((base, origin)) = scope.lookup_binding(name) {
+                return Some(BorrowedTarget::Binding { base, origin, span });
+            }
+            emit_unresolved_var_diag(name, span, diagnostics);
+            None
+        }
+        ExprKind::Traversal { root, ops } => {
+            if !can_borrow_traversal_root(arena, root, ops) {
+                return Some(BorrowedTarget::NeedsOwned);
+            }
+            if !charge_eval_step(scope, span, diagnostics) {
+                return None;
+            }
+            try_eval_traversal_borrowed(arena, root, ops, span, scope, diagnostics)
+        }
+        _ => Some(BorrowedTarget::NeedsOwned),
+    }
+}
+
+/// Conservative side-effect-free check that a traversal's root is a borrowable variable binding
+/// (not a non-binding builtin ref or computed expression).
+fn can_borrow_traversal_root(
     arena: &AstArena,
     root: ExprId,
     ops_range: crate::ast::RangeSlice,
+) -> bool {
+    let Some(root_node) = arena.get_expr(root) else {
+        return false;
+    };
+    let ExprKind::Var(root_sym) = root_node.kind else {
+        return false;
+    };
+    let Some(root_name) = arena.resolve(root_sym) else {
+        return false;
+    };
+    let ops = arena.traversal_ops(ops_range);
+    let mut owned_path: SmallVec<[std::borrow::Cow<'_, str>; 4]> = SmallVec::new();
+    for op in ops {
+        match op.kind {
+            TraversalOpKind::GetAttr(sym) => {
+                if let Some(s) = arena.resolve(sym) {
+                    owned_path.push(std::borrow::Cow::Borrowed(s));
+                }
+            }
+            TraversalOpKind::LegacyIndex(pos) => owned_path.push(legacy_index_name(pos)),
+            TraversalOpKind::Index(_) => break,
+            TraversalOpKind::Splat => return false,
+        }
+    }
+    if owned_path.is_empty() {
+        return true;
+    }
+    let path: SmallVec<[&str; 4]> = owned_path.iter().map(std::borrow::Cow::as_ref).collect();
+    !is_non_binding_dotted(root_name, &path)
+}
+
+fn eval_traversal<'a>(
+    arena: &'a AstArena,
+    root: ExprId,
+    ops_range: crate::ast::RangeSlice,
     span: SourceSpan,
-    scope: EvalScope<'_>,
+    scope: EvalScope<'a>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    match try_eval_traversal_borrowed(arena, root, ops_range, span, scope, diagnostics)? {
+        BorrowedTarget::Binding { base, .. } => Some(base.into_typed_value(span)),
+        BorrowedTarget::Projected { value, .. } => Some(constant_at(value, span)),
+        BorrowedTarget::NeedsOwned => {
+            eval_traversal_owned(arena, root, ops_range, span, scope, diagnostics)
+        }
+    }
+}
+
+fn try_eval_pure_dotted_borrowed<'a>(
+    arena: &'a AstArena,
+    root_name: &str,
+    ops: &[TraversalOpNode],
+    span: SourceSpan,
+    scope: EvalScope<'a>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<BorrowedTarget<'a>> {
+    let mut path: SmallVec<[&str; 4]> = SmallVec::with_capacity(ops.len());
+    for op in ops {
+        if let TraversalOpKind::GetAttr(sym) = op.kind {
+            path.push(arena.resolve(sym)?);
+        }
+    }
+    match resolve_dotted_target(root_name, &path, span, scope, diagnostics)? {
+        DottedTarget::Binding {
+            base,
+            origin,
+            fields,
+        } => {
+            if fields.is_empty() {
+                Some(BorrowedTarget::Binding { base, origin, span })
+            } else {
+                let found =
+                    walk_fields_and_projection(base, fields, &[], span, origin, diagnostics)?;
+                Some(BorrowedTarget::Projected {
+                    value: found,
+                    origin,
+                    span,
+                })
+            }
+        }
+        DottedTarget::NonBinding => Some(BorrowedTarget::NeedsOwned),
+    }
+}
+
+enum IndexedFastPath<'a> {
+    Matched(BorrowedTarget<'a>),
+    Failed,
+    Fallthrough,
+}
+
+fn try_eval_indexed_fast_path<'a>(
+    arena: &'a AstArena,
+    root_name: &str,
+    root_span: SourceSpan,
+    ops: &[TraversalOpNode],
+    span: SourceSpan,
+    scope: EvalScope<'a>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> IndexedFastPath<'a> {
+    // 1-op `x[k]`: avoids `SmallVec<[Step]>`, `Cow`, and `projection`.
+    if let [
+        TraversalOpNode {
+            kind: TraversalOpKind::Index(key_expr),
+            ..
+        },
+    ] = ops
+    {
+        let Some(key) = projection_key(arena, Step::Index(*key_expr), scope, diagnostics) else {
+            return IndexedFastPath::Failed;
+        };
+        if !charge_eval_step(scope, root_span, diagnostics) {
+            return IndexedFastPath::Failed;
+        }
+        let Some((base, origin)) = scope.lookup_binding(root_name) else {
+            emit_unresolved_var_diag(root_name, root_span, diagnostics);
+            return IndexedFastPath::Failed;
+        };
+        let Some(found) = walk_fields_and_projection(base, &[], &[key], span, origin, diagnostics)
+        else {
+            return IndexedFastPath::Failed;
+        };
+        return IndexedFastPath::Matched(BorrowedTarget::Projected {
+            value: found,
+            origin,
+            span,
+        });
+    }
+
+    // 2-op `root.field[k]` (e.g. `local.m[k]`, `local.xs[i]`, `var.m[k]`): avoids `SmallVec`,
+    // `Cow`, and `projection` setup on the hottest lookup shape.
+    if let [
+        TraversalOpNode {
+            kind: TraversalOpKind::GetAttr(field_sym),
+            ..
+        },
+        TraversalOpNode {
+            kind: TraversalOpKind::Index(key_expr),
+            ..
+        },
+    ] = ops
+    {
+        let Some(field_name) = arena.resolve(*field_sym) else {
+            return IndexedFastPath::Failed;
+        };
+        let path = [field_name];
+        if is_non_binding_dotted(root_name, &path) {
+            return IndexedFastPath::Matched(BorrowedTarget::NeedsOwned);
+        }
+        let Some(key) = projection_key(arena, Step::Index(*key_expr), scope, diagnostics) else {
+            return IndexedFastPath::Failed;
+        };
+        let Some(target) = resolve_dotted_target(root_name, &path, span, scope, diagnostics) else {
+            return IndexedFastPath::Failed;
+        };
+        return match target {
+            DottedTarget::Binding {
+                base,
+                origin,
+                fields,
+            } => {
+                let Some(found) =
+                    walk_fields_and_projection(base, fields, &[key], span, origin, diagnostics)
+                else {
+                    return IndexedFastPath::Failed;
+                };
+                IndexedFastPath::Matched(BorrowedTarget::Projected {
+                    value: found,
+                    origin,
+                    span,
+                })
+            }
+            DottedTarget::NonBinding => IndexedFastPath::Matched(BorrowedTarget::NeedsOwned),
+        };
+    }
+
+    IndexedFastPath::Fallthrough
+}
+
+fn try_eval_traversal_borrowed<'a>(
+    arena: &'a AstArena,
+    root: ExprId,
+    ops_range: crate::ast::RangeSlice,
+    span: SourceSpan,
+    scope: EvalScope<'a>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<BorrowedTarget<'a>> {
+    let root_node = arena.get_expr(root)?;
+    let ExprKind::Var(root_sym) = root_node.kind else {
+        return Some(BorrowedTarget::NeedsOwned);
+    };
+    let root_name = arena.resolve(root_sym)?;
+    let ops = arena.traversal_ops(ops_range);
+
+    if !ops.is_empty()
+        && ops
+            .iter()
+            .all(|op| matches!(op.kind, TraversalOpKind::GetAttr(_)))
+    {
+        return try_eval_pure_dotted_borrowed(arena, root_name, ops, span, scope, diagnostics);
+    }
+
+    match try_eval_indexed_fast_path(
+        arena,
+        root_name,
+        root_node.span,
+        ops,
+        span,
+        scope,
+        diagnostics,
+    ) {
+        IndexedFastPath::Matched(target) => return Some(target),
+        IndexedFastPath::Failed => return None,
+        IndexedFastPath::Fallthrough => {}
+    }
+
+    let steps = ops
+        .iter()
+        .map(|op| traversal_step(arena, op, diagnostics))
+        .collect::<Option<SmallVec<[Step<'_>; 4]>>>()?;
+    let owned_path: SmallVec<[std::borrow::Cow<'_, str>; 4]> =
+        steps.iter().copied().map_while(Step::path_name).collect();
+    let path: SmallVec<[&str; 4]> = owned_path.iter().map(std::borrow::Cow::as_ref).collect();
+    if !path.is_empty() && is_non_binding_dotted(root_name, &path) {
+        return Some(BorrowedTarget::NeedsOwned);
+    }
+    let projection = steps
+        .get(path.len()..)
+        .unwrap_or_default()
+        .iter()
+        .map(|&step| projection_key(arena, step, scope, diagnostics))
+        .collect::<Option<SmallVec<[Key<'_>; 4]>>>()?;
+
+    if path.is_empty() {
+        if !charge_eval_step(scope, root_node.span, diagnostics) {
+            return None;
+        }
+        let Some((base, origin)) = scope.lookup_binding(root_name) else {
+            emit_unresolved_var_diag(root_name, root_node.span, diagnostics);
+            return None;
+        };
+        if projection.is_empty() {
+            return Some(BorrowedTarget::Binding { base, origin, span });
+        }
+        let found = walk_fields_and_projection(base, &[], &projection, span, origin, diagnostics)?;
+        return Some(BorrowedTarget::Projected {
+            value: found,
+            origin,
+            span,
+        });
+    }
+
+    match resolve_dotted_target(root_name, &path, span, scope, diagnostics)? {
+        DottedTarget::Binding {
+            base,
+            origin,
+            fields,
+        } => {
+            if fields.is_empty() && projection.is_empty() {
+                Some(BorrowedTarget::Binding { base, origin, span })
+            } else {
+                let found = walk_fields_and_projection(
+                    base,
+                    fields,
+                    &projection,
+                    span,
+                    origin,
+                    diagnostics,
+                )?;
+                Some(BorrowedTarget::Projected {
+                    value: found,
+                    origin,
+                    span,
+                })
+            }
+        }
+        DottedTarget::NonBinding => Some(BorrowedTarget::NeedsOwned),
+    }
+}
+
+fn eval_traversal_owned<'a>(
+    arena: &'a AstArena,
+    root: ExprId,
+    ops_range: crate::ast::RangeSlice,
+    span: SourceSpan,
+    scope: EvalScope<'a>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let root_node = arena.get_expr(root)?;
     let ops = arena.traversal_ops(ops_range);
 
-    // Fast path: pure dotted `Var.a.b...` reference (e.g., `asset.weth_mainnet`,
-    // `position.p.receipt`, `swap.s.outputs.amount_out`) avoids `Step`, `Cow`, and `projection`.
     if let ExprKind::Var(root_sym) = root_node.kind
         && !ops.is_empty()
         && ops
@@ -1324,9 +1994,6 @@ fn eval_traversal(
         .iter()
         .map(|op| traversal_step(arena, op, diagnostics))
         .collect::<Option<SmallVec<[Step<'_>; 4]>>>()?;
-
-    // The attribute path up to the first `[index]` names the value; the steps after it project
-    // into that value (design §3.1).
     let owned_path: SmallVec<[std::borrow::Cow<'_, str>; 4]> =
         steps.iter().copied().map_while(Step::path_name).collect();
     let path: SmallVec<[&str; 4]> = owned_path.iter().map(std::borrow::Cow::as_ref).collect();
@@ -1337,21 +2004,30 @@ fn eval_traversal(
         .map(|&step| projection_key(arena, step, scope, diagnostics))
         .collect::<Option<SmallVec<[Key<'_>; 4]>>>()?;
 
-    let base = if path.is_empty() {
-        // `x[i]`, `f(...)[i]`: the projection below indexes the evaluated root.
-        eval_expr_in_scope(arena, root, scope, diagnostics)?
-    } else if let ExprKind::Var(root_sym) = root_node.kind {
+    if path.is_empty() {
+        let base = eval_expr_in_scope(arena, root, scope, diagnostics)?;
+        let mut value = project_const(base, &projection, span, diagnostics)?;
+        value.span = span;
+        return Some(value);
+    }
+    if let ExprKind::Var(root_sym) = root_node.kind {
         let root_name = arena.resolve(root_sym)?;
-        resolve_dotted_reference(root_name, &path, span, scope, diagnostics)?
-    } else {
-        // Support field projection on evaluated pure expressions (e.g.
-        // `optimal_compound_cadence(...).optimal_net_apy_bps`).
-        let value = eval_expr_in_scope(arena, root, scope, diagnostics)?;
-        project_const_map_fields(&value, &path, span, diagnostics)?
-    };
-    let mut value = project_const(base, &projection, span, diagnostics)?;
-    value.span = span;
-    Some(value)
+        let base = resolve_dotted_reference(root_name, &path, span, scope, diagnostics)?;
+        let mut value = project_const(base, &projection, span, diagnostics)?;
+        value.span = span;
+        return Some(value);
+    }
+
+    let value = eval_expr_in_scope(arena, root, scope, diagnostics)?;
+    let found = walk_fields_and_projection(
+        BoundValue::Typed(&value),
+        &path,
+        &projection,
+        span,
+        BindingOrigin::Uncached,
+        diagnostics,
+    )?;
+    Some(constant_at(found, span))
 }
 
 /// Evaluates an interpolated string/heredoc template in Stage 0 without adding literal quotes.
@@ -1474,15 +2150,21 @@ enum Key<'a> {
     Field(&'a str),
     /// The legacy `.i`: a list position.
     Position(u64),
-    /// `[key]`: an evaluated constant string key or integer position.
+    /// `[key]`: literal string key borrowed directly from `AstArena`.
+    StringRef(&'a str),
+    /// `[key]`: literal `u64` integer position borrowed directly from `AstArena`.
+    Uint(u64),
+    /// `[key]`: constant value borrowed from scope without cloning.
+    Borrowed(&'a ConstValue),
+    /// `[key]`: evaluated owned constant string key or integer position.
     Value(ConstValue),
 }
 
 /// The key a projection step looks up; an `[index]` must be a compile-time constant (`E3004`).
 fn projection_key<'a>(
-    arena: &AstArena,
+    arena: &'a AstArena,
     step: Step<'a>,
-    scope: EvalScope<'_>,
+    scope: EvalScope<'a>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<Key<'a>> {
     let key_expr = match step {
@@ -1490,15 +2172,95 @@ fn projection_key<'a>(
         Step::Position(position) => return Some(Key::Position(position)),
         Step::Index(key_expr) => key_expr,
     };
-    let key = eval_expr_in_scope(arena, key_expr, scope, diagnostics)?;
-    if let EvalPayload::Const(value) = key.payload {
-        return Some(Key::Value(value));
+    let key_node = arena.get_expr(key_expr)?;
+    match key_node.kind {
+        ExprKind::String(sym) | ExprKind::TemplateString(sym) => {
+            if !charge_eval_step(scope, key_node.span, diagnostics) {
+                return None;
+            }
+            return Some(Key::StringRef(arena.resolve(sym)?));
+        }
+        ExprKind::Int { value, .. } => {
+            if !charge_eval_step(scope, key_node.span, diagnostics) {
+                return None;
+            }
+            return Some(Key::Uint(value));
+        }
+        _ => {}
     }
-    diagnostics.push(index_refused(
-        "an index must be a compile-time constant string or integer",
-        key.span,
-    ));
-    None
+    match try_eval_expr_borrowed(arena, key_expr, scope, diagnostics)? {
+        BorrowedTarget::Binding { base, span, .. } => {
+            if let Some(value) = base.as_const() {
+                return Some(Key::Borrowed(value));
+            }
+            diagnostics.push(index_refused(
+                "an index must be a compile-time constant string or integer",
+                span,
+            ));
+            None
+        }
+        BorrowedTarget::Projected { value, .. } => Some(Key::Borrowed(value)),
+        BorrowedTarget::NeedsOwned => {
+            let key = eval_expr_in_scope(arena, key_expr, scope, diagnostics)?;
+            if let EvalPayload::Const(value) = key.payload {
+                return Some(Key::Value(value));
+            }
+            diagnostics.push(index_refused(
+                "an index must be a compile-time constant string or integer",
+                key.span,
+            ));
+            None
+        }
+    }
+}
+
+/// Walks borrowed `fields` (attribute path) followed by `projection` keys on `base`, preserving
+/// exact non-constant error diagnostics and returning a direct reference to the leaf constant.
+fn walk_fields_and_projection<'v>(
+    base: BoundValue<'v>,
+    fields: &[&str],
+    projection: &[Key<'_>],
+    span: SourceSpan,
+    origin: BindingOrigin<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<&'v ConstValue> {
+    let Some(mut current) = base.as_const() else {
+        if fields.is_empty() {
+            diagnostics.push(index_refused(
+                "cannot index a value that is not a compile-time constant",
+                span,
+            ));
+        } else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!(
+                        "cannot project field `.{}` on non-constant expression",
+                        fields.join(".")
+                    ),
+                )
+                .with_span(span),
+            );
+        }
+        return None;
+    };
+
+    for &field in fields {
+        match lookup_const(current, &Key::Field(field), span, origin) {
+            Ok(next) => current = next,
+            Err(diagnostic) => {
+                diagnostics.push(diagnostic);
+                return None;
+            }
+        }
+    }
+    match walk_const_ref(current, projection, span, origin) {
+        Ok(found) => Some(found),
+        Err(diagnostic) => {
+            diagnostics.push(diagnostic);
+            None
+        }
+    }
 }
 
 /// `base` projected through `keys`, walking the constant by reference and copying only the value
@@ -1519,7 +2281,7 @@ fn project_const(
         ));
         return None;
     };
-    match walk_const(value, keys, span) {
+    match walk_const_ref(value, keys, span, BindingOrigin::Uncached) {
         Ok(found) => Some(constant_at(found, span)),
         Err(diagnostic) => {
             diagnostics.push(diagnostic);
@@ -1537,49 +2299,57 @@ fn constant_at(value: &ConstValue, span: SourceSpan) -> TypedValue {
 
 /// Follows `keys` from `value`: an object entry by name or string key, a list element by
 /// position; `E2002` for a missing entry and `E3004` for every other failed step.
-fn walk_const<'v>(
+fn walk_const_ref<'v>(
     value: &'v ConstValue,
     keys: &[Key<'_>],
     span: SourceSpan,
+    origin: BindingOrigin<'_>,
 ) -> Result<&'v ConstValue, Diagnostic> {
-    keys.iter()
-        .try_fold(value, |current, key| lookup_const(current, key, span))
+    keys.iter().try_fold(value, |current, key| {
+        lookup_const(current, key, span, origin)
+    })
 }
 
 fn lookup_const<'v>(
     value: &'v ConstValue,
     key: &Key<'_>,
     span: SourceSpan,
+    origin: BindingOrigin<'_>,
 ) -> Result<&'v ConstValue, Diagnostic> {
     match (value, key) {
-        (ConstValue::Map(entries), Key::Field(name)) => {
-            map_entry(entries, name).ok_or_else(|| unresolved_diag("field", name, span))
-        }
-        (ConstValue::Map(entries), Key::Value(ConstValue::String(name))) => {
-            map_entry(entries, name).ok_or_else(|| unresolved_diag("key", name, span))
-        }
+        (ConstValue::Map(entries), Key::Field(name)) => lookup_map_entry(entries, name, origin)
+            .ok_or_else(|| unresolved_diag("field", name, span)),
+        (ConstValue::Map(entries), Key::StringRef(name)) => lookup_map_entry(entries, name, origin)
+            .ok_or_else(|| unresolved_diag("key", name, span)),
+        (
+            ConstValue::Map(entries),
+            Key::Borrowed(ConstValue::String(name)) | Key::Value(ConstValue::String(name)),
+        ) => lookup_map_entry(entries, name, origin)
+            .ok_or_else(|| unresolved_diag("key", name, span)),
         (ConstValue::Map(_), _) => Err(index_refused("an object is indexed by a string key", span)),
         (_, Key::Field(name)) => Err(index_refused(
             format!("cannot access field `.{name}` on non-object constant value"),
             span,
         )),
-        (ConstValue::List(items), Key::Position(position)) => {
+        (ConstValue::List(items), Key::Position(position) | Key::Uint(position)) => {
             list_element(items, U256::from(*position), span)
         }
-        (ConstValue::List(items), Key::Value(ConstValue::Uint256(position))) => {
-            list_element(items, *position, span)
-        }
-        (ConstValue::List(_), Key::Value(ConstValue::Int256(position)))
-            if position.is_negative() =>
-        {
-            Err(index_refused(
-                format!("index {position} is negative; a list position is 0 or more"),
-                span,
-            ))
-        }
-        (ConstValue::List(items), Key::Value(ConstValue::Int256(position))) => {
-            list_element(items, position.into_raw(), span)
-        }
+        (
+            ConstValue::List(items),
+            Key::Borrowed(ConstValue::Uint256(position))
+            | Key::Value(ConstValue::Uint256(position)),
+        ) => list_element(items, *position, span),
+        (
+            ConstValue::List(_),
+            Key::Borrowed(ConstValue::Int256(position)) | Key::Value(ConstValue::Int256(position)),
+        ) if position.is_negative() => Err(index_refused(
+            format!("index {position} is negative; a list position is 0 or more"),
+            span,
+        )),
+        (
+            ConstValue::List(items),
+            Key::Borrowed(ConstValue::Int256(position)) | Key::Value(ConstValue::Int256(position)),
+        ) => list_element(items, position.into_raw(), span),
         (ConstValue::List(_), _) => Err(index_refused(
             "a list is indexed by an integer position",
             span,
@@ -1588,6 +2358,20 @@ fn lookup_const<'v>(
             "only a constant list or object can be indexed",
             span,
         )),
+    }
+}
+
+fn lookup_map_entry<'v>(
+    entries: &'v [(ConstMapKey, ConstValue)],
+    name: &str,
+    origin: BindingOrigin<'_>,
+) -> Option<&'v ConstValue> {
+    if entries.len() < MAP_INDEX_THRESHOLD {
+        return map_entry(entries, name);
+    }
+    match origin {
+        BindingOrigin::Cached(cache) => cache.lookup(entries, name),
+        BindingOrigin::Uncached => map_entry(entries, name),
     }
 }
 
@@ -1677,41 +2461,23 @@ fn copy_const_value(val: &ConstValue) -> ConstValue {
 }
 
 fn project_const_map_fields(
-    base: &TypedValue,
+    base: BoundValue<'_>,
     fields: &[&str],
     span: SourceSpan,
+    origin: BindingOrigin<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     if fields.is_empty() {
-        if let Some(c) = base.as_const() {
-            let copied = copy_const_value(c);
-            return Some(TypedValue::constant(copied, base.ty, span));
-        }
-        return None;
+        return match base {
+            BoundValue::Typed(tv) => tv
+                .as_const()
+                .map(|c| TypedValue::constant(copy_const_value(c), tv.ty, span)),
+            BoundValue::Const(c) => Some(constant_at(c, span)),
+        };
     }
 
-    let Some(current) = base.as_const() else {
-        diagnostics.push(
-            Diagnostic::new(
-                DiagCode::E3004,
-                format!(
-                    "cannot project field `.{}` on non-constant expression",
-                    fields.join(".")
-                ),
-            )
-            .with_span(span),
-        );
-        return None;
-    };
-
-    let keys: SmallVec<[Key<'_>; 4]> = fields.iter().map(|&field| Key::Field(field)).collect();
-    match walk_const(current, &keys, span) {
-        Ok(found) => Some(constant_at(found, span)),
-        Err(diagnostic) => {
-            diagnostics.push(diagnostic);
-            None
-        }
-    }
+    let found = walk_fields_and_projection(base, fields, &[], span, origin, diagnostics)?;
+    Some(constant_at(found, span))
 }
 
 fn resolve_action_output_ref(
@@ -1863,6 +2629,74 @@ fn resolve_asset_ref(
     ))
 }
 
+enum DottedTarget<'a, 'p> {
+    Binding {
+        base: BoundValue<'a>,
+        origin: BindingOrigin<'a>,
+        fields: &'p [&'p str],
+    },
+    NonBinding,
+}
+
+/// Resolves a dotted `root.parts...` reference to a borrowed binding target (`local`,
+/// `input`/`var`/`param`, or lexical binding) without cloning the underlying container.
+fn resolve_dotted_target<'a, 'p>(
+    root: &str,
+    parts: &'p [&'p str],
+    span: SourceSpan,
+    scope: EvalScope<'a>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<DottedTarget<'a, 'p>> {
+    if is_non_binding_dotted(root, parts) {
+        return Some(DottedTarget::NonBinding);
+    }
+    let env = scope.env;
+    match (root, parts) {
+        ("input" | "var" | "param", [name, rest @ ..]) => {
+            if let Some((bound, origin)) = scope.lookup_binding(name) {
+                return Some(DottedTarget::Binding {
+                    base: bound,
+                    origin,
+                    fields: rest,
+                });
+            }
+            let Some((_, val)) = scope.lookup_scoped(&env.inputs, name) else {
+                diagnostics.push(unresolved_diag(root, name, span));
+                return None;
+            };
+            Some(DottedTarget::Binding {
+                base: BoundValue::Typed(val),
+                origin: scope.env_origin(),
+                fields: rest,
+            })
+        }
+        ("local" | "locals", [name, rest @ ..]) => {
+            let Some((_, val)) = scope.lookup_scoped(&env.locals, name) else {
+                diagnostics.push(unresolved_diag("local", name, span));
+                return None;
+            };
+            Some(DottedTarget::Binding {
+                base: BoundValue::Typed(val),
+                origin: scope.env_origin(),
+                fields: rest,
+            })
+        }
+        (bound_name, rest) if !rest.is_empty() => {
+            if let Some((bound, origin)) = scope.lookup_binding(bound_name) {
+                return Some(DottedTarget::Binding {
+                    base: bound,
+                    origin,
+                    fields: rest,
+                });
+            }
+            let full = format!("{bound_name}.{}", rest.join("."));
+            diagnostics.push(unresolved_diag("reference", &full, span));
+            None
+        }
+        _ => Some(DottedTarget::NonBinding),
+    }
+}
+
 fn resolve_dotted_reference(
     root: &str,
     parts: &[&str],
@@ -1875,24 +2709,26 @@ fn resolve_dotted_reference(
         ("workspace", ["owner"]) => resolve_workspace_owner(span, scope, diagnostics),
         ("asset", [name]) => resolve_asset_ref(name, span, scope, diagnostics),
         ("input" | "var" | "param", [name, rest @ ..]) => {
-            if let Some(bound) = scope.lookup_binding(name) {
+            if let Some((bound, origin)) = scope.lookup_binding(name) {
                 if !rest.is_empty() {
-                    return project_const_map_fields(bound, rest, span, diagnostics);
+                    return project_const_map_fields(bound, rest, span, origin, diagnostics);
                 }
-                let mut out = bound.clone();
-                out.span = span;
-                return Some(out);
+                return Some(bound.into_typed_value(span));
             }
             let Some((_, val)) = scope.lookup_scoped(&env.inputs, name) else {
                 diagnostics.push(unresolved_diag(root, name, span));
                 return None;
             };
             if !rest.is_empty() {
-                return project_const_map_fields(val, rest, span, diagnostics);
+                return project_const_map_fields(
+                    BoundValue::Typed(val),
+                    rest,
+                    span,
+                    scope.env_origin(),
+                    diagnostics,
+                );
             }
-            let mut out = val.clone();
-            out.span = span;
-            Some(out)
+            Some(BoundValue::Typed(val).into_typed_value(span))
         }
         ("local" | "locals", [name, rest @ ..]) => {
             let Some((_, val)) = scope.lookup_scoped(&env.locals, name) else {
@@ -1900,11 +2736,15 @@ fn resolve_dotted_reference(
                 return None;
             };
             if !rest.is_empty() {
-                return project_const_map_fields(val, rest, span, diagnostics);
+                return project_const_map_fields(
+                    BoundValue::Typed(val),
+                    rest,
+                    span,
+                    scope.env_origin(),
+                    diagnostics,
+                );
             }
-            let mut out = val.clone();
-            out.span = span;
-            Some(out)
+            Some(BoundValue::Typed(val).into_typed_value(span))
         }
         ("position", [name]) => {
             resolve_position_projection(name, PositionProjection::Handle, span, scope, diagnostics)
@@ -1938,8 +2778,8 @@ fn resolve_dotted_reference(
             [action_name, "outputs", out_name],
         ) => resolve_action_output_ref(verb, action_name, out_name, span, scope, diagnostics),
         (bound_name, rest) if !rest.is_empty() => {
-            if let Some(bound) = scope.lookup_binding(bound_name) {
-                return project_const_map_fields(bound, rest, span, diagnostics);
+            if let Some((bound, origin)) = scope.lookup_binding(bound_name) {
+                return project_const_map_fields(bound, rest, span, origin, diagnostics);
             }
             let full = format!("{bound_name}.{}", rest.join("."));
             diagnostics.push(unresolved_diag("reference", &full, span));
@@ -5839,41 +6679,84 @@ fn eval_for_predicate(
     }
 }
 
+fn emit_for_collection_non_list_diag(span: SourceSpan, diagnostics: &mut DiagnosticEnvelope) {
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E3004,
+            "`for` comprehension collection must evaluate to a compile-time list",
+        )
+        .with_span(span),
+    );
+}
+
+fn check_comprehension_len(
+    len: usize,
+    expr_span: SourceSpan,
+    coll_span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    if len <= MAX_COMPREHENSION_ITEMS {
+        return true;
+    }
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E2013,
+            format!(
+                "`for` comprehension over {len} items exceeds compile-time bound ({MAX_COMPREHENSION_ITEMS})"
+            ),
+        )
+        .with_span(expr_span)
+        .with_label(DiagnosticLabel {
+            span: coll_span,
+            message: format!("collection length {len} > {MAX_COMPREHENSION_ITEMS}"),
+            is_primary: true,
+        }),
+    );
+    false
+}
+
 fn eval_for_expr(
     arena: &AstArena,
     args: &ForExprArgs,
     scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    let coll_val = eval_expr_in_scope(arena, args.collection, scope, diagnostics)?;
-    let coll_span = coll_val.span;
-    let EvalPayload::Const(ConstValue::List(items)) = coll_val.payload else {
-        diagnostics.push(
-            Diagnostic::new(
-                DiagCode::E3004,
-                "`for` comprehension collection must evaluate to a compile-time list",
+    let borrowed_target = try_eval_expr_borrowed(arena, args.collection, scope, diagnostics)?;
+    let owned_coll: Option<TypedValue>;
+    let owned_coll_cache = ConstMapIndexCache::new();
+    let (items, item_origin, coll_span): (&[ConstValue], BindingOrigin<'_>, SourceSpan) =
+        if let Some((c, origin, span)) = borrowed_target.borrowed_const() {
+            let ConstValue::List(items) = c else {
+                emit_for_collection_non_list_diag(span, diagnostics);
+                return None;
+            };
+            (items.as_slice(), origin, span)
+        } else {
+            let coll_span = match borrowed_target {
+                BorrowedTarget::Binding { span, .. } => {
+                    emit_for_collection_non_list_diag(span, diagnostics);
+                    return None;
+                }
+                BorrowedTarget::Projected { .. } | BorrowedTarget::NeedsOwned => {
+                    let tv = eval_expr_in_scope(arena, args.collection, scope, diagnostics)?;
+                    let sp = tv.span;
+                    owned_coll = Some(tv);
+                    sp
+                }
+            };
+            let Some(ConstValue::List(items)) = owned_coll.as_ref().and_then(TypedValue::as_const)
+            else {
+                emit_for_collection_non_list_diag(coll_span, diagnostics);
+                return None;
+            };
+            (
+                items.as_slice(),
+                BindingOrigin::Cached(&owned_coll_cache),
+                coll_span,
             )
-            .with_span(coll_span),
-        );
-        return None;
-    };
+        };
 
-    if items.len() > MAX_COMPREHENSION_ITEMS {
-        diagnostics.push(
-            Diagnostic::new(
-                DiagCode::E2013,
-                format!(
-                    "`for` comprehension over {} items exceeds compile-time bound ({MAX_COMPREHENSION_ITEMS})",
-                    items.len()
-                ),
-            )
-            .with_span(args.span)
-            .with_label(DiagnosticLabel {
-                span: coll_span,
-                message: format!("collection length {} > {MAX_COMPREHENSION_ITEMS}", items.len()),
-                is_primary: true,
-            }),
-        );
+    if !check_comprehension_len(items.len(), args.span, coll_span, diagnostics) {
         return None;
     }
 
@@ -5891,21 +6774,15 @@ fn eval_for_expr(
         Vec::new()
     };
 
-    for (idx, item) in items.into_iter().enumerate() {
+    for (idx, item) in items.iter().enumerate() {
         if !charge_eval_step(scope, args.span, diagnostics) {
             return None;
         }
-        let item_ty = infer_const_type(&item);
-        let item_tv = TypedValue::constant(item, item_ty, args.span);
-        let key_tv = key_var.map(|_| {
+        let key_const = key_var.map(|_| {
             let idx_u64 = u64::try_from(idx).unwrap_or(u64::MAX);
-            TypedValue::constant(
-                ConstValue::Uint256(U256::from(idx_u64)),
-                IrType::Uint256,
-                args.span,
-            )
+            ConstValue::Uint256(U256::from(idx_u64))
         });
-        let iter_scope = scope.with_loop(val_var, &item_tv, key_var, key_tv.as_ref());
+        let iter_scope = scope.with_loop(val_var, item, item_origin, key_var, key_const.as_ref());
 
         if let Some(cond_expr) = args.cond
             && !eval_for_predicate(arena, cond_expr, iter_scope, diagnostics)?
@@ -6134,5 +7011,86 @@ fn encode_const_canonical_into(val: &ConstValue, out: &mut Vec<u8>) {
                 write_len_prefixed_const(v, out);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_map_lookup_matches_linear_scan_across_sizes_duplicates_and_asset_keys() {
+        let cache = ConstMapIndexCache::new();
+        let origin = BindingOrigin::Cached(&cache);
+
+        for size in [0usize, 1, 15, 16, 17, 31, 32, 64, 129] {
+            let mut entries: Vec<(ConstMapKey, ConstValue)> = Vec::with_capacity(size + 6);
+            // Interleave an Asset key to verify non-string keys are safely skipped.
+            entries.push((
+                ConstMapKey::Asset {
+                    asset_id: AssetId::native(Chain::Base),
+                    standard: ReceiptStandard::Native,
+                    source_position: None,
+                },
+                ConstValue::Uint256(U256::from(9_999u64)),
+            ));
+            for i in 0..size {
+                entries.push((
+                    ConstMapKey::String(format!("k{i}")),
+                    ConstValue::Uint256(U256::from(u64::try_from(i).unwrap_or(0))),
+                ));
+            }
+            // Append duplicate keys with distinct values: first occurrence MUST win.
+            if size > 0 {
+                entries.push((
+                    ConstMapKey::String(String::from("k0")),
+                    ConstValue::Uint256(U256::from(777_777u64)),
+                ));
+                let last = size.saturating_sub(1);
+                entries.push((
+                    ConstMapKey::String(format!("k{last}")),
+                    ConstValue::Uint256(U256::from(888_888u64)),
+                ));
+            }
+
+            // Probe every present key, duplicated keys, and missing keys twice (build + cache hit).
+            for _pass in 0..2 {
+                for i in 0..size {
+                    let key = format!("k{i}");
+                    let expected = map_entry(&entries, &key);
+                    let got = lookup_map_entry(&entries, &key, origin);
+                    assert_eq!(
+                        got, expected,
+                        "indexed lookup mismatch for key `{key}` at size {size}"
+                    );
+                }
+                for missing in ["", "missing", "k999999", "k-1"] {
+                    assert_eq!(
+                        lookup_map_entry(&entries, missing, origin),
+                        map_entry(&entries, missing),
+                        "missing key `{missing}` mismatch at size {size}"
+                    );
+                }
+            }
+        }
+
+        // Map with >= 16 entries where ALL keys are non-string Asset keys must return None cleanly.
+        let asset_only: Vec<(ConstMapKey, ConstValue)> = (0..24u64)
+            .map(|i| {
+                (
+                    ConstMapKey::Asset {
+                        asset_id: AssetId::native(Chain::EthereumMainnet),
+                        standard: ReceiptStandard::Native,
+                        source_position: Some(format!("pos_{i}")),
+                    },
+                    ConstValue::Uint256(U256::from(i)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            lookup_map_entry(&asset_only, "pos_0", origin),
+            None,
+            "asset-only map must never match string lookup"
+        );
     }
 }

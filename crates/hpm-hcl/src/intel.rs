@@ -1716,6 +1716,7 @@ pub fn build_diagnostics(
         return Vec::new();
     }
     let mut syms: Option<DocumentSymbols> = None;
+    let mut top_blocks_order: Option<TopBlocksOrder> = None;
     let mut out = Vec::with_capacity(envelope.diagnostics.len());
 
     for (idx, diag) in envelope.diagnostics.iter().enumerate() {
@@ -1771,6 +1772,7 @@ pub fn build_diagnostics(
                 mapper,
                 arena,
                 &mut syms,
+                &mut top_blocks_order,
                 diag,
                 remapped_span,
                 catalog,
@@ -1836,6 +1838,7 @@ fn append_smart_quick_fixes(
     mapper: &Utf16Mapper<'_>,
     arena: &AstArena,
     syms_slot: &mut Option<DocumentSymbols>,
+    top_blocks_order: &mut Option<TopBlocksOrder>,
     diag: &Diagnostic,
     span: SourceSpan,
     catalog: Option<&ProtocolCatalogIndex>,
@@ -1872,7 +1875,8 @@ fn append_smart_quick_fixes(
         }
         DiagCode::E1002 => {
             // Unknown attribute key inside a block -> match against enclosing block's allowed attrs.
-            if let Some(enclosing) = find_enclosing_block(arena, start) {
+            let order = *top_blocks_order.get_or_insert_with(|| TopBlocksOrder::classify(arena));
+            if let Some(enclosing) = find_enclosing_block_with_order(arena, start, order) {
                 let allowed = allowed_attrs_for_block(enclosing.kind);
                 if let Some((best, dist)) = closest_match(bad_unquoted, allowed, 2) {
                     out.push(QuickFixDto {
@@ -1892,7 +1896,8 @@ fn append_smart_quick_fixes(
         }
         DiagCode::E1003 => {
             // Missing required attribute -> insert scaffold inside enclosing block before `}`.
-            if let Some(enclosing) = find_enclosing_block(arena, start)
+            let order = *top_blocks_order.get_or_insert_with(|| TopBlocksOrder::classify(arena));
+            if let Some(enclosing) = find_enclosing_block_with_order(arena, start, order)
                 && let Some(missing_attr) = extract_backticked_after(&diag.message, "requires")
                     .or_else(|| extract_backticked_after(&diag.message, "missing"))
             {
@@ -4291,6 +4296,7 @@ pub fn extract_ast_fallback_graph_from_arena(
         }
     }
 
+    let diag_index = DiagnosticSpanIndex::new(diagnostics);
     let mut edge_seq = 0usize;
     let mut position_count = 0usize;
     let mut action_count = 0usize;
@@ -4300,7 +4306,7 @@ pub fn extract_ast_fallback_graph_from_arena(
             continue;
         };
         let span_dto = mapper.span_to_dto(block.span);
-        let (diag_sev, diag_count) = diagnostics_for_span(span_dto, diagnostics);
+        let (diag_sev, diag_count) = diag_index.query(span_dto);
         let state = if diag_sev == Some(DiagnosticSeverityDto::Error) {
             GraphNodeStateDto::Failed
         } else {
@@ -4524,6 +4530,187 @@ pub fn extract_ast_fallback_graph_from_arena(
     }
 }
 
+/// Leaf bucket size for [`DiagnosticSpanIndex`]'s max-end segment tree.
+const DIAG_SPAN_BUCKET: usize = 16;
+
+fn diag_end_eff(span: SpanDto) -> usize {
+    span.end_byte.max(span.start_byte.saturating_add(1))
+}
+
+fn is_diags_start_sorted(diagnostics: &[IntelDiagnosticDto]) -> bool {
+    diagnostics.windows(2).all(|w| match (w.first(), w.get(1)) {
+        (Some(a), Some(b)) => a.span.start_byte <= b.span.start_byte,
+        _ => true,
+    })
+}
+
+fn scan_diagnostics_slice(
+    slice: &[IntelDiagnosticDto],
+    start_byte: usize,
+    span_end_eff: usize,
+    acc: &mut (Option<DiagnosticSeverityDto>, usize),
+) {
+    for d in slice {
+        let overlaps = d.span.start_byte < span_end_eff && diag_end_eff(d.span) > start_byte;
+        if overlaps {
+            acc.1 = acc.1.saturating_add(1);
+            acc.0 = Some(match acc.0 {
+                Some(prev) if prev <= d.severity => prev,
+                _ => d.severity,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SpanOverlapQuery {
+    start_byte: usize,
+    end_eff: usize,
+    upper: usize,
+    max_buckets: usize,
+}
+
+/// Precomputed `O(D)` bucketed max-end tree over start-sorted diagnostics enabling `O(log D + k)`
+/// overlap queries even in the presence of wide file-spanning (`0..file_len`) diagnostics.
+struct DiagnosticSpanIndex<'a> {
+    diagnostics: &'a [IntelDiagnosticDto],
+    max_end_tree: Vec<usize>,
+    leaf_cap: usize,
+    is_start_sorted: bool,
+}
+
+impl<'a> DiagnosticSpanIndex<'a> {
+    fn new(diagnostics: &'a [IntelDiagnosticDto]) -> Self {
+        let is_start_sorted = is_diags_start_sorted(diagnostics);
+        if !is_start_sorted || diagnostics.len() <= DIAG_SPAN_BUCKET {
+            return Self {
+                diagnostics,
+                max_end_tree: Vec::new(),
+                leaf_cap: 0,
+                is_start_sorted,
+            };
+        }
+        let num_buckets = diagnostics.len().div_ceil(DIAG_SPAN_BUCKET);
+        let Some(leaf_cap) = num_buckets.checked_next_power_of_two() else {
+            return Self {
+                diagnostics,
+                max_end_tree: Vec::new(),
+                leaf_cap: 0,
+                is_start_sorted,
+            };
+        };
+        let Some(tree_len) = leaf_cap.checked_mul(2) else {
+            return Self {
+                diagnostics,
+                max_end_tree: Vec::new(),
+                leaf_cap: 0,
+                is_start_sorted,
+            };
+        };
+        let mut max_end_tree = vec![0usize; tree_len];
+        for b in 0..num_buckets {
+            let start = b.saturating_mul(DIAG_SPAN_BUCKET);
+            let end = start
+                .saturating_add(DIAG_SPAN_BUCKET)
+                .min(diagnostics.len());
+            let bucket_max = diagnostics
+                .get(start..end)
+                .unwrap_or(&[])
+                .iter()
+                .map(|d| diag_end_eff(d.span))
+                .max()
+                .unwrap_or(0);
+            if let Some(slot) = max_end_tree.get_mut(leaf_cap.saturating_add(b)) {
+                *slot = bucket_max;
+            }
+        }
+        for i in (1..leaf_cap).rev() {
+            let left = max_end_tree.get(i.saturating_mul(2)).copied().unwrap_or(0);
+            let right = max_end_tree
+                .get(i.saturating_mul(2).saturating_add(1))
+                .copied()
+                .unwrap_or(0);
+            if let Some(slot) = max_end_tree.get_mut(i) {
+                *slot = left.max(right);
+            }
+        }
+        Self {
+            diagnostics,
+            max_end_tree,
+            leaf_cap,
+            is_start_sorted,
+        }
+    }
+
+    fn query(&self, span: SpanDto) -> (Option<DiagnosticSeverityDto>, usize) {
+        if self.diagnostics.is_empty() {
+            return (None, 0);
+        }
+        let span_end_eff = diag_end_eff(span);
+        let mut acc = (None, 0usize);
+        if !self.is_start_sorted {
+            scan_diagnostics_slice(self.diagnostics, span.start_byte, span_end_eff, &mut acc);
+            return acc;
+        }
+        let upper = self
+            .diagnostics
+            .partition_point(|d| d.span.start_byte < span_end_eff);
+        if upper == 0 {
+            return (None, 0);
+        }
+        if self.max_end_tree.is_empty() {
+            scan_diagnostics_slice(
+                self.diagnostics.get(..upper).unwrap_or(&[]),
+                span.start_byte,
+                span_end_eff,
+                &mut acc,
+            );
+            return acc;
+        }
+        let query = SpanOverlapQuery {
+            start_byte: span.start_byte,
+            end_eff: span_end_eff,
+            upper,
+            max_buckets: upper.div_ceil(DIAG_SPAN_BUCKET),
+        };
+        self.query_node(1, 0, self.leaf_cap, query, &mut acc);
+        acc
+    }
+
+    fn query_node(
+        &self,
+        node: usize,
+        lo: usize,
+        hi: usize,
+        q: SpanOverlapQuery,
+        acc: &mut (Option<DiagnosticSeverityDto>, usize),
+    ) {
+        if lo >= q.max_buckets {
+            return;
+        }
+        if self.max_end_tree.get(node).copied().unwrap_or(0) <= q.start_byte {
+            return;
+        }
+        if hi.saturating_sub(lo) <= 1 {
+            let start_idx = lo.saturating_mul(DIAG_SPAN_BUCKET);
+            let end_idx = start_idx.saturating_add(DIAG_SPAN_BUCKET).min(q.upper);
+            scan_diagnostics_slice(
+                self.diagnostics.get(start_idx..end_idx).unwrap_or(&[]),
+                q.start_byte,
+                q.end_eff,
+                acc,
+            );
+            return;
+        }
+        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+        let left = node.saturating_mul(2);
+        self.query_node(left, lo, mid, q, acc);
+        if mid < q.max_buckets {
+            self.query_node(left.saturating_add(1), mid, hi, q, acc);
+        }
+    }
+}
+
 /// Counts diagnostics overlapping `span` and returns the most severe level (`Error > Warning > Info`).
 ///
 /// Uses `partition_point` on canonically start-sorted diagnostics so diagnostics starting at or
@@ -4537,22 +4724,16 @@ pub fn diagnostics_for_span(
     if diagnostics.is_empty() {
         return (None, 0);
     }
-    let span_end_eff = span.end_byte.max(span.start_byte.saturating_add(1));
+    let span_end_eff = diag_end_eff(span);
     let upper = diagnostics.partition_point(|d| d.span.start_byte < span_end_eff);
-    let mut best: Option<DiagnosticSeverityDto> = None;
-    let mut count = 0usize;
-    for d in diagnostics.get(..upper).unwrap_or(&[]) {
-        let overlaps = d.span.start_byte < span_end_eff
-            && d.span.end_byte.max(d.span.start_byte.saturating_add(1)) > span.start_byte;
-        if overlaps {
-            count = count.saturating_add(1);
-            best = Some(match best {
-                Some(prev) if prev <= d.severity => prev,
-                _ => d.severity,
-            });
-        }
-    }
-    (best, count)
+    let mut acc = (None, 0usize);
+    scan_diagnostics_slice(
+        diagnostics.get(..upper).unwrap_or(&[]),
+        span.start_byte,
+        span_end_eff,
+        &mut acc,
+    );
+    acc
 }
 
 // ============================================================================
@@ -4706,8 +4887,60 @@ fn extract_use_params_hints(
     (chain.map(String::from), parent.map(String::from))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopBlocksOrder {
+    SortedDisjoint,
+    UnsortedOrOverlapping,
+}
+
+impl TopBlocksOrder {
+    fn classify(arena: &AstArena) -> Self {
+        let mut prev_end: Option<u32> = None;
+        for &id in &arena.top_blocks {
+            let Some(block) = arena.get_block(id) else {
+                return Self::UnsortedOrOverlapping;
+            };
+            if block.span.start > block.span.end {
+                return Self::UnsortedOrOverlapping;
+            }
+            if let Some(pe) = prev_end
+                && pe > block.span.start
+            {
+                return Self::UnsortedOrOverlapping;
+            }
+            prev_end = Some(block.span.end);
+        }
+        Self::SortedDisjoint
+    }
+}
+
 fn find_enclosing_block(arena: &AstArena, byte_offset: usize) -> Option<&BlockNode> {
+    find_enclosing_block_with_order(arena, byte_offset, TopBlocksOrder::classify(arena))
+}
+
+fn find_enclosing_block_with_order(
+    arena: &AstArena,
+    byte_offset: usize,
+    order: TopBlocksOrder,
+) -> Option<&BlockNode> {
     let off = u32::try_from(byte_offset).unwrap_or(u32::MAX);
+    match order {
+        TopBlocksOrder::SortedDisjoint => {
+            let idx = arena
+                .top_blocks
+                .partition_point(|&id| arena.get_block(id).is_some_and(|b| b.span.start <= off));
+            let candidate_id = *arena.top_blocks.get(idx.checked_sub(1)?)?;
+            let block = arena.get_block(candidate_id)?;
+            if block.span.start <= off && off <= block.span.end {
+                return Some(find_enclosing_child(arena, block, off).unwrap_or(block));
+            }
+            None
+        }
+        TopBlocksOrder::UnsortedOrOverlapping => find_enclosing_block_linear(arena, off),
+    }
+}
+
+fn find_enclosing_block_linear(arena: &AstArena, off: u32) -> Option<&BlockNode> {
     let mut best: Option<&BlockNode> = None;
     for block in arena.blocks(&arena.top_blocks) {
         if block.span.start <= off && off <= block.span.end {
@@ -6005,5 +6238,201 @@ bridge "to_arb" {
         let full = extract_ast_fallback_graph_from_arena(&arena, &mapper, &[]);
         let summary = extract_ast_fallback_summary_from_arena(&arena);
         assert_eq!(summary, full.summary);
+    }
+
+    #[test]
+    fn find_enclosing_block_matches_linear_reference_across_nested_boundary_and_unsorted_arenas() {
+        let src = r#"
+# leading comment
+workspace "w" {
+  schema_version = "1.0.0"
+}
+
+risk_mandate "desk" {
+  chains = ["base"]
+  health {
+    target_bps = 15000
+  }
+}
+
+use "u0" {
+  template = "weth.wrap_base"
+  params {
+    amount = 1
+  }
+}
+
+position "p0" {
+  chain = "base"
+}
+
+position "p1" {
+  chain = "mainnet"
+}
+"#;
+        let arena = parse_best_effort(src, None);
+        assert_eq!(
+            TopBlocksOrder::classify(&arena),
+            TopBlocksOrder::SortedDisjoint,
+            "parsed arena top_blocks must classify as SortedDisjoint"
+        );
+
+        for off in 0..=src.len().saturating_add(4) {
+            let off_u32 = u32::try_from(off).unwrap_or(u32::MAX);
+            let fast = find_enclosing_block(&arena, off).map(|b| (b.kind, b.span));
+            let expected = find_enclosing_block_linear(&arena, off_u32).map(|b| (b.kind, b.span));
+            assert_eq!(
+                fast, expected,
+                "find_enclosing_block mismatch at byte offset {off}"
+            );
+        }
+
+        // Reversing `top_blocks` must be detected as UnsortedOrOverlapping and fall back cleanly
+        // with 100% parity against linear scan.
+        let mut unsorted = parse_best_effort(src, None);
+        unsorted.top_blocks.reverse();
+        assert_eq!(
+            TopBlocksOrder::classify(&unsorted),
+            TopBlocksOrder::UnsortedOrOverlapping,
+            "reversed top_blocks must classify as UnsortedOrOverlapping"
+        );
+        for off in 0..=src.len().saturating_add(4) {
+            let off_u32 = u32::try_from(off).unwrap_or(u32::MAX);
+            let got = find_enclosing_block(&unsorted, off).map(|b| (b.kind, b.span));
+            let expected =
+                find_enclosing_block_linear(&unsorted, off_u32).map(|b| (b.kind, b.span));
+            assert_eq!(
+                got, expected,
+                "unsorted fallback mismatch at byte offset {off}"
+            );
+        }
+    }
+
+    fn brute_force_span_diags(
+        span: SpanDto,
+        diags: &[IntelDiagnosticDto],
+    ) -> (Option<DiagnosticSeverityDto>, usize) {
+        let span_end_eff = span.end_byte.max(span.start_byte.saturating_add(1));
+        let mut best: Option<DiagnosticSeverityDto> = None;
+        let mut count = 0usize;
+        for d in diags {
+            let d_end_eff = d.span.end_byte.max(d.span.start_byte.saturating_add(1));
+            if d.span.start_byte < span_end_eff && d_end_eff > span.start_byte {
+                count = count.saturating_add(1);
+                best = Some(match best {
+                    Some(prev) if prev <= d.severity => prev,
+                    _ => d.severity,
+                });
+            }
+        }
+        (best, count)
+    }
+
+    #[test]
+    fn diagnostic_span_index_matches_brute_force_across_boundaries_and_wide_file_spans() {
+        let mut src = String::new();
+        for i in 0..80 {
+            let _ = core::fmt::Write::write_fmt(
+                &mut src,
+                format_args!("position \"p_{i}\" {{\n  chain = \"base\"\n}}\n"),
+            );
+        }
+        let mapper = Utf16Mapper::new(&src);
+        let mk_diag = |s: usize, e: usize, sev: DiagnosticSeverityDto| IntelDiagnosticDto {
+            id: format!("d:{s}:{e}"),
+            code: String::from("E1002"),
+            hpm_code: String::from("HPM-E1002"),
+            severity: sev,
+            span: mapper.byte_range_to_dto(s, e),
+            message: String::from("m"),
+            help: None,
+            quick_fixes: Vec::new(),
+        };
+
+        // Mix of wide file-spanning diagnostics, mid-file wide diagnostics, zero-length point
+        // diagnostics, touching boundary diagnostics, and per-block diagnostics (> 200 total).
+        let mut diags = vec![
+            mk_diag(0, src.len(), DiagnosticSeverityDto::Info),
+            mk_diag(0, 0, DiagnosticSeverityDto::Warning),
+            mk_diag(src.len() / 3, src.len(), DiagnosticSeverityDto::Warning),
+        ];
+        let arena = parse_best_effort(&src, None);
+        for (idx, block) in arena.blocks(&arena.top_blocks).enumerate() {
+            let s = usize::try_from(block.span.start).unwrap_or(0);
+            let e = usize::try_from(block.span.end).unwrap_or(s);
+            let sev = match idx % 3 {
+                0 => DiagnosticSeverityDto::Error,
+                1 => DiagnosticSeverityDto::Warning,
+                _ => DiagnosticSeverityDto::Info,
+            };
+            diags.push(mk_diag(s, s.saturating_add(4).min(e), sev));
+            diags.push(mk_diag(
+                s.saturating_add(5).min(e),
+                s.saturating_add(5).min(e),
+                DiagnosticSeverityDto::Info,
+            ));
+            diags.push(mk_diag(
+                e.saturating_sub(2).max(s),
+                e,
+                DiagnosticSeverityDto::Warning,
+            ));
+        }
+        diags.sort_by_key(|d| d.span.start_byte);
+
+        let index = DiagnosticSpanIndex::new(&diags);
+        for block in arena.blocks(&arena.top_blocks) {
+            let span = mapper.span_to_dto(block.span);
+            let expected = brute_force_span_diags(span, &diags);
+            assert_eq!(
+                index.query(span),
+                expected,
+                "DiagnosticSpanIndex mismatch for block span {span:?}"
+            );
+            assert_eq!(
+                diagnostics_for_span(span, &diags),
+                expected,
+                "diagnostics_for_span mismatch for block span {span:?}"
+            );
+        }
+
+        for &(s, e) in &[
+            (0, 0),
+            (0, 1),
+            (10, 10),
+            (src.len() / 2, src.len() / 2),
+            (src.len(), src.len()),
+            (0, src.len()),
+        ] {
+            let query = mapper.byte_range_to_dto(s, e);
+            assert_eq!(
+                index.query(query),
+                brute_force_span_diags(query, &diags),
+                "DiagnosticSpanIndex boundary mismatch for ({s}, {e})"
+            );
+        }
+
+        let graph = extract_ast_fallback_graph_from_arena(&arena, &mapper, &diags);
+        assert_eq!(graph.nodes.len(), 80, "expected all 80 position nodes");
+        for (node, block) in graph.nodes.iter().zip(arena.blocks(&arena.top_blocks)) {
+            let expected = brute_force_span_diags(mapper.span_to_dto(block.span), &diags);
+            assert_eq!(
+                (node.diagnostic_severity, node.diagnostic_count),
+                expected,
+                "fallback graph node diagnostic mismatch for {}",
+                node.id
+            );
+        }
+
+        let mut reversed_diags = diags;
+        reversed_diags.reverse();
+        let unsorted_index = DiagnosticSpanIndex::new(&reversed_diags);
+        for block in arena.blocks(&arena.top_blocks) {
+            let span = mapper.span_to_dto(block.span);
+            assert_eq!(
+                unsorted_index.query(span),
+                brute_force_span_diags(span, &reversed_diags),
+                "unsorted DiagnosticSpanIndex fallback mismatch"
+            );
+        }
     }
 }
